@@ -28,9 +28,10 @@ async function withdrawWork(tx:PgTransaction,id:string,erase=false){
 
 export async function onMaterialHeadUpdated(db:PgDatabase,id:string,sourceId:string,sequence:number,revision:string,retired:number,minVisibleSequence:number){
   await db.transaction(async tx=>{
-    await withdrawArtifacts(db,tx,id,retired?undefined:revision);
+    // Revoking linked artifacts can also bump projections. Claim the journal first.
     if(sequence>0)await tx.run(`INSERT INTO assistant_change_log(seq,kind,identity,source_id,at)
       VALUES($1,'material',$2,$3,clock_timestamp())`,[await allocateSequence(tx,'assistant_change_log'),id,sourceId]);
+    await withdrawArtifacts(db,tx,id,retired?undefined:revision);
     if(retired||minVisibleSequence>sequence)await withdrawWork(tx,id);
     // Publishing the head also invalidates assistant content later in the
     // transaction. Take the union in the same order as change-feed tasks.

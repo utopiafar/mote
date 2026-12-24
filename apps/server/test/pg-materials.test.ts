@@ -78,6 +78,36 @@ test('material publication takes the assistant projection before follow-up, in c
   }
 });
 
+test('replacing a pinned Material reserves its change sequence before locking follow-up projections',async t=>{
+  const {materials,store}=await setup(t),{db}=store,id=randomUUID();
+  await store.ingest(captureSchema.parse({id,capturedAt:'2026-09-24T01:03:00Z',platform:'import',source:'note',
+    deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Original'}));
+  const first=draft('First interpretation');
+  first.members=[{id:'member',kind:'capture',ref:'capture:'+id}];
+  const published=await materials.publish(first),[old]=await materials.evidenceIds(published.ref);
+  assert.ok(old);
+  const locked=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const peer=db.transaction(async tx=>{
+    await tx.get("SELECT value FROM change_sequences WHERE name='assistant_change_log' FOR UPDATE");
+    locked.resolve();
+    await release.promise;
+  });
+  await locked.promise;
+  const replacement=materials.publish({...draft('Late interpretation'),members:first.members},{expectedRevision:published.revision});
+  try{
+    await t.waitFor(async()=>assert.ok(await db.get(`SELECT 1 FROM pg_stat_activity
+      WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%change_sequences%'`)));
+    assert.equal((await db.all("SELECT name FROM projection_revisions WHERE name IN ('assistant','assistant-followup') FOR UPDATE NOWAIT")).length,2);
+    assert.equal(await materials.isCurrentEvidence(old),true);
+  }finally{
+    release.resolve();
+    await peer;
+    assert.equal((await replacement).changed,true);
+  }
+  assert.equal(await materials.isCurrentEvidence(old),false);
+  assert.equal((await db.get("SELECT count(*) AS n FROM assistant_change_log WHERE kind='material' AND identity=$1",[first.id]))?.n,2);
+});
+
 test('Memory resolves the current image locator and its exact capture membership in one snapshot',async t=>{
   const {materials,store}=await setup(t),id=randomUUID(),other=randomUUID();
   for(const capture of [id,other])await store.ingest(captureSchema.parse({id:capture,capturedAt:'2026-09-24T01:03:00Z',
