@@ -127,3 +127,23 @@ test('deleted memory lineage survives portable restore and a repeated import',as
   assert.equal((await target.store.db.get('SELECT count(*) n FROM memory_deletions'))?.n,1);
   assert.equal((await target.store.db.get("SELECT count(*) n FROM evidence_links WHERE owner_type='memory_deletion'"))?.n,1);
 });
+
+test('concurrent local task creation and edits preserve the single request receipt across transfer',async t=>{
+  const {TodoStore}=await import('../src/todos.js');
+  const source=await setup(t),target=await setup(t);
+  const tasks=new TodoStore(source.store);
+  const input={id:randomUUID(),title:'Generated reminder'};
+  const [one,two]=await Promise.all([tasks.create(input),tasks.create(input)]);
+  assert.deepEqual(one,two);
+  await assert.rejects(tasks.create({...input,title:'Other'}),/conflict/);
+  const edits=await Promise.allSettled(['First','Second'].map(title=>tasks.update(one.id,{version:1,title})));
+  assert.equal(edits.filter(item=>item.status==='fulfilled').length,1);
+  const latest=await tasks.get(one.id);
+  assert.equal(latest.version,2);
+  const archive=await source.store.exportArchive(2000000);
+  await target.store.importArchive(archive);
+  await target.store.importArchive(archive);
+  const mirror=new TodoStore(target.store);
+  assert.deepEqual((await mirror.page({limit:1})).items,[latest]);
+  assert.deepEqual(await mirror.create(input),latest);
+});
