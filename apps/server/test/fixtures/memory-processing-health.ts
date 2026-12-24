@@ -27,7 +27,7 @@ const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,
 try{
   await node.app.listen({host:'127.0.0.1',port:0});await authorizeFixtureModels(node);
   const sourceId='generated-memory-health-source';
-  node.sources.register({id:sourceId,name:'Generated originals',kind:'custom',deviceId:'generated-device',platform:'import',retention:'archive'});
+  await node.sources.register({id:sourceId,name:'Generated originals',kind:'custom',deviceId:'generated-device',platform:'import',retention:'archive'});
   for(let recording=0;recording<recordings;recording++){
     const segments=Array.from({length:segmentsPerRecording},(_,index)=>({startMs:index*2000,endMs:(index+1)*2000,speaker:'Generated speaker',text:`Generated recording ${recording} segment ${index} with complete original text and exact timing.`}));
     await node.files.transcriptRevision(sourceId,{externalId:'recording-'+recording,kind:'file',title:'Generated recording '+recording,observedAt:'2026-10-01T00:00:00.000Z',document:{recordedAt:'2026-09-30T23:00:00.000Z',contentRole:'transcript'}},
@@ -36,16 +36,16 @@ try{
   for(let index=0;index<notes;index++)await node.sources.upsert(sourceId,{externalId:'note-'+index,revision:'1',kind:'message',layer:'original',observedAt:'2026-10-01T00:00:00Z',text:`Generated independent note ${index} with exact owner provenance.`});
   while(await node.materialOrganizer.tick(500)){}
   const selections:string[][]=[];
-  for(let recording=0;recording<recordings;recording++)selections.push(node.materials.input(materialId(sourceId,'recording-'+recording),['extracted-text'])!.evidenceIds);
-  for(let group=0;group<notes/8;group++)selections.push(Array.from({length:8},(_,index)=>node.materials.evidenceIds(materialId(sourceId,'note-'+(group*8+index)))).flat());
+  for(let recording=0;recording<recordings;recording++)selections.push((await node.materials.input(materialId(sourceId,'recording-'+recording),['extracted-text']))!.evidenceIds);
+  for(let group=0;group<notes/8;group++)selections.push((await Promise.all(Array.from({length:8},(_,index)=>node.materials.evidenceIds(materialId(sourceId,'note-'+(group*8+index)))))).flat());
   const jobs=[];
   for(const evidenceIds of selections)jobs.push(await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.create({evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]})));
-  const originals=()=>sha256(JSON.stringify({
-    captures:node.store.db.prepare('SELECT id,json FROM captures ORDER BY id').all(),
-    chunks:node.store.db.prepare('SELECT * FROM file_chunks ORDER BY id').all(),
-    files:node.store.db.prepare('SELECT capture_id,manifest,object_hash FROM file_versions ORDER BY capture_id').all(),
-    materials:node.store.db.prepare('SELECT id,revision FROM material_heads ORDER BY id').all(),
-  })),saved=originals();
+  const originals=async ()=>sha256(JSON.stringify({
+    captures:await node.store.db.all('SELECT id,payload_json FROM items WHERE fingerprint IS NOT NULL ORDER BY id'),
+    chunks:await node.store.db.all('SELECT * FROM item_chunks ORDER BY id'),
+    files:await node.store.db.all("SELECT item_id,metadata_json,content_text FROM file_control_state WHERE kind='file_version' ORDER BY item_id"),
+    materials:await node.store.db.all("SELECT item_id,revision FROM material_state WHERE kind='material_head' ORDER BY item_id"),
+  })),saved=await originals();
   assert.equal(jobs.length,51);assert.equal(selections.flat().length,2712);
   process.send!({type:'ready',port:(node.app.server.address() as {port:number}).port});
   await new Promise<void>(resolve=>process.once('message',()=>resolve()));
@@ -59,9 +59,9 @@ try{
   assert.ok(batches.every(batch=>batch.attempts===1));
   assert.equal(coverage.length,2712);assert.equal(new Set(coverage.map(member=>member.key)).size,2712);
   assert.ok(coverage.every(member=>member.state==='no_candidates'));
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,2712);
-  assert.equal(node.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='memory.batch' AND (state!='succeeded' OR attempts!=1 OR error IS NOT NULL)").get()!.n,0);
-  assert.equal(originals(),saved,'processing preserves every original, transcript segment, source time, file identity and Material revision');
+  assert.equal((await node.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,2712);
+  assert.equal((await node.store.db.get("SELECT count(*) n FROM jobs WHERE kind='memory.batch' AND (state!='succeeded' OR attempts!=1 OR error IS NOT NULL)"))!.n,0);
+  assert.equal(await originals(),saved,'processing preserves every original, transcript segment, source time, file identity and Material revision');
   process.send!({type:'done',durationMs:performance.now()-began,jobs:completed.length,batches:batches.length,originals:coverage.length,dispatches,followupCalls});
   await new Promise<void>(resolve=>process.once('message',()=>resolve()));
 }catch(error){
