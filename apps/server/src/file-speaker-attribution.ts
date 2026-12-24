@@ -58,8 +58,8 @@ export async function readEffectiveSpeakerAttributions(
   if(!voiceprints)return manual;
   const merged:Record<string,FileSpeakerAttribution>={...manual};
   const diarizationRoot=await acousticDiarization(store,captureId,artifactId);
-  const attrs=voiceprints.getCallAttributions(captureId,diarizationRoot??artifactId);
-  const fallbackAttrs=attrs.length?attrs:voiceprints.getCallAttributions(captureId);
+  const attrs=await voiceprints.getCallAttributions(captureId,diarizationRoot??artifactId);
+  const fallbackAttrs=attrs.length?attrs:await voiceprints.getCallAttributions(captureId);
   for(const attr of fallbackAttrs){
     if(merged[attr.speakerLabel])continue;
     merged[attr.speakerLabel]=fileSpeakerAttributionSchema.parse({

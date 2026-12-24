@@ -114,7 +114,6 @@ import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js
 import {createAgentViewHostPlugin} from './plugins/agent-view-routes.js';
 import {createLifePulseHostPlugin} from './plugins/life-pulse/index.js';
 import {createTimeAllocationHostPlugin} from './plugins/time-allocation/index.js';
-import {migrateLegacyInsightTables} from './plugins/insight-legacy-migration.js';
 import {FactStreamReader} from './fact-stream.js';
 import type { ModelAgentFactory } from './model-agent.js';
 import { ModelCatalogError } from './model-catalog.js';
@@ -1058,7 +1057,6 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const agentViewPlugin=createAgentViewHostPlugin({archiveReader,diagnostics,evidenceReader});
   await pluginCenter.registerPlugin(agentViewPlugin.build);
   insightCordisServices.routes.registerFeatureRoute(agentViewPlugin.routeFor(insightCordisServices.routes));
-  migrateLegacyInsightTables(store.db,pluginCenter);
   // The same hosted control owns trusted builds and installed packages. Restore
   // only after connector and Memory consumers have attached their live ports.
   await pluginControl.startBuilds();
