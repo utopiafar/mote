@@ -1,6 +1,7 @@
+import {openTestPeer} from './helpers/pg-test-harness.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type { PgDatabase } from '../src/pg-database.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -34,16 +35,16 @@ function config(directory: string): ConfigurationPlatformOptions {
   };
 }
 
-function insertContextJob(
-  db: DatabaseSync,
+async function insertContextJob(
+  db: PgDatabase,
   id: string,
   updatedAt: number,
   parentId = 'perf-parent',
 ) {
-  db.prepare(`
+  await db.run(`
     INSERT INTO jobs(id,operation_id,kind,pool,input,state,created_at,updated_at,payload_json)
-    VALUES(?,?,?,?,?,'failed',?,?,?)
-  `).run(
+    VALUES($1,$2,$3,$4,$5,'failed',$6,$7,$8)
+  `, [
     id,
     'memory:perf-memory-job',
     'context-dag.semantic',
@@ -54,32 +55,31 @@ function insertContextJob(
     JSON.stringify({
       parentGrant: { stepId: parentId, fence: 'fixture-fence' },
       processor: 'mote.coding-conversation-understanding',
-      config: { memoryPreparation: 1, generationContract: 'generation-1', modelFingerprint: 'model-1' },
+      config: { memoryPreparation: true, generationContract: 'generation-1', modelFingerprint: 'model-1' },
     }),
-  );
+  ]);
 }
 
-function seed(db: DatabaseSync) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const item = db.prepare(`
+async function seed(db: PgDatabase) {
+  await db.transaction(async()=>{
+    const item = `
       INSERT INTO items(id,kind,modality,source_id,source_kind,external_id,observed_at,occurred_at,created_at,updated_at,title,body_text,content_text,fingerprint,payload_json)
-      VALUES(?,'note','document','perf-source','generated',?,?,?,?,?,?,?,?,?,?)
-    `);
+      VALUES($1,'note','document','perf-source','generated',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+    `;
     for (let i = 0; i < 1_500; i++) {
       const timestamp = at(i * 1_000);
       const payload = JSON.stringify({ id: itemId(i), capturedAt: timestamp, source: 'note', deviceId: 'generated-device', privacy: { excluded: false, collection: 'content' } });
-      item.run(itemId(i), `external-${i}`, timestamp, timestamp, timestamp, timestamp, `Generated item ${i}`, `Generated body ${i}`, `Generated body ${i}`, String(i).padStart(64, '0'), payload);
+      await db.run(item,[itemId(i), `external-${i}`, timestamp, timestamp, timestamp, timestamp, `Generated item ${i}`, `Generated body ${i}`, `Generated body ${i}`, String(i).padStart(64, '0'), payload]);
     }
 
-    const memory = db.prepare(`
-      INSERT INTO memories(id,created_at,json,sort_at,event_start,event_end,event_time_basis)
-      VALUES(?,?,?,?,?,?,?)
-    `);
+    const memory = `
+      INSERT INTO memories(id,created_at,json,sort_at,event_start,event_end,event_time_basis,status,tier,kind,valid_from,valid_until,superseded_by,superseded_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+    `;
     for (let i = 0; i < 2_000; i++) {
       const createdAt = at(i * 1_000);
       const validFrom = i % 3 === 0 ? at(i * 1_000 - 10_000) : null;
-      const validUntil = i % 3 === 1 ? at(baseMs + 90 * 86_400_000 + i * 1_000) : null;
+      const validUntil = i % 3 === 1 ? at(90 * 86_400_000 + i * 1_000) : null;
       const supersededAt = i % 10 === 0 ? at(i * 1_000 + 500) : null;
       const json = {
         id: memoryId(i),
@@ -94,68 +94,68 @@ function seed(db: DatabaseSync) {
         evidence: [],
         evidenceIds: [],
       };
-      memory.run(memoryId(i), createdAt, JSON.stringify(json), baseMs + i * 1_000, createdAt, createdAt, 'observed');
+      await db.run(memory,[memoryId(i), createdAt, JSON.stringify(json), baseMs + i * 1_000, createdAt, createdAt, 'observed',json.status,json.tier,json.kind,validFrom,validUntil,json.supersededBy,supersededAt]);
     }
 
-    const link = db.prepare(`
+    const link = `
       INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at)
-      VALUES('memory',?,'item',?,'evidence',?,?)
-    `);
+      VALUES('memory',$1,'item',$2,'evidence',$3,$4)
+    `;
     for (let i = 0; i < 8_000; i++) {
-      link.run(memoryId(Math.floor(i / 4)), itemId(i % 1_500), JSON.stringify({ material_id: `material-${i % 100}` }), at(i));
+      await db.run(link,[memoryId(Math.floor(i / 4)), itemId(i % 1_500), JSON.stringify({ material_id: `material-${i % 100}` }), at(i)]);
     }
 
-    const question = db.prepare('INSERT INTO owner_questions(id,identity,created_at,updated_at,json) VALUES(?,?,?,?,?)');
+    const question = 'INSERT INTO owner_questions(id,identity,created_at,updated_at,json) VALUES($1,$2,$3,$4,$5)';
     for (let i = 0; i < 250; i++) {
       const timestamp = at(i * 1_000);
-      question.run(`question-${i}`, `identity-${i}`, timestamp, timestamp, JSON.stringify({
+      await db.run(question,[`question-${i}`, `identity-${i}`, timestamp, timestamp, JSON.stringify({
         id: `question-${i}`,
         state: i % 10 === 0 ? 'superseded' : i % 2 === 0 ? 'open' : 'deferred',
         operationId: `operation-${i % 20}`,
         workId: `work-${i % 25}`,
         materialId: `material-${i % 50}`,
-      }));
+      })]);
     }
 
-    const job = db.prepare(`
+    const job = `
       INSERT INTO jobs(id,operation_id,kind,pool,input,state,available_at,created_at,updated_at)
-      VALUES(?,?,?,?,'{}','waiting',?,?,?)
-    `);
+      VALUES($1,$2,$3,$4,'{}','waiting',$5,$6,$7)
+    `;
     const future = Date.now() + 3_600_000;
-    for (let i = 0; i < 120; i++) job.run(`job-${i}`, `perf-operation-${i}`, 'perf.background', 'perf', future, future, future);
-    job.run('perf-parent', 'memory:perf-memory-job', 'memory.batch', 'memory.batch', future, future, future);
-    db.prepare("UPDATE jobs SET input=?,error='semantic_processing_pending' WHERE id='perf-parent'").run(JSON.stringify({ jobId: 'perf-memory-job', batchId: 'perf-parent', evidenceIds: [] }));
-    db.prepare('INSERT INTO memory_jobs(id,created_at,json) VALUES(?,?,?)').run(
+    for (let i = 0; i < 120; i++) await db.run(job,[`job-${i}`, `perf-operation-${i}`, 'perf.background', 'perf', future, future, future]);
+    await db.run(job,['perf-parent', 'memory:perf-memory-job', 'memory.batch', 'memory.batch', future, future, future]);
+    await db.run("UPDATE jobs SET input=$1,error='semantic_processing_pending' WHERE id='perf-parent'", [JSON.stringify({ jobId: 'perf-memory-job', batchId: 'perf-parent', evidenceIds: [] })]);
+    await db.run('INSERT INTO memory_jobs(id,created_at,json) VALUES($1,$2,$3)', [
       'perf-memory-job',
       at(0),
       JSON.stringify({ id: 'perf-memory-job', status: 'queued', configuration: { fingerprint: 'model-1' } }),
-    );
-    db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)').run(
+    ]);
+    await db.run('INSERT INTO memory_batches(id,job_id,idx,json) VALUES($1,$2,$3,$4)', [
       'perf-parent',
       'perf-memory-job',
       0,
       JSON.stringify({ id: 'perf-parent', status: 'pending', generationContract: 'generation-1', configuration: { fingerprint: 'model-1' }, artifactRefs: [] }),
-    );
-    insertContextJob(db, 'perf-child-1', Date.now());
+    ]);
+    await insertContextJob(db, 'perf-child-1', Date.now());
 
     const conversation = at(0);
-    db.prepare('INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES(?,?,?,?,?)').run('perf-conversation', 'Generated history', conversation, conversation, '{}');
-    const turn = db.prepare('INSERT INTO conversation_turns(conversation_id,idx,id,json) VALUES(?,?,?,?)');
+    await db.run('INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES($1,$2,$3,$4,$5)', ['perf-conversation', 'Generated history', conversation, conversation, '{}']);
+    const turn = 'INSERT INTO conversation_turns(conversation_id,idx,id,json) VALUES($1,$2,$3,$4)';
     for (let i = 0; i < 400; i++) {
-      turn.run('perf-conversation', i, `turn-${i}`, JSON.stringify({
+      await db.run(turn,['perf-conversation', i, `turn-${i}`, JSON.stringify({
         id: `turn-${i}`,
         runId: `run-${i % 80}`,
         taskSteering: { targetTaskId: `task-${i % 40}` },
         status: 'completed',
-      }));
+      })]);
     }
 
-    const plugin = db.prepare('INSERT INTO plugin_kv(plugin_id,namespace,key,value_json,updated_at) VALUES(?,?,?,?,?)');
+    const plugin = 'INSERT INTO plugin_kv(plugin_id,namespace,key,value_json,updated_at) VALUES($1,$2,$3,$4,$5)';
     for (let i = 0; i < 1_200; i++) {
       const id = `bf_${String(i).padStart(6, '0')}`;
       const timestamp = at(i * 1_000);
       const date = '2026-12-01';
-      plugin.run('mote.browsing-footprint', 'items', `${date}/${id}`, JSON.stringify({
+      await db.run(plugin,['mote.browsing-footprint', 'items', `${date}/${id}`, JSON.stringify({
         id,
         date,
         capturedAt: timestamp,
@@ -172,10 +172,10 @@ function seed(db: DatabaseSync) {
         source: 'heuristic',
         createdAt: timestamp,
         updatedAt: timestamp,
-      }), timestamp);
+      }), timestamp]);
 
       const spendingId = `sp_${String(i).padStart(6, '0')}`;
-      plugin.run('mote.spending-ledger', 'entries', `${date}/${spendingId}`, JSON.stringify({
+      await db.run(plugin,['mote.spending-ledger', 'entries', `${date}/${spendingId}`, JSON.stringify({
         id: spendingId,
         date,
         occurredAt: timestamp,
@@ -192,27 +192,10 @@ function seed(db: DatabaseSync) {
         ownerNote: '',
         createdAt: timestamp,
         updatedAt: timestamp,
-      }), timestamp);
+      }), timestamp]);
     }
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
-  db.exec('ANALYZE');
-}
-
-function plan(db: DatabaseSync, sql: string, ...params: Array<string | number>): string {
-  return (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>)
-    .map(row => row.detail)
-    .join(' | ');
-}
-
-function assertIndex(db: DatabaseSync, index: string, sql: string, ...params: Array<string | number>): string {
-  const detail = plan(db, sql, ...params);
-  assert.match(detail, new RegExp(`SEARCH .*USING (COVERING )?INDEX ${index}( |$)`), `${index}: ${detail}`);
-  assert.doesNotMatch(detail, /SCAN (owner_questions|conversation_turns|evidence_links|memories|jobs)( |$)/, detail);
-  return `${index}: ${detail}`;
+  });
+  await db.exec('ANALYZE');
 }
 
 function percentile95(values: number[]): number {
@@ -228,79 +211,77 @@ test('P1 hot indexes and cooperative background ticks preserve real user journey
     rmSync(directory, { recursive: true, force: true });
   });
   await node.app.ready();
-  seed(node.store.db);
+  await seed(node.store.db);
 
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM memories').get()!.n, 2_000);
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM items').get()!.n, 1_500);
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM evidence_links').get()!.n, 8_000);
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM owner_questions').get()!.n, 250);
-  assert.ok(Number(node.store.db.prepare('SELECT count(*) n FROM jobs').get()!.n) >= 100);
+  assert.equal((await node.store.db.get('SELECT count(*) n FROM memories'))!.n, 2_000);
+  assert.equal((await node.store.db.get('SELECT count(*) n FROM items'))!.n, 1_500);
+  assert.equal((await node.store.db.get('SELECT count(*) n FROM evidence_links'))!.n, 8_000);
+  assert.equal((await node.store.db.get('SELECT count(*) n FROM owner_questions'))!.n, 250);
+  assert.ok(Number((await node.store.db.get('SELECT count(*) n FROM jobs'))!.n) >= 100);
 
-  const plans = [
-    assertIndex(node.store.db, 'owner_questions_state_recent', "SELECT id FROM owner_questions WHERE json_extract(json,'$.state')=? ORDER BY updated_at DESC,id DESC LIMIT 30", 'open'),
-    assertIndex(node.store.db, 'owner_questions_operation_recent', "SELECT id FROM owner_questions WHERE json_extract(json,'$.operationId')=? ORDER BY updated_at DESC,id DESC LIMIT 30", 'operation-1'),
-    assertIndex(node.store.db, 'owner_questions_work_recent', "SELECT id FROM owner_questions WHERE json_extract(json,'$.workId')=? ORDER BY updated_at DESC,id DESC LIMIT 30", 'work-1'),
-    assertIndex(node.store.db, 'owner_questions_material_recent', "SELECT id FROM owner_questions WHERE json_extract(json,'$.materialId')=? ORDER BY updated_at DESC,id DESC LIMIT 30", 'material-1'),
-    assertIndex(node.store.db, 'conversation_turns_run_id', "SELECT conversation_id,json FROM conversation_turns WHERE json_extract(json,'$.runId')=?", 'run-1'),
-    assertIndex(node.store.db, 'conversation_turns_steering_target', "SELECT id FROM conversation_turns WHERE json_extract(json,'$.taskSteering.targetTaskId')=? ORDER BY rowid", 'task-1'),
-    assertIndex(node.store.db, 'evidence_links_material_id', "SELECT owner_id FROM evidence_links WHERE json_extract(metadata_json,'$.material_id')=?", 'material-1'),
-    assertIndex(node.store.db, 'memories_tier', "SELECT id FROM memories WHERE json_extract(json,'$.tier')=?", 'episode'),
-    assertIndex(node.store.db, 'memories_kind', "SELECT id FROM memories WHERE json_extract(json,'$.kind')=?", 'episodic'),
-    assertIndex(node.store.db, 'memories_valid_from', "SELECT json_extract(json,'$.validFrom') FROM memories WHERE json_extract(json,'$.validFrom') IS NOT NULL AND julianday(json_extract(json,'$.validFrom'))>julianday(?)", at(0)),
-    assertIndex(node.store.db, 'memories_valid_until', "SELECT json_extract(json,'$.validUntil') FROM memories WHERE json_extract(json,'$.validUntil') IS NOT NULL AND julianday(json_extract(json,'$.validUntil'))>julianday(?)", at(0)),
-    assertIndex(node.store.db, 'memories_superseded_at', "SELECT json_extract(json,'$.supersededAt') FROM memories WHERE json_extract(json,'$.supersededBy') IS NOT NULL AND json_extract(json,'$.supersededAt') IS NOT NULL AND julianday(json_extract(json,'$.supersededAt'))>julianday(?)", at(0)),
-    assertIndex(node.store.db, 'jobs_context_dag_cursor', "SELECT id,kind,state,updated_at FROM jobs INDEXED BY jobs_context_dag_cursor WHERE kind LIKE 'context-dag.%' AND updated_at>=0 ORDER BY updated_at DESC,id DESC LIMIT 1"),
-  ];
-  t.diagnostic(`Generated rows: memories=2000 items=1500 evidence_links=8000 owner_questions=250 jobs=122 browsing=1200 spending=1200`);
-  for (const detail of plans) t.diagnostic(detail);
-
-  const settleRaw = (node.memoryPipeline as unknown as {
-    terminalPreparationParents(now: number): Array<{ id: string; childState: 'failed' | 'succeeded' }>;
-  }).terminalPreparationParents.bind(node.memoryPipeline);
-  const settle = (now: number) => settleRaw(now).map(row => ({ ...row }));
-  assert.deepEqual(settle(Number.MAX_SAFE_INTEGER), [{ id: 'perf-parent', childState: 'failed' }]);
-
-  let heavyQueries = 0;
-  let cursorQueries = 0;
-  const pluginReadLimits: number[] = [];
   const db = node.store.db;
-  const originalPrepare = db.prepare.bind(db);
-  (db as unknown as { prepare: (sql: string) => StatementSync }).prepare = (sql: string) => {
-    const statement = originalPrepare(sql);
-    if (sql.includes('WITH candidates AS MATERIALIZED')) heavyQueries++;
-    if (sql.includes('INDEXED BY jobs_context_dag_cursor')) cursorQueries++;
-    if (sql.includes('FROM plugin_kv') && sql.startsWith('SELECT')) {
-      const all = statement.all.bind(statement);
-      (statement as unknown as Record<string, unknown>).all = (...args: unknown[]) => {
-        if (args[1] === 'items' || args[1] === 'entries') pluginReadLimits.push(Number(args.at(-1)));
-        return all(...args as Parameters<typeof all>);
-      };
+  // Check natural PostgreSQL plans. The generated columns take the place of
+  // JSON expression indexes. Conversation position replaces implicit rowid.
+  const plans = [
+    ['questions_state',"SELECT id FROM owner_questions WHERE state=$1 ORDER BY updated_at DESC,id DESC LIMIT 30",'open'],
+    ['questions_operation',"SELECT id FROM owner_questions WHERE operation_id=$1 ORDER BY updated_at DESC,id DESC LIMIT 30",'operation-1'],
+    ['questions_work',"SELECT id FROM owner_questions WHERE work_id=$1 ORDER BY updated_at DESC,id DESC LIMIT 30",'work-1'],
+    ['questions_material',"SELECT id FROM owner_questions WHERE material_id=$1 ORDER BY updated_at DESC,id DESC LIMIT 30",'material-1'],
+    ['conversation_turns_run',"SELECT conversation_id,json FROM conversation_turns WHERE run_id=$1",'run-1'],
+    ['conversation_steering',"SELECT id FROM conversation_turns WHERE steering_target=$1 ORDER BY conversation_id,idx",'task-1'],
+    ['evidence_links_material',"SELECT owner_id FROM evidence_links WHERE metadata_json ? 'material_id' AND metadata_json->>'material_id'=$1",'material-1'],
+    ['memories_tier_kind',"SELECT id FROM memories WHERE tier=$1",'episode'],
+    ['memories_tier_kind',"SELECT id FROM memories WHERE kind=$1",'episodic'],
+    ['memories_valid_from',"SELECT min(valid_from) FROM memories WHERE valid_from>$1",at(0)],
+    ['memories_valid_until',"SELECT min(valid_until) FROM memories WHERE valid_until>$1",at(0)],
+    ['memories_superseded_at',"SELECT min(superseded_at) FROM memories WHERE superseded_by IS NOT NULL AND superseded_at>$1",at(0)],
+    ['jobs_parent_grant_step',"SELECT id FROM jobs WHERE payload_json IS NOT NULL AND payload_json#>>'{parentGrant,stepId}'=$1",'perf-parent'],
+  ] as const;
+  // Roll back selective history after the planner checks to preserve the
+  // original row counts throughout the concurrent HTTP benchmark.
+  const missing:string[]=[];
+  await assert.rejects(db.transaction(async tx=>{
+    await tx.exec(`INSERT INTO owner_questions(id,identity,json) SELECT 'old-'||i,'old-'||i,'{"state":"ignored"}' FROM generate_series(1,4000) i;
+      INSERT INTO conversation_turns(conversation_id,idx,id,json) SELECT 'perf-conversation',i,'old-'||i,'{}' FROM generate_series(401,4400) i;
+      INSERT INTO memories(id,status) SELECT 'old-'||i,'stale' FROM generate_series(1,16000) i;
+      INSERT INTO jobs(id,operation_id,kind,state) SELECT 'old-'||i,'past','other','succeeded' FROM generate_series(1,4000) i;
+      ANALYZE owner_questions; ANALYZE conversation_turns; ANALYZE memories; ANALYZE jobs;`);
+    for(const [index,sql,param] of plans){
+      const plan=(await tx.all('EXPLAIN (ANALYZE, BUFFERS) '+sql,[param])).map(row=>row['QUERY PLAN']).join('\n');
+      if(!plan.includes(index)){missing.push(index);t.diagnostic(plan);}
     }
-    return statement;
-  };
-  t.after(() => {
-    (db as unknown as { prepare: typeof originalPrepare }).prepare = originalPrepare;
-  });
+    throw Error('end generated planner history');
+  }),/end generated planner history/);
+  await db.exec('ANALYZE');
+  assert.deepEqual(missing,[]);
+  assert.equal(await node.memories.nextTimedVisibilityBoundary(at(0)),baseMs+500);
+  const settle=()=>node.memoryPipeline['terminalPreparationParents'](Number.MAX_SAFE_INTEGER);
+  const terminal=[{id:'perf-parent',childState:'failed'}];
+  assert.deepEqual(await settle(),terminal);
 
-  for (let i = 0; i < 100; i++) assert.deepEqual(settle(Number.MAX_SAFE_INTEGER), []);
-  assert.equal(heavyQueries, 0, 'unchanged context-dag cursor must skip the settlement CTE');
-  assert.equal(cursorQueries, 0, 'unchanged total_changes avoids even the context-dag cursor lookup');
-  db.prepare("UPDATE jobs SET attempts=attempts+1 WHERE id='job-0'").run();
-  settle(Number.MAX_SAFE_INTEGER);
-  assert.equal(heavyQueries, 0, 'unrelated job writes must not invalidate the context-dag cursor');
-  const terminalAt = Date.now() + 1;
-  insertContextJob(db, 'perf-child-2', terminalAt);
-  settle(Number.MAX_SAFE_INTEGER);
-  assert.equal(heavyQueries, 1, 'a new context-dag result invalidates the cursor exactly once');
-  insertContextJob(db, 'perf-child-0', terminalAt);
-  settle(Number.MAX_SAFE_INTEGER);
-  assert.equal(heavyQueries, 2, 'a lower-ID result in the same millisecond still invalidates the cursor');
+  const reads=t.mock.method(db,'query');
+  const heavyQueries=()=>reads.mock.calls.filter(({arguments:[sql]})=>sql.includes('WITH candidates AS MATERIALIZED')).length;
+  const cursorQueries=()=>reads.mock.calls.filter(({arguments:[sql]})=>sql.includes('child.xmin')).length;
+  for(let i=0;i<100;i++)assert.deepEqual(await settle(),[]);
+  assert.equal(heavyQueries(),0,'no unchanged settlement CTE');
+  assert.equal(cursorQueries(),100,'one indexed eligibility check per poll');
+  await db.run("UPDATE jobs SET attempts=attempts+1 WHERE id='job-0'");
+  assert.deepEqual(await settle(),[]);
+  assert.equal(heavyQueries(),0,'unrelated job writes do not invalidate preparation');
+  const terminalAt=Date.now()+1;
+  await insertContextJob(db,'perf-child-2',terminalAt);
+  assert.deepEqual(await settle(),terminal);
+  assert.equal(heavyQueries(),1,'a new result invalidates the cursor once');
+  await insertContextJob(db,'perf-child-0',terminalAt);
+  assert.deepEqual(await settle(),terminal);
+  assert.equal(heavyQueries(),2,'an earlier ID in the same millisecond is still observed');
+  assert.equal(cursorQueries(),103);
 
   const healthLatencies: number[] = [];
   const pageLatencies: number[] = [];
   const background = async () => {
     for (let i = 0; i < 120; i++) {
-      settle(Number.MAX_SAFE_INTEGER);
+      assert.deepEqual(await settle(),[]);
       if (i % 4 === 0) await node.executor.tick();
       else await yieldTurn();
     }
@@ -349,11 +330,22 @@ test('P1 hot indexes and cooperative background ticks preserve real user journey
   await Promise.all([background(), health(), pages()]);
   const p95 = percentile95(healthLatencies);
   const slowestPage = Math.max(...pageLatencies);
-  t.diagnostic(`Concurrent journey: health P95=${p95.toFixed(2)}ms max=${Math.max(...healthLatencies).toFixed(2)}ms; slowest page=${slowestPage.toFixed(2)}ms; cursor reads=${cursorQueries}; unchanged heavy CTE executions=${heavyQueries - 2}`);
+  t.diagnostic(`Concurrent journey: health P95=${p95.toFixed(2)}ms max=${Math.max(...healthLatencies).toFixed(2)}ms; slowest page=${slowestPage.toFixed(2)}ms; eligibility reads=${cursorQueries()}; unchanged heavy CTE executions=${heavyQueries() - 2}`);
   assert.ok(p95 < 100, `/api/health P95 ${p95.toFixed(2)}ms must stay below 100ms`);
   assert.ok(slowestPage < 1_000, `plugin/history page took ${slowestPage.toFixed(2)}ms`);
-  assert.equal(heavyQueries, 2, 'concurrent unchanged ticks must remain O(1) short circuits');
-  assert.equal(cursorQueries, 6, 'only the three detected writes should require cursor reads');
+  assert.equal(heavyQueries(), 2, 'concurrent unchanged ticks must remain O(1) short circuits');
+  assert.equal(cursorQueries(),223,'one indexed poll, no per-child scans');
+  const peer=await openTestPeer(directory);
+  try{
+    assert.equal((await peer.db.run("UPDATE jobs SET state='waiting' WHERE id='perf-child-0'")).changes,1);
+    assert.deepEqual(await settle(),[],'a live sibling blocks settlement');
+    await peer.db.run("UPDATE jobs SET state='failed' WHERE id='perf-child-0'");
+    assert.deepEqual(await settle(),terminal,'a second backend can finish the same job without changing its timestamp');
+    assert.deepEqual(await settle(),[]);
+    assert.equal(heavyQueries(),4);
+  }finally{await peer.close();}
+  const pluginReadLimits=reads.mock.calls.flatMap(({arguments:[sql,params]})=>
+    sql.includes('FROM plugin_kv')&&sql.includes('LIMIT')&&['items','entries'].includes(String(params?.[1]))?[Number(params?.at(-1))]:[]);
   assert.ok(pluginReadLimits.length >= 12, `expected bounded multi-page plugin reads, got ${pluginReadLimits.length}`);
   assert.ok(pluginReadLimits.every(limit => limit > 0 && limit <= 500), `plugin read limits: ${pluginReadLimits.join(',')}`);
 });

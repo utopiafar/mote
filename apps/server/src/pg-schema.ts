@@ -303,6 +303,10 @@ function memory(embedding: string) {
   CREATE INDEX IF NOT EXISTS memories_recent ON memories (sort_at DESC, created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS memories_status ON memories (status, superseded_by, sort_at DESC, created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS memories_validity ON memories (valid_from, valid_until) WHERE superseded_by IS NULL;
+  CREATE INDEX IF NOT EXISTS memories_valid_from ON memories (valid_from) WHERE valid_from IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS memories_valid_until ON memories (valid_until) WHERE valid_until IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS memories_superseded_at ON memories (superseded_at)
+    WHERE superseded_by IS NOT NULL AND superseded_at IS NOT NULL;
   CREATE INDEX IF NOT EXISTS memories_tier_kind ON memories (tier, kind, status, sort_at DESC);
   CREATE INDEX IF NOT EXISTS memories_event_window ON memories (event_start DESC, event_end DESC);
   CREATE INDEX IF NOT EXISTS memories_fingerprint ON memories (fingerprint) WHERE fingerprint IS NOT NULL;
@@ -439,6 +443,8 @@ const execution = `
   CREATE INDEX IF NOT EXISTS jobs_kind_state ON jobs (kind, state, updated_at DESC);
   CREATE INDEX IF NOT EXISTS jobs_insight_auto_lookup ON jobs ((input->>'pluginId'), (input->>'date'), queue_seq DESC)
     WHERE kind='plugin.insight.analyze';
+  CREATE INDEX IF NOT EXISTS jobs_parent_grant_step ON jobs ((payload_json#>>'{parentGrant,stepId}'))
+    WHERE payload_json IS NOT NULL;
   CREATE INDEX IF NOT EXISTS jobs_ancestors ON jobs USING gin (ancestors_json jsonb_path_ops);
   CREATE TABLE IF NOT EXISTS operation_changes (
     seq BIGINT PRIMARY KEY, operation_id TEXT NOT NULL

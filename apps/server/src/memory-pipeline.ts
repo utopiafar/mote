@@ -1322,8 +1322,22 @@ export class MemoryPipeline {
   }
   /** A yielded coordinator can observe its terminal preparation on the next
    * available turn. Only the normal re-entry can decide the parent's outcome. */
+  private preparationCursor?:string;
   private async terminalPreparationParents(now:number):Promise<{id:string;childState:'failed'|'succeeded'}[]>{
     const db=this.store.db;
+    // This is a one-shot priority hint. Normal admission always rechecks the
+    // grant and the job. Probe only due parents and their children, using MVCC
+    // versions so peer commits and equal-clock writes are distinguishable.
+    const probe=await db.get<{cursor:string|null}>(`SELECT string_agg(
+        concat_ws(':',parent.queue_seq,parent.xmin,child.queue_seq,child.xmin),
+        ',' ORDER BY parent.queue_seq,child.queue_seq) AS cursor
+      FROM jobs parent JOIN jobs child ON child.payload_json IS NOT NULL
+        AND child.payload_json#>>'{parentGrant,stepId}'=parent.id AND child.kind LIKE 'context-dag.%'
+      WHERE parent.pool='memory.batch' AND parent.active AND parent.kind='memory.batch'
+        AND parent.state='waiting' AND parent.available_at<=$1
+        AND parent.error IN ('semantic_processing_pending','background_model_authorization_required','interrupted')`,[now]);
+    if(!probe?.cursor){this.preparationCursor=undefined;return [];}
+    if(!db.inTransaction&&this.preparationCursor===probe.cursor)return [];
     const rows=await db.all(`WITH candidates AS MATERIALIZED (
       SELECT child.id AS child_id, child.state AS child_state, child.payload_json AS child_payload, parent.id AS parent_id
       FROM jobs child
@@ -1359,6 +1373,7 @@ export class MemoryPipeline {
           AND coalesce((sibling.payload_json#>>'{config,modelFingerprint}'),'')=(c.child_payload#>>'{config,modelFingerprint}')
           AND (sibling.payload_json->>'processor')=(c.child_payload->>'processor')
           AND sibling.id!=c.child_id)`,[now]);
+    if(!db.inTransaction&&rows.length)this.preparationCursor=probe.cursor;
     return rows as {id:string;childState:'failed'|'succeeded'}[];
   }
   private async pendingPreparation(jobId:string,batchId:string,modelFingerprint:string){

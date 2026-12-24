@@ -327,8 +327,11 @@ export class MemoryStore {
     }
   }
   async nextTimedVisibilityBoundary(nowIso:string){
-    const row=await this.store.db.get<{at:Date|null}>(`SELECT min(at) at FROM memories
-      CROSS JOIN LATERAL unnest(ARRAY[valid_from,valid_until,CASE WHEN superseded_by IS NOT NULL THEN superseded_at END]) at WHERE at>$1`,[nowIso]);
+    const row=await this.store.db.get<{at:Date|null}>(`SELECT least(
+      (SELECT min(valid_from) FROM memories WHERE valid_from>$1),
+      (SELECT min(valid_until) FROM memories WHERE valid_until>$1),
+      (SELECT min(superseded_at) FROM memories WHERE superseded_by IS NOT NULL AND superseded_at>$1)
+    ) AS at`,[nowIso]);
     return row?.at?.getTime()??Infinity;
   }
   async page(args:MemoryPageOptions={}){
