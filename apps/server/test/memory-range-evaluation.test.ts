@@ -1,3 +1,4 @@
+import {asyncFind} from '../src/async-collections.js';
 import {memorySource,publishMemorySource} from './fixtures/memory-source.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
 import {test,type TestContext} from 'node:test';
@@ -692,7 +693,7 @@ for(const explicitRecipe of [false,true])test(`public source and Memory job API 
  const directory=mkdtempSync(join(tmpdir(),'mote-range-evaluation-http-')),lines=facts(40),calls:QueryInput[]=[];
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-range-evaluation-token',tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'https://generated.invalid/v1',apiKey:'generated-unused',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
  let node:Awaited<ReturnType<typeof buildApp>>;
- const generate=async(input:QueryInput):Promise<QueryResult>=>{calls.push(input);const plan=await fixtureMemoryPlan(input);if(plan)return plan;assert.equal(work(input).workContract,contract);const member=work(input).members.find(async member=>(await node.memories.readEvidence([member.id]))[0].ocrText.includes(lines[0]));return result(input,member?lines.map((quote,index)=>({member,quote,index})):[]);};
+ const generate=async(input:QueryInput):Promise<QueryResult>=>{calls.push(input);const plan=await fixtureMemoryPlan(input);if(plan)return plan;assert.equal(work(input).workContract,contract);const member=await asyncFind(work(input).members,async member=>(await node.memories.readEvidence([member.id]))[0].ocrText.includes(lines[0]));return result(input,member?lines.map((quote,index)=>({member,quote,index})):[]);};
  const dependencies={backgroundWorker:false,agent:{configured:true,close:async()=>{},query:generate},createModelAgent:async()=>({configured:true,close:async()=>{},query:generate})};
  const open=async()=>{node=await buildApp(config,dependencies);await node.app.ready();};await open();
  const api=(method:'GET'|'POST'|'PUT',url:string,payload?:unknown)=>node.app.inject({method,url,payload,headers:{authorization:'Bearer '+config.privateCredential!.token,'x-mote-ingress-version':'2'}});
