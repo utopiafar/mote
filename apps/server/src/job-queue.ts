@@ -85,6 +85,8 @@ function notifyStepRevoked(vaultId:string,stepId:string){
 type AdmissionResult = {error:unknown} | {started:Map<string,Promise<void>>};
 
 export class JobQueue {
+ /** Stop this program without issuing durable owner cancellation. */
+ static interrupt(controller:AbortController){controller.abort(interrupted);}
  private modelAuthority?:{captureStep(step:ExecutionStep):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>MaybePromise<T>):MaybePromise<T>;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
  bindModelAuthority(authority:NonNullable<JobQueue['modelAuthority']>){if(this.modelAuthority)throw Error('Model authority is already installed');this.modelAuthority=authority;}
  private programs=new Map<string,Promise<unknown>>();

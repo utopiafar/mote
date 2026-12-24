@@ -44,6 +44,7 @@ test('app.close preserves a Memory window when its pipeline stops accepting new 
  const f=await fixture(t),entered=deferred(),pipelineQuiesced=deferred();
  const agent={configured:true,query:async()=>{throw Error('No model in generated lifecycle shutdown fixture');},close:async()=>{}};
  const node=await f.start(agent),view=async (host:Node)=>(await host.lifecycle.view()).extensions.find(item=>item.id==='consolidation')!;
+ const cancel=t.mock.method(node.executor,'cancel');
  const quiesce=node.memoryPipeline.quiesce.bind(node.memoryPipeline);
  t.mock.method(node.memoryPipeline,'quiesce',()=>{quiesce();pipelineQuiesced.resolve();});
  await node.lifecycle.replace({id:'consolidation',version:(await view(node)).version,stream:'memory',async run(_window,checkpoint){
@@ -58,7 +59,10 @@ test('app.close preserves a Memory window when its pipeline stops accepting new 
  assert.equal(interrupted.active?.checkpoint,'completed');
  assert.equal(interrupted.failures,0);
  assert.equal(interrupted.manualRetryRequired,false);
- assert.equal((await node.executor.get('lifecycle:'+windowId))?.state,'waiting');
+ const stepId='lifecycle:'+windowId,step=await node.executor.get(stepId);
+ assert.equal(cancel.mock.calls.some(call=>call.arguments[0]===stepId),false,'shutdown must never issue owner cancellation');
+ assert.equal(step?.state,'waiting');
+ assert.equal(step.attempts,0,'interruption must not spend a retry');
  const next=await f.start(agent);await next.lifecycle.tick();
  assert.equal((await view(next)).lastRun?.id,windowId);
  assert.equal((await view(next)).active,undefined);
