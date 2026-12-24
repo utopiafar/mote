@@ -13,8 +13,8 @@ async function fixture(t:TestContext){
  const value=await buildApp(config,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Read-only history cannot call a model');},close:async()=>{}}});
  t.after(async()=>{await value.app.close();await rm(dataDir,{recursive:true,force:true});});
  const ids=Array.from({length:67},()=>randomUUID());
- for(const [index,id] of ids.entries())value.store.saveInsight({runId:id,answer:'Generated saved finding '+index,citations:[],trace:[]},id);
- value.store.db.prepare('UPDATE insights SET created_at=?').run('2026-10-01T00:00:00.000Z');
+ for(const [index,id] of ids.entries())await value.store.saveInsight({runId:id,answer:'Generated saved finding '+index,citations:[],trace:[],evidenceDependencies:{version:1,complete:true,ids:[]}},id);
+ await value.store.db.run('UPDATE insights SET created_at=$1', ['2026-10-01T00:00:00.000Z']);
  return {...value,ids,headers:{authorization:'Bearer '+config.privateCredential!.token}};
 }
 
@@ -28,7 +28,7 @@ test('saved discovery history visits every same-time result exactly once and rea
  const first=(await app.inject({url:'/api/insights',headers})).json();assert.equal(first.items.length,30);assert.ok(first.nextCursor);
  const oldest=seen.at(-1)!;assert.ok(!first.items.some((item:any)=>item.runId===oldest));
  const exact=await app.inject({url:'/api/insights/'+oldest,headers});assert.equal(exact.statusCode,200,exact.body);assert.equal(exact.json().runId,oldest);assert.equal(exact.json().createdAt,'2026-10-01T00:00:00.000Z');
- const inserted=randomUUID();store.saveInsight({runId:inserted,answer:'Generated later finding',citations:[],trace:[]},inserted);
+ const inserted=randomUUID();await store.saveInsight({runId:inserted,answer:'Generated later finding',citations:[],trace:[]},inserted);
  const continuation=(await app.inject({url:'/api/insights?cursor='+first.nextCursor,headers})).json();assert.ok(continuation.items.every((item:any)=>!first.items.some((before:any)=>before.runId===item.runId)));
  for(const query of ['limit=0','limit=101','cursor=not-json','limit=1&unknown=true'])assert.equal((await app.inject({url:'/api/insights?'+query,headers})).statusCode,400,query);
 });
@@ -54,13 +54,19 @@ test('deleting an unrelated original invalidates cursors without wiping unrelate
  const {app,ids,headers,store}=await fixture(t),id=randomUUID(),citedNoteId=randomUUID(),citedReportId=randomUUID();
  const saved=await app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-note-device',deviceName:'Generated device',platform:'android',capturedAt:'2026-10-01T00:00:00.000Z',text:'Generated unrelated original for deletion'}});assert.equal(saved.statusCode,201,saved.body);
  const cited=await app.inject({method:'POST',url:'/api/notes',headers,payload:{id:citedNoteId,deviceId:'generated-note-device',deviceName:'Generated device',platform:'android',capturedAt:'2026-10-01T00:00:00.000Z',text:'Generated cited original'}});assert.equal(cited.statusCode,201,cited.body);
- store.saveInsight({runId:citedReportId,answer:'Generated cited finding',citations:[{id:citedNoteId,appName:'Generated',capturedAt:'2026-10-01T00:00:00.000Z',excerpt:'Generated cited original'}],trace:[]},citedReportId);
+ // Complete unrelated disclosures survive a targeted forget. Unknown
+ // dependencies must still fail closed, even without a visible citation.
+ const unknown=randomUUID();
+ await store.saveInsight({runId:unknown,answer:'Unverified disclosure',citations:[],trace:[]},unknown);
+ await store.saveInsight({runId:citedReportId,evidenceDependencies:{version:1,complete:true,ids:[citedNoteId]},answer:'Generated cited finding',citations:[{id:citedNoteId,appName:'Generated',capturedAt:'2026-10-01T00:00:00.000Z',excerpt:'Generated cited original'}],trace:[]},citedReportId);
  const first=(await app.inject({url:'/api/insights?limit=2',headers})).json();assert.ok(first.nextCursor);
  assert.equal((await app.inject({method:'DELETE',url:'/api/notes/'+id,headers})).statusCode,200);
  assert.equal((await app.inject({url:'/api/insights?cursor='+first.nextCursor,headers})).statusCode,409);
  assert.equal((await app.inject({url:'/api/insights/'+ids[0],headers})).statusCode,200,'deleting an unrelated original must not erase unrelated reports');
  assert.equal((await app.inject({url:'/api/insights/'+citedReportId,headers})).statusCode,200);
- store.invalidateMemoryEvidence(citedNoteId,true,false);
+ assert.equal((await app.inject({url:'/api/insights/'+unknown,headers})).statusCode,200);
+ await store.invalidateMemoryEvidence(citedNoteId,true,false);
+ assert.equal((await app.inject({url:'/api/insights/'+unknown,headers})).statusCode,404);
  assert.equal((await app.inject({url:'/api/insights/'+citedReportId,headers})).statusCode,404,'explicit privacy erasure deletes only reports citing the forgotten original');
  assert.equal((await app.inject({url:'/api/insights/'+ids[0],headers})).statusCode,200,'unrelated reports remain intact after targeted privacy erasure');
 });
