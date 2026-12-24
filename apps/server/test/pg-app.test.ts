@@ -234,3 +234,42 @@ test('startup dispatch, configuration observers and file sweeps finish inside th
   await accepted;
   assert.equal((await store.db.get('SELECT 1 AS alive'))?.alive,1);
 });
+
+test('Central owns its generated PostgreSQL 18 cluster through restart and replays the original HTTP receipt',async t=>{
+  const dataDir=await mkdtemp('/tmp/mote-pg-owned-');
+  const token=randomUUID(),headers={authorization:'Bearer '+token};
+  const previous=process.env.MOTE_DATABASE_URL;
+  process.env.MOTE_DATABASE_URL='';
+  t.after(async()=>{
+    if(previous===undefined)delete process.env.MOTE_DATABASE_URL;
+    else process.env.MOTE_DATABASE_URL=previous;
+    await rm(dataDir,{recursive:true,force:true});
+  });
+  const {access}=await import('node:fs/promises');
+  const payload={id:randomUUID(),title:'Generated restart receipt'};
+  let receipt:unknown;
+  for(const boot of [1,2]){
+    const {app,store}=await buildApp({path:dataDir+'/mote.yaml',privateCredential:{token,tokenPath:dataDir+'/generated'},
+      initialDocument:{version:1,revision:0,storage:{dataDir,maxExportBytes:1000000},
+        server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0}}},
+      {webRoot:dataDir+'/web',backgroundWorker:false,deferBackgroundStart:true,
+        agent:{configured:false,close:async()=>{},query:async()=>{throw Error('Unexpected model request');}}});
+    try{
+      await app.ready();
+      assert.equal(store.directory,dataDir);
+      assert.equal((await store.db.get("SELECT current_setting('server_version_num')::int / 10000 AS major"))?.major,18);
+      await access(dataDir+'/pgdata/postmaster.pid');
+      const before=await app.inject({url:'/api/todos',headers});
+      assert.equal(before.statusCode,200,before.body);
+      assert.deepEqual(before.json().items,boot===1?[]:[receipt]);
+      const write=await app.inject({method:'POST',url:'/api/todos',headers,payload});
+      assert.equal(write.statusCode,201,write.body);
+      if(boot===1)receipt=write.json();
+      assert.deepEqual(write.json(),receipt);
+      assert.equal((await store.db.get('SELECT count(*) AS n FROM todos'))?.n,1);
+    }finally{await app.close();}
+    await assert.rejects(store.db.get('SELECT 1'));
+    await assert.rejects(access(dataDir+'/pgdata/postmaster.pid'),{code:'ENOENT'});
+    await assert.rejects(access(dataDir+'/mote.sqlite'),{code:'ENOENT'});
+  }
+});
