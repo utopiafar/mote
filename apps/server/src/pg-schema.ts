@@ -401,6 +401,9 @@ const execution = `
     created_at BIGINT NOT NULL DEFAULT (extract(epoch FROM now()) * 1000)::bigint,
     updated_at BIGINT NOT NULL DEFAULT (extract(epoch FROM now()) * 1000)::bigint
   );
+  ALTER TABLE jobs ADD COLUMN IF NOT EXISTS queue_seq BIGINT GENERATED ALWAYS AS IDENTITY;
+  ALTER TABLE jobs ADD COLUMN IF NOT EXISTS resource_keys TEXT[] NOT NULL DEFAULT '{}';
+  CREATE UNIQUE INDEX IF NOT EXISTS jobs_queue_seq ON jobs(queue_seq);
   CREATE INDEX IF NOT EXISTS jobs_claim ON jobs (pool, available_at, priority DESC, created_at, id)
     WHERE state = 'waiting' AND active;
   CREATE INDEX IF NOT EXISTS jobs_lease ON jobs (lease_until, id) WHERE state = 'running';

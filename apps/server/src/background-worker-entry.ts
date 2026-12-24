@@ -143,14 +143,6 @@ async function dispatch(payload: BackgroundWorkerRequest): Promise<unknown> {
       const {needsAssetSweep}=await import('./maintenance-discovery.js');
       return {threadId,needsSweep:needsAssetSweep(openWorkerDb(payload.dbPath),payload.directory,payload.now)};
     }
-    case 'jobs.candidates': {
-      const {jobCandidates}=await import('./job-discovery.js');
-      return {threadId,ids:jobCandidates(openWorkerDb(payload.dbPath),payload.query)};
-    }
-    case 'organizer.repairs': {
-      const {organizerRepairs}=await import('./job-discovery.js');
-      return {threadId,repairs:organizerRepairs(openWorkerDb(payload.dbPath),payload.kind,payload.previous)};
-    }
     case 'assistant.feed':
     case 'assistant.followupStatus':
     case 'nav.questions':
@@ -164,10 +156,6 @@ async function dispatch(payload: BackgroundWorkerRequest): Promise<unknown> {
         threadId,
         states: queryInsightDateStates(db, payload.pluginId, payload.dates, payload.maxAutomaticRetries),
       } satisfies BackgroundWorkerResponseMap['insight.getDateStates'];
-    }
-    case 'jobs.findBlockedDependents': {
-      const {blockedDependents}=await import('./job-discovery.js');
-      return {threadId,blockedIds:blockedDependents(openWorkerDb(payload.dbPath))};
     }
   }
 }

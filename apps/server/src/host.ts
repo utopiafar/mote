@@ -1001,7 +1001,6 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     }
     return query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights');
   };
-  if(backgroundWorker)executor.attachBackgroundWorker(backgroundWorker);
   resources.defer(()=>shutdownVectorWorkerPool());
   const insightAutoAnalyzer=new InsightAutoAnalyzer({
     db:store.db,

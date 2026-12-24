@@ -1,5 +1,4 @@
 import {organizerRepairs} from './job-discovery.js';
-import {readLanes} from './read-lanes.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {codingProjectContext} from './coding-project.js';
 import {activityWindowBucket,activityWindowCaptureSource,uiPageCaptureSource} from './capture-memory-source.js';
@@ -953,7 +952,7 @@ export class MaterialOrganizerRuntime {
     return db.prepare('SELECT 1 FROM changes WHERE seq>? LIMIT 1').get(this.cursor())||
       db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='mo_backfill' AND current=0 LIMIT 1").get();
   }
-  private repairStale({signature,ids}:ReturnType<typeof organizerRepairs>){
+  private repairStale({signature,ids}:Awaited<ReturnType<typeof organizerRepairs>>){
     const db=this.store.db;
     const rows=ids.length?db.prepare(`SELECT metadata_json FROM pipeline_work_queue
       WHERE id IN (SELECT value FROM json_each(?)) AND kind='mo_group' AND current=1 LIMIT 500`)
@@ -1193,12 +1192,9 @@ export class MaterialOrganizerRuntime {
     if(this.closed||this.running||!this.accepting)return 0;this.running=true;
     try{
       if(!this.hasBacklog()&&this.store.db.prepare("SELECT 1 FROM jobs WHERE kind=? AND state='superseded' LIMIT 1").get(ORGANIZER_STEP)){
-        const pool=readLanes(this.store.db);
-        const previous=this.lastRepairStaleSignature;
-        const repairs=pool?(await pool.background.run({type:'organizer.repairs',dbPath:pool.dbPath,kind:ORGANIZER_STEP,previous})).repairs:
-          organizerRepairs(this.store.db,ORGANIZER_STEP,previous);
+        const repairs=await organizerRepairs(this.store.db,ORGANIZER_STEP,this.lastRepairStaleSignature);
         if(this.closed||!this.accepting)return 0;
-        if(!pool||!this.hasBacklog())this.repairStale(repairs);
+        if(!this.hasBacklog())this.repairStale(repairs);
       }
       const {count,stepIds}=this.discover(limit);
       const waiting=this.store.db.prepare("SELECT id FROM jobs WHERE kind=? AND state='waiting' AND available_at<=? ORDER BY available_at LIMIT 500").all(ORGANIZER_STEP,Date.now()) as {id:string}[];

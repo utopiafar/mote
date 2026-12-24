@@ -1,19 +1,15 @@
+import {lockEvidence,PgParams} from './pg-evidence.js';
+import {asyncFlatMap,asyncSome} from './async-collections.js';
 import {ProviderFailure} from '@mote/shared';
-import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID,createHash} from 'node:crypto';
-import {realpathSync} from 'node:fs';
-import {resolve} from 'node:path';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {resolveDiskSqlitePath} from './background-worker-protocol.js';
 import {blockedDependents,dependenciesSatisfied,jobCandidates,JOB_PAGE_SIZE} from './job-discovery.js';
-import {BackgroundWorkerRunner} from './background-worker-runner.js';
 import {DEFAULT_EVENT_LOOP_BUDGET_MS,scheduleNextTick,yieldTurn} from './event-loop-yield.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
 import {failureContext,retainFailureContext,safeFailureContext,type FailureContext} from './execution-failures.js';
 import {EXECUTION_POLICIES,type ExecutionPolicy} from './execution-policy.js';
-import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
-import {linkOperation,publishOperationChangeDb,publishStepOperationChanges,syncActionJobForStep,updateStepMembershipOptional,type OperationMembership} from './operation-projection.js';
+import {linkOperation,publishStepOperationChanges,syncActionJobForStep,updateStepMembershipOptional,type OperationMembership} from './operation-projection.js';
 
 export type ExecutionState='waiting'|'running'|'blocked'|'succeeded'|'failed'|'cancelled'|'superseded';
 export type ExecutionLane='background'|'interactive';
@@ -22,92 +18,40 @@ export type ExecutionStep={id:string;operationId:string;kind:string;pool:string;
 export type ExecutionFailureReceipt=FailureContext&{stepId:string;operationId:string;kind:string;state:ExecutionState;category:ExecutionFailure['category'];code:string;attempt:number;at:string;executionStarted?:false;admissionWaiting?:true;availableAt?:number};
 
 export interface ExecutionGrant {
- assert():void;
- commit<T>(write:()=>T):T;
+ assert():Promise<void>;
+ commit<T>(write:()=>T|Promise<T>):Promise<T>;
 }
 
 export class ExecutionFailure extends Error {
  constructor(readonly category:'transient'|'permanent'|'blocked'|'stale'|'waiting',readonly code:string,readonly retryAfterMs?:number){super(code);}
 }
 
+type MaybePromise<T>=T|Promise<T>;
 export interface ExecutionHandler {
  kind:string;pool:string;concurrency:()=>number;
  policy?:ExecutionPolicy;
- validate:(step:ExecutionStep)=>boolean;
- validateGrant?:(step:ExecutionStep)=>boolean;
- resourceKeys?:(step:ExecutionStep)=>string[];
- readyToSettle?:(now:number)=>readonly {id:string;childState:'failed'|'succeeded'}[];
- admit?:(step:ExecutionStep)=>ExecutionFailure|undefined;
+ validate:(step:ExecutionStep)=>MaybePromise<boolean>;
+ validateGrant?:(step:ExecutionStep)=>MaybePromise<boolean>;
+ resourceKeys?:(step:ExecutionStep)=>MaybePromise<string[]>;
+ readyToSettle?:(now:number)=>MaybePromise<readonly {id:string;childState:'failed'|'succeeded'}[]>;
+ admit?:(step:ExecutionStep)=>MaybePromise<ExecutionFailure|undefined>;
  execute:(step:ExecutionStep,signal:AbortSignal,grant:ExecutionGrant)=>Promise<unknown>;
- commit:(step:ExecutionStep,result:unknown)=>void;
- project?:(step:ExecutionStep)=>void;
+ commit:(step:ExecutionStep,result:unknown)=>MaybePromise<void>;
+ project?:(step:ExecutionStep)=>MaybePromise<void>;
  classify?:(error:unknown)=>ExecutionFailure;
  timeoutMs?:number|null|((step:ExecutionStep)=>number|null);
  maxAttempts?:number;
  maxRecoveryWindowMs?:number|null;
- failureContext?:(step:ExecutionStep)=>FailureContext;
+ failureContext?:(step:ExecutionStep)=>MaybePromise<FailureContext>;
 }
 
-type ProgramStep<T>=OperationMembership&{id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;signal:AbortSignal;validate:()=>boolean;resourceKeys?:string[];admit?:()=>ExecutionFailure|undefined;execute:(signal:AbortSignal)=>Promise<unknown>;commit:(result:unknown)=>void;read:()=>T|undefined;project:(step:ExecutionStep)=>void;cached?:boolean;missingDurableResultCode?:string;initialAttempts?:number;policy?:ExecutionPolicy;timeoutMs?:number|null;maxAttempts?:number;maxRecoveryWindowMs?:number|null;classify?:(error:unknown)=>ExecutionFailure};
-type Row={id:string;operation_id:string;kind:string;pool:string;input:string;state:ExecutionState;attempts:number;available_at:number;created_at:number;error:string|null;fence:string|null;lease_until:number;recovery_deadline?:number;depends_on?:string;failure_json?:string|null;payload_json?:string|null;subject_item_id?:string|null;slot?:string;generation?:string;active?:number;optional?:number;ancestors_json?:string};
+type ProgramStep<T>=OperationMembership&{id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;signal:AbortSignal;validate:()=>MaybePromise<boolean>;resourceKeys?:string[];admit?:()=>MaybePromise<ExecutionFailure|undefined>;execute:(signal:AbortSignal)=>Promise<unknown>;commit:(result:unknown)=>MaybePromise<void>;read:()=>MaybePromise<T|undefined>;project:(step:ExecutionStep)=>MaybePromise<void>;cached?:boolean;missingDurableResultCode?:string;initialAttempts?:number;policy?:ExecutionPolicy;timeoutMs?:number|null;maxAttempts?:number;maxRecoveryWindowMs?:number|null;classify?:(error:unknown)=>ExecutionFailure};
+type Row={id:string;operation_id:string;kind:string;pool:string;input:Record<string,unknown>;state:ExecutionState;attempts:number;available_at:number;created_at:number;error:string|null;fence:string|null;lease_until:number;recovery_deadline?:number;depends_on?:string[];failure_json?:string|null;payload_json?:string|null;subject_item_id?:string|null;slot?:string;generation?:string;active?:boolean;optional?:boolean;ancestors_json?:string};
 type ActiveExecution={controller:AbortController;task:Promise<void>;pool:string;kind:string;lane:ExecutionLane;fence:string;claimed:boolean;resources:string[]};
 
-export const executionSchemaInstallation={
- owner:'execution',
- requires:[],
- install(db:DatabaseSync){
-  db.exec(`CREATE TABLE IF NOT EXISTS jobs(
-    id TEXT PRIMARY KEY,
-    operation_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    pool TEXT NOT NULL,
-    input TEXT NOT NULL,
-    state TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    available_at INTEGER NOT NULL DEFAULT 0,
-    lease_until INTEGER NOT NULL DEFAULT 0,
-    fence TEXT,
-    error TEXT,
-    failure_json TEXT,
-    depends_on TEXT NOT NULL DEFAULT '[]',
-    payload_json TEXT,
-    subject_item_id TEXT,
-    slot TEXT NOT NULL DEFAULT '',
-    generation TEXT NOT NULL DEFAULT '',
-    active INTEGER NOT NULL DEFAULT 1,
-    optional INTEGER NOT NULL DEFAULT 0,
-    ancestors_json TEXT NOT NULL DEFAULT '[]',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    recovery_deadline INTEGER NOT NULL DEFAULT 0
-  );
-  CREATE INDEX IF NOT EXISTS jobs_due ON jobs(available_at) WHERE state='waiting';
-  CREATE INDEX IF NOT EXISTS jobs_running ON jobs(state) WHERE state='running';
-  CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(pool,state,available_at,created_at);
-  CREATE INDEX IF NOT EXISTS jobs_ready_schedule ON jobs(pool,state,available_at,operation_id,created_at);
-  CREATE INDEX IF NOT EXISTS jobs_operation ON jobs(operation_id,active,created_at);
-  CREATE INDEX IF NOT EXISTS jobs_with_ancestors ON jobs(id) WHERE ancestors_json!='[]';
-  CREATE INDEX IF NOT EXISTS jobs_ancestors_covering ON jobs(id,ancestors_json) WHERE ancestors_json!='[]';
-  CREATE INDEX IF NOT EXISTS jobs_ancestors_active ON jobs(active,ancestors_json) WHERE ancestors_json!='[]';
-  CREATE INDEX IF NOT EXISTS jobs_parent_grant_step ON jobs(json_extract(payload_json,'$.parentGrant.stepId'),state) WHERE payload_json IS NOT NULL AND json_extract(payload_json,'$.parentGrant.stepId') IS NOT NULL;
-  CREATE INDEX IF NOT EXISTS jobs_waiting_deps ON jobs(state,id,depends_on) WHERE state='waiting' AND depends_on!='[]';
-  CREATE INDEX IF NOT EXISTS jobs_recovery_deadline ON jobs(state,recovery_deadline);
-  CREATE INDEX IF NOT EXISTS jobs_kind_state ON jobs(kind,state);
-  CREATE INDEX IF NOT EXISTS jobs_batch_id ON jobs(json_extract(input,'$.batchId')) WHERE json_extract(input,'$.batchId') IS NOT NULL;
-  DROP INDEX IF EXISTS execution_resources_step;
-  DROP TABLE IF EXISTS execution_resources;`);
-  const cols=(db.prepare('PRAGMA table_info(jobs)').all() as Array<{name:string}>).map(c=>c.name);
-  if(!cols.includes('subject_item_id'))db.exec('ALTER TABLE jobs ADD COLUMN subject_item_id TEXT');
-  db.exec('CREATE INDEX IF NOT EXISTS jobs_subject_item ON jobs(subject_item_id) WHERE subject_item_id IS NOT NULL');
-  // Migrate legacy 'stale' execution steps to canonical 'superseded'.
-  db.exec("UPDATE jobs SET state='superseded' WHERE state='stale'");
- },
-} as const satisfies SchemaInstallation;
-
-export const executionSchemaInstallations=[executionSchemaInstallation] as const;
-export function installExecutionSchema(db:DatabaseSync){installSchemaPlan(db,executionSchemaInstallations);}
-
-const view=(row:Row):ExecutionStep=>({id:row.id,operationId:row.operation_id,kind:row.kind,pool:row.pool,input:JSON.parse(row.input),state:row.state,attempts:row.attempts,availableAt:row.available_at,...(row.subject_item_id?{subjectItemId:row.subject_item_id}:{}),...(row.error?{error:row.error}:{})});
+// Leases are renewed independently of the handler timeout (which may be null).
+const LEASE_MS=30000;
+const view=(row:Row):ExecutionStep=>({id:row.id,operationId:row.operation_id,kind:row.kind,pool:row.pool,input:row.input,state:row.state,attempts:row.attempts,availableAt:row.available_at,...(row.subject_item_id?{subjectItemId:row.subject_item_id}:{}),...(row.error?{error:row.error}:{})});
 const canonical=(value:unknown):unknown=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,v])=>[key,canonical(v)])):value;
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const interrupted=new Error('Execution interrupted');
@@ -117,7 +61,7 @@ const vaultHeldResources=new Map<string,Map<string,string>>();
 const vaultActiveSteps=new Map<string,Map<string,Set<ActiveExecution>>>();
 const stepRevocationListeners=new Map<string,Set<(stepId:string)=>void>>();
 function vaultKey(store:Store):string{
- try{return realpathSync(store.directory);}catch{return resolve(store.directory);}
+ return store.directory;
 }
 
 /** Subscribe to cross-engine step cancellation/failure notifications on the same vault. */
@@ -138,7 +82,7 @@ function notifyStepRevoked(vaultId:string,stepId:string){
  * Replaces ExecutionEngine + ProcessingRuntime shadow tables + DelegationRuntime queues
  * with one `jobs` SQLite table, per-pool concurrency, backoff retry, cancellation, and recovery. */
 export class JobQueue {
- private modelAuthority?:{captureStep(step:ExecutionStep):void;assertStep(step:ExecutionStep):void;commitStep<T>(step:ExecutionStep,task:()=>T):T;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
+ private modelAuthority?:{captureStep(step:ExecutionStep):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>T):T;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
  bindModelAuthority(authority:NonNullable<JobQueue['modelAuthority']>){if(this.modelAuthority)throw Error('Model authority is already installed');this.modelAuthority=authority;}
  private programs=new Map<string,Promise<unknown>>();
  private handlers=new Map<string,ExecutionHandler>();
@@ -150,7 +94,6 @@ export class JobQueue {
  private fairnessLast=new Map<string,Map<string,number>>();
  private stopping=false;
  private quiescing=false;
- private startupRecovered=false;
  private startup?:{tickRequested:boolean};
 
  deferStartupDispatch(){
@@ -163,7 +106,7 @@ export class JobQueue {
   };
  }
 
- private readonly continuation=new AsyncLocalStorage<()=>void>();
+ private readonly continuation=new AsyncLocalStorage<()=>Promise<void>>();
  private readonly currentStepId=new AsyncLocalStorage<string>();
  private readonly poolWaiters=new Map<string,Set<string>>();
  private readonly resourceWaiters=new Map<string,Set<string>>();
@@ -180,7 +123,7 @@ export class JobQueue {
   const set=map.get(key);
   if(!set?.size)return;
   map.delete(key);
-  for(const stepId of set)this.wakeWaitingStep(stepId);
+  for(const stepId of set)void this.wakeWaitingStep(stepId).catch(error=>process.emitWarning(error));
  }
  private hasPoolCapacityNow(pool:string,resourceKeys:readonly string[]){
   if(resourceKeys.length&&this.hasResourceConflict('',resourceKeys))return false;
@@ -190,25 +133,19 @@ export class JobQueue {
   if(!hasPoolHandler&&!this.admissions.has(pool))return false;
   return active<this.limit(pool,'background');
  }
- private assertAdmission(){
+ private async assertAdmission(){
   if(this.stopping)throw new StoreError('Execution engine is closed',503);
-  if(this.quiescing){const assert=this.continuation.getStore();if(!assert)throw new StoreError('Execution engine is quiescing',503);assert();}
+  if(this.quiescing){const assert=this.continuation.getStore();if(!assert)throw new StoreError('Execution engine is quiescing',503);await assert();}
  }
 
  private pumping?:Promise<{error?:unknown}>;
  private pumpAgain=false;
  private scheduled:(()=>void)|undefined;
  private failureReceiptWriteFailures=0;
- private backgroundWorker:BackgroundWorkerRunner|undefined;
 
  constructor(readonly store:Store,private now=Date.now){
   this.vaultId=vaultKey(store);
-  installExecutionSchema(store.db);
  }
-
- /** Attach the shared background worker so dependency-failure graph scans run
-  * off the HTTP main thread on disk SQLite vaults. */
- attachBackgroundWorker(worker:BackgroundWorkerRunner|undefined){this.backgroundWorker=worker;}
 
  clock(){return this.now();}
  get closed(){return this.stopping;}
@@ -266,8 +203,8 @@ export class JobQueue {
   if(!map&&create){map=new Map();vaultHeldResources.set(this.vaultId,map);}
   return map;
  }
- private resourceKeysFor(step:ExecutionStep,handler:ExecutionHandler):string[]{
-  const keys=handler.resourceKeys?.(step);
+ private async resourceKeysFor(step:ExecutionStep,handler:ExecutionHandler){
+  const keys=await handler.resourceKeys?.(step);
   return keys?.length?[...new Set(keys)]:[];
  }
  private hasResourceConflict(stepId:string,keys:readonly string[]):boolean{
@@ -276,10 +213,8 @@ export class JobQueue {
   for(const key of keys){
    const owner=held.get(key);
    if(owner===undefined||owner===stepId)continue;
-   if(this.store.db.prepare("SELECT 1 FROM jobs WHERE id=? AND state='running'").get(owner))return true;
-   held.delete(key);
+   return true;
   }
-  if(!held.size)vaultHeldResources.delete(this.vaultId);
   return false;
  }
  private acquireResources(stepId:string,entry:ActiveExecution,keys:readonly string[]){
@@ -300,14 +235,14 @@ export class JobQueue {
   for(const key of released)this.wakeWaiterSet(this.resourceWaiters,key);
  }
 
- poolSnapshot(pool:string){
+ async poolSnapshot(pool:string){
   const lanes=this.admissions.has(pool)?['background','interactive'] as const:['background'] as const;
-  const waiting=this.store.db.prepare("SELECT * FROM jobs WHERE pool=? AND state='waiting'").all(pool) as Row[];
+  const waiting=await this.store.db.all("SELECT * FROM jobs WHERE pool=$1 AND state='waiting'",[pool]) as Row[];
   return Object.fromEntries(lanes.map(lane=>[lane,{limit:this.limit(pool,lane),running:this.running(pool,lane),waiting:waiting.filter(row=>this.lane(view(row))===lane).length}]));
  }
 
  register(handler:ExecutionHandler){
-  this.assertAdmission();
+  if(this.stopping||this.quiescing&&!this.continuation.getStore())throw new StoreError('Execution engine is closed',503);
   if(this.handlers.has(handler.kind))throw Error('Duplicate execution handler');
   this.handlers.set(handler.kind,handler);
   return async()=>{
@@ -319,133 +254,140 @@ export class JobQueue {
   };
  }
 
- enqueue(operationId:string,kind:string,input:Record<string,unknown>,options:OperationMembership&{id?:string;dependencies?:string[];payloadJson?:string;subjectItemId?:string;initial?:{state:ExecutionState;attempts:number;availableAt:number;error?:string}}={}){
-  this.assertAdmission();
+ async enqueue(operationId:string,kind:string,input:Record<string,unknown>,options:OperationMembership&{id?:string;dependencies?:string[];payloadJson?:string;subjectItemId?:string;initial?:{state:ExecutionState;attempts:number;availableAt:number;error?:string}}={}){
+  await this.assertAdmission();
   const handler=this.handlers.get(kind);if(!handler)throw new StoreError('Execution handler unavailable',409);
   input=canonical(input) as Record<string,unknown>;
   const json=JSON.stringify(input);
   const rawSubject=options.subjectItemId??(typeof input.subjectItemId==='string'?input.subjectItemId:typeof input.itemId==='string'?input.itemId:typeof input.captureId==='string'?input.captureId:typeof input.materialId==='string'?input.materialId:undefined);
   const subjectItemId=rawSubject&&rawSubject.length<=256?rawSubject:null;
   const id=options.id??hash([operationId,kind,input]),now=this.now(),db=this.store.db;
-  const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
-  try{
-   const existing=db.prepare('SELECT depends_on FROM jobs WHERE id=?').get(id) as {depends_on?:string}|undefined;
-   const deps=[...new Set([...(existing?.depends_on?JSON.parse(existing.depends_on) as string[]:[]),...(options.dependencies??[])])];
+  return db.transaction(async tx=>{
+   await lockEvidence(tx,['job:'+id]);
+   const existing=await tx.get<Row>('SELECT * FROM jobs WHERE id=$1 FOR UPDATE',[id]);
+   if(existing&&(existing.kind!==kind||JSON.stringify(canonical(existing.input))!==json))throw new StoreError('Execution identity conflict',409);
+   const deps=[...new Set([...(existing?.depends_on??[]),...(options.dependencies??[])])];
    if(!existing){
-    db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,depends_on,payload_json,subject_item_id,created_at,updated_at) VALUES(?,?,?,?,?,'waiting',?,?,?,?,?)")
-      .run(id,operationId,kind,handler.pool,json,JSON.stringify(deps),options.payloadJson??null,subjectItemId,now,now);
+    await tx.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,depends_on,payload_json,subject_item_id,created_at,updated_at)
+      VALUES($1,$2,$3,$4,$5,'waiting',$6,$7,$8,$9,$9)`,
+      [id,operationId,kind,handler.pool,json,JSON.stringify(deps),options.payloadJson??null,subjectItemId,now]);
+    await this.modelAuthority?.captureStep((await this.get(id))!);
+    if(options.initial){
+     const seed=options.initial;
+     await tx.run('UPDATE jobs SET state=$1,attempts=$2,available_at=$3,error=$4 WHERE id=$5',
+       [seed.state==='running'?'waiting':seed.state,seed.attempts,seed.availableAt,seed.state==='running'?'interrupted':seed.error??null,id]);
+    }
+    if(kind==='actions.extract')await syncActionJobForStep(db,id);
    }else{
-    if(options.dependencies?.length)db.prepare('UPDATE jobs SET depends_on=? WHERE id=?').run(JSON.stringify(deps),id);
-    if(options.payloadJson!==undefined)db.prepare('UPDATE jobs SET payload_json=? WHERE id=?').run(options.payloadJson,id);
-    if(subjectItemId)db.prepare('UPDATE jobs SET subject_item_id=? WHERE id=? AND subject_item_id IS NULL').run(subjectItemId,id);
+    await tx.run(`UPDATE jobs SET depends_on=$2,payload_json=coalesce($3,payload_json),
+      subject_item_id=coalesce(subject_item_id,$4) WHERE id=$1`,[id,JSON.stringify(deps),options.payloadJson??null,subjectItemId]);
    }
-   const step=this.get(id)!;if(step.kind!==kind||JSON.stringify(step.input)!==json)throw new StoreError('Execution identity conflict',409);
-   if(!existing)this.modelAuthority?.captureStep(step);
-   if(options.initial&&!existing){
-    const seed=options.initial;
-    db.prepare('UPDATE jobs SET state=?,attempts=?,available_at=?,error=? WHERE id=?')
-      .run(seed.state==='running'?'waiting':seed.state,seed.attempts,seed.availableAt,seed.state==='running'?'interrupted':seed.error??null,id);
-   }
-   if(!existing&&kind==='actions.extract')syncActionJobForStep(db,id);
-   linkOperation(this.store,operationId,id,options);
-   handler.project?.(this.get(id)!);
-   if(own)db.exec('COMMIT');
+   await linkOperation(this.store,operationId,id,options);
+   await this.project(id);
    return id;
-  }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+  });
  }
 
  recordCancellation(input:Pick<ExecutionStep,'id'|'operationId'|'kind'|'pool'|'input'>){
-  const json=JSON.stringify(canonical(input.input)),db=this.store.db,own=!db.isTransaction,now=this.now();
-  if(own)db.exec('BEGIN IMMEDIATE');
-  try{
-   const prior=this.get(input.id);
-   if(prior&&(prior.operationId!==input.operationId||prior.kind!==input.kind||prior.pool!==input.pool||JSON.stringify(prior.input)!==json||prior.state!=='cancelled'))throw new StoreError('Execution identity conflict',409);
-   if(!prior){db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,error,created_at,updated_at) VALUES(?,?,?,?,?,'cancelled','cancelled',?,?)").run(input.id,input.operationId,input.kind,input.pool,json,now,now);if(input.kind==='actions.extract')syncActionJobForStep(db,input.id);}
-   linkOperation(this.store,input.operationId,input.id);
-   if(own)db.exec('COMMIT');return this.get(input.id)!;
-  }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+  const json=JSON.stringify(canonical(input.input)),db=this.store.db,now=this.now();
+  return db.transaction(async tx=>{
+   await lockEvidence(tx,['job:'+input.id]);
+   const prior=await this.get(input.id);
+   if(prior&&(prior.operationId!==input.operationId||prior.kind!==input.kind||prior.pool!==input.pool||JSON.stringify(canonical(prior.input))!==json||prior.state!=='cancelled'))throw new StoreError('Execution identity conflict',409);
+   if(!prior){
+    await tx.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,error,created_at,updated_at)
+      VALUES($1,$2,$3,$4,$5,'cancelled','cancelled',$6,$6)`,[input.id,input.operationId,input.kind,input.pool,json,now]);
+    if(input.kind==='actions.extract')await syncActionJobForStep(db,input.id);
+   }
+   await linkOperation(this.store,input.operationId,input.id);
+   return (await this.get(input.id))!;
+  });
  }
 
- get(id:string){const row=this.store.db.prepare('SELECT * FROM jobs WHERE id=?').get(id) as Row|undefined;return row?view(row):undefined;}
- failure(id:string):ExecutionFailureReceipt|undefined {const row=this.store.db.prepare('SELECT failure_json FROM jobs WHERE id=?').get(id);return row?.failure_json?JSON.parse(String(row.failure_json)):undefined;}
+ async get(id:string){const row=await this.store.db.get<Row>('SELECT * FROM jobs WHERE id=$1',[id]);return row?view(row):undefined;}
+ async failure(id:string):Promise<ExecutionFailureReceipt|undefined> {
+  return (await this.store.db.get<{failure_json:ExecutionFailureReceipt|null}>('SELECT failure_json FROM jobs WHERE id=$1',[id]))?.failure_json??undefined;
+ }
  failureDiagnostics(){return {writeFailures:this.failureReceiptWriteFailures};}
 
- private retainFailure(step:ExecutionStep,state:ExecutionState,failure:ExecutionFailure,error?:unknown){
-  let hostContext:FailureContext={};try{hostContext=this.handlers.get(step.kind)?.failureContext?.(step)??{};}catch{/* ignore */}
+ private async retainFailure(step:ExecutionStep,state:ExecutionState,failure:ExecutionFailure,error?:unknown){
+  let hostContext:FailureContext={};try{hostContext=await this.handlers.get(step.kind)?.failureContext?.(step)??{};}catch{/* ignore */}
   try{
    const context={...hostContext,...failureContext(error)},receipt:ExecutionFailureReceipt={...safeFailureContext(context),stepId:step.id,operationId:step.operationId,kind:step.kind,state,category:failure.category,code:/^[a-z][a-z0-9_.:-]{0,99}$/.test(failure.code)?failure.code:'execution_failed',attempt:step.attempts,at:new Date(this.now()).toISOString(),...(error instanceof ProviderFailure&&error.details.executionStarted===false?{executionStarted:false as const}:{}),...(error instanceof ProviderFailure&&error.details.admissionWaiting===true?{admissionWaiting:true as const}:{}),...(state==='waiting'&&step.availableAt>0?{availableAt:step.availableAt}:{})};
-   this.store.db.prepare('UPDATE jobs SET failure_json=? WHERE id=?').run(JSON.stringify(receipt),step.id);
-  }catch{this.failureReceiptWriteFailures++;}
+   await this.store.db.run('UPDATE jobs SET failure_json=$1 WHERE id=$2',[JSON.stringify(receipt),step.id]);
+  }catch(error){this.failureReceiptWriteFailures++;throw error;}
  }
 
- list(args:{operationId?:string;kind?:string;state?:ExecutionState;cursor?:number;limit?:number}={}){
+ async list(args:{operationId?:string;kind?:string;state?:ExecutionState;cursor?:number;limit?:number}={}){
   const limit=Math.max(1,Math.min(args.limit??50,100));
-  if(args.operationId){
-   const filters:string[]=[],filterValues:(string|number)[]=[];
-   for(const [key,column] of [['kind','kind'],['state','state']] as const)if(args[key]){filters.push('e.'+column+'=?');filterValues.push(args[key]!);}
-   if(args.cursor!==undefined){filters.push('e.rowid<?');filterValues.push(args.cursor);}
-   const extra=filters.length?' AND '+filters.join(' AND '):'';
-   const rows=this.store.db.prepare(`SELECT * FROM (
-     SELECT e.rowid AS rowid,e.* FROM jobs e WHERE e.operation_id=?${extra}
-     UNION
-     SELECT e.rowid AS rowid,e.* FROM jobs e WHERE e.ancestors_json!='[]' AND EXISTS(SELECT 1 FROM json_each(e.ancestors_json) a WHERE json_extract(a.value,'$.op')=?)${extra}
-   ) ORDER BY rowid DESC LIMIT ?`).all(args.operationId,...filterValues,args.operationId,...filterValues,limit+1) as (Row&{rowid:number})[];
-   return {items:rows.slice(0,limit).map(view),nextCursor:rows.length>limit?rows[limit-1].rowid:null};
-  }
-  const clauses:string[]=[],values:(string|number)[]=[];
-  for(const [key,column] of [['kind','kind'],['state','state']] as const)if(args[key]){clauses.push('e.'+column+'=?');values.push(args[key]!);}
-  if(args.cursor!==undefined){clauses.push('e.rowid<?');values.push(args.cursor);}
-  const rows=this.store.db.prepare(`SELECT e.rowid AS rowid,e.* FROM jobs e ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY e.rowid DESC LIMIT ?`).all(...values,limit+1) as (Row&{rowid:number})[];
-  return {items:rows.slice(0,limit).map(view),nextCursor:rows.length>limit?rows[limit-1].rowid:null};
+  const p=new PgParams(),where:string[]=[];
+  if(args.operationId)where.push(`(operation_id=${p.bind(args.operationId)} OR ancestors_json @> ${p.bind(JSON.stringify([{op:args.operationId}]))}::jsonb)`);
+  if(args.kind)where.push('kind='+p.bind(args.kind));
+  if(args.state)where.push('state='+p.bind(args.state));
+  if(args.cursor!==undefined)where.push('queue_seq<'+p.bind(args.cursor));
+  const rows=await this.store.db.all<Row&{queue_seq:number}>(`SELECT * FROM jobs
+    ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY queue_seq DESC LIMIT ${p.bind(limit+1)}`,p.values);
+  return {items:rows.slice(0,limit).map(view),nextCursor:rows.length>limit?rows[limit-1].queue_seq:null};
  }
 
- reconcileActiveMembership(kinds:readonly string[],optional:(step:ExecutionStep)=>boolean|undefined){
+ async reconcileActiveMembership(kinds:readonly string[],optional:(step:ExecutionStep)=>boolean|undefined){
   const db=this.store.db;
-  const rows=db.prepare('SELECT e.* FROM jobs e WHERE e.active=1 AND e.kind IN (SELECT value FROM json_each(?))').all(JSON.stringify(kinds)) as Row[];
+  const rows=await db.all('SELECT e.* FROM jobs e WHERE e.active AND e.kind IN (SELECT value FROM jsonb_array_elements_text($1::jsonb))',[JSON.stringify(kinds)]) as Row[];
   for(const row of rows){
    const desired=optional(view(row));
-   if(desired!==undefined&&Number(desired)!==(row.optional??0))updateStepMembershipOptional(this.store,row.operation_id,row.id,desired);
+   if(desired!==undefined&&desired!==row.optional)await updateStepMembershipOptional(this.store,row.operation_id,row.id,desired);
   }
  }
 
- project(id:string){const step=this.get(id);if(step)this.handlers.get(step.kind)?.project?.(step);}
+ async project(id:string){
+  const step=await this.get(id);
+  if(step)await this.handlers.get(step.kind)?.project?.(step);
+ }
 
- private deferredLocalEffects?:Array<()=>void>;
- deferLocalEffects(write:()=>void):()=>void {
-  const parent=this.deferredLocalEffects,effects:Array<()=>void>=[];
-  this.deferredLocalEffects=effects;
-  try{write();}finally{this.deferredLocalEffects=parent;}
+ private deferredLocalEffects=new AsyncLocalStorage<Array<()=>void>>();
+ async deferLocalEffects(write:()=>MaybePromise<void>){
+  const parent=this.deferredLocalEffects.getStore(),effects:Array<()=>void>=[];
+  await this.deferredLocalEffects.run(effects,write);
   if(parent){parent.push(...effects);return ()=>{};}
   let applied=false;
   return ()=>{if(applied)return;applied=true;const errors:unknown[]=[];for(const effect of effects)try{effect();}catch(error){errors.push(error);}if(errors.length)throw new AggregateError(errors,'Execution local cleanup failed');};
  }
- localEffect(effect:()=>void){if(this.deferredLocalEffects)this.deferredLocalEffects.push(effect);else effect();}
+ localEffect(effect:()=>void){
+  const effects=this.deferredLocalEffects.getStore();
+  this.store.db.afterCommit(()=>{if(effects)effects.push(effect);else effect();});
+ }
 
  cancel(id:string,abortLocal=true,reason='cancelled'){
   if(!/^[a-z][a-z0-9_]{0,80}$/.test(reason))throw new StoreError('Invalid cancellation reason',400);
   const alias=this.cancellationAliases.get(id);
-  if(alias){alias.cancelled=true;id=alias.stepId;}
   const db=this.store.db;
-  const changed=db.prepare("UPDATE jobs SET state='cancelled',fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state NOT IN ('succeeded','superseded')").run(reason,this.now(),id).changes;
-  if(changed){publishStepOperationChanges(db,id);this.localEffect(()=>queueMicrotask(()=>notifyStepRevoked(this.vaultId,id)));}
-  if(abortLocal)this.abortLocal(id);this.project(id);
+  return db.transaction(async tx=>{
+   if(alias){this.localEffect(()=>{alias.cancelled=true;});id=alias.stepId;}
+   const changed=await tx.run(`UPDATE jobs SET state='cancelled',fence=NULL,lease_until=0,error=$1,updated_at=$2
+     WHERE id=$3 AND state NOT IN ('succeeded','superseded','cancelled')`,[reason,this.now(),id]);
+   if(changed.changes){await publishStepOperationChanges(db,id);this.localEffect(()=>notifyStepRevoked(this.vaultId,id));}
+   if(abortLocal)this.abortLocal(id);
+   await this.project(id);
+  });
  }
 
  /** Deactivate and mark superseded any unclaimed waiting dynamic steps that are no
   * longer needed by their parent operation. Preserves durable phase artifacts. */
  retireWaitingSteps(ids:readonly string[],reason='superseded'){
-  if(!ids.length)return 0;
   const db=this.store.db,now=this.now();
-  let retired=0;
-  for(const id of ids){
-   if(this.isActiveStep(id))continue;
-   const row=db.prepare('SELECT state,active FROM jobs WHERE id=?').get(id) as {state?:string;active?:number}|undefined;
-   if(!row||row.state!=='waiting')continue;
-   if(row.active)publishStepOperationChanges(db,id);
-   const changed=db.prepare("UPDATE jobs SET state='superseded',active=0,recovery_deadline=0,fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state='waiting'").run(reason,now,id).changes;
-   if(changed){syncActionJobForStep(db,id);retired++;}
-  }
-  return retired;
+  return db.transaction(async tx=>{
+   let retired=0;
+   for(const id of ids){
+    if(this.isActiveStep(id))continue;
+    const row=await tx.get("SELECT active FROM jobs WHERE id=$1 AND state='waiting' FOR UPDATE",[id]);
+    if(!row)continue;
+    if(row.active)await publishStepOperationChanges(db,id);
+    await tx.run(`UPDATE jobs SET state='superseded',active=false,recovery_deadline=0,fence=NULL,lease_until=0,error=$1,updated_at=$2 WHERE id=$3`,[reason,now,id]);
+    await syncActionJobForStep(db,id);
+    retired++;
+   }
+   return retired;
+  });
  }
 
  bindCancellationAlias(aliasId:string,stepId:string){
@@ -456,34 +398,38 @@ export class JobQueue {
 
  fail(id:string,code:string,context?:FailureContext){
   if(!/^[a-z][a-z0-9_]{0,80}$/.test(code))throw new StoreError('Invalid execution failure code',400);
-  const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
-  let changed=false;
-  try{
-   if(db.prepare("UPDATE jobs SET state='failed',fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state NOT IN ('succeeded','failed','cancelled','superseded')").run(code,this.now(),id).changes){
-    changed=true;const step=this.get(id)!;
-    this.retainFailure(step,'failed',new ExecutionFailure('permanent',code),context?retainFailureContext(new Error(),context):undefined);
-    publishStepOperationChanges(db,id);
+  const db=this.store.db;
+  return db.transaction(async tx=>{
+   if((await tx.run(`UPDATE jobs SET state='failed',fence=NULL,lease_until=0,error=$1,updated_at=$2
+     WHERE id=$3 AND state NOT IN ('succeeded','failed','cancelled','superseded')`,[code,this.now(),id])).changes){
+    await this.retainFailure((await this.get(id))!,'failed',new ExecutionFailure('permanent',code),context?retainFailureContext(new Error(),context):undefined);
+    await publishStepOperationChanges(db,id);
+    this.localEffect(()=>notifyStepRevoked(this.vaultId,id));
    }
-   this.project(id);if(own)db.exec('COMMIT');
-  }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
-  if(changed)this.localEffect(()=>queueMicrotask(()=>notifyStepRevoked(this.vaultId,id)));
-  this.active.get(id)?.controller.abort();
+   await this.project(id);
+   this.abortLocal(id);
+  });
  }
 
- cancelKind(kind:string){
+ async cancelKind(kind:string){
   for(;;){
-   const rows=this.store.db.prepare("SELECT id FROM jobs WHERE kind=? AND state NOT IN ('succeeded','cancelled','superseded') LIMIT 500").all(kind);
+   const rows=await this.store.db.all("SELECT id FROM jobs WHERE kind=$1 AND state NOT IN ('succeeded','cancelled','superseded') LIMIT 500",[kind]);
    if(!rows.length)return;
-   for(const row of rows)this.cancel(String(row.id));
+   for(const row of rows)await this.cancel(String(row.id));
   }
  }
 
  retry(id:string,resetAttempts=false,options?:{project?:boolean}){
-  if(this.get(id)?.state==='running')throw new StoreError('Cancel the active step before retrying',409);
-  this.active.get(id)?.controller.abort();
-  const changed=this.store.db.prepare("UPDATE jobs SET state='waiting',attempts=CASE WHEN ? THEN 0 ELSE attempts END,available_at=0,lease_until=0,fence=NULL,error=NULL,recovery_deadline=CASE WHEN ? THEN 0 ELSE recovery_deadline END,updated_at=? WHERE id=? AND state!='running'").run(Number(resetAttempts),Number(resetAttempts),this.now(),id).changes;
-  if(changed)publishStepOperationChanges(this.store.db,id);
-  if(options?.project!==false)this.project(id);
+  const db=this.store.db;
+  return db.transaction(async tx=>{
+   if((await tx.get('SELECT state FROM jobs WHERE id=$1 FOR UPDATE',[id]))?.state==='running')throw new StoreError('Cancel the active step before retrying',409);
+   this.abortLocal(id);
+   const changed=await tx.run(`UPDATE jobs SET state='waiting',attempts=CASE WHEN $1 THEN 0 ELSE attempts END,available_at=0,
+     lease_until=0,fence=NULL,error=NULL,recovery_deadline=CASE WHEN $1 THEN 0 ELSE recovery_deadline END,updated_at=$2 WHERE id=$3`,
+     [resetAttempts,this.now(),id]);
+   if(changed.changes)await publishStepOperationChanges(db,id);
+   if(options?.project!==false)await this.project(id);
+  });
  }
 
  preferOperationOnce(pool:string,operationId:string){
@@ -495,50 +441,46 @@ export class JobQueue {
  /** Block all other waiting sibling steps of the same operation/kind inside
   * the current transaction when a job-wide admission blocker applies to all
   * pending work of that operation, avoiding O(N) one-by-one tick churn. */
- blockWaitingOperationSteps(operationId:string,kind:string,error:string,excludeStepId?:string):string[]{
+ blockWaitingOperationSteps(operationId:string,kind:string,error:string,excludeStepId?:string){
   const db=this.store.db,now=this.now();
-  const stateCond="(state='waiting' OR (state='blocked' AND error IN ('paused','cancelled','awaiting_activation','model_unconfigured','configuration_changed') AND error!=?))";
-  const rows=(excludeStepId
-   ?db.prepare(`UPDATE jobs SET state='blocked',available_at=0,error=?,recovery_deadline=0,updated_at=? WHERE operation_id=? AND kind=? AND ${stateCond} AND id!=? RETURNING id`).all(error,now,operationId,kind,error,excludeStepId)
-   :db.prepare(`UPDATE jobs SET state='blocked',available_at=0,error=?,recovery_deadline=0,updated_at=? WHERE operation_id=? AND kind=? AND ${stateCond} RETURNING id`).all(error,now,operationId,kind,error)) as {id:string}[];
-  if(rows.length){
-   if(kind==='actions.extract')for(const row of rows)syncActionJobForStep(db,row.id);
-   publishOperationChangeDb(db,operationId);
-   for(const row of db.prepare("SELECT DISTINCT ancestors_json FROM jobs WHERE operation_id=? AND kind=? AND ancestors_json!='[]'").all(operationId,kind) as {ancestors_json:string}[]){
-    try{for(const anc of JSON.parse(row.ancestors_json) as {op?:string}[])if(typeof anc?.op==='string')publishOperationChangeDb(db,anc.op);}catch{}
-   }
-  }
-  return rows.map(row=>row.id);
+  return db.transaction(async tx=>{
+   const rows=await tx.all<{id:string}>(`UPDATE jobs SET state='blocked',available_at=0,error=$1,recovery_deadline=0,updated_at=$2
+    WHERE operation_id=$3 AND kind=$4 AND id IS DISTINCT FROM $5 AND (state='waiting' OR
+      (state='blocked' AND error IN ('paused','cancelled','awaiting_activation','model_unconfigured','configuration_changed') AND error!=$1)) RETURNING id`,
+      [error,now,operationId,kind,excludeStepId??null]);
+   for(const row of rows)await publishStepOperationChanges(db,row.id);
+   return rows.map(row=>row.id);
+  });
  }
 
  /** Wake a deferred waiting step immediately (for example when a preparation
   * child reaches a terminal state) without altering attempts or other states. */
- wakeWaitingStep(id:string,expectedErrors?:readonly string[]){
+ async wakeWaitingStep(id:string,expectedErrors?:readonly string[]){
   const db=this.store.db;
   const changed=expectedErrors?.length
-   ?db.prepare("UPDATE jobs SET available_at=0 WHERE id=? AND state='waiting' AND available_at>0 AND error IN (SELECT value FROM json_each(?))").run(id,JSON.stringify(expectedErrors)).changes
-   :db.prepare("UPDATE jobs SET available_at=0 WHERE id=? AND state='waiting' AND available_at>0").run(id).changes;
+   ?(await db.run("UPDATE jobs SET available_at=0 WHERE id=$1 AND state='waiting' AND available_at>0 AND error IN (SELECT value FROM jsonb_array_elements_text($2::jsonb))",[id,JSON.stringify(expectedErrors)])).changes
+   :(await db.run("UPDATE jobs SET available_at=0 WHERE id=$1 AND state='waiting' AND available_at>0",[id])).changes;
   if(changed)this.localEffect(()=>this.scheduleTick());
  }
 
- recoverAttemptCount(id:string,expectedInput:Record<string,unknown>,issuedAttempt:number){
+ async recoverAttemptCount(id:string,expectedInput:Record<string,unknown>,issuedAttempt:number){
   if(!Number.isSafeInteger(issuedAttempt)||issuedAttempt<1)throw new StoreError('Invalid recovered execution attempt',400);
-  if(!this.store.db.isTransaction)throw new StoreError('Recovered execution settlement needs a transaction',409);
+  if(!this.store.db.inTransaction)throw new StoreError('Recovered execution settlement needs a transaction',409);
   if(this.active.has(id))return false;
-  const changed=Boolean(this.store.db.prepare("UPDATE jobs SET attempts=max(attempts,?),updated_at=? WHERE id=? AND input=? AND state IN ('waiting','blocked')").run(issuedAttempt,this.now(),id,JSON.stringify(expectedInput)).changes);
-  if(changed)syncActionJobForStep(this.store.db,id);
+  const changed=Boolean((await this.store.db.run("UPDATE jobs SET attempts=greatest(attempts,$1),updated_at=$2 WHERE id=$3 AND input=$4 AND state IN ('waiting','blocked')",[issuedAttempt,this.now(),id,JSON.stringify(expectedInput)])).changes);
+  if(changed)await syncActionJobForStep(this.store.db,id);
   return changed;
  }
 
  abortLocal(id:string){const controller=this.active.get(id)?.controller;if(controller)this.localEffect(()=>controller.abort());}
- isCurrentGrant(id:string,fence:string){
+ async isCurrentGrant(id:string,fence:string){
   const active=this.active.get(id);
   if(!active||!active.claimed||active.fence!==fence||active.controller.signal.aborted)return false;
-  return Boolean(this.store.db.prepare("SELECT 1 FROM jobs WHERE id=? AND fence=? AND state='running'").get(id,fence));
+  return Boolean(await this.store.db.get("SELECT 1 FROM jobs WHERE id=$1 AND fence=$2 AND state='running' AND active AND lease_until>$3",[id,fence,this.now()]));
  }
- isCurrentInputGrant(id:string,fence:string){const step=this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&this.isCurrentGrant(id,fence)&&handler.validate(step)&&(handler.validateGrant?.(step)??true));}
- isCurrentInputAuthority(id:string){const step=this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&['running','waiting'].includes(step.state)&&handler.validate(step)&&(handler.validateGrant?.(step)??true));}
- hasActive(kind:string){return [...this.active.keys()].some(id=>this.get(id)?.kind===kind);}
+ async isCurrentInputGrant(id:string,fence:string){const step=await this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&await this.isCurrentGrant(id,fence)&&await handler.validate(step)&&(await handler.validateGrant?.(step)??true));}
+ async isCurrentInputAuthority(id:string){const step=await this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&['running','waiting'].includes(step.state)&&await handler.validate(step)&&(await handler.validateGrant?.(step)??true));}
+ hasActive(kind:string){return [...this.active.values()].some(entry=>entry.kind===kind);}
  isActiveStep(id:string){return this.active.has(id)||this.isVaultActiveStep(id);}
 
  private scheduleTick(){
@@ -552,8 +494,8 @@ export class JobQueue {
    void this.tick().catch(()=>{});
    const tasks=ids.flatMap(id=>{const task=this.active.get(id)?.task;return task?[task]:[];});
    if(!tasks.length){
-    if((this.pumping||this.scheduled)&&ids.some(id=>{
-     const step=this.get(id);
+    if((this.pumping||this.scheduled)&&await asyncSome(ids,async id=>{
+     const step=await this.get(id);
      if(step?.state!=='waiting'||step.availableAt>this.now()||!this.handlers.has(step.kind))return false;
      const lane=this.lane(step);return this.activeCount(step.pool,lane)<this.limit(step.pool,lane);
     })){
@@ -571,47 +513,53 @@ export class JobQueue {
   }
  }
 
- private recover(){
+ private async recover(){
   const db=this.store.db,now=this.now();
-  if(!this.startupRecovered){
-   this.startupRecovered=true;
-   for(const row of db.prepare("SELECT * FROM jobs WHERE state='running'").iterate() as Iterable<Row>){
-    if(this.isActiveStep(row.id))continue;
-    if(row.kind.startsWith('embedding.query.')){
-     publishStepOperationChanges(db,row.id);
-     db.prepare("UPDATE jobs SET state='cancelled',active=0,recovery_deadline=0,fence=NULL,lease_until=0,error='interrupted',available_at=0,updated_at=? WHERE id=? AND state='running'").run(now,row.id);
-     continue;
-    }
-    const recovered=db.prepare("UPDATE jobs SET state='waiting',attempts=max(0,attempts-1),fence=NULL,lease_until=0,error='interrupted',available_at=0,updated_at=? WHERE id=? AND state='running'").run(now,row.id).changes;
-    if(recovered){publishStepOperationChanges(db,row.id);this.project(row.id);}
+  await db.transaction(async tx=>{
+   const stale=await tx.all<Row>(`SELECT * FROM jobs WHERE state='running' AND lease_until<=$1
+     ORDER BY lease_until,id LIMIT 128 FOR UPDATE SKIP LOCKED`,[now]);
+   if(stale.length===128)this.pumpAgain=true;
+   for(const row of stale){
+    const cancel=row.kind.startsWith('embedding.query.');
+    if(cancel)await publishStepOperationChanges(db,row.id);
+    await tx.run(`UPDATE jobs SET state=$2,active=active AND NOT $3,attempts=greatest(0,attempts-1),
+      fence=NULL,lease_until=0,error='interrupted',available_at=0,updated_at=$4 WHERE id=$1`,
+      [row.id,cancel?'cancelled':'waiting',cancel,now]);
+    if(!cancel){await publishStepOperationChanges(db,row.id);await this.project(row.id);}
+    tx.afterCommit(()=>{
+     for(const entry of vaultActiveSteps.get(this.vaultId)?.get(row.id)??[]){
+      if(entry.fence===row.fence){entry.controller.abort(interrupted);entry.claimed=false;this.unmarkVaultActive(row.id,entry);this.releaseResources(row.id,entry);}
+     }
+    });
    }
-  }
   const registeredKinds=[...this.handlers.keys()];
   const expiredRows=(registeredKinds.length
-   ?db.prepare("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=? AND (active=0 OR kind LIKE 'embedding.query.%' OR kind IN (SELECT value FROM json_each(?))) LIMIT 128").all(now,JSON.stringify(registeredKinds))
-   :db.prepare("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=? AND (active=0 OR kind LIKE 'embedding.query.%') LIMIT 128").all(now)) as Row[];
+   ?await db.all("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=$1 AND (active=false OR kind LIKE 'embedding.query.%' OR kind IN (SELECT value FROM jsonb_array_elements_text($2::jsonb))) LIMIT 128 FOR UPDATE SKIP LOCKED",[now,JSON.stringify(registeredKinds)])
+   :await db.all("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=$1 AND (active=false OR kind LIKE 'embedding.query.%') LIMIT 128 FOR UPDATE SKIP LOCKED",[now])) as Row[];
   if(expiredRows.length===128)this.pumpAgain=true;
   for(const row of expiredRows){
    if(row.kind.startsWith('embedding.query.')){
-    publishStepOperationChanges(db,row.id);
-    db.prepare("UPDATE jobs SET state='cancelled',active=0,recovery_deadline=0,fence=NULL,lease_until=0,error='interrupted',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id);
+    await publishStepOperationChanges(db,row.id);
+    await db.run("UPDATE jobs SET state='cancelled',active=false,recovery_deadline=0,fence=NULL,lease_until=0,error='interrupted',updated_at=$1 WHERE id=$2 AND state='waiting'",[now,row.id]);
     continue;
    }
    const handler=this.handlers.get(row.kind);
    if(!handler){
-    if(!row.active)db.prepare('UPDATE jobs SET recovery_deadline=0 WHERE id=?').run(row.id);
+    if(!row.active)await db.run('UPDATE jobs SET recovery_deadline=0 WHERE id=$1',[row.id]);
     continue;
    }
-   if(this.policy(handler,view(row)).maxRecoveryWindowMs===null){db.prepare('UPDATE jobs SET recovery_deadline=0 WHERE id=?').run(row.id);continue;}
-   if(!handler.validate(view(row))){
-    if(db.prepare("UPDATE jobs SET state='superseded',fence=NULL,error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id).changes)publishStepOperationChanges(db,row.id);
-    this.project(row.id);
-   }else this.fail(row.id,'recovery_window_exhausted');
+   if(this.policy(handler,view(row)).maxRecoveryWindowMs===null){await db.run('UPDATE jobs SET recovery_deadline=0 WHERE id=$1',[row.id]);continue;}
+   if(!await handler.validate(view(row))){
+    if((await db.run("UPDATE jobs SET state='superseded',fence=NULL,error='input_changed',updated_at=$1 WHERE id=$2 AND state='waiting'",[now,row.id])).changes)await publishStepOperationChanges(db,row.id);
+    await this.project(row.id);
+   }else await this.fail(row.id,'recovery_window_exhausted');
   }
+  });
  }
 
  async tick(){
   if(this.stopping||this.quiescing)return;
+  if(this.store.db.inTransaction){this.store.db.afterCommit(()=>this.scheduleTick());return;}
   if(this.startup){this.startup.tickRequested=true;return;}
   if(this.pumping){this.pumpAgain=true;return;}
   let finishAdmission!:(result:{error?:unknown})=>void;
@@ -619,41 +567,38 @@ export class JobQueue {
   const started:Promise<void>[]=[];
   let turnStarted=performance.now();
   try{
-   const db=this.store.db,worker=this.backgroundWorker,first=!this.startupRecovered;
-   const dbPath=worker?resolveDiskSqlitePath(db):undefined;
-   this.recover();
-   // No timer-only wakeup should have to enumerate all jobs or all pools.
-   const hasDependencies=db.prepare("SELECT 1 FROM jobs WHERE state='waiting' AND depends_on!='[]' LIMIT 1").get();
-   const blocked=!hasDependencies&&!first?[]:worker&&dbPath
-    ?(await worker.run({type:'jobs.findBlockedDependents',dbPath})).blockedIds
-    :blockedDependents(db);
+   const db=this.store.db;
+   await this.recover();
+   const blocked=await blockedDependents(db);
    if(this.stopping||this.quiescing)return;
    for(const id of blocked){
-    if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!this.store.db.isTransaction){
+    if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!this.store.db.inTransaction){
      await yieldTurn();
      if(this.stopping||this.quiescing)return;
      turnStarted=performance.now();
     }
     // An owner may have retried the failed parent during discovery. Process
     // the graph in parent-first order and recheck each edge on the writer.
-    if(db.prepare(`UPDATE jobs SET state='blocked',error='dependency_failed',updated_at=? WHERE id=? AND state='waiting'
-      AND EXISTS(SELECT 1 FROM json_each(jobs.depends_on) d JOIN jobs p ON p.id=d.value
-       WHERE p.state IN ('failed','blocked','cancelled','superseded'))`).run(this.now(),id).changes){
-     publishStepOperationChanges(db,id);
-     this.project(id);
-    }
+    await db.transaction(async tx=>{
+     if((await tx.run(`UPDATE jobs SET state='blocked',error='dependency_failed',updated_at=$1 WHERE id=$2 AND state='waiting' AND active
+       AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(jobs.depends_on) d JOIN jobs p ON p.id=d.value
+         WHERE p.state IN ('failed','blocked','cancelled','superseded'))`,[this.now(),id])).changes){
+      await publishStepOperationChanges(db,id);
+      await this.project(id);
+     }
+    });
    }
-   if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!db.isTransaction){
+   if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!db.inTransaction){
     await yieldTurn();
     if(this.stopping||this.quiescing)return;
     turnStarted=performance.now();
    }
-   if(!db.prepare("SELECT 1 FROM jobs WHERE state='waiting' AND available_at<=? LIMIT 1").get(this.now()))return;
+   if(!await db.get("SELECT 1 FROM jobs WHERE state='waiting' AND available_at<=$1 LIMIT 1",[this.now()]))return;
    const pools=[...new Set([...this.handlers.values()].map(h=>h.pool))];
    admission:for(const pool of pools){
     const lanes:ExecutionLane[]=this.admissions.has(pool)?['background','interactive']:['background'];
     for(const lane of lanes){
-     if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!this.store.db.isTransaction){
+     if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!this.store.db.inTransaction){
       await yieldTurn();
       if(this.stopping||this.quiescing)break admission;
       turnStarted=performance.now();
@@ -662,10 +607,10 @@ export class JobQueue {
      if(!handlers.length)continue;
      const limit=this.limit(pool,lane);
      if(this.activeCount(pool,lane)>=limit)continue;
-     if(!db.prepare("SELECT 1 FROM jobs WHERE pool=? AND state='waiting' AND available_at<=? LIMIT 1").get(pool,this.now()))continue;
-     const now=this.now(),settlements=handlers.flatMap(handler=>(handler.readyToSettle?.(now)??[]).map(entry=>({...entry,kind:handler.kind})));
+     if(!await db.get("SELECT 1 FROM jobs WHERE pool=$1 AND state='waiting' AND available_at<=$2 LIMIT 1",[pool,this.now()]))continue;
+     const now=this.now(),settlements=await asyncFlatMap(handlers,async handler=>(await handler.readyToSettle?.(now)??[]).map(entry=>({...entry,kind:handler.kind})));
      const query={pool,now,kinds:handlers.map(handler=>handler.kind),fairness:[...this.fairnessLast.get(pool)??[]],settlements,offset:0};
-     const isEligible=(candidate:Row):Row|undefined=>{
+     const isEligible=async (candidate:Row)=>{
       const id=String(candidate.id);
       if(this.active.has(id)||this.isVaultActiveStep(id))return undefined;
       const step=view(candidate);
@@ -674,26 +619,24 @@ export class JobQueue {
       if(!candidateHandler)return undefined;
       if(this.heldResourceMap()?.size){
        let keys:string[];
-       try{keys=this.resourceKeysFor(step,candidateHandler);}
+       try{keys=await this.resourceKeysFor(step,candidateHandler);}
        catch{keys=[];}
        if(this.hasResourceConflict(id,keys))return undefined;
       }
       return candidate;
      };
-     const current=db.prepare(`SELECT e.* FROM jobs e WHERE e.id=? AND e.pool=? AND e.state='waiting'
-       AND e.available_at<=? AND ${dependenciesSatisfied}`);
      let row:Row|undefined;
      for(;;){
-      const ids=worker&&dbPath?(await worker.run({type:'jobs.candidates',dbPath,query})).ids:jobCandidates(db,query);
+      const ids=await jobCandidates(db,query);
       if(this.stopping||this.quiescing)break admission;
       for(const id of ids){
-       const candidate=current.get(id,pool,now) as Row|undefined;
-       if(candidate&&(row=isEligible(candidate)))break;
+       const candidate=await db.get<Row>('SELECT * FROM jobs WHERE id=$1',[id]);
+       if(candidate&&(row=await isEligible(candidate)))break;
       }
       if(row||ids.length<JOB_PAGE_SIZE)break;
       query.offset+=ids.length;
      }
-     if(!row)continue;
+     if(!row||this.stopping||this.quiescing||this.isActiveStep(row.id))continue;
      const handler=this.handlers.get(row.kind)!;
      const controller=new AbortController();let completed=true;
      const entry:ActiveExecution={controller,task:Promise.resolve(),pool,kind:row.kind,lane,fence:'',claimed:false,resources:[]};
@@ -726,108 +669,124 @@ export class JobQueue {
  }
 
  private async executeWithinTurn(row:Row,handler:ExecutionHandler,entry:ActiveExecution){
-  const controller=entry.controller;
-  if(!handler.validate(view(row))){
-   if(this.store.db.prepare("UPDATE jobs SET state='superseded',error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(this.now(),row.id).changes)publishStepOperationChanges(this.store.db,row.id);
-   this.project(row.id);
-   return;
-  }
-  const db=this.store.db,now=this.now(),fence=randomUUID(),policy=this.policy(handler,view(row)),timeout=policy.timeoutMs;
-  let priorRecoveryDeadline=0;
-  db.exec('BEGIN IMMEDIATE');
-  try{
-   const lane=this.lane(view(row)),limit=this.limit(row.pool,lane);
-   const waiting=db.prepare("SELECT state,recovery_deadline FROM jobs WHERE id=?").get(row.id);
-   if(waiting?.state!=='waiting'){db.exec('COMMIT');return;}
-   priorRecoveryDeadline=Number(waiting.recovery_deadline)||0;
-   if(this.running(row.pool,lane)>=limit){db.exec('COMMIT');return;}
-   if(!handler.validate(view(row))){
-    if(db.prepare("UPDATE jobs SET state='superseded',error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id).changes)publishStepOperationChanges(db,row.id);
-    this.project(row.id);db.exec('COMMIT');return;
-   }
-   const resourceKeys=this.resourceKeysFor(view(row),handler);
-   if(this.hasResourceConflict(row.id,resourceKeys)){db.exec('COMMIT');return;}
-   const admission=handler.admit?.(view(row));
-   const claimedAt=this.now();
+  const {controller}=entry,signal=controller.signal,db=this.store.db,fence=randomUUID();
+  const claim=await db.transaction(async tx=>{
+   const current=await tx.get<Row>(`SELECT e.* FROM jobs e WHERE e.id=$1 AND e.pool=$2 AND e.kind=$3
+     AND e.state='waiting' AND e.active AND e.available_at<=$4 AND ${dependenciesSatisfied}
+     FOR UPDATE OF e SKIP LOCKED`,[row.id,row.pool,row.kind,this.now()]);
+   if(!current||signal.aborted||this.stopping||this.quiescing)return;
+   const step=view(current),lane=this.lane(step),policy=this.policy(handler,step);
+   const keys=await this.resourceKeysFor(step,handler);
+   // Serialize capacity decisions across processes. Row locks alone do not
+   // prevent two different jobs from reserving the last slot or the same file.
+   await lockEvidence(tx,['pool:'+step.pool+':'+lane,...keys.map(key=>'resource:'+key)]);
+   const now=this.now();
+   if(lane!==entry.lane||await tx.get(`SELECT 1 FROM jobs WHERE state='running' AND lease_until>$1
+     AND resource_keys && $2::text[] LIMIT 1`,[now,keys]))return;
+   const running=await tx.get<{n:number}>(`SELECT count(*) n FROM jobs WHERE pool=$1 AND lane=$2 AND state='running'
+     AND lease_until>$3`,[row.pool,lane,now]);
+   if(running!.n>=this.limit(step.pool,lane))return;
+   const reject=async(state:ExecutionState,error:string,availableAt=0)=>{
+    await tx.run(`UPDATE jobs SET state=$2,error=$3,updated_at=$4,available_at=$5,
+       recovery_deadline=CASE WHEN $2='waiting' THEN 0 ELSE recovery_deadline END WHERE id=$1`,
+       [row.id,state,error,now,availableAt]);
+    await publishStepOperationChanges(db,row.id);
+    await this.project(row.id);
+   };
+   if(!await handler.validate(step))return reject('superseded','input_changed');
+   const admission=await handler.admit?.(step);
+   const claimedAt=this.now(),priorRecoveryDeadline=current.recovery_deadline??0;
    if(policy.maxRecoveryWindowMs!==null&&priorRecoveryDeadline>0&&priorRecoveryDeadline<=claimedAt){
-    this.fail(row.id,'recovery_window_exhausted');db.exec('COMMIT');return;
+    await this.fail(row.id,'recovery_window_exhausted');return;
    }
    if(admission){
-    if(db.prepare("UPDATE jobs SET state=?,available_at=?,error=?,recovery_deadline=CASE WHEN ? THEN 0 ELSE recovery_deadline END,updated_at=? WHERE id=? AND state='waiting'").run(admission.category==='waiting'?'waiting':'blocked',admission.category==='waiting'?this.now()+Math.max(1,admission.retryAfterMs??1000):0,admission.code,Number(admission.category==='waiting'),now,row.id).changes)publishStepOperationChanges(db,row.id);
-    this.project(row.id);db.exec('COMMIT');
-    if(admission.category==='waiting')this.recordFairnessStart(row.pool,row.operation_id);
+    const waiting=admission.category==='waiting';
+    await reject(waiting?'waiting':'blocked',admission.code,waiting?claimedAt+Math.max(1,admission.retryAfterMs??1000):0);
+    if(waiting)tx.afterCommit(()=>this.recordFairnessStart(row.pool,row.operation_id));
     return;
    }
-   if(this.get(row.id)!.attempts>=policy.maxAttempts){
-    let causeCode='retry_cause_unavailable';
-    try{const previous=this.failure(row.id);causeCode=(previous?.code==='retry_budget_exhausted'?previous.causeCode:previous?.code)??causeCode;}catch{/* ignore */}
-    if(db.prepare("UPDATE jobs SET state='failed',error='retry_budget_exhausted',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id).changes)publishStepOperationChanges(db,row.id);
+   if(current.attempts>=policy.maxAttempts){
+    const previous=await this.failure(row.id);
+    const causeCode=(previous?.code==='retry_budget_exhausted'?previous.causeCode:previous?.code)??'retry_cause_unavailable';
     const failure=retainFailureContext(new ExecutionFailure('permanent','retry_budget_exhausted'),{causeCode});
-    this.retainFailure(this.get(row.id)!,'failed',failure,failure);this.project(row.id);db.exec('COMMIT');return;
+    await this.retainFailure(step,'failed',failure,failure);
+    return reject('failed','retry_budget_exhausted');
    }
-   const claimed=db.prepare("UPDATE jobs SET state='running',attempts=attempts+1,fence=?,lease_until=0,error=NULL,updated_at=? WHERE id=? AND state='waiting'").run(fence,claimedAt,row.id).changes;
-   if(!claimed){db.exec('COMMIT');return;}
-   entry.fence=fence;entry.claimed=true;
-   this.acquireResources(row.id,entry,resourceKeys);
-   publishStepOperationChanges(db,row.id);
-   this.project(row.id);
-   db.exec('COMMIT');
-   this.recordFairnessStart(row.pool,row.operation_id);
-  }catch(error){
-   entry.claimed=false;entry.fence='';
-   this.releaseResources(row.id,entry);
-   if(db.isTransaction)db.exec('ROLLBACK');
-   if(db.prepare("UPDATE jobs SET state='blocked',error=?,updated_at=? WHERE id=? AND state='waiting'").run(error instanceof StoreError&&error.statusCode===507?'storage_full':'admission_failed',this.now(),row.id).changes)publishStepOperationChanges(db,row.id);
-   this.project(row.id);return;
-  }
-  const step=this.get(row.id)!,signal=controller.signal;
+   if(signal.aborted||this.stopping||this.quiescing)return;
+   const claimed=await tx.get<Row>(`UPDATE jobs e SET state='running',attempts=attempts+1,fence=$2,
+     lease_until=$3,error=NULL,updated_at=$4,lane=$5,resource_keys=$6 WHERE id=$1 AND active AND state='waiting'
+     AND available_at<=$4 AND ${dependenciesSatisfied} RETURNING *`,[row.id,fence,claimedAt+LEASE_MS,claimedAt,lane,keys]);
+   if(!claimed)return;
+   await publishStepOperationChanges(db,row.id);
+   await this.project(row.id);
+   return {step:view(claimed),policy,priorRecoveryDeadline,keys};
+  });
+  if(!claim)return;
+  const {step,policy,priorRecoveryDeadline,keys}=claim,timeout=policy.timeoutMs;
+  entry.fence=fence;entry.claimed=true;
+  this.acquireResources(row.id,entry,keys);
+  this.recordFairnessStart(row.pool,row.operation_id);
   const deadline=timeout===null?undefined:setTimeout(()=>controller.abort(new DOMException('The operation was aborted due to timeout','TimeoutError')),timeout);deadline?.unref();
   let accepted=true,terminalProjection=false;
+  const revoked=()=>new ExecutionFailure('stale','grant_revoked');
+  const renew=async()=>{
+   const now=this.now();
+   const result=await db.run(`UPDATE jobs SET lease_until=$4 WHERE id=$1 AND fence=$2 AND state='running'
+      AND active AND lease_until>$3`,[row.id,fence,now,now+LEASE_MS]);
+   if(!result.changes&&accepted)controller.abort(revoked());
+  };
+  const heartbeat=setInterval(()=>{void renew().catch(error=>controller.abort(error));},LEASE_MS/3);
+  heartbeat.unref();
   try{
-   const assertGrant=()=>{
-    if(signal.aborted)throw new ExecutionFailure('stale','grant_revoked');
-    if(!this.isCurrentGrant(row.id,fence))throw new ExecutionFailure('stale','grant_revoked');
-    if(!handler.validate(step))throw new ExecutionFailure('stale','input_changed');
-    this.modelAuthority?.assertStep(step);
+   const assertGrant=async()=>{
+    if(!accepted||signal.aborted||!await this.isCurrentGrant(row.id,fence))throw revoked();
+    if(!await handler.validate(step)||!((await handler.validateGrant?.(step))??true))throw new ExecutionFailure('stale','input_changed');
+    await this.modelAuthority?.assertStep(step);
    };
-   const assertContinuation=()=>{
-    if(!accepted)throw new ExecutionFailure('stale','grant_revoked');
-    if(!terminalProjection){assertGrant();return;}
-    if(signal.aborted||!db.isTransaction||this.get(row.id)?.state!=='succeeded')throw new ExecutionFailure('stale','grant_revoked');
-    if(!handler.validate(step))throw new ExecutionFailure('stale','input_changed');
-    this.modelAuthority?.assertStep(step);
+   const assertContinuation=async()=>{
+    if(!terminalProjection)return assertGrant();
+    if(!accepted||signal.aborted||!db.inTransaction||(await this.get(row.id))?.state!=='succeeded')throw revoked();
+    if(!await handler.validate(step))throw new ExecutionFailure('stale','input_changed');
+    await this.modelAuthority?.assertStep(step);
    };
-   const grant:ExecutionGrant=Object.freeze({assert:assertGrant,commit:<T>(write:()=>T):T=>{
-    if(db.isTransaction)throw new Error('Execution grant commit requires its own transaction');
-    db.exec('BEGIN IMMEDIATE');
-    try{assertGrant();const result=write();assertGrant();db.exec('COMMIT');return result;}
-    catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
+   const lockGrant=async()=>{
+    if(!await db.get(`SELECT id FROM jobs WHERE id=$1 AND fence=$2 AND state='running' AND active AND lease_until>$3 FOR UPDATE`,
+      [row.id,fence,this.now()]))throw revoked();
+    await assertGrant();
+   };
+   const grant:ExecutionGrant=Object.freeze({assert:assertGrant,commit:<T>(write:()=>MaybePromise<T>)=>{
+    if(db.inTransaction)throw new Error('Execution grant commit requires its own transaction');
+    return db.transaction(async()=>{
+     await lockGrant();
+     const value=await write();
+     await assertGrant();
+     return value;
+    },{maxRetries:0});
    }});
+   await assertGrant();
    const result=await withExecutionCancellation(signal,()=>this.currentStepId.run(row.id,()=>this.continuation.run(assertContinuation,()=>this.modelAuthority?this.modelAuthority.runStep(step,authorizedSignal=>handler.execute(step,authorizedSignal,grant),signal):handler.execute(step,signal,grant))));
    signal.throwIfAborted();
-   db.exec('BEGIN IMMEDIATE');
-   try{
-    if(!this.isCurrentGrant(row.id,fence)){db.exec('ROLLBACK');return;}
-    if(!handler.validate(step))throw new ExecutionFailure('stale','input_changed');
-    this.modelAuthority?.assertStep(step);
-    const commit=()=>this.continuation.run(assertContinuation,()=>{
-     handler.commit(step,result);
+   await db.transaction(async tx=>{
+    await lockGrant();
+    const commit=()=>this.continuation.run(assertContinuation,async()=>{
+     await handler.commit(step,result);
+     signal.throwIfAborted();
      const at=this.now();
-     if(!db.prepare("UPDATE jobs SET state='succeeded',fence=NULL,lease_until=0,error=NULL,updated_at=? WHERE id=? AND fence=? AND state='running'").run(at,row.id,fence).changes)return false;
-     publishStepOperationChanges(db,row.id);
-     terminalProjection=true;try{this.project(row.id);}finally{terminalProjection=false;}return true;
+     if(!(await tx.run(`UPDATE jobs SET state='succeeded',fence=NULL,lease_until=0,error=NULL,updated_at=$1
+       WHERE id=$2 AND fence=$3 AND state='running' AND active AND lease_until>$1`,[at,row.id,fence])).changes)throw revoked();
+     await publishStepOperationChanges(db,row.id);
+     terminalProjection=true;
+     try{await this.project(row.id);}finally{terminalProjection=false;}
     });
-    if(!(this.modelAuthority?this.modelAuthority.commitStep(step,commit):commit())){db.exec('ROLLBACK');return;}
-    db.exec('COMMIT');
-    entry.claimed=false;
-    this.releaseResources(row.id,entry);
-   }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
+    if(this.modelAuthority)await this.modelAuthority.commitStep(step,commit);
+    else await commit();
+   },{maxRetries:0});
   }catch(error){
    const classified=error instanceof ExecutionFailure?error:error instanceof ProviderFailure?new ExecutionFailure(error.details.category,error.details.code,error.details.retryAfterMs):handler.classify?.(error)??new ExecutionFailure('permanent','processor_failed');
    const admissionWait=error instanceof ProviderFailure&&error.details.admissionWaiting===true;
    const failure=admissionWait||classified.code==='rate_limited'&&classified.category==='transient'?new ExecutionFailure('waiting',classified.code,classified.retryAfterMs):classified;
    const stopping=this.stopping||signal.reason===interrupted;
-   const cause=failureContext(error),blockedChild=failure.category==='blocked'&&cause.causeState==='blocked'&&cause.causeStepId&&this.get(cause.causeStepId)?.state==='blocked';
+   const cause=failureContext(error),blockedChild=failure.category==='blocked'&&cause.causeState==='blocked'&&cause.causeStepId&&(await this.get(cause.causeStepId))?.state==='blocked';
    const unstartedBlock=(failure.category==='blocked'&&error instanceof ProviderFailure&&error.details.executionStarted===false)||Boolean(blockedChild);
    const capacityWait=failure.category==='waiting',attempts=Math.max(0,step.attempts-Number(capacityWait||unstartedBlock||stopping));
    let state:ExecutionState=stopping?'waiting':failure.category==='blocked'?'blocked':failure.category==='stale'?'superseded':capacityWait?'waiting':failure.category==='permanent'||attempts>=policy.maxAttempts?'failed':'waiting';
@@ -835,21 +794,24 @@ export class JobQueue {
    const recoveryDeadline=capacityWait||policy.maxRecoveryWindowMs===null?0:failure.category==='transient'&&!stopping?(priorRecoveryDeadline||at+Math.max(1,policy.maxRecoveryWindowMs)):priorRecoveryDeadline;
    let code=stopping?'interrupted':failure.code;
    if(!stopping&&state==='waiting'&&failure.category==='transient'&&recoveryDeadline&&availableAt>=recoveryDeadline){state='failed';code='recovery_window_exhausted';}
-   const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');let changed=false;
-   try{
-    changed=Boolean(db.prepare("UPDATE jobs SET state=?,attempts=?,error=?,available_at=?,recovery_deadline=?,fence=NULL,lease_until=0,updated_at=? WHERE id=? AND fence=? AND state='running'").run(state,attempts,code,availableAt,recoveryDeadline,at,row.id,fence).changes);
-    if(changed){this.retainFailure(this.get(row.id)!,state,new ExecutionFailure(failure.category,code),error);publishStepOperationChanges(db,row.id);}
-    if(own)db.exec('COMMIT');
-   }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+   const changed=await db.transaction(async tx=>{
+    const result=await tx.run(`UPDATE jobs SET state=$1,attempts=$2,error=$3,available_at=$4,recovery_deadline=$5,
+      fence=NULL,lease_until=0,updated_at=$6 WHERE id=$7 AND fence=$8 AND state='running' AND lease_until>$6`,
+      [state,attempts,code,availableAt,recoveryDeadline,at,row.id,fence]);
+    if(!result.changes)return false;
+    await this.retainFailure((await this.get(row.id))!,state,new ExecutionFailure(failure.category,code),error);
+    await publishStepOperationChanges(db,row.id);
+    await this.project(row.id);
+    return true;
+   });
    entry.claimed=false;
    this.releaseResources(row.id,entry);
    const waitMeta=changed&&state==='waiting'&&error&&typeof error==='object'?waitStepMeta.get(error):undefined;
    if(waitMeta){
-    if(this.hasPoolCapacityNow(waitMeta.pool,waitMeta.resourceKeys))this.wakeWaitingStep(row.id);
+    if(this.hasPoolCapacityNow(waitMeta.pool,waitMeta.resourceKeys))await this.wakeWaitingStep(row.id);
     else this.registerCapacityWaiter(row.id,waitMeta);
    }
-   if(changed)handler.project?.(this.get(row.id)!);
-  }finally{accepted=false;clearTimeout(deadline);}
+  }finally{accepted=false;clearInterval(heartbeat);clearTimeout(deadline);}
  }
 
  async runStep<T>(options:ProgramStep<T>):Promise<T>{
@@ -864,23 +826,23 @@ export class JobQueue {
   const kind=options.kind+'.'+options.id;let failure:unknown;
   const unregister=this.register({kind,pool:options.pool,concurrency:()=>1,validate:()=>options.validate(),resourceKeys:()=>options.resourceKeys??[],admit:options.admit,policy:options.policy,timeoutMs:options.timeoutMs,maxAttempts:options.maxAttempts,maxRecoveryWindowMs:options.maxRecoveryWindowMs,
    execute:async(_step,signal)=>{try{return await options.execute(AbortSignal.any([signal,options.signal]));}catch(error){failure=error;throw error;}},
-   commit:(_step,result)=>{try{options.commit(result);}catch(error){failure=error;throw error;}},project:options.project,
+   commit:async(_step,result)=>{try{await options.commit(result);}catch(error){failure=error;throw error;}},project:options.project,
    classify:options.classify??(()=>new ExecutionFailure('permanent','step_failed')),
   });
   let disposal:Promise<void>|undefined;
   const dispose=()=>disposal??=unregister();
   const abort=()=>{
    if(this.stopping||options.signal.reason===interrupted)void dispose();
-   else this.cancel(options.id);
+   else void this.cancel(options.id).catch(error=>process.emitWarning(error));
   };
   options.signal.addEventListener('abort',abort,{once:true});
   try{
-   this.enqueue(options.operationId,kind,options.input,{id:options.id,generation:options.generation,optional:options.optional,initial:{state:options.cached?'succeeded':'waiting',attempts:options.initialAttempts??0,availableAt:0}});
-   const current=this.get(options.id)!;
-   if(current.state==='succeeded'&&options.missingDurableResultCode&&options.read()===undefined)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
-   if(current.state==='blocked'||current.state==='succeeded'&&options.read()===undefined||current.state==='superseded'&&(current.error==='superseded'||current.error==='orphaned'))this.retry(options.id,false);
+   await this.enqueue(options.operationId,kind,options.input,{id:options.id,generation:options.generation,optional:options.optional,initial:{state:options.cached?'succeeded':'waiting',attempts:options.initialAttempts??0,availableAt:0}});
+   const current=(await this.get(options.id))!;
+   if(current.state==='succeeded'&&options.missingDurableResultCode&&await options.read()===undefined)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
+   if(current.state==='blocked'||current.state==='succeeded'&&await options.read()===undefined||current.state==='superseded'&&(current.error==='superseded'||current.error==='orphaned'))await this.retry(options.id,false);
    await this.drain([options.id]);options.signal.throwIfAborted();
-   const step=this.get(options.id)!,value=step.state==='succeeded'?options.read():undefined;
+   const step=(await this.get(options.id))!,value=step.state==='succeeded'?await options.read():undefined;
    if(value!==undefined)return value;
    if(step.state==='succeeded'&&options.missingDurableResultCode)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
    if(step.state==='waiting'){
@@ -899,7 +861,7 @@ export class JobQueue {
  }
 
  quiesce(){this.quiescing=true;if(this.scheduled){this.scheduled();this.scheduled=undefined;}}
- async close(){this.stopping=true;this.quiesce();for(const active of this.active.values())active.controller.abort(interrupted);await Promise.allSettled([...this.active.values()].map(a=>a.task));await Promise.allSettled([...this.programs.values()]);}
+ async close(){this.stopping=true;this.quiesce();await this.pumping;for(const active of this.active.values())active.controller.abort(interrupted);await Promise.allSettled([...this.active.values()].map(a=>a.task));await Promise.allSettled([...this.programs.values()]);}
 }
 
 export {JobQueue as ExecutionEngine};
