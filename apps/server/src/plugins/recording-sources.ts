@@ -7,7 +7,6 @@ import {RecordingConnector,type RecordingProvider} from '../connectors/recording
 import {createFeishuRecordings} from '../connectors/lark-recordings.js';
 import {createDingtalkRecordings} from '../connectors/dingtalk-recordings.js';
 import {installRecordingMemory} from '../connectors/recording-memory.js';
-import {initializeRecordingMedia} from '../connectors/recording-state.js';
 import {RecordingAuthorization} from './recording-authorization.js';
 
 export {RecordingConnector} from '../connectors/recordings.js';
@@ -26,7 +25,6 @@ export type {RecordingProvider,RecordingAccount,RecordingMetadata} from '../conn
 export function recordingManifest(id:string,create:(ctx:ConnectorContext)=>RecordingProvider,options:Pick<RecordingStatus,'label'|'setup'>={}):ConnectorManifest{return {
  apiVersion:1,id:`${id}-recordings`,statusKey:`${id}-recordings`,sourceKinds:[{kind:`${id}.recordings`,capabilities:{lifecycle:'continuous',discovery:'provider-list',listening:'polling',readOriginal:'explicit-provider-read',synchronization:'revisions',externalWrite:false}}],
  create:ctx=>{
-  initializeRecordingMedia(ctx.store);
   // The authorization belongs to this activation. Retiring it cancels checks
   // and in-flight grants before the connector stops publishing; a restart
   // constructs a fresh receipt/environment cache instead of replaying one.
