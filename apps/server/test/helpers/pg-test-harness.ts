@@ -94,11 +94,21 @@ async function cloneDatabase(empty = false) {
 // Tests of postmaster lifecycle or legacy files use managed startup directly.
 async function cloneUrl() {
   const {runtime, databaseName} = await cloneDatabase();
+  return socketUrl(runtime,databaseName);
+}
+
+function socketUrl(runtime:ManagedPostgresRuntime,databaseName:string){
   const url = new URL('postgresql:///' + databaseName);
   url.searchParams.set('host', runtime.socketDir);
   url.searchParams.set('port', String(runtime.poolConfig.port));
   url.searchParams.set('user', runtime.poolConfig.user!);
   return url.href;
+}
+
+// An app-owned cluster must remain running when an independent peer closes.
+export function openTestPeer(directory:string){
+  const runtime=new ManagedPostgresRuntime({dataDir:directory,databaseUrl:''});
+  return EvidenceStore.open(directory,{databaseUrl:socketUrl(runtime,runtime.databaseName)});
 }
 
 // Process-crash tests leave the postmaster owned by the parent runner.

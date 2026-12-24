@@ -37,7 +37,8 @@ export function installCaptureMemoryIntake(store:Store,work:MaterialMemoryWork,o
         kind=excluded.kind,name=excluded.name,device_id=excluded.device_id,platform=excluded.platform,
         config_json=excluded.config_json,updated_at=now()
       WHERE sources.config_json->>'id' IS NULL`,[sourceId,source.name,input.deviceId,input.platform,source]);
-    if(result.changes)await bumpProjectionRevision(store.db,'connections','ideas-base','library');
+    // The enclosing intake already publishes the library revision once per commit.
+    if(result.changes)await bumpProjectionRevision(store.db,'connections','ideas-base');
   };
   const receive=async(input:CaptureInput)=>{
     await onOriginal?.(input);

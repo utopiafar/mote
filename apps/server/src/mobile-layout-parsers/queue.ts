@@ -32,9 +32,11 @@ export class MobileLayoutQueue {
     },delay).unref();
   }
   private async drain(){
+    const failed:string[]=[];
+    let failure:unknown;
     while(!this.closed&&!this.paused){
       const processed=await this.db.transaction(async tx=>{
-        const job=await tx.get<{key:string;value:string}>("SELECT key,value FROM runtime_state WHERE key LIKE 'mobile-layout:%' ORDER BY key LIMIT 1 FOR UPDATE SKIP LOCKED");
+        const job=await tx.get<{key:string;value:string}>("SELECT key,value FROM runtime_state WHERE key LIKE 'mobile-layout:%' AND key<>ALL($1::text[]) ORDER BY key LIMIT 1 FOR UPDATE SKIP LOCKED",[failed]);
         if(!job)return false;
         const id=job.key.slice(prefix.length);
         const row=await tx.get<{payload_json:CaptureInput}>(`SELECT payload_json FROM items WHERE id=$1
@@ -44,7 +46,12 @@ export class MobileLayoutQueue {
           const record=await hydrateRawUiTree(tx,row.payload_json);
           const input=captureLayoutInput(record);
           if(input){
-            const result=defaultAppLayoutParserRegistry.parse(input);
+            let result;
+            try{result=defaultAppLayoutParserRegistry.parse(input);}
+            catch(error){
+              // Keep this intent for retry and let independent siblings drain.
+              failed.push(job.key);failure??=error;return true;
+            }
             await publishMobileLayoutOutputs(this.db,id,input,result,new Date().toISOString(),['screen','ui_page'].includes(record.source));
             if(result.matched&&result.fact)await bumpProjectionRevision(this.db,'ideas-content','library');
           }
@@ -52,8 +59,9 @@ export class MobileLayoutQueue {
         await tx.run('DELETE FROM runtime_state WHERE key=$1 AND value=$2',[job.key,job.value]);
         return true;
       });
-      if(!processed)return;
+      if(!processed)break;
     }
+    if(failed.length)throw failure;
   }
   flushAsync(){return this.running??=this.drain().finally(()=>{this.running=undefined;});}
   async close(){this.closed=true;clearTimeout(this.timer);await this.running;}

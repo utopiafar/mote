@@ -1,3 +1,4 @@
+import {DatabaseError} from 'pg';
 import {retireCardEvidence} from './assistant-card-storage.js';
 import {retireCommitmentEvents} from './assistant-commitment-storage.js';
 import {invalidateTaskEvidenceDb} from './task-evidence.js';
@@ -272,7 +273,7 @@ export class EvidenceStore {
   flushLayoutOutputs(){return this.layouts.flushAsync();}
   flushLayoutOutputsAsync(){return this.layouts.flushAsync();}
 
-  private async insert(tx:PgTransaction,p:Prepared,automatic=true):Promise<Ack>{
+  private async insert(tx:PgTransaction,p:Prepared,automatic=true,batch=false):Promise<Ack>{
     const {input,verifiedBlob,fingerprint}=p,{id,source,deviceId,platform,appId,provenance:prov}=input;
     const notificationKey=platform==='ios'&&source==='notification'&&input.metadata?.notification?.action==='posted'
       ?input.metadata.notification.notificationKey:undefined;
@@ -372,7 +373,7 @@ export class EvidenceStore {
       [deviceId,input.deviceName,platform,device]);
     if(registration.changes)await bumpProjectionRevision(this.db,'connections');
     await writeChanges(tx,[id],'upsert');
-    await bumpProjectionRevision(this.db,'ideas-content','library');
+    if(!batch)await bumpProjectionRevision(this.db,'ideas-content','library');
     await this.invalidation.onContentChanged({occurredAt:[time.effectiveAt]});
     return {id,duplicate:false,blobHash:hash,indexingStatus:status};
   }
@@ -453,14 +454,20 @@ export class EvidenceStore {
             if(p.status==='rejected'){batch.push({id,error:p.reason});continue;}
             try{
               const result=await this.db.transaction(async tx=>{
-                const ack=await this.insert(tx,p.value);
+                const ack=await this.insert(tx,p.value,true,true);
                 await transaction?.(ack,offset+j);
                 await this.captureReceived(deviceId);
                 return ack;
               });
               batch.push({id,result});
-            }catch(error){batch.push({id,error});}
+            }catch(error){
+              // Input conflicts belong to one member. Storage failures must
+              // roll back this chunk before any receipt can escape.
+              if(error instanceof DatabaseError||error instanceof StoreError&&error.statusCode>=500)throw error;
+              batch.push({id,error});
+            }
           }
+          if(batch.some(item=>item.result&&!item.result.duplicate))await bumpProjectionRevision(this.db,'ideas-content','library');
           signal?.throwIfAborted();
           return batch;
         });
