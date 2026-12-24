@@ -328,11 +328,14 @@ const ARTIFACT_PRIORITY: Record<string, number> = {
 };
 
 export async function hydrateDerivedCaptureText(db:PgDatabase,ids:readonly string[]){
+  // A file capture's content_text contains searchable titles even when
+  // its original body is empty. Only a body can replace the derived text.
+  const body="CASE WHEN i.capture_source='file' THEN i.body_text ELSE i.content_text END";
   const rows=await db.all<{id:string;body:string;kind:string;output:string;artifact:unknown}>(`
-    SELECT i.id,i.content_text body,CASE WHEN o.kind='file_artifact' THEN o.revision ELSE o.kind END kind,
+    SELECT i.id,${body} body,CASE WHEN o.kind='file_artifact' THEN o.revision ELSE o.kind END kind,
       CASE WHEN o.kind<>'file_artifact' THEN o.content_text END output,
       CASE WHEN o.kind='file_artifact' THEN o.metadata_json END artifact
-    FROM items i LEFT JOIN item_outputs o ON o.item_id=i.id AND o.current AND btrim(i.content_text)=''
+    FROM items i LEFT JOIN item_outputs o ON o.item_id=i.id AND o.current AND btrim(${body})=''
       AND o.kind NOT IN ('file_snapshot_text','file_snapshot_index','perception_result','image_product')
     WHERE i.id=ANY($1) AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.canonical_item_id IS NULL
       AND ${visibleCaptureSql(db)} ORDER BY i.id,o.created_at DESC,o.id`,[ids]);

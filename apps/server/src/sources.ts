@@ -1,3 +1,5 @@
+import {sourceItemToIngestEnvelope} from './ingest-adapters.js';
+import {regroupIngestSiblings} from './ingest-pipeline.js';
 import {materialAnchors} from './evidence-dependencies.js';
 import {onSourceConnectionChangedForCards,onSourceConnectionDeletedForCards} from './assistant-card-storage.js';
 import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
@@ -231,6 +233,17 @@ export class SourceStore {
             VALUES($1,$2,'source_version',$3,$4,$5,$6,$6)`,[identities[index],sourceId,item.externalId,id,{revision:item.revision,hash},item.observedAt]);
           if(!ack.duplicate)await this.memoryInputs?.receive({sourceId,inputKey:id,captureId:id},!item.deleted);
           if(!head||Date.parse(item.observedAt)>=head.at.getTime()){
+            // Provider identity and iCalendar UID belong to the accepted
+            // source item. Keep capture_source for capture filters and use
+            // the same semantic key and arbitration as canonical envelopes.
+            const calendar=item.kind==='calendar'?sourceItemToIngestEnvelope(source,item,id):undefined;
+            const priorKey=calendar&&head?(await tx.get<{key:string|null}>(
+              'SELECT semantic_fingerprint AS key FROM items WHERE id=$1',[head.id]))?.key:null;
+            const key=!item.deleted&&calendar?.semanticFingerprint||null;
+            if(calendar){
+              await lockEvidence(tx,[priorKey,key].filter((value):value is string=>!!value));
+              await tx.run('UPDATE items SET source_kind=$2,semantic_fingerprint=$3 WHERE id=$1',[id,calendar.sourceKind,key]);
+            }
             if(head&&item.deleted){
               // Pin every prior version and its formal anchors before the
               // tombstone withdraws current evidence from the organizer.
@@ -244,6 +257,11 @@ export class SourceStore {
               VALUES($1,$2,'source_head',$3,$4,$5,$6,$6) ON CONFLICT(id) DO UPDATE SET
               content_text=excluded.content_text,current=excluded.current,updated_at=excluded.updated_at`,
               [headId,sourceId,item.externalId,id,!item.deleted,item.observedAt]);
+            if(key||priorKey){
+              const {promotedSiblingIds}=await regroupIngestSiblings(this.store.db,tx,id,new Date().toISOString(),
+                null,key,priorKey?{asset_hash:null,semantic_fingerprint:priorKey}:undefined);
+              await writeChanges(tx,promotedSiblingIds,'supersede');
+            }
             if(head){
               await this.store.invalidateMemoryEvidence(head.id);
               await revokeMemoryEvidence(this.store.db,await removeArtifacts(tx,[],[head.id]),false);

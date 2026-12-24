@@ -334,6 +334,43 @@ function rankSiblings(candidates: SiblingCandidate[]): SiblingCandidate[] {
   });
 }
 
+// The capture and canonical envelope writers share one winner selection,
+// including withdrawal of derived content when a previously visible peer loses.
+export async function regroupIngestSiblings(db:PgDatabase,tx:PgTransaction,itemId:string,ts:string,
+  assetHash:string|null,semanticFp:string|null,existing?:{asset_hash:string|null;semantic_fingerprint:string|null}){
+  let canonicalItemId:string|null=null;
+  const promotedSiblingIds:string[]=[];
+  const regroup=async(hash:string|null,semantic:string|null)=>{
+    if(!hash&&!semantic)return;
+    const rows=await tx.all<Omit<SiblingCandidate,'observed_at'>&{observed_at:Date}>(`
+      SELECT id,source_id,source_kind,observed_at,canonical_item_id FROM items
+      WHERE (asset_hash=$1 OR semantic_fingerprint=$2) AND deleted_at IS NULL AND NOT privacy_excluded
+        AND (metadata_json ? 'ingestFingerprint' OR (capture_source='calendar' AND semantic_fingerprint=$2
+          AND EXISTS (SELECT FROM connector_sync_state h WHERE h.kind='source_head' AND h.current
+            AND h.item_id=items.source_id AND h.revision=items.external_id AND h.content_text=items.id)))
+      ORDER BY id FOR UPDATE`,[hash,semantic]);
+    const ranked=rankSiblings(rows.map(row=>({...row,observed_at:row.observed_at.toISOString()})));
+    const multiple=new Set(rows.map(row=>row.source_id)).size>1;
+    for(const row of ranked){
+      const winner=multiple&&row!==ranked[0]?ranked[0]!.id:null;
+      if(row.id===itemId)canonicalItemId=winner;
+      if(row.canonical_item_id===winner)continue;
+      await tx.run('UPDATE items SET canonical_item_id=$2,updated_at=$3 WHERE id=$1',[row.id,winner,ts]);
+      if(row.id!==itemId){
+        if(!promotedSiblingIds.includes(row.id))promotedSiblingIds.push(row.id);
+        if(winner){
+          const stale=await removeArtifacts(tx,[],[row.id]);
+          await revokeMemoryEvidence(db,[row.id,...stale],false);
+        }
+      }
+    }
+  };
+  if(existing&&(existing.asset_hash!==assetHash||existing.semantic_fingerprint!==semanticFp))
+    await regroup(existing.asset_hash,existing.semantic_fingerprint);
+  await regroup(assetHash,semanticFp);
+  return {canonicalItemId,promotedSiblingIds};
+}
+
 export class IngestPipeline {
   private readonly now: () => string;
   constructor(private readonly db: PgDatabase, private readonly options: IngestPipelineOptions = {}) {
@@ -527,33 +564,7 @@ export class IngestPipeline {
         {language:transcript.language,turns:transcript.turns,preProvided:true},ts]);
     }
     await this.rebuildItemContentText(tx,itemId,bodyText);
-    let canonicalItemId:string|null=null;
-    const promotedSiblingIds:string[]=[];
-    const regroup=async(hash:string|null,semantic:string|null)=>{
-      if(!hash&&!semantic)return;
-      const rows=await tx.all<Omit<SiblingCandidate,'observed_at'>&{observed_at:Date}>(`
-        SELECT id,source_id,source_kind,observed_at,canonical_item_id FROM items
-        WHERE (asset_hash=$1 OR semantic_fingerprint=$2) AND deleted_at IS NULL AND NOT privacy_excluded
-          AND metadata_json ? 'ingestFingerprint' ORDER BY id FOR UPDATE`,[hash,semantic]);
-      const ranked=rankSiblings(rows.map(row=>({...row,observed_at:row.observed_at.toISOString()})));
-      const multiple=new Set(rows.map(row=>row.source_id)).size>1;
-      for(const row of ranked){
-        const winner=multiple&&row!==ranked[0]?ranked[0]!.id:null;
-        if(row.id===itemId)canonicalItemId=winner;
-        if(row.canonical_item_id===winner)continue;
-        await tx.run('UPDATE items SET canonical_item_id=$2,updated_at=$3 WHERE id=$1',[row.id,winner,ts]);
-        if(row.id!==itemId){
-          if(!promotedSiblingIds.includes(row.id))promotedSiblingIds.push(row.id);
-          if(winner){
-            const stale=await removeArtifacts(tx,[],[row.id]);
-            await revokeMemoryEvidence(this.db,[row.id,...stale],false);
-          }
-        }
-      }
-    };
-    if(existing&&(existing.asset_hash!==assetHash||existing.semantic_fingerprint!==semanticFp))
-      await regroup(existing.asset_hash,existing.semantic_fingerprint);
-    await regroup(assetHash,semanticFp);
+    const {canonicalItemId,promotedSiblingIds}=await regroupIngestSiblings(this.db,tx,itemId,ts,assetHash,semanticFp,existing);
     await writeChanges(tx,[itemId],envelope.deleted?'delete':'upsert');
     await writeChanges(tx,promotedSiblingIds,'supersede');
     const shadowed = canonicalItemId !== null;

@@ -1,3 +1,4 @@
+import {listShadowedCaptureIds} from '../cross-source-dedup.js';
 import type {PgDatabase} from '../pg-database.js';
 import {StoreError} from '../store-error.js';
 import {PgParams} from '../pg-evidence.js';
@@ -194,9 +195,12 @@ class PgContextReader implements MoteContextPort {
         coalesce(i.payload_json->>'ocrText','') AS "ocrText",i.summary,coalesce(i.payload_json->>'mood','') mood`:
         `'' AS "appName",'' AS "windowTitle",'' AS "ocrText",NULL AS summary,'' AS mood`}
       FROM items i WHERE ${args.sampleAcrossRange?sample:selection} ORDER BY i.context_at,i.id LIMIT ${count}`,p.values);
-    const empty=text?rows.filter(row=>!row.ocrText.trim()).map(row=>row.id):[];
+    const files=rows.filter(row=>row.source==='file').map(row=>row.id);
+    const shadowed=files.length?await listShadowedCaptureIds({db:this.db},files):new Set<string>();
+    const visible=rows.filter(row=>!shadowed.has(row.id));
+    const empty=text?visible.filter(row=>!row.ocrText.trim()).map(row=>row.id):[];
     const extra=empty.length?await hydrateDerivedCaptureText(this.db,empty):new Map<string,string>();
-    return rows.map(({at,basis,...row})=>({...row,timestamp:at.toISOString(),eventTimeBasis:normalizeBasis(basis,'observed'),
+    return visible.map(({at,basis,...row})=>({...row,timestamp:at.toISOString(),eventTimeBasis:normalizeBasis(basis,'observed'),
       ocrText:extra.get(row.id)??row.ocrText}));
   }
   queryConversationTurns(args:Parameters<MoteContextPort['queryConversationTurns']>[0]){

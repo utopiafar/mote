@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
@@ -5,6 +6,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EvidenceStore as Store, sha256 } from '../src/evidence-store.js';
+import { MaterialStore } from '../src/materials.js';
+import { SourcePipelineRuntime } from '../src/source-pipelines.js';
 import { SourceStore } from '../src/sources.js';
 import { FileStore, type FileRevision } from '../src/files.js';
 import { IngressService } from '../src/ingress.js';
@@ -17,15 +20,16 @@ import { testScope } from './fixtures/plugin-scope.js';
 
 function makeDir(t: test.TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), 'mote-ingest-conv-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
 test('T3-3-01 IngressService converges capture, note, sourceItem (coding + calendar + cloud recording), and file commits into v2 items', async t => {
   const dir = makeDir(t);
-  const store = new Store(dir);
-  t.after(() => store.close());
-  const sources = new SourceStore(store);
+  const store = await openTestStore(dir);
+  const runtime = new SourcePipelineRuntime(store, new MaterialStore(store), [], testScope(t));
+  t.after(async () => { await runtime.close(); await store.close(); rmSync(dir, { recursive: true, force: true }); });
+  await runtime.ready;
+  const sources = new SourceStore(store, runtime);
   const files = new FileStore(store, sources);
   const ingress = new IngressService(store, sources, files);
   const reader = new ContextReadService(store.db);
@@ -33,10 +37,10 @@ test('T3-3-01 IngressService converges capture, note, sourceItem (coding + calen
   for (const kind of ['google-calendar', 'lark', 'feishu-recordings']) {
     try { sources.capabilities.register(kind, { lifecycle: 'continuous', discovery: 'explicit-selection', listening: 'polling', readOriginal: 'none', synchronization: 'push-only', externalWrite: false }); } catch { /* already registered */ }
   }
-  sources.register({ id: 'src-coding', name: 'Coding', kind: 'coding-agent', deviceId: 'mac-1', platform: 'macos', retention: 'snapshot' });
-  sources.register({ id: 'src-gcal', name: 'GCal', kind: 'google-calendar', deviceId: 'central', platform: 'import', retention: 'snapshot' });
-  sources.register({ id: 'src-lark', name: 'Lark', kind: 'lark', deviceId: 'central', platform: 'import', retention: 'snapshot' });
-  sources.register({ id: 'src-feishu-rec', name: 'Feishu Rec', kind: 'feishu-recordings', deviceId: 'central', platform: 'import', retention: 'snapshot' });
+  await sources.register({ id: 'src-coding', name: 'Coding', kind: 'coding-agent', deviceId: 'mac-1', platform: 'macos', retention: 'snapshot' });
+  await sources.register({ id: 'src-gcal', name: 'GCal', kind: 'google-calendar', deviceId: 'central', platform: 'import', retention: 'snapshot' });
+  await sources.register({ id: 'src-lark', name: 'Lark', kind: 'lark', deviceId: 'central', platform: 'import', retention: 'snapshot' });
+  await sources.register({ id: 'src-feishu-rec', name: 'Feishu Rec', kind: 'feishu-recordings', deviceId: 'central', platform: 'import', retention: 'snapshot' });
 
   // 1. Live capture & note
   const noteId = randomUUID();
@@ -53,7 +57,7 @@ test('T3-3-01 IngressService converges capture, note, sourceItem (coding + calen
     durationMs: 0,
     ocrText: 'Remember to buy espresso beans',
   });
-  assert.match(reader.getById(noteId)!.contentText, /espresso beans/);
+  assert.match((await reader.getById(noteId))!.contentText, /espresso beans/);
 
   // 2. Coding incremental conversation folds into one item per session
   const baseCoding = {
@@ -85,13 +89,13 @@ test('T3-3-01 IngressService converges capture, note, sourceItem (coding + calen
     text: 'Adapter implemented and tested.',
     document: { contentRole: 'transcript', recordedAt: '2026-10-10T10:02:00.000Z', coding: { ...baseCoding, eventId: 'e2', role: 'assistant', attribution: 'agent', channel: 'final', order: { entry: 2, event: 0 } } },
   });
-  const codingItems = reader.query({ modalities: ['conversation'], sourceIds: ['src-coding'] });
+  const codingItems = await reader.query({ modalities: ['conversation'], sourceIds: ['src-coding'] });
   assert.equal(codingItems.length, 1);
   assert.match(codingItems[0]!.contentText, /Ship the unified ingest adapter/);
   assert.match(codingItems[0]!.contentText, /Adapter implemented and tested/);
 
   // 3. Calendar event with identical iCalUID collapses across Google Calendar and Lark
-  await ingress.sourceItem('src-gcal', {
+  const firstCalendar = await ingress.sourceItem('src-gcal', {
     externalId: 'gcal-1',
     revision: '1',
     observedAt: '2026-10-10T09:00:00.000Z',
@@ -102,7 +106,7 @@ test('T3-3-01 IngressService converges capture, note, sourceItem (coding + calen
     calendar: { start: '2026-10-11T09:00:00.000Z', end: '2026-10-11T10:00:00.000Z', allDay: false, status: 'confirmed' },
     providerMeta: { iCalUID: 'uid-sync-42' },
   });
-  await ingress.sourceItem('src-lark', {
+  const secondCalendar = await ingress.sourceItem('src-lark', {
     externalId: 'lark-1',
     revision: '1',
     observedAt: '2026-10-10T09:01:00.000Z',
@@ -113,7 +117,18 @@ test('T3-3-01 IngressService converges capture, note, sourceItem (coding + calen
     calendar: { start: '2026-10-11T09:00:00.000Z', end: '2026-10-11T10:00:00.000Z', allDay: false, status: 'confirmed' },
     providerMeta: { iCalUID: 'uid-sync-42' },
   });
-  assert.equal(reader.query({ modalities: ['event'], sourceKinds: ['google-calendar', 'lark'] }).length, 1);
+  const calendarQuery = { modalities: ['event'], sourceKinds: ['google-calendar', 'lark'] } as const;
+  assert.deepEqual((await reader.query(calendarQuery)).map(item => item.id), [firstCalendar.id]);
+  const copies = await reader.query({ ...calendarQuery, includeShadowed: true });
+  assert.equal(copies.length, 2);
+  assert.equal(copies.find(item => item.id === secondCalendar.id)?.canonicalItemId, firstCalendar.id);
+  // A tombstone must free the live peer, never a previous source revision.
+  await ingress.sourceItem('src-gcal', {
+    externalId: 'gcal-1', revision: '2', observedAt: '2026-10-10T09:02:00.000Z',
+    kind: 'calendar', layer: 'snapshot', text: '', deleted: true,
+    calendar: { start: '2026-10-11T09:00:00.000Z', end: '2026-10-11T10:00:00.000Z', allDay: false, status: 'cancelled' },
+  });
+  assert.deepEqual((await reader.query(calendarQuery)).map(item => item.id), [secondCalendar.id]);
 
   // 4. Cloud recording with pre-provided transcript stored as blob + transcript output
   const recAck = await ingress.sourceItem('src-feishu-rec', {
@@ -125,19 +140,20 @@ test('T3-3-01 IngressService converges capture, note, sourceItem (coding + calen
     layer: 'snapshot',
     text: 'We approved the Q4 roadmap today.',
   });
-  assert.match(reader.getById(recAck.id)!.contentText, /Q4 roadmap/);
+  assert.match((await reader.getById(recAck.id))!.contentText, /Q4 roadmap/);
 });
 
 test('T3-3-02 FactStreamReader & MoteContextPort hydrate derived PDF/transcript text and collapse shadowed duplicates; FileProcessing skips shadowed duplicate ASR', async t => {
   const dir = makeDir(t);
-  const store = new Store(dir);
-  t.after(() => store.close());
+  const store = await openTestStore(dir);
+  let processing: FileProcessing | undefined;
+  t.after(async () => { await processing?.close(); await store.close(); rmSync(dir, { recursive: true, force: true }); });
   const sources = new SourceStore(store);
   const files = new FileStore(store, sources);
   const ingress = new IngressService(store, sources, files);
 
-  sources.register({ id: 'src-android', name: 'Phone', kind: 'local-files', deviceId: 'phone-1', platform: 'android', retention: 'archive' });
-  sources.register({ id: 'src-zip', name: 'ZIP Upload', kind: 'upload', deviceId: 'web-1', platform: 'import', retention: 'archive' });
+  await sources.register({ id: 'src-android', name: 'Phone', kind: 'local-files', deviceId: 'phone-1', platform: 'android', retention: 'archive' });
+  await sources.register({ id: 'src-zip', name: 'ZIP Upload', kind: 'upload', deviceId: 'web-1', platform: 'import', retention: 'archive' });
 
   const audioBytes = Buffer.from('identical-call-recording-payload-bytes');
   const uploadFile = async (sourceId: string, name: string) => {
@@ -149,8 +165,8 @@ test('T3-3-02 FactStreamReader & MoteContextPort hydrate derived PDF/transcript 
       sizeBytes: audioBytes.length,
       sha256: sha256(audioBytes),
     };
-    const begin = files.begin(manifest, () => {});
-    files.part(begin.uploadId, 0, audioBytes, () => {});
+    const begin = await files.begin(manifest, () => {});
+    await files.part(begin.uploadId, 0, audioBytes, () => {});
     return ingress.fileCommit(begin.uploadId, () => {});
   };
 
@@ -159,32 +175,31 @@ test('T3-3-02 FactStreamReader & MoteContextPort hydrate derived PDF/transcript 
 
   // FileProcessing skips the shadowed ZIP copy so ASR never runs twice
   let asrCalls = 0;
-  const processing = new FileProcessing(
+  processing = new FileProcessing(
     testScope(t),
     files,
     { transcribe: async () => { asrCalls++; return { durationMs: 1000, segments: [{ startMs: 0, endMs: 1000, text: 'Paid $42.00 for lunch receipt' }] }; } },
     undefined,
     {},
   );
-  t.after(() => processing.close());
   await processing.runtime.ready;
-  store.db.prepare("UPDATE file_jobs SET auto_eligible=1,state='waiting',available_at=0 WHERE capture_id IN (?,?)").run(primaryAck.id, shadowAck.id);
-  processing.prepare();
-  const shadowJob = store.db.prepare('SELECT state,error FROM file_jobs WHERE capture_id=?').get(shadowAck.id) as { state: string; error: string };
+  await store.db.run("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=metadata_json||jsonb_build_object('auto_eligible',1,'available_at',0) WHERE kind='file_job' AND item_id IN ($1,$2)", [primaryAck.id, shadowAck.id]);
+  await processing.prepare();
+  const shadowJob = await store.db.get("SELECT revision AS state,metadata_json->>'error' AS error FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1", [shadowAck.id]) as { state: string; error: string };
   assert.equal(shadowJob.state, 'superseded');
   assert.equal(shadowJob.error, 'shadowed_duplicate');
 
-  // Simulate derived transcript/document_text stored in file_artifacts (inline captures.json ocrText remains '')
-  store.db.prepare("INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,'id','transcript',?,'1',?,1)".replace("'id'", '?'))
-    .run(randomUUID(), primaryAck.id, '2026-10-10T10:05:00.000Z', JSON.stringify({ text: 'Paid $42.00 at Starbucks receipt' }));
+  // Hydrate from the current transcript output with no inline OCR body.
+  await store.db.run(`INSERT INTO item_outputs(id,item_id,kind,revision,created_at,content_text,metadata_json,current)
+    VALUES($1,$2,'file_artifact','transcript',$3,'1',$4,true)`, [randomUUID(), primaryAck.id, '2026-10-10T10:05:00.000Z', { text: 'Paid $42.00 at Starbucks receipt' }]);
 
   const facts = new FactStreamReader(store);
-  const rows = facts.query({ sources: ['file'] });
+  const rows = await facts.query({ sources: ['file'] });
   assert.equal(rows.length, 1, 'shadowed duplicate must be collapsed in FactStreamReader');
   assert.equal(rows[0]!.id, primaryAck.id);
   assert.match(rows[0]!.text, /Starbucks receipt/, 'empty ocrText must be hydrated from derived artifact');
 
-  const day = facts.queryDay({ date: '2026-10-10', timeZone: 'UTC', sources: ['file'] });
+  const day = await facts.queryDay({ date: '2026-10-10', timeZone: 'UTC', sources: ['file'] });
   const dayAll = [...day.dated, ...day.undated];
   assert.equal(dayAll.length, 1);
   assert.match(dayAll[0]!.text, /Starbucks receipt/);
@@ -197,11 +212,11 @@ test('T3-3-02 FactStreamReader & MoteContextPort hydrate derived PDF/transcript 
   assert.equal(asrCalls, 0);
 });
 
-test('all 6 audio ingest paths unify into blob modality with dedup and pre-provided transcript skip', t => {
+test('all 6 audio ingest paths unify into blob modality with dedup and pre-provided transcript skip', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-audio-6paths-'));
-  const store = new Store(dir);
-  t.after(() => {
-    store.close();
+  const store = await openTestStore(dir);
+  t.after(async () => {
+    await store.close();
     rmSync(dir, { recursive: true, force: true });
   });
   const pipeline = new IngestPipeline(store.db);
@@ -209,7 +224,7 @@ test('all 6 audio ingest paths unify into blob modality with dedup and pre-provi
   const baseAt = '2026-10-12T08:00:00.000Z';
 
   // 1. Android call recording folder sync (local-files, precedence 0)
-  const androidSync = pipeline.ingest({
+  const androidSync = await pipeline.ingest({
     modality: 'blob',
     sourceId: 'android-call-sync',
     sourceKind: 'local-files',
@@ -227,7 +242,7 @@ test('all 6 audio ingest paths unify into blob modality with dedup and pre-provi
   assert.equal(androidSync.needsAsr, true);
 
   // 2. ZIP upload of exact same audio (upload, precedence 2) -> shadowed, skips ASR
-  const zipUpload = pipeline.ingest({
+  const zipUpload = await pipeline.ingest({
     modality: 'blob',
     sourceId: 'zip-import-1',
     sourceKind: 'upload',
@@ -246,7 +261,7 @@ test('all 6 audio ingest paths unify into blob modality with dedup and pre-provi
   assert.equal(zipUpload.needsAsr, false);
 
   // 3. Cloud recording (Feishu/DingTalk) with pre-provided transcript -> blob + skips ASR
-  const cloudRec = pipeline.ingest({
+  const cloudRec = await pipeline.ingest({
     modality: 'blob',
     sourceId: 'feishu-recordings',
     sourceKind: 'feishu-recordings',
@@ -274,7 +289,7 @@ test('all 6 audio ingest paths unify into blob modality with dedup and pre-provi
     ['android-rec', 'android', 'd'],
     ['ios-rec', 'ios', 'e'],
   ] as const) {
-    const res = pipeline.ingest({
+    const res = await pipeline.ingest({
       modality: 'blob',
       sourceId,
       sourceKind: 'local-recording',
@@ -292,7 +307,7 @@ test('all 6 audio ingest paths unify into blob modality with dedup and pre-provi
   }
 
   const reader = new ContextReadService(store.db);
-  const all = reader.query({ modalities: ['blob'], limit: 20 });
+  const all = await reader.query({ modalities: ['blob'], limit: 20 });
   assert.equal(all.length, 5, '5 distinct canonical audio blobs (ZIP duplicate collapsed)');
   const cloudItem = all.find(i => i.id === cloudRec.id)!;
   assert.match(cloudItem.contentText, /Ship the unified ingest pipeline/);
