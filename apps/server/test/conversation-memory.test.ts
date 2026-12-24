@@ -32,8 +32,8 @@ async function setup(t:TestContext,query:(input:QueryInput)=>Promise<QueryResult
     assert.ok(response.statusCode<300,response.body);
     return response.json();
   };
-  const authorize=(action:'on'|'off'|'exclude',excludedSourceIds?:string[])=>api('POST','/api/model-authorization/commands',{
-    action,operationId:randomUUID(),revision:node.modelAuthorization.view().revision,...(excludedSourceIds?{excludedSourceIds}:{}),
+  const authorize=async (action:'on'|'off'|'exclude',excludedSourceIds?:string[])=>api('POST','/api/model-authorization/commands',{
+    action,operationId:randomUUID(),revision:(await node.modelAuthorization.view()).revision,...(excludedSourceIds?{excludedSourceIds}:{}),
   });
   const send=(conversationId:string,question:string,scope:Record<string,unknown>={kind:'all'},clientRequestId=randomUUID())=>
     api('POST','/api/conversations/messages',{conversationId,clientRequestId,question,scope});
@@ -65,7 +65,7 @@ test('the main chat selects a single-pass Memory, keeps answering during extract
     const response={citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};
     if(input.responseMode==='memory-extraction'){
       if(input.traceContext?.phase==='review')memoryReviewCalls++;else memoryExtractCalls++;
-      const id=input.evidenceIds![0],original=fixture.node.store.evidence([id])[0];
+      const id=input.evidenceIds![0],original=(await fixture.node.store.evidence([id]))[0];
       assert.equal(input.selectChatMemory,undefined);
       assert.equal(original.provenance?.sourceId,moteConversationSourceId);
       assert.equal(original.ocrText,statement);
@@ -82,8 +82,8 @@ test('the main chat selects a single-pass Memory, keeps answering during extract
     }
     assert.equal(input.selectChatMemory,true);
     if(input.question===statement){
-      assert.equal(fixture.node.memoryPipeline.list().length,0);
-      assert.deepEqual(fixture.node.store.evidence([firstId!]),[]);
+      assert.equal((await fixture.node.memoryPipeline.list()).length,0);
+      assert.deepEqual(await fixture.node.store.evidence([firstId!]),[]);
       return {...response,answer:'Generated acknowledgement.',rememberCurrentMessage:true};
     }
     if(input.question===unrelated)return {...response,answer:'Two.'};
@@ -92,7 +92,7 @@ test('the main chat selects a single-pass Memory, keeps answering during extract
     assert.deepEqual(input.conversation?.historyContext?.turns??[],[]);
     assert.equal(input.conversation?.workingMemory,undefined);
     assert.ok(input.openingMemories?.some(memory=>memory.contextPriority==='standing'&&memory.statement.includes('Generated Ember')));
-    const original=fixture.node.store.evidence([firstId!])[0];
+    const original=(await fixture.node.store.evidence([firstId!]))[0];
     return {...response,answer:'Generated Ember ['+firstId+']',citations:[
       {id:original.id,capturedAt:original.capturedAt,appName:original.appName,excerpt:original.ocrText},
     ]};
@@ -109,8 +109,8 @@ test('the main chat selects a single-pass Memory, keeps answering during extract
     const ordinary=await fixture.send(main,unrelated);
     assert.equal((await fixture.finish(main,ordinary.id)).result.answer,'Two.');
     assert.equal((await fixture.api('GET','/api/memories?status=published')).items.length,0);
-    assert.deepEqual(fixture.node.store.evidence([ordinary.id]),[]);
-    assert.equal(fixture.node.memoryPipeline.list().length,1);
+    assert.deepEqual(await fixture.node.store.evidence([ordinary.id]),[]);
+    assert.equal((await fixture.node.memoryPipeline.list()).length,1);
   }finally{releaseExtract();}
   let memory;
   const deadline=Date.now()+15_000;
@@ -119,7 +119,7 @@ test('the main chat selects a single-pass Memory, keeps answering during extract
     if(!memory)await delay(20);
   }
   assert.ok(memory,'background Memory was published');
-  fixture.node.working.reset(main);
+  await fixture.node.working.reset(main);
   const question=await fixture.send(main,recall);
   const answer=await fixture.finish(main,question.id);
   assert.equal(answer.result.citations[0].id,firstId);
@@ -136,9 +136,9 @@ test('the main chat selects a single-pass Memory, keeps answering during extract
   assert.equal((await fixture.api('GET','/api/conversations/'+main+'/references/'+firstId)).available,true);
   const duplicate=await fixture.send(main,statement,{kind:'all'},clientRequestId);
   assert.equal(duplicate.id,firstId);
-  assert.equal(fixture.node.memoryPipeline.list().filter(job=>job.originKey?.endsWith(firstId!)).length,1);
-  assert.equal(new Conversations(fixture.node.store).delete(main).deleted,1);
-  assert.deepEqual(fixture.node.store.evidence([firstId]),[]);
+  assert.equal((await fixture.node.memoryPipeline.list()).filter(job=>job.originKey?.endsWith(firstId!)).length,1);
+  assert.equal((await new Conversations(fixture.node.store).delete(main)).deleted,1);
+  assert.deepEqual(await fixture.node.store.evidence([firstId]),[]);
   assert.equal((await fixture.api('GET','/api/memories?level=detail&status=published')).items.length,0);
 });
 
@@ -161,6 +161,6 @@ test('ordinary chats respect the background switch, source exclusion and selecte
   const scoped=await fixture.send(main,statement,{kind:'selection',sourceIds:[]});
   await fixture.finish(main,scoped.id);
   assert.equal(memoryCalls,0);
-  assert.equal(fixture.node.memoryPipeline.list().length,0);
-  assert.deepEqual(fixture.node.store.evidence([disabled.id,excluded.id,scoped.id]),[]);
+  assert.equal((await fixture.node.memoryPipeline.list()).length,0);
+  assert.deepEqual(await fixture.node.store.evidence([disabled.id,excluded.id,scoped.id]),[]);
 });

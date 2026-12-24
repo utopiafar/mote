@@ -585,7 +585,7 @@ test('background indexing records timings, queue state and only a fixed failure 
   await authorizeFixtureModels(node);
   let calls=0;t.mock.method(globalThis,'fetch',async()=>{calls++;throw new Error(marker);});
   const id=randomUUID();await store.ingest({id,deviceId:'fixture',deviceName:'fixture',platform:'import',capturedAt:'2020-01-01T00:00:00Z',source:'note',ocrText:marker,durationMs:0});await indexer.tick();
-  assert.equal(calls,1);assert.equal(store.indexCounts().failed,1);const stored=store.db.prepare('SELECT index_error FROM items WHERE id=?').get(id) as {index_error:string};assert.equal(stored.index_error,'embedding_transport');
+  assert.equal(calls,1);assert.equal((await store.indexCounts()).failed,1);const stored=await store.db.get('SELECT index_error FROM items WHERE id=$1', [id]) as {index_error:string};assert.equal(stored.index_error,'embedding_transport');
   const failed=diagnostics.events().items.find(e=>e.event==='index.failed');assert.ok(failed);assert.equal(failed.operation,'embedding');assert.equal(typeof failed.durationMs,'number');assert.match(failed.requestId!,/^[a-f0-9-]{36}$/);assert.ok(diagnostics.events().items.some(e=>e.event==='queue.snapshot'&&e.failed===1&&e.requestId===failed.requestId));assert.ok(!JSON.stringify(diagnostics.events()).includes(marker));
 });
 
