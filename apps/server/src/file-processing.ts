@@ -826,8 +826,23 @@ export class FileProcessing {
     return {queued:preview.items.length};
   }
   private async project(step:ExecutionStep,phase:'pipeline'|'summary'){
-    const id=String(step.input.captureId);if(!await this.validStep(step,phase)){this.programRuns.delete(step.id);return;}
-    const state=step.state,db=this.files.store.db;
+    const id=String(step.input.captureId),state=step.state,db=this.files.store.db;
+    if(!await this.validStep(step,phase)){
+      this.programRuns.delete(step.id);
+      // A replacement original deliberately invalidates the worker's read
+      // grant. Publish only the terminal state of the displaced execution,
+      // never its result or a status for a newer generation.
+      if(phase==='pipeline'&&state==='superseded'&&step.error==='input_changed'){
+        const changed=await db.run(`UPDATE pipeline_work_queue w SET revision='superseded',
+          content_text='superseded',metadata_json=w.metadata_json||'{"error":"input_changed"}'::jsonb,updated_at=now()
+          FROM files f JOIN file_control_state h ON h.kind='file_head' AND h.revision=f.source_id AND h.content_text=f.external_id
+          WHERE w.id=$1 AND w.kind='file_job' AND w.item_id=f.id AND w.revision IN ('waiting','running')
+            AND h.current AND h.item_id<>f.id AND EXISTS(SELECT FROM jobs WHERE id=$2 AND active AND state='superseded')`,
+          [fileJobId(id),step.id]);
+        if(changed.changes)await recordUpsertChange(db,id);
+      }
+      return;
+    }
     {
       if(state==='running'){if(!this.programRuns.has(step.id))this.programRuns.set(step.id,performance.now());}
       else if(this.programRuns.has(step.id)){
