@@ -191,6 +191,20 @@ export class EvidenceStore {
     try{
       privateDirectory(directory);
       await installPgEpoch8Schema(db,{hasPgVector:runtime.hasPgVector});
+      // Reopening interrupted installations must preserve the same observation
+      // groups as ingest. Lock only the missing keys, in bounded pages.
+      for(;;){
+        const repaired=await db.transaction(async tx=>{
+          const rows=await tx.all<{id:string;payload_json:CaptureInput}>(`SELECT id,payload_json FROM items
+            WHERE fingerprint IS NOT NULL AND observation_key IS NULL AND deleted_at IS NULL AND payload_json->>'id'=id
+            ORDER BY id LIMIT 256 FOR UPDATE`);
+          if(!rows.length)return 0;
+          return (await tx.run(`UPDATE items i SET observation_key=v.key
+            FROM unnest($1::text[],$2::text[]) AS v(id,key) WHERE i.id=v.id`,
+            [rows.map(r=>r.id),rows.map(r=>observationKey(r.payload_json))])).changes;
+        });
+        if(repaired<256)break;
+      }
       // Recover stale export receipts after an interrupted Material removal.
       // The host must never remove the owner's external Markdown files.
       await db.run(`DELETE FROM outbound_exports e WHERE e.kind='outbound_export_item'
@@ -878,9 +892,10 @@ export class EvidenceStore {
     const {after,before,...rest}=range;
     if(!after||!before)throw new StoreError('Timeline requires a bounded range');
     const {where}=this.captureScope(rest,p),lo=p.bind(after),hi=p.bind(before);
-    return {where:`${where} AND ((i.occurred_at>=${lo} AND i.occurred_at<${hi}) OR EXISTS(
+    return {where:`${where} AND ((i.occurred_at>=${lo} AND i.occurred_at<${hi}) OR
+      (i.payload_json ? 'stateSeries' AND EXISTS(
       SELECT FROM jsonb_array_elements(i.payload_json#>'{stateSeries,samples}') o
-      WHERE (o->>'at')::timestamptz>=${lo} AND (o->>'at')::timestamptz<${hi}))`,values:p.values};
+      WHERE (o->>'at')::timestamptz>=${lo} AND (o->>'at')::timestamptz<${hi})))`,values:p.values};
   }
   async preview(record:CaptureRecord,blobBytes?:ReadonlyMap<string,number>):Promise<CapturePreview> {return {id:record.id,deviceId:record.deviceId,deviceName:record.deviceName,platform:record.platform,
       capturedAt:record.capturedAt,source:record.source,appId:record.appId,appName:record.appName,windowTitle:record.windowTitle.slice(0,300),

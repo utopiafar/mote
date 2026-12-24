@@ -302,7 +302,9 @@ export async function restorePortableMaterials(store:Store,portable:Portable|und
     AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.fingerprint IS NOT NULL AND i.canonical_item_id IS NULL
     AND ${sourceCaptureCurrentSql('i.id')}`,[[...restored]])).map(r=>r.id));
   const insertedHeads=new Set<string>();
-  const headMeta=(head:Record<string,string|number|null>)=>JSON.stringify({external_id:head.external_id,kind:head.kind,sequence:Number(head.sequence),device_id:head.device_id,first_at:head.first_at,last_at:head.last_at,min_visible_sequence:Number(head.min_visible_sequence)});
+  const headMeta=(head:Record<string,string|number|null>)=>JSON.stringify({external_id:head.external_id,kind:head.kind,sequence:Number(head.sequence),device_id:head.device_id,first_at:head.first_at,last_at:head.last_at,
+    first_epoch:head.first_at?Date.parse(String(head.first_at))/1000:null,last_epoch:head.last_at?Date.parse(String(head.last_at))/1000:null,
+    min_visible_sequence:Number(head.min_visible_sequence)});
   for(const head of portable.heads){const prior=await db.get("SELECT content_text AS source_id,metadata_json->>'external_id' AS external_id FROM material_state WHERE id=$1 AND kind='material_head'",[materialHeadId(String(head.id))]);if(prior&&(prior.source_id!==head.source_id||prior.external_id!==head.external_id))throw new StoreError('Material archive source identity conflict',409);if(!prior){insertedHeads.add(String(head.id));await db.run("INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'material_head',$3,$4,$5,$6,$7,$8)",[materialHeadId(String(head.id)),head.id,head.revision,head.source_id,headMeta(head),!Number(head.retired),head.created_at,head.updated_at]);}}
   for(const name of ['revisions','payloads','members','evidence','contexts','dependencies','blocks','blockVersions','codingSnapshots'] as Name[])await insertPortableSection(db,name,portable[name]);
   for(const head of portable.heads){

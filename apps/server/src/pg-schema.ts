@@ -109,6 +109,8 @@ function evidence(embedding: string) {
   CREATE INDEX IF NOT EXISTS items_context ON items (context_at DESC, id DESC) WHERE deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS items_context_end ON items (context_end) WHERE context_end IS NOT NULL;
   CREATE INDEX IF NOT EXISTS items_context_basis ON items (event_time_basis, context_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS items_missing_observation ON items (id)
+    WHERE fingerprint IS NOT NULL AND observation_key IS NULL AND deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS items_observation ON items (observation_key, occurred_at, id) WHERE observation_key IS NOT NULL;
   CREATE INDEX IF NOT EXISTS items_indexable ON items (indexable_capture_text, index_status, created_at, id)
     WHERE indexable_capture_text AND deleted_at IS NULL;
@@ -119,6 +121,8 @@ function evidence(embedding: string) {
   CREATE INDEX IF NOT EXISTS items_image_policy ON items USING gin (image_policy) WHERE image_policy IS NOT NULL;
   CREATE INDEX IF NOT EXISTS items_catalog ON items (catalog_parent, source_id) WHERE catalog_parent IS NOT NULL;
   CREATE INDEX IF NOT EXISTS items_followup ON items (historical_followup, context_at DESC) WHERE historical_followup IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS items_state_series ON items (id)
+    WHERE deleted_at IS NULL AND payload_json ? 'stateSeries';
   CREATE INDEX IF NOT EXISTS items_occurred ON items (occurred_at DESC, id DESC) WHERE deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS items_kind_time ON items (kind, occurred_at DESC, id DESC) WHERE deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS items_source_ext ON items (source_id, external_id, revision) WHERE source_id IS NOT NULL;
@@ -242,6 +246,22 @@ const scoped = `
     ((metadata_json->>'conversation_id'), (metadata_json->>'turn_id'), ((metadata_json->>'draft_revision')::bigint))
     WHERE kind = 'assistant_task_turn';
   CREATE INDEX IF NOT EXISTS material_search_text ON material_state USING gin(content_text gin_trgm_ops) WHERE kind='material_searchable' AND current;
+  -- Text to timestamptz depends on the session DateStyle. Keep the source
+  -- offsets in the manifest and index UTC instants on the read projection.
+  DO $$ BEGIN
+    IF to_regclass('material_catalog_source_order') IS NULL THEN
+      UPDATE material_state SET metadata_json=metadata_json||jsonb_build_object(
+        'first_epoch',extract(epoch from (metadata_json->>'first_at')::timestamptz),
+        'last_epoch',extract(epoch from (metadata_json->>'last_at')::timestamptz))
+      WHERE kind='material_head' AND NOT metadata_json ? 'last_epoch';
+    END IF;
+  END $$;
+  CREATE INDEX IF NOT EXISTS material_catalog_source_order ON material_state
+    (coalesce(to_timestamp((metadata_json->>'last_epoch')::float8),to_timestamp((metadata_json->>'first_epoch')::float8),updated_at) DESC,item_id DESC)
+    WHERE kind='material_head' AND current;
+  CREATE INDEX IF NOT EXISTS material_head_library_order ON material_state
+    (coalesce(to_timestamp((metadata_json->>'last_epoch')::float8),updated_at) DESC,item_id DESC)
+    WHERE kind='material_head' AND current;
   CREATE INDEX IF NOT EXISTS material_head_source ON material_state (content_text, updated_at DESC, item_id DESC) WHERE kind = 'material_head';
   CREATE UNIQUE INDEX IF NOT EXISTS material_rev_seq ON material_state (item_id, ((metadata_json->>'sequence')::bigint)) WHERE kind = 'material_revision';
   CREATE UNIQUE INDEX IF NOT EXISTS material_anchor ON material_state (content_text) WHERE kind = 'material_evidence';
@@ -726,6 +746,24 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {hasPgVecto
     const vector = options.hasPgVector ?? !!await tx.get("SELECT 1 FROM pg_extension WHERE extname = 'vector'");
     // Models may use different dimensions. Rank only within one model.
     const embedding = vector ? 'vector' : 'real[]';
+    // Rebuild a missing sort projection on a populated Epoch 8 installation
+    // before creating its indexes. Use the normal temporal contract for every row.
+    if (await tx.get(`SELECT 1 WHERE to_regclass('memories') IS NOT NULL AND NOT EXISTS (
+      SELECT FROM pg_attribute WHERE attrelid=to_regclass('memories') AND attname='sort_at' AND NOT attisdropped)`)) {
+      const {computeMemoryTemporalColumns} = await import('./memory-storage-schema.js');
+      await tx.exec('ALTER TABLE memories ADD COLUMN sort_at BIGINT');
+      let after: string | null = null;
+      for (;;) {
+        const rows: {id:string; created_at:Date; json:string}[] = await tx.all(
+          'SELECT id,created_at,json::text FROM memories WHERE ($1::text IS NULL OR id>$1) ORDER BY id LIMIT 256', [after]);
+        if (!rows.length) break;
+        await tx.run(`UPDATE memories m SET sort_at=v.sort_at
+          FROM unnest($1::text[],$2::bigint[]) AS v(id,sort_at) WHERE m.id=v.id`,
+          [rows.map(r=>r.id),rows.map(r=>computeMemoryTemporalColumns(r.created_at.toISOString(),r.json).sortAt)]);
+        after = rows[rows.length-1].id;
+      }
+      await tx.exec('ALTER TABLE memories ALTER COLUMN sort_at SET NOT NULL, ALTER COLUMN sort_at SET DEFAULT 0');
+    }
     for (const sql of [
       evidence(embedding), scoped, library, memory(embedding), lineage, conversations,
       execution, assistant, actionsAndPlugins, auxiliary(embedding),

@@ -223,11 +223,17 @@ export class MaterialStore {
   }
   private async stillReadable(material:MaterialRecord,allowRetired=false,pendingMetadata=false){
     return this.scopes.exit(async()=>{
-      const head=await this.head(material.id);
-      if(!head||!allowRetired&&(head.retired||material.sequence<head.min_visible_sequence))return false;
-      if(!await this.version(material.id,material.revision))return false;
-      if(!allowRetired&&!pendingMetadata&&head.revision===material.revision&&await this.needsRebuild(material.id,material.revision,material.sequence))return false;
-      return this.derivedAllowed(material);
+      // The page snapshot can reuse the full head and revision. Delivery
+      // still checks current visibility, existence and derivation in one
+      // fresh snapshot, including when a peer retires an already-read block.
+      const live=await this.store.db.get(`SELECT h.revision, r.metadata_json#>'{manifest,derivation}' AS derivation
+        FROM material_state h JOIN material_state r ON r.id=$2 AND r.kind='material_revision'
+        WHERE h.id=$1 AND h.kind='material_head'
+          AND ($3::boolean OR (h.current AND coalesce((h.metadata_json->>'min_visible_sequence')::int,1)<=$4))`,
+        [materialHeadId(material.id),materialRevisionId(material.id,material.revision),allowRetired,material.sequence]);
+      if(!live)return false;
+      if(!allowRetired&&!pendingMetadata&&live.revision===material.revision&&await this.needsRebuild(material.id,material.revision,material.sequence))return false;
+      return live.derivation==null||Boolean(await this.derivedRead?.(material,materialDerivationSchema.parse(live.derivation)));
     });
   }
   async assertMetadataDelivery(material:MaterialRecord){
@@ -1049,7 +1055,7 @@ export class MaterialStore {
         for(const [index,member] of draft.members.entries())await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('${MATERIAL_REV_OWNER}',$1,$2,$3,$4,$5,$6)`,[revOwner,member.kind,member.ref,`member:${member.id}`,JSON.stringify({material_id:id,revision,idx:index,id:member.id,kind:member.kind,ref:member.ref,source_revision:member.revision??null,locator:member.locator??null}),now]);
         await db.run("UPDATE material_state SET metadata_json=metadata_json || jsonb_build_object('text_length',$1::int,'asset_count',$2::int) WHERE id=$3 AND kind='material_revision'",[offset,assetCount,materialRevisionId(id,revision)]);
         await this.store.retireMaterialEvidenceRevisions((await this.evidenceIds(id)).filter(anchor=>!retained.has(anchor)));
-        await db.run("UPDATE material_state SET revision=$1,current=true,metadata_json=metadata_json || jsonb_build_object('sequence',$2::int,'kind',$3::text,'device_id',$4::text,'first_at',$5::text,'last_at',$6::text),updated_at=$7 WHERE id=$8 AND kind='material_head'",[revision,sequence,draft.kind,draft.origin.deviceId??null,draft.origin.firstAt??null,draft.origin.lastAt??null,now,materialHeadId(id)]);
+        await db.run("UPDATE material_state SET revision=$1,current=true,metadata_json=metadata_json || jsonb_build_object('sequence',$2::int,'kind',$3::text,'device_id',$4::text,'first_at',$5::text,'last_at',$6::text,'first_epoch',extract(epoch from $5::text::timestamptz),'last_epoch',extract(epoch from $6::text::timestamptz)),updated_at=$7 WHERE id=$8 AND kind='material_head'",[revision,sequence,draft.kind,draft.origin.deviceId??null,draft.origin.firstAt??null,draft.origin.lastAt??null,now,materialHeadId(id)]);
         if(!head||head.revision!==revision||head.retired!==0)await onMaterialHeadUpdated(db,id,draft.origin.sourceId,sequence,revision,0,head?.min_visible_sequence??0);
         if(coding)await this.replaceCodingRelations(id,draft.codingRelations,head?await this.codingRelations(id,head.revision):undefined);
         await this.setSearchable(id,searchable);
@@ -1135,7 +1141,7 @@ export class MaterialStore {
 
       for(const [index,member] of draft.members.entries())await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('${MATERIAL_REV_OWNER}',$1,$2,$3,$4,$5,$6)`,[revOwner,member.kind,member.ref,`member:${member.id}`,JSON.stringify({material_id:draft.id,revision,idx:index,id:member.id,kind:member.kind,ref:member.ref,source_revision:member.revision??null,locator:member.locator??null}),now]);
       await db.run("UPDATE material_state SET metadata_json=metadata_json || jsonb_build_object('text_length',$1::int) WHERE id=$2 AND kind='material_revision'",[offset,materialRevisionId(draft.id,revision)]);
-      await db.run("UPDATE material_state SET revision=$1,current=true,metadata_json=metadata_json || jsonb_build_object('sequence',$2::int,'kind',$3::text,'device_id',$4::text,'first_at',$5::text,'last_at',$6::text),updated_at=$7 WHERE id=$8 AND kind='material_head'",[revision,sequence,draft.kind,draft.origin.deviceId??null,draft.origin.firstAt??null,draft.origin.lastAt??null,now,materialHeadId(draft.id)]);
+      await db.run("UPDATE material_state SET revision=$1,current=true,metadata_json=metadata_json || jsonb_build_object('sequence',$2::int,'kind',$3::text,'device_id',$4::text,'first_at',$5::text,'last_at',$6::text,'first_epoch',extract(epoch from $5::text::timestamptz),'last_epoch',extract(epoch from $6::text::timestamptz)),updated_at=$7 WHERE id=$8 AND kind='material_head'",[revision,sequence,draft.kind,draft.origin.deviceId??null,draft.origin.firstAt??null,draft.origin.lastAt??null,now,materialHeadId(draft.id)]);
       if(head.revision!==revision||head.retired!==0)await onMaterialHeadUpdated(db,draft.id,draft.origin.sourceId,sequence,revision,0,head.min_visible_sequence);
       await this.replaceCodingRelations(draft.id,draft.codingRelations,priorBody.codingRelations);
       await this.setSearchable(draft.id,searchable);
@@ -1156,7 +1162,7 @@ export class MaterialStore {
       if(args[key])clauses.push(`${column}=${params.bind(args[key])}`);
     if(args.id)clauses.push(`h.id=${params.bind(materialHeadId(parseId(args.id)))}`);
     if(args.type)clauses.push(materialTypePredicate(args.type,params));
-    const lastAt="(h.metadata_json->>'last_at')::timestamptz",firstAt="(h.metadata_json->>'first_at')::timestamptz";
+    const lastAt="to_timestamp((h.metadata_json->>'last_epoch')::float8)",firstAt="to_timestamp((h.metadata_json->>'first_epoch')::float8)";
     const librarySort=`coalesce(${lastAt},h.updated_at)`;
     if(args.after)clauses.push(`${args.order==='library'?librarySort:lastAt}>=${params.bind(new Date(args.after).toISOString())}`);
     if(args.before)clauses.push(`${args.order==='library'?librarySort:firstAt}<${params.bind(new Date(args.before).toISOString())}`);
