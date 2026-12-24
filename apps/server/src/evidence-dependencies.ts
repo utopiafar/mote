@@ -30,9 +30,17 @@ export async function retireAnchors(store:EvidenceStore,inputs:readonly string[]
   return store.db.transaction(async tx=>{
     const anchors=await materialAnchors(tx,inputs);
     const ids=anchors.filter(row=>row.current).map(row=>row.id);
+    // After locking the anchors, repair an interrupted retirement without
+    // reissuing an already submitted or acknowledged provider revocation.
+    const retired=anchors.filter(row=>!row.current).map(row=>row.id);
+    if(retired.length){
+      const missing=await tx.all<{id:string}>(`SELECT id FROM unnest($1::text[]) AS a(id)
+        WHERE NOT EXISTS (SELECT FROM memory_provider_evidence_revocations r WHERE r.id=a.id)`,[retired]);
+      ids.push(...missing.map(row=>row.id));
+    }
     if(!ids.length)return;
     await tx.run(`UPDATE material_state SET current=false,updated_at=now()
-      WHERE kind='material_evidence' AND content_text=ANY($1)`,[ids]);
+      WHERE kind='material_evidence' AND current AND content_text=ANY($1)`,[ids]);
     const result=await tx.run(`UPDATE owner_questions SET
       json=(json-ARRAY['private','continuationId','ignoredAt'])||
         jsonb_build_object('state','superseded','revision',coalesce((json->>'revision')::int,0)+1),updated_at=now()
