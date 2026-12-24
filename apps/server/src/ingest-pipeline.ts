@@ -47,7 +47,6 @@ export interface IngestAssetInput {
   readonly bytes: number;
   readonly mime?: string;
   readonly parts?: number;
-  readonly format?: string;
   readonly metadata?: Record<string, unknown>;
 }
 
@@ -392,7 +391,7 @@ export class IngestPipeline {
   async ensureAsset(input: IngestAssetInput) {
     await this.db.run(`INSERT INTO assets(hash,bytes,parts,format,mime,metadata_json,created_at)
       VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
-      [input.hash,input.bytes,input.parts??1,input.format??'chunks',input.mime??'application/octet-stream',input.metadata??{},this.now()]);
+      [input.hash,input.bytes,input.parts??1,'chunks',input.mime??'application/octet-stream',input.metadata??{},this.now()]);
   }
 
   async addEvidenceLink(input: EvidenceLinkInput) {

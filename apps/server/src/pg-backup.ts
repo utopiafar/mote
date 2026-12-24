@@ -1,6 +1,6 @@
 import {discardImportPreview} from './import-recovery.js';
 import type {InternalJob} from './imports.js';
-import {durableAssetHashes,validateChunkMetadata,type Asset} from './assets.js';
+import {durableAssetHashes,validateChunkMetadata,UnsupportedAssetFormat} from './assets.js';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -21,9 +21,13 @@ async function checkEpoch(db:PgDatabase) {
 }
 
 async function contents(db:PgDatabase) {
-  const assets=await db.all<{hash:string;parts:number;bytes:number;format:Asset['format']}>(`SELECT hash,parts,bytes,format FROM assets
+  const assets=await db.all<{hash:string;parts:number;bytes:number;format:string}>(`SELECT hash,parts,bytes,format FROM assets
     ORDER BY hash`);
-  for(const asset of assets)validateChunkMetadata(asset);
+  try{for(const asset of assets)validateChunkMetadata(asset);}
+  catch(error){
+    if(error instanceof UnsupportedAssetFormat)throw Error('Invalid asset format',{cause:error});
+    throw error;
+  }
   const builds=(await db.all<{metadata_json:BuildInstance}>(
     "SELECT metadata_json FROM plugin_control_state WHERE kind='plugin_build_instance' ORDER BY control_seq")).map(row=>row.metadata_json);
   return {assets,builds};

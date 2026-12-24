@@ -11,15 +11,18 @@ import {prepareAsset} from './asset-work.js';
 import {readAssetParts,writeAssetPart,assetPartLine,type AssetPart} from './asset-part-metadata.js';
 import {purgeThumbnailCache} from './thumbnail-cache-purge.js';
 
-export type Asset={hash:string;bytes:number;parts:number;format:'chunks'|'blob';mime?:string;metadata_json?:string};
+export type Asset={hash:string;bytes:number;parts:number;format:'chunks';mime?:string;metadata_json?:string};
 const hashOf=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const syncDirectory=(path:string)=>{const fd=openSync(path,'r');try{fsyncSync(fd);}finally{closeSync(fd);}};
 export const ASSET_BUFFER_MAX_BYTES=512*1024*1024;
 // A small object is exactly one canonical part (or no parts for an empty file).
 export const SMALL_BLOB_FAST_PATH_BYTES=FILE_PART_BYTES;
 const SYNC_UPLOAD_GRACE_MS=20*60_000;
-export function validateChunkMetadata(row:Pick<Asset,'hash'|'format'|'bytes'|'parts'>){
-  if(row.format!=='chunks')throw new StoreError('Invalid asset format',500);
+export class UnsupportedAssetFormat extends StoreError {
+ constructor(){super('Invalid asset metadata',500);}
+}
+export function validateChunkMetadata(row:Pick<Asset,'hash'|'bytes'|'parts'>&{format:string}){
+  if(row.format!=='chunks')throw new UnsupportedAssetFormat();
   if(!/^[a-f0-9]{64}$/.test(row.hash))throw new StoreError('Invalid asset metadata',500);
   if(!Number.isSafeInteger(row.bytes)||Number(row.bytes)<0||Number(row.bytes)>FILE_MAX_BYTES||!Number.isSafeInteger(row.parts)||Number(row.parts)!==Math.ceil(Number(row.bytes)/FILE_PART_BYTES))throw new StoreError('Invalid asset metadata',500);
 }
@@ -44,14 +47,11 @@ export class AssetStore {
   if(!/^[a-f0-9]{64}$/.test(hash))throw new StoreError('Invalid asset hash');
   const row=await this.store.db.get<Asset>('SELECT hash,bytes,parts,format,mime,metadata_json::text FROM assets WHERE hash=$1',[hash]);
   if(!row)throw new StoreError('Asset unavailable',404);
-  if(row.format==='blob')return row;
   validateChunkMetadata(row);
   return row;
  }
  async retained(hash:string){
   const asset=await this.get(hash);
-  if(asset.format==='blob')return contentFileExists(join(this.store.directory,'blobs',hash));
-  if(asset.parts!==Math.ceil(asset.bytes/FILE_PART_BYTES))return false;
   for(let part=0;part<asset.parts;part++)if(!contentFileExists(join(this.directory,hash,String(part))))return false;
   return true;
  }
@@ -88,13 +88,12 @@ export class AssetStore {
    await lockEvidence(tx,[hash]);
    const size=bytes.length,parts=size?1:0;
    const old=await db.get<Asset>('SELECT hash,bytes,parts,format,mime,metadata_json::text FROM assets WHERE hash=$1',[hash]);
-   const directory=join(this.directory,hash),path=old?.format==='blob'?join(this.store.directory,'blobs',hash):join(directory,'0');
+   const directory=join(this.directory,hash),path=join(directory,'0');
    if(old){
-    if(old.bytes!==size||old.parts!==parts||!['chunks','blob'].includes(old.format))throw new StoreError('Asset metadata conflict',409);
-    if(old.format==='chunks'){
-     const checksums=this.parsePartChecksums(old);
-     if(!Array.isArray(checksums)||checksums.length!==parts||parts&&checksums[0]!==hash)throw new StoreError('Asset checksum mismatch',500);
-    }
+    validateChunkMetadata(old);
+    if(old.bytes!==size||old.parts!==parts)throw new StoreError('Asset metadata conflict',409);
+    const checksums=this.parsePartChecksums(old);
+    if(!Array.isArray(checksums)||checksums.length!==parts||parts&&checksums[0]!==hash)throw new StoreError('Asset checksum mismatch',500);
    }
    if(parts&&contentFileExists(path)){
     // Equality with the verified input also verifies the on-disk digest.
@@ -147,7 +146,8 @@ export class AssetStore {
     if(!verified||current.dev!==verified.dev||current.ino!==verified.ino||current.mtimeMs!==verified.mtimeMs)throw new StoreError('Asset changed during preparation; retry commit',503);
    }else if(result.destination)throw new StoreError('Asset changed during preparation; retry commit',503);
     let existing:Asset|undefined;
-    const old=await db.get('SELECT bytes FROM assets WHERE hash=$1',[actualHash]);
+    const old=await db.get<Asset>('SELECT hash,bytes,parts,format FROM assets WHERE hash=$1',[actualHash]);
+    if(old)validateChunkMetadata(old);
     if(old&&old.bytes!==expectedBytes)throw new StoreError('Asset size conflict',409);
     const partChecksums:string[]=[];
     const metadata=createHash('sha256');let verified=0;
@@ -163,7 +163,7 @@ export class AssetStore {
       parts=excluded.parts,format='chunks',metadata_json=excluded.metadata_json`,[actualHash,expectedBytes,count,metaJson]);
     }
     unlinkSync(join(staging,'input-parts'));unlinkSync(join(staging,'verified-parts'));
-    if(!result.destination&&existing?.format!=='blob'){renameSync(staging,destination);syncDirectory(this.directory);}
+    if(!result.destination){renameSync(staging,destination);syncDirectory(this.directory);}
     const release=await this.hold(actualHash);
     return existing?{...existing,release}:{hash:actualHash,bytes:expectedBytes,parts:count,format:'chunks' as const,release};
    },{maxRetries:0});
@@ -192,7 +192,8 @@ export class AssetStore {
    return await db.transaction(async tx=>{
     await lockEvidence(tx,[hash]);
     await authorize?.();
-    const destination=join(this.directory,hash),old=await db.get<Asset>('SELECT bytes FROM assets WHERE hash=$1',[hash]);
+    const destination=join(this.directory,hash),old=await db.get<Asset>('SELECT hash,bytes,parts,format FROM assets WHERE hash=$1',[hash]);
+    if(old)validateChunkMetadata(old);
     if(old&&old.bytes!==size)throw new StoreError('Asset size conflict',409);
     const partChecksums:string[]=[];
     for(const value of readAssetParts(metadataPath))partChecksums[value.part]=value.hash;
@@ -242,12 +243,6 @@ export class AssetStore {
   try{
    const asset=await this.get(hash);end??=asset.bytes-1;
    if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end>=asset.bytes||start>end){if(asset.bytes===0&&start===0)return;throw new StoreError('Invalid asset range',416);}
-   if(asset.format==='blob'){
-    const raw=await readContentFileAsync(join(this.store.directory,'blobs',hash));
-    pin.assertHeld();
-    yield raw.subarray(start,end+1);
-    return;
-   }
    const checksums=this.parsePartChecksums(asset);
    for(let part=Math.floor(start/FILE_PART_BYTES);part<=Math.floor(end/FILE_PART_BYTES);part++){
     const bytes=await this.partAsync(asset,part,checksums);
@@ -259,7 +254,7 @@ export class AssetStore {
  async read(hash:string){
   const asset=await this.get(hash);
   if(asset.bytes>ASSET_BUFFER_MAX_BYTES)throw new StoreError('Asset exceeds the in-memory read budget; use the original stream',413);
-  if(asset.format==='chunks'&&asset.parts===1){
+  if(asset.parts===1){
    const checksum=this.parsePartChecksums(asset)?.[0];
    if(checksum!==undefined&&checksum!==hash)throw new StoreError('Asset checksum mismatch',500);
    const bytes=this.part(asset,0,[hash]);
@@ -300,7 +295,7 @@ export class AssetStore {
    for(const {hash} of candidates){
     await lockEvidence(tx,[hash]);
     if(!await tx.get('SELECT 1 WHERE pg_try_advisory_xact_lock(hashtextextended($1,9))',['asset:'+hash]))continue;
-    if(!await tx.get('SELECT 1 FROM assets WHERE hash=$1 FOR UPDATE',[hash]))continue;
+    if(!await tx.get("SELECT 1 FROM assets WHERE hash=$1 AND format='chunks' FOR UPDATE",[hash]))continue;
     const result=await tx.run(`DELETE FROM assets WHERE hash=$1
       AND NOT EXISTS(SELECT FROM items WHERE asset_hash=$1)
       AND NOT EXISTS(SELECT FROM files WHERE asset_hash=$1)

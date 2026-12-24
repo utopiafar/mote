@@ -2,7 +2,7 @@ import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID,createHash} from 'node:crypto';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync,readFileSync,mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import sharp from 'sharp';
@@ -78,4 +78,18 @@ test('unsupported asset formats are refused while current chunks reopen with sta
  const reopened=await openTestStore(store.directory);t.after(async ()=>await reopened.close());assert.deepEqual(await new ArchivedFileStore(reopened).get(file.id),before);assert.equal((await new ArchivedFileStore(reopened).read(file.id)).toString(),'Generated current original');
  assert.equal((await reopened.db.get("SELECT count(*) n FROM items WHERE kind='archived_file' AND asset_hash=$1", [file.hash]))!.n,1);
  await legacyAsset(store,file.hash,'archive-legacy');await assert.rejects(async ()=>await store.assets.get(file.hash),/Invalid asset metadata/);
+});
+
+test('a previous blob cannot be read, reused or converted by a current upload or sweep',async t=>{
+ const store=await fixture(t),bytes=Buffer.from('generated legacy original'),hash=sha256(bytes);
+ const path=join(store.directory,'blobs',hash);
+ mkdirSync(join(store.directory,'blobs'),{recursive:true});
+ writeContentFile(path,bytes);
+ await store.db.run("INSERT INTO assets(hash,bytes,parts,format) VALUES($1,$2,1,'blob')",[hash,bytes.length]);
+ await assert.rejects(store.assets.read(hash),/Invalid asset metadata/);
+ await assert.rejects(store.assets.putSmall(bytes),/Invalid asset metadata/);
+ await assert.rejects(store.assets.put(bytes),/Invalid asset metadata/);
+ await store.assets.sweep();
+ assert.equal((await store.db.get('SELECT format FROM assets WHERE hash=$1',[hash]))?.format,'blob');
+ assert.deepEqual(readFileSync(path+'.plain'),bytes);
 });
