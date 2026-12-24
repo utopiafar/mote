@@ -129,8 +129,10 @@ export class MemoryLifecycle {
   }
   private async applySettings(settings:LifecycleSettings){
     const next=lifecycleSettingsSchema.parse(settings);
-    await projectMemoryLifecycleSettings(this.store,next);
-    this.store.db.afterCommit(()=>{this.policy=next;});
+    await this.store.db.transaction(async tx=>{
+      await projectMemoryLifecycleSettings(this.store,next);
+      tx.afterCommit(()=>{this.policy=next;});
+    });
   }
   /** Standalone tests can configure their in-memory runtime; the app always uses a revisioned transaction. */
   async configure(input:unknown){if(this.configService)throw new StoreError('Use the configuration transaction to save memory settings',409);await this.applySettings(lifecycleSettingsSchema.parse(input));return this.view();}
