@@ -45,18 +45,18 @@ test('file CLI preview matches authenticated archive receipt and bytes above the
  assert.ok(requests.length>0);assert.ok(requests.every(request=>request.authorization==='Bearer '+token&&request.version==='2'));
  const partCount=[...expected.values()].reduce((count,file)=>count+Math.ceil(file.size/FILE_PART_BYTES),0);
  assert.equal(requests.filter(request=>/\/parts\/\d+$/.test(request.url)).length,partCount,'all three originals use the real upload parts');
- const versions=node.store.db.prepare('SELECT capture_id,manifest FROM file_versions').all();assert.equal(versions.length,3);
+ const versions=await node.store.db.all("SELECT item_id AS capture_id,(metadata_json->'manifest')::text AS manifest FROM file_control_state WHERE kind='file_version'");assert.equal(versions.length,3);
  for(const row of versions){
   const manifest=JSON.parse(String(row.manifest)),item=manifest.item,wanted=expected.get(item.title);assert.ok(wanted);
   assert.equal(manifest.sizeBytes,wanted.size);assert.equal(manifest.sha256,wanted.sha256);assert.equal(item.metadata.file.sizeBytes,wanted.size);assert.equal(item.modifiedAt,wanted.modifiedAt);
   assert.equal(item.mimeType,'audio/mp4');assert.equal(item.uri,pathToFileURL(join(selected,item.title)).href);assert.equal(item.text,'');assert.equal(item.layer,'original');
   assert.equal(item.localOriginal,undefined);assert.equal(item.localOriginalBase64,undefined);
-  assert.equal(node.sources.getItem(manifest.sourceId,item.externalId)?.captureId,String(row.capture_id));
+  assert.equal((await node.sources.getItem(manifest.sourceId,item.externalId))?.captureId,String(row.capture_id));
   const digest=createHash('sha256');let bytes=0;
-  for(const part of node.files.bytes(String(row.capture_id))){assert.ok(part.length<=4*MiB);digest.update(part);bytes+=part.length;}
+  for await(const part of node.files.bytes(String(row.capture_id))){assert.ok(part.length<=4*MiB);digest.update(part);bytes+=part.length;}
   assert.equal(bytes,wanted.size);assert.equal(digest.digest('hex'),wanted.sha256);
  }
  const repeated=await run('--retention','archive');
  assert.match(repeated.stdout,/Received 0 changed files; skipped 0; deletion scan not applied\./);
- assert.equal(node.store.db.prepare('SELECT COUNT(*) n FROM file_versions').get()!.n,3);
+ assert.equal((await node.store.db.get("SELECT COUNT(*) n FROM file_control_state WHERE kind='file_version'"))!.n,3);
 });
