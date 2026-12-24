@@ -18,9 +18,9 @@ const at='2026-11-13T08:00:00.000Z',text='Generated review file: the release sti
 const token='generated-q2-context-owner',headers={authorization:'Bearer '+token};
 const scope={kind:'selection' as const,sourceIds:['generated-q2-files']};
 const scoped=new URLSearchParams({scope:JSON.stringify(scope)});
-async function until(read:()=>boolean){
+async function until(read:()=>boolean|Promise<boolean>){
  const end=performance.now()+10000;
- while(!read()){assert.ok(performance.now()<end,'the generated queue must settle');await new Promise(resolve=>setTimeout(resolve,10));}
+ while(!await read()){assert.ok(performance.now()<end,'the generated queue must settle');await new Promise(resolve=>setTimeout(resolve,10));}
 }
 
 test('file deletion retires frozen work and privacy forget erases answers reached through compressed history',async t=>{
@@ -42,7 +42,7 @@ test('file deletion retires frozen work and privacy forget erases answers reache
      evidence:[{id:proof.id,offset:proof.offset+proof.quote.indexOf(text),quote:text}],matterId:null}],commitments:[]}));
    }
    if(input.executionLane==='background'){
-    const original=node.memories.readCurrentEvidence(input.evidenceIds??[]).find(record=>record.ocrText.includes(text));assert.ok(original);
+    const original=(await node.memories.readCurrentEvidence(input.evidenceIds??[])).find(record=>record.ocrText.includes(text));assert.ok(original);
     return result(input,JSON.stringify({state:'needs_owner_input',question:{
      prompt:'Generated private question: who owns this release?',reason:'The file does not name an owner.',choices:[],evidence:[{id:original.id,quote:text,offset:original.ocrText.indexOf(text)}]}}),
      {citations:[{id:original.id,capturedAt:at,appName:'Generated file',excerpt:text}]});
@@ -75,13 +75,13 @@ test('file deletion retires frozen work and privacy forget erases answers reache
  const file=await call('POST',`/api/file-sync/v1/uploads/${upload.uploadId}/commit`,{});
  const processing=node.processing.view(),settings={...processing.settings,enabled:true,summarize:false};
  await node.processing.save({revision:processing.revision,settings,policy:fixtureFilePolicy(settings,node.processing.runtime.registry)});await node.processing.tick();await node.materialOrganizer.tick(100);
- const chunk=node.files.chunks(file.id).find(value=>value.ocrText===text);assert.ok(chunk);
+ const chunk=(await node.files.chunks(file.id)).find(value=>value.ocrText===text);assert.ok(chunk);
  const main=await call('GET','/api/conversations/main');
  const message=async(question:string)=>{
   const accepted=await call('POST','/api/conversations/messages',{conversationId:main.id,clientRequestId:randomUUID(),question,scope:{kind:'all'},anchorEvidenceIds:[file.id]});
-  await until(()=>['completed','failed'].includes(node.conversations.message(accepted.id).status));
+  await until(async ()=>['completed','failed'].includes((await node.conversations.message(accepted.id)).status));
   if(providerFailure)throw providerFailure;
-  assert.equal(node.conversations.message(accepted.id).status,'completed',JSON.stringify(node.conversations.message(accepted.id)));return accepted.id as string;
+  assert.equal((await node.conversations.message(accepted.id)).status,'completed',JSON.stringify(await node.conversations.message(accepted.id)));return accepted.id as string;
  };
  oldTurn=await message('Generated release context');await message('Generated review constraints');await message('Generated latest tail');
  const paged:string[]=[];let cursor:string|undefined;
@@ -91,32 +91,32 @@ test('file deletion retires frozen work and privacy forget erases answers reache
  }while(cursor);
  assert.equal(paged.length,3);assert.equal(new Set(paged).size,3);assert.ok(paged.includes(oldTurn));
  await withFixtureOwnerModelWork(node,()=>node.working.compact(main.id,{...defaultLifecycleSettings,contextCharacters:4000,summaryCharacters:1000,recentTurns:1},input=>node.featureServices.queryAgent(input)));
- const summary=node.working.get(node.conversations.get(main.id));assert.ok(summary);assert.ok(summary.evidenceDependencies.ids.includes(file.id));
+ const summary=await node.working.get(await node.conversations.get(main.id));assert.ok(summary);assert.ok(summary.evidenceDependencies.ids.includes(file.id));
  const downstream=await message('Generated read the compressed original');assert.equal(historyRead,true);
- const saved=node.conversations.get(main.id).turns.find(turn=>turn.id===downstream)!;
+ const saved=(await node.conversations.get(main.id)).turns.find(turn=>turn.id===downstream)!;
  assert.ok(saved.result?.evidenceDependencies?.ids.includes(file.id),'the real history tool must carry the original file dependency');
- const followup=node.featureServices.assistantFollowup,material=node.materials.list({limit:100}).items.find(value=>value.origin.externalId==='review.txt');assert.ok(material);
+ const followup=node.featureServices.assistantFollowup,material=(await node.materials.list({limit:100})).items.find(value=>value.origin.externalId==='review.txt');assert.ok(material);
  const analysis=await followup.start({operationId:'generated-q2-followup',requestId:randomUUID(),scope,materialRefs:[material.ref],mode:{kind:'change'}},
   {identities:[],connections:node.featureServices.availableModelConnections()});
- const batchId=followup.progress(analysis.id).batch!.task.id;
- await until(()=>node.batchProcessing.progress(batchId).task.state==='succeeded');if(providerFailure)throw providerFailure;
+ const batchId=(await followup.progress(analysis.id)).batch!.task.id;
+ await until(async ()=>(await node.batchProcessing.progress(batchId)).task.state==='succeeded');if(providerFailure)throw providerFailure;
  const published=await followup.finish(analysis.id);assert.equal(published.cardIds.length,1);
  assert.deepEqual((await call('GET','/api/assistant-notifications?'+scoped)).items.map((item:{id:string})=>item.id),published.cardIds);
- const card=node.featureServices.assistantCards.get(published.cardIds[0],scope);
+ const card=await node.featureServices.assistantCards.get(published.cardIds[0],scope);
  assert.ok(card.taskScope,'the saved suggestion supplies its exact authorized task scope');
  const command={requestId:randomUUID(),cardId:card.id,expectedRevision:card.revision,goal:'Generated decide the release owner',scope:card.taskScope};
  const started=await call('POST','/api/assistant/tasks',command),repeated=await call('POST','/api/assistant/tasks',command);assert.equal(started.taskId,repeated.taskId);
- await until(()=>Boolean(node.store.db.prepare("SELECT 1 FROM owner_questions WHERE json_extract(json,'$.state')='open'").get())||Boolean(providerFailure)||['failed','stale'].includes(String(node.store.db.prepare('SELECT state FROM task_records WHERE id=?').get(started.taskId)?.state)));
+ await until(async ()=>Boolean(await node.store.db.get("SELECT 1 FROM owner_questions WHERE (json#>>'{state}')='open'"))||Boolean(providerFailure)||['failed','stale'].includes(String((await node.store.db.get('SELECT state FROM task_records WHERE id=$1', [started.taskId]))?.state)));
  if(providerFailure)throw providerFailure;
- const operationId=String(node.store.db.prepare('SELECT operation_id FROM task_records WHERE id=?').get(started.taskId)!.operation_id);
- const question=(await call('GET','/api/owner-questions?'+new URLSearchParams({operationId}))).items[0];assert.ok(question,JSON.stringify(node.executor.list({operationId}).items));
+ const operationId=String((await node.store.db.get('SELECT operation_id FROM task_records WHERE id=$1', [started.taskId]))!.operation_id);
+ const question=(await call('GET','/api/owner-questions?'+new URLSearchParams({operationId}))).items[0];assert.ok(question,JSON.stringify((await node.executor.list({operationId})).items));
  assert.equal((await call('GET',`/api/assistant/tasks/${started.taskId}?${scoped}`)).task.state,'needs_input');
  await call('DELETE','/api/captures/'+file.id);
  const retained=await call('GET',`/api/conversations/${main.id}?limit=10`);
  assert.equal(retained.turns.length,4);
  assert.ok(retained.turns.every((turn:{evidenceUnavailable?:boolean})=>turn.evidenceUnavailable),'ordinary deletion retains submitted dialogue with unavailable originals');
  assert.match(JSON.stringify(retained),/Generated downstream after reading compressed history/);
- assert.equal(node.working.get(node.conversations.get(main.id))?.text,summary.text,'ordinary capture deletion preserves committed working summary until privacy forget');
+ assert.equal((await node.working.get(await node.conversations.get(main.id)))?.text,summary.text,'ordinary capture deletion preserves committed working summary until privacy forget');
  assert.deepEqual((await call('GET','/api/assistant-cards?'+scoped)).items,[]);
  assert.deepEqual((await call('GET','/api/assistant-notifications?'+scoped)).items,[]);
  // The existing privacy-forget endpoint must also erase generations that
@@ -126,11 +126,11 @@ test('file deletion retires frozen work and privacy forget erases answers reache
  assert.equal(history.turns.length,4,'deletion invalidates dependent answers while retaining the original dialogue');
  assert.ok(history.turns.every((turn:{evidenceDeleted?:boolean})=>turn.evidenceDeleted));
  assert.doesNotMatch(JSON.stringify(history),/Generated original answer|Generated downstream after reading|Generated summary/);
- assert.equal(node.working.get(node.conversations.get(main.id)),undefined);
+ assert.equal(await node.working.get(await node.conversations.get(main.id)),undefined);
  assert.deepEqual((await call('GET','/api/assistant-cards?'+scoped)).items,[]);
  assert.deepEqual((await call('GET','/api/assistant-notifications?'+scoped)).items,[]);
  const currentQuestion=await call('GET','/api/owner-questions/'+question.id);assert.equal(currentQuestion.state,'superseded');assert.doesNotMatch(JSON.stringify(currentQuestion),/Generated private question/);
- const retired=node.store.db.prepare('SELECT id,state,input_json,result_json FROM task_records WHERE operation_id IN (?,?)').all(analysis.operationId,operationId);
+ const retired=await node.store.db.all('SELECT id,state,input_json,result_json FROM task_records WHERE operation_id IN ($1,$2)', [analysis.operationId,operationId]);
  assert.ok(retired.length>=6,'both product snapshots and every batch/item copy must be checked');
  for(const task of retired){
   assert.equal(task.state,'stale');assert.equal(task.input_json,null);assert.equal(task.result_json,null);
