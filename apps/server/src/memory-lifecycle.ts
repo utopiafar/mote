@@ -49,6 +49,10 @@ export class MemoryLifecycle {
     configService?.setHandler(memoryConfigDomain,next=>{
       const previous=this.settings(),candidate=structuredClone(next);
       return {
+        // Persist the effective budget only after all pending resources have
+        // settled. Publish this snapshot last, so a preceding publish failure
+        // can still await rollback of the unpublished SQL projection.
+        applyOrder:Number.MAX_SAFE_INTEGER,
         apply:()=>projectMemoryLifecycleSettings(store,candidate),
         publish:()=>{this.policy=candidate;},
         rollback:()=>{this.policy=previous;return projectMemoryLifecycleSettings(store,previous);},
