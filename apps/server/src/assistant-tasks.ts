@@ -65,8 +65,8 @@ export class AssistantTasks implements BatchProductProjection {
     {kind:'manual',identities:[],connections:frozen.instruction?[frozen.instruction.connection]:this.connections()});
   });
   if(steeringAuthority)this.steering=new AssistantTaskSteering(store,conversations,{
-   work:async id=>await this.steeringWork(id),forOperation:async id=>await this.taskForOperation(id),
-   result:async id=>{const work=await this.steeringWork(id);if(work.task.state!=='succeeded')return;const result=await this.tasks.result<QueryResult>(id,work.task.revision,this.assertCurrent);return result&&{...result,answer:(await this.parseOutput(result)).answer};},
+   work:id=>this.readTask(()=>this.steeringWork(id)),forOperation:async id=>await this.taskForOperation(id),
+   result:id=>this.readTask(async()=>{const work=await this.steeringWork(id);if(work.task.state!=='succeeded')return;const result=await this.tasks.result<QueryResult>(id,work.task.revision,this.assertCurrent);return result&&{...result,answer:(await this.parseOutput(result)).answer};}),
    continue:async (work,message)=>await this.continueSteering(work,message),
   },steeringAuthority);
  }

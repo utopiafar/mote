@@ -25,6 +25,9 @@ type Proof={taskId:string;revision:number;stepId:string;fence:string;keys:string
  * receipts remain in Conversations; no second task or scheduling state lives here. */
 export class AssistantTaskSteering {
  private readonly controls=new ConversationRuntimeControls();
+ // Native completion may be delivered together with the steering response.
+ // Keep the exact registration alive until the host has fenced its receipt.
+ private readonly deliveries=new Map<string,Set<Promise<void>>>();
  private readonly selections=new Map<string,{registrationId:string;profileId?:string;model?:string}>();
  private readonly proofs=new WeakMap<QueryResult,Proof>();
  constructor(private readonly store:Store,private readonly conversations:ConversationRepository,private readonly owner:AssistantTaskSteeringOwner,private readonly authority:AssistantTaskSteeringAuthority){}
@@ -107,13 +110,19 @@ export class AssistantTaskSteering {
   const fence=step.fence,amendments=await this.amendments(work),keys=amendments.map(item=>item.key);
   if(keys.length&&!isDeepStrictEqual(input.taskContext?.ownerAmendments,amendments.map(({messageId,question})=>({messageId,question}))))throw new StoreError('Assistant task preparation missed current owner input',409);
   const assert=async ()=>{input.signal?.throwIfAborted();input.assertContextAuthority?.();if(pin)await selection.assertCurrent();const current=await this.owner.work(task.id);if(current.task.revision!==task.revision||!await this.authority.isCurrentGrant(stepId!,fence))throw new StoreError('Assistant task execution changed',409);};
-  await assert();const previous=input.onRuntimeControl;
+  await assert();const previous=input.onRuntimeControl;let delivery:Promise<void>|undefined;
   const result=await withQueryAuthority(assert,async ()=>await query({...input,...(pin?{onRuntimeControl:(control:Parameters<NonNullable<QueryInput['onRuntimeControl']>>[0])=>{
    const release=this.controls.register(task.operationId,control,assert);let other:(()=>void)|void;
    const selection={registrationId:this.controls.get(task.operationId)!.registrationId,profileId:input.modelProfileId,model:input.modelOverride};this.selections.set(task.operationId,selection);
    try{other=previous?.(control);}catch(error){release();if(this.selections.get(task.operationId)===selection)this.selections.delete(task.operationId);throw error;}
-   return()=>{release();if(this.selections.get(task.operationId)===selection)this.selections.delete(task.operationId);other?.();};
-  }}:{})}));await assert();this.proofs.set(result,{taskId:task.id,revision:task.revision,stepId:stepId!,fence,keys});return result;
+   return()=>{
+    const detach=()=>{release();if(this.selections.get(task.operationId)===selection)this.selections.delete(task.operationId);};
+    const pending=this.deliveries.get(selection.registrationId);
+    if(pending)delivery=Promise.all(pending).then(()=>{});
+    if(delivery)void delivery.then(detach);else detach();
+    other?.();
+   };
+  }}:{})}));if(delivery)await delivery;await assert();this.proofs.set(result,{taskId:task.id,revision:task.revision,stepId:stepId!,fence,keys});return result;
  }
  async assertCommit(step:ExecutionStep,result:QueryResult,task:TaskRecord){
   const proof=this.proofs.get(result);
@@ -150,12 +159,19 @@ export class AssistantTaskSteering {
     if(!step||typeof step.fence!=='string'||!await this.authority.isCurrentGrant(String(step.id),step.fence))throw new StoreError('Assistant task native attempt expired',409);
     const pending:ConversationTaskSteering={targetTaskId:decision.targetTaskId,targetOperationId:decision.targetOperationId,targetRevision:work.task.revision,targetBatchId:decision.targetBatchId,taskInputHash:decision.taskInputHash,scope:structuredClone(work.scope),...(work.origin?{origin:work.origin}:{}),state:'pending',stepId:String(step.id),stepFence:step.fence,registrationId:control.registrationId,target:native};
     await this.conversations.recordTaskSteering(message.id,pending);
+    const pendingDeliveries=this.deliveries.get(control.registrationId)??new Set<Promise<void>>();
+    let done!:()=>void;const delivery=new Promise<void>(resolve=>{done=resolve;});
+    pendingDeliveries.add(delivery);this.deliveries.set(control.registrationId,pendingDeliveries);
     try{await assertCurrent();await checkModel();await control.steer(native,message.question,async receipt=>{
      await assertCurrent();await checkModel();const current=await this.current(decision,true);if(current.task.revision!==pending.targetRevision||this.controls.get(work.task.operationId)!==control||!await this.authority.isCurrentGrant(pending.stepId!,pending.stepFence!))throw new StoreError('Assistant task native attempt changed',409);
      await this.conversations.recordTaskSteering(message.id,{...pending,state:'accepted',receipt});
     });await assertCurrent();return decision.acknowledgement;}
     catch(error){try{const current=await this.conversations.message(message.id);if(current.status==='running'&&current.taskSteering?.state==='pending')await this.conversations.recordTaskSteering(message.id,{...pending,state:'unknown'});}catch{/* Retain the durable pending record if this write also fails. */}
      throw Object.assign(new ExecutionFailure('permanent','steering_delivery_unknown'),{cause:error});}
+    finally{
+     done();pendingDeliveries.delete(delivery);
+     if(!pendingDeliveries.size)this.deliveries.delete(control.registrationId);
+    }
    }
    message=await this.transaction(async()=>{
     await assertCurrent();work=await this.current(decision,true);
