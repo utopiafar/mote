@@ -118,6 +118,8 @@ test('production resolver packages the in-repo fixture without GitHub, then inst
   await plugins.selectBuild(instance.id,{expectedRevision:stoppedBuild.revision,operationId:randomUUID(),selection:{packageId:pkg.id,version:pkg.version,configurationRevision:stoppedBuild.revision}});
   assert.equal(installedConnectors.includes('official-fixture-connector'),true,'the shared build switch reactivates the service connector');
 
+  assert.equal((await plugins.buildView(instance.id)).revision,stoppedBuild.revision+1,
+    'mount completion must not invalidate an off command issued for the accepted selection');
   const enabled=await plugins.instanceView(instance.id);
   await plugins.action(instance.id,'disable',{expectedRevision:enabled.revision,operationId:randomUUID()});
   await waitFor(()=>!installedConnectors.includes('official-fixture-connector'),'connector host stop');

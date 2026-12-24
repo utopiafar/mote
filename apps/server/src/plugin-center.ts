@@ -742,8 +742,12 @@ export class PluginCenter {
       if(bootStarted)await this.crashGuard.finishBoot(instanceId);
       await this.#runtime.publishActivation(async()=>{
         const instance=await this.instance(instanceId);
-        if(instance.view.desired&&!(await this.instanceBuild(instanceId))?.retired&&this.serviceEpochs.get(instanceId)===epoch){
-          instance.view.observed='ready';instance.view.issues=[];instance.view.revision++;await this.saveInstance(instance);
+        const build=await this.instanceBuild(instanceId);
+        if(instance.view.desired&&build&&!build.retired&&this.serviceEpochs.get(instanceId)===epoch){
+          // Readiness observes the accepted selection. An owner may already
+          // have sent disable with its revision while the mount was pending.
+          instance.view.observed='ready';instance.view.issues=[];
+          await this.saveBuild({...build,instance,observed:'active',blockers:[],activeSelection:build.desired});
           retired=await this.retireSupersededPackages(pkg);
           await this.bump();
           if(this.admit()||this.serviceEpochs.get(instanceId)!==epoch)throw new PluginHostError('stale_scope');
