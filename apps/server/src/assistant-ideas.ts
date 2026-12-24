@@ -195,9 +195,9 @@ export class AssistantIdeas{
  }
 
  private async revisionState(){
-  const rev=await this.revisions.read();
+  const {rev,excluded}=await this.revisions.readWithVisibility();
   const auth=await this.authorityEpoch();
-  const baseKey=JSON.stringify([rev.baseRevision,auth]);
+  const baseKey=JSON.stringify([rev.baseRevision,auth,excluded]);
   return {rev,auth,baseKey};
  }
 

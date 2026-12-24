@@ -102,9 +102,13 @@ export async function projectionFence(db:PgDatabase,scopes:readonly ProjectionSc
 
 export class IdeasProjectionRevisions {
   constructor(private readonly db:PgDatabase){}
+  async readWithVisibility(){
+    const [base,content,started,excluded]=await projectionFence(this.db,
+      [IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,IDEAS_STARTED_REVISION]);
+    if(!base||!content||!started||!excluded)throw new Error('Missing Ideas projection revision');
+    return {rev:{baseRevision:Number(base),contentRevision:Number(content),startedRevision:Number(started)},excluded};
+  }
   async read(){
-    const values=await readAllProjectionRevisions(this.db);
-    return {baseRevision:values[IDEAS_BASE_REVISION],contentRevision:values[IDEAS_CONTENT_REVISION],
-      startedRevision:values[IDEAS_STARTED_REVISION]};
+    return (await this.readWithVisibility()).rev;
   }
 }

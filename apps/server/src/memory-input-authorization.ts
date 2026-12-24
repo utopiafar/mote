@@ -46,7 +46,10 @@ export class MemoryInputAuthorization {
     const value=identity.parse(raw);
     if(await this.store.db.get('SELECT 1 FROM memory_input_authorizations WHERE source_id=$1 AND input_key=$2 AND scope=$3',[value.sourceId,value.inputKey,value.scope]))return;
     const json=binding?JSON.stringify(binding):null;
-    await this.store.db.run('INSERT INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json) VALUES($1,$2,$3,$4,$5,$6,NULL,$7) ON CONFLICT DO NOTHING',[value.sourceId,value.inputKey,value.scope,value.captureId??null,automatic&&await this.enabled(),new Date(receivedAt),json]);
+    const inserted=await this.store.db.run('INSERT INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json) VALUES($1,$2,$3,$4,$5,$6,NULL,$7) ON CONFLICT DO NOTHING',[value.sourceId,value.inputKey,value.scope,value.captureId??null,automatic&&await this.enabled(),new Date(receivedAt),json]);
+    // A capture receipt already advances ideas-content. Only standalone
+    // grants need independent invalidation before claiming a job.
+    if(inserted.changes&&!value.captureId)await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
   }
   async list(sourceId:string,inputKey:string):Promise<MemoryInputGrant[]>{return (await this.store.db.all('SELECT scope,binding_json,received_at,authorized,revoked_at FROM memory_input_authorizations WHERE source_id=$1 AND input_key=$2 ORDER BY received_at,scope',[sourceId,inputKey])).map(row=>({scope:String(row.scope),binding:row.binding_json?memoryRecipeBindingSchema.parse(row.binding_json):undefined,contextTime:new Date(Number(row.received_at)).toISOString(),authorized:Boolean(row.authorized&&row.revoked_at===null)}));}
   async revokeDisabled(){if(!this.recipes)return;this.store.db.afterCommit(()=>this.notifyInvalidated());let changed=false;for(const row of await this.store.db.all('SELECT source_id,input_key,scope,binding_json FROM memory_input_authorizations WHERE authorized AND revoked_at IS NULL')){
