@@ -50,6 +50,7 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
   'query-runs':Object.freeze({
     query_runs:'row',
   }),
+  'task-records':Object.freeze({task_records:'row'}),
   'vault-platform':Object.freeze({
     assets:'bytes',
     files:'row',

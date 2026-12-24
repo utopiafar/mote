@@ -250,11 +250,14 @@ export class DeletionService {
         await tx.run('DELETE FROM asset_references WHERE owner_id=ANY($1)',[all]);
         await tx.run('DELETE FROM context_annotations WHERE target_id=ANY($1)',[[...all,...sources]]);
         removedExports=(await tx.run('DELETE FROM outbound_exports WHERE item_id=ANY($1)',[[...all,...sources,...materialIds]])).changes;
+        // A normal release retains the ID-only task lineage for later
+        // erasure. Its input and result bodies have already been cleared.
         removedEvidenceLinks=(await tx.run(`DELETE FROM evidence_links WHERE
-          (target_id=ANY($1) AND ($2 OR owner_type NOT IN ('memory','memory_deletion')))
+          (target_id=ANY($1) AND ($2 OR owner_type NOT IN ('memory','memory_deletion'))
+            AND NOT ($4 AND owner_type='task' AND role='evidence'))
           OR (owner_id=ANY($1) AND owner_type IN ('capture','item','file','ctx_artifact','material_anchor'))
           OR (owner_type='material_rev' AND metadata_json->>'material_id'=ANY($3))`,
-          [[...all,...all.map(id=>'capture:'+id),...materialIds,...retiredMemoryIds],options.retireMemories!==false,materialIds])).changes;
+          [[...all,...all.map(id=>'capture:'+id),...materialIds,...retiredMemoryIds],options.retireMemories!==false,materialIds,preserveDialogue])).changes;
         await tx.run('DELETE FROM items WHERE id=ANY($1)',[ids]);
         if(mode==='forget'){
           await tx.run("DELETE FROM connector_sync_state WHERE item_id=ANY($1) OR content_text=ANY($2)",[sources,ids]);
