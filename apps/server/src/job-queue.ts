@@ -1,5 +1,5 @@
 import {lockEvidence,PgParams} from './pg-evidence.js';
-import {asyncFlatMap,asyncSome} from './async-collections.js';
+import {asyncFlatMap} from './async-collections.js';
 import {ProviderFailure} from '@mote/shared';
 import {randomUUID,createHash} from 'node:crypto';
 import {AsyncLocalStorage} from 'node:async_hooks';
@@ -491,22 +491,19 @@ export class JobQueue {
  async drain(ids:string[]){
   if(!ids.length)return;
   for(;;){
-   void this.tick().catch(()=>{});
+   // A pump already in progress may have selected its candidates before
+   // the child was enqueued. Wait for admission only to avoid joining the
+   // parent handler while it is draining its own children.
+   const existing=this.pumping;
+   if(!existing)void this.tick().catch(()=>{});
+   const admission=existing??this.pumping;
+   if(admission){
+    const outcome=await admission;
+    if(outcome.error)throw outcome.error;
+   }
    const tasks=ids.flatMap(id=>{const task=this.active.get(id)?.task;return task?[task]:[];});
    if(!tasks.length){
-    if((this.pumping||this.scheduled)&&await asyncSome(ids,async id=>{
-     const step=await this.get(id);
-     if(step?.state!=='waiting'||step.availableAt>this.now()||!this.handlers.has(step.kind))return false;
-     const lane=this.lane(step);return this.activeCount(step.pool,lane)<this.limit(step.pool,lane);
-    })){
-     // Wait for admission, not for every running job. A handler may drain
-     // children in a different pool while its own job remains active.
-     if(this.pumping){
-      const outcome=await this.pumping;
-      if(outcome.error)throw outcome.error;
-     }else await yieldTurn();
-     continue;
-    }
+    if(existing)continue;
     return;
    }
    await Promise.all(tasks);

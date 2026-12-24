@@ -128,3 +128,19 @@ test('renewable work validates input before commit and only admits ready active 
   await q.tick();
   assert.deepEqual(calls,[first]);
 });
+
+test('drain waits for admission and the admitted child before returning',async t=>{
+  const {start}=await setup(t);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const queue=start({execute:async()=>{entered.resolve();await release.promise;}});
+  await queue.enqueue('operation','work',{},{id:'child'});
+  let finished=false;
+  const draining=queue.drain(['child']).then(()=>{finished=true;});
+  try{
+    await entered.promise;
+    assert.equal((await queue.get('child'))?.state,'running');
+    assert.equal(finished,false);
+  }finally{release.resolve();}
+  await draining;
+  assert.equal((await queue.get('child'))?.state,'succeeded');
+});
