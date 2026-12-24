@@ -268,3 +268,35 @@ test('timeline binds keyset cursors to authorized members, owner, civil day and 
   const screens=await timeline.page({...range,source:'screen',appId:'A',limit:10},'owner');
   assert.deepEqual(screens.items.map(i=>i.type==='group'&&i.imageCount),[1,1]);
 });
+
+import {retrieveMatches} from '../src/pg-retrieval.js';
+
+test('hybrid retrieval rechecks the complete page when deletion races lexical hydration',async t=>{
+  const {store}=await fixture(t);
+  const a=note('词汇'),b=note('向量');
+  await store.ingestBatch([a,b]);
+  await store.indexed(a.id,[1,0],'model');
+  await store.indexed(b.id,[1,0],'model');
+  const args={query:'词',limit:5};
+  const capture=store.vectorQuery('model',args);
+  const [scan]=await scanVectors({db:store.db,queries:[capture],vector:[1,0],limit:5},new AbortController().signal);
+  const ranked={capture,scan};
+  const read=()=>retrieveMatches(store,undefined,args,ranked);
+  assert.deepEqual(new Set((await read()).map(r=>r.id)),new Set([a.id,b.id]));
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const original=store.search.bind(store);
+  t.mock.method(store,'search',async(input:Parameters<typeof original>[0])=>{
+    const result=await original(input);
+    entered.resolve();
+    await release.promise;
+    return result;
+  },{times:1});
+  const pending=read();
+  try{
+    await Promise.race([entered.promise,pending]);
+    await store.forget(a.id);
+  }finally{release.resolve();}
+  assert.deepEqual((await pending).map(r=>r.id),[b.id]);
+  await store.indexed(b.id,[0,1],'model');
+  assert.deepEqual(await read(),[]);
+});

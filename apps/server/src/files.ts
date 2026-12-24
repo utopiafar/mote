@@ -312,6 +312,10 @@ export class FileStore {
       JOIN item_outputs a ON a.id=c.artifact_id AND a.item_id=i.id AND a.kind='file_artifact'
       WHERE ${where} AND ${activeChunks} AND a.revision IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue')`;
   }
+  chunkVersionsSql(args:Range,p:PgParams,ids:readonly string[]){
+    return `SELECT c.id,concat_ws('/',c.xmin::text,i.xmin::text,f.xmin::text,a.xmin::text) AS version
+      ${this.chunkScope(args,p)} AND c.id=ANY(${p.bind(ids)})`;
+  }
   private columns(metadataOnly=false){
     return `c.id,c.item_id capture_id,c.artifact_id,c.start_offset start_ms,c.end_offset end_ms,
       ${metadataOnly?"''":'c.content_text'} AS text,coalesce((c.metadata_json->'metadata')::text,'{}') AS metadata`;

@@ -8,8 +8,8 @@ import type {ModelDomain} from './model-settings.js';
 import type { EvidenceStore as Store, Range } from './evidence-store.js';
 import type { ServerDiagnostics } from './diagnostics.js';
 import { randomUUID } from 'node:crypto';
-import {scanVectors,revalidateCandidates} from './vector-work.js';
-import {fuseRrfHybrid,type VectorHit} from './hybrid-retrieval.js';
+import {scanVectors} from './vector-work.js';
+import {retrieveMatches,type RankedVectors} from './pg-retrieval.js';
 import {shapeVector} from './vector-codec.js';
 
 const EMBEDDING_INPUT_CODE_UNITS=20000;
@@ -198,10 +198,8 @@ export class Indexer {
     // A completed vector scan is not full-text semantic coverage. Preserve this
     // distinction in the tool envelope, including empty and degraded results.
     const embeddingInput=this.configured?{maxUtf16CodeUnits:EMBEDDING_INPUT_CODE_UNITS,evidencePolicy:'prefix_per_capture_or_file_chunk',queryTruncated:(args.query?.length??0)>EMBEDDING_INPUT_CODE_UNITS,fullTextFallback:'lexical'}:undefined;
-    const readLexical=()=>Promise.all([this.store.search(args),this.files?.search(args)??[],this.files?.searchMetadata?.(args)??[]]);
-    let lexical=await readLexical();
     let degraded=Boolean(args.query&&!this.configured),vectorCoverage:unknown,reason:string|undefined=degraded?'embedding_not_configured':undefined;
-    let vectorHits:VectorHit[]=[],vectorRecords:((typeof lexical)[number][number])[][]=[];
+    let vectors:RankedVectors|undefined;
     const vectorEligible=Boolean(this.configured&&args.query&&args.source!=='activity'&&args.source!=='media'&&args.collection!=='activity');
     if(vectorEligible&&args.query){
       const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(new Error('vector_timeout')),1200);deadline.unref();
@@ -218,29 +216,19 @@ export class Indexer {
         scanning=true;
         const scans=await scanVectors({db:this.store.db,queries:[captureQuery,...(fileQuery?[fileQuery]:[])],vector,limit:Math.max(1,Math.min(args.limit??50,200))},signal);
         signal.throwIfAborted();
-        const captureHits=await revalidateCandidates(this.store.db,captureQuery,scans[0]);
-        const fileHits=fileQuery&&scans[1]?await revalidateCandidates(this.store.db,fileQuery,scans[1]):[];
         vectorCoverage={captures:scans[0].coverage,files:scans[1]?.coverage??null};
-        vectorHits=[...captureHits,...fileHits];
-        vectorRecords=[await this.store.evidence(captureHits.map(hit=>hit.id)),fileQuery&&scans[1]?await this.files!.evidence(fileHits.map(hit=>hit.id)):[]];
+        vectors={capture:captureQuery,scan:scans[0],file:fileQuery,fileScan:scans[1]};
       }catch(error){
         if(this.closing||args.signal?.aborted)throw error;
         const code=error instanceof ExecutionFailure?error.code:error instanceof ProviderFailure?error.details.code:undefined;
         degraded=true;
         reason=code==='background_model_authorization_required'?code:controller.signal.aborted?'retrieval_timeout':scanning?'vector_unavailable':'embedding_unavailable';
-        vectorCoverage={complete:false,reason};vectorHits=[];vectorRecords=[];
+        vectorCoverage={complete:false,reason};
       }finally{clearTimeout(deadline);}
     }
-    // An asynchronous provider/worker may overlap deletion or source replacement.
-    // Refresh bounded lexical results as well before exposing this response.
-    if(this.configured&&args.query)lexical=await readLexical();
-    const records=new Map<string,(typeof lexical)[number][number]>();
-    for(const channel of [...lexical,...vectorRecords])for(const record of channel)if(!records.has(record.id))records.set(record.id,record);
-    // Reciprocal rank fusion across independent channels; no file-table priority.
-    // A zero-lexical-hit query admits only vector hits above the cosine gate.
-    const fused=fuseRrfHybrid({lexicalIds:lexical.flatMap(channel=>channel.map(record=>record.id)),vectorHits,limit:args.limit??50});
+    const records=await retrieveMatches(this.store,this.files,args,vectors);
     const retrieval={mode:vectorEligible&&!degraded?'hybrid':'lexical',degraded,...(embeddingInput?{embeddingInput}:{}),...(vectorCoverage?{vectorCoverage}:{}),...(degraded?{reason}:{})};
-    const result=fused.filter(id=>records.has(id)).map(id=>({...records.get(id)!,retrieval}));
+    const result=records.map(record=>({...record,retrieval}));
     // Preserve degradation even for an empty result, without changing the public array API.
     return Object.assign(result,{retrieval});
   }

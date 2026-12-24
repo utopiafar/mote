@@ -1,3 +1,4 @@
+import {retrieveMatches} from '../src/pg-retrieval.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -68,12 +69,18 @@ test('file parts survive restart, scope changes fence commit, chunks use model-s
     const [correct,wrong]=await scanVectors({db:reopened.db,queries:['model','other'].map(m=>f.vectorQuery(m,{})),vector:[1,0],limit:10},new AbortController().signal);
     assert.equal(correct.candidates[0].id,hits[0].id);
     assert.equal(wrong.candidates.length,0);
+    const args={query:'词',source:'file' as const,sourceIds:['generated']};
+    const capture=reopened.vectorQuery('model',args),file=f.vectorQuery('model',args);
+    const [scan,fileScan]=await scanVectors({db:reopened.db,queries:[capture,file],vector:[1,0],limit:10},new AbortController().signal);
+    const read=()=>retrieveMatches(reopened,f,args,{capture,file,scan,fileScan});
+    assert.deepEqual((await read()).map(row=>row.id),[hits[0].id]);
     assert.equal((await f.list({query:'generated'})).items[0].captureId,ack.id);
     assert.equal((await f.fileView(ack.id)).coverage.embedding.status,'unsupported');
     assert.equal(await f.readableHistoricalFile(ack.id),true);
     const reader=f.bytesAsync(ack.id);
     await f.sources.update('generated',{enabled:false});
     await assert.rejects(reader.next(),{statusCode:404});
+    assert.deepEqual(await read(),[]);
     assert.equal(await f.indexed(hits[0].id,[0,1],'model'),false);
     await f.sources.update('generated',{enabled:true});
     const active=f.bytesAsync(ack.id);
