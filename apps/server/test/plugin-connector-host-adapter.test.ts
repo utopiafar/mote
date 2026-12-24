@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -47,11 +48,11 @@ function manifest(id:string,options:{prefix?:string;statusKey?:string;onClose?:(
     })};
 }
 async function fixture(t:import('node:test').TestContext){
-  const directory=mkdtempSync(join(tmpdir(),'mote-connector-adapter-')),store=new Store(directory),sources=new SourceStore(store);
+  const directory=mkdtempSync(join(tmpdir(),'mote-connector-adapter-')),store=await openTestStore(directory),sources=new SourceStore(store);
   const context:ConnectorContext={evidenceReader:connectorReader(store,sources),sources,store,config:{dataDir:directory,token:'generated-owner-token',allowedOrigins:[],connectors:{directory:join(directory,'connectors')}}};
   const app=Fastify(),dispatcher=createDynamicHttpDispatcher({authorize:request=>request.headers.authorization==='Bearer generated-owner'});
   dispatcher.attach(app);
-  t.after(async()=>{await app.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await app.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   return {directory,store,sources,context,app,dispatcher};
 }
 const headers={authorization:'Bearer generated-owner'};

@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -259,42 +260,42 @@ test('GitHubPluginReleases rejects removed service and worker memory runtimes du
   const {PluginCenter} = await import('../src/plugin-center.js');
   const {createVaultPluginControlStore} = await import('../src/plugin-control-storage.js');
   const vaultDir = join(f.directory, 'vault');
-  const store = new EvidenceStore(vaultDir);
+  const store = await openTestStore(vaultDir);
   const executor = new ExecutionEngine(store);
   const control = createVaultPluginControlStore(store, () => {});
   const releases = new GitHubPluginReleases(join(vaultDir, 'plugins'));
   const center = new PluginCenter(store, executor, releases, control);
-  t.after(async () => { await center.close(); await executor.close(); store.close(); });
+  t.after(async () => { await center.close(); await executor.close(); await store.close(); });
 
   for (const [idx, candidate] of [retiredManifests[0]!, retiredManifests[3]!, retiredManifests[4]!].entries()) {
     const pkgId = `${candidate.id}@${digest}`;
     const instId = `inst-${idx}`;
     const source = {repository: 'generated/retired', tag: 'v1', commit, digest};
-    control.saveBuild({
+    await control.saveBuild({
       id: pkgId, packageId: pkgId, version: candidate.version, installationId: `install-${idx}`, revision: 1, desired: null, retired: false, observed: 'stopped', blockers: [], operationId: `op-pkg-${idx}`, kind: 'package',
       package: {installationId: `install-${idx}`, previewId: `prev-${idx}`, manifest: candidate, view: {id: pkgId, name: candidate.name, version: candidate.version, source, runtime: candidate.runtime, state: 'installed', desired: false, observed: 'installed', issues: [], instanceIds: [instId], allowedActions: []}},
     });
     const selection = {packageId: pkgId, version: candidate.version, configurationRevision: 1};
-    control.saveBuild({
+    await control.saveBuild({
       id: instId, packageId: pkgId, version: candidate.version, installationId: `install-${idx}`, revision: 1, desired: selection, retired: false, observed: 'active', activeSelection: selection, blockers: [], operationId: `op-inst-${idx}`, kind: 'instance',
       instance: {view: {id: instId, packageId: pkgId, name: candidate.name, scope: 'default', revision: 1, configurationSchema: [], configuration: {}, secretStatus: {}, capabilities: candidate.capabilities.map(id => ({id, state: 'verified' as const})), desired: true, observed: 'ready', issues: [], allowedActions: ['disable']}},
     });
   }
 
   await center.startBuilds();
-  const domainView = center.instanceView('inst-0');
+  const domainView = await center.instanceView('inst-0');
   assert.equal(domainView.observed, 'blocked');
   assert.equal(domainView.desired, false);
   assert.equal(domainView.capabilities[0]?.state, 'unsupported');
   assert.ok(domainView.issues.includes('unsupported_contribution:generated.domain'));
 
-  const mixedView = center.instanceView('inst-1');
+  const mixedView = await center.instanceView('inst-1');
   assert.equal(mixedView.observed, 'blocked');
   assert.equal(mixedView.desired, false);
   assert.equal(mixedView.capabilities.find(c => c.id === 'page.view')?.state, 'unsupported');
   assert.ok(mixedView.issues.includes('unsupported_contribution:generated.page'));
 
-  const workerView = center.instanceView('inst-2');
+  const workerView = await center.instanceView('inst-2');
   assert.equal(workerView.observed, 'blocked');
   assert.equal(workerView.desired, false);
   assert.ok(workerView.capabilities.every(c => c.state === 'unsupported'));
@@ -306,7 +307,7 @@ test('GitHubPluginReleases rejects removed service and worker memory runtimes du
   const center2 = new PluginCenter(store, executor, releases, control);
   t.after(() => center2.close());
   await center2.startBuilds();
-  assert.equal(center2.instanceView('inst-0').revision, rev0);
-  assert.equal(center2.instanceView('inst-1').revision, rev1);
-  assert.equal(center2.instanceView('inst-2').revision, rev2);
+  assert.equal((await center2.instanceView('inst-0')).revision, rev0);
+  assert.equal((await center2.instanceView('inst-1')).revision, rev1);
+  assert.equal((await center2.instanceView('inst-2')).revision, rev2);
 });

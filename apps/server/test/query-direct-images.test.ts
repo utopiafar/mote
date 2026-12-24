@@ -27,9 +27,9 @@ test('an explicitly attached chat image is readable on demand and remains availa
   t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
   const bytes=await sharp({create:{width:2,height:2,channels:3,background:'#224466'}}).png().toBuffer();
   const hash=createHash('sha256').update(bytes).digest('hex');
-  node.sources.register({id:'fixture-upload',name:'Generated upload',kind:'upload',deviceId:'fixture-device',platform:'import',retention:'archive'});
+  await node.sources.register({id:'fixture-upload',name:'Generated upload',kind:'upload',deviceId:'fixture-device',platform:'import',retention:'archive'});
   const manifest={sourceId:'fixture-upload',item:{externalId:'generated-image',revision:'1',observedAt:'2026-09-24T01:00:00Z',title:'Generated image',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length};
-  const upload=node.files.begin(manifest,()=>{});node.files.part(upload.uploadId,0,bytes,()=>{});
+  const upload=await node.files.begin(manifest,()=>{});await node.files.part(upload.uploadId,0,bytes,()=>{});
   const ack=await node.files.commit(upload.uploadId,()=>{});const attachmentId=ack.captureId;
   const headers={authorization:`Bearer ${token}`};
   const first=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Inspect this generated image',attachmentIds:[attachmentId]}});
@@ -66,11 +66,11 @@ test('direct metadata grants never survive file or source deletion before a regi
   await assert.rejects(reader.readImage!({id,view:'metadata'}));await assert.rejects(reader.readImage!({id,expectedImageSha256:hash,region:{x:0,y:0,width:2,height:2}}));blocked++;
   return {answer:'Generated revoked image unavailable',citations:[],trace:[],runId:randomUUID()};
  }})});t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
- node.sources.register({id:'generated-upload',name:'Generated',kind:'upload',deviceId:'generated',platform:'import',retention:'archive'});
+ await node.sources.register({id:'generated-upload',name:'Generated',kind:'upload',deviceId:'generated',platform:'import',retention:'archive'});
  for(const mode of ['file','deleted']){
   const manifest={sourceId:'generated-upload',item:{externalId:mode,revision:'1',observedAt:'2026-09-27T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length};
-  const upload=node.files.begin(manifest,()=>{});node.files.part(upload.uploadId,0,bytes,()=>{});const ack=await node.files.commit(upload.uploadId,()=>{});
-  revoke=()=>{if(mode==='file')node.store.delete(ack.captureId);else node.store.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND item_id=? AND revision=?").run('generated-upload',mode);};
+  const upload=await node.files.begin(manifest,()=>{});await node.files.part(upload.uploadId,0,bytes,()=>{});const ack=await node.files.commit(upload.uploadId,()=>{});
+  revoke=async ()=>{if(mode==='file')await node.store.delete(ack.captureId);else await node.store.db.run("UPDATE connector_sync_state SET current=false WHERE kind='source_head' AND item_id=$1 AND revision=$2", ['generated-upload',mode]);};
   await node.app.inject({method:'POST',url:'/api/query',headers:{authorization:'Bearer '+token},payload:{question:'Generated revocation',attachmentIds:[ack.captureId]}});
  }
  assert.equal(blocked,2);

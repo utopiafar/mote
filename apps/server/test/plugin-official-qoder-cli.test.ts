@@ -743,7 +743,7 @@ console.log(JSON.stringify({type:'result',result:JSON.stringify({answer,citation
     modelProfileId: 'qoder-cap',
   });
   assert.equal(startRes.status, 202, JSON.stringify(startRes.json));
-  const rows = node.store.db.prepare('SELECT json FROM memory_batches WHERE job_id = ?').all(startRes.json.id) as {json: string}[];
+  const rows = await node.store.db.all('SELECT json::text AS json FROM memory_batches WHERE job_id = $1', [startRes.json.id]) as {json: string}[];
   assert.ok(rows.length >= 2, `expected cli-plugin requestCapacity to split <12k-char captures into >=2 batches, got ${rows.length}`);
   for (const row of rows) {
     const parsed = JSON.parse(row.json) as {readRanges?: unknown[]};

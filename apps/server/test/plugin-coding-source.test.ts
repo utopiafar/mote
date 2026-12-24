@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import { testScope } from './fixtures/plugin-scope.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -48,7 +49,7 @@ const otherEvent = (id: string) => ({
 async function fixture(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'mote-coding-source-'));
   const open = async () => {
-    const store = new Store(directory);
+    const store = await openTestStore(directory);
     const materials = new MaterialStore(store);
     const runtime = new SourcePipelineRuntime(store, materials, [], testScope(t));
     await runtime.ready;
@@ -69,7 +70,7 @@ async function fixture(t: TestContext) {
     await s.app.close();
     await s.runtime.close();
     await s.materials.index?.close();
-    s.store.close();
+    await s.store.close();
     await s.root.fiber.dispose();
   };
   t.after(async () => {
@@ -90,19 +91,18 @@ async function fixture(t: TestContext) {
 test('coding conversation pipeline fences routes/intake on quiesce and retains conversation across restart', async t => {
   const f = await fixture(t);
   const s = f.state;
-  s.sources.register({ id: 'coding', name: 'Generated Coding', kind: 'coding-agent', deviceId: 'generated-device', platform: 'macos' });
-  s.sources.register({ id: 'other', name: 'Generated other source', kind: 'custom', deviceId: 'generated-device', platform: 'import' });
+  await s.sources.register({ id: 'coding', name: 'Generated Coding', kind: 'coding-agent', deviceId: 'generated-device', platform: 'macos' });
+  await s.sources.register({ id: 'other', name: 'Generated other source', kind: 'custom', deviceId: 'generated-device', platform: 'import' });
 
   await s.sources.upsert('coding', codingEvent('one'));
   const initial = await s.app.inject('/api/coding/uploads');
   assert.equal(initial.statusCode, 200, initial.body);
   assert.equal(initial.json().items[0].received.events, 1);
-  assert.match(s.materials.read(s.materials.list().items[0]!.ref, { length: 12000 }).text, /Generated coding requirement one/);
+  assert.match((await s.materials.read((await s.materials.list()).items[0]!.ref, { length: 12000 })).text, /Generated coding requirement one/);
 
   // Stored directly as 1 conversation item in `items` (no legacy archive heads).
-  const convRows = s.store.db
-    .prepare("SELECT id, modality, content_text FROM items WHERE source_id='coding' AND modality='conversation'")
-    .all() as Array<{ id: string; modality: string; content_text: string }>;
+  const convRows = await s.store.db
+    .all("SELECT id, modality, content_text FROM items WHERE source_id='coding' AND modality='conversation'") as Array<{ id: string; modality: string; content_text: string }>;
   assert.equal(convRows.length, 1);
   assert.match(convRows[0]!.content_text, /Generated coding requirement one/);
 
@@ -117,24 +117,24 @@ test('coding conversation pipeline fences routes/intake on quiesce and retains c
   assert.equal(restored.json().items[0].received.events, 1);
   await s.sources.upsert('coding', codingEvent('two'));
   assert.equal((await s.app.inject('/api/coding/uploads')).json().items[0].received.events, 2);
-  assert.match(s.materials.read(s.materials.list().items[0]!.ref, { length: 12000 }).text, /Generated coding requirement two/);
+  assert.match((await s.materials.read((await s.materials.list()).items[0]!.ref, { length: 12000 })).text, /Generated coding requirement two/);
 
   await f.restart();
   const restarted = f.state;
   const afterRestart = await restarted.app.inject('/api/coding/uploads');
   assert.equal(afterRestart.statusCode, 200, afterRestart.body);
   assert.equal(afterRestart.json().items[0].received.events, 2);
-  const text = restarted.materials.read(restarted.materials.list().items[0]!.ref, { length: 12000 }).text;
+  const text = (await restarted.materials.read((await restarted.materials.list()).items[0]!.ref, { length: 12000 })).text;
   assert.match(text, /Generated coding requirement one/);
   assert.match(text, /Generated coding requirement two/);
 
   // Forget erases both material and conversation item and pauses the source.
   const forgotten = await restarted.app.inject({ method: 'DELETE', url: '/api/source-pipelines/coding' });
   assert.equal(forgotten.statusCode, 200, forgotten.body);
-  assert.equal(restarted.sources.getSource('coding').enabled, false);
-  assert.equal(restarted.materials.list().items.length, 0);
+  assert.equal((await restarted.sources.getSource('coding')).enabled, false);
+  assert.equal((await restarted.materials.list()).items.length, 0);
   assert.equal(
-    Number((restarted.store.db.prepare("SELECT count(*) n FROM items WHERE source_id='coding' AND modality='conversation'").get() as { n: number }).n),
+    Number((await restarted.store.db.get("SELECT count(*) n FROM items WHERE source_id='coding' AND modality='conversation'") as { n: number }).n),
     0,
   );
   await restarted.sources.upsert('other', otherEvent('after-forget'));
@@ -143,15 +143,15 @@ test('coding conversation pipeline fences routes/intake on quiesce and retains c
 test('coding conversation ingest rejects items without explicit session identity without corrupting store', async t => {
   const f = await fixture(t);
   const s = f.state;
-  s.sources.register({ id: 'coding', name: 'Generated Coding', kind: 'coding-agent', deviceId: 'generated-device', platform: 'macos' });
-  s.sources.register({ id: 'other', name: 'Generated other source', kind: 'custom', deviceId: 'generated-device', platform: 'import' });
+  await s.sources.register({ id: 'coding', name: 'Generated Coding', kind: 'coding-agent', deviceId: 'generated-device', platform: 'macos' });
+  await s.sources.register({ id: 'other', name: 'Generated other source', kind: 'custom', deviceId: 'generated-device', platform: 'import' });
 
   const invalid = { ...codingEvent('invalid'), document: { contentRole: 'transcript' } };
   await assert.rejects(s.sources.upsert('coding', invalid), /Coding source requires explicit session identity/);
   assert.equal(
-    Number((s.store.db.prepare("SELECT count(*) n FROM items WHERE source_id='coding'").get() as { n: number }).n),
+    Number((await s.store.db.get("SELECT count(*) n FROM items WHERE source_id='coding'") as { n: number }).n),
     0,
   );
   await s.sources.upsert('other', otherEvent('after-invalid'));
-  assert.equal(s.store.db.isOpen, true);
+  assert.equal((await s.store.db.get('SELECT 1 AS ok'))?.ok,1);
 });

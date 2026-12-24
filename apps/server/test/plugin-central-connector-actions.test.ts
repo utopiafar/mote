@@ -15,7 +15,7 @@ const headers={authorization:'Bearer '+owner};
 const source={sourceId:'generated-source',kind:'custom',deviceId:'generated-input',platform:'import'};
 const event={title:'Generated Central appointment',start:'2099-09-18T15:00:00Z',end:'2099-09-18T16:00:00Z',timeZone:'UTC',allDay:false,location:'',description:''};
 const command=(expectedRevision:number)=>({operationId:randomUUID(),expectedRevision});
-const until=async(check:()=>boolean,message:string)=>{const end=Date.now()+8000;while(!check()){assert.ok(Date.now()<end,message);await new Promise(resolve=>setTimeout(resolve,25));}};
+const until=async(check:()=>boolean|Promise<boolean>,message:string)=>{const end=Date.now()+8000;while(!await check()){assert.ok(Date.now()<end,message);await new Promise(resolve=>setTimeout(resolve,25));}};
 
 const fixtureCatalog:readonly OfficialPluginCatalogEntry[]=[{repository:'mote/official-fixture-connector',tag:'v0.1.0',localDirectory:'test-fixtures/official-fixture-connector',name:'Fixture connector',description:'Minimal connector fixture',group:'connectors',runtime:'service',packageId:'mote.official.fixture-connector',hidden:true}];
 test('the official fixture appears as a Central connector target; message.send stays manual and a calendar write executes through the host with a receipt',async t=>{
@@ -29,17 +29,17 @@ test('the official fixture appears as a Central connector target; message.send s
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const resolve=await node.app.inject({method:'POST',url:'/api/plugins/resolve',headers,payload:{repository:'mote/official-fixture-connector',tag:'v0.1.0'}});
  assert.equal(resolve.statusCode,200,resolve.body);const preview=resolve.json();
- let view=node.pluginCenter.view();
+ let view=await node.pluginCenter.view();
  assert.equal((await node.app.inject({method:'POST',url:'/api/plugins/install',headers,payload:{...command(view.revision),previewId:preview.id}})).statusCode,200);
- await until(()=>node.pluginCenter.view().packages[0]?.state==='installed','official fixture installs');
- view=node.pluginCenter.view();
+ await until(async ()=>(await node.pluginCenter.view()).packages[0]?.state==='installed','official fixture installs');
+ view=await node.pluginCenter.view();
  const configured=await node.app.inject({method:'POST',url:'/api/plugin-instances',headers,payload:{...command(view.revision),packageId:view.packages[0]!.id,name:'Generated fixture connector',scope:'default',configuration:{}}});
  assert.equal(configured.statusCode,200,configured.body);const instance=configured.json();
  assert.equal((await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/check',headers,payload:command(instance.revision)})).statusCode,200);
- await until(()=>node.pluginCenter.instanceView(instance.id).observed==='ready','official fixture checks: '+JSON.stringify(node.pluginCenter.instanceView(instance.id)));
- const checked=node.pluginCenter.instanceView(instance.id);
+ await until(async ()=>(await node.pluginCenter.instanceView(instance.id)).observed==='ready','official fixture checks: '+JSON.stringify(await node.pluginCenter.instanceView(instance.id)));
+ const checked=await node.pluginCenter.instanceView(instance.id);
  assert.equal((await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/enable',headers,payload:command(checked.revision)})).statusCode,200);
- await until(()=>{const value=node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'official fixture enables');
+ await until(async ()=>{const value=await node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'official fixture enables');
 
  const inventory=(await node.app.inject({url:'/api/action-capabilities',headers})).json();
  const connectors=inventory.centralConnectors as {name:string;capability:{id:string;version:number};target:any}[];
@@ -51,11 +51,11 @@ test('the official fixture appears as a Central connector target; message.send s
  const grant=async(draft:any,id:string,ack:Record<string,true>)=>{const granted=await node.app.inject({method:'PUT',url:'/api/action-capability-grants',headers,payload:{...command(0),id:randomUUID(),draftId:draft.id,draftRevision:draft.revision,plugin:providerFor(id).identity,...ack}});assert.equal(granted.statusCode,200,granted.body);return granted.json();};
 
  await authorizeFixtureModels(node);
- node.sources.register({id:source.sourceId,kind:source.kind,name:'Generated source',deviceId:source.deviceId,platform:source.platform});
+ await node.sources.register({id:source.sourceId,kind:source.kind,name:'Generated source',deviceId:source.deviceId,platform:source.platform});
  const settings=(await node.app.inject({url:'/api/actions',headers})).json();
  assert.equal((await node.app.inject({method:'PUT',url:'/api/actions/settings',headers,payload:{revision:settings.revision,authorizationRevision:settings.authorizationRevision,settings:{enabled:true,timeZone:'UTC',reviewDeviceIds:[]}}})).statusCode,200);
  const record=await node.sources.upsert(source.sourceId,{externalId:randomUUID(),revision:'1',observedAt:'2026-01-01T00:00:00Z',text,title:'Generated original',kind:'message',layer:'original'});
- await node.actions.tick();const action=node.actions.list().find(item=>item.evidence.some(evidence=>evidence.id===record.id));
+ await node.actions.tick();const action=(await node.actions.list()).find(item=>item.evidence.some(evidence=>evidence.id===record.id));
  assert.ok(action,'the real extraction host publishes a validated proposal');assert.equal(action.status,'proposed');
 
  const invitation=await node.app.inject({method:'POST',url:'/api/connections/collector-invitations',headers,payload:{serverUrl:'https://generated.invalid',label:'Generated review device'}});
@@ -66,12 +66,12 @@ test('the official fixture appears as a Central connector target; message.send s
 
  const message=await save('message.send');await grant(message,'message.send',{acknowledgeMessageSends:true});
  await tick();
- assert.equal(node.actions.get(action.id).status,'proposed','a message.send grant never auto-sends or auto-writes a calendar');
+ assert.equal((await node.actions.get(action.id)).status,'proposed','a message.send grant never auto-sends or auto-writes a calendar');
  assert.equal((await status()).actionCalls,0);
 
  const calendar=await save('calendar.manage'),calendarGrant=await grant(calendar,'calendar.manage',{acknowledgeCalendarWrites:true});
- await tick();await until(()=>node.actions.get(action.id).status==='succeeded','Central auto dispatch settles');
- const completed=node.actions.get(action.id);
+ await tick();await until(async ()=>(await node.actions.get(action.id)).status==='succeeded','Central auto dispatch settles');
+ const completed=await node.actions.get(action.id);
  assert.equal(completed.status,'succeeded');assert.equal(completed.managed?.state,'succeeded');assert.ok(completed.operationId);assert.match(completed.externalId!,/^fixture-event-/);
  assert.equal((completed.target as any).executionLocation,'central-connector');
  assert.equal((await status()).actionCalls,1,'the host dispatched exactly one Central connector write');
@@ -80,10 +80,10 @@ test('the official fixture appears as a Central connector target; message.send s
  assert.equal(active.id,calendarGrant.id);
  assert.equal((await node.app.inject({method:'POST',url:'/api/action-capability-grants/'+calendarGrant.id+'/revoke',headers,payload:{operationId:randomUUID(),expectedRevision:active.revision}})).statusCode,200);
  const secondRecord=await node.sources.upsert(source.sourceId,{externalId:randomUUID(),revision:'1',observedAt:'2026-01-02T00:00:00Z',text,title:'Generated second original',kind:'message',layer:'original'});
- await node.actions.tick();const second=node.actions.list().find(item=>item.evidence.some(evidence=>evidence.id===secondRecord.id));
+ await node.actions.tick();const second=(await node.actions.list()).find(item=>item.evidence.some(evidence=>evidence.id===secondRecord.id));
  assert.ok(second);assert.equal(second.status,'proposed');
  const manual=await node.app.inject({method:'POST',url:'/api/actions/'+second.id+'/confirm',headers,payload:{version:second.version,event:second.event,target:choice('calendar.manage').target}});
  assert.equal(manual.statusCode,200,manual.body);
- await until(()=>node.actions.get(second.id).status==='succeeded','manual Central confirmation dispatches');
+ await until(async ()=>(await node.actions.get(second.id)).status==='succeeded','manual Central confirmation dispatches');
  assert.equal((await status()).actionCalls,2,'manual confirmation reuses the host operation and receipt path');
 });

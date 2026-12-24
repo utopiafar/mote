@@ -51,11 +51,11 @@ test('HTTP-imported maximum notes remain readable through native Ask and current
         }
         verified++;
         if(phase==='during'){
-          const material=node.materials.get(ref)!;
-          const corrected=node.materials.correctContext(material.id,material.revision,'third_party');
+          const material=(await node.materials.get(ref))!;
+          const corrected=await node.materials.correctContext(material.id,material.revision,'third_party');
           correctedId=corrected.id;
-          assert.equal(node.materials.get(ref),undefined,'the corrected Material invalidates its old pin');
-          assert.equal(node.materials.get(corrected.ref)?.attributionContext?.itemAnnotations?.[0].note,instruction);
+          assert.equal(await node.materials.get(ref),undefined,'the corrected Material invalidates its old pin');
+          assert.equal((await node.materials.get(corrected.ref))?.attributionContext?.itemAnnotations?.[0].note,instruction);
         }
         return {answer:'Generated context transport verified',citations:[],trace:bridge.trace,runId:randomUUID(),evidenceDependencies:bridge.evidenceDependencies};
       }finally{await bridge.close();}
@@ -73,18 +73,18 @@ test('HTTP-imported maximum notes remain readable through native Ask and current
     let timer:ReturnType<typeof globalThis.setTimeout>|undefined;
     try{
       await Promise.race([task,new Promise<never>((_,reject)=>{
-        timer=globalThis.setTimeout(()=>{
-          const job=node.imports.get(importId);
+        timer=globalThis.setTimeout(async ()=>{
+          const job=await node.imports.get(importId);
           reject(new Error(`Import task did not settle: ${job.status}; ${job.error??'no reported error'}`));
         },30000);
       })]);
     }finally{if(timer)globalThis.clearTimeout(timer);}
   };
   await waitForImportTask();
-  assert.equal(node.imports.get(importId).status,'awaiting_confirmation');
+  assert.equal((await node.imports.get(importId)).status,'awaiting_confirmation');
   const confirmed=await node.app.inject({method:'POST',url:'/api/imports/'+importId+'/confirm',headers});assert.equal(confirmed.statusCode,202,confirmed.body);
   await waitForImportTask();
-  assert.equal(node.imports.get(importId).status,'completed');
+  assert.equal((await node.imports.get(importId)).status,'completed');
   await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);
   const answer=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Inspect generated diary context'}});
   assert.equal(answer.statusCode,200,answer.body);assert.equal(verified,1);
@@ -103,12 +103,12 @@ test('metadata-only disclosure cannot publish after a Material owner correction 
   const {startBridge}=await import('../../../packages/agent/dist/bridge.js');
   const bridge=await startBridge(reader,input,24);try{
    const call=async(tool:string,args:unknown)=>{const r=await fetch(bridge.url+'/'+tool,{method:'POST',headers:{Authorization:'Bearer '+bridge.token,'content-type':'application/json'},body:JSON.stringify(args)});assert.equal(r.status,200);return r.json() as Promise<any>;};
-   const catalog=await call('material_catalog',{limit:1}),ref=catalog.data.items[0].ref,material=node.materials.get(ref)!,span=node.materials.read(ref).spans.find(s=>s.blockId==='source-metadata')!;
+   const catalog=await call('material_catalog',{limit:1}),ref=catalog.data.items[0].ref,material=(await node.materials.get(ref))!,span=(await node.materials.read(ref)).spans.find(s=>s.blockId==='source-metadata')!;
    await call('material_read',{ref,offset:span.materialRange.start,length:32});assert.equal(bridge.records.size,0,'transport metadata is context, not original citation authority');
-   node.materials.correctContext(material.id,material.revision,'third_party');
+   await node.materials.correctContext(material.id,material.revision,'third_party');
    return {answer:'Generated stale metadata answer',citations:[],trace:bridge.trace,runId:randomUUID(),evidenceDependencies:bridge.evidenceDependencies};
   }finally{await bridge.close();}
  }})});t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
- node.sources.register({id:'generated-metadata',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});await node.sources.upsert('generated-metadata',{externalId:'one',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated original diary.'});await node.materialOrganizer.tick();
+ await node.sources.register({id:'generated-metadata',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});await node.sources.upsert('generated-metadata',{externalId:'one',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated original diary.'});await node.materialOrganizer.tick();
  const result=await node.app.inject({method:'POST',url:'/api/query',headers:{authorization:'Bearer '+token},payload:{question:'Generated metadata inspection'}});assert.equal(result.statusCode,409,result.body);
 });

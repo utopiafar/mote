@@ -14,9 +14,9 @@ import {writeMessagesResponse} from '../../../scripts/fixtures/messages-provider
 const token='generated-dsh-receipt-owner',headers={authorization:`Bearer ${token}`};
 const config=(dataDir:string,baseUrl:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-dsh-model',provider:'custom',protocol:'deepseek',baseUrl:baseUrl,apiKey:'generated-unused-key',allowUnauthenticatedLocal:false,agentTimeoutMs:20000,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}});
 
-async function until<T>(read:()=>T|undefined,label:string,timeoutMs=20000):Promise<T>{
+async function until<T>(read:()=>T|undefined|Promise<T|undefined>,label:string,timeoutMs=20000):Promise<T>{
   const deadline=Date.now()+timeoutMs;
-  while(Date.now()<deadline){const value=read();if(value)return value;await delay(25);}
+  while(Date.now()<deadline){const value=await read();if(value)return value;await delay(25);}
   throw Error('Timed out waiting for '+label);
 }
 
@@ -32,7 +32,7 @@ async function fixture(t:import('node:test').TestContext,handler:(res:ServerResp
     await new Promise<void>(resolve=>server.close(()=>resolve()));
     rmSync(directory,{recursive:true,force:true});
   });
-  const receipts=()=>(node.store.db.prepare('SELECT json FROM model_usage ORDER BY created_at,id').all() as {json:string}[]).map(row=>JSON.parse(row.json) as {id:string;status:string;operation:string});
+  const receipts=async ()=>(await node.store.db.all('SELECT json::text AS json FROM model_usage ORDER BY created_at,id') as {json:string}[]).map(row=>JSON.parse(row.json) as {id:string;status:string;operation:string});
   const post=(url:string,payload:unknown)=>node.app.inject({method:'POST',url,headers,payload});
   const get=(url:string)=>node.app.inject({url,headers});
   return {node,baseUrl,receipts,post,get};
@@ -43,7 +43,7 @@ test('a completed DSH run writes one completed receipt',async t=>{
   const response=await f.post('/api/query',{question:'Generated DSH completion question'});
   assert.equal(response.statusCode,200,response.body);
   assert.equal(response.json().answer,'Generated DSH answer.');
-  const receipts=f.receipts();
+  const receipts=await f.receipts();
   assert.equal(receipts.length,1);
   assert.equal(receipts[0].status,'completed');
   assert.equal(receipts[0].operation,'query');
@@ -75,7 +75,7 @@ test('a failed DSH run writes one failed receipt',async t=>{
   });
   const response=await f.post('/api/query',{question:'Generated DSH failure question'});
   assert.notEqual(response.statusCode,200,response.body);
-  const receipts=await until(()=>f.receipts().length?f.receipts():undefined,'the failed DSH receipt');
+  const receipts=await until(async ()=>(await f.receipts()).length?await f.receipts():undefined,'the failed DSH receipt');
   assert.equal(receipts.length,1);
   assert.equal(receipts[0].status,'failed');
 });
@@ -87,11 +87,11 @@ test('a cancelled DSH run keeps one failed receipt without publishing an answer'
   assert.equal((await f.post('/api/query-runs',{id,input:{question:'Generated DSH cancellation question'}})).statusCode,202);
   await until(()=>pending,'the DSH model request');
   assert.equal((await f.post('/api/query-runs/'+id+'/cancel',{})).statusCode,200);
-  const run=await until(()=>{const value=f.node.queryRuns.get(id);return value.status!=='running'?value:undefined;},'the cancelled DSH run');
+  const run=await until(async ()=>{const value=await f.node.queryRuns.get(id);return value.status!=='running'?value:undefined;},'the cancelled DSH run');
   assert.equal(run.status,'cancelled');
-  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM conversation_turns WHERE json_extract(json,'$.result') IS NOT NULL").get()!.n,0);
-  const receipts=await until(()=>{
-    const rows=f.receipts();
+  assert.equal((await f.node.store.db.get("SELECT count(*) n FROM conversation_turns WHERE (json#>>'{result}') IS NOT NULL"))!.n,0);
+  const receipts=await until(async ()=>{
+    const rows=await f.receipts();
     return rows.length&&rows.every(row=>row.status!=='running')?rows:undefined;
   },'the cancelled DSH receipt');
   assert.equal(receipts.length,1);
