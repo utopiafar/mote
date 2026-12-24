@@ -110,11 +110,19 @@ export async function hiddenMemoryOriginal(store:Pick<EvidenceStore,'db'>,id:str
  ), origins(id) AS (SELECT $1::text UNION SELECT e.parent FROM origins o JOIN edges e ON e.id=o.id)
  SELECT 1 FROM origins o JOIN items i ON i.id=o.id WHERE i.deleted_at IS NOT NULL LIMIT 1`,[id]);
 }
-export async function memoryWithOriginalAvailability(store:EvidenceStore,memory:Memory):Promise<Memory>{
+// A repeatable-read export can reuse original metadata. The release grant
+// itself remains specific to each Memory identity and fingerprint.
+export async function memoryWithOriginalAvailability(store:EvidenceStore,memory:Memory,
+ snapshot?:Map<string,{hidden:boolean;release?:ReleasedMemoryOriginal}>):Promise<Memory>{
  const evidence=[];
  for(const reference of memory.evidence){
    const {originalAvailable:_,...proof}=reference;
-   if(!await memoryOriginalWasReleased(store,reference.id,memory)&&!await hiddenMemoryOriginal(store,reference.id)){
+   let availability=snapshot?.get(reference.id);
+   if(!availability){
+     availability={release:await releasedMemoryOriginal(store,reference.id),hidden:await hiddenMemoryOriginal(store,reference.id)};
+     snapshot?.set(reference.id,availability);
+   }
+   if(!availability.hidden&&availability.release?.memoryFingerprints[memory.id]!==memory.fingerprint){
      evidence.push(proof);continue;
    }
    const {quote,offset,length,image,fileEvidence,fileIndex,...metadata}=proof;

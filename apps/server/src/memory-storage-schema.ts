@@ -1,6 +1,6 @@
 import type {PgDatabase} from './pg-database.js';
 import {MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
-import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
+import {recordMemoryLifecycleEvent,recordMemoryLifecycleEvents} from './memory-lifecycle-events.js';
 import {publishOperations} from './operation-journal.js';
 
 type MemoryEvidenceLike={
@@ -102,6 +102,32 @@ export async function recordMemoryOperationChange(db:PgDatabase,ids:string|reado
  if(values.length)await publishOperations(db,values.map(id=>'memory:'+id));
 }
 
+function memoryRow(id:string,createdAt:string,memory:MemoryTemporalLike){
+ const {sortAt,eventStart,eventEnd,eventTimeBasis,tier}=computeMemoryTemporalColumns(createdAt,memory);
+ return {id,created_at:createdAt,json:memory,sort_at:sortAt,event_start:eventStart,event_end:eventEnd,
+   event_time_basis:eventTimeBasis,status:memory.status??'active',superseded_by:memory.supersededBy,
+   superseded_at:memory.supersededAt,valid_from:memory.validFrom,valid_until:memory.validUntil,
+   tier,kind:memory.kind??'fact',domain:memory.domain??'personal',title:memory.title??'',
+   statement:memory.statement??'',search_text:[memory.title,memory.statement].filter(Boolean).join('\n')};
+}
+
+// The archive validator has already locked and compared pre-existing IDs.
+// Apply the normal temporal/search projection and journal every fresh row.
+export async function insertRestoredMemories(db:PgDatabase,memories:readonly (MemoryTemporalLike&{id:string;createdAt:string})[]){
+ if(!memories.length)return;
+ const rows=memories.map(m=>{
+   const restored={...m,status:'stale',staleReason:'restored_archive'};
+   return memoryRow(m.id,m.createdAt,restored);
+ });
+ const columns=Object.keys(rows[0]).join(',');
+ await db.transaction(async tx=>{
+   await tx.run(`INSERT INTO memories(${columns}) SELECT ${columns} FROM jsonb_populate_recordset(NULL::memories,$1)`,[JSON.stringify(rows)]);
+   await recordMemoryLifecycleEvents(db,rows.filter(r=>r.tier==='episode').map(r=>r.id));
+   await recordMemoryOperationChange(db,rows.map(r=>r.id));
+   await bumpProjectionRevision(db,MEMORY_RESULTS_REVISION);
+ });
+}
+
 async function writeMemory(db:PgDatabase,id:string,input:string|MemoryTemporalLike,created:string|undefined,
  mode:'insert'|'replace'|'ignore'|'update',expectedFingerprint?:string){
  const memory:MemoryTemporalLike=typeof input==='string'?JSON.parse(input):input;
@@ -111,12 +137,8 @@ async function writeMemory(db:PgDatabase,id:string,input:string|MemoryTemporalLi
    if(mode==='update'&&(!prior||expectedFingerprint!==undefined&&prior.fingerprint!==expectedFingerprint))
      return {changes:0,tier:memory.tier??null};
    const createdAt=prior?.created_at.toISOString()??created!;
-   const {sortAt,eventStart,eventEnd,eventTimeBasis,tier}=computeMemoryTemporalColumns(createdAt,memory);
-   const values=[id,createdAt,memory,sortAt,eventStart,eventEnd,eventTimeBasis,memory.status??'active',
-     memory.supersededBy,memory.supersededAt,memory.validFrom,memory.validUntil,tier,memory.kind??'fact',memory.domain??'personal',
-     memory.title??'',memory.statement??'',[memory.title,memory.statement].filter(Boolean).join('\n')];
-   const columns=['id','created_at','json','sort_at','event_start','event_end','event_time_basis','status','superseded_by',
-     'superseded_at','valid_from','valid_until','tier','kind','domain','title','statement','search_text'];
+   const row=memoryRow(id,createdAt,memory),{tier}=row;
+   const columns=Object.keys(row),values=Object.values(row);
    const conflict=mode==='insert'?'':mode==='ignore'?'ON CONFLICT(id) DO NOTHING':
      `ON CONFLICT(id) DO UPDATE SET ${columns.slice(2).map(k=>k+'=excluded.'+k).join(',')},updated_at=now(),
        embedding=CASE WHEN memories.search_text=excluded.search_text THEN memories.embedding END,

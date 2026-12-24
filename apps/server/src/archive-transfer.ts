@@ -9,11 +9,10 @@ import {type PgTransaction} from './pg-database.js';
 import {lockEvidence,removeArtifacts,writeChanges} from './pg-evidence.js';
 import {bumpProjectionRevision} from './projection-revisions.js';
 import {SOURCE_REGISTERED_SQL,sourceVersionId,sourceHeadId} from './unified-storage.js';
-import {addEvidenceLinks} from './evidence-links.js';
 import {exportPortableMaterials,preparePortableMaterials,restorePortableMaterials,portableMaterialEstimate} from './material-portable.js';
 import {memorySchema} from './memory-schema.js';
-import {insertMemoryRow} from './memory-storage-schema.js';
-import {memoryWithOriginalAvailability,releasedMemoryOriginal,releasedMemoryOriginalsSchema} from './memory-original-retention.js';
+import {insertRestoredMemories} from './memory-storage-schema.js';
+import {memoryWithOriginalAvailability,type ReleasedMemoryOriginal,releasedMemoryOriginalsSchema} from './memory-original-retention.js';
 import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-deletions.js';
 import {archivedTodoSchema} from './todos.js';
@@ -66,8 +65,9 @@ export function exportArchive(store:Store,maxBytes:number){
     const heads=await db.all<SourceHead>(`SELECT item_id AS source_id,revision AS external_id,content_text AS capture_id,
       to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS observed_at,(NOT current)::int AS deleted
       FROM connector_sync_state WHERE kind='source_head' AND content_text IN (SELECT id FROM items WHERE ${retained}) ORDER BY id`);
+    const availability=new Map<string,{hidden:boolean;release?:ReleasedMemoryOriginal}>();
     const memories=await asyncMap(await db.all('SELECT json FROM memories ORDER BY id'),async row=>
-      memoryWithOriginalAvailability(store,memorySchema.parse(row.json)));
+      memoryWithOriginalAvailability(store,memorySchema.parse(row.json),availability));
     const archive={version:2,exportedAt:new Date().toISOString(),captures,
       sources:(await db.all(`SELECT config_json FROM sources WHERE ${SOURCE_REGISTERED_SQL} ORDER BY id`)).map(row=>row.config_json),
       sourceVersions:versions,sourceHeads:heads,memories,files,
@@ -200,25 +200,43 @@ async function restoreProducts(store:Store,tx:PgTransaction,archive:Archive,mate
     await tx.run(`INSERT INTO memory_provider_evidence_revocations(id,generation,json,state) VALUES($1,1,$2,'acknowledged') ON CONFLICT DO NOTHING`,[id,receipt]);
   }
   await lockEvidence(tx,['memory:ledger']);
-  for(const m of archive.memories){
-    const records=new Map((await read(m.evidenceIds)).map(record=>[record.id,record]));
-    const deps=new Set(m.evidenceIds);
-    for(const id of m.evidenceIds){
-      const release=await releasedMemoryOriginal(store,id);
-      if(!records.has(id)&&release?.memoryFingerprints[m.id]!==m.fingerprint)throw new StoreError('Memory archive is missing supporting evidence');
-      for(const origin of release?.identity.origins??[])deps.add(origin);
+  // Validate the same quotes and identity proofs for every version, sharing
+  // evidence only within this restore transaction. Bound each SQL payload.
+  type Version=Archive['memories'][number];
+  const proof=({status:_,staleReason:__,updatedAt:___,...body}:Version)=>body;
+  for(let offset=0;offset<archive.memories.length;offset+=256){
+    const batch=archive.memories.slice(offset,offset+256);
+    const ids=[...new Set(batch.flatMap(m=>m.evidenceIds))];
+    const evidence=new Map((await read(ids)).map(record=>[record.id,record]));
+    const releases=new Map((await tx.all<{id:string;receipt:ReleasedMemoryOriginal}>(`
+      SELECT id,json->'releasedOriginal' receipt FROM memory_provider_evidence_revocations
+      WHERE id=ANY($1) AND json ? 'releasedOriginal'`,[ids])).map(r=>[r.id,r.receipt]));
+    const known=new Map((await tx.all<{id:string;json:unknown}>(
+      'SELECT id,json FROM memories WHERE id=ANY($1) ORDER BY id FOR UPDATE',[batch.map(m=>m.id)]))
+      .map(row=>[row.id,memorySchema.parse(row.json)]));
+    const fresh:Version[]=[],links:{owner:string;target:string;created:string}[]=[];
+    for(const m of batch){
+      const deps=new Set(m.evidenceIds);
+      for(const id of m.evidenceIds){
+        const release=releases.get(id);
+        if(!evidence.has(id)&&release?.memoryFingerprints[m.id]!==m.fingerprint)throw new StoreError('Memory archive is missing supporting evidence');
+        for(const origin of release?.identity.origins??[])deps.add(origin);
+      }
+      for(const e of m.evidence){
+        const record=evidence.get(e.id);
+        if(!m.evidenceIds.includes(e.id)||record&&e.quote!==undefined&&(e.offset===undefined||e.length!==e.quote.length||
+          record.ocrText.slice(e.offset,e.offset+e.length)!==e.quote))throw new StoreError('Memory archive evidence quote mismatch');
+      }
+      const prior=known.get(m.id);
+      if(prior){
+        if(!isDeepStrictEqual(proof(prior),proof(m)))throw new StoreError('Memory archive conflicts with an existing version',409);
+      }else{fresh.push(m);known.set(m.id,m);}
+      for(const target of deps)links.push({owner:m.id,target,created:m.createdAt});
     }
-    for(const e of m.evidence){
-      const record=records.get(e.id);
-      if(!m.evidenceIds.includes(e.id)||record&&e.quote!==undefined&&(e.offset===undefined||e.length!==e.quote.length||
-        record.ocrText.slice(e.offset,e.offset+e.length)!==e.quote))throw new StoreError('Memory archive evidence quote mismatch');
-    }
-    const prior=await tx.get('SELECT json FROM memories WHERE id=$1 FOR UPDATE',[m.id]);
-    if(prior){
-      const proof=({status:_,staleReason:__,updatedAt:___,...body}:typeof m)=>body;
-      if(!isDeepStrictEqual(proof(memorySchema.parse(prior.json)),proof(m)))throw new StoreError('Memory archive conflicts with an existing version',409);
-    }else await insertMemoryRow(store.db,m.id,m.createdAt,JSON.stringify({...m,status:'stale',staleReason:'restored_archive'}));
-    await addEvidenceLinks(tx,'memory',m.id,'item',[...deps],'evidence',{createdAt:m.createdAt});
+    await insertRestoredMemories(store.db,fresh);
+    if(links.length)await tx.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
+      SELECT 'memory',owner,'item',target,'evidence',created FROM jsonb_to_recordset($1) AS link(owner text,target text,created timestamptz)
+      ON CONFLICT DO NOTHING`,[JSON.stringify(links)]);
   }
   await restoreMemoryDeletions(store,{read},archive.memoryDeletions);
   for(const {requestHash,...todo} of archive.todos){
