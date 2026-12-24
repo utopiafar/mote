@@ -38,7 +38,7 @@ for(const backup of ['server','CLI'] as const)test('stopped-host '+backup+' back
   if(url===base+'service.zip')return {bytes:archive};
   throw Error('Unexpected generated release request');
  };
- const releases=new GitHubPluginReleases(join(source,'plugins/packages'),transport),plugins=new PluginCenter(store,executor,releases,testPluginControl(store)),instanceId=randomUUID();
+ const releases=new GitHubPluginReleases(join(source,'plugins/packages'),transport),plugins=new PluginCenter(executor,releases,testPluginControl(store)),instanceId=randomUUID();
  let restored:Store|undefined,restoredPlugins:PluginCenter|undefined,restoredExecutor:ExecutionEngine|undefined;
  t.after(async()=>{await restoredPlugins?.close();await restoredExecutor?.close();await restored?.close();await plugins.close();await executor.close();await store.close();await rm(directory,{recursive:true,force:true});});
 
@@ -76,7 +76,7 @@ for(const backup of ['server','CLI'] as const)test('stopped-host '+backup+' back
    restored=await Store.open(target,{databaseUrl:'',maintenance:true});
  }
  assert.deepEqual(await new MemoryStore(restored).get(saved.id),projected,'host memory history and invalidation state restore cleanly');
- restoredPlugins=new PluginCenter(restored,restoredExecutor=new ExecutionEngine(restored),new GitHubPluginReleases(join(target,'plugins/packages')),testPluginControl(restored));
+ restoredPlugins=new PluginCenter(restoredExecutor=new ExecutionEngine(restored),new GitHubPluginReleases(join(target,'plugins/packages')),testPluginControl(restored));
  const restoredPackage=await restoredPlugins.packageForInstance(instanceId);
  assert.equal(restoredPackage.directory,join(target,'plugins/packages',preview.source.digest));
  assert.equal(await readFile(join(restoredPackage.directory!,'service.mjs'),'utf8'),payload);

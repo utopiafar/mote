@@ -1,3 +1,4 @@
+import {ConnectorError} from '../src/connectors/types.js';
 import {holdNextCheckpoint,rejectCheckpoint} from './fixtures/plugin-storage.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -105,7 +106,7 @@ for(const failed of [false,true])test(`Slack mode ABA rejects an old ${failed?'f
 
 test('Slack same-channel workspace changes preserve the old archive under its original source',async t=>{
  const f=await fixture(t);f.transport.setMessages([{ts:ts(1),user:'U1',text:'Generated T1 original'}]);await f.sync();const prior=await f.source();
- f.transport.setTeam('T2');await f.connect();await f.select();f.transport.setMessages([{ts:ts(1),user:'U1',text:'Generated T2 original'}]);await f.sync();const current=await f.source();assert.notEqual(current.id,prior.id);assert.equal((await f.node.sources.getSource(prior.id)).enabled,false);assert.match((await f.node.sources.getItem(prior.id,ts(1)))!.text,/T1 original/);assert.match((await f.node.sources.getItem(current.id,ts(1)))!.text,/T2 original/);assert.equal((await f.node.sources.history(prior.id,ts(1))).length,1);assert.equal((await f.node.sources.history(current.id,ts(1))).length,1);
+ f.transport.setTeam('T2');await f.connect();await f.select();f.transport.setMessages([{ts:ts(1),user:'U1',text:'Generated T2 original'}]);await f.sync();const current=await f.source();assert.notEqual(current.id,prior.id);assert.equal((await f.node.sources.getSource(prior.id)).enabled,false);assert.match((await f.node.sources.ownerHistory(prior.id,ts(1))).find(item=>item.current)!.text,/T1 original/);assert.match((await f.node.sources.getItem(current.id,ts(1)))!.text,/T2 original/);assert.equal((await f.node.sources.ownerHistory(prior.id,ts(1))).length,1);assert.equal((await f.node.sources.history(current.id,ts(1))).length,1);
 });
 
 for(const signal of ['missing','conflict','repeat','invalid_type','terminal_conflict'])test(`Slack ${signal} paging signals fail partial and keep the committed position`,async t=>{
@@ -202,4 +203,21 @@ test(`Slack ${phase} accepts an official ${shape} terminal cursor`,async t=>{
  assert.equal((await f.scan()).complete,true);assert.equal((await f.scan()).processed,phase==='replies'?2:1);assert.equal((await f.scan()).history.cursor,'');assert.equal((await f.scan()).completeThrough,(await f.scan()).window.to);
  assert.equal((await f.node.sources.getSource((await f.source()).id)).status?.coverage?.state,'complete');
  assert.match((await f.node.sources.getItem((await f.source()).id,phase==='replies'?reply:root))!.text,/Generated complete/);
+});
+
+test('installed Slack status waits for source policy and distinguishes absence from read failure',async t=>{
+ const f=await fixture(t),id=(await f.source()).id;
+ await f.node.sources.update(id,{initialSync:'new_only'});
+ assert.equal((await f.request('/api/connectors/slack')).selected[0].initialSync,'new_only');
+ const read=f.node.sources.getSource.bind(f.node.sources);
+ const fault=t.mock.method(f.node.sources,'getSource',async (key:string)=>{
+   if(key===id)throw new ConnectorError('generated_read_failure',503);
+   return read(key);
+ });
+ const result=await f.node.app.inject({url:'/api/connectors/slack',headers:f.headers});
+ assert.equal(result.statusCode,503,result.body);
+ assert.equal(result.json().error,'generated_read_failure');
+ fault.mock.restore();
+ await f.node.sources.deleteSource(id);
+ assert.equal((await f.request('/api/connectors/slack')).selected[0].initialSync,'all');
 });

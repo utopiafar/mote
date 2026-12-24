@@ -520,7 +520,8 @@ export async function mountScopedCordisService(
         if (!host) throw new StoreError('Connector host is unavailable', 503);
         const svcReg = ctx.get('moteConnectors')?.register(valid);
         const effectHandle = ctx.effect(async () => {
-          const activation = await options.connectorActivation?.();
+          const resolved = await options.connectorActivation?.() ?? {configuration:{},secrets:{}};
+          const activation = {...resolved,catalog:options.manifest.sourceCatalog};
           const known = host.known?.(valid.id) ?? host.inventory().some(entry => entry.id === valid.id);
           if (known) await host.restart(valid.id, activation);
           else await host.install(valid, activation);

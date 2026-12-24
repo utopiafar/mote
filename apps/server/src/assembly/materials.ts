@@ -55,6 +55,7 @@ export async function prepareMaterials(dependencies:MaterialInputDependencies){
 }
 
 export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceReaderAssemblyDependencies,'memoryRecords'>> {
+  readonly backgroundWorker?:boolean;
   readonly routes:ServerRouteRegistry;
   readonly store:Store;
   readonly embedding:Readonly<ModelDomain['embedding']>;
@@ -92,7 +93,7 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
       },
     });
   const boundIndex=materials.bindIndexEngine(executor);
-  let stopIndexTimer:(()=>void)|undefined=schedulePeriodicTask(5000,()=>indexer.tick(),()=>indexer.configured);
+  let stopIndexTimer:(()=>void)|undefined=dependencies.backgroundWorker===false?undefined:schedulePeriodicTask(5000,()=>indexer.tick(),()=>indexer.configured);
   resources.beforeClose(()=>{stopIndexTimer?.();stopIndexTimer=undefined;});
   resources.defer(async()=>{
     stopIndexTimer?.();stopIndexTimer=undefined;
@@ -103,7 +104,7 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
 
   const materialOrganizer=new MaterialOrganizerRuntime(store,materials,[],executor,materialMemoryWork);
   await materialOrganizer.initialize();
-  let stopOrganizerTimer:(()=>void)|undefined=schedulePeriodicTask(5000,()=>materialOrganizer.tick(200));
+  let stopOrganizerTimer:(()=>void)|undefined=dependencies.backgroundWorker===false?undefined:schedulePeriodicTask(5000,()=>materialOrganizer.tick(200));
   resources.beforeClose(()=>{stopOrganizerTimer?.();stopOrganizerTimer=undefined;materialOrganizer.quiesce();});
   resources.defer(async()=>{
     stopOrganizerTimer?.();stopOrganizerTimer=undefined;

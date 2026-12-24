@@ -58,7 +58,7 @@ async function fixture(t: TestContext, release = generatedRelease()) {
   let clock = Date.now(), store: Store, executor: ExecutionEngine, plugins: PluginCenter, automation: MemoryAutomation;
   async function open() {
     store = await openTestStore(directory); executor = new ExecutionEngine(store, () => clock);
-    plugins = new PluginCenter(store, executor, new GitHubPluginReleases(join(directory, 'packages'), release.transport), testPluginControl(store));
+    plugins = new PluginCenter(executor, new GitHubPluginReleases(join(directory, 'packages'), release.transport), testPluginControl(store));
     plugins.connectorHost = {install: async () => {}, restart: async () => {}, uninstall: async () => {}, inventory: () => []};
     automation = new MemoryAutomation(store, () => clock);await automation.initialize();
   }

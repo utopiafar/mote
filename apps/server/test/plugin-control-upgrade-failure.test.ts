@@ -18,7 +18,7 @@ function directory(t:TestContext){const path=mkdtempSync(join(tmpdir(),'mote-s05
 async function platform(path:string,plugins:MotePluginRegistration[]=[]){
   const store=await openTestStore(path),executor=new ExecutionEngine(store);
   const control=testPluginStorage(store).controlForScope({assertCurrent(){}} as never);
-  const center=new PluginCenter(store,executor,new GitHubPluginReleases(join(path,'packages')),control);
+  const center=new PluginCenter(executor,new GitHubPluginReleases(join(path,'packages')),control);
   const root=new Context();
   center.agentContext=root;
   for(const plugin of plugins)await center.registerPlugin(plugin);

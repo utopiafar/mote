@@ -62,7 +62,7 @@ export class FileStore {
   private async allowed(input:FileRevision,authorize:Authorize,version?:number){
     this.assertOpen();
     await authorize(input.sourceId);
-    const source=await this.sources.getSource(input.sourceId,this.store.db.inTransaction);
+    const source=await (this.store.db.inTransaction?this.sources.sourceForUpdate(input.sourceId):this.sources.getSource(input.sourceId));
     if(!source.enabled)throw new StoreError('Source paused',409);
     if(version!==undefined&&(source.syncScopeVersion??0)!==version)throw new StoreError('Source synchronization scope changed',409);
     if(source.retention==='reference'&&input.item.layer!=='reference')throw new StoreError('This source accepts references only',409);
@@ -227,7 +227,7 @@ export class FileStore {
           if(current.ack)return current.ack;
           if(current.parts.length||!isDeepStrictEqual(current.manifest,input))throw new StoreError('Upload changed',409);
           await authorize(candidate.source_id);
-          const live=await this.sources.getSource(candidate.source_id,true);
+          const live=await this.sources.sourceForUpdate(candidate.source_id);
           if(!live.enabled||live.retention!==source.retention||
             !await tx.get(eligible+' AND i.id=$4 AND i.source_id=$5 FOR SHARE OF i,v,h',[...params,candidate.id,candidate.source_id])||
             !await this.store.assets.retained(input.sha256!))throw new StoreError('Reuse candidate changed',409);
@@ -544,7 +544,7 @@ export class FileStore {
         LIMIT 1`,[id,forgetFuture]);
       if(!v)throw new StoreError('File not found',404);
       const sourceId=v.source_id,externalId=v.external_id;
-      await this.sources.getSource(sourceId,true);
+      await this.sources.sourceForUpdate(sourceId);
       if(!preserveDialogue)await forgetRetiredConversationRoots(this.store,{file:{sourceId,externalId}},retainPublishedMemory);
       if(!retainPublishedMemory)await this.store.revokeReleasedMemory({file:{sourceId,externalId}});
       if(forgetFuture)await tx.run(`INSERT INTO connector_sync_state(id,item_id,kind,revision)
@@ -755,7 +755,7 @@ export class FileStore {
       await authorize(v.source_id);
       // A worker can complete or cancel between discovery and this request.
       // Only the live snapshot head may return its existing admission receipt.
-      const source=await this.sources.getSource(v.source_id,true);
+      const source=await this.sources.sourceForUpdate(v.source_id);
       if(!source.enabled||source.retention!=='snapshot'||manifest.item.layer!=='snapshot'||
         (await this.sources.getItem(v.source_id,v.external_id))?.captureId!==id)
         throw new StoreError('Snapshot input recovery is not current or authorized',409);
@@ -770,7 +770,7 @@ export class FileStore {
   }
   private async guardWrite(tx:PgTransaction,id:string){
     const v=await this.version(id);
-    await this.sources.getSource(v.source_id,true);
+    await this.sources.sourceForUpdate(v.source_id);
     if(!await tx.get(`SELECT i.id FROM items i WHERE i.id=$1 AND ${this.store.captureScope({},new PgParams()).where} FOR UPDATE`,[id]))
       throw new StoreError('File is no longer current',409);
     return JSON.parse(v.manifest) as FileRevision;

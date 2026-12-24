@@ -281,7 +281,7 @@ test('official Notion install, OAuth selection and read-only archiving use the p
   const entry=await node.sources.getItem(databaseSource.id,'entry-1');
   assert.equal(entry?.title,'Row one');
   assert.match(entry?.text??'',/Status: Todo/);
-  assert.equal((await node.sources.history(sourceId,'page-1')).length,2,'switching selection keeps archived page history');
+  assert.equal((await node.sources.ownerHistory(sourceId,'page-1')).length,2,'switching selection keeps archived page history');
 
   const beforeDisconnect=transport.calls.length;
   const disconnected=await node.app.inject({method:'POST',url:'/api/connectors/notion/disconnect',headers,payload:{}});
@@ -291,8 +291,8 @@ test('official Notion install, OAuth selection and read-only archiving use the p
   const afterDisconnect=await node.app.inject({method:'POST',url:'/api/connectors/notion/sync',headers,payload:{}});
   assert.equal(afterDisconnect.statusCode,401);
   assert.equal(transport.calls.length,beforeDisconnect,'disconnect stops every new Notion read');
-  assert.equal((await node.sources.history(sourceId,'page-1')).length,2,'disconnect keeps archived history');
-  assert.equal((await node.sources.getItem(databaseSource.id,'entry-1'))?.title,'Row one');
+  assert.equal((await node.sources.ownerHistory(sourceId,'page-1')).length,2,'disconnect keeps archived history');
+  assert.equal((await node.sources.ownerHistory(databaseSource.id,'entry-1')).find(item=>item.current)?.title,'Row one');
 
   transport.setFailToken(true);
   const failedStart=await node.app.inject({method:'POST',url:'/api/connectors/notion/start',headers,payload:{}});
@@ -398,8 +398,16 @@ async function assertCoverageDom(node:Awaited<ReturnType<typeof buildApp>>,sourc
  const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost/#/connections?sourceId='+sourceId,pretendToBeVisual:true}),previous=new Map<string,PropertyDescriptor|undefined>();
  for(const [key,value]of Object.entries({React,window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,localStorage:dom.window.localStorage,IS_REACT_ACT_ENVIRONMENT:true})){previous.set(key,Object.getOwnPropertyDescriptor(globalThis,key));Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});}
  const root=createRoot(dom.window.document.getElementById('root')!);
- const api={request:async(path:string)=>{const response=await node.app.inject({url:path,headers});assert.equal(response.statusCode,200,response.body);return response.json();}} as any;
- try{await React.act(async()=>root.render(React.createElement(Sources,{api,onOpen:()=>{},onImport:()=>{}})));const d=dom.window.document;assert.equal(d.querySelector('.source-final-current')!.textContent,'等待下次同步');assert.equal(d.querySelector('.source-final-coverage')!.getAttribute('data-coverage-state'),'partial');assert.match(d.querySelector('.source-final-coverage')!.textContent!,/部分覆盖.*250.*剩余条目数未知.*部分正文尚未读取/s);}
+ const requests:Promise<unknown>[]=[];
+ const api={request:(path:string)=>{
+  const response=node.app.inject({url:path,headers}).then(result=>{assert.equal(result.statusCode,200,result.body);return result.json();});
+  requests.push(response);
+  return response;
+ }} as any;
+ try{await React.act(async()=>root.render(React.createElement(Sources,{api,onOpen:()=>{},onImport:()=>{}})));
+  // Flush every real request started by the component, including detail effects.
+  while(requests.length)await React.act(async()=>{await Promise.all(requests.splice(0));});
+  const d=dom.window.document;assert.equal(d.querySelector('.source-final-current')!.textContent,'等待下次同步');assert.equal(d.querySelector('.source-final-coverage')!.getAttribute('data-coverage-state'),'partial');assert.match(d.querySelector('.source-final-coverage')!.textContent!,/部分覆盖.*250.*剩余条目数未知.*部分正文尚未读取/s);}
  finally{await React.act(async()=>root.unmount());for(const [key,value]of previous)if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);dom.window.close();}
 }
 
@@ -603,7 +611,7 @@ test('a queued selection applies after a legal earlier scan rather than invalida
  const entered=new Promise<void>(resolve=>enter=resolve),gate=new Promise<void>(resolve=>release=resolve);
  transport.fetch=async(input,init)=>{const url=typeof input==='string'?input:input instanceof URL?input.toString():input.url;if(armed&&new URL(url).pathname==='/v1/blocks/page-1/children'){armed=false;enter();await gate;}return delegate(input,init);};
  let running:Promise<unknown>|undefined,selection:Promise<unknown>|undefined;
- try{const f=await installedNotion(t,transport);await f.select([{id:'page-1',type:'page'}]);const id=(await f.node.sources.listSources())[0]!.id;armed=true;running=f.request('/api/connectors/notion/sync',{});await entered;selection=f.select([{id:'db-1',type:'database'}]);release();await running;await selection;assert.ok(await f.node.sources.getItem(id,'page-1'),'the old scan completed while its selection was still effective');assert.equal((await f.node.sources.getSource(id)).enabled,false);assert.equal((await f.node.sources.listSources()).find(source=>source.id!==id)?.status?.coverage,undefined,'the newly effective selection has no inherited coverage');}
+ try{const f=await installedNotion(t,transport);await f.select([{id:'page-1',type:'page'}]);const id=(await f.node.sources.listSources())[0]!.id;armed=true;running=f.request('/api/connectors/notion/sync',{});await entered;selection=f.select([{id:'db-1',type:'database'}]);release();await running;await selection;assert.ok((await f.node.sources.ownerHistory(id,'page-1')).find(item=>item.current),'the old scan completed while its selection was still effective');assert.equal((await f.node.sources.getSource(id)).enabled,false);assert.equal((await f.node.sources.listSources()).find(source=>source.id!==id)?.status?.coverage,undefined,'the newly effective selection has no inherited coverage');}
  finally{release();await running?.catch(()=>{});await selection?.catch(()=>{});}
 });
 

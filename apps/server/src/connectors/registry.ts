@@ -4,7 +4,7 @@ import type {StateStore} from '@mote/shared/plugin-contracts';
 import type {StopReason} from '@mote/shared/plugin-contracts';
 import {sourceKindSchema,type ActionPluginProvider,type ConnectorActionExecution,type ConnectorActionReceipt,type SourceCapabilityDescriptor} from '@mote/shared';
 import {z} from 'zod';
-import type {ConnectorActivation,ConnectorContext} from './types.js';
+import {ConnectorError,type ConnectorActivation,type ConnectorContext} from './types.js';
 
 type Method='GET'|'POST'|'PUT'|'DELETE';
 export type OwnerRoute={
@@ -69,7 +69,7 @@ export interface ConnectorInstance {
   mountTransport?(app:FastifyInstance):void|Promise<void>;
   close?():void|Promise<void>;
 }
-export interface ConnectorManifest {
+export interface ConnectorManifest<C=ConnectorContext> {
   apiVersion:1;
   id:string;
   /** Existing built-in kinds can be named; new namespaced kinds require a capability descriptor. */
@@ -77,8 +77,50 @@ export interface ConnectorManifest {
   /** Optional key in GET /api/connectors/status. */
   statusKey?:string;
   /** Trusted deployment code receives the exact host-owned instance scope. */
-  create(context:ConnectorContext,scope:HostScope):ConnectorInstance|Promise<ConnectorInstance>;
+  create(context:C,scope:HostScope):ConnectorInstance|Promise<ConnectorInstance>;
 }
+
+// Installed code receives only its declared source capabilities. In particular
+// neither a Store nor an owner credential nor a transaction callback crosses
+// this boundary. Deployment transports are assembled separately below.
+function installedContext(host:ConnectorContext,activation:ConnectorActivation,state:StateStore|undefined,scope:HostScope,manifest:ConnectorManifest){
+  const declared=new Set(activation.catalog?.flatMap(entry=>entry.kinds)??[]);
+  const kinds=new Set(manifest.sourceKinds.map(entry=>typeof entry==='string'?entry:entry.kind).filter(kind=>declared.has(kind)));
+  const current=({kind}:{kind:string})=>{
+    scope.assertCurrent();
+    if(!kinds.has(kind))throw new ConnectorError('connector_source_forbidden',403);
+  };
+  const sources=host.sources;
+  const getSource=async(id:string)=>{
+    scope.assertCurrent();
+    const value=await sources.getSource(id);current(value);return value;
+  };
+  const port={
+    getSource,
+    async getItem(id:string,externalId:string){
+      const source=await getSource(id);
+      const item=await sources.getItem(id,externalId);
+      if(item)current(await sources.assertSyncScope(id,source.syncScopeVersion??0));
+      scope.assertCurrent();return item;
+    },
+    async assertSyncScope(id:string,version:number){
+      scope.assertCurrent();
+      const value=await sources.assertSyncScope(id,version);current(value);return value;
+    },
+    register:(input:unknown)=>sources.register(input,current),
+    update:(id:string,patch:Parameters<typeof sources.update>[1])=>sources.update(id,patch,current),
+    reportStatus:(id:string,status:Parameters<typeof sources.reportStatus>[1],version?:number)=>sources.reportStatus(id,status,version,current),
+    withdrawSync:(id:string,code?:string)=>sources.withdrawSync(id,code,current),
+    resetCoverage:(id:string)=>sources.resetCoverage(id,current),
+    upsert:(id:string,item:unknown,pin?:()=>void|Promise<unknown>)=>sources.upsert(id,item,async source=>{
+      current(source);await pin?.();scope.assertCurrent();
+    }),
+  };
+  const bindings=activation.catalog?.some(entry=>entry.attachToBinding==='lark')?{lark:host.bindings?.lark}:undefined;
+  return {activation,state,bindings,fetch:host.fetch,sources:Object.freeze(port),
+    config:{connectors:{syncIntervalMs:host.config.connectors?.syncIntervalMs}}};
+}
+export type InstalledConnectorContext=ReturnType<typeof installedContext>;
 
 const descriptorSchema=z.object({
   lifecycle:z.enum(['continuous','one-shot','external-push']),
@@ -126,9 +168,13 @@ export class ConnectorRegistry {
   }
   addManifest(value:unknown){this.register(value,true);}
   manifest(id:string){return this.manifests.find(manifest=>manifest.id===id);}
-  private instanceContext(manifest:ConnectorManifest,scope?:HostScope):ConnectorContext{
+  private createInstance(manifest:ConnectorManifest,scope:HostScope){
     const state=this.options.stateFor?.(manifest,scope),activation=this.options.activationFor?.(manifest);
-    return {...this.context,...(activation?{activation}:{}),...(state?{state}:{})};
+    if(activation){
+      const installed=manifest as unknown as ConnectorManifest<InstalledConnectorContext>;
+      return installed.create(installedContext(this.context,activation,state,scope,manifest),scope);
+    }
+    return manifest.create({...this.context,...(state?{state}:{})},scope);
   }
 
   async start(){
@@ -147,7 +193,7 @@ export class ConnectorRegistry {
       for(const manifest of this.manifests){
         const scope=this.options.scopeFor?.(manifest);
         if(!scope)throw Error('Connector scope is unavailable');
-        const instance=await manifest.create(this.instanceContext(manifest,scope),scope);
+        const instance=await this.createInstance(manifest,scope);
         if(!instance||typeof instance!=='object')throw Error(`Connector ${manifest.id} did not create an instance`);
         const disposedLate=async()=>{
           try{await instance.close?.();}catch(cleanup){throw new AggregateError([Error('Connector registry is closed'),cleanup],'Connector late initialization and disposal failed');}
@@ -181,9 +227,17 @@ export class ConnectorRegistry {
   }
 
   private async statusView(){
-    const statuses=await Promise.all(this.instances.flatMap(({manifest,instance})=>
-      manifest.statusKey&&instance.status?[Promise.resolve(instance.status()).then(value=>[manifest.statusKey,value])]:[]));
-    return {...Object.fromEntries(statuses),...(this.options.pluginStates?{pluginStates:await this.options.pluginStates()}:{})};
+    const entries=this.instances.filter(entry=>entry.manifest.statusKey&&entry.instance.status);
+    const statuses=await Promise.all(entries.map(async({manifest,instance,scope})=>{
+      scope?.assertCurrent();
+      return [manifest.statusKey!,await instance.status!()] as const;
+    }));
+    const pluginStates=await this.options.pluginStates?.();
+    for(const entry of entries){
+      if(entry.disposed)throw new ConnectorError('connector_status_changed',409);
+      entry.scope?.assertCurrent();
+    }
+    return {...Object.fromEntries(statuses),...(pluginStates?{pluginStates}:{})};
   }
   mountStatus(scope:HostScope){
     if(!this.options.http)throw Error('Connector HTTP host is unavailable');
@@ -202,7 +256,7 @@ export class ConnectorRegistry {
     if(this.instances.some(entry=>entry.manifest.id===manifest.id))throw Error(`Connector ${manifest.id} is already started`);
     scope.assertCurrent();
     let instance:ConnectorInstance|undefined;
-    try{instance=await manifest.create(this.instanceContext(manifest,scope),scope);}catch(error){this.recordFailure(manifest,error);throw error;}
+    try{instance=await this.createInstance(manifest,scope);}catch(error){this.recordFailure(manifest,error);throw error;}
     if(!instance||typeof instance!=='object'){this.recordFailure(manifest,Error('Invalid connector instance'),'failed');throw Error(`Connector ${manifest.id} did not create an instance`);}
     try{scope.assertCurrent();}catch(error){try{await instance.close?.();}catch(cleanup){throw connectorCleanupFailure([error,cleanup]);}throw error;}
     if(this.closed){
@@ -235,6 +289,7 @@ export class ConnectorRegistry {
     if(this.closed)throw Error('Connector registry is closed');
     const entry=this.instances.find(item=>item.manifest.id===id);
     if(!entry||typeof entry.instance.executeAction!=='function')throw Error(`Connector ${id} cannot execute actions`);
+    entry.scope?.assertCurrent();
     return entry.instance.executeAction(request);
   }
   /** Live built-in action declarations, attributed to their connector id. */

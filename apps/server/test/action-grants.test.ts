@@ -33,7 +33,7 @@ async function fixture(t:TestContext){
   if(url===base+'adapter.zip')return {bytes:archive};
   throw Error('Unexpected release URL');
  });
- const plugins=new PluginCenter(store,executor,releases,testPluginControl(store)),capabilities=new ActionCapabilities(store,sources,connections,async ()=>await plugins.actionProviders());
+ const plugins=new PluginCenter(executor,releases,testPluginControl(store)),capabilities=new ActionCapabilities(store,sources,connections,async ()=>await plugins.actionProviders());
  t.after(async()=>{await executor.close();await plugins.close();await connections.close();await store.close();await rm(directory,{recursive:true,force:true});});
  const preview=await plugins.resolve({repository:'generated-fixture/calendar',tag:'v1'});await plugins.install({...command(await plugins.revision()),previewId:preview.id});await waitFor(async ()=>(await plugins.view()).packages[0]?.state!=='installing');assert.equal((await plugins.view()).packages[0].state,'installed');
  const instance=await plugins.configure(undefined,{...command(await plugins.revision()),packageId:(await plugins.view()).packages[0].id,name:'Generated device actions',scope:'default',configuration:{}});

@@ -1,3 +1,4 @@
+import {formatEvidenceRef} from '@mote/shared';
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import type {LibraryTypeDescriptor,LibrarySourceFacet,LibraryMaterialType} from '@mote/shared';
 import type {Context} from '@deepseek-ai/cordis';
@@ -32,6 +33,30 @@ export class MaterialCatalog {
         FROM material_state WHERE kind='material_head'`);
     return row!.generation;
   }
+ async browseGeneration(){
+  const epoch=await this.materials.store.db.get<{version:string}>(`SELECT concat_ws(':',(SELECT COALESCE(MAX(seq),0) FROM changes),
+   count(*),max(updated_at),count(*) FILTER(WHERE enabled AND NOT excluded)) AS version FROM sources`);
+  return (await this.generation())+':'+epoch!.version;
+ }
+ // Only an exact, visible singleton note replacement can suppress its original.
+ async noteReplacements(ids:string[],notesOnly:boolean){
+  const result=new Map<string,{id:string;revision:string}[]>();
+  if(notesOnly||!ids.length)return result;
+  const rows=await this.materials.store.db.all<{id:string;ref:string;revision:string}>(`
+    SELECT h.item_id AS id,m.target_id AS ref,m.metadata_json->>'source_revision' AS revision
+    FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision'
+    JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
+    WHERE h.kind='material_head' AND h.metadata_json->>'kind'='mote.note' AND h.current
+      AND (h.metadata_json->>'sequence')::bigint>=coalesce((h.metadata_json->>'min_visible_sequence')::bigint,1)
+      AND (r.metadata_json->>'member_count')::int=1
+      AND m.target_type='capture' AND m.target_id=ANY($1::text[]) AND m.metadata_json->>'source_revision' IS NOT NULL
+      AND r.metadata_json#>>'{manifest,coverage,state}'='complete' AND r.metadata_json#>>'{manifest,fidelity,state}'='lossless'
+      AND r.metadata_json#>>'{manifest,retention,original}'='retained'`,[ids.map(id=>formatEvidenceRef('capture',id))]);
+  for(const row of rows){
+    const values=result.get(row.ref)??[];values.push(row);result.set(row.ref,values);
+  }
+  return result;
+ }
   private seal(value:unknown){const payload=Buffer.from(JSON.stringify(value)).toString('base64url');return payload+'.'+createHmac('sha256',this.secret).update(payload).digest('base64url');}
   private open(cursor:string):{scope:string;generation:string;inner:string}{
     try{const [payload,signature,...extra]=cursor.split('.');if(extra.length||!payload||!signature)throw Error();
@@ -42,18 +67,21 @@ export class MaterialCatalog {
   }
   sealPosition(value:{scope:string;generation:string;inner:string}){return this.seal(value);}
   openPosition(cursor:string){return this.open(cursor);}
-  async list(args:CatalogQuery,ownerIdentity:string){
-    const {cursor,...filter}=args,generation=await this.generation();
-    const scope=hash([ownerIdentity,{sourceId:filter.sourceId??null,kind:filter.kind??null,type:filter.type??null,deviceId:filter.deviceId??null,after:filter.after??null,before:filter.before??null,query:filter.query??null,limit:filter.limit??24},this.registry.revision]);
-    const position=cursor?this.open(cursor):undefined;
-    if(position&&(position.scope!==scope||position.generation!==generation))throw new StoreError('Library cursor changed; restart browsing',409);
-    const page=await this.materials.list({...filter,limit:filter.limit??24,cursor:position?.inner,order:'source'});
+  async facets(){
     // Metadata-only facets are bounded. Archived plugin labels fall back to stable source IDs.
     const sources=await this.materials.store.db.all(`SELECT h.content_text id,COUNT(*) count,max(s.name) label
       FROM material_state h LEFT JOIN sources s ON s.id=h.content_text WHERE h.kind='material_head' AND h.current
       AND (h.metadata_json->>'sequence')::int>=COALESCE((h.metadata_json->>'min_visible_sequence')::int,1)
       GROUP BY h.content_text ORDER BY h.content_text LIMIT 201`);
     const facets:LibrarySourceFacet[]=sources.slice(0,200).map(s=>({id:String(s.id),label:String(s.label??s.id).slice(0,120),count:Number(s.count)}));
-    return {...this.registry.describe(),items:page.items,sources:facets,sourcesTruncated:sources.length>200,nextCursor:page.nextCursor?this.seal({scope,generation,inner:page.nextCursor}):null};
+    return {...this.registry.describe(),sources:facets,sourcesTruncated:sources.length>200};
+  }
+  async list(args:CatalogQuery,ownerIdentity:string){
+    const {cursor,...filter}=args,generation=await this.generation();
+    const scope=hash([ownerIdentity,{sourceId:filter.sourceId??null,kind:filter.kind??null,type:filter.type??null,deviceId:filter.deviceId??null,after:filter.after??null,before:filter.before??null,query:filter.query??null,limit:filter.limit??24},this.registry.revision]);
+    const position=cursor?this.open(cursor):undefined;
+    if(position&&(position.scope!==scope||position.generation!==generation))throw new StoreError('Library cursor changed; restart browsing',409);
+    const page=await this.materials.list({...filter,limit:filter.limit??24,cursor:position?.inner,order:'source'});
+    return {...await this.facets(),items:page.items,nextCursor:page.nextCursor?this.seal({scope,generation,inner:page.nextCursor}):null};
   }
 }

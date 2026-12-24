@@ -110,7 +110,7 @@ import {responseReadFences} from './response-read-fences.js';
 import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
-import {type ProjectionScope,projectionFence,ACTIONS_REVISION,CLIMATE_MAP_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
+import {type ProjectionScope,ACTIONS_REVISION,CLIMATE_MAP_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
 import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
 import {createBrowsingFootprintHostPlugin} from './plugins/browsing-footprint/index.js';
 import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js';
@@ -313,7 +313,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     };
   };
   const memories=openRecords(materials,files);
-  const {indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,setMaterialConsumerTick}=await assembleMaterials({routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
+  const {indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,setMaterialConsumerTick}=await assembleMaterials({backgroundWorker:dependencies?.backgroundWorker,routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
   const allEvidence=(ids:string[])=>evidenceReader.evidence(ids.map(id=>formatEvidenceRef('capture',id)));
   const {conversations}=await prepareConversations({store,routes,modelAuthorizationHost});
   const usageStatistics=await prepareUsageStatistics(store);
@@ -671,8 +671,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
   app.addHook('onReady',async()=>{
     runOrDeferBackgroundTick(()=>{
-      void sourcePipelines.tick().catch(()=>{});
-      void materialOrganizer.tick(200).catch(()=>{});
+      // The organizer also advances the Material index. Manual workers own
+      // their drains, including recovery of already admitted work.
+      if(dependencies?.backgroundWorker!==false)void materialOrganizer.tick(200).catch(error=>app.log.error(error));
     });
   });
   const sourceIntegration=createC10Integration({
@@ -754,7 +755,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(error instanceof ConfigServiceError)return reply.code(error.statusCode).send({error:error.code,message:error.code==='config_conflict'?moteText('配置已发生变化，刷新后重试。'):moteText('配置未能应用，检查配置状态后重试。'),requestId:req.id});
     reply.code(failure.status).send({error:failure.category,message:failure.message,...(failure.reason?{reason:failure.reason}:{}),requestId:req.id});
   });
-  routes.add('mote.connections',connectionsFeature({config,connectors:configService.current(connectorsConfigDomain),connections,connectionIdentity,serverVersion,store}));
+  routes.add('mote.connections',connectionsFeature({config,connectors:configService.current(connectorsConfigDomain),connections,connectionIdentity,serverVersion,store,sources,control:pluginCenter.control}));
   const workDomains=await prepareWorkDomains({routes,store,resources,executor,evidenceReader,query:query.insight,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),agent,modelSettings,isClosing:()=>serverLifecycle.isClosing(),diagnostics,activity:{store,operations:executionPlatform.trusted().operations,isCollector:request=>Boolean(credential(request))},actions:{store,files,agent,executor,configService,semanticArtifacts,sources,connections,pluginCenter,credential,connectionIdentity,assistantTasks,evidenceReader,ownerCalendarAuthority:{conversations,assertContext:assertModelEvidence},externalCalendarAuthority:{enabled:()=>configService.current(connectorsConfigDomain).mcpEnabled},queryAgent:(input,operation,moduleId,usageOwner)=>query.queryAgent(input,operation,moduleId,usageOwner)}});
   const {connectors}=await assembleConnectors({app,resources,pluginStorage:foundation.pluginStorage,backendContext,memoryRecipeSettings,diagnostics,memoryStrategies,files,sources,store,evidenceReader,materials,sourcePipelines,materialOrganizers:materialOrganizer,processing:workflows,bootstrap:facts,configService,validOwnerBearer:header=>validBearer({headers:{authorization:header}}),connections,authorizationPlatform,externalCalendar:workDomains.externalCalendar,connectorTesting:dependencies?.connectorTesting,additionalManifests:dependencies?.connectorManifests});
   // Official connector packages install through Plugin Center into this live host.
@@ -1093,7 +1094,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     insightCordisServices.routes.registerFeatureRoute(insightPlugin.routeFor(insightCordisServices.routes));
   }
   const agentViewPlugin=createAgentViewHostPlugin({archiveReader,diagnostics,evidenceReader,
-    readRevision:async()=>JSON.stringify([await store.deletionRevision(),await projectionFence(store.db),evidenceReader.authorityEpoch()]),
+    readRevision:async()=>JSON.stringify([await store.contextRevision(),evidenceReader.authorityEpoch()]),
   });
   await pluginCenter.registerPlugin(agentViewPlugin.build);
   insightCordisServices.routes.registerFeatureRoute(agentViewPlugin.routeFor(insightCordisServices.routes));

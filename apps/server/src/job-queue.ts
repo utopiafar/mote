@@ -611,9 +611,13 @@ export class JobQueue {
     if(this.stopping||this.quiescing)return;
     turnStarted=performance.now();
    }
-   if(!await db.get("SELECT 1 FROM jobs WHERE state='waiting' AND available_at<=$1 LIMIT 1",[this.now()]))return;
+   // Discover the eligible pools once per admission pass. Claim still checks
+   // the candidate and dependencies under its writer lock.
+   const ready=new Set((await db.all<{pool:string}>("SELECT DISTINCT pool FROM jobs WHERE state='waiting' AND active AND available_at<=$1",[this.now()])).map(row=>row.pool));
+   if(!ready.size)return;
    const pools=[...new Set([...this.handlers.values()].map(h=>h.pool))];
    admission:for(const pool of pools){
+    if(!ready.has(pool))continue;
     const lanes:ExecutionLane[]=this.admissions.has(pool)?['background','interactive']:['background'];
     for(const lane of lanes){
      if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!this.store.db.inTransaction){
@@ -625,7 +629,6 @@ export class JobQueue {
      if(!handlers.length)continue;
      const limit=this.limit(pool,lane);
      if(this.activeCount(pool,lane)>=limit)continue;
-     if(!await db.get("SELECT 1 FROM jobs WHERE pool=$1 AND state='waiting' AND available_at<=$2 LIMIT 1",[pool,this.now()]))continue;
      const now=this.now(),settlements=await asyncFlatMap(handlers,async handler=>(await handler.readyToSettle?.(now)??[]).map(entry=>({...entry,kind:handler.kind})));
      const query={pool,now,kinds:handlers.map(handler=>handler.kind),fairness:[...this.fairnessLast.get(pool)??[]],settlements,offset:0};
      const isEligible=async (candidate:Row)=>{

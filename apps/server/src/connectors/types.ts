@@ -19,6 +19,7 @@ export interface ConnectorConfig {
  * references are resolved by the host; plaintext credentials never enter a
  * package manifest or the persisted instance view. */
 export interface ConnectorActivation {
+  readonly catalog?: readonly {kinds:readonly string[];attachToBinding?:string}[];
   readonly configuration: Readonly<Record<string, string | number | boolean>>;
   readonly secrets: Readonly<Record<string, string>>;
 }

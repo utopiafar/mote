@@ -3,6 +3,8 @@ import type {FastifyInstance} from 'fastify';
 import type {ConnectedDeviceItem,ConnectedDevicePlatform,ConnectedDeviceState,ConnectionJob,DeviceRecord,ServiceAction,ServiceItem,ServiceState,ServicesView,SourceConnection} from '@mote/shared';
 import {bundledConnectors} from './bundled-connectors.js';
 import type {Connections} from './connections.js';
+import type {SourceStore} from './sources.js';
+import type {PluginControlStore} from './plugins/plugin-control-store.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {deviceContactLost,nextDeviceContactChange} from './plugins/devices-source.js';
 
@@ -10,7 +12,9 @@ import {deviceContactLost,nextDeviceContactChange} from './plugins/devices-sourc
  * provider, changes source state or authorizes a page action: actions name the
  * existing owner operations, and the client must call those exact endpoints. */
 export interface ConnectionServicesDependencies {
-  readonly store:Pick<Store,'db'>;
+  readonly store:Pick<Store,'devices'>;
+  readonly sources:Pick<SourceStore,'listSources'>;
+  readonly control:Pick<PluginControlStore,'builds'|'revision'>;
   readonly connections:Pick<Connections,'inventory'>;
   readonly connectorConfig?:{readonly syncIntervalMs?:number};
   readonly now?:()=>number;
@@ -59,12 +63,6 @@ const pageName=(value:string,max=80)=>{const text=value.replace(controlChars,' '
 const safeCount=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?value:undefined;
 const validTime=(value:unknown)=>typeof value==='string'&&value.length<=64&&/(?:Z|[+-]\d{2}:\d{2})$/i.test(value)&&Number.isFinite(Date.parse(value))?value:undefined;
 
-async function readSources(store:Pick<Store,'db'>):Promise<SourceConnection[]>{
-  return (await store.db.all<{json:SourceConnection}>("SELECT config_json AS json FROM sources WHERE config_json->>'id' IS NOT NULL ORDER BY id")).map(row=>row.json);
-}
-async function readDevices(store:Pick<Store,'db'>):Promise<DeviceRecord[]>{
-  return (await store.db.all<{json:DeviceRecord}>('SELECT json FROM devices ORDER BY id')).map(row=>row.json);
-}
 function deviceStateFor(report:DeviceRecord|undefined,now:number,allExpired:boolean):ConnectedDeviceState{
   if(report&&(deviceContactLost(report,now)||report.status==='offline'))return 'offline';
   if(allExpired||report?.status==='error'||report?.status==='permission_required'||report?.sync?.state==='error')return 'error';
@@ -129,12 +127,6 @@ function buildConnectedDevices(reports:readonly DeviceRecord[],tokens:readonly T
     };
   });
 }
-async function readBuilds(store:Pick<Store,'db'>):Promise<BuildRecord[]>{
-  return (await store.db.all<{json:BuildRecord}>("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_build_instance' ORDER BY control_seq")).map(row=>row.json);
-}
-async function readPluginRevision(store:Pick<Store,'db'>){
-  return Number((await store.db.get("SELECT value FROM runtime_state WHERE key='plugin-center-revision'"))?.value??0);
-}
 function everyLabel(intervalMs:number|undefined){
   if(!intervalMs||!Number.isFinite(intervalMs)||intervalMs<1000)return;
   const seconds=Math.round(intervalMs/1000);
@@ -188,7 +180,8 @@ function serviceItem(input:{id:string;name:string;state:ServiceState;kinds:Reado
 /** Build the current owner-facing card list from durable state only. */
 export async function buildConnectionServices(dependencies:ConnectionServicesDependencies):Promise<ServicesView>{
   const {store,connections,connectorConfig}=dependencies,now=dependencies.now?.()??Date.now();
-  const sources=await readSources(store),builds=await readBuilds(store),every=everyLabel(connectorConfig?.syncIntervalMs);
+  const [sources,builds,reports,control]=await Promise.all([dependencies.sources.listSources(),dependencies.control.builds(),store.devices(),dependencies.control.revision()]);
+  const every=everyLabel(connectorConfig?.syncIntervalMs);
   const usedKinds=new Set<string>(),services:ServiceItem[]=[];
 
   for(const catalog of bundledConnectors){
@@ -232,7 +225,6 @@ export async function buildConnectionServices(dependencies:ConnectionServicesDep
     services.push(serviceItem({id:kind,name:kind,state,kinds:new Set([kind]),sources:related,enabled,tools:[],...(every?{every}:{})}));
   }
 
-  const reports=await readDevices(store),control=await readPluginRevision(store);
   const allTokens=connections.inventory().items as TokenView[];
   const tokens=allTokens.filter(token=>Boolean(token.id&&token.scope&&aiScopes.has(token.scope))&&!token.revokedAt);
   for(const token of tokens){

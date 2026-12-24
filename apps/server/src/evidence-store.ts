@@ -40,7 +40,7 @@ import {openManagedPostgres,type ManagedPostgresRuntime,type ManagedPostgresOpti
 import {installPgEpoch8Schema} from './pg-schema.js';
 import {centralOcrState,centralOcrStatusSql} from './plugins/central-ocr-state.js';
 import {privateDirectory} from './private-storage.js';
-import {bumpProjectionRevision} from './projection-revisions.js';
+import {bumpProjectionRevision,projectionFence,LIBRARY_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
 import {StorageLedger,type StorageMeters} from './storage-ledger.js';
 import {StoreError} from './store-error.js';
 import {vaultStorageMeters} from './vault-storage-meters.js';
@@ -671,6 +671,12 @@ export class EvidenceStore {
     return {items:rows.map(r=>({...r,changed_at:r.changed_at.toISOString(),record:r.operation==='upsert'?byId.get(r.id)??null:null})),nextCursor:rows.at(-1)?.seq??cursor};
   }
   async changeCursor(){return (await this.db.get<{value:number}>("SELECT value FROM change_sequences WHERE name='changes'"))?.value??0;}
+  // Job progress alone cannot change an authorized context. Preserve every
+  // content, visibility and plugin revision through response delivery.
+  async contextRevision(){
+    return this.db.transaction(async()=>[await this.deletionRevision(),
+      await projectionFence(this.db,[LIBRARY_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,PLUGIN_BUILDS_REVISION])],{isolation:'repeatable read'});
+  }
   async deletionRevision(){return (await this.db.get<{n:number}>("SELECT coalesce(max(seq),0) n FROM changes WHERE operation IN ('delete','supersede')"))!.n;}
   private async changed(tx:PgTransaction,id:string,keys:string[]){
     await dirtyObservationGroups(tx,keys);

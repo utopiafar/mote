@@ -131,7 +131,7 @@ const connector = {
 
     const sourceId = id => 'feishu-session-' + hash(JSON.stringify([doc.accountId, id])).slice(0, 24);
     const sourceName = item => ((item.type === 'p2p' ? '飞书私信 · ' : '飞书会话 · ') + cleanName(item.name)).slice(0, 200);
-    const status = () => ({
+    const status = async () => ({
       ready: true,
       sdkVersion,
       binding: 'lark',
@@ -144,11 +144,13 @@ const connector = {
       sendScopesOk: sendScopesOk(snapshot.scopes),
       archiveAuthorized: doc.archiveAuthorized === true,
       sendAuthorized: doc.sendAuthorized === true && sendScopesOk(snapshot.scopes),
-      selected: Array.isArray(doc.selected) ? doc.selected.map(item => {
+      selected: await Promise.all(doc.selected.map(async item => {
+        const id = sourceId(item.id);
         let source;
-        try { source = ctx.sources.getSource(sourceId(item.id)); } catch { /* A selection can exist before its source. */ }
-        return {id: item.id, type: item.type, name: item.name, sourceId: sourceId(item.id), initialSync: source?.initialSync ?? 'all'};
-      }) : [],
+        try { source = await ctx.sources.getSource(id); }
+        catch (error) { if (error?.statusCode !== 404) throw error; }
+        return {id: item.id, type: item.type, name: item.name, sourceId: id, initialSync: source?.initialSync ?? 'all'};
+      })),
       state: closed ? 'closed' : state,
       ...(code ? {code} : {}),
       ...(doc.lastSyncAt ? {lastSyncAt: doc.lastSyncAt} : {}),
@@ -156,7 +158,7 @@ const connector = {
     });
 
     const run = work => {
-      const task = sequence.catch(() => {}).then(() => {
+      const task = sequence.then(() => {
         if (closed) throw new FeishuSessionError('connector_closed', 503);
         return work();
       });
@@ -181,49 +183,48 @@ const connector = {
       docRevision = record.revision;
     };
 
-    const disableSelected = () => {
-      releaseReadWatches();
+    const disableSelected = async () => {
       for (const item of doc.selected ?? []) {
         try {
-          ctx.sources.resetCoverage(sourceId(item.id));
-          ctx.sources.update(sourceId(item.id), {enabled: false});
-        } catch { /* A missing historical source is already stopped. */ }
+          await ctx.sources.withdrawSync(sourceId(item.id));
+        } catch (error) { if (error?.statusCode !== 404) throw error; }
       }
+      releaseReadWatches();
     };
 
-    const watchReadSource = item => {
+    const watchReadSource = async item => {
       if (!doc.archiveAuthorized || !doc.accountId) return;
       const id = sourceId(item.id);
       if (readWatches.has(id)) return;
       let source;
-      try { source = ctx.sources.getSource(id); } catch { return; }
+      try { source = await ctx.sources.getSource(id); }
+      catch (error) { if (error?.statusCode === 404) return; throw error; }
       if (source.kind !== SOURCE_KIND || source.deviceId !== DEVICE_ID || source.platform !== 'import') return;
       // A prior confirmed withdrawal already fenced this paused source. A
       // repeated check (including after restart) must not reset it again.
       if (!source.enabled && source.status?.code === 'feishu_session_read_reauthorization_required' && !source.status.coverage) return;
       const accountId = doc.accountId;
-      readWatches.set(id, binding.onReadInvalidated({accountId, type: item.type}, () => {
-        readWatches.delete(id);
-        if (closed || doc.accountId !== accountId || !doc.selected.includes(item)) return;
+      readWatches.set(id, binding.onReadInvalidated({accountId, type: item.type}, async () => {
+        if (closed || doc.accountId !== accountId || !doc.selected.includes(item)) { readWatches.delete(id); return; }
         // Ordinary pause/resume deliberately preserves a source's range.
         // Confirmed grant loss explicitly withdraws it, fencing admitted
         // CAS and queued upserts even if the owner subsequently re-enables.
-        ctx.sources.resetCoverage(id);
-        ctx.sources.reportStatus(id, {state: 'permission_required', code: 'feishu_session_read_reauthorization_required'});
-        ctx.sources.update(id, {enabled: false});
+        try { await ctx.sources.withdrawSync(id, 'feishu_session_read_reauthorization_required'); }
+        catch (error) { if (error?.statusCode !== 404) throw error; }
+        readWatches.delete(id);
       }));
     };
-    const restoreReadWatches = () => {for (const item of doc.selected) watchReadSource(item);};
+    const restoreReadWatches = async () => {for (const item of doc.selected) await watchReadSource(item);};
 
-    const ensureSources = (enable = true) => {
+    const ensureSources = async (enable = true) => {
       for (const item of doc.selected) {
         const id = sourceId(item.id);
-        ctx.sources.register({
+        const source = await ctx.sources.register({
           id, name: sourceName(item), kind: SOURCE_KIND, deviceId: DEVICE_ID,
           platform: 'import', retention: 'snapshot', enabled: true,
         });
-        ctx.sources.update(id, {name: sourceName(item), ...(enable ? {enabled: true} : {})});
-        watchReadSource(item);
+        if (source.name !== sourceName(item) || enable && !source.enabled) await ctx.sources.update(id, {name: sourceName(item), ...(enable ? {enabled: true} : {})});
+        await watchReadSource(item);
       }
     };
 
@@ -238,11 +239,11 @@ const connector = {
     };
 
     const refresh = async () => {
-      restoreReadWatches();
+      await restoreReadWatches();
       const next = await binding.status();
       snapshot = next;
       if (doc.accountId && next.accountId && doc.accountId !== next.accountId) {
-        disableSelected();
+        await disableSelected();
         doc = {version: 1, selected: [], archiveAuthorized: false, sendAuthorized: false, accountId: next.accountId};
         await persist();
         code = 'feishu_session_account_changed';
@@ -252,7 +253,6 @@ const connector = {
         doc = {...doc, accountId: next.accountId};
         await persist();
       }
-      return status();
     };
 
     const requireConnected = () => {
@@ -269,13 +269,13 @@ const connector = {
       if (!next.connected) throw new FeishuSessionError('feishu_session_not_connected', 401);
       if (!readScopesOk(next.scopes)) throw new FeishuSessionError('feishu_session_scope_missing', 403);
       if (doc.accountId && next.accountId && doc.accountId !== next.accountId) {
-        disableSelected();
+        await disableSelected();
         doc = {version: 1, selected: [], archiveAuthorized: true, sendAuthorized: false, ...(next.accountId ? {accountId: next.accountId} : {})};
       } else {
         doc = {...doc, archiveAuthorized: true, ...(next.accountId ? {accountId: next.accountId} : {})};
       }
       await persist();
-      ensureSources();
+      await ensureSources();
       state = 'idle';
       code = undefined;
       schedule();
@@ -315,10 +315,19 @@ const connector = {
     const scanPin = (item, source) => {
       const accountId = doc.accountId, generation = selectionGeneration, lease = binding.captureRead({accountId, type: item.type});
       const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0};
-      const current = () => {
+      const check = () => {
         if (closed || generation !== selectionGeneration || !doc.archiveAuthorized || doc.accountId !== accountId || !doc.selected.includes(item)) throw new FeishuSessionError('feishu_session_scope_changed', 409);
-        try { lease(); ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion); }
-        catch { throw new FeishuSessionError('feishu_session_scope_changed', 409); }
+        lease();
+      };
+      const current = async () => {
+        try {
+          check();
+          await ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion);
+          check();
+        } catch (error) {
+          if (![404, 409].includes(error?.statusCode)) throw error;
+          throw new FeishuSessionError('feishu_session_scope_changed', 409);
+        }
       };
       return {condition, current};
     };
@@ -332,14 +341,14 @@ const connector = {
     });
     const position = () => ({token: '', done: [], previous: [], cycle: {anchor: hash(''), power: 1, span: 0}});
     const saveScan = async (current, scan) => {
-      current.pin.current();
+      await current.pin.current();
       const saved = await ctx.state.compareAndSet(current.key, current.revision || null, scan, current.pin.condition);
-      current.pin.current();
+      await current.pin.current();
       current.scan = scan; current.revision = saved.revision;
     };
     const openScan = async (item, source) => {
       const pin = scanPin(item, source), key = 'feishu-session.scan.' + doc.selected.indexOf(item);
-      const record = await ctx.state.get(key); pin.current();
+      const record = await ctx.state.get(key); await pin.current();
       const mode = source.initialSync ?? 'all';
       const range = hash(JSON.stringify([doc.accountId, item.id, item.type, item.firstSyncAt, source.syncPolicyVersion ?? 0]));
       const scopeVersion = pin.condition.syncScopeVersion, scope = hash(JSON.stringify([range, mode, scopeVersion]));
@@ -389,21 +398,21 @@ const connector = {
       return {...batch, next: result.hasMore ? result.pageToken : '', following: advance(where, result.hasMore ? result.pageToken : '', batch)};
     };
     const fetchPage = async (current, where, thread) => {
-      current.pin.current();
+      await current.pin.current();
       if (current.remaining <= 0) return undefined;
       current.remaining--;
       const query = thread ? {threadId: thread.id} : {chatId: current.item.id, startTime: '0', endTime: String(Math.floor(Date.parse(current.scan.window.to) / 1000) + 1)};
       const result = await binding.listMessages({...query, pageSize: 50, ...(where.token ? {pageToken: where.token} : {})}, {signal: lifetime.signal, authorize: current.pin.current});
-      current.pin.current();
+      await current.pin.current();
       return pageOf(result, where, current.item, thread);
     };
     const archive = async (current, message, counts, root) => {
-      current.pin.current();
+      await current.pin.current();
       const created = milliseconds(message.create_time);
-      if (created > Date.parse(current.scan.window.to) || current.scan.mode === 'new_only' && created <= Date.parse(current.scan.baselineAt) && !ctx.sources.getItem(current.id, message.message_id)) return {processed: 0, partial: false};
-      const entry = messageItem(current.item, message, root);
+      if (created > Date.parse(current.scan.window.to) || current.scan.mode === 'new_only' && created <= Date.parse(current.scan.baselineAt) && !await ctx.sources.getItem(current.id, message.message_id)) return {processed: 0, partial: false};
+      const entry = await messageItem(current.item, message, root);
       const ack = await ctx.sources.upsert(current.id, entry, current.pin.current);
-      current.pin.current();
+      await current.pin.current();
       ack.duplicate ? counts.duplicates++ : counts.imported++;
       return {processed: 1, partial: entry.document.bodyCoverage.state === 'partial'};
     };
@@ -461,23 +470,23 @@ const connector = {
       state = 'syncing'; code = undefined;
       const counts = {imported: 0, duplicates: 0}; let conversations = 0, current;
       try {
-        ensureSources(false);
+        await ensureSources(false);
         for (const item of doc.selected) {
           if (!messageScopesOk(item.type, snapshot.scopes)) throw new FeishuSessionError('feishu_session_scope_missing', 403);
-          const source = ctx.sources.getSource(sourceId(item.id));
+          const source = await ctx.sources.getSource(sourceId(item.id));
           if (!source.enabled) continue;
-          current = await openScan(item, source); current.pin.current();
-          ctx.sources.reportStatus(current.id, {state: 'syncing', coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion);
-          await readHistory(current, counts); current.pin.current();
-          ctx.sources.reportStatus(current.id, {state: 'idle', lastSyncAt: now(), coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion);
+          current = await openScan(item, source); await current.pin.current();
+          await ctx.sources.reportStatus(current.id, {state: 'syncing', coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion);
+          await readHistory(current, counts); await current.pin.current();
+          await ctx.sources.reportStatus(current.id, {state: 'idle', lastSyncAt: now(), coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion);
           conversations++; current = undefined;
         }
         doc.lastSyncAt = now(); await persist(); state = 'idle';
         return {...counts, conversations, selected: doc.selected.length};
       } catch (error) {
-        const stale = () => {if (!current) return closed; try {current.pin.current();return false;} catch {return true;}};
+        const stale = async () => {if (!current) return closed; try {await current.pin.current();return false;} catch (cause) { if (cause?.code === 'feishu_session_scope_changed') return true; throw cause; }};
         const rejectStale = () => {state = 'idle';code = 'feishu_session_scope_changed';throw new FeishuSessionError(code, 409);};
-        if (stale()) rejectStale();
+        if (await stale()) rejectStale();
         const failure = new FeishuSessionError(errorCode(error), statusOf(error));
         state = [401, 403].includes(failure.statusCode) ? 'permission_required' : 'error'; code = failure.code;
         if (current) {
@@ -486,9 +495,9 @@ const connector = {
           // trustworthy resume point. Rewalk this same fixed window; committed
           // original message identities and revisions remain safely deduplicated.
           if (['feishu_session_page_changed', 'feishu_session_pagination_invalid'].includes(code)) {scan = {...scan, processed: 0, contentPartial: false, complete: false, history: position()};delete scan.thread;}
-          try {await saveScan(current, scan);} catch {if (stale()) rejectStale();}
-          if (stale()) rejectStale();
-          try {ctx.sources.reportStatus(current.id, {state, code, coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion);} catch {if (stale()) rejectStale();}
+          try {await saveScan(current, scan);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
+          if (await stale()) rejectStale();
+          try {await ctx.sources.reportStatus(current.id, {state, code, coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
         }
         throw failure;
       }
@@ -501,7 +510,7 @@ const connector = {
       return running;
     };
 
-    const messageItem = (item, message, threadRoot) => {
+    const messageItem = async (item, message, threadRoot) => {
       const messageId = text(message?.message_id), body = messageBody(message);
       const created = new Date(milliseconds(message.create_time)).toISOString();
       const updated = message?.update_time && message.update_time !== '0' ? new Date(milliseconds(message.update_time)).toISOString() : undefined;
@@ -520,7 +529,7 @@ const connector = {
         metadata: {version: 1, provider: {createdAt: created, updatedAt: updated ?? created}},
         document: {recordedAt: created, timeBasis: 'recorded', contentRole: 'authored', originalMetadata, bodyCoverage: body.bodyCoverage},
       };
-      const prior = ctx.sources.getItem(sourceId(item.id), messageId);
+      const prior = await ctx.sources.getItem(sourceId(item.id), messageId);
       const comparable = value => stable({
         externalId: value.externalId, title: value.title, text: value.text, kind: value.kind,
         layer: value.layer, deleted: value.deleted, modifiedAt: value.modifiedAt, metadata: value.metadata, document: value.document,
@@ -529,8 +538,8 @@ const connector = {
       return {...value, revision: hash(comparable(value) + ':' + (prior?.revision ?? ''))};
     };
 
-    const archivePostedMessage = async (item, sent, body) => {
-      const pin = scanPin(item, ctx.sources.getSource(sourceId(item.id))); pin.current();
+    const archivePostedMessage = async (item, sent, body, pin) => {
+      await pin.current();
       const message = {
         message_id: sent.messageId,
         msg_type: 'text',
@@ -538,8 +547,8 @@ const connector = {
         sender: {id: snapshot.accountName || '我'},
         body: {content: sent.content || JSON.stringify({text: body})},
       };
-      const entry = messageItem(item, message);
-      await ctx.sources.upsert(sourceId(item.id), entry, pin.current); pin.current();
+      const entry = await messageItem(item, message);
+      await ctx.sources.upsert(sourceId(item.id), entry, pin.current); await pin.current();
       // A sent-message observation is not evidence that history was scanned.
     };
 
@@ -621,11 +630,14 @@ const connector = {
       if (!sendScopesOk(snapshot.scopes)) throw new FeishuSessionError('feishu_session_send_not_authorized', 403);
       const item = doc.selected.find(value => value.id === message.conversationId);
       if (!item) throw new FeishuSessionError('feishu_session_conversation_not_selected', 403);
-      const sent = await binding.sendMessage({chatId: item.id, text: message.text, uuid: action.operationId});
+      const pin = scanPin(item, await ctx.sources.getSource(sourceId(item.id)));
+      const sent = await binding.sendMessage({chatId: item.id, text: message.text, uuid: action.operationId}, pin.current);
       try {
-        await archivePostedMessage(item, sent, message.text);
-      } catch { /* The external send already happened; a failed archive must not
-        make the host retry the send. The next sync can still archive the message. */ }
+        await archivePostedMessage(item, sent, message.text, pin);
+      } catch {
+        // Never retry a completed send. Surface the missing local receipt for the next sync.
+        state = 'error'; code = 'feishu_session_archive_failed';
+      }
       return {status: 'succeeded', externalId: item.id + ':' + sent.messageId};
     };
 
@@ -634,7 +646,7 @@ const connector = {
         await load();
         // Restore observation without registering, enabling or otherwise
         // changing the owner's already-persisted source pause intent.
-        restoreReadWatches();
+        await restoreReadWatches();
         initialized = true;
         schedule();
       },
@@ -645,7 +657,7 @@ const connector = {
         schedule();
       },
       check() {
-        return run(refresh);
+        return run(async () => { await refresh(); return status(); });
       },
       candidates() {
         return run(listCandidates);
@@ -668,8 +680,8 @@ const connector = {
           });
           for (const request of selection) if (request.initialSync !== undefined) {
             const item = chosen.find(value => value.id === request.id), id = sourceId(item.id);
-            ctx.sources.register({id, name: sourceName(item), kind: SOURCE_KIND, deviceId: DEVICE_ID, platform: 'import', retention: 'snapshot', enabled: false, initialSync: request.initialSync});
-            ctx.sources.update(id, {enabled: false, initialSync: request.initialSync});
+            await ctx.sources.register({id, name: sourceName(item), kind: SOURCE_KIND, deviceId: DEVICE_ID, platform: 'import', retention: 'snapshot', enabled: false, initialSync: request.initialSync});
+            await ctx.sources.update(id, {enabled: false, initialSync: request.initialSync});
           }
           releaseReadWatches();
           const keep = new Set(chosen.map(item => item.id));
@@ -677,8 +689,7 @@ const connector = {
             for (const previous of doc.selected) {
               if (keep.has(previous.id)) continue;
               try {
-                ctx.sources.resetCoverage(sourceId(previous.id));
-                ctx.sources.update(sourceId(previous.id), {enabled: false});
+                await ctx.sources.withdrawSync(sourceId(previous.id));
               } catch (error) {
                 // Only an actually missing source is already stopped.
                 if (error?.statusCode !== 404) throw error;
@@ -687,14 +698,14 @@ const connector = {
           } catch (error) {
             // The durable selection/grant did not change. Keep observing its
             // read authority even when a prerequisite pause could not commit.
-            restoreReadWatches();
+            await restoreReadWatches();
             throw error;
           }
           const previous = doc;
           doc = {...doc, selected: chosen};
-          restoreReadWatches();
-          try { await persist(); } catch (error) { doc = previous; releaseReadWatches(); restoreReadWatches(); throw error; }
-          ensureSources();
+          await restoreReadWatches();
+          try { await persist(); } catch (error) { doc = previous; releaseReadWatches(); await restoreReadWatches(); throw error; }
+          await ensureSources();
           schedule();
           return status();
         });
@@ -717,7 +728,7 @@ const connector = {
         selectionGeneration++;
         controller?.abort();
         return run(async () => {
-          disableSelected();
+          await disableSelected();
           doc = {version: 1, selected: [], archiveAuthorized: false, sendAuthorized: false};
           await persist();
           state = 'idle';
@@ -754,7 +765,7 @@ const connector = {
         timer = undefined;
         controller?.abort();
         await active?.catch(() => {});
-        await sequence.catch(() => {});
+        await sequence;
       },
     };
     return instance;

@@ -207,7 +207,7 @@ test('official Feishu session check requires the host lark binding even before a
   t.after(()=>rmSync(directory,{recursive:true,force:true}));
   const store=await openTestStore(directory),executor=new ExecutionEngine(store);
   const releases=new GitHubPluginReleases(join(directory,'packages'),rejectingGitHub(githubCalls),repoRoot);
-  const plugins=new PluginCenter(store,executor,releases,testPluginControl(store));
+  const plugins=new PluginCenter(executor,releases,testPluginControl(store));
   t.after(()=>plugins.close());
   plugins.connectorHost={async install(){},async stop(){},async restart(){},inventory:()=>[],supportsBinding:()=>false};
   const preview=await plugins.resolve({repository:feishu.repository,tag:feishu.tag});
@@ -515,7 +515,7 @@ test('official Feishu session installs on the existing Lark account, archives se
   assert.equal((await officialSources()).every(source=>!source.enabled),true);
   assert.equal((await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/sync',headers,payload:{}})).statusCode,409,'shrinking to no selection stops new sync');
   assert.equal(fake.calls.filter(call=>call.kind==='im-messages').length,2,'shrinking issues no new history read');
-  assert.equal((await node.sources.getItem(sourceId,sentMessageId))?.text.includes('Generated owner approved feishu message'),true,'shrinking keeps archived messages');
+  assert.equal((await node.sources.ownerHistory(sourceId,sentMessageId)).find(item=>item.current)?.text.includes('Generated owner approved feishu message'),true,'shrinking keeps archived messages');
 
   const reselect=await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/select',headers,payload:{selected:[{id:'oc_generated_group',type:'group'}]}});
   assert.equal(reselect.statusCode,200,reselect.body);
@@ -532,8 +532,8 @@ test('official Feishu session installs on the existing Lark account, archives se
   const beforeDisconnectedSync=fake.calls.length;
   assert.equal((await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/sync',headers,payload:{}})).statusCode,403,'disconnect stops every new Feishu session read');
   assert.equal(fake.calls.slice(beforeDisconnectedSync).some(call=>call.kind==='im-messages'),false,'a disconnected source never reads history');
-  assert.equal((await node.sources.getItem(sourceId,sentMessageId))?.text.includes('Generated owner approved feishu message'),true,'disconnect keeps archived messages');
-  assert.equal((await node.sources.history(sourceId,'om_generated_group_2')).length,2,'disconnect keeps the prior version chain');
+  assert.equal((await node.sources.ownerHistory(sourceId,sentMessageId)).find(item=>item.current)?.text.includes('Generated owner approved feishu message'),true,'disconnect keeps archived messages');
+  assert.equal((await node.sources.ownerHistory(sourceId,'om_generated_group_2')).length,2,'disconnect keeps the prior version chain');
   const retainedState=(await node.store.db.all("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session'")).map(row=>String((row as {json:string}).json)).join('\n');
   assert.equal(retainedState.includes('private-generated-device-code'),false,'the device code is never persisted');
   assert.equal(retainedState.includes('accessToken'),false,'the package stores no Feishu token');

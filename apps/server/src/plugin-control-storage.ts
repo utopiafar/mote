@@ -1,3 +1,5 @@
+import {PluginCrashLoopGuard} from './plugins/plugin-guardrails.js';
+import type {ResolvedPluginRelease} from './plugin-release.js';
 import {PLUGIN_BUILDS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {lockEvidence} from './pg-evidence.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -35,6 +37,20 @@ export function createVaultPluginControlStore(store:Store,current:()=>void):Plug
     await bumpProjectionRevision(db,PLUGIN_BUILDS_REVISION);
   }
   const control:PluginControlStore={
+    boot:new PluginCrashLoopGuard(db),
+    publishActivation:write,
+    onCommitted:effect=>{current();db.afterCommit(effect);},
+    savePreview:value=>write(async()=>{
+      const id=value.preview.id;
+      await db.run(`INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current)
+        VALUES($1,$2,'plugin_release_preview','1','',$3,true)`,['prp:'+id,id,value]);
+    }),
+    preview:id=>read(async()=>{
+      const row=await db.get<{metadata_json:ResolvedPluginRelease}>(
+        "SELECT metadata_json FROM plugin_control_state WHERE id=$1 AND kind='plugin_release_preview'",['prp:'+id]);
+      if(!row)throw new StoreError('Resolve the plugin release again before installing',409);
+      return row.metadata_json;
+    }),
     revision:()=>read(revision),
     bump:()=>write(bump),
     command(kind,input,expected,apply){

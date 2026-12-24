@@ -325,10 +325,6 @@ export class SourcePipelineRuntime {
     return pipeline;
   }
 
-  async receiveAsync(source: SourceConnection, items: SourceItem[], validate: () => unknown) {
-    return await this.receive(source, items, validate);
-  }
-
   async receive(source: SourceConnection, items: SourceItem[], validate: () => unknown) {
     const epoch=this.authorityEpoch();
     const pipeline = await this.select(source);

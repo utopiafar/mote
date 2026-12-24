@@ -89,7 +89,7 @@ import {GitHubPluginReleases} from '../src/plugin-release.js';
 test('plugin activation runs after receipt commit and rejected builds replay without disrupting siblings',async t=>{
   const store=await setup(t),queue=new JobQueue(store),control=createVaultPluginControlStore(store,()=>{});
   const root=new Context(),dir=await mkdtemp('/tmp/mote-pg-package-');
-  const center=new PluginCenter(store,queue,new GitHubPluginReleases(dir),control);
+  const center=new PluginCenter(queue,new GitHubPluginReleases(dir),control);
   center.agentContext=root;
   let attempts=0,disposed=0;
   try{

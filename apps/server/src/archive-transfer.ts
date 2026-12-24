@@ -1,7 +1,7 @@
 import {sourceRevisionHash} from './sources.js';
 import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
-import {sourceConnectionSchema,sourceItemSchema,type CaptureInput,type CaptureRecord} from '@mote/shared';
+import {sourceConnectionSchema,sourceItemSchema,type ArchivedFile,type CaptureInput,type CaptureRecord} from '@mote/shared';
 import {type EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {hydrateRawUiTree} from './cold-payloads.js';
 import {ArchivedFileStore} from './archived-files.js';
@@ -298,4 +298,29 @@ export async function importArchive(store:Store,raw:unknown,restore:RestoreCaptu
     ]);
     throw error;
   });
+}
+
+/** Materialize the metadata in guardedExport's pinned read snapshot. */
+export async function archiveBundle(store:Store,maxBytes:number,includeArtifacts:boolean){
+      const db=store.db,jsonTables=['devices','memories','insights','conversations','todos'] as const;
+      const attachment="kind='archived_file' AND deleted_at IS NULL AND NOT privacy_excluded AND asset_hash IS NOT NULL";
+      const sizes=[...jsonTables.map(table=>`SELECT octet_length(json::text) bytes FROM ${table}`),
+        `SELECT octet_length(payload_json::text) FROM items WHERE ${retained}`,
+        `SELECT octet_length(config_json::text) FROM sources WHERE ${SOURCE_REGISTERED_SQL}`,
+        `SELECT octet_length(metadata_json::text) FROM items WHERE ${attachment}`];
+      const estimate=await db.get(`SELECT coalesce(sum(bytes),0) n FROM (${sizes.join(' UNION ALL ')}) sizes`);
+      if(Number(estimate?.n)>maxBytes)throw new StoreError('Metadata exceeds HTTP export limit; use offline backup',413);
+      const captures=(await db.all<{payload_json:CaptureInput;asset_hash:string|null}>(`SELECT payload_json,asset_hash FROM items
+        WHERE ${retained} ORDER BY occurred_at,id`)).map(row=>({...row.payload_json,blobHash:row.asset_hash}));
+      const versions=await db.all<{capture_id:string;manifest:Record<string,unknown>}>(`SELECT item_id AS capture_id,metadata_json->'manifest' AS manifest
+        FROM file_control_state WHERE kind='file_version' ORDER BY item_id`);
+      const sources=(await db.all(`SELECT config_json FROM sources WHERE ${SOURCE_REGISTERED_SQL} ORDER BY id`)).map(r=>r.config_json);
+      const imported=(await db.all<{metadata_json:ArchivedFile}>(`SELECT metadata_json FROM items WHERE ${attachment} ORDER BY id`)).map(r=>r.metadata_json);
+      const attachments=await db.all(`SELECT item_id AS capture_id,content_text AS file_id FROM file_control_state
+        WHERE kind='capture_file' AND item_id IN (SELECT id FROM items WHERE ${retained}) ORDER BY item_id,content_text`);
+      const derived:Record<string,unknown[]>={};
+      for(const table of jsonTables)derived[table]=(await db.all(`SELECT json FROM ${table} ORDER BY id`)).map(row=>row.json);
+        const artifacts=includeArtifacts?await db.all(`SELECT id,item_id AS capture_id,revision AS kind,(metadata_json-'reuse')::text AS json
+          FROM item_outputs WHERE kind='file_artifact' ORDER BY id`):[];
+      return {captures,sources,derived,imported,attachments,versions:versions.map(row=>({captureId:row.capture_id,manifest:row.manifest})),artifacts};
 }

@@ -229,7 +229,7 @@ test('T2-1-03 guardrails: crash-loop auto-disable, .node binary rejection, circu
   t.after(async () => { await executor.close(); });
   const control = createVaultPluginControlStore(store, () => {});
   const releases = new GitHubPluginReleases(join(dir, 'plugins'));
-  const center = new PluginCenter(store, executor, releases, control);
+  const center = new PluginCenter(executor, releases, control);
   t.after(async () => { await center.close(); });
   center.agentContext = new Context();
   await center.crashGuard.beginBoot('build.crashy');

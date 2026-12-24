@@ -1,5 +1,4 @@
 import {asyncMap,asyncFlatMap,asyncSome} from './async-collections.js';
-import {lockEvidence} from './pg-evidence.js';
 import {actionPluginCapabilitySchema,pluginNavIcon,type PluginNavIcon,type ActionPluginProvider,type CentralConnectorActionTarget,type ConnectorActionExecution,type ConnectorActionReceipt,type PluginSourceContribution} from '@mote/shared';
 import {MODEL_CONTEXT_WINDOW_LIMITS} from '@mote/shared/models';
 import {EXECUTION_POLICIES} from './execution-policy.js';
@@ -9,7 +8,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
 import type {PluginBuildView,PluginCenterView,PluginConfigurationField,PluginInstanceView,PluginPackageView,PluginCapability} from '@mote/shared';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
-import {GitHubPluginReleases,type PluginManifest,type ResolvedPluginRelease} from './plugin-release.js';
+import {GitHubPluginReleases,type PluginManifest} from './plugin-release.js';
 import {memoryControlCommandSchema} from './memory-automation.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import type {PluginControlStore,BuildInstance,BuildInstanceRecord,BuildPackageRecord,BuildSelection} from './plugins/plugin-control-store.js';
@@ -20,7 +19,7 @@ import {centralServices} from './plugins/central-contracts.js';
 import {officialPluginCatalog} from './official-plugin-catalog.js';
 import {Context,type Plugin} from '@deepseek-ai/cordis';
 import {assertServicePackageSupported,isAgentRuntimeCapability,isAgentToolsCapability,isOutboundExportCapability,isProcessingCapability,loadServicePackageModule,mountScopedCordisService,probeScopedCordisService,processingPluginFromModule,servicePackageSurfaces,SUPPORTED_SERVICE_SURFACES,unsupportedServiceContributions,type MountedCordisService,type MountedProcessingPackage,type OutboundExportDescriptor,type ProcessingPackageHost} from './plugins/service-plugin-loader.js';
-import {PluginCircuitBreaker,PluginCrashLoopGuard} from './plugins/plugin-guardrails.js';
+import {PluginCircuitBreaker} from './plugins/plugin-guardrails.js';
 import {MAX_CLI_CONCURRENCY,type PluginCliRuntimeHost} from './plugins/cli-runtime-host.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
 import type {ConnectorActivation} from './connectors/types.js';
@@ -103,12 +102,12 @@ export class PluginCenter {
   /** Bound after built-in connectors start. Selecting or authorizing one never
    * executes; the same host dispatcher revalidates it on every action. */
   builtinActions?:{providers:()=>readonly BuiltinActionProvider[];execute:BuiltinActionDispatch};
-  readonly crashGuard:PluginCrashLoopGuard;
+  readonly crashGuard:PluginControlStore['boot'];
   readonly circuitBreaker:PluginCircuitBreaker;
   onPluginStall?:(pluginId:string,durationMs:number,label:string)=>void;
   private readonly activeConnectors=new Map<string,{connectorId:string;instanceId:string}>();
-  constructor(readonly store:Store,readonly executor:ExecutionEngine,readonly releases:GitHubPluginReleases,readonly control:PluginControlStore,private readonly hostOwner?:{host:PluginHost;binding:()=>ServiceBinding;assertCurrent?:()=>void;hostDependencies?:readonly TrustedHostDependency[]}){
-    this.crashGuard=new PluginCrashLoopGuard(store.db);
+  constructor(readonly executor:ExecutionEngine,readonly releases:GitHubPluginReleases,readonly control:PluginControlStore,private readonly hostOwner?:{host:PluginHost;binding:()=>ServiceBinding;assertCurrent?:()=>void;hostDependencies?:readonly TrustedHostDependency[]}){
+    this.crashGuard=control.boot;
     this.circuitBreaker=new PluginCircuitBreaker({
       onTrip:async pluginId=>{
         const serviceFiber=this.serviceFibers.get(pluginId);
@@ -141,8 +140,8 @@ export class PluginCenter {
     });
     this.disposeHandlers.push(executor.register({kind:'plugin.install',pool:'plugin-control',concurrency:()=>1,policy:EXECUTION_POLICIES.control,admit:()=>this.admit(),
       validate:async step=>Boolean((await this.package(String(step.input.packageId)))?.view.state==='installing'),
-      execute:async(step,signal)=>{const value=await this.preview(String(step.input.previewId));const directory=await releases.install(value);if(signal.aborted)throw new ExecutionFailure('stale','plugin_install_cancelled');return directory;},
-      commit:async (step,result)=>{const pkg=await this.package(String(step.input.packageId));pkg.directory=String(result);pkg.view.state='installed';pkg.view.observed='installed';pkg.view.issues=[];await this.savePackage(pkg);const retired=await this.retireSupersededPackages(pkg);await this.bump();if(retired.length)this.store.db.afterCommit(()=>{if(!this.closed)this.notifyRetiredInstances(retired);});},
+      execute:async(step,signal)=>{const value=await this.control.preview(String(step.input.previewId));const directory=await releases.install(value);if(signal.aborted)throw new ExecutionFailure('stale','plugin_install_cancelled');return directory;},
+      commit:async (step,result)=>{const pkg=await this.package(String(step.input.packageId));pkg.directory=String(result);pkg.view.state='installed';pkg.view.observed='installed';pkg.view.issues=[];await this.savePackage(pkg);const retired=await this.retireSupersededPackages(pkg);await this.bump();if(retired.length)this.control.onCommitted(()=>{if(!this.closed)this.notifyRetiredInstances(retired);});},
       project:async step=>{if(['failed','blocked','superseded','cancelled'].includes(step.state)){const pkg=await this.package(String(step.input.packageId));pkg.view.state='failed';pkg.view.observed=step.state;pkg.view.issues=[step.error??'plugin_install_failed'];await this.savePackage(pkg);}},
       classify:()=>new ExecutionFailure('blocked','plugin_install_requires_attention'),
     }));
@@ -181,7 +180,6 @@ export class PluginCenter {
   private async packageBuild(id:string){return (await this.buildRecords()).find(record=>record.kind==='package'&&record.package?.view.id===id);}
   private async instanceBuild(id:string){return (await this.buildRecords()).find(record=>record.kind==='instance'&&record.instance?.view.id===id);}
   private async package(id:string):Promise<StoredPackage>{const record=(await this.buildRecords()).find(value=>value.id===id)??await this.packageBuild(id);if(!record?.package)throw new StoreError('Plugin package not found',404);return record.package;}
-  private async preview(id:string):Promise<ResolvedPluginRelease>{const row=await this.store.db.get("SELECT metadata_json::text AS json FROM plugin_control_state WHERE id=$1 AND kind='plugin_release_preview'",['prp:'+id]);if(!row)throw new StoreError('Resolve the plugin release again before installing',409);return JSON.parse(String(row.json));}
   private async instance(id:string):Promise<StoredInstance>{const record=await this.instanceBuild(id)??(await this.buildRecords()).find(value=>value.id===id);if(!record?.instance)throw new StoreError('Plugin instance not found',404);return record.instance;}
   private async saveBuild(value:StoredBuild){await this.control.saveBuild(value);}
   private async savePackage(value:StoredPackage){const existing=await this.packageBuild(value.view.id),observed=value.view.state==='installed'?'stopped':value.view.state==='failed'?'blocked':'queued';
@@ -197,7 +195,7 @@ export class PluginCenter {
   private async command(kind:string,input:{operationId:string;expectedRevision:number},revision:()=>number|Promise<number>,apply:()=>void|Promise<void>){
     this.assertCurrent();
     const applied=await this.control.command(kind,input,revision,apply);
-    if(applied)this.store.db.afterCommit(()=>{if(this.accepting)void this.executor.tick().catch(()=>{});});
+    if(applied)this.control.onCommitted(()=>{if(this.accepting)void this.executor.tick().catch(()=>{});});
     return applied;
   }
   async view():Promise<PluginCenterView>{
@@ -320,9 +318,9 @@ export class PluginCenter {
   async instanceIdentity(id:string){const pkg=await this.packageForInstance(id);if(!pkg.installationId)throw new StoreError('Plugin installation identity is unavailable',409);return Object.freeze({packageId:pkg.manifest.id,installationId:pkg.installationId,instanceId:id});}
   async configurationIdentity(id:string){return (await this.instance(id)).configurationId??sha256(JSON.stringify((await this.instance(id)).view.configuration));}
   async packageForInstance(id:string){const value=await this.package((await this.instance(id)).view.packageId);return {...value,directory:join(this.releases.directory,value.view.source.digest)};}
-  async resolve(raw:unknown){this.assertCurrent();const input=z.object({repository:z.string().min(1).max(2000),tag:z.string().min(1).max(200).optional()}).strict().parse(raw),value=await this.releases.resolve(input);this.assertCurrent();const json=JSON.stringify(value),now=new Date().toISOString();await this.store.db.run("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'plugin_release_preview','1','',$3,true,$4,$5)",['prp:'+value.preview.id,value.preview.id,json,now,now]);return value.preview;}
+  async resolve(raw:unknown){this.assertCurrent();const input=z.object({repository:z.string().min(1).max(2000),tag:z.string().min(1).max(200).optional()}).strict().parse(raw),value=await this.releases.resolve(input);this.assertCurrent();await this.control.savePreview(value);return value.preview;}
   async install(raw:unknown){const input=memoryControlCommandSchema.extend({previewId:z.string().uuid()}).strict().parse(raw);
-    await this.command('install',input,async ()=>await this.revision(),async ()=>{const release=await this.preview(input.previewId),id=release.manifest.id+'@'+release.preview.source.digest,prior=await this.packageBuild(id);
+    await this.command('install',input,async ()=>await this.revision(),async ()=>{const release=await this.control.preview(input.previewId),id=release.manifest.id+'@'+release.preview.source.digest,prior=await this.packageBuild(id);
       if(prior&&!prior.retired){
         const existing=await this.package(id);if(existing.view.state!=='failed')return;
         existing.view.state='installing';existing.view.observed='installing';existing.view.issues=[];existing.view.operationId=input.operationId;existing.previewId=input.previewId;await this.savePackage(existing);
@@ -396,7 +394,7 @@ export class PluginCenter {
       // Only opaque references are persisted, never plaintext credentials.
       await this.saveInstance({configurationId:input.operationId,view:{id:resultId!,packageId:pkg.view.id,name:input.name,scope:input.scope,revision:(existing?.view.revision??0)+1,configurationSchema,configuration:persistedConfiguration,secretStatus,capabilities,desired:false,observed:'configured',issues:[],allowedActions:[]}});
       if(liveCli){
-        this.store.db.afterCommit(()=>this.admissionChanged?.(resultId!,false));
+        this.control.onCommitted(()=>this.admissionChanged?.(resultId!,false));
         serviceLifecycle='deactivate';
       }
     });
@@ -414,19 +412,19 @@ export class PluginCenter {
         const pkg=await this.package(instance.view.packageId);
         if(kind==='enable'&&pkg.manifest.runtime==='service'){
           await this.crashGuard.reset(id);
-          this.store.db.afterCommit(()=>this.circuitBreaker.reset(id));
+          this.control.onCommitted(()=>this.circuitBreaker.reset(id));
           // Connector activation is awaited after the durable command commits.
           instance.view.desired=true;instance.view.observed='checking';instance.view.revision++;await this.saveInstance(instance);
-          this.store.db.afterCommit(()=>this.admissionChanged?.(id,true));
+          this.control.onCommitted(()=>this.admissionChanged?.(id,true));
           serviceLifecycle='activate';
         }else if(kind==='disable'&&pkg.manifest.runtime==='service'){
           instance.view.desired=false;instance.view.observed=this.references(id).length?'draining':'disabled';instance.view.revision++;await this.saveInstance(instance);
-          this.store.db.afterCommit(()=>this.admissionChanged?.(id,false));
+          this.control.onCommitted(()=>this.admissionChanged?.(id,false));
           serviceLifecycle='deactivate';
           retired=await this.retireIfSupersededByActiveSibling(pkg);
         }else{
           if(kind==='enable'&&await this.blockUnsupportedInstance(instance,pkg.manifest))return;
-          instance.view.desired=kind==='enable';instance.view.observed=kind==='enable'?'ready':this.references(id).length?'draining':'disabled';instance.view.revision++;await this.saveInstance(instance);this.store.db.afterCommit(()=>this.admissionChanged?.(id,kind==='enable'));
+          instance.view.desired=kind==='enable';instance.view.observed=kind==='enable'?'ready':this.references(id).length?'draining':'disabled';instance.view.revision++;await this.saveInstance(instance);this.control.onCommitted(()=>this.admissionChanged?.(id,kind==='enable'));
           retired=kind==='enable'?await this.retireSupersededPackages(pkg):await this.retireIfSupersededByActiveSibling(pkg);
         }
       }
@@ -737,8 +735,7 @@ export class PluginCenter {
       }
       if(this.admit())throw new PluginHostError('stale_scope');
       if(bootStarted)await this.crashGuard.finishBoot(instanceId);
-      await this.store.db.transaction(async tx=>{
-        await lockEvidence(tx,['plugin:control']);
+      await this.control.publishActivation(async()=>{
         const instance=await this.instance(instanceId);
         if(instance.view.desired&&!(await this.instanceBuild(instanceId))?.retired&&this.serviceEpochs.get(instanceId)===epoch){
           instance.view.observed='ready';instance.view.issues=[];instance.view.revision++;await this.saveInstance(instance);
@@ -746,7 +743,7 @@ export class PluginCenter {
           await this.bump();
           if(this.admit()||this.serviceEpochs.get(instanceId)!==epoch)throw new PluginHostError('stale_scope');
         }
-      },{maxRetries:0});
+      });
     }catch(error){
       retired=[];
       if(bootStarted)await this.crashGuard.abortBoot(instanceId);
@@ -1035,7 +1032,7 @@ export class PluginCenter {
         value.view.observed=!selection?(references.length?'draining':'disabled'):ready?(service?'checking':'ready'):'blocked';
         value.view.issues=selection&&!ready?['capability_unverified']:[];
         if(selection)this.validateConfiguration((await this.package(value.view.packageId)).manifest,value.view.configuration,true);
-        await this.saveInstance(value);this.store.db.afterCommit(()=>this.admissionChanged?.(id,Boolean(selection)));
+        await this.saveInstance(value);this.control.onCommitted(()=>this.admissionChanged?.(id,Boolean(selection)));
         const saved=(await this.instanceBuild(id))!;saved.observed=selection?(ready?(service?'starting':'active'):'blocked'):references.length?'draining':'stopped';
         saved.desired=selection;await this.saveBuild(saved);
         if(!selection)retired=await this.retireIfSupersededByActiveSibling(pkg);
@@ -1369,7 +1366,7 @@ export const pluginControlDeclaration=Object.freeze({id:'mote.plugin-control',ap
  * plugin-domain objects, never constructed by the application shell. */
 export function openPluginControlRoot(dependencies:{readonly store:Store;readonly executor:ExecutionEngine;readonly directory:string;readonly control:PluginControlStore}){
   const releases=new GitHubPluginReleases(dependencies.directory);
-  const pluginCenter=new PluginCenter(dependencies.store,dependencies.executor,releases,dependencies.control);
+  const pluginCenter=new PluginCenter(dependencies.executor,releases,dependencies.control);
   return Object.freeze({pluginCenter,close:()=>pluginCenter.close()});
 }
 export const pluginControlContribution:ManifestContribution=Object.freeze<ManifestContribution>({id:pluginControlDeclaration.id,version:'1.0.0',surface:'data',runtime:'host',provides:[{kind:'service',id:centralServices.pluginControlRead.id,apiVersion:'1',cardinality:'single'}]});
@@ -1382,7 +1379,7 @@ export function createPluginControlPlatform(deps:{store:Store;executor:Execution
     factory:(context:HostPluginContext):PluginLifecycle=>{
       if(claimed||context.scope.identity.host.id!==deps.host.identity.id||context.scope.identity.host.kind!==deps.host.identity.kind)throw new StoreError('Plugin control factory is already owned or belongs to another host',409);claimed=true;
       return {
-      async prepare(){const control=deps.controlForScope(context.scope);center=new PluginCenter(deps.store,deps.executor,deps.releases,control,{host:deps.host,assertCurrent:context.scope.assertCurrent,hostDependencies:structuredClone(deps.hostDependencies??[]),binding:()=>{if(!binding)throw new StoreError('Control binding unavailable',503);return binding;}});context.scope.defer(()=>center!.close());for(const plugin of plugins)await center.registerPlugin(plugin);},
+      async prepare(){const control=deps.controlForScope(context.scope);center=new PluginCenter(deps.executor,deps.releases,control,{host:deps.host,assertCurrent:context.scope.assertCurrent,hostDependencies:structuredClone(deps.hostDependencies??[]),binding:()=>{if(!binding)throw new StoreError('Control binding unavailable',503);return binding;}});context.scope.defer(()=>center!.close());for(const plugin of plugins)await center.registerPlugin(plugin);},
       start(){binding=context.provide(pluginControlDeclaration.id,centralServices.pluginControlRead,{view:async ()=>await current().view(),instanceView:async id=>await current().instanceView(id)});},
       quiesce(){current().quiesce();},stop(){return current().close();},dispose(){return center?.close();},
     };},

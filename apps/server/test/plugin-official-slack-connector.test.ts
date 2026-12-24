@@ -486,8 +486,10 @@ test('official Slack install, read-only archive, separated send authorization an
   const retainedState=(await node.store.db.all("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack'")).map(row=>String((row as {json:string}).json)).join('\n');
   assert.equal(retainedState.includes('generated-read-token'),false,'disconnect deletes the local read token');
   assert.equal(retainedState.includes('generated-send-token'),false,'disconnect deletes the local send token');
-  assert.equal((await node.sources.getItem(sourceId,postedTs))?.text.includes('Generated owner approved message'),true,'disconnect keeps archived messages');
-  assert.equal((await node.sources.history(sourceId,followTs)).length,2,'disconnect keeps the prior version chain');
+  assert.equal(await node.sources.getItem(sourceId,postedTs),undefined,'disconnected sources cannot deliver to normal readers');
+  assert.deepEqual(await node.sources.history(sourceId,followTs),[]);
+  assert.equal((await node.sources.ownerHistory(sourceId,postedTs)).find(item=>item.current)?.text.includes('Generated owner approved message'),true,'disconnect keeps archived messages');
+  assert.equal((await node.sources.ownerHistory(sourceId,followTs)).length,2,'disconnect keeps the prior version chain');
 
   transport.setTokenFail(true);
   const failedStart=await node.app.inject({method:'POST',url:'/api/connectors/slack/start',headers,payload:{}});

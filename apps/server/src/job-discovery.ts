@@ -82,3 +82,33 @@ export async function blockedDependents(db:PgExecutor):Promise<string[]>{
   }
   return [...blocked];
 }
+
+/** One bounded change page. The caller owns the discovery transaction and
+ * advances its cursor only after all input links and jobs are durable. */
+export async function organizerInputs(db:PgExecutor,ids:string[]){
+  type Link={capture_id:string;organizer_id:string;group_json:string;material_id:string|null};
+  const previous=new Map<string,Link[]>(),next:Link[]=[],groups=new Set<string>();
+  const links=await db.all<Link>(`SELECT item_id capture_id,revision organizer_id,content_text group_json,
+    metadata_json->>'material_id' material_id FROM pipeline_work_queue
+    WHERE kind='mo_input' AND item_id=ANY($1::text[])`,[ids]);
+  for(const link of links){
+    const list=previous.get(link.capture_id)??[];list.push(link);previous.set(link.capture_id,list);
+  }
+  return {
+    previous,
+    add(capture_id:string,organizer_id:string,group:Record<string,string>,material_id:string|null){
+      const group_json=JSON.stringify(group);
+      next.push({capture_id,organizer_id,group_json,material_id});
+      groups.add(JSON.stringify([organizer_id,group_json]));
+    },
+    selected:(id:string,group:string)=>groups.has(JSON.stringify([id,group])),
+    async save(now:string){
+      if(!ids.length)return;
+      await db.run("DELETE FROM pipeline_work_queue WHERE kind='mo_input' AND item_id=ANY($1::text[])",[ids]);
+      if(next.length)await db.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        SELECT 'mo_in:'||capture_id||':'||organizer_id,capture_id,'mo_input',organizer_id,group_json,
+          jsonb_build_object('material_id',material_id),true,$2,$2
+        FROM jsonb_to_recordset($1) AS links(capture_id text,organizer_id text,group_json text,material_id text)`,[JSON.stringify(next),now]);
+    },
+  };
+}

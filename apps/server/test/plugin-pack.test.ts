@@ -264,7 +264,7 @@ test('GitHubPluginReleases rejects removed service and worker memory runtimes du
   const executor = new ExecutionEngine(store);
   const control = createVaultPluginControlStore(store, () => {});
   const releases = new GitHubPluginReleases(join(vaultDir, 'plugins'));
-  const center = new PluginCenter(store, executor, releases, control);
+  const center = new PluginCenter(executor, releases, control);
   t.after(async () => { await center.close(); await executor.close(); await store.close(); });
 
   for (const [idx, candidate] of [retiredManifests[0]!, retiredManifests[3]!, retiredManifests[4]!].entries()) {
@@ -304,7 +304,7 @@ test('GitHubPluginReleases rejects removed service and worker memory runtimes du
   // A subsequent restart must stay idempotent without bumping revision again.
   const rev0 = domainView.revision, rev1 = mixedView.revision, rev2 = workerView.revision;
   await center.close();
-  const center2 = new PluginCenter(store, executor, releases, control);
+  const center2 = new PluginCenter(executor, releases, control);
   t.after(() => center2.close());
   await center2.startBuilds();
   assert.equal((await center2.instanceView('inst-0')).revision, rev0);

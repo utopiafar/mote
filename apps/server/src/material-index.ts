@@ -44,7 +44,8 @@ export class MaterialIndexRuntime {
     return Boolean(!this.closed&&row?.enabled&&row.revision===input.revision&&row.generation===input.generation&&head?.revision===input.revision);
   }
   private async projection(step:ExecutionStep):Promise<Projection>{
-    if(!await this.valid(step))throw new ExecutionFailure('stale','input_changed');
+    // The execution grant validates the request immediately before execute.
+    // Recheck the actual head here and the complete request under the commit lock.
     const input=step.input as Input,db=this.materials.store.db,head=await this.materials.get(input.materialId);
     if(!head||head.revision!==input.revision)throw new ExecutionFailure('stale','input_changed');
     // Keep the original separator rules across block boundaries and index only

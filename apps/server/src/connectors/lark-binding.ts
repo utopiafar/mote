@@ -43,14 +43,14 @@ export interface LarkBinding {
   captureRead(input:{accountId:string;type?:'group'|'p2p'}):()=>void;
   /** One-shot notification of an observed identity change or confirmed loss
    * of required read scopes. Transient status errors do not withdraw a grant. */
-  onReadInvalidated(input:{accountId:string;type:'group'|'p2p'},invalidate:()=>void):()=>void;
+  onReadInvalidated(input:{accountId:string;type:'group'|'p2p'},invalidate:()=>void|Promise<void>):()=>void;
   startAuthorization(scopes:readonly string[]):Promise<LarkBindingAuthorization>;
   completeAuthorization(id:string,signal?:AbortSignal):Promise<LarkBindingStatus>;
   cancelAuthorization(id:string):Promise<void>;
   request(input:LarkBindingRequest,options?:{signal?:AbortSignal}):Promise<unknown>;
   listChats(input?:{pageToken?:string;pageSize?:number}):Promise<LarkImPage<LarkImChat>>;
-  listMessages(input:LarkImMessageInput,options?:{signal?:AbortSignal;authorize?:()=>void}):Promise<LarkImPage<Record<string,unknown>>>;
-  sendMessage(input:{chatId:string;text:string;uuid?:string}):Promise<{messageId:string;createTime?:string;content?:string}>;
+  listMessages(input:LarkImMessageInput,options?:{signal?:AbortSignal;authorize?:()=>void|Promise<void>}):Promise<LarkImPage<Record<string,unknown>>>;
+  sendMessage(input:{chatId:string;text:string;uuid?:string},authorize?:()=>void|Promise<void>):Promise<{messageId:string;createTime?:string;content?:string}>;
 }
 
 const text=(value:unknown)=>typeof value==='string'?value:'';
@@ -106,17 +106,21 @@ export function createLarkBinding(options:{runner:LarkRunner}):LarkBinding {
   const pending=new Map<string,{deviceCode:string;expiresAt:number;scopes:string[]}>();
   let observed:LarkBindingStatus|undefined,confirmed:LarkBindingStatus|undefined,generation=0;
   const readGenerations={base:0,group:0,p2p:0};
-  const readers=new Set<{accountId:string;type:'group'|'p2p';invalidate:()=>void}>();
+  const readers=new Set<{accountId:string;type:'group'|'p2p';invalidate:()=>void|Promise<void>}>();
   const usable=(entry:LarkBindingStatus|undefined,type?:'group'|'p2p')=>Boolean(entry?.connected&&entry.configured&&entry.accountId&&larkReadScopesOk(entry.scopes)&&(!type||larkMessageScopesOk(type,entry.scopes)));
-  const remember=(value:LarkBindingStatus,verified=true)=>{
+  const remember=async (value:LarkBindingStatus,verified=true)=>{
     observed=value;
     if(verified){
       if(confirmed&&JSON.stringify([confirmed.connected,confirmed.configured,confirmed.accountId])!==JSON.stringify([value.connected,value.configured,value.accountId]))generation++;
       for(const type of ['base','group','p2p'] as const)if(usable(confirmed,type==='base'?undefined:type)&&!usable(value,type==='base'?undefined:type))readGenerations[type]++;
       confirmed=value;
-      for(const reader of [...readers])if(reader.accountId!==value.accountId||!usable(value,reader.type)){
-        readers.delete(reader);reader.invalidate();
-      }
+      const lost=[...readers].filter(reader=>reader.accountId!==value.accountId||!usable(value,reader.type));
+      const results=await Promise.allSettled(lost.map(async reader=>{
+        readers.delete(reader);
+        try {await reader.invalidate();}
+        catch(error){readers.add(reader);throw error;}
+      }));
+      for(const result of results)if(result.status==='rejected')throw result.reason;
     }
     return value;
   };
@@ -127,7 +131,7 @@ export function createLarkBinding(options:{runner:LarkRunner}):LarkBinding {
     const captured=generation,key=type??'base',readGeneration=readGenerations[key];
     return ()=>{if(captured!==generation||readGeneration!==readGenerations[key]||!usable(observed,type))throw new ConnectorError('lark_im_scope_changed',409);};
   };
-  const onReadInvalidated=(input:{accountId:string;type:'group'|'p2p'},invalidate:()=>void)=>{
+  const onReadInvalidated=(input:{accountId:string;type:'group'|'p2p'},invalidate:()=>void|Promise<void>)=>{
     const reader={...input,invalidate};readers.add(reader);
     return ()=>{readers.delete(reader);};
   };
@@ -195,11 +199,11 @@ export function createLarkBinding(options:{runner:LarkRunner}):LarkBinding {
     return {items,hasMore:value?.has_more===true,...(text(value?.page_token)?{pageToken:text(value.page_token)}:{})};
   };
 
-  const listMessages=async(input:LarkImMessageInput,runOptions?:{signal?:AbortSignal;authorize?:()=>void}):Promise<LarkImPage<Record<string,unknown>>>=>{
+  const listMessages=async(input:LarkImMessageInput,runOptions?:{signal?:AbortSignal;authorize?:()=>void|Promise<void>}):Promise<LarkImPage<Record<string,unknown>>>=>{
     if(Boolean(input.chatId)===Boolean(input.threadId))throw new ConnectorError('lark_im_input_invalid',400);
     await status();
     const current=captureRead({accountId:observed?.accountId??''});
-    runOptions?.authorize?.();
+    await runOptions?.authorize?.();current();
     let value:Record<string,unknown>;
     try{value=await request({method:'GET',path:MESSAGE_PATH,query:{
       container_id_type:input.threadId?'thread':'chat',container_id:imId(input.threadId??input.chatId!),
@@ -211,7 +215,7 @@ export function createLarkBinding(options:{runner:LarkRunner}):LarkBinding {
     }finally{
       // A page shares this observed lease during all of its source commits.
       // No per-message CLI probes, account store or credential copy is added.
-      await status();current();runOptions?.authorize?.();
+      await status();await runOptions?.authorize?.();current();
     }
     // The message/list contract returns page_token for has_more=true, otherwise
     // no continuation. Allow absent/null/empty terminal tokens, not a nonempty
@@ -258,12 +262,14 @@ export function createLarkBinding(options:{runner:LarkRunner}):LarkBinding {
     return next;
   };
 
-  const sendMessage=async(input:{chatId:string;text:string;uuid?:string})=>{
+  const sendMessage=async(input:{chatId:string;text:string;uuid?:string},authorize?:()=>void|Promise<void>)=>{
     const current=await status();
     if(!current.connected)throw new ConnectorError('lark_not_connected',401);
     if(!larkSendScopesOk(current.scopes))throw new ConnectorError('lark_send_not_authorized',403);
     const chatId=imId(text(input.chatId)),value=text(input.text).trim();
     if(!value||value.length>MAX_TEXT)throw new ConnectorError('lark_im_input_invalid',400);
+    await authorize?.();
+    if(observed!==current&&(!observed?.connected||observed.accountId!==current.accountId||!larkSendScopesOk(observed.scopes)))throw new ConnectorError('lark_im_scope_changed',409);
     const data=await envelope({kind:'im-send',chatId,text:value,...(input.uuid?{uuid:text(input.uuid).slice(0,50)}:{})}) as Record<string,unknown>;
     const messageId=text(data?.message_id);
     if(!messageId)throw new ConnectorError('lark_send_failed',502);

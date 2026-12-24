@@ -78,7 +78,7 @@ test('top-level outbound-export DDL failure leaves no partial group and the same
 
 test('PluginCenter uses installed release previews and resolve uses that exact table',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-plugin-surface-center-')),store=await openTestStore(directory),before=await schemaSnapshot(store.db);
- const plugins=new PluginCenter(store,new ExecutionEngine(store),new GitHubPluginReleases(join(directory,'packages'),async url=>{throw Error('generated transport must stay unused: '+url);},repoRoot),testPluginControl(store));
+ const plugins=new PluginCenter(new ExecutionEngine(store),new GitHubPluginReleases(join(directory,'packages'),async url=>{throw Error('generated transport must stay unused: '+url);},repoRoot),testPluginControl(store));
  t.after(async()=>{await plugins.close();await store.close();rmSync(directory,{recursive:true,force:true});});
  assert.deepEqual(await schemaSnapshot(store.db),before);
  const preview=await plugins.resolve({repository:'mote/official-markdown-export',tag:'v0.1.0'});
