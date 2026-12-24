@@ -41,10 +41,10 @@ test('owner statistics count retained records and deduplicated turns in the sele
   await node.store.ingest({...sample,id:eventId,capturedAt:at,source:'notification',metadata:{version:1,observedAt:at,collector:{method:'notification_listener'},
     observation:{sessionId:randomUUID(),elapsedRealtimeMs:1000},notification:{action:'posted',notificationKey:'a'.repeat(64),postedAt:at,ongoing:false,groupSummary:false,text:'Generated private event'}}});
   const input={question:'Generated question body',clientRequestId:'generated-once'};
-  const message=node.conversations.receive(input);
-  assert.equal(node.conversations.receive(input).id,message.id);
-  node.conversations.fail(message.id,{code:'timeout',message:'Generated private model error'},{expectedVersion:message.version});
-  node.store.db.prepare("UPDATE conversation_turns SET json=json_set(json,'$.createdAt',?) WHERE id=?").run(at,message.id);
+  const message=await node.conversations.receive(input);
+  assert.equal((await node.conversations.receive(input)).id,message.id);
+  await node.conversations.fail(message.id,{code:'timeout',message:'Generated private model error'},{expectedVersion:message.version});
+  await node.store.db.run("UPDATE conversation_turns SET json=jsonb_set(json,'{createdAt}',to_jsonb($1::text)) WHERE id=$2", [at,message.id]);
 
   const data=await node.get<UsageStatisticsSummary>('',midnight);
   assert.deepEqual(data.total.captures,{projection:1,unknownScreen:1,screen:0,system:1,page:0,other:0});
@@ -87,13 +87,14 @@ test('failure details retain known retry outcomes and do not count interrupted d
   hostTerminal({onHostRunEvent:event=>ledger.observeRun(event)},'completed',randomUUID());
   hostTerminal({onHostRunEvent:event=>ledger.observeRun({...event,attemptId:'second-attempt'})},'completed',runId);
   ledger.observeTool({...start,id:interrupted,runId:randomUUID(),tool:'evidence'});
-  new UsageStatistics(node.store);
+  await ledger.drain();
+  await new UsageStatistics(node.store).initialize();
 
   const captureId=randomUUID();
   await node.store.ingest({id:captureId,deviceId:'generated-device',deviceName:'Generated device',platform:'android',capturedAt:date,durationMs:0,source:'screen',ocrText:'Generated capture'});
   const stepId=randomUUID();
-  node.store.db.prepare(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,attempts,failure_json,created_at,updated_at)
-    VALUES(?,?,'images.ocr','images.ocr','{}','succeeded',2,?,?,?)`).run(stepId,`image:${captureId}`,JSON.stringify({at:date,state:'waiting',category:'transient',code:'worker_offline',attempt:1}),now-20,now);
+  await node.store.db.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,attempts,failure_json,created_at,updated_at)
+    VALUES($1,$2,'images.ocr','images.ocr','{}','succeeded',2,$3,$4,$5)`, [stepId,`image:${captureId}`,JSON.stringify({at:date,state:'waiting',category:'transient',code:'worker_offline',attempt:1}),now-20,now]);
   const range={from:day,to:day,timeZone:'UTC'};
   const data=await node.get<UsageStatisticsSummary>('',range);
   assert.equal(data.total.toolCalls.value,2);

@@ -39,8 +39,8 @@ test('roots serves context reads from one evidence factory, MCP consumes it, and
   const memoryRead=node.evidenceReader;
   await node.app.close();
   assert.equal(node.evidenceReader.disposed,true,'close must dispose the evidence reader');
-  assert.throws(()=>memoryRead.memory('memory:'+randomUUID()),(error:any)=>error?.statusCode===503,'a saved memory reader port must reject after disposal');
-  assert.throws(()=>view.evidence([] as never,undefined),(error:any)=>error?.statusCode===503,'a saved agent view must reject after disposal');
+  await assert.rejects(async ()=>await memoryRead.memory('memory:'+randomUUID()),(error:any)=>error?.statusCode===503,'a saved memory reader port must reject after disposal');
+  await assert.rejects(()=>view.evidence([] as never,undefined),(error:any)=>error?.statusCode===503,'a saved agent view must reject after disposal');
 });
 
 test('an accepted read finishes before close disposes the evidence factory',async t=>{
