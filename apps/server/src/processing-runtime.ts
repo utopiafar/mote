@@ -125,8 +125,14 @@ export class ProcessingRuntime {
       if(step.materialInputs.length&&!this.materials)throw new StoreError('Material processor is unavailable',409);
       for(const ref of step.materialInputs){const {id,revision}=parseMaterialRef(ref.ref);if((await this.materials?.get(id))?.revision!==revision)throw new StoreError('Input material changed',409);await this.materials!.read(ref.ref,{offset:ref.offset,length:ref.length});}
       if(!step.inputs.length&&!step.materialInputs.length&&!step.artifactInputs.length&&!step.dependsOn.length&&!step.productInputs.length)throw new StoreError('Workflow needs execution inputs',400);
-      const inputs=await asyncMap([...new Set(step.inputs)].sort(),async id=>{const version=await this.store.archive.fingerprint(id);if(!version)throw new StoreError('Workflow evidence unavailable',409);return {id,fingerprint:version};});
-      const contextInputs=this.materials?await asyncMap(inputs,async input=>({id:input.id,fingerprint:await this.attributionFingerprint(input.id)})):undefined;
+      const evidenceIds=[...new Set(step.inputs)].sort();
+      const versions=await this.store.archive.fingerprints(evidenceIds);
+      const inputs=evidenceIds.map(id=>{
+        const version=versions.get(id);
+        if(!version)throw new StoreError('Workflow evidence unavailable',409);
+        return {id,fingerprint:version};
+      });
+      const contextInputs=this.materials?await this.attributionFingerprints(evidenceIds):undefined;
       const contextIdentity=contextInputs?.some(input=>input.fingerprint!==fingerprint(null))?contextInputs:undefined;
       const config=canonical(step.config) as Record<string,unknown>,dependencies=step.dependsOn.map(n=>ids.get(n)!).sort();
       const id=fingerprint([processor.id,processor.version,inputs,step.materialInputs,config,dependencies,step.artifactInputs,...(step.productInputs.length?[step.productInputs]:[]),...(contextIdentity?[contextIdentity]:[])]);ids.set(step.name,id);
@@ -222,15 +228,21 @@ export class ProcessingRuntime {
   }
   /** All execution ownership is in the shared engine, including dependency admission. */
   async tick(){if(this.stopping||!this.accepting)return;await this.ready;const ids=(await this.store.db.all<{id:string;state:string}>("SELECT id,state FROM jobs WHERE (kind LIKE 'context-dag.%' OR kind='material-consumer.plan') AND state IN ('waiting','running') ORDER BY queue_seq LIMIT 1000")).filter(row=>row.state==='waiting'||!this.engine.isActiveStep(String(row.id))).map(row=>String(row.id));await this.engine.drain(ids);}
-  private async attributionFingerprint(id:string){
-    const record=(await this.store.evidence([id]))[0],context=record?await this.materials?.contextForEvidence(record):undefined;
-    return fingerprint(context&&hasMeaningfulAttribution(context)?context:null);
+  private async attributionFingerprints(ids:readonly string[]){
+    const records=await this.store.evidence(ids);
+    const contexts=await this.materials!.contextsForEvidence(records);
+    const byId=new Map(records.map((record,i)=>[record.id,contexts[i]]));
+    return ids.map(id=>{
+      const context=byId.get(id);
+      return {id,fingerprint:fingerprint(context&&hasMeaningfulAttribution(context)?context:null)};
+    });
   }
   private async valid(job:Job){
     if(this.stopping)return false;
     if(this.materials){
       const context=job.contextInputs??job.inputs.map(input=>({id:input.id,fingerprint:fingerprint(null)}));
-      for(const input of context)if(input.fingerprint!==await this.attributionFingerprint(input.id))return false;
+      const current=await this.attributionFingerprints(context.map(input=>input.id));
+      if(context.some((input,i)=>input.fingerprint!==current[i].fingerprint))return false;
     }
     const grant=job.consumerGrant;
     if(grant&&(!await this.consumerAllowed(grant.sourceId,grant.bindingId)||fingerprint(this.consumers.get(grant.bindingId))!==grant.bindingFingerprint))return false;
