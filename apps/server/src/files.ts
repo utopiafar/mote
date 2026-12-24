@@ -1,7 +1,7 @@
 import {forgetRetiredConversationRoots,retiredConversationRoot} from './conversation-retention.js';
 import {PgParams,substringPattern,writeChanges} from './pg-evidence.js';
 import type {PgTransaction} from './pg-database.js';
-import {activeChunks,visibleCaptureSql} from './file-access.js';
+import {activeChunks,historicalCaptureSql,visibleCaptureSql} from './file-access.js';
 type Authorize=(sourceId:string)=>unknown;
 type FileAck={id:string;captureId:string;sourceId:string;externalId:string;revision:string;objectId:string|null;sha256?:string;sizeBytes:number;duplicate:boolean};
 type Upload={id:string;source_id:string;scope_version:number;manifest:FileRevision;ack:FileAck|null;parts:UploadPart[]};
@@ -416,6 +416,23 @@ export class FileStore {
     return this.chunkRecords(ids.flatMap(id=>byId.get(id)??[]),ownerArchive);
   }
   chunks(id:string,offset=0,limit=100){return this.preferredChunks(id,offset,Math.min(limit,200));}
+  // Only an authorized comparison can follow an explicit manifest link.
+  // Keep older chunks out of search, current evidence and general body reads.
+  async predecessorChunks(id:string,successor:string,offset:number){
+    const rows=await this.store.db.all<Chunk>(`SELECT ${this.columns()}
+      FROM item_chunks c JOIN items i ON i.id=c.item_id JOIN files f ON f.id=i.id
+      JOIN files next ON next.source_id=f.source_id AND next.external_id=f.external_id
+        AND next.manifest->>'previousRevision'=f.revision
+      JOIN connector_sync_state head ON head.kind='source_head' AND head.current AND head.content_text=next.id
+      JOIN item_outputs a ON a.id=c.artifact_id AND a.item_id=i.id AND a.kind='file_artifact'
+      WHERE i.id=$1 AND next.id=$2 AND ${historicalCaptureSql(this.store.db)} AND ${activeChunks}
+        AND a.revision IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue')
+      ORDER BY c.start_offset NULLS FIRST,c.seq,c.id LIMIT 200 OFFSET $3`,[id,successor,offset]);
+    if(!rows.length)return [];
+    const version=await this.version(id),parent=(await this.store.historicalEvidence([id],true))[0];
+    if(!parent||!await this.readableFile(successor)||!await this.readableHistoricalFile(id))return [];
+    return rows.map(row=>this.chunkRecord(row,{},parent,version));
+  }
   async preferredChunks(id:string,offset=0,limit=-1){
     const rows=await this.store.db.all<Chunk>(`SELECT ${this.columns()} ${this.chunkScope({},new PgParams())}
       AND i.id=$1 ORDER BY c.start_offset NULLS FIRST,c.seq,c.id LIMIT $2 OFFSET $3`,[id,limit<0?null:limit,offset]);

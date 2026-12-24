@@ -1295,7 +1295,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return [...captures.keys()].every(id=>live.has(id));
   }
   private async fileObservationAllowed(id:string,scope:QueryScope,policy:EvidenceExposurePolicy,mode:'reference'|'historical'|'tombstone'):Promise<boolean> {
-    const record=(await this.store.evidenceMetadata([id]))[0],p=record?.provenance;
+    const record=(await (mode==='reference'?this.store.ownerArchiveEvidence([id],true):this.store.historicalEvidence([id],true)))[0],p=record?.provenance;
     if(!record||record.source!=='file'||record.privacy.excluded||!p||(mode==='tombstone'?!p.deleted:p.deleted)||!withinEvidenceScope(record,scope)||
       scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(p.sourceId)||
       scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(id)||!await fileAttachmentAvailable(this.store,id,true))return false;

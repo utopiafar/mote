@@ -59,12 +59,14 @@ export class FileObservationReader {
     return await this.reader.contextDependenciesAllowed([record.id],this.policy);
   }
   private async current(id:string,scope:QueryScope){
-    const record=await this.capture(id),p=record?.provenance;
+    // Read the identity before enforcing the exact head, including a
+    // deletion revision that cannot appear in current content searches.
+    const record=(await this.store.ownerArchiveEvidence([id],true))[0],p=record?.provenance;
     if(!record||record.source!=='file'||!p||!selected(record,scope)||!(await this.source(record)).enabled)throw unavailable();
     const head=await this.store.db.get("SELECT content_text AS capture_id,NOT current AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2",[p.sourceId,p.externalId]);
     if(!head||head.capture_id!==id||Boolean(head.deleted)!==p.deleted)throw unavailable();
     if(p.deleted){if(!await this.reader.fileTombstoneMetadataAllowed(id,scope,this.policy))throw unavailable();}
-    else if(!await this.store.isCurrentEvidence(id)||(!await this.allowed(record,scope)&&!await this.reader.fileReferenceObservationAllowed(id,scope,this.policy)))throw unavailable();
+    else if(!await this.reader.fileReferenceObservationAllowed(id,scope,this.policy)&&(!await this.store.isCurrentEvidence(id)||!await this.allowed(record,scope)))throw unavailable();
     return record;
   }
   private async manifest(id:string):Promise<FileRevision|undefined> {
@@ -109,7 +111,7 @@ export class FileObservationReader {
     }
     return result;
   }
-  private async fullText(snapshot:Snapshot):Promise<{text:string}|{reason:'body_unavailable'|'comparison_limit'|'incompatible_coordinates'}> {
+  private async fullText(snapshot:Snapshot,successor?:string):Promise<{text:string}|{reason:'body_unavailable'|'comparison_limit'|'incompatible_coordinates'}> {
     const p=snapshot.record.provenance!,source=await this.source(snapshot.record);
     if(source.retention==='reference'||p.layer==='reference'||p.deleted||snapshot.version.coverage.extraction.status!=='ready')return {reason:'body_unavailable'};
     if(!snapshot.manifest){
@@ -120,7 +122,8 @@ export class FileObservationReader {
     if(!this.files)return {reason:'body_unavailable'};
     let offset=0,text='';
     for(;;){
-      const chunks=await this.files.chunks(snapshot.record.id,offset,200);
+      const chunks=successor?await this.files.predecessorChunks(snapshot.record.id,successor,offset)
+        :await this.files.chunks(snapshot.record.id,offset,200);
       for(const chunk of chunks){const evidence=fileEvidenceSchema.safeParse(chunk.fileEvidence),location=evidence.success?evidence.data.documentLocation:undefined;
         if(!location||location.pageNumber!==undefined||location.offset!==text.length||location.length!==chunk.ocrText.length)return {reason:'incompatible_coordinates'};
         text+=chunk.ocrText;if(text.length>MAX_COMPARISON_CHARACTERS)return {reason:'comparison_limit'};
@@ -146,7 +149,7 @@ export class FileObservationReader {
       if(!row||row.capture_id!==input.previousCaptureId)throw unavailable();
       previousId=input.previousCaptureId;
     }
-    const priorRecord=previousId&&(scope.evidenceIds===undefined||scope.evidenceIds.includes(previousId))?await this.capture(previousId):undefined;
+    const priorRecord=previousId&&(scope.evidenceIds===undefined||scope.evidenceIds.includes(previousId))?(await this.store.historicalEvidence([previousId],true))[0]:undefined;
     const prior=priorRecord&&!p.deleted&&priorRecord.provenance?.sourceId===p.sourceId&&priorRecord.provenance.externalId===p.externalId&&
       !priorRecord.provenance.deleted&&(await this.allowed(priorRecord,scope)||await this.reader.fileHistoricalObservationAllowed(priorRecord.id,scope,this.policy))?await this.snapshot(priorRecord):undefined;
     const first=current.manifest?current.manifest.previousRevision===null:!await db.get("SELECT 1 FROM connector_sync_state WHERE kind='source_version' AND item_id=$1 AND revision=$2 AND content_text!=$3 LIMIT 1",[p.sourceId,p.externalId,id]);
@@ -157,7 +160,7 @@ export class FileObservationReader {
     else if(prior){
       if(!isDeepStrictEqual(metadata(prior),metadata(current)))changes.push('metadata_changed');
       if(prior.manifest?.sha256&&current.manifest?.sha256&&prior.manifest.sha256!==current.manifest.sha256)changes.push('content_changed');
-      const before=await this.fullText(prior),after=await this.fullText(current);
+      const before=await this.fullText(prior,id),after=await this.fullText(current);
       if('text' in before&&'text' in after){comparison=compare(before.text,after.text);
         if(comparison.status==='available'&&comparison.result==='changed'&&!changes.includes('content_changed'))changes.push('content_changed');
       }else comparison={status:'unavailable',reason:'reason' in before?before.reason:(after as {reason:'body_unavailable'|'comparison_limit'|'incompatible_coordinates'}).reason};
