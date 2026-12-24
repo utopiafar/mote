@@ -1,7 +1,7 @@
 import type {StateLimits,StateStore} from '@mote/shared/plugin-contracts';
 import type {TestContext} from 'node:test';
 import type {HostScope} from '../../src/runtime-scope.js';
-import {StoreError,type EvidenceStore as Store} from '../../src/evidence-store.js';
+import type {EvidenceStore as Store} from '../../src/evidence-store.js';
 import {createVaultInstanceState,InstanceState} from '../../src/plugin-instance-state-storage.js';
 import {createVaultPluginControlStore} from '../../src/plugin-control-storage.js';
 import {Context} from '@deepseek-ai/cordis';
@@ -9,11 +9,10 @@ import type {FastifyInstance} from 'fastify';
 import {registerConnectors,type ConnectorContext,type ConnectorTestDependencies} from '../../src/connectors/index.js';
 import type {ConnectorManifest} from '../../src/connectors/registry.js';
 
-/** An isolated SQLite fixture is its own trusted storage owner. Production
+/** An isolated PostgreSQL fixture is its own trusted storage owner. Production
  * obtains these capabilities from the live Vault assembly instead. */
-const current=(store:Store)=>{if(!store.db.isOpen)throw new StoreError('Generated plugin storage is closed',503);};
 export function testInstanceState(store:Store,scope:HostScope,limits?:StateLimits,sourceKinds:readonly string[]=[]){
-  return createVaultInstanceState(store,scope,()=>current(store),limits,sourceKinds);
+  return createVaultInstanceState(store,scope,()=>store.assertOpen(),limits,sourceKinds);
 }
 
 /** Install before activation binds the private state methods to its facade. */
@@ -31,10 +30,10 @@ export function holdNextCheckpoint(t:TestContext,checkpointKey:string){
   });
   return {entered,release};
 }
-export function testPluginControl(store:Store){return createVaultPluginControlStore(store,()=>current(store));}
+export function testPluginControl(store:Store){return createVaultPluginControlStore(store,()=>store.assertOpen());}
 export function testPluginStorage(store:Store){
   return {
-    controlForScope:(scope:HostScope)=>createVaultPluginControlStore(store,()=>{current(store);scope.assertCurrent();}),
+    controlForScope:(scope:HostScope)=>createVaultPluginControlStore(store,()=>{store.assertOpen();scope.assertCurrent();}),
     stateForScope:(scope:HostScope,sourceKinds:readonly string[])=>testInstanceState(store,scope,undefined,sourceKinds),
   };
 }

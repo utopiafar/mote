@@ -53,6 +53,7 @@ export function createVaultPlatformAssembly(options:VaultPlatformOptions,depende
     let released=false;
     const current=()=>{
       assertPrepared();
+      store!.assertOpen();
       try{if(released)throw Error();owner.assertCurrent();owner.signal.throwIfAborted();consumer.assertCurrent();consumer.signal.throwIfAborted();}
       catch{throw new StoreError('Vault plugin storage scope is unavailable',503);}
     };

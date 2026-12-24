@@ -175,6 +175,9 @@ export class EvidenceStore {
     }
   }
   private closing?:Promise<void>;
+  assertOpen(){
+    if(this.closing)throw new StoreError('Vault storage is unavailable',503);
+  }
   close(){return this.closing??=this.shutdown();}
   private async shutdown(){
     try{await this.layouts.close();}

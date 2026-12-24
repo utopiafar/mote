@@ -187,3 +187,16 @@ test('collector device bindings are checked again on replay, pause and revocatio
   sources.getSource=async id=>{const value=await get(id);await connections.revoke(issued.credentialId);return value;};
   await assert.rejects(connections.assertOwnSource(credential,source.id));
 });
+
+test('closing a borrowed store fences a retained plugin control lease before database access', async t=>{
+  const store=await setup(t),owner=createTestScope(),consumer=createTestScope();
+  const {createVaultPlatformAssembly}=await import('../src/plugins/vault-platform.js');
+  const vault=createVaultPlatformAssembly({dataDir:store.directory},{store});
+  t.after(async()=>{await consumer.close();await owner.close();await vault.close();});
+  await vault.prepare();
+  const control=vault.pluginControlForAssembly(owner.scope,consumer.scope);
+  assert.equal(await control.revision(),1);
+  await store.close();
+  await assert.rejects(async()=>control.revision(),{statusCode:503});
+  assert.throws(()=>vault.pluginControlForAssembly(owner.scope,consumer.scope),{statusCode:503});
+});
