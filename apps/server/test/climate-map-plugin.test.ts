@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -10,7 +11,6 @@ import { CLIMATE_MAP_BUILD_ID, CLIMATE_MAP_PLUGIN_ID } from '@mote/shared/climat
 import type { QueryInput } from '@mote/agent';
 import type { QueryResult } from '@mote/shared';
 import { buildApp } from '../src/app.js';
-import { conversationTurnsSchemaInstallation } from '../src/chat-storage-schema.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
 import { EvidenceStore } from '../src/evidence-store.js';
 import { insertMemoryRow } from '../src/memory-storage-schema.js';
@@ -39,14 +39,13 @@ function fixtureConfig(directory: string): ConfigurationPlatformOptions {
 
 test('climate-map plugin toggles on/off cleanly via PluginCenter without affecting core routes and persists across restart', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-toggle-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
 
   const config = fixtureConfig(directory);
   const headers = { authorization: `Bearer ${config.privateCredential!.token}`, 'x-mote-ingress-version': '2' };
 
   const node = await buildApp(config, { backgroundWorker: false });
   let closed = false;
-  t.after(async () => { if (!closed) await node.app.close(); });
+  t.after(async () => { if (!closed) { await node.app.close(); rmSync(directory, { recursive: true, force: true }); } });
 
   // 1. Registered as a toggleable bundled build and active by default
   const buildsRes = await node.app.inject({ url: '/api/plugin-builds', headers });
@@ -116,7 +115,7 @@ test('climate-map plugin toggles on/off cleanly via PluginCenter without affecti
   closed = true;
 
   const restarted = await buildApp(config, { backgroundWorker: false });
-  t.after(async () => { await restarted.app.close(); });
+  t.after(async () => { await restarted.app.close(); rmSync(directory, { recursive: true, force: true }); });
 
   assert.equal((await restarted.app.inject({ url: '/api/climate-map/month?year=2026&month=11', headers })).statusCode, 503);
   assert.equal((await restarted.app.inject({ url: '/api/health' })).statusCode, 200);
@@ -144,7 +143,7 @@ test('climate-map plugin toggles on/off cleanly via PluginCenter without affecti
 
 test('climate-map analyzer uses model for days with evidence, keeps empty days honestly blank, and maps local timezone dates accurately', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-analyzer-'));
-  const store = new EvidenceStore(directory);
+  const store = await openTestStore(directory);
   const app = Fastify();
   const root = new Context();
   const routes = new FeatureRoutes(root, app);
@@ -174,11 +173,11 @@ test('climate-map analyzer uses model for days with evidence, keeps empty days h
   await routes.install(plugin.route);
   await app.ready();
   t.after(async () => {
-    plugin.close();
+    await plugin.close();
     await routes.close();
     await app.close();
     await root.fiber.dispose();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
 
@@ -256,7 +255,7 @@ test('climate-map analyzer uses model for days with evidence, keeps empty days h
 
 test('late climate analysis skips edited and confirmed days, including forced refreshes', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-race-'));
-  const store = new EvidenceStore(directory), app = Fastify(), root = new Context();
+  const store = await openTestStore(directory), app = Fastify(), root = new Context();
   const routes = new FeatureRoutes(root, app);
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   let calls = 0;
@@ -274,11 +273,11 @@ test('late climate analysis skips edited and confirmed days, including forced re
   });
   t.after(async () => {
     release.resolve();
-    plugin.close();
+    await plugin.close();
     await routes.close();
     await app.close();
     await root.fiber.dispose();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
   await routes.install(plugin.route);
@@ -317,11 +316,7 @@ test('late climate analysis skips edited and confirmed days, including forced re
 
 test('climate-map store enforces privacy/currentness, recording transcripts, context_at window, memories toggle, chat dedupe and ownerNote retention', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-rules-'));
-  const store = new EvidenceStore(directory);
-  t.after(() => {
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
-  });
+  const store = await openTestStore(directory);
 
   const plugin = createClimateMapPlugin({
     store,
@@ -329,7 +324,7 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
     isModelConfigured: () => false,
   });
   await plugin.build.enable();
-  t.after(() => plugin.close());
+  t.after(async () => { await plugin.close(); await store.close(); rmSync(directory, { recursive: true, force: true }); });
 
   const insertCapture = async (args: {
     id?: string;
@@ -351,8 +346,7 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
       ...json,
     });
     if (provenance || args.contextAt) {
-      store.db.prepare("UPDATE items SET context_at=coalesce(?,context_at),payload_json=json_set(payload_json,'$.provenance',json(coalesce(?,json_extract(payload_json,'$.provenance'),'{}'))),provenance_source_id=json_extract(payload_json,'$.provenance.sourceId'),content_role=json_extract(payload_json,'$.provenance.document.contentRole') WHERE id=?")
-        .run(args.contextAt ?? null, provenance ? JSON.stringify(provenance) : null, id);
+      await store.db.run("UPDATE items SET context_at=coalesce($1,context_at),payload_json=CASE WHEN $2::jsonb IS NULL THEN payload_json ELSE jsonb_set(payload_json,'{provenance}',$2::jsonb) END,provenance_source_id=coalesce($2::jsonb->>'sourceId',provenance_source_id),content_role=coalesce($2::jsonb#>>'{document,contentRole}',content_role) WHERE id=$3", [args.contextAt ?? null, provenance ? JSON.stringify(provenance) : null, id]);
     }
     return id;
   };
@@ -362,17 +356,15 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
     capturedAt: '2026-12-05T04:00:00.000Z',
     json: { source: 'note', windowTitle: 'Private excluded', ocrText: 'Secret excluded text', privacy: { collection: 'content', excluded: false } },
   });
-  store.db.prepare("UPDATE items SET privacy_excluded=1,payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=?").run(excludedId);
+  await store.db.run("UPDATE items SET privacy_excluded=true,payload_json=jsonb_set(payload_json,'{privacy,excluded}','true'::jsonb) WHERE id=$1", [excludedId]);
 
   // 2. Tombstoned source capture must never be counted or returned
   const tombstonedId = await insertCapture({
     capturedAt: '2026-12-05T04:05:00.000Z',
     json: { source: 'note', windowTitle: 'Deleted note', ocrText: 'Deleted source body', privacy: { collection: 'content', excluded: false } },
   });
-  store.db.prepare("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_version',?,?,?,1,?,?)")
-    .run('sv:' + JSON.stringify(['src-1', 'ext-1', 'r1']), 'src-1', 'ext-1', tombstonedId, JSON.stringify({ revision: 'r1', hash: 'hash-1' }), '2026-12-05T04:06:00.000Z', '2026-12-05T04:06:00.000Z');
-  store.db.prepare("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_head',?,?,'{}',0,?,?)")
-    .run('sh:' + JSON.stringify(['src-1', 'ext-1']), 'src-1', 'ext-1', tombstonedId, '2026-12-05T04:06:00.000Z', '2026-12-05T04:06:00.000Z');
+  await store.db.run("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'source_version',$3,$4,$5,true,$6,$7)", ['sv:' + JSON.stringify(['src-1', 'ext-1', 'r1']), 'src-1', 'ext-1', tombstonedId, JSON.stringify({ revision: 'r1', hash: 'hash-1' }), '2026-12-05T04:06:00.000Z', '2026-12-05T04:06:00.000Z']);
+  await store.db.run("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'source_head',$3,$4,'{}',false,$5,$6)", ['sh:' + JSON.stringify(['src-1', 'ext-1']), 'src-1', 'ext-1', tombstonedId, '2026-12-05T04:06:00.000Z', '2026-12-05T04:06:00.000Z']);
 
   // 3. Recording transcript imported on Dec 12 with recordedAt/context_at on Dec 5
   await insertCapture({
@@ -394,21 +386,18 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
     capturedAt: '2026-12-05T06:00:00.000Z',
     json: { source: 'message', appName: 'Mote', ocrText: 'Owner chat question once', privacy: { collection: 'content', excluded: false } },
   });
-  conversationTurnsSchemaInstallation.install(store.db);
-  store.db.prepare('INSERT INTO conversations(id, title, created_at, updated_at, json) VALUES(?,?,?,?,?)')
-    .run('conv-1', 'Chat', '2026-12-05T06:00:00.000Z', '2026-12-05T06:00:00.000Z', JSON.stringify({ id: 'conv-1', title: 'Chat' }));
-  store.db.prepare('INSERT INTO conversation_turns(conversation_id, idx, id, json) VALUES(?,?,?,?)')
-    .run('conv-1', 1, sharedTurnId, JSON.stringify({ id: sharedTurnId, seq: 1, question: 'Owner chat question once', createdAt: '2026-12-05T06:00:00.000Z' }));
+  await store.db.run('INSERT INTO conversations(id, title, created_at, updated_at, json) VALUES($1,$2,$3,$4,$5)', ['conv-1', 'Chat', '2026-12-05T06:00:00.000Z', '2026-12-05T06:00:00.000Z', JSON.stringify({ id: 'conv-1', title: 'Chat' })]);
+  await store.db.run('INSERT INTO conversation_turns(conversation_id, idx, id, json) VALUES($1,$2,$3,$4)', ['conv-1', 1, sharedTurnId, JSON.stringify({ id: sharedTurnId, seq: 1, question: 'Owner chat question once', createdAt: '2026-12-05T06:00:00.000Z' })]);
 
   // 5. Memories: one published valid, one proposed, one stale, one superseded
-  const insertMemory = (status: string, extra: Record<string, unknown> = {}) => {
+  const insertMemory = async (status: string, extra: Record<string, unknown> = {}) => {
     const id = randomUUID();
-    insertMemoryRow(store.db, id, '2026-12-05T07:00:00.000Z', { id, title: `Mem ${status}`, statement: `Statement ${status}`, status, ...extra } as any);
+    await insertMemoryRow(store.db, id, '2026-12-05T07:00:00.000Z', { id, title: `Mem ${status}`, statement: `Statement ${status}`, status, ...extra } as any);
   };
-  insertMemory('published');
-  insertMemory('proposed');
-  insertMemory('stale');
-  insertMemory('published', { supersededBy: randomUUID() });
+  await insertMemory('published');
+  await insertMemory('proposed');
+  await insertMemory('stale');
+  await insertMemory('published', { supersededBy: randomUUID() });
 
   const allOn = { notes: true, chat: true, calendar: true, recordings: true, captures: true, memories: true };
   const ctxAll = await plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', allOn);
@@ -529,11 +518,7 @@ test('createQueryAgentClimateRunner disables host tools and validates bare JSON 
 
 test('climate-map keeps blank weather on note-only update and preserves true evidenceCount above 40', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-count-'));
-  const store = new EvidenceStore(directory);
-  t.after(() => {
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
-  });
+  const store = await openTestStore(directory);
 
   const plugin = createClimateMapPlugin({
     store,
@@ -541,7 +526,7 @@ test('climate-map keeps blank weather on note-only update and preserves true evi
     isModelConfigured: () => false,
   });
   await plugin.build.enable();
-  t.after(() => plugin.close());
+  t.after(async () => { await plugin.close(); await store.close(); rmSync(directory, { recursive: true, force: true }); });
 
   for (let i = 0; i < 45; i++) {
     const id = randomUUID();
