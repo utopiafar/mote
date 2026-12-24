@@ -85,7 +85,8 @@ test('Memory waiting for its existing semantic preparation keeps frozen batches 
  // revocation of a waiting parent once the scheduler has projected it.
  await t.waitFor(async()=>{
   const step=await node.executor.get(batchId);
-  return step?.state==='waiting'&&step.error==='semantic_processing_pending';
+  assert.equal(step?.state,'waiting');
+  assert.equal(step.error,'semantic_processing_pending');
  },{timeout:10000});
  // Force a real retry after the job state has been written and before
  // its steps are withdrawn. Sequences survive the aborted transaction.

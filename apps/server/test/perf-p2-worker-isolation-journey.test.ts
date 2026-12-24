@@ -485,8 +485,8 @@ test('an in-flight background dependency scan cannot take over the indexing requ
   await held.promise;
   const scan=diagnostics.run(itemId(11),()=>blockedDependents(store.db));
   try{
-    await t.waitFor(async()=>!!await store.db.get(`SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-      AND state='active' AND wait_event_type='Lock' AND query LIKE '%depends_on%'`));
+    await t.waitFor(async()=>assert.ok(await store.db.get(`SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+      AND state='active' AND wait_event_type='Lock' AND query LIKE '%depends_on%'`)));
     const indexing=indexer.tick();
     release.resolve();
     await Promise.all([lock,scan,indexing]);
