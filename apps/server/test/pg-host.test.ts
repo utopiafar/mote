@@ -169,6 +169,18 @@ test('host operation readers retain shared steps across parent cursors and repor
     cursor=page.nextCursor??undefined;
   }while(cursor!==undefined&&ids.length<4);
   assert.deepEqual(ids.sort(),['file:another','file:same','workflow:parent']);
+  const {ActivityProjection}=await import('../src/activity.js');
+  const activity=new ActivityProjection(store,execution.trusted().operations);
+  const active=await activity.page({state:'attention',limit:1});
+  assert.equal(active.items.length,1);
+  assert.ok(active.counts);
+  assert.equal(active.counts.attention,2);
+  assert.equal(active.nextCursor,1);
+  const next=await activity.page({state:'attention',limit:1,cursor:1});
+  assert.notEqual(next.items[0].id,active.items[0].id);
+  assert.equal((await activity.detail('file:same')).state,'needs_input');
+  assert.equal((await activity.traceSubjectItem('generated')).stages.length,5);
+  activity.close();
   const scope=await operations.page({kind:'file',group:'attention'});
   assert.equal(scope.items.length,1);
   assert.equal(scope.items[0]?.waitingReason,'processor_response_unknown');

@@ -155,6 +155,20 @@ test('pipeline deduplicates concurrent submissions and settles a generated batch
     assert.equal((await pipeline.get(settled.id)).batches[0].memoryIds[0],settled.batches[0].memoryIds[0]);
     assert.equal((await pipeline.page()).items.length,1);
     assert.equal((await pipeline.state(settled.id)).status,'completed');
+    const {ActivityProjection}=await import('../src/activity.js');
+    const {Operations}=await import('../src/operations.js');
+    const activity=new ActivityProjection(store,new Operations(store));
+    const page=await activity.page({kind:'memory',state:'completed'});
+    assert.equal(page.items.length,1);
+    const card=page.items[0];
+    assert.equal(card.state,'completed');
+    assert.equal(card.evidence.count,1);
+    assert.equal(card.artifacts[0].count,1);
+    const detail=await activity.detail(card.id);
+    assert.equal(detail.branches.length,1);
+    assert.deepEqual((await activity.memoryResults(card.id,undefined,10)).ids,settled.batches[0].memoryIds);
+    assert.equal((await activity.page({sourceId:'generated-no-source'})).items.length,0);
+    activity.close();
     assert.equal(calls,1);
   }finally{await pipeline.close();}
 });
