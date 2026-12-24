@@ -1,6 +1,7 @@
 import {rejectCheckpoint} from './fixtures/plugin-storage.js';
 import {setAgentView} from './fixtures/agent-view.js';
 import test from 'node:test';
+import type {LightMyRequestResponse} from 'fastify';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
@@ -550,7 +551,7 @@ for(const mode of ['new_only','aba'] as const)for(const outcome of ['success','e
  const transport=fakeNotion(),delegate=transport.fetch;let armed=false,enter!:()=>void,release!:()=>void;
  const entered=new Promise<void>(resolve=>enter=resolve),gate=new Promise<void>(resolve=>release=resolve);
  transport.fetch=async(input,init)=>{const url=typeof input==='string'?input:input instanceof URL?input.toString():input.url;if(armed&&new URL(url).pathname==='/v1/blocks/page-1/children'){armed=false;enter();await gate;if(outcome==='error')return new Response(JSON.stringify({error:'generated delayed read failure'}),{status:500,headers:notionHeaders});}return delegate(input,init);};
- let running:ReturnType<Awaited<ReturnType<typeof buildApp>>['app']['inject']>|undefined;
+ let running:Promise<LightMyRequestResponse>|undefined;
  try{
   const f=await installedNotion(t,transport);await f.select([{id:'page-1',type:'page'}]);const source=(await f.node.sources.listSources())[0]!,version=source.syncScopeVersion??0;
   armed=true;running=f.node.app.inject({method:'POST',url:'/api/connectors/notion/sync',headers,payload:{}});await entered;const checkpoint=await f.scan();
@@ -569,7 +570,7 @@ test('an owner mode ABA fences Notion upserts queued behind an earlier source wr
  const gate=new Promise<void>(resolve=>release=resolve),preparing=new Promise<void>(resolve=>entered=resolve),waiting=new Promise<void>(resolve=>queued=resolve),prepare=f.node.store.prepare.bind(f.node.store),upsert=f.node.sources.upsert.bind(f.node.sources);
  t.mock.method(f.node.store,'prepare',async(raw:unknown)=>{if(hold){hold=false;entered();await gate;}return prepare(raw);});
  const blocker=upsert(source.id,item,async ()=>{await f.node.sources.assertSyncScope(source.id,version);}).then(()=>{throw Error('Old queued source write should be rejected');},error=>assert.equal(error.statusCode,409));
- let running:ReturnType<typeof f.node.app.inject>|undefined;
+ let running:Promise<LightMyRequestResponse>|undefined;
  try{
   await preparing;f.transport.setPageEdited('2026-11-04T00:00:00.000Z');f.transport.setPageText('Generated late replacement that must stay unarchived');
   t.mock.method(f.node.sources,'upsert',(...args:Parameters<typeof upsert>)=>{queued();return upsert(...args);});
@@ -584,7 +585,7 @@ for(const outcome of ['success','error'] as const)test(`owner ABA fences a resum
  const transport=fakeNotion(),delegate=transport.fetch;let armed=false,enter!:()=>void,release!:()=>void;const entered=new Promise<void>(resolve=>enter=resolve),gate=new Promise<void>(resolve=>release=resolve);
  transport.setBlocks(Array.from({length:250},(_,index)=>paragraph('Generated scoped continuation '+index)));
  transport.fetch=async(input,init)=>{const url=new URL(typeof input==='string'?input:input instanceof URL?input.toString():input.url);if(armed&&url.pathname==='/v1/blocks/page-1/children'&&url.searchParams.has('start_cursor')){armed=false;enter();await gate;if(outcome==='error')return new Response(JSON.stringify({error:'generated late body failure'}),{status:500,headers:notionHeaders});}return delegate(input,init);};
- let running:ReturnType<Awaited<ReturnType<typeof buildApp>>['app']['inject']>|undefined;
+ let running:Promise<LightMyRequestResponse>|undefined;
  try{const f=await installedNotion(t,transport);await f.select([{id:'page-1',type:'page'}]);const source=(await f.node.sources.listSources())[0]!;await f.request('/api/connectors/notion/sync',{});const prefix=(await f.node.sources.getItem(source.id,'page-1'))!,checkpoint=await f.scan();armed=true;running=f.node.app.inject({method:'POST',url:'/api/connectors/notion/sync',headers,payload:{}});await entered;
   for(const initialSync of ['new_only','all']){const response=await f.node.app.inject({method:'PATCH',url:'/api/sources/'+source.id,headers,payload:{initialSync}});assert.equal(response.statusCode,200,response.body);assert.equal(response.json().status.coverage,undefined);}
   release();const response=await running;assert.equal(response.statusCode,409,response.body);assert.deepEqual(await f.scan(),checkpoint);assert.equal((await f.node.sources.getSource(source.id)).status?.coverage,undefined);assert.equal((await f.node.sources.getItem(source.id,'page-1'))!.captureId,prefix.captureId);assert.equal((await f.node.sources.history(source.id,'page-1')).length,1);assert.ok(!prefix.text.includes('Generated scoped continuation 249'));
