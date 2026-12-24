@@ -58,11 +58,24 @@ excluded quote disappears from the badge even when a peer changes privacy
 after the cache is warm. Owner archive visibility and model authorization
 are checked independently.
 
-[Material publication](pg-materials.test.ts) checks the projection lock
-order against a second writer. A revised 257-segment transcript must keep
+[Material publication](pg-materials.test.ts) checks the lock order against
+a second writer. A replacement reserves its change sequence before
+invalidating follow-up projections. The previous anchor stays current
+until the replacement commits. A revised 257-segment transcript must keep
 every unchanged evidence ID and chunk link. An invalid final link must
 roll back earlier pages. Image locators and capture membership come from
 one statement snapshot and a deleted membership revokes the next read.
+
+[Batch admission](batch-processing.test.ts) freezes 14,200 anchors plus
+their original. Body and permission reads require the same Material,
+revision, block name and anchor. A stale binding with the correct block
+name must yield neither a body nor a disclosure grant.
+
+[Agent deadlines](agent-deadline.test.ts) verify the caller's cancellation
+reason before waiting for the generated provider's terminal event and
+the durable usage receipt. [CLI restart](plugin-official-qoder-cli.test.ts)
+uses a generated executable and counts Cordis boots. Restoring the active
+selection must preserve the runtime already mounted during early startup.
 
 [Organizer commits](material-organizers.test.ts) exercise a transcript
 change between the engine grant check and publication. The old generation
