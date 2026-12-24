@@ -1,36 +1,43 @@
-import {retireAnchors} from './evidence-dependencies.js';
-import {retainConversationRoots} from './conversation-retention.js';
-import {invalidateEvidenceHistory,insightRecord,readInsights} from './evidence-history.js';
-import {StorageLedger,type StorageMeters} from './storage-ledger.js';
-import {vaultStorageMeters} from './vault-storage-meters.js';
+import { createHash } from 'node:crypto';
 import {readdir,stat} from 'node:fs/promises';
-import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope,type ReleasedMemoryOriginal} from './memory-original-retention.js';
-import {moteText} from './i18n.js';
-import {mediaActivity,type MediaActivityRange} from './media-activity.js';
+import { join } from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
+import {isHistoricalContentBackfill} from '@mote/shared';
+import {systemEventText,sourceContentTime,resolveCaptureEventTime,resolveFileRule,evidenceDependenciesSchema,capturePolicySchema,defaultCapturePolicy,resolveScreenImageProcessing,type FilePolicy} from '@mote/shared';
+import { captureSchema, captureOcrState, type CapturePreview, type OcrState, type CaptureInput, type CaptureRecord, type Heartbeat, type DeviceRecord, type Activity } from '@mote/shared';
+import {isStateExtension,samples as stateSamples} from '@mote/shared/state-series';
+import {z} from 'zod';
+import {inspectImageHeader} from './asset-work.js';
+import {AssetStore,SMALL_BLOB_FAST_PATH_BYTES} from './assets.js';
+import {captureLibraryVersion} from './capture-library-version.js';
+import {CAPTURE_BATCH_MAX_BYTES} from './capture-limits.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
+import {compressRawUiTree,hydrateRawUiTree,writeRawUiTree,type CompressedTree} from './cold-payloads.js';
+import {retainConversationRoots} from './conversation-retention.js';
+import {DeletionService} from './deletion-service.js';
+import {yieldTurn} from './event-loop-yield.js';
+import {EvidenceArchive,observationKey} from './evidence-archive.js';
+import {retireAnchors} from './evidence-dependencies.js';
+import {invalidateEvidenceHistory,insightRecord,readInsights} from './evidence-history.js';
+import {captureRangeSql,historicalCaptureSql,visibleCaptureSql} from './file-access.js';
+import {moteText} from './i18n.js';
+import {InvalidationCoordinator} from './invalidation-coordinator.js';
+import {LEXICAL_SCORE_TEXT_LIMIT,literalTerms,broadenedTerms,rankDocuments} from './lexical-bm25.js';
+import {mediaActivity,type MediaActivityRange} from './media-activity.js';
+import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
+import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope,type ReleasedMemoryOriginal} from './memory-original-retention.js';
+import {MobileLayoutQueue} from './mobile-layout-parsers/queue.js';
 import {PgDatabase,type PgTransaction} from './pg-database.js';
+import {dirtyObservationGroups,lockEvidence,PgParams,removeArtifacts,substringPattern,writeChanges} from './pg-evidence.js';
 import {openManagedPostgres,type ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.js';
 import {installPgEpoch8Schema} from './pg-schema.js';
-import {dirtyObservationGroups,lockEvidence,PgParams,removeArtifacts,substringPattern,writeChanges} from './pg-evidence.js';
-import {captureRangeSql,historicalCaptureSql,visibleCaptureSql} from './file-access.js';
-import {isHistoricalContentBackfill} from '@mote/shared';
-import {privateDirectory} from './private-storage.js';
-import {isDeepStrictEqual} from 'node:util';
-import {StoreError} from './store-error.js';
-import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
-import {compressRawUiTree,hydrateRawUiTree,writeRawUiTree,type CompressedTree} from './cold-payloads.js';
-import {captureLibraryVersion} from './capture-library-version.js';
 import {centralOcrState} from './plugins/central-ocr-state.js';
-import {CAPTURE_BATCH_MAX_BYTES} from './capture-limits.js';
-import {yieldTurn} from './event-loop-yield.js';
-import {AssetStore,SMALL_BLOB_FAST_PATH_BYTES} from './assets.js';
-import {inspectImageHeader} from './asset-work.js';
-import {EvidenceArchive,observationKey} from './evidence-archive.js';
-import {isStateExtension,samples as stateSamples} from '@mote/shared/state-series';
-import {LEXICAL_SCORE_TEXT_LIMIT,literalTerms,broadenedTerms,rankDocuments,type LexicalDocument,type RankedDocument} from './lexical-bm25.js';
-import {systemEventText,sourceContentTime,resolveCaptureEventTime,resolveFileRule,evidenceDependenciesSchema,capturePolicySchema,defaultCapturePolicy,resolveScreenImageProcessing,type FilePolicy} from '@mote/shared';
-import {DeletionService} from './deletion-service.js';
-import {MobileLayoutQueue} from './mobile-layout-parsers/queue.js';
+import {privateDirectory} from './private-storage.js';
+import {bumpProjectionRevision} from './projection-revisions.js';
+import {StorageLedger,type StorageMeters} from './storage-ledger.js';
+import {StoreError} from './store-error.js';
+import {vaultStorageMeters} from './vault-storage-meters.js';
+
 /** Exact provider-field projection. Original transport JSON stays immutable;
  * all textual readers share this surface and its stable quotation offsets.
  * Notification contents remain untrusted third-party evidence. */
@@ -62,12 +69,6 @@ export function hasHighSignalVectorText(text:string){
   if(!body||SYSTEM_DESKTOP_NOISE.test(body))return false;
   return SUBSTANTIVE_TEXT.test(body);
 }
-import { createHash } from 'node:crypto';
-import { join } from 'node:path';
-import {z} from 'zod';
-import { sourceConnectionSchema, sourceItemSchema, captureSchema, captureOcrState, type CapturePreview, type OcrState, type CaptureInput, type CaptureRecord, type Heartbeat, type DeviceRecord, type Activity } from '@mote/shared';
-import {InvalidationCoordinator} from './invalidation-coordinator.js';
-import {ASSISTANT_REVISION,CONNECTIONS_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 export {StoreError};
 // Activity-only observations can carry timing, app identity and telemetry.
 // The shared capture schema separately validates media and notification fields.
@@ -372,7 +373,10 @@ export class EvidenceStore {
   async ingestBatch(raw:unknown[],transaction?:(result:Ack,index:number)=>unknown,before?:()=>unknown){
     this.checkBatch(raw);
     const prepared:Prepared[]=[];
-    for(let i=0;i<raw.length;i+=4)prepared.push(...await Promise.all(raw.slice(i,i+4).map(item=>this.prepare(item))));
+    for(let i=0;i<raw.length;i+=4){
+      prepared.push(...await Promise.all(raw.slice(i,i+4).map(item=>this.prepare(item))));
+      if(i+4<raw.length)await yieldTurn();
+    }
     this.checkBatch(prepared.map(p=>p.input));
     const results:Ack[]=[];
     for(let offset=0;offset<raw.length;offset+=25){
@@ -581,7 +585,6 @@ export class EvidenceStore {
     await writeChanges(tx,[id],'supersede');
     await writeChanges(tx,[id],'upsert');
     await bumpProjectionRevision(this.db,'library','ideas-content');
-
   }
   async invalidateConversationAnswers(ids?:string[],deleted:boolean|'retired'=false,retained?:Readonly<Record<string,string>>){
     await this.db.transaction(async()=>{

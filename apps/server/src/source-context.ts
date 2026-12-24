@@ -4,8 +4,6 @@ import {
   sourceContextDeclarationSchema,
   sourceContextUpdateSchema,
   type SourceContextDeclaration,
-  type SourceContextEntry,
-  type SourceContextSnapshot,
 } from '@mote/shared';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {ContextAnnotationStore,sourceAnnotationFingerprint} from './context-annotations.js';

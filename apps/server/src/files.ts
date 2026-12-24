@@ -28,7 +28,6 @@ import {IngestPipeline} from './ingest-pipeline.js';
 type UploadPart={part:number;hash:string;bytes:number};
 type Version={capture_id:string;source_id:string;external_id:string;revision:string;manifest:string;object_hash:string|null};
 type Chunk={id:string;capture_id:string;artifact_id:string;start_ms:number|null;end_ms:number|null;text:string;metadata?:string};
-const timestamp=()=>new Date().toISOString();
 const fileListSignature=(args:Range&{query?:string;mimePrefix?:string})=>sha256(JSON.stringify(['sourceId','sourceIds','deviceId','after','before','appId','source','collection','projectKey','repositoryKey','provider','sessionId','query','mimePrefix'].map(key=>args[key as keyof typeof args]??null)));
 
 

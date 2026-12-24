@@ -71,7 +71,7 @@ test('private PostgreSQL 18 survives long Unicode paths, adoption, stale PID rec
   }
   const db = new PgDatabase(runtime.poolConfig);
   try {
-    assert.ok((await db.get("SELECT cardinality(show_trgm('中文测试')) AS n"))!.n > 0);
+    assert.ok((await db.get<{n:number}>("SELECT cardinality(show_trgm('中文测试')) AS n"))!.n > 0);
     const settings = await db.get(`SELECT current_setting('server_version_num')::int / 10000 AS major,
       current_setting('listen_addresses') AS addresses, inet_server_addr() AS tcp,
       current_setting('unix_socket_directories') AS socket, current_setting('shared_buffers') AS buffers,

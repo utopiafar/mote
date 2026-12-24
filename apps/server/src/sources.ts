@@ -5,14 +5,13 @@ import type {SourcePipelineRuntime} from './source-pipelines.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {CONNECTIONS_REVISION,IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
-import {ownerRelationSchema,sourceOwnerAccountSchema,type OwnerRelation,type SourceOwnerAccount,sourceCapabilities,sourceConnectionSchema,sourceStatusSchema,sourceItemSchema,type SourceConnection,type SourceItem,type SourceItemRecord,type CaptureRecord} from '@mote/shared';
+import {sourceOwnerAccountSchema,type OwnerRelation,type SourceOwnerAccount,sourceCapabilities,sourceConnectionSchema,sourceStatusSchema,sourceItemSchema,type SourceConnection,type SourceItem,type SourceItemRecord,type CaptureRecord} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import type {MemoryInputAuthorization} from './memory-input-authorization.js';
 import {SourceContextStore} from './source-context.js';
 import {SOURCE_REGISTERED_SQL,sourceHeadId,sourceVersionId} from './unified-storage.js';
 
 const uuid=(text:string)=>{const h=createHash('sha256').update(text).digest('hex');return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;};
-type Head={capture_id:string;observed_at:string;deleted:number};
 type Version={capture_id:string;hash:string};
 export type SourceRegistration=z.infer<typeof sourceConnectionSchema>;
 export class SourceStore {

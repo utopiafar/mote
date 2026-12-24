@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
-import {createTestPgDatabase} from './helpers/pg-test-harness.js';
-import {bumpProjectionRevision, projectionRevisionSource, readProjectionRevision} from '../src/projection-revisions.js';
+import {readDailyEvidenceStats} from '../src/daily-evidence-stats.js';
 import {InvalidationCoordinator} from '../src/invalidation-coordinator.js';
+import {memoryEventWatermark} from '../src/memory-lifecycle-events.js';
+import {insertMemoryRow,updateMemoryRowJson} from '../src/memory-storage-schema.js';
+import {currentOperationChangeCursor,readOperationChanges,linkOperationParent,linkOperation,readOperationProgress,
+  hasOperationParent,removeOperationMembership} from '../src/operation-projection.js';
+import {bumpProjectionRevision, projectionRevisionSource, readProjectionRevision} from '../src/projection-revisions.js';
+import {createTestPgDatabase} from './helpers/pg-test-harness.js';
 
 test('projection changes are visible locally but only published after the outer commit', async t => {
   const {db, close} = await createTestPgDatabase({max: 1});
@@ -35,11 +41,6 @@ test('projection changes are visible locally but only published after the outer 
   assert.equal(seen.filter(event => event === 'delete').length, 5);
 });
 
-import {insertMemoryRow,updateMemoryRowJson} from '../src/memory-storage-schema.js';
-import {memoryEventWatermark} from '../src/memory-lifecycle-events.js';
-import {readDailyEvidenceStats} from '../src/daily-evidence-stats.js';
-import {randomUUID} from 'node:crypto';
-
 test('memory mutations publish exactly committed events and derive daily counts without bucket writes',async t=>{
   const {db,close}=await createTestPgDatabase({max:1});
   t.after(close);
@@ -65,9 +66,6 @@ test('memory mutations publish exactly committed events and derive daily counts 
   assert.equal(await readProjectionRevision(db,'memory-results'),2);
   assert.equal((await db.get('SELECT count(*) n FROM daily_evidence_stats'))?.n,0);
 });
-
-import {currentOperationChangeCursor,readOperationChanges,linkOperationParent,linkOperation,readOperationProgress,
-  hasOperationParent,removeOperationMembership} from '../src/operation-projection.js';
 
 test('operation membership is transactional and its journal orders only committed parent and step changes',async t=>{
   const {db,close}=await createTestPgDatabase({max:2});

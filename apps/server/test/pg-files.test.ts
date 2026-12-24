@@ -1,10 +1,19 @@
-import {retrieveMatches} from '../src/pg-retrieval.js';
-import test from 'node:test';
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
+import test from 'node:test';
+import {transcriptSchema} from '@mote/shared';
+import {ArchivedFileStore} from '../src/archived-files.js';
+import {storedCaptureLibraryVersion} from '../src/capture-library-version.js';
 import {EvidenceStore,sha256} from '../src/evidence-store.js';
-import {SourceStore} from '../src/sources.js';
+import {FileAttachments,fileAttachmentParent,fileAttachmentChildren} from '../src/file-attachments.js';
+import {writeFileTranscriptChunks} from '../src/file-transcript-chunks.js';
 import {FileStore} from '../src/files.js';
+import {retrieveMatches} from '../src/pg-retrieval.js';
+import {browseSourceCatalog} from '../src/source-catalog.js';
+import {SourceStore} from '../src/sources.js';
+import {storageBreakdown,storageSummary} from '../src/storage-reads.js';
+import {scanVectors} from '../src/vector-work.js';
 
 async function setup(t:import('node:test').TestContext){
   const dir=mkdtempSync('/tmp/mote-pg-files-');
@@ -31,10 +40,6 @@ test('source revisions protect receipts, context version and authorization under
   assert.equal((await store.evidence([current.id])).length,0);
   await assert.rejects(sources.upsert('generated',item),{statusCode:409});
 });
-
-import {scanVectors} from '../src/vector-work.js';
-import {writeFileTranscriptChunks} from '../src/file-transcript-chunks.js';
-import {transcriptSchema} from '@mote/shared';
 
 test('file parts survive restart, scope changes fence commit, chunks use model-scoped vectors',async t=>{
   const {store,sources,files}=await setup(t),bytes=Buffer.from('generated recording');
@@ -118,10 +123,6 @@ test('provider file, chunks, processing receipt and speaker sample publish under
   await assert.rejects(files.asset(ack.id,artifact,name),{statusCode:404});
 });
 
-import {ArchivedFileStore} from '../src/archived-files.js';
-import {storageBreakdown,storageSummary} from '../src/storage-reads.js';
-import {randomUUID} from 'node:crypto';
-
 test('archived attachments deduplicate, export verified bytes and honor live capture links during GC',async t=>{
   const {store}=await setup(t),archive=new ArchivedFileStore(store);
   const input={name:'test.txt',mimeType:'text/plain',bytes:Buffer.from('Generated text')};
@@ -146,9 +147,6 @@ test('archived attachments deduplicate, export verified bytes and honor live cap
   await archive.restorePortable(archive.preparePortable(data));
   assert.deepEqual(await archive.read(a.id),input.bytes);
 });
-
-import {FileAttachments,fileAttachmentParent,fileAttachmentChildren} from '../src/file-attachments.js';
-import {storedCaptureLibraryVersion} from '../src/capture-library-version.js';
 
 test('attachment grant and identity end when their parent is forgotten',async t=>{
   const {store,files,sources}=await setup(t);
@@ -196,8 +194,6 @@ test('archive revalidates all parent origins when a source is paused, restored a
   assert.deepEqual(await store.evidence([id]),[]);
   assert.deepEqual((await store.archive.page()).items,[]);
 });
-
-import {browseSourceCatalog} from '../src/source-catalog.js';
 
 test('catalog seeks over authorized current heads and discards pages raced by a pause',async t=>{
   const {sources,store}=await setup(t);

@@ -1,11 +1,22 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
+import test from 'node:test';
 import {captureSchema} from '@mote/shared';
-import {EvidenceStore} from '../src/evidence-store.js';
+import Fastify from 'fastify';
+import {CaptureTimeline} from '../src/capture-timeline.js';
+import {ContextAnnotationStore,registerContextAnnotationRoutes} from '../src/context-annotations.js';
 import {readDailyEvidenceStats} from '../src/daily-evidence-stats.js';
+import {evidenceDependents,invalidateRetiredFileEvidence} from '../src/evidence-dependencies.js';
+import {EvidenceStore} from '../src/evidence-store.js';
+import {FactStreamReader} from '../src/fact-stream.js';
+import {IngestPipeline} from '../src/ingest-pipeline.js';
+import {retrieveMatches} from '../src/pg-retrieval.js';
+import {createMoteContextPort} from '../src/plugins/plugin-context-service.js';
+import {PluginStorageEngine} from '../src/plugins/plugin-storage.js';
+import {SpendingLedgerStore} from '../src/plugins/spending-ledger/store.js';
 import {readProjectionRevision} from '../src/projection-revisions.js';
+import {scanVectors,revalidateCandidates} from '../src/vector-work.js';
 
 const note=(ocrText='生成资料')=>captureSchema.parse({id:randomUUID(),deviceId:'generated',deviceName:'Generated',
   platform:'import',source:'note',capturedAt:'2026-09-20T20:00:00Z',durationMs:0,ocrText});
@@ -80,8 +91,6 @@ test('archive, stale vectors, delete rollback, revocation and tombstones',async 
   await assert.rejects(store.ingest(n),{statusCode:410});
 });
 
-import {scanVectors,revalidateCandidates} from '../src/vector-work.js';
-
 test('pgvector ranks only matching dimensions and models and rechecks a raced delete',async t=>{
   const {store}=await fixture(t);
   const records=[note(),note(),note(),note()];
@@ -144,9 +153,6 @@ test('hide and reclaim preserve only authorized memory scope until a later expli
     assert.equal(await store.db.get("SELECT id FROM memory_provider_evidence_revocations WHERE id=$1 AND json ? 'releasedOriginal'",[n.id]),undefined);
   }
 });
-
-import {ContextAnnotationStore,registerContextAnnotationRoutes} from '../src/context-annotations.js';
-import Fastify from 'fastify';
 
 test('concurrent annotation appends serialize and failed annotation refresh rolls the mutation back',async t=>{
   const {store}=await fixture(t);
@@ -240,8 +246,6 @@ test('reclaim keeps scoped dialogue but forget erases inherited answers, working
   assert.deepEqual((await db.get("SELECT json->'events' events FROM query_runs WHERE id=$1",[old.id]))?.events,[{count:1}]);
 });
 
-import {CaptureTimeline} from '../src/capture-timeline.js';
-
 test('timeline binds keyset cursors to authorized members, owner, civil day and unfiltered session boundaries',async t=>{
   const {store}=await fixture(t),timeline=new CaptureTimeline(store);
   const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z',timeZone:'Asia/Shanghai',limit:1};
@@ -268,8 +272,6 @@ test('timeline binds keyset cursors to authorized members, owner, civil day and 
   const screens=await timeline.page({...range,source:'screen',appId:'A',limit:10},'owner');
   assert.deepEqual(screens.items.map(i=>i.type==='group'&&i.imageCount),[1,1]);
 });
-
-import {retrieveMatches} from '../src/pg-retrieval.js';
 
 test('hybrid retrieval rechecks the complete page when deletion races lexical hydration',async t=>{
   const {store}=await fixture(t);
@@ -300,8 +302,6 @@ test('hybrid retrieval rechecks the complete page when deletion races lexical hy
   await store.indexed(b.id,[0,1],'model');
   assert.deepEqual(await read(),[]);
 });
-
-import {evidenceDependents,invalidateRetiredFileEvidence} from '../src/evidence-dependencies.js';
 
 test('retired chunks invalidate dependent anchors, questions and related memories without retiring current siblings',async t=>{
   const {store}=await fixture(t),db=store.db,n=note();
@@ -363,9 +363,6 @@ test('retention prunes expired captures, scoped history and deletion dependencie
   assert.deepEqual(await store.existingCaptureIds([a.id,b.id]),[b.id]);
 });
 
-import {FactStreamReader} from '../src/fact-stream.js';
-import {IngestPipeline} from '../src/ingest-pipeline.js';
-
 test('PG fact windows combine canonical and capture evidence, honor device grants and split duration across civil midnight',async t=>{
   const {store}=await fixture(t),n=note();
   await store.ingest(n);
@@ -380,7 +377,11 @@ test('PG fact windows combine canonical and capture evidence, honor device grant
   const day=()=>facts.queryDay({date:'2026-09-21',timeZone:'Asia/Shanghai',sources:['note']});
   assert.deepEqual(new Set((await facts.query({...range,sources:['note']})).map(r=>r.id)),new Set([n.id,canonical.id]));
   assert.equal((await day()).totalMatched,2);
-  const durations=()=>Array.fromAsync(facts.durationFactsByDay({from:'2026-09-20',to:'2026-09-21',timeZone:'Asia/Shanghai'}));
+  const durations=async()=>{
+    const rows=[];
+    for await(const row of facts.durationFactsByDay({from:'2026-09-20',to:'2026-09-21',timeZone:'Asia/Shanghai'}))rows.push(row);
+    return rows;
+  };
   assert.deepEqual((await durations()).map(d=>[d.date,d.durationMs]),[['2026-09-20',1000],['2026-09-21',1000]]);
   exclude.push('device:activity','generated-notes');
   assert.deepEqual(await durations(),[]);
@@ -390,12 +391,11 @@ test('PG fact windows combine canonical and capture evidence, honor device grant
   assert.equal((await day()).totalMatched,0);
 });
 
-import {createMoteContextPort} from '../src/plugins/plugin-context-service.js';
-
 test('Cordis context reads enforce source exclusions through versioned card and memory lineage',async t=>{
   const {store}=await fixture(t),db=store.db,n=note(),excluded:string[]=[];
   const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z'},getExcludedSourceIds=()=>excluded;
   const port=createMoteContextPort({db,facts:new FactStreamReader(store),getExcludedSourceIds});
+  assert.ok(port.readRevision);
   const before=await port.readRevision();
   await store.ingest(n);
   assert.notEqual(await port.readRevision(),before);
@@ -425,9 +425,6 @@ test('Cordis context reads enforce source exclusions through versioned card and 
   assert.equal('db' in port,false);
   assert.equal('facts' in port,false);
 });
-
-import {PluginStorageEngine} from '../src/plugins/plugin-storage.js';
-import {SpendingLedgerStore} from '../src/plugins/spending-ledger/store.js';
 
 test('isolated plugin KV batches roll back and spending facts use the authorized PostgreSQL context port',async t=>{
   const {store}=await fixture(t),db=store.db,engine=new PluginStorageEngine(db);

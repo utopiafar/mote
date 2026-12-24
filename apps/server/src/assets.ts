@@ -24,8 +24,6 @@ export class AssetStore {
  constructor(private store:{directory:string;db:PgDatabase}){
   const root=join(store.directory,'files');privateDirectory(root);this.directory=join(root,'objects');privateDirectory(this.directory);
  }
- /** Retained as no-op for caller compatibility (GC computes live references directly on sweep). */
- connect(){}
  private directories(){privateDirectory(this.store.directory);privateDirectory(join(this.store.directory,'files'));privateDirectory(this.directory);}
  async get(hash:string):Promise<Asset>{
   if(!/^[a-f0-9]{64}$/.test(hash))throw new StoreError('Invalid asset hash');

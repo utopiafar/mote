@@ -1,5 +1,4 @@
 import {z} from 'zod';
-import type {CaptureRecord} from '@mote/shared';
 import {scopeRecord} from './evidence-scope-record.js';
 import type {EvidenceStore} from './evidence-store.js';
 import type {Memory} from './memory-schema.js';
@@ -9,7 +8,7 @@ import {createHash} from 'node:crypto';
 /** A release receipt is host scope metadata, never an original or an extraction
  * grant. It lives in the existing evidence-revocation outbox and only names
  * existing cards. Normal hides also preserve unpublished cards. */
-export type ReleasedMemoryOriginal={version:1;releasedAt:string;restoredArchive?:true;memoryFingerprints:Record<string,string>;record:CaptureRecord;sourceKind:string;sourceRegistered:boolean;representation:'capture'|'material';phase:'pending'|'partial'|'complete';materialId?:string;file?:{sourceId:string;externalId:string};identity:{origins:string[];originKeys:string[];lineageKeys:string[];sourceIds:string[]}};
+export type ReleasedMemoryOriginal=z.infer<typeof releasedMemoryOriginalSchema>;
 export async function releasedMemoryOriginal(store:Pick<EvidenceStore,'db'>,id:string){
  const row=await store.db.get<{receipt:ReleasedMemoryOriginal}>(`SELECT json->'releasedOriginal' receipt
     FROM memory_provider_evidence_revocations WHERE id=$1 AND json ? 'releasedOriginal'`,[id]);
@@ -73,13 +72,23 @@ export async function prepareMemoryOriginalRelease(store:EvidenceStore,id:string
  if(p?.sourceId&&p.externalId&&await db.get(`SELECT FROM connector_sync_state WHERE kind='source_head' AND item_id=$1
    AND revision=$2 AND (NOT current OR content_text<>$3)`,[p.sourceId,p.externalId,raw!.id]))return;
  const manifest=formal?JSON.parse(String(formal.manifest)):undefined;
- const record=(raw?{...raw,id,...(proof?{capturedAt:proof.capturedAt}:{}),privacy:{excluded:raw.privacy.excluded,redacted:raw.privacy.redacted,mode:raw.privacy.mode,...(raw.privacy.collection?{collection:raw.privacy.collection}:{})}}:{
-  id,deviceId:String(formal!.device_id??formal!.source_id),source:'message',platform:'import',appId:'mote.material',capturedAt:proof?.capturedAt??formal!.created_at.toISOString(),receivedAt:proof?.receivedAt??formal!.created_at.toISOString(),durationMs:0,privacy:{excluded:false,redacted:false,mode:'none'},
-  provenance:{sourceId:String(formal!.source_id),externalId:String(formal!.external_id),revision:proof?.revision,document:{recordedAt:proof?.recordedAt,occurredAt:proof?.occurredAt,inferredAt:proof?.inferredAt,timeBasis:proof?.timeBasis,coding:manifest?.origin?.provider?manifest.origin:undefined}},
- }) as CaptureRecord;
- if(record.provenance&&'calendar' in record.provenance&&record.provenance.calendar==null){delete (record.provenance as {calendar?:unknown}).calendar;}
- if(record.provenance?.document?.coding){const value=record.provenance.document.coding;record.provenance.document.coding=Object.fromEntries(['provider','projectKey','repositoryKey','sessionId'].flatMap(key=>typeof value[key as keyof typeof value]==='string'?[[key,value[key as keyof typeof value]]]:[])) as typeof value;}
- if(record.metadata?.memoryCorrection){const value=record.metadata.memoryCorrection;record.metadata.memoryCorrection={memoryId:value.memoryId,domain:value.domain,scopeRefs:value.scopeRefs.map(({provider,projectKey,repositoryKey,sessionId})=>({provider,projectKey,repositoryKey,sessionId}))};}
+ const correction=raw?.metadata?.memoryCorrection;
+ const record=scopeSchema.parse(raw?{
+   ...raw,id,capturedAt:proof?.capturedAt??raw.capturedAt,
+   privacy:{excluded:raw.privacy.excluded,redacted:raw.privacy.redacted,mode:raw.privacy.mode,collection:raw.privacy.collection},
+   provenance:p&&{...p,document:{...p.document,coding:receiptCoding(p.document?.coding)}},
+   metadata:raw.metadata&&{media:raw.metadata.media,memoryCorrection:correction&&{
+     memoryId:correction.memoryId,domain:correction.domain,
+     scopeRefs:correction.scopeRefs.map(({provider,projectKey,repositoryKey,sessionId})=>({provider,projectKey,repositoryKey,sessionId})),
+   }},
+ }:{
+   id,deviceId:String(formal!.device_id??formal!.source_id),source:'message',platform:'import',appId:'mote.material',
+   capturedAt:proof?.capturedAt??formal!.created_at.toISOString(),receivedAt:proof?.receivedAt??formal!.created_at.toISOString(),
+   durationMs:0,privacy:{excluded:false,redacted:false,mode:'none'},
+   provenance:{sourceId:String(formal!.source_id),externalId:String(formal!.external_id),revision:proof?.revision,
+     document:{recordedAt:proof?.recordedAt,occurredAt:proof?.occurredAt,inferredAt:proof?.inferredAt,timeBasis:proof?.timeBasis,
+       coding:manifest?.origin?.provider?receiptCoding(manifest.origin):undefined}},
+ });
  const sourceId=record.provenance?.sourceId,source=sourceId?await db.get<{kind:string}>("SELECT kind FROM sources WHERE id=$1 AND config_json ? 'id'",[sourceId]):undefined;
  const sourceKind=source?String(source.kind):formal?formal.kind==='mote.screen-segment'?'screen':formal.kind==='mote.coding-session'?'coding-agent':'material':record.source==='screen'||record.source==='ui_page'?'screen':record.provenance?.document?.coding?'coding-agent':record.source;
  const file=await db.get<{source_id:string;external_id:string}>('SELECT source_id,external_id FROM files WHERE id=$1',[chunk?.capture_id??id]);
@@ -87,7 +96,7 @@ export async function prepareMemoryOriginalRelease(store:EvidenceStore,id:string
  if(formal&&!identity.sourceIds.includes(formal.source_id))identity.sourceIds.push(formal.source_id);
  await db.run(`UPDATE memory_deletions SET json=json||'{"originalTexts":[]}' WHERE id IN
   (SELECT owner_id FROM evidence_links WHERE owner_type='memory_deletion' AND target_type='item' AND target_id=$1)`,[id]);
- return releasedMemoryOriginalSchema.parse({version:1,releasedAt:new Date().toISOString(),memoryFingerprints:Object.fromEntries(cards.map(card=>[card.id,card.fingerprint])),record,sourceKind,sourceRegistered:Boolean(source),representation:formal?'material':'capture',phase:formal?(manifest.coverage?.state??'pending'):raw?.ocr?.status==='pending'?'pending':raw?.ocr?.status==='failed'?'partial':'complete',...(formal?{materialId:String(formal.material_id)}:{}),...(file?{file:{sourceId:String(file.source_id),externalId:String(file.external_id)}}:{}),identity}) as unknown as ReleasedMemoryOriginal;
+ return releasedMemoryOriginalSchema.parse({version:1,releasedAt:new Date().toISOString(),memoryFingerprints:Object.fromEntries(cards.map(card=>[card.id,card.fingerprint])),record,sourceKind,sourceRegistered:Boolean(source),representation:formal?'material':'capture',phase:formal?(manifest.coverage?.state??'pending'):raw?.ocr?.status==='pending'?'pending':raw?.ocr?.status==='failed'?'partial':'complete',...(formal?{materialId:String(formal.material_id)}:{}),...(file?{file:{sourceId:String(file.source_id),externalId:String(file.external_id)}}:{}),identity});
 }
 
 export async function memoryOriginalWasReleased(store:EvidenceStore,id:string,memory:Pick<Memory,'id'|'fingerprint'>){return (await releasedMemoryOriginal(store,id))?.memoryFingerprints[memory.id]===memory.fingerprint;}
@@ -125,6 +134,11 @@ export async function releasedOriginalIdsForScope(store:EvidenceStore,scope:{sou
 
 const nullableString=z.string().max(4096).nullish(),date=z.string().datetime({offset:true});
 const codingScope=z.object({provider:nullableString,projectKey:nullableString,repositoryKey:nullableString,sessionId:nullableString}).strict().nullish();
+function receiptCoding(value:unknown){
+ if(!value||typeof value!=='object')return;
+ const keys=new Set(['provider','projectKey','repositoryKey','sessionId']);
+ return codingScope.parse(Object.fromEntries(Object.entries(value).filter(([key,field])=>keys.has(key)&&typeof field==='string')));
+}
 const scopeSchema=z.object({
  id:z.string().uuid(),deviceId:z.string().max(200),capturedAt:date,receivedAt:date.optional(),deviceName:nullableString,platform:nullableString,durationMs:z.number().nonnegative(),source:z.string().max(100),appId:nullableString,appName:nullableString,
  privacy:z.object({excluded:z.boolean(),redacted:z.boolean(),mode:z.string().max(100),collection:z.enum(['content','activity']).optional()}).strict(),

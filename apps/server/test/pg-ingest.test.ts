@@ -1,7 +1,9 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createTestPgDatabase} from './helpers/pg-test-harness.js';
+import test from 'node:test';
+import {ContextReadService} from '../src/context-read-service.js';
+import {hydrateDerivedCaptureText} from '../src/ingest-adapters.js';
 import {IngestPipeline} from '../src/ingest-pipeline.js';
+import {createTestPgDatabase} from './helpers/pg-test-harness.js';
 
 const note = {modality:'document',sourceId:'src-notes',sourceKind:'notes',externalId:'n1',
   revision:'1',deviceId:'dev-1',platform:'macos',observedAt:'2026-10-10T10:00:00.000Z',
@@ -34,8 +36,6 @@ test('canonical ingest serializes replay and precedence, rejects stale output an
   assert.deepEqual(changes,changes.map((_,i)=>({seq:i+1})));
 });
 
-import {ContextReadService} from '../src/context-read-service.js';
-
 test('scoped substring retrieval handles short CJK, literal wildcards and revoked authorization',async t=>{
   const {db,close}=await createTestPgDatabase();
   t.after(close);
@@ -52,8 +52,6 @@ test('scoped substring retrieval handles short CJK, literal wildcards and revoke
   assert.equal(await reader.getById(id),undefined);
   assert.deepEqual(await reader.getOutputs(id),[]);
 });
-
-import {hydrateDerivedCaptureText} from '../src/ingest-adapters.js';
 
 test('replacement promotes the old dedup group, revokes stale facts and refuses outputs on excluded sources',async t=>{
   const {db,close}=await createTestPgDatabase();
