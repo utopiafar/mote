@@ -488,7 +488,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const original=await this.authoredMaterialOriginal(material);
         if(original)materialOriginals.add(original.id);
         const anchors=[...new Set(await asyncFlatMap(selections,async ({input})=>input?.evidenceIds??await this.materials!.evidenceIds(material.ref)))];
-        if(anchors.length){anchors.forEach(add);continue;}
+        if(anchors.length){for(const id of anchors)await add(id);continue;}
         for(const member of scoped.members){const id=evidenceRefId(member.ref,'capture');if(id)await add(id);}
       }
       cursor=page.nextCursor??undefined;
