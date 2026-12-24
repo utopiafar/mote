@@ -1,5 +1,5 @@
 import {canonicalIngestEnvelopeSchema} from '@mote/shared';
-import {withQueryAuthority} from './query-authority.js';
+import {assertQueryAuthority,withQueryAuthority} from './query-authority.js';
 import {lockEvidence} from './pg-evidence.js';
 import {AssistantMatters} from './assistant-matters.js';
 import {createProcessingPackageHost} from './plugins/service-plugin-loader.js';
@@ -417,7 +417,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const evidenceAgentReader=evidenceReader.agent({diagnostics,allowQueryImages:()=>perception.settings().allowQueryImages,
     exposurePolicy:queryExposure,
     materialWorkPage:createMaterialWorkPage(queryExposure),
-    assertSources:ids=>{if(readingForModel())return modelAuthorization.assertDisclosure(ids.map(sourceId=>({sourceId})));},
+    assertSources:async ids=>{
+      if(!readingForModel())return;
+      // Even an empty page must respect the declarations and original
+      // deliveries pinned by earlier calls in this query.
+      await assertQueryAuthority();
+      await modelAuthorization.assertDisclosure(ids.map(sourceId=>({sourceId})));
+    },
     assertEvidence:ids=>{if(readingForModel())return modelAuthorizationHost.assertEvidence(ids);},
     currentOperation:()=>modelContext.getStore()?.responseMode==='memory-extraction'?'memory':'query',
     currentContextTime:()=>modelContext.getStore()?.contextTime,

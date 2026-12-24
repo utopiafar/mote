@@ -10,11 +10,11 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {memorySchema} from '../src/memory-schema.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
 
-function seedMemory(node:Awaited<ReturnType<typeof buildApp>>,title:string,ids:string[]){
- const records=node.store.evidence(ids),id=randomUUID(),createdAt='2026-10-02T00:00:00Z';assert.equal(records.length,ids.length);
+async function seedMemory(node:Awaited<ReturnType<typeof buildApp>>,title:string,ids:string[]){
+ const records=await node.store.evidence(ids),id=randomUUID(),createdAt='2026-10-02T00:00:00Z';assert.equal(records.length,ids.length);
  const value=memorySchema.parse({version:1,id,domain:'personal',tier:'episode',kind:'episodic',title,statement:title+' generated statement',uncertainty:'Generated fixture',status:'published',createdAt,evidenceIds:ids,model:'generated',runId:randomUUID(),skillVersion:'generated@1',admission:{layer:'memory',reason:'Generated fixture',scope:'Generated fixture',attribution:'observed'},fingerprint:memoryEvidenceFingerprint(records[0]),evidence:records.map(record=>({id:record.id,deviceId:record.deviceId,sourceId:record.provenance?.sourceId,externalId:record.provenance?.externalId,revision:record.provenance?.revision,capturedAt:record.capturedAt,receivedAt:record.receivedAt,offset:0,length:record.ocrText.length,quote:record.ocrText,contentHash:memoryEvidenceFingerprint(record)})),scopeRefs:[]});
- node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id,createdAt,JSON.stringify(value));
- for(const evidenceId of ids)node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,evidenceId);
+ await node.store.db.run('INSERT INTO memories(id,created_at,json) VALUES($1,$2,$3)', [id,createdAt,JSON.stringify(value)]);
+ for(const evidenceId of ids)await node.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',$1,'item',$2,'evidence','{}',now())", [id,evidenceId]);
 }
 
 for(const restriction of ['device','time','withdrawal','source','source-device','source-time','source-withdrawal'] as const)test(`actual query tools restrict source metadata and originals by ${restriction}`,async t=>{
@@ -60,7 +60,12 @@ for(const restriction of ['device','time','withdrawal','source','source-device',
     const closed=await fetch(bridge.url+'/capability_execute',{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(sourceCall)});
     const denial=await closed.json() as {data?:unknown;toolError?:{code:string}};
     assert.equal(closed.status,400,JSON.stringify(denial));
-    assert.equal(denial.toolError?.code,'context_tool_failed');assert.equal(denial.data,undefined,'a run with a revoked source receipt cannot receive further metadata');
+    if(restriction==='withdrawal'){
+     // Deleting the original aborts this interactive query before bridge delivery.
+     assert.equal(input.signal?.aborted,true);
+     assert.deepEqual(denial,{error:'The tool session closed before delivery'});
+    }else assert.equal(denial.toolError?.code,'context_tool_failed');
+    assert.equal(denial.data,undefined,'a run with a revoked source receipt cannot receive further metadata');
     assert.doesNotMatch(JSON.stringify(denial),/GENERATED_VISIBLE_BODY|generated-visible-path|generated-visible-source/);
    }
    return {answer:'Generated bounded result',citations:[],trace:bridge.trace,runId:randomUUID(),evidenceDependencies:bridge.evidenceDependencies,sourceContextDependencies:bridge.sourceContextDependencies};
@@ -77,9 +82,9 @@ for(const restriction of ['device','time','withdrawal','source','source-device',
   const saved=await api('PUT',`/api/sources/${row.id}/items`,{externalId:'generated-item',revision:'1',observedAt:row.observedAt,title:row.title,text:row.text,kind:'file',layer:'snapshot',document:{path:row.path,contentRole:'other',timeBasis:'unknown'}});assert.equal(saved.statusCode,200,saved.body);ids.push(saved.json().id);
   if(sourceScoped)await node.store.ingest({id:randomUUID(),deviceId:row.deviceId,deviceName:row.title,platform:'import',capturedAt:row.observedAt,durationMs:1000,source:'activity',appId:row.id,appName:row.title,ocrText:'',privacy:{excluded:false,redacted:false,mode:'none',collection:'activity'}});
  }
- seedMemory(node,'GENERATED_HIDDEN_MEMORY',[ids[0]]);seedMemory(node,'GENERATED_VISIBLE_MEMORY',[ids[1]]);seedMemory(node,'GENERATED_MIXED_MEMORY',ids);
+ await seedMemory(node,'GENERATED_HIDDEN_MEMORY',[ids[0]]);await seedMemory(node,'GENERATED_VISIBLE_MEMORY',[ids[1]]);await seedMemory(node,'GENERATED_MIXED_MEMORY',ids);
  await node.materialOrganizer.tick();
- if(sourceScoped){node.store.archive.aggregate();assert.equal(node.store.activity().captures,2,'unselected device activity exists in the generated archive');}
+ if(sourceScoped){await node.store.archive.aggregate();assert.equal((await node.store.activity()).captures,2,'unselected device activity exists in the generated archive');}
  if(sourceScoped){
   const conversation=(await node.app.inject({url:'/api/conversations/main',headers})).json();
   const intersection=restriction==='source-device'||restriction==='source-time';
