@@ -363,6 +363,21 @@ export class EvidenceStore {
     return {id,duplicate:false,blobHash:hash,indexingStatus:status};
   }
 
+  async exportArchive(maxBytes:number){
+    const {exportArchive}=await import('./archive-transfer.js');
+    return exportArchive(this,maxBytes);
+  }
+  async importArchive(raw:unknown){
+    const {importArchive}=await import('./archive-transfer.js');
+    return importArchive(this,raw,async(tx,item)=>{
+      const releases:Array<()=>Promise<void>>=[];
+      try{
+        await this.installOriginal(item,releases);
+        return await this.insert(tx,item,false);
+      }finally{for(const release of releases)await release();}
+    });
+  }
+
   async ingest(raw:unknown,transaction?:(result:Ack)=>unknown){
     return (await this.ingestBatch([raw],transaction))[0]!;
   }

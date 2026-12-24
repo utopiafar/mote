@@ -30,7 +30,7 @@ export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):S
     app.post('/api/index/retry',async()=>{if(!indexer)throw new StoreError('Material index is unavailable',404);if(!indexer.configured)throw new StoreError('Embedding model is not configured',409);const result=await indexer.retry();diagnostics.record('queue.snapshot',{pending:result.queued});void indexer.tick();return result;});
     registerArchiveExport(app,store,files,archivedFiles,config.maxExportBytes);
     app.get('/api/export',async(_req,reply)=>{
-      const archive=store.exportArchive(config.maxExportBytes);
+      const archive=await store.exportArchive(config.maxExportBytes);
       return reply.header('Content-Disposition',`attachment; filename="mote-${new Date().toISOString().slice(0,10)}.json"`).send(archive);
     });
     app.post('/api/import',{bodyLimit:config.maxExportBytes,onRequest:archiveUploads.receiveLargeJson},async req=>archiveUploads.produce(req,async()=>{
