@@ -28,7 +28,7 @@ export async function listArchivedFilesForCapture(store:Store,captureId:string){
   const rows=await store.db.all<{file:ArchivedFile}>(`SELECT f.metadata_json AS file FROM items f
     JOIN file_control_state a ON a.content_text=f.id AND a.kind='capture_file'
     JOIN items i ON i.id=a.item_id WHERE f.kind='archived_file' AND f.asset_hash IS NOT NULL
-    AND i.id=$1 AND ${store.captureScope({},new PgParams()).where} ORDER BY f.id`,[captureId]);
+    AND i.id=$1 AND ${historicalCaptureSql(store.db)} ORDER BY f.id`,[captureId]);
   return rows.map(row=>row.file);
 }
 

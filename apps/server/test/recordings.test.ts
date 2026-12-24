@@ -39,72 +39,72 @@ async function fixture(t:import('node:test').TestContext,createProvider?:(direct
  const deps={backgroundWorker:false,connectorTesting:{recordings:[activeProvider]},agent:{configured:true,close:async()=>{},query:async(input:QueryInput)=>{
   const topic=fixtureTopicResult(input);if(topic)return topic;
   if(await planGeneratedMemory(input))return {answer:'Generated packages submitted.',citations:[],trace:[],runId:randomUUID()};
-  models.push(input);if(input.traceContext?.phase===state.modelFailurePhase){state.modelEntered?.();if(state.modelHeld)await state.modelHeld;if(state.modelFailures>0){state.modelFailures--;throw new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:0});}}const evidence=node.memories.readEvidence(input.evidenceIds!)[0],id=evidence.id;
+  models.push(input);if(input.traceContext?.phase===state.modelFailurePhase){state.modelEntered?.();if(state.modelHeld)await state.modelHeld;if(state.modelFailures>0){state.modelFailures--;throw new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:0});}}const evidence=(await node.memories.readEvidence(input.evidenceIds!))[0],id=evidence.id;
   return {answer:generatedMemoryOutput(input,[{domain:'personal',title:'Generated pride',statement:`Felt proud of a generated prototype [${id}]`,uncertainty:'Generated evidence only; speaker label unverified.',admission:{layer:'memory',reason:'Generated personal experience',scope:'Generated diary',attribution:'user'},evidenceIds:[id],evidence:[{id,quote:evidence.ocrText.trim()}]}]),citations:[{id,capturedAt:evidence.capturedAt,appName:evidence.appName,excerpt:''}],trace:[],runId:randomUUID()};
  }}};
  node=await buildApp(config,deps);await node.app.ready();await authorizeFixtureModels(node);
  const request=async(method:'GET'|'POST'|'PUT'|'DELETE',suffix='',payload?:unknown)=>{const res=await node.app.inject({method,url:'/api/connectors/'+activeProvider.id+'-recordings'+suffix,headers:{authorization:'Bearer '+config.privateCredential!.token},...(payload?{payload}:{})});assert.equal(res.statusCode,200,res.body);return res.json();};
- const flush=async()=>{for(let n=0;n<30;n++){const steps=node.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE ? AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all('recording.'+activeProvider.id+'.%',Date.now()) as {id:string}[];if(!steps.length)break;await node.executor.drain(steps.map(s=>s.id));}await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);};
+ const flush=async()=>{for(let n=0;n<30;n++){const steps=await node.store.db.all("SELECT id FROM jobs WHERE kind LIKE $1 AND state IN ('waiting','running') AND available_at<=$2 LIMIT 100", ['recording.'+activeProvider.id+'.%',Date.now()]) as {id:string}[];if(!steps.length)break;await node.executor.drain(steps.map(s=>s.id));}await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);};
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
- return {get node(){return node;},config,directory,state,calls,models,request,flush,async connect(){await request('POST','/connect');return request('PUT','/selection',selection);},async restart(){await node.app.close();node=await buildApp(config,deps);await node.app.ready();},async memory(){await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);await Promise.all(node.memoryPipeline.list().filter(j=>['queued','running'].includes(j.status)).map(j=>node.memoryPipeline.run(j.id)));}};
+ return {get node(){return node;},config,directory,state,calls,models,request,flush,async connect(){await request('POST','/connect');return request('PUT','/selection',selection);},async restart(){await node.app.close();node=await buildApp(config,deps);await node.app.ready();},async memory(){await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);await Promise.all((await node.memoryPipeline.list()).filter(j=>['queued','running'].includes(j.status)).map(j=>node.memoryPipeline.run(j.id)));}};
 }
 
 test('the recording source plugin binds the provider account, transcript revision and audio bytes exactly to its source and material',async t=>{
  const f=await fixture(t);await f.connect();await f.flush();
  const status=await f.request('GET'),sourceId='feishu-recordings-'+createHash('sha256').update(JSON.stringify('generated-owner')).digest('hex').slice(0,24);
  assert.equal(status.sourceId,sourceId);assert.equal(status.connected,true);
- const source=f.node.sources.getSource(sourceId);assert.equal(source.kind,'feishu.recordings');assert.equal(source.deviceId,sourceId);assert.equal(source.enabled,true);
- const head=f.node.sources.getItem(sourceId,'r1')!;assert.equal(head.document?.contentRole,'transcript');assert.equal(head.document?.recordedAt,'2026-09-20T00:00:00Z');assert.equal(head.layer,'original');
+ const source=await f.node.sources.getSource(sourceId);assert.equal(source.kind,'feishu.recordings');assert.equal(source.deviceId,sourceId);assert.equal(source.enabled,true);
+ const head=(await f.node.sources.getItem(sourceId,'r1'))!;assert.equal(head.document?.contentRole,'transcript');assert.equal(head.document?.recordedAt,'2026-09-20T00:00:00Z');assert.equal(head.layer,'original');
  assert.deepEqual(head.document?.originalMetadata,{
   createdAt:'2026-09-20T10:00:00Z',recordedAt:'2026-09-20T00:00:00Z',durationMs:5000,corpusTimeSource:'recordedAt',
  });
- const history=f.node.sources.history(sourceId,'r1');assert.equal(history.length,1);assert.equal(history[0].revision,head.revision);assert.match(head.revision,/^[a-f0-9]{64}$/);
- const material=f.node.materials.list({sourceId}).items[0];assert.ok(material);assert.equal(material.origin.sourceId,sourceId);assert.ok(f.node.materials.members(material.ref).items.some(member=>member.id===head.captureId&&member.ref==='capture:'+head.captureId));
- const archived=new ArchivedFileStore(f.node.store).listForCapture(head.captureId);assert.equal(archived.length,1);assert.deepEqual(new ArchivedFileStore(f.node.store).read(archived[0].id),wav);
- await f.memory();const memories=f.node.memoryPipeline.list().map(job=>f.node.memoryPipeline.get(job.id)).flatMap(job=>job.memoryIds);assert.ok(memories.length);
- for(const id of memories)for(const evidence of f.node.memories.get(id).evidence){assert.equal(evidence.sourceId,sourceId);assert.equal(evidence.externalId,material.id);assert.ok(evidence.revision);}
+ const history=await f.node.sources.history(sourceId,'r1');assert.equal(history.length,1);assert.equal(history[0].revision,head.revision);assert.match(head.revision,/^[a-f0-9]{64}$/);
+ const material=(await f.node.materials.list({sourceId})).items[0];assert.ok(material);assert.equal(material.origin.sourceId,sourceId);assert.ok((await f.node.materials.members(material.ref)).items.some(member=>member.id===head.captureId&&member.ref==='capture:'+head.captureId));
+ const archived=await new ArchivedFileStore(f.node.store).listForCapture(head.captureId);assert.equal(archived.length,1);assert.deepEqual(await new ArchivedFileStore(f.node.store).read(archived[0].id),wav);
+ await f.memory();const memories=(await Promise.all((await f.node.memoryPipeline.list()).map(async job=>await f.node.memoryPipeline.get(job.id)))).flatMap(job=>job.memoryIds);assert.ok(memories.length);
+ for(const id of memories)for(const evidence of (await f.node.memories.get(id)).evidence){assert.equal(evidence.sourceId,sourceId);assert.equal(evidence.externalId,material.id);assert.ok(evidence.revision);}
  f.state.createdAt='2026-09-20T11:00:00Z';
  await f.request('POST','/sync');await f.flush();
- const amended=f.node.sources.getItem(sourceId,'r1')!;
+ const amended=(await f.node.sources.getItem(sourceId,'r1'))!;
  assert.equal(amended.document?.recordedAt,head.document?.recordedAt);
  assert.equal(amended.document?.originalMetadata?.createdAt,'2026-09-20T11:00:00Z');
- assert.deepEqual([...f.node.files.bytes(amended.captureId)],[...f.node.files.bytes(head.captureId)]);
+ assert.deepEqual(await Array.fromAsync(f.node.files.bytesAsync(amended.captureId)),await Array.fromAsync(f.node.files.bytesAsync(head.captureId)));
  assert.equal(f.calls.filter(call=>call.phase==='media').length,1);
  await f.request('POST','/sync');await f.flush();
- assert.equal(f.node.sources.history(sourceId,'r1').length,2,'an identical replay preserves the metadata revision');
+ assert.equal((await f.node.sources.history(sourceId,'r1')).length,2,'an identical replay preserves the metadata revision');
 });
 
 test('stopping and re-enabling the recording instance preserves cursor and binding without duplicating polling or Memory strategies',async t=>{
  const f=await fixture(t);await f.request('POST','/connect');await f.request('PUT','/selection',{...selection,autoSync:true});await f.flush();
  const initial=await f.request('GET'),sourceId=initial.sourceId!;
  const bindingPath=join(f.directory,'connectors','feishu-recordings.json'),binding=await readFile(bindingPath,'utf8');
- const cursor=()=>f.node.store.db.prepare('SELECT * FROM recording_cursors WHERE source_id=?').get(sourceId);
+ const cursor=async ()=>await f.node.store.db.get("SELECT item_id,revision,content_text,metadata_json,current,created_at FROM connector_sync_state WHERE kind='recording_cursor' AND item_id=$1", [sourceId]);
  const strategies=()=>f.node.memoryStrategies.list().filter(recipe=>recipe.id===recordingMemoryRecipe.id);
  const discoveries=()=>f.calls.filter(call=>call.phase==='discover').length;
- const firstCursor=cursor();assert.ok(firstCursor);assert.equal(strategies().length,1);
+ const firstCursor=await cursor();assert.ok(firstCursor);assert.equal(strategies().length,1);
  f.node.featureServices.connectors.configureSyncInterval(1000);
  await f.node.featureServices.connectors.stop('feishu-recordings');
  assert.equal((await f.node.app.inject({method:'GET',url:'/api/connectors/feishu-recordings',headers:{authorization:'Bearer '+f.config.privateCredential!.token}})).statusCode,404);
- assert.equal(await readFile(bindingPath,'utf8'),binding);assert.deepEqual(cursor(),firstCursor);
+ assert.equal(await readFile(bindingPath,'utf8'),binding);assert.deepEqual(await cursor(),firstCursor);
  await f.node.featureServices.connectors.restart('feishu-recordings');
  const revived=await f.request('GET');assert.equal(revived.connected,true);assert.equal(revived.sourceId,sourceId);assert.deepEqual(revived.selection,initial.selection);
- assert.equal(await readFile(bindingPath,'utf8'),binding);assert.deepEqual(cursor(),firstCursor);assert.equal(strategies().length,1);
+ assert.equal(await readFile(bindingPath,'utf8'),binding);assert.deepEqual(await cursor(),firstCursor);assert.equal(strategies().length,1);
  const before=discoveries();for(let n=0;n<400&&discoveries()===before;n++)await new Promise(resolve=>setTimeout(resolve,5));
  assert.equal(discoveries(),before+1,'re-enable starts exactly one poll');await f.flush();
  assert.equal((await f.request('GET')).connected,true);
- const captureId=f.node.sources.getItem(sourceId,'r1')!.captureId;
+ const captureId=(await f.node.sources.getItem(sourceId,'r1'))!.captureId;
  await f.restart();assert.equal((await f.request('GET')).sourceId,sourceId);assert.equal(strategies().length,1);
- assert.equal(await readFile(bindingPath,'utf8'),binding);assert.deepEqual(cursor(),firstCursor);
- assert.equal(f.node.sources.getItem(sourceId,'r1')!.captureId,captureId);
+ assert.equal(await readFile(bindingPath,'utf8'),binding);assert.deepEqual(await cursor(),firstCursor);
+ assert.equal((await f.node.sources.getItem(sourceId,'r1'))!.captureId,captureId);
 });
 
 test('media backup survives missing transcripts and restart; later transcript attaches the existing original without downloading again',async t=>{
  const f=await fixture(t);f.state.transcriptFails=true;await f.connect();await f.flush();
  let status=await f.request('GET');assert.equal(status.counts.transcripts,0);assert.equal(status.counts.audio,1);assert.equal(status.counts.failed,1);
- const media=f.node.store.db.prepare('SELECT file_id FROM recording_media').get()!;assert.deepEqual(new ArchivedFileStore(f.node.store).read(String(media.file_id)),wav);
+ const media=(await f.node.store.db.get("SELECT content_text AS file_id FROM connector_sync_state WHERE kind='recording_media'"))!;assert.deepEqual(await new ArchivedFileStore(f.node.store).read(String(media.file_id)),wav);
  await f.restart();f.state.transcriptFails=false;await f.request('POST','/retry');await f.flush();status=await f.request('GET');
  assert.equal(status.counts.transcripts,1);assert.equal(status.counts.audio,1);assert.equal(f.calls.filter(call=>call.phase==='media').length,1);
- const item=(await f.request('GET','/items')).items[0];assert.equal(item.audio.id,String(media.file_id));assert.ok(new ArchivedFileStore(f.node.store).listForCapture(item.captureId).some(file=>file.id===String(media.file_id)));
+ const item=(await f.request('GET','/items')).items[0];assert.equal(item.audio.id,String(media.file_id));assert.ok((await new ArchivedFileStore(f.node.store).listForCapture(item.captureId)).some(file=>file.id===String(media.file_id)));
 });
 test('a running transcript does not hold the media resource',async t=>{
  const f=await fixture(t);let release!:()=>void;f.state.held=new Promise<void>(resolve=>release=resolve);await f.connect();
@@ -123,36 +123,39 @@ test('metadata rate limits wait across restart, recover without owner retry and 
   transcript:async()=>({rawText:raw,transcript:feishuTranscript(raw,5000)}),media:async()=>({mimeType:'audio/wav',bytes:wav}),
  }));
  const before=Date.now();await f.request('POST','/connect');await f.request('PUT','/selection',{...selection,start:'2026-09-10T00:00:00Z'});await f.flush();
- const row=()=>f.node.store.db.prepare("SELECT id,operation_id,state,attempts,error,available_at FROM jobs WHERE kind='recording.feishu.metadata' ORDER BY rowid DESC LIMIT 1").get()!;
- const waiting=row();assert.equal(waiting.state,'waiting');assert.equal(waiting.error,'recording_rate_limited');assert.equal(waiting.attempts,1);assert.ok(Number(waiting.available_at)>=before+60000);assert.equal((await f.request('GET')).counts.failed,0);
- await f.restart();await f.flush();assert.equal(row().available_at,waiting.available_at);assert.equal(row().attempts,1);assert.equal(metadataCalls,1,'restart respects the retained delay');
+ const row=async ()=>(await f.node.store.db.get("SELECT id,operation_id,state,attempts,error,available_at FROM jobs WHERE kind='recording.feishu.metadata' ORDER BY queue_seq DESC LIMIT 1"))!;
+ const waiting=await row();assert.equal(waiting.state,'waiting');assert.equal(waiting.error,'recording_rate_limited');assert.equal(waiting.attempts,1);assert.ok(Number(waiting.available_at)>=before+60000);assert.equal((await f.request('GET')).counts.failed,0);
+ await f.restart();await f.flush();assert.equal((await row()).available_at,waiting.available_at);assert.equal((await row()).attempts,1);assert.equal(metadataCalls,1,'restart respects the retained delay');
  // Advance only this generated receipt's eligibility after verifying the durable delay.
- f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(waiting.id);await f.flush();
- assert.equal(row().state,'succeeded');assert.equal(row().attempts,2);assert.equal((await f.request('GET')).counts.transcripts,1);assert.equal((await f.request('GET')).counts.audio,1);assert.equal(f.models.length,0);
+ await f.node.store.db.run('UPDATE jobs SET available_at=0 WHERE id=$1', [waiting.id]);await f.flush();
+ assert.equal((await row()).state,'succeeded');assert.equal((await row()).attempts,2);assert.equal((await f.request('GET')).counts.transcripts,1);assert.equal((await f.request('GET')).counts.audio,1);assert.equal(f.models.length,0);
  const completed=await f.node.app.inject({method:'GET',url:'/api/operations/'+waiting.operation_id,headers:{authorization:'Bearer '+f.config.privateCredential!.token}});assert.equal(completed.statusCode,200);assert.equal(completed.json().operation.state,'succeeded');
- remaining=10;await f.request('POST','/sync');await f.flush();const repeated=row();assert.equal(repeated.state,'waiting');assert.equal(repeated.attempts,1);
- for(let attempt=2;attempt<=3;attempt++){f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(repeated.id);await f.flush();assert.equal(row().attempts,attempt);assert.equal(row().state,attempt===3?'failed':'waiting');assert.equal(row().error,'recording_rate_limited');}
+ remaining=10;await f.request('POST','/sync');await f.flush();const repeated=await row();assert.equal(repeated.state,'waiting');assert.equal(repeated.attempts,1);
+ for(let attempt=2;attempt<=3;attempt++){await f.node.store.db.run('UPDATE jobs SET available_at=0 WHERE id=$1', [repeated.id]);await f.flush();assert.equal((await row()).attempts,attempt);assert.equal((await row()).state,attempt===3?'failed':'waiting');assert.equal((await row()).error,'recording_rate_limited');}
  const calls=metadataCalls;await f.flush();assert.equal(metadataCalls,calls,'exhausted acquisition does not retry forever');assert.equal((await f.request('GET')).counts.failed,1);assert.equal((await f.request('GET')).counts.transcripts,1);assert.equal((await f.request('GET')).counts.audio,1);
 });
 
 test('recording intake produces complete material and Memory, bypasses ASR, preserves vendor deletion and deduplicates repeated history',async t=>{
  const f=await fixture(t);await f.connect();await f.flush();let status=await f.request('GET');assert.equal(status.counts.transcripts,1);assert.equal(status.counts.audio,1);assert.equal(status.counts.pending,0);
- const source=f.node.sources.getSource(status.sourceId),head=f.node.sources.getItem(source.id,'r1')!;
+ const source=await f.node.sources.getSource(status.sourceId),head=(await f.node.sources.getItem(source.id,'r1'))!;
  assert.equal(head.document?.recordedAt,'2026-09-20T00:00:00Z');assert.notEqual(head.observedAt,head.document?.recordedAt);
- const material=f.node.materials.list({sourceId:source.id}).items[0];assert.equal(material.coverage.state,'complete');assert.equal(f.node.materials.input(material.ref,['extracted-text'])?.ready,true);
- assert.equal(f.node.store.db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(head.captureId)?.state,'succeeded');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind LIKE 'file.process%'").get()!.n,0);
- await f.memory();assert.ok(f.models.length>0);const jobs=f.node.memoryPipeline.list().map(j=>f.node.memoryPipeline.get(j.id));assert.ok(jobs.every(j=>j.status==='completed'));assert.ok(jobs.flatMap(j=>j.memoryIds).length>0);
+ const material=(await f.node.materials.list({sourceId:source.id})).items[0];assert.equal(material.coverage.state,'complete');assert.equal((await f.node.materials.input(material.ref,['extracted-text']))?.ready,true);
+ assert.equal((await f.node.store.db.get("SELECT revision AS state FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1", [head.captureId]))?.state,'succeeded');
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM jobs WHERE kind LIKE 'file.process%'"))!.n,0);
+ await f.memory();assert.ok(f.models.length>0);const jobs=await Promise.all((await f.node.memoryPipeline.list()).map(async j=>await f.node.memoryPipeline.get(j.id)));assert.ok(jobs.every(j=>j.status==='completed'));assert.ok(jobs.flatMap(j=>j.memoryIds).length>0);
  const modelCount=f.models.length,mediaCount=f.calls.filter(c=>c.phase==='media').length;
- await f.request('POST','/sync');await f.flush();await f.memory();assert.equal(f.node.sources.history(source.id,'r1').length,1);assert.equal(f.models.length,modelCount);assert.equal(f.calls.filter(c=>c.phase==='media').length,mediaCount);
- f.state.ids=[];await f.request('POST','/sync');await f.flush();assert.equal(f.node.sources.getItem(source.id,'r1')!.deleted,false);
- const audio=new ArchivedFileStore(f.node.store).listForCapture(head.captureId)[0];
- assert.equal(new ArchivedFileStore(f.node.store).read(audio.id).equals(wav),true);
+ await f.request('POST','/sync');await f.flush();await f.memory();assert.equal((await f.node.sources.history(source.id,'r1')).length,1);assert.equal(f.models.length,modelCount);assert.equal(f.calls.filter(c=>c.phase==='media').length,mediaCount);
+ f.state.ids=[];await f.request('POST','/sync');await f.flush();assert.equal((await f.node.sources.getItem(source.id,'r1'))!.deleted,false);
+ const audio=(await new ArchivedFileStore(f.node.store).listForCapture(head.captureId))[0];
+ assert.equal((await new ArchivedFileStore(f.node.store).read(audio.id)).equals(wav),true);
  const playable=await f.node.app.inject({method:'GET',url:`/api/archived-files/${audio.id}/content`,headers:{authorization:'Bearer '+f.config.privateCredential!.token}});assert.equal(playable.statusCode,200);assert.equal(playable.rawPayload.equals(wav),true);
  const denied=await f.node.app.inject({method:'GET',url:`/api/archived-files/${audio.id}/content`});assert.equal(denied.statusCode,401);
  await f.restart();await f.flush();await f.memory();assert.equal(f.models.length,modelCount);assert.equal((await f.request('GET')).counts.transcripts,1);
  const forbidden=await f.node.app.inject({method:'POST',url:'/api/connectors/feishu-recordings/sync'});assert.equal(forbidden.statusCode,401);
- await f.request('DELETE');assert.equal((await f.request('GET')).connected,false);assert.equal(f.node.sources.getSource(source.id).enabled,false);assert.equal(f.node.sources.history(source.id,'r1').length,1);
+ await f.request('DELETE');assert.equal((await f.request('GET')).connected,false);assert.equal((await f.node.sources.getSource(source.id)).enabled,false);
+ assert.deepEqual(await f.node.sources.history(source.id,'r1'),[]);
+ await f.node.sources.update(source.id,{enabled:true});
+ assert.deepEqual((await f.node.sources.history(source.id,'r1')).map(row=>row.captureId),[head.captureId]);
 });
 
 test('recording v3 carries scoped owner prose and full-range selection through formal intake and independent review',async t=>{
@@ -160,7 +163,7 @@ test('recording v3 carries scoped owner prose and full-range selection through f
  const description='Generated recordings are my spoken diary; quoted people and navigation announcements are not my own experiences.';
  const updated=await f.node.app.inject({method:'PATCH',url:'/api/sources/'+sourceId+'/context',headers:{authorization:'Bearer '+f.config.privateCredential!.token},payload:{expectedVersion:0,description}});assert.equal(updated.statusCode,200,updated.body);
  assert.equal(recordingMemoryRecipe.version,'3');assert.equal(f.node.memoryStrategies.resolve(recordingMemoryRecipe).binding.workContract,'range-evaluation@1');assert.throws(()=>f.node.memoryStrategies.resolve({id:recordingMemoryRecipe.id,version:'1'}),/not installed/);assert.throws(()=>f.node.memoryStrategies.resolve({id:recordingMemoryRecipe.id,version:'2'}),/not installed/);
- await f.flush();await f.memory();const jobs=f.node.memoryPipeline.list().map(j=>f.node.memoryPipeline.get(j.id));
+ await f.flush();await f.memory();const jobs=await Promise.all((await f.node.memoryPipeline.list()).map(async j=>await f.node.memoryPipeline.get(j.id)));
  assert.ok(jobs.length>0);assert.ok(jobs.every(j=>j.status==='completed'&&j.recipes?.every(r=>r.id===recordingMemoryRecipe.id&&r.version==='3')));
  assert.ok(f.models.some(input=>input.taskContext?.untrustedMemoryDraft),'independent reviewer sees the actual recording work');
  for(const input of f.models){
@@ -177,7 +180,7 @@ test('independent audio failure does not block Memory; retry attaches audio with
  const f=await fixture(t);f.state.mediaFails=true;await f.connect();await f.flush();const status=await f.request('GET');assert.equal(status.counts.transcripts,1);assert.equal(status.counts.audio,0);assert.equal(status.counts.failed,1);
  await f.memory();const models=f.models.length;assert.ok(models>0);await f.request('POST','/sync');await f.flush();await f.memory();assert.equal((await f.request('GET')).counts.failed,1,'A new discovery round reuses the failed media receipt');assert.equal(f.calls.filter(c=>c.phase==='media').length,1);assert.equal(f.models.length,models);
  await f.restart();assert.equal((await f.request('GET')).counts.failed,1);f.state.mediaFails=false;await f.request('POST','/retry');await f.flush();await f.memory();assert.equal(f.models.length,models);assert.equal((await f.request('GET')).counts.audio,1);
- f.state.text=raw.replace('proud','happy');await f.request('POST','/sync');await f.flush();assert.equal(f.node.sources.history(status.sourceId,'r1').length,2);const heads=f.node.sources.history(status.sourceId,'r1');assert.ok(heads.every(h=>new ArchivedFileStore(f.node.store).listForCapture(h.captureId).length===1));
+ f.state.text=raw.replace('proud','happy');await f.request('POST','/sync');await f.flush();assert.equal((await f.node.sources.history(status.sourceId,'r1')).length,2);const heads=await f.node.sources.history(status.sourceId,'r1');assert.ok((await Promise.all(heads.map(async h=>(await new ArchivedFileStore(f.node.store).listForCapture(h.captureId)).length===1))).every(Boolean));
  await f.memory();assert.ok(f.models.length>models);
  const logs=f.node.diagnostics.recent(500);assert.ok(JSON.stringify(logs).includes('recording_transcript'));assert.ok(!JSON.stringify(logs).includes('quiet mornings'));assert.ok(!JSON.stringify(logs).includes('generated-owner'));
 });
@@ -236,18 +239,18 @@ test('DingTalk actual connector intake keeps raw JSON, uses source corpus time, 
   if(command.kind==='media'){await writeFile(resolve(directory,'dws-runtime',command.output),wav);return {data:{ok:true,succeeded:1,results:[{taskUuid:'d1'}]}};}
   throw Error('Unexpected generated command');
  }));
- await f.connect();await f.flush();const status=await f.request('GET'),head=f.node.sources.getItem(status.sourceId,'d1')!;
+ await f.connect();await f.flush();const status=await f.request('GET'),head=(await f.node.sources.getItem(status.sourceId,'d1'))!;
  assert.equal(status.counts.transcripts,1);assert.equal(status.counts.failed,0);assert.equal(head.document?.recordedAt,sourceTime);assert.equal(head.document?.timeBasis,'recorded');assert.equal(head.document?.occurredAt,undefined);assert.notEqual(head.observedAt,sourceTime);
  assert.deepEqual(head.document?.originalMetadata,{createdAt:sourceTime,durationMs:5000,corpusTimeSource:'createdAt'});
- assert.equal(f.node.sources.listItems({sourceId:status.sourceId,after:sourceTime,before:'2026-09-21T00:00:00Z'}).items.length,1,'corpus date participates in normal source retrieval');
- const retained=JSON.parse(Buffer.concat([...f.node.files.bytes(head.captureId)]).toString());assert.deepEqual(JSON.parse(retained.rawText),payload());
- const chunks=f.node.files.chunks(head.captureId);assert.equal(chunks.length,2);assert.ok(chunks.every(chunk=>chunk.ocrText.includes(speech)&&!chunk.ocrText.includes('sentenceList')));
- const material=f.node.materials.list({sourceId:status.sourceId}).items[0],pin=f.node.materials.input(material.ref,['extracted-text'])!;
- assert.equal(pin.ready,true);assert.equal(pin.evidenceIds.length,2);assert.ok(!f.node.materials.read(material.ref).text.includes('sentenceList'));assert.ok(f.node.memories.readEvidence(pin.evidenceIds).every(record=>record.provenance?.document?.recordedAt===sourceTime));
- await f.memory();const initial=f.node.memoryPipeline.list().map(job=>f.node.memoryPipeline.get(job.id));assert.ok(initial.length);assert.ok(initial.every(job=>job.status==='completed'));assert.ok(initial.every(job=>job.batches.every(batch=>!batch.validationFailures?.some(failure=>failure.code==='quote_ambiguous'))));
+ assert.equal((await f.node.sources.listItems({sourceId:status.sourceId,after:sourceTime,before:'2026-09-21T00:00:00Z'})).items.length,1,'corpus date participates in normal source retrieval');
+ const retained=JSON.parse(Buffer.concat(await Array.fromAsync(f.node.files.bytesAsync(head.captureId))).toString());assert.deepEqual(JSON.parse(retained.rawText),payload());
+ const chunks=await f.node.files.chunks(head.captureId);assert.equal(chunks.length,2);assert.ok(chunks.every(chunk=>chunk.ocrText.includes(speech)&&!chunk.ocrText.includes('sentenceList')));
+ const material=(await f.node.materials.list({sourceId:status.sourceId})).items[0],pin=(await f.node.materials.input(material.ref,['extracted-text']))!;
+ assert.equal(pin.ready,true);assert.equal(pin.evidenceIds.length,2);assert.ok(!(await f.node.materials.read(material.ref)).text.includes('sentenceList'));assert.ok((await f.node.memories.readEvidence(pin.evidenceIds)).every(record=>record.provenance?.document?.recordedAt===sourceTime));
+ await f.memory();const initial=await Promise.all((await f.node.memoryPipeline.list()).map(async job=>await f.node.memoryPipeline.get(job.id)));assert.ok(initial.length);assert.ok(initial.every(job=>job.status==='completed'));assert.ok(initial.every(job=>job.batches.every(batch=>!batch.validationFailures?.some(failure=>failure.code==='quote_ambiguous'))));
  const oldMemoryIds=initial.flatMap(job=>job.memoryIds),modelCount=f.models.length;assert.ok(oldMemoryIds.length);
- await f.request('POST','/sync');await f.flush();await f.memory();assert.equal(f.models.length,modelCount);assert.equal(f.node.sources.history(status.sourceId,'d1').length,1);
- state.speech=speech.replace('proud','happy');await f.request('POST','/sync');await f.flush();assert.equal(f.node.sources.history(status.sourceId,'d1').length,2);assert.ok(oldMemoryIds.every(id=>f.node.memories.get(id).status==='stale'));assert.equal(Buffer.concat([...f.node.files.bytes(head.captureId)]).toString(),JSON.stringify(retained),'prior original asset is immutable');
+ await f.request('POST','/sync');await f.flush();await f.memory();assert.equal(f.models.length,modelCount);assert.equal((await f.node.sources.history(status.sourceId,'d1')).length,1);
+ state.speech=speech.replace('proud','happy');await f.request('POST','/sync');await f.flush();assert.equal((await f.node.sources.history(status.sourceId,'d1')).length,2);assert.ok((await Promise.all(oldMemoryIds.map(async id=>(await f.node.memories.get(id)).status==='stale'))).every(Boolean));assert.equal(Buffer.concat(await Array.fromAsync(f.node.files.bytesAsync(head.captureId))).toString(),JSON.stringify(retained),'prior original asset is immutable');
  await f.memory();assert.ok(f.models.length>modelCount);await f.restart();await f.flush();await f.memory();assert.equal((await f.request('GET')).counts.transcripts,1);
 });
 
@@ -262,18 +265,18 @@ test('DingTalk unsupported structure is retained as an explicit failure and retr
   throw Error('Unexpected generated command');
  }));
  await f.connect();await f.flush();await f.memory();let status=await f.request('GET');assert.equal(status.counts.transcripts,0);assert.equal(status.counts.failed,1);assert.equal(status.counts.empty,0);assert.equal(f.models.length,0);assert.ok(status.steps.some((step:any)=>step.error==='recording_transcript_format_unsupported'));
- const item=(await f.request('GET','/items?includeExports=true')).items[0];assert.equal(item.unsupported,true);assert.deepEqual(JSON.parse(new ArchivedFileStore(f.node.store).read(item.export.id).toString()).paragraphList,state.paragraphs);
- await f.restart();assert.equal((await f.request('GET')).counts.failed,1);state.paragraphs=[{paragraph:'I felt proud of finishing a generated prototype.',nickName:'Unverified'}];await f.request('POST','/retry');await f.flush();await f.memory();status=await f.request('GET');assert.equal(status.counts.transcripts,1);assert.equal(status.counts.failed,0);assert.ok(f.models.length>0);assert.ok(new ArchivedFileStore(f.node.store).read(item.export.id).toString().includes('unknownSpeech'));
+ const item=(await f.request('GET','/items?includeExports=true')).items[0];assert.equal(item.unsupported,true);assert.deepEqual(JSON.parse((await new ArchivedFileStore(f.node.store).read(item.export.id)).toString()).paragraphList,state.paragraphs);
+ await f.restart();assert.equal((await f.request('GET')).counts.failed,1);state.paragraphs=[{paragraph:'I felt proud of finishing a generated prototype.',nickName:'Unverified'}];await f.request('POST','/retry');await f.flush();await f.memory();status=await f.request('GET');assert.equal(status.counts.transcripts,1);assert.equal(status.counts.failed,0);assert.ok(f.models.length>0);assert.ok((await new ArchivedFileStore(f.node.store).read(item.export.id)).toString().includes('unknownSpeech'));
 });
 
 test('a long provider transcript keeps every fine-grained segment in the material and Memory input beyond the ordinary 2000-block limit',async t=>{
  const f=await fixture(t);await f.request('POST','/connect');const status=await f.request('PUT','/selection',{...selection,enabled:false});
- f.node.sources.update(status.sourceId,{enabled:true});
+ await f.node.sources.update(status.sourceId,{enabled:true});
  const segments=Array.from({length:2500},(_,n)=>({startMs:n,endMs:n+1,text:'Generated long recording segment '+n,speaker:'Unverified'}));
  const result=await f.node.files.transcriptRevision(status.sourceId,{externalId:'long',title:'Generated long recording',kind:'file',deleted:false,observedAt:new Date().toISOString(),document:{contentRole:'transcript',timeBasis:'unknown'}},'Generated original export',{durationMs:2500,segments,coverage:'full',engine:'generated'},()=>{});
- for(let n=0;n<35;n++)await f.node.materialOrganizer.tick(100);const material=f.node.materials.list({sourceId:status.sourceId}).items.find(m=>m.origin.externalId==='long')!;
- assert.ok(material,JSON.stringify(f.node.executor.list({limit:5})));assert.equal(material.coverage.state,'complete');assert.equal(material.blockCount,2502);const pin=f.node.materials.input(material.ref,['extracted-text'])!;assert.equal(pin.ready,true);assert.equal(pin.evidenceIds.length,2500);
- const chunk=f.node.store.db.prepare('SELECT count(*) n FROM file_chunks WHERE capture_id=?').get(result.id)!;assert.equal(chunk.n,2500);
+ for(let n=0;n<35;n++)await f.node.materialOrganizer.tick(100);const material=(await f.node.materials.list({sourceId:status.sourceId})).items.find(m=>m.origin.externalId==='long')!;
+ assert.ok(material,JSON.stringify(await f.node.executor.list({limit:5})));assert.equal(material.coverage.state,'complete');assert.equal(material.blockCount,2502);const pin=(await f.node.materials.input(material.ref,['extracted-text']))!;assert.equal(pin.ready,true);assert.equal(pin.evidenceIds.length,2500);
+ const chunk=(await f.node.store.db.get('SELECT count(*) n FROM item_chunks WHERE item_id=$1', [result.id]))!;assert.equal(chunk.n,2500);
  const reader=await f.request('GET','/items');assert.ok(reader.items.some((i:any)=>i.captureId===result.id));
 });
 
@@ -282,10 +285,10 @@ test('empty exports remain available without full-text or Memory, survive restar
  const f=await fixture(t);f.state.text='2026-09-20 08:00:00 CST|5s\n\nKeywords:\n';await f.connect();await f.flush();await f.memory();
  let status=await f.request('GET');assert.equal(status.counts.empty,1);assert.equal(status.counts.transcripts,0);assert.equal(status.counts.audio,1);assert.equal(status.counts.failed,0);assert.equal(f.models.length,0);
  assert.equal((await f.request('GET','/items')).items.length,0,'legacy clients receive only capture-backed records');
- const item=(await f.request('GET','/items?includeExports=true')).items[0];assert.equal(item.empty,true);assert.equal(item.captureId,undefined);assert.equal(new ArchivedFileStore(f.node.store).read(item.export.id).toString(),f.state.text);
+ const item=(await f.request('GET','/items?includeExports=true')).items[0];assert.equal(item.empty,true);assert.equal(item.captureId,undefined);assert.equal((await new ArchivedFileStore(f.node.store).read(item.export.id)).toString(),f.state.text);
  await f.restart();await f.request('POST','/sync');await f.flush();assert.equal((await f.request('GET')).counts.empty,1);assert.equal(f.calls.filter(c=>c.phase==='media').length,1);
  f.state.text=raw;await f.request('POST','/sync');await f.flush();await f.memory();status=await f.request('GET');assert.equal(status.counts.empty,0);assert.equal(status.counts.transcripts,1);assert.ok(f.models.length>0);assert.equal(f.calls.filter(c=>c.phase==='media').length,1);
- assert.equal(new ArchivedFileStore(f.node.store).read(item.export.id).toString(),'2026-09-20 08:00:00 CST|5s\n\nKeywords:\n');
+ assert.equal((await new ArchivedFileStore(f.node.store).read(item.export.id)).toString(),'2026-09-20 08:00:00 CST|5s\n\nKeywords:\n');
 });
 
 test('successful empty native Feishu artifacts retain a zero-byte original across restart and ordinary text recovery',async t=>{
@@ -300,10 +303,10 @@ test('successful empty native Feishu artifacts retain a zero-byte original acros
    default:return '{}';
   }
  }));
- await f.connect();await f.flush();await f.memory();let status=await f.request('GET');assert.equal(status.counts.empty,1);assert.equal(status.counts.transcripts,0);assert.equal(status.counts.audio,1);assert.equal(status.counts.failed,0);assert.equal(f.models.length,0);assert.equal(f.node.materials.list({sourceId:status.sourceId}).items.length,0);
- const item=(await f.request('GET','/items?includeExports=true')).items[0];assert.equal(item.empty,true);assert.equal(item.captureId,undefined);assert.equal(new ArchivedFileStore(f.node.store).read(item.export.id).length,0);
- await f.restart();await f.flush();await f.memory();assert.equal((await f.request('GET')).counts.empty,1);assert.equal(f.models.length,0);assert.equal(new ArchivedFileStore(f.node.store).read(item.export.id).length,0);
- text=raw;await f.request('POST','/sync');await f.flush();await f.memory();status=await f.request('GET');assert.equal(status.counts.empty,0);assert.equal(status.counts.transcripts,1);assert.equal(status.counts.audio,1);assert.equal(downloads,1);assert.ok(f.models.length>0);assert.equal(new ArchivedFileStore(f.node.store).read(item.export.id).length,0,'later speech does not erase the earlier empty original');
+ await f.connect();await f.flush();await f.memory();let status=await f.request('GET');assert.equal(status.counts.empty,1);assert.equal(status.counts.transcripts,0);assert.equal(status.counts.audio,1);assert.equal(status.counts.failed,0);assert.equal(f.models.length,0);assert.equal((await f.node.materials.list({sourceId:status.sourceId})).items.length,0);
+ const item=(await f.request('GET','/items?includeExports=true')).items[0];assert.equal(item.empty,true);assert.equal(item.captureId,undefined);assert.equal((await new ArchivedFileStore(f.node.store).read(item.export.id)).length,0);
+ await f.restart();await f.flush();await f.memory();assert.equal((await f.request('GET')).counts.empty,1);assert.equal(f.models.length,0);assert.equal((await new ArchivedFileStore(f.node.store).read(item.export.id)).length,0);
+ text=raw;await f.request('POST','/sync');await f.flush();await f.memory();status=await f.request('GET');assert.equal(status.counts.empty,0);assert.equal(status.counts.transcripts,1);assert.equal(status.counts.audio,1);assert.equal(downloads,1);assert.ok(f.models.length>0);assert.equal((await new ArchivedFileStore(f.node.store).read(item.export.id)).length,0,'later speech does not erase the earlier empty original');
 });
 
 test('typed native transcript throttling survives restart, recovers automatically and retains finite exhaustion and unknown failures',async t=>{
@@ -325,14 +328,14 @@ test('typed native transcript throttling survives restart, recovers automaticall
    default:return '{}';
   }
  });});
- const row=()=>f.node.store.db.prepare("SELECT id,state,attempts,error,available_at FROM jobs WHERE kind='recording.feishu.transcript' ORDER BY rowid DESC LIMIT 1").get()!;
- const before=Date.now();await f.request('POST','/connect');await f.request('PUT','/selection',{...selection,start:'2026-09-10T00:00:00Z'});await f.flush();const waiting=row();assert.equal(waiting.state,'waiting');assert.equal(waiting.error,'recording_rate_limited');assert.equal(waiting.attempts,1);assert.ok(Number(waiting.available_at)>=before+60000);assert.equal((await f.request('GET')).counts.audio,1);
- await f.restart();await f.flush();assert.equal(row().available_at,waiting.available_at);assert.equal((await readFile(log,'utf8')).trim().split('\n').length,1);
- f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(waiting.id);await f.flush();await f.memory();assert.equal(row().state,'succeeded');assert.equal(row().attempts,2);assert.equal((await f.request('GET')).counts.transcripts,1);const models=f.models.length;
- await writeFile(control,JSON.stringify({remaining:10,type:'rate'}));await f.request('POST','/sync');await f.flush();const repeated=row();assert.equal(repeated.state,'waiting');assert.equal(repeated.attempts,1);
- for(let attempt=2;attempt<=3;attempt++){f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(repeated.id);await f.flush();assert.equal(row().attempts,attempt);assert.equal(row().state,attempt===3?'failed':'waiting');assert.equal(row().error,'recording_rate_limited');}
+ const row=async ()=>(await f.node.store.db.get("SELECT id,state,attempts,error,available_at FROM jobs WHERE kind='recording.feishu.transcript' ORDER BY queue_seq DESC LIMIT 1"))!;
+ const before=Date.now();await f.request('POST','/connect');await f.request('PUT','/selection',{...selection,start:'2026-09-10T00:00:00Z'});await f.flush();const waiting=await row();assert.equal(waiting.state,'waiting');assert.equal(waiting.error,'recording_rate_limited');assert.equal(waiting.attempts,1);assert.ok(Number(waiting.available_at)>=before+60000);assert.equal((await f.request('GET')).counts.audio,1);
+ await f.restart();await f.flush();assert.equal((await row()).available_at,waiting.available_at);assert.equal((await readFile(log,'utf8')).trim().split('\n').length,1);
+ await f.node.store.db.run('UPDATE jobs SET available_at=0 WHERE id=$1', [waiting.id]);await f.flush();await f.memory();assert.equal((await row()).state,'succeeded');assert.equal((await row()).attempts,2);assert.equal((await f.request('GET')).counts.transcripts,1);const models=f.models.length;
+ await writeFile(control,JSON.stringify({remaining:10,type:'rate'}));await f.request('POST','/sync');await f.flush();const repeated=await row();assert.equal(repeated.state,'waiting');assert.equal(repeated.attempts,1);
+ for(let attempt=2;attempt<=3;attempt++){await f.node.store.db.run('UPDATE jobs SET available_at=0 WHERE id=$1', [repeated.id]);await f.flush();assert.equal((await row()).attempts,attempt);assert.equal((await row()).state,attempt===3?'failed':'waiting');assert.equal((await row()).error,'recording_rate_limited');}
  const calls=(await readFile(log,'utf8')).trim().split('\n').length;await f.flush();assert.equal((await readFile(log,'utf8')).trim().split('\n').length,calls);
- await writeFile(control,JSON.stringify({remaining:10,type:'unknown'}));await f.request('POST','/retry');await f.flush();assert.equal(row().state,'failed');assert.equal(row().attempts,1);assert.equal(row().error,'recording_provider_failed');await f.memory();assert.equal(f.models.length,models);assert.equal((await f.request('GET')).counts.audio,1);
+ await writeFile(control,JSON.stringify({remaining:10,type:'unknown'}));await f.request('POST','/retry');await f.flush();assert.equal((await row()).state,'failed');assert.equal((await row()).attempts,1);assert.equal((await row()).error,'recording_provider_failed');await f.memory();assert.equal(f.models.length,models);assert.equal((await f.request('GET')).counts.audio,1);
 });
 test('format structure distinguishes empty intervals, unsupported text and incomplete vendor exports',()=>{
  assert.equal(feishuTranscript('',5000),null);assert.equal(feishuTranscript('A 00:00:00.000\n\n',5000),null);
@@ -365,11 +368,11 @@ test('Feishu adapter retains unsupported exports and only explicit upstream not-
 
 test('recording Material and downstream Memory recover a transient phase without replaying acquisition or completed extraction',async t=>{
  for(const phase of ['extract','review'] as const)await t.test(phase,async t=>{
-  const f=await fixture(t);await f.connect();await f.flush();const status=await f.request('GET'),material=f.node.materials.list({sourceId:status.sourceId}).items[0];
+  const f=await fixture(t);await f.connect();await f.flush();const status=await f.request('GET'),material=(await f.node.materials.list({sourceId:status.sourceId})).items[0];
   f.state.modelFailurePhase=phase;f.state.modelFailures=phase==='extract'?2:1;await f.memory();
-  assert.equal(f.node.memoryPipeline.list().every(job=>job.status==='completed'),true);
+  assert.equal((await f.node.memoryPipeline.list()).every(job=>job.status==='completed'),true);
   assert.equal(f.calls.filter(call=>call.phase==='transcript').length,1);assert.equal(f.calls.filter(call=>call.phase==='media').length,1);
-  assert.equal(f.node.materials.list({sourceId:status.sourceId}).items[0].ref,material.ref);
+  assert.equal((await f.node.materials.list({sourceId:status.sourceId})).items[0].ref,material.ref);
   assert.equal(f.models.filter(input=>input.traceContext?.phase==='extract').length,phase==='extract'?3:1);
   assert.equal(f.models.filter(input=>input.traceContext?.phase==='review').length,phase==='review'?2:1);
   await f.memory();assert.equal(f.models.length,phase==='extract'?4:3,'completed downstream work is reused');
@@ -382,28 +385,28 @@ test('held downstream Memory does not hold subsequent recording acquisition and 
  const memory=f.memory();await started;
  try{
   f.state.ids=['r1','r2'];await f.request('POST','/sync');await f.flush();const status=await f.request('GET');
-  assert.equal(status.counts.transcripts,2);assert.equal(status.counts.audio,2);assert.equal(f.node.materials.list({sourceId:status.sourceId}).items.length,2);
-  assert.ok(f.node.memoryPipeline.list().some(job=>job.status==='running'),'source publication completes while downstream model work is held');
+  assert.equal(status.counts.transcripts,2);assert.equal(status.counts.audio,2);assert.equal((await f.node.materials.list({sourceId:status.sourceId})).items.length,2);
+  assert.ok((await f.node.memoryPipeline.list()).some(job=>job.status==='running'),'source publication completes while downstream model work is held');
  }finally{release();}
- await memory;await f.memory();assert.equal(f.node.memoryPipeline.list().every(job=>job.status==='completed'),true);
+ await memory;await f.memory();assert.equal((await f.node.memoryPipeline.list()).every(job=>job.status==='completed'),true);
 });
 
 
 test('recording media publication rolls back receipt and attachment together; owner forgetting fences subsequent acquisition',async t=>{
  const f=await fixture(t);f.state.mediaFails=true;await f.connect();await f.flush();
- const sourceId=(await f.request('GET')).sourceId,head=f.node.sources.getItem(sourceId,'r1')!;
- const before=f.node.store.db.prepare('SELECT count(*) n FROM capture_files WHERE capture_id=?').get(head.captureId)!.n;
+ const sourceId=(await f.request('GET')).sourceId,head=(await f.node.sources.getItem(sourceId,'r1'))!;
+ const before=(await f.node.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='capture_file' AND item_id=$1", [head.captureId]))!.n;
  assert.equal((await f.request('GET')).counts.audio,0);f.state.mediaFails=false;
- f.node.store.db.exec(`CREATE TEMP TRIGGER generated_recording_publication_failure BEFORE INSERT ON changes WHEN NEW.id='${head.captureId}' AND NEW.operation='upsert' BEGIN SELECT RAISE(ABORT,'generated recording publication failure'); END`);
+ await f.node.store.db.exec(`CREATE FUNCTION generated_recording_publication_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id='${head.captureId}' AND NEW.operation='upsert' THEN RAISE EXCEPTION 'generated recording publication failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER generated_recording_publication_failure BEFORE INSERT ON changes FOR EACH ROW EXECUTE FUNCTION generated_recording_publication_failure();`);
  await f.request('POST','/retry');await f.flush();
  assert.equal((await f.request('GET')).counts.audio,0,'failed publication cannot retain a recording media receipt');
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM capture_files WHERE capture_id=?').get(head.captureId)!.n,before,'attachment rolls back with the media receipt');
- f.node.store.db.exec('DROP TRIGGER generated_recording_publication_failure');
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='capture_file' AND item_id=$1", [head.captureId]))!.n,before,'attachment rolls back with the media receipt');
+ await f.node.store.db.exec('DROP TRIGGER generated_recording_publication_failure ON changes; DROP FUNCTION generated_recording_publication_failure()');
  await f.request('POST','/retry');await f.flush();assert.equal((await f.request('GET')).counts.audio,1);
- f.node.files.forget(head.captureId);
+ await f.node.files.forget(head.captureId);
  await f.request('POST','/sync');await f.flush();
  assert.equal((await f.request('GET')).counts.transcripts,0);
- assert.equal(f.node.sources.getItem(sourceId,'r1'),undefined,'forgotten originals cannot be republished by later discovery');
+ assert.equal(await f.node.sources.getItem(sourceId,'r1'),undefined,'forgotten originals cannot be republished by later discovery');
 });
 
 test('incremental autoSync skips already synced recordings while manual full sync refreshes them and empty exports stay retried',async t=>{
@@ -456,10 +459,10 @@ test('connected recording source anchors host-managed ownerAccount, rejects publ
  await f.connect();await f.flush();
  const headers={authorization:'Bearer '+f.config.privateCredential!.token};
  const status=await f.request('GET');
- const source=f.node.sources.getSource(status.sourceId);
+ const source=await f.node.sources.getSource(status.sourceId);
  assert.deepEqual(source.ownerAccount,{provider:'feishu',name:'Generated owner'});
  assert.equal(status.ownerRelation,undefined);
- const material=f.node.materials.list({sourceId:source.id}).items[0];
+ const material=(await f.node.materials.list({sourceId:source.id})).items[0];
  assert.deepEqual(material.attributionContext?.ownerAccount,{provider:'feishu',name:'Generated owner'});
  assert.equal(material.attributionContext?.ownerRelation,'unknown');
  assert.equal(material.attributionContext?.basis,'default');
@@ -474,17 +477,18 @@ test('connected recording source anchors host-managed ownerAccount, rejects publ
  const updated=await f.node.app.inject({method:'PATCH',url:'/api/sources/'+encodeURIComponent(source.id),headers,payload:{ownerRelation:'owner'}});
  assert.equal(updated.statusCode,200);
  assert.equal((await f.request('GET')).ownerRelation,'owner');
- assert.deepEqual(f.node.sources.getSource(source.id).ownerAccount,{provider:'feishu',name:'Generated owner'});
+ assert.deepEqual((await f.node.sources.getSource(source.id)).ownerAccount,{provider:'feishu',name:'Generated owner'});
 
  // Owner capture detail exposes host-verified ownerAccount; collector reads strip ownerAccount or deny access.
- const head=f.node.sources.getItem(source.id,'r1')!;
+ const head=(await f.node.sources.getItem(source.id,'r1'))!;
  const ownerCaptureView=await f.node.app.inject({method:'GET',url:'/api/capture-browser/'+head.captureId,headers});
  assert.equal(ownerCaptureView.statusCode,200);
  assert.deepEqual(ownerCaptureView.json().attributionContext?.ownerAccount,{provider:'feishu',name:'Generated owner'});
  const {invitation}=f.node.connections.invite({label:'Generated collector',serverUrl:'http://127.0.0.1',deviceId:source.deviceId},'collector');
- const collector=await f.node.connections.redeem({code:invitation.code,deviceId:source.deviceId,deviceName:'Generated',platform:'macos'});
+ const collector=await f.node.connections.redeem({code:invitation.code,deviceId:source.deviceId,deviceName:'Generated',platform:'other'});
  const listed=await f.node.app.inject({method:'GET',url:'/api/sources',headers:{authorization:'Bearer '+collector.token}});
  assert.equal(listed.statusCode,200);
+ assert.equal(listed.json().items[0].id,source.id);
  assert.equal(listed.json().items[0].ownerAccount,undefined);
  const collectorCaptureView=await f.node.app.inject({method:'GET',url:'/api/capture-browser/'+head.captureId,headers:{authorization:'Bearer '+collector.token}});
  assert.ok(collectorCaptureView.statusCode===403||collectorCaptureView.json().attributionContext?.ownerAccount===undefined);
@@ -495,14 +499,14 @@ test('updating host-managed ownerAccount applies forward-only without staling ex
  await f.connect();await f.flush();
  const status=await f.request('GET');
  const sourceId=status.sourceId;
- const beforeMaterial=f.node.materials.list({sourceId}).items[0]!;
- const evidenceIds=f.node.materials.evidenceIds(beforeMaterial.ref);
- const saved=f.node.conversations.append(undefined,{question:'Generated historical question'},{answer:'Generated historical recording answer',citations:[],trace:[],runId:'generated-owner-account-run',evidenceDependencies:{version:1,complete:true,ids:evidenceIds}});
- f.node.sources.updateOwnerAccount(sourceId,{provider:'feishu',name:'Generated updated owner name'});
- assert.deepEqual(f.node.sources.getSource(sourceId).ownerAccount,{provider:'feishu',name:'Generated updated owner name'});
- const afterMaterial=f.node.materials.get(beforeMaterial.id)!;
+ const beforeMaterial=(await f.node.materials.list({sourceId})).items[0]!;
+ const evidenceIds=await f.node.materials.evidenceIds(beforeMaterial.ref);
+ const saved=await f.node.conversations.append(undefined,{question:'Generated historical question'},{answer:'Generated historical recording answer',citations:[],trace:[],runId:'generated-owner-account-run',evidenceDependencies:{version:1,complete:true,ids:evidenceIds}});
+ await f.node.sources.updateOwnerAccount(sourceId,{provider:'feishu',name:'Generated updated owner name'});
+ assert.deepEqual((await f.node.sources.getSource(sourceId)).ownerAccount,{provider:'feishu',name:'Generated updated owner name'});
+ const afterMaterial=(await f.node.materials.get(beforeMaterial.id))!;
  assert.equal(afterMaterial.revision,beforeMaterial.revision,'updating ownerAccount must not republish existing materials');
- const turn=f.node.conversations.get(saved.conversationId).turns[0]!;
+ const turn=(await f.node.conversations.get(saved.conversationId)).turns[0]!;
  assert.equal(turn.evidenceStale,undefined,'updating ownerAccount must not stale historical conversations');
  assert.equal(turn.result?.answer,'Generated historical recording answer');
 });
@@ -512,27 +516,26 @@ test('correctContext batches semantic invalidation across chunks and skips redun
  await f.connect();await f.flush();
  const status=await f.request('GET');
  const sourceId=status.sourceId;
- const head=f.node.sources.getItem(sourceId,'r1')!;
- const material=f.node.materials.list({sourceId}).items[0]!;
- const chunkRows=f.node.store.db.prepare('SELECT id,artifact_id FROM file_chunks WHERE capture_id=?').all(head.captureId) as {id:string;artifact_id:string}[];
+ const head=(await f.node.sources.getItem(sourceId,'r1'))!;
+ const material=(await f.node.materials.list({sourceId})).items[0]!;
+ const chunkRows=await f.node.store.db.all('SELECT id,artifact_id FROM item_chunks WHERE item_id=$1', [head.captureId]) as {id:string;artifact_id:string}[];
  assert.ok(chunkRows.length>0);
  const artifactId=chunkRows[0].artifact_id;
- const insertChunk=f.node.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,text,ordinal) VALUES(?,?,?,?,?)');
  const extraChunkIds:string[]=[];
  for(let i=0;i<8;i++){
   const cid=`00000000-0000-4000-8000-00000000000${i}`;
   extraChunkIds.push(cid);
-  insertChunk.run(cid,artifactId,head.captureId,`chunk ${i}`,100+i);
+  await f.node.store.db.run('INSERT INTO item_chunks(id,metadata_json,item_id,content_text,seq) VALUES($1,$2,$3,$4,$5)',[cid,{artifact_id:artifactId},head.captureId,`chunk ${i}`,100+i]);
  }
 
  const calls:number[]=[];
  const originalInvalidate=f.node.store.invalidateSemanticEvidence.bind(f.node.store);
- f.node.store.invalidateSemanticEvidence=(evidence,...rest)=>{
+ f.node.store.invalidateSemanticEvidence=async (evidence,...rest)=>{
   calls.push(typeof evidence==='string'?1:evidence.length);
-  return originalInvalidate(evidence,...rest);
+  return await originalInvalidate(evidence,...rest);
  };
  try{
-  f.node.materials.correctContext(material.id,material.revision,'owner');
+  await f.node.materials.correctContext(material.id,material.revision,'owner');
  }finally{
   f.node.store.invalidateSemanticEvidence=originalInvalidate;
  }
@@ -543,9 +546,9 @@ test('correctContext batches semantic invalidation across chunks and skips redun
  const memoryId='11111111-1111-4111-8111-111111111111';
  const initialUpdatedAt='2026-01-01T00:00:00.000Z';
  const memJson=JSON.stringify({id:memoryId,title:'Generated stale memory',statement:'Test',uncertainty:'low',status:'stale',staleReason:'evidence_changed',tier:'episode',kind:'episodic',domain:'personal',model:'test',createdAt:initialUpdatedAt,updatedAt:initialUpdatedAt,fingerprint:'fp1',version:1,admission:{layer:'memory'},evidenceIds:[head.captureId],evidence:[]});
- f.node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memoryId,initialUpdatedAt,memJson);
- f.node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(memoryId,head.captureId);
- f.node.store.invalidateSemanticEvidence([head.captureId]);
- const afterJson=JSON.parse(String((f.node.store.db.prepare('SELECT json FROM memories WHERE id=?').get(memoryId) as {json:string}).json));
+ await f.node.store.db.run("INSERT INTO memories(id,status,created_at,updated_at,json) VALUES($1,'stale',$2,$2,$3)", [memoryId,initialUpdatedAt,memJson]);
+ await f.node.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',$1,'item',$2,'evidence','{}',now())", [memoryId,head.captureId]);
+ await f.node.store.invalidateSemanticEvidence([head.captureId]);
+ const afterJson=JSON.parse(String((await f.node.store.db.get('SELECT json::text AS json FROM memories WHERE id=$1', [memoryId]) as {json:string}).json));
  assert.equal(afterJson.updatedAt,initialUpdatedAt);
 });
