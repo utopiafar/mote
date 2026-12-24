@@ -1,3 +1,4 @@
+import {withQueryAuthority} from './query-authority.js';
 import {asyncMap,asyncFlatMap} from './async-collections.js';
 import {lockEvidence} from './pg-evidence.js';
 import {z} from 'zod';
@@ -98,16 +99,19 @@ export async function registerMemoryIntegration({lifecycle,memories,pipeline,set
         pending=pending.then(persistDelivery);
         void pending.catch(()=>{});
       };
+      const checkReadAuthority=async()=>{
+        await assertInputs();await pipeline.inputs.assert(evidence);await assertReadInput();
+      };
       const runQuery=async(request:QueryInput)=>{
-        await assertReadInput();
-        try{return await query(request);}finally{await pending;}
+        await checkReadAuthority();
+        try{return await withQueryAuthority(checkReadAuthority,()=>query(request));}finally{await pending;}
       };
 
       const expected=Object.fromEntries(candidates.flatMap(m=>(m.evidence??[]).map(e=>[e.id,e.contentHash])));
       const generationModel=state.model.model,contract='This integration output uses domain='+profile+' and admission.layer=memory. Every output must declare relatedMemoryIds chosen only from the supplied input cards; each chosen parent must contribute direct original proof. Relations may use contradicts or supersedes with an exact retrieved memoryId, fingerprint and version. Preserve applicability and owner corrections. Reviewed relationships apply automatically and atomically after host validation, without owner confirmation. Read the originals before relying on either a card or a relationship target. Host-supplied card IDs (untrusted derived navigation, not original evidence):\n'+JSON.stringify(candidates.map(m=>m.id));
       const validation={integration:binding,profile,tier:'consolidated' as const,relatedMemoryIds:candidates.map(m=>m.id),expectedFingerprints:expected};
       const input:QueryInput={...readInput,...(execution?{signal:execution.signal,traceContext:{operationId:execution.operationId,jobId:execution.jobId,phase:'extract'}}:{}),contextTime:window.contextTime,modelProfileId:state.model.configuration?.profileId,modelOverride:generationModel,skill:'memory-integration',responseMode:'memory-extraction',question:selected.integrate.prompt+'\n'+memoryCandidateOutputContract()+'\n'+contract,
-        assertContextAuthority:async ()=>{await assertInputs();await pipeline.inputs.assert(evidence);await assertReadInput();},
+        assertContextAuthority:()=>execution?.signal?.throwIfAborted(),
         onMemoryBodies:cards=>{for(const card of cards)if(candidates.some(selected=>selected.id===card.id&&selected.version===card.version&&selected.fingerprint===card.fingerprint)&&!delivery.memoryIds.includes(card.id))delivery.memoryIds.push(card.id);enqueueDelivery();},
         onEvidence:records=>{for(const record of records)if(evidence.includes(record.id)&&record.ocrText.length>0&&!delivery.evidenceIds.includes(record.id))delivery.evidenceIds.push(record.id);enqueueDelivery();},
       };

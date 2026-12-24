@@ -1795,7 +1795,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       for(let scan=0;scan<20;scan++){
         const page=await this.memoryCatalogPage({...args,level:'overview',cursor,limit:100},ownerChat);
         const ids=page.items.map(item=>item.id),dependencies=await this.memoryDependencyIds(ids);
-        const cards=await this.memories.getMany(ids);
+        // Recheck the same validity window during hydration. A wall-clock
+        // read here would silently drop a card selected at the query time.
+        const cards=await this.memories.getMany(ids,{asOf:args.asOf,includeHistory:args.includeHistory,
+          status:args.status,excludeWithdrawn:true});
         if(ownerChat)batch.paused=await this.memorySourceRevokedIds(ids);
         for(let index=0;index<page.items.length;index++){
           const memory=page.items[index],card=cards.get(memory.id);
