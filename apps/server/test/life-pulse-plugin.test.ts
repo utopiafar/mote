@@ -1,3 +1,5 @@
+import { allocateSequence, PgTransaction } from '../src/pg-database.js';
+import { rejectPgWrites } from './fixtures/pg-writer.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -81,9 +83,9 @@ async function note(node: Runtime, capturedAt = at, deviceId = 'fixture', text =
   return id;
 }
 
-function memory(node: Runtime, ref: string, originalId = ref) {
+async function memory(node: Runtime, ref: string, originalId = ref) {
   const id = randomUUID();
-  const original = node.store.evidence([originalId])[0]!;
+  const original = (await node.store.evidence([originalId]))[0]!;
   const contentHash = memoryEvidenceFingerprint(original);
   const body = memorySchema.parse({
     id, version: 1, domain: 'personal', kind: 'episodic', title: 'Generated memory', statement: 'Generated observation',
@@ -92,32 +94,36 @@ function memory(node: Runtime, ref: string, originalId = ref) {
     evidence: [{ id: ref, capturedAt: original.capturedAt, receivedAt: original.receivedAt, contentHash }],
     fingerprint: contentHash, evidenceIds: [ref], createdAt: at,
   });
-  node.store.db.prepare(`INSERT INTO memories(id,created_at,json,sort_at,status,tier)
-    VALUES(?,?,?,?,'published','consolidated')`).run(id, at, JSON.stringify(body), Date.parse(at));
-  node.store.db.prepare(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
-    VALUES('memory',?,'item',?,'evidence',?)`).run(id, ref, at);
+  await node.store.db.run(`INSERT INTO memories(id,created_at,json,sort_at,status,tier)
+    VALUES($1,$2,$3,$4,'published','consolidated')`, [id, at, JSON.stringify(body), Date.parse(at)]);
+  await node.store.db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
+    VALUES('memory',$1,'item',$2,'evidence',$3)`, [id, ref, at]);
   return id;
 }
 
-function card(node: Runtime, ref: string, createdAt = at, state = 'resolved', stale = 0) {
+async function card(node: Runtime, ref: string, createdAt = at, state = 'resolved', stale=false) {
   const id = randomUUID(), db = node.store.db;
-  db.prepare(`INSERT INTO assistant_cards(id,cursor_key,kind,revision,current_version,state,created_at,updated_at)
-    VALUES(?,?,'suggestion',2,'latest',?,?,?)`).run(id, randomUUID(), state, createdAt, at);
-  const version = db.prepare(`INSERT INTO assistant_card_versions(card_id,version,request_hash,state,private_json,created_at,stale)
-    VALUES(?,?,?,'open',?,?,?)`);
-  version.run(id, 'first', randomUUID(), JSON.stringify({ title: 'Obsolete version', body: 'Retired' }), createdAt, 0);
-  version.run(id, 'latest', randomUUID(), JSON.stringify({ title: 'Generated card', body: 'Latest body', evidence: [] }), createdAt, stale);
-  db.prepare(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
-    VALUES('assistant_card',?,'item',?,'evidence:latest',?)`).run(id, ref, createdAt);
+  await db.transaction(async tx => {
+    await tx.run(`INSERT INTO assistant_cards(seq,id,cursor_key,kind,revision,current_version,state,created_at,updated_at)
+      VALUES($1,$2,$3,'suggestion',2,'latest',$4,$5,$6)`, [await allocateSequence(tx,'assistant_cards'),id,randomUUID(),state,createdAt,at]);
+    for (const [version,body,retired] of [
+      ['first',{title:'Obsolete version',body:'Retired'},false],
+      ['latest',{title:'Generated card',body:'Latest body',evidence:[]},stale],
+    ] as const) {
+      await tx.run(`INSERT INTO assistant_card_versions(seq,card_id,version,request_hash,state,private_json,created_at,stale)
+        VALUES($1,$2,$3,$4,'open',$5,$6,$7)`,[await allocateSequence(tx,'assistant_card_versions'),id,version,randomUUID(),body,createdAt,retired]);
+    }
+    await tx.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
+      VALUES('assistant_card',$1,'item',$2,'evidence:latest',$3)`, [id, ref, createdAt]);
+  });
   return id;
 }
 
-function chat(node: Runtime, mirroredId: string) {
+async function chat(node: Runtime, mirroredId: string) {
   const db = node.store.db, conversation = randomUUID();
-  db.prepare("INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES(?,'Generated',?,?,'{}')").run(conversation, at, at);
+  await db.run("INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES($1,'Generated',$2,$3,'{}')", [conversation, at, at]);
   for (const [idx, id] of [randomUUID(), mirroredId].entries()) {
-    db.prepare('INSERT INTO conversation_turns(conversation_id,idx,id,json) VALUES(?,?,?,?)')
-      .run(conversation, idx, id, JSON.stringify({ id, createdAt: at, question: 'Generated question' }));
+    await db.run('INSERT INTO conversation_turns(conversation_id,idx,id,json) VALUES($1,$2,$3,$4)', [conversation, idx, id, JSON.stringify({ id, createdAt: at, question: 'Generated question' })]);
   }
 }
 
@@ -126,15 +132,16 @@ test('day, month and year share a single local projection, separate creation fro
   const id = await note(f.node);
   await note(f.node, '2025-02-27T18:10:00.000Z');
   await note(f.node, '2024-03-01T01:00:00.000Z');
-  memory(f.node, id);
-  card(f.node, id);
-  card(f.node, id, '2025-02-27T18:10:00.000Z');
-  card(f.node, id, at, 'open', 1);
-  chat(f.node, id);
-  await f.summary(day, 'none', 'UTC');
+  await memory(f.node, id);
+  await card(f.node, id);
+  await card(f.node, id, '2025-02-27T18:10:00.000Z');
+  await card(f.node, id, at, 'open', true);
+  await chat(f.node, id);
+  // Live aggregation derives each time zone independently without storing buckets.
+  const utc = await f.summary(day, 'none', 'UTC');
   const d = await f.summary(day, 'previous');
-  const zones = f.node.store.db.prepare('SELECT DISTINCT time_zone FROM daily_evidence_stats WHERE date_key=?').all('2025-02-28');
-  assert.ok(zones.some(row => row.time_zone === 'UTC') && zones.some(row => row.time_zone === zone));
+  assert.notEqual(utc.kpis.records.value, d.kpis.records.value);
+  assert.deepEqual(await f.summary(day, 'none', 'UTC'),utc);
   assert.equal(d.comparePeriodKey, '2025-02-28');
   assert.deepEqual(d.kpis.records, { value: 3, previousValue: 1, delta: 2, deltaPct: 200, sparkline: [3, ...Array(23).fill(0)] });
   assert.equal(d.kpis.memories.value, 1);
@@ -177,34 +184,19 @@ test('SQL execution count stays bounded across a month and all 365 days', async 
   const db = f.node.store.db;
   for (let i = 0; i < 365; i++) {
     const iso = new Date(Date.UTC(2025, 0, i + 1)).toISOString();
-    card(f.node, await note(f.node, iso), iso, 'open');
+    await card(f.node, await note(f.node, iso), iso, 'open');
   }
   async function measure(period: string, tz = zone) {
-    const prepare = db.prepare;
-    const queries: string[] = [];
-    db.prepare = function (sql: string) {
-      const stmt = prepare.call(db, sql);
-      return new Proxy(stmt, {
-        get(target, key) {
-          const fn = Reflect.get(target, key);
-          if (typeof fn !== 'function') return fn;
-          return (...args: unknown[]) => {
-            if (['get', 'all', 'run', 'iterate'].includes(String(key))) queries.push(sql);
-            return fn.apply(target, args);
-          };
-        },
-      });
-    };
+    const pool=t.mock.method(db,'query'),pinned=t.mock.method(PgTransaction.prototype,'query');
     try {
       const result = await f.summary(period, 'none', tz);
       assert.equal(result.kpis.records.value, result.totalDays);
       assert.equal(result.kpis.insights.value, result.totalDays);
-      assert.equal(queries.filter(q => q.includes('FROM daily_evidence_stats WHERE time_zone=? AND date_key>=?')).length, 1);
-      const inserts = queries.filter(q => q.includes('INSERT INTO daily_evidence_stats('));
-      if (tz === 'Asia/Tokyo') assert.equal(inserts.length, 1, 'one bulk write for 365 cold buckets');
-      else assert.ok(inserts.length <= 1);
+      const queries=[...pool.mock.calls,...pinned.mock.calls].map(call=>call.arguments[0]);
+      assert.equal(queries.filter(sql=>sql.includes('count(*) AS count FROM evidence')).length,1,'one PG aggregate over the entire range');
+      assert.equal(queries.filter(sql=>/INSERT INTO daily_evidence_stats/i.test(sql)).length,0,'live reads never write buckets');
       return queries.length;
-    } finally { db.prepare = prepare; }
+    } finally { pool.mock.restore();pinned.mock.restore(); }
   }
   const cold = await measure('2025', 'Asia/Tokyo');
   assert.ok(cold < 120, `cold projection must batch its inserts, got ${cold} executions`);
@@ -246,11 +238,11 @@ test('mock analysis grounds citations, survives restart, skips cache hits, refre
   assert.equal((await f.summary('2025-03', 'none', 'UTC')).brief, null);
   const allowed = await note(f.node, '2025-03-01T04:00:00.000Z', 'allowed', 'Visible');
   assert.equal((await f.summary('2025-03')).brief?.stale, true);
-  const mem = memory(f.node, id);
-  card(f.node, mem);
-  card(f.node, id);
-  chat(f.node, id);
-  f.node.modelAuthorization.command({ revision: f.node.modelAuthorization.view().revision, operationId: randomUUID(),
+  const mem = await memory(f.node, id);
+  await card(f.node, mem);
+  await card(f.node, id);
+  await chat(f.node, id);
+  await f.node.modelAuthorization.command({ revision: (await f.node.modelAuthorization.view()).revision, operationId: randomUUID(),
     action: 'exclude', excludedSourceIds: ['device:restricted', moteConversationSourceId] });
   const filtered = await f.evidence();
   assert.deepEqual(filtered.items.map((item: { id: string }) => item.id), [`capture:${allowed}`]);
@@ -270,36 +262,41 @@ test('card visibility follows current versions, inline memory lineage and source
   const f = await fixture(t);
   const { db } = f.node.store;
   const id = await note(f.node);
-  const memoryId = memory(f.node, id);
-  const cardId = card(f.node, memoryId);
-  db.prepare("DELETE FROM evidence_links WHERE owner_type='memory' AND owner_id=?").run(memoryId);
-  const direct = card(f.node, id);
+  const memoryId = await memory(f.node, id);
+  const cardId = await card(f.node, memoryId);
+  await db.run("DELETE FROM evidence_links WHERE owner_type='memory' AND owner_id=$1", [memoryId]);
+  const direct = await card(f.node, id);
   assert.equal((await f.summary(day)).kpis.milestones.value, 2);
-  db.prepare('UPDATE assistant_card_versions SET private_json=NULL WHERE card_id=? AND version=?').run(direct, 'latest');
+  await db.run('UPDATE assistant_card_versions SET private_json=NULL WHERE card_id=$1 AND version=$2', [direct, 'latest']);
   const visible = await f.evidence();
   assert.equal(visible.counts.milestones, 1);
   assert.ok(visible.items.some((item: { id: string }) => item.id === `card:${cardId}`));
   const source = 'device:fixture';
-  db.prepare("INSERT INTO sources(id,kind,created_at,updated_at) VALUES(?,'device',?,?)").run(source, at, at);
-  db.prepare(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
-    VALUES('assistant_card',?,'source',?,'context:latest',?)`).run(cardId, source, at);
+  await db.run("INSERT INTO sources(id,kind,config_json,created_at,updated_at) VALUES($1,'device',$2,$3,$3)",
+    [source,{id:source,kind:'device',name:'Generated device',deviceId:'fixture',platform:'macos'},at]);
+  await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
+    VALUES('assistant_card',$1,'source',$2,'context:latest',$3)`, [cardId, source, at]);
   assert.equal((await f.evidence()).counts.milestones, 1);
-  db.prepare('UPDATE sources SET enabled=0 WHERE id=?').run(source);
+  await db.run('UPDATE sources SET enabled=false WHERE id=$1', [source]);
   assert.equal((await f.evidence()).counts.milestones, 0);
-  db.prepare("DELETE FROM evidence_links WHERE owner_id=? AND target_type='source'").run(cardId);
-  const changed = db.prepare('UPDATE sources SET enabled=1, excluded=1 WHERE id=?').run(source);
+  await db.run("DELETE FROM evidence_links WHERE owner_id=$1 AND target_type='source'", [cardId]);
+  const changed = await db.run('UPDATE sources SET enabled=true, excluded=true WHERE id=$1', [source]);
   assert.equal(changed.changes, 1);
   const excluded = await f.evidence();
   assert.deepEqual(excluded.items, []);
   assert.deepEqual(excluded.counts, { records: 0, memories: 0, insights: 0, milestones: 0 });
-  db.exec('SAVEPOINT missing_cards');
-  try {
-    db.exec('ALTER TABLE assistant_card_versions RENAME TO absent_versions');
-    const port = f.node.backendContext.get('moteContext')!;
-    assert.deepEqual(await port.queryAssistantCards({ after: at, before: '2025-03-02T00:00:00.000Z' }), []);
-  } finally {
-    db.exec('ROLLBACK TO missing_cards; RELEASE missing_cards');
-  }
+  // PG installs all relations together. A missing current version must
+  // never expose prior content, even after authorization is restored.
+  await db.run('UPDATE sources SET excluded=false WHERE id=$1',[source]);
+  await db.run("DELETE FROM assistant_card_versions WHERE version='latest'");
+  const port = f.node.backendContext.get('moteContext')!;
+  const range={ after: at, before: '2025-03-02T00:00:00.000Z' };
+  assert.deepEqual(await port.queryAssistantCards(range), []);
+  await assert.rejects(db.transaction(async tx=>{
+    await tx.exec('ALTER TABLE assistant_card_versions RENAME TO absent_versions');
+    await port.queryAssistantCards(range);
+  }),{code:'42P01'});
+  assert.deepEqual(await port.queryAssistantCards(range), []);
 });
 
 test('a shifted sample keeps old citations visible and stale, without influencing the next analysis', async t => {
@@ -409,7 +406,7 @@ test('authorized automatic analysis runs in the background lane only for a day w
   await note(f.node, ts);
   await authorizeFixtureModels(f.node);
   await f.node.insightAutoAnalyzer.scanPlugin(LIFE_PULSE_PLUGIN_ID, true);
-  const jobs = f.node.executor.list({ kind: 'plugin.insight.analyze' }).items.filter(job => job.input.pluginId === LIFE_PULSE_PLUGIN_ID);
+  const jobs = (await f.node.executor.list({ kind: 'plugin.insight.analyze' })).items.filter(job => job.input.pluginId === LIFE_PULSE_PLUGIN_ID);
   assert.equal(jobs.length, 1);
   await f.node.executor.drain(jobs.map(job => job.id));
   const tz = await f.node.backendContext.get('moteContext')!.defaultTimeZone();
@@ -423,16 +420,16 @@ test('file chunks behind material anchors keep the day chart and evidence in syn
   const { db } = f.node.store;
   const original = await note(f.node, at, 'file-device');
   const artifact = randomUUID(), chunk = randomUUID(), anchor = randomUUID();
-  db.prepare(`INSERT INTO item_outputs(id,item_id,kind,created_at,updated_at)
-    VALUES(?,?,'file_artifact',?,?)`).run(artifact, original, at, at);
-  db.prepare(`INSERT INTO item_chunks(id,item_id,seq,text,metadata_json,created_at)
-    VALUES(?,?,0,'Generated chunk',?,?)`).run(chunk, original, JSON.stringify({ artifact_id: artifact }), at);
-  db.prepare(`INSERT INTO material_state(id,item_id,kind,content_text,created_at,updated_at)
-    VALUES(?,?,'material_evidence',?,?,?)`).run('me:' + anchor, randomUUID(), anchor, at, at);
-  db.prepare(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
-    VALUES('material_anchor',?,'item',?,'evidence',?)`).run(anchor, chunk, at);
-  const mem = memory(f.node, anchor, original);
-  const linked = card(f.node, mem);
+  await db.run(`INSERT INTO item_outputs(id,item_id,kind,created_at,updated_at)
+    VALUES($1,$2,'file_artifact',$3,$4)`, [artifact, original, at, at]);
+  await db.run(`INSERT INTO item_chunks(id,item_id,seq,content_text,metadata_json,created_at)
+    VALUES($1,$2,0,'Generated chunk',$3,$4)`, [chunk, original, JSON.stringify({ artifact_id: artifact }), at]);
+  await db.run(`INSERT INTO material_state(id,item_id,kind,content_text,created_at,updated_at)
+    VALUES($1,$2,'material_evidence',$3,$4,$5)`, ['me:' + anchor, randomUUID(), anchor, at, at]);
+  await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
+    VALUES('material_anchor',$1,'item',$2,'evidence',$3)`, [anchor, chunk, at]);
+  const mem = await memory(f.node, anchor, original);
+  const linked = await card(f.node, mem);
   const result = await f.summary(day);
   assert.equal(result.kpis.records.value, 2);
   assert.equal(result.hourlyPulse[0].records, 2);
@@ -443,13 +440,13 @@ test('file chunks behind material anchors keep the day chart and evidence in syn
     const items = (await f.evidence()).items;
     assert.ok(!items.some((item: { id: string }) => item.id === 'memory:' + mem || item.id === 'card:' + linked));
   };
-  db.prepare('UPDATE item_outputs SET current=0 WHERE id=?').run(artifact);
+  await db.run('UPDATE item_outputs SET current=false WHERE id=$1', [artifact]);
   await checkHidden();
-  db.prepare('UPDATE item_outputs SET current=1 WHERE id=?').run(artifact);
-  db.prepare('UPDATE material_state SET current=0 WHERE id=?').run('me:' + anchor);
+  await db.run('UPDATE item_outputs SET current=true WHERE id=$1', [artifact]);
+  await db.run('UPDATE material_state SET current=false WHERE id=$1', ['me:' + anchor]);
   await checkHidden();
-  db.prepare('UPDATE material_state SET current=1 WHERE id=?').run('me:' + anchor);
-  f.node.modelAuthorization.command({ revision: f.node.modelAuthorization.view().revision, operationId: randomUUID(),
+  await db.run('UPDATE material_state SET current=true WHERE id=$1', ['me:' + anchor]);
+  await f.node.modelAuthorization.command({ revision: (await f.node.modelAuthorization.view()).revision, operationId: randomUUID(),
     action: 'exclude', excludedSourceIds: ['device:file-device'] });
   await checkHidden();
 });
@@ -465,9 +462,9 @@ test('a mixed brief selects only original captures and authorizes derived citati
     });
   });
   const id = await note(f.node);
-  const derived = memory(f.node, id);
-  const insight = card(f.node, id);
-  chat(f.node, id);
+  const derived = await memory(f.node, id);
+  const insight = await card(f.node, id);
+  await chat(f.node, id);
   const result = await f.analyze({ granularity: 'day', period: day, timeZone: zone });
   assert.equal(result.analyzed, true, JSON.stringify(result));
   assert.equal(queries.length, 1);
@@ -482,15 +479,17 @@ test('a mixed brief selects only original captures and authorizes derived citati
 test('an owner correction counts its note once in both daily and hourly totals, even after restart', async t => {
   const f = await fixture(t);
   const ref = await note(f.node);
-  const id = memory(f.node, ref);
+  const id = await memory(f.node, ref);
   const before = await f.summary(day);
   assert.equal(before.kpis.records.value, 2);
   const identity = { noteId: randomUUID(), memoryId: randomUUID(), at: '2025-03-01T02:00:00.000Z' };
   const change = { version: 1, title: 'Generated correction', statement: 'Corrected by the owner' };
-  await assert.rejects(f.node.memories.correct(id, change, undefined, identity, () => {
-    throw new Error('generated correction failure');
-  }), /generated correction failure/);
-  assert.equal(f.node.store.evidence([identity.noteId]).length, 0);
+  // The completion callback now runs after commit. Fail the real write after
+  // the correction note was ingested to prove the two still roll back together.
+  const restore=await rejectPgWrites(f.node.store,'memories','INSERT');
+  await assert.rejects(f.node.memories.correct(id, change, undefined, identity),{code:'P0001',message:'Generated PostgreSQL write failure'});
+  await restore();
+  assert.equal((await f.node.store.evidence([identity.noteId])).length, 0);
   assert.equal((await f.summary(day)).kpis.records.value, 2, 'a failed correction rolls back its daily count');
   await f.node.memories.correct(id, change, undefined, identity);
   const verify = async () => {
@@ -501,12 +500,13 @@ test('an owner correction counts its note once in both daily and hourly totals, 
     assert.equal(summary.sourceBreakdown.reduce((n, point) => n + point.count, 0), 3);
   };
   await verify();
-  // An old projection may already double-count an owner note while the
-  // source revision matches. Opening the vault must repair it once.
+  // A stale legacy bucket must have no effect on live totals, even across restart.
   const db = f.node.store.db;
-  db.prepare("UPDATE daily_evidence_stats SET evidence_count=evidence_count+1 WHERE time_zone=? AND date_key=? AND provenance_source_id='device:mote-owner-review'").run(zone, day);
-  db.prepare('UPDATE daily_evidence_stats_state SET projection_version=1 WHERE time_zone=?').run(zone);
-  assert.equal(db.prepare('SELECT sum(evidence_count) n FROM daily_evidence_stats WHERE time_zone=? AND date_key=?').get(zone, day)?.n, 4);
+  await db.run(`INSERT INTO daily_evidence_stats(time_zone,date_key,record_kind,source_kind,provenance_source_id,evidence_count)
+    VALUES($1,$2,'capture','note','device:mote-owner-review',4)`,[zone,day]);
+  await db.run('INSERT INTO daily_evidence_stats_state(time_zone,projection_version,built_at) VALUES($1,1,now())',[zone]);
+  assert.equal((await db.get('SELECT sum(evidence_count)::bigint n FROM daily_evidence_stats WHERE time_zone=$1 AND date_key=$2',[zone,day]))?.n,4);
+  await verify();
   await f.restart();
   await verify();
 });
