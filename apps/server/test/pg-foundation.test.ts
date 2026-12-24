@@ -12,6 +12,7 @@ import {
 import {ManagedPostgresRuntime, openManagedPostgres, resolvePostgresBinaries} from '../src/pg-runtime.js';
 import {PG_EPOCH8_VERSION, installPgEpoch8Schema, listInstalledPgTables} from '../src/pg-schema.js';
 import {ALL_SCOPES} from '../src/projection-scopes.js';
+import {publishOperations} from '../src/operation-journal.js';
 import {StoreError} from '../src/store-error.js';
 import {createTestPgDatabase, createTestPgVaultDir} from './helpers/pg-test-harness.js';
 
@@ -161,7 +162,7 @@ const expectedTables = `
   memories memory_jobs memory_batches memory_checkpoints memory_input_plans memory_input_authorizations memory_deletions
   memory_lifecycle_events memory_provider_evidence_revocations memory_phase_drafts memory_events memory_control_state
   conversations conversation_turns conversation_messages conversation_runs conversation_retired_roots conversation_retired_turn_roots
-  query_runs jobs operation_projections task_records assistant_cards assistant_card_versions assistant_card_feedback
+  query_runs jobs operation_changes operation_parents operation_projections task_records assistant_cards assistant_card_versions assistant_card_feedback
   assistant_card_feedback_evidence assistant_card_feedback_context assistant_commitments assistant_commitment_events
   assistant_matters assistant_routines assistant_routine_occurrences assistant_change_log assistant_change_state
   assistant_control_state owner_questions owner_question_replies todos actions external_calendar_actions action_meta
@@ -522,6 +523,8 @@ test('managed and URL-based custom-format backups restore into independent datab
   const expected = await db.all(rows);
   assert.equal(expected.length, 1);
   assert.deepEqual(expected[0].payload, bytes);
+  await db.run("INSERT INTO operation_parents(child_id,parent_id) VALUES ('generated-child','generated-parent')");
+  await publishOperations(db, ['generated-child']);
   const dump = join(dir, 'managed backup.dump');
   await runtime.dumpDatabase(dump);
   assert.equal(readFileSync(dump).subarray(0, 5).toString(), 'PGDMP');
@@ -571,6 +574,12 @@ test('managed and URL-based custom-format backups restore into independent datab
   assert.deepEqual(await destination.db.all(rows), [{...expected[0], search_text: 'second copy'}]);
   assert.deepEqual(await destination.db.all('SELECT id FROM items'), [{id: 'backup'}]);
   assert.deepEqual((await listInstalledPgTables(destination.db)).sort(), expectedTables);
+
+  assert.deepEqual(await destination.db.all('SELECT * FROM operation_parents'),
+    [{child_id: 'generated-child', parent_id: 'generated-parent'}]);
+  await publishOperations(destination.db, ['generated-parent']);
+  assert.deepEqual(await destination.db.all('SELECT * FROM operation_changes ORDER BY seq'),
+    [{seq: 1, operation_id: 'generated-child'}, {seq: 2, operation_id: 'generated-parent'}]);
 
   await db.exec('CREATE DATABASE without_vector');
   const fallback = new PgDatabase({...runtime.poolConfig, database: 'without_vector'});
