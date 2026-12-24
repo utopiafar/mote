@@ -170,7 +170,6 @@ test('two planners share a single claimed material package and a withdrawn grant
 
 import {createEvidenceDeletion} from '../src/plugins/evidence-deletion.js';
 import {MaterialNoteDeletion} from '../src/material-note-deletion.js';
-import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
 
 test('publication deletion denies a virtual excerpt and revalidates alias identity before a destructive write',async t=>{

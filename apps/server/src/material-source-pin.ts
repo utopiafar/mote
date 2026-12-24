@@ -32,7 +32,7 @@ export async function materialSourcePin(store:Store,materials:MaterialStore,mate
   const captureId=await sourceHead(store,materials,material);
   if(captureId)return {kind:'source-item',sourceId:material.origin.sourceId,externalId:material.origin.externalId,captureId};
   if(checkpoints&&material.kind==='mote.coding-session'){
-    const checkpoint=checkpoints.groupCheckpoint(material.origin.sourceId,material.origin.externalId);
+    const checkpoint=await checkpoints.groupCheckpoint(material.origin.sourceId,material.origin.externalId);
     if(checkpoint)return {kind:'archive-group',sourceId:material.origin.sourceId,group:material.origin.externalId,checkpoint};
   }
   // Unknown organizers must not silently widen a pending selection on revision changes.
@@ -43,5 +43,5 @@ export async function materialSourceCurrent(store:Store,materials:MaterialStore,
   if(pin.kind==='material-revision')return material.ref===pin.ref;
   if(material.origin.sourceId!==pin.sourceId)return false;
   if(pin.kind==='source-item')return material.origin.externalId===pin.externalId&&await sourceHead(store,materials,material)===pin.captureId;
-  return material.origin.externalId===pin.group&&checkpoints?.groupCheckpoint(pin.sourceId,pin.group)===pin.checkpoint;
+  return material.origin.externalId===pin.group&&await checkpoints?.groupCheckpoint(pin.sourceId,pin.group)===pin.checkpoint;
 }

@@ -57,7 +57,7 @@ const lanes=WORKFLOW_LANES;
  * this host owns retries, lineage, cancellation and transaction boundaries. */
 export class ProcessingRuntime {
   readonly registry:ContextProcessorRegistry;readonly consumers:MaterialConsumerRegistry;
-  consumerAllowed:(sourceId:string,bindingId:string)=>boolean=()=>false;readonly context:Context;private readonly resources:PluginResourceScope;
+  consumerAllowed:(sourceId:string,bindingId:string)=>boolean|Promise<boolean>=()=>false;readonly context:Context;private readonly resources:PluginResourceScope;
   readonly ready:Promise<void>;readonly engine:ExecutionEngine;private owned:boolean;private stopping=false;private accepting=true;private closing?:Promise<void>;
   // Logical execution cancellation can finish before an async plugin returns.
   private tasks=new Set<Promise<unknown>>();
@@ -81,7 +81,7 @@ export class ProcessingRuntime {
       classify:error=>{const category=error instanceof ProcessingFailure?error.category:error instanceof z.ZodError?'permanent':error instanceof StoreError?(error.statusCode===409?'blocked':'permanent'):'permanent';return new ExecutionFailure(category,error instanceof ProcessingFailure?(/^[a-z][a-z0-9_.:-]{0,99}$/.test(error.code)?error.code:'processor_failed'):category);},
     }));
     this.unregister.push(this.engine.register({kind:'material-consumer.plan',pool:'material-consumer.plan',concurrency:()=>2,policy:EXECUTION_POLICIES.deterministic,timeoutMs:300000,
-      validate:async step=>{const material=await this.materials?.get(String(step.input.ref));return Boolean(material&&(await this.materials?.get(material.id))?.ref===material.ref&&this.consumerAllowed(material.origin.sourceId,String(step.input.bindingId)));},
+      validate:async step=>{const material=await this.materials?.get(String(step.input.ref));return Boolean(material&&(await this.materials?.get(material.id))?.ref===material.ref&&await this.consumerAllowed(material.origin.sourceId,String(step.input.bindingId)));},
       admit:async step=>{
         const binding=this.consumers.get(String(step.input.bindingId));
         if(!binding||fingerprint(binding)!==step.input.bindingFingerprint)return new ExecutionFailure('blocked','consumer_binding_unavailable');
@@ -222,7 +222,7 @@ export class ProcessingRuntime {
       for(const input of context)if(input.fingerprint!==await this.attributionFingerprint(input.id))return false;
     }
     const grant=job.consumerGrant;
-    if(grant&&(!this.consumerAllowed(grant.sourceId,grant.bindingId)||fingerprint(this.consumers.get(grant.bindingId))!==grant.bindingFingerprint))return false;
+    if(grant&&(!await this.consumerAllowed(grant.sourceId,grant.bindingId)||fingerprint(this.consumers.get(grant.bindingId))!==grant.bindingFingerprint))return false;
     for(const product of job.productInputs??[]){
       if(product.authority==='artifact'){
         if(await this.store.archive.revision(product.id)!==product.revision)return false;

@@ -21,6 +21,7 @@ export class SourceStore {
   readonly contexts:SourceContextStore;
   constructor(public store:Store,public pipelines?:SourcePipelineRuntime,private readonly memoryInputs:MemoryInputAuthorization|undefined=pipelines?.memoryWork.inputs){
     this.contexts=new SourceContextStore(store);
+    pipelines?.bindSourcePause(id=>this.update(id,{enabled:false}));
     const origRegister=this.capabilities.register.bind(this.capabilities);
     const origUnregister=this.capabilities.unregister.bind(this.capabilities);
     this.capabilities.register=(kind,descriptor)=>{origRegister(kind,descriptor);this.capabilityEpoch++;};
@@ -174,9 +175,9 @@ export class SourceStore {
         if(Date.parse(item.observedAt)>Date.now()+86400000)throw new StoreError('Observation cannot be in the future');
         if(source.retention==='reference'&&item.layer!=='reference')throw new StoreError('This source accepts references only',409);
       }
-      if(this.pipelines?.select(source)?.storage==='conversation'){
+      if(this.pipelines&&(await this.pipelines.select(source))?.storage==='conversation'){
         if(transaction)throw new StoreError('Record transaction callbacks are unavailable for conversation sources',409);
-        return (await this.pipelines.receiveAsync(source,items,()=>{authorize?.();}))!;
+        return (await this.pipelines.receiveAsync(source,items,()=>authorize?.()))!;
       }
       const plans:{item:SourceItem;hash:string;id:string;prior:Version|undefined;capture:unknown}[]=[];
       for(const item of items){

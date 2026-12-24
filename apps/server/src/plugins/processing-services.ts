@@ -159,7 +159,7 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
       try{
         workflows=new ProcessingRuntime(dependencies.store,[],{},Date.now,dependencies.executor,dependencies.materials,scope,dependencies.configService);
         dependencies.sourcePipelines.setProductConsumer(workflows);
-        workflows.consumerAllowed=(sourceId,bindingId)=>dependencies.sourcePipelines.options(sourceId).consumers.includes(bindingId);
+        workflows.consumerAllowed=async(sourceId,bindingId)=>(await dependencies.sourcePipelines.options(sourceId)).consumers.includes(bindingId);
         processing=new FileProcessing(scope,dependencies.files,dependencies.transcriptionProvider,undefined,{
           modelAuthority:dependencies.modelAuthority,configService:dependencies.configService,executor:dependencies.executor,
           ...(dependencies.plugins?.length?{plugins:[...dependencies.plugins],extraPorts:{moteMaterialCatalog:dependencies.materials.catalog.registry,moteMaterialConsumers:workflows.consumers}}:{}),builtinContributions:false,analyze:dependencies.analyze,analysisSnapshot:dependencies.analysisSnapshot,

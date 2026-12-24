@@ -251,6 +251,7 @@ const library = `
   CREATE INDEX IF NOT EXISTS materials_recent ON materials (last_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS materials_source ON materials (source_id, last_at DESC, id DESC);
   CREATE TABLE IF NOT EXISTS coding_session_events (
+    receive_seq BIGINT GENERATED ALWAYS AS IDENTITY,
     source_id TEXT NOT NULL, external_id TEXT NOT NULL, group_key TEXT NOT NULL, revision TEXT NOT NULL,
     observed_at TIMESTAMPTZ NOT NULL, deleted BOOLEAN NOT NULL DEFAULT false,
     is_conversation BOOLEAN NOT NULL DEFAULT false, has_relations BOOLEAN NOT NULL DEFAULT false,

@@ -181,7 +181,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private lifecycleDisposed=false;
   private readonly derivedChecks=new AsyncLocalStorage<ReadonlySet<string>>();
   private releaseDerivedRead?:()=>void;
-  constructor(readonly store:Store,readonly sources:SourceStore,readonly files?:FileStore,private readonly indexer?:Pick<Indexer,'search'>,private readonly fileEvidence?:FileEvidence,private readonly materials?:MaterialStore,private readonly sourcePipelines?:SourcePipelineRuntime,private readonly sourceItemRecipes?:SourceItemRecipeCatalog,private readonly materialMemoryReady?:(ref:string)=>boolean,private readonly sourceContexts:SourceContextStore=new SourceContextStore(store),memory?:{records?:MemoryStore}){
+  constructor(readonly store:Store,readonly sources:SourceStore,readonly files?:FileStore,private readonly indexer?:Pick<Indexer,'search'>,private readonly fileEvidence?:FileEvidence,private readonly materials?:MaterialStore,private readonly sourcePipelines?:SourcePipelineRuntime,private readonly sourceItemRecipes?:SourceItemRecipeCatalog,private readonly materialMemoryReady?:(ref:string)=>boolean|Promise<boolean>,private readonly sourceContexts:SourceContextStore=new SourceContextStore(store),memory?:{records?:MemoryStore}){
     this.archivedFiles=new ArchivedFileStore(store);
     this.memories=memory?.records??openEvidenceMemoryRecords(store,materials,files);
   }
@@ -427,7 +427,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!evidenceIds&&!await admission.material(scoped.members))return;
       const sourcePin=await materialSourcePin(this.store,this.materials!,material,this.sourcePipelines);
       for(const strategy of bindings){
-        const required=[...(strategy.requires??(allowList?await this.materials!.requirementsForEvidence(material.ref,allowList):this.sourcePipelines?.memoryWork.sourceRequirements(material.ref))??['material'])];
+        const required=[...(strategy.requires??(allowList?await this.materials!.requirementsForEvidence(material.ref,allowList):await this.sourcePipelines?.memoryWork.sourceRequirements(material.ref))??['material'])];
         manualPlans.push({materialId:material.id,selectedRef:material.ref,sourcePin,strategy,required,...(allowList?{evidenceAllowList:allowList}:{})});
       }
       const original=await this.authoredMaterialOriginal(material);
@@ -1153,7 +1153,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     let source;
     try{source=await this.sources.getSource(sourceId);}catch{return runtime?.registry.declared(sourceKind)?[]:undefined;}
     try{
-      const pipeline=runtime?.selectionForRead(source);
+      const pipeline=await runtime?.selectionForRead(source);
       if(pipeline?.storage==='conversation'&&source.kind==='coding-agent')return CODING_EXPOSURE_ROUTES;
       if(pipeline?.storage==='conversation')return [];
       if(this.sourceItemRecipes)return await this.sourceItemRecipes.routesForSourceId(sourceId);
@@ -1470,10 +1470,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         if(!await this.captureExposure(original,'memory',policy,'capture',metadataOnly))return false;
       }else{
         try{
-          const source=await this.sources.getSource(material.origin.sourceId),pipeline=this.sourcePipelines?.selectionForRead(source);
+          const source=await this.sources.getSource(material.origin.sourceId),pipeline=await this.sourcePipelines?.selectionForRead(source);
           if(!planning&&!required){
-            if(pipeline&&!materialDependencyStatus(material,this.sourcePipelines!.options(source.id).memoryDependencies??pipeline.memoryDependencies??['material']).ready)return false;
-            if(pipeline?.storage!=='conversation'&&!this.materialMemoryReady?.(material.ref))return false;
+            if(pipeline&&!materialDependencyStatus(material,(await this.sourcePipelines!.options(source.id)).memoryDependencies??pipeline.memoryDependencies??['material']).ready)return false;
+            if(pipeline?.storage!=='conversation'&&!await this.materialMemoryReady?.(material.ref))return false;
           }
         }catch{return false;}
       }
@@ -2066,7 +2066,7 @@ export interface EvidenceReaderAssemblyDependencies {
   readonly materials?:MaterialStore;
   readonly sourcePipelines?:SourcePipelineRuntime;
   readonly sourceItemRecipes?:SourceItemRecipeCatalog;
-  readonly materialMemoryReady?:(ref:string)=>boolean;
+  readonly materialMemoryReady?:(ref:string)=>boolean|Promise<boolean>;
   readonly sourceContexts?:SourceContextStore;
   readonly memoryRecords?:MemoryStore;
 }
