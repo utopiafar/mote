@@ -48,11 +48,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
  const ranges:{id:string;offset:number;length:number}[]=[],sourceId='generated-catalog-context';let context!:MaterialRecord,contextDraft!:MaterialDraft,contextParent='';
  for(const name of ['target','context']){
   const source='generated-catalog-'+name,id=randomUUID(),text=name==='target'?'GENERATED_TARGET_BODY retained original.':'GENERATED_UNREAD_BODY retained original.';
-  node.sources.register({id:source,name:'Generated '+name,kind:'custom',deviceId:'generated',platform:'import'});
-  node.sources.updateContext(source,{expectedVersion:0,description:'Generated '+name+' owner declaration.'});
+  await node.sources.register({id:source,name:'Generated '+name,kind:'custom',deviceId:'generated',platform:'import'});
+  await node.sources.updateContext(source,{expectedVersion:0,description:'Generated '+name+' owner declaration.'});
   await node.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:text});
   const draft:MaterialDraft={id:materialId(source,name),kind:'mote.note',schemaVersion:1,title:'Generated '+name,origin:{sourceId:source,externalId:name,deviceId:'generated'},members:[{id,kind:'capture',ref:'capture:'+id}],blocks:[{id:'body',kind:'text',format:'plain',text,memberIds:[id]}],artifacts:[{key:'source-body',state:'ready',blockIds:['body']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}};
-  const material=node.materials.publish(draft),anchor=node.materials.input(material.ref,['source-body'])!.evidenceIds[0];ranges.push({id:anchor,offset:0,length:text.length});
+  const material=await node.materials.publish(draft),anchor=(await node.materials.input(material.ref,['source-body']))!.evidenceIds[0];ranges.push({id:anchor,offset:0,length:text.length});
   if(name==='context'){context=material;contextDraft=draft;contextParent=id;}
  }
  const diagnostics=node.featureServices.diagnostics,trace=diagnostics.agentTrace.bind(diagnostics);
@@ -68,7 +68,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
     }else if(mutation==='deleted-context'){
      const reply=await node.app.inject({method:'DELETE',url:'/api/captures/'+contextParent,headers});assert.equal(reply.statusCode,200,reply.body);
     }else if(mutation==='unread-body'){
-     node.materials.publish({...contextDraft,blocks:contextDraft.blocks.map(block=>({...block,text:'Generated replacement unread body.'}))},{expectedRevision:context.revision});
+     await node.materials.publish({...contextDraft,blocks:contextDraft.blocks.map(block=>({...block,text:'Generated replacement unread body.'}))},{expectedRevision:context.revision});
     }
    })();
   }
@@ -77,7 +77,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
  // The public route deliberately does not grant context-only input ranges.
  // This is the same formal host entry used by the explicitly authorized
  // continuation helper; no raw original or unselected source is added.
- const job=node.memoryPipeline.create({evidenceIds:ranges.map(range=>range.id),evidenceRanges:[ranges[0]],contextEvidenceRanges:ranges,recipes:[{id:'mote.personal-memory',version:'5'}]});
+ const job=await node.memoryPipeline.create({evidenceIds:ranges.map(range=>range.id),evidenceRanges:[ranges[0]],contextEvidenceRanges:ranges,recipes:[{id:'mote.personal-memory',version:'5'}]});
  const done=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(job.id));await pendingMutation;assert.equal(assembled,true);
  if(adapter==='codex'){
   const sent=existsSync(turns)?readFileSync(turns,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];starts=sent.length;
@@ -85,9 +85,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
  }
  assert.equal(starts,['unchanged','unread-body'].includes(mutation)?1:0,'only already-disclosed metadata is fenced; unread body changes do not retire the independent target');
  assert.equal(done.completedBatches,0);assert.equal(done.memoryIds.length,0);assert.deepEqual(done.batches[0].evidenceRanges,[ranges[0]]);
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
+ assert.equal((await node.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,0);
  if(!['unchanged','unread-body'].includes(mutation)){
-  const step=node.store.db.prepare("SELECT state,error,attempts FROM jobs WHERE kind='memory.batch' AND operation_id=?").get('memory:'+job.id)!;
+  const step=(await node.store.db.get("SELECT state,error,attempts FROM jobs WHERE kind='memory.batch' AND operation_id=$1", ['memory:'+job.id]))!;
   assert.equal(step.error,'context_evidence_restricted');assert.equal(step.attempts,1);
  }
 });
@@ -97,35 +97,35 @@ test('a complete 4097-member catalog receipt checks metadata without reading bod
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-catalog-full',tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-unused',baseUrl:'https://generated.invalid',apiKey:'generated-unused',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async()=>{assert.fail('No model in a metadata fixture');}}});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
- const sourceId='generated-catalog-full',id=randomUUID();node.sources.register({id:sourceId,name:'Generated full catalog',kind:'custom',deviceId:'generated',platform:'import',retention:'archive'});
+ const sourceId='generated-catalog-full',id=randomUUID();await node.sources.register({id:sourceId,name:'Generated full catalog',kind:'custom',deviceId:'generated',platform:'import',retention:'archive'});
  await node.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated retained body.'});
- const material=node.materials.publish({id:materialId(sourceId,'full'),kind:'mote.note',schemaVersion:1,title:'Generated complete catalog',origin:{sourceId,externalId:'full',deviceId:'generated'},members:[{id,kind:'capture',ref:'capture:'+id}],blocks:Array.from({length:4097},(_,i)=>({id:'line-'+i,kind:'text',format:'plain',text:'Generated '+i,memberIds:[id]})),artifacts:[{key:'source-body',state:'ready',blockIds:Array.from({length:4097},(_,i)=>'line-'+i)}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}}),ids=node.materials.input(material.ref,['source-body'])!.evidenceIds;
- const reader=node.featureServices.evidenceReader,receipt=reader.memoryCatalogMetadata({memoryWork:{members:[],contextMembers:[],authorizedMembers:ids.map(id=>({id,materialRef:material.ref,sourceId,attributionContext:material.attributionContext}))}})!;
+ const material=await node.materials.publish({id:materialId(sourceId,'full'),kind:'mote.note',schemaVersion:1,title:'Generated complete catalog',origin:{sourceId,externalId:'full',deviceId:'generated'},members:[{id,kind:'capture',ref:'capture:'+id}],blocks:Array.from({length:4097},(_,i)=>({id:'line-'+i,kind:'text',format:'plain',text:'Generated '+i,memberIds:[id]})),artifacts:[{key:'source-body',state:'ready',blockIds:Array.from({length:4097},(_,i)=>'line-'+i)}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}}),ids=(await node.materials.input(material.ref,['source-body']))!.evidenceIds;
+ const reader=node.featureServices.evidenceReader,receipt=(await reader.memoryCatalogMetadata({memoryWork:{members:[],contextMembers:[],authorizedMembers:ids.map(id=>({id,materialRef:material.ref,sourceId,attributionContext:material.attributionContext}))}}))!;
  assert.equal(receipt.complete,true);assert.equal(receipt.members.length,4097);assert.equal(ids.length,4097);
- const bytes=Buffer.from('Generated attachment body'),file=node.archivedFiles.put({name:'generated.txt',mimeType:'text/plain',bytes});
- const parent=await node.sources.upsert(sourceId,{externalId:'generated-parent',revision:'1',observedAt:'2026-10-01T00:00:00Z',text:'Generated caption',kind:'message',layer:'original',document:{attachments:[{id:file.id,name:file.name,mimeType:file.mimeType}]}});node.archivedFiles.attach(parent.id,[file.id]);
+ const bytes=Buffer.from('Generated attachment body'),file=await node.archivedFiles.put({name:'generated.txt',mimeType:'text/plain',bytes});
+ const parent=await node.sources.upsert(sourceId,{externalId:'generated-parent',revision:'1',observedAt:'2026-10-01T00:00:00Z',text:'Generated caption',kind:'message',layer:'original',document:{attachments:[{id:file.id,name:file.name,mimeType:file.mimeType}]}});await node.archivedFiles.attach(parent.id,[file.id]);
  const child=await new FileAttachments(node.files).prepare(parent.id,file.id,{},()=>{}),artifact=randomUUID(),chunk=randomUUID();
- seedFileChunk(node.store.db,child.captureId,artifact,chunk,'Generated attachment body','text');
- const attachment=node.materials.publish({id:materialId(sourceId,'generated-attachment'),kind:'mote.message',schemaVersion:1,title:'Generated attachment',origin:{sourceId,externalId:'generated-attachment',deviceId:'generated'},members:[{id:child.captureId,kind:'capture',ref:'capture:'+child.captureId}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated attachment body',memberIds:[child.captureId]}],artifacts:[{key:'source-body',state:'ready',blockIds:['body']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}}),attachmentIds=node.materials.input(attachment.ref,['source-body'])!.evidenceIds;
- const attachmentReceipt=reader.memoryCatalogMetadata({memoryWork:{members:[],contextMembers:[],authorizedMembers:attachmentIds.map(id=>({id,materialRef:attachment.ref,sourceId,attributionContext:attachment.attributionContext}))}})!;
+ await seedFileChunk(node.store.db,child.captureId,artifact,chunk,'Generated attachment body','text');
+ const attachment=await node.materials.publish({id:materialId(sourceId,'generated-attachment'),kind:'mote.message',schemaVersion:1,title:'Generated attachment',origin:{sourceId,externalId:'generated-attachment',deviceId:'generated'},members:[{id:child.captureId,kind:'capture',ref:'capture:'+child.captureId}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated attachment body',memberIds:[child.captureId]}],artifacts:[{key:'source-body',state:'ready',blockIds:['body']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}}),attachmentIds=(await node.materials.input(attachment.ref,['source-body']))!.evidenceIds;
+ const attachmentReceipt=(await reader.memoryCatalogMetadata({memoryWork:{members:[],contextMembers:[],authorizedMembers:attachmentIds.map(id=>({id,materialRef:attachment.ref,sourceId,attributionContext:attachment.attributionContext}))}}))!;
  const originals=node.store.evidence,anchors=node.materials.evidence,text=node.materials.read,canonical=node.memories.readEvidence;
  node.store.evidence=()=>{assert.fail('A catalog guard must not load original bodies');};node.materials.evidence=()=>{assert.fail('A catalog guard must not load anchor bodies');};node.materials.read=()=>{assert.fail('A catalog guard must not read material text');};node.memories.readEvidence=()=>{assert.fail('A catalog guard must not acquire canonical body receipts');};
  try{
-  assert.equal(node.files.readableFile(child.captureId),child.captureId,'attachment file authority needs only parent metadata');
-  assert.equal(node.files.readableFile(chunk),child.captureId,'chunk resolution must not read its attachment parent body');
-  assert.equal(node.files.isCurrentEvidence(chunk),true,'current chunk authority needs only parent metadata');
-  assert.equal(node.files.readableHistoricalFile(child.captureId),true,'retained file authority needs only parent metadata');
-  const started=performance.now();assert.equal(reader.memoryCatalogMetadataAllowed(receipt),true);t.diagnostic('Generated 4097-member metadata guard: '+Math.round(performance.now()-started)+' ms');
-  assert.equal(reader.memoryCatalogMetadataAllowed(receipt,new EvidenceExposurePolicy([{sourceId,representation:'material',operation:'memory',allow:false}])),false);
-  assert.equal(reader.memoryCatalogMetadataAllowed(attachmentReceipt),true,'the existing parent attachment authority is checked without its private body');
-  assert.equal(fileAttachmentParent(node.store,child.captureId,true)?.record.id,parent.id);
-  assert.equal(node.featureServices.evidenceReader.contextDependenciesAllowed([chunk]),true,'raw dependency metadata also preserves the existing attachment authority without loading either body');
-  assert.equal(node.featureServices.evidenceReader.contextDependenciesAllowed([child.captureId,chunk]),true,'mixed file and chunk dependencies share the live parent check');
+  assert.equal(await node.files.readableFile(child.captureId),child.captureId,'attachment file authority needs only parent metadata');
+  assert.equal(await node.files.readableFile(chunk),child.captureId,'chunk resolution must not read its attachment parent body');
+  assert.equal(await node.files.isCurrentEvidence(chunk),true,'current chunk authority needs only parent metadata');
+  assert.equal(await node.files.readableHistoricalFile(child.captureId),true,'retained file authority needs only parent metadata');
+  const started=performance.now();assert.equal(await reader.memoryCatalogMetadataAllowed(receipt),true);t.diagnostic('Generated 4097-member metadata guard: '+Math.round(performance.now()-started)+' ms');
+  assert.equal(await reader.memoryCatalogMetadataAllowed(receipt,new EvidenceExposurePolicy([{sourceId,representation:'material',operation:'memory',allow:false}])),false);
+  assert.equal(await reader.memoryCatalogMetadataAllowed(attachmentReceipt),true,'the existing parent attachment authority is checked without its private body');
+  assert.equal((await fileAttachmentParent(node.store,child.captureId,true))?.record.id,parent.id);
+  assert.equal(await node.featureServices.evidenceReader.contextDependenciesAllowed([chunk]),true,'raw dependency metadata also preserves the existing attachment authority without loading either body');
+  assert.equal(await node.featureServices.evidenceReader.contextDependenciesAllowed([child.captureId,chunk]),true,'mixed file and chunk dependencies share the live parent check');
  }finally{node.store.evidence=originals;node.materials.evidence=anchors;node.materials.read=text;node.memories.readEvidence=canonical;}
- node.materials.correctContext(material.id,material.revision,'third_party');assert.equal(reader.memoryCatalogMetadataAllowed(receipt),false,'the next synchronous check has no retained metadata cache');
- node.store.delete(parent.id);assert.equal(reader.memoryCatalogMetadataAllowed(attachmentReceipt),false);assert.equal(fileAttachmentParent(node.store,child.captureId,true),undefined);
- assert.equal(node.files.readableFile(child.captureId),undefined);assert.equal(node.files.readableFile(chunk),undefined);
- assert.equal(node.files.isCurrentEvidence(chunk),false);assert.equal(node.files.readableHistoricalFile(child.captureId),false);
- assert.equal(reader.contextDependenciesAllowed([chunk]),false,'parent deletion also revokes raw attachment chunk dependencies');
- assert.equal(reader.contextDependenciesAllowed([child.captureId,chunk]),false,'a later check rereads the revoked parent for both identities');
+ await node.materials.correctContext(material.id,material.revision,'third_party');assert.equal(await reader.memoryCatalogMetadataAllowed(receipt),false,'the next synchronous check has no retained metadata cache');
+ await node.store.delete(parent.id);assert.equal(await reader.memoryCatalogMetadataAllowed(attachmentReceipt),false);assert.equal(await fileAttachmentParent(node.store,child.captureId,true),undefined);
+ assert.equal(await node.files.readableFile(child.captureId),undefined);assert.equal(await node.files.readableFile(chunk),undefined);
+ assert.equal(await node.files.isCurrentEvidence(chunk),false);assert.equal(await node.files.readableHistoricalFile(child.captureId),false);
+ assert.equal(await reader.contextDependenciesAllowed([chunk]),false,'parent deletion also revokes raw attachment chunk dependencies');
+ assert.equal(await reader.contextDependenciesAllowed([child.captureId,chunk]),false,'a later check rereads the revoked parent for both identities');
 });

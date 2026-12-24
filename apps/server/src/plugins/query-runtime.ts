@@ -265,13 +265,19 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     const validateDisclosures=async()=>{
       observed.assertContextAuthority?.();
       await assertMemoryPins();
-      await assertSourceContextDeclarationsIntact(sourceContexts,[...historicalPins.values()]);
-      await assertSourceContextDependencies(sourceContexts,disclosedSourcePins);
-      try{await assertOriginalDeliveries();}catch(error){
+      try{
+        await assertSourceContextDeclarationsIntact(sourceContexts,[...historicalPins.values()]);
+        await assertSourceContextDependencies(sourceContexts,disclosedSourcePins);
+        await assertOriginalDeliveries();
+      }catch(error){
         // Runtime adapters preserve typed host denials. A revoked original
         // must never become a retryable, generic transport failure.
-        if(input.responseMode==='memory-extraction'&&error instanceof StoreError&&'code' in error&&error.code==='context_evidence_restricted')
-          throw new ProviderFailure({category:'blocked',code:error.code});
+        if(input.responseMode==='memory-extraction'&&error instanceof StoreError&&'code' in error){
+          if(error.code==='context_evidence_restricted')throw new ProviderFailure({category:'blocked',code:error.code});
+          // Like a replaced catalog member, a changed source declaration
+          // permanently invalidates this already assembled extraction.
+          if(error.code==='source_context_changed')throw new ProviderFailure({category:'permanent',code:'context_evidence_restricted'});
+        }
         throw error;
       }
       if(memoryPins.size)await assertOwnerChatMemoryBodies([...memoryPins.keys()],input);
