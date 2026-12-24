@@ -9,7 +9,7 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionHandler} from '../src/execution-engine.js';
 import {EXECUTION_POLICIES} from '../src/execution-policy.js';
 import {Operations} from '../src/operations.js';
-async function fixture(t:any,options:ConstructorParameters<typeof Store>[1]={}){
+async function fixture(t:any,options:Parameters<typeof Store.open>[1]={}){
  const dir=mkdtempSync(join(tmpdir(),'mote-execution-engine-')),store=await openTestStore(dir,options);let now=Date.now();
  const engine=new ExecutionEngine(store,()=>now);t.after(async()=>{await engine.close();await store.close();rmSync(dir,{recursive:true,force:true});});
  return {dir,store,engine,advance:(ms:number)=>{now+=ms;}};

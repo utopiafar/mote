@@ -102,7 +102,7 @@ test('ModelAuthorizationHost.disclosure uses metadata-only reads and batched SQL
     coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
   });
   const anchorId=(await materials.evidenceIds(mat.ref))[0]!;
-  const control=new BackgroundModelAuthorization(store);
+  const control=new BackgroundModelAuthorization(store,()=>[]);
   const host=new ModelAuthorizationHost(control,store,materials);
 
   // Spy on store.evidence (full body loader) — disclosure() must NOT invoke it.

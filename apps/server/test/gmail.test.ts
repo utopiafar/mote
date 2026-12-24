@@ -150,7 +150,7 @@ test('480 generated Gmail messages over 480 days: restart paging, dedupe, delta 
   do{more=(await f.connector.sync()).hasMore;}while(more);
   assert.equal((await f.sources.getItem(source.id,'3:0'))!.deleted,true,'only a complete rescan tombstones missing mail');
   assert.equal((await f.sources.listItems({sourceId:source.id,limit:200})).items.length,200);
-  const portable=await f.store.exportArchive();const restored=await openTestStore(join(f.directory,'restored'));try{await restored.importArchive(portable);
+  const portable=await f.store.exportArchive(10_000_000);const restored=await openTestStore(join(f.directory,'restored'));try{await restored.importArchive(portable);
     const replay=new SourceStore(restored);
     assert.equal((await replay.getSource(source.id)).enabled,false);
     assert.equal(await replay.getItem(source.id,'0:0'),undefined);

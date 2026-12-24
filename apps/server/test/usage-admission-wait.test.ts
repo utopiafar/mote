@@ -44,7 +44,7 @@ async function fixture(t:import('node:test').TestContext,{authorize,outcome}:{au
     }
     return {answer:JSON.stringify({summary:'Generated summary',evidence:[],events:[],memoryCandidates:[],actionCues:[]}),citations:[],trace:[],runId:randomUUID()};
   };
-  const processor=semanticProcessor({store,memories,query:query as never,records:()=>[{id:'generated-r1',ocrText:'Generated segment text',capturedAt:'2026-11-03T00:00:00.000Z'} as never],selection:()=>({configured:true,fingerprint:'generated-fingerprint',provider:'generated-provider',model:'generated-model',profileId:'generated-profile'} as never),usage:ledger});
+  const processor=semanticProcessor({store,memories,query:query as never,records:async()=>[{id:'generated-r1',ocrText:'Generated segment text',capturedAt:'2026-11-03T00:00:00.000Z'} as never],selection:()=>({configured:true,fingerprint:'generated-fingerprint',provider:'generated-provider',model:'generated-model',profileId:'generated-profile'} as never),usage:ledger});
   const input={config:{modelFingerprint:'generated-fingerprint',artifactId:'generated-artifact'},artifacts:[{outputs:[{id:'generated-artifact',kind:'segment',revision:1,metadata:{complete:true,representatives:['generated-r1'],originalCharacters:22}}]}],execution:{operationId:'generated-op'},signal:new AbortController().signal};
   const rows=async ()=>(await store.db.all('SELECT json::text AS json FROM model_usage')).map(row=>JSON.parse(String((row as {json:string}).json)) as {status:string;tokens?:{totalTokens:number}});
   const admissionWait=(error:unknown)=>error instanceof ProviderFailure&&error.details.code==='background_model_authorization_required'&&error.details.admissionWaiting===true&&error.details.executionStarted===false;

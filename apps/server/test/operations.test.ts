@@ -138,7 +138,7 @@ test('catalog transitions publish context-trees change ids through the operation
  let failNotify=false;
  const registry=new ContextTreeRegistry();
  const earlyDispose=registry.register({id:'fixture',version:'1',label:'Generated',nodes:[{id:'one',label:'One',select:{}}]});
- registry.attachAutomatic(new AutomaticTopics(store,{memoryAsync:async()=>undefined,assertMemoryReadable:()=>{},memories}),{store,canPublish:()=>{if(failNotify)throw Error('Generated live notification failure');return true;}});
+ registry.attachAutomatic(new AutomaticTopics(store,{memoryAsync:async()=>undefined,assertMemoryReadable:async()=>{},memories}),{store,canPublish:()=>{if(failNotify)throw Error('Generated live notification failure');return true;}});
  assert.equal((await changed()).some(id=>id.startsWith('context-trees:')),false,'construction-time contributions predate any reader');
  earlyDispose();assert.ok((await changed()).includes('context-trees:registry'),'disposing a pre-initialization contribution emits after binding');
  const dispose=registry.register({id:'plugin',version:'1',label:'Generated plugin tree',nodes:[{id:'one',label:'One',select:{}}]});

@@ -10,7 +10,7 @@ import { EvidenceStore as Store } from '../src/evidence-store.js';
 import { ExecutionEngine, ExecutionFailure } from '../src/execution-engine.js';
 import { ActivityProjection, registerActivity } from '../src/activity.js';
 import { CentralScheduler } from '../src/scheduler.js';
-import { SourceStore } from '../src/sources.js';
+import { Operations } from '../src/operations.js';
 
 function makeDir(t: test.TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), 'mote-scheduler-trace-'));
@@ -46,7 +46,6 @@ test('T5-3-01 CentralScheduler registers named tasks, shares interval buckets, i
 test('T5-3-02 ExecutionEngine stores subject_item_id and /api/work-activity traces transcribe -> index -> memory -> followup -> insight with blockedReason & backoff', async t => {
   const dir = makeDir(t);
   const store = await openTestStore(dir);
-  const sources = new SourceStore(store);
   const engine = new ExecutionEngine(store);
   t.after(async () => {
     await engine.close();
@@ -89,7 +88,7 @@ test('T5-3-02 ExecutionEngine stores subject_item_id and /api/work-activity trac
   await engine.drain([s1, s2, s3]);
   assert.equal(memoryAttempts, 1);
 
-  const activity = new ActivityProjection(store, engine, sources);
+  const activity = new ActivityProjection(store, new Operations(store));
   const app = Fastify();
   registerActivity(app, activity, () => false);
   await app.ready();

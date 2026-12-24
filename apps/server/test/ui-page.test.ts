@@ -45,7 +45,8 @@ test('UI pages ingest, retry, browse, index and export without an image or OCR j
  const detail=await app.inject({url:`/api/capture-browser/${record.id}`,headers});assert.equal(detail.statusCode,200);assert.deepEqual(detail.json().metadata.uiPage,storedPage);assert.equal(detail.json().blobHash,null);
  const list=await app.inject({url:'/api/capture-browser?source=ui_page',headers});assert.equal(list.statusCode,200);assert.equal(list.json().totalCount,1);assert.equal(list.json().items[0].hasImage,false);assert.equal(list.json().items[0].ocr.status,'not_applicable');
  assert.equal((await app.inject({url:`/api/capture-browser/${record.id}/image`,headers})).statusCode,404);
- assert.equal((await store.search('"Generated"',{})).some(r=>r.id===record.id),true);
+ assert.deepEqual((await store.search({query:'Generated'})).map(r=>r.id),[record.id]);
+ assert.deepEqual(await store.search({query:'absentxyzqqtoken'}),[]);
  const archive=await store.exportArchive(10_000_000);assert.equal(archive.captures.find(r=>r.id===record.id)?.metadata?.uiPage?.adapterId,page.adapterId);
  assert.equal((await store.db.get("SELECT count(*) AS n FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=$1", [record.id]))?.n,0);
  const changed=await app.inject({method:'POST',url:'/api/captures',headers,payload:{...record,ocrText:'forged'}});assert.equal(changed.statusCode,400);

@@ -146,7 +146,7 @@ test('native invalidation supersedes waiting work and recovery reconciles the pa
   assert.equal((await store.db.get("SELECT (metadata_json#>>'{error}') AS error FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id='mat-mig'"))!.error,'memory_job_superseded');
 
   // ActivityProjection & Operations exclude superseded from attention/failed counts.
-  const activity=new ActivityProjection(store,pipeline2,undefined,new Operations(store));
+  const activity=new ActivityProjection(store,new Operations(store));
   const attention=await activity.page({state:'attention',limit:10});
   assert.equal(attention.counts.attention,0);
   const ops=await new Operations(store).detail('memory:'+job.id);
