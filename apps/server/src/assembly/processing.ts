@@ -235,7 +235,7 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
   const semanticFingerprint=()=>{const selected=modelSettings.select('memory');return modelConfiguration(selected.id,selected.settings,modelSettings.view().revision).fingerprint;};
   const voiceprints=new VoiceprintService(store,configService);
   const voiceprintPlugin=createVoiceprintIdentityPlugin(voiceprints);
-  const auxiliaryAsr=createAuxiliaryAsrPlugin(store,{configService});
+  const auxiliaryAsr=createAuxiliaryAsrPlugin(configService);
   let hotwords:HotwordService|undefined;
   let refinement:TranscriptRefinementService|undefined;
   const processingServices=createProcessingServices({

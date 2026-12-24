@@ -1,3 +1,5 @@
+import {ConfigService} from '../src/config-service.js';
+import {registerBuiltinDomains} from '../src/config.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -89,7 +91,11 @@ test('Optional Auxiliary Dual-ASR plugin defaults OFF, accepts local/LAN HTTP(S)
   const store=await tempStore(t);
   const hotwords=new HotwordService(store);
   let calledUrl='';
-  const aux=createAuxiliaryAsrPlugin(store,{
+  const config=new ConfigService({path:join(store.directory,'mote.yaml'),initialDocument:{version:1,revision:0}});
+  registerBuiltinDomains(config);
+  await config.initialize();
+  t.after(()=>config.close());
+  const aux=createAuxiliaryAsrPlugin(config,{
     fetchImpl:(async(url:string|URL)=>{
       calledUrl=String(url);
       return new Response(JSON.stringify({engine:'GLM-ASR-Nano-2512-8bit',text:'明天下午三点不要发货。'}),{status:200,headers:{'Content-Type':'application/json'}});

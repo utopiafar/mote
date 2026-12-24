@@ -84,7 +84,7 @@ test('T5-2-01 audio and identity persist in ConfigService, hotwords in PostgreSQ
     identity:{version:2,canonicalName:'Alex',aliases:['Al'],confirmed:true},
   },configService.revision);
 
-  const aux = createAuxiliaryAsrPlugin(store, { configService });
+  const aux = createAuxiliaryAsrPlugin(configService);
   const ref = new TranscriptRefinementService(store, undefined, aux.port, configService);
   const vp = new VoiceprintService(store, configService);
   const idSvc = new OwnerIdentityService(store, { voiceprints: vp, configService });

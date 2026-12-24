@@ -186,7 +186,7 @@ function checkDomainConsumers(root,violations){
   const ts=createRequire(import.meta.url)('typescript');
   const consumers=['action-input-scope','batch-processing','assistant-workbench','source-pipelines','configuration','connection-services','features/connections','library-source-view',
     'owner-library-browse','plugin-center','plugins/archive-export','plugins/vault-storage-routes','model-evidence-authority',
-    'plugins/action-capabilities','plugins/outbound-export-host','plugins/import-services','features/memory/runtime','plugins/query-preparation','plugins/query-runs','plugins/query-runtime',
+    'plugins/auxiliary-asr','plugins/action-capabilities','plugins/outbound-export-host','plugins/import-services','features/memory/runtime','plugins/query-preparation','plugins/query-runs','plugins/query-runtime',
     'plugins/plugin-context-service','plugins/climate-map/index','plugins/climate-map/store','plugins/spending-ledger/index',
     'plugins/browsing-footprint/index','plugins/time-allocation/index','connectors/registry','plugins/connector-host-adapter','plugins/service-plugin-loader','plugins/agent-view-routes']
       .map(file=>join(root,'apps/server/src',file+'.ts')).filter(file=>existsSync(file));
@@ -200,12 +200,24 @@ function checkDomainConsumers(root,violations){
     const tree=ts.createSourceFile(file,raw,ts.ScriptTarget.Latest,true);
     const reject=(node,reason)=>violations.push('[gate-4:domain-boundary] '+rel+':'+(tree.getLineAndCharacterOfPosition(node.getStart()).line+1)+' '+reason);
     const rawAccess=new Set(['db','sqlitePath','pgdata','poolConfig']);
-    const asyncPorts=new Set(['ctx.sources','ctx.state','sources','state']);
+    const asyncPorts=new Set(['sources','state']);
     const asyncMethods=new Set();
+    const memberName=node=>ts.isPropertyAccessExpression(node)?node.name.text:
+      ts.isElementAccessExpression(node)&&ts.isStringLiteral(node.argumentExpression)?node.argumentExpression.text:undefined;
+    const isPort=node=>ts.isIdentifier(node)?asyncPorts.has(node.text):
+      node.expression?.getText(tree)==='ctx'&&['sources','state'].includes(memberName(node));
     function visit(node){
-      if(ts.isVariableDeclaration(node)&&node.initializer&&asyncPorts.has(node.initializer.getText(tree))){
-        if(ts.isIdentifier(node.name))asyncPorts.add(node.name.text);
-        if(ts.isObjectBindingPattern(node.name))for(const part of node.name.elements)asyncMethods.add(part.name.getText(tree));
+      if(ts.isVariableDeclaration(node)&&node.initializer){
+        const value=node.initializer;
+        if(ts.isIdentifier(node.name)){
+          if(isPort(value))asyncPorts.add(node.name.text);
+          if(memberName(value)&&isPort(value.expression))asyncMethods.add(node.name.text);
+        }
+        if(ts.isObjectBindingPattern(node.name))for(const part of node.name.elements){
+          if(isPort(value))asyncMethods.add(part.name.getText(tree));
+          if(value.getText(tree)==='ctx'&&['sources','state'].includes((part.propertyName??part.name).text))
+            asyncPorts.add(part.name.getText(tree));
+        }
       }
       if(ts.isPropertyAccessExpression(node)&&rawAccess.has(node.name.text)||
          ts.isElementAccessExpression(node)&&ts.isStringLiteral(node.argumentExpression)&&rawAccess.has(node.argumentExpression.text)||
@@ -219,7 +231,7 @@ function checkDomainConsumers(root,violations){
         const call=node.expression;
         const member=ts.isPropertyAccessExpression(call)||ts.isElementAccessExpression(call);
         const receiver=member?call.expression.getText(tree):'',method=ts.isPropertyAccessExpression(call)?call.name.text:call.argumentExpression?.text;
-        if(asyncPorts.has(receiver)||asyncMethods.has(call.getText(tree))||
+        if((member&&isPort(call.expression))||asyncMethods.has(call.getText(tree))||
           (receiver==='binding'&&!['captureRead','onReadInvalidated'].includes(method))||
           (/(?:^|\.)pin$/.test(receiver)&&method==='current')){
           const parent=node.parent;

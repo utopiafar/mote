@@ -91,6 +91,9 @@ test('architecture gates reject business triggers, ambient fields in persistence
         const reads=ctx.sources,{get:load}=ctx.state;
         if(reads.getItem('example','id'))load('scan');
         ctx.sources['resetCoverage']('example');
+        const get=ctx.sources.getSource,{sources:links}=ctx;
+        if(get('id'))links.update('id',{});
+        ctx['sources'].getSource('id');
         const {db:driver}=ctx;
         driver['db'];
         return ctx.sources.getItem('example','ok');
@@ -98,7 +101,7 @@ test('architecture gates reject business triggers, ambient fields in persistence
     await writeFile(join(root,'apps/server/src/connection-services.ts'),"import {Client} from 'pg'; store.db.get('SELECT id FROM sources');");
     const bad = run();
     for(const call of ['getSource','update','compareAndSet','current'])assert.ok(bad.stderr.includes('await or return ')&&bad.stderr.includes('.'+call),bad.stderr);
-    for(const access of ['reads.getItem','load',"ctx.sources['resetCoverage']"])assert.ok(bad.stderr.includes('await or return '+access),bad.stderr);
+    for(const access of ['reads.getItem','load',"ctx.sources['resetCoverage']",'get','links.update',"ctx['sources'].getSource"])assert.ok(bad.stderr.includes('await or return '+access),bad.stderr);
     assert.doesNotMatch(bad.stderr,/await or return ctx.sources.getItem/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*connection-services.*storage import/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*raw storage access/);

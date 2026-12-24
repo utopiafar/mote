@@ -1,3 +1,6 @@
+import {join} from 'node:path';
+import {ConfigService} from '../src/config-service.js';
+import {registerBuiltinDomains} from '../src/config.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -64,10 +67,18 @@ test('hotword admission protects authoritative terms and their aliases across ra
 
 test('auxiliary audio settings persist and a mid-read disable prevents transmission',async t=>{
   const store=await setup(t);
+  const config=new ConfigService({path:join(store.directory,'mote.yaml'),initialDocument:{version:1,revision:0}});
+  registerBuiltinDomains(config);
+  await config.initialize();
+  t.after(()=>config.close());
   let calls=0;
-  const {port}=createAuxiliaryAsrPlugin(store,{fetchImpl:async()=>{calls++;return new Response('{"text":"unexpected"}');}});
+  const {port}=createAuxiliaryAsrPlugin(config,{fetchImpl:async()=>{calls++;return new Response('{"text":"unexpected"}');}});
   await port.configure({enabled:true,engine:'generated'});
-  assert.equal((await createAuxiliaryAsrPlugin(store).port.state()).engine,'generated');
+  const reopened=new ConfigService({path:config.path});
+  registerBuiltinDomains(reopened);
+  await reopened.initialize();
+  t.after(()=>reopened.close());
+  assert.equal((await createAuxiliaryAsrPlugin(reopened).port.state()).engine,'generated');
   const signal=new AbortController().signal;
   const result=await port.transcribe({sizeBytes:4,mimeType:'audio/wav',signal,readOriginal:async function*(){
     yield Buffer.from('test');

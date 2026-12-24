@@ -24,6 +24,7 @@ test('external backup restores into an empty database only, without credentials,
  const file=await new ArchivedFileStore(original).put({name:'generated.txt',bytes:Buffer.from('retained attachment')});
  const sentinel=randomUUID();
  await original.db.run("INSERT INTO connections(id,scope,json) VALUES('test','owner',$1)",[{token:sentinel}]);
+ await original.db.run("INSERT INTO runtime_state(key,value) VALUES('audio.auxiliaryAsr.apiKey',$1)",[sentinel]);
  for(const [key,value] of [['cursor',{page:7}],['oauth',{access_token:sentinel}]] as const){
    const json=JSON.stringify(value);
    await original.db.run("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json) VALUES($1,'generated','plugin_instance_state','1',$1,$2)",[key,{json,bytes:Buffer.byteLength(json)}]);
@@ -34,6 +35,8 @@ test('external backup restores into an empty database only, without credentials,
  cli(['backup','--out',backup],databaseUrl);
  assert.equal((await readFile(metadata,'utf8')).includes(databaseUrl),false);
  assert.deepEqual((await readdir(backup)).sort(),['backup-manifest.json','database.dump','files']);
+ const payload=execFileSync('pg_restore',['--data-only','--file=-',join(backup,'database.dump')],{maxBuffer:16*1024*1024});
+ assert.equal(payload.includes(sentinel),false,'credentials must be absent from the dump itself');
  const url=new URL(databaseUrl);url.pathname='/'+empty.databaseName;
  const restore=(connection:string)=>restoreProfile({meta:{runtime:'native',release:repository},env:{MOTE_DATABASE_URL:connection},dataDir:target,processFile:join(root,'absent')},backup);
  await mkdir(target);

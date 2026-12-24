@@ -42,6 +42,7 @@ async function prepareOfflineCopy(db:PgDatabase) {
       DELETE FROM asset_pins;
       DELETE FROM assets WHERE hash NOT IN (${durableAssetHashes});
       DELETE FROM connections;
+      DELETE FROM runtime_state WHERE starts_with(key,'audio.auxiliaryAsr.');
       DELETE FROM plugin_control_state WHERE kind='plugin_release_preview';
       DELETE FROM plugin_control_state WHERE kind='plugin_instance_state' AND
         (content_text IN ('slack','notion') OR metadata_json->>'json' ~* '"(access_?token|refresh_?token|api_?key|password|secret|client_?secret|authorization|token)"[[:space:]]*:');
