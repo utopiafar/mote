@@ -108,7 +108,7 @@ export const lifePulsePlugin: Plugin<BundledCordisConfig> = {
         signal.throwIfAborted();
         if (!checked) return { ...skipped, brief: null, reason: moteText('证据已变更，请重新提炼。') };
         await storage.set(key, result);
-        if (!background && granularity === 'day') auto.markAnalyzed(periodKey, result.inputHash);
+        if (!background && granularity === 'day') await auto.markAnalyzed(periodKey, result.inputHash);
         return { granularity, periodKey, analyzed: true, skipped: false, brief: checked };
       } catch (error) {
         if (background) throw error;

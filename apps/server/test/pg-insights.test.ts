@@ -81,3 +81,35 @@ test('rolled back admission and asynchronous revocation leave no report or termi
   assert.equal((await store.insights()).items.length,0);
   assert.equal(calls,0);
 });
+
+import {InsightAutoAnalyzer} from '../src/plugins/insight-auto-analyzer.js';
+test('parallel automatic scans enqueue once and publish the day hash after a successful lease',async t=>{
+  const {store,executor}=await fixture(t);
+  let authorized=true,calls=0;
+  const analyzer=new InsightAutoAnalyzer({db:store.db,executor,isModelConfigured:()=>true,
+    isBackgroundAuthorized:async()=>{await store.db.get('SELECT 1');return authorized;},enabled:false});
+  const pluginId='generated',date='2026-01-15',inputHash='generated-hash';
+  const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const registration=analyzer.register({pluginId,isActive:()=>true,resolveTimeZone:()=> 'UTC',
+    getAutoConfig:()=>({autoAnalyze:true,autoAnalyzeIntervalHours:24,backfillDays:7}),
+    planDay:async()=>({hasEvidence:true,inputHash,evidenceIds:['generated-original']}),
+    runAutoDay:async()=>{calls++;started.resolve();await release.promise;}});
+  try{
+    const scans=await Promise.all([analyzer.ensureDates(pluginId,[date]),analyzer.ensureDates(pluginId,[date])]);
+    assert.equal(scans.flatMap(scan=>scan.queuedDates).length,1);
+    const rows=await store.db.all<{id:string}>("SELECT id FROM jobs WHERE kind='plugin.insight.analyze'");
+    assert.equal(rows.length,1);
+    await started.promise;
+    assert.equal((await analyzer.getDateStatesAsync(pluginId,[date])).get(date),'pending');
+    assert.equal((await store.db.all('SELECT * FROM plugin_insight_auto_state')).length,0);
+    release.resolve();
+    await executor.drain([rows[0].id]);
+    assert.equal((await analyzer.ensureDates(pluginId,[date])).alreadyAnalyzed,1);
+    assert.equal((await store.db.get('SELECT input_hash FROM plugin_insight_auto_state'))?.input_hash,inputHash);
+    assert.equal(calls,1);
+    authorized=false;
+    assert.deepEqual((await analyzer.ensureDates(pluginId,['2026-01-16'])).queuedDates,[]);
+    await assert.rejects(store.db.transaction(async()=>{await registration.markAnalyzed(date,'failed');throw Error('abort receipt');}),/abort receipt/);
+    assert.equal((await store.db.get('SELECT input_hash FROM plugin_insight_auto_state'))?.input_hash,inputHash);
+  }finally{release.resolve();registration.dispose();await analyzer.close();}
+});

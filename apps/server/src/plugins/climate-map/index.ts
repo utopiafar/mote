@@ -421,7 +421,7 @@ export function createClimateMapCordisPlugin(overrides?: {
                 continue;
               }
               analyzed.push(saved);
-              autoReg.markAnalyzed(
+              await autoReg.markAnalyzed(
                 date,
                 hashInsightInputs([settings.sources, dataStore.getUndatedImportPolicy(), existing?.ownerNote ?? '', dayCtx.promptLines]),
               );
@@ -437,8 +437,8 @@ export function createClimateMapCordisPlugin(overrides?: {
         return { analyzed, skipped, failed };
       };
 
-      const applyAnalysisStates = (days: ClimateDayRecord[]): ClimateDayRecord[] => {
-        const states = ctx.motePluginJobs.insightDateStates(CLIMATE_MAP_PLUGIN_ID, days.map(day => day.date));
+      const applyAnalysisStates = async (days: ClimateDayRecord[]): Promise<ClimateDayRecord[]> => {
+        const states = await ctx.motePluginJobs.insightDateStates(CLIMATE_MAP_PLUGIN_ID, days.map(day => day.date));
         return days.map(day => {
           const state = states.get(day.date);
           return state ? { ...day, analysisState: state } : day;
@@ -454,7 +454,7 @@ export function createClimateMapCordisPlugin(overrides?: {
             timeZone: data.timeZone,
             today: data.today,
             modelConfigured: ctx.motePluginModel.isConfigured(),
-            days: applyAnalysisStates(data.days),
+            days: await applyAnalysisStates(data.days),
             summary: {
               recordedDays: data.recordedDays,
               blankDays: data.blankDays,
@@ -491,7 +491,7 @@ export function createClimateMapCordisPlugin(overrides?: {
         },
         async getDay(date, tz) {
           const day = await dataStore.getDay(date, tz);
-          return applyAnalysisStates([day])[0]!;
+          return (await applyAnalysisStates([day]))[0]!;
         },
         upsertOwnerDay: (date, body) => dataStore.upsertOwnerDay(date, body, body.timeZone),
         confirmDay: (date, tz) => dataStore.confirmDay(date, tz),

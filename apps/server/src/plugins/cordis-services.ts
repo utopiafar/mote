@@ -301,7 +301,7 @@ export class MotePluginJobsService extends Service {
     return registration;
   }
 
-  insightDateStates(pluginId: string, dates: readonly string[]): ReadonlyMap<string, InsightAutoDateState> {
+  async insightDateStates(pluginId: string, dates: readonly string[]): Promise<ReadonlyMap<string, InsightAutoDateState>> {
     return this.analyzer?.getDateStates(pluginId, dates) ?? new Map<string, InsightAutoDateState>();
   }
 

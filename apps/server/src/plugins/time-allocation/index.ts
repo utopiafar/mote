@@ -269,7 +269,7 @@ export function createTimeAllocationCordisPlugin(overrides?: {
               if (!active || controller.signal.aborted) break;
               await dataStore.saveInferredDay(measured, output.appCategories, output.summary, output.focusInsight);
               analyzedDates.push(date);
-              autoReg.markAnalyzed(
+              await autoReg.markAnalyzed(
                 date,
                 hashInsightInputs([deviceFilter, measured.totalMeasuredMs, measured.mediaPlaybackMs, measured.apps.map(a => [a.appId, a.durationMs, a.category])]),
               );

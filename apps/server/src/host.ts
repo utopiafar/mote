@@ -1006,21 +1006,21 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     enabled:dependencies?.backgroundWorker!==false,
   });
   resources.beforeClose(()=>insightAutoAnalyzer.close());
-  const notifyInsightCaptures=(ids:readonly string[])=>{
+  const notifyInsightCaptures=async(ids:readonly string[])=>{
     if(!ids.length)return;
-    const rows=store.db.prepare("SELECT context_at FROM items WHERE kind='capture' AND id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...new Set(ids)])) as Array<{context_at:string|null}>;
-    insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at).filter((value):value is string=>Boolean(value)));
+    const rows=await store.db.all<{context_at:Date}>("SELECT context_at FROM items WHERE kind='capture' AND id=ANY($1::text[]) AND context_at IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded",[[...new Set(ids)]]);
+    insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at.toISOString()));
   };
-  resources.defer(store.onEvidenceInvalidated((ids,deleted)=>{if(ids&&!deleted)notifyInsightCaptures(ids);}));
-  resources.defer(invalidation.subscribe('itemUpdated',event=>{if(event.captureId)notifyInsightCaptures([event.captureId]);}));
-  resources.defer(invalidation.subscribe('contentChanged',event=>{
+  resources.defer(store.onEvidenceInvalidated((ids,deleted)=>{if(ids&&!deleted)return notifyInsightCaptures(ids);}));
+  resources.defer(invalidation.subscribe('itemUpdated',event=>{if(event.captureId)return notifyInsightCaptures([event.captureId]);}));
+  resources.defer(invalidation.subscribe('contentChanged',async event=>{
     if(event.occurredAt?.length)insightAutoAnalyzer.notifyContentChanged(event.occurredAt);
     if(event.materialIds?.length){
-      const rows=store.db.prepare(`SELECT DISTINCT i.context_at FROM items i
+      const rows=await store.db.all<{context_at:Date}>(`SELECT DISTINCT i.context_at FROM items i
         JOIN evidence_links e ON e.target_type='capture' AND e.target_id='capture:'||i.id
-        WHERE e.owner_type='material_rev' AND json_extract(e.metadata_json,'$.material_id') IN (SELECT value FROM json_each(?))`)
-        .all(JSON.stringify([...new Set(event.materialIds)])) as Array<{context_at:string|null}>;
-      insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at).filter((value):value is string=>Boolean(value)));
+        WHERE e.owner_type='material_rev' AND e.metadata_json->>'material_id'=ANY($1::text[])
+          AND i.context_at IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded`,[[...new Set(event.materialIds)]]);
+      insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at.toISOString()));
     }
   }));
   pluginCenter.onPluginStall=(pluginId,durationMs,label)=>{
@@ -1188,7 +1188,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     for(const tick of deferredBackgroundTicks.splice(0))tick();
   };
   if(!deferBackgroundStart)startDispatch();
-  return {app,startBackgroundWork,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,backgroundWorker,interactiveWorker,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  return {app,startBackgroundWork,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

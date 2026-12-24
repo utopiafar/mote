@@ -369,7 +369,7 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
               entriesAdded += await dataStore.saveInferredDay(date, timeZone, drafts, { minAmount, partial });
               analyzedDates.push(date);
               if (partial) continue;
-              autoReg.markAnalyzed(
+              await autoReg.markAnalyzed(
                 date,
                 hashInsightInputs([undatedImportPolicy, minAmount, dayFacts.map(f => [f.id, f.occurredAt, f.text.slice(0, 160)])]),
               );

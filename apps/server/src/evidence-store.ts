@@ -133,8 +133,8 @@ export class EvidenceStore {
   readonly deletion:DeletionService;
   readonly invalidation:InvalidationCoordinator;
   private readonly layouts:MobileLayoutQueue;
-  private evidenceInvalidationListeners=new Set<(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void>();
-  onEvidenceInvalidated(listener:(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void):()=>void{
+  private evidenceInvalidationListeners=new Set<(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void|Promise<void>>();
+  onEvidenceInvalidated(listener:(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void|Promise<void>):()=>void{
     this.evidenceInvalidationListeners.add(listener);
     return ()=>{this.evidenceInvalidationListeners.delete(listener);};
   }
@@ -180,7 +180,9 @@ export class EvidenceStore {
     finally{try{await this.db.close();}finally{await this.runtime.stop();}}
   }
   private signalInvalidation(ids:readonly string[]|undefined,deleted:boolean|'retired'){
-    this.db.afterCommit(()=>{for(const listener of this.evidenceInvalidationListeners)listener(ids,deleted);});
+    const publish=async()=>{for(const listener of this.evidenceInvalidationListeners)await listener(ids,deleted);};
+    if(this.db.inTransaction)this.db.afterCommit(publish);
+    else return publish();
   }
   private normalizeOcrOutput(kind:string,json:string):string|undefined {
     try {
@@ -606,7 +608,7 @@ export class EvidenceStore {
     await this.db.transaction(async()=>{
       if(deleted==='retired'&&ids)await retainConversationRoots(this,ids);
       await invalidateEvidenceHistory(this.db,ids,deleted,retained);
-      this.signalInvalidation(ids,deleted);
+      await this.signalInvalidation(ids,deleted);
     });
   }
   async invalidateSemanticEvidence(evidence:string|readonly string[],deleted=false,preserveDialogue=false,released?:ReleasedMemoryOriginal){
