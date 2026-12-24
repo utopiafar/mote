@@ -3,13 +3,13 @@ import {z} from 'zod';
 import {AgentResponseError,skillCatalog,validateInlineCitations,type AgentAnswer,type HostReportFilesSnapshot} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {StoreError} from './evidence-store.js';
-import {withAuthorityKeyGuard} from './memory-validation.js';
+import {HOST_AUTHORITY_KEYS,withAuthorityKeyGuard} from './memory-validation.js';
 
 export type InsightArtifact={id:string;title:string;html:string;createdAt:string;skillId:string;skillVersion:string};
 export type InsightResult=QueryResult&{artifact?:InsightArtifact};
 const passage=z.object({id:z.string().uuid(),offset:z.number().int().nonnegative().safe(),length:z.number().int().min(1).max(2000)});
 const reportSchema=withAuthorityKeyGuard(z.object({title:z.string().trim().min(1).max(200),markdown:z.string().trim().min(1).max(60000),html:z.string().trim().min(1).max(120000),
-  citationPassages:passage.array().max(100).optional()}));
+  citationPassages:passage.array().max(100).optional()}),[...HOST_AUTHORITY_KEYS]);
 type ReportQuery=QueryResult&Pick<Partial<AgentAnswer>,'evidenceReadRanges'>;
 const passageError='Insight passage must match an original work citation delivered by material_read';
 const missingPassage='Insight work citation is missing its original passage';
