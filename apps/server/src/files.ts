@@ -388,7 +388,8 @@ export class FileStore {
       ${metadataOnly?"''":'c.content_text'} AS text,coalesce((c.metadata_json->'metadata')::text,'{}') AS metadata`;
   }
   async currentEvidenceIds(ids:readonly string[],allowPaused=false){
-    const rows=await this.store.db.all<{id:string}>(`SELECT c.id ${this.chunkScope({},new PgParams(),allowPaused)} AND c.id=ANY($1)`,[ids]);
+    const rows=await this.store.db.all<{id:string}>(`SELECT c.id ${this.chunkScope({},new PgParams(),allowPaused)} AND c.id=ANY($1)`,[ids],
+      allowPaused?'archive_chunk_ids':'current_chunk_ids');
     return new Set(rows.map(r=>r.id));
   }
   async isCurrentEvidence(id:string){return (await this.currentEvidenceIds([id])).has(id);}
@@ -448,7 +449,8 @@ export class FileStore {
     return {...record,id:c.id,capturedAt:record.capturedAt,deviceId:record.deviceId,appName:record.appName,windowTitle:record.windowTitle,sourceType:'file',ocrText:(metadata.speaker?`[${metadata.speaker}] `:'')+c.text,durationMs:0,provenance:{...record.provenance!,layer:'derived'},fileEvidence:fileEvidenceSchema.parse({captureId:c.capture_id,revision:v.revision,artifactId:c.artifact_id,chunkId:c.id,...metadata,...(attribution?{speakerAttribution:attribution}:{}),...(c.start_ms===null?{}:{startMs:c.start_ms,endMs:c.end_ms})})};
   }
   async evidence(ids:readonly string[],metadataOnly=false,ownerArchive=false){
-    const rows=await this.store.db.all<Chunk>(`SELECT ${this.columns(metadataOnly)} ${this.chunkScope({},new PgParams(),ownerArchive)} AND c.id=ANY($1)`,[ids]);
+    const rows=await this.store.db.all<Chunk>(`SELECT ${this.columns(metadataOnly)} ${this.chunkScope({},new PgParams(),ownerArchive)} AND c.id=ANY($1)`,[ids],
+      `file_evidence_${metadataOnly?'meta':'body'}_${ownerArchive?'archive':'current'}`);
     const byId=new Map(rows.map(r=>[r.id,r]));
     return this.chunkRecords(ids.flatMap(id=>byId.get(id)??[]),ownerArchive);
   }

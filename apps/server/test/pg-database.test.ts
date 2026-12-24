@@ -76,3 +76,21 @@ test('one backend isolates repeated, nested and concurrent reads across savepoin
   assert.deepEqual(await db.get('SELECT pg_backend_pid() pid'),session);
   assert.deepEqual(await db.all('SELECT name FROM pg_prepared_statements'),[]);
 });
+
+test('an explicitly named read reuses only its plan and observes changes across commit and rollback',async t=>{
+  const {db,close}=await createTestPgDatabase({max:1});t.after(close);
+  await db.exec('CREATE TABLE generated_scope(id text PRIMARY KEY, allowed boolean)');
+  await db.run("INSERT INTO generated_scope VALUES('first',true),('second',true)");
+  const read=(id:string)=>db.all('SELECT id FROM generated_scope WHERE id=$1 AND allowed',[id],'generated_scope_read');
+  for(let i=0;i<12;i++)assert.deepEqual(await read('first'),[{id:'first'}]);
+  await assert.rejects(db.transaction(async tx=>{
+    await tx.run("UPDATE generated_scope SET allowed=false WHERE id='first'");
+    assert.deepEqual(await read('first'),[]);
+    assert.deepEqual(await read('second'),[{id:'second'}]);
+    throw Error('generated rollback');
+  }),/generated rollback/);
+  assert.deepEqual(await read('first'),[{id:'first'}]);
+  await db.run("UPDATE generated_scope SET allowed=false WHERE id='first'");
+  assert.deepEqual(await read('first'),[]);
+  assert.deepEqual(await db.all('SELECT name FROM pg_prepared_statements'),[{name:'generated_scope_read'}]);
+});

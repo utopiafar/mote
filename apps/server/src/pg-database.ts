@@ -38,9 +38,12 @@ function poolConfig(input: PgPoolConfig | string): PgPoolConfig {
   return {...config, types: parsers};
 }
 
-async function execute<T>(target: Pool | PoolClient, sql: string, params?: readonly unknown[]): Promise<Result<T>> {
+async function execute<T>(target: Pool | PoolClient, sql: string, params?: readonly unknown[], name?: string): Promise<Result<T>> {
   try {
-    const result = await target.query(sql, params && [...params]);
+    // Only fixed-shape, frequently repeated reads opt into a per-backend
+    // plan. Dynamic SQL and general queries stay unnamed.
+    const result = name ? await target.query({name,text:sql,values:params && [...params]})
+      : await target.query(sql, params && [...params]);
     // Simple protocol scripts (schema installation) return one result per command.
     const last = Array.isArray(result) ? result.at(-1) : result;
     return {rows: last?.rows ?? [], rowCount: last?.rowCount ?? 0};
@@ -50,13 +53,13 @@ async function execute<T>(target: Pool | PoolClient, sql: string, params?: reado
 }
 
 export abstract class PgExecutor {
-  abstract query<T = Row>(sql: string, params?: readonly unknown[]): Promise<Result<T>>;
+  abstract query<T = Row>(sql: string, params?: readonly unknown[], name?: string): Promise<Result<T>>;
 
   async get<T = Row>(sql: string, params?: readonly unknown[]): Promise<T | undefined> {
     return (await this.query<T>(sql, params)).rows[0];
   }
-  async all<T = Row>(sql: string, params?: readonly unknown[]): Promise<T[]> {
-    return (await this.query<T>(sql, params)).rows;
+  async all<T = Row>(sql: string, params?: readonly unknown[], name?: string): Promise<T[]> {
+    return (await this.query<T>(sql, params, name)).rows;
   }
   async run(sql: string, params?: readonly unknown[]): Promise<PgWriteResult> {
     return {changes: (await this.query(sql, params)).rowCount};
@@ -95,9 +98,9 @@ class Frame {
 export class PgTransaction extends PgExecutor {
   constructor(private readonly current: () => Frame) { super(); }
 
-  async query<T = Row>(sql: string, params?: readonly unknown[]): Promise<Result<T>> {
+  async query<T = Row>(sql: string, params?: readonly unknown[], name?: string): Promise<Result<T>> {
     const frame = this.current();
-    return frame.enqueue(() => execute<T>(frame.client, sql, params));
+    return frame.enqueue(() => execute<T>(frame.client, sql, params, name));
   }
 
   afterCommit(hook: Hook): void { this.current().hooks.push(hook); }
@@ -155,9 +158,9 @@ export class PgDatabase extends PgExecutor {
     };
   }
 
-  async query<T = Row>(sql: string, params?: readonly unknown[]): Promise<Result<T>> {
+  async query<T = Row>(sql: string, params?: readonly unknown[], name?: string): Promise<Result<T>> {
     const frame = this.context.getStore();
-    return frame ? frame.enqueue(() => execute<T>(frame.client, sql, params)) : execute<T>(this.pool, sql, params);
+    return frame ? frame.enqueue(() => execute<T>(frame.client, sql, params, name)) : execute<T>(this.pool, sql, params, name);
   }
 
   /** Keep the backend checked out until both the scan and cancellation

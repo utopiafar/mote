@@ -486,7 +486,8 @@ export class EvidenceStore {
         ((kind='perception_result' AND revision='ocr') OR (kind='image_product' AND metadata_json->>'kind'='ocr'))
         ORDER BY kind='perception_result' DESC,updated_at DESC LIMIT 1) o ON true
       LEFT JOIN item_outputs f ON f.id='fsx:'||i.id AND f.kind='file_snapshot_index'
-      WHERE i.id=ANY($1) AND ${history?historicalCaptureSql(this.db,ownerArchive):captureRangeSql(this.db,{},new PgParams(),true).where}`,[ids]);
+      WHERE i.id=ANY($1) AND ${history?historicalCaptureSql(this.db,ownerArchive):captureRangeSql(this.db,{},new PgParams(),true).where}`,[ids],
+      `capture_records_${metadataOnly?'meta':'body'}_${history?ownerArchive?'archive':'history':'current'}`);
     const byId=new Map(rows.map(row=>[row.id,row]));
     return ids.flatMap(id=>{
       const row=byId.get(id);
@@ -521,7 +522,7 @@ export class EvidenceStore {
     return (await this.db.all<{id:string}>('SELECT id FROM items WHERE id=ANY($1) AND fingerprint IS NOT NULL AND deleted_at IS NULL',[ids])).map(r=>r.id);
   }
   async currentEvidenceIds(ids:readonly string[]){
-    return new Set((await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE i.id=ANY($1) AND ${captureRangeSql(this.db,{},new PgParams(),true).where}`,[ids])).map(r=>r.id));
+    return new Set((await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE i.id=ANY($1) AND ${captureRangeSql(this.db,{},new PgParams(),true).where}`,[ids],'current_evidence_ids')).map(r=>r.id));
   }
   async isCurrentEvidence(id:string){return (await this.currentEvidenceIds([id])).has(id);}
   async list(range:Range={}){
