@@ -611,7 +611,11 @@ test('explicit agent timeout returns correlated 504 diagnostics while invalid an
   for(const id of waitingIds){
     assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:marker}}})).statusCode,202);
     let background:any;for(let i=0;i<50;i++){await new Promise(r=>setImmediate(r));background=(await app.inject({url:'/api/query-runs/'+id,headers})).json();if(background.execution?.failure?.code==='rate_limited')break;}
-    assert.equal(background.status,'running');assert.equal(background.execution.status,'retry_wait');assert.equal(background.execution.attempts,1);assert.equal(background.execution.failure.code,'rate_limited');assert.equal(background.error,undefined,'a capacity wait must not create terminal failure history');assert.equal(background.execution.failure.recovery,'auto_retry');assert.ok(background.execution.failure.retryAfterMs>0);assert.ok(background.execution.failure.retryAfterMs<=12000);
+    assert.equal(background.status,'running');assert.equal(background.execution.status,'retry_wait');
+    // Only the first run entered the provider. Its shared cooldown keeps
+    // the second run at zero attempts until an actual invocation.
+    assert.equal(background.execution.attempts,id===waitingIds[0]?1:0);
+    assert.equal(background.execution.failure.code,'rate_limited');assert.equal(background.error,undefined,'a capacity wait must not create terminal failure history');assert.equal(background.execution.failure.recovery,'auto_retry');assert.ok(background.execution.failure.retryAfterMs>0);assert.ok(background.execution.failure.retryAfterMs<=12000);
     assert.equal(modelCalls,before+1,'shared cooldown must wait before invoking another model');
   }
   assert.equal((await app.inject({url:'/api/execution-settings',headers})).json().providers.coolingDown,1);
