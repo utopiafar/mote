@@ -89,9 +89,9 @@ export class Indexer {
       else if(retry)await this.store.db.run("UPDATE items SET index_status='pending',index_error=NULL WHERE id=$1 AND deleted_at IS NULL",[id]);
     }else if(failed)await this.files?.indexFailed(id,step.error??'embedding_failed');
   }
-  private enqueue(kind:'capture'|'file',id:string,captureId:string,fingerprint:string){
+  private async enqueue(kind:'capture'|'file',id:string,captureId:string,fingerprint:string){
     const input={evidenceId:id,fingerprint,modelFingerprint:this.modelFingerprint()},stepId='embedding:'+sha256(JSON.stringify([kind,input]));
-    this.engine.enqueue((kind==='file'?'file:':'capture:')+captureId,'embedding.'+kind,input,{id:stepId,generation:{slot:'embedding:'+id,version:stepId}});
+    await this.engine.enqueue((kind==='file'?'file:':'capture:')+captureId,'embedding.'+kind,input,{id:stepId,generation:{slot:'embedding:'+id,version:stepId}});
     return stepId;
   }
 
@@ -173,11 +173,11 @@ export class Indexer {
       // Body-less timing fragments and bare desktop labels never reach the vector
       // index; they leave the queue instead of starving substantive captures.
       if(!hasHighSignalVectorText(this.captureBodyText(item))){await this.store.skipVectorIndex(item.id);continue;}
-      const fingerprint=await this.store.archive.fingerprint(item.id);if(fingerprint)this.enqueue('capture',item.id,item.id,fingerprint);
+      const fingerprint=await this.store.archive.fingerprint(item.id);if(fingerprint)await this.enqueue('capture',item.id,item.id,fingerprint);
     }
     for(const item of await this.files?.pendingIndex(this.embedding.model)??[]){
       if(!hasHighSignalVectorText(item.text)){await this.files!.skipIndex(item.id);continue;}
-      const current=await this.fileInput(item.id);if(current)this.enqueue('file',item.id,current.captureId,current.fingerprint);
+      const current=await this.fileInput(item.id);if(current)await this.enqueue('file',item.id,current.captureId,current.fingerprint);
     }
     const ids=(await this.store.db.all("SELECT id FROM jobs WHERE kind IN ('embedding.capture','embedding.file') AND (state='running' OR (state='waiting' AND available_at<=$1)) ORDER BY created_at,id LIMIT 200",[this.engine.clock()])).map(row=>String(row.id));
     if(ids.length){
@@ -187,7 +187,7 @@ export class Indexer {
       if(requestId)this.draining={requestId,stepIds:new Set(ids)};
       try{await this.engine.drain(ids);}
       finally{this.draining=undefined;}
-      for(const id of ids)this.engine.project(id);
+      for(const id of ids)await this.engine.project(id);
     }
     const counts=await this.store.indexCounts(),snapshotKey=`${counts.pending}:${counts.failed}`;
     if(ids.length||snapshotKey!==this.lastSnapshotKey){this.lastSnapshotKey=snapshotKey;this.diagnostics?.record('queue.snapshot',{pending:counts.pending,failed:counts.failed});}

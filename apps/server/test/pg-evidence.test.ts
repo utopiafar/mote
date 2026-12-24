@@ -450,3 +450,30 @@ test('isolated plugin KV batches roll back and spending facts use the authorized
   excluded.push('device:generated');
   assert.deepEqual(await ledger.gatherDayFacts('2026-09-20','UTC'),[]);
 });
+
+test('a single index tick waits for durable admission, generated embeddings and the final projection',async t=>{
+  const {store}=await fixture(t);
+  const {Indexer}=await import('../src/indexer.js');
+  const item=note('Generated capture for testing a single asynchronous index tick through the durable queue.');
+  await store.ingest(item);
+  const indexer=new Indexer(store,{model:'generated',baseUrl:'https://generated.invalid',apiKey:''});
+  const fetcher=t.mock.method(globalThis,'fetch',async()=>Response.json({data:[{embedding:[1,0]}]}));
+  const enqueue=indexer.engine.enqueue.bind(indexer.engine);
+  const pending:Promise<unknown>[]=[];
+  t.mock.method(indexer.engine,'enqueue',(...args:Parameters<typeof enqueue>)=>{
+    const job=store.db.get('SELECT 1').then(()=>enqueue(...args));
+    pending.push(job);
+    return job;
+  });
+  try{
+    await indexer.tick();
+    assert.equal(fetcher.mock.callCount(),1);
+    assert.equal((await store.indexCounts()).indexed,1);
+    assert.equal((await store.db.get("SELECT state FROM jobs WHERE kind='embedding.capture'"))?.state,'succeeded');
+    await indexer.tick();
+    assert.equal(fetcher.mock.callCount(),1);
+  }finally{
+    await Promise.all(pending);
+    await indexer.close();
+  }
+});
