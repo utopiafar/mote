@@ -12,7 +12,6 @@ export const BACKGROUND_WORKER_BUSY_TIMEOUT_MS = 10_000;
 
 export type InsightAutoDateStateWire = 'pending' | 'failed';
 export type BackgroundWorkerRequest =
-  | {type:'maintenance.discover';dbPath:string;directory:string;now:number}
   | {type:'assistant.pending';dbPath:string;after:[string,string]}
   | {type:'assistant.retryPage';dbPath:string;query:RetryQuery}
   | {type:'assistant.ready';dbPath:string;query:ReadyQuery}
@@ -30,7 +29,6 @@ export type BackgroundWorkerRequest =
     };
 
 export interface BackgroundWorkerResponseMap {
-  'maintenance.discover':{threadId:number;needsSweep:boolean};
   'assistant.pending':{threadId:number;rows:ReturnType<typeof pendingFollowups>};
   'assistant.retryPage':{threadId:number;rows:ReturnType<typeof retryCandidates>};
   'assistant.ready':{threadId:number;rows:ReadyRow[]};

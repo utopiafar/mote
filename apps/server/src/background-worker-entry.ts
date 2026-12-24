@@ -139,10 +139,6 @@ async function dispatch(payload: BackgroundWorkerRequest): Promise<unknown> {
       const {pendingFollowups}=await import('./assistant-discovery.js');
       return {threadId,rows:pendingFollowups(openWorkerDb(payload.dbPath),payload.after)};
     }
-    case 'maintenance.discover': {
-      const {needsAssetSweep}=await import('./maintenance-discovery.js');
-      return {threadId,needsSweep:needsAssetSweep(openWorkerDb(payload.dbPath),payload.directory,payload.now)};
-    }
     case 'assistant.feed':
     case 'assistant.followupStatus':
     case 'nav.questions':

@@ -181,3 +181,20 @@ test('host operation readers retain shared steps across parent cursors and repor
   assert.equal(second.nextCursor,null);
   assert.ok((await operations.changes(initial.changeCursor)).ids.includes('workflow:parent'));
 });
+
+test('maintenance awaits sweep, aggregate and measurement and closes a borrowed PostgreSQL profile cleanly',async t=>{
+  const {store}=await activate(t);
+  const {MaintenanceWorker}=await import('../src/maintenance.js');
+  const calls:string[]=[];
+  const sweep=store.sweep.bind(store),aggregate=store.archive.aggregate.bind(store.archive);
+  store.sweep=async()=>{const result=await sweep();calls.push('swept');return result;};
+  store.archive.aggregate=async(...args)=>{const result=await aggregate(...args);calls.push('aggregated');return result;};
+  const loop=new MaintenanceWorker(store);
+  try{
+    const end=Date.now()+3000;
+    while(loop.snapshot().status==='starting'&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,10));
+    assert.equal(loop.snapshot().status,'ready');
+    assert.deepEqual(calls,['swept','aggregated']);
+  }finally{await loop.close();}
+  assert.equal((await store.db.get('SELECT 1 n'))?.n,1);
+});

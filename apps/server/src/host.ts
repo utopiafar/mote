@@ -103,7 +103,7 @@ import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
 import {storageSummary} from './storage-reads.js';
-import {openReadLanes,responseReadFences} from './read-lanes.js';
+import {responseReadFences} from './read-lanes.js';
 import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
@@ -211,12 +211,6 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.defer(()=>foundation.close());
   const routes=new ServerRouteRegistry();
   const configService=foundation.configService,configurationPlatform=foundation.configurationPlatform,store=foundation.store,facts=foundation.configurationBootstrap,invalidation=store.invalidation;
-  const lanes=openReadLanes(store.db);
-  if(lanes)resources.defer(()=>lanes.close());
-  const interactiveWorker=lanes?.interactive,backgroundWorker=lanes?.background,bgWorkerDbPath=lanes?.dbPath;
-  // Load the interactive read modules in parallel with host assembly. A cold
-  // request still goes through the runner, including after an idle restart.
-  void interactiveWorker?.run({type:'ping',preload:true}).catch(()=>{});
   const pagePins=()=>JSON.stringify(configService.current(uiConfigDomain).pinnedPages);
   const actionPolicy=()=>JSON.stringify(configService.current(actionsConfigDomain));
   let pinned=pagePins(),policy=actionPolicy();
@@ -1008,8 +1002,6 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     isModelConfigured:()=>agent.configured,
     isBackgroundAuthorized:isBackgroundModelAuthorized,
     enabled:dependencies?.backgroundWorker!==false,
-    worker:backgroundWorker,
-    dbPath:bgWorkerDbPath,
   });
   resources.beforeClose(()=>insightAutoAnalyzer.close());
   const notifyInsightCaptures=(ids:readonly string[])=>{
@@ -1054,7 +1046,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   for(const insightPlugin of [
     createClimateMapHostPlugin(true,()=>invalidation.bumpProjection(CLIMATE_MAP_REVISION)),
     createBrowsingFootprintHostPlugin(),
-    createSpendingLedgerHostPlugin(true,backgroundWorker?{dbPath:bgWorkerDbPath,worker:backgroundWorker,getExcludedSourceIds}:undefined),
+    createSpendingLedgerHostPlugin(true),
     createTimeAllocationHostPlugin(),
     createLifePulseHostPlugin(),
   ]){
