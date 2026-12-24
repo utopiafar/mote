@@ -180,7 +180,11 @@ export class ConnectorRegistry {
     }catch(error){try{await this.close();}catch(cleanup){throw new AggregateError([error,cleanup],'Connector initialization and disposal failed',{cause:error});}throw error;}
   }
 
-  private async statusView(){return {...Object.fromEntries(this.instances.flatMap(({manifest,instance})=>manifest.statusKey&&instance.status?[[manifest.statusKey,instance.status()]]:[])),...(this.options.pluginStates?{pluginStates:await this.options.pluginStates()}:{} )};}
+  private async statusView(){
+    const statuses=await Promise.all(this.instances.flatMap(({manifest,instance})=>
+      manifest.statusKey&&instance.status?[Promise.resolve(instance.status()).then(value=>[manifest.statusKey,value])]:[]));
+    return {...Object.fromEntries(statuses),...(this.options.pluginStates?{pluginStates:await this.options.pluginStates()}:{})};
+  }
   mountStatus(scope:HostScope){
     if(!this.options.http)throw Error('Connector HTTP host is unavailable');
     if(this.statusHandle)throw Error('Connector status is already mounted');

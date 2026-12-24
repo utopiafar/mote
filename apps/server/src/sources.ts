@@ -8,7 +8,7 @@ import type {SourcePipelineRuntime} from './source-pipelines.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {CONNECTIONS_REVISION,IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
-import {sourceOwnerAccountSchema,type OwnerRelation,type SourceOwnerAccount,sourceCapabilities,sourceConnectionSchema,sourceStatusSchema,sourceItemSchema,type SourceConnection,type SourceItem,type SourceItemRecord,type CaptureRecord} from '@mote/shared';
+import {provenanceSchema,sourceOwnerAccountSchema,type OwnerRelation,type SourceOwnerAccount,sourceCapabilities,sourceConnectionSchema,sourceStatusSchema,sourceItemSchema,type SourceConnection,type SourceItem,type SourceItemRecord,type CaptureRecord} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import type {MemoryInputAuthorization} from './memory-input-authorization.js';
 import {SourceContextStore} from './source-context.js';
@@ -154,11 +154,15 @@ export class SourceStore {
     });
   }
   private item(c:CaptureRecord,current:boolean):SourceItemRecord {
-    const p=c.provenance!;return {sourceId:p.sourceId,externalId:p.externalId,revision:p.revision,observedAt:c.capturedAt,modifiedAt:p.modifiedAt,title:c.windowTitle,text:p.layer==='reference'||p.deleted?'':c.ocrText,uri:p.uri,kind:c.source as SourceItem['kind'],layer:p.layer,calendar:p.calendar,mimeType:p.mimeType,deleted:p.deleted,metadata:p.metadata,document:p.document,captureId:c.id,receivedAt:c.receivedAt,current};
+    // Use the source schema order for replay comparisons after a JSONB round trip.
+    const p=provenanceSchema.parse(c.provenance);return {sourceId:p.sourceId,externalId:p.externalId,revision:p.revision,observedAt:c.capturedAt,modifiedAt:p.modifiedAt,title:c.windowTitle,text:p.layer==='reference'||p.deleted?'':c.ocrText,uri:p.uri,kind:c.source as SourceItem['kind'],layer:p.layer,calendar:p.calendar,mimeType:p.mimeType,deleted:p.deleted,metadata:p.metadata,document:p.document,captureId:c.id,receivedAt:c.receivedAt,current};
   }
   async getItem(sourceId:string,externalId:string){
-    const row=await this.store.db.get<{id:string}>("SELECT content_text id FROM connector_sync_state WHERE id=$1 AND current",[sourceHeadId(sourceId,externalId)]);
-    const c=row&&(await this.store.evidence([row.id]))[0];
+    const row=await this.store.db.get<{id:string;current:boolean}>("SELECT content_text id,current FROM connector_sync_state WHERE id=$1",[sourceHeadId(sourceId,externalId)]);
+    if(!row)return;
+    // A connector needs its cancellation receipt for replay, never a withdrawn body.
+    const c=row.current?(await this.store.evidence([row.id]))[0]:(await this.store.historicalEvidence([row.id],true))[0];
+    if(!row.current&&!c?.provenance?.deleted)return;
     return c?this.item(c,true):undefined;
   }
   async history(sourceId:string,externalId:string){

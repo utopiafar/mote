@@ -1060,7 +1060,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const materialRef=p.uri?.startsWith('material:')?p.uri.split('#')[0]:undefined;
     const material=materialRef?await this.materials?.get(materialRef):undefined;
     const sourceId=material?.origin.sourceId??p.sourceId,externalId=material?.origin.externalId??p.externalId;
-    return await this.context(await this.evidenceById((await this.sources.history(sourceId,externalId)).map(i=>i.captureId),args));
+    const history=await this.sources.history(sourceId,externalId);
+    const ids=history.map(item=>item.captureId);
+    // Explicit source history may expand superseded revisions. File bodies
+    // still require a live file grant and the head must remain readable.
+    if(this.files&&await asyncSome(ids,async member=>Boolean(await this.files!.fileForRead(member))))return this.context(await this.evidenceById(ids,args));
+    const records=(await this.store.historicalEvidence(ids)).filter(record=>withinEvidenceScope(record,args));
+    const result=await this.context(records);
+    return (await this.evidenceById([id],args)).length?result:[];
   }
   /** A formal material is visible only when every original member remains in scope. */
   private async scopedMaterial(ref:string,scope:Range,captures?:ReadonlyMap<string,CaptureRecord>):Promise<{material:MaterialRecord;members:MaterialMember[]}|undefined> {
