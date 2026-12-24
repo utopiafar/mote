@@ -71,7 +71,7 @@ export class SourceStore {
     return this.control(async()=>(await this.contexts.set(id,patch)).snapshot,authorize);
   }
   update(id:string,patch:{name?:string;enabled?:boolean;retention?:SourceConnection['retention'];initialSync?:'all'|'new_only';ownerRelation?:OwnerRelation|null},authorize?:(source:SourceConnection)=>void|Promise<void>){
-    return this.store.db.transaction(async()=>{
+    return this.store.db.transaction(async tx=>{
     if('syncScopeVersion' in patch||'syncPolicyVersion' in patch)throw new StoreError('Source synchronization version is read-only',403);
     if('ownerAccount' in patch)throw new StoreError('Source owner account is host-managed metadata',403);
     const existing=await this.getSource(id,true),{createdAt:_,updatedAt:__,status:___,capabilities:____,...fields}=existing,input=sourceConnectionSchema.parse({...fields,...patch,...('ownerRelation' in patch?{ownerRelation:patch.ownerRelation??undefined,ownerRelationVersion:(existing.ownerRelationVersion??0)+(patch.ownerRelation!==(existing.ownerRelation??null)?1:0)||undefined}:{})});
@@ -81,6 +81,20 @@ export class SourceStore {
     // starts the new range; ordinary pause/resume keeps the current checkpoint.
     if((existing.initialSync??'all')!==(input.initialSync??'all')){value.syncScopeVersion=(existing.syncScopeVersion??0)+1;value.syncPolicyVersion=(existing.syncPolicyVersion??0)+1;if(value.status){const {coverage,...status}=value.status;value.status=status;}}
     await authorize?.(existing);await this.save(value,existing);
+    if(!existing.enabled&&value.enabled){
+      // Discovery may have passed these receipts while the source was
+      // inaccessible. Revisit only still-current, unclaimed originals. The
+      // organizer rechecks policy and uses the original grant on publication.
+      const pending=await tx.all<{id:string}>(`SELECT DISTINCT h.content_text AS id
+        FROM connector_sync_state h JOIN memory_input_authorizations a
+          ON a.source_id=h.item_id AND a.capture_id=h.content_text
+        JOIN items i ON i.id=h.content_text AND i.deleted_at IS NULL
+        WHERE h.kind='source_head' AND h.item_id=$1 AND h.current
+          AND a.authorized AND a.revoked_at IS NULL AND a.job_id IS NULL
+          AND NOT EXISTS(SELECT FROM pipeline_work_queue w WHERE w.kind='mo_input' AND w.item_id=i.id)
+        ORDER BY id`,[id]);
+      await writeChanges(tx,pending.map(row=>row.id),'upsert');
+    }
     if('ownerRelation' in patch)await this.contexts.annotations.syncOwnerRelation('source',id,patch.ownerRelation??null);
     await authorize?.(value);
     return this.present(value);
