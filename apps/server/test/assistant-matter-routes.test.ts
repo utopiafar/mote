@@ -17,7 +17,7 @@ test('owner matter routes preserve revision conflicts, explicit empty scope and 
  await setFixtureModelProcessing(node,'off');
  const id=randomUUID(),created=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt:'2026-11-01T00:00:00Z',text:'Generated U2 original'}});
  assert.equal(created.statusCode,201,created.body);
- const service=new AssistantMatters(node.store),matter=service.command({type:'create',requestId:randomUUID(),goal:'Generated meeting preparation and follow-up',scope:{kind:'all'},evidenceIds:[id]},
+ const service=new AssistantMatters(node.store),matter=await service.command({type:'create',requestId:randomUUID(),goal:'Generated meeting preparation and follow-up',scope:{kind:'all'},evidenceIds:[id]},
   {currentEvidence:()=>[{id,title:'Generated U2 original',at:'2026-11-01T00:00:00Z'}],currentTask:()=>undefined});
  const read=(scope:unknown={kind:'all'})=>node.app.inject({method:'GET',url:'/api/assistant/matters/'+matter.id+'?'+new URLSearchParams({scope:JSON.stringify(scope)}),headers});
  const detail=await read();assert.equal(detail.statusCode,200,detail.body);assert.equal(detail.json().linkedEvidence[0].id,id);
@@ -31,7 +31,7 @@ test('owner matter routes preserve revision conflicts, explicit empty scope and 
   const rule=await node.app.inject({method:'GET',url:'/api/assistant/routines/'+configured.json().id+'?'+new URLSearchParams({scope:JSON.stringify(scope)}),headers});assert.equal(rule.statusCode,status,rule.body);
  }
  const rules=await node.app.inject({method:'GET',url:'/api/assistant/routines?'+new URLSearchParams({scope:JSON.stringify({kind:'all'}),matterId:matter.id}),headers});assert.equal(rules.statusCode,200,rules.body);assert.deepEqual(rules.json().items.map((item:{id:string})=>item.id),[configured.json().id]);
- const paused=await node.app.inject({method:'POST',url:'/api/assistant/matter-commands',headers,payload:{type:'pause',matterId:matter.id,expectedRevision:2}});assert.equal(paused.statusCode,200,paused.body);assert.equal(paused.json().state,'paused');assert.equal(node.modelAuthorization.view().state,'off');
+ const paused=await node.app.inject({method:'POST',url:'/api/assistant/matter-commands',headers,payload:{type:'pause',matterId:matter.id,expectedRevision:2}});assert.equal(paused.statusCode,200,paused.body);assert.equal(paused.json().state,'paused');assert.equal((await node.modelAuthorization.view()).state,'off');
  const removed=await node.app.inject({method:'DELETE',url:'/api/notes/'+id,headers});assert.equal(removed.statusCode,200,removed.body);
  const withdrawn=await read();assert.equal(withdrawn.statusCode,200,withdrawn.body);assert.deepEqual(withdrawn.json().linkedEvidence,[]);assert.equal(withdrawn.json().coverage.evidence,'partial');assert.doesNotMatch(withdrawn.body,/Generated U2 original/);
  const unauthenticated=await node.app.inject({method:'GET',url:'/api/assistant/matters?scope=%7B%22kind%22%3A%22all%22%7D'});assert.equal(unauthenticated.statusCode,401);
