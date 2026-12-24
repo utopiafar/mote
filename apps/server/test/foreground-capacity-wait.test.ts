@@ -57,7 +57,7 @@ for(const feature of ['query','insight'] as const)for(const mode of ['worker-bus
 
 test('a cooldown reported while the actual model gate is occupied creates no unissued usage receipt',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-late-model-cooldown-')),config=configuration(directory),release=deferred();let calls=0;
- const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,_reader,host)=>({configured:true,close:async()=>{},query:async(input,lease)=>{lease?.onFinalizer?.('host');return host.runModel!(async()=>{calls++;hostRun(input);return answer(false);},input.signal);}})});
+ const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,_reader,host)=>({configured:true,close:async()=>{},query:async(input,lease)=>{lease?.onFinalizer?.('host');assert.ok(host?.runModel);return host.runModel(async()=>{calls++;hostRun(input);return answer(false);},input.signal);}})});
  t.after(async()=>{release.resolve();await node.app.close();await rm(directory,{recursive:true,force:true});});
  const {llmGate,queryAgent,providerAdmission}=node.featureServices;llmGate.configure(1);
  const occupied=llmGate.run(()=>release.promise),pending=withFixtureOwnerModelWork(node,()=>queryAgent({question:'Generated gate-race question'}));
@@ -71,7 +71,7 @@ test('a cooldown reported while the actual model gate is occupied creates no uni
 
 test('cancelling while the actual model gate is occupied creates no unissued usage receipt',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-cancel-model-queue-')),config=configuration(directory),release=deferred(),controller=new AbortController();let calls=0;
- const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,_reader,host)=>({configured:true,close:async()=>{},query:async(input,lease)=>{lease?.onFinalizer?.('host');return host.runModel!(async()=>{calls++;hostRun(input);return answer(false);},input.signal);}})});
+ const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,_reader,host)=>({configured:true,close:async()=>{},query:async(input,lease)=>{lease?.onFinalizer?.('host');assert.ok(host?.runModel);return host.runModel(async()=>{calls++;hostRun(input);return answer(false);},input.signal);}})});
  t.after(async()=>{release.resolve();await node.app.close();await rm(directory,{recursive:true,force:true});});
  const {llmGate,queryAgent}=node.featureServices;llmGate.configure(1);
  const occupied=llmGate.run(()=>release.promise),pending=withFixtureOwnerModelWork(node,()=>queryAgent({question:'Generated cancelled model queue',signal:controller.signal}));
@@ -95,12 +95,29 @@ test('admission waiting preserves already reported partial usage, while a file-a
  }};
  const node=await buildApp(config,{backgroundWorker:false,agent:query,createModelAgent:async()=>query!});t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  await assert.rejects(withFixtureOwnerModelWork(node,()=>node.featureServices.queryAgent({question:'Generated partial model operation'})),ProviderFailure);
- const receipts=(await node.store.db.all('SELECT json::text AS json FROM model_usage')).map(row=>JSON.parse(String(row.json)));assert.equal(receipts.length,1);assert.equal(receipts[0].status,'failed');assert.equal(receipts[0].tokens.totalTokens,22);assert.equal(receipts[0].tokens.complete,false);
+ // The Host terminal is emitted synchronously, but a rejected query returns
+ // its original failure before the usage ledger necessarily commits.
+ const ledger=node.observabilityAssembly.usage;
+ await ledger.drain();
+ const receipts=await node.store.db.all<{json:import('@mote/shared').UsageReceipt}>('SELECT json FROM model_usage');
+ assert.equal(receipts.length,1);
+ const partialReceipt=receipts[0].json;
+ assert.equal(partialReceipt.status,'failed');
+ assert.equal(partialReceipt.tokens?.totalTokens,22);
+ assert.equal(partialReceipt.tokens?.complete,false);
  partial=false;
  const fileId=randomUUID();
  await node.store.ingest({id:fileId,deviceId:'generated-file',deviceName:'Generated',platform:'import',source:'file',capturedAt:new Date().toISOString(),durationMs:0,ocrText:'Generated file review evidence'});
  await assert.rejects(node.featureServices.providerAdmission.run(node.modelSettings.select('file').settings,async()=>{throw new ProviderFailure({category:'transient',code:'provider_unavailable',retryAfterMs:1000});}),ProviderFailure);
- await assert.rejects(node.featureServices.withMediaOwnerIntent(fileId,()=>node.processing.analyze(fileId,[],'Generated file analysis')),ProviderFailure);assert.equal(calls,1);assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,1);
+ await assert.rejects(node.featureServices.withMediaOwnerIntent(fileId,()=>node.processing.analyze(fileId,[],'Generated file analysis')),ProviderFailure);
+ assert.equal(calls,1);
+ await ledger.drain();
+ assert.deepEqual(await node.store.db.all('SELECT json FROM model_usage'),receipts);
  await delay(Math.max(0,node.featureServices.providerAdmission.snapshot().nextEligibleAt!-Date.now())+20);
- await node.featureServices.withMediaOwnerIntent(fileId,()=>node.processing.analyze(fileId,[],'Generated file analysis after release'));assert.equal(calls,2);assert.equal((await node.store.db.get("SELECT count(*) n FROM model_usage WHERE (json#>>'{operation}')='file-analysis'"))!.n,1);
+ await node.featureServices.withMediaOwnerIntent(fileId,()=>node.processing.analyze(fileId,[],'Generated file analysis after release'));
+ assert.equal(calls,2);
+ await ledger.drain();
+ assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,2);
+ assert.deepEqual(await node.store.db.get('SELECT json FROM model_usage WHERE id=$1',[partialReceipt.id]),receipts[0]);
+ assert.deepEqual(await node.store.db.all("SELECT json->>'status' AS status FROM model_usage WHERE json->>'operation'='file-analysis'"),[{status:'completed'}]);
 });

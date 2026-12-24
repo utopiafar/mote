@@ -77,6 +77,12 @@ the durable usage receipt. [CLI restart](plugin-official-qoder-cli.test.ts)
 uses a generated executable and counts Cordis boots. Restoring the active
 selection must preserve the runtime already mounted during early startup.
 
+[Admission waits](foreground-capacity-wait.test.ts) compare the committed
+partial receipt before cooldown and after retry. [Usage scopes](usage-scope.test.ts)
+revoke one consumer while its write and a sibling read are in flight.
+The revoked writer must get a 503 and the sibling sees only committed work.
+A PostgreSQL check violation must reach both callers with SQLSTATE 23514.
+
 [Organizer commits](material-organizers.test.ts) exercise a transcript
 change between the engine grant check and publication. The old generation
 must remain visible as superseded, with no stale text published.

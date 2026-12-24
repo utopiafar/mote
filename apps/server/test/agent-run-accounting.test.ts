@@ -49,7 +49,10 @@ async function app(t:import('node:test').TestContext,agent:QueryAgent){
   t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
   return node;
 }
-const receipts=async (node:Awaited<ReturnType<typeof buildApp>>)=>(await node.store.db.all('SELECT json::text AS json FROM model_usage ORDER BY created_at,id') as {json:string}[]).map(row=>JSON.parse(row.json) as {status:string;tokens?:{inputTokens:number}});
+async function receipts(node:Awaited<ReturnType<typeof buildApp>>){
+  await node.observabilityAssembly.usage.drain();
+  return (await node.store.db.all<{json:import('@mote/shared').UsageReceipt}>('SELECT json FROM model_usage ORDER BY created_at,id')).map(row=>row.json);
+}
 
 test('a Host leaf finalizes once through the observer and reports the captured receipt',async t=>{
   const node=await app(t,leaf({hostEvents:true}));
@@ -97,7 +100,7 @@ test('a configuration switch mid-query keeps the pinned generation lease and rep
   const first:QueryAgent={configured:true,close:async()=>{},query:async(_input,lease)=>{lease?.onFinalizer?.('host');entered();await held;return answer();}};
   const second:QueryAgent={configured:true,close:async()=>{},query:async()=>{usedSecond=true;return answer();}};
   const reloading=new ReloadableAgent();
-  const prepared=await reloading.prepare(first,()=>{});prepared.activate();prepared.complete();
+  const prepared=await reloading.prepare(first,()=>{});prepared.activate();assert.ok(prepared.complete);prepared.complete();
   const pending=reloading.query({question:'Generated pinned question'},{onFinalizer:mode=>reports.push(mode)});await started;
   const next=await reloading.prepare(second,()=>{});next.activate();
   release();await pending;await reloading.close();
@@ -140,7 +143,7 @@ test('the public leaf reports host before any Host session and preserves its ori
     search:async()=>[],timeline:async()=>({items:[],nextCursor:null,totalCount:0}),evidence:async()=>[],activity:async()=>({captures:0}),
     devices:async()=>[],sources:async()=>[],sourceItems:async()=>({items:[],nextCursor:null,totalCount:0}),sourceHistory:async()=>[],memories:async()=>({items:[]}),
   };
-  const settings:ModelSettings={provider:'custom',protocol:'deepseek',baseUrl:'',model:'',apiKey:'',headers:{},extraBody:{},allowUnauthenticatedLocal:false,reasoningEffort:'auto',maxTokens:1024};
+  const settings:ModelSettings={provider:'custom',protocol:'deepseek',baseUrl:'',model:'',apiKey:'',headers:{},extraBody:{},allowUnauthenticatedLocal:false,reasoningEffort:'auto',maxTokens:1024,modelRequestTimeoutMs:10000,agentTimeoutMs:15000};
   const agent=await createModelAgent(settings,reader);
   assert.equal(agent.configured,false);
   const reports:string[]=[];
