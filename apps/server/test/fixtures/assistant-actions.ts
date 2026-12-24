@@ -13,9 +13,9 @@ import {hostRun} from './host-run.js';
 
 export const actionText='Generated meeting follow-up: prepare the brief and propose the next appointment.';
 export const actionEvent={title:'Generated next appointment',start:'2099-11-15T10:00:00Z',end:'2099-11-15T11:00:00Z',timeZone:'UTC',allDay:false,location:'',description:'Generated follow-up'};
-export const until=async(check:()=>boolean)=>{const end=Date.now()+10000;while(!check()){assert.ok(Date.now()<end,'generated action must settle');await new Promise(resolve=>setTimeout(resolve,10));}};
+export const until=async(check:()=>boolean|Promise<boolean>)=>{const end=Date.now()+10000;while(!await check()){assert.ok(Date.now()<end,'generated action must settle');await new Promise(resolve=>setTimeout(resolve,10));}};
 
-/** Real task/HTTP/SQLite and Actions domain, generated external declarations,
+/** Real task/HTTP/PostgreSQL and Actions domain, generated external declarations,
  * a controlled model and connector adapter. No third-party calls or profiles. */
 export async function assistantActionFixture(t:TestContext){
  const directory=mkdtempSync(join(tmpdir(),'mote-assistant-actions-')),token='generated-assistant-actions-owner',headers={authorization:'Bearer '+token};
@@ -43,7 +43,7 @@ export async function assistantActionFixture(t:TestContext){
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const request=async(method:'GET'|'POST'|'PUT',url:string,payload?:unknown,auth=headers)=>node.app.inject({method,url,headers:auth,...(payload===undefined?{}:{payload})});
  const read=async(url:string)=>{const response=await request('GET',url);assert.equal(response.statusCode,200,response.body);return response.json();};
- node.sources.register({id:sourceId,kind:'custom',name:'Generated actions source',deviceId:'generated-input',platform:'import'});
+ await node.sources.register({id:sourceId,kind:'custom',name:'Generated actions source',deviceId:'generated-input',platform:'import'});
  const record=await node.sources.upsert(sourceId,{externalId:'meeting',revision:'1',observedAt:'2026-11-01T00:00:00Z',kind:'message',layer:'original',text:actionText});
  const proof=[{id:record.id,quote:actionText}];
  drafts=[{kind:'todo.create',todo:{title:'Generated preparation Todo',description:'Generated private brief',dueAt:null},evidence:proof},
@@ -51,19 +51,19 @@ export async function assistantActionFixture(t:TestContext){
   {kind:'message.send',message:{conversationId:'generated-conversation',conversationName:'Generated teammate',text:'Generated private follow-up message'},evidence:proof}];
  const scope:QueryScope={kind:'selection',evidenceIds:[record.id]};
  const tasks=new TaskRecords(node.store),matters=node.featureServices.assistantMatters;
- const authority={currentEvidence:(ids:readonly string[])=>node.store.evidence([...ids]).map(item=>({id:item.id,title:item.windowTitle??'',deviceId:item.deviceId,sourceId:item.provenance?.sourceId,at:item.capturedAt})),
-  currentTask:(id:string)=>{try{return tasks.get(id);}catch{return undefined;}}};
- const matter=matters.command({type:'create',requestId:randomUUID(),goal:'Generated meeting follow-up',scope:{kind:'selection',sourceIds:[sourceId]},evidenceIds:[record.id]},authority);
+ const authority={currentEvidence:async (ids:readonly string[])=>(await node.store.evidence([...ids])).map(item=>({id:item.id,title:item.windowTitle??'',deviceId:item.deviceId,sourceId:item.provenance?.sourceId,at:item.capturedAt})),
+  currentTask:async (id:string)=>{try{return await tasks.get(id);}catch{return undefined;}}};
+ const matter=await matters.command({type:'create',requestId:randomUUID(),goal:'Generated meeting follow-up',scope:{kind:'selection',sourceIds:[sourceId]},evidenceIds:[record.id]},authority);
  const start=async()=>{
-  const card=node.featureServices.assistantCards.publish({id:randomUUID(),kind:'suggestion',matterId:matter.id,version:randomUUID(),state:'open',title:'Generated preparation',body:'Generated follow-up',evidence:proof,evidenceDependencies:{version:1,complete:true,ids:[record.id]}},undefined,scope,()=>{});
-  const task=node.assistantTasks.acceptSuggestion({requestId:randomUUID(),goal:'Prepare for the generated meeting',scope:card.taskScope!},{cardId:card.id,expectedRevision:card.revision},authority);
-  await until(()=>['succeeded','failed','blocked','stale'].includes(tasks.get(task.id).state));
-  assert.equal(tasks.get(task.id).state,'succeeded',JSON.stringify(node.assistantTasks.get(task.id,scope)));
+  const card=await node.featureServices.assistantCards.publish({id:randomUUID(),kind:'suggestion',matterId:matter.id,version:randomUUID(),state:'open',title:'Generated preparation',body:'Generated follow-up',evidence:proof,evidenceDependencies:{version:1,complete:true,ids:[record.id]}},undefined,scope,()=>{});
+  const task=await node.assistantTasks.acceptSuggestion({requestId:randomUUID(),goal:'Prepare for the generated meeting',scope:card.taskScope!},{cardId:card.id,expectedRevision:card.revision},authority);
+  await until(async ()=>['succeeded','failed','blocked','stale'].includes((await tasks.get(task.id)).state));
+  assert.equal((await tasks.get(task.id)).state,'succeeded',JSON.stringify(await node.assistantTasks.get(task.id,scope)));
   return task.id;
  };
  const grant=async(kind:'calendar.manage'|'message.send',inputsSource=sourceId)=>{
   const inventory=await read('/api/action-capabilities'),choice=inventory.centralConnectors.find((value:any)=>value.capability.id===kind),provider=providers.find(value=>value.capability.id===kind)!;
-  const identity=node.sources.getSource(inputsSource),input={operationId:randomUUID(),expectedRevision:0,id:randomUUID(),capability:choice.capability,target:choice.target,inputs:{sources:[{sourceId:identity.id,kind:identity.kind,deviceId:identity.deviceId,platform:identity.platform}],existingArchived:true,futureInputs:true}};
+  const identity=await node.sources.getSource(inputsSource),input={operationId:randomUUID(),expectedRevision:0,id:randomUUID(),capability:choice.capability,target:choice.target,inputs:{sources:[{sourceId:identity.id,kind:identity.kind,deviceId:identity.deviceId,platform:identity.platform}],existingArchived:true,futureInputs:true}};
   const saved=await request('PUT','/api/action-capability-drafts',input);assert.equal(saved.statusCode,200,saved.body);
   const authorized=await request('PUT','/api/action-capability-grants',{operationId:randomUUID(),expectedRevision:0,id:randomUUID(),draftId:saved.json().id,draftRevision:saved.json().revision,plugin:provider.identity,...(kind==='message.send'?{acknowledgeMessageSends:true}:{acknowledgeCalendarWrites:true})});assert.equal(authorized.statusCode,200,authorized.body);
   return {target:choice.target,grant:authorized.json()};
