@@ -241,7 +241,7 @@ export class MemoryStore {
     for(const key of ['tier','kind','status','id'] as const)if(args[key])conditions.push(key+'='+p.bind(args[key]));
     if(args.layer&&args.layer!=='all')conditions.push("json#>>'{admission,layer}'="+p.bind(args.layer));
     if(args.contextPriority)conditions.push("json->>'contextPriority'="+p.bind(args.contextPriority));
-    if(args.excludeCodingScoped)conditions.push("domain<>'coding' AND coalesce(jsonb_array_length(json->'scopeRefs'),0)=0");
+    if(args.excludeCodingScoped)conditions.push("domain<>'coding' AND CASE WHEN jsonb_typeof(json->'scopeRefs')='array' THEN jsonb_array_length(json->'scopeRefs')=0 ELSE true END");
     if(args.excludeStanding)conditions.push("json->>'contextPriority' IS DISTINCT FROM 'standing'");
     if(args.evidenceIds!==undefined||args.sourceId||args.sourceIds!==undefined){
       conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE ${links})`);

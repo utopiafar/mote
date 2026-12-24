@@ -31,11 +31,11 @@ async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<any>=asyn
   const response=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId,deviceName:'Generated device',platform:'import',capturedAt,text}});assert.equal(response.statusCode,201,response.body);
   return id;
  };
- const memory=(id:string,title:string,extra:Record<string,unknown>={})=>{
-  const record=node.memories.readEvidence([id])[0]!;
+ const memory=async (id:string,title:string,extra:Record<string,unknown>={})=>{
+  const record=(await node.memories.readEvidence([id]))[0]!;
   const raw={answer:JSON.stringify({memories:[{title,statement:`${record.ocrText} [${id}]`,uncertainty:'Generated fixture',evidenceIds:[id],...extra}]}),citations:[{id,capturedAt:record.capturedAt,appName:'Generated',excerpt:record.ocrText}],trace:[],runId:randomUUID()};
-  const draft=node.memories.extract(fixtureMemoryResult(node.memories,raw),'generated').items[0]!;
-  return {draft,published:node.memories.publish(draft.id,draft.version),raw};
+  const draft=(await node.memories.extract(await fixtureMemoryResult(node.memories,raw),'generated')).items[0]!;
+  return {draft,published:await node.memories.publish(draft.id,draft.version),raw};
  };
  return {node,add,memory};
 }
@@ -47,7 +47,7 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
   if(input.responseMode==='memory-extraction'){
    if(input.traceContext?.phase==='review')reviews++;else extracts++;
    assert.ok(input.question.includes(MEMORY_CONTEXT_PRIORITY_CONTRACT));
-   const id=input.evidenceIds![0],record=f.node.memories.readEvidence([id])[0];
+   const id=input.evidenceIds![0],record=(await f.node.memories.readEvidence([id]))[0];
    const memories=generated.map((entry,index)=>({domain:'personal',title:'Generated context '+index,statement:entry.text+` [${id}]`,uncertainty:index===0?'Generated applicability uncertainty. '.repeat(16)+'UNCERTAINTY TAIL':'Generated uncertainty',
     admission:{layer:'memory',reason:'Generated explicit model choice',scope:entry.thirdParty?'Only the generated third-party speaker':'Only the generated owner project',attribution:entry.thirdParty?'third_party':'user'},
     ...(entry.standing?{contextPriority:'standing'}:{}),evidenceIds:[id],evidence:[{id,quote:entry.text}]}));
@@ -64,14 +64,14 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
   }finally{await bridge.close();}
  });
  await authorizeFixtureModels(f.node);
- f.node.sources.register({id:'generated-standing-source',name:'Generated standing originals',kind:'custom',deviceId:'generated-work',platform:'import'});
+ await f.node.sources.register({id:'generated-standing-source',name:'Generated standing originals',kind:'custom',deviceId:'generated-work',platform:'import'});
  const produce=async(externalId:string,entries:typeof generated)=>{
   generated=entries;
   await f.node.sources.upsert('generated-standing-source',{externalId,revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:entries.map(entry=>entry.text).join('\n'),document:{contentRole:'authored'}});
   await f.node.materialOrganizer.tick();await f.node.sourcePipelines.tick();
-  const material=f.node.materials.list({sourceId:'generated-standing-source'}).items.find(item=>item.origin.externalId===externalId)!;assert.ok(material);
-  const response=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:f.node.materials.evidenceIds(material.ref),recipes:[recipe]}});assert.equal(response.statusCode,202,response.body);
-  const job=await f.node.memoryPipeline.run(response.json().id);assert.equal(job.status,'completed');return job.memoryIds.map(id=>f.node.memories.get(id));
+  const material=(await f.node.materials.list({sourceId:'generated-standing-source'})).items.find(item=>item.origin.externalId===externalId)!;assert.ok(material);
+  const response=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:await f.node.materials.evidenceIds(material.ref),recipes:[recipe]}});assert.equal(response.statusCode,202,response.body);
+  const job=await f.node.memoryPipeline.run(response.json().id);assert.equal(job.status,'completed');return await Promise.all(job.memoryIds.map(async id=>await f.node.memories.get(id)));
  };
  const standing=await produce('standing',Array.from({length:103},(_,index)=>({text:index===0?'Generated third-party standing constraint. '+'Scoped applicability detail. '.repeat(32)+'EXACT CONDITION TAIL':`Generated standing owner constraint ${String(index).padStart(3,'0')}.`,standing:true,thirdParty:index===0})));
  assert.equal(standing.length,103);assert.ok(standing.every(value=>value.contextPriority==='standing'&&value.status==='published'));
@@ -105,7 +105,7 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
  assert.ok(browsed.every(item=>standing.some(card=>card.id===item.id)));
  const ids=[...new Set([standing[0].id,...index.entries.slice(0,2).map(entry=>entry.id)])];
  const details=await call({ids});
- assert.deepEqual(details.data.items.map((item:any)=>item.statement),ids.map(id=>standing.find(card=>card.id===id)!.statement));
+ assert.deepEqual(details.data.items.map((item:any)=>item.statement),await Promise.all(ids.map(async id=>(await standing.find(card=>card.id===id))!.statement)));
  assert.equal(bridge.records.size,0,'retrieving a card alone never grants original citation authority');
  const thirdParty=details.data.items[0];assert.equal(thirdParty.admission?.attribution,'third_party');assert.equal(thirdParty.statement,standing[0].statement);assert.equal(thirdParty.uncertainty,standing[0].uncertainty);assert.match(thirdParty.statement,/EXACT CONDITION TAIL/);assert.match(thirdParty.uncertainty,/UNCERTAINTY TAIL/);
  assert.ok(standing.every(value=>input.contextEvidenceDependencies?.ids.includes(value.id)));
@@ -113,14 +113,15 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
 
 test('standing SQL exclusion handles absent, null, non-array and empty scope references',async t=>{
  const {node,add,memory}=await fixture(t);
- const card=memory(await add('Generated scope filter'),'Generated rule',{contextPriority:'standing'}).published;
- const included=()=>node.memories.page({contextPriority:'standing',excludeCodingScoped:true}).items.some(item=>item.id===card.id);
- assert.equal(included(),true);
- const set=node.store.db.prepare("UPDATE memories SET json=json_set(json,'$.domain',json(?),'$.scopeRefs',json(?)) WHERE id=?");
+ const card=(await memory(await add('Generated scope filter'),'Generated rule',{contextPriority:'standing'})).published;
+ const included=async ()=>(await node.memories.page({contextPriority:'standing',excludeCodingScoped:true})).items.some(item=>item.id===card.id);
+ assert.equal(await included(),true);
+ const set=`UPDATE memories SET domain=coalesce($1::jsonb#>>'{}','personal'),
+   json=jsonb_set(jsonb_set(json,'{domain}',$1::jsonb),'{scopeRefs}',$2::jsonb) WHERE id=$3`;
  for(const refs of [null,[],false,42,'fixture',{},[{}]]){
   for(const domain of [null,'personal','coding']){
-   set.run(JSON.stringify(domain),JSON.stringify(refs),card.id);
-   assert.equal(included(),domain!=='coding'&&!(Array.isArray(refs)&&refs.length>0),JSON.stringify({domain,refs}));
+   await node.store.db.run(set,[JSON.stringify(domain),JSON.stringify(refs),card.id]);
+   assert.equal(await included(),domain!=='coding'&&!(Array.isArray(refs)&&refs.length>0),JSON.stringify({domain,refs}));
   }
  }
 });
@@ -142,36 +143,36 @@ test('owner chat accepts before scanning and reduces a 120k opening to a bounded
   return {answer:'Generated response',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};
  },{contextWindow:200000,modelMaxTokens:65536,warnings:true});
  const observedAt='2026-10-01T00:00:00Z';
- node.sources.register({id:'generated-coding',name:'Generated coding',kind:'coding-agent',deviceId:'generated-work',platform:'macos'});
- node.sourcePipelines.configure('generated-coding',{settleSeconds:0});
+ await node.sources.register({id:'generated-coding',name:'Generated coding',kind:'coding-agent',deviceId:'generated-work',platform:'macos'});
+ await node.sourcePipelines.configure('generated-coding',{settleSeconds:0});
  await node.sources.upsert('generated-coding',{externalId:'event',revision:'1',observedAt,kind:'message',layer:'original',text:'Generated workspace constraint.',
   document:{recordedAt:observedAt,timeBasis:'recorded',contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'fixture',projectIdentity:'workspace',sessionId:'session',eventId:'event',role:'user',attribution:'human',part:0,parts:1}}});
- node.sources.register({id:'generated-personal',name:'Generated personal',kind:'custom',deviceId:'generated-work',platform:'import'});
+ await node.sources.register({id:'generated-personal',name:'Generated personal',kind:'custom',deviceId:'generated-work',platform:'import'});
  const personal=async(externalId:string)=>node.sources.upsert('generated-personal',{externalId,revision:'1',observedAt,kind:'message',layer:'original',text:'Generated personal evidence '+externalId,document:{contentRole:'authored'}});
  await personal('allowed');const excluded=await personal('excluded');
  await node.materialOrganizer.tick();await node.sourcePipelines.tick();
- const original=(sourceId:string,externalId?:string)=>{
-  const material=node.materials.list({sourceId}).items.find(item=>!externalId||item.origin.externalId===externalId)!;
+ const original=async (sourceId:string,externalId?:string)=>{
+  const material=(await node.materials.list({sourceId})).items.find(item=>!externalId||item.origin.externalId===externalId)!;
   assert.ok(material);if(!externalId)assert.equal(material.kind,'mote.coding-session');
-  return node.materials.evidenceIds(material.ref)[0]!;
+  return (await node.materials.evidenceIds(material.ref))[0]!;
  };
- const codingId=original('generated-coding'),personalId=original('generated-personal','allowed'),excludedId=original('generated-personal','excluded');
- const coding=Array.from({length:120},(_,i)=>memory(codingId,'Generated workspace '+i,{
+ const codingId=await original('generated-coding'),personalId=await original('generated-personal','allowed'),excludedId=await original('generated-personal','excluded');
+ const coding=await Array.fromAsync({length:120},async (_,i)=>(await memory(codingId,'Generated workspace '+i,{
   statement:'Generated workspace '+i+' ['+codingId+']',contextPriority:'standing',
   ...(i%2?{coding:{kind:'preference',scope:'session',applicability:'Generated workspace',validation:'observed'}}:{domain:'personal'}),
- }).published);
+ })).published);
  assert.ok(coding.every(card=>card.scopeRefs?.length));
- const allowed=Array.from({length:40},(_,i)=>memory(personalId,'Generated personal '+i,{
+ const allowed=await Array.fromAsync({length:40},async (_,i)=>(await memory(personalId,'Generated personal '+i,{
   statement:'Generated personal condition '+i+' '+('Generated complete condition. ').repeat(235)+'TAIL ['+personalId+']',contextPriority:'standing',
- }).published);
- const hidden=memory(excludedId,'Generated private constraint',{contextPriority:'standing'}).published;
- node.store.db.prepare("UPDATE items SET privacy_excluded=1,payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=?").run(excluded.id);
+ })).published);
+ const hidden=(await memory(excludedId,'Generated private constraint',{contextPriority:'standing'})).published;
+ await node.store.db.run("UPDATE items SET privacy_excluded=true,payload_json=jsonb_set(payload_json,'{privacy,excluded}','true'::jsonb) WHERE id=$1", [excluded.id]);
  const reader=node.featureServices.evidenceReader,filter={contextPriority:'standing' as const,excludeCodingScoped:true};
- assert.equal(node.memories.page({contextPriority:'standing',includeTotal:true}).total,161);
+ assert.equal((await node.memories.page({contextPriority:'standing',includeTotal:true})).total,161);
  const filteredIds=new Set([...allowed,hidden].map(item=>item.id));
- assert.deepEqual(new Set(node.memories.page({...filter,limit:100}).items.map(item=>item.id)),filteredIds);
- assert.deepEqual(new Set([...node.memories.iterateOverview(filter)].flat().map(row=>row.item.id)),filteredIds);
- assert.deepEqual(new Set([...node.memories.iterateVisibilityMeta(filter)].flat().map(row=>row.id)),filteredIds);
+ assert.deepEqual(new Set((await node.memories.page({...filter,limit:100})).items.map(item=>item.id)),filteredIds);
+ assert.deepEqual(new Set((await Array.fromAsync(node.memories.iterateOverview(filter))).flat().map(row=>row.item.id)),filteredIds);
+ assert.deepEqual(new Set((await Array.fromAsync(node.memories.iterateVisibilityMeta(filter))).flat().map(row=>row.id)),filteredIds);
  const conversationId=(await node.app.inject({url:'/api/conversations/main',headers})).json().id;
  const pages=t.mock.method(reader,'ownerChatMemoryPage'),materialReads=t.mock.method(node.materials,'evidence');
  const storePages=t.mock.method(reader.memories,'page');
@@ -181,9 +182,9 @@ test('owner chat accepts before scanning and reduces a 120k opening to a bounded
  assert.equal(receipt.statusCode,202,receipt.body);
  assert.equal(pages.mock.callCount(),0,'HTTP admission must finish before synchronous opening work begins');
  const id=receipt.json().id,deadline=Date.now()+10000;
- let message=node.conversations.message(id);
+ let message=await node.conversations.message(id);
  while(!['completed','failed','cancelled'].includes(message.status)&&Date.now()<deadline){
-  await new Promise<void>(resolve=>setTimeout(resolve,10));message=node.conversations.message(id);
+  await new Promise<void>(resolve=>setTimeout(resolve,10));message=await node.conversations.message(id);
  }
  assert.equal(message.status,'completed',JSON.stringify(message.error));
  assert.equal(seen.length,1);
@@ -213,15 +214,15 @@ test('owner chat accepts before scanning and reduces a 120k opening to a bounded
  assert.ok(!node.diagnostics.recent().some(event=>event.event==='agent.query_budget'));
  t.diagnostic(JSON.stringify({admissionMs:Math.round(admitted),unboundedTokens,unboundedPromptTokens:estimateSerializedTokens(unbounded.prompt).tokens,promptTokens,leadTokens,standingCards:leads.length,openingPageCalls:reads.length}));
 
- node.sources.update('generated-personal',{enabled:false});
+ await node.sources.update('generated-personal',{enabled:false});
  const paused=await reader.ownerChatMemoryPage({...filter,status:'published',level:'detail',limit:100});
  assert.deepEqual(new Set(paused.items.map(card=>card.id)),new Set(allowed.map(card=>card.id)));
  assert.equal((await reader.memoryPageAsync({...filter,status:'published',level:'detail'})).items.length,0);
  const projection=({id,deviceId,privacy,source,capturedAt,provenance}:import('@mote/shared').CaptureRecord)=>({id,deviceId,privacy,source,capturedAt,provenance});
  for(const anchor of [personalId,codingId]){
   const refs=[formatEvidenceRef('capture',anchor)];
-  const [full]=reader.archivedEvidence(refs,{});
-  const [meta]=reader['readEvidence'](refs,{},true,{scoped:new Map(),heads:new Map()},'metadata');
+  const [full]=await reader.archivedEvidence(refs,{});
+  const [meta]=await reader['readEvidence'](refs,{},true,{scoped:new Map(),heads:new Map()},'metadata');
   assert.ok(meta.privacy&&meta.provenance);
   assert.deepEqual(projection(meta),projection(full));
   assert.equal(meta.ocrText,'');
@@ -234,10 +235,10 @@ for(const mixed of [false,true])test('a 241-card standing archive stays browsabl
   seen.push(input);return {answer:'Generated response',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};
  },{contextWindow:65536,modelMaxTokens:4096});
  const original=await add('Generated standing archive.');
- const cards=Array.from({length:241},(_,i)=>memory(original,'Generated condition '+i,{
+ const cards=await Array.fromAsync({length:241},async (_,i)=>(await memory(original,'Generated condition '+i,{
   contextPriority:'standing',statement:'Generated qualification '+i+' '+(mixed&&i<240?'Generated qualification. '.repeat(i<215?33:1):'完整的模拟约束及其例外情况。'.repeat(310))+' ['+original+']',
   admission:{layer:'memory',scope:mixed?'Across conversations':'仅适用于模拟档案中的指定场景，须先确认对应的主体、日期、限制条件和例外情况。',attribution:'user',reason:'Generated selection'},
- }).published);
+ })).published);
  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated request'}});
  assert.equal(response.statusCode,200,response.body);assert.equal(seen.length,1);
  const input=seen[0],index=input.openingStandingIndex!;
@@ -250,8 +251,8 @@ for(const mixed of [false,true])test('a 241-card standing archive stays browsabl
  if(!mixed)assert.ok(promptTokens<15000,String(promptTokens));
  assert.equal(index.total,cards.length);assert.equal(index.inlineCount,mixed?FULL_STANDING_INLINE_MAX_CARDS:0);
  assert.equal(inline.length,index.inlineCount);assert.ok(estimateSerializedTokens(inline).tokens<=FULL_STANDING_INLINE_MAX_TOKENS);
- for(const lead of inline)assert.deepEqual(lead,openingMemoryLead(cards.find(card=>card.id===lead.id)!));
- assert.ok(index.entries.some(entry=>entry.id===cards.at(-1)!.id),'the oversized newest card stays discoverable');
+ for(const lead of inline)assert.deepEqual(lead,openingMemoryLead((await cards.find(card=>card.id===lead.id))!));
+ assert.ok((await Promise.all(index.entries.map(async entry=>entry.id===(await cards.at(-1))!.id))).some(Boolean),'the oversized newest card stays discoverable');
  assert.ok(index.entries.length>0&&index.omittedCount>0);
  assert.equal(index.total,inline.length+index.entries.length+index.omittedCount);
  assert.ok(estimateSerializedTokens(index).tokens<=STANDING_INDEX_MAX_TOKENS);
@@ -266,7 +267,7 @@ for(const mixed of [false,true])test('a 241-card standing archive stays browsabl
   cursor=body.pagination.nextCursor;
  }while(cursor);
  assert.deepEqual(browsed,new Set(cards.map(card=>card.id)));
- const omitted=cards.find(card=>!input.contextEvidenceDependencies!.ids.includes(card.id))!;
+ const omitted=(await cards.find(card=>!input.contextEvidenceDependencies!.ids.includes(card.id)))!;
  const fetched=await fetch(bridge.url+'/memories',{method:'POST',headers:{authorization:'Bearer '+bridge.token,'content-type':'application/json'},body:JSON.stringify({ids:[omitted.id],contextPriority:'standing'})});
  const detail:any=await fetched.json();assert.equal(fetched.status,200,JSON.stringify(detail));
  assert.equal(detail.data.items[0].statement,omitted.statement);
@@ -277,7 +278,7 @@ test('an oversized standing card is indexed and an over-window estimate emits on
  const seen:QueryInput[]=[];const f=await fixture(t,async input=>{seen.push(input);return {answer:'Generated budget answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};},{modelMaxTokens:512,contextWindow:40000,warnings:true});
  const chat=(question='Generated small request')=>f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question}});
  const original=await f.add('Generated standing-budget original.'),statement='Generated complete scoped constraint. '.repeat(13000)+`TAIL MUST REMAIN [${original}]`;
- const memory=f.memory(original,'Generated large standing context',{statement,contextPriority:'standing'}).published;
+ const memory=(await f.memory(original,'Generated large standing context',{statement,contextPriority:'standing'})).published;
  const small=await chat();assert.equal(small.statusCode,200,small.body);
  assert.deepEqual(seen[0].openingMemories,[]);
  assert.deepEqual(seen[0].openingStandingIndex,{total:1,inlineCount:0,entries:[openingMemoryStandingIndexEntry(memory)],omittedCount:0});
@@ -287,7 +288,7 @@ test('an oversized standing card is indexed and an over-window estimate emits on
  const response=await chat(question);assert.equal(response.statusCode,200,response.body);
  assert.equal(seen.length,2);assert.equal(seen[1].question,question);
  assert.equal(seen[1].modelBudget?.contextWindow,40000);
- assert.ok(!f.node.queryRuns.list().some(run=>run.status==='failed'));
+ assert.ok(!(await f.node.queryRuns.list()).some(run=>run.status==='failed'));
  const warnings=f.node.diagnostics.recent().filter(event=>event.event==='agent.query_budget');
  assert.equal(warnings.length,1);
  const [warning]=warnings,sizes=warning.sizes!;
@@ -302,13 +303,13 @@ test('an oversized standing card is indexed and an over-window estimate emits on
  assert.equal(sizes.leadsTokens,estimateSerializedTokens([]).tokens);
  assert.equal(sizes.standingIndexTokens,estimateSerializedTokens(seen[0].openingStandingIndex).tokens);
  for(const secret of ['Generated','机密问题','TAIL MUST REMAIN',original,memory.id])assert.ok(!JSON.stringify(warning).includes(secret));
- assert.equal(f.node.memories.get(memory.id).statement,statement);assert.equal(f.node.memories.get(memory.id).status,'published');
+ assert.equal((await f.node.memories.get(memory.id)).statement,statement);assert.equal((await f.node.memories.get(memory.id)).status,'published');
 });
 
 test('standing is an explicit fingerprinted choice and owner correction preserves it until explicitly cleared',async t=>{
  const seen:QueryInput[]=[],f=await fixture(t,async input=>{seen.push(input);return {answer:'Generated scoped advice',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};});
- const original=await f.add('Generated owner constraint.'),standing=f.memory(original,'Generated constraint',{contextPriority:'standing'}).published;
- const normal=f.memory(original,'Generated same statement without standing').published;assert.notEqual(standing.fingerprint,normal.fingerprint);assert.equal(normal.contextPriority,undefined);
+ const original=await f.add('Generated owner constraint.'),standing=(await f.memory(original,'Generated constraint',{contextPriority:'standing'})).published;
+ const normal=(await f.memory(original,'Generated same statement without standing')).published;assert.notEqual(standing.fingerprint,normal.fingerprint);assert.equal(normal.contextPriority,undefined);
  const correct=async(id:string,version:number,contextPriority?:null)=>{
   const response=await f.node.app.inject({method:'POST',url:'/api/memories/'+id+'/correct',headers,payload:{version,title:'Generated corrected constraint',statement:'Generated revised applicability. '+'Complete limitation. '.repeat(45)+'TAIL CONDITION',...(contextPriority===null?{contextPriority:null}:{})}});
   assert.equal(response.statusCode,200,response.body);return response.json();
@@ -318,7 +319,7 @@ test('standing is an explicit fingerprinted choice and owner correction preserve
  assert.ok(seen.at(-1)!.openingMemories?.some(item=>item.id===current.id&&item.contextPriority==='standing'&&item.statement===current.statement));assert.ok(!seen.at(-1)!.openingMemories?.some(item=>item.id===standing.id));
  const cleared=await correct(current.id,current.version,null);assert.equal(cleared.contextPriority,undefined);
  assert.equal((await readCurrentMemoryPage(f.node.featureServices.evidenceReader,{kind:'all'},{contextPriority:'standing'})).items.length,0,'clearing is explicit and does not infer another standing item from its wording or kind');
- assert.throws(()=>f.memory(original,'Generated observation cannot become standing',{contextPriority:'standing',admission:{layer:'observation',reason:'Generated observation',scope:'Only the generated record',attribution:'observed'}}),/Standing context requires selected memory/);
+ await assert.rejects(async ()=>await f.memory(original,'Generated observation cannot become standing',{contextPriority:'standing',admission:{layer:'observation',reason:'Generated observation',scope:'Only the generated record',attribution:'observed'}}),/Standing context requires selected memory/);
 });
 
 for(const indexed of [false,true])for(const mutation of ['correct','forget','source-version','privacy-revoke'] as const)test(`an already admitted ${indexed?'indexed':'inline'} standing context cannot publish a late answer after ${mutation}`,async t=>{
@@ -326,17 +327,17 @@ for(const indexed of [false,true])for(const mutation of ['correct','forget','sou
  let seen!:QueryInput;
  const f=await fixture(t,async input=>{seen=input;entered();await held;return {answer:'GENERATED_STALE_STANDING_ADVICE',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};});
  t.after(()=>release());
- f.node.sources.register({id:'generated-standing-fence',name:'Generated standing source',kind:'custom',deviceId:'generated',platform:'import'});
- const item={externalId:'constraint',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message' as const,layer:'original' as const,text:'Generated standing project constraint.'},original=await f.node.sources.upsert('generated-standing-fence',item),memory=f.memory(original.id,'Generated standing constraint',{contextPriority:'standing',
+ await f.node.sources.register({id:'generated-standing-fence',name:'Generated standing source',kind:'custom',deviceId:'generated',platform:'import'});
+ const item={externalId:'constraint',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message' as const,layer:'original' as const,text:'Generated standing project constraint.'},original=await f.node.sources.upsert('generated-standing-fence',item),memory=(await f.memory(original.id,'Generated standing constraint',{contextPriority:'standing',
   ...(indexed?{statement:'Generated condition. '.repeat(800)+' ['+original.id+']'}:{}),
- }).published;
+ })).published;
  const id=randomUUID(),accepted=await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated standing advice'}}});assert.equal(accepted.statusCode,202,accepted.body);await started;
  const reader=f.node.featureServices.evidenceReader;
  try{
   if(indexed){
    assert.deepEqual(seen.openingMemories,[]);
    assert.deepEqual(seen.openingStandingIndex?.entries,[openingMemoryStandingIndexEntry(memory)]);
-   assert.equal(reader.currentStandingIndexAllowed(seen.openingStandingIndex!.entries,seen.contextTime),true);
+   assert.equal(await reader.currentStandingIndexAllowed(seen.openingStandingIndex!.entries,seen.contextTime),true);
    assert.ok(seen.contextEvidenceDependencies?.ids.includes(memory.id));
    assert.ok(seen.contextEvidenceDependencies?.ids.includes(original.id));
   }else{
@@ -348,45 +349,46 @@ for(const indexed of [false,true])for(const mutation of ['correct','forget','sou
   }else if(mutation==='forget'){
    const response=await f.node.app.inject({method:'DELETE',url:'/api/memories/'+memory.id,headers});assert.equal(response.statusCode,200,response.body);
   }else if(mutation==='source-version')await f.node.sources.upsert('generated-standing-fence',{...item,revision:'2',text:'Generated replacement constraint.'});
-  else f.node.store.db.prepare("UPDATE items SET privacy_excluded=1,payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").run(original.id);
+  else await f.node.store.db.run("UPDATE items SET privacy_excluded=true,payload_json=jsonb_set(payload_json,'{privacy,excluded}','true'::jsonb) WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL", [original.id]);
  }finally{release();}
- let run=f.node.queryRuns.get(id);for(let attempt=0;attempt<100&&run.status==='running';attempt++){await new Promise<void>(resolve=>setImmediate(resolve));run=f.node.queryRuns.get(id);}
+ let run=await f.node.queryRuns.get(id);for(let attempt=0;attempt<100&&run.status==='running';attempt++){await new Promise<void>(resolve=>setImmediate(resolve));run=await f.node.queryRuns.get(id);}
  assert.ok(run.status==='failed'||run.status==='cancelled',JSON.stringify(run));assert.doesNotMatch(JSON.stringify(run),/GENERATED_STALE_STANDING_ADVICE/);
- if(indexed)assert.equal(reader.currentStandingIndexAllowed(seen.openingStandingIndex!.entries,seen.contextTime),false);
- else assert.equal(reader.currentMemoryLeadsAllowed(seen.openingMemories!,seen.contextTime),false);
+ if(indexed)assert.equal(await reader.currentStandingIndexAllowed(seen.openingStandingIndex!.entries,seen.contextTime),false);
+ else assert.equal(await reader.currentMemoryLeadsAllowed(seen.openingMemories!,seen.contextTime),false);
 });
 
 test('the correction API invalidates dependent frozen work and the next real chat reads the new version',async t=>{
  const calls:QueryInput[]=[];
  const f=await fixture(t,async input=>{calls.push(input);return {answer:'Generated answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};});
- const id=await f.add('The generated appointment is on Monday.'),old=f.memory(id,'Generated Monday appointment').published;
+ const id=await f.add('The generated appointment is on Monday.'),old=(await f.memory(id,'Generated Monday appointment')).published;
  const chat=async()=>{const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'What is the generated appointment?'}});assert.equal(response.statusCode,200,response.body);return response.json();};
  const before=await chat();assert.ok(calls.at(-1)!.openingMemories?.some(item=>item.id===old.id));
- const previousChange=Number(f.node.store.db.prepare('SELECT coalesce(max(seq),0) n FROM changes').get()!.n);
- const tasks=new TaskRecords(f.node.store),task=tasks.create({operationId:randomUUID(),kind:'generated.review',requestId:randomUUID(),input:{body:'Generated old appointment'},evidenceDependencies:{version:1,complete:true,ids:[old.id]}},()=>{});
+ const priorOperation=(await f.node.store.db.get('SELECT coalesce(max(seq),0) n FROM operation_changes'))!.n;
+ const previousChange=Number((await f.node.store.db.get('SELECT coalesce(max(seq),0) n FROM changes'))!.n);
+ const tasks=new TaskRecords(f.node.store),task=await tasks.create({operationId:randomUUID(),kind:'generated.review',requestId:randomUUID(),input:{body:'Generated old appointment'},evidenceDependencies:{version:1,complete:true,ids:[old.id]}},()=>{});
  const corrected=await f.node.app.inject({method:'POST',url:`/api/memories/${old.id}/correct`,headers,payload:{version:old.version,title:'Generated Tuesday appointment',statement:'The appointment was moved to Tuesday.'}});assert.equal(corrected.statusCode,200,corrected.body);
- const next=corrected.json();assert.equal(f.node.store.evidence([next.correction.noteId])[0].ocrText,'The appointment was moved to Tuesday.');
- assert.ok(f.node.store.db.prepare("SELECT 1 FROM changes WHERE seq>? AND id=? AND operation='upsert'").get(previousChange,next.correction.noteId),'the existing change stream records the new owner evidence');
- assert.ok(f.node.store.db.prepare("SELECT 1 FROM memory_events WHERE kind='memory_event' AND revision='memory' AND item_id=?").get(next.id),'the existing Memory stream records the current revision');
- assert.equal(tasks.get(task.id).state,'stale');assert.equal(f.node.store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(task.id)!.input_json,null);
- assert.throws(()=>tasks.saveResult(task.id,task.revision,{answer:'Generated late Monday result'},{version:1,complete:true,ids:[old.id]},()=>{}),{statusCode:409});
- const prior=f.node.conversations.get(before.conversationId);assert.equal(prior.turns[0].evidenceStale,true);
+ const next=corrected.json();assert.equal((await f.node.store.evidence([next.correction.noteId]))[0].ocrText,'The appointment was moved to Tuesday.');
+ assert.ok(await f.node.store.db.get("SELECT 1 FROM changes WHERE seq>$1 AND id=$2 AND operation='upsert'", [previousChange,next.correction.noteId]),'the existing change stream records the new owner evidence');
+ assert.ok(await f.node.store.db.get('SELECT 1 FROM operation_changes WHERE seq>$1 AND operation_id=$2', [priorOperation,'memory:'+next.id]),'the operations stream records the new Memory revision');
+ assert.equal((await tasks.get(task.id)).state,'stale');assert.equal((await f.node.store.db.get('SELECT input_json FROM task_records WHERE id=$1', [task.id]))!.input_json,null);
+ await assert.rejects(async ()=>await tasks.saveResult(task.id,task.revision,{answer:'Generated late Monday result'},{version:1,complete:true,ids:[old.id]},()=>{}),{statusCode:409});
+ const prior=await f.node.conversations.get(before.conversationId);assert.equal(prior.turns[0].evidenceStale,true);
  await chat();assert.ok(calls.at(-1)!.openingMemories?.some(item=>item.id===next.id));assert.ok(!calls.at(-1)!.openingMemories?.some(item=>item.id===old.id));
  const forAssistant=await readCurrentMemoryPage(f.node.featureServices.evidenceReader,{kind:'all'},{level:'detail'});assert.deepEqual(forAssistant.items.map(item=>item.id),[next.id]);assert.match(forAssistant.items[0].statement,/moved to Tuesday/);
  const page=await f.node.app.inject({url:'/api/memories?status=published',headers});assert.equal(page.statusCode,200,page.body);assert.deepEqual(page.json().items.map((item:any)=>item.id),[next.id]);
 });
 
 test('forgetting a Memory clears the K3 task input that used the Memory and fences late results',async t=>{
- const f=await fixture(t),id=await f.add('Generated retained original.'),memory=f.memory(id,'Generated fact').published,tasks=new TaskRecords(f.node.store);
- const task=tasks.create({operationId:randomUUID(),kind:'generated.review',requestId:randomUUID(),input:{body:memory.statement},evidenceDependencies:{version:1,complete:true,ids:[memory.id]}},()=>{});
+ const f=await fixture(t),id=await f.add('Generated retained original.'),memory=(await f.memory(id,'Generated fact')).published,tasks=new TaskRecords(f.node.store);
+ const task=await tasks.create({operationId:randomUUID(),kind:'generated.review',requestId:randomUUID(),input:{body:memory.statement},evidenceDependencies:{version:1,complete:true,ids:[memory.id]}},()=>{});
  const removed=await f.node.app.inject({method:'DELETE',url:`/api/memories/${memory.id}`,headers});assert.equal(removed.statusCode,200,removed.body);
- assert.equal(tasks.get(task.id).state,'stale');assert.equal(f.node.store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(task.id)!.input_json,null);
- assert.throws(()=>tasks.saveResult(task.id,task.revision,{}, {version:1,complete:true,ids:[memory.id]},()=>{}),{statusCode:409});
+ assert.equal((await tasks.get(task.id)).state,'stale');assert.equal((await f.node.store.db.get('SELECT input_json FROM task_records WHERE id=$1', [task.id]))!.input_json,null);
+ await assert.rejects(async ()=>await tasks.saveResult(task.id,task.revision,{}, {version:1,complete:true,ids:[memory.id]},()=>{}),{statusCode:409});
 });
 
 test('topic catalog does not disclose labels derived from memories outside the requested device scope',async t=>{
  const f=await fixture(t),work=await f.add('Generated work context.','generated-work'),life=await f.add('Generated private life context.','generated-life');
- const a=f.memory(work,'Generated work memory').published,b=f.memory(life,'Generated private memory').published;
+ const a=(await f.memory(work,'Generated work memory')).published,b=(await f.memory(life,'Generated private memory')).published;
  const registry=f.node.featureServices.contextTrees,topics=registry.automatic!;
  const removePerson=registry.register({id:'generated.person',version:'1',label:'GENERATED_PRIVATE_PERSON',nodes:[{id:'person',label:'GENERATED_PRIVATE_PERSON_NODE',select:{memoryIds:[b.id]}}]});t.after(removePerson);
  const dispose=topics.register({id:'generated.scope',version:'1',classify:async()=>({trees:[{id:'mixed',label:'GENERATED_PRIVATE_TOPIC',nodes:[{id:'work',label:'GENERATED_PRIVATE_NODE',memoryIds:[a.id]}]}]})});t.after(dispose);
@@ -401,12 +403,12 @@ test('topic catalog does not disclose labels derived from memories outside the r
 
 test('the shared current reader paginates and intersects source and evidence selections without mixed-scope leaks',async t=>{
  const seen:QueryInput[]=[],f=await fixture(t,async input=>{seen.push(input);return {answer:'Generated answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};});
- for(const id of ['generated-work-source','generated-life-source'])f.node.sources.register({id,name:id,kind:'custom',deviceId:'generated',platform:'import'});
+ for(const id of ['generated-work-source','generated-life-source'])await f.node.sources.register({id,name:id,kind:'custom',deviceId:'generated',platform:'import'});
  const work=(await f.node.sources.upsert('generated-work-source',{externalId:'work',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated work original.'})).id;
  const life=(await f.node.sources.upsert('generated-life-source',{externalId:'life',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated private life original.'})).id;
- const workMemory=f.memory(work,'Generated work title',{contextPriority:'standing'}).published,lifeMemory=f.memory(life,'Generated private title',{contextPriority:'standing'}).published;
+ const workMemory=(await f.memory(work,'Generated work title',{contextPriority:'standing'})).published,lifeMemory=(await f.memory(life,'Generated private title',{contextPriority:'standing'})).published;
  const mixedRaw={answer:JSON.stringify({memories:[{title:'Generated mixed private title',statement:`Generated combined statement [${work}] [${life}]`,uncertainty:'Generated',contextPriority:'standing',evidenceIds:[work,life]}]}),citations:[work,life].map(id=>({id,capturedAt:'2026-10-01T00:00:00Z',appName:'Generated',excerpt:''})),trace:[],runId:randomUUID()};
- const mixed=f.node.memories.extract(fixtureMemoryResult(f.node.memories,mixedRaw),'generated').items[0]!;f.node.memories.publish(mixed.id,mixed.version);
+ const mixed=(await f.node.memories.extract(await fixtureMemoryResult(f.node.memories,mixedRaw),'generated')).items[0]!;await f.node.memories.publish(mixed.id,mixed.version);
  const reader=f.node.featureServices.evidenceReader;
  const first=await readCurrentMemoryPage(reader,{kind:'all'},{limit:1});assert.equal(first.items.length,1);assert.ok(first.nextCursor);
  const second=await readCurrentMemoryPage(reader,{kind:'all'},{limit:1,cursor:first.nextCursor!});assert.equal(second.items.length,1);assert.notEqual(first.items[0].id,second.items[0].id);
@@ -422,7 +424,7 @@ test('the shared current reader paginates and intersects source and evidence sel
 test('a correction fences an already running chat before its old answer can publish',async t=>{
  let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>entered=resolve),gate=new Promise<void>(resolve=>release=resolve);
  const f=await fixture(t,async()=>{entered();await gate;return {answer:'GENERATED_OBSOLETE_ANSWER',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};});t.after(()=>release());
- const original=await f.add('Generated booking for Monday.'),old=f.memory(original,'Generated booking').published,id=randomUUID();
+ const original=await f.add('Generated booking for Monday.'),old=(await f.memory(original,'Generated booking')).published,id=randomUUID();
  const accepted=await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated booking question'}}});assert.equal(accepted.statusCode,202,accepted.body);await started;
  const corrected=await f.node.app.inject({method:'POST',url:`/api/memories/${old.id}/correct`,headers,payload:{version:old.version,title:'Generated cancelled booking',statement:'The booking was cancelled.'}});assert.equal(corrected.statusCode,200,corrected.body);release();
  let status:any;for(let n=0;n<100;n++){const response=await f.node.app.inject({url:`/api/query-runs/${id}`,headers});status=response.json();if(status.status!=='running')break;await new Promise(resolve=>setTimeout(resolve,10));}
@@ -430,17 +432,17 @@ test('a correction fences an already running chat before its old answer can publ
 });
 
 for(const mutation of ['correct','forget'] as const)test(`${mutation} invalidates dependent consolidations and their frozen task inputs`,async t=>{
- const f=await fixture(t),id=await f.add('Generated owner appointment.'),old=f.memory(id,'Generated appointment').published;
- const raw=fixtureMemoryResult(f.node.memories,{answer:JSON.stringify({memories:[{title:'Generated combined interpretation',statement:`The generated appointment has a related constraint [${id}]`,uncertainty:'Generated',evidenceIds:[id],relatedMemoryIds:[old.id]}]}),citations:[{id,capturedAt:'2026-10-01T00:00:00Z',appName:'Generated',excerpt:''}],trace:[],runId:randomUUID()});
- const options={tier:'consolidated' as const,relatedMemoryIds:[old.id]},draft=f.node.memories.extract(raw,'generated',options).items[0]!,child=f.node.memories.publish(draft.id,draft.version),tasks=new TaskRecords(f.node.store);
- const task=tasks.create({operationId:randomUUID(),kind:'generated.review',requestId:randomUUID(),input:{body:child.statement},evidenceDependencies:{version:1,complete:true,ids:[child.id]}},()=>{});
+ const f=await fixture(t),id=await f.add('Generated owner appointment.'),old=(await f.memory(id,'Generated appointment')).published;
+ const raw=await fixtureMemoryResult(f.node.memories,{answer:JSON.stringify({memories:[{title:'Generated combined interpretation',statement:`The generated appointment has a related constraint [${id}]`,uncertainty:'Generated',evidenceIds:[id],relatedMemoryIds:[old.id]}]}),citations:[{id,capturedAt:'2026-10-01T00:00:00Z',appName:'Generated',excerpt:''}],trace:[],runId:randomUUID()});
+ const options={tier:'consolidated' as const,relatedMemoryIds:[old.id]},draft=(await f.node.memories.extract(raw,'generated',options)).items[0]!,child=await f.node.memories.publish(draft.id,draft.version),tasks=new TaskRecords(f.node.store);
+ const task=await tasks.create({operationId:randomUUID(),kind:'generated.review',requestId:randomUUID(),input:{body:child.statement},evidenceDependencies:{version:1,complete:true,ids:[child.id]}},()=>{});
  const response=mutation==='correct'?await f.node.app.inject({method:'POST',url:`/api/memories/${old.id}/correct`,headers,payload:{version:old.version,title:'Generated corrected',statement:'The generated appointment was cancelled.'}}):await f.node.app.inject({method:'DELETE',url:`/api/memories/${old.id}`,headers});assert.equal(response.statusCode,200,response.body);
- assert.equal(f.node.memories.get(child.id).status,'stale');assert.equal(tasks.get(task.id).state,'stale');assert.equal(f.node.store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(task.id)!.input_json,null);
- assert.throws(()=>f.node.memories.extract(raw,'generated',options));
+ assert.equal((await f.node.memories.get(child.id)).status,'stale');assert.equal((await tasks.get(task.id)).state,'stale');assert.equal((await f.node.store.db.get('SELECT input_json FROM task_records WHERE id=$1', [task.id]))!.input_json,null);
+ await assert.rejects(async ()=>await f.node.memories.extract(raw,'generated',options));
 });
 
 test('correction preserves historical insight snapshots while explicit memory deletion removes only dependent reports',async t=>{
- const f=await fixture(t),id=await f.add('Generated appointment.'),old=f.memory(id,'Generated appointment').published;
+ const f=await fixture(t),id=await f.add('Generated appointment.'),old=(await f.memory(id,'Generated appointment')).published;
  const create=async(dependencies:string[],answer:string)=>{const reportId=randomUUID();await f.node.insightRuns.perform(randomUUID(),{},async()=>({runId:reportId,answer,citations:[],trace:[],evidenceDependencies:{version:1,complete:true,ids:dependencies}}));return reportId;};
  const dependent=await create([old.id],'GENERATED_OUTDATED_INSIGHT'),independent=await create([],'GENERATED_INDEPENDENT_INSIGHT');
  assert.equal((await f.node.app.inject({url:`/api/insights/${dependent}`,headers})).statusCode,200);
@@ -454,36 +456,36 @@ test('correction preserves historical insight snapshots while explicit memory de
 });
 
 test('rescheduling and expiry preserve history without treating a past plan as completed',async t=>{
- const f=await fixture(t),a=await f.add('Generated Monday plan.'),b=await f.add('Generated rescheduled plan.'),old=f.memory(a,'Generated Monday',{contextPriority:'standing',validFrom:'2026-10-01T00:00:00Z'}).published;
- const raw=fixtureMemoryResult(f.node.memories,{answer:JSON.stringify({memories:[{title:'Generated Tuesday plan',contextPriority:'standing',statement:`The generated plan was moved to Tuesday [${a}] [${b}]`,uncertainty:'Whether it happened is unknown.',validFrom:'2026-10-02T00:00:00Z',validUntil:'2026-10-03T00:00:00Z',evidenceIds:[a,b],relations:[{kind:'supersedes',memoryId:old.id,fingerprint:old.fingerprint,version:old.version}]}]}),citations:[a,b].map(id=>({id,capturedAt:'2026-10-01T00:00:00Z',appName:'Generated',excerpt:''})),trace:[],runId:randomUUID()});
- const draft=f.node.memories.extract(raw,'generated').items[0]!,next=f.node.memories.publish(draft.id,draft.version);
+ const f=await fixture(t),a=await f.add('Generated Monday plan.'),b=await f.add('Generated rescheduled plan.'),old=(await f.memory(a,'Generated Monday',{contextPriority:'standing',validFrom:'2026-10-01T00:00:00Z'})).published;
+ const raw=await fixtureMemoryResult(f.node.memories,{answer:JSON.stringify({memories:[{title:'Generated Tuesday plan',contextPriority:'standing',statement:`The generated plan was moved to Tuesday [${a}] [${b}]`,uncertainty:'Whether it happened is unknown.',validFrom:'2026-10-02T00:00:00Z',validUntil:'2026-10-03T00:00:00Z',evidenceIds:[a,b],relations:[{kind:'supersedes',memoryId:old.id,fingerprint:old.fingerprint,version:old.version}]}]}),citations:[a,b].map(id=>({id,capturedAt:'2026-10-01T00:00:00Z',appName:'Generated',excerpt:''})),trace:[],runId:randomUUID()});
+ const draft=(await f.node.memories.extract(raw,'generated')).items[0]!,next=await f.node.memories.publish(draft.id,draft.version);
  const at=async(value:string,history=false)=>(await f.node.app.inject({url:`/api/memories?status=published&asOf=${encodeURIComponent(value)}${history?'&includeHistory=true':''}`,headers})).json().items;
  assert.deepEqual((await at('2026-10-01T12:00:00Z')).map((item:any)=>item.id),[old.id]);
  assert.deepEqual((await at('2026-10-02T12:00:00Z')).map((item:any)=>item.id),[next.id]);
  assert.deepEqual(await at('2026-10-04T00:00:00Z'),[]);
  assert.deepEqual((await readCurrentMemoryPage(f.node.featureServices.evidenceReader,{kind:'all'},{contextPriority:'standing',asOf:'2026-10-04T00:00:00Z'})).items,[],'expired standing context is not retained as a current constraint');
- const history=await at('2026-10-04T00:00:00Z',true);assert.equal(history.length,2);assert.equal(f.node.memories.get(next.id).uncertainty,'Whether it happened is unknown.');assert.doesNotMatch(f.node.memories.get(next.id).statement,/completed/i);
+ const history=await at('2026-10-04T00:00:00Z',true);assert.equal(history.length,2);assert.equal((await f.node.memories.get(next.id)).uncertainty,'Whether it happened is unknown.');assert.doesNotMatch((await f.node.memories.get(next.id)).statement,/completed/i);
 });
 
 test('exact reviewed replay deduplicates and an empty model selection is a valid result for one saved item',async t=>{
  const f=await fixture(t),id=await f.add('Generated item saved once.');
- const empty=f.node.memories.extract({answer:'{"memories":[]}',citations:[{id,capturedAt:'2026-10-01T00:00:00Z',appName:'Generated',excerpt:'Generated item saved once.'}],trace:[],runId:randomUUID()},'generated');assert.deepEqual(empty.items,[]);assert.equal(f.node.memories.count(),0);
- const saved=f.memory(id,'Generated saved item');
- const repeated=f.node.memories.extract(fixtureMemoryResult(f.node.memories,saved.raw),'generated');assert.equal(repeated.items[0].id,saved.published.id);assert.equal(f.node.memories.count(),1);
+ const empty=await f.node.memories.extract({answer:'{"memories":[]}',citations:[{id,capturedAt:'2026-10-01T00:00:00Z',appName:'Generated',excerpt:'Generated item saved once.'}],trace:[],runId:randomUUID()},'generated');assert.deepEqual(empty.items,[]);assert.equal(await f.node.memories.count(),0);
+ const saved=await f.memory(id,'Generated saved item');
+ const repeated=await f.node.memories.extract(await fixtureMemoryResult(f.node.memories,saved.raw),'generated');assert.equal(repeated.items[0].id,saved.published.id);assert.equal(await f.node.memories.count(),1);
 });
 
 test('GET /api/memories orders by newest evidence event time across timezones and supports offset pagination with total',async t=>{
  const f=await fixture(t);
- f.node.sources.register({id:'generated-diary',name:'Generated diary',kind:'custom',deviceId:'generated',platform:'import'});
+ await f.node.sources.register({id:'generated-diary',name:'Generated diary',kind:'custom',deviceId:'generated',platform:'import'});
  const older=(await f.node.sources.upsert('generated-diary',{externalId:'older',revision:'1',observedAt:'2026-12-06T01:00:00Z',document:{recordedAt:'2026-06-13T13:00:00+08:00'},kind:'message',layer:'original',text:'Generated June diary entry.'})).id;
  const middle=(await f.node.sources.upsert('generated-diary',{externalId:'middle',revision:'1',observedAt:'2026-12-03T01:00:00Z',document:{recordedAt:'2026-12-02T19:00:00Z'},kind:'message',layer:'original',text:'Generated Dec 2 entry.'})).id;
  const newest=(await f.node.sources.upsert('generated-diary',{externalId:'newest',revision:'1',observedAt:'2026-12-04T01:00:00Z',document:{recordedAt:'2026-12-03T04:00:00+08:00'},kind:'message',layer:'original',text:'Generated Dec 3 local entry.'})).id;
  // Extract older record LAST so its created_at is newest; event time must still place newest first.
- const mNewest=f.memory(newest,'Generated newest event').published;
+ const mNewest=(await f.memory(newest,'Generated newest event')).published;
  await new Promise(resolve=>setTimeout(resolve,5));
- const mMiddle=f.memory(middle,'Generated middle event').published;
+ const mMiddle=(await f.memory(middle,'Generated middle event')).published;
  await new Promise(resolve=>setTimeout(resolve,5));
- const mOlder=f.memory(older,'Generated backfilled June event').published;
+ const mOlder=(await f.memory(older,'Generated backfilled June event')).published;
  assert.ok(mOlder.createdAt>mNewest.createdAt,'backfilled memory has newer createdAt');
 
  const page1=await f.node.app.inject({url:'/api/memories?level=detail&layer=memory&limit=2&offset=0',headers});
@@ -508,20 +510,20 @@ test('GET /api/memories orders by newest evidence event time across timezones an
 
 test('GET /api/memories counts and paginates eligible scoped memories after withdrawn and source exclusions, while agent cursor tie-breaking skips totals',async t=>{
  const f=await fixture(t);
- f.node.sources.register({id:'generated-messages',name:'Generated messages',kind:'custom',deviceId:'generated',platform:'import'});
+ await f.node.sources.register({id:'generated-messages',name:'Generated messages',kind:'custom',deviceId:'generated',platform:'import'});
  const sameAt='2026-12-03T10:00:00Z';
  const msgA=(await f.node.sources.upsert('generated-messages',{externalId:'msg-a',revision:'1',observedAt:sameAt,document:{recordedAt:sameAt},kind:'message',layer:'original',text:'Generated message A.'})).id;
  const noteB=await f.add('Generated note B.');
  const msgC=(await f.node.sources.upsert('generated-messages',{externalId:'msg-c',revision:'1',observedAt:sameAt,document:{recordedAt:sameAt},kind:'message',layer:'original',text:'Generated message C.'})).id;
  const msgWithdrawn=(await f.node.sources.upsert('generated-messages',{externalId:'msg-w',revision:'1',observedAt:'2026-12-04T10:00:00Z',document:{recordedAt:'2026-12-04T10:00:00Z'},kind:'message',layer:'original',text:'Generated withdrawn message.'})).id;
 
- const memA=f.memory(msgA,'Generated message A').published;
+ const memA=(await f.memory(msgA,'Generated message A')).published;
  await new Promise(resolve=>setTimeout(resolve,5));
- const memNote=f.memory(noteB,'Generated note B').published;
+ const memNote=(await f.memory(noteB,'Generated note B')).published;
  await new Promise(resolve=>setTimeout(resolve,5));
- const memC=f.memory(msgC,'Generated message C').published;
+ const memC=(await f.memory(msgC,'Generated message C')).published;
  await new Promise(resolve=>setTimeout(resolve,5));
- const memWithdrawn=f.memory(msgWithdrawn,'Generated withdrawn memory').published;
+ const memWithdrawn=(await f.memory(msgWithdrawn,'Generated withdrawn memory')).published;
 
  // Release the newest message's original so its memory becomes withdrawn before counting/pagination.
  const released=await f.node.app.inject({method:'DELETE',url:`/api/captures/${msgWithdrawn}`,headers});
@@ -561,8 +563,8 @@ test('GET /api/memories counts and paginates eligible scoped memories after with
 
  // Category filtering paginates and counts matching items server-side in one pass.
  const notePending=await f.add('Generated pending draft note.');
- const draftOnly=f.node.memories.extract(fixtureMemoryResult(f.node.memories,{answer:JSON.stringify({memories:[{title:'Generated pending memory',statement:`Generated pending draft note. [${notePending}]`,uncertainty:'Generated fixture',evidenceIds:[notePending]}]}),citations:[{id:notePending,capturedAt:'2026-10-01T00:00:00.000Z',appName:'Generated',excerpt:'Generated pending draft note.'}],trace:[],runId:randomUUID()}),'generated').items[0]!;
- const standingOnly=f.memory(noteB,'Generated standing memory',{contextPriority:'standing'}).published;
+ const draftOnly=(await f.node.memories.extract(await fixtureMemoryResult(f.node.memories,{answer:JSON.stringify({memories:[{title:'Generated pending memory',statement:`Generated pending draft note. [${notePending}]`,uncertainty:'Generated fixture',evidenceIds:[notePending]}]}),citations:[{id:notePending,capturedAt:'2026-10-01T00:00:00.000Z',appName:'Generated',excerpt:'Generated pending draft note.'}],trace:[],runId:randomUUID()}),'generated')).items[0]!;
+ const standingOnly=(await f.memory(noteB,'Generated standing memory',{contextPriority:'standing'})).published;
  f.node.featureServices.evidenceReader.memoryCategoryMembers=()=>({personIds:new Set([memC.id]),matterEvidenceIds:new Set([msgA])});
  const byCategory=async(category:string)=>(await f.node.app.inject({url:`/api/memories?layer=memory&category=${category}&limit=10&offset=0`,headers})).json();
  assert.deepEqual((await byCategory('proposed')).items.map((item:any)=>item.id),[draftOnly.id]);

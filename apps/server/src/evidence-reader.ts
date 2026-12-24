@@ -1,3 +1,5 @@
+import {historicalCaptureSql} from './file-access.js';
+import {sourceCaptureCurrentSql} from './unified-storage.js';
 import {needsMarketTree} from './mobile-layout-parsers/surfaces.js';
 import {asyncEvery,asyncFilter,asyncFlatMap,asyncMap,asyncSome} from './async-collections.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
@@ -727,7 +729,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const currentEvidence=async (id:string)=>{
       const current=batch?.current.get(id)??await this.memories.isCurrentEvidence(id);
       batch?.current.set(id,current);
-      return current||allowPausedSource&&Boolean(await readableFile(id));
+      if(current||!allowPausedSource)return current;
+      if(await readableFile(id))return true;
+      // Manual owner chat may present the verified Memory. Its retained
+      // non-file original must still be the registered source's live head.
+      // Direct evidence delivery keeps its separate current-read check.
+      return Boolean(await this.store.db.get(`SELECT FROM items i JOIN sources s ON s.id=i.source_id
+        WHERE i.id=$1 AND i.capture_source<>'file' AND i.canonical_item_id IS NULL
+          AND (NOT s.enabled OR s.config_json->>'retention'='reference')
+          AND ${historicalCaptureSql(this.store.db,true)} AND ${sourceCaptureCurrentSql('i.id')}`,[id]));
     };
     const captureAllowed=async (record:CaptureRecord,operation=exposure.operation,metadataOnly=false)=>{
       if(!batch?.allowed||metadataOnly)return await this.captureExposure(record,operation,exposure.policy,'capture',metadataOnly,materialAccess,allowPausedSource);
@@ -746,7 +756,20 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       anchors=lineage.evidenceIds.flatMap(id=>proofs.byId.get(id)??[]);
     }else anchors=await this.memories.readEvidenceIfCurrent(lineage.evidenceIds);
     if(!anchors||await asyncSome(lineage.evidenceIds,async id=>!anchors.some(anchor=>anchor.id===id)&&!await retained(id))||anchors.some(anchor=>anchor.privacy.excluded))return false;
-    if(await asyncSome(lineage.evidence,async proof=>{const anchor=anchors.find(value=>value.id===proof.id);return anchor?(strictProof||allowPausedSource||anchor.provenance?.uri?.startsWith('material:'))&&!memoryEvidenceProofMatches(anchor,proof,batch?.fingerprints):!await retained(proof.id);}))return false;
+    // Archive cards decorate a block with its source heading and timing.
+    // Verify the original signed-off block, while retaining the scoped card
+    // for the separate exposure and currentness checks below.
+    const formal=allowPausedSource?anchors.filter(anchor=>anchor.provenance?.uri?.startsWith('material:')):[];
+    const canonical=formal.length?await this.memories.readEvidence(formal.map(record=>record.id)):[];
+    if(await asyncSome(lineage.evidence,async proof=>{
+      const anchor=anchors.find(value=>value.id===proof.id);
+      if(!anchor)return !await retained(proof.id);
+      if(formal.includes(anchor)){
+        const record=canonical.find(value=>value.id===proof.id);
+        return !record||record.ocrText!==anchor.ocrText||!memoryEvidenceProofMatches(record,proof,batch?.fingerprints);
+      }
+      return (strictProof||allowPausedSource||anchor.provenance?.uri?.startsWith('material:'))&&!memoryEvidenceProofMatches(anchor,proof,batch?.fingerprints);
+    }))return false;
     const materialAncestors=new Set<string>();
     for(const id of lineage.evidenceIds){if(batch?.receipts&&!batch.receipts.has(id))continue;const release=await releasedMemoryOriginal(this.store,id);if(release?.materialId)for(const original of release.identity.origins)materialAncestors.add(original);}
     for(const anchor of anchors){
