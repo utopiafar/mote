@@ -80,9 +80,15 @@ export async function readProjectionRevision(db:PgDatabase,scope:ProjectionScope
   return row.value;
 }
 
-export async function projectionFence(db:PgDatabase){
-  const revisions=await readAllProjectionRevisions(db);
-  return ALL_SCOPES.map(name=>revisions[name]);
+export async function projectionFence(db:PgDatabase,scopes:readonly ProjectionScope[]=ALL_SCOPES){
+  // Direct privacy changes do not necessarily publish a projection event.
+  // Fingerprint the excluded set in the same snapshot, using its partial index.
+  const rows=await db.all<{name:string;value:string}>(`
+    SELECT name,value::text FROM projection_revisions WHERE name=ANY($1::text[])
+    UNION ALL
+    SELECT 'excluded',encode(sha256(convert_to(coalesce(string_agg(length(id)||':'||id,'' ORDER BY id),''),'UTF8')),'hex') FROM items WHERE privacy_excluded`,[scopes]);
+  const revisions=new Map(rows.map(row=>[row.name,row.value]));
+  return [...scopes,'excluded'].map(name=>revisions.get(name));
 }
 
 export class IdeasProjectionRevisions {

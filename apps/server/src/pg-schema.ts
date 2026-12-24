@@ -130,6 +130,7 @@ function evidence(embedding: string) {
   CREATE INDEX IF NOT EXISTS items_active ON items (modality, occurred_at DESC, id DESC)
     WHERE deleted_at IS NULL AND canonical_item_id IS NULL AND NOT privacy_excluded;
   CREATE INDEX IF NOT EXISTS items_capture_source ON items (capture_source, provenance_source_id, occurred_at DESC) WHERE deleted_at IS NULL;
+  CREATE INDEX IF NOT EXISTS items_privacy_excluded ON items (id) WHERE privacy_excluded;
   CREATE INDEX IF NOT EXISTS items_collection ON items (privacy_collection, content_role, occurred_at DESC) WHERE NOT privacy_excluded;
   CREATE INDEX IF NOT EXISTS items_embedding_model ON items (embedding_model, occurred_at DESC) WHERE embedding IS NOT NULL;
   CREATE INDEX IF NOT EXISTS items_pending ON items (created_at, id) WHERE index_status = 'pending';
