@@ -175,33 +175,40 @@ export class MaterialMemoryWork {
     try{await runner.cancel(String(row.job_id),{cause:'authority'});}catch(error){if(!(error instanceof StoreError&&error.statusCode===404))return false;}
     await this.store.db.run("DELETE FROM pipeline_work_queue WHERE id=$1 AND kind='material_mem_revocation'",[`mat_mr:${String(row.job_id)}`]);
   }return true;}
-  private launch(runner:MaterialMemoryRunner,row:WorkRow,allowed:(id:string)=>Awaitable<boolean>){
+  // Resolve admission before moving to another row of a packed job.
+  // The runner itself remains asynchronous and never holds a database lock.
+  private async launch(runner:MaterialMemoryRunner,row:WorkRow,allowed:(id:string)=>Awaitable<boolean>):Promise<boolean>{
     const id=row.job_id!;
     if(this.disposed||this.active.has(id))return false;
     if(this.store.db.inTransaction){
-      this.store.db.afterCommit(()=>{this.launch(runner,row,allowed);});
+      this.store.db.afterCommit(async()=>{await this.launch(runner,row,allowed);});
       return true;
     }
     this.active.add(id);
     let started=false;
-    void Promise.resolve().then(async()=>{
-      if(this.disposed)return;
-      const current=(await this.rows(row.material_id)).find(r=>r.scope===row.scope&&r.job_id===id&&r.auto_authorized);
-      if(!current||!await this.automaticEnabled()||!await allowed(row.material_id))return;
+    try{
+      if(!await this.automaticEnabled()||!await allowed(row.material_id))return false;
       const material=await this.materials.get(row.material_id);
-      if(material?.revision!==current.revision||!await this.readyForMemory(material.ref,current.scope)||!await this.available(current,material.origin.sourceId,id))return;
+      if(material?.revision!==row.revision||!await this.readyForMemory(material.ref,row.scope)||!await this.available(row,material.origin.sourceId,id))return false;
+      // A withdrawal can commit during any of the preceding awaits.
+      const current=(await this.rows(row.material_id)).find(r=>r.scope===row.scope);
+      if(this.disposed||!current?.auto_authorized||current.job_id!==id||current.revision!==row.revision||
+         current.input_key!==row.input_key||current.input_fingerprint!==row.input_fingerprint)return false;
       started=true;
-      return await runner.run(id);
-    }).catch(async()=>{if(!this.disposed)try{await this.patch(row,{error:'memory_run_failed'});}catch{/* db closed */}}).finally(async()=>{
-      this.active.delete(id);
-      if(this.disposed||!started)return;
-      try{
-        let settled=false;
-        try{settled=!['queued','running'].includes((await runner.state(id)).status);}catch{settled=true;}
-        await this.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(least((metadata_json->>'ready_at')::bigint,$1::bigint))),updated_at=$2 WHERE kind='material_memory_request' AND (metadata_json->>'job_id')=$3 AND (metadata_json->>'ready_at')::bigint<$4",[settled?this.now():this.now()+RESUME_DELAY_MS,new Date().toISOString(),id,TERMINAL_AT]);
-      }catch{/* db closed */}
-    });
-    return true;
+      void this.runClaimed(runner,row).finally(()=>this.active.delete(id));
+      return true;
+    }finally{if(!started)this.active.delete(id);}
+  }
+  private async runClaimed(runner:MaterialMemoryRunner,row:WorkRow){
+    const id=row.job_id!;
+    try{await runner.run(id);}
+    catch{if(!this.disposed)try{await this.patch(row,{error:'memory_run_failed'});}catch{/* db closed */}}
+    if(this.disposed)return;
+    try{
+      let settled=false;
+      try{settled=!['queued','running'].includes((await runner.state(id)).status);}catch{settled=true;}
+      await this.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(least((metadata_json->>'ready_at')::bigint,$1::bigint))),updated_at=$2 WHERE kind='material_memory_request' AND (metadata_json->>'job_id')=$3 AND (metadata_json->>'ready_at')::bigint<$4",[settled?this.now():this.now()+RESUME_DELAY_MS,new Date().toISOString(),id,TERMINAL_AT]);
+    }catch{/* db closed */}
   }
   /** A product resume/retry has already changed its job state. Rejoin that
    * existing claimed queue entry after a previous pause/failure parked it;
@@ -292,9 +299,13 @@ export class MaterialMemoryWork {
           }
         });
       }
+      const launched=new Set<string>();
       for(const row of toLaunch){
         if(this.disposed)return 0;
-        if(this.launch(runner,row,allowed))await yieldTurn();
+        if(!launched.has(row.job_id!)&&await this.launch(runner,row,allowed)){
+          launched.add(row.job_id!);
+          await yieldTurn();
+        }
       }
       if(this.disposed)return 0;
       const catalog=await this.catalog(limit,allowed,allowCandidate);if(!catalog.length)return 0;
@@ -327,7 +338,7 @@ export class MaterialMemoryWork {
         }
         if(created){
           const jobId=created.id;
-          this.store.db.afterCommit(()=>{this.launch(runner,{...rows[0],job_id:jobId},allowed);});
+          await this.launch(runner,{...rows[0],job_id:jobId},allowed);
           started++;
         }
         await yieldTurn();
@@ -374,7 +385,7 @@ export class MaterialMemoryWork {
       try{job=await runner.state(row.job_id!);}catch{await this.patch(row,{error:'memory_job_unavailable',ready_at:TERMINAL_AT});continue;}
       if(job.status==='completed')await this.patch(row,{ready_at:TERMINAL_AT,error:null});
       else if(isConfigurationWait(job)&&await configurationStillChanged(runner,row.job_id!))await this.patch(row,{ready_at:TERMINAL_AT,error:'memory_job_configuration_changed'});
-      else if(['queued','running','waiting_for_model'].includes(job.status)){if(existing)await this.patch(row,{ready_at:this.now()+RESUME_DELAY_MS});this.launch(runner,row,allowed);started++;}
+      else if(['queued','running','waiting_for_model'].includes(job.status)){if(existing)await this.patch(row,{ready_at:this.now()+RESUME_DELAY_MS});await this.launch(runner,row,allowed);started++;}
       else if(job.status==='superseded')await this.patch(row,{ready_at:TERMINAL_AT,error:'memory_job_superseded'});
       else await this.patch(row,{ready_at:TERMINAL_AT,error:['failed','cancelled','paused','pausing'].includes(job.status)?`memory_job_${job.status}`:'memory_job_unavailable'});
     }
