@@ -37,12 +37,15 @@ function matches(rule:EvidenceExposureRule,context:EvidenceExposureContext){
 export class EvidenceExposurePolicy {
   private readonly rules:readonly EvidenceExposureRule[];
   private readonly overrides:readonly EvidenceExposureRule[];
-  constructor(overrides:readonly EvidenceExposureRule[]=[],private readonly additionalRestriction?:(context:EvidenceExposureContext)=>boolean){
+  constructor(overrides:readonly EvidenceExposureRule[]=[],private readonly additionalRestriction?:(context:EvidenceExposureContext)=>boolean|Promise<boolean>){
     this.overrides=overrides.map(rule=>({...rule}));
     this.rules=[...this.overrides,...defaults];
   }
   allows(context:EvidenceExposureContext,recipeRoutes?:readonly RecipeExposureRoute[]){
-    if(this.additionalRestriction&&!this.additionalRestriction(context))return false;
+    if(!this.representationAllowed(context,recipeRoutes))return false;
+    return this.additionalRestriction?this.additionalRestriction(context):true;
+  }
+  private representationAllowed(context:EvidenceExposureContext,recipeRoutes?:readonly RecipeExposureRoute[]){
     // A coding archive can contain thousands of raw events. No recipe route or
     // host override may disclose those events through the full-record tools.
     if(context.sourceKind==='coding-agent'&&['capture','image'].includes(context.representation))return false;

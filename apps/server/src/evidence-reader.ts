@@ -176,7 +176,7 @@ export type ReadExposureSnapshot={
 /** Long-lived read-only service. Never stores credentials or a previous request's scope. */
 export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryInputAccess {
   readonly memories:MemoryStore;
-  memoryCategoryMembers?:()=>{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>};
+  memoryCategoryMembers?:()=>Promise<{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>}>;
   private readonly archivedFiles:ArchivedFileStore;
   private lifecycleDisposed=false;
   private readonly derivedChecks=new AsyncLocalStorage<ReadonlySet<string>>();
@@ -567,7 +567,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const offset=args.offset===undefined?0:Math.max(0,Math.trunc(args.offset));
     const scan=async ()=>{
       const members=category==='people'||category==='matters'||category==='preference'
-        ?(this.memoryCategoryMembers?.()??{personIds:new Set<string>(),matterEvidenceIds:new Set<string>()})
+        ?(await this.memoryCategoryMembers?.()??{personIds:new Set<string>(),matterEvidenceIds:new Set<string>()})
         :undefined;
       if(category==='people'&&members!.personIds.size===0||category==='matters'&&members!.matterEvidenceIds.size===0)return empty();
       const batchViews={scoped:new Map<string,MaterialMember[]|undefined>(),heads:new Map<string,CaptureRecord|undefined>()};
@@ -770,7 +770,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         // Source-wide policy still applies to every ancestor; raw-representation
         // denials do not revoke its separately permitted canonical Material.
         const sourceKind=p?.document?.coding?'coding-agent':await this.sourceKind(p?.sourceId,record.source,batch?.batchViews.sourceKinds);
-        if(!exposure.policy.allows({sourceKind,sourceId:p?.sourceId,deviceId:record.deviceId,representation:'material',operation:exposure.operation,phase:'complete'}))return false;
+        if(!await exposure.policy.allows({sourceKind,sourceId:p?.sourceId,deviceId:record.deviceId,representation:'material',operation:exposure.operation,phase:'complete'}))return false;
       }
     }
     return true;
@@ -1180,7 +1180,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(await this.isSourceTombstoned(p?.sourceId,p?.externalId)&&!await this.files?.readableFile(id))return false;
     const anchor=this.materials&&await this.store.db.get("SELECT item_id AS material_id FROM material_state WHERE id=$1 AND kind='material_evidence'",[`me:${id}`]);
     const material=anchor?await this.materials?.get(String(anchor.material_id)):p?.sourceId&&p.externalId&&this.materials?await this.materials.get(materialId(p.sourceId,p.externalId)):undefined;
-    if(material)return await this.materialExposure(material,'expand',policy)&&policy.allows({sourceKind:await this.materialKind(material),sourceId:material.origin.sourceId,representation:'material',operation:'expand',phase:material.coverage.state});
+    if(material)return await this.materialExposure(material,'expand',policy)&&await policy.allows({sourceKind:await this.materialKind(material),sourceId:material.origin.sourceId,representation:'material',operation:'expand',phase:material.coverage.state});
     return await this.captureExposure(record,'expand',policy,'capture');
   }
   /** Keep a retained card and its released ancestry together during paged
@@ -1233,7 +1233,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!headDeleted.has(key))headDeleted.set(key,await this.isSourceTombstoned(sourceId,externalId));
       return headDeleted.get(key)!;
     };
-    const allowMaterial=async (current:MaterialRecord)=>{if(!materialAllowed.has(current.ref))materialAllowed.set(current.ref,await this.materialExposure(current,'expand',policy,undefined,false,undefined,true)&&policy.allows({sourceKind:await this.materialKind(current),sourceId:current.origin.sourceId,representation:'material',operation:'expand',phase:current.coverage.state}));return materialAllowed.get(current.ref)!;};
+    const allowMaterial=async (current:MaterialRecord)=>{if(!materialAllowed.has(current.ref))materialAllowed.set(current.ref,await this.materialExposure(current,'expand',policy,undefined,false,undefined,true)&&await policy.allows({sourceKind:await this.materialKind(current),sourceId:current.origin.sourceId,representation:'material',operation:'expand',phase:current.coverage.state}));return materialAllowed.get(current.ref)!;};
     const allowRecord=async (record:CaptureRecord,attachmentId=record.id)=>{
       if(record.privacy.excluded||!await attachment(attachmentId))return false;
       if(await this.files?.fileForRead(attachmentId)&&!await this.files!.readableFile(attachmentId)){

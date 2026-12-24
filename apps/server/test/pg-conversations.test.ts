@@ -149,3 +149,27 @@ test('working summary compare and swap rejects a reset during generation and kee
   assert.equal((await chat.get(id)).turns.length,2);
   assert.equal(await a.get(current),undefined);
 });
+
+import {conversationHistoryReader} from '../src/conversation-history.js';
+import type {QueryInput} from '@mote/agent';
+test('catalog history awaits authorization and pins only disclosed turns below the exclusive query boundary',async t=>{
+  const {store,chat}=await setup(t);
+  const {conversationId}=await chat.append(undefined,{question:'Generated prior'},answer('prior'));
+  await chat.append(await chat.get(conversationId),{question:'Generated excluded'},answer('excluded'));
+  await chat.append(await chat.get(conversationId),{question:'Later message'},answer('later'));
+  const saved=await chat.get(conversationId);
+  await store.db.run("INSERT INTO query_runs(id,request_hash,json) VALUES('generated','request',$1)",[{conversationId}]);
+  const input:QueryInput={question:'Generated lookup',executionLane:'interactive',traceContext:{operationId:'query:generated'},
+    conversation:{turns:[],omittedTurns:0,historyContext:chat.historyContext(saved,[]),evidenceDependencies:{version:1,complete:true,ids:[]}}};
+  let revoked=false;
+  const history=conversationHistoryReader({store,conversations:chat,current:()=>input,historyBeforeSeq:()=>2,assert:async value=>{
+    await store.db.get('SELECT 1');
+    if(value.conversation?.turns.some(turn=>turn.question==='Generated excluded'))throw Error('excluded');
+    if(revoked&&value.question==='Generated lookup')throw Error('revoked');
+  }});
+  const page=await history({path:'/_conversation/history'});
+  assert.deepEqual(page?.items.map(turn=>turn.id),[saved.turns[0].id]);
+  assert.deepEqual(input.conversation!.historyContext!.turns.map(turn=>turn.id),[saved.turns[0].id]);
+  revoked=true;
+  await assert.rejects(history({path:'/_conversation/history'}),/revoked/);
+});

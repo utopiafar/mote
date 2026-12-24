@@ -108,3 +108,19 @@ test('raw source snapshots retain revision identity and deny both bytes and page
   assert.equal((await reader.read(snapshot.ref,{offset:0,length:8})).status,'unavailable');
   assert.equal((await reader.snapshotForItem('generated','record'))?.item.text,'new body');
 });
+
+import {EvidenceExposurePolicy} from '../src/evidence-exposure.js';
+import {sourceScopedReader} from '../src/query-source-scope.js';
+test('asynchronous disclosure restrictions and selected source lists never pass through as truthy promises',async t=>{
+  const {store,id,reader}=await setup(t);
+  const {ServerDiagnostics}=await import('../src/diagnostics.js');
+  const diagnostics=new ServerDiagnostics({directory:store.directory,enabled:false});
+  let grant=true,selected=['generated'];
+  const policy=new EvidenceExposurePolicy([],async()=>{await store.db.get('SELECT 1');return grant;});
+  const agent=sourceScopedReader(reader.agent({diagnostics,exposurePolicy:policy}),async()=>{await store.db.get('SELECT 1');return selected;});
+  assert.equal((await agent.evidence({ids:[id]}))[0].id,id);
+  grant=false;
+  assert.deepEqual(await agent.evidence({ids:[id]}),[]);
+  grant=true;selected=[];
+  assert.deepEqual(await agent.evidence({ids:[id]}),[]);
+});

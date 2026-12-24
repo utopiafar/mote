@@ -298,11 +298,11 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const assistantMatters=new AssistantMatters(store);
   const assistantCards=new AssistantCards(store,evidenceReader);
   const assistantCommitments=new AssistantCommitments(store,evidenceReader);
-  evidenceReader.memoryCategoryMembers=()=>{
+  evidenceReader.memoryCategoryMembers=async()=>{
     const personIds=new Set<string>(),matterEvidenceIds=new Set<string>();
     let cursor:string|undefined;
     do{
-      const page=assistantCommitments.page({scope:{kind:'all'},limit:100,...(cursor?{cursor}:{})});
+      const page=await assistantCommitments.page({scope:{kind:'all'},limit:100,...(cursor?{cursor}:{})});
       for(const item of page.items){
         if(item.personMemoryId)personIds.add(item.personMemoryId);
         if(item.matterId)for(const id of item.evidenceDependencies.ids)matterEvidenceIds.add(id);
@@ -386,27 +386,29 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     const ids=(modelContext.getStore() as ReaderQueryScope|undefined)?.sourceIds;
     return ids===undefined?undefined:modelEvidenceAuthority.selectedQuerySources(ids);
   };
-  const queryExposure=new EvidenceExposurePolicy([],context=>{
-      const selected=querySources();
-      return (selected===undefined||selected.includes(context.sourceId??''))&&(!readingForModel()||modelAuthorization.allowsDisclosure({sourceId:context.sourceId??'device:'+context.deviceId}));
+  const queryExposure=new EvidenceExposurePolicy([],async context=>{
+      const selected=await querySources();
+      return (selected===undefined||selected.includes(context.sourceId??''))&&(!readingForModel()||await modelAuthorization.allowsDisclosure({sourceId:context.sourceId??'device:'+context.deviceId}));
   });
   const evidenceAgentReader=evidenceReader.agent({diagnostics,allowQueryImages:()=>perception.settings().allowQueryImages,
     exposurePolicy:queryExposure,
     materialWorkPage:createMaterialWorkPage(queryExposure),
-    assertSources:ids=>{if(readingForModel())modelAuthorization.assertDisclosure(ids.map(sourceId=>({sourceId})));},
-    assertEvidence:ids=>{if(readingForModel())modelAuthorizationHost.assertEvidence(ids);},
+    assertSources:ids=>{if(readingForModel())return modelAuthorization.assertDisclosure(ids.map(sourceId=>({sourceId})));},
+    assertEvidence:ids=>{if(readingForModel())return modelAuthorizationHost.assertEvidence(ids);},
     currentOperation:()=>modelContext.getStore()?.responseMode==='memory-extraction'?'memory':'query',
     currentContextTime:()=>modelContext.getStore()?.contextTime,
     currentOwnerChat:()=>modelEvidenceAuthority.ownerChatMemoryScope(modelContext.getStore())!==undefined,
     currentGrantContext:()=>modelContext.getStore(),currentProcessingEvidence:()=>modelContext.getStore()?.processingEvidence,currentMaterialInputs:()=>modelContext.getStore()?.processingMaterialInputs});
   const historyRead=conversationHistoryReader({store,conversations,current:()=>modelContext.getStore(),assert:assertModelEvidence,historyBeforeSeq:workId=>late.historyBeforeSeq?.(workId)});
-  const agentFeatures=await installAgentReadTools(backendContext,sourceScopedReader({...evidenceAgentReader,catalog:async args=>historyRead(args)??evidenceAgentReader.catalog?.(args)},querySources));
+  const agentFeatures=await installAgentReadTools(backendContext,sourceScopedReader({...evidenceAgentReader,catalog:async args=>await historyRead(args)??evidenceAgentReader.catalog?.(args)},querySources));
   const archiveReader=withAmbientContextReader(agentFeatures.reader,()=>late.ambientContext);
   const directImage=(id:string)=>modelContext.getStore()?.directImages?.find(image=>image.id===id);
-  const directImageAllowed=(id:string)=>{
-    try{const image=directImage(id),version=files.version(id);
-      return Boolean(image&&version.object_hash===image.hash&&store.evidence([id]).length&&fileAttachmentAvailable(store,id)&&
-        store.db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(version.source_id,version.external_id)?.current!==0);
+  const directImageAllowed=async(id:string)=>{
+    try{
+      const image=directImage(id),version=await files.version(id);
+      if(!image||version.object_hash!==image.hash||!(await store.evidence([id])).length||!await fileAttachmentAvailable(store,id))return false;
+      const head=await store.db.get("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2 AND content_text=$3",[version.source_id,version.external_id,id]);
+      return head?.current===true;
     }catch{return false;}
   };
   const baseReader:ContextReader={...archiveReader,
@@ -470,9 +472,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
   const batchProcessing=new BatchProcessing(store,executor,modelAuthorization,async input=>{
     const prepared=late.assistantTasks?await late.assistantTasks.prepareQuery(await late.assistantTasks.withTaskContext(input)):input;
-    const execute=(value:QueryInput)=>{
-      const followup=late.assistantFollowup?.prepareQuery(value)??value;
-      return query.queryAgent(late.assistantOnboarding?.prepareQuery(followup)??followup,'query','conversations');
+    const execute=async(value:QueryInput)=>{
+      const followup=await late.assistantFollowup?.prepareQuery(value)??value;
+      return query.queryAgent(await late.assistantOnboarding?.prepareQuery(followup)??followup,'query','conversations');
     };
     return late.assistantTasks?late.assistantTasks.execute(prepared,execute,pin=>{
       const select=(id?:string)=>{try{return modelSettings.select('chat',id);}catch(error){if(error instanceof ModelSettingsError&&error.code==='model_profile_missing')throw Object.assign(new ExecutionFailure('blocked','assistant_task_model_unavailable'),{cause:error});throw error;}};
