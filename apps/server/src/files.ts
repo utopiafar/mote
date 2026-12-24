@@ -240,14 +240,26 @@ export class FileStore {
     return this.serialize('upload:'+id,async()=>{
       const abort=AbortSignal.any([this.closing.signal,...(signal?[signal]:[])]);
       abort.throwIfAborted();
-      const row=await this.session(id,authorize);
+      const row=await this.session(id,authorize).catch(error=>{abort.throwIfAborted();throw error;});
+      abort.throwIfAborted();
       if(row.ack)return row.ack;
       if(row.parts.length!==Math.ceil(row.manifest.sizeBytes/FILE_PART_BYTES))throw new StoreError('Upload is incomplete',409);
       const dir=join(this.uploads,id);privateDirectory(dir);
-      const asset=await this.store.assets.putUpload(dir,row.parts,row.manifest.sizeBytes,row.manifest.sha256,abort);
+      const asset=await this.store.assets.putUpload(dir,row.parts,row.manifest.sizeBytes,row.manifest.sha256,abort).catch(async error=>{
+        // A late worker error must not disclose the state of a withdrawn upload.
+        abort.throwIfAborted();
+        await this.allowed(row.manifest,authorize,row.scope_version);
+        throw error;
+      });
       try{
         return await this.store.db.transaction(async tx=>{
-          const current=await this.session(id,authorize);
+          abort.throwIfAborted();
+          const current=await this.session(id,authorize).catch(async error=>{
+            // Forget removes the session as well as the original. Its durable
+            // revision fence distinguishes withdrawal from ordinary expiry.
+            if(error instanceof StoreError&&error.statusCode===404)await this.allowed(row.manifest,authorize,row.scope_version);
+            throw error;
+          });
           if(current.ack)return current.ack;
           if(!isDeepStrictEqual(row.parts,current.parts)||!isDeepStrictEqual(row.manifest,current.manifest))throw new StoreError('Upload changed',409);
           const ack=await this.publish(tx,current.manifest,authorize,true);
