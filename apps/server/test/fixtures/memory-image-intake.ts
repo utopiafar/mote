@@ -1,3 +1,4 @@
+import {openTestStore} from '../helpers/pg-test-harness.js';
 import {testPluginStorage} from './plugin-storage.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -29,27 +30,28 @@ export async function memoryImageIntakeBoundary(directory:string,ocr:'text'|'emp
  const bytes=ocr==='text'?await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="720" height="80"><rect width="720" height="80" fill="white"/><text x="10" y="42" font-size="17">${MEMORY_IMAGE_OCR}</text></svg>`)).png().toBuffer():await sharp({create:{width,height,channels:3,background:'#ff0000'}}).png().toBuffer();
  const image:LocalImageFixture={id:ocr==='text'?'small-text':'empty-ocr',bytes,width,height,mimeType:'image/png',ocr:{durationMs:0,segments:ocr==='text'?[{startMs:0,endMs:0,text:MEMORY_IMAGE_OCR}]:[]},
   interpretation:{text:ocr==='text'?'A generated third-party article says its unidentified author resigned. It does not establish an owner experience.':'A generated red rectangle. The creator and event date are unknown.',regions:[]}};
- const worker=await startLocalImageFixtureWorker([image]),store=new Store(join(directory,'image-control')),executor=new ExecutionEngine(store),host=new PluginHost({kind:'central',id:randomUUID()});
+ const worker=await startLocalImageFixtureWorker([image]),store=await openTestStore(join(directory,'image-control')),executor=new ExecutionEngine(store),host=new PluginHost({kind:'central',id:randomUUID()});
+ let committed:Awaited<ReturnType<PluginCenter["control"]["observeBuild"]>>|undefined;
  let plugins:PluginCenter|undefined,installed=true,running=false,configuredCalls=0;
  const responses:LocalImageSuccess[]=[];
- const local=createLocalImageProcessing({desired:()=>plugins?.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.desired,
+ const local=createLocalImageProcessing({desired:()=>committed?.()?.desired,
   modelStatus:():MediaModelStatus=>({role:'local-image',state:installed?'ready':'not_installed',version:'generated-memory-image',bytes:0,totalBytes:0,source:'generated',runtimeReady:running}),
   createWorker:()=>({prepare(){},start(){running=true;},quiesce(){},stop(){running=false;},dispose(){running=false;}})});
  const control=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'packages')),controlForScope:testPluginStorage(store).controlForScope},[local.registration]);
  const handle=await host.install({identity:{host:host.identity,packageId:'mote.plugin-control',installationId:'generated-image-control',instanceId:'control',activationId:randomUUID()},contributions:[pluginControlDeclaration],factory:control.factory});
- plugins=control.assembly;await control.startBuilds();
+ plugins=control.assembly;committed=await plugins.control.observeBuild(LOCAL_IMAGE_PROCESSING_INSTANCE);await control.startBuilds();
  return {image,worker,responses,local,counts:()=>({local:worker.requests.length,configured:configuredCalls}),
   setInstalled(value:boolean){installed=value;},
-  async select(enabled:boolean){return plugins!.selectBuild(LOCAL_IMAGE_PROCESSING_INSTANCE,{operationId:randomUUID(),expectedRevision:plugins!.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.revision??plugins!.revision(),selection:enabled?localImageProcessingSelection:null});},
+  async select(enabled:boolean){return plugins!.selectBuild(LOCAL_IMAGE_PROCESSING_INSTANCE,{operationId:randomUUID(),expectedRevision:(await plugins!.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE))?.revision??await plugins!.revision(),selection:enabled?localImageProcessingSelection:null});},
   async interpret(node:Node,input:QueryInput,reader:ContextReader){
-   const direct=input.directImages![0],record=node.store.evidence([direct.id])[0];
+   const direct=input.directImages![0],record=(await node.store.evidence([direct.id]))[0];
    assert.equal(direct.hash,sha256(bytes));
    const pixels=await reader.readImage!({id:direct.id});
    assert.equal(pixels.data,bytes.toString('base64'));
    const port=local.selection();
    if(!port){configuredCalls++;return image.interpretation;}
    return port.run(async signal=>{
-    const stored=node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(direct.id),document=record.provenance?.document;
+    const stored=await node.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND (metadata_json#>>'{kind}')='ocr' AND current=true", [direct.id]),document=record.provenance?.document;
     const request=localImageRequestSchema.parse({version:LOCAL_IMAGE_PROTOCOL.version,operationId:input.traceContext!.operationId,captureId:direct.id,image:pixels,
      ...(stored?{ocr:JSON.parse(String(stored.json)).payload}:{}),
      context:{capturedAt:record.capturedAt,sourceType:record.source,sourceId:record.provenance?.sourceId,sourceRevision:record.provenance?.revision,title:record.windowTitle,
@@ -61,7 +63,7 @@ export async function memoryImageIntakeBoundary(directory:string,ocr:'text'|'emp
     responses.push(response);return response.result;
    },input.signal!);
   },
-  async close(){try{await handle.close('shutdown');await host.close();}finally{try{await executor.close();store.close();}finally{await worker.close();}}},
+  async close(){try{await handle.close('shutdown');await host.close();}finally{try{await executor.close();await store.close();}finally{await worker.close();}}},
  };
 }
 
