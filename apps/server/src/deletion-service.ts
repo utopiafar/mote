@@ -1,3 +1,4 @@
+import {materialAnchors} from './evidence-dependencies.js';
 import {invalidateEvidenceHistory} from './evidence-history.js';
 import type {PgDatabase,PgTransaction} from './pg-database.js';
 import type {InvalidationCoordinator} from './invalidation-coordinator.js';
@@ -140,6 +141,14 @@ export class DeletionService {
          AND (id=ANY($3) OR json#>>'{releasedOriginal,record,provenance,sourceId}'=ANY($4)
               OR json#>>'{releasedOriginal,materialId}'=ANY($2))`,[ids,materialIds,requested,sources,mode==='forget']);
       const all=[...new Set([...ids,...related.map(r=>r.id)])];
+      const anchors=await materialAnchors(tx,all);
+      if(anchors.length){
+        const anchorIds=anchors.map(r=>r.id);
+        await tx.run(`UPDATE material_state SET current=false,updated_at=now()
+          WHERE kind='material_evidence' AND content_text=ANY($1)`,[anchorIds]);
+        const known=new Set(all);
+        all.push(...anchorIds.filter(id=>!known.has(id)));
+      }
       const artifacts=await removeArtifacts(tx,[],all);
       const fileOutputs=await tx.all<Id>("SELECT id FROM item_outputs WHERE kind='file_artifact' AND item_id=ANY($1)",[ids]);
       all.push(...fileOutputs.map(r=>r.id));

@@ -7,7 +7,6 @@ import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,documentSchema
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import {installEvidenceDependencies} from './evidence-dependencies.js';
 import {materialDependencyStatus,materialRequirementsSchema,type MaterialInputPin} from './material-readiness.js';
 import {materialIndexRuntime,type MaterialIndexRuntime,type MaterialIndexStatus} from './material-index.js';
 import type {ExecutionEngine} from './execution-engine.js';
@@ -193,7 +192,6 @@ export class MaterialStore {
     this.sourceContexts=new SourceContextStore(store,this.annotations);
     if(isQueryOnly(store.db))return;
     installSchemaPlan(store.db,[materialSchemaInstallation]);
-    installEvidenceDependencies(store);
   }
 
   /** Host-only binding. The ordinary publication service accepts only the

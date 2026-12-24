@@ -1,7 +1,6 @@
 import {lockEvidence} from './pg-evidence.js';
 import {createHash} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {DatabaseSync} from 'node:sqlite';
 import {z} from 'zod';
 import {IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {
@@ -20,17 +19,9 @@ import {
   type ResolvedContextAnnotation,
 } from '@mote/shared';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import {isQueryOnly,installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
-import {installUnifiedStorageSchema} from './unified-storage.js';
 
 const materialIdPattern=/^mat_[a-f0-9]{64}$/;
 const uuidPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export const contextAnnotationsSchemaInstallation={
-  owner:'context-annotations',
-  requires:[],
-  install:(db:DatabaseSync)=>{installUnifiedStorageSchema(db);},
-} as const satisfies SchemaInstallation;
 
 type AnnotationRow={
   target_type:string;

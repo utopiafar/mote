@@ -54,3 +54,6 @@ export function visibleCaptureSql(db:PgDatabase,alias='i'){
       OR NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state parent ON parent.id='fv:'||l.owner_id
         AND parent.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=${id} AND l.role='file_evidence')))`;
 }
+
+/** Artifact alias a. Only the preferred current dialogue may contribute chunks. */
+export const activeChunks="a.current AND NOT EXISTS (SELECT 1 FROM item_outputs preferred WHERE preferred.item_id=a.item_id AND preferred.kind='file_artifact' AND preferred.current AND ((preferred.revision='corrected-dialogue' AND a.revision!='corrected-dialogue') OR (preferred.revision='refined-dialogue' AND a.revision NOT IN ('corrected-dialogue','refined-dialogue')) OR (preferred.revision='dialogue' AND a.revision IN ('transcript','text','image-text'))))";

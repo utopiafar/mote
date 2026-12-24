@@ -1,3 +1,4 @@
+import {invalidateRetiredFileEvidence} from './evidence-dependencies.js';
 import {randomUUID} from 'node:crypto';
 import type {Transcript,TranscriptionEvidence} from '@mote/shared';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -76,6 +77,7 @@ export async function writeFileTranscriptChunks(store:Store,captureId:string,art
     await tx.run(`INSERT INTO action_chunk_changes(seq,id) SELECT $1::bigint+n,id
       FROM unnest($2::text[]) WITH ORDINALITY r(id,n)`,[last-addedIds.length,addedIds]);
   }
+  if(rows.length)await invalidateRetiredFileEvidence(store,captureId);
   if(moves.length||inserts.length)await writeChanges(tx,[captureId],'upsert');
   });
 }

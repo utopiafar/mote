@@ -32,6 +32,18 @@ export async function revokeMemoryEvidence(db:PgDatabase,ids:readonly string[],d
     const dependencies=await tx.all<{target_id:string;owner_type:string;owner_id:string}>(`SELECT target_id,owner_type,owner_id FROM evidence_links
       WHERE target_id=ANY($1) AND target_type IN ('item','capture','ctx_artifact') AND role IN ('evidence','artifact_dep')
         AND owner_type IN ('memory','memory_batch','memory_job') FOR UPDATE`,[keys]);
+    // Follow related cards transitively. UNION terminates cycles and preserves
+    // which input caused each revocation for the durable provider outbox.
+    const direct=dependencies.filter(r=>r.owner_type==='memory'&&!keep.includes(r.owner_id));
+    if(direct.length){
+      const derived=await tx.all<{target_id:string;owner_id:string;owner_type:string}>(`WITH RECURSIVE cards(target_id,id) AS (
+        SELECT * FROM unnest($1::text[],$2::text[])
+        UNION SELECT c.target_id,m.id FROM cards c JOIN memories m ON (m.json->'relatedMemoryIds') ? c.id
+          WHERE m.id<>ALL($3)
+      ) SELECT target_id,id AS owner_id,'memory' AS owner_type FROM cards`,
+        [direct.map(r=>r.target_id),direct.map(r=>r.owner_id),keep]);
+      dependencies.push(...derived);
+    }
     const matching=(kind:string)=>[...new Set(dependencies.filter(r=>r.owner_type===kind).map(r=>r.owner_id))];
     const memories=matching('memory').filter(id=>!keep.includes(id)),batches=matching('memory_batch');
     for(const id of keys){

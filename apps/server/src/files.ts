@@ -1,7 +1,7 @@
 import {forgetRetiredConversationRoots} from './conversation-retention.js';
 import {PgParams,substringPattern,writeChanges} from './pg-evidence.js';
 import type {PgTransaction} from './pg-database.js';
-import {visibleCaptureSql} from './file-access.js';
+import {activeChunks,visibleCaptureSql} from './file-access.js';
 type Authorize=(sourceId:string)=>unknown;
 type FileAck={id:string;captureId:string;sourceId:string;externalId:string;revision:string;objectId:string|null;sha256?:string;sizeBytes:number;duplicate:boolean};
 type Upload={id:string;source_id:string;scope_version:number;manifest:FileRevision;ack:FileAck|null;parts:UploadPart[]};
@@ -28,7 +28,6 @@ import {IngestPipeline} from './ingest-pipeline.js';
 type UploadPart={part:number;hash:string;bytes:number};
 type Version={capture_id:string;source_id:string;external_id:string;revision:string;manifest:string;object_hash:string|null};
 type Chunk={id:string;capture_id:string;artifact_id:string;start_ms:number|null;end_ms:number|null;text:string;metadata?:string};
-const activeChunks="a.current AND NOT EXISTS (SELECT 1 FROM item_outputs preferred WHERE preferred.item_id=a.item_id AND preferred.kind='file_artifact' AND preferred.current AND ((preferred.revision='corrected-dialogue' AND a.revision!='corrected-dialogue') OR (preferred.revision='refined-dialogue' AND a.revision NOT IN ('corrected-dialogue','refined-dialogue')) OR (preferred.revision='dialogue' AND a.revision IN ('transcript','text','image-text'))))";
 const timestamp=()=>new Date().toISOString();
 const fileListSignature=(args:Range&{query?:string;mimePrefix?:string})=>sha256(JSON.stringify(['sourceId','sourceIds','deviceId','after','before','appId','source','collection','projectKey','repositoryKey','provider','sessionId','query','mimePrefix'].map(key=>args[key as keyof typeof args]??null)));
 

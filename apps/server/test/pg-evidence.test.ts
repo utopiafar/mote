@@ -300,3 +300,33 @@ test('hybrid retrieval rechecks the complete page when deletion races lexical hy
   await store.indexed(b.id,[0,1],'model');
   assert.deepEqual(await read(),[]);
 });
+
+import {evidenceDependents,invalidateRetiredFileEvidence} from '../src/evidence-dependencies.js';
+
+test('retired chunks invalidate dependent anchors, questions and related memories without retiring current siblings',async t=>{
+  const {store}=await fixture(t),db=store.db,n=note();
+  await store.ingest(n);
+  await db.run(`INSERT INTO item_outputs(id,item_id,kind,revision,current)
+    VALUES('prev',$1,'file_artifact','transcript',false),('next',$1,'file_artifact','transcript',true)`,[n.id]);
+  await db.run(`INSERT INTO item_chunks(id,item_id,seq,content_text,metadata_json)
+    VALUES('old',$1,0,'Generated','{"artifact_id":"prev"}'),('live',$1,1,'New','{"artifact_id":"next"}')`,[n.id]);
+  await db.run(`INSERT INTO material_state(id,item_id,kind,content_text) VALUES
+    ('me:anchor','material','material_evidence','anchor'),('me:child','material','material_evidence','child')`);
+  await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id) VALUES
+    ('material_anchor','anchor','item','old'),('material_anchor','child','item','anchor'),
+    ('memory','direct','item','child'),('memory','unrelated','item','live'),('owner_question','question','item','child')`);
+  await db.run(`INSERT INTO memories(id,status,json) VALUES('direct','published','{}'),
+    ('indirect','published','{"relatedMemoryIds":["direct"]}'),('unrelated','published','{}')`);
+  await db.run(`INSERT INTO owner_questions(id,identity,json) VALUES('question','generated','{"state":"open","private":"content","revision":1}')`);
+  const nodes=await evidenceDependents(store,{kind:'file_chunk',id:'old'});
+  assert.deepEqual(nodes.map(r=>r.id).sort(),['anchor','child','direct','indirect']);
+  const invalidate=()=>invalidateRetiredFileEvidence(store,n.id);
+  await assert.rejects(db.transaction(async()=>{await invalidate();throw Error('undo');}),/undo/);
+  assert.equal((await db.get("SELECT current FROM material_state WHERE id='me:child'"))?.current,true);
+  await invalidate();
+  assert.equal((await db.get('SELECT count(*) n FROM material_state WHERE current'))?.n,0);
+  assert.deepEqual(await db.all("SELECT id FROM memories WHERE status='stale' ORDER BY id"),[{id:'direct'},{id:'indirect'}]);
+  assert.deepEqual((await db.get("SELECT json FROM owner_questions WHERE id='question'"))?.json,{state:'superseded',revision:2});
+  await store.forget(n.id);
+  assert.deepEqual(await db.all('SELECT id FROM memories'),[]);
+});

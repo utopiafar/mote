@@ -1,6 +1,6 @@
 import {modelPrompt} from './model-prompt.js';
 import {fileDiarizationOptionsSchema,queryScopeSchema,type FileDiarizationOptions,type FileRevision,type QueryScope} from '@mote/shared';
-import {installEvidenceDependencies,invalidateRetiredFileEvidence} from './evidence-dependencies.js';
+import {invalidateRetiredFileEvidence} from './evidence-dependencies.js';
 import {fileSummaryInputFingerprint,fileSummaryInputFingerprintCurrent,fileSummaryTranscriptFingerprint,invalidateFileSummary} from './file-summary-lineage.js';
 import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
@@ -151,7 +151,6 @@ export class FileProcessing {
     installSchemaPlan(files.store.db,[fileProcessingMediaIntentsSchemaInstallation]);
     this.processorAdmission=new ProcessorAdmission(files.store);
     this.mediaCalls=new MediaExecutionCalls(files.store);
-    installEvidenceDependencies(files.store);
     installSchemaPlan(files.store.db,[fileDiarizationOverridesSchemaInstallation]);
     this.runtime=new FileProcessorRuntime(provider,options.plugins,options.modules,options.contextProcessors,scope,{builtinContributions:options.builtinContributions,dialogueCleanup:options.dialogueCleanup,extraPorts:options.extraPorts});
     const initial=options.configService?.current(processingConfigDomain)??processingConfigurationSchema.parse(options.configuration??defaultProcessingConfiguration(this.media));

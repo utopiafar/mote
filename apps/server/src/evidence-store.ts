@@ -1,3 +1,4 @@
+import {retireAnchors} from './evidence-dependencies.js';
 import {retainConversationRoots} from './conversation-retention.js';
 import {invalidateEvidenceHistory} from './evidence-history.js';
 import {StorageLedger,type StorageMeters} from './storage-ledger.js';
@@ -616,8 +617,10 @@ export class EvidenceStore {
       await this.invalidateConversationAnswers([...ids,...memories],deleted&&preserveDialogue?'retired':deleted,released?.memoryFingerprints);
     });
   }
+  retireMaterialEvidenceRevisions(ids:string[]){return retireAnchors(this,ids);}
   async invalidateMemoryEvidence(id:string,deleted=false,preserveDialogue=false,retainPublishedMemory=false){
     await this.db.transaction(async()=>{
+      if(!deleted)await retireAnchors(this,[id]);
       const receipt=deleted&&retainPublishedMemory?await prepareMemoryOriginalRelease(this,id):undefined;
       await this.invalidateSemanticEvidence(id,deleted,preserveDialogue,receipt);
     });

@@ -275,6 +275,7 @@ function memory(embedding: string) {
     json JSONB NOT NULL DEFAULT '{}', fingerprint TEXT GENERATED ALWAYS AS (json->>'fingerprint') STORED,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
+  CREATE INDEX IF NOT EXISTS memories_related_ids ON memories USING gin ((json->'relatedMemoryIds'));
   CREATE INDEX IF NOT EXISTS memories_search ON memories USING gin (search_text gin_trgm_ops);
   CREATE INDEX IF NOT EXISTS memories_recent ON memories (sort_at DESC, created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS memories_status ON memories (status, superseded_by, sort_at DESC, created_at DESC, id DESC);
