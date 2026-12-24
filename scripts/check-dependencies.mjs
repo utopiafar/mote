@@ -192,7 +192,7 @@ function checkDomainConsumers(root,violations){
       .map(file=>join(root,'apps/server/src',file+'.ts')).filter(file=>existsSync(file));
   const journeys=['feishu-session-connector','feishu-sync','notion-connector','slack-connector','slack-sync']
     .map(name=>join(root,'apps/server/test','plugin-official-'+name+'.test.ts'));
-  for(const name of ['import-backup','plugin-memory-backup','usage-scope'])journeys.push(join(root,'apps/server/test',name+'.test.ts'));
+  for(const name of ['import-backup','plugin-memory-backup','usage-scope','local-image-materials'])journeys.push(join(root,'apps/server/test',name+'.test.ts'));
   for(const name of ['official-connector-flow','connections-page','source-catalog-production','vault-roundtrip','experience-journeys',
     'activity-memory-results','assistant-matters-contract','assistant-task-contract','chat-light-entry','discovery-history',
     'local-image-settings','material-processing-settings','operation-feed-contract','recording-export-view','work-progress-host'])

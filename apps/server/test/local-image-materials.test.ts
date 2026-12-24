@@ -18,6 +18,7 @@ import {imageMaterialProjection,projectImageMaterial,imageMaterialSections,type 
 import {memoryImageGrants,memoryImageInterpretation} from '../src/memory-image-grants.js';
 import {requestLocalJson} from '../src/local-http.js';
 import {LOCAL_IMAGE_ERRORS,LOCAL_IMAGE_PROTOCOL,localImageRequestSchema,parseLocalImageResponse,type LocalImageRequest,type LocalImageSuccess} from '../src/local-image-contract.js';
+import {currentOcr,imageGrantSnapshot,materialRequestErrors,producerSnapshot} from './fixtures/image-material-storage.js';
 import {generatedLocalImages,generatedLocalImageResponse,type LocalImageFixture} from './fixtures/local-image.js';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 
@@ -60,9 +61,9 @@ async function fixture(t:TestContext){
   const pixels=await reader.readImage!({id:direct.id}),record=(await node!.store.evidence([direct.id]))[0];
   let result=image.interpretation;
   if(local){
-   const row=await node!.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND metadata_json->>'kind'='ocr' AND current=true", [direct.id]);
+   const ocr=await currentOcr(node!.store,direct.id);
    const document=record.provenance?.document;
-   const request=localImageRequestSchema.parse({version:1,operationId:input.traceContext!.operationId,captureId:direct.id,image:pixels,ocr:row?JSON.parse(String(row.json)).payload:undefined,
+   const request=localImageRequestSchema.parse({version:1,operationId:input.traceContext!.operationId,captureId:direct.id,image:pixels,ocr,
     context:{capturedAt:record.capturedAt,sourceType:record.source,sourceId:record.provenance?.sourceId,sourceRevision:record.provenance?.revision,title:record.windowTitle,appName:record.appName,
      attributionContext:(input.taskContext?.imageEvidence as {attributionContext?:AttributionContext}|undefined)?.attributionContext,
      document:document?{contentRole:document.contentRole,timeBasis:document.timeBasis,recordedAt:document.recordedAt,occurredAt:document.occurredAt,attachmentOf:document.attachmentOf}:undefined}});
@@ -133,9 +134,7 @@ async function assertOriginal(f:Fixture,material:MaterialRecord,image:LocalImage
 }
 async function snapshot(f:Fixture,id:string):Promise<ImageMaterialSnapshot>{
  const projection=(await imageMaterialProjection(f.node.store,id))!;
- return {input:(await f.node.store.db.get("SELECT metadata_json FROM pipeline_work_queue WHERE item_id=$1 AND kind='image_input'", [id]))!.metadata_json as ImageMaterialSnapshot['input'],originalAvailable:!!projection.original,understandingEnabled:f.node.perception.settings().understandingEnabled,
-  products:await f.node.store.db.all("SELECT id,revision AS name,metadata_json->>'kind' AS kind,metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND current", [id]) as ImageMaterialSnapshot['products'],
-  jobs:(await f.node.store.db.all("SELECT revision AS name,content_text AS state,metadata_json->>'error' AS error FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=$1", [id])).map(row=>({name:String(row.name),state:String(row.state),error:row.error?String(row.error):null,kind:projection.jobs.find(job=>job.name===row.name)?.kind}))};
+ return producerSnapshot(f.node.store,id,!!projection.original,f.node.perception.settings().understandingEnabled);
 }
 
 test('local and configured interpretations publish the same current Material outputs at all four image entrances',async t=>{
@@ -150,6 +149,7 @@ test('local and configured interpretations publish the same current Material out
    {id:attachment.id,material:await f.material(attachment.parentId,'mote.message'),prefix:`attachment/${attachment.fileId}`,key:`attachment/${attachment.fileId}/original-image`}];
   for(const entry of entries){
    const projection=(await imageMaterialProjection(f.node.store,entry.id))!;
+   assert.deepEqual(projection.jobs.map(job=>job.name),['ocr','understanding']);
    assert.deepEqual(projectImageMaterial(await snapshot(f,entry.id)),projection);
    const text=await readMaterial(f,entry.material);assert.ok(text.includes(image.interpretation.text));
    const ocrKey=entry.prefix==='image'?'extracted-text':entry.prefix+'/ocr',attachmentOcr=entry.prefix.startsWith('attachment/');
@@ -246,9 +246,9 @@ test('a retained original is ready before interpretation and late products never
  assert.deepEqual(f.calls(),{local:0,configured:0});
  let calls=0;const created:unknown[]=[],jobs:string[]=[];const runner={create:async(input:unknown)=>{created.push(structuredClone(input));const id=randomUUID();jobs.push(id);return {id,count:++calls};},state:async()=>({status:'completed'}),run:async()=>{},cancel:async()=>{}};
  t.mock.timers.tick(20000);await f.node.sourcePipelines.memoryWork.drain(runner,true);assert.equal(calls,1);
- assert.deepEqual(await f.node.store.db.all("SELECT metadata_json->>'error' AS error FROM pipeline_work_queue WHERE kind='material_memory_request' AND metadata_json->>'job_id'=$1",[jobs[0]]),[{error:null}]);
- const authorizations=async ()=>await f.node.store.db.all('SELECT source_id,input_key,scope,capture_id,authorized,received_at,binding_json,revoked_at FROM memory_input_authorizations WHERE capture_id=$1', [id]);
- const receipts=await authorizations();
+ assert.deepEqual(await materialRequestErrors(f.node.store,jobs[0]),[{error:null}]);
+ const authorizations=()=>imageGrantSnapshot(f.node.store,id);
+ const {receipts}=await authorizations();
  const first=structuredClone(created[0]);
  const held=f.holdNext(),running=f.node.perception.tick();
  try{
@@ -264,11 +264,11 @@ test('a retained original is ready before interpretation and late products never
  // claimed original-image scope or acquire a new authorization on late output.
  assert.equal(calls,2);assert.deepEqual(created[0],first);
  assert.equal(new Set(created.map(input=>JSON.stringify((input as {automaticGrant:unknown}).automaticGrant))).size,2);
- assert.deepEqual(await authorizations(),receipts);
- const claims=await f.node.store.db.all('SELECT * FROM memory_input_authorizations WHERE capture_id=$1', [id]);
+ const {claims,receipts:afterInterpretation}=await authorizations();
+ assert.deepEqual(afterInterpretation,receipts);
  const late=await f.material(id,'mote.screen-segment');assert.equal(late.artifacts!.find(artifact=>artifact.key==='image-understanding')!.state,'ready');
  await f.command('POST',`/api/images/${id}/retry`,{mode:'recompute'});await f.settle();t.mock.timers.tick(70000);await f.node.sourcePipelines.memoryWork.drain(runner,true);
- assert.equal(calls,2);assert.deepEqual(created[0],first);assert.deepEqual(await authorizations(),receipts);assert.deepEqual(await f.node.store.db.all('SELECT * FROM memory_input_authorizations WHERE capture_id=$1', [id]),claims);
+ assert.equal(calls,2);assert.deepEqual(created[0],first);assert.deepEqual(await authorizations(),{receipts,claims});
 });
 
 test('withdrawing an attachment declaration retires its Material locators while the retained same-content source stays readable',async t=>{

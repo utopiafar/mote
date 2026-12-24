@@ -46,7 +46,9 @@ Line numbers compare `51c25269c` with this cutover. Server paths are relative to
 
 ## Scope of enforcement and remaining work
 
-Run `npm run check:architecture` and `node --test scripts/check-dependencies-tests.mjs`. The domain check in `scripts/check-dependencies.mjs:185` scans official package code, 40 named Central consumers, all seven connector and backup regressions, the usage scope tests and 16 Web journey and fixture files. It rejects raw persistence access, SQL, and common unawaited source, state, binding and pin reads, including statically named aliases. It cannot establish authority across dynamically computed calls. Behavioral tests exercise revocation during suspended reads, publication and restart.
+Run `npm run check:architecture` and `node --test scripts/check-dependencies-tests.mjs`. The domain check in `scripts/check-dependencies.mjs:185` scans official package code, 40 named Central consumers, all seven connector and backup regressions, the usage and image Material journeys and 16 Web journey and fixture files. It rejects raw persistence access, SQL, and common unawaited source, state, binding and pin reads, including statically named aliases. It cannot establish authority across dynamically computed calls. Behavioral tests exercise revocation during suspended reads, publication and restart.
+
+The generated image fixture reads jobs in stage order and products by creation time with an ID tie-breaker. This keeps the independent comparison stable when a worker updates a row. The job state, product revision, original bytes and intake grant are still checked. The production reader already uses those orders in `image-materials.ts:75,80`. That module still combines storage reads with interpreting producer envelopes.
 
 The following inventory command found 200 server source files at the common base and 177 after the changes. These are candidates for inspection, including legitimate storage implementations. Run it again with the revision before `--` to compare.
 
