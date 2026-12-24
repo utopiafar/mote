@@ -22,6 +22,7 @@ connect through the disposable cluster's Unix socket.
 | Rowids, insertion receipts and FTS shadow keys | [pg-database](pg-database.test.ts) checks explicit keys, `RETURNING`, row counts and exact integers on both sides of the JavaScript safe range. Trigram index maintenance preserves those keys. |
 | Statement LRU, iterator isolation and schema invalidation | [pg-database](pg-database.test.ts) repeats named and unnamed reads on one backend through interleaving, rollback, savepoints and DDL. A named plan can be reused without reusing a result. |
 | WAL descriptor lifetime, busy errors and competing writers | [pg-process-locks](pg-process-locks.test.ts) uses a child process and `FOR UPDATE NOWAIT`. The row remains locked across a second pool's open and close, then becomes writable after rollback. [Task revisions](task-records.test.ts) also probe advisory lock ownership. |
+| Single-writer ordering of job state, evidence and operation changes | [Job transitions](pg-jobs.test.ts) use a second session and `FOR UPDATE NOWAIT` to check that the evidence change precedes the operation journal lock on enqueue, failure, retry and cancellation. [Shutdown and restart](shutdown-execution.test.ts) resumes 180 model waits alongside a queued file and preserves failed, deferred and cancelled work. |
 | Savepoints, abort triggers and a full disk | [Generated write failures](fixtures/pg-writer.ts) exercise real transactions. [pg-foundation](pg-foundation.test.ts) checks SQLSTATE 53100 and [Memory cancellation](memory-background-state.test.ts) forces a serialization retry after earlier writes. |
 | Schema pragmas, authorizer refusal and installation retries | [Catalog checks](helpers/pg-catalog.ts) compare installed definitions and constraints, reject a selected index with SQLSTATE 42501, and check rollback, outer transaction survival and idempotent retry. [Schema fingerprint](schema-fingerprint.test.ts) guards owner data. |
 | Ordered installer lists and owner dependency checks | [Schema installation](schema-installation.test.ts) races first opens, checks the complete catalog, validates every constraint and compares exact projection seeds. [Memory installation](memory-search-schema.test.ts) rejects incompatible upstream storage, repeats late failures with and without retained receipts, and covers outer transactions. |
@@ -56,6 +57,16 @@ on resume. [Ideas](perf-ideas-owner-questions.test.ts) checks that a newly
 excluded quote disappears from the badge even when a peer changes privacy
 after the cache is warm. Owner archive visibility and model authorization
 are checked independently.
+
+[Plugin evidence](pg-evidence.test.ts) binds each result to the source
+exclusions used to read it. A temporary permission change forces a fresh
+read. Direct item exclusion invalidates the revision even without a
+projection event. Both cases check visible bodies and daily counts.
+
+[Memory shutdown](shutdown-execution.test.ts) keeps the active checkpoint
+and consumes no attempt. It must never send an owner cancellation.
+[Explicit cancellation](lifecycle-execution.test.ts) remains terminal
+until the owner requests a retry.
 
 [Conversation pages](pg-conversations.test.ts) discard hydrated rows and
 reload once if a turn completes or an original disappears during the read.

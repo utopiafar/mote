@@ -84,7 +84,7 @@ export function readOperationProgress({db}:Store,id:string){
   ) SELECT *,${OPERATION_STATE_CASE_SQL} AS state,split_part(id,':',1) AS kind FROM grouped`,[id]);
 }
 
-export function linkOperation({db}:Store,operationId:string,stepId:string,membership:OperationMembership={}){
+export function linkOperation({db}:Store,operationId:string,stepId:string,membership:OperationMembership={},project?:()=>Promise<void>){
   return db.transaction(async tx=>{
     await lockEvidence(tx,['operation-tree']);
     const row=await tx.get<{operation_id:string;ancestors_json:AncestorEntry[]}>(
@@ -101,6 +101,9 @@ export function linkOperation({db}:Store,operationId:string,stepId:string,member
     if(own)await tx.run('UPDATE jobs SET slot=$2,generation=$3,optional=$4,active=true,ancestors_json=$5 WHERE id=$1',
       [stepId,slot,version,optional,json]);
     else await tx.run('UPDATE jobs SET ancestors_json=$2 WHERE id=$1',[stepId,json]);
+    // Project the new membership before taking the journal sequence lock.
+    // File commits lock the evidence sequence first and cannot be replayed.
+    await project?.();
     await publishOperations(db,[operationId,...entries.keys()]);
   });
 }

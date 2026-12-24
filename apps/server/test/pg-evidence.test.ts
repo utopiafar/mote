@@ -391,6 +391,38 @@ test('PG fact windows combine canonical and capture evidence, honor device grant
   assert.equal((await day()).totalMatched,0);
 });
 
+test('a transient permission change cannot expose a body or its daily count under the original exclusion',async t=>{
+  const {store}=await fixture(t),db=store.db;
+  await store.ingest(note('Generated private body'));
+  // The authority excludes this device before and after a brief grant.
+  // A revision and the data it protects must use the same permission set.
+  let checks=0;
+  const port=createMoteContextPort({db,facts:new FactStreamReader(store),getExcludedSourceIds:async()=>{
+    await db.get('SELECT 1');
+    return ++checks===2?[]:['device:generated'];
+  }});
+  const rows=await port.queryVisibleCaptures({after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z'});
+  assert.deepEqual(rows,[]);
+  assert.equal(checks,4,'one changed read and one stable read must both revalidate');
+  checks=0;
+  assert.deepEqual(await port.queryDailyEvidence({startDate:'2026-09-20',endDate:'2026-09-20',timeZone:'UTC'}),[]);
+  assert.equal(checks,4);
+});
+
+test('a direct privacy change fences plugin snapshots even without a projection event',async t=>{
+  const {store}=await fixture(t),db=store.db,item=note('Private after publication');
+  await store.ingest(item);
+  const port=createMoteContextPort({db,facts:new FactStreamReader(store)});
+  assert.ok(port.readRevision);
+  const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z'};
+  const before=await port.readRevision();
+  assert.equal((await port.queryVisibleCaptures(range))[0]?.ocrText,item.ocrText);
+  await db.run("UPDATE items SET privacy_excluded=true,payload_json=jsonb_set(payload_json,'{privacy,excluded}','true') WHERE id=$1",[item.id]);
+  assert.notEqual(await port.readRevision(),before);
+  assert.deepEqual(await port.queryVisibleCaptures(range),[]);
+  assert.deepEqual(await port.queryDailyEvidence({startDate:'2026-09-20',endDate:'2026-09-20',timeZone:'UTC'}),[]);
+});
+
 test('Cordis context reads enforce source exclusions through versioned card and memory lineage',async t=>{
   const {store}=await fixture(t),db=store.db,n=note(),excluded:string[]=[];
   const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z'},getExcludedSourceIds=async()=>{await db.get('SELECT 1');return excluded;};

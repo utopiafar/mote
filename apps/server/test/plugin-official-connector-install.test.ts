@@ -134,7 +134,10 @@ test('production resolver packages the in-repo fixture without GitHub, then inst
   const starting=plugins.selectBuild(instance.id,{expectedRevision:beforeRestart.revision,operationId:randomUUID(),selection:{packageId:pkg.id,version:pkg.version,configurationRevision:beforeRestart.revision}});
   await entered;
   const stopping=plugins.selectBuild(instance.id,{expectedRevision:(await plugins.buildView(instance.id)).revision,operationId:randomUUID(),selection:null});
-  release();await Promise.all([starting,stopping]);
+  // The host must finish installing only after the newer off selection commits.
+  // Starting the asynchronous command alone does not establish that ordering.
+  const off=waitFor(async ()=>(await plugins.buildView(instance.id)).desired===null,'off selection committed during install');
+  await Promise.all([starting,stopping,off.finally(release)]);
   assert.equal((await plugins.buildView(instance.id)).desired,null);
   assert.equal(installedConnectors.includes('official-fixture-connector'),false,'a late service activation cannot outlive a newer off selection');
 });

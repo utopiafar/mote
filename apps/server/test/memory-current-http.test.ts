@@ -351,8 +351,12 @@ for(const indexed of [false,true])for(const mutation of ['correct','forget','sou
   }else if(mutation==='source-version')await f.node.sources.upsert('generated-standing-fence',{...item,revision:'2',text:'Generated replacement constraint.'});
   else await f.node.store.db.run("UPDATE items SET privacy_excluded=true,payload_json=jsonb_set(payload_json,'{privacy,excluded}','true'::jsonb) WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL", [original.id]);
  }finally{release();}
- let run=await f.node.queryRuns.get(id);for(let attempt=0;attempt<100&&run.status==='running';attempt++){await new Promise<void>(resolve=>setImmediate(resolve));run=await f.node.queryRuns.get(id);}
+ const run=await f.node.queryRuns.waitForSettlement(id);
  assert.ok(run.status==='failed'||run.status==='cancelled',JSON.stringify(run));assert.doesNotMatch(JSON.stringify(run),/GENERATED_STALE_STANDING_ADVICE/);
+ const receipt=await f.node.app.inject({url:'/api/query-runs/'+id,headers});
+ assert.equal(receipt.statusCode,200,receipt.body);
+ assert.equal(receipt.json().status,run.status);
+ assert.doesNotMatch(receipt.body,/GENERATED_STALE_STANDING_ADVICE/);
  if(indexed)assert.equal(await reader.currentStandingIndexAllowed(seen.openingStandingIndex!.entries,seen.contextTime),false);
  else assert.equal(await reader.currentMemoryLeadsAllowed(seen.openingMemories!,seen.contextTime),false);
 });
@@ -427,8 +431,8 @@ test('a correction fences an already running chat before its old answer can publ
  const original=await f.add('Generated booking for Monday.'),old=(await f.memory(original,'Generated booking')).published,id=randomUUID();
  const accepted=await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated booking question'}}});assert.equal(accepted.statusCode,202,accepted.body);await started;
  const corrected=await f.node.app.inject({method:'POST',url:`/api/memories/${old.id}/correct`,headers,payload:{version:old.version,title:'Generated cancelled booking',statement:'The booking was cancelled.'}});assert.equal(corrected.statusCode,200,corrected.body);release();
- let status:any;for(let n=0;n<100;n++){const response=await f.node.app.inject({url:`/api/query-runs/${id}`,headers});status=response.json();if(status.status!=='running')break;await new Promise(resolve=>setTimeout(resolve,10));}
- assert.notEqual(status.status,'completed',JSON.stringify(status));assert.doesNotMatch(JSON.stringify(status),/GENERATED_OBSOLETE_ANSWER/);
+ let status:any;for(let n=0;n<100;n++){const response=await f.node.app.inject({url:`/api/query-runs/${id}`,headers});assert.equal(response.statusCode,200,response.body);status=response.json();if(status.status!=='running')break;await new Promise(resolve=>setTimeout(resolve,10));}
+ assert.ok(status.status==='failed'||status.status==='cancelled',JSON.stringify(status));assert.doesNotMatch(JSON.stringify(status),/GENERATED_OBSOLETE_ANSWER/);
 });
 
 for(const mutation of ['correct','forget'] as const)test(`${mutation} invalidates dependent consolidations and their frozen task inputs`,async t=>{

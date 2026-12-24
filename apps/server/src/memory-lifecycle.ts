@@ -1,6 +1,6 @@
 import {memoryEventWatermark} from './memory-lifecycle-events.js';
 import {lockEvidence} from './pg-evidence.js';
-import {asyncMap,asyncFlatMap} from './async-collections.js';
+import {asyncMap} from './async-collections.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {ExecutionEngine,ExecutionFailure} from './execution-engine.js';
 import {AgentTimeoutError} from '@mote/agent';
@@ -116,7 +116,7 @@ export class MemoryLifecycle {
       await this.saveState(id,state);
       const cancel=async()=>{
         await this.extensions.get(id)?.cancel?.(structuredClone(state.active!),cause);
-        await await this.executor?.cancel('lifecycle:'+windowId);
+        await this.executor?.cancel('lifecycle:'+windowId);
       };
       if(this.executor)this.store.db.afterCommit(await this.executor.deferLocalEffects(cancel));
       else await cancel();
@@ -377,17 +377,10 @@ export class MemoryLifecycle {
     this.quiescing=false;this.abort=new AbortController();
   }
   private async interrupt(){
-    // Shutdown/fencing interrupts replayable work; explicit owner cancellation stays terminal.
-    const interrupted=await asyncFlatMap([...this.running.keys()],async key=>{
-      const state=await this.state(key),window=state.active;
-      const id=window?'lifecycle:'+window.id:undefined;
-      return !state.cancelled&&window&&id&&(await this.executor?.get(id))?.state==='running'?[{key,id,windowId:window.id}]:[];
-    });
-    this.abort.abort();await Promise.allSettled([...this.running.values()]);
-    for(const {key,id,windowId} of interrupted){
-      const state=await this.state(key);
-      if(!state.cancelled&&state.active?.id===windowId&&(await this.executor?.get(id))?.state==='cancelled')await this.executor?.retry(id,false);
-    }
+    // A shutdown is resumable. Cancelling then reopening a step races
+    // the asynchronous cancellation write and can also undo an owner stop.
+    ExecutionEngine.interrupt(this.abort);
+    await Promise.allSettled([...this.running.values()]);
   }
   async close(){
     if(this.closing)return this.closing;

@@ -33,14 +33,17 @@ test('startup recovery marks only unclosed cumulative usage incomplete and prese
   ledger.start('fixture','fixture-model','unclosed-missing');
   for(const status of ['failed','completed'] as const){const meter=ledger.start('fixture','fixture-model','closed-'+status);await meter.update(cumulative);await meter.finish(status);}
   const read=async ()=>Object.fromEntries((await store.db.all('SELECT json::text AS json FROM model_usage')).map(row=>{const receipt=JSON.parse(String(row.json));return [receipt.operation,receipt];}));
-  const before=await read();await store.close();store=await openTestStore(dir);const recovered=new UsageLedger(store),after=await read();
+  await ledger.drain();
+  const before=await read();await store.close();store=await openTestStore(dir);
+  const recovered=new UsageLedger(store);await recovered.ready();
+  const after=await read();
   for(const operation of ['unclosed-complete','unclosed-partial'])assert.deepEqual(after[operation],{...before[operation],status:'failed',estimatedCost:null,tokens:{...before[operation].tokens,complete:false}});
   assert.deepEqual(after['unclosed-missing'],{...before['unclosed-missing'],status:'failed',estimatedCost:null});
   assert.equal(Object.hasOwn(after['unclosed-missing'],'tokens'),false);
   for(const status of ['failed','completed'])assert.deepEqual(after['closed-'+status],before['closed-'+status]);
   const day=new Date().toISOString().slice(0,10),summary=await recovered.summary(day,day,'UTC');
   assert.equal(summary.total.totalTokens,4*cumulative.totalTokens);assert.equal(summary.total.unknownUsage,3);assert.equal(summary.total.unpriced,3);assert.equal(summary.total.costs.USD,4.3);
-  new UsageLedger(store);assert.deepEqual(await read(),after,'repeated startup must preserve already recovered receipts');
+  await new UsageLedger(store).ready();assert.deepEqual(await read(),after,'repeated startup must preserve already recovered receipts');
 });
 test('disjoint token buckets, incomplete costs, price snapshots and timezone days',async t=>{
   assert.equal(estimateCost(tokens,price),2.15);
@@ -53,8 +56,9 @@ test('disjoint token buckets, incomplete costs, price snapshots and timezone day
   receipt.createdAt='2026-09-15T17:00:00.000Z';await store.db.run('UPDATE model_usage SET created_at=$1,json=$2 WHERE id=$3', [receipt.createdAt,JSON.stringify(receipt),receipt.id]);
   const sh=await ledger.summary('2026-09-16','2026-09-16','Asia/Shanghai');assert.equal(sh.total.runs,1);assert.equal(sh.total.failed,1);assert.equal(sh.total.cacheHitRate,.5);
   assert.equal((await ledger.summary('2026-09-16','2026-09-16','UTC')).total.runs,0);
-  const pending=ledger.start('fixture','fixture-model','query');await pending.update({...tokens,reportedRequests:1});new UsageLedger(store);
-  const today=new Date().toISOString().slice(0,10);const interrupted=(await ledger.summary(today,today,'UTC')).items[0];assert.equal(interrupted.status,'failed');assert.equal(interrupted.estimatedCost,null);
+  const pending=ledger.start('fixture','fixture-model','query');await pending.update({...tokens,reportedRequests:1});
+  const recovered=new UsageLedger(store);await recovered.ready();
+  const today=new Date().toISOString().slice(0,10);const interrupted=(await recovered.summary(today,today,'UTC')).items[0];assert.equal(interrupted.status,'failed');assert.equal(interrupted.estimatedCost,null);
 });
 
 test('attribution dimensions preserve totals, intersect filters, distinguish legacy and no-skill, and aggregate beyond the detail limit',async t=>{
