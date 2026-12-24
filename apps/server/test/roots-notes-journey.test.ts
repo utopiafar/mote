@@ -32,7 +32,7 @@ test('real buildApp Notes journey uses one C10A ingress and C04 pin, then closes
   assert.equal((await node.app.inject({method:'POST',url:'/api/notes',headers:collector,payload:note('generated-other-device')})).statusCode,403);
   await connections.revoke(paired.credentialId);
   const revoked=await node.app.inject({method:'POST',url:'/api/notes',headers:collector,payload:note()});assert.ok([401,403].includes(revoked.statusCode),revoked.body);
-  await node.app.close();assert.throws(()=>node.store.stats());
+  await node.app.close();await assert.rejects(async ()=>await node.store.stats());
 });
 
 test('authorization startup failure clears the started FilesSource sweep timer',async t=>{

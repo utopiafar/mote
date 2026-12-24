@@ -26,7 +26,7 @@ test('real HTTP capture bursts and foreground reads have no request quota; autho
     assert.equal(captured.headers.get('x-ratelimit-limit'),null);
     const read=await fetch(base+'/api/status',{headers});assert.equal(read.status,200);await read.arrayBuffer();
   }
-  assert.equal(store.stats().captures,220);
+  assert.equal((await store.stats()).captures,220);
   for(let i=0;i<200;i++){
     const health=await fetch(base+'/api/health');assert.equal(health.status,200);await health.arrayBuffer();
   }
@@ -93,7 +93,7 @@ test('more than 1000 pending queries are accepted through the API while executio
     const admitted=await app.inject({method:'POST',url:'/api/query-runs',headers,payload:i===0?payload:{...payload,id:randomUUID()}});
     assert.equal(admitted.statusCode,202,admitted.body);
   }
-  assert.equal(store.db.prepare("SELECT count(*) n FROM query_runs WHERE json_extract(json,'$.status')='running'").get()!.n,1001);
+  assert.equal((await store.db.get("SELECT count(*) n FROM query_runs WHERE (json#>>'{status}')='running'"))!.n,1001);
   assert.ok(maxActive>0);assert.ok(maxActive<=featureServices.runtimeSettings.execution().interactiveConcurrency);
   assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload})).statusCode,202);
   assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{...payload,input:{question:'Changed identity'}}})).statusCode,409);

@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -44,12 +45,12 @@ test('T5-3-01 CentralScheduler registers named tasks, shares interval buckets, i
 
 test('T5-3-02 ExecutionEngine stores subject_item_id and /api/work-activity traces transcribe -> index -> memory -> followup -> insight with blockedReason & backoff', async t => {
   const dir = makeDir(t);
-  const store = new Store(dir);
+  const store = await openTestStore(dir);
   const sources = new SourceStore(store);
   const engine = new ExecutionEngine(store);
   t.after(async () => {
     await engine.close();
-    store.close();
+    await store.close();
   });
 
   const subjectId = 'item-audio-42';
@@ -77,13 +78,13 @@ test('T5-3-02 ExecutionEngine stores subject_item_id and /api/work-activity trac
   noopHandler('assistant.followup');
   noopHandler('plugin.insight.auto');
 
-  const s1 = engine.enqueue('op-1', 'file.transcribe', { captureId: subjectId });
-  assert.equal(engine.get(s1)!.subjectItemId, subjectId);
-  const s2 = engine.enqueue('op-1', 'material.index', { itemId: subjectId });
-  const s3 = engine.enqueue('op-1', 'memory.extract', { subjectItemId: subjectId });
-  const s4 = engine.enqueue('op-1', 'assistant.followup', { itemId: subjectId }, { dependencies: [s3] });
+  const s1 = await engine.enqueue('op-1', 'file.transcribe', { captureId: subjectId });
+  assert.equal((await engine.get(s1))!.subjectItemId, subjectId);
+  const s2 = await engine.enqueue('op-1', 'material.index', { itemId: subjectId });
+  const s3 = await engine.enqueue('op-1', 'memory.extract', { subjectItemId: subjectId });
+  const s4 = await engine.enqueue('op-1', 'assistant.followup', { itemId: subjectId }, { dependencies: [s3] });
   const backoffAt = Date.now() + 120_000;
-  const s5 = engine.enqueue('op-1', 'plugin.insight.auto', { subjectItemId: subjectId }, { initial: { state: 'waiting', attempts: 1, availableAt: backoffAt } });
+  const s5 = await engine.enqueue('op-1', 'plugin.insight.auto', { subjectItemId: subjectId }, { initial: { state: 'waiting', attempts: 1, availableAt: backoffAt } });
 
   await engine.drain([s1, s2, s3]);
   assert.equal(memoryAttempts, 1);

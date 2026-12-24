@@ -22,7 +22,7 @@ test('shared media consumers retain actual HTTP installation failures and recove
  t.after(async()=>{try{await node?.app.close();}finally{MEDIA_CATALOG.dialogue=prior;await rm(directory,{recursive:true,force:true});}});
  const config:ConfigurationPlatformOptions={path:(join(directory,'data'))+'/mote.yaml',privateCredential:{token:'generated-shared-media-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:join(directory,'data'),maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',baseUrl:'https://example.invalid',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent',enabled:false}}};
  node=await buildApp(config,{backgroundWorker:false,createModelAgent:async()=>({configured:false,close:async()=>{},query:async()=>{throw Error('No model invocation belongs to this installation contract');}})});
- const central=node,assets=central.featureServices.mediaAssets,headers={authorization:`Bearer ${config.privateCredential!.token}`},before=central.modelAuthorization.view(),perception=central.perception.settings();
+ const central=node,assets=central.featureServices.mediaAssets,headers={authorization:`Bearer ${config.privateCredential!.token}`},before=await central.modelAuthorization.view(),perception=central.perception.settings();
  const view=async()=>{
   const response=await central.app.inject({url:'/api/media-models',headers});assert.equal(response.statusCode,200,response.body);
   // Feed the actual route serializer's bytes to the shared parser, not a
@@ -47,7 +47,7 @@ test('shared media consumers retain actual HTTP installation failures and recove
  assert.equal(installed.state,'ready');assert.equal(installed.bytes,names.length*bytes.length);assert.equal(installed.totalBytes,installed.bytes);
  const ready=(await view()).dialogue!;assert.equal(ready.state,'ready');assert.equal(ready.runtimeReady,false,'installed assets do not prove a running model');
  assert.equal(ready.version,'generated-contract-v1');assert.equal(ready.error,undefined);
- assert.deepEqual(central.modelAuthorization.view(),before);assert.deepEqual(central.perception.settings(),perception);
+ assert.deepEqual(await central.modelAuthorization.view(),before);assert.deepEqual(central.perception.settings(),perception);
  assert.equal(JSON.stringify(ready).includes(directory),false,'public status carries no absolute profile/model path');
  assert.throws(()=>mediaModelsViewSchema.parse({...initial,dialogue:{...initial.dialogue,role:'local-image'}}),/role must match/);
  assert.throws(()=>mediaModelsViewSchema.parse({...initial,unlisted:initial.dialogue}));

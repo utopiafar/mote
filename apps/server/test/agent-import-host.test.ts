@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
@@ -21,12 +22,12 @@ const settings:ModelSettings={
   headers:{},extraBody:{},reasoningEffort:'off',maxTokens:1024,modelRequestTimeoutMs:10000,agentTimeoutMs:15000,allowUnauthenticatedLocal:false,
 };
 
-function fixture(t:any,options:{capability?:ImportCapabilityFactory;hostAuthorization?:Pick<BackgroundModelAuthorization,'capture'>;assertCurrent?:()=>void;settings?:ModelSettings;codex?:AgentOptions['codex']}={}){
-  const directory=mkdtempSync(join(tmpdir(),'mote-agent-import-host-')),store=new Store(directory),files=new ArchivedFileStore(store),sources=new SourceStore(store);
+async function fixture(t:any,options:{capability?:ImportCapabilityFactory;hostAuthorization?:Pick<BackgroundModelAuthorization,'capture'>;assertCurrent?:()=>void;settings?:ModelSettings;codex?:AgentOptions['codex']}={}){
+  const directory=mkdtempSync(join(tmpdir(),'mote-agent-import-host-')),store=await openTestStore(directory),files=new ArchivedFileStore(store),sources=new SourceStore(store);
   const selected=options.settings??settings;
   const connection=modelConnection('profile:generated-profile:'+selected.model,selected),authorization=new BackgroundModelAuthorization(store,()=>[connection]);
   const executor=new ExecutionEngine(store);executor.bindModelAuthority(authorization);
-  const assertCurrent=options.assertCurrent??(()=>authorization.assertCurrent(connection));
+  const assertCurrent=options.assertCurrent??(async ()=>await authorization.assertCurrent(connection));
   const usage={run:async<V>(task:()=>Promise<V>)=>task(),update(){},completed(){return undefined;},failed(){return undefined;}};
   const host=createAgentImportHost({
     agent:{configured:true,configuredFor:()=>true},
@@ -43,12 +44,12 @@ function fixture(t:any,options:{capability?:ImportCapabilityFactory;hostAuthoriz
   const imports=new ImportStore(store,files,sources,{
     executor,
     prepare:input=>host.prepare(input),
-    bindPhaseAuthority:step=>{
-      if(authorization.ownerIntent(step.operationId)&&!authorization.stepAuthority(step.id))authorization.bindCurrentStep(step);
+    bindPhaseAuthority:async step=>{
+      if(authorization.ownerIntent(step.operationId)&&!await authorization.stepAuthority(step.id))await authorization.bindCurrentStep(step);
     },
   });
   t.after(async()=>{
-    await imports.stop();await host.close();await executor.close();authorization.close();store.close();rmSync(directory,{recursive:true,force:true});
+    await imports.stop();await host.close();await executor.close();authorization.close();await store.close();rmSync(directory,{recursive:true,force:true});
   });
   return {directory,store,files,sources,imports,authorization,connection};
 }
@@ -90,7 +91,7 @@ test('HTTP fixture preview is consumed by ImportRuntime and manifest while archi
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());}));
   const address=server.address();const port=typeof address==='object'&&address?address.port:0;
-  const {store,files,imports,authorization,connection}=fixture(t,{settings:{...settings,baseUrl:`http://127.0.0.1:${port}/v1`}});
+  const {store,files,imports,authorization,connection}=await fixture(t,{settings:{...settings,baseUrl:`http://127.0.0.1:${port}/v1`}});
 
   const created=await imports.create({processing:'preview',instruction:'Generated owner import',files:[generatedInput('Generated original diary text'),generatedInput('Generated attachment bytes')]});
   const preview=await ownerPrepare(imports,authorization,connection,created.id);
@@ -100,9 +101,9 @@ test('HTTP fixture preview is consumed by ImportRuntime and manifest while archi
   assert.ok(preview.warnings.includes('Generated preview warning'));
   assert.match(preview.reviewGate?.reason??'',/manual preview/);
   assert.deepEqual(preview.captureIds,[]);
-  assert.equal(store.list().items.length,0,'the import runtime returns review candidates only');
-  assert.equal(files.read(created.files[0]!.id).toString(),'Generated original diary text');
-  assert.equal(files.read(created.files[1]!.id).toString(),'Generated attachment bytes');
+  assert.equal((await store.list()).items.length,0,'the import runtime returns review candidates only');
+  assert.equal((await files.read(created.files[0]!.id)).toString(),'Generated original diary text');
+  assert.equal((await files.read(created.files[1]!.id)).toString(),'Generated attachment bytes');
 
   const stored=JSON.parse(readFileSync(join(imports.directory,created.id,'prepared.jsonl'),'utf8').trim());
   assert.equal(stored.item.title,'Generated diary title');
@@ -112,11 +113,11 @@ test('HTTP fixture preview is consumed by ImportRuntime and manifest while archi
   const completed=await imports.confirm(created.id);
   assert.equal(completed.status,'completed');
   assert.equal(completed.progress.imported,1);
-  const evidence=store.evidence(completed.captureIds)[0]!;
+  const evidence=(await store.evidence(completed.captureIds))[0]!;
   assert.equal(evidence.ocrText,'Generated original diary text');
   assert.equal(evidence.provenance?.document?.recordedAt,'2020-01-01T10:00:00Z');
-  assert.equal(files.read(created.files[0]!.id).toString(),'Generated original diary text');
-  assert.equal(files.read(created.files[1]!.id).toString(),'Generated attachment bytes');
+  assert.equal((await files.read(created.files[0]!.id)).toString(),'Generated original diary text');
+  assert.equal((await files.read(created.files[1]!.id)).toString(),'Generated attachment bytes');
 });
 
 test('Codex App Server fixture preview is consumed by the same ImportRuntime and manifest as DSH',{timeout:30000},async t=>{
@@ -146,7 +147,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 `,{mode:0o700});
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const codexSettings:ModelSettings={...settings,provider:'codex',protocol:'codex-app-server',model:'generated-codex-model',baseUrl:'',apiKey:'',reasoningEffort:'auto',modelRequestTimeoutMs:null};
-  const {store,files,imports,authorization,connection}=fixture(t,{settings:codexSettings,codex:{executable,home:root}});
+  const {store,files,imports,authorization,connection}=await fixture(t,{settings:codexSettings,codex:{executable,home:root}});
 
   const created=await imports.create({processing:'preview',instruction:'Generated owner import',files:[generatedInput('Generated original diary text'),generatedInput('Generated attachment bytes')]});
   const preview=await ownerPrepare(imports,authorization,connection,created.id);
@@ -160,9 +161,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   assert.ok(preview.warnings.includes('Generated Codex preview warning'));
   assert.match(preview.reviewGate?.reason??'',/manual preview/);
   assert.deepEqual(preview.captureIds,[]);
-  assert.equal(store.list().items.length,0,'the Codex runtime returns review candidates only');
-  assert.equal(files.read(created.files[0]!.id).toString(),'Generated original diary text');
-  assert.equal(files.read(created.files[1]!.id).toString(),'Generated attachment bytes');
+  assert.equal((await store.list()).items.length,0,'the Codex runtime returns review candidates only');
+  assert.equal((await files.read(created.files[0]!.id)).toString(),'Generated original diary text');
+  assert.equal((await files.read(created.files[1]!.id)).toString(),'Generated attachment bytes');
 
   const stored=JSON.parse(readFileSync(join(imports.directory,created.id,'prepared.jsonl'),'utf8').trim());
   assert.equal(stored.item.title,'Generated Codex diary title');
@@ -172,7 +173,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   const completed=await imports.confirm(created.id);
   assert.equal(completed.status,'completed');
   assert.equal(completed.progress.imported,1);
-  const evidence=store.evidence(completed.captureIds)[0]!;
+  const evidence=(await store.evidence(completed.captureIds))[0]!;
   assert.equal(evidence.ocrText,'Generated original diary text');
   assert.equal(evidence.provenance?.document?.recordedAt,'2020-01-01T10:00:00Z');
 });
@@ -240,29 +241,29 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
   }
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const selected=protocol==='codex-app-server'?{...settings,provider:'codex',protocol,model:'generated-codex-model',baseUrl:'',apiKey:'',reasoningEffort:'auto',modelRequestTimeoutMs:null} as ModelSettings:{...settings,baseUrl:httpBaseUrl!};
-  const {store,files,sources,imports,authorization,connection}=fixture(t,{settings:selected,codex});
+  const {store,files,sources,imports,authorization,connection}=await fixture(t,{settings:selected,codex});
   const create=(processing:'automatic'|'preview',suffix:string,context=instruction)=>imports.create({processing,instruction:context,files:[{name:'20200102-note-'+suffix+'.custom',dataBase64:Buffer.from(original).toString('base64')}]});
   const prepare=(id:string)=>ownerPrepare(imports,authorization,connection,id);
   writeFileSync(control,JSON.stringify(decision));
   const automatic=await create('automatic','automatic'),done=await prepare(automatic.id);
   assert.equal(done.status,'completed',done.error);assert.equal(done.reviewGate?.decision,'automatic');assert.equal(done.reviewDecision?.confidence,'low');assert.equal(done.reviewDecision?.ambiguous,true);assert.equal(done.reviewGate?.reason,decision.reason);assert.equal(done.warnings.length,1);
-  assert.equal(done.progress.imported,1);assert.equal(store.list().items.length,1);
-  const source=sources.getItem(done.sourceId,automatic.files[0].name)!;
+  assert.equal(done.progress.imported,1);assert.equal((await store.list()).items.length,1);
+  const source=(await sources.getItem(done.sourceId,automatic.files[0].name))!;
   const interpretation=source.document?.originalMetadata?.importInterpretation as Record<string,unknown>;
   assert.equal(source.text,original);assert.equal(source.document?.recordedAt,undefined);assert.equal(source.document?.occurredAt,undefined);assert.equal(source.document?.timeBasis,'unknown');
   assert.deepEqual(interpretation,{kind:'inference',subject:'林',date:'2020-01-02',sourceFilename:automatic.files[0].name,basis:instruction,uncertainty:'Clock time and time zone are unknown',revisable:true});
-  assert.notEqual(source.observedAt.slice(0,10),interpretation.date);assert.equal(files.read(automatic.files[0].id).toString(),original);
+  assert.notEqual(source.observedAt.slice(0,10),interpretation.date);assert.equal((await files.read(automatic.files[0].id)).toString(),original);
   const criticalReason='缺少来源主体的关键说明会改变归属，需先确认这批材料属于谁。';
   writeFileSync(control,JSON.stringify({...decision,confidence:'high',ambiguous:false,requiresConfirmation:true,reason:criticalReason}));
   const critical=await create('automatic','critical',criticalInstruction),held=await prepare(critical.id);
-  assert.equal(held.status,'awaiting_confirmation');assert.equal(held.reviewGate?.reason,criticalReason);assert.deepEqual(held.captureIds,[]);assert.equal(store.list().items.length,1);
-  const revised=instruction+' 已确认整批均为林的日记。';imports.updateInstruction(critical.id,revised);
+  assert.equal(held.status,'awaiting_confirmation');assert.equal(held.reviewGate?.reason,criticalReason);assert.deepEqual(held.captureIds,[]);assert.equal((await store.list()).items.length,1);
+  const revised=instruction+' 已确认整批均为林的日记。';await imports.updateInstruction(critical.id,revised);
   writeFileSync(control,JSON.stringify(decision));const recovered=await prepare(critical.id);
-  assert.equal(recovered.status,'completed');assert.equal(store.list().items.length,2);
-  assert.equal((sources.getItem(recovered.sourceId,critical.files[0].name)!.document!.originalMetadata!.importInterpretation as Record<string,unknown>).basis,revised);
+  assert.equal(recovered.status,'completed');assert.equal((await store.list()).items.length,2);
+  assert.equal(((await sources.getItem(recovered.sourceId,critical.files[0].name))!.document!.originalMetadata!.importInterpretation as Record<string,unknown>).basis,revised);
   const manual=await create('preview','preview'),preview=await prepare(manual.id);
-  assert.equal(preview.status,'awaiting_confirmation');assert.match(preview.reviewGate?.reason??'',/manual preview/);assert.deepEqual(preview.captureIds,[]);assert.equal(store.list().items.length,2);
-  assert.equal((await imports.confirm(manual.id)).status,'completed');assert.equal(store.list().items.length,3);
+  assert.equal(preview.status,'awaiting_confirmation');assert.match(preview.reviewGate?.reason??'',/manual preview/);assert.deepEqual(preview.captureIds,[]);assert.equal((await store.list()).items.length,2);
+  assert.equal((await imports.confirm(manual.id)).status,'completed');assert.equal((await store.list()).items.length,3);
   if(protocol==='codex-app-server'){
     const rpc=readFileSync(rpcPath,'utf8').trim().split('\n').map(line=>JSON.parse(line)),threads=rpc.filter(message=>message.method==='thread/start');
     for(const {params}of threads){assert.equal(params.baseInstructions,skill);assert.equal(params.ephemeral,true);assert.equal(params.sandbox,'workspace-write');assert.deepEqual(params.dynamicTools,[]);}
@@ -271,7 +272,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
   assert.equal(requests.length,4);assert.deepEqual(requests.map(request=>request.instruction),[instruction,criticalInstruction,revised,instruction]);
   for(const request of requests){assert.equal(request.requiredSkill,'document-import');assert.equal(request.taskId,'import');assert.equal(request.taskVersion,'1');assert.equal(request.inputPaths.length,1);assert.equal(request.archive,undefined);assert.equal(request.memory,undefined);}
   assert.equal(source.observedAt,requests[0].importedAt);
-  const {MaterialStore}=await import('../src/materials.js'),context=new MaterialStore(store).contextForEvidence(store.evidence(done.captureIds)[0]);
+  const {MaterialStore}=await import('../src/materials.js'),context=await new MaterialStore(store).contextForEvidence((await store.evidence(done.captureIds))[0]);
   assert.equal(context.itemAnnotations?.[0].note,instruction);assert.equal(context.ownerRelation,'unknown');
 });
 
@@ -295,25 +296,25 @@ test('a cancelled import cannot publish a late manifest from the HTTP fixture',{
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());}));
   const address=server.address();const port=typeof address==='object'&&address?address.port:0;
-  const {store,files,imports,authorization,connection}=fixture(t,{settings:{...settings,baseUrl:`http://127.0.0.1:${port}/v1`}});
+  const {store,files,imports,authorization,connection}=await fixture(t,{settings:{...settings,baseUrl:`http://127.0.0.1:${port}/v1`}});
 
   const created=await imports.create({processing:'automatic',files:[generatedInput('Generated cancellation original')]});
   const pending=ownerPrepare(imports,authorization,connection,created.id);
   await started;
-  assert.equal(imports.cancel(created.id).status,'cancelled');
+  assert.equal((await imports.cancel(created.id)).status,'cancelled');
   release();
   const result=await pending;
   assert.equal(result.status,'cancelled');
   assert.equal(result.preview,undefined);
   assert.deepEqual(result.captureIds,[]);
-  assert.equal(store.list().items.length,0,'a late manifest cannot publish a cancelled import');
-  assert.equal(files.read(created.files[0]!.id).toString(),'Generated cancellation original');
+  assert.equal((await store.list()).items.length,0,'a late manifest cannot publish a cancelled import');
+  assert.equal((await files.read(created.files[0]!.id)).toString(),'Generated cancellation original');
 });
 
 test('revoked model authority stops further sends and rejects the returned manifest',{timeout:30000},async t=>{
   let sends=0,blocked=false,closed=0,revoked=false;
   const assertCurrent=()=>{if(revoked)throw new Error('Background model processing needs owner authorization');};
-  const {store,files,imports,authorization,connection}=fixture(t,{
+  const {store,files,imports,authorization,connection}=await fixture(t,{
     hostAuthorization:{capture:()=>assertCurrent},
     assertCurrent,
     capability:options=>({
@@ -339,7 +340,7 @@ test('revoked model authority stops further sends and rejects the returned manif
   assert.match(result.error??'',/owner authorization/);
   assert.equal(result.preview,undefined);
   assert.deepEqual(result.captureIds,[]);
-  assert.equal(store.list().items.length,0,'a manifest returned after revocation cannot write back');
-  assert.equal(files.read(created.files[0]!.id).toString(),'Generated authorization original');
+  assert.equal((await store.list()).items.length,0,'a manifest returned after revocation cannot write back');
+  assert.equal((await files.read(created.files[0]!.id)).toString(),'Generated authorization original');
   assert.ok(closed>=1);
 });

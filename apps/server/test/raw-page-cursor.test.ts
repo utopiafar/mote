@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -12,18 +13,18 @@ import {FileRawReader,fileOriginalRawRef,sourceFileCollectionRef} from '../src/f
 import type {RawReader} from '../src/raw-reader.js';
 
 async function fixture(t:import('node:test').TestContext){
-  const directory=mkdtempSync(join(tmpdir(),'mote-raw-cursor-contract-')),store=new Store(directory),sources=new SourceStore(store);
+  const directory=mkdtempSync(join(tmpdir(),'mote-raw-cursor-contract-')),store=await openTestStore(directory),sources=new SourceStore(store);
   const files=new FileStore(store,sources),archived=new ArchivedFileStore(store);
-  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
-  sources.register({id:'generated-messages',name:'Generated messages',kind:'upload',deviceId:'generated',platform:'import',retention:'archive'});
-  sources.register({id:'generated-files',name:'Generated files',kind:'local-files',deviceId:'generated',platform:'import',retention:'archive'});
+  t.after(async ()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
+  await sources.register({id:'generated-messages',name:'Generated messages',kind:'upload',deviceId:'generated',platform:'import',retention:'archive'});
+  await sources.register({id:'generated-files',name:'Generated files',kind:'local-files',deviceId:'generated',platform:'import',retention:'archive'});
   const captures:string[]=[],originals:{id:string;hash:string}[]=[];
   for(let index=0;index<3;index++){
     const result=await sources.upsert('generated-messages',{externalId:'message-'+index,revision:'1',observedAt:'2026-09-24T01:00:00.000Z',kind:'message',layer:'original',text:'Generated message '+index});
     captures.push(captureRawRef(result.id));
     const bytes=Buffer.from('Generated original '+index),hash=sha256(bytes);
-    const upload=files.begin({sourceId:'generated-files',previousRevision:null,item:{externalId:index+'.bin',revision:'1',observedAt:'2026-09-24T01:00:00.000Z',kind:'file',layer:'original',mimeType:'application/octet-stream'},relativePath:index+'.bin',sizeBytes:bytes.length,sha256:hash},()=>{});
-    files.part(upload.uploadId,0,bytes,()=>{});const receipt=await files.commit(upload.uploadId,()=>{});originals.push({id:receipt.id,hash});
+    const upload=await files.begin({sourceId:'generated-files',previousRevision:null,item:{externalId:index+'.bin',revision:'1',observedAt:'2026-09-24T01:00:00.000Z',kind:'file',layer:'original',mimeType:'application/octet-stream'},relativePath:index+'.bin',sizeBytes:bytes.length,sha256:hash},()=>{});
+    await files.part(upload.uploadId,0,bytes,()=>{});const receipt=await files.commit(upload.uploadId,()=>{});originals.push({id:receipt.id,hash});
   }
   const captureAccess={allowed:true},fileAccess={allowed:true};
   return [

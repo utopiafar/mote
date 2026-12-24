@@ -21,10 +21,10 @@ test('production routing accepts generated composite work IDs and maximum source
  const missingAsset=await node.app.inject('/assets/missing.js');assert.equal(missingAsset.statusCode,404);assert.equal(missingAsset.json().error,'not_found');
  const missingApi=await node.app.inject({url:'/api/generated-missing',headers});assert.equal(missingApi.statusCode,404);assert.equal(missingApi.json().error,'not_found');
  assert.equal(sourceId.length,128);
- node.sources.register({id:sourceId,name:'Generated maximum-length source',kind:'custom',deviceId:'generated',platform:'import'});
+ await node.sources.register({id:sourceId,name:'Generated maximum-length source',kind:'custom',deviceId:'generated',platform:'import'});
  node.executor.register({kind:'fixture.router',pool:'fixture.router',concurrency:()=>1,validate:()=>true,execute:async()=>null,commit:()=>{}});
  const ids=[`source:local-${'a'.repeat(36)}:${'b'.repeat(64)}`,`source:${sourceId}:${'c'.repeat(64)}`];
- for(const id of ids)node.executor.enqueue(id,'fixture.router',{}, {initial:{state:'succeeded',attempts:1,availableAt:0}});
+ for(const id of ids)await node.executor.enqueue(id,'fixture.router',{}, {initial:{state:'succeeded',attempts:1,availableAt:0}});
  const page=await node.app.inject({url:'/api/work-activity?state=completed',headers});
  assert.equal(page.statusCode,200);
  for(const id of ids){
@@ -38,7 +38,7 @@ test('production routing accepts generated composite work IDs and maximum source
  }
  for(const [route,limit] of [['work-activity',512],['operations',256]] as const){
   const id='source:'+ '界'.repeat(limit-7);
-  node.executor.enqueue(id,'fixture.router',{}, {initial:{state:'succeeded',attempts:1,availableAt:0}});
+  await node.executor.enqueue(id,'fixture.router',{}, {initial:{state:'succeeded',attempts:1,availableAt:0}});
   const response=await node.app.inject({url:`/api/${route}/${encodeURIComponent(id)}`,headers});
   assert.equal(response.statusCode,200,response.body);
   assert.equal(route==='work-activity'?response.json().id:response.json().operation.id,id);

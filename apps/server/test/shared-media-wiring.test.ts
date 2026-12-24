@@ -31,9 +31,9 @@ test('the assembled media API uses the same loaded identity and lifecycle status
  // container is created; the unavailable model boundary is loopback fixture HTTP.
  await writeFile(file,serializeConfigDocument({version:1,revision:0,server:{runtime:'docker',port:0,token:'generated-shared-wiring-owner-token'},storage:{dataDir:join(directory,'data')},diagnostics:{enabled:false,level:'silent'},media:{modelDirectory:join(directory,'models'),workerToken:'generated-shared-worker',asrEndpoint:`http://127.0.0.1:${port}/transcribe`}}));
  node=await buildApp(configurationFromFile(file),{backgroundWorker:false});const central=node,headers={authorization:'Bearer '+central.configurationBootstrap.owner.token};await central.app.ready();
- const steps=()=>central.store.db.prepare('SELECT COUNT(*) n FROM jobs').get()!.n,beforeSteps=steps();
+ const steps=async ()=>(await central.store.db.get('SELECT COUNT(*) n FROM jobs'))!.n,beforeSteps=await steps();
  await mkdir(join(bundle,'asr'),{recursive:true});await writeFile(join(bundle,'asr/model.bin'),bytes);await central.featureServices.mediaAssets.importBundle('dialogue',bundle);
- const authority=central.modelAuthorization.view(),perception=central.perception.settings(),processing=central.processing.currentSettings();
+ const authority=await central.modelAuthorization.view(),perception=central.perception.settings(),processing=central.processing.currentSettings();
  const view=async()=>{const response=await central.app.inject({url:'/api/media-models',headers});assert.equal(response.statusCode,200,response.body);return mediaModelsViewSchema.parse(JSON.parse(response.body));};
  assert.equal((await view()).dialogue!.runtimeReady,false,'boolean availability without the loaded identity cannot certify FunASR');
  const producer=spawnSync('python3',[fileURLToPath(new URL('../../../workers/test_mote_asr_contract.py',import.meta.url)),'--emit'],{encoding:'utf8',timeout:30_000});assert.equal(producer.status,0,producer.stderr);
@@ -48,7 +48,7 @@ test('the assembled media API uses the same loaded identity and lifecycle status
  const inventory=(await central.app.inject({url:'/api/features',headers})).json();assert.ok(inventory.capabilities.some((value:{id:string;state:string})=>value.id==='mote.plugin-control'&&value.state==='active'));
  assert.equal(central.foundation.pluginHost.snapshot().contributions.filter(value=>value.identity.contributionId==='mote.plugin-control').length,1);
  const control=(await central.app.inject({url:'/api/plugins',headers})).json();assert.deepEqual(control.builds,(await central.app.inject({url:'/api/plugin-builds',headers})).json());
- assert.deepEqual(central.modelAuthorization.view(),authority);assert.deepEqual(central.perception.settings(),perception);assert.deepEqual(central.processing.currentSettings(),processing);
- assert.equal(steps(),beforeSteps,'installation and status queries do not admit content processing');
+ assert.deepEqual(await central.modelAuthorization.view(),authority);assert.deepEqual(central.perception.settings(),perception);assert.deepEqual(central.processing.currentSettings(),processing);
+ assert.equal(await steps(),beforeSteps,'installation and status queries do not admit content processing');
  if(process.env.MOTE_CORE03_EXAMPLE_PATH)await writeFile(process.env.MOTE_CORE03_EXAMPLE_PATH,JSON.stringify({ready,missing,preparation:preparation.json(),control:{builds:control.builds}},null,2)+'\n');
 });
