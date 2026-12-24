@@ -705,6 +705,7 @@ export class MemoryPipeline {
       for(const [index,batch] of batches.entries()){
         await db.run('INSERT INTO memory_batches(id,job_id,idx,json) VALUES($1,$2,$3,$4)',[batch.id,job.id,batch.index,batchJson[index]]);
         await addEvidenceLinks(db,EVIDENCE_LINK_OWNER.memoryBatch,batch.id,EVIDENCE_LINK_TARGET.item,[...new Set(batch.chunks.flatMap(chunk=>byEvidence.get(chunk.id)!))],EVIDENCE_LINK_ROLE.evidence,{ignore:true,createdAt:now});
+        await this.linkBatchArtifacts(batch);
       }
       // Enqueue authorized work with the job so a restart before the worker
       // wakes does not strand it without execution steps.
@@ -912,11 +913,18 @@ export class MemoryPipeline {
     };
     const result:StoredBatch[]=[];for(const batch of batches)result.push(...yield* bound(batch));return {batches:result,chunkSplits};
   }
+  // A checkpoint belongs to the evidence batch, including batches with
+  // zero candidate cards. Retire it when any admitted interpretation changes.
+  private async linkBatchArtifacts(batch:StoredBatch){
+    if(batch.artifactRefs?.length)await addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memoryBatch,batch.id,
+      EVIDENCE_LINK_TARGET.ctxArtifact,batch.artifactRefs.map(ref=>ref.id),EVIDENCE_LINK_ROLE.artifactDep,{ignore:true});
+  }
   private async insertBatch(jobId:string,batch:StoredBatch){
     const json=encodeMemoryBatch(batch),dependencies=await this.evidenceDependencies([...batch.chunks,...(batch.contextChunks??[])].map(chunk=>chunk.id));
     await addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memoryJob,jobId,EVIDENCE_LINK_TARGET.item,dependencies,EVIDENCE_LINK_ROLE.evidence,{ignore:true});
     await this.store.db.run('INSERT INTO memory_batches(id,job_id,idx,json) VALUES($1,$2,$3,$4)',[batch.id,jobId,batch.index,json]);
     await addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memoryBatch,batch.id,EVIDENCE_LINK_TARGET.item,dependencies,EVIDENCE_LINK_ROLE.evidence,{ignore:true});
+    await this.linkBatchArtifacts(batch);
     this.dirtyJobs.add(jobId);
   }
   private async retainReadDependencies(batchId:string,chunks:Chunk[]){
