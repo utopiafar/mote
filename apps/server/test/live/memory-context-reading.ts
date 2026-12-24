@@ -8,13 +8,14 @@ import {appendFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createAgent,type AgentAnswer,type AgentTraceEvent,type ContextReader,type QueryInput} from '../../../../packages/agent/src/index.js';
+import {createAgent,type AgentAnswer,type AgentTraceEvent,type ContextReader,type QueryInput} from '@mote/agent';
 import {ProviderFailure,type QueryResult,type TokenUsage} from '@mote/shared';
 import {EvidenceStore as Store,sha256} from '../../src/evidence-store.js';
 import {SourceStore} from '../../src/sources.js';
 import {ContextAnnotationStore} from '../../src/context-annotations.js';
 import {MaterialStore,materialId} from '../../src/materials.js';
-import {MemoryStore} from '../../src/memory.js';
+import {openEvidenceMemoryRecords} from '../../src/memory.js';
+import {asyncFilter} from '../../src/async-collections.js';
 import {MemoryPipeline} from '../../src/memory-pipeline.js';
 import {MemoryStrategies} from '../../src/memory-strategies.js';
 import {reviewMemory} from '../../src/memory-review.js';
@@ -51,20 +52,19 @@ let evidenceId='',captureId='';
 try{
  await save();const catalog=await codexModels(undefined,{executable:process.env.MOTE_CODEX_BIN,home:process.env.MOTE_CODEX_HOME});
  report.catalog=catalog.items.find(item=>item.id===model);assert.ok(report.catalog?.reasoningEfforts?.includes(reasoningEffort),'The configured model/high effort must be available; no substitute is permitted');
- store=new Store(temporary);const vault=store,sources=new SourceStore(vault),materials=new MaterialStore(vault),attribution=new ContextAnnotationStore(vault);
+ store=await Store.open(temporary,{databaseUrl:'',maintenance:true});const vault=store,sources=new SourceStore(vault),materials=new MaterialStore(vault),attribution=new ContextAnnotationStore(vault);
  const sourceId='generated-memory-context-live',observedAt='2026-10-12T17:24:50.397Z',recordedAt='2025-02-03T20:45:27+08:00';
- sources.register({id:sourceId,name:'Generated diary import',kind:'upload',deviceId:'mote-import',platform:'import',enabled:true,retention:'archive'});
- const ack=await sources.upsert(sourceId,{externalId:'generated-diary',revision:'generated-v1',kind:'file',layer:'original',text:diary,title:'2025_02_03_20_45_27.md',observedAt,document:{recordedAt,timeBasis:'recorded',contentRole:'transcript'}},undefined,result=>{if(!result.duplicate)attribution.setImportNote(result.id,importInstruction);});
+ await sources.register({id:sourceId,name:'Generated diary import',kind:'upload',deviceId:'mote-import',platform:'import',enabled:true,retention:'archive'});
+ const ack=await sources.upsert(sourceId,{externalId:'generated-diary',revision:'generated-v1',kind:'file',layer:'original',text:diary,title:'2025_02_03_20_45_27.md',observedAt,document:{recordedAt,timeBasis:'recorded',contentRole:'transcript'}},undefined,async result=>{if(!result.duplicate)await attribution.setImportNote(result.id,importInstruction);});
  captureId=ack.id;
- const material=materials.publish({id:materialId(sourceId,'generated-diary'),kind:'mote.source-item',schemaVersion:12,title:'2025_02_03_20_45_27.md',origin:{sourceId,externalId:'generated-diary',deviceId:'mote-import',firstAt:recordedAt,lastAt:recordedAt},members:[{id:ack.id,kind:'capture',ref:'capture:'+ack.id}],blocks:[{id:'source-record',kind:'text',format:'plain',text:diary,memberIds:[ack.id],evidenceContext:{observedAt,document:{recordedAt,timeBasis:'recorded',contentRole:'transcript'}}}],artifacts:[{key:'source-body',state:'ready',revision:'generated-body-v1',blockIds:['source-record']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
- evidenceId=materials.input(material.ref,['source-body'])!.evidenceIds[0];
- const readEvidence=(ids:string[])=>[...vault.evidence(ids),...materials.evidence(ids)].map(record=>({...record,attributionContext:materials.contextForEvidence(record)}));
- const memories=new MemoryStore(vault,readEvidence,id=>vault.isCurrentEvidence(id)||materials.isCurrentEvidence(id)),strategies=new MemoryStrategies();
+ const material=await materials.publish({id:materialId(sourceId,'generated-diary'),kind:'mote.source-item',schemaVersion:12,title:'2025_02_03_20_45_27.md',origin:{sourceId,externalId:'generated-diary',deviceId:'mote-import',firstAt:recordedAt,lastAt:recordedAt},members:[{id:ack.id,kind:'capture',ref:'capture:'+ack.id}],blocks:[{id:'source-record',kind:'text',format:'plain',text:diary,memberIds:[ack.id],evidenceContext:{observedAt,document:{recordedAt,timeBasis:'recorded',contentRole:'transcript'}}}],artifacts:[{key:'source-body',state:'ready',revision:'generated-body-v1',blockIds:['source-record']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
+ evidenceId=(await materials.input(material.ref,['source-body']))!.evidenceIds[0];
+ const memories=openEvidenceMemoryRecords(vault,materials),strategies=new MemoryStrategies();
  report.strategy=strategies.resolve({id:'mote.personal-memory',version:'5'}).binding;
- assert.equal(readEvidence([evidenceId])[0].attributionContext.itemAnnotations?.[0].note,importInstruction);
- const sourceSnapshot=()=>sha256(JSON.stringify({capture:vault.evidence([captureId]),source:sources.getSource(sourceId),material:materials.get(material.id),evidence:materials.evidence([evidenceId]),declarations:attribution.export()}));
- report.originalSnapshotBefore=sourceSnapshot();report.fixture={materialRef:material.ref,evidenceId,captureId,recordedAt,observedAt,diaryHash:sha256(diary),bodyCharacters:diary.length};
- const reader:ContextReader={search:async()=>{throw Error('Archive discovery is unavailable in this generated journey');},timeline:async()=>{throw Error('Archive discovery is unavailable in this generated journey');},evidence:async({ids})=>readEvidence(ids).filter(record=>memories.isCurrentEvidence(record.id)).map(record=>({...record,sourceType:record.source})),activity:async()=>({}),devices:async()=>[]};
+ assert.equal((await memories.readEvidence([evidenceId]))[0].attributionContext?.itemAnnotations?.[0].note,importInstruction);
+ const sourceSnapshot=async()=>sha256(JSON.stringify({capture:await vault.evidence([captureId]),source:await sources.getSource(sourceId),material:await materials.get(material.id),evidence:await materials.evidence([evidenceId]),declarations:await attribution.export()}));
+ report.originalSnapshotBefore=await sourceSnapshot();report.fixture={materialRef:material.ref,evidenceId,captureId,recordedAt,observedAt,diaryHash:sha256(diary),bodyCharacters:diary.length};
+ const reader:ContextReader={search:async()=>{throw Error('Archive discovery is unavailable in this generated journey');},timeline:async()=>{throw Error('Archive discovery is unavailable in this generated journey');},evidence:async({ids})=>(await asyncFilter(await memories.readEvidence(ids),record=>memories.isCurrentEvidence(record.id))).map(record=>({...record,sourceType:record.source})),activity:async()=>({}),devices:async()=>[]};
  agent=createAgent({reader,protocol,model,reasoningEffort,codex:{executable:process.env.MOTE_CODEX_BIN,home:process.env.MOTE_CODEX_HOME},agentTimeoutMs:agentDeadlineMs,maxToolCalls:24,
   runModel:async(task,signal)=>{signal?.throwIfAborted();if(report.modelTurnCount>=maximumModelTurns)throw new ProviderFailure({category:'permanent',code:'live_model_turn_budget'});report.modelTurnCount++;await save();return task();}});
  const query=async(input:QueryInput):Promise<QueryResult>=>{
@@ -75,13 +75,13 @@ try{
   catch(error){call.status='failed';call.error={name:error instanceof Error?error.name:'UnknownError',message:error instanceof Error?error.message:String(error)};throw error;}
   finally{call.durationMs=Date.now()-Date.parse(call.startedAt);await save();progress('model-finished',{number:call.number,phase:call.phase,status:call.status,durationMs:call.durationMs,tools:call.toolCalls?.map(tool=>tool.tool)??[]});}
  };
- pipeline=new MemoryPipeline({store:vault,memories,strategies,concurrency:()=>1,admission:{materialInput:(ref,required)=>materials.input(ref,required),materialRequirements:()=>['source-body'],materialAllowedForMemory:ref=>Boolean(materials.input(ref,['source-body'])?.ready)},models:{configured:()=>true,model:()=>model},phases:{query,
+ pipeline=new MemoryPipeline({store:vault,memories,strategies,concurrency:()=>1,admission:{materialInput:(ref,required)=>materials.input(ref,required),materialRequirements:()=>['source-body'],materialAllowedForMemory:async ref=>Boolean((await materials.input(ref,['source-body']))?.ready)},models:{configured:()=>true,model:()=>model},phases:{query,
   review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
- const job=pipeline.create({evidenceIds:[evidenceId],recipes:[{id:'mote.personal-memory',version:'5'}],batchCharacters:512,timeZone:'Asia/Shanghai',contextTime:observedAt,workPackage:{id:randomUUID(),goal:'Independently inspect each generated diary target range',instruction:'Preserve each original narrator, temporal frame, quoted participant, action status and uncertainty; only target ranges are completion targets.'}});
+ const job=await pipeline.create({evidenceIds:[evidenceId],recipes:[{id:'mote.personal-memory',version:'5'}],batchCharacters:512,timeZone:'Asia/Shanghai',contextTime:observedAt,workPackage:{id:randomUUID(),goal:'Independently inspect each generated diary target range',instruction:'Preserve each original narrator, temporal frame, quoted participant, action status and uncertainty; only target ranges are completion targets.'}});
  assert.equal(job.totalBatches,2);assert.ok(job.authorizedChunks.length>0);
  report.status='running';await save();progress('live-launch',{directory,batches:job.totalBatches,maximumQueries,maximumModelTurns,reasoningEffort});
- const done=await pipeline.run(job.id);report.job=done;report.memories=done.memoryIds.map(id=>memories.get(id));
- report.originalSnapshotAfter=sourceSnapshot();report.sourceOriginalsUnchanged=report.originalSnapshotBefore===report.originalSnapshotAfter;
+ const done=await pipeline.run(job.id);report.job=done;report.memories=await Promise.all(done.memoryIds.map(id=>memories.get(id)));
+ report.originalSnapshotAfter=await sourceSnapshot();report.sourceOriginalsUnchanged=report.originalSnapshotBefore===report.originalSnapshotAfter;
  assert.ok(report.sourceOriginalsUnchanged,'Originals and owner declaration must remain unchanged');
  report.executionAccepted=done.status==='completed'&&done.failedBatches===0&&done.batches.every(batch=>Boolean(batch.reviewReceipt));
  const tailExtracts=(report.calls as LiveCall[]).filter(call=>call.phase==='extract'&&call.seedRanges.some(range=>range.offset>=512));
@@ -97,6 +97,6 @@ try{
  }
  report.status=report.executionAccepted&&report.semanticAccepted?'passed':'failed';
 }catch(error){report.status='failed';report.failure={name:error instanceof Error?error.name:'UnknownError',message:error instanceof Error?error.message:String(error)};}
-finally{await pipeline?.close();await agent?.close();store?.close();await rm(temporary,{recursive:true,force:true});report.finishedAt=new Date().toISOString();report.durationMs=Date.now()-Date.parse(report.startedAt);await save();}
+finally{await pipeline?.close();await agent?.close();await store?.close();await rm(temporary,{recursive:true,force:true});report.finishedAt=new Date().toISOString();report.durationMs=Date.now()-Date.parse(report.startedAt);await save();}
 progress('complete',{status:report.status,directory,reasoningEffort,queryCount:report.queryCount,modelTurnCount:report.modelTurnCount,durationMs:report.durationMs,executionAccepted:report.executionAccepted??false,semanticAccepted:report.semanticAccepted,tailExtractorReadPrefix:report.tailExtractorReadPrefix??false,reviewerContextReadCount:report.reviewerContextToolReads?.length??0,sourceOriginalsUnchanged:report.sourceOriginalsUnchanged,exactQuotesAccepted:report.exactQuotesAccepted??false,memoryTitles:report.memories?.map((memory:any)=>memory.title)??[],usage:report.calls.flatMap((call:LiveCall)=>call.usage?.at(-1)?[{phase:call.phase,...call.usage.at(-1)}]:[]),failure:report.failure});
 if(report.status!=='passed')process.exitCode=1;
