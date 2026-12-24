@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chmodSync,mkdtempSync,readdirSync,readFileSync,rmSync} from 'node:fs';
@@ -29,12 +30,12 @@ function consumer(name='generated-consumer'){
   return {scope,close(){controller.abort();for(const dispose of cleanups)dispose();}};
 }
 async function fixture(t:import('node:test').TestContext,checkRelease:ReleaseCheck = async()=>({manifest:release,available:false})){
-  const directory=mkdtempSync(join(tmpdir(),'mote-observability-platform-')),store=new Store(directory),logs=join(directory,'logs');
+  const directory=mkdtempSync(join(tmpdir(),'mote-observability-platform-')),store=await openTestStore(directory),logs=join(directory,'logs');
   const vault=createVaultPlatformAssembly({dataDir:directory},{store}),vaultOwner=createTestScope(),owner=consumer();
   await vault.prepare();
   const platform=createObservabilityPlatform({logDirectory:logs,diagnostics:{level:'info',maxEntries:500},update:{currentVersion:'0.4.0',runtime:'native',profile:'generated'},updateDependencies:{checkRelease}},
     {usageForScope:scope=>vault.usageForAssembly(vaultOwner.scope,scope)},owner.scope);
-  t.after(async()=>{owner.close();await platform.close().catch(()=>{});await vault.close();await vaultOwner.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{owner.close();await platform.close().catch(()=>{});await vault.close();await vaultOwner.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   return {directory,logs,store,platform,owner};
 }
 const today=()=>new Date().toISOString().slice(0,10);
@@ -56,15 +57,15 @@ test('retained meters drain while quiescing and reject writes after stop',async 
   const admitted=assembly.admittedUsage('fixture','fixture-model','generated-admitted',{operationId:'generated-admitted',agentId:'generated-agent',moduleId:'generated-module',skillId:null});
   admitted.modelStarted();
   f.platform.quiesce('restart');
-  published.update(tokens);assert.equal(published.finish('completed').status,'completed');
-  admitted.update(tokens);assert.equal(admitted.complete()?.status,'completed');
+  await published.update(tokens);assert.equal((await published.finish('completed')).status,'completed');
+  admitted.update(tokens);assert.equal((await admitted.complete())?.status,'completed');
   await f.platform.stop('shutdown');
-  assert.throws(()=>published.update(tokens),{statusCode:503});
-  assert.throws(()=>published.finish('failed'),{statusCode:503});
+  await assert.rejects(async ()=>await published.update(tokens),{statusCode:503});
+  await assert.rejects(async ()=>await published.finish('failed'),{statusCode:503});
   assert.throws(()=>admitted.update(tokens),{statusCode:503});
-  assert.throws(()=>admitted.fail(),{statusCode:503});
+  await assert.rejects(async ()=>await admitted.fail(),{statusCode:503});
   assert.throws(()=>port.start('fixture','fixture-model','generated-late'),{statusCode:503});
-  assert.equal(f.store.db.prepare('SELECT count(*) count FROM model_usage').get()!.count,2,'only the two drained meters wrote receipts');
+  assert.equal((await f.store.db.get('SELECT count(*) count FROM model_usage'))!.count,2,'only the two drained meters wrote receipts');
 });
 
 test('real SQLite execution writes one admitted receipt and keeps diagnostic, domain-job and ledger identities distinct',async t=>{
@@ -84,24 +85,24 @@ test('real SQLite execution writes one admitted receipt and keeps diagnostic, do
     admit:()=>new ExecutionFailure('waiting','generated_hold',60000),execute:async()=>{throw Error('queued work must not execute');},commit:()=>{}});
   engine.register({kind:'generated.lease',pool:'generated.lease',policy:EXECUTION_POLICIES.deterministic,concurrency:()=>1,validate:()=>true,
     admit:()=>new ExecutionFailure('waiting','generated_lease_hold',60000),execute:async()=>null,commit:()=>{}});
-  const domainJobId=randomUUID(),operationId='generated-operation:'+randomUUID(),id=engine.enqueue(operationId,'generated.observation',{domainJobId});
-  await engine.drain([id]);meters.get(id)!.complete();
-  assert.equal(engine.get(id)!.state,'succeeded');
-  const admitted=assembly.usage.operation(operationId).items;
+  const domainJobId=randomUUID(),operationId='generated-operation:'+randomUUID(),id=await engine.enqueue(operationId,'generated.observation',{domainJobId});
+  await engine.drain([id]);await meters.get(id)!.complete();
+  assert.equal((await engine.get(id))!.state,'succeeded');
+  const admitted=(await assembly.usage.operation(operationId)).items;
   assert.equal(admitted.length,1,'two modelStarted calls still produce one admitted receipt');
   assert.equal(admitted[0].attribution?.operationId,operationId);assert.equal(admitted[0].attribution?.jobId,domainJobId);
   assert.notEqual(admitted[0].id,id,'the ledger owns its receipt identity, not step.id');assert.notEqual(admitted[0].attribution?.jobId,id,'step.id is not relabelled as the domain job id');
 
   // A queued-admission step and a cancelled-before-start step never create a receipt.
-  const queued=engine.enqueue('generated-queued-operation','generated.queued',{}),cancelled=engine.enqueue('generated-cancelled-operation','generated.queued',{});
-  engine.cancel(cancelled);await engine.drain([queued,cancelled]);await new Promise<void>(resolve=>setImmediate(resolve));
-  assert.equal(assembly.usage.operation('generated-queued-operation').items.length,0);
-  assert.equal(assembly.usage.operation('generated-cancelled-operation').items.length,0);
-  assert.equal(f.store.db.prepare('SELECT count(*) count FROM model_usage').get()!.count,1);
-  const leaseId=engine.enqueue('generated-lease-operation','generated.lease',{});
-  f.store.db.prepare("UPDATE jobs SET state='running',attempts=1,lease_until=0 WHERE id=?").run(leaseId);
+  const queued=await engine.enqueue('generated-queued-operation','generated.queued',{}),cancelled=await engine.enqueue('generated-cancelled-operation','generated.queued',{});
+  await engine.cancel(cancelled);await engine.drain([queued,cancelled]);await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.equal((await assembly.usage.operation('generated-queued-operation')).items.length,0);
+  assert.equal((await assembly.usage.operation('generated-cancelled-operation')).items.length,0);
+  assert.equal((await f.store.db.get('SELECT count(*) count FROM model_usage'))!.count,1);
+  const leaseId=await engine.enqueue('generated-lease-operation','generated.lease',{});
+  await f.store.db.run("UPDATE jobs SET state='running',attempts=1,lease_until=0 WHERE id=$1", [leaseId]);
   await engine.tick();
-  assert.equal(assembly.usage.operation('generated-lease-operation').items.length,0,'an interrupted lease is not model usage');
+  assert.equal((await assembly.usage.operation('generated-lease-operation')).items.length,0,'an interrupted lease is not model usage');
 
   const app=Fastify();
   app.setErrorHandler((error,_request,reply)=>{const failure=safeError(error);reply.code(failure.status).send({error:failure.category,message:failure.message,requestId:'generated'});});
