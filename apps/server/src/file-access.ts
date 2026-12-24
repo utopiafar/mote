@@ -1,3 +1,5 @@
+import type {PgParams} from './pg-evidence.js';
+import type {Range} from './evidence-store.js';
 import type {PgDatabase} from './pg-database.js';
 import {sourceCaptureCurrentSql,sourceRegisteredSql} from './unified-storage.js';
 
@@ -57,3 +59,24 @@ export function visibleCaptureSql(db:PgDatabase,alias='i'){
 
 /** Artifact alias a. Only the preferred current dialogue may contribute chunks. */
 export const activeChunks="a.current AND NOT EXISTS (SELECT 1 FROM item_outputs preferred WHERE preferred.item_id=a.item_id AND preferred.kind='file_artifact' AND preferred.current AND ((preferred.revision='corrected-dialogue' AND a.revision!='corrected-dialogue') OR (preferred.revision='refined-dialogue' AND a.revision NOT IN ('corrected-dialogue','refined-dialogue')) OR (preferred.revision='dialogue' AND a.revision IN ('transcript','text','image-text'))))";
+
+export function captureRangeSql(db:PgDatabase,range:Range,p:PgParams){
+    const clauses=['i.fingerprint IS NOT NULL','i.deleted_at IS NULL','NOT i.privacy_excluded','i.canonical_item_id IS NULL',visibleCaptureSql(db)];
+    const order=range.capturedOrder?'i.occurred_at':'i.context_at';
+    if(range.after)clauses.push((range.capturedOrder?order:'i.context_end')+'>='+p.bind(range.after));
+    if(range.before)clauses.push(order+'<'+p.bind(range.before));
+    for(const [field,value] of [['i.device_id',range.deviceId],['i.provenance_source_id',range.sourceId],['i.capture_source',range.source]] as const)
+      if(value!==undefined)clauses.push(field+'='+p.bind(value));
+    if(range.sourceIds)clauses.push('i.provenance_source_id=ANY('+p.bind(range.sourceIds)+')');
+    if(range.sources)clauses.push('i.capture_source=ANY('+p.bind(range.sources)+')');
+    for(const key of ['projectKey','repositoryKey','provider','sessionId'] as const)
+      if(range[key])clauses.push(`i.payload_json#>>'{provenance,document,coding,${key}}'=${p.bind(range[key])}`);
+    if(range.collection==='activity')clauses.push("i.privacy_collection='activity'");
+    if(range.collection==='content')clauses.push("i.privacy_collection IS DISTINCT FROM 'activity' AND i.capture_source<>'activity'");
+    if(range.appId!==undefined){
+      const app=p.bind(range.appId);
+      clauses.push(`(CASE WHEN i.capture_source='media' THEN EXISTS(SELECT FROM jsonb_array_elements(i.payload_json#>'{metadata,media,sessions}') v WHERE v->>'appId'=${app}) ELSE i.app_id=${app} END)`);
+    }
+    if(range.ocrStatus)clauses.push(`(CASE WHEN i.ocr_status='disabled' THEN coalesce(i.central_ocr_status,i.ocr_status) ELSE i.ocr_status END)=${p.bind(range.ocrStatus)}`);
+    return {where:clauses.join(' AND '),order};
+  }

@@ -7,7 +7,6 @@ import {conversationSchemaInstallation} from './conversation-schema.js';
 import {insightSchemaInstallation} from './insight-schema.js';
 import {todoSchemaInstallation} from './todo-schema.js';
 import {captureReadModelsSchemaInstallation} from './read-models.js';
-import {sourceCatalogSchemaInstallation} from './source-catalog.js';
 
 /** The current vault's fixed startup inventory, not optional feature installation.
  * Definitions stay with their domain owners. Dependencies describe table/trigger
@@ -22,7 +21,6 @@ export const vaultSchemaInstallations:readonly SchemaInstallation[]=[
  insightSchemaInstallation,
  todoSchemaInstallation,
  captureReadModelsSchemaInstallation,
- sourceCatalogSchemaInstallation,
 ];
 
 /** EvidenceStore registers the SQL functions and enables foreign keys first.

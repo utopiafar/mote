@@ -196,3 +196,30 @@ test('archive revalidates all parent origins when a source is paused, restored a
   assert.deepEqual(await store.evidence([id]),[]);
   assert.deepEqual((await store.archive.page()).items,[]);
 });
+
+import {browseSourceCatalog} from '../src/source-catalog.js';
+
+test('catalog seeks over authorized current heads and discards pages raced by a pause',async t=>{
+  const {sources,store}=await setup(t);
+  const add=(path:string,title:string)=>sources.upsert('generated',{externalId:path,revision:'1',
+    observedAt:'2026-09-16T00:00:00Z',title,kind:'file',layer:'snapshot',text:'Generated',
+    uri:'file:///fixture/'+path+'?discarded=true#ignore'});
+  await add('a/a','A');
+  const hidden=await add('a/b','B');
+  await add('b/c','C');
+  const browse=(input:{parent?:string;cursor?:string},authorize:(id:string)=>boolean|Promise<boolean>=id=>id!==hidden.id)=>
+    browseSourceCatalog(store.db,'generated',{...input,limit:1},authorize);
+  const first=await browse({});
+  assert.deepEqual(first.directories,[{parent:'file:///fixture/a/',files:1,indexed:1}]);
+  assert.equal((await browse({cursor:first.nextCursor!})).directories[0].parent,'file:///fixture/b/');
+  const args={parent:first.directories[0].parent};
+  const files=await browse(args,()=>true);
+  assert.equal(files.items[0].title,'A');
+  assert.equal((await browse({...args,cursor:files.nextCursor!},()=>true)).items[0].title,'B');
+  let paused=false;
+  const page=await browse({},async()=>{
+    if(!paused){paused=true;await sources.update('generated',{enabled:false});}
+    return true;
+  });
+  assert.deepEqual(page.directories,[]);
+});

@@ -12,7 +12,7 @@ import {PgDatabase,type PgTransaction} from './pg-database.js';
 import {openManagedPostgres,type ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.js';
 import {installPgEpoch8Schema} from './pg-schema.js';
 import {dirtyObservationGroups,lockEvidence,PgParams,removeArtifacts,substringPattern,writeChanges} from './pg-evidence.js';
-import {historicalCaptureSql,visibleCaptureSql} from './file-access.js';
+import {captureRangeSql,historicalCaptureSql,visibleCaptureSql} from './file-access.js';
 import {isHistoricalContentBackfill} from '@mote/shared';
 import {privateDirectory} from './private-storage.js';
 import {isDeepStrictEqual} from 'node:util';
@@ -437,26 +437,7 @@ export class EvidenceStore {
     return results;
   }
 
-  captureScope(range:Range,p:PgParams){
-    const clauses=['i.fingerprint IS NOT NULL','i.deleted_at IS NULL','NOT i.privacy_excluded','i.canonical_item_id IS NULL',visibleCaptureSql(this.db)];
-    const order=range.capturedOrder?'i.occurred_at':'i.context_at';
-    if(range.after)clauses.push((range.capturedOrder?order:'i.context_end')+'>='+p.bind(range.after));
-    if(range.before)clauses.push(order+'<'+p.bind(range.before));
-    for(const [field,value] of [['i.device_id',range.deviceId],['i.provenance_source_id',range.sourceId],['i.capture_source',range.source]] as const)
-      if(value!==undefined)clauses.push(field+'='+p.bind(value));
-    if(range.sourceIds)clauses.push('i.provenance_source_id=ANY('+p.bind(range.sourceIds)+')');
-    if(range.sources)clauses.push('i.capture_source=ANY('+p.bind(range.sources)+')');
-    for(const key of ['projectKey','repositoryKey','provider','sessionId'] as const)
-      if(range[key])clauses.push(`i.payload_json#>>'{provenance,document,coding,${key}}'=${p.bind(range[key])}`);
-    if(range.collection==='activity')clauses.push("i.privacy_collection='activity'");
-    if(range.collection==='content')clauses.push("i.privacy_collection IS DISTINCT FROM 'activity' AND i.capture_source<>'activity'");
-    if(range.appId!==undefined){
-      const app=p.bind(range.appId);
-      clauses.push(`(CASE WHEN i.capture_source='media' THEN EXISTS(SELECT FROM jsonb_array_elements(i.payload_json#>'{metadata,media,sessions}') v WHERE v->>'appId'=${app}) ELSE i.app_id=${app} END)`);
-    }
-    if(range.ocrStatus)clauses.push(`(CASE WHEN i.ocr_status='disabled' THEN coalesce(i.central_ocr_status,i.ocr_status) ELSE i.ocr_status END)=${p.bind(range.ocrStatus)}`);
-    return {where:clauses.join(' AND '),order};
-  }
+  captureScope(range:Range,p:PgParams){return captureRangeSql(this.db,range,p);}
   private cursor(value?:string){
     if(!value)return;
     try{return z.object({t:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(value,'base64url').toString()));}
