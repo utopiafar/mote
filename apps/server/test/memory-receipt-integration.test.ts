@@ -59,9 +59,10 @@ test('denied receipts survive restart and duplicate ACK while new ordinary and C
     assert.equal(response.statusCode,202,response.body);
     const completed=await node.memoryPipeline.run(response.json().id);assert.equal(completed.status,'completed',JSON.stringify(completed.batches.map(batch=>({status:batch.status,error:batch.errorCode}))));
   }
-  assert.deepEqual(phases.filter(phase=>phase!=='memory-extraction'),['extract','review','extract','review'],
-    'each explicit range receives extraction and independent coverage review');
-  assert.equal(phases.filter(phase=>phase==='memory-extraction').length,1,'Coding navigates the full source once');
+  // The unified Coding result carries complete coverage for the exact
+  // range. JSONB key ordering must not force a second extraction.
+  assert.deepEqual(phases.toSorted(),['extract','memory-extraction','review','review'],
+    'each explicit range receives one extraction and one independent review');
   phases.length=0;
   // New receipts after enabling may authorize work even when their authored
   // date is old. Source dates do not decide the authorization time.
@@ -70,7 +71,7 @@ test('denied receipts survive restart and duplicate ACK while new ordinary and C
   await node.materialOrganizer.tick();await node.sourcePipelines.tick();
   assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10),1);
   for(const row of await node.store.db.all("SELECT metadata_json->>'job_id' AS job_id FROM pipeline_work_queue WHERE kind='material_memory_request' AND current")){const done=await node.memoryPipeline.run(String(row.job_id));assert.equal(done.status,'completed',JSON.stringify(done.batches.map(batch=>({phase:batch.phase,status:batch.status,error:batch.errorCode,validation:batch.validationFailures}))));}
-  assert.deepEqual(phases.toSorted(),['extract','extract','memory-extraction'],'one Coding navigation and one automatic single-pass extraction per source, with no review');
+  assert.deepEqual(phases.toSorted(),['extract','memory-extraction'],'one automatic extraction per source with no review or duplicate Coding request');
   assert.equal((await node.store.db.get('SELECT count(*) n FROM memory_input_authorizations WHERE authorized=true AND job_id IS NOT NULL'))!.n,2);
 });
 

@@ -100,7 +100,11 @@ test('source metadata-only revisions, deletion observation and immutable history
   assert.deepEqual(await mirror.history('files',base.externalId),[]);
   await mirror.update('files',{enabled:true});
   assert.equal((await mirror.history('files',base.externalId)).length,3);
-  assert.equal(await mirror.getItem('files',base.externalId),undefined);
+  const receipt=await mirror.getItem('files',base.externalId);
+  assert.equal(receipt?.deleted,true);
+  assert.equal(receipt.text,'');
+  assert.deepEqual(receipt.metadata,deletionMetadata);
+  assert.equal(receipt.modifiedAt,at(3));
   const tombstone=(await mirror.listItems({includeDeleted:true})).items[0];
   assert.equal(tombstone.deleted,true);
   assert.deepEqual(tombstone.metadata,deletionMetadata);
