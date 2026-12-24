@@ -3,7 +3,7 @@ import {formatEvidenceRef} from '@mote/shared';
 import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {FastifyInstance} from 'fastify';
 import {z} from 'zod';
-import type {AgentImportHost,AgentImportHostDependencies} from '../agent-import-host.js';
+import type {AgentImportHost} from '../agent-import-host.js';
 import type {ModelConnection,BackgroundModelAuthorization} from '../background-model-authorization.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {ServerLifecycle} from '../assembly/lifecycle.js';
@@ -19,14 +19,14 @@ import {UploadHttpProtection} from '../local-rate-limits.js';
 import type {FileProcessing} from '../file-processing.js';
 import {StoreError} from '../evidence-store.js';
 
-export interface ImportServicesDependencies extends AgentImportHostDependencies {
+export interface ImportServicesDependencies {
   readonly store:ConstructorParameters<typeof ImportStore>[0];
   readonly diagnostics:ServerDiagnostics;
   readonly lifecycle:ServerLifecycle;
   readonly archivedFiles:ArchivedFileStore;
   readonly sources:SourceStore;
   readonly executor:ExecutionEngine;
-  readonly processing:Pick<FileProcessing,'runtime'>;
+  readonly processing:{readonly runtime:Pick<FileProcessing['runtime'],'intake'>};
   readonly files:FileStore;
   readonly modelAuthorization:BackgroundModelAuthorization;
   readonly availableModelConnections:()=>ModelConnection[];
@@ -78,18 +78,19 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
     importTasks,
     launchImport,
     launchOwnerImport,
-    prepare(){
+    async prepare(){
       if(phase!=='created')throw unavailable();
       uploads=new ImportUploads(store,archivedFiles);
       imports=new ImportStore(store,archivedFiles,sources,{executor,intake:processing.runtime.intake,fileStore:files,
-        bindPhaseAuthority:(step,ownerRetry)=>{
+        bindPhaseAuthority:async(step,ownerRetry)=>{
           if(!modelAuthorization.ownerIntent(step.operationId))return;
-          if(!modelAuthorization.stepAuthority(step.id))modelAuthorization.bindCurrentStep(step);
-          else if(ownerRetry)modelAuthorization.renewOwnerRetryAuthority(step);
+          if(!await modelAuthorization.stepAuthority(step.id))await modelAuthorization.bindCurrentStep(step);
+          else if(ownerRetry)await modelAuthorization.renewOwnerRetryAuthority(step);
         },
         prepare:dependencies.prepareImport??(input=>importHost.prepare(input)),
         onImported:async()=>({}),
       });
+      await imports.ready;
       phase='prepared';
     },
     routes(app:FastifyInstance){
@@ -107,23 +108,23 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
       // this body gate. Request-ID replay is resolved before new admission.
       const inlineUploads=new UploadHttpProtection(Date.now,{perIdentity:1,total:2});inlineUploads.install(app);
       app.get('/api/import-capabilities',async()=>current.intake.list());
-      app.get('/api/imports',async()=>({items:current.list()}));
+      app.get('/api/imports',async()=>({items:await current.list()}));
       app.get('/api/import-source-packs',async()=>({items:[]}));
       app.post('/api/imports',{bodyLimit:360*1024*1024,onRequest:inlineUploads.receiveLargeJson},async(req,reply)=>{
-        try{const job=await inlineUploads.produce(req,()=>current.create(req.body,()=>inlineUploads.admit(req)));if(job.status==='queued')launchOwnerImport(job.id,()=>current.prepare(job.id));return reply.code(202).send(current.get(job.id));}
+        try{const job=await inlineUploads.produce(req,()=>current.create(req.body,()=>inlineUploads.admit(req)));if(job.status==='queued')launchOwnerImport(job.id,()=>current.prepare(job.id));return reply.code(202).send(await current.get(job.id));}
         catch(error){if(error instanceof ImportInputError)return reply.code(error.statusCode).send({error:error.code,message:error.message,requestId:req.id});throw error;}
       });
       app.post('/api/imports/:id/cancel',async req=>current.cancel(jobId(req.params)));
-      app.get('/api/imports/:id',async req=>current.get(jobId(req.params)));
+      app.get('/api/imports/:id',async req=>await current.get(jobId(req.params)));
       app.delete('/api/imports/:id',async req=>{const id=jobId(req.params);if(importTasks.has(id))throw new StoreError('Import is already processing',409);return current.delete(id);});
-      app.post('/api/imports/:id/prepare',async(req,reply)=>{const id=jobId(req.params),body=z.object({instruction:z.string().max(12000).optional()}).strict().parse(req.body??{});if(importTasks.has(id))return reply.code(202).send(current.get(id));if(body.instruction!==undefined)current.updateInstruction(id,body.instruction);current.get(id);launchOwnerImport(id,()=>current.prepare(id));return reply.code(202).send(current.get(id));});
+      app.post('/api/imports/:id/prepare',async(req,reply)=>{const id=jobId(req.params),body=z.object({instruction:z.string().max(12000).optional()}).strict().parse(req.body??{});if(importTasks.has(id))return reply.code(202).send(await current.get(id));if(body.instruction!==undefined)await current.updateInstruction(id,body.instruction);await current.get(id);launchOwnerImport(id,()=>current.prepare(id));return reply.code(202).send(await current.get(id));});
       app.post('/api/imports/:id/confirm',async(req,reply)=>{
-        const id=jobId(req.params);let job=current.get(id);
+        const id=jobId(req.params);let job=await current.get(id);
         if(job.status==='completed'||job.status==='importing')return reply.code(202).send(job);
         if(job.status!=='awaiting_confirmation')throw new StoreError('Review an import preview before confirming',409);
         // A preview can be visible before its prepare task finishes orchestration cleanup.
         // Do not acknowledge a confirmation that launchOwnerImport would silently discard.
-        const previewIdentity=current.confirmationIdentity(id);
+        const previewIdentity=await current.confirmationIdentity(id);
         const finishing=()=>reply.code(409).send({error:'import_finishing',message:'Parsing is finishing. Please confirm again shortly.',requestId:req.id});
         const preparing=importTasks.get(id);
         if(preparing){
@@ -131,23 +132,26 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
           try{const finished=await Promise.race([preparing.then(()=>true),new Promise<false>(resolve=>{timer=setTimeout(()=>resolve(false),1000);})]);if(!finished)return finishing();}
           finally{if(timer)clearTimeout(timer);}
         }
-        job=current.get(id);
-        if(current.confirmationIdentity(id)!==previewIdentity)throw new StoreError('The preview changed; review it before confirming',409);
+        job=await current.get(id);
+        if(await current.confirmationIdentity(id)!==previewIdentity)throw new StoreError('The preview changed; review it before confirming',409);
         if(job.status==='completed'||job.status==='importing')return reply.code(202).send(job);
         if(job.status!=='awaiting_confirmation')throw new StoreError('Review an import preview before confirming',409);
         if(current.hasActiveWorker(id))return finishing();
-        launchOwnerImport(id,()=>current.confirm(id));return reply.code(202).send(current.get(id));
+        launchOwnerImport(id,()=>current.confirm(id));return reply.code(202).send(await current.get(id));
       });
-      app.post('/api/imports/:id/retry',async(req,reply)=>{const id=jobId(req.params);current.get(id);if(importTasks.has(id)||current.hasActiveWorker(id))return reply.code(409).send({error:'import_stopping',message:'Import processing is still stopping. Retry shortly.',requestId:req.id});launchOwnerImport(id,()=>current.retry(id));return reply.code(202).send(current.get(id));});
+      app.post('/api/imports/:id/retry',async(req,reply)=>{const id=jobId(req.params);await current.get(id);if(importTasks.has(id)||current.hasActiveWorker(id))return reply.code(409).send({error:'import_stopping',message:'Import processing is still stopping. Retry shortly.',requestId:req.id});launchOwnerImport(id,()=>current.retry(id));return reply.code(202).send(await current.get(id));});
       app.get('/api/archived-files/:id',async req=>archivedFiles.get(jobId(req.params)));
-      app.get('/api/archived-files/:id/content',async(req,reply)=>{const id=jobId(req.params),file=archivedFiles.get(id);return reply.type('application/octet-stream').header('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(file.name).replace(/'/g,'%27')}`).header('Content-Security-Policy',"default-src 'none'; sandbox").send(archivedFiles.stream(id));});
-      app.get('/api/captures/:id/archived-files',async req=>{const record=evidenceReader.evidence([formatEvidenceRef('capture',z.string().uuid().parse((req.params as {id:string}).id))],navigationScopeSchema.parse(req.query))[0];if(!record)throw new StoreError('Capture not found',404);return {items:archivedFiles.listForCapture(record.id)};});
+      app.get('/api/archived-files/:id/content',async(req,reply)=>{const id=jobId(req.params),file=await archivedFiles.get(id);return reply.type('application/octet-stream').header('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(file.name).replace(/'/g,'%27')}`).header('Content-Security-Policy',"default-src 'none'; sandbox").send(archivedFiles.stream(id));});
+      app.get('/api/captures/:id/archived-files',async req=>{const record=(await evidenceReader.evidence([formatEvidenceRef('capture',z.string().uuid().parse((req.params as {id:string}).id))],navigationScopeSchema.parse(req.query)))[0];if(!record)throw new StoreError('Capture not found',404);return {items:await archivedFiles.listForCapture(record.id)};});
     },
-    start(){
+    async start(){
       if(phase==='active')return;
-      if(phase!=='prepared'&&phase!=='stopped')throw unavailable();
+      if(!imports||phase!=='prepared'&&phase!=='stopped')throw unavailable();
+      if(phase==='stopped')await imports.resume();
+      const queued=await store.db.all<{id:string}>(`SELECT substr(key,12) AS id FROM runtime_state
+        WHERE starts_with(key,'import_job:') AND value::jsonb->>'status'='queued'`);
       phase='active';
-      for(const row of store.db.prepare("SELECT substr(key,12) AS id FROM runtime_state WHERE key LIKE 'import_job:%' AND json_extract(value,'$.status')='queued'").all() as {id:string}[])launchImport(row.id,()=>imports!.prepare(row.id));
+      for(const row of queued)launchImport(row.id,()=>imports!.prepare(row.id));
     },
     quiesce(_reason?:StopReason){if(phase==='active')phase='quiescing';},
     async stop(_reason?:StopReason){

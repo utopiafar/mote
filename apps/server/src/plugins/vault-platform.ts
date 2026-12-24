@@ -66,14 +66,14 @@ export function createVaultPlatformAssembly(options:VaultPlatformOptions,depende
   const close=()=>closing??=(async()=>{
     phase='closing';const errors:unknown[]=[];
     try{await stopAccessors();}catch(error){errors.push(error);}
-    try{if(!borrowed)store?.close();}catch(error){errors.push(error);}
+    try{if(!borrowed)await store?.close();}catch(error){errors.push(error);}
     phase='closed';if(errors.length)throw new AggregateError(errors,'Vault assembly disposal failed');
   })();
   return Object.freeze({
     async prepare(){
       if(phase!=='created')throw new StoreError('Vault assembly is unavailable',503);
       try{
-        store=borrowed??new Store(config.dataDir,{embeddingEnabled:config.embeddingEnabled,maintenance:config.maintenance});
+        store=borrowed??await Store.open(config.dataDir,{embeddingEnabled:config.embeddingEnabled,maintenance:config.maintenance});
         archivedFiles=new ArchivedFileStore(store);
         phase='prepared';
       }catch(error){try{await close();}catch(cleanup){throw new AggregateError([error,cleanup],'Vault assembly preparation and cleanup failed',{cause:error});}throw error;}
@@ -86,7 +86,7 @@ export function createVaultPlatformAssembly(options:VaultPlatformOptions,depende
       const current=pluginCurrent(owner,consumer);return createVaultInstanceState(store!,consumer,current,limits,sourceKinds);
     },
     /** Opening retains the original control installation call point. Only the
-     * fixed control operations escape; the Vault owns the SQLite repository. */
+     * fixed control operations escape; the Vault owns the PostgreSQL repository. */
     pluginControlForAssembly(owner:HostScope,consumer:HostScope){
       const current=pluginCurrent(owner,consumer);return createVaultPluginControlStore(store!,current);
     },

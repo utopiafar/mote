@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtemp,rm} from 'node:fs/promises';
+import test from 'node:test';
+import Fastify from 'fastify';
+import {createTestScope} from './fixtures/plugin-scope.js';
+import {EvidenceStore} from '../src/evidence-store.js';
+import {MaterialStore} from '../src/materials.js';
+import {FileStore} from '../src/files.js';
+import {SourceStore} from '../src/sources.js';
+import {EvidenceReader} from '../src/evidence-reader.js';
+import {ServerDiagnostics} from '../src/diagnostics.js';
+import {createServerLifecycle} from '../src/assembly/lifecycle.js';
+import {executionSettingsSchema} from '../src/execution-settings.js';
+import {createVaultPlatformAssembly} from '../src/plugins/vault-platform.js';
+import {createAuthorizationPlatform} from '../src/plugins/authorization-platform.js';
+import {createExecutionPlatform} from '../src/plugins/execution-platform.js';
+import {createImportServices} from '../src/plugins/import-services.js';
+import {registerModelAuthorizationRoutes} from '../src/plugins/model-authorization-routes.js';
+import {ImportIntakeRegistry,installImportIntake} from '../src/import-intake.js';
+
+async function activate(t:import('node:test').TestContext){
+  const dir=await mkdtemp('/tmp/mote-pg-host-');
+  const store=await EvidenceStore.open(dir,{databaseUrl:''});
+  const close:Array<()=>unknown>=[];
+  t.after(async()=>{
+    try{for(const dispose of close.reverse())await dispose();}
+    finally{await store.close();await rm(dir,{recursive:true,force:true});}
+  });
+  const vault=createVaultPlatformAssembly({dataDir:dir},{store});
+  close.push(vault.close);
+  await vault.prepare();
+  const sources=new SourceStore(store),files=new FileStore(store,sources),materials=new MaterialStore(store);
+  close.push(()=>files.close());
+  const auth=createAuthorizationPlatform({ownerToken:randomUUID()},{vault,availableModelConnections:()=>[]});
+  close.push(auth.close);
+  await auth.prepare();
+  auth.bindRepositories({sources,files,materials});
+  await auth.start();
+  const {modelAuthorization}=auth.trusted();
+  const execution=createExecutionPlatform({vault,modelAuthorization,settings:{execution:()=>executionSettingsSchema.parse({})}});
+  close.push(execution.close);
+  await execution.prepare();
+  execution.start();
+  return {vault,store,sources,files,modelAuthorization,execution,close};
+}
+
+test('trusted host scope awaits grant and handler commits before returning a serializable execution receipt',async t=>{
+  const {execution,store,close}=await activate(t);
+  const root=createTestScope();
+  close.push(root.close);
+  const handlers=execution.handlersForAssembly(root.scope);
+  const entered=Promise.withResolvers<void>(),proceed=Promise.withResolvers<void>();
+  handlers.register({kind:'generated.host',pool:'generated.host',concurrency:()=>1,validate:()=>true,
+    execute:async(_step,_signal,grant)=>{await grant.assert();return grant.commit(async()=>1);},
+    commit:async(_step,value)=>{
+      assert.equal(value,1);
+      entered.resolve();await proceed.promise;
+      await store.db.run("INSERT INTO runtime_state(key,value) VALUES('generated-test-result','done')");
+    }});
+  const id=await execution.submission.enqueue('generated-operation','generated.host',{});
+  const work=execution.submission.drain([id]);
+  await entered.promise;
+  try{
+    assert.equal((await execution.submission.get(id))?.state,'running');
+    assert.equal(await store.db.get("SELECT 1 FROM runtime_state WHERE key='generated-test-result'"),undefined);
+  }finally{proceed.resolve();}
+  await work;
+  const receipt=structuredClone(await execution.receipt(id));
+  assert.equal(receipt.step?.state,'succeeded');
+  assert.equal((await store.db.get("SELECT value FROM runtime_state WHERE key='generated-test-result'"))?.value,'done');
+  assert.equal('db' in execution.assembly.executor,false);
+  await root.close();
+  assert.throws(()=>execution.submission.enqueue('generated-operation','generated.host',{}),{statusCode:503});
+});
+
+test('Fastify import and owner routes share real PostgreSQL vault, authorization and execution services',async t=>{
+  const {vault,store,sources,files,modelAuthorization,execution,close}=await activate(t);
+  const app=Fastify(),intake=new ImportIntakeRegistry();
+  const diagnostics=new ServerDiagnostics({directory:store.directory,enabled:false});
+  close.push(()=>diagnostics.close(),installImportIntake(intake));
+  const services=createImportServices({store,diagnostics,lifecycle:createServerLifecycle(),archivedFiles:vault.archivedFiles,
+    sources,executor:execution.trusted().executor,processing:{runtime:{intake}},files,modelAuthorization,
+    availableModelConnections:()=>[],evidenceReader:new EvidenceReader(store,sources,files)},
+    {prepare:async()=>{throw Error('unexpected parser call');},close:async()=>{}});
+  close.push(services.close,()=>app.close());
+  await services.prepare();
+  services.routes(app);
+  registerModelAuthorizationRoutes(app,modelAuthorization,()=>undefined);
+  await services.start();
+  const owner=await app.inject({method:'GET',url:'/api/model-authorization'});
+  assert.equal(owner.statusCode,200,owner.body);
+  assert.equal(owner.json().authorization.state,'on');
+  const requestId=randomUUID();
+  const job=await app.inject({method:'POST',url:'/api/imports',payload:{requestId,processing:'automatic',
+    files:[{name:'generated.txt',dataBase64:Buffer.from('Generated host input').toString('base64')}]}});
+  assert.equal(job.statusCode,202,job.body);
+  assert.equal(job.json().id,requestId);
+  await services.importTasks.get(requestId);
+  const list=await app.inject({method:'GET',url:'/api/imports'});
+  assert.equal(list.statusCode,200,list.body);
+  const [item]=list.json().items;
+  assert.equal(item.status,'completed',item.error);
+  assert.equal(item.progress.imported,1);
+  assert.equal('workspace' in item,false);
+  const content=await app.inject({method:'GET',url:'/api/archived-files/'+item.files[0].id+'/content'});
+  assert.equal(content.statusCode,200,content.body);
+  assert.equal(content.body,'Generated host input');
+  await services.quiesce('disabled');
+  assert.equal((await app.inject({method:'POST',url:'/api/imports',payload:{}})).statusCode,503);
+  await services.stop('disabled');
+  assert.equal((await app.inject({method:'GET',url:'/api/imports'})).statusCode,503);
+  await services.start();
+  assert.equal((await app.inject({method:'GET',url:'/api/imports/'+requestId})).json().status,'completed');
+  const next=await services.imports.create({processing:'automatic',files:[{name:'second.txt',dataBase64:Buffer.from('Generated reactivation').toString('base64')}]});
+  assert.equal((await services.imports.prepare(next.id)).status,'completed');
+});

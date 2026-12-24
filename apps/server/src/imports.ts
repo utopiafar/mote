@@ -75,17 +75,30 @@ export class ImportStore {
     this.intake=runtime.intake??new ImportIntakeRegistry();if(!runtime.intake)installImportIntake(this.intake);
     const directory=join(store.directory,'imports');privateDirectory(directory);this.directory=realpathSync(directory);
     this.ownsExecutor=!runtime.executor;this.executor=runtime.executor??new ExecutionEngine(store);
-    for(const phase of ['prepare','commit'] as const)this.unregister.push(this.executor.register({kind:`imports.${phase}`,pool:`imports.${phase}`,concurrency:()=>1,policy:EXECUTION_POLICIES.orchestration,maxAttempts:1,validate:async step=>{
-      const row=await store.db.get('SELECT value AS json FROM runtime_state WHERE key=$1',[importJobKey(String(step.input.jobId))]) as {json:string}|undefined;
-      return Boolean(!this.closed&&row&&step.input.phase===phase&&step.id===this.phaseId(JSON.parse(row.json) as InternalJob,phase));
-    },execute:async(step,signal,grant)=>{
-      const result=await (phase==='prepare'?await this.prepareNow(String(step.input.jobId),grant,signal):await this.confirmNow(String(step.input.jobId),grant,signal));
-      if(['failed','unsupported','needs_configuration'].includes(result.status))throw new ExecutionFailure(result.status==='needs_configuration'?'blocked':'permanent',result.status==='needs_configuration'?'model_unconfigured':result.status==='unsupported'?'unsupported_format':'import_failed');return result;
-    },commit:async (_step,result)=>{const job=await this.load((result as ImportJob).id);if(phase==='prepare'&&job.status==='awaiting_confirmation')await this.admitPhase(job,'commit','blocked','awaiting_confirmation');},project:async step=>await this.projectPhase(step),classify:()=>new ExecutionFailure('permanent','import_failed')}));
+    this.registerHandlers();
     this.ready=this.restore();
     void this.ready.catch(()=>{});
   }
   readonly ready:Promise<void>;
+  private registerHandlers(){
+    for(const phase of ['prepare','commit'] as const)this.unregister.push(this.executor.register({kind:`imports.${phase}`,pool:`imports.${phase}`,concurrency:()=>1,policy:EXECUTION_POLICIES.orchestration,maxAttempts:1,validate:async step=>{
+      const row=await this.store.db.get('SELECT value AS json FROM runtime_state WHERE key=$1',[importJobKey(String(step.input.jobId))]) as {json:string}|undefined;
+      return Boolean(!this.closed&&row&&step.input.phase===phase&&step.id===this.phaseId(JSON.parse(row.json) as InternalJob,phase));
+    },execute:async(step,signal,grant)=>{
+      const result=phase==='prepare'?await this.prepareNow(String(step.input.jobId),grant,signal):await this.confirmNow(String(step.input.jobId),grant,signal);
+      if(['failed','unsupported','needs_configuration'].includes(result.status))throw new ExecutionFailure(result.status==='needs_configuration'?'blocked':'permanent',result.status==='needs_configuration'?'model_unconfigured':result.status==='unsupported'?'unsupported_format':'import_failed');return result;
+    },commit:async (_step,result)=>{const job=await this.load((result as ImportJob).id);if(phase==='prepare'&&job.status==='awaiting_confirmation')await this.admitPhase(job,'commit','blocked','awaiting_confirmation');},project:async step=>await this.projectPhase(step),classify:()=>new ExecutionFailure('permanent','import_failed')}));
+  }
+  async resume(){
+    if(!this.closing)return;
+    await this.closing;
+    if(this.ownsExecutor)this.executor=new ExecutionEngine(this.store);
+    if(this.executor.closed)throw new StoreError('Import execution unavailable',503);
+    this.lifetime=new AbortController();
+    this.closing=undefined;
+    this.closed=false;
+    this.registerHandlers();
+  }
   private async restore(){
     const {store,files}=this;
     // Paths are derived from this vault, never from a backed-up absolute workspace.
@@ -624,7 +637,7 @@ export class ImportStore {
     await this.ready;
     const ids=(await this.store.db.all("SELECT e.id FROM jobs e JOIN runtime_state j ON j.key='import_job:'||(e.input->>'jobId') WHERE e.kind IN ('imports.prepare','imports.commit') AND e.state IN ('waiting','running','blocked')")).map(row=>String(row.id));
     for(const id of ids){const step=(await this.executor.get(id))!,job=await this.load(String(step.input.jobId));if(this.executor.closed&&step.state==='waiting'&&job.resourceWait){const waiters=this.phaseWaiters.get(id);this.phaseWaiters.delete(id);for(const resolve of waiters??[])resolve();continue;}if(this.executor.closed){if(['waiting','running'].includes(step.state))await this.executor.fail(id,'interrupted');}else await this.executor.cancel(id);}
-    try{await Promise.all(this.unregister.map(async unregister=>await unregister()));await this.executor.drain(ids);await Promise.allSettled([...this.creationJobs]);}finally{if(this.ownsExecutor)await this.executor.close();}
+    try{await Promise.all(this.unregister.splice(0).map(unregister=>unregister()));await this.executor.drain(ids);await Promise.allSettled([...this.creationJobs]);}finally{if(this.ownsExecutor)await this.executor.close();}
   }
   async delete(id:string){
     await this.ready;
