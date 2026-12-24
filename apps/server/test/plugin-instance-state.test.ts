@@ -1,5 +1,5 @@
 import {openTestStore} from './helpers/pg-test-harness.js';
-import {testInstanceState as createInstanceState} from './fixtures/plugin-storage.js';
+import {rejectCheckpoint,testInstanceState as createInstanceState} from './fixtures/plugin-storage.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -38,6 +38,19 @@ async function install(host: PluginHost, instanceId: string, activationId = rand
   });
   return {handle, state};
 }
+
+test('a failed scan checkpoint leaves its exact cursor and revision available for replay', async t => {
+  const {host, store} = await fixture(t);
+  const {state} = await install(host, 'generated-scan');
+  const key = 'generated.scan.0';
+  await state.compareAndSet(key, null, {processed: 0});
+  const restore = await rejectCheckpoint(store, key, 100);
+  const prior = await state.compareAndSet(key, 1, {processed: 99, cursor: 'generated-99'});
+  await assert.rejects(state.compareAndSet(key, 2, {processed: 100}), /generated checkpoint failure/);
+  assert.deepEqual(await state.get(key), prior);
+  await restore();
+  assert.equal((await state.compareAndSet(key, 2, {processed: 100})).revision, 3);
+});
 
 test('state is instance-scoped, activation is not persistent, and disable retains state', async t => {
   const {host, store} = await fixture(t);

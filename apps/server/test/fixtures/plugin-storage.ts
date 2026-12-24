@@ -1,3 +1,4 @@
+import {escapeLiteral} from 'pg';
 import type {StateLimits,StateStore} from '@mote/shared/plugin-contracts';
 import type {TestContext} from 'node:test';
 import type {HostScope} from '../../src/runtime-scope.js';
@@ -13,6 +14,19 @@ import type {ConnectorManifest} from '../../src/connectors/registry.js';
  * obtains these capabilities from the live Vault assembly instead. */
 export function testInstanceState(store:Store,scope:HostScope,limits?:StateLimits,sourceKinds:readonly string[]=[]){
   return createVaultInstanceState(store,scope,()=>store.assertOpen(),limits,sourceKinds);
+}
+
+// Checkpoint payloads are stored as serialized text inside the JSONB
+// envelope so their original byte count and digest survive a round trip.
+export async function rejectCheckpoint(store:Store,key:string,processed:number){
+  await store.db.exec(`
+    CREATE FUNCTION reject_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'generated checkpoint failure'; END $$;
+    CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON plugin_control_state FOR EACH ROW
+      WHEN (NEW.kind='plugin_instance_state' AND NEW.content_text=${escapeLiteral(key)}
+        AND ((NEW.metadata_json->>'json')::jsonb->>'processed')::int=${processed})
+      EXECUTE FUNCTION reject_checkpoint()`);
+  return ()=>store.db.exec('DROP TRIGGER reject_checkpoint ON plugin_control_state; DROP FUNCTION reject_checkpoint()');
 }
 
 /** Install before activation binds the private state methods to its facade. */
