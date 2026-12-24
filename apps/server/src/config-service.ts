@@ -17,7 +17,7 @@ export interface PreparedConfigChange {
   rollback?(): void | Promise<void>;
   dispose?(): void | Promise<void>;
   /** Non-throwing finalization after all domains have applied, such as retiring old runtimes. */
-  complete?(): void;
+  complete?(): void | Promise<void>;
   /** Resource swaps that must share the publication point, such as models, apply last. */
   applyOrder?: number;
 }
@@ -182,7 +182,7 @@ export class ConfigService {
       let candidate: PreparedConfigChange | undefined, applied = false;
       try {
         candidate = await entry.prepare?.(clone(value), clone(value));
-        if (candidate) { applied = true; await candidate.apply(); this.publishCandidate(candidate,id); candidate.complete?.(); }
+        if (candidate) { applied = true; await candidate.apply(); this.publishCandidate(candidate,id); await candidate.complete?.(); }
       } catch {
         let uncertain = false;
         if (applied) {
@@ -338,7 +338,7 @@ export class ConfigService {
         }
         for (const candidate of prepared) this.publishCandidate(candidate,'configuration');
         this.raw = parsed.raw; this.effective = parsed.values; this.effectiveInputs=parsed.inputs; this.diskText = disk?.text ?? stringify(parsed.raw,{aliasDuplicateObjects:false,lineWidth:0}); this.lastError = null;
-        for (const candidate of prepared) candidate.complete?.();
+        for (const candidate of prepared) await candidate.complete?.();
         return this.view();
       } catch (error) {
         for (const candidate of prepared.reverse()) { await cleanup(() => candidate.rollback?.()); await cleanup(() => candidate.dispose?.()); }
@@ -457,7 +457,7 @@ export class ConfigService {
       }
       this.raw = next; this.effective = nextEffective; this.effectiveInputs=nextInputs; this.failedDomains.clear(); this.lastError = null;
       committed = true;
-      for (const item of candidates) item.candidate.complete?.();
+      for (const item of candidates) await item.candidate.complete?.();
       this.notify();
       if (uncertain) { this.lastError = { code: 'config_commit_uncertain' }; throw new ConfigServiceError('config_commit_uncertain'); }
       return this.view();

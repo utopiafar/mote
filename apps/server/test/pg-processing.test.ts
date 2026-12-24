@@ -54,3 +54,84 @@ test('capture image input adapters recheck the original when deferred bytes are 
   await assert.rejects(bytes());
   assert.equal(await adapter.resolve(row),undefined);
 });
+
+import {ProcessingRuntime} from '../src/processing-runtime.js';
+import {MaterialStore} from '../src/materials.js';
+import {createTestScope} from './fixtures/plugin-scope.js';
+import {captureSchema} from '@mote/shared';
+
+async function workflow(t:import('node:test').TestContext){
+  const {store}=await setup(t);
+  const root=createTestScope();
+  const runtime=new ProcessingRuntime(store,[],{},Date.now,undefined,new MaterialStore(store),root.scope);
+  t.after(async()=>{await runtime.close();await root.close();});
+  await runtime.ready;
+  const id=randomUUID();
+  await store.ingest(captureSchema.parse({id,capturedAt:'2026-09-24T01:03:00Z',platform:'import',source:'note',deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Generated input'}));
+  return {id,store,runtime};
+}
+
+test('Cordis processors receive hydrated evidence and parent outputs and publish once per DAG',async t=>{
+  const {id,store,runtime}=await workflow(t);
+  const calls:string[]=[];
+  runtime.context.moteContextProcessors.register({id:'fixture.extract',lane:'extract',version:'1',process:async ({observations})=>{
+    calls.push(observations[0].ocrText);
+    return [{text:'Generated parent',kind:'generated',metadata:{}}];
+  }});
+  runtime.registry.register({id:'fixture.aggregate',lane:'aggregate',version:'1',process:async ({artifacts})=>{
+    calls.push(artifacts[0].outputs[0].text);
+    return [{text:'Generated child',kind:'generated',metadata:{}}];
+  }});
+  const steps=[{name:'parent',processor:'fixture.extract',inputs:[id]},{name:'child',processor:'fixture.aggregate',dependsOn:['parent']}];
+  const ids=await runtime.enqueue(steps);
+  await runtime.tick();
+  assert.deepEqual(await runtime.enqueue(steps),ids);
+  await runtime.tick();
+  assert.deepEqual(calls,['Generated input','Generated parent']);
+  const page=await runtime.view({limit:1});
+  assert.equal(page.jobs[0].id,ids.child);
+  assert.equal(page.jobs[0].state,'succeeded');
+  const output=page.jobs[0].outputs![0];
+  assert.equal((await store.archive.get(output))?.text,'Generated child');
+  assert.equal((await runtime.view({cursor:page.nextCursor!})).jobs[0].id,ids.parent);
+  await store.forget(id);
+  assert.equal(await store.archive.get(output),undefined);
+});
+
+test('processor uninstalled during execution cannot publish a late artifact',async t=>{
+  const {id,store,runtime}=await workflow(t);
+  const revoke=runtime.registry.register({id:'fixture.revoked',lane:'extract',version:'1',process:async ()=>{
+    revoke();
+    return [{text:'must not commit',kind:'generated',metadata:{}}];
+  }});
+  await runtime.enqueue([{name:'job',processor:'fixture.revoked',inputs:[id]}]);
+  await runtime.tick();
+  const {jobs}=await runtime.view();
+  assert.equal(jobs[0].state,'blocked');
+  assert.equal(jobs[0].reason,'processor_instance_unavailable');
+  assert.deepEqual(jobs[0].outputs,[]);
+  assert.deepEqual(await store.db.all("SELECT id FROM item_outputs WHERE kind='ctx_artifact'"),[]);
+});
+
+test('concurrent DAG replay and workflow reactivation retain one durable result',async t=>{
+  const {id,runtime}=await workflow(t);
+  let count=0;
+  runtime.registry.register({id:'fixture.policy',lane:'extract',version:'1',process:async ()=>{
+    ++count;
+    return [{text:'generated',kind:'generated',metadata:{}}];
+  }});
+  await runtime.configure({extract:{enabled:false}});
+  const admit=()=>runtime.enqueue([{name:'job',processor:'fixture.policy',inputs:[id]}]);
+  const [a,b]=await Promise.all([admit(),admit()]);
+  assert.deepEqual(a,b);
+  await runtime.tick();
+  assert.equal((await runtime.view()).jobs[0].reason,'processing_disabled');
+  assert.equal(count,0);
+  await runtime.configure({extract:{enabled:true}});
+  await runtime.tick();
+  await Promise.all([admit(),admit()]);
+  const {jobs}=await runtime.view();
+  assert.equal(count,1);
+  assert.equal(jobs.length,1);
+  assert.equal(jobs[0].outputs?.length,1);
+});
