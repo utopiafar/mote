@@ -11,7 +11,7 @@ import {requestLocale} from './i18n.js';
 
 /** Owner feed and feedback project the same persisted card. Producers use the
  * domain service directly; this transport does not accept model publications. */
-export function registerAssistantCardRoutes(app:FastifyInstance,cards:AssistantCards,options:{credential:(request:FastifyRequest)=>unknown;assertRequestActive:(request:FastifyRequest)=>void;notifications:AssistantNotifications;followup?:{policy:()=>Promise<import('./assistant-followup-status.js').FollowupPolicy>;status:()=>Promise<FeedFollowupStatus>|FeedFollowupStatus;retryBlocked:(assertActive:()=>void)=>Promise<FeedFollowupRetryResult>}}){
+export function registerAssistantCardRoutes(app:FastifyInstance,cards:AssistantCards,options:{credential:(request:FastifyRequest)=>unknown;assertRequestActive:(request:FastifyRequest)=>void;notifications:AssistantNotifications;followup?:{status:()=>Promise<FeedFollowupStatus>|FeedFollowupStatus;retryBlocked:(assertActive:()=>void)=>Promise<FeedFollowupRetryResult>}}){
  const owner=(request:FastifyRequest)=>{options.assertRequestActive(request);if(options.credential(request))throw new StoreError('Owner access required',403);};
  const id=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
  const scope=(raw:string):QueryScope=>{

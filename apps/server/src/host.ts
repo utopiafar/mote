@@ -979,7 +979,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   late.assistantOnboarding=assistantOnboarding;
   resources.beforeClose(()=>assistantOnboarding.close());
   app.addHook('onReady',async()=>{runOrDeferBackgroundTick(()=>{void assistantOnboarding.tick().catch(()=>{});});});
-  workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{policy:()=>assistantFollowup.followupPolicy(),status:()=>assistantFollowup.feedStatus(),retryBlocked:active=>assistantFollowup.retryBlocked(assistantChanges,active)},credential,assertRequestActive});
+  workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{status:()=>assistantFollowup.feedStatus(),retryBlocked:active=>assistantFollowup.retryBlocked(assistantChanges,active)},credential,assertRequestActive});
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
     assistantGoals:goalsAndIdeas.goals,assistantIdeas:goalsAndIdeas.ideas,ownerIdentity,ambientContext,contextRecall,runAssistantLifecycleSweep,

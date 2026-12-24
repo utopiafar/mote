@@ -19,7 +19,7 @@ import {BackgroundModelAuthorization} from '../src/background-model-authorizatio
 import {BatchProcessing} from '../src/batch-processing.js';
 import {AssistantCommitments} from '../src/assistant-commitments.js';
 import {AssistantFollowup} from '../src/assistant-followup.js';
-import {readFollowupStatus} from '../src/assistant-followup-status.js';
+import {AssistantFollowupStorage} from '../src/assistant-followup-storage.js';
 function fixture(store:EvidenceStore){
   const materials=new MaterialStore(store),sources=new SourceStore(store);
   const reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);
@@ -48,8 +48,9 @@ test('follow-up status pages past filtered changes and counts eligible blocked t
     SELECT 'w'||i,'t'||i,'assistant_change_work',CASE WHEN i=259 THEN 'excluded' ELSE 'test' END,'',jsonb_build_object('material_id',i::text)
     FROM generate_series(1,260) i`);
   const policy={autoOn:true,excludedSourceIds:['excluded'],maxAgeMs:7*86_400_000};
-  assert.deepEqual(await readFollowupStatus(db,policy),{pendingCount:257,blockedCount:1,canRetry:true});
-  assert.deepEqual(await readFollowupStatus(db,{...policy,autoOn:false}),{pendingCount:1,blockedCount:1,canRetry:false});
+  const storage=new AssistantFollowupStorage({db});
+  assert.deepEqual(await storage.status(policy),{pendingCount:257,blockedCount:1,canRetry:true});
+  assert.deepEqual(await storage.status({...policy,autoOn:false}),{pendingCount:1,blockedCount:1,canRetry:false});
 });
 test('activation atomically compacts only settled automatic reviews and clears batch payloads',async t=>{
   const store=await setup(t),db=store.db;
@@ -174,4 +175,24 @@ test('onboarding selects once, rolls back receipts and hides a withdrawn source 
     assert.equal((await run.get(a.id)).items.length,0);
     assert.equal((await store.db.get("SELECT metadata_json->>'error_code' withdrawn FROM assistant_control_state WHERE kind='assistant_onboarding_item'"))?.withdrawn,'onboarding_source_unavailable');
   }finally{await run.close();await service.close();await pipeline.close();await queue.close();auth.close();}
+});
+
+test('follow-up history reads correction identities in one pass without returning private bodies',async t=>{
+  const store=await setup(t),storage=new AssistantFollowupStorage(store);
+  const ids=[randomUUID(),randomUUID(),randomUUID()],noteId=randomUUID();
+  for(const [i,id] of ids.entries()){
+    const row={id,status:'published',fingerprint:String(i).repeat(64),statement:'generated private note',
+      supersededBy:ids[i+1],correction:i?{memoryId:ids[i-1],fingerprint:String(i-1).repeat(64),noteId}:undefined};
+    await store.db.run('INSERT INTO memories(id,json) VALUES($1,$2)',[id,JSON.stringify(row)]);
+  }
+  const links=await storage.correctionLinks([ids[0],ids[0]]);
+  assert.equal(links.size,3);
+  assert.equal(links.get(ids[0])?.supersededBy,ids[1]);
+  assert.equal(links.get(ids[1])?.supersededBy,ids[2]);
+  assert.deepEqual(links.get(ids[2])?.correction,{memoryId:ids[1],fingerprint:'1'.repeat(64),noteId});
+  for(const link of links.values())assert.equal('statement' in link,false);
+  await store.db.run("UPDATE memories SET json=jsonb_set(json,'{supersededBy}',to_jsonb($1::text)) WHERE id=$2",[ids[0],ids[2]]);
+  const cycle=await storage.correctionLinks([ids[0]]);
+  assert.equal(cycle.size,3);
+  assert.equal(cycle.get(ids[2])?.supersededBy,ids[0]);
 });

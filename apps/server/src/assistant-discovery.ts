@@ -37,28 +37,3 @@ export async function readyCandidates(db:PgDatabase,{options,offset,quietBefore,
    ORDER BY ${readyOrder} LIMIT 64 OFFSET $${filterParams.length+1}`,[...filterParams,offset]);
   return rows.map(r=>({...parseWork(r.metadata_json),blocked:Number(r.blocked),content_at:(r.content_at as Date|null)?.toISOString()??'',ingested_at:(r.ingested_at as Date|null)?.toISOString()??'',source_kind:r.source_kind==null?null:String(r.source_kind),title_hint:r.title_hint==null?null:String(r.title_hint),modified_at:r.modified_at==null?null:String(r.modified_at),device_time_zone:r.device_time_zone==null?null:String(r.device_time_zone)})) as ReadyRow[];
 }
-
-export async function pendingFollowups(db:PgDatabase,after:[string,string]){
-  return await db.all(`SELECT f.id,b.id batch_id,COUNT(DISTINCT w.item_id) work_count
-   FROM pipeline_work_queue w JOIN task_records c ON c.id=w.item_id
-   JOIN task_records b ON b.id=w.revision AND w.revision!='' JOIN task_records f ON f.operation_id=b.operation_id
-   WHERE w.kind='assistant_change_work' AND c.state IN ('running','blocked') AND f.kind='assistant.followup'
-    AND (f.id,b.id)>($1,$2)
-   GROUP BY f.id,b.id ORDER BY f.id,b.id LIMIT 64`,after) as {id:string;batch_id:string;work_count:number}[];
-}
-
-export type RetryQuery={claimed:boolean;after:string};
-export async function retryCandidates(db:PgDatabase,{claimed,after}:RetryQuery){
- const sql=claimed?`SELECT b.id,f.id AS followup FROM pipeline_work_queue w
-   JOIN task_records c ON c.id=w.item_id
-   JOIN task_records b ON b.id=w.revision AND w.revision!=''
-   JOIN task_records f ON f.operation_id=b.operation_id
-   WHERE w.kind='assistant_change_work' AND w.current AND f.kind='assistant.followup'
-    AND (c.state='blocked' OR f.state='blocked') AND b.id>$1
-   GROUP BY b.id,f.id ORDER BY b.id LIMIT 64`:
-   `SELECT t.id,NULL AS followup FROM task_records t JOIN pipeline_work_queue w ON w.item_id=t.id
-     WHERE t.kind='assistant.change' AND t.state IN ('waiting','running','blocked') AND t.state='blocked'
-       AND t.id>$1 AND w.kind='assistant_change_work' AND w.revision='' AND w.current
-     ORDER BY t.id LIMIT 64`;
- return await db.all(sql,[after]) as {id:string;followup:string|null}[];
-}

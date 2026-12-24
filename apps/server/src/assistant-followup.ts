@@ -1,4 +1,4 @@
-import {asyncMap,asyncFilter,asyncFlatMap,asyncSome,asyncEvery} from './async-collections.js';
+import {asyncMap,asyncFilter,asyncSome,asyncEvery} from './async-collections.js';
 import {createHash} from 'node:crypto';
 import {yieldTurn} from './event-loop-yield.js';
 import {z} from 'zod';
@@ -33,10 +33,7 @@ import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records
 import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
 import type {EventFields,ServerDiagnostics} from './diagnostics.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
-import {lockEvidence} from './pg-evidence.js';
-import {pendingFollowups,retryCandidates} from './assistant-discovery.js';
-import {readFollowupStatus,retryableChanges,type FollowupPolicy} from './assistant-followup-status.js';
-import {ASSISTANT_REVISION} from './projection-revisions.js';
+import {AssistantFollowupStorage,type FollowupPolicy} from './assistant-followup-storage.js';
 
 // The transport ceiling is not a packing target. Leave room for small context
 // changes while the complete provider request keeps its own budget gate.
@@ -281,6 +278,7 @@ Cite activityOriginals or workEvidence ({evidenceIndex|workEvidenceIndex,quote?}
  * original receipt is created here; tasks retain the private snapshot. */
 export class AssistantFollowup {
  private readonly tasks:TaskRecords;
+ private readonly persistence:AssistantFollowupStorage;
  private readonly understanding:AssistantUnderstandingReader;
  private readonly files:FileObservationReader;
  private readonly deferredBackoff=new Map<string,{attempts:number;nextAt:number;stamp:string}>();
@@ -302,8 +300,10 @@ export class AssistantFollowup {
    ownerIdentity?:OwnerIdentityService;
    ambientContext?:AmbientContextResolver;
   }){
+  this.persistence=new AssistantFollowupStorage(store);
   this.tasks=new TaskRecords(store);this.understanding=new AssistantUnderstandingReader(store,materials,reader);this.files=new FileObservationReader(reader);
  }
+ initialize(){return this.persistence.initialize();}
  private settings():AssistantSettings{
   return this.runtimeOptions?.getSettings?.()??DEFAULT_ASSISTANT_SETTINGS;
  }
@@ -319,53 +319,16 @@ export class AssistantFollowup {
    timeZone:input.timeZone??await this.resolveTimeZone(),
   },this.backfillMaxAgeMs());
  }
- private static readonly SETTLED_PRUNE_KEY='assistant-followup-prune-v1';
  private isSettledSnapshot(value:unknown):value is {settled:true;input:Input;admission:Snapshot['admission'];batchId:string}{
   return Boolean(value&&typeof value==='object'&&(value as {settled?:unknown}).settled===true);
- }
- /** Slim persisted payloads and redundant task_evidence on settled automatic
-  * assistant-followup operations (keeping head rows + tiny summary result).
-  * Never touches user-initiated assistant.task, manual followups, or active/blocked work. */
- private async pruneSettledAutomaticFollowup(operationId:string){
-  if(!operationId.startsWith('assistant-followup:'))return;
-  await this.store.db.transaction(async tx=>{
-   const head=await tx.get<{id:string;state:string;input_json:Record<string,unknown>|null}>(
-    "SELECT id,state,input_json FROM task_records WHERE operation_id=$1 AND kind='assistant.followup' FOR UPDATE",[operationId]);
-   if(!head||!['succeeded','cancelled','stale'].includes(head.state))return;
-   const parsed=head.input_json;
-   if(parsed&&(parsed.admission as {kind?:unknown}|undefined)?.kind!=='automatic')return;
-   await tx.run("UPDATE task_records SET input_json=NULL,result_json=NULL WHERE operation_id=$1 AND kind IN ('batch','batch.item') AND (input_json IS NOT NULL OR result_json IS NOT NULL)",[operationId]);
-   if(head.state==='succeeded'&&parsed&&!parsed.settled&&parsed.input&&parsed.admission&&typeof parsed.batchId==='string'){
-    const compact=JSON.stringify({settled:true,input:parsed.input,admission:parsed.admission,batchId:parsed.batchId});
-    await tx.run('UPDATE task_records SET input_json=$1 WHERE id=$2',[compact,head.id]);
-   }else if(head.state!=='succeeded'){
-    await tx.run('UPDATE task_records SET input_json=NULL,result_json=NULL WHERE id=$1 AND (input_json IS NOT NULL OR result_json IS NOT NULL)',[head.id]);
-   }
-   await tx.run("DELETE FROM evidence_links WHERE owner_type='task' AND owner_id IN (SELECT id FROM task_records WHERE operation_id=$1 AND kind IN ('assistant.followup','batch','batch.item'))",[operationId]);
-  });
- }
- async initialize(){
-  await this.store.db.transaction(async tx=>{
-   await lockEvidence(tx,['assistant:followup:initialize']);
-   if(await tx.get('SELECT 1 FROM runtime_state WHERE key=$1',[AssistantFollowup.SETTLED_PRUNE_KEY]))return;
-   const ops=await tx.all<{operation_id:string}>("SELECT DISTINCT operation_id FROM task_records WHERE operation_id LIKE 'assistant-followup:%' AND kind='assistant.followup' AND state IN ('succeeded','cancelled','stale') ORDER BY operation_id");
-   for(const {operation_id} of ops)await this.pruneSettledAutomaticFollowup(operation_id);
-   await tx.run("INSERT INTO runtime_state(key,value) VALUES($1,'1')",[AssistantFollowup.SETTLED_PRUNE_KEY]);
-  });
  }
  private resolveTimeZone(explicit?:string,scopeZone?:string){
   return explicit??scopeZone??this.defaultTimeZone?.();
  }
- private async transaction<T>(run:()=>Promise<T>){
-  return await this.store.db.transaction(async tx=>{
-   await lockEvidence(tx,['assistant:followup']);
-   return await run();
-  });
- }
  private async prior(input:Input,admission:Snapshot['admission']){
-  const prior=await this.store.db.get('SELECT id FROM task_records WHERE request_id=$1',['assistant-followup:'+input.requestId]);
+  const prior=await this.persistence.existing(input.requestId);
   if(!prior)return;
-  const task=await this.tasks.get(String(prior.id));
+  const task=await this.tasks.get(prior);
   const saved=await this.readSnapshot(task);
   if(task.kind!=='assistant.followup'||canonicalRecipeJson(saved.input)!==canonicalRecipeJson(input)||canonicalRecipeJson(saved.admission)!==canonicalRecipeJson(admission))throw new StoreError('Assistant request ID was reused with different input',409);
   return task;
@@ -381,7 +344,7 @@ export class AssistantFollowup {
   const input=inputSchema.parse(raw),scope=input.scope;
   if(empty(scope))throw new StoreError('Assistant analysis has an empty evidence scope',409);
   if(new Set(input.materialRefs).size!==input.materialRefs.length)throw new StoreError('Material references must be distinct');
-  const accept=async (task:TaskRecord)=>await this.transaction(async()=>{await assertActive();await accepted(task);return task;});
+  const accept=async (task:TaskRecord)=>await this.persistence.commit(async()=>{await assertActive();await accepted(task);return task;});
   const prior=await this.prior(input,selectedAdmission);if(prior)return await accept(prior);
   const asOf=this.now(),views:Awaited<ReturnType<AssistantUnderstandingReader['read']>>[]=[];
   for(const ref of input.materialRefs){await assertActive();views.push(await this.understanding.read({ref,scope,limit:10}));await yieldTurn();await assertActive();}
@@ -624,7 +587,7 @@ export class AssistantFollowup {
   // The query context and task lineage already retain the relevant evidence.
   // Publication fences semantic card state (version, state, matter link, task link,
   // staleness, non-read feedback) so marking a card read does not abort in-flight work.
-  const acceptedTasks=await this.cardAcceptedTaskIds(cards.map(card=>card.id));
+  const acceptedTasks=await this.persistence.cardAcceptedTaskIds(cards.map(card=>card.id));
   const cardPins:CardPin[]=cards.map(({id,revision,state,kind,version,matterId,evidenceStale,feedback})=>({
    id,revision,state,kind,version,matterId,evidenceStale:Boolean(evidenceStale),
    acceptedTaskId:acceptedTasks.get(id)??null,feedbackDigest:sha256(canonicalRecipeJson(feedback)),
@@ -632,7 +595,7 @@ export class AssistantFollowup {
   }));
   await this.assertSnapshot({input,questionPins,batchId:'',cards:cardPins,commitments,matterRevisions:matters.map(matter=>({id:matter.id,revision:matter.revision})),memoryRevisions,materialRefs:input.materialRefs,materialProducts,evidenceIds,dependencies,suppressionIds,pins,originals,observations,historicalIds,admission:selectedAdmission});
   await yieldTurn();await assertActive();
-  return await this.transaction(async()=>{
+  return await this.persistence.commit(async()=>{
    await assertActive();
    const existing=await this.prior(input,selectedAdmission);if(existing)return await accept(existing);
    const operationId='assistant-followup:'+sha256(canonicalRecipeJson([input.operationId,input.requestId]));
@@ -660,30 +623,20 @@ export class AssistantFollowup {
  /** Historical text is context, never a current retrieval grant. A retained
   * predecessor needs a selected file successor or a current owner correction. */
  private async historicalDependencies(ids:readonly string[],observations:readonly FileObservation[],scope:QueryScope):Promise<string[]|undefined>{
-  const predecessors=new Set(await asyncFlatMap(observations,async value=>{
-   if(!value.previous||!('captureId' in value.previous))return [];
-   // Logical identity comes from the upload registry's predecessor chain,
-   // never hashes, titles or semantic similarity. Earlier card revisions can
-   // still depend on more than the immediately preceding file version.
-   return (await this.store.db.all(`WITH RECURSIVE versions(capture_id,previous) AS (
-    SELECT item_id,metadata_json#>>'{manifest,previousRevision}' FROM file_control_state WHERE id='fv:'||$1 AND kind='file_version'
-    UNION SELECT v.item_id,v.metadata_json#>>'{manifest,previousRevision}' FROM file_control_state v
-     JOIN connector_sync_state s ON s.kind='source_version' AND s.content_text=v.item_id JOIN versions p ON s.metadata_json->>'revision'=p.previous
-     WHERE v.kind='file_version' AND s.item_id=$2 AND s.revision=$3) SELECT capture_id FROM versions WHERE capture_id!=$4`,[value.current.captureId,value.sourceId,value.externalId,value.current.captureId])).map(row=>String(row.capture_id));
-  })),historical:string[]=[],checkedRoots=new Set<string>();
+  const predecessors=await this.persistence.predecessors(observations),historical:string[]=[],checkedRoots=new Set<string>();
   // A saved owner answer can supersede a Material's attribution without
   // replacing its original. Only the current scoped Material and that exact
   // validated answer authorize reading its earlier assistant interpretation.
-  const anchors=await this.store.db.all("SELECT e.content_text AS id,e.item_id AS material_id FROM unnest($1::text[]) wanted(value) JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence' WHERE NOT e.current",[[...new Set(ids)]]);
+  const anchors=await this.persistence.retiredAnchors(ids);
   const declared=new Set<string>();
-  for(const materialId of unique(anchors.map(row=>String(row.material_id)))){
+  for(const materialId of unique(anchors.map(row=>row.materialId))){
    const material=await this.materials.get(materialId);if(!material)continue;
    let view:Awaited<ReturnType<AssistantUnderstandingReader['read']>>;
    try{view=await this.understanding.read({ref:material.ref,scope,limit:1});}catch(error){if(error instanceof StoreError&&error.statusCode===404)continue;throw error;}
    const answered=(await this.questions?.page({materialId,state:'answered'}))?.items??[];
    if(answered.some(question=>question.materialRef===material.ref&&question.continuationId)){declared.add(materialId);}
   }
-  const declaredAnchors=new Set(anchors.filter(row=>declared.has(String(row.material_id))).map(row=>String(row.id)));
+  const declaredAnchors=new Set(anchors.filter(row=>declared.has(row.materialId)).map(row=>row.id));
   // Retain the old interpretation's original lineage with its retired anchor.
   // The same originals remain current query grants and exact proof targets in
   // the new batch; the historical anchor itself is never a retrieval grant.
@@ -706,11 +659,11 @@ export class AssistantFollowup {
   const fileRoots=new Set((await this.store.historicalEvidence(candidates,true)).filter(record=>record.source==='file').map(record=>record.id));
   // Superseded chunks are absent from the current body reader. Resolve only
   // their parent IDs, then verify the full manifest chain and policy below.
-  const chunkParents=new Map((await this.store.db.all<{id:string;item_id:string}>(
-   'SELECT id,item_id FROM item_chunks WHERE id=ANY($1::text[])',[candidates])).map(row=>[row.id,row.item_id]));
-  const memories=await this.store.db.all('SELECT json::text FROM memories WHERE id =ANY($1::text[])',[ids]);
-  for(const memory of memories){
-   let value=JSON.parse(String(memory.json));if(value.status!=='published')return;
+  const {chunkParents,singleMembers}=await this.persistence.historicalRoots(candidates);
+  const links=await this.persistence.correctionLinks(ids);
+  for(const id of new Set(ids)){
+   const memory=links.get(id);if(!memory)continue;
+   let value=memory;if(value.status!=='published')return;
    if(!value.supersededBy)continue;
    const predecessor=value.id,visited=new Set<string>();
    // Follow explicit owner corrections only. A model's supersedes relation is
@@ -718,21 +671,16 @@ export class AssistantFollowup {
    // must have supplied the successor and its original correction note.
    while(value.supersededBy){
     if(visited.has(value.id))return;visited.add(value.id);
-    const row=await this.store.db.get('SELECT json::text FROM memories WHERE id=$1',[value.supersededBy]);if(!row)return;
-    const next=JSON.parse(String(row.json));
+    const next=links.get(value.supersededBy);if(!next)return;
     if(next.status!=='published'||next.correction?.memoryId!==value.id||next.correction.fingerprint!==value.fingerprint)return;
     value=next;
    }
-   if(!ids.includes(value.id)||!ids.includes(value.correction.noteId)||!await this.reader.contextDependenciesAllowed([value.id,value.correction.noteId]))return;
+   if(!value.correction||!ids.includes(value.id)||!ids.includes(value.correction.noteId)||!await this.reader.contextDependenciesAllowed([value.id,value.correction.noteId]))return;
    historical.push(...await taskEvidenceIds(this.store,deps([predecessor])));
   }
   for(const id of candidates){
    if(declaredAnchors.has(id)||!records.has(id)&&!chunkParents.has(id))continue;
-   let root=fileRoots.has(id)?id:chunkParents.get(id);
-   if(!root){const members=await this.store.db.all(`SELECT m.target_id AS ref FROM material_state e JOIN evidence_links m
-     ON m.owner_type='material_rev' AND m.owner_id=e.item_id||'@'||e.revision WHERE e.id='me:'||$1 AND e.kind='material_evidence' AND m.target_type='capture'`,[id]);
-    if(members.length===1)root=String(members[0].ref).replace(/^capture:/,'');
-   }
+   const root=fileRoots.has(id)?id:chunkParents.get(id)??singleMembers.get(id);
    if(!root||!predecessors.has(root))return;
    if(!checkedRoots.has(root)){if(!await this.reader.fileHistoricalObservationAllowed(root,scope))return;checkedRoots.add(root);}
    historical.push(id);
@@ -786,10 +734,9 @@ export class AssistantFollowup {
   return saved;
  }
  async assertBatchDependencies(taskId:string,ids:readonly string[]){
-  const row=await this.store.db.get(`SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id
-   WHERE b.id=$1 AND f.kind='assistant.followup'`,[taskId]);
-  if(!row)return false;
-  const task=await this.tasks.get(String(row.id)),snapshot=await this.snapshot(task);
+  const reviewId=await this.persistence.reviewFor(taskId);
+  if(!reviewId)return false;
+  const task=await this.tasks.get(reviewId),snapshot=await this.snapshot(task);
   const dependencies=new Set(snapshot.dependencies);
   if(ids.some(id=>!dependencies.has(id)))throw new StoreError('Assistant batch context changed',409);
   return true;
@@ -798,9 +745,8 @@ export class AssistantFollowup {
   * initial original spans. No saved input is rewritten. */
  async prepareQuery(input:QueryInput):Promise<QueryInput>{
   const batchId=input.traceContext?.jobId;if(!batchId)return input;
-  const row=await this.store.db.get("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=$1 AND b.kind='batch' AND f.kind='assistant.followup'",[batchId]);
-  if(!row)return input;
-  const taskId=String(row.id);
+  const taskId=await this.persistence.reviewFor(batchId,true);
+  if(!taskId)return input;
   const snapshot=await this.snapshot(await this.tasks.get(taskId));
   if(snapshot.batchId!==batchId||canonicalRecipeJson(unique(input.evidenceIds??[]))!==canonicalRecipeJson(unique(snapshot.evidenceIds)))throw new StoreError('Assistant batch context changed',409);
   const timeZone=await this.resolveTimeZone(input.timeZone,snapshot.input.scope.timeZone);
@@ -868,33 +814,8 @@ export class AssistantFollowup {
   const capacity=this.requestCapacity?.();
   return `${(await this.control?.view())?.revision??0}:${capacity?.contextWindow??0}:${capacity?.maxOutputTokens??0}`;
  }
- private async targetBackoffStamp(target:{materialId:string|null;captureId:string|null}){
-  const db=this.store.db;
-  const material=target.materialId
-   ?await db.get("SELECT revision,CASE WHEN NOT current THEN 1 ELSE 0 END AS retired FROM material_state WHERE id='mh:'||$1 AND kind='material_head'",[target.materialId]) as {revision:string;retired:number}|undefined
-   :undefined;
-  const targetCaptureIds=new Set<string>();
-  if(target.captureId)targetCaptureIds.add(target.captureId);
-  if(target.materialId&&material&&!material.retired){
-   for(const row of await db.all("SELECT substr(target_id,9) AS id FROM evidence_links WHERE owner_type='material_rev' AND owner_id=$1||'@'||$2 AND target_type='capture' AND substr(target_id,1,8)='capture:'",[target.materialId,material.revision]) as {id:string}[]){
-    if(row.id)targetCaptureIds.add(row.id);
-   }
-  }
-  const captureList=[...targetCaptureIds];
-  const targetDeletionSeq=captureList.length
-   ?Number((await db.get("SELECT COALESCE(MAX(seq),0) AS n FROM changes WHERE id =ANY($1::text[]) AND operation IN ('delete','supersede')",[captureList]) as {n:number}).n)
-   :0;
-  const artifacts=(await db.all(`WITH RECURSIVE related(id) AS (
-    SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type IN ('item','capture') AND e.role='input' AND e.target_id =ANY($1::text[])
-    UNION SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type='material' AND e.role LIKE 'material:%' AND e.target_id=$2
-    UNION SELECT e.owner_id FROM related r JOIN evidence_links e ON e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact' AND e.role='parent' AND e.target_id=r.id
-   ) SELECT a.id,a.revision FROM related r JOIN item_outputs a ON a.id=r.id
-    WHERE a.kind='ctx_artifact' ORDER BY a.id`,[captureList,target.materialId??'']) as {id:string;revision:string}[])
-   .map(row=>`${row.id}@${row.revision}`).join(',');
-  return `${material?.revision??''}:${material?.retired??0}:${targetDeletionSeq}:${artifacts}`;
- }
  private async backoffStamp(target:{materialId:string|null;captureId:string|null},globalStamp?:string){
-  return `${globalStamp??await this.globalBackoffStamp()}|${await this.targetBackoffStamp(target)}`;
+  return `${globalStamp??await this.globalBackoffStamp()}|${await this.persistence.targetBackoffStamp(target)}`;
  }
  private isDeferred(taskId:string,nowMs:number,stamp:string){
   const entry=this.deferredBackoff.get(taskId);
@@ -919,33 +840,41 @@ export class AssistantFollowup {
   * and BatchProcessing handle the queue, original receipts and recovery. */
  tick(changes:AssistantChangeFeed):Promise<void>{
   if(this.closed)return Promise.resolve();
-  if(this.polling){
-   this.rerun=true;
-   return this.polling.then(()=>this.closed||!this.rerun?undefined:this.tick(changes));
-  }
-  this.rerun=false;
-  this.polling=this.consume(changes).catch(error=>{if(!this.closed)this.reportFailure(undefined,error);throw error;}).finally(()=>{this.polling=undefined;});
-  return this.polling;
+  // Every caller joins the same drain. The first completion must not clear
+  // another caller's pending read while a second pass is running.
+  if(this.polling){this.rerun=true;return this.polling;}
+  return this.polling=this.poll(changes);
+ }
+ private async poll(changes:AssistantChangeFeed){
+  try{
+   do{
+    this.rerun=false;
+    await this.consume(changes);
+   }while(!this.closed&&this.rerun);
+  }catch(error){
+   if(!this.closed)this.reportFailure(undefined,error);
+   throw error;
+  }finally{this.polling=undefined;}
  }
  private async consume(changes:AssistantChangeFeed){
   const active=()=>{if(this.closed)throw new StoreError('Assistant consumer is closed',409);};
   // A completed analysis may have committed immediately before a restart.
   // The saved result completes the change records without another model request or publication.
   let running=false,after:[string,string]=['',''],pendingCount=0;
-  while(await this.store.db.get("SELECT 1 FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision!='' LIMIT 1")){
-   const pending=await pendingFollowups(this.store.db,after);
+  for(;;){
+   const {rows:pending,next}=await changes.pendingFollowups(after);
    active();pendingCount+=pending.length;
    // Batch commit schedules this poll in a microtask. Let lease timers and HTTP
    // run before reopening the batch and follow-up evidence in a fresh read.
    if(pending.length){await yieldTurn();active();}
    for(const row of pending){
-    const task=await this.tasks.get(String(row.id)),batchId=String(row.batch_id);
+    const task=await this.tasks.get(row.id),batchId=row.batchId;
     // An accepted owner retry returns a blocked analysis to waiting.
     // Legacy multi-item blocked batches (from before split-retry existed) split
     // once into isolated singleton items while single-item blocked batches wait
     // for explicit owner retry without reopening a writer transaction every poll.
     if(task.state==='blocked'){
-     if(Number(row.work_count)>1&&(await this.control?.view())?.state==='on'){
+     if(row.workIds.length>1&&(await this.control?.view())?.state==='on'){
       const released=await changes.releaseForSplit(batchId,async ()=>{
        await this.batch.supersede(batchId);
        const refreshed=await this.tasks.get(task.id);
@@ -958,20 +887,20 @@ export class AssistantFollowup {
      }
      await yieldTurn();active();continue;
     }
-    if(task.state==='stale'||task.state==='cancelled'){await changes.settle(batchId,task.state);await this.pruneSettledAutomaticFollowup(task.operationId);await yieldTurn();active();continue;}
+    if(task.state==='stale'||task.state==='cancelled'){await changes.settle(batchId,task.state);await this.persistence.pruneSettled(task.operationId);await yieldTurn();active();continue;}
     const progress=await this.batch.progress(batchId);
     if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
      const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='superseded')?'stale':'blocked';
      const released=state==='blocked'?await changes.releaseForSplit(batchId):[];
      if(state==='blocked')this.diagnostics?.record('agent.followup_rejected',{jobId:task.id,batchId,rejectReason:'batch_failed',
-      sizes:{workItems:Number(row.work_count),released:released.length,failedSteps:progress.items.filter(step=>step.state==='failed').length,
+      sizes:{workItems:row.workIds.length,released:released.length,failedSteps:progress.items.filter(step=>step.state==='failed').length,
        blockedSteps:progress.items.filter(step=>step.state==='blocked').length}},'warn');
-     await this.transaction(async()=>{
+     await this.persistence.commit(async()=>{
       const nextTaskState=released.length?'cancelled':state;
       if(task.state!==nextTaskState)await this.tasks.setState(task.id,task.revision,nextTaskState);
       if(!released.length)await changes.settle(batchId,state);
      });
-     if(released.length||state==='cancelled'||state==='stale')await this.pruneSettledAutomaticFollowup(task.operationId);
+     if(released.length||state==='cancelled'||state==='stale')await this.persistence.pruneSettled(task.operationId);
      for(const id of released){
       if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
       this.isolatedWorkIds.add(id);
@@ -980,14 +909,13 @@ export class AssistantFollowup {
     }
     if(progress.task.state!=='succeeded'){running=true;await yieldTurn();active();continue;}
     try{
-     const completedWorkIds=(await this.store.db.all("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=$1",[batchId]) as {task_id:string}[]).map(entry=>entry.task_id);
      const result=await this.finish(task.id,active);
      await yieldTurn();active();
      await changes.complete(batchId,result);
-     for(const id of completedWorkIds)this.conflictRetries.delete(id);
-     await this.pruneSettledAutomaticFollowup(task.operationId);
+     for(const id of row.workIds)this.conflictRetries.delete(id);
+     await this.persistence.pruneSettled(task.operationId);
      this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
-      sizes:{workItems:Number(row.work_count),cards:result.cardIds.length,commitments:result.commitmentIds.length}},'debug');
+      sizes:{workItems:row.workIds.length,cards:result.cardIds.length,commitments:result.commitmentIds.length}},'debug');
     }
     catch(error){active();this.reportFailure(task.id,error,undefined,'save',{batchId});
      const current=await this.tasks.get(task.id);
@@ -999,19 +927,19 @@ export class AssistantFollowup {
      if(!released.length&&canSplit&&(await this.control?.view())?.state==='on'&&error instanceof StoreError&&error.statusCode===409){
       const reason=followupRejectReason(error);
       if(recoverableConflictReasons.has(reason)){
-       const workRow=await this.store.db.get("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=$1",[batchId]) as {task_id:string}|undefined;
-       const used=workRow?(this.conflictRetries.get(workRow.task_id)??0):automaticConflictMaxRetries;
-       if(workRow&&used<automaticConflictMaxRetries){
+       const workId=row.workIds.length===1?row.workIds[0]:undefined;
+       const used=workId?(this.conflictRetries.get(workId)??0):automaticConflictMaxRetries;
+       if(workId&&used<automaticConflictMaxRetries){
         const retriedIds=await changes.releaseBlockedBatch(batchId,async ()=>{
          await this.batch.supersede(batchId);
          const refreshed=await this.tasks.get(task.id);
          if(!['stale','cancelled','succeeded'].includes(refreshed.state))await this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
         });
         if(retriedIds.length){
-         if(this.conflictRetries.size>=10000&&!this.conflictRetries.has(workRow.task_id)){
+         if(this.conflictRetries.size>=10000&&!this.conflictRetries.has(workId)){
           const first=this.conflictRetries.keys().next().value;if(first!==undefined)this.conflictRetries.delete(first);
          }
-         this.conflictRetries.set(workRow.task_id,used+1);
+         this.conflictRetries.set(workId,used+1);
          released=retriedIds;conflictRetried=true;
          this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,attempt:used+1,
           sizes:{conflictAutoRetry:1,released:retriedIds.length}},'info');
@@ -1020,16 +948,16 @@ export class AssistantFollowup {
       }
      }
      if(!conflictRetried){
-      await this.transaction(async()=>{
+      await this.persistence.commit(async()=>{
        const refreshed=await this.tasks.get(task.id);
        const nextTaskState=released.length?'cancelled':'blocked';
        if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))await this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
        if(!released.length)await changes.settle(batchId,'blocked');
       });
       this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
-       sizes:{workItems:Number(row.work_count),released:released.length,blocked:released.length?0:1}},'debug');
+       sizes:{workItems:row.workIds.length,released:released.length,blocked:released.length?0:1}},'debug');
      }
-     if(released.length)await this.pruneSettledAutomaticFollowup(task.operationId);
+     if(released.length)await this.persistence.pruneSettled(task.operationId);
      for(const id of released){
       if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
       this.isolatedWorkIds.add(id);
@@ -1037,11 +965,13 @@ export class AssistantFollowup {
     }
     await yieldTurn();active();
    }
-   if(pending.length<64)break;
-   after=[pending.at(-1)!.id,pending.at(-1)!.batch_id];
+   if(!next)break;
+   after=next;
   }
-  if(running||!this.control||(await this.control.view()).state!=='on')return;
-  const excluded=new Set((await this.control.view()).excludedSourceIds),all:QueryScope={kind:'all'};
+  if(running||!this.control)return;
+  const authority=await this.control.view();
+  if(authority.state!=='on')return;
+  const excluded=new Set(authority.excludedSourceIds),all:QueryScope={kind:'all'};
   const nowMs=this.clockMs();
   let cachedGlobalStamp:string|undefined;
   const currentGlobalStamp=async ()=>cachedGlobalStamp??=await this.globalBackoffStamp();
@@ -1190,7 +1120,7 @@ export class AssistantFollowup {
  }
  private async consumeGroup(changes:AssistantChangeFeed,ready:Awaited<ReturnType<AssistantChangeFeed['ready']>>,excluded:Set<string>,all:QueryScope,active:()=>void,includeCatalog:boolean){
   const refs=unique(ready.map(candidate=>candidate.input.material!.ref));
-  const uploadSourceIds=new Set((await this.store.db.all("SELECT id FROM sources WHERE kind='upload' AND config_json->>'id' IS NOT NULL") as {id:string}[]).map(row=>row.id));
+  const uploadSourceIds=includeCatalog?await this.persistence.uploadSources():new Set<string>();
   const catalogEvidence=new Map<string,readonly string[]>();
   // Background context is a bounded page from the same authorized catalog.
   // Relevance and issue identity are left to the interpreter.
@@ -1319,11 +1249,6 @@ export class AssistantFollowup {
   for(const candidate of group)this.deferredBackoff.delete(candidate.task.id);
  }
  async close(){this.closed=true;await this.polling?.catch(()=>{});}
- private async cardAcceptedTaskIds(ids:readonly string[]){
-  if(!ids.length)return new Map<string,string|null>();
-  const rows=await this.store.db.all('SELECT id,accepted_task_id FROM assistant_cards WHERE id =ANY($1::text[])',[ids]) as {id:string;accepted_task_id:string|null}[];
-  return new Map(rows.map(row=>[String(row.id),row.accepted_task_id?String(row.accepted_task_id):null]));
- }
  private async assertSnapshot(snapshot:Snapshot,onDrift?:(sizes:Record<string,number>)=>void){
   await this.assertDependencies(snapshot,snapshot.dependencies);await assertSourceContextDependencies(this.reader.sources.contexts,snapshot.pins);
   const views=await asyncMap(snapshot.materialRefs,async ref=>await this.understanding.read({ref,scope:snapshot.input.scope,limit:10}));
@@ -1337,7 +1262,7 @@ export class AssistantFollowup {
   const current=await this.cards.review(snapshot.input.scope);
   const useContentFence=snapshot.cards.every(card=>card.version!==undefined);
   if(useContentFence){
-   const acceptedTasks=await this.cardAcceptedTaskIds(current.items.map(card=>card.id));
+   const acceptedTasks=await this.persistence.cardAcceptedTaskIds(current.items.map(card=>card.id));
    const currentFence=current.items.map(card=>[card.id,card.version,card.state,card.matterId??null,Boolean(card.evidenceStale),acceptedTasks.get(card.id)??null,sha256(canonicalRecipeJson(card.feedback))]);
    const pinnedFence=snapshot.cards.map(card=>[card.id,card.version,card.state,card.matterId??null,Boolean(card.evidenceStale),card.acceptedTaskId??null,card.feedbackDigest??'']);
    if(JSON.stringify(currentFence)!==JSON.stringify(pinnedFence)){
@@ -1687,7 +1612,7 @@ export class AssistantFollowup {
    pinnedMemories=verifiedPins;
   }
   phase='snapshot_check';
-  return await this.transaction(async()=>{
+  return await this.persistence.commit(async()=>{
    await assertActive();
    const verified=await this.assertSnapshot(snapshot,sizes=>{rejectSizes=sizes;}),cardIds:string[]=[],commitmentIds:string[]=[],scope=snapshot.input.scope;
    phase='cards';
@@ -1701,7 +1626,7 @@ export class AssistantFollowup {
    const viewMeta=await asyncMap(verified.views,async view=>{
     const productIds=view.products.map(product=>{const parsed=parseArtifactRef(product.ref);if(!parsed)throw new StoreError('Semantic product reference is invalid',409);return parsed.id;});
     const ownIds=new Set(await taskEvidenceIds(this.store,deps(view.disclosureDependencies.ids)));
-    const anchors=(await this.store.db.all("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id=$1 AND revision=$2 ORDER BY content_text",[view.material.id,view.material.revision]) as {id:string}[]).map(row=>row.id);
+    const anchors=await this.persistence.revisionAnchors(view.material.id,view.material.revision);
     const anchorSet=new Set(anchors),firstAnchorId=anchors[0];
     const nonAnchorDisclosureIds=view.disclosureDependencies.ids.filter(id=>!anchorSet.has(id));
     const observations=snapshot.observations.filter(observation=>ownIds.has(observation.current.captureId));
@@ -1915,7 +1840,7 @@ export class AssistantFollowup {
  /** Owner command only. The existing batch executor and automatic work keep
   * their saved identity and authorization; model tools cannot call this. */
  async retry(taskId:string,expectedRevision:number,scope:QueryScope,changes:AssistantChangeFeed){
-  return await this.transaction(async()=>{
+  return await this.persistence.commit(async()=>{
    const task=await this.tasks.get(taskId);if(task.kind!=='assistant.followup'||task.revision!==expectedRevision)throw new StoreError('Assistant analysis changed; reload before continuing',409);
    const snapshot=await this.snapshot(task);
    if(canonicalRecipeJson(queryScopeSchema.parse(scope))!==canonicalRecipeJson(snapshot.input.scope))throw new StoreError('Assistant batch context changed',409);
@@ -1939,19 +1864,19 @@ export class AssistantFollowup {
   const saved=await this.tasks.get(taskId);if(saved.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
   if(['succeeded','cancelled','stale'].includes(saved.state))return saved;
   // Cancellation uses ownership metadata, never an obsolete answer snapshot.
-  const batch=await this.store.db.get("SELECT id FROM task_records WHERE operation_id=$1 AND kind='batch'",[saved.operationId]);
-  if(batch)await this.batch.cancel(String(batch.id));
+  const batchId=await this.persistence.batchFor(saved.operationId);
+  if(batchId)await this.batch.cancel(batchId);
   const task=await this.tasks.get(taskId);return ['succeeded','cancelled','stale'].includes(task.state)?task:await this.tasks.setState(task.id,task.revision,'cancelled');
  }
  /** Bounded owner-facing count of eligible recent change-feed items still
   * waiting/running or blocked from publishing Dynamics cards. */
- async followupPolicy():Promise<FollowupPolicy>{
+ private async followupPolicy():Promise<FollowupPolicy>{
   const control=await this.control?.view();
   return {autoOn:control?.state==='on',excludedSourceIds:control?.excludedSourceIds??[],
     timeZone:await this.resolveTimeZone(),maxAgeMs:this.backfillMaxAgeMs()};
  }
  async feedStatus():Promise<FeedFollowupStatus> {
-  return await readFollowupStatus(this.store.db,await this.followupPolicy());
+  return await this.persistence.status(await this.followupPolicy());
  }
  /** Explicit owner action: release blocked automatic follow-up batches and
   * deferred items for isolated single-item re-analysis, newest content first. */
@@ -1970,43 +1895,40 @@ export class AssistantFollowup {
   for(const claimed of [true,false]){
    let after='';
    for(;;){
-    const query={claimed,after};
-    const page=await retryCandidates(this.store.db,query);
-    await assertActive();
-    const control=await this.control.view();
-    if(this.closed||control.state!=='on')throw new StoreError('Automatic background assistant is not enabled',409);
-    const policy=await this.followupPolicy();
+    const {rows:page,next}=await this.persistence.retryPage({claimed,after});
+    const eligible=async (selection:{batch:string;followup:string}|{deferred:string[]})=>{
+     await assertActive();
+     const policy=await this.followupPolicy();
+     if(this.closed||!policy.autoOn)throw new StoreError('Automatic background assistant is not enabled',409);
+     return this.persistence.retryableChanges(policy,selection);
+    };
     if(claimed){
      blockedBatches+=page.length;
      for(const {id,followup} of page){
-      if(!followup||!await this.store.db.get(`SELECT 1 FROM pipeline_work_queue w
-       JOIN task_records c ON c.id=w.item_id JOIN task_records b ON b.id=w.revision
-       JOIN task_records f ON f.operation_id=b.operation_id AND f.kind='assistant.followup'
-       WHERE w.kind='assistant_change_work' AND w.current AND w.revision=$1 AND f.id=$2
-        AND (c.state='blocked' OR f.state='blocked') LIMIT 1`,[id,followup]))continue;
-      const ids=await retryableChanges(this.store.db,policy,{batch:id});
-      if(!ids.size)continue;
+      if(!followup)continue;
       const released=await changes.releaseBlockedBatch(id,async ()=>{
        await this.batch.supersede(id);
        const current=await this.tasks.get(followup);
        if(!['stale','cancelled','succeeded'].includes(current.state))await this.tasks.setState(current.id,current.revision,'cancelled');
-      },ids);
+      },()=>eligible({batch:id,followup}));
       for(const taskId of released){addIsolated(taskId);retried++;}
      }
     }else if(page.length){
      blockedDeferred+=page.length;
-     const ids=await retryableChanges(this.store.db,policy,{deferred:page.map(row=>row.id)});
-     eligibleDeferred+=ids.size;
-     for(const id of await changes.requeueBlockedWork([...ids])){addIsolated(id);retried++;}
+     const deferred=page.map(row=>row.id);
+     const released=await changes.requeueBlockedWork(deferred,async()=>{
+      const ids=await eligible({deferred});
+      eligibleDeferred+=ids.size;
+      return ids;
+     });
+     for(const id of released){addIsolated(id);retried++;}
     }
-    if(page.length<64)break;
-    after=page.at(-1)!.id;
+    if(!next)break;
+    after=next;
    }
   }
-  if(retried>0){
-   await this.store.invalidation.bumpProjection(ASSISTANT_REVISION);
-   void this.tick(changes).catch(()=>{});
-  }
+  // Task state and input changes already publish the Assistant revision at commit.
+  if(retried>0)void this.tick(changes).catch(()=>{});
   const status=await this.feedStatus();
   await assertActive();
   this.diagnostics?.record('agent.followup_retry',{count:retried,sizes:{retried,blockedBatches,blockedDeferred,

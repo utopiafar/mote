@@ -1,5 +1,5 @@
 import {assertQueryAuthority} from '../src/query-authority.js';
-import {assistantChangeWork} from './fixtures/assistant-change-work.js';
+import {assistantChangeWork,linkedChange} from './fixtures/assistant-change-work.js';
 import {testScope} from './fixtures/plugin-scope.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -1910,12 +1910,39 @@ test('assistant followup respects the configured action, notification and explic
  assert.deepEqual(seenZones,[expectedLocal,'UTC','Asia/Tokyo','America/New_York']);
 });
 
+test('concurrent follow-up requests all wait for the same next read',async t=>{
+ const f=await fixture(t),changes=f.node.assistantChanges;
+ await f.node.modelAuthorization.command({action:'on',revision:(await f.node.modelAuthorization.view()).revision,operationId:randomUUID()});
+ await f.service.tick(changes);
+ const started=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+ const again=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+ let reads=0;
+ t.mock.method(changes,'selectReady',async()=>{
+  if(++reads===1){started.resolve();await resume.promise;}
+  else if(reads===2){again.resolve();await release.promise;}
+  return [];
+ });
+ const first=f.service.tick(changes);
+ await started.promise;
+ const finished:string[]=[];
+ const second=f.service.tick(changes).then(()=>finished.push('second'));
+ const third=f.service.tick(changes).then(()=>finished.push('third'));
+ try{
+  resume.resolve();await again.promise;
+  assert.deepEqual([...finished],[],'a coalesced caller cannot return while its read is still pending');
+ }finally{release.resolve();await Promise.all([first,second,third]);}
+ assert.equal(reads,2);
+ assert.deepEqual(finished.sort(),['second','third']);
+});
+
 test('legacy multi-item blocked automatic follow-up splits once on tick and publishes healthy siblings newest-first',async t=>{
  const f=await fixture(t),sourceId='generated-legacy-blocked-split';
  await f.node.sources.register({id:sourceId,name:'Legacy Split',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive'});
  await f.node.sourcePipelines.configure(sourceId,{settleSeconds:0});
  let clock=Date.now();
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>clock;
+ // Keep the modern completion wake paused until the historical state is durable.
+ const admit=f.service.tick.bind(f.service);
  const paused=t.mock.method(f.service,'tick',async()=>{});
  await f.node.modelAuthorization.command({action:'on',revision:(await f.node.modelAuthorization.view()).revision,operationId:randomUUID()});
 
@@ -1934,14 +1961,18 @@ test('legacy multi-item blocked automatic follow-up splits once on tick and publ
  // Start a 2-item batch and simulate a pre-split legacy settled blocked state in PostgreSQL.
  const seenOrder:string[]=[];
  f.programs.push(()=>{throw new AgentResponseError('Legacy combined batch failure','host_validation');});
- paused.mock.restore();
- await f.service.tick(f.node.assistantChanges);
- const batchRow=await f.node.store.db.get("SELECT id FROM task_records WHERE kind='batch' ORDER BY created_at DESC LIMIT 1") as {id:string};
+ await admit(f.node.assistantChanges);
+ const batchRow=(await f.tasks.page()).items.find(task=>task.kind==='batch');
+ assert.ok(batchRow);
  await until(async ()=>(await f.batch.progress(batchRow.id)).items.some(step=>['failed','blocked'].includes(step.state)));
- const followupRow=await f.node.store.db.get("SELECT id FROM task_records WHERE kind='assistant.followup' ORDER BY created_at DESC LIMIT 1") as {id:string};
- const followupTask=await f.tasks.get(followupRow.id);
+ const progress=await f.batch.progress(batchRow.id);
+ await f.node.executor.drain(progress.items.map(step=>step.id));
+ const followupTask=(await f.tasks.page({operationId:batchRow.operationId})).items.find(task=>task.kind==='assistant.followup');
+ assert.ok(followupTask);
  await f.tasks.setState(followupTask.id,followupTask.revision,'blocked');
  await f.node.assistantChanges.settle(batchRow.id,'blocked');
+ assert.equal((await f.tasks.get(followupTask.id)).state,'blocked');
+ paused.mock.restore();
 
  // Next ticks split the legacy multi-item blocked batch ONCE, then run newest-first as isolated singletons.
  f.programs.push(context=>{
@@ -1956,7 +1987,7 @@ test('legacy multi-item blocked automatic follow-up splits once on tick and publ
  });
 
  const waitBatch=async()=>{
-  const row=await f.node.store.db.get("SELECT id FROM task_records WHERE kind='batch' AND state IN ('waiting','running') ORDER BY created_at DESC LIMIT 1") as {id:string}|undefined;
+  const row=(await f.tasks.page()).items.find(task=>task.kind==='batch'&&['waiting','running'].includes(task.state));
   if(row)await until(async ()=>['succeeded','failed','stale','cancelled','blocked'].includes((await f.batch.progress(row.id)).task.state)||(await f.batch.progress(row.id)).items.some(step=>['failed','blocked','stale'].includes(step.state)));
  };
  for(let step=0;step<4;step++){
@@ -1964,10 +1995,10 @@ test('legacy multi-item blocked automatic follow-up splits once on tick and publ
   await waitBatch();
  }
  assert.deepEqual(seenOrder,['legacy-newer','legacy-older']);
- assert.equal((await f.tasks.get(followupRow.id)).state,'cancelled');
+ assert.equal((await f.tasks.get(followupTask.id)).state,'cancelled');
  for(const id of [olderId,newerId]){
-  const row=await f.node.store.db.get(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=$1`, [id]) as {state:string};
-  assert.equal(row.state,'succeeded');
+  const current=await linkedChange(f.node.store,id);
+  assert.equal(current?.state,'succeeded');
  }
 });
 

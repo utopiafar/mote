@@ -377,6 +377,20 @@ export class AssistantChangeFeed {
    return result;
   });
  }
+ /** A page carries the exact work claimed by each batch so that the consumer
+  * never reconstructs membership from an unrelated later read. Mutating a
+  * claim still requires the live batch revision in complete/releaseForSplit. */
+ async pendingFollowups(after:[string,string]){
+  const rows=await this.store.db.all<{id:string;batchId:string;workIds:string[]}>(`SELECT f.id,b.id AS "batchId",
+    array_agg(DISTINCT w.item_id) AS "workIds"
+    FROM pipeline_work_queue w JOIN task_records c ON c.id=w.item_id
+    JOIN task_records b ON b.id=w.revision AND w.revision!='' JOIN task_records f ON f.operation_id=b.operation_id
+    WHERE w.kind='assistant_change_work' AND c.state IN ('running','blocked') AND f.kind='assistant.followup'
+      AND (f.id,b.id)>($1,$2)
+    GROUP BY f.id,b.id ORDER BY f.id,b.id LIMIT 64`,after);
+  const last=rows.length===64?rows.at(-1):undefined;
+  return {rows,next:last?[last.id,last.batchId] as [string,string]:undefined};
+ }
  async complete(batchId:string,result:{cardIds:string[];commitmentIds:string[]}){
   await this.transaction(async()=>{
    const nowIso=new Date().toISOString();
@@ -450,13 +464,17 @@ export class AssistantChangeFeed {
  /** Explicit owner recovery for a blocked claimed batch (single-item or multi-item).
   * Detaches every member atomically while superseding the old batch, requeuing
   * only eligible members into waiting state and keeping ineligible siblings blocked. */
- async releaseBlockedBatch(batchId:string,onRelease?:()=>void|Promise<void>,eligibleTaskIds?:ReadonlySet<string>):Promise<string[]>{
+ async releaseBlockedBatch(batchId:string,onRelease?:()=>void|Promise<void>,eligible?:()=>Promise<ReadonlySet<string>>):Promise<string[]>{
   const workId='batch:'+batchId;
   if(this.control.isAutomaticWorkActive(workId))return [];
   let changed=false;
   const released=await this.transaction(async()=>{
    const rows=(await this.store.db.all("SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=$1",[batchId])).map(r=>parseWork(r.metadata_json));
    if(!rows.length)return [];
+   // Re-read scope, task membership and blocked state on this writer. An
+   // earlier page is only a candidate list, never permission to release it.
+   const eligibleTaskIds=await eligible?.();
+   if(eligibleTaskIds&&!eligibleTaskIds.size)return [];
    const ids:string[]=[],nowIso=new Date().toISOString();
    for(const row of rows){
     const task=await this.tasks.get(row.task_id);
@@ -476,11 +494,13 @@ export class AssistantChangeFeed {
   return released;
  }
  /** Explicit owner recovery for unclaimed deferred blocked work items. */
- async requeueBlockedWork(taskIds:readonly string[]):Promise<string[]>{
+ async requeueBlockedWork(taskIds:readonly string[],eligible?:()=>Promise<ReadonlySet<string>>):Promise<string[]>{
   if(!taskIds.length)return [];
   return await this.transaction(async()=>{
+   const eligibleTaskIds=await eligible?.();
    const ids:string[]=[];
    for(const taskId of taskIds){
+    if(eligibleTaskIds&&!eligibleTaskIds.has(taskId))continue;
     const rawRow=await this.store.db.get("SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=$1 AND revision=''",[taskId]);
     const row=rawRow?parseWork(rawRow.metadata_json):undefined;
     if(!row)continue;

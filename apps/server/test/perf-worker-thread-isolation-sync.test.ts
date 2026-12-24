@@ -11,7 +11,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import type {FeedPage} from '@mote/shared';
 import {TaskRecords} from '../src/task-records.js';
 import {buildApp} from '../src/app.js';
-import {readFollowupStatus} from '../src/assistant-followup-status.js';
+import {AssistantFollowupStorage} from '../src/assistant-followup-storage.js';
 import {MaintenanceWorker} from '../src/maintenance.js';
 import {bumpProjectionRevision,FOLLOWUP_REVISION} from '../src/projection-revisions.js';
 
@@ -293,7 +293,7 @@ test('native read paths use bounded PostgreSQL queries and an empty vault report
   assert.match(followup,/Index Cond: .*item_id = .*kind = .*current/);
   const empty=await createTestPgDatabase();
   t.after(empty.close);
-  assert.deepEqual(await readFollowupStatus(empty.db,{autoOn:true,excludedSourceIds:[],maxAgeMs:1000}),
+  assert.deepEqual(await new AssistantFollowupStorage(empty).status({autoOn:true,excludedSourceIds:[],maxAgeMs:1000}),
     {pendingCount:0,blockedCount:0,canRetry:false});
 });
 

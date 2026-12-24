@@ -1,3 +1,4 @@
+import {TaskRecords} from '../src/task-records.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -118,6 +119,18 @@ test('the durable change cursor and its task commit once across concurrent polls
   const taskId=ready[0].task.id;
   assert.equal((await feed.ready([taskId])).length,1);
   await feed.defer(taskId);
+  const records=new TaskRecords(store),before=await records.get(taskId);
+  assert.equal(before.state,'blocked');
+  assert.deepEqual(await feed.requeueBlockedWork([taskId],async()=>new Set()),[]);
+  assert.deepEqual(await records.get(taskId),before);
+  let published=false;
+  await assert.rejects(feed.requeueBlockedWork([taskId],async()=>{
+    store.db.beforeCommit(async()=>{throw Error('generated retry commit failure');});
+    store.db.afterCommit(()=>{published=true;});
+    return new Set([taskId]);
+  }),/generated retry commit failure/);
+  assert.equal(published,false);
+  assert.deepEqual(await records.get(taskId),before);
   assert.deepEqual(await feed.requeueBlockedWork([taskId]),[taskId]);
   await auth.command({action:'exclude',revision:0,operationId:randomUUID(),excludedSourceIds:[sourceId]});
   assert.deepEqual(await feed.selectReady(1,()=>true),[]);
