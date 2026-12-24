@@ -77,6 +77,40 @@ test('Memory resolves the current image locator and its exact capture membership
   assert.equal(count,1,'a separate membership read can see a later revision');
 });
 
+test('a transcript publishes in pages under one grant, with stable anchors and exact chunk lineage',async t=>{
+  const {materials,store}=await setup(t),id=randomUUID(),at='2026-09-24T01:03:00.000Z';
+  await store.ingest(captureSchema.parse({id,capturedAt:at,platform:'import',source:'note',deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Original'}));
+  const data=draft('Original');
+  data.members=[{id:'member',kind:'capture',ref:'capture:'+id}];
+  const chunks=Array.from({length:257},()=>randomUUID());
+  await store.db.run(`INSERT INTO item_chunks(id,item_id,seq,content_text)
+    SELECT chunk,$1,n,'Line '||n FROM unnest($2::text[]) WITH ORDINALITY rows(chunk,n)`,[id,chunks]);
+  data.blocks=chunks.map((chunkId,i)=>({id:'line-'+i,kind:'text',format:'transcript',text:'Line '+(i+1),
+    memberIds:['member'],locator:{chunkId},evidenceIds:[chunkId],
+    evidenceContext:{observedAt:at,document:{contentRole:'transcript',timeBasis:'unknown'}}}));
+  const first=await materials.publish(data),before=await materials.evidenceIds(first.ref);
+  assert.equal(new Set(before).size,chunks.length);
+  const last=data.blocks.at(-1)!;
+  data.blocks[data.blocks.length-1]={...last,evidenceIds:[randomUUID()]};
+  await assert.rejects(materials.publish(data,{expectedRevision:first.revision}),/outside its original members/);
+  assert.equal((await materials.get(data.id))?.revision,first.revision);
+  assert.equal((await store.db.get("SELECT count(*) n FROM material_state WHERE kind='material_block' AND item_id=$1",[data.id]))?.n,chunks.length);
+  assert.equal(last.kind,'text');
+  data.blocks[data.blocks.length-1]={...last,text:'Corrected last line'};
+  const queries=t.mock.method(store.db,'query');
+  const second=await materials.publish(data,{expectedRevision:first.revision});
+  const count=queries.mock.callCount();queries.mock.restore();
+  const after=await materials.evidenceIds(second.ref);
+  assert.deepEqual(after.slice(0,-1),before.slice(0,-1));
+  assert.notEqual(after.at(-1),before.at(-1));
+  assert.equal((await materials.block(second.ref,256))?.block.text,'Corrected last line');
+  const links=await store.db.all(`SELECT l.owner_id AS anchor,l.target_id AS chunk FROM evidence_links l
+    JOIN item_chunks c ON c.id=l.target_id WHERE l.owner_type='material_anchor' AND l.role='evidence'
+    AND l.owner_id=ANY($1::text[]) ORDER BY c.seq`,[after]);
+  assert.deepEqual(links,chunks.map((chunk,i)=>({anchor:after[i],chunk})));
+  assert.ok(count<chunks.length,`publishing a page must use fewer queries than segments, got ${count}`);
+});
+
 test('material search only exposes committed, indexed, current revisions and literal terms',async t=>{
   const {materials,engine}=await setup(t);
   const index=materials.bindIndexEngine(engine);
