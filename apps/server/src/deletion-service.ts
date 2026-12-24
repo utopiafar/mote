@@ -49,7 +49,7 @@ export interface HardDeleteOptions {
 export interface DeletionServiceOptions {
   readonly now?: () => string;
   readonly invalidation?: InvalidationCoordinator;
-  readonly beforeHide?: (evidenceIds: readonly string[]) => Promise<void>;
+  readonly beforeHide?: (evidenceIds: readonly string[],mode:'hide'|'release') => Promise<void>;
 }
 
 type Target={itemIds?:readonly string[];captureIds?:readonly string[];materialIds?:readonly string[];sourceIds?:readonly string[]};
@@ -79,11 +79,11 @@ export class DeletionService {
     return this.db.transaction(async tx=>{
       const ids=[...new Set([...(target.itemIds??[]),...(target.captureIds??[])])];
       await lockEvidence(tx,ids);
-      const rows=await tx.all<Original>('SELECT * FROM items WHERE id=ANY($1) AND asset_hash IS NOT NULL AND deleted_at IS NULL FOR UPDATE',[ids]);
+      const rows=await tx.all<Original>('SELECT i.id,i.fingerprint,coalesce(i.asset_hash,f.asset_hash) asset_hash FROM items i LEFT JOIN files f ON f.id=i.id WHERE i.id=ANY($1) AND coalesce(i.asset_hash,f.asset_hash) IS NOT NULL AND i.deleted_at IS NULL FOR UPDATE OF i',[ids]);
       const released=rows.map(r=>r.id);
       await tx.run('UPDATE items SET asset_hash=NULL,updated_at=now() WHERE id=ANY($1)',[released]);
       await tx.run('UPDATE files SET asset_hash=NULL WHERE id=ANY($1)',[released]);
-      await tx.run("UPDATE file_control_state SET content_text='' WHERE kind='file_version' AND item_id=ANY($1)",[released]);
+      await tx.run("UPDATE file_control_state SET content_text='',metadata_json=metadata_json-'object_hash' WHERE kind='file_version' AND item_id=ANY($1)",[released]);
       await tx.run('DELETE FROM asset_references WHERE owner_id=ANY($1)',[released]);
       await tx.run("DELETE FROM pipeline_work_queue WHERE item_id=ANY($1) AND kind IN ('image_input','perception_job')",[released]);
       await writeChanges(tx,released,'upsert');
@@ -128,13 +128,15 @@ export class DeletionService {
               OR json#>>'{releasedOriginal,materialId}'=ANY($2))`,[ids,materialIds,requested,sources]);
       const all=[...new Set([...ids,...related.map(r=>r.id)])];
       const artifacts=await removeArtifacts(tx,[],all);
+      const fileOutputs=await tx.all<Id>("SELECT id FROM item_outputs WHERE kind='file_artifact' AND item_id=ANY($1)",[ids]);
+      all.push(...fileOutputs.map(r=>r.id));
       all.push(...artifacts);
       const preservedMemoryIds:string[]=[];
       let retiredMemoryIds:string[]=[];
-      if(mode==='hide'){
-        await this.options.beforeHide?.(all);
+      if(mode==='hide'||options.retireMemories===false){
+        await this.options.beforeHide?.(all,mode==='hide'?'hide':'release');
         preservedMemoryIds.push(...(await tx.all<Id>("SELECT DISTINCT owner_id id FROM evidence_links WHERE owner_type='memory' AND target_id=ANY($1)",[all])).map(r=>r.id));
-      }else if(options.retireMemories!==false){
+      }else{
         retiredMemoryIds=await revokeMemoryEvidence(this.db,all,true);
       }
       const links=await tx.all<{owner_type:string;owner_id:string}>(`SELECT DISTINCT owner_type,owner_id FROM evidence_links
@@ -169,6 +171,7 @@ export class DeletionService {
       }else{
         await tx.run("DELETE FROM item_outputs WHERE item_id=ANY($1) AND kind<>'ctx_artifact'",[all]);
         await tx.run('DELETE FROM file_control_state WHERE item_id=ANY($1)',[all]);
+        await tx.run("DELETE FROM file_uploads WHERE metadata_json#>>'{ack,id}'=ANY($1) OR source_id=ANY($2)",[ids,sources]);
         await tx.run('DELETE FROM material_state WHERE item_id=ANY($1)',[materialIds]);
         await tx.run('DELETE FROM materials WHERE id=ANY($1)',[materialIds]);
         await tx.run('DELETE FROM asset_references WHERE owner_id=ANY($1)',[all]);

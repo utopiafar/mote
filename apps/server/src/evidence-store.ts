@@ -1,3 +1,4 @@
+import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope} from './memory-original-retention.js';
 import {moteText} from './i18n.js';
 import {mediaActivity,type MediaActivityRange} from './media-activity.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
@@ -135,7 +136,12 @@ export class EvidenceStore {
     this.assets=new AssetStore(this);
     this.archive=new EvidenceArchive(this);
     this.layouts=new MobileLayoutQueue(db);
-    this.deletion=new DeletionService(db,{invalidation:this.invalidation});
+    this.deletion=new DeletionService(db,{invalidation:this.invalidation,beforeHide:async(ids,mode)=>{
+      for(const id of ids){
+        const receipt=await prepareMemoryOriginalRelease(this,id,mode);
+        await revokeMemoryEvidence(db,[id],true,receipt);
+      }
+    }});
     this.invalidation.subscribe('itemsDeleted',e=>this.signalInvalidation(e.captureIds,true));
     this.invalidation.subscribe('itemsForgotten',e=>this.signalInvalidation(e.captureIds,true));
   }
@@ -589,6 +595,16 @@ export class EvidenceStore {
       this.signalInvalidation([id],deleted);
     });
   }
+  async revokeReleasedMemory(scope:{sourceId?:string;materialId?:string;file?:{sourceId:string;externalId:string}}){
+    return this.db.transaction(async()=>{
+      const ids=await releasedOriginalIdsForScope(this,scope);
+      if(ids.length){
+        await revokeMemoryEvidence(this.db,ids,true);
+        this.signalInvalidation(ids,true);
+      }
+      return ids;
+    });
+  }
   async deleteInTransaction(id:string,preserveDialogue=false,retainPublishedMemory=false){
     if(!this.db.inTransaction)throw new StoreError('Evidence deletion requires a transaction');
     const r=await this.deletion.hardDeleteItem(id,{gcAssets:false,retireMemories:!retainPublishedMemory});
@@ -598,7 +614,7 @@ export class EvidenceStore {
     return this.db.transaction(async tx=>{
       await lockEvidence(tx,[id]);
       await assertCurrent?.();
-      const result=await this.deleteInTransaction(id,true);
+      const result=await this.deleteInTransaction(id,true,true);
       tx.afterCommit(()=>this.collectDeletedEvidence());
       return result;
     });

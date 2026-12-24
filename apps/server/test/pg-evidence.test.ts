@@ -119,3 +119,23 @@ test('screen OCR, session projections and byte reads track the authorized origin
   await assert.rejects(store.image(ack.id),{statusCode:404});
   await assert.rejects(store.savePerception(ack.id,'ocr',{id:randomUUID(),fingerprint:'stale',text:'过期'}),{statusCode:404});
 });
+
+test('hide and reclaim preserve only authorized memory scope until a later explicit forget',async t=>{
+  const {store}=await fixture(t);
+  for(const hide of [true,false]){
+    const n=note('body must stay out of scope receipts'),m={id:randomUUID(),fingerprint:'a'.repeat(64),status:'published',evidence:[{id:n.id,capturedAt:n.capturedAt}]};
+    await store.ingest(n);
+    await store.db.run("INSERT INTO memories(id,status,json) VALUES($1,'published',$2)",[m.id,m]);
+    await store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id) VALUES('memory',$1,'item',$2)",[m.id,n.id]);
+    if(hide)await store.normalDelete(n.id);
+    else await store.delete(n.id);
+    assert.equal((await store.evidence([n.id])).length,0);
+    assert.ok(await store.db.get('SELECT id FROM memories WHERE id=$1',[m.id]));
+    const receipt=await store.db.get<{json:{releasedOriginal:{memoryFingerprints:Record<string,string>}}}>('SELECT json FROM memory_provider_evidence_revocations WHERE id=$1',[n.id]);
+    assert.equal(receipt?.json.releasedOriginal.memoryFingerprints[m.id],m.fingerprint);
+    assert.ok(!JSON.stringify(receipt).includes(n.ocrText));
+    await store.forget(n.id);
+    assert.equal(await store.db.get('SELECT id FROM memories WHERE id=$1',[m.id]),undefined);
+    assert.equal(await store.db.get("SELECT id FROM memory_provider_evidence_revocations WHERE id=$1 AND json ? 'releasedOriginal'",[n.id]),undefined);
+  }
+});

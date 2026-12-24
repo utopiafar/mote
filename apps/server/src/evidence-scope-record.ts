@@ -2,29 +2,31 @@ import {resolveCaptureEventTime,type CaptureRecord} from '@mote/shared';
 import type {EvidenceStore as Store,Range} from './evidence-store.js';
 
 // Read scope metadata only: expanding a derived artifact must not materialize all original text/images.
-const field=(path:string)=>`json_extract(payload_json,'$.${path}')`;
-const projection=`json_object(
- 'id',id,'deviceId',device_id,'capturedAt',occurred_at,
- 'deviceName',${field('deviceName')},'platform',${field('platform')},'durationMs',${field('durationMs')},
- 'source',${field('source')},'appId',${field('appId')},'appName',${field('appName')},
- 'privacy',json(${field('privacy')}),
- 'ocr',json_object('status',${field('ocr.status')}),
- 'stateSeries',json_object('samples',json_array(json_object('at',${field('stateSeries.samples[#-1].at')}))),
- 'provenance',json_object('sourceId',${field('provenance.sourceId')},'externalId',${field('provenance.externalId')},'revision',${field('provenance.revision')},'calendar',json(${field('provenance.calendar')}),'document',json_object(
-  'timeBasis',${field('provenance.document.timeBasis')},'occurredAt',${field('provenance.document.occurredAt')},'recordedAt',${field('provenance.document.recordedAt')},'inferredAt',${field('provenance.document.inferredAt')},'coding',${field('provenance.document.coding')})),
- 'metadata',json_object('memoryCorrection',${field('metadata.memoryCorrection')},'media',json_object('sessions',json(coalesce((SELECT json_group_array(json_object('appId',json_extract(value,'$.appId'))) FROM json_each(items.payload_json,'$.metadata.media.sessions')),'[]'))))
-)`;
-export function scopeRecord(store:Store,id:string,fullProvenance=false):CaptureRecord|undefined {
- // Selected source presentation needs its complete declared dates and
- // attachments, but still must not load the potentially large source body.
- const selected=fullProvenance?`json_set(${projection},'$.provenance',json(${field('provenance')}))`:projection;
- const row=store.db.prepare(`SELECT ${selected} AS scope FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL`).get(id);
- return row?JSON.parse(String(row.scope)) as CaptureRecord:undefined;
+const projection=`jsonb_strip_nulls(jsonb_build_object(
+ 'id',i.id,'deviceId',i.device_id,'capturedAt',i.occurred_at,
+ 'deviceName',payload_json->'deviceName','platform',payload_json->'platform','durationMs',payload_json->'durationMs',
+ 'source',i.capture_source,'appId',i.app_id,'appName',payload_json->'appName',
+ 'privacy',payload_json->'privacy','ocr',jsonb_build_object('status',payload_json#>'{ocr,status}'),
+ 'stateSeries',jsonb_build_object('samples',jsonb_build_array(jsonb_build_object('at',payload_json#>'{stateSeries,samples,-1,at}'))),
+ 'provenance',jsonb_build_object('sourceId',payload_json#>'{provenance,sourceId}','externalId',payload_json#>'{provenance,externalId}',
+  'revision',payload_json#>'{provenance,revision}','calendar',payload_json#>'{provenance,calendar}',
+  'document',jsonb_build_object('timeBasis',payload_json#>'{provenance,document,timeBasis}',
+   'occurredAt',payload_json#>'{provenance,document,occurredAt}','recordedAt',payload_json#>'{provenance,document,recordedAt}',
+   'inferredAt',payload_json#>'{provenance,document,inferredAt}','coding',payload_json#>'{provenance,document,coding}')),
+ 'metadata',jsonb_build_object('memoryCorrection',payload_json#>'{metadata,memoryCorrection}',
+  'media',jsonb_build_object('sessions',coalesce((SELECT jsonb_agg(jsonb_build_object('appId',v->'appId'))
+    FROM jsonb_array_elements(payload_json#>'{metadata,media,sessions}') v),'[]'::jsonb)))
+))`;
+
+export async function scopeRecord(store:Store,id:string,fullProvenance=false){
+ return (await scopeRecords(store,[id],fullProvenance))[0];
 }
-export function scopeRecords(store:Store,ids:readonly string[]):CaptureRecord[] {
+export async function scopeRecords(store:Store,ids:readonly string[],fullProvenance=false){
  if(!ids.length)return [];
- const rows=store.db.prepare(`SELECT ${projection} AS scope FROM items WHERE id IN (SELECT value FROM json_each(?)) AND fingerprint IS NOT NULL AND deleted_at IS NULL`).all(JSON.stringify([...new Set(ids)])) as {scope:string}[];
- return rows.map(row=>JSON.parse(row.scope) as CaptureRecord);
+ const selected=fullProvenance?`${projection}||jsonb_build_object('provenance',payload_json->'provenance')`:projection;
+ const rows=await store.db.all<{scope:CaptureRecord}>(`SELECT ${selected} AS scope FROM items i
+    WHERE i.id=ANY($1) AND i.fingerprint IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded`,[ids]);
+ return rows.map(row=>row.scope);
 }
 
 export function withinEvidenceScope(record:CaptureRecord,scope:Range={}) {
