@@ -483,10 +483,10 @@ export class JobQueue {
  }
 
  abortLocal(id:string){const controller=this.active.get(id)?.controller;if(controller)this.localEffect(()=>controller.abort());}
- async isCurrentGrant(id:string,fence:string){
+ async isCurrentGrant(id:string,fence:string,lock=false){
   const active=this.active.get(id);
   if(!active||!active.claimed||active.fence!==fence||active.controller.signal.aborted)return false;
-  return Boolean(await this.store.db.get("SELECT 1 FROM jobs WHERE id=$1 AND fence=$2 AND state='running' AND active AND lease_until>$3",[id,fence,this.now()]));
+  return Boolean(await this.store.db.get("SELECT 1 FROM jobs WHERE id=$1 AND fence=$2 AND state='running' AND active AND lease_until>$3"+(lock?" FOR UPDATE":""),[id,fence,this.now()]));
  }
  async isCurrentInputGrant(id:string,fence:string){const step=await this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&await this.isCurrentGrant(id,fence)&&await handler.validate(step)&&(await handler.validateGrant?.(step)??true));}
  async isCurrentInputAuthority(id:string){const step=await this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&['running','waiting'].includes(step.state)&&await handler.validate(step)&&(await handler.validateGrant?.(step)??true));}

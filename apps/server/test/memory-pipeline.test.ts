@@ -586,6 +586,34 @@ test('review quote failure persists run and attempt locations and emits an ordin
   assert.ok(!JSON.stringify(events).includes('synthetic exact source'));assert.equal((await memories.list()).length,0);
 });
 
+test('an attempt observation holds its grant until the batch write commits',async t=>{
+ let pipeline!:MemoryPipeline;
+ const {store,directory,sources,memories}=await fixture(t,async()=>pipeline?.close());
+ const peer=await openTestStore(directory);
+ t.after(()=>peer.close());
+ const a=await publishMemorySource(sources,'generated',item('attempt-observation'));
+ const locks:string[]=[],run=store.db.run.bind(store.db);
+ // A concurrent cancellation must serialize with a late attempt update. Probe
+ // the actual row lock before the update, without holding up either worker.
+ t.mock.method(store.db,'run',async (sql:string,params?:readonly unknown[])=>{
+   if(sql.startsWith('UPDATE memory_batches SET json=')){
+     const next=JSON.parse(String(params![0]));
+     if(next.status==='running'&&next.attempts>0){
+       try{
+         await peer.db.get('SELECT id FROM jobs WHERE id=$1 FOR UPDATE NOWAIT',[params![1]]);
+         locks.push('unlocked');
+       }catch(error){locks.push((error as {code:string}).code);}
+     }
+   }
+   return run(sql,params);
+ });
+ pipeline=fixtureMemoryPipeline({store,memories,admission:memorySource(sources).admission,models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>empty()}});
+ const job=await pipeline.create({evidenceIds:[a.id]});
+ assert.equal((await pipeline.run(job.id)).status,'completed');
+ assert.ok(locks.length>0);
+ assert.deepEqual([...new Set(locks)],['55P03']);
+});
+
 test('independent memory batches overlap; same evidence is serialized and pause finishes only in-flight work',async t=>{
  let pipeline!:MemoryPipeline;
  const {store,sources,memories}=await fixture(t,async()=>pipeline?.close()),a=await publishMemorySource(sources,'generated',item('parallel-a','a'.repeat(600))),b=await publishMemorySource(sources,'generated',item('parallel-b','b'.repeat(300)));
@@ -593,7 +621,10 @@ test('independent memory batches overlap; same evidence is serialized and pause 
  pipeline=fixtureMemoryPipeline({store,memories,admission:memorySource(sources).admission,batchCharacters:256,concurrency:()=>3,models:{model:()=> 'fixture',configured:()=>true},phases:{query:async input=>{const id=input.evidenceIds[0];assert.ok(!running.has(id));running.add(id);peak=Math.max(peak,running.size);await new Promise<void>(r=>{releases.push(r);if(running.size===2)entered();});running.delete(id);return empty();}}});
  const job=await pipeline.create({evidenceIds:[a.id,b.id]}),done=pipeline.run(job.id);await bothEntered;assert.equal(peak,2);assert.equal((await pipeline.get(job.id)).runningBatches,2);
  assert.equal((await pipeline.pause(job.id)).status,'pausing');for(const release of releases.splice(0))release();const paused=await done;assert.equal(paused.status,'paused');assert.equal(paused.completedBatches,2);assert.ok(paused.pendingBatches!>0);
- await pipeline.resume(job.id);await t.waitFor(()=>assert.ok(releases.length>0));await pipeline.cancel(job.id);for(const release of releases.splice(0))release();await pipeline.run(job.id);assert.equal((await pipeline.get(job.id)).status,'cancelled');
+ await pipeline.resume(job.id);await t.waitFor(()=>assert.ok(releases.length>0));await pipeline.cancel(job.id);for(const release of releases.splice(0))release();
+ const cancelled=await pipeline.run(job.id);
+ assert.equal(cancelled.status,'cancelled');assert.equal(cancelled.runningBatches,0);
+ assert.equal((await pipeline.get(job.id)).status,'cancelled');
 });
 
 test('host quote feedback is delivered before query session closes and successful repair does not restart extraction',async t=>{

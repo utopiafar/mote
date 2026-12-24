@@ -468,7 +468,7 @@ export class MemoryPipeline {
           if(child)return new ExecutionFailure('waiting','semantic_processing_pending',Number(child.available_at)>Date.now()?Math.max(1000,Number(child.available_at)-Date.now()):60000);
         }
       },
-      execute:async(step,signal)=>{const fence=(await this.store.db.get('SELECT fence FROM jobs WHERE id=$1',[step.id]))?.fence,current=async()=>typeof fence==='string'&&await this.engine.isCurrentGrant(step.id,fence);
+      execute:async(step,signal)=>{const fence=(await this.store.db.get('SELECT fence FROM jobs WHERE id=$1',[step.id]))?.fence,current=async(lock=false)=>typeof fence==='string'&&await this.engine.isCurrentGrant(step.id,fence,lock);
         const job=await this.storedJob(String(step.input.jobId)),batch=await this.batch(String(step.input.batchId));
         const output=await this.execute(job.id,batch.id,signal,current);
         if(!output||'transportBatches' in output)return output;
@@ -1849,14 +1849,16 @@ export class MemoryPipeline {
     return chunks.every(chunk=>fingerprints.get(chunk.id)===chunk.fingerprint);
   }
   private async assertAutomatic(job:MemoryJob){if((job.automaticGrant||job.automaticGrants?.length)&&!await this.inputAdmission.automaticAllowed(job))throw new ExecutionFailure('permanent','memory_authorization_revoked');}
-  private async execute(id:string,batchId:string,signal:AbortSignal,currentGrant:()=>Promise<boolean>):Promise<BatchOutput|undefined> {
+  private async execute(id:string,batchId:string,signal:AbortSignal,currentGrant:(lock?:boolean)=>Promise<boolean>):Promise<BatchOutput|undefined> {
     // Slot admission and complete recording preparation must not form one
     // synchronous burst. The accepted grant is rechecked after each turn.
     await yieldTurn();
     const assertGrant=async ()=>{signal.throwIfAborted();if(!await currentGrant())throw new ExecutionFailure('waiting','interrupted');await this.assertAutomatic(await this.storedJob(id));};await assertGrant();
     const observeCurrent=async(update:()=>void|Promise<void>):Promise<boolean>=>{
       return await this.store.db.transaction(async()=>{
-        if(!await currentGrant()||(await this.batch(batchId)).status!=='running')return false;
+        // Cancellation changes the grant and projects its batch in one
+        // transaction. Serialize attempt/stage writes with that projection.
+        if(!await currentGrant(true)||(await this.batch(batchId)).status!=='running')return false;
         await update();return true;
       });
     };
