@@ -21,7 +21,7 @@ export function sourceRevisionHash({observedAt:_,...semantic}:SourceItem){
 type Version={capture_id:string;hash:string};
 export type SourceRegistration=z.infer<typeof sourceConnectionSchema>;
 export class SourceStore {
-  private readonly authorizationListeners=new Set<(id:string)=>void>();
+  private readonly authorizationListeners=new Set<(id:string)=>void|Promise<void>>();
   private capabilityEpoch=0;
   readonly capabilities=sourceCapabilities.clone();
   readonly contexts:SourceContextStore;
@@ -100,7 +100,7 @@ export class SourceStore {
   }
   private present(value:SourceConnection):SourceConnection{return this.capabilities.has(value.kind)?{...value,capabilities:{...this.capabilities.describe(value),...(value.kind==='coding-agent'?{codingEvidenceFieldsVersion:1 as const}:{})}}:{...value,enabled:false,status:{...value.status,state:'error',code:'source_adapter_unavailable'}};}
   /** Notify consumers with frozen source selections in the source write transaction. */
-  onAuthorizationChange(listener:(id:string)=>void){
+  onAuthorizationChange(listener:(id:string)=>void|Promise<void>){
     this.authorizationListeners.add(listener);
     return ()=>{this.authorizationListeners.delete(listener);};
   }
@@ -111,7 +111,7 @@ export class SourceStore {
       if(removed.changes){
         await onSourceConnectionDeletedForCards(this.store.db,id);
         await bumpProjectionRevision(this.store.db,'connections','ideas-base','library');
-        this.store.db.afterCommit(()=>{this.capabilityEpoch++;for(const listener of this.authorizationListeners)listener(id);});
+        this.store.db.afterCommit(async()=>{this.capabilityEpoch++;for(const listener of this.authorizationListeners)await listener(id);});
       }
       return removed.changes>0;
     });
@@ -127,7 +127,7 @@ export class SourceStore {
     await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,CONNECTIONS_REVISION);
     if(previous&&(previous.enabled!==value.enabled||previous.retention!==value.retention||previous.syncScopeVersion!==value.syncScopeVersion||
       (previous.status?.state==='permission_required')!==(value.status?.state==='permission_required'))){
-      this.store.db.afterCommit(()=>{this.capabilityEpoch++;for(const listener of this.authorizationListeners)listener(value.id);});
+      this.store.db.afterCommit(async()=>{this.capabilityEpoch++;for(const listener of this.authorizationListeners)await listener(value.id);});
     }
   }
   /** Read-only pin checked again inside each actual write, including queued intake. */

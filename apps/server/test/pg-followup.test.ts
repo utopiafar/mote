@@ -143,3 +143,35 @@ test('concurrent change polls drive one automatic batch and compact only after s
     assert.deepEqual(await service.feedStatus(),{pendingCount:0,blockedCount:0,canRetry:false});
   }finally{await service.close();await queue.close();auth.close();}
 });
+import {AssistantOnboarding} from '../src/assistant-onboarding.js';
+import {MemoryPipeline} from '../src/memory-pipeline.js';
+test('onboarding selects once, rolls back receipts and hides a withdrawn source before returning progress',async t=>{
+  const store=await setup(t);
+  const {service,queue,materials,sources,auth,check,batch,reader}=fixture(store);
+  const pipeline=new MemoryPipeline({store,memories:reader.memories,models:{configured:()=>false,model:()=> 'generated'},phases:{query:async()=>{throw Error('Unexpected query');}}});
+  const run=new AssistantOnboarding(store,materials,reader,auth,pipeline,()=>[],check);
+  try{
+    await pipeline.initialize();run.bindOutputs(batch,new AssistantCards(store,reader));
+    const now=new Date(Date.now()-60_000).toISOString(),body='Generated intake';
+    await sources.register({id:'fixture-source',name:'Generated',deviceId:'generated',kind:'custom',platform:'import',retention:'archive',enabled:true});
+    const origin=await sources.upsert('fixture-source',{externalId:'generated',revision:'1',observedAt:now,kind:'message',layer:'original',text:body});
+    const material=draft(body);
+    await materials.publish({...material,kind:'mote.note',origin:{...material.origin,firstAt:now,lastAt:now},
+      coverage:{state:'pending'},members:[{id:'member',kind:'capture',ref:'capture:'+origin.id}]});
+    const command=randomUUID(),input={sources:['fixture-source'],window:{days:30}};
+    await assert.rejects(store.db.transaction(async()=>{await run.start(input,command);throw Error('receipt');}),/receipt/);
+    assert.equal((await store.db.all("SELECT id FROM task_records WHERE kind='assistant.onboarding'")).length,0);
+    const [a,b]=await Promise.all([run.start(input,command),run.start(input,command)]);
+    assert.equal(a.id,b.id);
+    await run.tick();
+    const selected=await run.get(a.id);
+    assert.equal(selected.items.length,1);
+    assert.equal((await run.get(a.id,{kind:'selection',evidenceIds:[]})).items.length,0);
+    await assert.rejects(run.start({...input,window:{days:7}},command),{statusCode:409});
+    await assert.rejects(store.db.transaction(async()=>{await sources.update('fixture-source',{enabled:false});throw Error('restore');}),/restore/);
+    assert.equal((await run.get(a.id)).items.length,1);
+    await sources.update('fixture-source',{enabled:false});
+    assert.equal((await run.get(a.id)).items.length,0);
+    assert.equal((await store.db.get("SELECT metadata_json->>'error_code' withdrawn FROM assistant_control_state WHERE kind='assistant_onboarding_item'"))?.withdrawn,'onboarding_source_unavailable');
+  }finally{await run.close();await service.close();await pipeline.close();await queue.close();auth.close();}
+});
