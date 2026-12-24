@@ -32,7 +32,7 @@ export default {
         version: '1',
         run: context =>
           context.transform(output, async () => {
-            const artifact = context.readArtifact(context.dependencies.extract);
+            const artifact = await context.readArtifact(context.dependencies.extract);
             return { body: artifact.transcript.segments.map(s => s.text).join('\n').replace(/\r\n/g, '\n') };
           }),
       }),
