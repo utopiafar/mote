@@ -159,3 +159,56 @@ test('JSONB object order cannot change source revision or original capture ident
   assert.equal(retry.id,first.id);assert.equal(retry.duplicate,true);
   await assert.rejects(sources.upsert('generated',{...item,text:'Changed'}),/different content/);
 });
+
+test('Lark document discovery and confirmation persist before archival and remain fenced against withdrawal',async t=>{
+  const {store,sources}=await setup(t);
+  const {LarkDocumentSync}=await import('../src/connectors/lark-documents.js');
+  let active=true;
+  const document='generatedToken123';
+  const selection={documents:[document],calendarIds:[],pastDays:1,futureDays:1,timeZone:'UTC',autoSync:false};
+  const sync=new LarkDocumentSync({sources,documentState:(a,id,scope)=>larkDocumentState(store,a,id,scope)},'generated','generated',selection,
+    async()=>JSON.stringify({document:{document_id:document,revision_id:1,title:'Generated',content:'Generated text'}}),
+    async()=>{await store.db.get('SELECT 1');},()=>{if(!active)throw Error('revoked');});
+  await sync.discover();
+  assert.equal((await sync.status()).pending,1);
+  assert.equal(await sync.confirmed(),false);
+  await sync.confirm();
+  assert.equal(await sync.confirmed(),true);
+  active=false;
+  await assert.rejects(sync.archive(async()=>{throw Error('unexpected publish');}),/revoked/);
+  active=true;
+  await sync.archive(async item=>!(await sources.upsert('generated',item)).duplicate);
+  assert.equal((await sync.status()).pending,0);
+  assert.equal((await sources.getItem('generated',document))?.text,'Generated text');
+});
+
+test('MCP returns PostgreSQL source pages over in-memory transport and checks credentials again after hydration',async t=>{
+  const {store,sources}=await setup(t);
+  const {createMoteMcp}=await import('../src/connectors/mcp.js');
+  const {mcpContext}=await import('../src/connectors/mcp-context.js');
+  const {Client}=await import('@modelcontextprotocol/sdk/client/index.js');
+  const {InMemoryTransport}=await import('@modelcontextprotocol/sdk/inMemory.js');
+  const ctx=mcpContext({store,sources,evidenceReader:new EvidenceReader(store,sources),config:{dataDir:store.directory,token:randomUUID(),allowedOrigins:[]}});
+  let revoked=false,revokeOnRead=false;
+  const read=ctx.read.sources.listSources;
+  ctx.read.sources.listSources=async()=>{const rows=await read();if(revokeOnRead)revoked=true;return rows;};
+  const server=createMoteMcp(ctx.read,undefined,()=>{if(revoked)throw Error('revoked');});
+  const client=new Client({name:'generated',version:'1.0'}),[left,right]=InMemoryTransport.createLinkedPair();
+  try{
+    await server.connect(left);await client.connect(right);
+    const page=()=>client.callTool({name:'mote_sources',arguments:{view:'sources',limit:10}});
+    const result=await page();
+    assert.ok(!result.isError,JSON.stringify(result));
+    assert.match(JSON.stringify(result),/Generated source/);
+    assert.match(JSON.stringify(await client.readResource({uri:'mote://sources'})),/Generated source/);
+    const status=await client.callTool({name:'mote_status',arguments:{}});
+    assert.ok(!status.isError,JSON.stringify(status));
+    assert.match(JSON.stringify(status),/postgres-trigram/);
+    const search=await client.callTool({name:'mote_search',arguments:{mode:'browse'}});
+    assert.ok(!search.isError,JSON.stringify(search));
+    revokeOnRead=true;
+    const blocked=await page();
+    assert.equal(blocked.isError,true);
+    assert.doesNotMatch(JSON.stringify(blocked),/Generated source/);
+  }finally{await client.close();await server.close();}
+});

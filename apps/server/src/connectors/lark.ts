@@ -96,16 +96,16 @@ export class LarkConnector{
     if(!this.initialized||this.closed)return;
     this.timer=scheduler.register('connector.lark.sync',interval,()=>{if(this.saved.enabled&&this.saved.selection.autoSync&&this.selectionAuthorized()&&!this.active&&!this.closed)this.startSync(undefined,true);});
   }
-  status():LarkStatus{return {...this.snapshot,connected:this.snapshot.connected&&this.saved.enabled,calendarWriteAuthorized:this.saved.enabled&&this.saved.calendarWriteAuthorized===true,selection:structuredClone(this.saved.selection),syncIntervalSeconds:Math.floor((this.syncIntervalMs??900000)/1000),...(this.saved.account&&hasDocumentSelection(this.saved.selection)?{documentSync:this.documents().status()}:{}),...(this.job?{job:{...this.job}}:{}),...(this.saved.lastSyncAt?{lastSyncAt:this.saved.lastSyncAt}:{})};}
+  async status():Promise<LarkStatus>{return {...this.snapshot,connected:this.snapshot.connected&&this.saved.enabled,calendarWriteAuthorized:this.saved.enabled&&this.saved.calendarWriteAuthorized===true,selection:structuredClone(this.saved.selection),syncIntervalSeconds:Math.floor((this.syncIntervalMs??900000)/1000),...(this.saved.account&&hasDocumentSelection(this.saved.selection)?{documentSync:await this.documents().status()}:{}),...(this.job?{job:{...this.job}}:{}),...(this.saved.lastSyncAt?{lastSyncAt:this.saved.lastSyncAt}:{})};}
   async refresh(){
     if(this.closed)throw new ConnectorError('connector_closed',503);
-    if(this.active||this.reading||this.disconnecting)return this.status();
+    if(this.active||this.reading||this.disconnecting)return await this.status();
     return this.checking??=this.checkConnection().finally(()=>{this.checking=undefined;});
   }
   private async checkConnection(){
     await this.probe();
     if(!this.closed&&!this.disconnecting)await this.restoreWritableCalendarRoles(this.calendarAbort.signal);
-    return this.status();
+    return await this.status();
   }
   private needsWritableCalendarRoles(){
     return this.saved.enabled&&this.saved.calendarWriteAuthorized===true&&this.saved.selection.calendarIds.length>0&&this.saved.writableCalendars===undefined;
@@ -121,7 +121,7 @@ export class LarkConnector{
     const current=()=>{if(signal?.aborted)throw new ConnectorError('lark_operation_cancelled',409);};
     const run=(command:LarkCommand)=>{current();return signal?this.calendarPreflight(this.runner(command,{signal}),signal):this.runner(command);};
     try{const version=await run({kind:'version'});current();const match=version.match(/\b(\d+\.\d+\.\d+)\b/);this.snapshot={installed:true,version:match?.[1],configured:false,connected:false,missingScopes:[]};}
-    catch(e){if(signal?.aborted)throw e;this.snapshot={installed:false,configured:false,connected:false,missingScopes:[],error:this.code(e)};return this.status();}
+    catch(e){if(signal?.aborted)throw e;this.snapshot={installed:false,configured:false,connected:false,missingScopes:[],error:this.code(e)};return await this.status();}
     try{
       const raw=await run({kind:'status'});current();const data=larkJson(raw),user=data.identities?.user;
       this.snapshot.configured=typeof data.appId==='string'&&data.appId.length>0;
@@ -135,13 +135,13 @@ export class LarkConnector{
       this.account=this.snapshot.connected?hash(`${data.appId}:${user.openId}`):undefined;
       if(this.saved.account&&this.account&&this.saved.account!==this.account){this.invalidateCalendarActions();await this.pauseSources();this.saved={version:1,enabled:false,selection:defaults()};await this.file.write(this.saved);this.snapshot.error='lark_account_changed';}
     }catch(e){if(signal?.aborted)throw e;this.snapshot.error=this.code(e);this.account=undefined;}
-    return this.status();
+    return await this.status();
   }
   private code(error:unknown){return error instanceof ConnectorError?error.code:error instanceof z.ZodError?'lark_response_invalid':'lark_operation_failed';}
   private assertIdle(){if(this.closed)throw new ConnectorError('connector_closed',503);if(this.active||this.checking||this.reading||this.disconnecting)throw new ConnectorError('lark_busy',409);}
   private start(kind:LarkJob['kind'],work:(signal:AbortSignal,job:LarkJob)=>Promise<void>,documentsOnly=false):LarkJob{
     this.assertIdle();if(['login','configure','setup','selection'].includes(kind))this.invalidateCalendarActions();const job:LarkJob={id:randomUUID(),kind,state:'running'};this.job=job;const controller=new AbortController();this.controller=controller;
-    this.active=Promise.resolve().then(()=>work(controller.signal,job)).then(()=>{job.state='completed';delete this.snapshot.error;}).catch(e=>{job.state=controller.signal.aborted?'cancelled':'failed';job.error=this.code(e);this.snapshot.error=job.error;if(kind==='sync')this.reportSources('error',job.error,documentsOnly);}).finally(()=>{delete job.authorizationUrl;delete job.expiresAt;this.active=undefined;this.controller=undefined;});
+    this.active=Promise.resolve().then(()=>work(controller.signal,job)).then(()=>{job.state='completed';delete this.snapshot.error;}).catch(async e=>{job.state=controller.signal.aborted?'cancelled':'failed';job.error=this.code(e);this.snapshot.error=job.error;if(kind==='sync')await this.reportSources('error',job.error,documentsOnly);}).finally(()=>{delete job.authorizationUrl;delete job.expiresAt;this.active=undefined;this.controller=undefined;});
     return {...job};
   }
   private async run(command:LarkCommand,signal:AbortSignal){if(signal.aborted)throw new ConnectorError('lark_operation_cancelled',409);return this.runner(command,{signal});}
@@ -153,7 +153,7 @@ export class LarkConnector{
   });}
   configure(raw:unknown){const input=z.object({appId:z.string().regex(/^cli_[A-Za-z0-9]+$/).max(100),secret:z.string().min(1).max(1000).refine(v=>!/[\r\n\0]/.test(v)),brand:z.enum(['feishu','lark'])}).strict().parse(raw);return this.start('configure',async signal=>{await this.disable();await this.run({kind:'configure',...input},signal);await this.probe();if(!this.snapshot.configured)throw new ConnectorError('lark_not_configured',409);});}
   login(calendar=false){return this.start('login',async(signal,job)=>{
-    const priorEnabled=new Map(this.ctx.sources.listSources().map(source=>[source.id,source.enabled]));
+    const priorEnabled=new Map((await this.ctx.sources.listSources()).map(source=>[source.id,source.enabled]));
     await this.disable();
     // Preserve write scopes already granted to this same account; a read
     // reauthorization must not silently drop them, but it never adds them and
@@ -163,7 +163,7 @@ export class LarkConnector{
     await this.authorizeDevice(requested,signal,job);
     await this.probe();if(signal.aborted)throw new ConnectorError('lark_operation_cancelled',409);if(!this.snapshot.connected||!this.account)throw new ConnectorError('lark_login_incomplete',409);
     if(this.snapshot.missingScopes.length||calendar&&!this.grantedScopes.has('calendar:calendar:readonly'))throw new ConnectorError('lark_permission_required',403);
-    const next={...this.saved,enabled:true,account:this.account};await this.file.write(next);this.saved=next;for(const [id,enabled] of priorEnabled)if(enabled&&(id===this.sourceId('docs')||this.saved.selection.calendarIds.some(calendar=>id===this.sourceId('calendar',calendar))))this.ctx.sources.update(id,{enabled:true});
+    const next={...this.saved,enabled:true,account:this.account};await this.file.write(next);this.saved=next;for(const [id,enabled] of priorEnabled)if(enabled&&(id===this.sourceId('docs')||this.saved.selection.calendarIds.some(calendar=>id===this.sourceId('calendar',calendar))))await this.ctx.sources.update(id,{enabled:true});
   });}
   /** Separate write consent on the existing account. Read sources, selection
    * and archived material stay untouched. */
@@ -187,11 +187,11 @@ export class LarkConnector{
     const expires=AbortSignal.timeout(data.expires_in*1000);
     try{await this.run({kind:'complete',deviceCode:data.device_code},AbortSignal.any([signal,expires]));}catch(e){if(expires.aborted&&!signal.aborted)throw new ConnectorError('lark_authorization_expired',409);throw e;}
   }
-  async cancel(){this.invalidateCalendarActions();this.controller?.abort();await this.active;await Promise.allSettled([...this.calendarWrites]);return this.status();}
+  async cancel(){this.invalidateCalendarActions();this.controller?.abort();await this.active;await Promise.allSettled([...this.calendarWrites]);return await this.status();}
   private sourceId(kind:'docs'|'calendar',id=''){return `lark-${kind}-${hash(`${this.saved.account}:${id}`).slice(0,24)}`;}
-  private async pauseSources(){if(!this.saved.account)return;for(const id of [this.sourceId('docs'),...this.saved.selection.calendarIds.map(id=>this.sourceId('calendar',id))]){try{this.ctx.sources.update(id,{enabled:false});}catch{}}}
+  private async pauseSources(){if(!this.saved.account)return;for(const id of [this.sourceId('docs'),...this.saved.selection.calendarIds.map(id=>this.sourceId('calendar',id))]){try{await this.ctx.sources.update(id,{enabled:false});}catch{}}}
   private async disable(){await this.pauseSources();this.saved={...this.saved,enabled:false};await this.file.write(this.saved);}
-  async disconnect(){if(this.disconnecting)throw new ConnectorError('lark_busy',409);this.disconnecting=true;this.invalidateCalendarActions();try{this.readController?.abort();await this.reading?.catch(()=>{});await this.checking;await this.cancel();await this.disable();const next={...this.saved,calendarWriteAuthorized:false};await this.file.write(next);this.saved=next;return this.status();}finally{this.disconnecting=false;}}
+  async disconnect(){if(this.disconnecting)throw new ConnectorError('lark_busy',409);this.disconnecting=true;this.invalidateCalendarActions();try{this.readController?.abort();await this.reading?.catch(()=>{});await this.checking;await this.cancel();await this.disable();const next={...this.saved,calendarWriteAuthorized:false};await this.file.write(next);this.saved=next;return await this.status();}finally{this.disconnecting=false;}}
   private async requireConnected(signal?:AbortSignal){await this.probe(signal);if(signal?.aborted)throw new ConnectorError('lark_operation_cancelled',409);if(!this.snapshot.connected||!this.saved.enabled||!this.account||this.account!==this.saved.account)throw new ConnectorError('lark_not_connected',409);}
   private async listCalendars(signal?:AbortSignal):Promise<ListedCalendar[]>{
     let token:string|undefined;const all:ListedCalendar[]=[];const seen=new Set<string>();
@@ -232,75 +232,75 @@ export class LarkConnector{
       const calendars=input.calendarIds.length?await this.listCalendars(signal):[];
       if(input.calendarIds.some(id=>!calendars.some(calendar=>calendar.id===id)))throw new ConnectorError('lark_calendar_not_available',400);
       const writableCalendars=writableSelection(calendars,input.calendarIds);
-      if(signal.aborted)throw new ConnectorError('lark_operation_cancelled',409);const previous=[...(hasDocumentSelection(this.saved.selection)?[this.sourceId('docs')]:[]),...this.saved.selection.calendarIds.map(id=>this.sourceId('calendar',id))];const next={...this.saved,selection:input,selectionAuthorized:true,writableCalendars};await this.file.write(next);this.saved=next;this.snapshot.missingScopes=missingScopes(input,this.grantedScopes);this.registerSources();const retained=new Set([...(hasDocumentSelection(input)?[this.sourceId('docs')]:[]),...input.calendarIds.map(id=>this.sourceId('calendar',id))]);for(const id of previous)if(!retained.has(id)&&this.ctx.read.sourceExists(id))this.ctx.sources.update(id,{enabled:false});
+      if(signal.aborted)throw new ConnectorError('lark_operation_cancelled',409);const previous=[...(hasDocumentSelection(this.saved.selection)?[this.sourceId('docs')]:[]),...this.saved.selection.calendarIds.map(id=>this.sourceId('calendar',id))];const next={...this.saved,selection:input,selectionAuthorized:true,writableCalendars};await this.file.write(next);this.saved=next;this.snapshot.missingScopes=missingScopes(input,this.grantedScopes);await this.registerSources();const retained=new Set([...(hasDocumentSelection(input)?[this.sourceId('docs')]:[]),...input.calendarIds.map(id=>this.sourceId('calendar',id))]);for(const id of previous)if(!retained.has(id)&&await this.ctx.read.sourceExists(id))await this.ctx.sources.update(id,{enabled:false});
     });
-    await this.active;if(this.job?.state==='failed'||this.job?.state==='cancelled')throw new ConnectorError(this.job.error??'lark_operation_failed',400);return this.status();
+    await this.active;if(this.job?.state==='failed'||this.job?.state==='cancelled')throw new ConnectorError(this.job.error??'lark_operation_failed',400);return await this.status();
   }
   private selectionAuthorized(){return this.saved.selectionAuthorized===true||this.saved.selection.documents.length>0||this.saved.selection.calendarIds.length>0;}
-  private registerSources(){
-    const add=(id:string,name:string,kind:'lark-docs'|'lark-calendar')=>{this.ctx.sources.register({id,name,kind,deviceId:'lark-server',platform:'import',retention:kind==='lark-docs'?'archive':'snapshot'});};
-    if(hasDocumentSelection(this.saved.selection))add(this.sourceId('docs'),moteText('飞书文档'),'lark-docs');
-    for(const id of this.saved.selection.calendarIds)add(this.sourceId('calendar',id),moteText('飞书日历 · {0}',id.slice(0,80)),'lark-calendar');
+  private async registerSources(){
+    const add=async (id:string,name:string,kind:'lark-docs'|'lark-calendar')=>{await this.ctx.sources.register({id,name,kind,deviceId:'lark-server',platform:'import',retention:kind==='lark-docs'?'archive':'snapshot'});};
+    if(hasDocumentSelection(this.saved.selection))await add(this.sourceId('docs'),moteText('飞书文档'),'lark-docs');
+    for(const id of this.saved.selection.calendarIds)await add(this.sourceId('calendar',id),moteText('飞书日历 · {0}',id.slice(0,80)),'lark-calendar');
   }
-  private reportSources(state:'syncing'|'error',code?:string,documentsOnly=false){if(!this.saved.account)return;for(const source of this.ctx.sources.listSources()){if(source.enabled&&(state!=='error'||source.status?.state==='syncing')&&(source.id===this.sourceId('docs')||!documentsOnly&&this.saved.selection.calendarIds.some(id=>source.id===this.sourceId('calendar',id))))this.ctx.sources.reportStatus(source.id,{state,...(code?{code}:{})});}}
+  private async reportSources(state:'syncing'|'error',code?:string,documentsOnly=false){if(!this.saved.account)return;for(const source of await this.ctx.sources.listSources()){if(source.enabled&&(state!=='error'||source.status?.state==='syncing')&&(source.id===this.sourceId('docs')||!documentsOnly&&this.saved.selection.calendarIds.some(id=>source.id===this.sourceId('calendar',id))))await this.ctx.sources.reportStatus(source.id,{state,...(code?{code}:{})});}}
   private documents(signal?:AbortSignal){
     const account=this.saved.account??'',selection=structuredClone(this.saved.selection),scope=documentScope(selection),sourceId=this.sourceId('docs');
-    const authorize=()=>{if(signal?.aborted)throw new ConnectorError('lark_operation_cancelled',409);if(!this.saved.enabled||this.saved.account!==account||documentScope(this.saved.selection)!==scope)throw new ConnectorError('lark_document_scope_changed',409);if(!this.ctx.sources.getSource(sourceId).enabled)throw new ConnectorError('lark_source_paused',409);};
+    const authorize=async ()=>{if(signal?.aborted)throw new ConnectorError('lark_operation_cancelled',409);if(!this.saved.enabled||this.saved.account!==account||documentScope(this.saved.selection)!==scope)throw new ConnectorError('lark_document_scope_changed',409);if(!(await this.ctx.sources.getSource(sourceId)).enabled)throw new ConnectorError('lark_source_paused',409);};
     return new LarkDocumentSync({documentState:this.ctx.documentState,sources:{getItem:this.ctx.sources.getItem}},account,sourceId,selection,command=>this.run(command,signal??new AbortController().signal),async()=>{
-      authorize();const data=larkJson(await this.run({kind:'status'},signal??new AbortController().signal)),user=data.identities?.user;
+      await authorize();const data=larkJson(await this.run({kind:'status'},signal??new AbortController().signal)),user=data.identities?.user;
       if(user?.available!==true||hash(`${data.appId}:${user.openId}`)!==account)throw new ConnectorError('lark_account_changed',409);
-      authorize();
+      await authorize();
     },authorize);
   }
   startPreview(){return this.start('preview',async(signal,job)=>{
-    await this.requireConnected();if(this.snapshot.missingScopes.length)throw new ConnectorError('lark_permission_required',403);this.registerSources();const documents=this.documents(signal);await documents.discover();job.result={imported:0,duplicates:0,discovered:documents.status().previewTotal??0};
+    await this.requireConnected();if(this.snapshot.missingScopes.length)throw new ConnectorError('lark_permission_required',403);await this.registerSources();const documents=this.documents(signal);await documents.discover();job.result={imported:0,duplicates:0,discovered:(await documents.status()).previewTotal??0};
   });}
   startSync(reference?:string,automatic=false){return this.start('sync',async(signal,job)=>{
-    if(automatic&&(!this.selectionAuthorized()||hasDocumentSelection(this.saved.selection)&&!this.documents(signal).confirmed()&&!this.saved.selection.calendarIds.length))return;
+    if(automatic&&(!this.selectionAuthorized()||hasDocumentSelection(this.saved.selection)&&!await this.documents(signal).confirmed()&&!this.saved.selection.calendarIds.length))return;
     await this.requireConnected(signal);
     await this.restoreWritableCalendarRoles(signal);
     signal.throwIfAborted();
-    if(this.snapshot.missingScopes.length)throw new ConnectorError('lark_permission_required',403);this.registerSources();this.reportSources('syncing',undefined,Boolean(reference));const result:NonNullable<LarkJob['result']>={imported:0,duplicates:0};job.result=result;
+    if(this.snapshot.missingScopes.length)throw new ConnectorError('lark_permission_required',403);await this.registerSources();await this.reportSources('syncing',undefined,Boolean(reference));const result:NonNullable<LarkJob['result']>={imported:0,duplicates:0};job.result=result;
     const write=async(sourceId:string,item:SourceItem,bytes?:Buffer)=>{
       if(signal.aborted)throw new ConnectorError('lark_operation_cancelled',409);
-      const authorize=()=>{if(signal.aborted||!this.saved.enabled||!this.ctx.sources.getSource(sourceId).enabled)throw new ConnectorError('lark_operation_cancelled',409);const documentId=item.document?.activity?.documentId??item.externalId;if(this.ctx.read.forgotten(sourceId,documentId))throw new ConnectorError('lark_document_forgotten',410);};
+      const authorize=async ()=>{if(signal.aborted||!this.saved.enabled||!(await this.ctx.sources.getSource(sourceId)).enabled)throw new ConnectorError('lark_operation_cancelled',409);const documentId=item.document?.activity?.documentId??item.externalId;if(await this.ctx.read.forgotten(sourceId,documentId))throw new ConnectorError('lark_document_forgotten',410);};
       let ack:{duplicate:boolean};
       if(bytes){
-        if(!this.ctx.files)throw new ConnectorError('lark_file_archive_unavailable',503);if(this.ctx.sources.getSource(sourceId).retention!=='archive')throw new ConnectorError('lark_document_archive_required',409);
-        const prior=this.ctx.sources.getItem(sourceId,item.externalId);
+        if(!this.ctx.files)throw new ConnectorError('lark_file_archive_unavailable',503);if((await this.ctx.sources.getSource(sourceId)).retention!=='archive')throw new ConnectorError('lark_document_archive_required',409);
+        const prior=await this.ctx.sources.getItem(sourceId,item.externalId);
         if(prior?.revision===item.revision)ack={duplicate:true};
         else {
-          const upload=this.ctx.files.begin({sourceId,previousRevision:prior?.revision??null,item,relativePath:`lark/${hash(item.externalId)}.md`,sizeBytes:bytes.length,sha256:hash(bytes.toString('utf8'))},authorize);
+          const upload=await this.ctx.files.begin({sourceId,previousRevision:prior?.revision??null,item,relativePath:`lark/${hash(item.externalId)}.md`,sizeBytes:bytes.length,sha256:hash(bytes.toString('utf8'))},authorize);
           if(upload.ack)ack=upload.ack;
-          else {for(let part=0;part<Math.ceil(bytes.length/FILE_PART_BYTES);part++)this.ctx.files.part(upload.uploadId,part,bytes.subarray(part*FILE_PART_BYTES,Math.min(bytes.length,(part+1)*FILE_PART_BYTES)),authorize);ack=await this.ctx.files.commit(upload.uploadId,authorize,signal);}
+          else {for(let part=0;part<Math.ceil(bytes.length/FILE_PART_BYTES);part++)await this.ctx.files.part(upload.uploadId,part,bytes.subarray(part*FILE_PART_BYTES,Math.min(bytes.length,(part+1)*FILE_PART_BYTES)),authorize);ack=await this.ctx.files.commit(upload.uploadId,authorize,signal);}
         }
       }else ack=await this.ctx.sources.upsert(sourceId,item,authorize);
       result[ack.duplicate?'duplicates':'imported']++;return !ack.duplicate;
     };
     const docSource=this.sourceId('docs');let failure:string|undefined;
-    if(hasDocumentSelection(this.saved.selection)&&this.ctx.sources.getSource(docSource).enabled){
+    if(hasDocumentSelection(this.saved.selection)&&(await this.ctx.sources.getSource(docSource)).enabled){
       const documents=this.documents(signal);
       // Saving a range enables metadata preview, while the first explicit sync
       // confirms body collection. Timers never bypass that confirmation.
-      if(!automatic||documents.confirmed()){
-        const first=!documents.confirmed(),hasPreview=Boolean(documents.status().previewAt);if(!automatic)documents.confirm();
+      if(!automatic||await documents.confirmed()){
+        const first=!await documents.confirmed(),hasPreview=Boolean((await documents.status()).previewAt);if(!automatic)await documents.confirm();
         try {if(!reference&&!(first&&hasPreview))await documents.discover();}catch(error){if(signal.aborted)throw error;failure=this.code(error);}
         const summary=await documents.archive((item,bytes)=>write(docSource,item,bytes),reference);
-        const documentStatus=documents.status();
+        const documentStatus=await documents.status();
         if(this.saved.selection.documentDiscovery||this.saved.selection.folders||this.saved.selection.wikiRoots)Object.assign(result,summary,{discovered:documentStatus.previewTotal??0});
         if(documentStatus.failed)failure='lark_partial_failure';
-        this.ctx.sources.reportStatus(docSource,{state:failure?'error':'idle',...(failure?{code:failure}:{lastSyncAt:now()})});
-      }else this.ctx.sources.reportStatus(docSource,{state:'idle'});
+        await this.ctx.sources.reportStatus(docSource,{state:failure?'error':'idle',...(failure?{code:failure}:{lastSyncAt:now()})});
+      }else await this.ctx.sources.reportStatus(docSource,{state:'idle'});
     }
     const {pastDays,futureDays,timeZone}=this.saved.selection;
     const start=Math.floor(Date.now()/1000)-pastDays*86400,end=Math.floor(Date.now()/1000)+futureDays*86400;
     for(const calendarId of reference?[]:this.saved.selection.calendarIds){
-      const sourceId=this.sourceId('calendar',calendarId);if(!this.ctx.sources.getSource(sourceId).enabled)continue;
+      const sourceId=this.sourceId('calendar',calendarId);if(!(await this.ctx.sources.getSource(sourceId)).enabled)continue;
       try{const events=new Map<string,unknown>();
         for(let from=start;from<end;from+=30*86400){const raw=larkJson(await this.run({kind:'events',calendarId,start:from,end:Math.min(end,from+30*86400)},signal));const data=z.object({items:z.array(eventSchema).max(5000)}).parse(raw.data??raw);for(const e of data.items)events.set(e.event_id,e);if(events.size>10000)throw new ConnectorError('lark_event_limit',413);}
-        for(const [id,e] of events)await write(sourceId,larkEvent(e,timeZone,this.ctx.sources.getItem(sourceId,id)));
-        this.ctx.sources.reportStatus(sourceId,{state:'idle',lastSyncAt:now()});
-      }catch(error){if(signal.aborted)throw error;failure=this.code(error);this.ctx.sources.reportStatus(sourceId,{state:'error',code:failure});}
+        for(const [id,e] of events)await write(sourceId,larkEvent(e,timeZone,await this.ctx.sources.getItem(sourceId,id)));
+        await this.ctx.sources.reportStatus(sourceId,{state:'idle',lastSyncAt:now()});
+      }catch(error){if(signal.aborted)throw error;failure=this.code(error);await this.ctx.sources.reportStatus(sourceId,{state:'error',code:failure});}
     }
     if(failure)throw new ConnectorError(failure,502);
     const next={...this.saved,lastSyncAt:now()};await this.file.write(next);this.saved=next;
