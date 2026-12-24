@@ -2,6 +2,7 @@ import {escapeLiteral} from 'pg';
 import type {PgDatabase} from './pg-database.js';
 import {ALL_SCOPES} from './projection-scopes.js';
 import {StoreError} from './store-error.js';
+import {LEGACY_ENCRYPTION_ERROR} from './legacy-encryption-check.mjs';
 import {
   ALLOWED_ITEM_OUTPUT_KINDS, ASSISTANT_CONTROL_STATE_KINDS, CONNECTOR_SYNC_STATE_KINDS,
   FILE_CONTROL_STATE_KINDS, MATERIAL_STATE_KINDS, MEMORY_CONTROL_STATE_KINDS, MEMORY_EVENTS_KINDS,
@@ -695,6 +696,9 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {hasPgVecto
     // Serialize competing first opens, including extension creation and seeding.
     await tx.query('SELECT pg_advisory_xact_lock(hashtext(current_database()), $1)', [PG_EPOCH8_VERSION]);
     await tx.exec(vault);
+    if (await tx.get("SELECT 1 FROM runtime_state WHERE key='content-key-id'")) {
+      throw new StoreError(LEGACY_ENCRYPTION_ERROR, 409);
+    }
     const version = String(PG_EPOCH8_VERSION);
     const incompatible = await tx.get(`SELECT key FROM runtime_state
       WHERE key IN ('backend_epoch','schema_version') AND value <> $1`, [version]);

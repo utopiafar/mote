@@ -242,7 +242,14 @@ export class ManagedPostgresRuntime {
   }
 
   private async startLocal() {
-    if (existsSync(join(this.dataDir, 'mote.sqlite')) && !existsSync(this.pgdata)) {
+    // Inspect directory entries before any mkdir/chmod or postmaster start.
+    // A dangling sidecar is also evidence of a previous archive.
+    const base = lstatSync(this.dataDir, {throwIfNoEntry: false});
+    if (base && (!base.isDirectory() || base.uid !== process.getuid?.())) {
+      throw new StoreError('Managed PostgreSQL requires an owned directory', 409);
+    }
+    const legacy = ['mote.sqlite', 'mote.sqlite-wal', 'mote.sqlite-shm', 'mote.sqlite-journal'];
+    if (!existsSync(this.pgdata) && legacy.some(name => lstatSync(join(this.dataDir, name), {throwIfNoEntry: false}))) {
       throw Object.assign(new StoreError(
         'Mote Epoch 8 uses PostgreSQL with a clean start. Existing SQLite data in this directory was preserved untouched; use a new data directory or archive old SQLite files first.', 409,
       ), {code: 'MOTE_EPOCH8_SQLITE_ARCHIVE_REQUIRED'});

@@ -5,6 +5,7 @@ import {invalidateTaskEvidenceDb} from './task-evidence.js';
 import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
 import { createHash } from 'node:crypto';
 import {readdir,stat} from 'node:fs/promises';
+import {lstatSync} from 'node:fs';
 import { join } from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {isHistoricalContentBackfill} from '@mote/shared';
@@ -166,6 +167,10 @@ export class EvidenceStore {
     this.invalidation.subscribe('itemsForgotten',e=>this.signalInvalidation(e.captureIds,true));
   }
   static async open(directory:string,options:StoreOptions={}){
+    for(const path of [join(directory,'files'),join(directory,'files','objects')]){
+      const entry=lstatSync(path,{throwIfNoEntry:false});
+      if(entry&&(!entry.isDirectory()||entry.uid!==process.getuid?.()))throw new StoreError('Asset storage requires an owned directory',409);
+    }
     const runtime=await openManagedPostgres({...options,dataDir:directory});
     const db=new PgDatabase(runtime.poolConfig);
     try{
