@@ -906,7 +906,7 @@ export class FileProcessing {
     await this.startMediaReconciliation();
     await this.imageControl?.prepare();
     for(const row of await this.files.store.db.all("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='file_job' AND current=true AND revision NOT IN ('succeeded','cancelled','skipped') AND ((metadata_json#>>'{error}') IS NULL OR (metadata_json#>>'{error}')!='file_processor_version_unavailable') AND (metadata_json#>>'{policy_json}') IS NOT NULL")){
-      if(await this.retiredAudioVersion(String(row.capture_id))){const fid=fileJobId(String(row.capture_id)),ts=new Date().toISOString();const changed=(await this.files.store.db.run("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job' AND revision IS NOT 'waiting'",[ts,fid])).changes;if(changed)await recordUpsertChange(this.files.store.db,String(row.capture_id));else await this.files.store.db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job'",[ts,fid]);}
+      if(await this.retiredAudioVersion(String(row.capture_id))){const fid=fileJobId(String(row.capture_id)),ts=new Date().toISOString();const changed=(await this.files.store.db.run("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job' AND revision IS DISTINCT FROM 'waiting'",[ts,fid])).changes;if(changed)await recordUpsertChange(this.files.store.db,String(row.capture_id));else await this.files.store.db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job'",[ts,fid]);}
     }
     const driftWatermark=await this.readSummaryDriftWatermark();
     if(driftWatermark!==this.summaryDriftWatermark){
@@ -946,7 +946,26 @@ export class FileProcessing {
     }));
     return (await asyncMap(ordered,async job=>await this.enqueue(job.captureId,job.state==='succeeded'?'summary':'pipeline'))).filter((id):id is string=>Boolean(id));
   }
-  async tick(){await this.runtime.ready;if(this.stopping||this.closing)return;const revision=this.saved.revision,first=await this.prepare();await this.imageControl?.tick();if(this.stopping||this.closing||revision!==this.saved.revision)return;await this.engine.drain([...new Set([...first,...await this.prepare()])]);if(this.stopping||this.closing||revision!==this.saved.revision)return;const summaries=await asyncFlatMap(first,async id=>{const step=await this.engine.get(id);return step?(await this.engine.list({operationId:step.operationId,kind:'files.summary',limit:100})).items.map(s=>s.id):[];});await this.engine.drain([...await this.prepare(),...summaries]);}
+  async tick(){
+    await this.runtime.ready;
+    if(this.stopping||this.closing)return;
+    const revision=this.saved.revision,first=await this.prepare();
+    await this.imageControl?.tick();
+    if(this.stopping||this.closing||revision!==this.saved.revision)return;
+    // Admission can claim a file between the two candidate reads. Include
+    // work already in flight, which no longer has a waiting file projection.
+    const pending=await this.prepare();
+    const active=await this.files.store.db.all<{id:string}>(`SELECT id FROM jobs
+      WHERE active AND state='running' AND kind IN ('files.pipeline','files.summary')`);
+    const ids=[...new Set([...first,...pending,...active.map(row=>row.id)])];
+    await this.engine.drain(ids);
+    if(this.stopping||this.closing||revision!==this.saved.revision)return;
+    const summaries=await asyncFlatMap(ids,async id=>{
+      const step=await this.engine.get(id);
+      return step?(await this.engine.list({operationId:step.operationId,kind:'files.summary',limit:100})).items.map(s=>s.id):[];
+    });
+    await this.engine.drain([...await this.prepare(),...summaries]);
+  }
   private async exists(id:string,revision:string,phase:'pipeline'|'summary'='pipeline'){
     if(this.stopping||!await this.files.readableFile(id)||!await fileAttachmentAvailable(this.files.store,id))return false;
     const version=await this.files.version(id),file=JSON.parse(version.manifest);if(file.item.layer==='snapshot'&&((!(await this.files.sources.getSource(file.sourceId)).enabled||(await this.files.sources.getSource(file.sourceId)).retention==='reference')||(await this.files.sources.getItem(file.sourceId,file.item.externalId))?.revision!==file.item.revision))return false;
@@ -1234,10 +1253,12 @@ export class FileProcessing {
           await lockEvidence(tx,['file:dialogue:'+id]);
           signal.throwIfAborted();if(!await this.exists(id,revision))throw new ExecutionFailure('stale','input_changed');
           const transcript=await this.transcript(outputArtifact);
-          await writeFileTranscriptChunks(this.files.store,id,outputArtifact,transcript,{kind:'dialogue'});
           const flipped=(await db.all("SELECT id FROM item_outputs WHERE item_id=$1 AND kind='file_artifact' AND revision='dialogue' AND (id=$2 OR current=true)",[id,outputArtifact]) as {id:string}[]).map(r=>r.id);
           await db.run("UPDATE item_outputs SET current=CASE WHEN id=$1 THEN true ELSE false END WHERE item_id=$2 AND kind='file_artifact' AND revision='dialogue'",[outputArtifact,id]);
-          if(flipped.length)await db.transaction(async tx=>await recordActionChunkChangesForArtifacts(tx,flipped));
+          // The writer locks and checks the current container. Activate the
+          // retained revision first so both changes commit or roll back together.
+          await writeFileTranscriptChunks(this.files.store,id,outputArtifact,transcript,{kind:'dialogue'});
+          if(flipped.length)await recordActionChunkChangesForArtifacts(tx,flipped);
           await recordUpsertChange(db,id);await this.invalidate(id);
 
         });

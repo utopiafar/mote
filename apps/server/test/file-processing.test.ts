@@ -1,3 +1,5 @@
+import {checkOldEpochRefusal,assertNativeSearchIndexes} from './helpers/pg-catalog.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testScope} from './fixtures/plugin-scope.js';
 import {decodeSourceText} from '@mote/shared';
 const formalValue=(record:{ocrText:string}):any=>decodeSourceText('speech-text-v2',record.ocrText)??{text:record.ocrText};
@@ -58,11 +60,11 @@ const overlappingRaw:Transcript={durationMs:3000,segments:[
 ]};
 const overlappingDiarization={...diary,segments:[{startMs:0,endMs:1700,speaker:'SPEAKER_0'},{startMs:1900,endMs:3000,speaker:'SPEAKER_1'}]};
 async function fixture(t:any,options:any={}){
- const dir=mkdtempSync(join(tmpdir(),'mote-processing-')),store=new Store(dir),sources=new SourceStore(store),files=new FileStore(store,sources);
- sources.register({id:'phone',name:'Synthetic phone',kind:'local-files',deviceId:'phone',platform:'android',retention:'archive'});
+ const dir=mkdtempSync(join(tmpdir(),'mote-processing-')),store=await openTestStore(dir),sources=new SourceStore(store),files=new FileStore(store,sources);
+ await sources.register({id:'phone',name:'Synthetic phone',kind:'local-files',deviceId:'phone',platform:'android',retention:'archive'});
  const bytes=options.file?.bytes??wave,filename=options.file?.name??'fixture.wav';
  const manifest={sourceId:'phone',item:{externalId:filename,revision:'1',observedAt:new Date().toISOString(),title:options.file?.name??'Synthetic interview.wav',kind:'file',layer:'original',text:'',mimeType:options.file?.mimeType??'audio/wav',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)};
- const begun=files.begin(manifest,()=>{});files.part(begun.uploadId,0,bytes,()=>{});const ack=await files.commit(begun.uploadId,()=>{});let asrCalls=0,diaryCalls=0,summaries=0,disposed=false;
+ const begun=await files.begin(manifest,()=>{});await files.part(begun.uploadId,0,bytes,()=>{});const ack=await files.commit(begun.uploadId,()=>{});let asrCalls=0,diaryCalls=0,summaries=0,disposed=false;
  const provider={transcribe:async(input:any)=>{asrCalls++;return options.transcribe?options.transcribe(input):raw;}};
  // Generic extension coverage keeps its independently authored Transcript and
  // alignment semantics. The public FunASR tests below use the native transport.
@@ -73,19 +75,27 @@ async function fixture(t:any,options:any={}){
   ctx.effect(()=>{const dispose=ctx.moteFileProcessors.register({id:'fixture.diarize',name:'Synthetic diarizer',version:'1',stage:'diarize',localOnly:true,mediaTypes:['audio/'],async process(input){diaryCalls++;if(options.failFirst&&diaryCalls===1)throw Error('generated failure');return options.diarize?options.diarize(input):options.diarization??diary;}});return()=>{disposed=true;dispose();};});}};
  const diagnostics=new ServerDiagnostics({directory:join(dir,'logs'),debug:true});await diagnostics.init();
  const instances:FileProcessing[]=[];const createProcessing=(executor?:ExecutionEngine)=>{const instance=new FileProcessing(testScope(t),files,provider,async()=>{summaries++;throw Error('Unexpected cloud summary');},{executor,plugins:[plugin],analyze:options.analyze,diagnostics,configuration:instances.at(-1)?.configurationSnapshot(),...(options.modelAuthority?{modelAuthority:options.modelAuthority}:{})});instances.push(instance);return instance;};const processing=createProcessing();
- await processing.runtime.ready;
- processing.update({revision:processing.view().revision,settings:{...processing.view().settings,enabled:true,audioProcessor:'fixture.dialogue',diarizationProcessor:'fixture.diarize',speakerCount:2,summarize:false,...options.settings},policy:fixtureFilePolicy({...processing.view().settings,enabled:true,audioProcessor:'fixture.dialogue',diarizationProcessor:'fixture.diarize',speakerCount:2,summarize:false,...options.settings},processing.runtime.registry)});
- t.after(async()=>{for(const instance of instances)await instance.close();await diagnostics.close();if(store.db.isOpen)store.close();rmSync(dir,{recursive:true,force:true});});
+ await processing.runtime.ready;await processing.initializeConfiguration();
+ await processing.update({revision:processing.view().revision,settings:{...processing.view().settings,enabled:true,audioProcessor:'fixture.dialogue',diarizationProcessor:'fixture.diarize',speakerCount:2,summarize:false,...options.settings},policy:fixtureFilePolicy({...processing.view().settings,enabled:true,audioProcessor:'fixture.dialogue',diarizationProcessor:'fixture.diarize',speakerCount:2,summarize:false,...options.settings},processing.runtime.registry)});
+ t.after(async()=>{for(const instance of instances)await instance.close();await diagnostics.close();await store.close();rmSync(dir,{recursive:true,force:true});});
  return {dir,store,sources,files,processing,createProcessing,diagnostics,id:ack.id,counts:()=>({asrCalls,diaryCalls,summaries,disposed})};
 }
 
 test('summary page checkpoints count toward logical quota and retire transactionally with their file',async t=>{
- const {store,id}=await fixture(t),fingerprint=sha256('generated summary page'),json=JSON.stringify({answer:'Generated private summary '.repeat(100),citationIds:['generated-fragment']}),baseline=store.logicalBytes();
- const bytes=Buffer.byteLength(json)+Buffer.byteLength(id)+Buffer.byteLength(fingerprint)+128;
- store.db.prepare('INSERT INTO file_summary_pages VALUES(?,?,?)').run(id,fingerprint,json);assert.equal(store.logicalBytes()-baseline,bytes);
- const reopened=new Store(store.directory);assert.equal(reopened.logicalBytes(),store.logicalBytes());reopened.close();
- store.db.exec('BEGIN IMMEDIATE');store.db.prepare('DELETE FROM file_summary_pages WHERE capture_id=?').run(id);assert.equal(store.logicalBytes(),baseline);store.db.exec('ROLLBACK');assert.equal(store.logicalBytes(),baseline+bytes);
- store.delete(id);assert.equal(store.db.prepare('SELECT count(*) n FROM file_summary_pages WHERE capture_id=?').get(id)!.n,0);assert.equal(store.tableBytes('file_summary_pages'),0);
+ const {store,id}=await fixture(t),fingerprint=sha256('generated summary page'),json=JSON.stringify({answer:'Generated private summary '.repeat(100),citationIds:['generated-fragment']}),baseline=await store.logicalBytes();
+ const page='fsp:'+id+':'+fingerprint;
+ const charged=async()=>Number((await store.db.get("SELECT coalesce(sum(pg_column_size(o)),0) n FROM item_outputs o WHERE kind='file_summary_page' AND item_id=$1",[id]))!.n);
+ await store.db.run("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json) VALUES($1,$2,'file_summary_page',$3,'',$4)",[page,id,fingerprint,json]);
+ const bytes=await charged();assert.ok(bytes>0);assert.equal(await store.logicalBytes()-baseline,bytes);
+ const reopened=await openTestStore(store.directory);assert.equal(await reopened.logicalBytes(),await store.logicalBytes());await reopened.close();
+ const rollback=Error('Generated summary rollback');
+ await assert.rejects(store.db.transaction(async tx=>{
+  assert.equal((await tx.run('DELETE FROM item_outputs WHERE id=$1',[page])).changes,1);
+  assert.equal(await store.logicalBytes(),baseline);throw rollback;
+ }),rollback);
+ assert.equal(await store.logicalBytes(),baseline+bytes);
+ await store.delete(id);assert.equal((await store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_summary_page' AND item_id=$1",[id]))!.n,0);
+ assert.equal(await charged(),0);
 });
 
 test('unverified acoustic labels can outnumber bounded speaker previews without losing the transcript',async t=>{
@@ -95,19 +105,19 @@ test('unverified acoustic labels can outnumber bounded speaker previews without 
  assert.throws(()=>diarizationSchema.parse({...data,segments:[{startMs:0,endMs:1000,speaker:'SPEAKER_100000'}]}));
  assert.throws(()=>diarizationSchema.parse({...data,samples:Array(17).fill(diary.samples[0])}));
  const f=await fixture(t,{diarization:data,transcribe:async()=>({durationMs:9450,segments:[{startMs:9400,endMs:9450,text:'Generated final cluster'}]}),settings:{speakerCount:null}});await f.processing.tick();
- const detail=f.files.detail(f.id);assert.equal(detail.job.state,'succeeded');
+ const detail=await f.files.detail(f.id);assert.equal(detail.job.state,'succeeded');
  const artifact=detail.artifacts.find((a:any)=>a.kind==='diarization')!;assert.equal(artifact.observedSpeakers,189);
- assert.equal(f.files.chunks(f.id)[0].fileEvidence?.speaker,'SPEAKER_188');
- assert.equal(f.files.chunks(f.id)[0].fileEvidence?.speakerAttribution,undefined);
- assert.deepEqual(f.files.asset(f.id,artifact.id,'speaker_samples/SPEAKER_188.wav').bytes,wave);
- const reviews=new FileReviews(f.files,f.processing),dialogueId=f.files.chunks(f.id)[0].fileEvidence!.artifactId;
- assert.throws(()=>reviews.nameSpeakers(f.id,{artifactId:dialogueId,names:{SPEAKER_189:'Generated unknown'}}));
- reviews.nameSpeakers(f.id,{artifactId:dialogueId,names:{SPEAKER_188:'Generated owner-confirmed participant'}});
- assert.equal(f.files.chunks(f.id)[0].fileEvidence?.speakerAttribution?.confirmedBy,'owner');
- const exported=fileExportEntries(f.files,f.id);
+ assert.equal((await f.files.chunks(f.id))[0].fileEvidence?.speaker,'SPEAKER_188');
+ assert.equal((await f.files.chunks(f.id))[0].fileEvidence?.speakerAttribution,undefined);
+ assert.deepEqual((await f.files.asset(f.id,artifact.id,'speaker_samples/SPEAKER_188.wav')).bytes,wave);
+ const reviews=new FileReviews(f.files,f.processing),dialogueId=(await f.files.chunks(f.id))[0].fileEvidence!.artifactId;
+ await assert.rejects(async ()=>await reviews.nameSpeakers(f.id,{artifactId:dialogueId,names:{SPEAKER_189:'Generated unknown'}}));
+ await reviews.nameSpeakers(f.id,{artifactId:dialogueId,names:{SPEAKER_188:'Generated owner-confirmed participant'}});
+ assert.equal((await f.files.chunks(f.id))[0].fileEvidence?.speakerAttribution?.confirmedBy,'owner');
+ const exported=await fileExportEntries(f.files,f.id);
  assert.ok(exported.some(e=>e.name==='speaker_samples/SPEAKER_188.wav'));
  assert.match(exported.find(e=>e.name==='已确认说话人.json')!.bytes.toString(),/Generated owner-confirmed participant/);
- assert.ok(detail.artifacts.some((a:any)=>a.kind==='transcript'));assert.ok(f.files.chunks(f.id).length>0);
+ assert.ok(detail.artifacts.some((a:any)=>a.kind==='transcript'));assert.ok((await f.files.chunks(f.id)).length>0);
  assert.equal(f.counts().asrCalls,1);assert.equal(f.counts().diaryCalls,1);
 });
 
@@ -147,42 +157,45 @@ test('MVP installs one current transcript contract and rejects retired audio com
 test('retained recording publishes ASR with a 56ms sentence-boundary discrepancy and survives restart',async t=>{
  const raw={durationMs:3000,segments:[{startMs:1000,endMs:2000,text:'Generated evidence',words:[{startMs:1000,endMs:2056,text:'Generated evidence'}]}],uncorrected:true as const};
  const f=await fixture(t,{transcribe:async()=>structuredClone(raw)});await f.processing.tick();
- assert.equal(f.files.detail(f.id).job.state,'succeeded');
- const original=f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='transcript')!.id;
- assert.deepEqual(f.processing.artifact(original).transcript,raw);
- assert.equal(f.files.chunks(f.id)[0].fileEvidence?.uncertain,true);
- await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;await resumed.tick();
- assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.equal(f.counts().asrCalls,1);assert.equal(f.counts().diaryCalls,1);
- assert.deepEqual(resumed.artifact(original).transcript,raw);
+ assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
+ const original=(await f.files.detail(f.id)).artifacts.find((a:any)=>a.kind==='transcript')!.id;
+ assert.deepEqual((await f.processing.artifact(original)).transcript,raw);
+ assert.equal((await f.files.chunks(f.id))[0].fileEvidence?.uncertain,true);
+ await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;await resumed.initializeConfiguration();await resumed.tick();
+ assert.equal((await f.files.detail(f.id)).job.state,'succeeded');assert.equal(f.counts().asrCalls,1);assert.equal(f.counts().diaryCalls,1);
+ assert.deepEqual((await resumed.artifact(original)).transcript,raw);
 });
 
 test('a local meeting recording uploads one audio revision into the existing central transcript pipeline',async t=>{
  const f=await fixture(t);
- f.sources.register({id:'mac-meeting',name:'Local meetings',kind:'local-meeting-recording',deviceId:'mac-meeting',platform:'macos',retention:'archive'});
- const bytes=wave,hash=sha256(bytes),manifest={sourceId:'mac-meeting',previousRevision:null,sizeBytes:bytes.length,sha256:hash,relativePath:'meetings/generated.m4a',item:{externalId:'meeting:generated',revision:hash,observedAt:'2026-11-11T09:00:00Z',title:'本机会议录音 · 2026-11-11 09:00',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false,document:{recordedAt:'2026-11-11T09:00:00Z',timeBasis:'recorded',contentRole:'other',originalMetadata:{meeting:{version:1,startedAt:'2026-11-11T09:00:00Z',endedAt:'2026-11-11T09:01:00Z',durationMs:60000,microphone:true,systemAudio:true,noticeAcknowledgedAt:'2026-11-11T08:59:00Z',platform:'macos',warnings:[]}}}}};
- const begun=f.files.begin(manifest,()=>{});f.files.part(begun.uploadId,0,bytes,()=>{});const ack=await f.files.commit(begun.uploadId,()=>{});
- assert.equal(f.files.detail(ack.id).item.mimeType,'audio/wav');
+ await f.sources.register({id:'mac-meeting',name:'Local meetings',kind:'local-meeting-recording',deviceId:'mac-meeting',platform:'macos',retention:'archive'});
+ // Two independent recordings must carry distinct PCM. Identical originals
+ // are intentionally shadowed by cross-source deduplication.
+ const bytes=Buffer.from(wave);bytes.writeInt16LE(512,44);
+ const hash=sha256(bytes),manifest={sourceId:'mac-meeting',previousRevision:null,sizeBytes:bytes.length,sha256:hash,relativePath:'meetings/generated.m4a',item:{externalId:'meeting:generated',revision:hash,observedAt:'2026-11-11T09:00:00Z',title:'本机会议录音 · 2026-11-11 09:00',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false,document:{recordedAt:'2026-11-11T09:00:00Z',timeBasis:'recorded',contentRole:'other',originalMetadata:{meeting:{version:1,startedAt:'2026-11-11T09:00:00Z',endedAt:'2026-11-11T09:01:00Z',durationMs:60000,microphone:true,systemAudio:true,noticeAcknowledgedAt:'2026-11-11T08:59:00Z',platform:'macos',warnings:[]}}}}};
+ const begun=await f.files.begin(manifest,()=>{});await f.files.part(begun.uploadId,0,bytes,()=>{});const ack=await f.files.commit(begun.uploadId,()=>{});
+ assert.equal((await f.files.detail(ack.id)).item.mimeType,'audio/wav');
  await f.processing.tick();
- assert.equal(f.files.detail(ack.id).job.state,'succeeded');
+ assert.equal((await f.files.detail(ack.id)).job.state,'succeeded',JSON.stringify((await f.files.detail(ack.id)).job));
  assert.equal(f.counts().asrCalls,2,"the fixture's original audio and the meeting revision both use the same central ASR pipeline");
- assert.match(f.files.chunks(ack.id).map(chunk=>chunk.ocrText).join(' '),/扣迪斯/);
- assert.equal(f.sources.getSource('mac-meeting').kind,'local-meeting-recording');
+ assert.match((await f.files.chunks(ack.id)).map(chunk=>chunk.ocrText).join(' '),/扣迪斯/);
+ assert.equal((await f.sources.getSource('mac-meeting')).kind,'local-meeting-recording');
 });
 
 test('actual Cordis registration and disposal; local pipeline checkpoints resume without repeating ASR',async t=>{
- const f=await fixture(t,{failFirst:true});await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'failed');assert.equal(f.processing.cancellation(f.id).wait,'unknown');assert.equal(f.files.detail(f.id).artifacts.filter((a:any)=>a.kind==='transcript').length,1);
+ const f=await fixture(t,{failFirst:true});await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'failed');assert.equal((await f.processing.cancellation(f.id)).wait,'unknown');assert.equal((await f.files.detail(f.id)).artifacts.filter((a:any)=>a.kind==='transcript').length,1);
  // Reconstruct the engine and Cordis runtime, leaving the persisted checkpoint in place.
- await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;
- resumed.retry(f.id,'diarize',false,true);
- f.store.db.prepare("UPDATE jobs SET available_at=0 WHERE kind='files.pipeline'").run();f.store.db.prepare('UPDATE file_jobs SET available_at=0').run();await resumed.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.deepEqual(f.counts(),{asrCalls:1,diaryCalls:2,summaries:0,disposed:true});
- const chunks=f.files.chunks(f.id);assert.equal(chunks.length,2);assert.equal(chunks[0].ocrText,'[SPEAKER_0] 使用扣迪斯插件。');assert.equal(chunks[1].fileEvidence?.speaker,'SPEAKER_1');
- assert.equal(f.files.pendingIndex('cloud-model').length,2);assert.equal(f.files.pendingIndex('local-model').length,2);
+ await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;await resumed.initializeConfiguration();
+ await resumed.retry(f.id,'diarize',false,true);
+ await f.store.db.run("UPDATE jobs SET available_at=0 WHERE kind='files.pipeline'");await f.store.db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0) WHERE kind='file_job'");await resumed.tick();assert.equal((await f.files.detail(f.id)).job.state,'succeeded');assert.deepEqual(f.counts(),{asrCalls:1,diaryCalls:2,summaries:0,disposed:true});
+ const chunks=await f.files.chunks(f.id);assert.equal(chunks.length,2);assert.equal(chunks[0].ocrText,'[SPEAKER_0] 使用扣迪斯插件。');assert.equal(chunks[1].fileEvidence?.speaker,'SPEAKER_1');
+ assert.equal((await f.files.pendingIndex('cloud-model')).length,2);assert.equal((await f.files.pendingIndex('local-model')).length,2);
  await f.processing.close();assert.equal(f.counts().disposed,true);assert.equal(f.processing.runtime.registry.list().length,0);
 });
 
 test('diarization retries invalidate corrected downstream content while preserving raw extraction',async t=>{
- const f=await fixture(t);await f.processing.tick();const before=f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='transcript')!.id;
- f.processing.retry(f.id,'diarize');await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.equal(f.counts().asrCalls,1);assert.equal(f.counts().diaryCalls,2);assert.equal(f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='transcript')!.id,before);
+ const f=await fixture(t);await f.processing.tick();const before=(await f.files.detail(f.id)).artifacts.find((a:any)=>a.kind==='transcript')!.id;
+ await f.processing.retry(f.id,'diarize');await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'succeeded');assert.equal(f.counts().asrCalls,1);assert.equal(f.counts().diaryCalls,2);assert.equal((await f.files.detail(f.id)).artifacts.find((a:any)=>a.kind==='transcript')!.id,before);
 });
 
 test('alignment preserves Chinese characters, anonymous overlap/unknown markers, and grouping cannot rewrite or omit evidence',()=>{
@@ -212,183 +225,196 @@ test('alignment retains overlapping ASR sentences without producing a backwards 
 
 test('retained recording finishes alignment of overlapping ASR and preserves the original transcript across restart',async t=>{
  const f=await fixture(t,{transcribe:async()=>structuredClone(overlappingRaw),diarization:overlappingDiarization});
- await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');
- const original=f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='transcript')!.id;
- assert.deepEqual(f.processing.artifact(original).transcript,overlappingRaw);
- const chunks=f.files.chunks(f.id);assert.ok(chunks.length);assert.equal(chunks[0].fileEvidence?.uncertain,true);
- await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;await resumed.tick();
- assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.equal(f.counts().asrCalls,1);assert.equal(f.counts().diaryCalls,1);
- assert.deepEqual(resumed.artifact(original).transcript,overlappingRaw);
+ await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
+ const original=(await f.files.detail(f.id)).artifacts.find((a:any)=>a.kind==='transcript')!.id;
+ assert.deepEqual((await f.processing.artifact(original)).transcript,overlappingRaw);
+ const chunks=await f.files.chunks(f.id);assert.ok(chunks.length);assert.equal(chunks[0].fileEvidence?.uncertain,true);
+ await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;await resumed.initializeConfiguration();await resumed.tick();
+ assert.equal((await f.files.detail(f.id)).job.state,'succeeded');assert.equal(f.counts().asrCalls,1);assert.equal(f.counts().diaryCalls,1);
+ assert.deepEqual((await resumed.artifact(original)).transcript,overlappingRaw);
 });
 
 test('export contains raw and speaker transcripts, valid tar headers, encrypted samples, and forget cascades derived state',async t=>{
- const f=await fixture(t);await f.processing.tick();const entries=fileExportEntries(f.files,f.id);
+ const f=await fixture(t);await f.processing.tick();const entries=await fileExportEntries(f.files,f.id);
  for(const name of ['原始转写_未校正.md','带说话人_未校正完整记录.csv','diarization.rttm','diarization.json','diarization.csv','speaker_samples/SPEAKER_0.wav'])assert.ok(entries.some(e=>e.name===name),name);
  const parts:Buffer[]=[];for await(const part of exportTar(entries))parts.push(part);const tar=gunzipSync(Buffer.concat(parts));let offset=0;
  for(const entry of entries){const header=tar.subarray(offset,offset+512);assert.equal(header.subarray(0,100).toString().replace(/\0.*$/s,''),entry.name);const length=parseInt(header.subarray(124,136).toString(),8);assert.equal(length,entry.bytes.length);assert.deepEqual(tar.subarray(offset+512,offset+512+length),entry.bytes);offset+=512+Math.ceil(length/512)*512;}
- const hash=String(f.store.db.prepare('SELECT object_hash FROM file_assets').get()!.object_hash);assert.deepEqual(readFileSync(join(f.files.objects,hash,'0.plain')),wave);
- assert.throws(()=>f.files.asset(f.id,f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='diarization')!.id,'../original'),{statusCode:404});
- f.files.forget(f.id);for(const table of ['file_steps','file_assets','file_reviews','file_chunks'])assert.equal(f.store.db.prepare(`SELECT COUNT(*) n FROM ${table}`).get()!.n,0);
+ const hash=String((await f.store.db.get("SELECT metadata_json->>'objectHash' AS object_hash FROM file_control_state WHERE kind='file_asset'"))!.object_hash);assert.deepEqual(await f.store.assets.read(hash),wave);
+ await assert.rejects(async ()=>await f.files.asset(f.id,(await f.files.detail(f.id)).artifacts.find((a:any)=>a.kind==='diarization')!.id,'../original'),{statusCode:404});
+ await f.files.forget(f.id);for(const query of ["pipeline_work_queue WHERE kind='file_step'","file_control_state WHERE kind='file_asset'","item_outputs WHERE kind='file_review'","item_chunks"])
+  assert.equal((await f.store.db.get(`SELECT COUNT(*) n FROM ${query}`))!.n,0,query);
 });
 
 test('term proposals require exact cited text and explicit selection; correction preserves raw export and rejects stale proposals',async t=>{
  const f=await fixture(t,{analyze:async(records:any[],_prompt:string,_settings:any)=>{const chunk=JSON.parse(records[0].ocrText);return {answer:JSON.stringify({suggestions:[{chunkId:chunk.chunkId,original:'扣迪斯',replacement:'Cordis',reason:'请确认框架名称'}]}),citations:[{id:chunk.chunkId}]};}});await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),proposal=await reviews.propose(f.id,{kind:'terms'}),other=await reviews.propose(f.id,{kind:'terms'});
- assert.match(f.files.chunks(f.id)[0].ocrText,/扣迪斯/);assert.throws(()=>reviews.confirm(f.id,proposal.id,{action:'accept'}));
- const before=f.files.chunks(f.id)[0];reviews.nameSpeakers(f.id,{artifactId:before.fileEvidence!.artifactId,names:{SPEAKER_0:'Generated Alice'}});const attribution=f.files.chunks(f.id)[0].fileEvidence!.speakerAttribution;
- const suggestion=proposal.suggestions[0];reviews.confirm(f.id,proposal.id,{action:'accept',selected:[suggestion.id]});assert.match(f.files.chunks(f.id)[0].ocrText,/Cordis/);assert.throws(()=>reviews.confirm(f.id,other.id,{action:'accept',selected:[other.suggestions[0].id]}),{statusCode:409});
- assert.deepEqual(f.files.chunks(f.id)[0].fileEvidence!.speakerAttribution,attribution,'text-only correction preserves the actual owner confirmation');
- const entries=fileExportEntries(f.files,f.id);assert.match(entries.find(e=>e.name==='原始转写_未校正.md')!.bytes.toString(),/扣迪斯/);assert.match(entries.find(e=>e.name==='带说话人_已确认校正记录.md')!.bytes.toString(),/Cordis/);
- f.processing.retry(f.id,'diarize');await f.processing.tick();assert.match(f.files.chunks(f.id)[0].ocrText,/扣迪斯/);assert.equal(f.files.chunks(f.id)[0].fileEvidence!.speakerAttribution,undefined,'new acoustic separation cannot inherit old label identities');
+ assert.match((await f.files.chunks(f.id))[0].ocrText,/扣迪斯/);await assert.rejects(async ()=>await reviews.confirm(f.id,proposal.id,{action:'accept'}));
+ const before=(await f.files.chunks(f.id))[0];await reviews.nameSpeakers(f.id,{artifactId:before.fileEvidence!.artifactId,names:{SPEAKER_0:'Generated Alice'}});const attribution=(await f.files.chunks(f.id))[0].fileEvidence!.speakerAttribution;
+ const suggestion=proposal.suggestions[0];await reviews.confirm(f.id,proposal.id,{action:'accept',selected:[suggestion.id]});assert.match((await f.files.chunks(f.id))[0].ocrText,/Cordis/);await assert.rejects(async ()=>await reviews.confirm(f.id,other.id,{action:'accept',selected:[other.suggestions[0].id]}),{statusCode:409});
+ assert.deepEqual((await f.files.chunks(f.id))[0].fileEvidence!.speakerAttribution,attribution,'text-only correction preserves the actual owner confirmation');
+ const entries=await fileExportEntries(f.files,f.id);assert.match(entries.find(e=>e.name==='原始转写_未校正.md')!.bytes.toString(),/扣迪斯/);assert.match(entries.find(e=>e.name==='带说话人_已确认校正记录.md')!.bytes.toString(),/Cordis/);
+ await f.processing.retry(f.id,'diarize');await f.processing.tick();assert.match((await f.files.chunks(f.id))[0].ocrText,/扣迪斯/);assert.equal((await f.files.chunks(f.id))[0].fileEvidence!.speakerAttribution,undefined,'new acoustic separation cannot inherit old label identities');
 });
 
 for(const manual of [false,true])test(`confirmed ${manual?'manual':'model'} text correction preserves unrelated raw and formal memories and invalidates only replaced speech`,async t=>{
  const f=await fixture(t,{analyze:async(records:any[])=>{const chunk=JSON.parse(records[0].ocrText);return {answer:JSON.stringify({suggestions:[{chunkId:chunk.chunkId,original:'扣迪斯',replacement:'Cordis',reason:'Generated exact correction'}]}),citations:[{id:chunk.chunkId}]};}});
- await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),artifactId=f.files.chunks(f.id)[0].fileEvidence!.artifactId;
- reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Alice',SPEAKER_1:'Generated Bob'}});
+ await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),artifactId=(await f.files.chunks(f.id))[0].fileEvidence!.artifactId;
+ await reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Alice',SPEAKER_1:'Generated Bob'}});
  const materials=new MaterialStore(f.store),work=new MaterialMemoryWork(f.store,materials),organizers=new MaterialOrganizerRuntime(f.store,materials,[],undefined,work);
  try{
-  while(await organizers.tick(100));const material=materials.get(materialId('phone','fixture.wav'))!;
-  const raw=f.files.chunks(f.id),formal=materials.evidence(materials.evidenceIds(material.ref)).filter(r=>formalValue(r).speaker);
-  const memories=new MemoryStore(f.store,ids=>[...f.files.evidence(ids),...materials.evidence(ids)],id=>f.files.isCurrentEvidence(id)||materials.isCurrentEvidence(id));
-  const save=(record:typeof raw[number]|typeof formal[number])=>memories.publish(memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated correction fixture',statement:`Generated speech [${record.id}]`,uncertainty:'Fixture',evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:'generated-text-correction'}),'fixture').items[0].id);
-  const savedRaw=raw.map(save),savedFormal=formal.map(save),stableFingerprint=memoryEvidenceFingerprint(raw[1]);
-  const conversations=new Conversations(f.store),answers=raw.map(record=>conversations.append(undefined,{question:'Generated question'},{answer:'Generated answer '+record.id,citations:[],trace:[],runId:'generated',evidenceDependencies:{version:1,complete:true,ids:[record.id]}}));
-  const derivedAnswers=[formal.map(record=>record.id),[savedFormal[0].id],[savedFormal[1].id]].map(ids=>conversations.append(undefined,{question:'Generated derived read without citations'},{answer:'Generated derived answer',citations:[],trace:[],runId:'generated',evidenceDependencies:{version:1,complete:true,ids}}));
-  if(manual){const text=String(f.store.db.prepare('SELECT text FROM file_chunks WHERE id=?').get(raw[0].id)!.text);reviews.correct(f.id,{artifactId,chunkId:raw[0].id,originalText:text,correctedText:text.replace('扣迪斯','Cordis')});}
-  else{const proposal=await reviews.propose(f.id,{kind:'terms'});reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});}
-  const after=f.files.chunks(f.id);
+  while(await organizers.tick(100));const material=(await materials.get(materialId('phone','fixture.wav')))!;
+  const raw=await f.files.chunks(f.id),formal=(await materials.evidence(await materials.evidenceIds(material.ref))).filter(r=>formalValue(r).speaker);
+  const memories=new MemoryStore(f.store,async ids=>[...await f.files.evidence(ids),...await materials.evidence(ids)],async id=>await f.files.isCurrentEvidence(id)||await materials.isCurrentEvidence(id));
+  const save=async (record:typeof raw[number]|typeof formal[number])=>await memories.publish((await memories.extract(await fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated correction fixture',statement:`Generated speech [${record.id}]`,uncertainty:'Fixture',evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:'generated-text-correction'}),'fixture')).items[0].id);
+  const savedRaw=await Promise.all(raw.map(save)),savedFormal=await Promise.all(formal.map(save)),stableFingerprint=memoryEvidenceFingerprint(raw[1]);
+  const conversations=new Conversations(f.store),answers=await Promise.all(raw.map(async record=>await conversations.append(undefined,{question:'Generated question'},{answer:'Generated answer '+record.id,citations:[],trace:[],runId:'generated',evidenceDependencies:{version:1,complete:true,ids:[record.id]}})));
+  const derivedAnswers=await Promise.all([formal.map(record=>record.id),[savedFormal[0].id],[savedFormal[1].id]].map(async ids=>await conversations.append(undefined,{question:'Generated derived read without citations'},{answer:'Generated derived answer',citations:[],trace:[],runId:'generated',evidenceDependencies:{version:1,complete:true,ids}})));
+  if(manual){const text=String((await f.store.db.get('SELECT content_text AS text FROM item_chunks WHERE id=$1', [raw[0].id]))!.text);await reviews.correct(f.id,{artifactId,chunkId:raw[0].id,originalText:text,correctedText:text.replace('扣迪斯','Cordis')});}
+  else{const proposal=await reviews.propose(f.id,{kind:'terms'});await reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});}
+  const after=await f.files.chunks(f.id);
   assert.equal(after[1].id,raw[1].id,'the unedited segment keeps its immutable evidence identity');
   assert.equal(memoryEvidenceFingerprint(after[1]),stableFingerprint);
-  assert.equal(conversations.get(answers[0].conversationId).turns[0].evidenceStale,true);
-  assert.equal(conversations.get(derivedAnswers[0].conversationId).turns[0].evidenceStale,true,'aggregate material read depends on the changed segment even without citations');
-  assert.equal(conversations.get(derivedAnswers[1].conversationId).turns[0].evidenceStale,true,'derived memory read retains its segment lineage');
-  assert.equal(conversations.get(derivedAnswers[2].conversationId).turns[0].result?.answer,'Generated derived answer');
-  assert.equal(conversations.get(answers[1].conversationId).turns[0].result?.answer,'Generated answer '+raw[1].id);
+  assert.equal((await conversations.get(answers[0].conversationId)).turns[0].evidenceStale,true);
+  assert.equal((await conversations.get(derivedAnswers[0].conversationId)).turns[0].evidenceStale,true,'aggregate material read depends on the changed segment even without citations');
+  assert.equal((await conversations.get(derivedAnswers[1].conversationId)).turns[0].evidenceStale,true,'derived memory read retains its segment lineage');
+  assert.equal((await conversations.get(derivedAnswers[2].conversationId)).turns[0].result?.answer,'Generated derived answer');
+  assert.equal((await conversations.get(answers[1].conversationId)).turns[0].result?.answer,'Generated answer '+raw[1].id);
   assert.notEqual(after[0].id,raw[0].id);assert.match(after[0].ocrText,/Cordis/);
-  assert.equal(memories.get(savedRaw[0].id).status,'stale');assert.equal(memories.get(savedFormal[0].id).status,'stale');
-  assert.equal(memories.get(savedRaw[1].id).status,'published');assert.equal(memories.get(savedFormal[1].id).status,'published');
+  assert.equal((await memories.get(savedRaw[0].id)).status,'stale');assert.equal((await memories.get(savedFormal[0].id)).status,'stale');
+  assert.equal((await memories.get(savedRaw[1].id)).status,'published');assert.equal((await memories.get(savedFormal[1].id)).status,'published');
   assert.deepEqual(after.map(r=>r.fileEvidence!.speakerAttribution),raw.map(r=>r.fileEvidence!.speakerAttribution));
-  assert.throws(()=>materials.read(material.ref),{statusCode:409});assert.equal(work.readyForMemory(material.ref),false);
-  while(await organizers.tick(100));const corrected=materials.get(material.id)!;
-  assert.ok(materials.evidenceIds(corrected.ref).includes(formal[1].id));assert.equal(materials.isCurrentEvidence(formal[0].id),false);
-  assert.equal(memories.get(savedFormal[1].id).status,'published');assert.match(materials.read(corrected.ref).text,/Cordis/);
-  assert.match(materials.read(material.ref).text,/扣迪斯/);
-  const entries=fileExportEntries(f.files,f.id);assert.match(entries.find(e=>e.name==='原始转写_未校正.md')!.bytes.toString(),/扣迪斯/);
+  await assert.rejects(async ()=>await materials.read(material.ref),{statusCode:409});assert.equal(await work.readyForMemory(material.ref),false);
+  while(await organizers.tick(100));const corrected=(await materials.get(material.id))!;
+  assert.ok((await materials.evidenceIds(corrected.ref)).includes(formal[1].id));assert.equal(await materials.isCurrentEvidence(formal[0].id),false);
+  assert.equal((await memories.get(savedFormal[1].id)).status,'published');assert.match((await materials.read(corrected.ref)).text,/Cordis/);
+  assert.match((await materials.read(material.ref)).text,/扣迪斯/);
+  const entries=await fileExportEntries(f.files,f.id);assert.match(entries.find(e=>e.name==='原始转写_未校正.md')!.bytes.toString(),/扣迪斯/);
  }finally{await organizers.close();}
 });
 
 test('a model cannot inject corrections outside cited chunks or guess a speaker name',async t=>{
  const f=await fixture(t,{analyze:async(records:any[])=>({answer:JSON.stringify({suggestions:[{chunkId:records[0].id,original:'not in evidence',replacement:'rewrite',reason:'bad'}]}),citations:[{id:records[0].id}]})});await f.processing.tick();const reviews=new FileReviews(f.files,f.processing);
- await assert.rejects(reviews.propose(f.id,{kind:'terms'}),{statusCode:502});assert.equal(reviews.list(f.id).items.length,0);
- const artifact=f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='dialogue')!;assert.throws(()=>reviews.nameSpeakers(f.id,{artifactId:artifact.id,names:{SPEAKER_9:'Unknown'}}));reviews.nameSpeakers(f.id,{artifactId:artifact.id,names:{SPEAKER_0:'用户确认名'}});assert.ok(fileExportEntries(f.files,f.id).some(e=>e.name==='已确认说话人.json'));
+ await assert.rejects(reviews.propose(f.id,{kind:'terms'}),{statusCode:502});assert.equal((await reviews.list(f.id)).items.length,0);
+ const artifact=(await f.files.detail(f.id)).artifacts.find((a:any)=>a.kind==='dialogue')!;await assert.rejects(async ()=>await reviews.nameSpeakers(f.id,{artifactId:artifact.id,names:{SPEAKER_9:'Unknown'}}));await reviews.nameSpeakers(f.id,{artifactId:artifact.id,names:{SPEAKER_0:'用户确认名'}});assert.ok((await fileExportEntries(f.files,f.id)).some(e=>e.name==='已确认说话人.json'));
 });
 
 test('confirmed speaker identities reach evidence without rewriting speech and only invalidate changed labels',async t=>{
- const f=await fixture(t);await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),raw=f.files.chunks(f.id),artifactId=raw[0].fileEvidence!.artifactId;
- const save=(names:Record<string,string>)=>reviews.nameSpeakers(f.id,{artifactId,names});
- save({SPEAKER_0:'Generated Alice',SPEAKER_1:'Generated Bob'});
- const named=f.files.chunks(f.id);assert.deepEqual(named.map(r=>r.ocrText),raw.map(r=>r.ocrText));assert.deepEqual(named.map(r=>r.id),raw.map(r=>r.id));
+ const f=await fixture(t);await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),raw=await f.files.chunks(f.id),artifactId=raw[0].fileEvidence!.artifactId;
+ const save=async (names:Record<string,string>)=>await reviews.nameSpeakers(f.id,{artifactId,names});
+ await save({SPEAKER_0:'Generated Alice',SPEAKER_1:'Generated Bob'});
+ const named=await f.files.chunks(f.id);assert.deepEqual(named.map(r=>r.ocrText),raw.map(r=>r.ocrText));assert.deepEqual(named.map(r=>r.id),raw.map(r=>r.id));
  assert.equal(named[0].fileEvidence!.speakerAttribution!.name,'Generated Alice');assert.equal(named[0].fileEvidence!.speakerAttribution!.confirmedBy,'owner');
- assert.deepEqual(f.files.evidence(named.map(r=>r.id)).map(r=>r.fileEvidence),named.map(r=>r.fileEvidence));
- const memories=new MemoryStore(f.store,ids=>[...f.store.evidence(ids),...f.files.evidence(ids)],id=>f.files.isCurrentEvidence(id)||f.store.isCurrentEvidence(id));
- const saved=named.map(r=>memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated attribution',statement:`Recorded speech [${r.id}]`,uncertainty:'Generated fixture',evidenceIds:[r.id],evidence:[{id:r.id,quote:r.ocrText}]}]}),citations:[{id:r.id,capturedAt:r.capturedAt,appName:r.appName,excerpt:r.ocrText}],trace:[],runId:'generated-attribution'}),'fixture').items[0]);
- for(const memory of saved)memories.publish(memory.id);
- save({SPEAKER_0:'Generated Carol',SPEAKER_1:'Generated Bob'});
- const renamed=f.files.chunks(f.id);assert.notEqual(memoryEvidenceFingerprint(renamed[0]),memoryEvidenceFingerprint(named[0]));assert.equal(memoryEvidenceFingerprint(renamed[1]),memoryEvidenceFingerprint(named[1]));
- assert.equal(memories.get(saved[0].id).status,'stale');assert.equal(memories.get(saved[1].id).status,'published');assert.throws(()=>memories.publish(saved[0].id),{statusCode:409});
- const count=f.store.db.prepare("SELECT COUNT(*) n FROM file_artifacts WHERE kind='speaker-names'").get()!.n;
- save({SPEAKER_0:'Generated Carol',SPEAKER_1:'Generated Bob'});assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM file_artifacts WHERE kind='speaker-names'").get()!.n,count,'re-saving unchanged names is idempotent');
- save({SPEAKER_0:'Generated Carol'});assert.equal(f.files.chunks(f.id)[1].fileEvidence!.speakerAttribution,undefined);assert.equal(memories.get(saved[1].id).status,'stale');
- assert.deepEqual(f.files.chunks(f.id).map(r=>r.ocrText),raw.map(r=>r.ocrText));
+ assert.deepEqual((await f.files.evidence(named.map(r=>r.id))).map(r=>r.fileEvidence),named.map(r=>r.fileEvidence));
+ const memories=new MemoryStore(f.store,async ids=>[...await f.store.evidence(ids),...await f.files.evidence(ids)],async id=>await f.files.isCurrentEvidence(id)||await f.store.isCurrentEvidence(id));
+ const saved=await Promise.all(named.map(async r=>(await memories.extract(await fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated attribution',statement:`Recorded speech [${r.id}]`,uncertainty:'Generated fixture',evidenceIds:[r.id],evidence:[{id:r.id,quote:r.ocrText}]}]}),citations:[{id:r.id,capturedAt:r.capturedAt,appName:r.appName,excerpt:r.ocrText}],trace:[],runId:'generated-attribution'}),'fixture')).items[0]));
+ for(const memory of saved)await memories.publish(memory.id);
+ await save({SPEAKER_0:'Generated Carol',SPEAKER_1:'Generated Bob'});
+ const renamed=await f.files.chunks(f.id);assert.notEqual(memoryEvidenceFingerprint(renamed[0]),memoryEvidenceFingerprint(named[0]));assert.equal(memoryEvidenceFingerprint(renamed[1]),memoryEvidenceFingerprint(named[1]));
+ assert.equal((await memories.get(saved[0].id)).status,'stale');assert.equal((await memories.get(saved[1].id)).status,'published');await assert.rejects(async ()=>await memories.publish(saved[0].id),{statusCode:409});
+ const count=(await f.store.db.get("SELECT COUNT(*) n FROM item_outputs WHERE kind='file_artifact' AND revision='speaker-names'"))!.n;
+ await save({SPEAKER_0:'Generated Carol',SPEAKER_1:'Generated Bob'});assert.equal((await f.store.db.get("SELECT COUNT(*) n FROM item_outputs WHERE kind='file_artifact' AND revision='speaker-names'"))!.n,count,'re-saving unchanged names is idempotent');
+ await save({SPEAKER_0:'Generated Carol'});assert.equal((await f.files.chunks(f.id))[1].fileEvidence!.speakerAttribution,undefined);assert.equal((await memories.get(saved[1].id)).status,'stale');
+ assert.deepEqual((await f.files.chunks(f.id)).map(r=>r.ocrText),raw.map(r=>r.ocrText));
 });
 
 test('speaker correction during Memory extraction fences the late response and clears checkpoints',async t=>{
- const f=await fixture(t);await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),record=f.files.chunks(f.id)[0];
- reviews.nameSpeakers(f.id,{artifactId:record.fileEvidence!.artifactId,names:{SPEAKER_0:'Generated Alice'}});
- const memories=new MemoryStore(f.store,ids=>[...f.store.evidence(ids),...f.files.evidence(ids)],id=>f.files.isCurrentEvidence(id)||f.store.isCurrentEvidence(id));
+ const f=await fixture(t);await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),chunk=(await f.files.chunks(f.id))[0];
+ await reviews.nameSpeakers(f.id,{artifactId:chunk.fileEvidence!.artifactId,names:{SPEAKER_0:'Generated Alice'}});
+ const materials=new MaterialStore(f.store),work=new MaterialMemoryWork(f.store,materials);
+ const organizers=new MaterialOrganizerRuntime(f.store,materials,[],undefined,work);
+ t.after(()=>organizers.close());
+ const speech=async()=>{
+  while(await organizers.tick(100));
+  const material=(await materials.get(materialId('phone','fixture.wav')))!;
+  return (await materials.evidence(await materials.evidenceIds(material.ref))).find(r=>formalValue(r).speaker==='SPEAKER_0')!;
+ };
+ const record=await speech();
+ const memories=new MemoryStore(f.store,async ids=>[...await f.files.evidence(ids),...await materials.evidence(ids)],async id=>await f.files.isCurrentEvidence(id)||await materials.isCurrentEvidence(id));
  let enter!:()=>void,finish!:()=>void;const entered=new Promise<void>(resolve=>enter=resolve),release=new Promise<void>(resolve=>finish=resolve);
- const pipeline=fixtureMemoryPipeline({store:f.store,memories,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>{enter();await release;return {answer:JSON.stringify({memories:[{title:'Old attribution',statement:`Old speaker [${record.id}]`,uncertainty:'Generated',evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:'generated-old-attribution'};}}});
- t.after(()=>pipeline.close());const job=pipeline.create({evidenceIds:[record.id]}),running=pipeline.run(job.id);await entered;
- reviews.nameSpeakers(f.id,{artifactId:record.fileEvidence!.artifactId,names:{SPEAKER_0:'Generated Carol'}});finish();
- const done=await running;assert.equal(done.status,'superseded');assert.equal(done.batches[0].status,'superseded');assert.equal(memories.list({includeStale:true}).length,0);
- assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_phase_outputs').get()!.n,0);
- assert.equal(pipeline.create({evidenceIds:[record.id]}).totalBatches,1,'corrected attribution remains eligible for fresh extraction');
+ const pipeline=fixtureMemoryPipeline({store:f.store,memories,admission:{materialAllowedForMemory:ref=>work.readyForMemory(ref)},models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>{enter();await release;return {answer:JSON.stringify({memories:[{title:'Old attribution',statement:`Old speaker [${record.id}]`,uncertainty:'Generated',evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:'generated-old-attribution'};}}});
+ t.after(()=>pipeline.close());
+ await assert.rejects(pipeline.create({evidenceIds:[chunk.id]}),/requires a published Material/);
+ const job=await pipeline.create({evidenceIds:[record.id]}),running=pipeline.run(job.id);await entered;
+ await reviews.nameSpeakers(f.id,{artifactId:chunk.fileEvidence!.artifactId,names:{SPEAKER_0:'Generated Carol'}});finish();
+ const done=await running;assert.equal(done.status,'superseded');assert.equal(done.batches[0].status,'superseded');assert.equal((await memories.list({includeStale:true})).length,0);
+ assert.equal((await f.store.db.get('SELECT COUNT(*) n FROM memory_checkpoints'))!.n,0);assert.equal((await f.store.db.get("SELECT COUNT(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output'"))!.n,0);
+ const corrected=await speech();assert.notEqual(corrected.id,record.id);
+ assert.equal((await pipeline.create({evidenceIds:[corrected.id]})).totalBatches,1,'corrected attribution remains eligible for fresh extraction');
 });
 
 test('formal audio material preserves anonymous and confirmed speakers and republishes corrections',async t=>{
  const f=await fixture(t);await f.processing.tick();
  const materials=new MaterialStore(f.store),work=new MaterialMemoryWork(f.store,materials),organizers=new MaterialOrganizerRuntime(f.store,materials,[],undefined,work);
- const reviews=new FileReviews(f.files,f.processing),raw=f.files.chunks(f.id),artifactId=raw[0].fileEvidence!.artifactId;
+ const reviews=new FileReviews(f.files,f.processing),raw=await f.files.chunks(f.id),artifactId=raw[0].fileEvidence!.artifactId;
  const id=materialId('phone','fixture.wav');
- const publish=async()=>{while(await organizers.tick(100));return materials.get(id)!;};
+ const publish=async()=>{while(await organizers.tick(100));return (await materials.get(id))!;};
  try{
-  const anonymous=await publish(),anonymousEvidence=materials.evidence(materials.evidenceIds(anonymous.ref));
+  const anonymous=await publish(),anonymousEvidence=await materials.evidence(await materials.evidenceIds(anonymous.ref));
   assert.ok(anonymousEvidence.some(record=>formalValue(record).speaker==='SPEAKER_0'));
   assert.ok(anonymousEvidence.every(record=>formalValue(record).speakerAttribution===undefined));
-  reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Alice',SPEAKER_1:'Generated Bob'}});
-  const named=await publish();assert.notEqual(named.revision,anonymous.revision);assert.equal(work.readyForMemory(named.ref),true);
-  const namedRecords=materials.evidence(materials.evidenceIds(named.ref)),dialogue=namedRecords.map(record=>formalValue(record)).filter(value=>value.speaker);
+  await reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Alice',SPEAKER_1:'Generated Bob'}});
+  const named=await publish();assert.notEqual(named.revision,anonymous.revision);assert.equal(await work.readyForMemory(named.ref),true);
+  const namedRecords=await materials.evidence(await materials.evidenceIds(named.ref)),dialogue=namedRecords.map(record=>formalValue(record)).filter(value=>value.speaker);
   assert.deepEqual(dialogue.map(value=>value.text),raw.map(record=>record.ocrText.replace(/^\[SPEAKER_\d+\] /,'')));
-  assert.deepEqual(dialogue.map(value=>value.speakerAttribution),f.files.chunks(f.id).map(record=>record.fileEvidence!.speakerAttribution));
-  const memories=new MemoryStore(f.store,ids=>materials.evidence(ids),anchor=>materials.isCurrentEvidence(anchor));
+  assert.deepEqual(dialogue.map(value=>value.speakerAttribution),(await f.files.chunks(f.id)).map(record=>record.fileEvidence!.speakerAttribution));
+  const memories=new MemoryStore(f.store,async ids=>await materials.evidence(ids),async anchor=>await materials.isCurrentEvidence(anchor));
   const record=namedRecords.find(record=>formalValue(record).speaker==='SPEAKER_0')!;
-  const memory=memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated owner experience',statement:`Generated speech [${record.id}]`,uncertainty:'Fixture',evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:'generated-material-speaker'}),'fixture').items[0];
-  memories.publish(memory.id);
+  const memory=(await memories.extract(await fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated owner experience',statement:`Generated speech [${record.id}]`,uncertainty:'Fixture',evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:'generated-material-speaker'}),'fixture')).items[0];
+  await memories.publish(memory.id);
   const other=namedRecords.find(record=>formalValue(record).speaker==='SPEAKER_1')!;
   const otherFingerprint=memoryEvidenceFingerprint(other);
-  const otherMemory=memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Unchanged speaker',statement:`Generated speech [${other.id}]`,uncertainty:'Fixture',evidenceIds:[other.id],evidence:[{id:other.id,quote:other.ocrText}]}]}),citations:[{id:other.id,capturedAt:other.capturedAt,appName:other.appName,excerpt:other.ocrText}],trace:[],runId:'generated-unchanged-speaker'}),'fixture').items[0];
-  memories.publish(otherMemory.id);
-  assert.ok(evidenceDependents(f.store,{kind:'file_chunk',id:raw[0].id}).some(node=>node.kind==='material_evidence'&&node.id===record.id));
-  reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Carol',SPEAKER_1:'Generated Bob'}});
-  assert.equal(memories.get(memory.id).status,'stale','old formal attribution is invalid immediately, before rebuilding');
-  assert.equal(materials.isCurrentEvidence(record.id),false);
-  assert.equal(materials.isCurrentEvidence(other.id),true);
-  assert.equal(memories.get(otherMemory.id).status,'published');
-  assert.equal(materials.get(id)?.coverage.reason,'source_evidence_changed');
-  assert.equal(work.readyForMemory(named.ref),false);
-  assert.throws(()=>materials.read(named.ref),{statusCode:409},'current whole-body read cannot expose old names while rebuilding');
-  const corrected=await publish();assert.notEqual(corrected.revision,named.revision);assert.equal(work.readyForMemory(named.ref),false);
-  assert.equal(memories.get(memory.id).status,'stale');assert.equal(materials.isCurrentEvidence(record.id),false);
-  assert.equal(materials.isCurrentEvidence(other.id),true,'unaffected block anchor survives publication');
-  assert.equal(memories.get(otherMemory.id).status,'published');
-  assert.equal(memoryEvidenceFingerprint(materials.evidence([other.id])[0]),otherFingerprint);
-  assert.ok(materials.evidenceIds(corrected.ref).includes(other.id));
+  const otherMemory=(await memories.extract(await fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Unchanged speaker',statement:`Generated speech [${other.id}]`,uncertainty:'Fixture',evidenceIds:[other.id],evidence:[{id:other.id,quote:other.ocrText}]}]}),citations:[{id:other.id,capturedAt:other.capturedAt,appName:other.appName,excerpt:other.ocrText}],trace:[],runId:'generated-unchanged-speaker'}),'fixture')).items[0];
+  await memories.publish(otherMemory.id);
+  assert.ok((await evidenceDependents(f.store,{kind:'file_chunk',id:raw[0].id})).some(node=>node.kind==='material_evidence'&&node.id===record.id));
+  await reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Carol',SPEAKER_1:'Generated Bob'}});
+  assert.equal((await memories.get(memory.id)).status,'stale','old formal attribution is invalid immediately, before rebuilding');
+  assert.equal(await materials.isCurrentEvidence(record.id),false);
+  assert.equal(await materials.isCurrentEvidence(other.id),true);
+  assert.equal((await memories.get(otherMemory.id)).status,'published');
+  assert.equal((await materials.get(id))?.coverage.reason,'source_evidence_changed');
+  assert.equal(await work.readyForMemory(named.ref),false);
+  await assert.rejects(async ()=>await materials.read(named.ref),{statusCode:409},'current whole-body read cannot expose old names while rebuilding');
+  const corrected=await publish();assert.notEqual(corrected.revision,named.revision);assert.equal(await work.readyForMemory(named.ref),false);
+  assert.equal((await memories.get(memory.id)).status,'stale');assert.equal(await materials.isCurrentEvidence(record.id),false);
+  assert.equal(await materials.isCurrentEvidence(other.id),true,'unaffected block anchor survives publication');
+  assert.equal((await memories.get(otherMemory.id)).status,'published');
+  assert.equal(memoryEvidenceFingerprint((await materials.evidence([other.id]))[0]),otherFingerprint);
+  assert.ok((await materials.evidenceIds(corrected.ref)).includes(other.id));
   const reader=new EvidenceReader(f.store,f.sources,f.files,undefined,undefined,materials);
-  assert.equal(reader.evidence(fixtureCaptureRefs([record.id])).length,0);
-  assert.ok(reader.evidence(fixtureCaptureRefs([other.id]))[0].provenance!.uri!.startsWith(corrected.ref+'#'));
-  assert.ok(materials.read(named.ref).text.includes('Generated Alice'),'pinned history remains distinguishable from current state');
-  const correctedDialogue=materials.evidence(materials.evidenceIds(id)).map(record=>formalValue(record)).filter(value=>value.speaker);
+  assert.equal((await reader.evidence(fixtureCaptureRefs([record.id]))).length,0);
+  assert.ok((await reader.evidence(fixtureCaptureRefs([other.id])))[0].provenance!.uri!.startsWith(corrected.ref+'#'));
+  assert.ok((await materials.read(named.ref)).text.includes('Generated Alice'),'pinned history remains distinguishable from current state');
+  const correctedDialogue=(await materials.evidence(await materials.evidenceIds(id))).map(record=>formalValue(record)).filter(value=>value.speaker);
   assert.equal(correctedDialogue[0].speakerAttribution.name,'Generated Carol');assert.equal(correctedDialogue[1].speakerAttribution.name,'Generated Bob');
   assert.deepEqual(correctedDialogue.map(value=>value.text),dialogue.map(value=>value.text));
-  reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Carol',SPEAKER_1:'Generated Bob'}});assert.equal((await publish()).revision,corrected.revision);
-  reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Carol'}});
-  assert.equal(memories.get(otherMemory.id).status,'stale','withdrawing confirmation invalidates that speaker immediately');
-  await publish();assert.equal(materials.evidence(materials.evidenceIds(id)).map(r=>formalValue(r)).find(r=>r.speaker==='SPEAKER_1').speakerAttribution,undefined);
+  await reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Carol',SPEAKER_1:'Generated Bob'}});assert.equal((await publish()).revision,corrected.revision);
+  await reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Carol'}});
+  assert.equal((await memories.get(otherMemory.id)).status,'stale','withdrawing confirmation invalidates that speaker immediately');
+  await publish();assert.equal((await materials.evidence(await materials.evidenceIds(id))).map(r=>formalValue(r)).find(r=>r.speaker==='SPEAKER_1').speakerAttribution,undefined);
  }finally{await organizers.close();}
 });
 
 for(const correction of ['speaker','text'] as const)test(`formal ${correction} correction fences a late Memory result before organizer rebuild`,async t=>{
  const f=await fixture(t,{analyze:async(records:any[])=>{const chunk=JSON.parse(records[0].ocrText);return {answer:JSON.stringify({suggestions:[{chunkId:chunk.chunkId,original:'扣迪斯',replacement:'Cordis',reason:'Generated exact correction'}]}),citations:[{id:chunk.chunkId}]};}});await f.processing.tick();
  const materials=new MaterialStore(f.store),work=new MaterialMemoryWork(f.store,materials),organizers=new MaterialOrganizerRuntime(f.store,materials,[],undefined,work);
- const reviews=new FileReviews(f.files,f.processing),artifactId=f.files.chunks(f.id)[0].fileEvidence!.artifactId;
- reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Alice'}});
+ const reviews=new FileReviews(f.files,f.processing),artifactId=(await f.files.chunks(f.id))[0].fileEvidence!.artifactId;
+ await reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Alice'}});
  const proposal=correction==='text'?await reviews.propose(f.id,{kind:'terms'}):undefined;
  while(await organizers.tick(100));
- const material=materials.get(materialId('phone','fixture.wav'))!;
- const record=materials.evidence(materials.evidenceIds(material.ref)).find(r=>formalValue(r).speaker==='SPEAKER_0')!;
- const memories=new MemoryStore(f.store,ids=>materials.evidence(ids),id=>materials.isCurrentEvidence(id));
+ const material=(await materials.get(materialId('phone','fixture.wav')))!;
+ const record=(await materials.evidence(await materials.evidenceIds(material.ref))).find(r=>formalValue(r).speaker==='SPEAKER_0')!;
+ const memories=new MemoryStore(f.store,async ids=>await materials.evidence(ids),async id=>await materials.isCurrentEvidence(id));
  let enter!:()=>void,finish!:()=>void;const entered=new Promise<void>(resolve=>enter=resolve),release=new Promise<void>(resolve=>finish=resolve);
- const pipeline=fixtureMemoryPipeline({store:f.store,memories,admission:{materialAllowedForMemory:ref=>work.readyForMemory(ref)},models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>{enter();await release;return {answer:JSON.stringify({memories:[{title:'Old formal attribution',statement:`Old speaker [${record.id}]`,uncertainty:'Generated',evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:'generated-old-formal-attribution'};}}});
+ const pipeline=fixtureMemoryPipeline({store:f.store,memories,admission:{materialAllowedForMemory:async ref=>await work.readyForMemory(ref)},models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>{enter();await release;return {answer:JSON.stringify({memories:[{title:'Old formal attribution',statement:`Old speaker [${record.id}]`,uncertainty:'Generated',evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:'generated-old-formal-attribution'};}}});
  try{
-  const job=pipeline.create({evidenceIds:[record.id]}),running=pipeline.run(job.id);await entered;
-  if(proposal)reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});
-  else reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Carol'}});
+  const job=await pipeline.create({evidenceIds:[record.id]}),running=pipeline.run(job.id);await entered;
+  if(proposal)await reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});
+  else await reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Carol'}});
   finish();
   const done=await running;assert.equal(done.status,'superseded');assert.equal(done.batches[0].status,'superseded');
-  assert.equal(memories.list({includeStale:true}).length,0);
-  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);
-  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_phase_outputs').get()!.n,0);
-  assert.throws(()=>pipeline.create({evidenceIds:[record.id]}));
+  assert.equal((await memories.list({includeStale:true})).length,0);
+  assert.equal((await f.store.db.get('SELECT COUNT(*) n FROM memory_checkpoints'))!.n,0);
+  assert.equal((await f.store.db.get("SELECT COUNT(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output'"))!.n,0);
+  await assert.rejects(async ()=>await pipeline.create({evidenceIds:[record.id]}));
  }finally{finish();await pipeline.close();await organizers.close();}
 });
 
@@ -396,36 +422,36 @@ test('repeated text corrections retain simultaneous segment order and remove onl
  let original='扣迪斯',replacement='Cordis';
  const transcript:Transcript={durationMs:3000,segments:[raw.segments[0],{startMs:0,endMs:1000,text:'尚未完成。',words:[{startMs:0,endMs:1000,text:'尚未完成。'}]}]};
  const f=await fixture(t,{settings:{audioProcessor:'audio.http',summarize:false},transcribe:async()=>transcript,analyze:async(records:any[])=>{const chunk=JSON.parse(records[0].ocrText);return {answer:JSON.stringify({suggestions:[{chunkId:chunk.chunkId,original,replacement,reason:'Generated correction'}]}),citations:[{id:chunk.chunkId}]};}});
- await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),initial=f.files.chunks(f.id),initialArtifact=initial[0].fileEvidence!.artifactId;
- const before=f.processing.artifact(initialArtifact).transcript as Transcript;assert.ok(before.segments[0].words?.length);assert.ok(before.segments[1].words?.length);
+ await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),initial=await f.files.chunks(f.id),initialArtifact=initial[0].fileEvidence!.artifactId;
+ const before=(await f.processing.artifact(initialArtifact)).transcript as Transcript;assert.ok(before.segments[0].words?.length);assert.ok(before.segments[1].words?.length);
  for(const word of ['Cordis','Mote']){
-  replacement=word;const proposal=await reviews.propose(f.id,{kind:'terms'});reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});
-  const chunks=f.files.chunks(f.id),after=f.processing.artifact(chunks[0].fileEvidence!.artifactId).transcript as Transcript;
+  replacement=word;const proposal=await reviews.propose(f.id,{kind:'terms'});await reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});
+  const chunks=await f.files.chunks(f.id),after=(await f.processing.artifact(chunks[0].fileEvidence!.artifactId)).transcript as Transcript;
   assert.deepEqual(chunks.map(c=>c.ocrText.replace(/^\[SPEAKER_\w+\] /,'')),after.segments.map(s=>s.text));
   assert.equal(chunks[1].id,initial[1].id);assert.ok(chunks[0].ocrText.includes(word));
   assert.equal(after.segments[0].words,undefined);assert.deepEqual(after.segments[1].words,before.segments[1].words);
   original=word;
  }
- assert.equal(f.processing.artifact(initialArtifact).transcript.segments[0].text,before.segments[0].text);
+ assert.equal((await f.processing.artifact(initialArtifact)).transcript.segments[0].text,before.segments[0].text);
 });
 
 test('document text correction retains original locations without inventing audio times or replacing unchanged formal blocks',async t=>{
  const f=await fixture(t,{file:{name:'generated.txt',mimeType:'text/plain',bytes:Buffer.from('Wrong '+ 'generated '.repeat(1800))},settings:{summarize:false},
   analyze:async(records:any[])=>{const chunk=JSON.parse(records[0].ocrText);return {answer:JSON.stringify({suggestions:[{chunkId:chunk.chunkId,original:'Wrong',replacement:'Right',reason:'Generated correction'}]}),citations:[{id:chunk.chunkId}]};}});
- await f.processing.tick();const before=f.files.chunks(f.id);assert.ok(before.length>1);
+ await f.processing.tick();const before=await f.files.chunks(f.id);assert.ok(before.length>1);
  const materials=new MaterialStore(f.store),organizers=new MaterialOrganizerRuntime(f.store,materials);
  try{
-  while(await organizers.tick(100));const material=materials.get(materialId('phone','generated.txt'))!;
-  const anchors=materials.evidence(materials.evidenceIds(material.ref)),stable=anchors.find(r=>r.ocrText===before.at(-1)!.ocrText)!;assert.ok(stable);
+  while(await organizers.tick(100));const material=(await materials.get(materialId('phone','generated.txt')))!;
+  const anchors=await materials.evidence(await materials.evidenceIds(material.ref)),stable=anchors.find(r=>r.ocrText===before.at(-1)!.ocrText)!;assert.ok(stable);
   assert.equal(stable.provenance?.document?.contentRole,'other');
   const reviews=new FileReviews(f.files,f.processing),proposal=await reviews.propose(f.id,{kind:'terms'});
-  reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});
-  const after=f.files.chunks(f.id);assert.equal(after.length,before.length);assert.equal(after.at(-1)!.id,before.at(-1)!.id);
+  await reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});
+  const after=await f.files.chunks(f.id);assert.equal(after.length,before.length);assert.equal(after.at(-1)!.id,before.at(-1)!.id);
   assert.deepEqual(after.map(r=>r.fileEvidence!.documentLocation),before.map(r=>r.fileEvidence!.documentLocation));
   assert.ok(after.every(r=>r.fileEvidence!.startMs===undefined&&r.fileEvidence!.endMs===undefined));
-  while(await organizers.tick(100));assert.equal(materials.isCurrentEvidence(stable.id),true);
-  assert.equal(materials.evidence([stable.id])[0]?.provenance?.document?.contentRole,'other','corrected document text is not an audio transcript');
-  assert.ok(materials.evidenceIds(material.id).includes(stable.id));assert.match(materials.read(material.id).text,/Right/);
+  while(await organizers.tick(100));assert.equal(await materials.isCurrentEvidence(stable.id),true);
+  assert.equal((await materials.evidence([stable.id]))[0]?.provenance?.document?.contentRole,'other','corrected document text is not an audio transcript');
+  assert.ok((await materials.evidenceIds(material.id)).includes(stable.id));assert.match((await materials.read(material.id)).text,/Right/);
  }finally{await organizers.close();}
 });
 
@@ -436,31 +462,31 @@ for(const change of ['geometry','text'] as const)test(`image ${change} changes p
  const f=await fixture(t,{file:{name:'generated.png',mimeType:'image/png',bytes},settings:{imageProcessor:'image.http',imageEndpoint:'http://127.0.0.1:9008/ocr',summarize:false},
   analyze:async(records:any[])=>{const chunk=JSON.parse(records[0].ocrText);return {answer:JSON.stringify({suggestions:[{chunkId:chunk.chunkId,original:'Same words',replacement:'Corrected first line',reason:'Generated correction'}]}),citations:[{id:chunk.chunkId}]};}});
  let calls=0;f.processing.runtime.registry.get('image.http').process=async()=>{calls++;return structuredClone(transcript);};
- await f.processing.tick();assert.equal(calls,1);const before=f.files.chunks(f.id);
+ await f.processing.tick();assert.equal(calls,1);const before=await f.files.chunks(f.id);
  assert.equal(before.length,2);assert.notEqual(before[0].id,before[1].id,'repeated words in different regions remain distinct evidence');
  assert.deepEqual(before.map(r=>r.fileEvidence!.imageLocation),transcript.segments.map(s=>s.imageLocation));
  assert.ok(before.every(r=>r.fileEvidence!.startMs===undefined&&r.fileEvidence!.speaker===undefined));
  const materials=new MaterialStore(f.store),work=new MaterialMemoryWork(f.store,materials),organizers=new MaterialOrganizerRuntime(f.store,materials,[],undefined,work);
  try{
-  while(await organizers.tick(100));const first=materials.get(materialId('phone','generated.png'))!;
-  const anchors=materials.evidence(materials.evidenceIds(first.ref)).filter(r=>formalValue(r).imageLocation);
+  while(await organizers.tick(100));const first=(await materials.get(materialId('phone','generated.png')))!;
+  const anchors=(await materials.evidence(await materials.evidenceIds(first.ref))).filter(r=>formalValue(r).imageLocation);
   assert.equal(anchors.length,2);assert.deepEqual(anchors.map(r=>formalValue(r).imageLocation),transcript.segments.map(s=>s.imageLocation));
-  assert.deepEqual(materials.block(first.ref,1)!.block.locator!.imageLocation,transcript.segments[0].imageLocation);
-  const view=sourceMaterialView(materials,first.id,{revision:first.revision});
+  assert.deepEqual((await materials.block(first.ref,1))!.block.locator!.imageLocation,transcript.segments[0].imageLocation);
+  const view=await sourceMaterialView(materials,first.id,{revision:first.revision});
   assert.deepEqual(view.items.filter(i=>i.type==='text').map(i=>i.text),['Same words','Same words']);
   assert.ok(view.items.every(i=>!i.speaker&&!i.confirmedName&&i.startMs===undefined));
-  const memories=new MemoryStore(f.store,ids=>materials.evidence(ids),id=>materials.isCurrentEvidence(id));
-  const saved=anchors.map(r=>memories.publish(memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated image fixture',statement:`Generated text [${r.id}]`,uncertainty:'Fixture',evidenceIds:[r.id],evidence:[{id:r.id,quote:r.ocrText}]}]}),citations:[{id:r.id,capturedAt:r.capturedAt,appName:r.appName,excerpt:r.ocrText}],trace:[],runId:'generated-image'}),'fixture').items[0].id));
-  if(change==='geometry'){transcript.segments[0].imageLocation=location(12,45);f.processing.retry(f.id);await f.processing.tick();assert.equal(calls,2);}
-  else {const reviews=new FileReviews(f.files,f.processing),proposal=await reviews.propose(f.id,{kind:'terms'});reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});assert.equal(calls,1);}
-  const after=f.files.chunks(f.id);assert.notEqual(after[0].id,before[0].id);assert.equal(after[1].id,before[1].id);
+  const memories=new MemoryStore(f.store,async ids=>await materials.evidence(ids),async id=>await materials.isCurrentEvidence(id));
+  const saved=await Promise.all(anchors.map(async r=>await memories.publish((await memories.extract(await fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated image fixture',statement:`Generated text [${r.id}]`,uncertainty:'Fixture',evidenceIds:[r.id],evidence:[{id:r.id,quote:r.ocrText}]}]}),citations:[{id:r.id,capturedAt:r.capturedAt,appName:r.appName,excerpt:r.ocrText}],trace:[],runId:'generated-image'}),'fixture')).items[0].id)));
+  if(change==='geometry'){transcript.segments[0].imageLocation=location(12,45);await f.processing.retry(f.id);await f.processing.tick();assert.equal(calls,2);}
+  else {const reviews=new FileReviews(f.files,f.processing),proposal=await reviews.propose(f.id,{kind:'terms'});await reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});assert.equal(calls,1);}
+  const after=await f.files.chunks(f.id);assert.notEqual(after[0].id,before[0].id);assert.equal(after[1].id,before[1].id);
   assert.deepEqual(after.map(r=>r.fileEvidence!.imageLocation),transcript.segments.map(s=>s.imageLocation));
-  assert.equal(memories.get(saved[0].id).status,'stale');assert.equal(memories.get(saved[1].id).status,'published');
-  while(await organizers.tick(100));assert.equal(materials.isCurrentEvidence(anchors[1].id),true);
-  const second=materials.get(first.id)!;assert.notEqual(second.ref,first.ref);
-  assert.equal(decodeSourceText('speech-text-v2',materials.block(first.ref,1)!.block.text)!.text,'Same words','historical OCR stays readable');
-  assert.deepEqual(decodeSourceText('speech-text-v2',materials.block(first.ref,1)!.block.text)!.imageLocation,before[0].fileEvidence!.imageLocation);
-  assert.deepEqual(decodeSourceText('speech-text-v2',materials.block(second.ref,1)!.block.text)!.imageLocation,after[0].fileEvidence!.imageLocation);
+  assert.equal((await memories.get(saved[0].id)).status,'stale');assert.equal((await memories.get(saved[1].id)).status,'published');
+  while(await organizers.tick(100));assert.equal(await materials.isCurrentEvidence(anchors[1].id),true);
+  const second=(await materials.get(first.id))!;assert.notEqual(second.ref,first.ref);
+  assert.equal(decodeSourceText('speech-text-v2',(await materials.block(first.ref,1))!.block.text)!.text,'Same words','historical OCR stays readable');
+  assert.deepEqual(decodeSourceText('speech-text-v2',(await materials.block(first.ref,1))!.block.text)!.imageLocation,before[0].fileEvidence!.imageLocation);
+  assert.deepEqual(decodeSourceText('speech-text-v2',(await materials.block(second.ref,1))!.block.text)!.imageLocation,after[0].fileEvidence!.imageLocation);
  }finally{await organizers.close();}
 });
 
@@ -470,18 +496,18 @@ test('A1-25: an image file received while off waits for the switch and processes
  const f=await fixture(t,{file:{name:'generated-authority.png',mimeType:'image/png',bytes},settings:{imageProcessor:'image.http',imageEndpoint:'http://127.0.0.1:9008/ocr',summarize:false},
   modelAuthority:(async(request,signal,task)=>{
    const id=request.ownerIntentId??control.currentId??'automatic-media:'+request.captureId;
-   if(request.ownerIntentId)control.assertOwnerIntent(id,'capture:'+request.captureId);
-   if(!request.ownerIntentId&&!control.currentId)control.automatic(id,['capture:'+request.captureId],'file');
-   return control.run(id,async authorizedSignal=>{const check=()=>{authorizedSignal.throwIfAborted();control.assertCurrent(request.connection);};check();const result=await task(authorizedSignal,check);check();return result;},signal);
+   if(request.ownerIntentId)await control.assertOwnerIntent(id,'capture:'+request.captureId);
+   if(!request.ownerIntentId&&!control.currentId)await control.automatic(id,['capture:'+request.captureId],'file');
+   return control.run(id,async authorizedSignal=>{const check=async ()=>{authorizedSignal.throwIfAborted();await control.assertCurrent(request.connection);};await check();const result=await task(authorizedSignal,check);await check();return result;},signal);
   }) as ModelProcessingAuthority});
  control=new BackgroundModelAuthorization(f.store,()=>[]);
- control.command({action:'off',revision:control.view().revision,operationId:randomUUID()});
+ await control.command({action:'off',revision:(await control.view()).revision,operationId:randomUUID()});
  let calls=0;f.processing.runtime.registry.get('image.http').process=async()=>{calls++;return {durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated image text'}]};};
- f.store.db.exec('BEGIN IMMEDIATE');control.receive('capture:'+f.id,{sourceId:'phone'});f.store.db.exec('COMMIT');
- await f.processing.tick();assert.equal(calls,0,'closed switch sends no OCR or understanding request');assert.equal(f.files.detail(f.id).job?.error,'background_model_authorization_required');
- const due=()=>{f.store.db.prepare('UPDATE jobs SET available_at=0 WHERE operation_id=?').run('file:'+f.id);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(f.id);};
- control.command({action:'on',revision:control.view().revision,operationId:randomUUID()});due();await f.processing.tick();
- assert.equal(calls,1);assert.equal(f.files.detail(f.id).job?.state,'succeeded');assert.equal(f.files.chunks(f.id)[0].ocrText,'Generated image text');
+ await f.store.db.transaction(()=>control.receive('capture:'+f.id,{sourceId:'phone'}));
+ await f.processing.tick();assert.equal(calls,0,'closed switch sends no OCR or understanding request');assert.equal((await f.files.detail(f.id)).job?.error,'background_model_authorization_required');
+ const due=async ()=>{await f.store.db.run('UPDATE jobs SET available_at=0 WHERE operation_id=$1', ['file:'+f.id]);await f.store.db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0) WHERE kind='file_job' AND item_id=$1", [f.id]);};
+ await control.command({action:'on',revision:(await control.view()).revision,operationId:randomUUID()});await due();await f.processing.tick();
+ assert.equal(calls,1);assert.equal((await f.files.detail(f.id)).job?.state,'succeeded');assert.equal((await f.files.chunks(f.id))[0].ocrText,'Generated image text');
 });
 
 test('A1-26: an explicit owner retry processes one file immediately while the switch is off',async t=>{
@@ -489,31 +515,31 @@ test('A1-26: an explicit owner retry processes one file immediately while the sw
  const bytes=await sharp({create:{width:8,height:8,channels:3,background:'#ffddee'}}).png().toBuffer();
  const authority=(async(request,signal,task)=>{
   const id=request.ownerIntentId??control.currentId??'automatic-media:'+request.captureId;
-  if(request.ownerIntentId)control.assertOwnerIntent(id,'capture:'+request.captureId);
-  if(!request.ownerIntentId&&!control.currentId)control.automatic(id,['capture:'+request.captureId],'file');
-  return control.run(id,async authorizedSignal=>{const check=()=>{authorizedSignal.throwIfAborted();control.assertCurrent(request.connection);};check();const result=await task(authorizedSignal,check);check();return result;},signal);
+  if(request.ownerIntentId)await control.assertOwnerIntent(id,'capture:'+request.captureId);
+  if(!request.ownerIntentId&&!control.currentId)await control.automatic(id,['capture:'+request.captureId],'file');
+  return control.run(id,async authorizedSignal=>{const check=async ()=>{authorizedSignal.throwIfAborted();await control.assertCurrent(request.connection);};await check();const result=await task(authorizedSignal,check);await check();return result;},signal);
  }) as ModelProcessingAuthority;
- authority.ownerIntent=captureId=>{const id=control.currentId;if(id&&control.currentKind==='manual'){control.assertOwnerIntent(id,'capture:'+captureId);return id;}return undefined;};
+ authority.ownerIntent=async captureId=>{const id=control.currentId;if(id&&control.currentKind==='manual'){await control.assertOwnerIntent(id,'capture:'+captureId);return id;}return undefined;};
  const f=await fixture(t,{file:{name:'generated-retry.png',mimeType:'image/png',bytes},settings:{imageProcessor:'image.http',imageEndpoint:'http://127.0.0.1:9008/ocr',summarize:false},modelAuthority:authority});
  control=new BackgroundModelAuthorization(f.store,()=>[]);
- control.command({action:'off',revision:control.view().revision,operationId:randomUUID()});
+ await control.command({action:'off',revision:(await control.view()).revision,operationId:randomUUID()});
  let calls=0;f.processing.runtime.registry.get('image.http').process=async()=>{calls++;return {durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated explicit retry text'}]};};
- f.store.db.exec('BEGIN IMMEDIATE');control.receive('capture:'+f.id,{sourceId:'phone'});f.store.db.exec('COMMIT');
+ await f.store.db.transaction(()=>control.receive('capture:'+f.id,{sourceId:'phone'}));
  await f.processing.tick();assert.equal(calls,0);
  const work='generated-owner-retry:'+randomUUID();control.manual(work,'manual',['capture:'+f.id],f.processing.modelConnections());
- await control.run(work,async()=>{f.processing.retry(f.id,'transcribe');});
- await f.processing.tick();assert.equal(calls,1);assert.equal(f.files.detail(f.id).job?.state,'succeeded');
+ await control.run(work,async()=>{await f.processing.retry(f.id,'transcribe');});
+ await f.processing.tick();assert.equal(calls,1);assert.equal((await f.files.detail(f.id)).job?.state,'succeeded');
  await f.processing.tick();assert.equal(calls,1,'the single owner retry issues exactly one request');
 });
 
 test('local semantic grouping blocks without a local model and never invokes the default summarizer',async t=>{
- const f=await fixture(t,{settings:{semanticTurns:true}});await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'blocked');assert.equal(f.counts().summaries,0);assert.ok(f.files.detail(f.id).artifacts.some((a:any)=>a.kind==='dialogue'));
+ const f=await fixture(t,{settings:{semanticTurns:true}});await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'blocked');assert.equal(f.counts().summaries,0);assert.ok((await f.files.detail(f.id)).artifacts.some((a:any)=>a.kind==='dialogue'));
 });
 
 test('local settings redact all credentials and reject remote destinations',async t=>{
- const f=await fixture(t);f.processing.update({revision:f.processing.view().revision,settings:{...f.processing.view().settings,apiKey:'cloud-test-secret',localWorkerApiKey:'worker-test-secret'},policy:fixtureFilePolicy({...f.processing.view().settings,apiKey:'cloud-test-secret',localWorkerApiKey:'worker-test-secret'},f.processing.runtime.registry)});assert.ok(!JSON.stringify(f.processing.view()).includes('test-secret'));
+ const f=await fixture(t);await f.processing.update({revision:f.processing.view().revision,settings:{...f.processing.view().settings,apiKey:'cloud-test-secret',localWorkerApiKey:'worker-test-secret'},policy:fixtureFilePolicy({...f.processing.view().settings,apiKey:'cloud-test-secret',localWorkerApiKey:'worker-test-secret'},f.processing.runtime.registry)});assert.ok(!JSON.stringify(f.processing.view()).includes('test-secret'));
  for(const field of ['localEndpoint'])assert.throws(()=>fileProcessingSchema.parse({[field]:'https://example.test/api',allowRemote:true}));
- assert.throws(()=>f.processing.update({revision:f.processing.view().revision,settings:{...f.processing.view().settings,localEndpoint:'http://127.0.0.1:12345/transcribe'},policy:fixtureFilePolicy({...f.processing.view().settings,localEndpoint:'http://127.0.0.1:12345/transcribe'},f.processing.runtime.registry)}),{statusCode:409});
+ await assert.rejects(async ()=>await f.processing.update({revision:f.processing.view().revision,settings:{...f.processing.view().settings,localEndpoint:'http://127.0.0.1:12345/transcribe'},policy:fixtureFilePolicy({...f.processing.view().settings,localEndpoint:'http://127.0.0.1:12345/transcribe'},f.processing.runtime.registry)}),{statusCode:409});
 });
 
 test('Cordis rejects duplicate registrations and missing deployment modules',async(t)=>{
@@ -523,22 +549,22 @@ test('Cordis rejects duplicate registrations and missing deployment modules',asy
 
 test('calendar association is model-proposed, requires evidence from both sides, and rejects a superseded event',async t=>{
  let eventId='';const f=await fixture(t,{analyze:async(records:any[])=>({answer:JSON.stringify({calendarId:eventId,confidence:'medium',reason:'合成录音时间与候选一致，尚需确认',alternatives:[]}),citations:[{id:records[0].id},{id:eventId}]})});
- f.sources.register({id:'calendar',name:'Synthetic schedule',kind:'custom',deviceId:'phone',platform:'import',retention:'snapshot'});
+ await f.sources.register({id:'calendar',name:'Synthetic schedule',kind:'custom',deviceId:'phone',platform:'import',retention:'snapshot'});
  const now=new Date().toISOString(),event={externalId:'interview',revision:'1',observedAt:now,title:'Synthetic session',kind:'calendar',layer:'snapshot',text:'Synthetic planned session',calendar:{start:now,end:new Date(Date.now()+3600000).toISOString(),allDay:false,timeZone:'UTC',status:'confirmed'}};
- eventId=(await f.sources.upsert('calendar',event)).id;await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),proposal=await reviews.propose(f.id,{kind:'calendar'});assert.equal(f.files.detail(f.id).artifacts.some((a:any)=>a.kind==='calendar-link'),false);
- reviews.confirm(f.id,proposal.id,{action:'accept'});assert.ok(fileExportEntries(f.files,f.id).some(e=>e.name==='已确认场次.json'));
- const second=await reviews.propose(f.id,{kind:'calendar'});await f.sources.upsert('calendar',{...event,revision:'2',observedAt:new Date(Date.now()+1000).toISOString(),title:'Changed session'});assert.throws(()=>reviews.confirm(f.id,second.id,{action:'accept'}),{statusCode:409});
+ eventId=(await f.sources.upsert('calendar',event)).id;await f.processing.tick();const reviews=new FileReviews(f.files,f.processing),proposal=await reviews.propose(f.id,{kind:'calendar'});assert.equal((await f.files.detail(f.id)).artifacts.some((a:any)=>a.kind==='calendar-link'),false);
+ await reviews.confirm(f.id,proposal.id,{action:'accept'});assert.ok((await fileExportEntries(f.files,f.id)).some(e=>e.name==='已确认场次.json'));
+ const second=await reviews.propose(f.id,{kind:'calendar'});await f.sources.upsert('calendar',{...event,revision:'2',observedAt:new Date(Date.now()+1000).toISOString(),title:'Changed session'});await assert.rejects(async ()=>await reviews.confirm(f.id,second.id,{action:'accept'}),{statusCode:409});
 });
 
 test('changing defaults preserves the explicit summary choice of a completed file',async t=>{
- const f=await fixture(t);await f.processing.tick();f.processing.update({revision:f.processing.view().revision,settings:{...f.processing.view().settings,audioProcessor:'audio.http',summarize:true},policy:fixtureFilePolicy({...f.processing.view().settings,audioProcessor:'audio.http',summarize:true},f.processing.runtime.registry)});await f.processing.tick();assert.equal(f.counts().summaries,0);assert.equal(f.processing.explain(f.id).applied?.profile.summarize,false);
+ const f=await fixture(t);await f.processing.tick();await f.processing.update({revision:f.processing.view().revision,settings:{...f.processing.view().settings,audioProcessor:'audio.http',summarize:true},policy:fixtureFilePolicy({...f.processing.view().settings,audioProcessor:'audio.http',summarize:true},f.processing.runtime.registry)});await f.processing.tick();assert.equal(f.counts().summaries,0);assert.equal((await f.processing.explain(f.id)).applied?.profile.summarize,false);
 });
 
 
 test('file diagnostics trace retries and checkpoint reuse without original content or provider errors',async t=>{
  const f=await fixture(t,{failFirst:true});await f.processing.tick();
- assert.equal(f.processing.cancellation(f.id).wait,'unknown');f.processing.retry(f.id,'diarize',false,true);
- f.store.db.prepare("UPDATE jobs SET available_at=0 WHERE kind='files.pipeline'").run();f.store.db.prepare('UPDATE file_jobs SET available_at=0').run();await f.processing.tick();
+ assert.equal((await f.processing.cancellation(f.id)).wait,'unknown');await f.processing.retry(f.id,'diarize',false,true);
+ await f.store.db.run("UPDATE jobs SET available_at=0 WHERE kind='files.pipeline'");await f.store.db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0) WHERE kind='file_job'");await f.processing.tick();
  const events=f.diagnostics.events().items;
  assert.ok(events.some(e=>e.event==='file.step.started'&&e.operation==='extract'&&e.level==='debug'));
  assert.ok(events.some(e=>e.event==='file.step.failed'&&e.operation==='diarize'&&e.level==='error'));
@@ -555,85 +581,79 @@ test('file diagnostics trace retries and checkpoint reuse without original conte
 test('shared engine shutdown fences an uncooperative file provider and resumes the durable program',async t=>{
  let begin!:()=>void,release!:(v:Transcript)=>void,calls=0;const started=new Promise<void>(r=>begin=r);
  const f=await fixture(t,{transcribe:()=>{if(++calls===1){begin();return new Promise<Transcript>(r=>release=r);}return raw;}});
- await f.processing.close();const engine=new ExecutionEngine(f.store),processing=f.createProcessing(engine);await processing.runtime.ready;
- const ids=processing.prepare(),run=engine.drain(ids);await started;
+ await f.processing.close();const engine=new ExecutionEngine(f.store),processing=f.createProcessing(engine);await processing.runtime.ready;await processing.initializeConfiguration();
+ const ids=await processing.prepare(),run=engine.drain(ids);await started;
  await engine.close();await run;await processing.close();
- assert.equal(engine.get(ids[0])!.state,'waiting');assert.equal(f.files.detail(f.id).artifacts.length,0);
- const resumed=f.createProcessing();await resumed.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ assert.equal((await engine.get(ids[0]))!.state,'waiting');assert.equal((await f.files.detail(f.id)).artifacts.length,0);
+ const resumed=f.createProcessing();await resumed.tick();assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
  release({...raw,segments:[{startMs:0,endMs:1000,text:'Late synthetic result must not replace committed output'}]});await new Promise(r=>setImmediate(r));
- assert.equal(calls,2);assert.equal(f.files.detail(f.id).artifacts.filter((a:any)=>a.kind==='transcript').length,1);assert.ok(!JSON.stringify(f.files.chunks(f.id)).includes('Late synthetic'));
- const steps=resumed.engine.list({operationId:'file:'+f.id,limit:100}).items;assert.equal(steps.find(s=>s.kind==='files.pipeline')!.state,'succeeded');assert.equal(steps.filter(s=>s.kind.startsWith('file-step.')).length,3);
+ assert.equal(calls,2);assert.equal((await f.files.detail(f.id)).artifacts.filter((a:any)=>a.kind==='transcript').length,1);assert.ok(!JSON.stringify(await f.files.chunks(f.id)).includes('Late synthetic'));
+ const steps=(await resumed.engine.list({operationId:'file:'+f.id,limit:100})).items;assert.equal(steps.find(s=>s.kind==='files.pipeline')!.state,'succeeded');assert.equal(steps.filter(s=>s.kind.startsWith('file-step.')).length,3);
 });
 
 test('file module disposal interrupts its program without cancelling the shared backlog or engine',async t=>{
  let entered!:()=>void,release!:(value:Transcript)=>void,signal!:AbortSignal;const started=new Promise<void>(resolve=>entered=resolve);
  const f=await fixture(t,{transcribe:(input:any)=>{signal=input.signal;entered();return new Promise<Transcript>(resolve=>release=resolve);}});
- await f.processing.close();const engine=new ExecutionEngine(f.store),processing=f.createProcessing(engine);await processing.runtime.ready;t.after(()=>engine.close());
- const ids=processing.prepare(),run=engine.drain(ids);await started;
- const queued=engine.enqueue('generated-queued','files.pipeline',{captureId:f.id,revision:engine.get(ids[0])!.input.revision},{id:'generated-queued'});
+ await f.processing.close();const engine=new ExecutionEngine(f.store),processing=f.createProcessing(engine);await processing.runtime.ready;await processing.initializeConfiguration();t.after(()=>engine.close());
+ const ids=await processing.prepare(),run=engine.drain(ids);await started;
+ const queued=await engine.enqueue('generated-queued','files.pipeline',{captureId:f.id,revision:(await engine.get(ids[0]))!.input.revision},{id:'generated-queued'});
  await processing.close();await run;
- assert.equal(engine.closed,false);assert.equal(signal.aborted,true);assert.equal(engine.get(ids[0])!.state,'waiting');assert.equal(engine.get(queued)!.state,'waiting');assert.equal(engine.get(queued)!.attempts,0);
- assert.ok(engine.list({operationId:'file:'+f.id,limit:100}).items.every(step=>step.state!=='cancelled'));assert.deepEqual(processing.prepare(),[]);
+ assert.equal(engine.closed,false);assert.equal(signal.aborted,true);assert.equal((await engine.get(ids[0]))!.state,'waiting');assert.equal((await engine.get(queued))!.state,'waiting');assert.equal((await engine.get(queued))!.attempts,0);
+ assert.ok((await engine.list({operationId:'file:'+f.id,limit:100})).items.every(step=>step.state!=='cancelled'));assert.deepEqual(await processing.prepare(),[]);
  let committed=false;engine.register({kind:'generated-unrelated',pool:'generated-unrelated',concurrency:()=>1,validate:()=>true,execute:async()=>null,commit:()=>{committed=true;}});
- await engine.drain([engine.enqueue('generated-unrelated','generated-unrelated',{})]);assert.equal(committed,true);
- release(raw);await new Promise(resolve=>setImmediate(resolve));assert.equal(f.files.detail(f.id).artifacts.length,0);assert.equal(processing.cancellation(f.id).wait,'unknown');
+ await engine.drain([await engine.enqueue('generated-unrelated','generated-unrelated',{})]);assert.equal(committed,true);
+ release(raw);await new Promise(resolve=>setImmediate(resolve));assert.equal((await f.files.detail(f.id)).artifacts.length,0);assert.equal((await processing.cancellation(f.id)).wait,'unknown');
 });
 
-test('upgrading a legacy vault retires captures_fts, file_chunks_fts, file_usage and rewrites file_chunk_trigram_update',async t=>{
- const f=await fixture(t),day=new Date().toISOString().slice(0,10);
- await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');
+test('a legacy FTS vault is refused and native chunk GIN search stays current through updates and reopen',async t=>{
+ const f=await fixture(t);
+ await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
  const db=f.store.db;
- db.exec(`
-  CREATE VIRTUAL TABLE captures_fts USING fts5(id UNINDEXED, text, tokenize='unicode61');
-  CREATE TRIGGER captures_words_delete BEFORE DELETE ON captures BEGIN DELETE FROM captures_fts WHERE rowid=old.rowid; END;
-  CREATE VIRTUAL TABLE file_chunks_fts USING fts5(id UNINDEXED, text, tokenize='unicode61');
-  CREATE TRIGGER file_chunk_fts_insert AFTER INSERT ON file_chunks BEGIN INSERT INTO file_chunks_fts VALUES(NEW.id,NEW.text); END;
-  CREATE TRIGGER file_chunk_fts_delete AFTER DELETE ON file_chunks BEGIN DELETE FROM file_chunks_fts WHERE id=OLD.id; END;
-  DROP TRIGGER file_chunk_trigram_update;
-  CREATE TRIGGER file_chunk_trigram_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN DELETE FROM file_chunks_trigram WHERE id=OLD.id; INSERT INTO file_chunks_trigram VALUES(NEW.id,NEW.text); DELETE FROM file_chunks_fts WHERE id=OLD.id; INSERT INTO file_chunks_fts VALUES(NEW.id,NEW.text); END;
-  CREATE TABLE file_usage(day TEXT PRIMARY KEY,audio_ms REAL NOT NULL DEFAULT 0);
- `);
- db.prepare('INSERT INTO file_usage VALUES(?,?)').run(day,24*60*60000);
- db.prepare('INSERT INTO captures_fts(id,text) VALUES(?,?)').run('legacy-id','Generated legacy capture');
- db.prepare('INSERT INTO file_chunks_fts(id,text) VALUES(?,?)').run('legacy-chunk','Generated legacy chunk');
- await f.processing.close();
- const directory=f.store.directory;
- f.store.close();
- const reopened=new Store(directory);
- t.after(()=>reopened.close());
- assert.deepEqual(reopened.db.prepare("SELECT name FROM sqlite_master WHERE name IN ('captures_fts','file_chunks_fts','file_usage','captures_words_delete','file_chunk_fts_insert','file_chunk_fts_delete')").all(),[]);
- const triggerSql=String(reopened.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='file_chunk_trigram_update'").get()?.sql??'');
- assert.ok(triggerSql.includes('file_chunks_trigram')&&!triggerSql.includes('file_chunks_fts'),'rewritten trigger does not reference retired file_chunks_fts');
- // Updating a file chunk works cleanly after dropping file_chunks_fts and updates file_chunks_trigram.
- const chunkId=String(reopened.db.prepare('SELECT id FROM file_chunks WHERE capture_id=? LIMIT 1').get(f.id)!.id);
- reopened.db.prepare('UPDATE file_chunks SET text=? WHERE id=?').run('Generated upgraded trigram text',chunkId);
- assert.equal(reopened.db.prepare('SELECT id FROM file_chunks_trigram WHERE file_chunks_trigram MATCH ?').get('"upgraded trigram"')?.id,chunkId);
- // Reopening a second time is idempotent.
- const reopenedAgain=new Store(directory);
- reopenedAgain.close();
+ // Retired FTS5 tables, usage counters and maintenance triggers are never
+ // adopted by the new epoch. PostgreSQL maintains the search keys itself.
+ await checkOldEpochRefusal(db,`
+  CREATE TABLE captures_fts(id text,text text);
+  CREATE TABLE file_chunks_fts(id text,text text);
+  CREATE TABLE file_usage(day text PRIMARY KEY,audio_ms real NOT NULL);
+  INSERT INTO captures_fts VALUES('legacy-id','Generated legacy capture');
+  INSERT INTO file_chunks_fts VALUES('legacy-chunk','Generated legacy chunk');
+  INSERT INTO file_usage VALUES('2026-01-01',86400000);`);
+ await assertNativeSearchIndexes(db);
+ assert.deepEqual(await db.all("SELECT relname FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname IN ('captures_fts','file_chunks_fts','file_usage','file_chunks_trigram')"),[]);
+ const chunkId=String((await db.get('SELECT id FROM item_chunks WHERE item_id=$1 ORDER BY seq LIMIT 1',[f.id]))!.id);
+ const search="SELECT id FROM item_chunks WHERE content_text ILIKE '%upgraded trigram%'";
+ assert.deepEqual(await db.all(search),[]);
+ assert.equal((await db.run('UPDATE item_chunks SET content_text=$1 WHERE id=$2',['Generated upgraded trigram text',chunkId])).changes,1);
+ assert.deepEqual(await db.all(search),[{id:chunkId}]);
+ await f.processing.close();await f.store.close();
+ const reopened=await openTestStore(f.store.directory);t.after(()=>reopened.close());
+ await assertNativeSearchIndexes(reopened.db);
+ assert.deepEqual(await reopened.db.all(search),[{id:chunkId}]);
+ await reopened.db.run('UPDATE item_chunks SET content_text=$1 WHERE id=$2',['Generated replacement',chunkId]);
+ assert.deepEqual(await reopened.db.all(search),[]);
 });
 test('configurable per-file audio limit rejects incomplete long results',async t=>{
  const f=await fixture(t,{settings:{maxAudioMinutes:1},transcribe:()=>({...raw,durationMs:61000})});
- await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'failed');assert.equal(f.files.detail(f.id).job.error,'processing_limit');assert.equal(f.counts().asrCalls,1);assert.equal(f.counts().diaryCalls,0);
+ await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'failed');assert.equal((await f.files.detail(f.id)).job.error,'processing_limit');assert.equal(f.counts().asrCalls,1);assert.equal(f.counts().diaryCalls,0);
 });
 
 
 test('manual correction uses exact stored text, is idempotent and rejects stale or foreign segments without model calls',async t=>{
  let modelCalls=0;
  const f=await fixture(t,{settings:{summarize:false},analyze:async()=>{modelCalls++;throw Error('No model allowed');}});await f.processing.tick();
- const reviews=new FileReviews(f.files,f.processing),before=f.files.chunks(f.id),artifactId=before[0].fileEvidence!.artifactId;
- const originalText=String(f.store.db.prepare('SELECT text FROM file_chunks WHERE id=?').get(before[0].id)!.text),input={artifactId,chunkId:before[0].id,originalText,correctedText:originalText};
- const artifact=f.processing.artifact(artifactId),count=()=>f.store.db.prepare('SELECT COUNT(*) n FROM file_artifacts').get()!.n;
- const initialCount=count();assert.equal(reviews.correct(f.id,input).status,'unchanged');assert.equal(count(),initialCount);
- assert.throws(()=>reviews.correct(f.id,{...input,chunkId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}),{statusCode:409});
- assert.throws(()=>reviews.correct(f.id,{...input,originalText:originalText+' '}),{statusCode:409});
- reviews.correct(f.id,{...input,correctedText:'[SPEAKER_0] Generated owner correction'});
- assert.throws(()=>reviews.correct(f.id,{...input,correctedText:'Late correction'}),{statusCode:409});
- const after=f.files.chunks(f.id),next=f.processing.artifact(after[0].fileEvidence!.artifactId);
+ const reviews=new FileReviews(f.files,f.processing),before=await f.files.chunks(f.id),artifactId=before[0].fileEvidence!.artifactId;
+ const originalText=String((await f.store.db.get('SELECT content_text AS text FROM item_chunks WHERE id=$1', [before[0].id]))!.text),input={artifactId,chunkId:before[0].id,originalText,correctedText:originalText};
+ const artifact=await f.processing.artifact(artifactId),count=async ()=>(await f.store.db.get("SELECT COUNT(*) n FROM item_outputs WHERE kind='file_artifact'"))!.n;
+ const initialCount=await count();assert.equal((await reviews.correct(f.id,input)).status,'unchanged');assert.equal(await count(),initialCount);
+ await assert.rejects(async ()=>await reviews.correct(f.id,{...input,chunkId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}),{statusCode:409});
+ await assert.rejects(async ()=>await reviews.correct(f.id,{...input,originalText:originalText+' '}),{statusCode:409});
+ await reviews.correct(f.id,{...input,correctedText:'[SPEAKER_0] Generated owner correction'});
+ await assert.rejects(async ()=>await reviews.correct(f.id,{...input,correctedText:'Late correction'}),{statusCode:409});
+ const after=await f.files.chunks(f.id),next=await f.processing.artifact(after[0].fileEvidence!.artifactId);
  assert.equal(after[1].id,before[1].id);assert.notEqual(after[0].id,before[0].id);
  assert.equal(next.transcript.segments[0].text,'[SPEAKER_0] Generated owner correction');assert.equal(next.transcript.segments[0].words,undefined);
- assert.deepEqual(f.processing.artifact(artifactId),artifact);assert.equal(modelCalls,0);assert.equal(f.counts().summaries,0);
- assert.deepEqual(Buffer.concat([...f.files.bytes(f.id)]),wave);
+ assert.deepEqual(await f.processing.artifact(artifactId),artifact);assert.equal(modelCalls,0);assert.equal(f.counts().summaries,0);
+ assert.deepEqual(Buffer.concat(await Array.fromAsync(f.files.bytesAsync(f.id))),wave);
 });
 
 test('manual correction route rejects device credentials and validates owner segment identity',async t=>{
@@ -641,7 +661,7 @@ test('manual correction route rejects device credentials and validates owner seg
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js');
  const app=Fastify();t.after(()=>app.close());
  registerFileRoutes(app,f.files,f.processing,{} as any,()=>{},req=>req.headers['x-generated-device']?'generated-device':undefined,{evidence:()=>[{}]} as any,undefined,async(_id,task)=>task(),async(_ids,task)=>task());
- const before=f.files.chunks(f.id)[0],originalText=String(f.store.db.prepare('SELECT text FROM file_chunks WHERE id=?').get(before.id)!.text);
+ const before=(await f.files.chunks(f.id))[0],originalText=String((await f.store.db.get('SELECT content_text AS text FROM item_chunks WHERE id=$1', [before.id]))!.text);
  const payload={artifactId:before.fileEvidence!.artifactId,chunkId:before.id,originalText,correctedText:'Generated manual correction'};
  const request={method:'POST' as const,url:'/api/files/'+f.id+'/corrections',payload};
  assert.equal((await app.inject({...request,headers:{'x-generated-device':'true'}})).statusCode,403);
@@ -653,71 +673,71 @@ test('manual correction route rejects device credentials and validates owner seg
 
 test('cancel fences a held processor result, blocks retry until it returns, and preserves original',async t=>{
  let release!:()=>void,entered!:()=>void;const started=new Promise<void>(resolve=>entered=resolve),gate=new Promise<void>(resolve=>release=resolve);let signal:AbortSignal|undefined;
- const f=await fixture(t,{transcribe:async(input:any)=>{signal=input.signal;entered();await gate;return raw;}}),original=JSON.stringify(f.files.version(f.id));
+ const f=await fixture(t,{transcribe:async(input:any)=>{signal=input.signal;entered();await gate;return raw;}}),original=JSON.stringify(await f.files.version(f.id));
  const task=f.processing.tick();await started;
- assert.equal(f.processing.cancel(f.id).state,'cancelled');await task;
+ assert.equal((await f.processing.cancel(f.id)).state,'cancelled');await task;
  assert.equal(signal!.aborted,false,'manual cancellation does not misrepresent HTTP physical completion');
- assert.equal(f.processing.cancellation(f.id).wait,'running');assert.throws(()=>f.processing.retry(f.id),{statusCode:409});
+ assert.equal((await f.processing.cancellation(f.id)).wait,'running');await assert.rejects(async ()=>await f.processing.retry(f.id),{statusCode:409});
  release();await new Promise(resolve=>setImmediate(resolve));
- assert.equal(f.processing.cancellation(f.id).wait,null);assert.equal(f.files.detail(f.id).job.state,'cancelled');assert.equal(f.files.detail(f.id).artifacts.length,0);assert.equal(f.counts().diaryCalls,0);
- assert.equal(JSON.stringify(f.files.version(f.id)),original);await f.processing.tick();assert.equal(f.counts().asrCalls,1,'background ticks cannot revive cancellation');
- f.processing.retry(f.id);await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.equal(f.counts().asrCalls,2);
- assert.equal(f.processing.cancel(f.id).state,'completed','disabled optional summary does not make completed pipeline cancellable');
+ assert.equal((await f.processing.cancellation(f.id)).wait,null);assert.equal((await f.files.detail(f.id)).job.state,'cancelled');assert.equal((await f.files.detail(f.id)).artifacts.length,0);assert.equal(f.counts().diaryCalls,0);
+ assert.equal(JSON.stringify(await f.files.version(f.id)),original);await f.processing.tick();assert.equal(f.counts().asrCalls,1,'background ticks cannot revive cancellation');
+ await f.processing.retry(f.id);await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'succeeded');assert.equal(f.counts().asrCalls,2);
+ assert.equal((await f.processing.cancel(f.id)).state,'completed','disabled optional summary does not make completed pipeline cancellable');
 });
 
 test('ambiguous transport failure requires explicit acknowledgement before retry',async t=>{
  let fail=true;const f=await fixture(t,{transcribe:async()=>{if(fail)throw new TypeError('generated lost connection');return raw;}});
- await f.processing.tick();assert.equal(f.processing.cancellation(f.id).wait,'unknown');
- await f.processing.tick();assert.equal(f.counts().asrCalls,1);assert.throws(()=>f.processing.retry(f.id),{statusCode:409});
- fail=false;f.processing.retry(f.id,'transcribe',false,true);await f.processing.tick();assert.equal(f.counts().asrCalls,2);assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.equal(f.processing.cancellation(f.id).wait,null);
+ await f.processing.tick();assert.equal((await f.processing.cancellation(f.id)).wait,'unknown');
+ await f.processing.tick();assert.equal(f.counts().asrCalls,1);await assert.rejects(async ()=>await f.processing.retry(f.id),{statusCode:409});
+ fail=false;await f.processing.retry(f.id,'transcribe',false,true);await f.processing.tick();assert.equal(f.counts().asrCalls,2);assert.equal((await f.files.detail(f.id)).job.state,'succeeded');assert.equal((await f.processing.cancellation(f.id)).wait,null);
 });
 
 async function lostLocalAsr(t:any){
  let first=true;
  const f=await fixture(t,{settings:{localWorkerApiKey:'generated-local-worker-token'},transcribe:async(input:any)=>{
-   if(first){first=false;input.request?.onRequest();throw new TypeError('generated lost local ASR response');}
+   if(first){first=false;assert.ok(input.request);await input.request.onRequest();throw new TypeError('generated lost local ASR response');}
    return raw;
  }});
  await f.processing.tick();
- assert.equal(f.processing.cancellation(f.id).wait,'unknown');
- const call=f.processing.mediaCalls.pending()[0];assert.ok(call);assert.equal(call.stage,'transcribe');
+ assert.equal((await f.processing.cancellation(f.id)).wait,'unknown');
+ const call=(await f.processing.mediaCalls.pending())[0];assert.ok(call);assert.equal(call.stage,'transcribe');
  return {f,call};
 }
 
 test('a restarted local ASR worker fact clears its unknown wait and requeues without confirmUnknown',async t=>{
  const {f,call}=await lostLocalAsr(t),acceptedAt=Date.now()-2000;
- assert.equal(f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,incarnation:randomUUID(),stage:'transcribe',state:'running',acceptedAt,startedAt:acceptedAt+100}),true,'the pre-restart running fact is retained');
- assert.equal(f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,incarnation:randomUUID(),stage:'transcribe',state:'unknown',acceptedAt,outcome:'worker_restarted'}),true,'a new incarnation may report that the old call was lost');
- const queued=f.processing.prepare();
+ assert.equal(await f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,incarnation:randomUUID(),stage:'transcribe',state:'running',acceptedAt,startedAt:acceptedAt+100}),true,'the pre-restart running fact is retained');
+ assert.equal(await f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,incarnation:randomUUID(),stage:'transcribe',state:'unknown',acceptedAt,outcome:'worker_restarted'}),true,'a new incarnation may report that the old call was lost');
+ const queued=await f.processing.prepare();
  assert.ok(queued.length,'prepare must requeue the retained input');
- assert.equal(f.processing.cancellation(f.id).wait,null);
- assert.notEqual(f.files.detail(f.id).job.execution.waiting?.requiredAction,'acknowledge_unknown_execution');
+ assert.equal((await f.processing.cancellation(f.id)).wait,null);
+ assert.notEqual((await f.files.detail(f.id)).job.execution.waiting?.requiredAction,'acknowledge_unknown_execution');
  await f.processing.tick();
- assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
  assert.equal(f.counts().asrCalls,2);
- assert.ok(f.files.detail(f.id).artifacts.some((artifact:any)=>artifact.kind==='transcript'));
+ assert.ok((await f.files.detail(f.id)).artifacts.some((artifact:any)=>artifact.kind==='transcript'));
 });
 
 test('a local ASR worker that lost its receipt clears the unknown wait without confirmUnknown',async t=>{
  const {f,call}=await lostLocalAsr(t);
- assert.equal(f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,state:'unknown',outcome:'receipt_unavailable'}),true,'a missing receipt has no incarnation but still proves the old call is unknown');
- const queued=f.processing.prepare();
+ assert.equal(await f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,state:'unknown',outcome:'receipt_unavailable'}),true,'a missing receipt has no incarnation but still proves the old call is unknown');
+ const queued=await f.processing.prepare();
  assert.ok(queued.length,'prepare must requeue the retained input');
- assert.equal(f.processing.cancellation(f.id).wait,null);
+ assert.equal((await f.processing.cancellation(f.id)).wait,null);
  await f.processing.tick();
- assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
  assert.equal(f.counts().asrCalls,2);
 });
 
 test('a succeeded local ASR worker fact restores artifacts and finishes the step without acknowledgement',async t=>{
  const {f,call}=await lostLocalAsr(t),now=Date.now();
- f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,incarnation:randomUUID(),stage:'transcribe',state:'succeeded',acceptedAt:now-2000,startedAt:now-1500,finishedAt:now-1000,outcome:'completed'});
- const queued=f.processing.prepare();
+ await f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,incarnation:randomUUID(),stage:'transcribe',state:'succeeded',acceptedAt:now-2000,startedAt:now-1500,finishedAt:now-1000,outcome:'completed'});
+ const queued=await f.processing.prepare();
  assert.ok(queued.length,'prepare must requeue the retained input');
- assert.equal(f.processing.cancellation(f.id).wait,null);
- assert.notEqual(f.files.detail(f.id).job.execution.waiting?.requiredAction,'acknowledge_unknown_execution');
+ assert.equal((await f.processing.cancellation(f.id)).wait,null);
+ assert.notEqual((await f.files.detail(f.id)).job.execution.waiting?.requiredAction,'acknowledge_unknown_execution');
  await f.processing.tick();
- const detail=f.files.detail(f.id);
+ const detail=await f.files.detail(f.id);
  assert.equal(detail.job.state,'succeeded');
  assert.ok(detail.artifacts.some((artifact:any)=>artifact.kind==='transcript'),'a known successful worker call publishes the derived artifacts');
  assert.equal(f.counts().asrCalls,2);
@@ -726,11 +746,11 @@ test('a succeeded local ASR worker fact restores artifacts and finishes the step
 test('an issued-call fact cannot release an unrelated model-authorization block',async t=>{
  const {f,call}=await lostLocalAsr(t),now=Date.now();
  await new Promise(resolve=>setImmediate(resolve));
- f.store.db.prepare("UPDATE file_jobs SET state='blocked',error='background_model_authorization_required' WHERE capture_id=?").run(f.id);
- f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,incarnation:randomUUID(),stage:'transcribe',state:'succeeded',acceptedAt:now-2000,startedAt:now-1500,finishedAt:now-1000,outcome:'completed'});
- assert.deepEqual(f.processing.prepare(),[]);
- assert.equal(f.processing.cancellation(f.id).wait,'unknown');
- assert.equal(f.store.db.prepare('SELECT error FROM file_jobs WHERE capture_id=?').get(f.id)!.error,'background_model_authorization_required');
+ await f.store.db.run("UPDATE pipeline_work_queue SET revision='blocked',metadata_json=metadata_json||jsonb_build_object('error','background_model_authorization_required') WHERE kind='file_job' AND item_id=$1", [f.id]);
+ await f.processing.mediaCalls.observe(call.requestId,{version:1,requestId:call.requestId,incarnation:randomUUID(),stage:'transcribe',state:'succeeded',acceptedAt:now-2000,startedAt:now-1500,finishedAt:now-1000,outcome:'completed'});
+ assert.deepEqual(await f.processing.prepare(),[]);
+ assert.equal((await f.processing.cancellation(f.id)).wait,'unknown');
+ assert.equal((await f.store.db.get("SELECT metadata_json->>'error' AS error FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1", [f.id]))!.error,'background_model_authorization_required');
 });
 
 test('a processing-not-finished wait is a recoverable interruption, never processor_not_configured',async t=>{
@@ -748,32 +768,32 @@ test('a processing-not-finished wait is a recoverable interruption, never proces
 
 test('same original on another capture shares the physical processor exclusion',async t=>{
  let release!:()=>void,entered!:()=>void;const started=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r);
- const f=await fixture(t,{transcribe:async()=>{entered();await gate;return raw;}});const task=f.processing.tick();await started;f.processing.cancel(f.id);await task;
- const upload=f.files.begin({sourceId:'phone',item:{externalId:'second.wav',revision:'1',observedAt:new Date().toISOString(),title:'Generated second alias',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sizeBytes:wave.length,sha256:sha256(wave)},()=>{});
- f.files.part(upload.uploadId,0,wave,()=>{});const second=await f.files.commit(upload.uploadId,()=>{});
- assert.equal(f.processing.cancellation(second.id).wait,'running');assert.throws(()=>f.processing.retry(second.id),{statusCode:409});await f.processing.tick();assert.equal(f.counts().asrCalls,1);
- release();await new Promise(resolve=>setImmediate(resolve));assert.equal(f.processing.cancellation(second.id).wait,null);assert.equal(f.files.detail(f.id).job.state,'cancelled');
+ const f=await fixture(t,{transcribe:async()=>{entered();await gate;return raw;}});const task=f.processing.tick();await started;await f.processing.cancel(f.id);await task;
+ const upload=await f.files.begin({sourceId:'phone',item:{externalId:'second.wav',revision:'1',observedAt:new Date().toISOString(),title:'Generated second alias',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sizeBytes:wave.length,sha256:sha256(wave)},()=>{});
+ await f.files.part(upload.uploadId,0,wave,()=>{});const second=await f.files.commit(upload.uploadId,()=>{});
+ assert.equal((await f.processing.cancellation(second.id)).wait,'running');await assert.rejects(async ()=>await f.processing.retry(second.id),{statusCode:409});await f.processing.tick();assert.equal(f.counts().asrCalls,1);
+ release();await new Promise(resolve=>setImmediate(resolve));assert.equal((await f.processing.cancellation(second.id)).wait,null);assert.equal((await f.files.detail(f.id)).job.state,'cancelled');
 });
 
 
 test('explicit worker busy rejection permits ordinary retry without unknown acknowledgement',async t=>{
  let first=true;const f=await fixture(t,{transcribe:async()=>{if(first){first=false;throw new ProviderFailure(providerHttpFailure(429));}return raw;}});
- await f.processing.tick();assert.equal(f.processing.cancellation(f.id).wait,null);f.processing.retry(f.id);await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ await f.processing.tick();assert.equal((await f.processing.cancellation(f.id)).wait,null);await f.processing.retry(f.id);await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
 });
 
 test('cancelling diarization retains already committed raw transcript and prevents later stages',async t=>{
  let release!:()=>void,entered!:()=>void;const started=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r);
  const f=await fixture(t,{diarize:async()=>{entered();await gate;return diary;}});const task=f.processing.tick();await started;
- const rawBefore=JSON.stringify(f.files.detail(f.id).artifacts);assert.ok(f.files.detail(f.id).artifacts.some((a:any)=>a.kind==='transcript'));
- f.processing.cancel(f.id);await task;release();await new Promise(resolve=>setImmediate(resolve));
- assert.equal(JSON.stringify(f.files.detail(f.id).artifacts),rawBefore);assert.equal(f.files.detail(f.id).job.state,'cancelled');assert.equal(f.counts().summaries,0);
+ const rawBefore=JSON.stringify((await f.files.detail(f.id)).artifacts);assert.ok((await f.files.detail(f.id)).artifacts.some((a:any)=>a.kind==='transcript'));
+ await f.processing.cancel(f.id);await task;release();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(JSON.stringify((await f.files.detail(f.id)).artifacts),rawBefore);assert.equal((await f.files.detail(f.id)).job.state,'cancelled');assert.equal(f.counts().summaries,0);
 });
 
 test('summary receives cancellation signal and its late response is not published',async t=>{
  let release!:()=>void,entered!:()=>void;const started=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r);let signal:AbortSignal|undefined;
  const f=await fixture(t,{settings:{audioProcessor:'audio.http',summarize:true},analyze:async(records:any[],_prompt:any,_settings:any,current:AbortSignal)=>{signal=current;entered();await gate;return {answer:'Generated summary',citations:[{id:records[0].id}]};}});
- const task=f.processing.tick();await started;const before=JSON.stringify(f.files.detail(f.id).artifacts);f.processing.cancel(f.id);assert.equal(signal!.aborted,true);await task;
- assert.throws(()=>f.processing.retry(f.id,'summary'),{statusCode:409});release();await new Promise(resolve=>setImmediate(resolve));assert.equal(JSON.stringify(f.files.detail(f.id).artifacts),before);assert.equal(f.files.detail(f.id).job.summary_state,'cancelled');
+ const task=f.processing.tick();await started;const before=JSON.stringify((await f.files.detail(f.id)).artifacts);await f.processing.cancel(f.id);assert.equal(signal!.aborted,true);await task;
+ await assert.rejects(async ()=>await f.processing.retry(f.id,'summary'),{statusCode:409});release();await new Promise(resolve=>setImmediate(resolve));assert.equal(JSON.stringify((await f.files.detail(f.id)).artifacts),before);assert.equal((await f.files.detail(f.id)).job.summary_state,'cancelled');
 });
 
 test('actual loopback HTTP response remains held after cancel until bounded call settles',async t=>{
@@ -781,22 +801,22 @@ test('actual loopback HTTP response remains held after cancel until bounded call
  const server=createServer((req,res)=>{req.resume();req.on('end',()=>{respond=()=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(raw));};entered();});});
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close();});const address=server.address();assert.ok(address&&typeof address!=='string');
  const provider=new HttpTranscriptionProvider(),f=await fixture(t,{transcribe:(input:any)=>provider.transcribe({...input,localOnly:false,settings:{...input.settings,endpoint:'http://127.0.0.1:'+address.port}})});
- const task=f.processing.tick();await started;f.processing.cancel(f.id);await task;assert.equal(f.processing.cancellation(f.id).wait,'running');assert.throws(()=>f.processing.retry(f.id),{statusCode:409});
- respond();for(let i=0;i<100&&f.processing.cancellation(f.id).wait==='running';i++)await new Promise(resolve=>setTimeout(resolve,5));
- assert.equal(f.processing.cancellation(f.id).wait,null);assert.equal(f.files.detail(f.id).artifacts.length,0);assert.equal(f.counts().diaryCalls,0);
+ const task=f.processing.tick();await started;await f.processing.cancel(f.id);await task;assert.equal((await f.processing.cancellation(f.id)).wait,'running');await assert.rejects(async ()=>await f.processing.retry(f.id),{statusCode:409});
+ respond();for(let i=0;i<100&&(await f.processing.cancellation(f.id)).wait==='running';i++)await new Promise(resolve=>setTimeout(resolve,5));
+ assert.equal((await f.processing.cancellation(f.id)).wait,null);assert.equal((await f.files.detail(f.id)).artifacts.length,0);assert.equal(f.counts().diaryCalls,0);
 });
 
 test('late old processor cannot clear the replacement attempt token after acknowledgement',async t=>{
  let enterOld!:()=>void,enterNew!:()=>void,releaseOld!:()=>void,releaseNew!:()=>void,calls=0;
  const oldStarted=new Promise<void>(r=>enterOld=r),newStarted=new Promise<void>(r=>enterNew=r),oldGate=new Promise<void>(r=>releaseOld=r),newGate=new Promise<void>(r=>releaseNew=r);
  const f=await fixture(t,{transcribe:async()=>{if(++calls===1){enterOld();await oldGate;}else{enterNew();await newGate;}return raw;}});
- const oldTask=f.processing.tick();await oldStarted;f.processing.cancel(f.id);await oldTask;
- assert.equal(f.processing.cancellation(f.id).wait,'running');
- assert.throws(()=>f.processing.retry(f.id),{statusCode:409});
- releaseOld();await new Promise(resolve=>setImmediate(resolve));assert.equal(f.processing.cancellation(f.id).wait,null);
- f.processing.retry(f.id,'transcribe',false,true);
- const newTask=f.processing.tick();await newStarted;assert.equal(f.processing.cancellation(f.id).wait,'running');
- assert.throws(()=>f.processing.retry(f.id),{statusCode:409});releaseNew();await newTask;assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ const oldTask=f.processing.tick();await oldStarted;await f.processing.cancel(f.id);await oldTask;
+ assert.equal((await f.processing.cancellation(f.id)).wait,'running');
+ await assert.rejects(async ()=>await f.processing.retry(f.id),{statusCode:409});
+ releaseOld();await new Promise(resolve=>setImmediate(resolve));assert.equal((await f.processing.cancellation(f.id)).wait,null);
+ await f.processing.retry(f.id,'transcribe',false,true);
+ const newTask=f.processing.tick();await newStarted;assert.equal((await f.processing.cancellation(f.id)).wait,'running');
+ await assert.rejects(async ()=>await f.processing.retry(f.id),{statusCode:409});releaseNew();await newTask;assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
 });
 
 test('file cancel/retry routes enforce owner access, completion races and explicit unknown consent',async t=>{
@@ -819,7 +839,7 @@ test('every retry reaches the owner intent wrapper with the file ID before proce
  assert.deepEqual(calls,[f.id],'retry must call the owner intent wrapper exactly once with this file ID');
  assert.deepEqual(response.json(),{queued:true});
  await f.processing.tick();
- assert.equal(f.files.detail(f.id).job.state,'succeeded','the wrapped retry must still run the normal processing pipeline');
+ assert.equal((await f.files.detail(f.id)).job.state,'succeeded','the wrapped retry must still run the normal processing pipeline');
  assert.equal(f.counts().asrCalls,1);
 });
 
@@ -827,32 +847,32 @@ test('reprocessing passes the frozen file targets through the owner batch wrappe
  const f=await fixture(t);
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js');const app=Fastify();t.after(()=>app.close());
  const batches:string[][]=[];
- registerFileRoutes(app,f.files,f.processing,{} as any,()=>{},()=>undefined,{evidence:()=>f.store.evidence([f.id]),contextDependenciesAllowed:()=>true} as any,undefined,async(_id,task)=>task(),async(ids,task)=>{batches.push([...ids]);return task();});
- const preview=f.processing.preview({revision:f.processing.view().revision,scope:{kind:'all'}});
+ registerFileRoutes(app,f.files,f.processing,{} as any,()=>{},()=>undefined,{evidence:async ()=>await f.store.evidence([f.id]),contextDependenciesAllowed:()=>true} as any,undefined,async(_id,task)=>task(),async(ids,task)=>{batches.push([...ids]);return task();});
+ const preview=await f.processing.preview({revision:f.processing.view().revision,scope:{kind:'all'}});
  assert.deepEqual(preview.items.map(item=>item.id),[f.id]);
  const response=await app.inject({method:'POST',url:'/api/file-processing/reprocess',payload:{token:preview.token}});
  assert.equal(response.statusCode,200,response.body);
  assert.deepEqual(batches,[[f.id]],'reprocess must call the owner batch wrapper exactly once with the requested file IDs');
  assert.deepEqual(response.json(),{queued:1});
  await f.processing.tick();
- assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
  assert.equal(f.counts().asrCalls,1);
 });
 
 test('a rejected owner wrapper returns 403 and leaves retry and reprocess without a processing call',async t=>{
  const f=await fixture(t);
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js');const app=Fastify();t.after(()=>app.close());
- const calls:string[]=[],processing={retry:(id:string)=>{calls.push('retry:'+id);return {queued:true};},reprocessTargets:(raw:unknown)=>f.processing.reprocessTargets(raw),reprocess:()=>{calls.push('reprocess');return {queued:1};}} as any;
+ const calls:string[]=[],processing={retry:(id:string)=>{calls.push('retry:'+id);return {queued:true};},reprocessTargets:async (raw:unknown)=>await f.processing.reprocessTargets(raw),reprocess:()=>{calls.push('reprocess');return {queued:1};}} as any;
  const denied=()=>{throw new StoreError('Owner access required',403);};
  registerFileRoutes(app,f.files,processing,{} as any,()=>{},()=>undefined,{evidence:()=>[{}]} as any,undefined,async(_id,_task)=>denied(),async(_ids,_task)=>denied());
- const preview=f.processing.preview({revision:f.processing.view().revision,scope:{kind:'all'}}),before=JSON.stringify(f.store.db.prepare('SELECT * FROM file_jobs WHERE capture_id=?').get(f.id));
+ const preview=await f.processing.preview({revision:f.processing.view().revision,scope:{kind:'all'}}),before=JSON.stringify(await f.store.db.get("SELECT * FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1", [f.id]));
  const retry=await app.inject({method:'POST',url:'/api/files/'+f.id+'/retry',payload:{}});
  assert.equal(retry.statusCode,403,retry.body);
  const reprocess=await app.inject({method:'POST',url:'/api/file-processing/reprocess',payload:{token:preview.token}});
  assert.equal(reprocess.statusCode,403,reprocess.body);
  assert.deepEqual(calls,[],'a rejected owner wrapper must not call retry or reprocess');
- assert.equal(JSON.stringify(f.store.db.prepare('SELECT * FROM file_jobs WHERE capture_id=?').get(f.id)),before);
- assert.equal(f.files.detail(f.id).job.state,'waiting');
+ assert.equal(JSON.stringify(await f.store.db.get("SELECT * FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1", [f.id])),before);
+ assert.equal((await f.files.detail(f.id)).job.state,'waiting');
 });
 
 test('actual HTTP timeout persists unknown across restart and only explicit retry sends another request',async t=>{
@@ -860,53 +880,53 @@ test('actual HTTP timeout persists unknown across restart and only explicit retr
  const server=createServer((req,res)=>{requests++;req.resume();req.on('end',()=>{if(answer){res.setHeader('Content-Type','application/json');res.end(JSON.stringify(raw));}});});
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close();});const address=server.address();assert.ok(address&&typeof address!=='string');
  const provider=new HttpTranscriptionProvider(),f=await fixture(t,{settings:{timeoutMs:1000},transcribe:(input:any)=>provider.transcribe({...input,localOnly:false,settings:{...input.settings,endpoint:'http://127.0.0.1:'+address.port}})});
- await f.processing.tick();for(let i=0;i<100&&f.processing.cancellation(f.id).wait==='running';i++)await new Promise(resolve=>setTimeout(resolve,5));
- assert.equal(f.processing.cancellation(f.id).wait,'unknown');assert.equal(requests,1);assert.throws(()=>f.processing.retry(f.id),{statusCode:409});
- answer=true;f.processing.retry(f.id,'transcribe',false,true);await f.processing.tick();assert.equal(requests,2);assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ await f.processing.tick();for(let i=0;i<100&&(await f.processing.cancellation(f.id)).wait==='running';i++)await new Promise(resolve=>setTimeout(resolve,5));
+ assert.equal((await f.processing.cancellation(f.id)).wait,'unknown');assert.equal(requests,1);await assert.rejects(async ()=>await f.processing.retry(f.id),{statusCode:409});
+ answer=true;await f.processing.retry(f.id,'transcribe',false,true);await f.processing.tick();assert.equal(requests,2);assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
 });
 
 
 test('ordinary cooperative processor still receives cancellation and cannot publish its late result',async t=>{
  let enter!:()=>void,release!:()=>void;const started=new Promise<void>(r=>enter=r),gate=new Promise<void>(r=>release=r);let signal:AbortSignal|undefined;
- const f=await fixture(t,{diarize:async(input:any)=>{signal=input.signal;enter();await gate;return diary;}});const task=f.processing.tick();await started;const saved=JSON.stringify(f.files.detail(f.id).artifacts);
- f.processing.cancel(f.id);assert.equal(signal!.aborted,true,'plugins without transport opt-in retain cooperative cancellation');await task;assert.equal(f.processing.cancellation(f.id).wait,'running');release();await new Promise(resolve=>setImmediate(resolve));assert.equal(f.processing.cancellation(f.id).wait,null);assert.equal(JSON.stringify(f.files.detail(f.id).artifacts),saved);
+ const f=await fixture(t,{diarize:async(input:any)=>{signal=input.signal;enter();await gate;return diary;}});const task=f.processing.tick();await started;const saved=JSON.stringify((await f.files.detail(f.id)).artifacts);
+ await f.processing.cancel(f.id);assert.equal(signal!.aborted,true,'plugins without transport opt-in retain cooperative cancellation');await task;assert.equal((await f.processing.cancellation(f.id)).wait,'running');release();await new Promise(resolve=>setImmediate(resolve));assert.equal((await f.processing.cancellation(f.id)).wait,null);assert.equal(JSON.stringify((await f.files.detail(f.id)).artifacts),saved);
  assert.throws(()=>f.processing.runtime.registry.register({id:'fixture.invalid-cancel',version:'1',name:'Generated',stage:'extract',mediaTypes:['text/'],awaitResponseOnCancel:'yes' as any,process:async()=>raw}));
 });
 
 
 test('explicit retry leaves cancelled children from an obsolete configuration untouched',async t=>{
- const f=await fixture(t,{transcribe:async()=>{throw new ProviderFailure(providerHttpFailure(429));}});await f.processing.tick();const original=f.processing.engine.list({operationId:'file:'+f.id,kind:'files.pipeline'}).items[0].id;
- f.processing.update({revision:f.processing.view().revision,settings:{...f.processing.view().settings,localEndpoint:'http://127.0.0.1:9047/generated-new-endpoint'},policy:fixtureFilePolicy({...f.processing.view().settings,localEndpoint:'http://127.0.0.1:9047/generated-new-endpoint'},f.processing.runtime.registry)});
- assert.equal(f.processing.engine.get(original)!.state,'cancelled','fixture must actually revoke the old configuration');
- const historical=()=>f.store.db.prepare("SELECT * FROM jobs WHERE operation_id=? AND kind LIKE 'file-step.%'").all('file:'+f.id);
- const before=JSON.stringify(historical());assert.ok(historical().length);f.processing.retry(f.id);assert.equal(JSON.stringify(historical()),before,'only current-generation child backoff may reset');
+ const f=await fixture(t,{transcribe:async()=>{throw new ProviderFailure(providerHttpFailure(429));}});await f.processing.tick();const original=(await f.processing.engine.list({operationId:'file:'+f.id,kind:'files.pipeline'})).items[0].id;
+ await f.processing.update({revision:f.processing.view().revision,settings:{...f.processing.view().settings,localEndpoint:'http://127.0.0.1:9047/generated-new-endpoint'},policy:fixtureFilePolicy({...f.processing.view().settings,localEndpoint:'http://127.0.0.1:9047/generated-new-endpoint'},f.processing.runtime.registry)});
+ assert.equal((await f.processing.engine.get(original))!.state,'cancelled','fixture must actually revoke the old configuration');
+ const historical=async ()=>await f.store.db.all("SELECT * FROM jobs WHERE operation_id=$1 AND kind LIKE 'file-step.%'", ['file:'+f.id]);
+ const before=JSON.stringify(await historical());assert.ok((await historical()).length);await f.processing.retry(f.id);assert.equal(JSON.stringify(await historical()),before,'only current-generation child backoff may reset');
 });
 
 
 test('archive-only vendor summary is not scheduled and old membership is corrected without model replay',async t=>{
  const f=await fixture(t);const ack=await f.files.transcriptRevision('phone',{externalId:'generated-export',kind:'file',title:'Generated vendor export',observedAt:new Date().toISOString(),deleted:false},'Generated original export',{...raw,coverage:'full'},()=>{});
- await f.processing.tick();const operations=new Operations(f.store);let detail=operations.detail('file:'+ack.id);assert.equal(detail.operation.notScheduled,1);assert.equal(detail.operation.counts.blocked,0);assert.equal(detail.operation.state,'skipped');assert.equal(f.files.detail(ack.id).job.summary_state,'skipped');
+ await f.processing.tick();const operations=new Operations(f.store);let detail=await operations.detail('file:'+ack.id);assert.equal(detail.operation.notScheduled,1);assert.equal(detail.operation.counts.blocked,0);assert.equal(detail.operation.state,'skipped');assert.equal((await f.files.detail(ack.id)).job.summary_state,'skipped');
  const summary=detail.steps.find(s=>s.kind==='files.summary')!;assert.equal(summary.attempts,0);assert.equal(summary.reason,'archive_only');
- f.store.db.prepare('UPDATE jobs SET optional=0 WHERE id=?').run(summary.id);assert.equal(operations.detail('file:'+ack.id).operation.state,'blocked');
- await f.processing.close();const restored=f.createProcessing();await restored.runtime.ready;await restored.tick();detail=operations.detail('file:'+ack.id);assert.equal(detail.operation.state,'skipped');assert.equal(detail.steps.find(s=>s.id===summary.id)!.attempts,0);assert.equal(f.counts().summaries,0);
+ await f.store.db.run('UPDATE jobs SET optional=false WHERE id=$1', [summary.id]);assert.equal((await operations.detail('file:'+ack.id)).operation.state,'blocked');
+ await f.processing.close();const restored=f.createProcessing();await restored.runtime.ready;await restored.initializeConfiguration();await restored.tick();detail=await operations.detail('file:'+ack.id);assert.equal(detail.operation.state,'skipped');assert.equal(detail.steps.find(s=>s.id===summary.id)!.attempts,0);assert.equal(f.counts().summaries,0);
 });
 test('definitive local rejection can retry while ambiguous 503 retains its issued-call guard',async t=>{
  let fail=true;const f=await fixture(t,{transcribe:async()=>{if(fail)throw new ProviderFailure({...providerHttpFailure(503),executionStarted:false});return raw;}});
- await f.processing.tick();assert.equal(f.processing.cancellation(f.id).wait,null);assert.equal(f.files.detail(f.id).job.execution.status,'retry_wait');
- fail=false;f.processing.retry(f.id);await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');
- const g=await fixture(t,{transcribe:async()=>{throw new ProviderFailure(providerHttpFailure(503));}});await g.processing.tick();assert.equal(g.processing.cancellation(g.id).wait,'unknown');assert.throws(()=>g.processing.retry(g.id),{statusCode:409});
+ await f.processing.tick();assert.equal((await f.processing.cancellation(f.id)).wait,null);assert.equal((await f.files.detail(f.id)).job.execution.status,'retry_wait');
+ fail=false;await f.processing.retry(f.id);await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'succeeded');
+ const g=await fixture(t,{transcribe:async()=>{throw new ProviderFailure(providerHttpFailure(503));}});await g.processing.tick();assert.equal((await g.processing.cancellation(g.id)).wait,'unknown');await assert.rejects(async ()=>await g.processing.retry(g.id),{statusCode:409});
 });
 test('file details use the recovered child receipt even when its old program mirror remains waiting',async t=>{
  const f=await fixture(t,{transcribe:async()=>{throw new ProviderFailure(providerHttpFailure(503));}});await f.processing.tick();await f.processing.close();
- const child=f.processing.engine.list({operationId:'file:'+f.id,limit:100}).items.find(step=>step.kind.startsWith('file-step.'))!;
- f.processing.engine.fail(child.id,'processing_limit');
- const restored=f.createProcessing();await restored.runtime.ready;await restored.tick();const detail=f.files.detail(f.id);
- assert.equal(detail.steps.find(s=>s.step==='extract')!.state,'failed');assert.equal(detail.steps.find(s=>s.step==='extract')!.error,'processing_limit');assert.equal(detail.job.state,'failed');assert.equal(new Operations(f.store).detail('file:'+f.id).operation.state,'failed');assert.equal(f.counts().asrCalls,1);
+ const child=(await f.processing.engine.list({operationId:'file:'+f.id,limit:100})).items.find(step=>step.kind.startsWith('file-step.'))!;
+ await f.processing.engine.fail(child.id,'processing_limit');
+ const restored=f.createProcessing();await restored.runtime.ready;await restored.initializeConfiguration();await restored.tick();const detail=await f.files.detail(f.id);
+ assert.equal(detail.steps.find(s=>s.step==='extract')!.state,'failed');assert.equal(detail.steps.find(s=>s.step==='extract')!.error,'processing_limit');assert.equal(detail.job.state,'failed');assert.equal((await new Operations(f.store).detail('file:'+f.id)).operation.state,'failed');assert.equal(f.counts().asrCalls,1);
 });
 
 test('archive-only original pipeline is skipped without executing a content processor',async t=>{
- const f=await fixture(t),view=f.processing.view(),policy=structuredClone(view.policy);policy.rules=[{type:'*/*',profileId:'archive'}];f.processing.update({revision:view.revision,settings:view.settings,policy});await f.processing.tick();
- assert.equal(f.files.detail(f.id).job.state,'skipped');assert.equal(new Operations(f.store).detail('file:'+f.id).operation.state,'skipped');assert.equal(f.processing.cancellation(f.id).canCancel,false);assert.equal(f.counts().asrCalls,0);assert.equal(f.counts().summaries,0);
+ const f=await fixture(t),view=f.processing.view(),policy=structuredClone(view.policy);policy.rules=[{type:'*/*',profileId:'archive'}];await f.processing.update({revision:view.revision,settings:view.settings,policy});await f.processing.tick();
+ assert.equal((await f.files.detail(f.id)).job.state,'skipped');assert.equal((await new Operations(f.store).detail('file:'+f.id)).operation.state,'skipped');assert.equal((await f.processing.cancellation(f.id)).canCancel,false);assert.equal(f.counts().asrCalls,0);assert.equal(f.counts().summaries,0);
 });
 
 
@@ -928,9 +948,9 @@ test('file call defaults are generous while an explicit call budget does not cap
  });
  const started=performance.now();await f.processing.tick();
  assert.ok(performance.now()-started>1000,'the generated ASR + diarization journey exceeds the former overall deadline');
- assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.deepEqual(requests,['/transcribe','/diarize']);
+ assert.equal((await f.files.detail(f.id)).job.state,'succeeded');assert.deepEqual(requests,['/transcribe','/diarize']);
  assert.deepEqual(headers,{'/transcribe':'1000','/diarize':'1000'},'explicit legacy values protect individual calls');
- assert.equal(f.processing.cancellation(f.id).wait,null);assert.equal(f.files.detail(f.id).artifacts.filter((a:any)=>a.kind==='transcript').length,1);
+ assert.equal((await f.processing.cancellation(f.id)).wait,null);assert.equal((await f.files.detail(f.id)).artifacts.filter((a:any)=>a.kind==='transcript').length,1);
  assert.equal(recordedResources.length,2);assert.deepEqual(recordedResources.map(r=>r.name).sort(),['diarize','extract']);assert.deepEqual(recordedResources[0].resourceKeys,recordedResources[1].resourceKeys,'ASR and diarization share actual worker capacity; alignment does not');
 });
 
@@ -943,36 +963,36 @@ test('25 uploaded recordings survive repeated real HTTP busy responses, share du
  const provider=new HttpTranscriptionProvider(),f=await fixture(t,{settings:{endpoint,localEndpoint:endpoint},transcribe:(input:any)=>provider.transcribe(input)});
  const ids=[f.id];for(let i=1;i<25;i++){
   const manifest={sourceId:'phone',item:{externalId:'generated-bulk-'+i,revision:'1',observedAt:new Date().toISOString(),title:'Generated recording '+i,kind:'file' as const,layer:'original' as const,text:'',mimeType:'audio/wav',deleted:false},sizeBytes:wave.length,sha256:sha256(wave)};
-  const session=f.files.begin(manifest,()=>{});f.files.part(session.uploadId,0,wave,()=>{});ids.push((await f.files.commit(session.uploadId,()=>{})).id);
+  const session=await f.files.begin(manifest,()=>{});await f.files.part(session.uploadId,0,wave,()=>{});ids.push((await f.files.commit(session.uploadId,()=>{})).id);
  }
  for(let round=0;round<6;round++){
   await f.processing.tick();assert.equal(requests,round+1,'one physical busy rejection cools down all recordings');
-  assert.ok(ids.every(id=>f.files.detail(id).job.state==='waiting'));
-  assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind LIKE 'file-step.%' AND attempts!=0").get()!.n,0,'confirmed capacity wait spends no child attempt');
-  assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='files.pipeline' AND attempts!=0").get()!.n,0,'parent waiting spends no failure budget');
-  assert.equal(f.processing.cancellation(f.id).wait,null,'explicit non-execution never leaves an unknown-call guard');
+  assert.ok((await Promise.all(ids.map(async id=>(await f.files.detail(id)).job.state==='waiting'))).every(Boolean));
+  assert.equal((await f.store.db.get("SELECT count(*) n FROM jobs WHERE kind LIKE 'file-step.%' AND attempts!=0"))!.n,0,'confirmed capacity wait spends no child attempt');
+  assert.equal((await f.store.db.get("SELECT count(*) n FROM jobs WHERE kind='files.pipeline' AND attempts!=0"))!.n,0,'parent waiting spends no failure budget');
+  assert.equal((await f.processing.cancellation(f.id)).wait,null,'explicit non-execution never leaves an unknown-call guard');
   await f.processing.tick();assert.equal(requests,round+1,'no outbound retry occurs before the persisted eligibility time');
   if(round<5)t.mock.timers.tick(5001);
  }
- const waiting=f.processing.engine.list({operationId:'file:'+f.id,kind:'files.pipeline'}).items[0];
+ const waiting=(await f.processing.engine.list({operationId:'file:'+f.id,kind:'files.pipeline'})).items[0];
  assert.equal(waiting.error,'rate_limited');const event=f.diagnostics.events().items.find(e=>e.event==='file.waiting'&&e.jobId===f.id)!;
  assert.equal(event.category,'rate_limited');assert.ok(event.retryAfterMs!>0&&event.retryAfterMs!<=5000);
- assert.equal(f.files.detail(f.id).job.execution.status,'retry_wait');
- await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind LIKE 'file-step.%' AND recovery_deadline!=0").get()!.n,0);
+ assert.equal((await f.files.detail(f.id)).job.execution.status,'retry_wait');
+ await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;await resumed.initializeConfiguration();
+ assert.equal((await f.store.db.get("SELECT count(*) n FROM jobs WHERE kind LIKE 'file-step.%' AND recovery_deadline!=0"))!.n,0);
  busy=false;t.mock.timers.tick(7*3600000);await resumed.tick();
- assert.equal(requests,31);assert.ok(ids.every(id=>f.files.detail(id).job.state==='succeeded'));assert.equal(f.counts().diaryCalls,25);
- assert.ok(ids.every(id=>f.files.detail(id).hasOriginal));assert.equal(resumed.cancellation(f.id).wait,null);
+ assert.equal(requests,31);assert.ok((await Promise.all(ids.map(async id=>(await f.files.detail(id)).job.state==='succeeded'))).every(Boolean));assert.equal(f.counts().diaryCalls,25);
+ assert.ok((await Promise.all(ids.map(async id=>(await f.files.detail(id)).hasOriginal))).every(Boolean));assert.equal((await resumed.cancellation(f.id)).wait,null);
 });
 
 
 test('deployment defaults do not automatically reopen a historical terminal file failure',async t=>{
  const {StoreError}=await import('../src/evidence-store.js');let calls=0;
  const f=await fixture(t,{transcribe:async()=>{calls++;throw new StoreError('Generated unsupported format',422);}});await f.processing.tick();
- assert.equal(f.files.detail(f.id).job.state,'failed');await f.processing.close();
+ assert.equal((await f.files.detail(f.id)).job.state,'failed');await f.processing.close();
  const configuration=f.processing.configurationSnapshot();configuration.settings.timeoutMs=1000;
  const restored=new FileProcessing(testScope(t),f.files,{transcribe:async()=>{calls++;return raw;}},undefined,{configuration});t.after(()=>restored.close());
- await restored.runtime.ready;await restored.tick();assert.equal(calls,1);assert.equal(f.files.detail(f.id).job.state,'failed');
+ await restored.runtime.ready;await restored.initializeConfiguration();await restored.tick();assert.equal(calls,1);assert.equal((await f.files.detail(f.id)).job.state,'failed');
 });
 
 test('summary pages retain successful model calls across later capacity waits and restart before atomic publication',async t=>{
@@ -986,21 +1006,21 @@ test('summary pages retain successful model calls across later capacity waits an
  }});
  for(let round=0;round<3;round++){
   await f.processing.tick();assert.equal(calls.get(0),1,'a completed first page must not be billed again when a later page waits');assert.equal(calls.get(20000),round+1);
-  const detail=f.files.detail(f.id);assert.equal(detail.job.state,'succeeded');assert.equal(detail.job.summary_state,'waiting');assert.equal(detail.job.execution.status,'succeeded');assert.equal(detail.job.summaryExecution.status,'retry_wait');assert.equal(detail.job.summaryExecution.failure.code,'rate_limited');assert.equal(detail.job.summaryAvailableAt,Date.now()+1000);assert.ok(!detail.artifacts.some((artifact:any)=>artifact.kind==='summary'),'partial pages are checkpoints, never a completed summary');
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_summary_pages').get()!.n,1);assert.equal(f.processing.cancellation(f.id).wait,null);
+  const detail=await f.files.detail(f.id);assert.equal(detail.job.state,'succeeded');assert.equal(detail.job.summary_state,'waiting');assert.equal(detail.job.execution.status,'succeeded');assert.equal(detail.job.summaryExecution.status,'retry_wait');assert.equal(detail.job.summaryExecution.failure.code,'rate_limited');assert.equal(detail.job.summaryAvailableAt,Date.now()+1000);assert.ok(!detail.artifacts.some((artifact:any)=>artifact.kind==='summary'),'partial pages are checkpoints, never a completed summary');
+  assert.equal((await f.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_summary_page'"))!.n,1);assert.equal((await f.processing.cancellation(f.id)).wait,null);
   if(round<2)t.mock.timers.tick(1001);
  }
- await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;busy=false;t.mock.timers.tick(1001);await resumed.tick();
+ await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;await resumed.initializeConfiguration();busy=false;t.mock.timers.tick(1001);await resumed.tick();
  assert.equal(calls.get(0),1);assert.equal(calls.get(20000),4);assert.equal(calls.get(40000),1);assert.equal(f.counts().asrCalls,1);
- const summary=f.files.detail(f.id).artifacts.find((artifact:any)=>artifact.kind==='summary')!;assert.equal(summary.sections.length,3);assert.equal(f.files.detail(f.id).job.summary_state,'succeeded');
- resumed.retry(f.id,'summary');await resumed.tick();assert.equal(calls.get(0),2,'explicit full summary reprocessing can request fresh model output');assert.equal(f.counts().asrCalls,1);
- f.files.forget(f.id);assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_summary_pages').get()!.n,0,'page checkpoints follow the original deletion lifecycle');
+ const summary=(await f.files.detail(f.id)).artifacts.find((artifact:any)=>artifact.kind==='summary')!;assert.equal(summary.sections.length,3);assert.equal((await f.files.detail(f.id)).job.summary_state,'succeeded');
+ await resumed.retry(f.id,'summary');await resumed.tick();assert.equal(calls.get(0),2,'explicit full summary reprocessing can request fresh model output');assert.equal(f.counts().asrCalls,1);
+ await f.files.forget(f.id);assert.equal((await f.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_summary_page'"))!.n,0,'page checkpoints follow the original deletion lifecycle');
 });
 
 test('a failed summary page keeps successful file processing and its canonical failure separate',async t=>{
  let calls=0;
  const f=await fixture(t,{settings:{audioProcessor:'audio.http',summarize:true},analyze:async()=>{calls++;throw new ProviderFailure({...providerHttpFailure(413),executionStarted:false});}});
- await f.processing.tick();const detail=f.files.detail(f.id);
+ await f.processing.tick();const detail=await f.files.detail(f.id);
  assert.equal(detail.job.state,'succeeded');assert.equal(detail.job.execution.status,'succeeded');assert.equal(detail.job.error,null);
  assert.equal(detail.job.summary_state,'failed');assert.equal(detail.job.summaryExecution.status,'failed');assert.equal(detail.job.summaryExecution.failure.code,'processing_limit');
  assert.ok(!detail.artifacts.some((artifact:any)=>artifact.kind==='summary'));await f.processing.tick();assert.equal(calls,1,'unchanged deterministic summary failure is not reopened');
@@ -1011,19 +1031,18 @@ for(const outcome of ['success','busy','failure'] as const)test(`closed file pro
  let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
  let request:import('../src/file-processors.js').MediaRequestIdentity|undefined;
  const f=await fixture(t,{settings:{localWorkerApiKey:'generated-held-provider-token'},transcribe:async(input:any)=>{
-   request=input.request;assert.ok(request);request!.onRequest();entered();await held;
-   request!.onExecutionFacts?.(true);assert.throws(()=>request!.onRequest(),/interrupted/);await assert.rejects(async()=>{for await(const _bytes of input.body){assert.fail('Closed provider cannot read original bytes');}});
+   request=input.request;assert.ok(request);await request!.onRequest();entered();await held;
+   await request!.onExecutionFacts?.(true);await assert.rejects(async ()=>await request!.onRequest(),/interrupted/);await assert.rejects(async()=>{for await(const _bytes of input.body){assert.fail('Closed provider cannot read original bytes');}});
    if(outcome==='busy')throw new ProviderFailure({category:'transient',code:'rate_limited',executionStarted:false,retryAfterMs:5000});
    if(outcome==='failure')throw new TypeError('Generated late provider failure');
    return raw;
  }});
  t.after(()=>release());const running=f.processing.tick();await started;await f.processing.close();await running;
- assert.equal(f.counts().disposed,false,'issued call retains its plugin resources after logical close');assert.throws(()=>f.processing.retry(f.id),/interrupted/);
- assert.equal(f.processing.cancellation(f.id).wait,'running');
- f.store.close();let reads=0;const prepare=f.store.db.prepare;
- t.mock.method(f.store.db,'prepare',function(this:typeof f.store.db,...args:Parameters<typeof prepare>){reads++;return prepare.apply(this,args);});
+ assert.equal(f.counts().disposed,false,'issued call retains its plugin resources after logical close');await assert.rejects(async ()=>await f.processing.retry(f.id),/interrupted/);
+ assert.equal((await f.processing.cancellation(f.id)).wait,'running');
+ await f.store.close();const queries=t.mock.method(f.store.db,'query'),transactions=t.mock.method(f.store.db,'transaction');
  release();await f.processing.settle();await new Promise<void>(resolve=>setImmediate(resolve));
- assert.equal(reads,0,'late success, failure, facts and admission must not access SQLite');assert.equal(f.counts().disposed,true);
+ assert.equal(queries.mock.callCount(),0,'late success, failure, facts and admission must not access PostgreSQL');assert.equal(transactions.mock.callCount(),0);assert.equal(f.counts().disposed,true);
 });
 
 
@@ -1043,11 +1062,11 @@ test('a delayed recipe stage cannot invoke builtins against a Store retired afte
    {name:'align',stage:{id:'mote.align',version:'2'},dependsOn:['extract','diarize']},
    {name:'held',stage:{id:'fixture.held-builtin',version:'1'},dependsOn:['extract','diarize','align']},
  ],output:'held'});
- f.processing.runtime.registry.get('fixture.dialogue').recipe=recipe;f.processing.retry(f.id);
+ f.processing.runtime.registry.get('fixture.dialogue').recipe=recipe;await f.processing.retry(f.id);
  const running=f.processing.tick();await Promise.race([started,running.then(()=>assert.fail('Generated delayed recipe stage did not start'))]);
  await f.processing.close();await running;assert.equal(f.counts().disposed,false);
- f.store.close();let reads=0;const prepare=f.store.db.prepare;t.mock.method(f.store.db,'prepare',function(this:typeof f.store.db,...args:Parameters<typeof prepare>){reads++;return prepare.apply(this,args);});
- release();await f.processing.settle();assert.equal(reads,0);assert.equal(f.counts().disposed,true);
+ await f.store.close();const queries=t.mock.method(f.store.db,'query'),transactions=t.mock.method(f.store.db,'transaction');
+ release();await f.processing.settle();assert.equal(queries.mock.callCount(),0);assert.equal(transactions.mock.callCount(),0);assert.equal(f.counts().disposed,true);
 });
 
 // Only the unavailable model/ASR-02 worker boundary is generated. This producer
@@ -1103,7 +1122,7 @@ async function nativeFunasrFixture(t:any,options:{authorize?:boolean;cleanup?:bo
   assert.deepEqual(audio,wave);assert.equal(request.audioSha256,sha256(audio));
   assert.equal(request.operation,req.url==='/transcribe'?'recognize':'diarize');requests.push(request);
   if(request.operation==='diarize'){
-   const saved=central!.store.db.prepare("SELECT json FROM file_artifacts WHERE kind='transcript' AND current=1 ORDER BY rowid DESC LIMIT 1").get();assert.ok(saved,'raw transcript must be committed before CAM++ receives a request');
+   const saved=await central!.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE kind='file_artifact' AND revision='transcript' AND current ORDER BY created_at DESC,id DESC LIMIT 1");assert.ok(saved,'raw transcript must be committed before CAM++ receives a request');
    assert.deepEqual(JSON.parse(String(saved.json)).output.payload.checkpoint,request.checkpoint);
   }
   if(held?.path===req.url){const gate=held;held=undefined;gate.started();await gate.gate;}
@@ -1136,7 +1155,7 @@ async function nativeFunasrFixture(t:any,options:{authorize?:boolean;cleanup?:bo
  for(const file of files){mkdirSync(join(bundle,file.name.split('/')[0]),{recursive:true});writeFileSync(join(bundle,file.name),modelBytes);}
  if(!options.deferModels)await node.featureServices.mediaAssets.importBundle('dialogue',bundle);
  await setFixtureModelProcessing(node,options.authorize===false?'off':'on');
- node.sources.register({id:'generated-native-audio',name:'Generated native audio',kind:'upload',deviceId:'generated-native',platform:'import',retention:'archive'});
+ await node.sources.register({id:'generated-native-audio',name:'Generated native audio',kind:'upload',deviceId:'generated-native',platform:'import',retention:'archive'});
  const headers={authorization:'Bearer '+configuration.privateCredential.token};
  const save=async(change:(policy:any)=>void)=>{const v=node.processing.view(),policy=structuredClone(v.policy);change(policy);const response=await node.app.inject({method:'PUT',url:'/api/file-processing',headers,payload:{revision:v.revision,settings:v.settings,policy}});assert.equal(response.statusCode,200,response.body);};
  if(!options.cleanup)await save(policy=>{policy.profiles.find((p:any)=>p.processorId==='audio.local-dialogue').parameters.deduplicate=false;});
@@ -1149,11 +1168,11 @@ async function nativeFunasrFixture(t:any,options:{authorize?:boolean;cleanup?:bo
  const details=async(id:string)=>{const response=await node.app.inject({url:'/api/files/'+id,headers});assert.equal(response.statusCode,200,response.body);return response.json();};
  const retry=async(id:string,payload:unknown={stage:'transcribe'})=>{const response=await node.app.inject({method:'POST',url:'/api/files/'+id+'/retry',headers,payload});assert.equal(response.statusCode,200,response.body);};
  const reprocess=async(id:string)=>{const preview=await node.app.inject({method:'POST',url:'/api/file-processing/preview',headers,payload:{revision:node.processing.view().revision,scope:{kind:'selection',evidenceIds:[id]}}});assert.equal(preview.statusCode,200,preview.body);assert.equal(preview.json().count,1);const response=await node.app.inject({method:'POST',url:'/api/file-processing/reprocess',headers,payload:{token:preview.json().token}});assert.equal(response.statusCode,200,response.body);};
- const settle=async(id:string)=>{for(const until=Date.now()+5000;Date.now()<until;){await node.processing.tick();await new Promise<void>(resolve=>setImmediate(resolve));const job=node.files.detail(id).job;if(!['running','waiting'].includes(job.state)&&(job.state!=='succeeded'||!['running','waiting'].includes(job.summary_state))||job.state==='waiting'&&job.error)return;}assert.fail('Generated native file work did not settle: '+JSON.stringify(node.files.detail(id).job));};
+ const settle=async(id:string)=>{for(const until=Date.now()+5000;Date.now()<until;){await node.processing.tick();await new Promise<void>(resolve=>setImmediate(resolve));const job=(await node.files.detail(id)).job;if(!['running','waiting'].includes(job.state)&&(job.state!=='succeeded'||!['running','waiting'].includes(job.summary_state))||job.state==='waiting'&&job.error)return;}assert.fail('Generated native file work did not settle: '+JSON.stringify((await node.files.detail(id)).job));};
  const preparation=async()=>{const response=await node.app.inject({url:'/api/media-preparation',headers});assert.equal(response.statusCode,200,response.body);return response.json().dialogue as {state:string;runtimeReady:boolean;error?:string};};
  const waitPreparation=async(state:string)=>{for(const until=Date.now()+5000;Date.now()<until;){const value=await preparation();if(value.state===state)return value;await new Promise(resolve=>setTimeout(resolve,10));}assert.fail('Generated preparation did not reach '+state+': '+JSON.stringify(await preparation()));};
  return {get node(){return node;},headers,identity,requests,wires,cleanup,installCleanup,modelCalls,save,upload,details,retry,reprocess,settle,preparation,waitPreparation,
-  wake(id:string){node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND state='waiting'").run('file:'+id);for(const step of node.executor.list({operationId:'file:'+id}).items)if(step.state==='waiting')node.executor.project(step.id);},
+  async wake(id:string){await node.store.db.run("UPDATE jobs SET available_at=0 WHERE operation_id=$1 AND state='waiting'", ['file:'+id]);for(const step of (await node.executor.list({operationId:'file:'+id})).items)if(step.state==='waiting')await node.executor.project(step.id);},
   async startPreparation(){const response=await node.app.inject({method:'POST',url:'/api/media-preparation/dialogue',headers,payload:{}});assert.equal(response.statusCode,202,response.body);await waitPreparation('dependencies');},
   preparationStage(stage:'dependencies'|'verifying_dependencies'){assert.ok(preparationInput);preparationInput.onStage?.(stage);},holdPreparation,releasePreparation:()=>releasePreparation(),releaseModels,failPreparation:()=>failPreparation(Error('media.runtime.generated_dependency_failure')),
   externalEndpoint:`http://127.0.0.1:${upstreamPort}/transcribe`,async disconnectWorker(){worker.closeAllConnections();await new Promise<void>(resolve=>worker.close(()=>resolve()));},
@@ -1167,84 +1186,84 @@ test('public upload uses the current FunASR recipe, persists raw bytes before CA
  const f=await nativeFunasrFixture(t,{cleanup:true}),id=await f.upload();await f.node.processing.tick();
  const detail=await f.details(id);assert.equal(detail.job.state,'succeeded',JSON.stringify(detail.job));assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:1});
  const raw=detail.artifacts.find((a:any)=>a.kind==='transcript'),diarization=detail.artifacts.find((a:any)=>a.kind==='diarization');assert.ok(raw);assert.ok(diarization);
- const recognition=f.node.processing.artifact(raw.id).output.payload,checkpoint=parseFunasrArchive(recognition.checkpoint);
+ const recognition=(await f.node.processing.artifact(raw.id)).output.payload,checkpoint=parseFunasrArchive(recognition.checkpoint);
  assert.equal(checkpoint.text,'  合成原文：零、二十、一百、一百零一、一千。\n尾段保留。  ');assert.equal(raw.processorVersion,FUNASR_PINS.extract.version);
- assert.deepEqual(f.node.files.chunks(id).map(r=>r.fileEvidence?.speaker),['SPEAKER_0','SPEAKER_0','SPEAKER_UNKNOWN','SPEAKER_1','SPEAKER_1']);
- assert.deepEqual(f.node.files.chunks(id).map(r=>[r.fileEvidence?.startMs,r.fileEvidence?.endMs]),[[0,20],[20,100],[100,101],[101,1000],[900,1000]]);
+ assert.deepEqual((await f.node.files.chunks(id)).map(r=>r.fileEvidence?.speaker),['SPEAKER_0','SPEAKER_0','SPEAKER_UNKNOWN','SPEAKER_1','SPEAKER_1']);
+ assert.deepEqual((await f.node.files.chunks(id)).map(r=>[r.fileEvidence?.startMs,r.fileEvidence?.endMs]),[[0,20],[20,100],[100,101],[101,1000],[900,1000]]);
  assert.equal(diarization.estimate,undefined);assert.equal(diarization.modelProvenance,undefined);assert.equal(diarization.engine,'CAM++ / FunASR 1.4.25');
- assert.deepEqual(f.node.processing.artifact(diarization.id).output.payload.checkpoint,recognition.checkpoint);
- const current=f.node.files.chunks(id)[0].fileEvidence!.artifactId,payload=f.node.processing.artifact(current).output.payload;
+ assert.deepEqual((await f.node.processing.artifact(diarization.id)).output.payload.checkpoint,recognition.checkpoint);
+ const current=(await f.node.files.chunks(id))[0].fileEvidence!.artifactId,payload=(await f.node.processing.artifact(current)).output.payload;
  assert.equal(payload.mapping.length,5);assert.equal(payload.version,'generated-only');
- const snapshot=f.node.processing.explain(id).snapshots[0],recipe=snapshot.recipe as {id:string;version:string};
+ const snapshot=(await f.node.processing.explain(id)).snapshots[0],recipe=snapshot.recipe as {id:string;version:string};
  assert.deepEqual({id:recipe.id,version:recipe.version},FUNASR_PINS.recipe);assert.ok((snapshot.stagePins as any[]).some(p=>p.id===FUNASR_PINS.align.id));
- if(process.env.MOTE_ASR03_EXAMPLE_PATH)writeFileSync(process.env.MOTE_ASR03_EXAMPLE_PATH,JSON.stringify({protocol:FUNASR_PROTOCOL,pins:FUNASR_PINS,requests:f.requests,responses:f.wires.map(wire=>JSON.parse(wire)),job:detail.job,configurationReceipt:snapshot,raw:f.node.processing.artifact(raw.id),diarization:f.node.processing.artifact(diarization.id),selectedDialogue:f.node.processing.artifact(current)},null,2)+'\n');
- const materials=new MaterialStore(f.node.store),organizers=new MaterialOrganizerRuntime(f.node.store,materials);try{while(await organizers.tick(100));const result=materials.get(materialId('generated-native-audio','generated-1.wav'))!;assert.ok(result);assert.match(materials.read(result.ref).text,/一百零一/);}finally{await organizers.close();}
+ if(process.env.MOTE_ASR03_EXAMPLE_PATH)writeFileSync(process.env.MOTE_ASR03_EXAMPLE_PATH,JSON.stringify({protocol:FUNASR_PROTOCOL,pins:FUNASR_PINS,requests:f.requests,responses:f.wires.map(wire=>JSON.parse(wire)),job:detail.job,configurationReceipt:snapshot,raw:await f.node.processing.artifact(raw.id),diarization:await f.node.processing.artifact(diarization.id),selectedDialogue:await f.node.processing.artifact(current)},null,2)+'\n');
+ const materials=new MaterialStore(f.node.store),organizers=new MaterialOrganizerRuntime(f.node.store,materials);try{while(await organizers.tick(100));const result=(await materials.get(materialId('generated-native-audio','generated-1.wav')))!;assert.ok(result);assert.match((await materials.read(result.ref)).text,/一百零一/);}finally{await organizers.close();}
 });
 
 for(const code of ['inference_failed','inference_timeout','output_limit'] as const)test(`CAM ${code} leaves the committed transcript readable and scoped range retry after restart never repeats recognition`,async t=>{
  const f=await nativeFunasrFixture(t),id=await f.upload();f.failure(code);await f.node.processing.tick();
- const before=await f.details(id),raw=before.artifacts.find((a:any)=>a.kind==='transcript');assert.ok(raw);assert.equal(before.job.state,'failed');assert.equal(f.node.processing.cancellation(id).wait,null);assert.equal(f.node.files.chunks(id).length,5);
+ const before=await f.details(id),raw=before.artifacts.find((a:any)=>a.kind==='transcript');assert.ok(raw);assert.equal(before.job.state,'failed');assert.equal((await f.node.processing.cancellation(id)).wait,null);assert.equal((await f.node.files.chunks(id)).length,5);
  assert.equal(before.job.error,code);assert.equal(before.steps.find((step:any)=>step.step==='diarize').attempts,1,'a terminated real failure still spends an attempt');
- const checkpoint=f.node.processing.artifact(raw.id).output.payload.checkpoint,global=f.node.processing.view().policy;
+ const checkpoint=(await f.node.processing.artifact(raw.id)).output.payload.checkpoint,global=f.node.processing.view().policy;
  await f.restart();f.failure();await f.retry(id,{stage:'diarize',diarization:{artifactId:raw.id,options:{processor:'audio.diarize',speakerCount:null,range:{min:2,max:4}}}});await f.settle(id);
- assert.equal((await f.details(id)).job.state,'succeeded',JSON.stringify({detail:(await f.details(id)).job,steps:f.node.processing.engine.list({operationId:'file:'+id}).items}));assert.equal(f.counts().recognize,1);assert.equal(f.counts().diarize,2);
+ assert.equal((await f.details(id)).job.state,'succeeded',JSON.stringify({detail:(await f.details(id)).job,steps:(await f.node.processing.engine.list({operationId:'file:'+id})).items}));assert.equal(f.counts().recognize,1);assert.equal(f.counts().diarize,2);
  assert.deepEqual((f.requests.at(-1) as any).checkpoint,checkpoint);assert.deepEqual((f.requests.at(-1) as any).speakers,{mode:'range',min:2,max:4});
- assert.deepEqual(f.node.processing.view().policy,global);assert.equal(f.node.files.detail(id).artifacts.find((a:any)=>a.kind==='transcript')!.id,raw.id);
- assert.deepEqual(f.node.files.detail(id).artifacts.find((a:any)=>a.kind==='diarization')!.declaredRange,{min:2,max:4});
+ assert.deepEqual(f.node.processing.view().policy,global);assert.equal((await f.node.files.detail(id)).artifacts.find((a:any)=>a.kind==='transcript')!.id,raw.id);
+ assert.deepEqual((await f.node.files.detail(id)).artifacts.find((a:any)=>a.kind==='diarization')!.declaredRange,{min:2,max:4});
 });
 
 test('omitting the cleanup dependency blocks explicitly and installing it restores the retained dialogue without another ASR or CAM call',async t=>{
  const f=await nativeFunasrFixture(t),id=await f.upload();f.node.processing.uninstallContributions();f.node.processing.installContributions([],{imageRecipes:false});await f.save(policy=>{policy.profiles.find((p:any)=>p.processorId==='audio.local-dialogue').parameters.deduplicate=true;});await f.node.processing.tick();
  assert.equal((await f.details(id)).job.error,'dialogue_cleanup_unavailable');assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:0});
- const original=f.node.files.chunks(id)[0].fileEvidence!.artifactId;f.installCleanup(f.node);await f.reprocess(id);await f.settle(id);
- assert.equal((await f.details(id)).job.state,'succeeded');assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:1});assert.notEqual(f.node.files.chunks(id)[0].fileEvidence!.artifactId,original);
- const history=JSON.stringify(f.node.files.detail(id).artifacts);await f.save(policy=>{policy.profiles.find((p:any)=>p.processorId==='audio.local-dialogue').parameters.deduplicate=false;});await f.node.processing.tick();
- assert.equal(JSON.stringify(f.node.files.detail(id).artifacts),history,'saving defaults never reprocesses completed history');
- await f.reprocess(id);await f.settle(id);assert.equal((await f.details(id)).job.state,'succeeded');assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:1});assert.equal(f.node.files.chunks(id)[0].fileEvidence!.artifactId,original);
+ const original=(await f.node.files.chunks(id))[0].fileEvidence!.artifactId;f.installCleanup(f.node);await f.reprocess(id);await f.settle(id);
+ assert.equal((await f.details(id)).job.state,'succeeded');assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:1});assert.notEqual((await f.node.files.chunks(id))[0].fileEvidence!.artifactId,original);
+ const history=JSON.stringify((await f.node.files.detail(id)).artifacts);await f.save(policy=>{policy.profiles.find((p:any)=>p.processorId==='audio.local-dialogue').parameters.deduplicate=false;});await f.node.processing.tick();
+ assert.equal(JSON.stringify((await f.node.files.detail(id)).artifacts),history,'saving defaults never reprocesses completed history');
+ await f.reprocess(id);await f.settle(id);assert.equal((await f.details(id)).job.state,'succeeded',JSON.stringify((await f.details(id)).job));assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:1});assert.equal((await f.node.files.chunks(id))[0].fileEvidence!.artifactId,original);
 });
 
 for(const action of ['cancel','delete','replace','withdraw'] as const)test(`a held native CAM response cannot publish after ${action}`,async t=>{
  const f=await nativeFunasrFixture(t),held=f.hold(),id=await f.upload('held.wav'),running=f.node.processing.tick();await Promise.race([held.started,running.then(()=>assert.fail('CAM did not receive the request'))]);
  if(action==='cancel'){const response=await f.node.app.inject({method:'POST',url:'/api/files/'+id+'/cancel',headers:f.headers,payload:{}});assert.equal(response.statusCode,200,response.body);}
- if(action==='delete')f.node.files.forget(id);
+ if(action==='delete')await f.node.files.forget(id);
  if(action==='replace')await f.upload('held.wav','2','1');
- if(action==='withdraw'){const view=f.node.modelAuthorization.view();f.node.modelAuthorization.command({action:'stop',revision:view.revision,operationId:randomUUID()});}
+ if(action==='withdraw'){const view=await f.node.modelAuthorization.view();await f.node.modelAuthorization.command({action:'stop',revision:view.revision,operationId:randomUUID()});}
  held.release();await running;await new Promise<void>(resolve=>setImmediate(resolve));
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM file_artifacts WHERE capture_id=? AND kind IN ('diarization','dialogue')").get(id)!.n,0);
- if(action!=='delete')assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM file_artifacts WHERE capture_id=? AND kind='transcript'").get(id)!.n,1,'already committed raw text is retained');
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_artifact' AND item_id=$1 AND revision IN ('diarization','dialogue')", [id]))!.n,0);
+ if(action!=='delete')assert.equal((await f.node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_artifact' AND item_id=$1 AND revision='transcript'", [id]))!.n,1,'already committed raw text is retained');
 });
 
 test('ready native models do not bypass background authorization or invoke the remote transcription provider',async t=>{
  const f=await nativeFunasrFixture(t,{authorize:false}),id=await f.upload();await f.node.processing.tick();assert.deepEqual(f.counts(),{recognize:0,diarize:0,cleanup:0});
- assert.equal((await f.details(id)).hasOriginal,true);assert.equal(f.node.files.chunks(id).length,0);assert.equal(f.modelCalls.length,0);
- await authorizeFixtureModels(f.node);for(const row of f.node.processing.engine.list({operationId:'file:'+id}).items)if(row.state==='waiting')f.node.processing.engine.retry(row.id);await f.node.processing.tick();assert.equal(f.counts().recognize,1);
+ assert.equal((await f.details(id)).hasOriginal,true);assert.equal((await f.node.files.chunks(id)).length,0);assert.equal(f.modelCalls.length,0);
+ await authorizeFixtureModels(f.node);for(const row of (await f.node.processing.engine.list({operationId:'file:'+id})).items)if(row.state==='waiting')await f.node.processing.engine.retry(row.id);await f.node.processing.tick();assert.equal(f.counts().recognize,1);
 });
 
 for(const completed of [false,true])test(`retired pinned audio ${completed?'history remains unchanged':'work blocks until explicit transcription retry selects current versions'}`,async t=>{
  const f=await nativeFunasrFixture(t),id=await f.upload();if(completed)await f.node.processing.tick();
- const db=f.node.store.db,applied=f.node.processing.explain(id).current,oldRevision=sha256('generated retired audio receipt'),receipt={owner:'file-processing',processorId:'audio.local-dialogue',processorVersion:'4',processors:[{id:'audio.local-dialogue',version:'4'},{id:'audio.diarize',version:'3'}],recipe:{id:'mote.audio-dialogue',version:'2'},output:{id:'mote.transcript',version:'2'}};
- db.prepare('INSERT INTO file_configuration_snapshots VALUES(?,?,?)').run(id,oldRevision,JSON.stringify(receipt));db.prepare('UPDATE file_jobs SET config_revision=?,policy_json=? WHERE capture_id=?').run(oldRevision,JSON.stringify(applied),id);
- const policyBefore=db.prepare('SELECT policy_json FROM file_jobs WHERE capture_id=?').get(id)!.policy_json,before=f.counts(),artifacts=JSON.stringify(f.node.files.detail(id).artifacts);
+ const db=f.node.store.db,applied=(await f.node.processing.explain(id)).current,oldRevision=sha256('generated retired audio receipt'),receipt={owner:'file-processing',processorId:'audio.local-dialogue',processorVersion:'4',processors:[{id:'audio.local-dialogue',version:'4'},{id:'audio.diarize',version:'3'}],recipe:{id:'mote.audio-dialogue',version:'2'},output:{id:'mote.transcript',version:'2'}};
+ await db.run("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json) VALUES('fcs:'||$1||':'||$2,$1,'file_config_snapshot',$2,'',$3)", [id,oldRevision,JSON.stringify(receipt)]);await db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('config_revision',$1::text,'policy_json',$2::text) WHERE kind='file_job' AND item_id=$3", [oldRevision,JSON.stringify(applied),id]);
+ const policyBefore=(await db.get("SELECT metadata_json->>'policy_json' AS policy_json FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1", [id]))!.policy_json,before=f.counts(),artifacts=JSON.stringify((await f.node.files.detail(id)).artifacts);
  await f.node.processing.tick();await f.save(policy=>{policy.profiles.find((p:any)=>p.processorId==='audio.local-dialogue').parameters.speakerCount=2;});await f.node.processing.tick();
- assert.deepEqual(f.counts(),before);assert.equal(db.prepare('SELECT policy_json FROM file_jobs WHERE capture_id=?').get(id)!.policy_json,policyBefore);assert.equal(JSON.stringify(f.node.files.detail(id).artifacts),artifacts);
+ assert.deepEqual(f.counts(),before);assert.equal((await db.get("SELECT metadata_json->>'policy_json' AS policy_json FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1", [id]))!.policy_json,policyBefore);assert.equal(JSON.stringify((await f.node.files.detail(id)).artifacts),artifacts);
  if(completed){assert.equal((await f.details(id)).job.state,'succeeded');return;}
  assert.equal((await f.details(id)).job.state,'blocked');assert.equal((await f.details(id)).job.error,'file_processor_version_unavailable');assert.equal((await f.details(id)).job.attempts,0);
  const partial=await f.node.app.inject({method:'POST',url:'/api/files/'+id+'/retry',headers:f.headers,payload:{stage:'diarize'}});assert.equal(partial.statusCode,409);
  await f.retry(id);await f.node.processing.tick();const current=await f.details(id);assert.equal(current.job.state,'succeeded',JSON.stringify(current.job));assert.equal(f.counts().recognize,1);assert.equal(current.artifacts.find((a:any)=>a.kind==='transcript').processorVersion,FUNASR_PINS.extract.version);
- assert.equal(db.prepare('SELECT receipt FROM file_configuration_snapshots WHERE capture_id=? AND fingerprint=?').get(id,oldRevision)!.receipt,JSON.stringify(receipt),'old receipt stays available for review');
+ assert.deepEqual((await db.get("SELECT metadata_json AS receipt FROM file_control_state WHERE kind='file_config_snapshot' AND item_id=$1 AND revision=$2", [id,oldRevision]))!.receipt,receipt,'old receipt stays available for review');
 });
 
 for(const code of ['resource_busy','component_missing','response_unknown'] as const)test(`native ${code} retains the checkpoint and its existing execution semantics`,async t=>{
  const f=await nativeFunasrFixture(t),id=await f.upload();f.failure(code);await f.node.processing.tick();const detail=await f.details(id);
  assert.equal(f.counts().recognize,1);assert.equal(f.counts().diarize,1);assert.equal(detail.artifacts.filter((a:any)=>a.kind==='transcript').length,1);assert.ok(!detail.artifacts.some((a:any)=>a.kind==='dialogue'));
- if(code==='resource_busy'){assert.equal(detail.job.state,'waiting');assert.equal(detail.job.attempts,0);assert.equal(detail.steps.find((s:any)=>s.step==='diarize').attempts,0);assert.equal(f.node.processing.cancellation(id).wait,null);}
- if(code==='component_missing'){assert.equal(detail.job.state,'blocked');assert.equal(detail.job.error,code);assert.equal(f.node.processing.cancellation(id).wait,null);}
- if(code==='response_unknown'){assert.equal(detail.job.state,'blocked');assert.equal(f.node.processing.cancellation(id).wait,'unknown');const retried=await f.node.app.inject({method:'POST',url:'/api/files/'+id+'/retry',headers:f.headers,payload:{stage:'diarize'}});assert.equal(retried.statusCode,409);}
+ if(code==='resource_busy'){assert.equal(detail.job.state,'waiting');assert.equal(detail.job.attempts,0);assert.equal(detail.steps.find((s:any)=>s.step==='diarize').attempts,0);assert.equal((await f.node.processing.cancellation(id)).wait,null);}
+ if(code==='component_missing'){assert.equal(detail.job.state,'blocked');assert.equal(detail.job.error,code);assert.equal((await f.node.processing.cancellation(id)).wait,null);}
+ if(code==='response_unknown'){assert.equal(detail.job.state,'blocked');assert.equal((await f.node.processing.cancellation(id)).wait,'unknown');const retried=await f.node.app.inject({method:'POST',url:'/api/files/'+id+'/retry',headers:f.headers,payload:{stage:'diarize'}});assert.equal(retried.statusCode,409);}
 });
 
 test('an unrelated or retired worker health identity is rejected before transmitting original audio',async t=>{
  const f=await nativeFunasrFixture(t),id=await f.upload();f.identity.models.asr.revision=sha256('different loaded model');await f.node.processing.tick();
- assert.equal(f.requests.length,0);assert.equal((await f.details(id)).job.state,'blocked');assert.equal(f.node.files.chunks(id).length,0);assert.equal(f.modelCalls.length,0);
+ assert.equal(f.requests.length,0);assert.equal((await f.details(id)).job.state,'blocked');assert.equal((await f.node.files.chunks(id)).length,0);assert.equal(f.modelCalls.length,0);
 });
 
 test('public audio uploads retain their retry budget through managed ASR preparation and resume automatically while cancelled files stay cancelled',async t=>{
@@ -1254,25 +1273,25 @@ test('public audio uploads retain their retry budget through managed ASR prepara
   const before=Date.now();await f.node.processing.tick();const detail=await f.details(id);
   assert.equal(detail.job.state,'waiting',JSON.stringify(detail.job));assert.equal(detail.job.error,'worker_not_ready');assert.equal(detail.job.attempts,0);
   assert.ok(detail.job.availableAt>=before+5000,'preparation waits use a bounded recheck interval');
-  assert.equal(detail.hasOriginal,true);assert.equal(f.requests.length,0,'no original audio is transmitted during preparation');assert.equal(f.node.processing.cancellation(id).wait,null);
-  assert.ok(f.node.executor.list({operationId:'file:'+id}).items.every(step=>step.attempts===0),'preparation never consumes an inference attempt');
+  assert.equal(detail.hasOriginal,true);assert.equal(f.requests.length,0,'no original audio is transmitted during preparation');assert.equal((await f.node.processing.cancellation(id)).wait,null);
+  assert.ok((await f.node.executor.list({operationId:'file:'+id})).items.every(step=>step.attempts===0),'preparation never consumes an inference attempt');
  };
  // Advance only generated scheduling deadlines, past the ordinary three-call
  // failure budget. Keep the real lifecycle state held instead of shortening
  // any production timeout or requiring a slow dependency/model installation.
  for(const stage of ['dependencies','verifying_dependencies'] as const){
   f.preparationStage(stage);assert.equal((await f.preparation()).state,stage);
-  for(let cycle=0;cycle<5;cycle++){f.wake(id);await assertWaiting();}
+  for(let cycle=0;cycle<5;cycle++){await f.wake(id);await assertWaiting();}
  }
  const response=await f.node.app.inject({method:'POST',url:'/api/files/'+cancelled+'/cancel',headers:f.headers,payload:{}});assert.equal(response.statusCode,200,response.body);
  f.releasePreparation();await f.waitPreparation('models');assert.equal(f.node.featureServices.mediaAssets.ready('dialogue'),false);
- for(let cycle=0;cycle<5;cycle++){f.wake(id);await assertWaiting();}
+ for(let cycle=0;cycle<5;cycle++){await f.wake(id);await assertWaiting();}
  f.health({protocol:FUNASR_PROTOCOL,execution:'local',asr:false,diarization:false,loading:true});f.releaseModels();await f.waitPreparation('starting');
- for(let cycle=0;cycle<5;cycle++){f.wake(id);await assertWaiting();}
- f.health();assert.equal((await f.waitPreparation('ready')).runtimeReady,true);f.wake(id);await f.settle(id);
+ for(let cycle=0;cycle<5;cycle++){await f.wake(id);await assertWaiting();}
+ f.health();assert.equal((await f.waitPreparation('ready')).runtimeReady,true);await f.wake(id);await f.settle(id);
  assert.equal((await f.details(id)).job.state,'succeeded');assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:0});
  assert.equal((await f.details(cancelled)).job.state,'cancelled');assert.equal((await f.details(cancelled)).hasOriginal,true);
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM file_artifacts WHERE capture_id=?').get(cancelled)!.n,0);
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_artifact' AND item_id=$1", [cancelled]))!.n,0);
 });
 
 for(const mode of ['failed-preparation','external-endpoint'] as const)test(`audio ${mode} retains finite connection-failure retries`,async t=>{
@@ -1284,29 +1303,29 @@ for(const mode of ['failed-preparation','external-endpoint'] as const)test(`audi
  if(mode==='failed-preparation'){
   await f.node.processing.tick();assert.equal((await f.details(id)).job.error,'worker_not_ready');f.failPreparation();await f.waitPreparation('failed');
  }
- for(let cycle=0;cycle<3;cycle++){f.wake(id);await f.node.processing.tick();}
+ for(let cycle=0;cycle<3;cycle++){await f.wake(id);await f.node.processing.tick();}
  const detail=await f.details(id);assert.equal(detail.job.state,'failed',JSON.stringify(detail.job));assert.equal(detail.job.error,'provider_unavailable');
- assert.equal(detail.steps.find((step:any)=>step.step==='extract').attempts,3);assert.equal(detail.hasOriginal,true);assert.equal(f.requests.length,0);assert.equal(f.node.processing.cancellation(id).wait,null);
+ assert.equal(detail.steps.find((step:any)=>step.step==='extract').attempts,3);assert.equal(detail.hasOriginal,true);assert.equal(f.requests.length,0);assert.equal((await f.node.processing.cancellation(id)).wait,null);
  if(mode==='external-endpoint')assert.equal((await f.preparation()).state,'dependencies','an unrelated managed preparation must not hide a custom endpoint failure');
 });
 
 test('managed ASR readiness never bypasses the loaded model identity check before uploading audio',async t=>{
  const f=await nativeFunasrFixture(t,{managed:true});await f.startPreparation();const id=await f.upload();await f.settle(id);
  assert.equal((await f.details(id)).job.error,'worker_not_ready');f.identity.models.asr.revision=sha256('generated unexpected managed revision');f.releasePreparation();await f.waitPreparation('ready');
- f.wake(id);await f.settle(id);const detail=await f.details(id);
- assert.equal(detail.job.state,'blocked');assert.equal(detail.job.error,'processor_not_configured');assert.equal(detail.hasOriginal,true);assert.equal(f.requests.length,0);assert.equal(f.node.files.chunks(id).length,0);
+ await f.wake(id);await f.settle(id);const detail=await f.details(id);
+ assert.equal(detail.job.state,'blocked');assert.equal(detail.job.error,'processor_not_configured');assert.equal(detail.hasOriginal,true);assert.equal(f.requests.length,0);assert.equal((await f.node.files.chunks(id)).length,0);
 });
 
 test('managed preparation cannot clear an unknown inference outcome or replay its audio',async t=>{
  const f=await nativeFunasrFixture(t,{managed:true});await f.startPreparation();f.releasePreparation();await f.waitPreparation('ready');
- const unknown=await f.upload();f.failure('response_unknown');await f.node.processing.tick();assert.equal(f.node.processing.cancellation(unknown).wait,'unknown');
+ const unknown=await f.upload();f.failure('response_unknown');await f.node.processing.tick();assert.equal((await f.node.processing.cancellation(unknown)).wait,'unknown');
  const before=f.counts();await f.node.featureServices.mediaPreparation.stop('dialogue');f.holdPreparation();await f.startPreparation();
  const next=await f.upload('waiting-behind-unknown.wav');await f.node.processing.tick();
  assert.equal((await f.details(next)).job.state,'blocked');assert.equal((await f.details(next)).job.error,'processor_response_unknown');
  const retried=await f.node.app.inject({method:'POST',url:'/api/files/'+unknown+'/retry',headers:f.headers,payload:{stage:'diarize'}});assert.equal(retried.statusCode,409);
  f.releasePreparation();await f.waitPreparation('ready');await f.node.processing.tick();
- assert.deepEqual(f.counts(),before);assert.equal(f.node.processing.cancellation(unknown).wait,'unknown');assert.equal((await f.details(unknown)).job.state,'blocked');
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM file_artifacts WHERE capture_id=?').get(next)!.n,0);assert.equal((await f.details(next)).hasOriginal,true);
+ assert.deepEqual(f.counts(),before);assert.equal((await f.node.processing.cancellation(unknown)).wait,'unknown');assert.equal((await f.details(unknown)).job.state,'blocked');
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_artifact' AND item_id=$1", [next]))!.n,0);assert.equal((await f.details(next)).hasOriginal,true);
 });
 
 for(const unavailable of ['loading','disconnect'] as const)test(`a local audio job waits through worker ${unavailable} and resumes without an owner retry`,async t=>{
@@ -1318,12 +1337,13 @@ for(const unavailable of ['loading','disconnect'] as const)test(`a local audio j
  assert.equal(detail.job.error,unavailable==='loading'?'worker_not_ready':'provider_unavailable');
  assert.equal(extract.attempts,unavailable==='loading'?0:1);
  assert.equal(f.requests.length,0,'health failure must not transmit original audio');
- assert.equal(f.node.files.chunks(id).length,0);
- assert.equal(f.node.processing.cancellation(id).wait,null,'no inference was issued');
+ assert.equal((await f.node.files.chunks(id)).length,0);
+ assert.equal((await f.node.processing.cancellation(id)).wait,null,'no inference was issued');
  f.health();
  // Advance the persisted retry deadline explicitly, without sleeping or
  // issuing an owner retry that could hide a terminal classification.
- f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND state='waiting'").run('file:'+id);
+ await f.node.store.db.run("UPDATE jobs SET available_at=0 WHERE operation_id=$1 AND state='waiting'", ['file:'+id]);
+ await f.node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0) WHERE kind='file_job' AND item_id=$1 AND revision='waiting'",[id]);
  await f.settle(id);
  assert.equal((await f.details(id)).job.state,'succeeded');
  assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:0});
@@ -1338,22 +1358,22 @@ for(const reason of ['model_missing','component_missing','worker_not_ready','ide
  assert.equal((await f.details(id)).steps.find((step:any)=>step.step==='extract').attempts,1);
  f.health(reason==='identity_unavailable'?{protocol:FUNASR_PROTOCOL,execution:'local',asr:true,identity:{}}:
   {protocol:FUNASR_PROTOCOL,execution:'local',asr:false,loading:false,reason});
- const recheck=()=>{for(const step of f.node.executor.list({operationId:'file:'+id}).items)if(step.kind==='files.pipeline'&&step.state==='blocked')f.node.executor.retry(step.id,false);f.wake(id);};
+ const recheck=async ()=>{for(const step of (await f.node.executor.list({operationId:'file:'+id})).items)if(step.kind==='files.pipeline'&&step.state==='blocked')await f.node.executor.retry(step.id,false);await f.wake(id);};
  for(let cycle=0;cycle<6;cycle++){
   if(cycle===3)await f.restart();
-  const before=f.healthChecks();recheck();await f.node.processing.tick();
-  await f.node.executor.drain(f.node.executor.list({operationId:'file:'+id}).items.map(step=>step.id));
+  const before=f.healthChecks();await recheck();await f.node.processing.tick();
+  await f.node.executor.drain((await f.node.executor.list({operationId:'file:'+id})).items.map(step=>step.id));
   const detail=await f.details(id),extract=detail.steps.find((step:any)=>step.step==='extract');
   assert.ok(f.healthChecks()>before,'each controlled replay reaches the actual health transport');
   assert.equal(detail.job.state,'blocked',JSON.stringify(detail.job));
   assert.equal(detail.job.error,reason==='identity_unavailable'?'processor_not_configured':reason);
   assert.equal(extract.attempts,1,'an explicit unstarted admission block cannot spend an inference retry');
   assert.equal(detail.job.attempts,0,'the coordinator does not spend its own budget while a child prerequisite is blocked');
-  assert.equal(f.requests.length,0,'no original audio was sent');assert.equal(f.node.files.chunks(id).length,0);
-  assert.equal(f.node.processing.cancellation(id).wait,null,'an unstarted block has no unknown physical call');assert.equal(detail.hasOriginal,true);
+  assert.equal(f.requests.length,0,'no original audio was sent');assert.equal((await f.node.files.chunks(id)).length,0);
+  assert.equal((await f.node.processing.cancellation(id)).wait,null,'an unstarted block has no unknown physical call');assert.equal(detail.hasOriginal,true);
  }
- f.health();recheck();await f.node.processing.tick();
- await f.node.executor.drain(f.node.executor.list({operationId:'file:'+id}).items.map(step=>step.id));const detail=await f.details(id);
+ f.health();await recheck();await f.node.processing.tick();
+ await f.node.executor.drain((await f.node.executor.list({operationId:'file:'+id})).items.map(step=>step.id));const detail=await f.details(id);
  assert.equal(detail.job.state,'succeeded',JSON.stringify(detail.job));assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:0});
  assert.equal(detail.steps.find((step:any)=>step.step==='extract').attempts,2,'one real connection failure and one successful recognition are retained');
 });
@@ -1373,8 +1393,8 @@ test('cancelling a delayed cleanup retains the uncleaned dialogue and rejects th
  const f=await nativeFunasrFixture(t,{cleanup:true});let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>entered=resolve),gate=new Promise<void>(resolve=>release=resolve),process=f.cleanup.process;
  f.cleanup.process=async input=>{entered();await gate;return process(input);};t.after(release);
  const id=await f.upload(),running=f.node.processing.tick();await Promise.race([started,running.then(()=>assert.fail('Cleanup did not reach its dependency'))]);
- const before=f.node.files.chunks(id).map(chunk=>({id:chunk.id,evidence:chunk.fileEvidence,text:chunk.ocrText}));assert.equal(before.length,5);
+ const before=(await f.node.files.chunks(id)).map(chunk=>({id:chunk.id,evidence:chunk.fileEvidence,text:chunk.ocrText}));assert.equal(before.length,5);
  const response=await f.node.app.inject({method:'POST',url:'/api/files/'+id+'/cancel',headers:f.headers,payload:{}});assert.equal(response.statusCode,200,response.body);release();await running;await new Promise<void>(resolve=>setImmediate(resolve));
- assert.equal((await f.details(id)).job.state,'cancelled');assert.deepEqual(f.node.files.chunks(id).map(chunk=>({id:chunk.id,evidence:chunk.fileEvidence,text:chunk.ocrText})),before);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM file_artifacts WHERE capture_id=? AND json_extract(json,'$.output.type.id')='mote.generated-cleanup-output'").get(id)!.n,0);
+ assert.equal((await f.details(id)).job.state,'cancelled');assert.deepEqual((await f.node.files.chunks(id)).map(chunk=>({id:chunk.id,evidence:chunk.fileEvidence,text:chunk.ocrText})),before);
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_artifact' AND item_id=$1 AND (metadata_json#>>'{output,type,id}')='mote.generated-cleanup-output'", [id]))!.n,0);
 });

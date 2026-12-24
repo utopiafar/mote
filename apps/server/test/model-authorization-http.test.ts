@@ -1,4 +1,5 @@
-import {rejectSqliteWrites} from './fixtures/sqlite-writer.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
+import {rejectPgWrites} from './fixtures/pg-writer.js';
 import test from 'node:test';
 import sharp from 'sharp';
 import {createServer} from 'node:http';
@@ -18,10 +19,10 @@ async function fixture(t:import('node:test').TestContext,factory:ModelAgentFacto
  const directory=await mkdtemp(join(tmpdir(),'mote-authorization-http-'));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-owner-only',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'https://fixture.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  Object.assign((config.initialDocument!.models as {embedding:object}).embedding,embedding);
- let fixtureStore=limits?new Store(directory,limits):undefined;
+ let fixtureStore=limits?await openTestStore(directory,limits):undefined;
  let node=await buildApp(config,{backgroundWorker:false,createModelAgent:factory,store:fixtureStore});const headers={authorization:'Bearer '+config.privateCredential!.token};
- t.after(async()=>{await node.app.close();fixtureStore?.close();await rm(directory,{recursive:true,force:true});});
- return {get node(){return node;},headers,async restart(){await node.app.close();fixtureStore?.close();fixtureStore=limits?new Store(directory,limits):undefined;node=await buildApp(config,{backgroundWorker:false,createModelAgent:factory,store:fixtureStore});},
+ t.after(async()=>{await node.app.close();await fixtureStore?.close();await rm(directory,{recursive:true,force:true});});
+ return {get node(){return node;},headers,async restart(){await node.app.close();await fixtureStore?.close();fixtureStore=limits?await openTestStore(directory,limits):undefined;node=await buildApp(config,{backgroundWorker:false,createModelAgent:factory,store:fixtureStore});},
  async intake(text:string){const id=randomUUID();const response=await node.app.inject({method:'POST',url:'/api/captures',headers,payload:{id,deviceId:'generated-device',deviceName:'Generated device',platform:'import',source:'note',capturedAt:new Date().toISOString(),durationMs:0,ocrText:text}});assert.equal(response.statusCode,201,response.body);return id;},
  async get(){return (await node.app.inject({url:'/api/model-authorization',headers})).json();},
  async raw(payload:unknown){return node.app.inject({method:'POST',url:'/api/model-authorization/commands',headers,payload});},
@@ -33,11 +34,13 @@ test('A1-01/A1-36: a new vault exposes only the switch and installs the receipt 
  const f=await fixture(t,async()=>({configured:true,close:async()=>{},query:async()=>{calls++;throw Error('No model call expected');}}));
  const view=await f.get();assert.deepEqual(Object.keys(view.authorization).sort(),['excludedSourceIds','revision','state']);
  assert.equal(view.authorization.state,'on');assert.equal(view.authorization.revision,0);assert.deepEqual(view.authorization.excludedSourceIds,[]);assert.equal('connections' in view,false);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='background_model_connections_used'").get()!.n,0);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='background_model_authorization'").get()!.n,1);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('background_model_receipts','background_model_lineage','background_model_work','background_model_trigger_claims','background_model_step_authority')").get()!.n,0);
- assert.equal(f.node.memoryAutomation.view().desired,true);
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='background_model_connections_used'"))!.n,0);
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='background_model_authorization'"))!.n,0);
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname IN ('background_model_receipts','background_model_lineage','background_model_work','background_model_trigger_claims','background_model_step_authority')"))!.n,0);
+ assert.equal((await f.node.memoryAutomation.view()).desired,true);
  await f.command('off');
+ // Epoch 8 stores one switch in runtime state, independent of receipts.
+ assert.deepEqual(await f.node.store.db.all("SELECT value::jsonb->>'state' AS state FROM runtime_state WHERE key='background-model-authorization'"),[{state:'off'}]);
  await f.intake('Generated closed intake');await f.node.processing.tick();await f.node.executor.tick();await f.node.lifecycle.tick();
  assert.equal(calls,0,'an explicitly closed vault sends nothing to a model');
 });
@@ -114,7 +117,7 @@ test('opening the switch backfills query work received while off and survives re
  await f.command('on');await query([old]);assert.deepEqual(new Set(observed[0]),new Set(['Generated historical context']));
  const fresh=await f.intake('Generated accepted trigger');await query([old,fresh]);assert.deepEqual(new Set(observed[1]),new Set(['Generated historical context','Generated accepted trigger']));
  await f.command('off');const gap=await f.intake('Generated close gap');await assert.rejects(query([gap]));
- await f.restart();assert.equal(f.node.modelAuthorization.view().state,'off');
+ await f.restart();assert.equal((await f.node.modelAuthorization.view()).state,'off');
  await f.command('on');await query([gap]);
  const next=await f.intake('Generated after restart');await query([old,next]);assert.equal(observed.length,4);
 });
@@ -125,7 +128,7 @@ test('HTTP stop aborts an executing model and rejects its late response, without
  await f.command('on');const id=await f.intake('Generated original retained');
  const running=f.node.featureServices.queryAgent({question:'Generated task',evidenceIds:[id],traceContext:{operationId:randomUUID()}},'query','working');
  await started;await f.command('stop');assert.equal(signal?.aborted,true);release();await assert.rejects(running);
- assert.equal(f.node.store.evidence([id])[0].ocrText,'Generated original retained');await f.restart();assert.equal(f.node.modelAuthorization.view().state,'off');
+ assert.equal((await f.node.store.evidence([id]))[0].ocrText,'Generated original retained');await f.restart();assert.equal((await f.node.modelAuthorization.view()).state,'off');
  await f.command('on');const next=await f.intake('Generated after stop restart');
  await f.node.featureServices.queryAgent({question:'Generated resumed task',evidenceIds:[next],traceContext:{operationId:randomUUID()}},'query','working');
 });
@@ -139,14 +142,14 @@ test('assembled media host admits audio received while off and keeps explicit ow
  await f.command('off');
  const settings={...f.node.processing.currentSettings(),enabled:true,audioProcessor:'audio.http',endpoint:'http://127.0.0.1:'+address.port+'/transcribe',summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
- f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
- const upload=async()=>{const bytes=Buffer.from('Generated audio '+randomUUID()),begun=f.node.files.begin({sourceId:'generated-audio',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
- const old=await upload();await f.node.processing.tick();assert.equal(bodies.length,0);assert.equal(f.node.files.detail(old.id).hasOriginal,true);
- await f.command('on');f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind LIKE 'files.%'").run('file:'+old.id);f.node.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(old.id);await f.node.processing.tick();
- assert.equal(bodies.length,1);assert.deepEqual(bodies[0],old.bytes);assert.equal(f.node.files.chunks(old.id)[0].ocrText,'Generated assembled transcript');
+ await f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
+ const upload=async()=>{const bytes=Buffer.from('Generated audio '+randomUUID()),begun=await f.node.files.begin({sourceId:'generated-audio',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});await f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
+ const old=await upload();await f.node.processing.tick();assert.equal(bodies.length,0);assert.equal((await f.node.files.detail(old.id)).hasOriginal,true);
+ await f.command('on');await f.node.store.db.run("UPDATE jobs SET available_at=0 WHERE operation_id=$1 AND kind LIKE 'files.%'", ['file:'+old.id]);await f.node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0) WHERE kind='file_job' AND item_id=$1", [old.id]);await f.node.processing.tick();
+ assert.equal(bodies.length,1,JSON.stringify((await f.node.files.detail(old.id)).job));assert.deepEqual(bodies[0],old.bytes);assert.equal((await f.node.files.chunks(old.id))[0].ocrText,'Generated assembled transcript');
  const fresh=await upload();await f.node.processing.tick();assert.equal(bodies.length,2);assert.deepEqual(bodies[1],fresh.bytes);
  const retried=await f.node.app.inject({method:'POST',url:'/api/files/'+old.id+'/retry',headers:f.headers,payload:{stage:'transcribe'}});assert.equal(retried.statusCode,200,retried.body);
- f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind LIKE 'files.%'").run('file:'+old.id);await f.node.processing.tick();
+ await f.node.store.db.run("UPDATE jobs SET available_at=0 WHERE operation_id=$1 AND kind LIKE 'files.%'", ['file:'+old.id]);await f.node.processing.tick();
  assert.equal(bodies.length,3);assert.deepEqual(bodies[2],old.bytes);
  await f.restart();await f.node.processing.tick();assert.equal(bodies.length,3,'restart repeats no completed work');
 });
@@ -160,16 +163,16 @@ test('historical audio batch confirmation authorizes only previewed originals ac
  await f.command('off');
  const settings={...f.node.processing.currentSettings(),enabled:true,audioProcessor:'audio.http',endpoint:'http://127.0.0.1:'+address.port+'/transcribe',summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
- f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'android',retention:'archive'});
- const upload=async()=>{const bytes=Buffer.from('Generated audio '+randomUUID()),begun=f.node.files.begin({sourceId:'generated-audio',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
+ await f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'android',retention:'archive'});
+ const upload=async()=>{const bytes=Buffer.from('Generated audio '+randomUUID()),begun=await f.node.files.begin({sourceId:'generated-audio',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});await f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
  const first=await upload(),second=await upload();await f.node.processing.tick();assert.equal(bodies.length,0);
  const preview=await f.node.app.inject({method:'POST',url:'/api/file-processing/preview',headers:f.headers,payload:{revision:f.node.processing.view().revision,scope:{kind:'selection',sourceIds:['generated-audio']},type:'audio/*'}});assert.equal(preview.statusCode,200,preview.body);assert.equal(preview.json().count,2);
  const later=await upload();
  // Neither preview nor a partial scope may authorize a mixed batch; the
  // rejected attempt must leave the preview usable and roll back all intents.
- assert.throws(()=>f.node.processing.reprocess({token:preview.json().token}),{statusCode:409});
- await assert.rejects(f.node.featureServices.withMediaOwnerBatch([first.id],()=>f.node.processing.reprocess({token:preview.json().token})),{statusCode:409});
- for(const file of [first,second,later])assert.equal(f.node.processing.modelIntent(file.id,'pipeline'),undefined);
+ await assert.rejects(async ()=>await f.node.processing.reprocess({token:preview.json().token}),{statusCode:409});
+ await assert.rejects(f.node.featureServices.withMediaOwnerBatch([first.id],async ()=>await f.node.processing.reprocess({token:preview.json().token})),{statusCode:409});
+ for(const file of [first,second,later])assert.equal(await f.node.processing.modelIntent(file.id,'pipeline'),undefined);
  assert.equal(bodies.length,0);
  // Freeze this process's scheduled execution at the queued boundary. An
  // interrupted, already-issued request has unknown outcome and must wait for
@@ -177,20 +180,20 @@ test('historical audio batch confirmation authorizes only previewed originals ac
  t.mock.method(f.node.executor,'tick',async()=>{});
  const confirmed=await f.node.app.inject({method:'POST',url:'/api/file-processing/reprocess',headers:f.headers,payload:{token:preview.json().token}});assert.equal(confirmed.statusCode,200,confirmed.body);assert.equal(confirmed.json().queued,2);
  const duplicate=await f.node.app.inject({method:'POST',url:'/api/file-processing/reprocess',headers:f.headers,payload:{token:preview.json().token}});assert.equal(duplicate.statusCode,200,duplicate.body);assert.deepEqual(duplicate.json(),confirmed.json());
- for(const file of [first,second])assert.equal(f.node.files.detail(file.id).job?.state,'waiting');
+ for(const file of [first,second])assert.equal((await f.node.files.detail(file.id)).job?.state,'waiting');
  assert.equal(bodies.length,0,'neither authorized original has been sent before restart');
- await f.restart();assert.doesNotThrow(()=>f.node.processing.reprocessTargets({token:preview.json().token}));const afterRestart=await f.node.app.inject({method:'POST',url:'/api/file-processing/reprocess',headers:f.headers,payload:{token:preview.json().token}});assert.equal(afterRestart.statusCode,200,afterRestart.body);assert.deepEqual(afterRestart.json(),confirmed.json());
+ await f.restart();await assert.doesNotReject(async ()=>await f.node.processing.reprocessTargets({token:preview.json().token}));const afterRestart=await f.node.app.inject({method:'POST',url:'/api/file-processing/reprocess',headers:f.headers,payload:{token:preview.json().token}});assert.equal(afterRestart.statusCode,200,afterRestart.body);assert.deepEqual(afterRestart.json(),confirmed.json());
  const deadline=Date.now()+5000,ids=[first.id,second.id];
  for(;;){
   await f.node.processing.tick();
-  const jobs=ids.map(id=>f.node.files.detail(id).job);
+  const jobs=await Promise.all(ids.map(async id=>(await f.node.files.detail(id)).job));
   if(jobs.every(job=>job?.state==='succeeded'))break;
   assert.ok(Date.now()<deadline,'Both previewed files must finish after restart: '+JSON.stringify(jobs));
   await delay(10);
  }
  assert.equal(bodies.length,2);assert.deepEqual(new Set(bodies.map(body=>body.toString())),new Set([first.bytes.toString(),second.bytes.toString()]));
- for(const file of [first,second])assert.equal(f.node.files.chunks(file.id)[0].ocrText,'Generated batch transcript');
- assert.equal(f.node.files.chunks(later.id).length,0);assert.equal(f.node.modelAuthorization.view().state,'off');
+ for(const file of [first,second])assert.equal((await f.node.files.chunks(file.id))[0].ocrText,'Generated batch transcript');
+ assert.equal((await f.node.files.chunks(later.id)).length,0);assert.equal((await f.node.modelAuthorization.view()).state,'off');
 });
 
 test('denied audio stays pending without repeatedly rebuilding materials, while explicit retry still processes it',async t=>{
@@ -202,19 +205,19 @@ test('denied audio stays pending without repeatedly rebuilding materials, while 
  await f.command('off');
  const settings={...f.node.processing.currentSettings(),enabled:true,audioProcessor:'audio.http',endpoint:'http://127.0.0.1:'+address.port+'/transcribe',summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
- f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'android',retention:'archive'});
- const upload=async()=>{const bytes=Buffer.from('Generated audio '+randomUUID()),begun=f.node.files.begin({sourceId:'generated-audio',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
+ await f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'android',retention:'archive'});
+ const upload=async()=>{const bytes=Buffer.from('Generated audio '+randomUUID()),begun=await f.node.files.begin({sourceId:'generated-audio',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});await f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
  const old=await upload();await f.node.processing.tick();assert.equal(bodies.length,0);
- const changed=()=>Number(f.node.store.db.prepare('SELECT count(*) n FROM changes WHERE id=?').get(old.id)!.n),baseline=changed();
- for(let n=0;n<3;n++){f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind='files.pipeline'").run('file:'+old.id);await f.node.processing.tick();}
- assert.equal(changed(),baseline,'authorization rechecks must not produce new material change events');
- assert.equal(f.node.files.detail(old.id).job?.error,'background_model_authorization_required');assert.equal(bodies.length,0);
+ const changed=async ()=>Number((await f.node.store.db.get('SELECT count(*) n FROM changes WHERE id=$1', [old.id]))!.n),baseline=await changed();
+ for(let n=0;n<3;n++){await f.node.store.db.run("UPDATE jobs SET available_at=0 WHERE operation_id=$1 AND kind='files.pipeline'", ['file:'+old.id]);await f.node.processing.tick();}
+ assert.equal(await changed(),baseline,'authorization rechecks must not produce new material change events');
+ assert.equal((await f.node.files.detail(old.id)).job?.error,'background_model_authorization_required');assert.equal(bodies.length,0);
  await f.restart();await f.command('on');
- f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind='files.pipeline'").run('file:'+old.id);f.node.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(old.id);await f.node.processing.tick();
- assert.equal(bodies.length,1);assert.deepEqual(bodies[0],old.bytes);assert.equal(f.node.files.chunks(old.id)[0].ocrText,'Generated transcription');
+ await f.node.store.db.run("UPDATE jobs SET available_at=0 WHERE operation_id=$1 AND kind='files.pipeline'", ['file:'+old.id]);await f.node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0) WHERE kind='file_job' AND item_id=$1", [old.id]);await f.node.processing.tick();
+ assert.equal(bodies.length,1,JSON.stringify({job:(await f.node.files.detail(old.id)).job,steps:await f.node.store.db.all('SELECT kind,attempts,error,state,available_at FROM jobs WHERE operation_id=$1',['file:'+old.id])}));assert.deepEqual(bodies[0],old.bytes);assert.equal((await f.node.files.chunks(old.id))[0].ocrText,'Generated transcription');
  const fresh=await upload();await f.node.processing.tick();assert.equal(bodies.length,2);assert.deepEqual(bodies[1],fresh.bytes);
  const retried=await f.node.app.inject({method:'POST',url:'/api/files/'+old.id+'/retry',headers:f.headers,payload:{stage:'transcribe'}});assert.equal(retried.statusCode,200,retried.body);
- f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind='files.pipeline'").run('file:'+old.id);await f.node.processing.tick();
+ await f.node.store.db.run("UPDATE jobs SET available_at=0 WHERE operation_id=$1 AND kind='files.pipeline'", ['file:'+old.id]);await f.node.processing.tick();
  assert.equal(bodies.length,3);assert.deepEqual(bodies[2],old.bytes);
 });
 
@@ -227,10 +230,10 @@ test('assembled embedding transport requires the switch and stop fences its late
  await f.command('off');
  const old=await f.intake('Generated historical embedding');await f.node.indexer.tick();assert.equal(inputs.length,0);
  await f.command('on');const fresh=await f.intake('Generated approved embedding');await f.node.indexer.tick();assert.equal(inputs.length,1);assert.match(inputs[0],/Generated approved embedding/);
- f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE kind='embedding.capture' AND json_extract(input,'$.evidenceId')=?").run(old);await f.node.indexer.tick();assert.equal(inputs.length,2);assert.equal(f.node.store.db.prepare('SELECT index_status FROM captures WHERE id=?').get(old)!.index_status,'indexed','opening backfills the withheld embedding once');
- assert.equal(f.node.store.db.prepare('SELECT index_status FROM captures WHERE id=?').get(fresh)!.index_status,'indexed');
+ await f.node.store.db.run("UPDATE jobs SET available_at=0 WHERE kind='embedding.capture' AND (input#>>'{evidenceId}')=$1", [old]);await f.node.indexer.tick();assert.equal(inputs.length,2);assert.equal((await f.node.store.db.get('SELECT index_status FROM items WHERE id=$1', [old]))!.index_status,'indexed','opening backfills the withheld embedding once');
+ assert.equal((await f.node.store.db.get('SELECT index_status FROM items WHERE id=$1', [fresh]))!.index_status,'indexed');
  hold=true;const late=await f.intake('Generated late embedding');const running=f.node.indexer.tick();await started;await f.command('stop');release();await running;
- assert.equal(inputs.length,3);assert.notEqual(f.node.store.db.prepare('SELECT index_status FROM captures WHERE id=?').get(late)!.index_status,'indexed');assert.ok(f.node.store.evidence([old,late]).length===2);
+ assert.equal(inputs.length,3);assert.notEqual((await f.node.store.db.get('SELECT index_status FROM items WHERE id=$1', [late]))!.index_status,'indexed');assert.ok((await f.node.store.evidence([old,late])).length===2);
 });
 
 test('historical image confirmation persists only frozen owner intents and executes after Central restart',async t=>{
@@ -241,17 +244,17 @@ test('historical image confirmation persists only frozen owner intents and execu
  await f.command('off');
  const settings={...f.node.processing.currentSettings(),enabled:true,imageProcessor:'image.http',imageEndpoint:'http://127.0.0.1:'+address.port+'/ocr',summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
- await f.node.perception.save({revision:f.node.perception.view().revision,settings:{...f.node.perception.settings(),enabled:true,understandingEnabled:false}});
- f.node.sources.register({id:'generated-pictures',name:'Generated pictures',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
- const upload=async(color:string)=>{const bytes=await sharp({create:{width:4,height:4,channels:3,background:color}}).png().toBuffer(),begun=f.node.files.begin({sourceId:'generated-pictures',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated picture',kind:'file',layer:'original',text:'',mimeType:'image/png',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
+ await f.node.perception.save({revision:(await f.node.perception.view()).revision,settings:{...f.node.perception.settings(),enabled:true,understandingEnabled:false}});
+ await f.node.sources.register({id:'generated-pictures',name:'Generated pictures',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
+ const upload=async(color:string)=>{const bytes=await sharp({create:{width:4,height:4,channels:3,background:color}}).png().toBuffer(),begun=await f.node.files.begin({sourceId:'generated-pictures',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated picture',kind:'file',layer:'original',text:'',mimeType:'image/png',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});await f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
  const old=await upload('#ffee00');await f.node.perception.tick();assert.equal(bodies.length,0);
  const preview=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-preview',headers:f.headers,payload:{sourceId:'generated-pictures'}});assert.equal(preview.statusCode,200,preview.body);assert.equal(preview.json().count,1);
  const later=await upload('#00eeff');
  const confirmed=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-process',headers:f.headers,payload:{token:preview.json().token}});assert.equal(confirmed.statusCode,200,confirmed.body);
  const duplicate=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-process',headers:f.headers,payload:{token:preview.json().token}});assert.equal(duplicate.statusCode,409);
- await f.restart();await f.node.perception.tick();assert.equal(bodies.length,1);assert.deepEqual(bodies[0],old.bytes);
- assert.ok(f.node.perception.detail(old.id).products.some(product=>product.kind==='ocr'));assert.equal(f.node.perception.detail(later.id).products.length,0);
- assert.equal(f.node.modelAuthorization.view().state,'off','manual batch never enables future background processing');
+ await f.restart();await f.node.perception.tick();assert.equal(bodies.length,1,JSON.stringify({job:(await f.node.files.detail(old.id)).job,steps:await f.node.store.db.all('SELECT kind,attempts,error,state,available_at FROM jobs WHERE operation_id=$1',['file:'+old.id])}));assert.deepEqual(bodies[0],old.bytes);
+ assert.ok((await f.node.perception.detail(old.id)).products.some(product=>product.kind==='ocr'));assert.equal((await f.node.perception.detail(later.id)).products.length,0);
+ assert.equal((await f.node.modelAuthorization.view()).state,'off','manual batch never enables future background processing');
 });
 
 test('assembled image understanding publishes when the switch is on without conversation access',async t=>{
@@ -263,27 +266,27 @@ test('assembled image understanding publishes when the switch is on without conv
  }}));
  await f.node.processing.saveImageDefault({endpoint:'http://127.0.0.1:1/generated-ocr'});
  f.node.processing.runtime.registry.get('image.http').process=async()=>({durationMs:0,segments:[]});
- await f.node.perception.save({revision:f.node.perception.view().revision,settings:{...f.node.perception.settings(),enabled:true,understandingEnabled:true}});
- f.node.sources.register({id:'generated-vlm',name:'Generated VLM',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
+ await f.node.perception.save({revision:(await f.node.perception.view()).revision,settings:{...f.node.perception.settings(),enabled:true,understandingEnabled:true}});
+ await f.node.sources.register({id:'generated-vlm',name:'Generated VLM',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
  await f.command('on');
- const bytes=await sharp({create:{width:4,height:4,channels:3,background:'#1122aa'}}).png().toBuffer(),begun=f.node.files.begin({sourceId:'generated-vlm',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});f.node.files.part(begun.uploadId,0,bytes,()=>{});const id=(await f.node.files.commit(begun.uploadId,()=>{})).id;
+ const bytes=await sharp({create:{width:4,height:4,channels:3,background:'#1122aa'}}).png().toBuffer(),begun=await f.node.files.begin({sourceId:'generated-vlm',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});await f.node.files.part(begun.uploadId,0,bytes,()=>{});const id=(await f.node.files.commit(begun.uploadId,()=>{})).id;
  await f.node.perception.tick();
- assert.equal(calls,1,JSON.stringify(f.node.perception.detail(id)));assert.equal(pixels,1);
- assert.ok(f.node.perception.detail(id).products.some(product=>product.kind==='understanding'));
+ assert.equal(calls,1,JSON.stringify(await f.node.perception.detail(id)));assert.equal(pixels,1);
+ assert.ok((await f.node.perception.detail(id)).products.some(product=>product.kind==='understanding'));
 });
 
-test('HTTP historical SQLite write failures leave no manual admission or bytes across retry and restart',async t=>{
+test('HTTP historical PostgreSQL write failures leave no manual admission or bytes across retry and restart',async t=>{
  const limits={};const f=await fixture(t,async()=>({configured:true,close:async()=>{},query:async()=>{throw Error('No model expected');}}),{},limits);
- f.node.sources.register({id:'generated-quota',name:'Generated quota',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
- const bytes=await sharp({create:{width:4,height:4,channels:3,background:'#224466'}}).png().toBuffer(),begun=f.node.files.begin({sourceId:'generated-quota',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});f.node.files.part(begun.uploadId,0,bytes,()=>{});await f.node.files.commit(begun.uploadId,()=>{});f.node.perception.prepare();
+ await f.node.sources.register({id:'generated-quota',name:'Generated quota',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
+ const bytes=await sharp({create:{width:4,height:4,channels:3,background:'#224466'}}).png().toBuffer(),begun=await f.node.files.begin({sourceId:'generated-quota',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});await f.node.files.part(begun.uploadId,0,bytes,()=>{});await f.node.files.commit(begun.uploadId,()=>{});await f.node.perception.prepare();
  const preview=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-preview',headers:f.headers,payload:{sourceId:'generated-quota'}});assert.equal(preview.statusCode,200,preview.body);
  // Finish the generated original's ordinary Material/change-feed preparation
  // before measuring bytes attributable to the confirmed historical command.
- await f.node.materialOrganizer.tick();f.node.assistantChanges.tick();
- const before=f.node.store.logicalBytes();
- const recover=rejectSqliteWrites(f.node.store,'image_backfill_items');
- for(let i=0;i<2;i++){const response=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-process',headers:f.headers,payload:{token:preview.json().token}});assert.equal(response.statusCode,500,response.body);assert.equal(f.node.store.logicalBytes(),before);}
- recover();await f.restart();assert.equal(f.node.store.logicalBytes(),before);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM image_backfill_items').get()!.n,0);
+ await f.node.materialOrganizer.tick();await f.node.assistantChanges.tick();
+ const before=await f.node.store.logicalBytes();
+ const recover=await rejectPgWrites(f.node.store,'pipeline_work_queue','INSERT','image_backfill');
+ for(let i=0;i<2;i++){const response=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-process',headers:f.headers,payload:{token:preview.json().token}});assert.equal(response.statusCode,500,response.body);assert.equal(await f.node.store.logicalBytes(),before);}
+ await recover();await f.restart();assert.equal(await f.node.store.logicalBytes(),before);assert.equal((await f.node.store.db.get("SELECT count(*) n FROM pipeline_work_queue WHERE kind='image_backfill'"))!.n,0);
  const next=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-preview',headers:f.headers,payload:{sourceId:'generated-quota'}});const approved=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-process',headers:f.headers,payload:{token:next.json().token}});assert.equal(approved.statusCode,200,approved.body);
 });
 
@@ -292,7 +295,7 @@ test('lazy original admission resolves once and retains off, restart and stop fe
  await f.command('on');const id=await f.intake('Generated prospective original');let resolutions=0,runs=0;
  const work='generated-lazy-admission';
  const forbidden=():readonly string[]=>{assert.fail('existing admission must not resolve original metadata again');};
- await f.node.modelAuthorizationHost.automatic(work,'memory',()=>{resolutions++;return f.node.modelAuthorizationHost.evidenceTriggers([id]);},async()=>{
+ await f.node.modelAuthorizationHost.automatic(work,'memory',async ()=>{resolutions++;return await f.node.modelAuthorizationHost.evidenceTriggers([id]);},async()=>{
   runs++;
   await f.node.modelAuthorizationHost.automatic('generated-dependent','memory',forbidden,async()=>{runs++;});
  });
@@ -304,7 +307,7 @@ test('lazy original admission resolves once and retains off, restart and stop fe
   await f.node.modelAuthorizationHost.automatic('generated-dependent','memory',forbidden,async()=>{runs++;});
  });
  assert.equal(runs,4);await f.command('stop');await f.restart();
- await assert.rejects(f.node.modelAuthorizationHost.automatic(work,'memory',()=>f.node.modelAuthorizationHost.evidenceTriggers([id]),async()=>{runs++;}));
+ await assert.rejects(f.node.modelAuthorizationHost.automatic(work,'memory',async ()=>await f.node.modelAuthorizationHost.evidenceTriggers([id]),async()=>{runs++;}));
  assert.equal(runs,4);assert.equal(resolutions,1);
 });
 
@@ -316,7 +319,7 @@ test('A1-33: deleting an original fences its in-flight automatic call and the or
  const running=f.node.featureServices.queryAgent({question:'Generated task',evidenceIds:[id],traceContext:{operationId:randomUUID()}},'query','working');
  await started;const deleted=await f.node.app.inject({method:'DELETE',url:'/api/captures/'+id,headers:f.headers});assert.equal(deleted.statusCode,200,deleted.body);
  release();await assert.rejects(running);
- const persisted=JSON.stringify(f.node.store.db.prepare('SELECT json FROM conversations').all());
+ const persisted=JSON.stringify(await f.node.store.db.all('SELECT json::text AS json FROM conversations'));
  assert.doesNotMatch(persisted,/Generated late deleted answer/);
  await f.command('stop');await f.command('on');const before=calls;
  await assert.rejects(f.node.featureServices.queryAgent({question:'Generated retry',evidenceIds:[id],traceContext:{operationId:randomUUID()}},'query','working'));
