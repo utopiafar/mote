@@ -49,7 +49,9 @@ export class SourceContextStore {
   /** Stable owner configuration disclosed by the source directory. Runtime
    * progress is point-in-time metadata and cannot revoke an ordinary query. */
   async metadataIdentity(sourceId:string){
-    const source=await this.source(sourceId);
+    return this.metadataPin(sourceId,await this.source(sourceId));
+  }
+  private metadataPin(sourceId:string,source:Record<string,unknown>){
     const value={
       sourceId,
       kind:source.kind,
@@ -65,6 +67,22 @@ export class SourceContextStore {
       kind:'metadata',
       fingerprint:createHash('sha256').update(JSON.stringify(['source-directory-metadata@1',value])).digest('hex'),
     };
+  }
+  /** The Agent classifies attribution pins synchronously. Capture only the
+   * version identities at admission, then revalidate every disclosed pin on
+   * the asynchronous transport and result boundaries. */
+  async queryPinSnapshot(){
+    const rows=await this.store.db.all<{id:string;config_json:Record<string,unknown>;note:string|null;revision:number|null}>(`
+      SELECT s.id,s.config_json,a.note,a.revision FROM sources s LEFT JOIN context_annotations a
+        ON a.target_type='source' AND a.target_id=s.id WHERE s.config_json ? 'id'`);
+    const live=new Set<string>();
+    const key=(pin:SourceContextDeclaration)=>JSON.stringify([pin.sourceId,pin.kind??'description',pin.version,pin.fingerprint]);
+    for(const row of rows){
+      live.add(key({...this.metadataPin(row.id,row.config_json),kind:'metadata'}));
+      if(row.note&&row.revision)live.add(key({sourceId:row.id,version:row.revision,
+        fingerprint:sourceAnnotationFingerprint({sourceId:row.id,version:row.revision,description:row.note})}));
+    }
+    return (pin:SourceContextDeclaration)=>live.has(key(pin));
   }
   async getAtVersion(sourceId:string,version:number,expectedFingerprint?:string){
     sourceContextDeclarationSchema.shape.sourceId.parse(sourceId);

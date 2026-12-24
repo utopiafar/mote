@@ -9,5 +9,7 @@ export function withQueryAuthority<T>(guard:Guard,run:()=>Promise<T>){
 }
 
 export async function assertQueryAuthority(){
-  for(const guard of guards.getStore()??[])await guard();
+  // A guard may validate additional evidence via the same authority. Those
+  // nested checks must not recursively re-enter the guard currently running.
+  for(const guard of guards.getStore()??[])await guards.run([],guard);
 }

@@ -1,3 +1,5 @@
+import {withQueryAuthority} from '../query-authority.js';
+import {asyncFlatMap} from '../async-collections.js';
 import {modelPrompt} from '../model-prompt.js';
 import {randomUUID} from 'node:crypto';
 import {ConversationRuntimeControls} from '../conversation-runtime-controls.js';
@@ -28,7 +30,7 @@ export function agentDeadline(parent:AbortSignal|undefined,timeoutMs:number|null
   return {signal:control.signal,dispose};
 }
 import {resolveDependencies,combineDependencies} from '../conversation-lineage.js';
-import {assertSourceContextDeclarationsIntact,assertSourceContextDependencies,combineSourceContextDependencies,sourceContextDependenciesCurrent} from '../source-context-lineage.js';
+import {assertSourceContextDeclarationsIntact,assertSourceContextDependencies,combineSourceContextDependencies} from '../source-context-lineage.js';
 import {moteText,requestLocale} from '../i18n.js';
 import {insightOutputFormat,insightResult,validateInsightOutput} from '../insights.js';
 import {contextFailure} from '../model-evidence-authority.js';
@@ -50,7 +52,7 @@ import {currentInstructionRequestId} from '../assistant-current-instruction.js';
 import type {ConversationActionHandoff} from '../owner-calendar-control.js';
 import type {QueryDomain} from './central-contracts.js';
 
-/** Installed SQLite owned by the vault. Query preparation and publication read
+/** PostgreSQL session owned by the vault. Query preparation and publication read
  * evidence revisions and execution fences through this borrowed repository. */
 export type QueryRuntimeStore=Store;
 
@@ -71,7 +73,7 @@ export interface QueryRuntimeDependencies {
   readonly agent:Pick<AgentRuntimeRegistry,'configured'|'query'>;
   readonly observabilityAssembly:Pick<ObservabilityAssembly,'admittedUsage'>;
   readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'contextDependencies'|'sourceContextDependencies'|'ownerChatMemoryScope'|'assertOwnerChatMemoryBodies'|'pinProcessingEvidence'|'selectedQuerySources'>;
-  readonly assertModelEvidence:(input:QueryInput|undefined)=>void;
+  readonly assertModelEvidence:(input:QueryInput|undefined)=>Promise<void>;
   readonly sourceContexts:SourceContextStore;
   readonly conversations:Pick<Conversations,'assertHistoryContext'|'historyOriginalDependencies'|'message'|'messageForRun'>;
   readonly assistantDrafts:Pick<AssistantDrafts,'capabilities'|'issue'>;
@@ -97,8 +99,8 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
   const memoryModelAuthorityJobs=createMemoryModelAuthorityJobReader(store);
   const activeQueries=new Set<Promise<QueryResult>>();
   const controls=new ConversationRuntimeControls();
-  function withQueryModelAuthority<T>(input:QueryInput,moduleId:string,task:(signal:AbortSignal)=>Promise<T>){
-    const job=input.traceContext?.jobId?memoryModelAuthorityJobs.modelAuthorityJob(input.traceContext.jobId):undefined;
+  async function withQueryModelAuthority<T>(input:QueryInput,moduleId:string,task:(signal:AbortSignal)=>Promise<T>){
+    const job=input.traceContext?.jobId?await memoryModelAuthorityJobs.modelAuthorityJob(input.traceContext.jobId):undefined;
     const grants=job?.automaticGrants??[];
     const candidates=()=>grants.length?grants.map(grant=>sourceModelIdentity(grant.sourceId,grant.inputKey)):job?modelAuthorizationHost.evidenceTriggers(job.evidenceIds):modelAuthorizationHost.queryTriggers(input);
     // Each owner-selected recipe is an independent prospective consumer. Its
@@ -108,24 +110,24 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     if(memoryScope&&grants.some(grant=>grant.scope!==memoryScope))throw new StoreError('Memory job mixes recipe authorization scopes',409);
     const purpose:AutomaticModelPurpose=moduleId==='memories'&&memoryScope?`memory:${memoryScope}`:moduleId==='activity'?'activity':moduleId==='actions'?'actions':moduleId==='insights'?'insight':moduleId==='memories'?'memory':moduleId==='semantic'?'semantic':'working';
     const id=job?'automatic-memory:'+job.id:'automatic-'+moduleId+':'+(input.traceContext?.operationId??randomUUID());
-    return modelAuthorizationHost.automatic(id,purpose,candidates,signal=>{
-      const batch=input.traceContext?.batchId?executor.get(input.traceContext.batchId):undefined;
-      if(job&&batch?.kind==='memory.batch'&&batch.input.jobId===job.id)modelAuthorization.bindCurrentStep(batch);
+    return modelAuthorizationHost.automatic(id,purpose,candidates,async signal=>{
+      const batch=input.traceContext?.batchId?await executor.get(input.traceContext.batchId):undefined;
+      if(job&&batch?.kind==='memory.batch'&&batch.input.jobId===job.id)await modelAuthorization.bindCurrentStep(batch);
       return task(signal);
     },input.signal);
   }
   function queryAgent(input:QueryInput,operation:'query'|'insight'='query',moduleId='conversations',usageOwner:'query'|'caller'='query') {
     return withQueryModelAuthority(input,moduleId,signal=>queryAgentAuthorized({...input,signal},operation,moduleId,usageOwner));
   }
-  function queryAgentAuthorized(input:QueryInput,operation:'query'|'insight'='query',moduleId='conversations',usageOwner:'query'|'caller'='query') {
+  async function queryAgentAuthorized(input:QueryInput,operation:'query'|'insight'='query',moduleId='conversations',usageOwner:'query'|'caller'='query') {
     if(lifecycle.isClosing())throw new StoreError('Central node is shutting down',503);
-    input=pinProcessingEvidence(input);
+    input=await pinProcessingEvidence(input);
     if(input.skill==='personal-insight'&&!input.validateOutput)input={...input,validateOutput:answer=>validateInsightOutput(answer,input.reportFiles?.read()),
       ...(operation==='insight'&&!input.structuredAnswer?{structuredAnswer:{allowBare:true,instructions:insightOutputFormat}}:{})};
     // Ordinary interactive answers can carry a Host-issued draft. The separate
     // current-owner control below only prepares that same proposal.
     let draftScope:ReturnType<typeof assistantDraftScope>;
-    let actionHandoff:ReturnType<ConversationActionHandoff['offer']>|undefined;
+    let actionHandoff:Awaited<ReturnType<ConversationActionHandoff['offer']>>|undefined;
     const conversationAction=operation==='query'&&moduleId==='conversations'&&input.executionLane!=='background'?dependencies.conversationAction?.():undefined;
     if(operation==='query'&&moduleId==='conversations'&&input.executionLane!=='background'&&(assistantDrafts.capabilities().length||conversationAction)){
       const scope=assistantDraftScope(input);
@@ -134,13 +136,13 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       if(scope&&prepareTaskContext(input).responseMode==='answer'){
         const prepared=prepareTaskContext({...input,assistantDraft:true});
         if(prepared.responseMode==='answer'&&Object.hasOwn((prepared.outputSchema.properties??{}) as Record<string,unknown>,'draft')){
-          draftScope=scope;const operation=input.traceContext?.operationId,current=operation?.startsWith('query:')?conversations.messageForRun(operation.slice(6)):undefined;
+          draftScope=scope;const operation=input.traceContext?.operationId,current=operation?.startsWith('query:')?await conversations.messageForRun(operation.slice(6)):undefined;
           const live=current?.status==='running'&&current.question.trim()===input.question&&!current.attachments?.length&&
             !current.supersededBy?.length&&!current.amendedBy?.length&&!current.steering&&!current.taskSteering&&!current.supplementTask&&
             (assistantDrafts.capabilities().includes('assistant.task.start')||conversationAction);
           input={...input,assistantDraft:true,...(live?{assistantCurrentInstruction:true}:{})};
           if(live&&conversationAction){
-            actionHandoff=conversationAction.offer(current!.id,input,(input as ReaderQueryScope).sourceIds);
+            actionHandoff=await conversationAction.offer(current!.id,input,(input as ReaderQueryScope).sourceIds);
             input=actionHandoff.input;
           }
         }
@@ -155,7 +157,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       input={...input,modelBudget:queryModelBudget({...profile.settings,model:resolvedModel},dependencies.cliRuntimeHost,taskKind)};
     }
     input={...input,language:input.language??requestLocale.getStore()??'zh-CN',modelProfileId:profile.id,modelOverride:resolvedModel};
-    if(input.contextEvidenceDependencies)input={...input,contextEvidenceDependencies:resolveDependencies(store,input.contextEvidenceDependencies)};
+    if(input.contextEvidenceDependencies)input={...input,contextEvidenceDependencies:await resolveDependencies(store,input.contextEvidenceDependencies)};
     const settings={...profile.settings,model:input.modelOverride!};
     const configuration=modelConfiguration(profile.id,settings,modelSettings.view().revision);
     const traceContext:AgentTraceContext={...input.traceContext,traceId:randomUUID(),requestId:diagnostics.requestId(),operation,moduleId,profileId:profile.id,provider:profile.settings.provider,protocol:profile.settings.protocol,model:input.modelOverride??profile.settings.model};
@@ -174,7 +176,9 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       input.onTrace?.(event);
     };
     trace({type:'query.started',stage:'starting',payload:{question:input.question,taskContext:input.taskContext??null,conversation:input.conversation??null,evidenceIds:input.evidenceIds??null,evidenceRanges:input.evidenceRanges??null,evidenceReadRanges:input.evidenceReadRanges??null,scope:{after:input.after??null,before:input.before??null,deviceId:input.deviceId??null,timeZone:input.timeZone??null},skill:input.skill??null,responseMode:input.responseMode??'answer'}});
-    const revision=store.deletionRevision();
+    const revision=await store.deletionRevision();
+    const livePin=await sourceContexts.queryPinSnapshot();
+    const historicalPins=new Map<string,import('@mote/shared').SourceContextDeclaration>();
     const usageAttribution={agentId:'context-query',moduleId,skillId:input.skill??null,operationId:input.traceContext?.operationId,jobId:input.traceContext?.jobId,requestId:diagnostics.requestId()};
     // Trusted per-query run accounting. Only app callbacks mutate this state and
     // none of them throw: observation isolation must not govern execution.
@@ -199,14 +203,23 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     const disclosedProcessingIds:string[]=[],processingIds=new Set<string>(),originalIds=new Set([...(input.directImages?.map(image=>image.id)??[]),...(input.executionLane==='interactive'?[...(input.evidenceIds??[]),...(input.anchorEvidenceIds??[])]:[])]);let originalReceiptObserved=false;
     // Confirmed body/image delivery is a separate role from derived Memory
     // ancestry. It can never borrow a card's released-original allowance.
-    const assertOriginalDeliveries=()=>{if(originalIds.size)assertModelEvidence({question:'',...((input as ReaderQueryScope).sourceIds!==undefined?{sourceIds:(input as ReaderQueryScope).sourceIds}:{}),contextEvidenceDependencies:{version:1,complete:true,ids:[...originalIds]}});};
+    const assertOriginalDeliveries=async()=>{if(originalIds.size)await assertModelEvidence({question:'',...((input as ReaderQueryScope).sourceIds!==undefined?{sourceIds:(input as ReaderQueryScope).sourceIds}:{}),contextEvidenceDependencies:{version:1,complete:true,ids:[...originalIds]}});};
     const ownerChatScope=ownerChatMemoryScope(input);
     const ownerChatContext=ownerChatScope?{...ownerChatScope,traceContext:input.traceContext}:{};
     const memoryPins=new Map<string,{version?:number;fingerprint:string}>();
-    const assertMemoryPins=()=>{for(const [id,pin] of memoryPins){const row=store.db.prepare('SELECT json FROM memories WHERE id=?').get(id);if(!row)throw contextFailure('context_evidence_restricted');const current=JSON.parse(String(row.json));if(current.fingerprint!==pin.fingerprint||pin.version!==undefined&&current.version!==pin.version)throw contextFailure('context_evidence_restricted');}};
+    const assertMemoryPins=async()=>{
+      if(!memoryPins.size)return;
+      const rows=await store.db.all<{id:string;fingerprint:string;version:number}>(
+        "SELECT id,fingerprint,(json->>'version')::integer AS version FROM memories WHERE id=ANY($1)",[[...memoryPins.keys()]]);
+      if(rows.length!==memoryPins.size)throw contextFailure('context_evidence_restricted');
+      for(const row of rows){
+        const pin=memoryPins.get(row.id)!;
+        if(row.fingerprint!==pin.fingerprint||pin.version!==undefined&&row.version!==pin.version)throw contextFailure('context_evidence_restricted');
+      }
+    };
     const observed:ModelQueryInput&{processingDisclosedEvidenceIds?:string[]}={...input,contextSourceContextDependencies:disclosedSourcePins,signal:taskSignal,traceContext,
-      assertContextAuthority:()=>{input.assertContextAuthority?.();assertMemoryPins();},
-      onMemoryBodies:cards=>{assertMemoryPins();for(const card of cards){const prior=memoryPins.get(card.id);if(prior&&(prior.fingerprint!==card.fingerprint||prior.version!==card.version))throw contextFailure('context_evidence_restricted');memoryPins.set(card.id,{version:card.version,fingerprint:card.fingerprint});}assertMemoryPins();input.onMemoryBodies?.(cards);},
+      assertContextAuthority:()=>{taskSignal?.throwIfAborted();input.assertContextAuthority?.();},
+      onMemoryBodies:cards=>{for(const card of cards){const prior=memoryPins.get(card.id);if(prior&&(prior.fingerprint!==card.fingerprint||prior.version!==card.version))throw contextFailure('context_evidence_restricted');memoryPins.set(card.id,{version:card.version,fingerprint:card.fingerprint});}input.onMemoryBodies?.(cards);},
       ...(input.responseMode==='memory-extraction'&&input.evidenceIds!==undefined?{processingDisclosedEvidenceIds:disclosedProcessingIds}:{}),
       onEvidence:(records:readonly import('@mote/agent').ContextRecord[])=>{
         originalReceiptObserved=true;
@@ -215,13 +228,14 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       },
       onSourceContextDependencies:pins=>{
         const next=combineSourceContextDependencies([disclosedSourcePins,pins]);
-        assertSourceContextDependencies(sourceContexts,next);
+        taskSignal?.throwIfAborted();
         disclosedSourcePins=next;observed.contextSourceContextDependencies=next;
         input.onSourceContextDependencies?.(pins);
       },
       isLiveSourceContextPin:pin=>{
-        assertSourceContextDeclarationsIntact(sourceContexts,[pin]);
-        return sourceContextDependenciesCurrent(sourceContexts,[pin]);
+        if(livePin(pin))return true;
+        historicalPins.set(JSON.stringify([pin.kind,pin.sourceId,pin.version,pin.fingerprint]),pin);
+        return false;
       },
       onProgress:(event:AgentProgress)=>{trace({type:'progress',stage:event.stage,phase:event.phase,step:event.step,tool:event.tool,payload:event});input.onProgress?.(event);},
       onTrace:(event:AgentTraceEvent)=>{
@@ -248,61 +262,66 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
         }
         if(hostMeter)(hostObserver??=createHostRunUsageObserver({runId,meter:hostMeter,diagnostics}))(envelope);
       }};
-    observed.assertContextAuthority=()=>{
-      input.assertContextAuthority?.();
-      assertMemoryPins();
-      try{assertOriginalDeliveries();}catch(error){
+    const validateDisclosures=async()=>{
+      observed.assertContextAuthority?.();
+      await assertMemoryPins();
+      await assertSourceContextDeclarationsIntact(sourceContexts,[...historicalPins.values()]);
+      await assertSourceContextDependencies(sourceContexts,disclosedSourcePins);
+      try{await assertOriginalDeliveries();}catch(error){
         // Runtime adapters preserve typed host denials. A revoked original
         // must never become a retryable, generic transport failure.
         if(input.responseMode==='memory-extraction'&&error instanceof StoreError&&'code' in error&&error.code==='context_evidence_restricted')
           throw new ProviderFailure({category:'blocked',code:error.code});
         throw error;
       }
-      if(memoryPins.size)assertOwnerChatMemoryBodies([...memoryPins.keys()],input);
-      if(observed.conversation?.historyContext)conversations.assertHistoryContext(observed.conversation.historyContext);
+      if(memoryPins.size)await assertOwnerChatMemoryBodies([...memoryPins.keys()],input);
+      if(observed.conversation?.historyContext)await conversations.assertHistoryContext(observed.conversation.historyContext);
     };
     if(moduleId==='conversations'&&observed.executionLane==='interactive'&&observed.traceContext?.operationId?.startsWith('query:')&&(!observed.responseMode||observed.responseMode==='answer')){
       const operationId=observed.traceContext.operationId,previous=observed.onRuntimeControl;
       observed.onRuntimeControl=control=>{
-        const release=controls.register(operationId,control,()=>{observed.signal?.throwIfAborted();modelAuthorization.assertCurrent();observed.assertContextAuthority?.();assertModelEvidence(observed);});
+        const release=controls.register(operationId,control,async()=>{observed.signal?.throwIfAborted();await modelAuthorization.assertCurrent();await validateDisclosures();await assertModelEvidence(observed);});
         let other:(()=>void)|void;try{other=previous?.(control);}catch(error){release();throw error;}
         return()=>{release();other?.();};
       };
     }
     const heartbeat=setInterval(()=>diagnostics.record('agent.heartbeat',{jobId:input.traceContext?.jobId,elapsedMs:Date.now()-startedAt,idleMs:Date.now()-lastActivity,activeQueries:activeQueries.size},'info'),30000);heartbeat.unref();
-    const promise=diagnostics.measure('agent',operation,()=>agent.query(observed,runLease).then(async result=>{
+    const promise=diagnostics.measure('agent',operation,()=>withQueryAuthority(validateDisclosures,async()=>{
+      await assertModelEvidence(observed);
+      return agent.query(observed,runLease);
+    }).then(async result=>{
       taskSignal?.throwIfAborted();
       for(const citation of result.citations)originalIds.add(citation.id);
-      assertOriginalDeliveries();
-      assertModelEvidence(observed);
+      await validateDisclosures();
+      await assertModelEvidence(observed);
       if(observed.executionLane==='interactive'&&observed.evidenceIds&&result.citations.some(citation=>![...observed.evidenceIds!,...(observed.directImages?.map(image=>image.id)??[])].includes(citation.id)))throw contextFailure('context_evidence_restricted');
       const selectedDependencies=observed.executionLane==='interactive'&&observed.evidenceIds?{version:1 as const,complete:true,ids:[...observed.evidenceIds,...(observed.directImages?.map(image=>image.id)??[])]}:undefined;
-      const baseDependencies=combineDependencies([contextDependencies(input),result.evidenceDependencies??selectedDependencies,
+      const baseDependencies=combineDependencies([await contextDependencies(input),result.evidenceDependencies??selectedDependencies,
         ...(input.directImages?.length?[{version:1 as const,complete:true,ids:input.directImages.map(image=>image.id)}]:[])]);
       const observedIds=[...originalIds,...memoryPins.keys()];
-      const evidenceDependencies=resolveDependencies(store,baseDependencies?combineDependencies([baseDependencies,{version:1,complete:true,ids:observedIds}]):observedIds.length?{version:1,complete:false,ids:observedIds}:undefined);
+      const evidenceDependencies=await resolveDependencies(store,baseDependencies?combineDependencies([baseDependencies,{version:1,complete:true,ids:observedIds}]):observedIds.length?{version:1,complete:false,ids:observedIds}:undefined);
       // Metadata/declaration reads also pin their original Material lineage.
       // They need correction fences even when no original quote was expanded.
       if(evidenceDependencies){
         const historicalIds=new Set([...(input.conversation?.historyContext?input.conversation.evidenceDependencies?.ids??[]:[]),...(input.historyContext?input.contextEvidenceDependencies?.ids??[]:[])]);
-        assertModelEvidence({question:'',...ownerChatContext,...((input as ReaderQueryScope).sourceIds!==undefined?{sourceIds:(input as ReaderQueryScope).sourceIds}:{}),contextEvidenceDependencies:{...evidenceDependencies,ids:evidenceDependencies.ids.filter(id=>!historicalIds.has(id))}});
+        await assertModelEvidence({question:'',...ownerChatContext,...((input as ReaderQueryScope).sourceIds!==undefined?{sourceIds:(input as ReaderQueryScope).sourceIds}:{}),contextEvidenceDependencies:{...evidenceDependencies,ids:evidenceDependencies.ids.filter(id=>!historicalIds.has(id))}});
       }
       // Overwrite any Agent-supplied role claim. Only complete, observed Host
       // delivery plus pinned prior history can prove an empty original set.
-      const originalEvidenceDependencies=resolveDependencies(store,combineDependencies([
+      const originalEvidenceDependencies=await resolveDependencies(store,combineDependencies([
         {version:1,complete:originalReceiptObserved&&evidenceDependencies?.complete===true,ids:[...originalIds]},
-        ...[input.historyContext,input.conversation?.historyContext].flatMap(snapshot=>snapshot?[conversations.historyOriginalDependencies(snapshot)]:[]),
+        ...await asyncFlatMap([input.historyContext,input.conversation?.historyContext],async snapshot=>snapshot?[await conversations.historyOriginalDependencies(snapshot)]:[]),
       ]))!;
       const sourcePins=combineSourceContextDependencies([disclosedSourcePins,result.sourceContextDependencies]);
-      assertSourceContextDependencies(sourceContexts,sourcePins);
+      await assertSourceContextDependencies(sourceContexts,sourcePins);
       const selectedSources=(input as ReaderQueryScope).sourceIds;
-      if(selectedSources!==undefined)assertModelEvidence({question:'',...{sourceIds:selectedSources},executionLane:'interactive',evidenceIds:result.citations.map(citation=>citation.id),contextSourceContextDependencies:sourcePins});
+      if(selectedSources!==undefined)await assertModelEvidence({question:'',...{sourceIds:selectedSources},executionLane:'interactive',evidenceIds:result.citations.map(citation=>citation.id),contextSourceContextDependencies:sourcePins});
       // A long-running review may overlap routine imports and derived-layer updates.
       // Only an original actually disclosed to this run being deleted can make
       // its answer unsafe to publish; other archive changes belong to later runs.
-      if(store.deletionRevision()!==revision){
-        const originals=resolveDependencies(store,{version:1,complete:true,ids:[...originalIds]}),unknownUsed=new Set([...(contextDependencies(input)?.ids??[]),...(evidenceDependencies?.ids??[])]);
-        for(const row of store.db.prepare("SELECT id FROM changes WHERE seq>? AND operation='delete'").iterate(revision)){
+      if(await store.deletionRevision()!==revision){
+        const originals=await resolveDependencies(store,{version:1,complete:true,ids:[...originalIds]}),unknownUsed=new Set([...((await contextDependencies(input))?.ids??[]),...(evidenceDependencies?.ids??[])]);
+        for(const row of await store.db.all("SELECT id FROM changes WHERE seq>$1 AND operation='delete'",[revision])){
           if(!evidenceDependencies?.complete||originals?.ids.includes(String(row.id))||!originalReceiptObserved&&unknownUsed.has(String(row.id)))throw new StoreError('Evidence used by this answer was deleted during the run',409);
         }
       }
@@ -316,20 +335,20 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       // ordinary conversation answer. The proposal itself is never persisted.
       const {draftProposal,currentAction:_untrustedAction,rememberCurrentMessage,...answerResult}=result as QueryResult & Pick<AgentAnswer,'draftProposal'|'rememberCurrentMessage'>;
       let draft:import('@mote/shared').AssistantDraft|undefined;
-      const currentAction=actionHandoff?.propose(draftProposal,result.runId,()=>{
-        const operation=input.traceContext?.operationId,message=operation?.startsWith('query:')?conversations.messageForRun(operation.slice(6)):undefined;
+      const currentAction=await actionHandoff?.propose(draftProposal,result.runId,async()=>{
+        const operation=input.traceContext?.operationId,message=operation?.startsWith('query:')?await conversations.messageForRun(operation.slice(6)):undefined;
         if(!input.assistantCurrentInstruction||message?.status!=='running'||message.question.trim()!==input.question)throw new StoreError('A current owner message is required for this Action proposal',409);
       });
       if(!currentAction&&draftProposal?.input==='current-action')throw new StoreError('A current owner message is required for this Action proposal',409);
       const proposal=draftProposal;
       if(!currentAction&&proposal&&proposal.input!=='current-action'&&input.assistantDraft&&draftScope)try{
-        const operation=input.traceContext?.operationId,message=operation?.startsWith('query:')?conversations.messageForRun(operation.slice(6)):undefined;
+        const operation=input.traceContext?.operationId,message=operation?.startsWith('query:')?await conversations.messageForRun(operation.slice(6)):undefined;
         const current=input.assistantCurrentInstruction&&message?.status==='running'&&message.question.trim()===input.question&&
           assistantDrafts.capabilities().includes('assistant.task.start')&&!message.supersededBy?.length&&!message.amendedBy?.length&&
           !message.steering&&!message.taskSteering&&!message.supplementTask;
         if(proposal.input==='current-archive-task'){
           const upper=current?assistantDraftScope(message.scope):undefined;
-          const scope=upper&&currentArchiveTaskScope(upper,proposal.archiveScope,dependencies.modelEvidenceAuthority.selectedQuerySources);
+          const scope=upper&&await currentArchiveTaskScope(upper,proposal.archiveScope,dependencies.modelEvidenceAuthority.selectedQuerySources);
           if(scope&&current)draft=assistantDrafts.issue({goal:proposal.goal,scope,currentInstruction:{requestId:currentInstructionRequestId(message),input:proposal.input}});
           else answerResult.answer=moteText('要整理哪些资料？');
         }else draft=assistantDrafts.issue({goal:proposal.goal,scope:draftScope,...(current&&proposal.input==='current-instruction'?{currentInstruction:{requestId:currentInstructionRequestId(message)}}:{})});

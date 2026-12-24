@@ -14,10 +14,10 @@ import type {ConversationRepository} from './plugins/central-contracts.js';
 import {StoreError} from './evidence-store.js';
 import {scopeContainsHistory} from './query-scope.js';
 
-export function currentArchiveTaskScope(upper:QueryScope,requested:CurrentArchiveTaskProposal['archiveScope'],
-  allowedSources:(ids:readonly string[])=>string[]):QueryScope|undefined {
+export async function currentArchiveTaskScope(upper:QueryScope,requested:CurrentArchiveTaskProposal['archiveScope'],
+  allowedSources:(ids:readonly string[])=>Promise<string[]>|string[]):Promise<QueryScope|undefined> {
   const sourceIds=requested.sourceIds?[...new Set(requested.sourceIds)]:upper.kind==='selection'?upper.sourceIds:undefined;
-  if(sourceIds?.length&&allowedSources(sourceIds).length!==sourceIds.length)return;
+  if(sourceIds?.length&&(await allowedSources(sourceIds)).length!==sourceIds.length)return;
   const resolved=queryScopeSchema.safeParse({
     ...upper,after:requested.after??upper.after,before:requested.before??upper.before,
     ...(sourceIds?{kind:'selection',sourceIds}:{}),
