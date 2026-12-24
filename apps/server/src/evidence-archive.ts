@@ -1,4 +1,3 @@
-import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {allocateSequence} from './pg-database.js';
 import {PgParams,removeArtifacts,substringPattern} from './pg-evidence.js';
 import {visibleCaptureSql} from './file-access.js';
@@ -110,10 +109,19 @@ export class EvidenceArchive {
         }
         const stale=await tx.all<{id:string}>(`SELECT id FROM item_outputs WHERE kind='ctx_artifact' AND item_id=$1
           AND metadata_json->>'kind'='segment' AND id<>ALL($2)`,[group.group_key,[...retained]]);
-        if(stale.length)await revokeMemoryEvidence(db,await removeArtifacts(tx,stale.map(r=>r.id)),false);
+        if(stale.length)await this.evict(stale.map(r=>r.id));
         await tx.run('DELETE FROM pipeline_work_queue WHERE id=$1 AND revision=$2',[current.id,group.generation]);
     });
     return groups.length;
+  }
+  // An artifact is part of a frozen conversation even when its source
+  // survives. Expire the entire dependent closure before publishing a replacement.
+  async evict(ids:readonly string[]){
+    return this.store.db.transaction(async tx=>{
+      const removed=await removeArtifacts(tx,ids);
+      await this.store.invalidateSemanticEvidence(removed);
+      return removed;
+    });
   }
   async save(id:string,group:string,revision:string,output:ArtifactOutput,inputs:{id:string;fingerprint:string}[],processor:string,version:string,configFingerprint:string,representatives=inputs.map(i=>i.id),parents:{id:string;revision:string}[]=[],materialInputs:ArtifactMaterialInput[]=[]){
     const db=this.store.db;
@@ -162,7 +170,7 @@ export class EvidenceArchive {
     }
     const dedupMaterialDeps=[...new Map(materialHeads.map(m=>[m.head.id,{materialId:m.head.id,revision:m.revision}])).values()];
     const stored:StoredArtifactPayload={...artifact,_inputs:inputs,...(dedupMaterialDeps.length?{_materialDeps:dedupMaterialDeps}:{})};
-    if(existingRow)await revokeMemoryEvidence(db,await removeArtifacts(tx,[id]),false);
+    if(existingRow)await this.evict([id]);
     await tx.run(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,created_at,updated_at)
       VALUES($1,$2,'ctx_artifact',$3,$4,$5,$6,$7)`,[id,group,revision,output.text,stored,artifact.firstAt,artifact.lastAt]);
     await syncContextArtifactEdges(tx,id,inputs,parents,dedupMaterialDeps);
