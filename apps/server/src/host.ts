@@ -320,7 +320,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Outbound packages never write through their own code. This host owns the
   // cursor, sandbox, sensitive-source filter and hand-edit conflict ledger.
   pluginCenter.outboundHost=new OutboundExportHost({store,materials,repoRoot:repositoryRoot,dataDir:facts.dataDir,
-    sourceKind:sourceId=>{try{return sources.getSource(sourceId).kind;}catch{return undefined;}}});
+    sourceKind:async sourceId=>{try{return (await sources.getSource(sourceId)).kind;}catch(error){if(error instanceof StoreError&&error.statusCode===404)return;throw error;}}});
   const earlyCordisServices=await installEarlyCordisHostServices(backendContext,{outboundHost:pluginCenter.outboundHost});
   const cliRuntimeHost=new CliRuntimeHost(backendContext);
   pluginCenter.cliRuntimeHost=cliRuntimeHost;

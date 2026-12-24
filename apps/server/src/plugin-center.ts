@@ -44,8 +44,8 @@ export type PluginConnectorHost={
 export type PluginOutboundHost={
   activate(instanceId:string,input:{descriptor:OutboundExportDescriptor;configuration:Record<string,string|number|boolean>}):Promise<void>;
   deactivate(instanceId:string):Promise<void>;
-  status(instanceId:string,configuration?:Record<string,string|number|boolean>):OutboundExportStatus;
-  inspectTarget(target:string):{ok:true;root:string;exists:boolean}|{ok:false;reason:string};
+  status(instanceId:string,configuration?:Record<string,string|number|boolean>):Promise<OutboundExportStatus>;
+  inspectTarget(target:string):Promise<{ok:true;root:string;exists:boolean}|{ok:false;reason:string}>;
   sync(instanceId:string,configuration?:Record<string,string|number|boolean>):Promise<OutboundExportStatus>;
   close():Promise<void>;
 };
@@ -598,7 +598,7 @@ export class PluginCenter {
           // A missing folder is not a check failure and this check never
           // creates or writes it. A supplied unsafe path must block enable.
           if(typeof target==='string'&&target.trim()){
-            const inspected=this.outboundHost?.inspectTarget(target);
+            const inspected=await this.outboundHost?.inspectTarget(target);
             if(inspected&&!inspected.ok)issues.push('outbound_target_unsafe:'+inspected.reason);
           }
           capabilities.push(...outbound.map(id=>({id,state:'verified' as const,reason:'Outbound export contract verified; target and scope remain in the outbound settings surface'})));

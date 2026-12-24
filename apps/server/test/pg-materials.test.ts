@@ -254,3 +254,38 @@ test('a failed original receipt rolls back capture and automatic input and a den
     assert.deepEqual(grants,[{authorized:false}]);
   }finally{uninstall();}
 });
+
+import {OutboundExportHost} from '../src/plugins/outbound-export-host.js';
+import {readFile,writeFile,readdir} from 'node:fs/promises';
+
+test('outbound receipts preserve owner edits and a revoked source cannot publish a hydrated body',async t=>{
+  const {store,materials}=await setup(t),directory=await mkdtemp('/tmp/mote-pg-outbound-');
+  const targetFolder=directory+'/export',sourceIds='fixture-source',configuration={sourceIds,targetFolder};
+  const host=new OutboundExportHost({store,materials,repoRoot:directory+'/repo',dataDir:directory+'/profile',home:directory+'/owner'});
+  t.after(async()=>{await host.close();await rm(directory,{recursive:true,force:true});});
+  assert.equal((await host.inspectTarget(directory+'/profile/files')).ok,false);
+  await store.db.run("INSERT INTO sources(id,kind) VALUES($1,'upload')",[sourceIds]);
+  const note={...draft('Generated only'),kind:'mote.note'};
+  await materials.publish(note);
+  const status=await host.sync('generated',configuration);
+  assert.equal(status.exported,1);
+  const folder=targetFolder+'/Mote/'+sourceIds;
+  const [name]=await readdir(folder),path=folder+'/'+name;
+  assert.match(await readFile(path,'utf8'),/Generated only/);
+  await writeFile(path,'Owner edited');
+  const conflict=await host.sync('generated',configuration);
+  assert.equal(conflict.conflicts[0]?.materialId,note.id);
+  assert.equal(await readFile(path,'utf8'),'Owner edited');
+  const entered=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+  const read=materials.read.bind(materials);
+  materials.read=async(...args)=>{const page=await read(...args);entered.resolve();await resume.promise;return page;};
+  const next={...configuration,targetFolder:directory+'/next'};
+  const pending=host.sync('other',next);
+  try{
+    await Promise.race([entered.promise,pending.then(()=>{throw Error('body was never read');})]);
+    await store.db.run('UPDATE sources SET enabled=false WHERE id=$1',[sourceIds]);
+  }finally{resume.resolve();}
+  await assert.rejects(pending,/authority changed/);
+  assert.equal((await host.status('other',next)).exported,0);
+  await assert.rejects(readFile(next.targetFolder+'/Mote/'+sourceIds+'/'+name),{code:'ENOENT'});
+});
