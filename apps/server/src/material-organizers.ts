@@ -1075,10 +1075,10 @@ export class MaterialOrganizerRuntime {
     // Plugins retain the general selector path rather than inheriting this rule.
     const pendingIds=organizer===sourceItem
       ?(await db.all(`SELECT c.id FROM items original JOIN changes c ON c.id=original.id
-          WHERE original.fingerprint IS NOT NULL AND original.deleted_at IS NULL AND c.seq>$1 AND (original.payload_json#>>'{provenance,sourceId}')=$2 AND (original.payload_json#>>'{provenance,externalId}')=$3
+          WHERE original.fingerprint IS NOT NULL AND original.deleted_at IS NULL AND c.seq>$1 AND original.source_id=$2 AND original.external_id=$3
         UNION
         SELECT c.id FROM items parent JOIN evidence_links l ON l.owner_type='file' AND l.owner_id=parent.id AND l.target_type='item' AND l.role='file_evidence' JOIN changes c ON c.id=l.target_id
-          WHERE parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL AND c.seq>$4 AND (parent.payload_json#>>'{provenance,sourceId}')=$5 AND (parent.payload_json#>>'{provenance,externalId}')=$6`,[input.checkpoint,input.group.sourceId,input.group.externalId,input.checkpoint,input.group.sourceId,input.group.externalId]) as {id:string}[]).map(row=>row.id)
+          WHERE parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL AND c.seq>$4 AND parent.source_id=$5 AND parent.external_id=$6`,[input.checkpoint,input.group.sourceId,input.group.externalId,input.checkpoint,input.group.sourceId,input.group.externalId]) as {id:string}[]).map(row=>row.id)
       :[...new Set((await db.all('SELECT id FROM changes WHERE seq>$1',[input.checkpoint]) as {id:string}[]).map(row=>row.id))];
     for(const id of pendingIds){
       if((await this.selectedFor(id)).some(value=>value.organizer.id===input.organizerId&&JSON.stringify(value.group)===row.group_json))return false;

@@ -134,6 +134,7 @@ function evidence(embedding: string) {
   CREATE INDEX IF NOT EXISTS items_privacy_excluded ON items (id) WHERE privacy_excluded;
   CREATE INDEX IF NOT EXISTS items_collection ON items (privacy_collection, content_role, occurred_at DESC) WHERE NOT privacy_excluded;
   CREATE INDEX IF NOT EXISTS items_embedding_model ON items (embedding_model, occurred_at DESC) WHERE embedding IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS items_index_status ON items (index_status);
   CREATE INDEX IF NOT EXISTS items_pending ON items (created_at, id) WHERE index_status = 'pending';
 
   CREATE TABLE IF NOT EXISTS item_chunks (
@@ -326,6 +327,9 @@ function memory(embedding: string) {
     id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES memory_jobs(id) ON DELETE CASCADE,
     idx INTEGER NOT NULL, json JSONB NOT NULL, status TEXT GENERATED ALWAYS AS (json->>'status') STORED
   );
+  ALTER TABLE memory_batches ADD COLUMN IF NOT EXISTS attempts INTEGER GENERATED ALWAYS AS (coalesce((json->>'attempts')::int,0)) STORED;
+  CREATE INDEX IF NOT EXISTS memory_batches_counts ON memory_batches (job_id) INCLUDE (status,attempts);
+  CREATE INDEX IF NOT EXISTS memory_batches_with_memories ON memory_batches (job_id) WHERE jsonb_array_length(json->'memoryIds')>0;
   CREATE INDEX IF NOT EXISTS memory_batches_job ON memory_batches (job_id, idx);
   CREATE INDEX IF NOT EXISTS memory_generation_context ON memory_batches ((json->>'generationContract'));
   CREATE INDEX IF NOT EXISTS memory_continuation_parent ON memory_jobs ((json->>'continuationOf')) WHERE json->>'continuationOf' IS NOT NULL;
@@ -436,6 +440,9 @@ const execution = `
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS queue_seq BIGINT GENERATED ALWAYS AS IDENTITY;
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS resource_keys TEXT[] NOT NULL DEFAULT '{}';
   CREATE UNIQUE INDEX IF NOT EXISTS jobs_queue_seq ON jobs(queue_seq);
+  CREATE INDEX IF NOT EXISTS jobs_batch_id ON jobs ((input->>'batchId')) WHERE input->>'batchId' IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS jobs_ready_schedule ON jobs (pool,operation_id,created_at,queue_seq)
+    WHERE active AND state='waiting' AND available_at=0;
   CREATE INDEX IF NOT EXISTS jobs_claim ON jobs (pool, available_at, priority DESC, created_at, id)
     WHERE state = 'waiting' AND active;
   CREATE INDEX IF NOT EXISTS jobs_waiting_deps ON jobs (id) WHERE active AND state='waiting' AND depends_on!='[]';

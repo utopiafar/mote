@@ -503,7 +503,7 @@ export class MemoryPipeline {
       count(*) FILTER (WHERE status='superseded')::int superseded,
       count(*) FILTER (WHERE status='running')::int running,
       count(*) FILTER (WHERE status='pending')::int pending,
-      COALESCE(SUM(coalesce((json->>'attempts')::int,0)),0)::int attempts
+      COALESCE(SUM(attempts),0)::int attempts
       FROM memory_batches WHERE job_id=$1`,[id]) as {total:number;completed:number;failed:number;superseded:number;running:number;pending:number;attempts:number}|undefined;
     return row??{total:0,completed:0,failed:0,superseded:0,running:0,pending:0,attempts:0};
   }
