@@ -33,6 +33,8 @@ export function availableFileAttachmentSql(_db:PgDatabase,capture:string){
 export function visibleCaptureSql(db:PgDatabase,alias='i'){
   const id=alias+'.id';
   return `(NOT EXISTS(SELECT 1 FROM sources s WHERE s.id=${alias}.source_id AND (s.excluded OR NOT s.enabled))
+    AND (NOT EXISTS(SELECT FROM connector_sync_state registered WHERE registered.kind='source_version' AND registered.content_text=${id})
+      OR EXISTS(SELECT FROM sources live WHERE live.id=${alias}.source_id AND ${sourceRegisteredSql('live')}))
     AND (${sourceCaptureCurrentSql(id)} OR EXISTS(SELECT 1 FROM file_control_state h WHERE h.kind='file_head' AND h.item_id=${id}))
     AND (NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||${id} AND v.kind='file_version') OR ${readableFileSql(id)})
     AND ${availableFileAttachmentSql(db,id)}

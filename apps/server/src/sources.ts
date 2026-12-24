@@ -1,4 +1,5 @@
 import {PgParams,lockEvidence,removeArtifacts,writeChanges} from './pg-evidence.js';
+import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {visibleCaptureSql} from './file-access.js';
 import type {SourcePipelineRuntime} from './source-pipelines.js';
 import {createHash} from 'node:crypto';
@@ -101,7 +102,10 @@ export class SourceStore {
   deleteSource(id:string){
     return this.control(async()=>{
       const removed=await this.store.db.run('DELETE FROM sources WHERE id=$1',[id]);
-      if(removed.changes)await bumpProjectionRevision(this.store.db,'connections','ideas-base','library');
+      if(removed.changes){
+        await bumpProjectionRevision(this.store.db,'connections','ideas-base','library');
+        this.store.db.afterCommit(()=>{this.capabilityEpoch++;for(const listener of this.authorizationListeners)listener(id);});
+      }
       return removed.changes>0;
     });
   }
@@ -205,7 +209,7 @@ export class SourceStore {
               [headId,sourceId,item.externalId,id,!item.deleted,item.observedAt]);
             if(head){
               await this.store.invalidateMemoryEvidence(head.id);
-              await removeArtifacts(tx,[],[head.id]);
+              await revokeMemoryEvidence(this.store.db,await removeArtifacts(tx,[],[head.id]),false);
               await writeChanges(tx,[head.id],'supersede');
             }
           }

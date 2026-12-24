@@ -1,3 +1,4 @@
+import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {allocateSequence} from './pg-database.js';
 import {PgParams,removeArtifacts,substringPattern} from './pg-evidence.js';
 import {visibleCaptureSql} from './file-access.js';
@@ -27,8 +28,30 @@ export function observationKey(record:{id:string;deviceId:string;capturedAt:stri
 }
 export class EvidenceArchive {
   constructor(readonly store:Store){}
+  /** Missing links, stale parent revisions and withdrawn input grants all fail closed.
+   * A device observation without an explicit source remains valid in an unscoped read. */
+  private readable(sources='NULL'){
+    return `(WITH RECURSIVE lineage(id) AS (
+      SELECT a.id UNION SELECT e.target_id FROM lineage l JOIN evidence_links e ON e.owner_id=l.id
+        AND e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact'
+    ), origins AS (
+      SELECT i.id IS NOT NULL AS valid,i.source_id FROM lineage l
+        JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='item'
+        LEFT JOIN items i ON i.id=e.target_id AND i.deleted_at IS NULL AND NOT i.privacy_excluded
+          AND i.canonical_item_id IS NULL AND ${visibleCaptureSql(this.store.db)}
+      UNION ALL SELECT m.id IS NOT NULL,m.content_text FROM lineage l
+        JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='material'
+        LEFT JOIN material_state m ON m.id='mh:'||e.target_id AND m.current AND e.role='material:'||m.revision
+          AND NOT EXISTS(SELECT FROM sources s WHERE s.id=m.content_text AND (NOT s.enabled OR s.excluded))
+    ) SELECT count(*)>0 AND bool_and(valid AND (${sources}::text[] IS NULL OR coalesce(source_id,'')=ANY(${sources}::text[])))
+      AND NOT EXISTS(SELECT FROM lineage l LEFT JOIN item_outputs o ON o.id=l.id AND o.kind='ctx_artifact' AND o.current
+        WHERE o.id IS NULL OR EXISTS(SELECT FROM jsonb_array_elements(o.metadata_json->'parents') p
+          WHERE NOT EXISTS(SELECT FROM item_outputs parent WHERE parent.id=p->>'id' AND parent.revision=p->>'revision'
+            AND parent.kind='ctx_artifact' AND parent.current))) FROM origins)`;
+  }
   async revision(id:string){
-    return (await this.store.db.get<{revision:string}>("SELECT revision FROM item_outputs WHERE id=$1 AND kind='ctx_artifact'",[id]))?.revision;
+    return (await this.store.db.get<{revision:string}>(`SELECT revision FROM item_outputs a WHERE a.id=$1
+      AND a.kind='ctx_artifact' AND ${this.readable()}`,[id]))?.revision;
   }
   async fingerprint(id:string){return (await this.fingerprints([id])).get(id)??null;}
   async fingerprints(ids:readonly string[]){
@@ -87,7 +110,7 @@ export class EvidenceArchive {
         }
         const stale=await tx.all<{id:string}>(`SELECT id FROM item_outputs WHERE kind='ctx_artifact' AND item_id=$1
           AND metadata_json->>'kind'='segment' AND id<>ALL($2)`,[group.group_key,[...retained]]);
-        if(stale.length)await removeArtifacts(tx,stale.map(r=>r.id));
+        if(stale.length)await revokeMemoryEvidence(db,await removeArtifacts(tx,stale.map(r=>r.id)),false);
         await tx.run('DELETE FROM pipeline_work_queue WHERE id=$1 AND revision=$2',[current.id,group.generation]);
     });
     return groups.length;
@@ -102,8 +125,8 @@ export class EvidenceArchive {
     const records=raw.map(r=>({...r,capturedAt:r.occurred_at.toISOString()}));
     const fp=await this.fingerprints(ids);
     if(inputs.some(i=>!fp.has(i.id)||fp.get(i.id)!==i.fingerprint))throw Error('evidence_changed');
-    const upstream=await tx.all<{id:string;revision:string;metadata_json:Artifact}>(`SELECT id,revision,metadata_json FROM item_outputs
-      WHERE kind='ctx_artifact' AND id=ANY($1) ORDER BY id FOR SHARE`,[parents.map(p=>p.id)]);
+    const upstream=await tx.all<{id:string;revision:string;metadata_json:Artifact}>(`SELECT id,revision,metadata_json FROM item_outputs a
+      WHERE kind='ctx_artifact' AND id=ANY($1) AND ${this.readable()} ORDER BY id FOR SHARE OF a`,[parents.map(p=>p.id)]);
     if(parents.some(p=>p.id===id||!upstream.some(r=>p.id===r.id&&p.revision===r.revision)))throw Error('evidence_changed');
     if(materialInputs.length>32)throw new Error('material_input_limit');
     const materialHeads=[];
@@ -139,7 +162,7 @@ export class EvidenceArchive {
     }
     const dedupMaterialDeps=[...new Map(materialHeads.map(m=>[m.head.id,{materialId:m.head.id,revision:m.revision}])).values()];
     const stored:StoredArtifactPayload={...artifact,_inputs:inputs,...(dedupMaterialDeps.length?{_materialDeps:dedupMaterialDeps}:{})};
-    if(existingRow)await removeArtifacts(tx,[id]);
+    if(existingRow)await revokeMemoryEvidence(db,await removeArtifacts(tx,[id]),false);
     await tx.run(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,created_at,updated_at)
       VALUES($1,$2,'ctx_artifact',$3,$4,$5,$6,$7)`,[id,group,revision,output.text,stored,artifact.firstAt,artifact.lastAt]);
     await syncContextArtifactEdges(tx,id,inputs,parents,dedupMaterialDeps);
@@ -150,20 +173,13 @@ export class EvidenceArchive {
   }
   async get(id:string){
     const row=await this.store.db.get<{metadata_json:StoredArtifactPayload;content_text:string}>(
-      "SELECT metadata_json,content_text FROM item_outputs WHERE id=$1 AND kind='ctx_artifact'",[id]);
+      `SELECT metadata_json,content_text FROM item_outputs a WHERE id=$1 AND kind='ctx_artifact' AND ${this.readable()}`,[id]);
     return row?{...stripArtifactInternal(row.metadata_json),text:row.content_text}:undefined;
   }
   async page(args:Range&{query?:string;id?:string;maxCharacters?:number;originalTimeScope?:boolean}={}){
     const db=this.store.db,p=new PgParams(),where=["a.kind='ctx_artifact'"],budget=Math.max(1000,Math.min(args.maxCharacters??(args.id?24000:12000),24000));
-    const sources=p.bind(args.sourceIds);
-    where.push(`(WITH RECURSIVE lineage(id) AS (
-        SELECT a.id UNION SELECT e.target_id FROM lineage l JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact'
-      ), origins AS (
-        SELECT i.source_id FROM lineage l JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='item'
-        LEFT JOIN items i ON i.id=e.target_id AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND ${visibleCaptureSql(db)}
-        UNION ALL SELECT m.content_text FROM lineage l JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='material'
-        LEFT JOIN material_state m ON m.id='mh:'||e.target_id AND m.current AND e.role='material:'||m.revision
-      ) SELECT count(*)>0 AND bool_and(${sources}::text[] IS NULL OR coalesce(source_id,'')=ANY(${sources})) FROM origins)`);
+    const sources=p.bind(args.sourceId?(args.sourceIds&&!args.sourceIds.includes(args.sourceId)?[]:[args.sourceId]):args.sourceIds);
+    where.push(this.readable(sources));
     for(const key of ['deviceId','appId','source','id'] as const)if(args[key]){
       const col=key==='id'?'a.id':`a.metadata_json->>'${key}'`;
       where.push(`(${col}=${p.bind(args[key])}${args.originalTimeScope&&key!=='id'?" OR "+col+"=''":''})`);

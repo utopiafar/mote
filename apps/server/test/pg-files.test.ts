@@ -161,3 +161,24 @@ test('attachment grant and identity end when their parent is forgotten',async t=
   assert.equal(await store.db.get('SELECT id FROM files WHERE id=$1',[child.captureId]),undefined);
   assert.equal(await storedCaptureLibraryVersion(store,parent.id),undefined);
 });
+
+test('archive revalidates all parent origins when a source is paused, restored and then unregistered',async t=>{
+  const {store,sources}=await setup(t);
+  const {id}=await sources.upsert('generated',{externalId:'text',revision:'1',observedAt:'2026-09-16T00:00:00Z',
+    kind:'message',layer:'original',text:'Private fixture'});
+  const fingerprint=(await store.archive.fingerprint(id))!;
+  const output={kind:'segment',text:'Generated',metadata:{}};
+  await store.archive.save('parent','group','1',output,[{id,fingerprint}],'generated','1','fp');
+  const child=()=>store.archive.save('child','group2','1',output,[],'generated','1','fp',[],[{id:'parent',revision:'1'}]);
+  await child();
+  assert.equal((await store.archive.page({sourceIds:['generated']})).items.length,2);
+  await sources.update('generated',{enabled:false});
+  assert.equal(await store.archive.get('child'),undefined);
+  assert.deepEqual((await store.archive.page()).items,[]);
+  await assert.rejects(child(),/evidence_changed/);
+  await sources.update('generated',{enabled:true});
+  assert.equal((await store.archive.get('child'))?.text,'Generated');
+  await sources.deleteSource('generated');
+  assert.deepEqual(await store.evidence([id]),[]);
+  assert.deepEqual((await store.archive.page()).items,[]);
+});
