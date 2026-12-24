@@ -45,6 +45,7 @@ export function larkDocumentState(store:Pick<Store,'db'>,account:string,sourceId
     },
     forgotten:(externalId:string)=>read.forgotten(sourceId,externalId),
     async sweepForgotten(){
+      if(!await db.get("SELECT 1 FROM connector_sync_state WHERE kind='file_forgotten' AND item_id=$1 LIMIT 1",[sourceId]))return;
       await db.run(`WITH removed AS (SELECT revision AS id FROM connector_sync_state WHERE kind='file_forgotten' AND item_id=$1),
         tokens AS (SELECT id FROM removed UNION SELECT substr(key,7) FROM plugin_kv a
           JOIN removed r ON a.value_json=to_jsonb(r.id)

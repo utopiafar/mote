@@ -15,9 +15,14 @@ test('concurrent content installation, pinned reads, rollback and collection acr
   assert.deepEqual(await a.read(first.hash),data);
   const reader=b.bytesAsync(first.hash);
   assert.deepEqual((await reader.next()).value,data);
+  const other=a.bytesAsync(first.hash);
+  assert.deepEqual((await other.next()).value,data);
   await second.release();
+  assert.equal((await db.get('SELECT count(*) n FROM asset_pins'))!.n,0,'streams do not mutate durable writer pins');
   assert.equal(await a.sweep(),0);
   await reader.return(undefined);
+  assert.equal(await a.sweep(),0,'the second reader still holds the content');
+  await other.return(undefined);
   await assert.rejects(db.transaction(async()=>{
     await b.sweep();
     throw Error('abort');

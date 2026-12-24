@@ -112,6 +112,8 @@ function checkChannel(channel: string) {
 export class PgDatabase extends PgExecutor {
   private readonly config: PgPoolConfig;
   private readonly pool: Pool;
+  private readonly readers: Pool;
+  private readonly disconnected = new WeakSet<PoolClient>();
   private readonly context = new AsyncLocalStorage<Frame>();
   private readonly listeners = new Set<() => Promise<void>>();
   private closing?: Promise<void>;
@@ -122,6 +124,35 @@ export class PgDatabase extends PgExecutor {
     this.pool = new Pool(this.config);
     // pg removes a failed idle connection before emitting this event.
     this.pool.on('error', error => process.emitWarning(error));
+    // One lazy, serial session holds reentrant shared locks across streams.
+    // It must never serve unrelated queries or consume the last worker slot.
+    this.readers = new Pool({...this.config, max: 1, idleTimeoutMillis: 0});
+    this.readers.on('remove', client => this.disconnected.add(client));
+    this.readers.on('error', error => process.emitWarning(error));
+  }
+
+  async holdReadLock(key: string) {
+    const session = await this.readers.connect();
+    try {
+      await session.query('SELECT pg_advisory_lock_shared(hashtextextended($1,9))', [key]);
+    } catch (error) {
+      session.release(true);
+      throw error;
+    }
+    session.release();
+    return {
+      assertHeld: () => {
+        if (this.disconnected.has(session)) throw new StoreError('Read connection interrupted', 503);
+      },
+      release: async () => {
+        if (this.disconnected.has(session) || this.closing) return;
+        const client = await this.readers.connect();
+        try {
+          // A replacement backend cannot own a previous session's locks.
+          if (client === session) await client.query('SELECT pg_advisory_unlock_shared(hashtextextended($1,9))', [key]);
+        } finally { client.release(); }
+      },
+    };
   }
 
   async query<T = Row>(sql: string, params?: readonly unknown[]): Promise<Result<T>> {
@@ -312,7 +343,7 @@ export class PgDatabase extends PgExecutor {
   }
 
   close(): Promise<void> {
-    return this.closing ??= Promise.all([this.pool.end(), ...Array.from(this.listeners, stop => stop())]).then(() => {});
+    return this.closing ??= Promise.all([this.pool.end(), this.readers.end(), ...Array.from(this.listeners, stop => stop())]).then(() => {});
   }
 }
 

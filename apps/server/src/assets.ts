@@ -223,18 +223,23 @@ export class AssetStore {
  private *parts(asset:Asset){const checksums=this.parsePartChecksums(asset);for(let index=0;index<asset.parts;index++){const bytes=this.part(asset,index,checksums);if(bytes.length!==Math.min(FILE_PART_BYTES,asset.bytes-index*FILE_PART_BYTES))throw new StoreError('Asset part size mismatch',500);yield bytes;}}
  bytes(hash:string,start=0,end?:number){return this.bytesAsync(hash,start,end);}
  async *bytesAsync(hash:string,start=0,end?:number):AsyncGenerator<Buffer>{
-  const asset=await this.get(hash);end??=asset.bytes-1;
-  if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end>=asset.bytes||start>end){if(asset.bytes===0&&start===0)return;throw new StoreError('Invalid asset range',416);}
-  const release=await this.hold(hash);
+  const pin=await this.store.db.holdReadLock('asset:'+hash);
   try{
+   const asset=await this.get(hash);end??=asset.bytes-1;
+   if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end>=asset.bytes||start>end){if(asset.bytes===0&&start===0)return;throw new StoreError('Invalid asset range',416);}
    if(asset.format==='blob'){
     const raw=await readContentFileAsync(join(this.store.directory,'blobs',hash));
+    pin.assertHeld();
     yield raw.subarray(start,end+1);
     return;
    }
    const checksums=this.parsePartChecksums(asset);
-   for(let part=Math.floor(start/FILE_PART_BYTES);part<=Math.floor(end/FILE_PART_BYTES);part++){const bytes=await this.partAsync(asset,part,checksums);yield bytes.subarray(Math.max(0,start-part*FILE_PART_BYTES),Math.min(bytes.length,end-part*FILE_PART_BYTES+1));}
-  }finally{await release();}
+   for(let part=Math.floor(start/FILE_PART_BYTES);part<=Math.floor(end/FILE_PART_BYTES);part++){
+    const bytes=await this.partAsync(asset,part,checksums);
+    pin.assertHeld();
+    yield bytes.subarray(Math.max(0,start-part*FILE_PART_BYTES),Math.min(bytes.length,end-part*FILE_PART_BYTES+1));
+   }
+  }finally{await pin.release();}
  }
  async read(hash:string){
   const asset=await this.get(hash);
@@ -267,6 +272,7 @@ export class AssetStore {
    let removed=0;
    for(const {hash} of candidates){
     await lockEvidence(tx,[hash]);
+    if(!await tx.get('SELECT 1 WHERE pg_try_advisory_xact_lock(hashtextextended($1,9))',['asset:'+hash]))continue;
     if(!await tx.get('SELECT 1 FROM assets WHERE hash=$1 FOR UPDATE',[hash]))continue;
     const result=await tx.run(`DELETE FROM assets WHERE hash=$1
       AND NOT EXISTS(SELECT FROM items WHERE asset_hash=$1)
