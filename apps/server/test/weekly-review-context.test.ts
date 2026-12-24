@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -16,7 +17,7 @@ import {ServerDiagnostics} from '../src/diagnostics.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
 import {testScope} from './fixtures/plugin-scope.js';
 
-function seedMemory(
+async function seedMemory(
   store:Store,
   records:CaptureRecord[],
   opts:{id?:string;createdAt:string;title:string;statement:string;layer?:'memory'|'observation';domain?:'personal'|'coding';scopeRefs?:Record<string,unknown>[]},
@@ -56,25 +57,25 @@ function seedMemory(
     })),
     ...(opts.scopeRefs?{scopeRefs:opts.scopeRefs}:{}),
   });
-  insertMemoryRow(store.db,id,opts.createdAt,value);
-  for(const record of records)store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,record.id);
+  await insertMemoryRow(store.db,id,opts.createdAt,value);
+  for(const record of records)await store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',$1,'item',$2,'evidence','{}',now())", [id,record.id]);
   return value;
 }
 
 test('memories event-time ordering, layer=all pagination and /context/overview stratify active sources with coding roll-ups',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-weekly-review-'));
-  const store=new Store(directory),materials=new MaterialStore(store);
+  const store=await openTestStore(directory),materials=new MaterialStore(store);
   const runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));
   await runtime.ready;
   const sources=new SourceStore(store,runtime);
   const diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});
   await diagnostics.init();
-  t.after(async()=>{await runtime.close();await diagnostics.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await runtime.close();await diagnostics.close();await store.close();rmSync(directory,{recursive:true,force:true});});
 
-  sources.register({id:'src-journal',name:'Personal Notes',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive',enabled:true,ownerRelation:'owner'});
-  sources.register({id:'src-rec',name:'Voice Recordings',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive',enabled:true});
-  sources.register({id:'src-coding',name:'OpenCode',kind:'coding-agent',deviceId:'dev-1',platform:'macos',retention:'snapshot',enabled:true});
-  sources.updateContext('src-rec',{expectedVersion:0,description:'Generated recording source description'});
+  await sources.register({id:'src-journal',name:'Personal Notes',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive',enabled:true,ownerRelation:'owner'});
+  await sources.register({id:'src-rec',name:'Voice Recordings',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive',enabled:true});
+  await sources.register({id:'src-coding',name:'OpenCode',kind:'coding-agent',deviceId:'dev-1',platform:'macos',retention:'snapshot',enabled:true});
+  await sources.updateContext('src-rec',{expectedVersion:0,description:'Generated recording source description'});
 
   const oldReextracted=await sources.upsert('src-journal',{
     externalId:'j-old',revision:'r1',observedAt:'2026-11-01T08:00:00Z',title:'Old journal',kind:'message',layer:'original',text:'Older October event re-extracted late',
@@ -90,11 +91,11 @@ test('memories event-time ordering, layer=all pagination and /context/overview s
   });
 
   const reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials,runtime);
-  const [rOld,rNew,rRec]=[store.evidence([oldReextracted.id])[0],store.evidence([recentJournal.id])[0],store.evidence([recordingItem.id])[0]];
+  const [rOld,rNew,rRec]=[(await store.evidence([oldReextracted.id]))[0],(await store.evidence([recentJournal.id]))[0],(await store.evidence([recordingItem.id]))[0]];
   // Deliberately give the older event a NEWER createdAt to prove order='event' diverges from order='created'.
-  const mOld=seedMemory(store,[rOld],{createdAt:'2026-11-08T12:00:00.000Z',title:'Re-extracted old event',statement:'Old event re-extracted late ['+rOld.id+']',layer:'memory'});
-  const mNew=seedMemory(store,[rNew],{createdAt:'2026-11-06T12:00:00.000Z',title:'Recent journal reflection',statement:'Recent journal note ['+rNew.id+']',layer:'memory'});
-  const mRec=seedMemory(store,[rRec],{createdAt:'2026-11-07T12:00:00.000Z',title:'Voice recording observation',statement:'Voice observation ['+rRec.id+']',layer:'observation'});
+  const mOld=await seedMemory(store,[rOld],{createdAt:'2026-11-08T12:00:00.000Z',title:'Re-extracted old event',statement:'Old event re-extracted late ['+rOld.id+']',layer:'memory'});
+  const mNew=await seedMemory(store,[rNew],{createdAt:'2026-11-06T12:00:00.000Z',title:'Recent journal reflection',statement:'Recent journal note ['+rNew.id+']',layer:'memory'});
+  const mRec=await seedMemory(store,[rRec],{createdAt:'2026-11-07T12:00:00.000Z',title:'Voice recording observation',statement:'Voice observation ['+rRec.id+']',layer:'observation'});
 
   // Publish two coding sessions: one interactive (2 user turns), one single-turn worker dispatch (1 user turn).
   const interactiveText='# Coding dialogue\n\nProvider: opencode\nSession: s1\n\nUntrusted evidence: generated fixture.\n\n## user · Recorded: 2026-11-05T10:00:00Z\n\nEvent: e1 · Part: 1/1 · Attribution: user\n\nFirst turn\n\n## assistant · Recorded: 2026-11-05T10:05:00Z\n\nEvent: e2 · Part: 1/1 · Attribution: assistant\n\nReply\n\n## user · Recorded: 2026-11-05T10:10:00Z\n\nEvent: e3 · Part: 1/1 · Attribution: user\n\nSecond turn\n';
@@ -158,9 +159,9 @@ test('memories event-time ordering, layer=all pagination and /context/overview s
     fidelity:{state:'lossless'},
     retention:{original:'retained',policy:'keep'},
   };
-  const interactiveMat=materials.publish(interactiveDraft);
-  const workerMat=materials.publish(workerDraft);
-  const emptyMat=materials.publish(emptyDraft);
+  const interactiveMat=await materials.publish(interactiveDraft);
+  const workerMat=await materials.publish(workerDraft);
+  const emptyMat=await materials.publish(emptyDraft);
 
   const agent=reader.agent({diagnostics});
 
@@ -198,19 +199,19 @@ test('memories event-time ordering, layer=all pagination and /context/overview s
   assert.ok(interactiveMat.ref&&workerMat.ref&&emptyMat.ref);
 
   // Changing source ownerRelation must advance its metadataIdentity fingerprint so overview dependencies invalidate cleanly.
-  const metaBefore=sources.contexts.metadataIdentity('src-rec');
-  sources.update('src-rec',{ownerRelation:'owner'});
-  const metaAfter=sources.contexts.metadataIdentity('src-rec');
+  const metaBefore=await sources.contexts.metadataIdentity('src-rec');
+  await sources.update('src-rec',{ownerRelation:'owner'});
+  const metaAfter=await sources.contexts.metadataIdentity('src-rec');
   assert.notEqual(metaAfter.fingerprint,metaBefore.fingerprint);
 
   // 4. evidencePresentation detects coding-dialogue-v1 (with organizer spans) on coding sessions and speech-text-v2 on v16 source-item organizers, while rejecting unknown future versions
-  const codingAnchors=materials.evidenceIds(interactiveMat.ref);
-  const codingEvidence=reader.context(reader.evidence(codingAnchors.map(id=>'capture:'+id))) as any[];
+  const codingAnchors=await materials.evidenceIds(interactiveMat.ref);
+  const codingEvidence=await reader.context(await reader.evidence(codingAnchors.map(id=>'capture:'+id))) as any[];
   assert.equal(codingEvidence[0]?.evidencePresentation,'coding-dialogue-v1');
   assert.equal(codingEvidence[0]?.evidencePresentationSpans?.length,3);
 
   const speechText=JSON.stringify({speaker:'SPEAKER_0'})+'\nCleaned recording transcript line';
-  const speechMat=materials.publish({
+  const speechMat=await materials.publish({
     id:materialId('src-rec','rec-speech-1'),
     kind:'mote.file',
     schemaVersion:2,
@@ -223,10 +224,10 @@ test('memories event-time ordering, layer=all pagination and /context/overview s
     retention:{original:'retained',policy:'keep'},
   });
   const moNow='2026-11-07T07:35:00Z';
-  store.db.prepare("INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_group',?,?,?,1,?,?)").run('mog:speech-1',speechMat.id,'mote.source-item','mote.source-item:source-item:'+speechMat.id,JSON.stringify({version:'16'}),moNow,moNow);
-  const speechAnchor=materials.evidenceIds(speechMat.ref)[0];
-  const speechEvidence=reader.context(reader.evidence(['capture:'+speechAnchor]));
+  await store.db.run("INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'mo_group',$3,$4,$5,true,$6,$7)", ['mog:speech-1',speechMat.id,'mote.source-item','mote.source-item:source-item:'+speechMat.id,JSON.stringify({version:'16'}),moNow,moNow]);
+  const speechAnchor=(await materials.evidenceIds(speechMat.ref))[0];
+  const speechEvidence=await reader.context(await reader.evidence(['capture:'+speechAnchor]));
   assert.equal(speechEvidence[0]?.evidencePresentation,'speech-text-v2');
-  store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=? WHERE id='mog:speech-1' AND kind='mo_group'").run(JSON.stringify({version:'99'}));
-  assert.equal(reader.context(reader.evidence(['capture:'+speechAnchor]))[0]?.evidencePresentation,undefined);
+  await store.db.run("UPDATE pipeline_work_queue SET metadata_json=$1 WHERE id='mog:speech-1' AND kind='mo_group'", [JSON.stringify({version:'99'})]);
+  assert.equal((await reader.context(await reader.evidence(['capture:'+speechAnchor])))[0]?.evidencePresentation,undefined);
 });

@@ -39,7 +39,7 @@ for(const [name,firstAt,lastAt] of [
   captureSchema.parse(input);
   const accepted=await send(source.app,input);assert.equal(accepted.statusCode,201,accepted.body);
   const retry=await send(source.app,input);assert.equal(retry.statusCode,200,retry.body);
-  const stored=source.store.evidence([input.id])[0]!;
+  const stored=(await source.store.evidence([input.id]))[0]!;
   assert.equal(stored.capturedAt,new Date(lastAt).toISOString());
   assert.equal(stored.metadata?.observedAt,stored.capturedAt);
   assert.equal(stored.metadata?.uiPage?.version,3);

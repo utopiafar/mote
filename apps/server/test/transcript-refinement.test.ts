@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -12,8 +13,8 @@ import {applyVerifiedRefinementEdits,computeDualAsrDisagreement,decideRefinement
 
 async function tempStore(t:test.TestContext){
   const dir=await mkdtemp(join(tmpdir(),'mote-refine-'));
-  const store=new EvidenceStore(dir);
-  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
+  const store=await openTestStore(dir);
+  t.after(async()=>{await store.close();await rm(dir,{recursive:true,force:true});});
   return store;
 }
 
@@ -27,17 +28,17 @@ const sampleTranscript=(texts:string[],durationMs=35_000):Transcript=>({
 test('decideRefinementGate handles silence, offline no-model, short clean skip, hotword trigger and dual-ASR negation divergence',async t=>{
   const store=await tempStore(t);
   const hotwords=new HotwordService(store);
-  hotwords.upsert({term:'林墨',category:'person',tier:'T1',source:'owner-manual',aliases:['林末']});
+  await hotwords.upsert({term:'林墨',category:'person',tier:'T1',source:'owner-manual',aliases:['林末']});
 
   // 1. Digital silence skips
-  const silenceTelemetry=measureRefinementTelemetry({
+  const silenceTelemetry=await measureRefinementTelemetry({
     transcript:{durationMs:5000,segments:[],coverage:'full'},title:'call.mp3',
     audioQuality:{classification:'digital_silence',peakDb:-75,rmsDb:-80,appliedGainDb:0,speechRatio:0},
   });
   assert.equal(decideRefinementGate({mode:'auto',telemetry:silenceTelemetry,hasModel:true,hasAuxiliary:false}).action,'skip');
 
   // 2. No LLM configured degrades silently offline
-  const normalTelemetry=measureRefinementTelemetry({
+  const normalTelemetry=await measureRefinementTelemetry({
     transcript:sampleTranscript(['今天下午林末确认接口文档。']),title:'call.mp3',hotwords,
   });
   const offline=decideRefinementGate({mode:'auto',telemetry:normalTelemetry,hasModel:false,hasAuxiliary:false});
@@ -51,7 +52,7 @@ test('decideRefinementGate handles silence, offline no-model, short clean skip, 
   assert.equal(hotwordHit.mode,'single_hyp');
 
   // 4. Short clean recording fast-skips without spending LLM tokens
-  const shortClean=measureRefinementTelemetry({
+  const shortClean=await measureRefinementTelemetry({
     transcript:sampleTranscript(['好的知道了，一会儿见。'],8000),title:'short.mp3',hotwords,
   });
   const shortGate=decideRefinementGate({mode:'auto',telemetry:shortClean,hasModel:true,hasAuxiliary:false});
@@ -61,7 +62,7 @@ test('decideRefinementGate handles silence, offline no-model, short clean skip, 
   // 5. Dual-ASR negation divergence triggers dual_asr_fusion
   const dualDiv=computeDualAsrDisagreement('明天早上十点不要过来开会。','明天早上十点要过来开会。');
   assert.equal(dualDiv.negationDivergence,true);
-  const dualTelemetry=measureRefinementTelemetry({
+  const dualTelemetry=await measureRefinementTelemetry({
     transcript:sampleTranscript(['明天早上十点不要过来开会。'],15_000),title:'call.mp3',
     auxiliary:{engine:'GLM-ASR-Nano-2512-8bit',text:'明天早上十点要过来开会。'},
   });
@@ -96,14 +97,14 @@ test('Optional Auxiliary Dual-ASR plugin defaults OFF, accepts local/LAN HTTP(S)
   });
 
   // Default OFF
-  assert.equal(aux.port.state().enabled,false);
+  assert.equal((await aux.port.state()).enabled,false);
   // Rejects non-HTTP(S) schemes and embedded URL credentials
-  assert.throws(()=>aux.port.configure({endpoint:'file:///tmp/asr'}),/HTTP\(S\)/);
-  assert.throws(()=>aux.port.configure({endpoint:'http://user:pass@192.168.1.20:9012/transcribe'}),/credential-free/);
+  await assert.rejects(async ()=>await aux.port.configure({endpoint:'file:///tmp/asr'}),/HTTP\(S\)/);
+  await assert.rejects(async ()=>await aux.port.configure({endpoint:'http://user:pass@192.168.1.20:9012/transcribe'}),/credential-free/);
 
   // Accepts LAN / Tailscale / loopback HTTP(S) worker endpoints
-  aux.port.configure({enabled:true,endpoint:'http://192.168.1.20:9012/transcribe'});
-  assert.equal(aux.port.state().enabled,true);
+  await aux.port.configure({enabled:true,endpoint:'http://192.168.1.20:9012/transcribe'});
+  assert.equal((await aux.port.state()).enabled,true);
 
   const service=new TranscriptRefinementService(store,hotwords,aux.port);
   let promptSeen='';
