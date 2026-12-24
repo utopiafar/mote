@@ -82,6 +82,8 @@ function notifyStepRevoked(vaultId:string,stepId:string){
 /** Unified single-table durable job queue for Mote Central (Option B).
  * Replaces ExecutionEngine + ProcessingRuntime shadow tables + DelegationRuntime queues
  * with one PostgreSQL `jobs` table, per-pool concurrency, backoff retry, cancellation, and recovery. */
+type AdmissionResult = {error:unknown} | {started:Map<string,Promise<void>>};
+
 export class JobQueue {
  private modelAuthority?:{captureStep(step:ExecutionStep):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>MaybePromise<T>):MaybePromise<T>;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
  bindModelAuthority(authority:NonNullable<JobQueue['modelAuthority']>){if(this.modelAuthority)throw Error('Model authority is already installed');this.modelAuthority=authority;}
@@ -139,7 +141,7 @@ export class JobQueue {
   if(this.quiescing){const assert=this.continuation.getStore();if(!assert)throw new StoreError('Execution engine is quiescing',503);await assert();}
  }
 
- private pumping?:Promise<{error?:unknown}>;
+ private pumping?:Promise<AdmissionResult>;
  private pumpAgain=false;
  private scheduled:(()=>void)|undefined;
  private failureReceiptWriteFailures=0;
@@ -497,18 +499,26 @@ export class JobQueue {
  async drain(ids:string[]){
   if(!ids.length)return;
   for(;;){
-   // A pump already in progress may have selected its candidates before
-   // the child was enqueued. Wait for admission only to avoid joining the
-   // parent handler while it is draining its own children.
-   const existing=this.pumping;
+   // Existing pumps may have selected candidates before a child was
+   // enqueued. Join only these IDs so a parent can drain its own children.
+   const tasks=new Set<Promise<void>>(),existing=this.pumping;
+   for(const id of ids){
+    const active=this.active.get(id);
+    if(active)tasks.add(active.task);
+   }
    if(!existing)void this.tick().catch(()=>{});
    const admission=existing??this.pumping;
    if(admission){
     const outcome=await admission;
-    if(outcome.error)throw outcome.error;
+    if('error' in outcome)throw outcome.error;
+    // Fast steps can finish during the PostgreSQL scan of another pool.
+    // They still require another pass to fill the newly available slots.
+    for(const id of ids){
+     const task=outcome.started.get(id);
+     if(task)tasks.add(task);
+    }
    }
-   const tasks=ids.flatMap(id=>{const task=this.active.get(id)?.task;return task?[task]:[];});
-   if(!tasks.length){
+   if(!tasks.size){
     if(existing)continue;
     return;
    }
@@ -565,9 +575,9 @@ export class JobQueue {
   if(this.store.db.inTransaction){this.store.db.afterCommit(()=>this.scheduleTick());return;}
   if(this.startup){this.startup.tickRequested=true;return;}
   if(this.pumping){this.pumpAgain=true;return;}
-  let finishAdmission!:(result:{error?:unknown})=>void;
+  let finishAdmission!:(result:AdmissionResult)=>void;
   this.pumping=new Promise(resolve=>{finishAdmission=resolve;});
-  const started:Promise<void>[]=[];
+  const started=new Map<string,Promise<void>>();
   let turnStarted=performance.now();
   try{
    const db=this.store.db;
@@ -647,7 +657,7 @@ export class JobQueue {
      const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);this.wakeWaiterSet(this.poolWaiters,pool);if(completed)this.scheduleTick();});
      entry.task=task;
      void task.catch(()=>{});
-     this.active.set(row.id,entry);started.push(task);
+     this.active.set(row.id,entry);started.set(row.id,task);
      this.scheduleTick();
     }
    }
@@ -655,11 +665,11 @@ export class JobQueue {
    finishAdmission({error});
    throw error;
   }finally{
-   finishAdmission({});
+   finishAdmission({started});
    this.pumping=undefined;
    if(this.pumpAgain){this.pumpAgain=false;this.scheduleTick();}
   }
-  await Promise.all(started);
+  await Promise.all(started.values());
  }
 
  private async execute(row:Row,handler:ExecutionHandler,entry:ActiveExecution){
@@ -697,7 +707,18 @@ export class JobQueue {
     await this.project(row.id);
    };
    if(!await handler.validate(step))return reject('superseded','input_changed');
-   const admission=await handler.admit?.(step);
+   let admission:ExecutionFailure|undefined;
+   if(handler.admit){
+    try{
+     // Admission may read and write prerequisites. Roll back a failed hook
+     // before recording the blocked decision without claiming an attempt.
+     admission=await db.transaction(async()=>handler.admit!(step));
+    }catch(error){
+     if(error instanceof StoreError&&error.statusCode===507)return reject('blocked','storage_full');
+     if(error instanceof Error&&!('code' in error))return reject('blocked','admission_failed');
+     throw error;
+    }
+   }
    const claimedAt=this.now(),priorRecoveryDeadline=current.recovery_deadline??0;
    if(policy.maxRecoveryWindowMs!==null&&priorRecoveryDeadline>0&&priorRecoveryDeadline<=claimedAt){
     await this.fail(row.id,'recovery_window_exhausted');return;
