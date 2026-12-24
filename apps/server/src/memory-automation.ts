@@ -77,13 +77,15 @@ export class MemoryAutomation {
    * freeze establishes ownership; the first accepted release clears only that
    * same holder. Replays never change the revision or current holder, and a
    * release cannot clear a different operation's freeze. */
-  private fence(kind:'freeze'|'release',operationId:string){
+  private fence(kind:'freeze'|'release',operationId:string,recover=false){
     if(!operationId)throw new StoreError('Memory switch operation identity is required',400);
     return this.write(async()=>{
       const state=await this.state();
       const result=await this.store.db.run(`INSERT INTO memory_control_state(id,item_id,kind,revision,created_at,updated_at)
         VALUES($1,$2,'mem_auto_fence',$3,$4,$4) ON CONFLICT(id) DO NOTHING`,['maf:'+operationId+':'+kind,operationId,kind,new Date(this.now())]);
-      if(!result.changes)return;
+      // Recovery can encounter a durable release receipt with the same
+      // barrier still active. Complete that transition under the state lock.
+      if(!result.changes&&!(recover&&kind==='release'&&state.barrier===operationId))return;
       if(kind==='freeze'){
         if(state.barrier&&state.barrier!==operationId)throw new StoreError('Another Memory switch owns admission',409);
         if(state.barrier===operationId)return;
@@ -101,7 +103,7 @@ export class MemoryAutomation {
     return this.write(async()=>{
       const state=await this.state();
       if(!state.barrier)return false;
-      await this.release(state.barrier);
+      await this.fence('release',state.barrier,true);
       return true;
     });
   }
