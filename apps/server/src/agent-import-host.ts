@@ -64,7 +64,7 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
     if(closed)throw new StoreError('Import host is closed',503);
     input.signal?.throwIfAborted();
     const lease=dependencies.modelAuthorization.capture(connection);
-    lease();
+    await lease();
     const operationId=input.operationId??'import:'+randomUUID();
     const meter=dependencies.admittedUsage(settings.provider,settings.model,'document-import',{agentId:'document-import',moduleId:'imports',skillId:'document-import',operationId});
     let runtime:ImportCapability|undefined;
@@ -75,7 +75,7 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
     effectiveSignal?.addEventListener('abort',abort,{once:true});
     try{
       runtime=createCapability({...settings,...(dependencies.agentContext?{ctx:dependencies.agentContext}:{}),codex:dependencies.codex,...(cliResolved?{cliRuntime:cliResolved.binding}:{}),runModel:dependencies.runModelFor(settings,connection),
-        authorizeModelRequest:()=>{lease();dependencies.authorizeModelRequest();}});
+        authorizeModelRequest:async()=>{await lease();await dependencies.authorizeModelRequest();await lease();}});
       active.add(runtime);
       const {signal:_signal,operationId:_operationId,...preparedRequest}=prepared;
       const request:ImportAgentInput={...preparedRequest,modelSessionId:operationId,
@@ -86,7 +86,7 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
         ()=>cliResolved?cliResolved.gate.run(runImport,effectiveSignal,operationId,'background'):runImport()));
       // A late preview from a cancelled or revoked preparation cannot become
       // the next Host-validated candidate.
-      effectiveSignal?.throwIfAborted();lease();meter.completed();
+      effectiveSignal?.throwIfAborted();await lease();meter.completed();
       return result;
     }catch(error){meter.failed(error);throw error;}
     finally{

@@ -1,3 +1,4 @@
+import {asyncSome,asyncFilter} from './async-collections.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
@@ -5,8 +6,7 @@ import {moteConversationSourceId,ProviderFailure} from '@mote/shared';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import type {ExecutionStep} from './execution-engine.js';
-import {installSchemaPlan} from './schema-installation.js';
-import {backgroundModelAuthorizationSchemaInstallation} from './background-model-authorization-schema.js';
+import {lockEvidence} from './pg-evidence.js';
 
 /** Host identities only. None of these values grants access to an original;
  * every consumer must also enforce its existing source and privacy authority. */
@@ -20,9 +20,10 @@ export type AutomaticModelPurpose=`memory:${string}`|'memory'|'working'|'insight
 type AutomaticWork={id:string;kind:'automatic';purpose:AutomaticModelPurpose;roots:string[];sourceIds:Set<string>};
 type ManualWork={id:string;kind:'manual'|'probe';roots:string[];connections:ModelConnection[]};
 type Work=AutomaticWork|ManualWork;
-type Authority={work:Work;controller:AbortController;disclosures:(readonly ModelDisclosure[]|(()=>readonly ModelDisclosure[]))[]};
+type StepIdentity=Pick<ExecutionStep,'id'|'operationId'|'kind'|'input'>;
+type Authority={work:Work;controller:AbortController;disclosures:(readonly ModelDisclosure[]|(()=>readonly ModelDisclosure[]|Promise<readonly ModelDisclosure[]>))[]};
 type Receipt={sourceId:string;eligible:boolean};
-export type ReceiveListener=(identity:string,disclosure:ModelDisclosure,eligible:boolean)=>void;
+export type ReceiveListener=(identity:string,disclosure:ModelDisclosure,eligible:boolean)=>void|Promise<void>;
 
 const MAX_IN_MEMORY=8192;
 const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -60,9 +61,9 @@ export class BackgroundModelAuthorization {
   private readonly claims=new Map<string,string>();
   private readonly receiveListeners=new Map<string,ReceiveListener>();
   private closed=false;
-  private stopBatches?:()=>void;
+  private stopBatches?:()=>void|Promise<void>;
 
-  bindBatchStop(stop:()=>void){
+  bindBatchStop(stop:()=>void|Promise<void>){
     if(this.stopBatches)throw Error('Batch stop is already installed');
     this.stopBatches=stop;
     return ()=>{if(this.stopBatches===stop)this.stopBatches=undefined;};
@@ -72,18 +73,29 @@ export class BackgroundModelAuthorization {
     return ()=>{if(this.receiveListeners.get(key)===listener)this.receiveListeners.delete(key);};
   }
   constructor(private readonly store:Store,private readonly available:()=>ModelConnection[]){
-    installSchemaPlan(store.db,[backgroundModelAuthorizationSchemaInstallation]);
   }
-  private hasTable(name:string){
-    return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+  private async state(lock=false):Promise<State>{
+    if(this.closed)throw pending();
+    const initial:State={revision:0,state:'on',excludedSourceIds:[]};
+    if(lock)await this.store.db.run("INSERT INTO runtime_state(key,value) VALUES ('background-model-authorization',$1) ON CONFLICT DO NOTHING",[JSON.stringify(initial)]);
+    const row=await this.store.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='background-model-authorization'"+(lock?' FOR UPDATE':''));
+    if(this.closed||lock&&!row)throw pending();
+    return row?JSON.parse(row.value):initial;
   }
-  private state():State{if(this.closed)throw pending();return JSON.parse(String(this.store.db.prepare("SELECT value FROM runtime_state WHERE key='background-model-authorization'").get()!.value));}
-  view():ModelAuthorityView{const {lastOperation:_,lastCommand:__,manualMemoryJobIds:___,automaticStepIds:____,...view}=this.state();return view;}
-  private transaction<T>(write:()=>T):T{const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=write();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
-  command(raw:unknown){
+  async view():Promise<ModelAuthorityView>{
+    const {revision,state,excludedSourceIds}=await this.state();
+    return {revision,state,excludedSourceIds};
+  }
+  private put<V>(cache:Map<string,V>,key:string,value:V){
+    this.store.db.stage(cache,key,value,()=>putBounded(cache,key,value));
+  }
+  private remove<V>(cache:Map<string,V>,key:string){
+    this.store.db.stage(cache,key,undefined,()=>{cache.delete(key);});
+  }
+  async command(raw:unknown){
     const input=command.parse(raw),encoded=JSON.stringify(input);
-    this.transaction(()=>{
-      const state=this.state();
+    await this.store.db.transaction(async tx=>{
+      const state=await this.state(true);
       if(state.lastOperation===input.operationId){if(state.lastCommand!==encoded)throw new StoreError('Authorization operation was already used for a different request',409);return state;}
       if(state.revision!==input.revision)throw new StoreError('Model authorization changed; reload before continuing',409);
       if(input.action==='on')state.state='on';
@@ -91,55 +103,57 @@ export class BackgroundModelAuthorization {
       else state.excludedSourceIds=[...input.excludedSourceIds!];
       state.revision++;state.lastOperation=input.operationId;state.lastCommand=encoded;
       const json=JSON.stringify(state);
-      this.store.db.prepare("UPDATE runtime_state SET value=? WHERE key='background-model-authorization'").run(json);
-      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
-      if(input.action==='stop')this.stopBatches?.();
+      await this.store.db.run("UPDATE runtime_state SET value=$1,updated_at=now() WHERE key='background-model-authorization'",[json]);
+      await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
+      if(input.action==='stop')await this.stopBatches?.();
+      tx.afterCommit(async()=>{
+        if(input.action==='stop')for(const authority of this.active)if(authority.work.kind==='automatic')authority.controller.abort(pending());
+        if(input.action==='exclude')await this.revalidateActive();
+      });
       return state;
     });
-    if(input.action==='stop')for(const authority of this.active)if(authority.work.kind==='automatic')authority.controller.abort(pending());
-    if(input.action==='exclude')this.revalidateActive();
-    return this.view();
+    return await this.view();
   }
   /** Original intake notification inside the receive transaction. Notifies
    * in-process listeners (e.g. AssistantChangeFeed) without persisting a
    * formal receipt ledger table. */
-  receive(identity:string,disclosure:ModelDisclosure,eligible=true){
-    if(!this.store.db.isTransaction)throw Error('Model receipt requires the original receive transaction');
+  async receive(identity:string,disclosure:ModelDisclosure,eligible=true){
+    if(!this.store.db.inTransaction)throw Error('Model receipt requires the original receive transaction');
     if(!identity||identity.length>2048)throw Error('Invalid original receipt identity');
-    if(!this.receipts.has(identity))putBounded(this.receipts,identity,{sourceId:disclosure.sourceId,eligible});
-    for(const listener of this.receiveListeners.values())listener(identity,disclosure,eligible);
+    if(!this.store.db.cached(this.receipts,identity))this.put(this.receipts,identity,{sourceId:disclosure.sourceId,eligible});
+    for(const listener of this.receiveListeners.values())await listener(identity,disclosure,eligible);
   }
   /** Validates a due routine occurrence against `assistant_routines` and the
    * owner switch without writing a formal receipt table. */
-  receiveRoutineOccurrence(ruleId:string,revision:number,scheduledAt:string){
-    if(!this.store.db.isTransaction)throw Error('Routine receipt requires the occurrence transaction');
-    const row=this.store.db.prepare(`SELECT 1 FROM assistant_routines r JOIN assistant_routine_occurrences o
+  async receiveRoutineOccurrence(ruleId:string,revision:number,scheduledAt:string){
+    if(!this.store.db.inTransaction)throw Error('Routine receipt requires the occurrence transaction');
+    const row=await this.store.db.get(`SELECT 1 FROM assistant_routines r JOIN assistant_routine_occurrences o
       ON o.rule_id=r.id AND o.revision=r.revision AND o.scheduled_at=r.next_due
-      WHERE r.id=? AND r.revision=? AND r.enabled=1 AND r.next_due=? AND o.task_id IS NULL`).get(ruleId,revision,scheduledAt);
-    if(!row||!Number.isFinite(Date.parse(scheduledAt))||Date.parse(scheduledAt)>Date.now()||this.state().state!=='on')throw pending();
+      WHERE r.id=$1 AND r.revision=$2 AND r.enabled AND r.next_due=$3 AND o.task_id IS NULL`,[ruleId,revision,scheduledAt]);
+    if(!row||!Number.isFinite(Date.parse(scheduledAt))||Date.parse(scheduledAt)>Date.now()||(await this.state()).state!=='on')throw pending();
     const identity=routineModelIdentity(ruleId,revision,scheduledAt);
-    this.receive(identity,{sourceId:'mote.routines'});
+    await this.receive(identity,{sourceId:'mote.routines'});
     return identity;
   }
   /** Lightweight in-memory lineage hint for derived projections within the
-   * current process. Never persisted to SQLite. */
+   * current process. Published only on commit. */
   derive(identity:string,originals:readonly string[]){
     if(this.closed)throw pending();
-    if(!this.store.db.isTransaction)throw Error('Model lineage requires the publication transaction');
+    if(!this.store.db.inTransaction)throw Error('Model lineage requires the publication transaction');
     const roots=[...new Set(originals.flatMap(original=>this.roots(original)))].sort();
     if(!roots.length)return;
-    const prior=this.lineage.get(identity);
+    const prior=this.store.db.cached(this.lineage,identity);
     if(prior){if(!same(prior,roots))throw new StoreError('Published model authorization lineage changed',409);return;}
-    putBounded(this.lineage,identity,roots);
+    this.put(this.lineage,identity,roots);
   }
   roots(identity:string):string[]{
     if(this.closed)throw pending();
-    const derived=this.lineage.get(identity);
+    const derived=this.store.db.cached(this.lineage,identity);
     if(derived?.length)return [...derived];
     return identity?[identity]:[];
   }
-  private sourceIdForRoot(root:string):string|undefined{
-    const receipt=this.receipts.get(root);
+  private async sourceIdForRoot(root:string):Promise<string|undefined>{
+    const receipt=this.store.db.cached(this.receipts,root);
     if(receipt)return receipt.sourceId;
     if(root.startsWith('source:')){
       try{const parsed=JSON.parse(root.slice(7));if(Array.isArray(parsed)&&typeof parsed[0]==='string')return parsed[0];}catch{}
@@ -148,94 +162,92 @@ export class BackgroundModelAuthorization {
     if(root.startsWith('conversation-turn:'))return moteConversationSourceId;
     if(root.startsWith('routine:'))return 'mote.routines';
     const captureId=root.startsWith('capture:')?root.slice(8):UUID_RE.test(root)?root:undefined;
-    if(captureId&&this.hasTable('items')){
-      const row=this.store.db.prepare("SELECT coalesce(source_id,'device:'||device_id) AS source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(captureId);
+    if(captureId){
+      const row=await this.store.db.get("SELECT coalesce(source_id,'device:'||device_id) AS source_id FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL",[captureId]);
       if(row?.source_id)return String(row.source_id);
     }
     return undefined;
   }
-  private resolveSourceIds(roots:readonly string[]):Set<string>{
+  private async resolveSourceIds(roots:readonly string[]):Promise<Set<string>>{
     const sources=new Set<string>();
     for(const root of roots){
-      const sourceId=this.sourceIdForRoot(root);
+      const sourceId=await this.sourceIdForRoot(root);
       if(sourceId)sources.add(sourceId);
     }
     return sources;
   }
-  private eligible(identity:string,state=this.state()):boolean{
-    const receipt=this.receipts.get(identity);
+  private async eligible(identity:string,state:State):Promise<boolean>{
+    const receipt=this.store.db.cached(this.receipts,identity);
     if(receipt&&!receipt.eligible)return false;
     if(identity.startsWith('routine:')){
-      if(!this.hasTable('assistant_routine_occurrences'))return false;
-      return Boolean(this.store.db.prepare(`SELECT 1 FROM assistant_routine_occurrences o
-        JOIN assistant_routines r ON r.id=o.rule_id AND r.revision=o.revision AND r.enabled=1 WHERE o.receipt=?`).get(identity));
+
+      return Boolean(await this.store.db.get(`SELECT 1 FROM assistant_routine_occurrences o
+        JOIN assistant_routines r ON r.id=o.rule_id AND r.revision=o.revision AND r.enabled WHERE o.receipt=$1`,[identity]));
     }
-    const sourceId=this.sourceIdForRoot(identity);
+    const sourceId=await this.sourceIdForRoot(identity);
     if(sourceId&&state.excludedSourceIds.includes(sourceId))return false;
     return true;
   }
-  deniedOriginal(identity:string):boolean{
-    const state=this.state(),roots=this.roots(identity);
-    return state.state!=='on'||!roots.length||roots.some(root=>!this.eligible(root,state));
+  async deniedOriginal(identity:string):Promise<boolean>{
+    const state=await this.state(),roots=this.roots(identity);
+    return state.state!=='on'||!roots.length||await asyncSome(roots,async root=>!await this.eligible(root,state));
   }
-  private claimAlive(workId:string):boolean{
-    if(workId.startsWith('batch:')&&this.hasTable('jobs')){
-      return Boolean(this.store.db.prepare("SELECT 1 FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND json_extract(input,'$.batchId')=? LIMIT 1").get(workId.slice('batch:'.length)));
+  private async claimAlive(workId:string):Promise<boolean>{
+    if(workId.startsWith('batch:')){
+      return Boolean(await this.store.db.get("SELECT 1 FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND (input->>'batchId')=$1 LIMIT 1",[workId.slice('batch:'.length)]));
     }
-    if(workId.startsWith('automatic-memory:')&&this.hasTable('memory_jobs')){
-      return Boolean(this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(workId.slice('automatic-memory:'.length)));
+    if(workId.startsWith('automatic-memory:')){
+      return Boolean(await this.store.db.get('SELECT 1 FROM memory_jobs WHERE id=$1',[workId.slice('automatic-memory:'.length)]));
     }
     return true;
   }
-  private hasActiveClaim(purpose:AutomaticModelPurpose,root:string):boolean{
-    const key=purpose+'\0'+root,workId=this.claims.get(key);
+  private async hasActiveClaim(purpose:AutomaticModelPurpose,root:string):Promise<boolean>{
+    const key=purpose+'\0'+root,workId=this.store.db.cached(this.claims,key);
     if(!workId)return false;
-    if(this.claimAlive(workId))return true;
-    this.claims.delete(key);
-    this.works.delete(workId);
+    if(await this.claimAlive(workId))return true;
+    this.remove(this.claims,key);
+    this.remove(this.works,workId);
     return false;
   }
-  freshTriggers(identities:readonly string[],purpose:AutomaticModelPurpose):string[]{
-    const state=this.state();if(state.state!=='on')return [];
-    return [...new Set(identities.flatMap(identity=>this.roots(identity)))].filter(root=>this.eligible(root,state)&&!this.hasActiveClaim(purpose,root)).sort();
+  async freshTriggers(identities:readonly string[],purpose:AutomaticModelPurpose):Promise<string[]>{
+    const state=await this.state();if(state.state!=='on')return [];
+    return (await asyncFilter([...new Set(identities.flatMap(identity=>this.roots(identity)))],async root=>await this.eligible(root,state)&&!await this.hasActiveClaim(purpose,root))).sort();
   }
   automaticTriggers(id:string,purpose:AutomaticModelPurpose):readonly string[]|undefined{
-    const work=this.works.get(id);if(!work)return;
+    const work=this.store.db.cached(this.works,id);if(!work)return;
     if(work.kind!=='automatic'||work.purpose!==purpose)throw new StoreError('Model operation has a different purpose',409);
     return [...work.roots];
   }
-  private batchSourceIds(batchId:string):Set<string>{
+  private async batchSourceIds(batchId:string):Promise<Set<string>>{
     const sources=new Set<string>();
-    if(!batchId||!this.hasTable('evidence_links')||!this.hasTable('items'))return sources;
-    const rows=this.store.db.prepare(`SELECT DISTINCT coalesce(json_extract(c.payload_json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id
-      FROM evidence_links t JOIN items c ON c.id=t.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE t.owner_type='task' AND t.target_type IN ('item','capture') AND t.role='evidence' AND t.owner_id=?`).all(batchId);
+    if(!batchId)return sources;
+    const rows=await this.store.db.all(`SELECT DISTINCT coalesce(c.source_id,'device:'||c.device_id) AS source_id
+      FROM evidence_links t JOIN items c ON c.id=t.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE t.owner_type='task' AND t.target_type IN ('item','capture') AND t.role='evidence' AND t.owner_id=$1`,[batchId]);
     for(const row of rows)if(row.source_id)sources.add(String(row.source_id));
     return sources;
   }
-  private persistedStepWork(step:ExecutionStep):Work|undefined{
+  private async persistedStepWork(step:StepIdentity):Promise<Work|undefined>{
     const input=step.input as Record<string,unknown>;
     if(isBatchStepKind(step.kind)){
-      const rootRow=this.hasTable('jobs')
-        ?this.store.db.prepare("SELECT json_extract(input,'$.batchId') AS batch_id FROM jobs WHERE operation_id=? AND kind IN ('batch.item','batch.reduce') ORDER BY created_at,rowid LIMIT 1").get(step.operationId)
-        :undefined;
+      const rootRow=await this.store.db.get("SELECT (input->>'batchId') AS batch_id FROM jobs WHERE operation_id=$1 AND kind IN ('batch.item','batch.reduce') ORDER BY created_at,queue_seq LIMIT 1",[step.operationId]);
       const batchId=String(rootRow?.batch_id??input.batchId??'');
       const workId='batch:'+batchId;
-      if(input.automatic===true)return {id:workId,kind:'automatic',purpose:'assistant',roots:[],sourceIds:this.batchSourceIds(batchId)};
+      if(input.automatic===true)return {id:workId,kind:'automatic',purpose:'assistant',roots:[],sourceIds:await this.batchSourceIds(batchId)};
       if(input.automatic===false)return {id:workId,kind:'manual',roots:[],connections:this.available()};
       return undefined;
     }
-    if(isMemoryStepKind(step.kind)&&step.operationId.startsWith('memory:')&&this.hasTable('memory_jobs')){
+    if(isMemoryStepKind(step.kind)&&step.operationId.startsWith('memory:')){
       const jobId=step.operationId.slice('memory:'.length);
-      const row=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(jobId);
+      const row=await this.store.db.get('SELECT json::text FROM memory_jobs WHERE id=$1',[jobId]);
       if(!row)return undefined;
-      if(this.state().manualMemoryJobIds?.includes(jobId))return {id:'owner-memory:'+jobId,kind:'manual',roots:[step.operationId],connections:this.available()};
+      if((await this.state()).manualMemoryJobIds?.includes(jobId))return {id:'owner-memory:'+jobId,kind:'manual',roots:[step.operationId],connections:this.available()};
       try{
         const job=JSON.parse(String(row.json)) as {automatic?:boolean;automaticGrant?:{sourceId:string};automaticGrants?:{sourceId:string}[];evidenceIds?:string[];originKey?:string;importJobId?:string};
         const grants=[...(job.automaticGrants??[]),...(job.automaticGrant?[job.automaticGrant]:[])];
         if(grants.length||job.automatic===true||job.importJobId?.startsWith('lifecycle:')){
           const sourceIds=new Set<string>(grants.map(grant=>grant.sourceId));
           if(job.originKey?.startsWith('mote-chat:'))sourceIds.add(moteConversationSourceId);
-          for(const sourceId of this.resolveSourceIds(job.evidenceIds??[]))sourceIds.add(sourceId);
+          for(const sourceId of await this.resolveSourceIds(job.evidenceIds??[]))sourceIds.add(sourceId);
           return {id:'automatic-memory:'+jobId,kind:'automatic',purpose:'memory',roots:[],sourceIds};
         }
         return {id:'owner-memory:'+jobId,kind:'manual',roots:[step.operationId],connections:this.available()};
@@ -247,76 +259,83 @@ export class BackgroundModelAuthorization {
     if((step.kind==='imports.prepare'||step.kind==='imports.commit')&&step.operationId.startsWith('import:')){
       return {id:'owner-step:'+step.operationId,kind:'manual',roots:[step.operationId],connections:this.available()};
     }
-    if(this.state().automaticStepIds?.includes(step.id)){
+    if((await this.state()).automaticStepIds?.includes(step.id)){
       return {id:'automatic-step:'+step.id,kind:'automatic',purpose:'working',roots:[],sourceIds:new Set()};
     }
     return undefined;
   }
-  private hasPersistedOwnerIntent(id:string,identity?:string):boolean{
-    if(!this.hasTable('file_control_state'))return false;
+  private async hasPersistedOwnerIntent(id:string,identity?:string):Promise<boolean>{
+
     if(identity!==undefined){
       const captureId=identity.startsWith('capture:')?identity.slice(8):identity;
-      return Boolean(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='media_model_intent' AND content_text=? AND item_id=?").get(id,captureId));
+      return Boolean(await this.store.db.get("SELECT 1 FROM file_control_state WHERE kind='media_model_intent' AND content_text=$1 AND item_id=$2",[id,captureId]));
     }
-    return Boolean(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='media_model_intent' AND content_text=?").get(id));
+    return Boolean(await this.store.db.get("SELECT 1 FROM file_control_state WHERE kind='media_model_intent' AND content_text=$1",[id]));
   }
-  workState(id:string):'missing'|'current'|'revoked'{
+  async workState(id:string):Promise<'missing'|'current'|'revoked'>{
     if(this.closed)return 'revoked';
-    const work=this.works.get(id);
-    if(work){try{this.assert(work);return 'current';}catch{return 'revoked';}}
-    if(id.startsWith('owner-')||id.startsWith('onboarding:')||id.startsWith('model-probe:')||id.startsWith('generated-manual:')||this.hasPersistedOwnerIntent(id))return 'current';
-    if(id.startsWith('batch:')&&this.hasTable('jobs')){
+    const work=this.store.db.cached(this.works,id);
+    if(work){try{await this.assert(work);return 'current';}catch{return 'revoked';}}
+    if(id.startsWith('owner-')||id.startsWith('onboarding:')||id.startsWith('model-probe:')||id.startsWith('generated-manual:')||await this.hasPersistedOwnerIntent(id))return 'current';
+    if(id.startsWith('batch:')){
       const batchId=id.slice('batch:'.length);
-      const row=this.store.db.prepare("SELECT json_extract(input,'$.automatic') AS automatic,state FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND json_extract(input,'$.batchId')=? LIMIT 1").get(batchId);
+      const row=await this.store.db.get("SELECT (input->'automatic') AS automatic,state FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND (input->>'batchId')=$1 LIMIT 1",[batchId]);
       if(!row)return 'missing';
       if(Number(row.automatic)===1){
         if(row.state==='cancelled')return 'revoked';
-        const excluded=new Set(this.state().excludedSourceIds);
-        if([...this.batchSourceIds(batchId)].some(sourceId=>excluded.has(sourceId)))return 'revoked';
+        const excluded=new Set((await this.state()).excludedSourceIds);
+        if([...await this.batchSourceIds(batchId)].some(sourceId=>excluded.has(sourceId)))return 'revoked';
       }
       return 'current';
     }
     return 'missing';
   }
-  private save(work:Work){putBounded(this.works,work.id,work);return work;}
-  private saved(id:string):Work|undefined{
+  private save(work:Work){this.put(this.works,work.id,work);return work;}
+  private async saved(id:string):Promise<Work|undefined>{
     if(this.closed)throw pending();
-    const existing=this.works.get(id);
+    const existing=this.store.db.cached(this.works,id);
     if(existing)return existing;
-    if(id.startsWith('owner-')||id.startsWith('onboarding:')||id.startsWith('model-probe:')||id.startsWith('generated-manual:')||this.hasPersistedOwnerIntent(id)){
+    if(id.startsWith('owner-')||id.startsWith('onboarding:')||id.startsWith('model-probe:')||id.startsWith('generated-manual:')||await this.hasPersistedOwnerIntent(id)){
       return this.save({id,kind:'manual',roots:[],connections:this.available()});
     }
     return undefined;
   }
-  private assert(work:Work){
+  private async assert(work:Work){
     if(this.closed)throw pending();
     if(work.kind==='automatic'){
-      const state=this.state();
+      const state=await this.state();
       const excluded=new Set(state.excludedSourceIds);
       if([...work.sourceIds].some(sourceId=>excluded.has(sourceId)))throw pending();
-      if(work.roots.some(root=>!this.eligible(root,state)))throw pending();
+      if(await asyncSome(work.roots,async root=>!await this.eligible(root,state)))throw pending();
     }
   }
-  private admit(work:Work){
-    if(work.kind==='automatic'&&this.state().state!=='on')throw pending();
-    this.assert(work);
+  private async admit(work:Work){
+    if(work.kind==='automatic'&&(await this.state()).state!=='on')throw pending();
+    await this.assert(work);
   }
-  automatic(id:string,identities:readonly string[],purpose:AutomaticModelPurpose='memory'){
+  async automatic(id:string,identities:readonly string[],purpose:AutomaticModelPurpose='memory'){
+    return await this.store.db.transaction(async tx=>{
+      const roots=identities.flatMap(identity=>this.roots(identity));
+      await lockEvidence(tx,['model-work:'+id,...roots.map(root=>'model-root:'+purpose+':'+root)]);
+      return await this.claim(id,identities,purpose);
+    });
+  }
+  private async claim(id:string,identities:readonly string[],purpose:AutomaticModelPurpose){
     const roots=[...new Set(identities.flatMap(identity=>this.roots(identity)))].sort();
     if(!identities.length||identities.some(identity=>!this.roots(identity).length))throw pending();
-    let prior=this.works.get(id);
-    if(prior&&!this.claimAlive(id)){this.works.delete(id);prior=undefined;}
+    let prior=this.store.db.cached(this.works,id);
+    if(prior&&!await this.claimAlive(id)){this.remove(this.works,id);prior=undefined;}
     if(prior){
       if(prior.kind!=='automatic'||prior.purpose!==purpose||!same(prior.roots,roots))throw new StoreError('Model work authorization scope changed',409);
-      this.admit(prior);return id;
+      await this.admit(prior);return id;
     }
-    const state=this.state();if(state.state!=='on')throw pending();
-    if(roots.some(root=>!this.eligible(root,state)))throw pending();
-    if(roots.some(root=>this.hasActiveClaim(purpose,root)))throw pending();
-    const work:AutomaticWork={id,kind:'automatic',purpose,roots,sourceIds:this.resolveSourceIds(roots)};
-    this.assert(work);
+    const state=await this.state();if(state.state!=='on')throw pending();
+    if(await asyncSome(roots,async root=>!await this.eligible(root,state)))throw pending();
+    if(await asyncSome(roots,async root=>await this.hasActiveClaim(purpose,root)))throw pending();
+    const work:AutomaticWork={id,kind:'automatic',purpose,roots,sourceIds:await this.resolveSourceIds(roots)};
+    await this.assert(work);
     this.save(work);
-    for(const root of roots)putBounded(this.claims,purpose+'\0'+root,id);
+    for(const root of roots)this.put(this.claims,purpose+'\0'+root,id);
     return id;
   }
   isAutomaticWorkActive(id:string):boolean{
@@ -328,136 +347,108 @@ export class BackgroundModelAuthorization {
    * work is never released, and eligibility/exclusion rules still apply. */
   releaseAutomaticClaim(id:string):boolean{
     if(this.isAutomaticWorkActive(id))return false;
-    const work=this.works.get(id);
+    const work=this.store.db.cached(this.works,id);
     if(work&&work.kind!=='automatic')return false;
-    if(work)this.works.delete(id);
-    for(const [key,owner] of this.claims)if(owner===id)this.claims.delete(key);
+    if(work)this.remove(this.works,id);
+    for(const [key,owner] of this.claims)if(owner===id)this.remove(this.claims,key);
     return true;
   }
-  automaticCommand<T>(id:string,identities:readonly string[],purpose:AutomaticModelPurpose,task:()=>T):T{
-    return this.transaction(()=>{
-      const existed=this.works.has(id);
-      this.automatic(id,identities,purpose);
-      const work=this.works.get(id) as AutomaticWork;this.assert(work);
-      const authority:Authority={work,controller:new AbortController(),disclosures:[]};this.active.add(authority);
-      const boundSteps:string[]=[];
-      const prevStepBound=this.onStepBound;
-      this.onStepBound=stepId=>{boundSteps.push(stepId);prevStepBound?.(stepId);};
-      try{
-        return this.context.run(authority,()=>{
-          const result=task();
-          if(result&&typeof (result as {then?:unknown}).then==='function')throw Error('Automatic command must be synchronous');
-          this.assert(work);return result;
-        });
-      }catch(error){
-        for(const stepId of boundSteps)this.stepWorks.delete(stepId);
-        if(!existed){
-          this.works.delete(id);
-          for(const root of work.roots)if(this.claims.get(purpose+'\0'+root)===id)this.claims.delete(purpose+'\0'+root);
-        }
-        throw error;
-      }finally{
-        this.onStepBound=prevStepBound;
-        this.active.delete(authority);
-      }
-    });
+  async automaticCommand<T>(id:string,identities:readonly string[],purpose:AutomaticModelPurpose,task:()=>T|Promise<T>):Promise<T>{
+    return await this.store.db.transaction(async()=>{
+      await this.automatic(id,identities,purpose);
+      return await this.authorizedCommand(id,task);
+    },{maxRetries:0});
   }
   manual(id:string,kind:'manual'|'probe',identities:readonly string[]=[],connections=this.available()){
-    const roots=[...new Set(identities)].sort(),prior=this.works.get(id);
+    const roots=[...new Set(identities)].sort(),prior=this.store.db.cached(this.works,id);
     if(prior){if(prior.kind!==kind||!same(prior.roots,roots))throw new StoreError('Manual model scope changed',409);return id;}
     this.save({id,kind,roots,connections:structuredClone(connections)});return id;
   }
-  manualCommand<T>(id:string,identities:readonly string[],connections:ModelConnection[],task:()=>T):T{
-    return this.transaction(()=>{
-      const existed=this.works.has(id);
+  async manualCommand<T>(id:string,identities:readonly string[],connections:ModelConnection[],task:()=>T|Promise<T>):Promise<T>{
+    return await this.store.db.transaction(async()=>{
       this.manual(id,'manual',identities,connections);
-      const work=this.works.get(id)!;this.assert(work);
-      const authority:Authority={work,controller:new AbortController(),disclosures:[]};this.active.add(authority);
-      const boundSteps:string[]=[];
-      const prevStepBound=this.onStepBound;
-      this.onStepBound=stepId=>{boundSteps.push(stepId);prevStepBound?.(stepId);};
-      try{
-        return this.context.run(authority,()=>{
-          const result=task();
-          if(result&&typeof (result as {then?:unknown}).then==='function')throw Error('Owner command must be synchronous');
-          this.assert(work);return result;
-        });
-      }catch(error){
-        for(const stepId of boundSteps)this.stepWorks.delete(stepId);
-        if(!existed)this.works.delete(id);
-        throw error;
-      }finally{
-        this.onStepBound=prevStepBound;
-        this.active.delete(authority);
-      }
-    });
+      return await this.authorizedCommand(id,task);
+    },{maxRetries:0});
   }
-  private onStepBound?:(stepId:string)=>void;
+  private async authorizedCommand<T>(id:string,task:()=>T|Promise<T>):Promise<T>{
+    const work=this.store.db.cached(this.works,id);
+    if(!work)throw pending();
+    const authority:Authority={work,controller:new AbortController(),disclosures:[]};
+    this.active.add(authority);
+    try{
+      return await this.context.run(authority,async()=>{
+        await this.assert(work);
+        const result=await task();
+        authority.controller.signal.throwIfAborted();
+        await this.assert(work);
+        return result;
+      });
+    }finally{this.active.delete(authority);}
+  }
   async run<T>(id:string,task:(signal:AbortSignal)=>Promise<T>,signal?:AbortSignal):Promise<T>{
-    return this.runAuthorized(id,task,signal,false);
+    return await this.runAuthorized(id,task,signal,false);
   }
   private async runAuthorized<T>(id:string,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal|undefined,admitted:boolean,fallbackWork?:Work):Promise<T>{
-    const work=this.saved(id)??fallbackWork;if(!work)throw pending();
-    if(work.kind==='automatic'&&this.state().state!=='on'&&!admitted&&this.context.getStore()?.work.id!==id)throw pending();
-    this.assert(work);
+    const work=await this.saved(id)??fallbackWork;if(!work)throw pending();
+    if(work.kind==='automatic'&&(await this.state()).state!=='on'&&!admitted&&this.context.getStore()?.work.id!==id)throw pending();
+    await this.assert(work);
     const stepId=this.stepContext.getStore();if(stepId)this.bindStep(stepId,id);
     const authority:Authority={work,controller:new AbortController(),disclosures:[]};this.active.add(authority);
     const combined=AbortSignal.any([authority.controller.signal,...(signal?[signal]:[])]);
-    try{return await this.context.run(authority,async()=>{combined.throwIfAborted();const value=await task(combined);combined.throwIfAborted();this.assert(work);return value;});}
+    try{return await this.context.run(authority,async()=>{combined.throwIfAborted();const value=await task(combined);combined.throwIfAborted();await this.assert(work);return value;});}
     finally{this.active.delete(authority);}
   }
-  private assertConnection(authority:Authority,connection?:ModelConnection){
+  private async assertConnection(authority:Authority,connection?:ModelConnection){
     if(authority.controller.signal.aborted)throw pending();
-    this.assert(authority.work);
+    await this.assert(authority.work);
+    if(authority.controller.signal.aborted)throw pending();
     if(authority.work.kind!=='automatic'&&connection&&authority.work.connections.length&&!authority.work.connections.some(c=>same(c,connection)))throw pending();
   }
-  assertCurrent(connection?:ModelConnection){const authority=this.context.getStore();if(!authority)throw pending();this.assertConnection(authority,connection);}
+  async assertCurrent(connection?:ModelConnection){const authority=this.context.getStore();if(!authority)throw pending();await this.assertConnection(authority,connection);}
   get currentId(){return this.context.getStore()?.work.id;}
   get currentKind(){return this.context.getStore()?.work.kind;}
   ownerIntent(identity:string):string|undefined{const work=this.context.getStore()?.work;return work?.kind==='manual'&&work.roots.includes(identity)?work.id:undefined;}
-  assertOwnerIntent(id:string,identity:string){
-    const work=this.works.get(id);
+  async assertOwnerIntent(id:string,identity:string){
+    const work=this.store.db.cached(this.works,id);
     if(work){
       if(work.kind!=='manual')throw pending();
       if(!work.roots.includes(identity)){
-        if(!this.closed&&this.hasPersistedOwnerIntent(id,identity))work.roots.push(identity);
+        if(!this.closed&&await this.hasPersistedOwnerIntent(id,identity))this.save({...work,roots:[...work.roots,identity]});
         else throw pending();
       }
-      this.assert(work);return;
+      await this.assert(work);return;
     }
-    if(!this.closed&&this.hasPersistedOwnerIntent(id,identity)){
+    if(!this.closed&&await this.hasPersistedOwnerIntent(id,identity)){
       this.save({id,kind:'manual',roots:[identity],connections:this.available()});
       return;
     }
     throw pending();
   }
-  capture(connection?:ModelConnection){const authority=this.context.getStore();if(!authority)throw pending();return ()=>this.assertConnection(authority,connection);}
+  capture(connection?:ModelConnection){const authority=this.context.getStore();if(!authority)throw pending();return async ()=>await this.assertConnection(authority,connection);}
   private bindStep(stepId:string,id:string){
-    const prior=this.stepWorks.get(stepId);
+    const prior=this.store.db.cached(this.stepWorks,stepId);
     if(prior&&prior!==id)throw new StoreError('Execution step already has a different model authority',409);
-    if(!prior){putBounded(this.stepWorks,stepId,id);this.onStepBound?.(stepId);}
+    if(!prior){this.put(this.stepWorks,stepId,id);}
   }
-  stepAuthority(stepId:string){
-    const existing=this.stepWorks.get(stepId);
-    if(existing&&this.works.has(existing))return existing;
-    if(!this.hasTable('jobs'))return undefined;
-    const row=this.store.db.prepare('SELECT id,operation_id,kind,input FROM jobs WHERE id=?').get(stepId);
+  async stepAuthority(stepId:string){
+    const existing=this.store.db.cached(this.stepWorks,stepId);
+    if(existing&&this.store.db.cached(this.works,existing))return existing;
+
+    const row=await this.store.db.get<{id:string;operation_id:string;kind:string;input:Record<string,unknown>}>('SELECT id,operation_id,kind,input FROM jobs WHERE id=$1',[stepId]);
     if(!row)return undefined;
-    let input:Record<string,unknown>={};
-    try{input=JSON.parse(String(row.input));}catch{}
-    return this.resolveStepWork({id:String(row.id),operationId:String(row.operation_id),kind:String(row.kind),input} as ExecutionStep)?.work.id;
+    return (await this.resolveStepWork({id:row.id,operationId:row.operation_id,kind:row.kind,input:row.input}))?.work.id;
   }
-  inheritStep(parentId:string,childId:string){
-    if(!this.store.db.isTransaction)throw Error('Dependent authority requires the publication transaction');
-    const id=this.stepAuthority(parentId),work=id?this.works.get(id):undefined;
+  async inheritStep(parentId:string,childId:string){
+    if(!this.store.db.inTransaction)throw Error('Dependent authority requires the publication transaction');
+    const id=await this.stepAuthority(parentId),work=id?this.store.db.cached(this.works,id):undefined;
     if(!id||!work)throw pending();
-    this.assert(work);this.bindStep(childId,id);
+    await this.assert(work);this.bindStep(childId,id);
   }
-  bindCurrentStep(step:ExecutionStep){return this.transaction(()=>this.captureStep(step));}
-  private markMemoryOwnerRetry(operationId:string){
-    if(!operationId.startsWith('memory:')||!this.hasTable('memory_jobs'))return;
+  async bindCurrentStep(step:ExecutionStep){return await this.store.db.transaction(async ()=>await this.captureStep(step));}
+  private async markMemoryOwnerRetry(operationId:string){
+    if(!operationId.startsWith('memory:'))return;
     const jobId=operationId.slice('memory:'.length);
-    const row=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(jobId);
+    const row=await this.store.db.get('SELECT json::text FROM memory_jobs WHERE id=$1',[jobId]);
     if(!row)return;
     let isAuto=false;
     try{
@@ -465,76 +456,77 @@ export class BackgroundModelAuthorization {
       isAuto=Boolean(job.automatic===true||job.automaticGrant||job.automaticGrants?.length||job.importJobId?.startsWith('lifecycle:'));
     }catch{return;}
     if(!isAuto)return;
-    const state=this.state(),list=state.manualMemoryJobIds??[];
+    const state=await this.state(true),list=state.manualMemoryJobIds??[];
     if(list.includes(jobId))return;
     state.manualMemoryJobIds=[...list.slice(-255),jobId];
-    this.store.db.prepare("UPDATE runtime_state SET value=? WHERE key='background-model-authorization'").run(JSON.stringify(state));
+    await this.store.db.run("UPDATE runtime_state SET value=$1,updated_at=now() WHERE key='background-model-authorization'",[JSON.stringify(state)]);
   }
-  renewOwnerRetryAuthority(step:ExecutionStep){
+  async renewOwnerRetryAuthority(step:ExecutionStep){
     const current=this.context.getStore()?.work;
     const memory=step.operationId.startsWith('memory:')&&(step.kind==='memory.batch'||step.kind==='memory.phase'||step.kind.startsWith('memory.phase.'));
     const importPhase=typeof step.input.jobId==='string'&&step.operationId==='import:'+step.input.jobId&&
       (step.input.phase==='prepare'||step.input.phase==='commit')&&step.kind==='imports.'+step.input.phase;
     const retryable=memory?['failed','blocked','waiting'].includes(step.state):
       importPhase&&['failed','blocked','waiting','cancelled','superseded'].includes(step.state);
-    if(!this.store.db.isTransaction||current?.kind!=='manual'||!same(current.roots,[step.operationId])||!retryable)throw new StoreError('Owner retry authority is unavailable',409);
-    const priorId=this.stepWorks.get(step.id),prior=priorId?this.works.get(priorId):undefined;
-    if(prior?.kind==='manual'&&prior.id===current.id){if(memory)this.markMemoryOwnerRetry(step.operationId);return;}
+    if(!this.store.db.inTransaction||current?.kind!=='manual'||!same(current.roots,[step.operationId])||!retryable)throw new StoreError('Owner retry authority is unavailable',409);
+    const priorId=this.store.db.cached(this.stepWorks,step.id),prior=priorId?this.store.db.cached(this.works,priorId):undefined;
+    if(prior?.kind==='manual'&&prior.id===current.id){if(memory)await this.markMemoryOwnerRetry(step.operationId);return;}
     if(prior?.kind==='manual'&&!same(prior.roots,current.roots)&&!(memory&&prior.roots.length===0))return;
-    putBounded(this.stepWorks,step.id,current.id);
-    if(memory)this.markMemoryOwnerRetry(step.operationId);
+    this.put(this.stepWorks,step.id,current.id);
+    if(memory)await this.markMemoryOwnerRetry(step.operationId);
   }
-  captureStep(step:ExecutionStep){
+  async captureStep(step:ExecutionStep){
     const id=this.currentId;
     if(!id)return;
     this.bindStep(step.id,id);
-    if(!this.store.db.isTransaction)return;
-    const work=this.works.get(id);
+    if(!this.store.db.inTransaction)return;
+    const work=this.store.db.cached(this.works,id);
     if(work?.kind==='automatic'&&!isBatchStepKind(step.kind)&&!isMemoryStepKind(step.kind)&&!step.operationId.startsWith('query:')&&!step.operationId.startsWith('import:')){
-      const state=this.state(),list=state.automaticStepIds??[];
+      const state=await this.state(true),list=state.automaticStepIds??[];
       if(!list.includes(step.id)){
         state.automaticStepIds=[...list.slice(-511),step.id];
-        this.store.db.prepare("UPDATE runtime_state SET value=? WHERE key='background-model-authorization'").run(JSON.stringify(state));
+        await this.store.db.run("UPDATE runtime_state SET value=$1,updated_at=now() WHERE key='background-model-authorization'",[JSON.stringify(state)]);
       }
     }
   }
-  private resolveStepWork(step:ExecutionStep):{work:Work;inMemory:boolean}|undefined{
-    const id=this.stepWorks.get(step.id);
-    if(id){const work=this.works.get(id);if(work)return {work,inMemory:true};}
-    const persisted=this.persistedStepWork(step);
+  private async resolveStepWork(step:StepIdentity):Promise<{work:Work;inMemory:boolean}|undefined>{
+    const id=this.store.db.cached(this.stepWorks,step.id);
+    if(id){const work=this.store.db.cached(this.works,id);if(work)return {work,inMemory:true};}
+    const persisted=await this.persistedStepWork(step);
     if(!persisted)return undefined;
-    const saved=this.works.get(persisted.id)??this.save(persisted);
-    putBounded(this.stepWorks,step.id,saved.id);
+    const saved=this.store.db.cached(this.works,persisted.id)??this.save(persisted);
+    this.put(this.stepWorks,step.id,saved.id);
     return {work:saved,inMemory:false};
   }
-  assertStep(step:ExecutionStep){
-    const resolved=this.resolveStepWork(step);
-    if(resolved)this.assert(resolved.work);
+  async assertStep(step:ExecutionStep){
+    const resolved=await this.resolveStepWork(step);
+    if(resolved)await this.assert(resolved.work);
   }
-  commitStep<T>(step:ExecutionStep,task:()=>T):T{
-    this.assertStep(step);
-    const resolved=this.resolveStepWork(step);
+  async commitStep<T>(step:ExecutionStep,task:()=>T|Promise<T>):Promise<T>{
+    await this.assertStep(step);
+    const resolved=await this.resolveStepWork(step);
     if(!resolved)return this.context.run(undefined,task);
     const authority:Authority={work:resolved.work,controller:new AbortController(),disclosures:[]};
-    return this.context.run(authority,()=>{this.assert(resolved.work);const result=task();this.assert(resolved.work);return result;});
+    return this.context.run(authority,async()=>{await this.assert(resolved.work);const result=await task();await this.assert(resolved.work);return result;});
   }
   async runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>{
-    this.assertStep(step);
-    const resolved=this.resolveStepWork(step);
-    return this.stepContext.run(step.id,()=>resolved
-      ?this.runAuthorized(resolved.work.id,task,signal,step.kind==='batch.item'||step.kind==='batch.reduce',resolved.work)
-      :this.context.run(undefined,()=>task(signal)));
+    await this.assertStep(step);
+    const resolved=await this.resolveStepWork(step);
+    return this.stepContext.run(step.id,async ()=>resolved
+      ?await this.runAuthorized(resolved.work.id,task,signal,step.kind==='batch.item'||step.kind==='batch.reduce',resolved.work)
+      :this.context.run(undefined,async ()=>await task(signal)));
   }
   /** Automatic disclosure forbids currently excluded sources without doing
    * source lookups when no sources are excluded, while recording lazy checks
    * so a live exclude command can abort in-flight work touching that source. */
-  assertDisclosure(disclosures:readonly ModelDisclosure[]|(()=>readonly ModelDisclosure[])){
-    const authority=this.context.getStore();if(!authority)throw pending();this.assert(authority.work);
+  async assertDisclosure(disclosures:readonly ModelDisclosure[]|(()=>readonly ModelDisclosure[]|Promise<readonly ModelDisclosure[]>)){
+    const authority=this.context.getStore();if(!authority)throw pending();await this.assert(authority.work);
     if(authority.work.kind!=='automatic')return;
-    const excluded=new Set(this.state().excludedSourceIds);
+    const excluded=new Set((await this.state()).excludedSourceIds);
     if(excluded.size){
-      const sources=typeof disclosures==='function'?disclosures():disclosures;
-      if(sources.some(disclosure=>excluded.has(disclosure.sourceId)))throw pending();
+      const sources=typeof disclosures==='function'?await disclosures():disclosures;
+      const latest=new Set((await this.state()).excludedSourceIds);
+      if(sources.some(disclosure=>excluded.has(disclosure.sourceId)||latest.has(disclosure.sourceId)))throw pending();
       for(const disclosure of sources)authority.work.sourceIds.add(disclosure.sourceId);
       return;
     }
@@ -544,18 +536,18 @@ export class BackgroundModelAuthorization {
     }
     // Fold checks beyond the deferred buffer directly into work.sourceIds
     // (bounded by distinct source count) so revalidateActive() never drops a source.
-    const sources=typeof disclosures==='function'?disclosures():disclosures;
+    const sources=typeof disclosures==='function'?await disclosures():disclosures;
     for(const disclosure of sources)authority.work.sourceIds.add(disclosure.sourceId);
   }
-  allowsDisclosure(disclosure:ModelDisclosure){try{this.assertDisclosure([disclosure]);return true;}catch{return false;}}
-  revalidateActive(){
-    const excluded=new Set(this.state().excludedSourceIds);
+  async allowsDisclosure(disclosure:ModelDisclosure){try{await this.assertDisclosure([disclosure]);return true;}catch{return false;}}
+  async revalidateActive(){
+    const excluded=new Set((await this.state()).excludedSourceIds);
     for(const authority of this.active)try{
-      this.assert(authority.work);
+      await this.assert(authority.work);
       if(authority.work.kind==='automatic'&&excluded.size){
         const pendingChecks=authority.disclosures.splice(0);
         for(const check of pendingChecks){
-          const sources=typeof check==='function'?check():check;
+          const sources=typeof check==='function'?await check():check;
           for(const disclosure of sources){
             authority.work.sourceIds.add(disclosure.sourceId);
             if(excluded.has(disclosure.sourceId))throw pending();

@@ -14,16 +14,16 @@ export interface AgentModelHostDependencies {
 /** Central owns admission and disclosure for every native HTTP attempt. DSH
  * invokes this before initial sends, SDK retries, repairs and image turns. */
 export function createAgentModelHost(settings: ModelSettings, connection: ModelConnection, dependencies: AgentModelHostDependencies): ModelAgentHostHooks {
-  const assertCurrent = () => {
-    dependencies.authorization.assertCurrent(connection);
+  const assertCurrent = async () => {
+    await dependencies.authorization.assertCurrent(connection);
     dependencies.admission.check(settings);
   };
   return {
     runModel: dependencies.runModelFor(settings, connection),
     async authorizeModelRequest() {
-      assertCurrent();
+      await assertCurrent();
       await dependencies.authorizeModelRequest();
-      assertCurrent();
+      await assertCurrent();
     },
   };
 }

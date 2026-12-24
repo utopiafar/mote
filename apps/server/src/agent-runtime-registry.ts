@@ -28,9 +28,9 @@ export interface AgentRuntimeRegistryDependencies {
   readonly runModelFor:(settings:ModelSettings,connection:ModelConnection)=>NonNullable<AgentOptions['runModel']>;
   readonly authorizeModelRequest:NonNullable<AgentOptions['authorizeModelRequest']>;
   readonly assertPurpose:(input:QueryInput)=>void;
-  readonly assertEvidence:(input:QueryInput)=>void;
+  readonly assertEvidence:(input:QueryInput)=>void|Promise<void>;
   readonly assertEvidenceAsync:(input:QueryInput)=>Promise<void>;
-  readonly pinEvidence:(input:QueryInput)=>QueryInput;
+  readonly pinEvidence:(input:QueryInput)=>QueryInput|Promise<QueryInput>;
   readonly modelContext:Pick<AsyncLocalStorage<QueryInput>,'run'>;
   readonly modelOperation:Pick<AsyncLocalStorage<string>,'run'>;
   readonly archiveImagesEnabled:()=>boolean;
@@ -286,9 +286,9 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
     };
     const execute=async(input:QueryInput,lease?:QueryRunLease):Promise<QueryResult>=>{
         assertOpen();if(!inner.configured)throw new AgentNotConfiguredError();
-        const connection=agentModelConnection(identity,settings);d.authorization.assertCurrent(connection);
+        const connection=agentModelConnection(identity,settings);await d.authorization.assertCurrent(connection);
         d.assertPurpose(input);await d.assertEvidenceAsync(input);assertOpen();
-        input=d.pinEvidence(input);input.signal?.throwIfAborted();d.admission.check(settings);
+        input=await d.pinEvidence(input);input.signal?.throwIfAborted();d.admission.check(settings);
         const statistics=d.toolStatistics;
         if(statistics&&identity.kind!=='probe'){
           const {onHostToolAttempt,onHostRunEvent}=input;
@@ -307,11 +307,11 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
         const admittedAt=performance.now(),queueWaitMs=admittedAt-queuedAt;let status:'completed'|'failed'|'yielded'='failed';
         const cliTiming={cliGateWaitMs:0,observed:false};
         try{
-          const result=await d.modelOperation.run(operationId,()=>d.admission.run(settings,()=>{
-            assertOpen();d.authorization.assertCurrent(connection);d.assertEvidence(input);d.agentStarted();
+          const result=await d.modelOperation.run(operationId,()=>d.admission.run(settings,async()=>{
+            assertOpen();await d.authorization.assertCurrent(connection);await d.assertEvidence(input);d.agentStarted();
             return d.modelContext.run(input,()=>this.cliTiming.run(cliTiming,()=>inner.query(input,lease)));
           }));
-          assertOpen();d.authorization.assertCurrent(connection);status='completed';return result;
+          assertOpen();await d.authorization.assertCurrent(connection);status='completed';return result;
         }catch(error){if(error instanceof AgentYieldError)status='yielded';throw error;}
         finally{
           d.recordTiming(input,{lane,queueWaitMs,...(cliTiming.observed?{cliGateWaitMs:cliTiming.cliGateWaitMs}:{}),durationMs:performance.now()-admittedAt,status});

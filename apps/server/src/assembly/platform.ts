@@ -27,7 +27,7 @@ export interface PlatformAssemblyDependencies {
   readonly connections?:Connections;
   /** Late-bound by the trusted root once the evidence authority exists; the
    * model gates only invoke it inside admitted work, never during assembly. */
-  readonly assertModelEvidence:(input:QueryInput|undefined)=>void;
+  readonly assertModelEvidence:(input:QueryInput|undefined)=>void|Promise<void>;
 }
 
 /** Authorization, observability and execution platform construction plus the
@@ -69,16 +69,16 @@ export async function assemblePlatform(dependencies:PlatformAssemblyDependencies
   const modelOperation=new AsyncLocalStorage<string>();
   const queryAccounting=new AsyncLocalStorage<{agentStarted:()=>void;modelQueued:()=>void;modelStarted:()=>void}>();
   const assertModelPurpose=(_input?:QueryInput)=>{};
-  const authorizeModelRequest=()=>{modelAuthorization.assertCurrent();assertModelPurpose(modelContext.getStore());dependencies.assertModelEvidence(modelContext.getStore());};
-  const runModelFor=(settings:import('@mote/shared/models').ModelSettings,connection?:ModelConnection):NonNullable<import('@mote/agent').AgentOptions['runModel']>=>(task,signal)=>{
-    const assertAuthority=connection?modelAuthorization.capture(connection):undefined;assertAuthority?.();
+  const authorizeModelRequest=async()=>{await modelAuthorization.assertCurrent();assertModelPurpose(modelContext.getStore());await dependencies.assertModelEvidence(modelContext.getStore());};
+  const runModelFor=(settings:import('@mote/shared/models').ModelSettings,connection?:ModelConnection):NonNullable<import('@mote/agent').AgentOptions['runModel']>=>async(task,signal)=>{
+    const assertAuthority=connection?modelAuthorization.capture(connection):undefined;await assertAuthority?.();
     signal?.throwIfAborted();assertModelPurpose(modelContext.getStore());providerAdmission.check(settings);
     const queuedAt=performance.now(),input=modelContext.getStore(),lane:ExecutionLane=input?.executionLane==='interactive'?'interactive':'background';
     const effectiveSignal=signal&&input?.signal?AbortSignal.any([signal,input.signal]):(signal??input?.signal);
     const executeAdmitted=async()=>{
       await yieldEventLoop();
       effectiveSignal?.throwIfAborted();
-      assertAuthority?.();providerAdmission.check(settings);dependencies.assertModelEvidence(input);
+      await assertAuthority?.();providerAdmission.check(settings);await dependencies.assertModelEvidence(input);
       input?.onProgress?.({stage:'model',message:moteText('模型处理中')});
       const admittedAt=performance.now(),queueWaitMs=admittedAt-queuedAt;
       input?.onTrace?.({type:'model.admitted',stage:'model',payload:{...llmGate.snapshot(),unit:'harness_session',lane,queueWaitMs}});

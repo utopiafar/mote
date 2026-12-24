@@ -82,7 +82,7 @@ function notifyStepRevoked(vaultId:string,stepId:string){
  * Replaces ExecutionEngine + ProcessingRuntime shadow tables + DelegationRuntime queues
  * with one `jobs` SQLite table, per-pool concurrency, backoff retry, cancellation, and recovery. */
 export class JobQueue {
- private modelAuthority?:{captureStep(step:ExecutionStep):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>T):T;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
+ private modelAuthority?:{captureStep(step:ExecutionStep):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>MaybePromise<T>):MaybePromise<T>;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
  bindModelAuthority(authority:NonNullable<JobQueue['modelAuthority']>){if(this.modelAuthority)throw Error('Model authority is already installed');this.modelAuthority=authority;}
  private programs=new Map<string,Promise<unknown>>();
  private handlers=new Map<string,ExecutionHandler>();

@@ -69,10 +69,11 @@ export abstract class PgExecutor {
 // a sibling write with ROLLBACK TO. Children have their own independent queue.
 class Frame {
   readonly hooks: Hook[] = [];
+  readonly staged = new Map<object,Map<unknown,unknown>>();
   private tail = Promise.resolve();
   private active = true;
 
-  constructor(readonly client: PoolClient, readonly depth: number) {}
+  constructor(readonly client: PoolClient, readonly depth: number, readonly parent?: Frame) {}
 
   assertActive() {
     if (!this.active) throw new Error('PostgreSQL transaction has ended');
@@ -136,6 +137,27 @@ export class PgDatabase extends PgExecutor {
     frame.hooks.push(hook);
   }
 
+  /** An in-process cache must see its own pending writes without exposing
+   * them to another request. Only released savepoints pass changes upwards. */
+  cached<K,V>(cache:Map<K,V>,key:K):V|undefined{
+    for(let frame=this.context.getStore();frame;frame=frame.parent){
+      frame.assertActive();
+      const values=frame.staged.get(cache);
+      if(values?.has(key))return values.get(key) as V|undefined;
+    }
+    return cache.get(key);
+  }
+
+  stage<K,V>(cache:Map<K,V>,key:K,value:V|undefined,publish:()=>void){
+    const frame=this.context.getStore();
+    if(!frame)return publish();
+    frame.assertActive();
+    let values=frame.staged.get(cache);
+    if(!values){values=new Map();frame.staged.set(cache,values);}
+    values.set(key,value);
+    frame.hooks.push(publish);
+  }
+
   get inTransaction() { return !!this.context.getStore(); }
 
   private async invoke<T>(frame: Frame, fn: (tx: PgTransaction) => Promise<T>) {
@@ -155,12 +177,17 @@ export class PgDatabase extends PgExecutor {
   }
 
   private async savepoint<T>(parent: Frame, fn: (tx: PgTransaction) => Promise<T>): Promise<T> {
-    const child = new Frame(parent.client, parent.depth + 1);
+    const child = new Frame(parent.client, parent.depth + 1,parent);
     const name = `sp_${child.depth}`;
     await execute(parent.client, `SAVEPOINT ${name}`);
     try {
       const value = await this.invoke(child, fn);
       await execute(parent.client, `RELEASE SAVEPOINT ${name}`);
+      for(const [owner,changes] of child.staged){
+        const merged=parent.staged.get(owner)??new Map();
+        for(const [key,value] of changes)merged.set(key,value);
+        parent.staged.set(owner,merged);
+      }
       parent.hooks.push(...child.hooks);
       return value;
     } catch (error) {
