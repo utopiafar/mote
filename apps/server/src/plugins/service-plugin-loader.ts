@@ -441,7 +441,7 @@ export interface MountScopedCordisServiceOptions {
   readonly instanceName: string;
   readonly manifest: PluginManifest;
   readonly configuration: Record<string, string | number | boolean>;
-  readonly connectorActivation?: () => ConnectorActivation;
+  readonly connectorActivation?: () => ConnectorActivation|Promise<ConnectorActivation>;
   readonly connectorHost?: PluginConnectorHost;
   readonly outboundHost?: PluginOutboundHost;
   readonly cliRuntimeHost?: PluginCliRuntimeHost;
@@ -518,9 +518,9 @@ export async function mountScopedCordisService(
         const valid = validateConnectorManifest(value);
         const host = options.connectorHost ?? ctx.get('moteConnectors')?.host();
         if (!host) throw new StoreError('Connector host is unavailable', 503);
-        const activation = options.connectorActivation?.();
         const svcReg = ctx.get('moteConnectors')?.register(valid);
         const effectHandle = ctx.effect(async () => {
+          const activation = await options.connectorActivation?.();
           const known = host.known?.(valid.id) ?? host.inventory().some(entry => entry.id === valid.id);
           if (known) await host.restart(valid.id, activation);
           else await host.install(valid, activation);

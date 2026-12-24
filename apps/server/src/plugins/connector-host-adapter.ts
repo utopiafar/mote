@@ -23,7 +23,7 @@ export interface ConnectorHostAdapterOptions {
   readonly required?:readonly string[];
   /** Owner-selected optional connectors that must acquire no startup resources. */
   readonly initiallyDisabled?:readonly string[];
-  readonly pluginStates?:()=>Record<string,{enabled:boolean}>;
+  readonly pluginStates?:()=>Promise<Record<string,{enabled:boolean}>>|Record<string,{enabled:boolean}>;
   /** Private trusted assembly context for existing built-in connectors. */
   readonly context:ConnectorContext;
   readonly dispatcher:DynamicHttpDispatcher;

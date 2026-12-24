@@ -89,9 +89,10 @@ export async function assembleMedia(dependencies:MediaAssemblyDependencies){
 }
 
 /** Bind the optional local-image intake plugin to the control and media owners. */
-export function assembleLocalImages({plugins,mediaAssets,mediaPreparation,processing,media,usage}:{plugins:PluginCenter;mediaAssets:MediaAssets;mediaPreparation:MediaPreparation;processing:FileProcessing;media:MediaConfiguration;usage:UsageLedger}){
+export async function assembleLocalImages({plugins,mediaAssets,mediaPreparation,processing,media,usage}:{plugins:PluginCenter;mediaAssets:MediaAssets;mediaPreparation:MediaPreparation;processing:FileProcessing;media:MediaConfiguration;usage:UsageLedger}){
+  const committed=await plugins.control.observeBuild(LOCAL_IMAGE_PROCESSING_INSTANCE);
   const local=createLocalImageProcessing({
-    desired:()=>plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.desired,
+    desired:()=>committed()?.desired,
     modelStatus:async()=>{const value=await mediaPreparation.status('local-image');return {...mediaAssets.status('local-image'),runtimeReady:value.runtimeReady};},
     createWorker:signal=>({
       prepare(){},
@@ -106,8 +107,8 @@ export function assembleLocalImages({plugins,mediaAssets,mediaPreparation,proces
       quiesce(){},async stop(){await mediaPreparation.stop('local-image');},dispose(){},
     }),
   });
-  plugins.registerPlugin(local.registration);
-  if(!plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE))plugins.control.saveBuild({id:LOCAL_IMAGE_PROCESSING_INSTANCE,packageId:localImageProcessingSelection.packageId,
+  await plugins.registerPlugin(local.registration);
+  if(!await plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE))await plugins.control.saveBuild({id:LOCAL_IMAGE_PROCESSING_INSTANCE,packageId:localImageProcessingSelection.packageId,
     installationId:randomUUID(),revision:1,desired:null,retired:false,observed:'stopped',blockers:[],operationId:'builtin-local-image'});
   imageProcessingServiceForAssembly(processing).bindLocalImages({selection:local.selection,media,usage});
   return local.port;

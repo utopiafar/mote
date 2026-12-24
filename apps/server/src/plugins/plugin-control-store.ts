@@ -37,6 +37,9 @@ export interface PluginControlStore {
   command(kind:string,input:PluginCommand,revision:()=>number|Promise<number>,apply:()=>void|Promise<void>):Promise<boolean>;
   receipt(operationId:string):Promise<PluginCommandReceipt|undefined>;
   build(id:string):Promise<BuildInstance|undefined>;
+  /** Trusted runtime-only selection guard. Returns committed snapshots for
+   * synchronous Cordis traps, never a database capability. */
+  observeBuild(id:string):Promise<()=>BuildInstance|undefined>;
   builds():Promise<BuildInstance[]>;
   saveBuild(value:BuildInstance):Promise<void>;
 }

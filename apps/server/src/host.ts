@@ -325,7 +325,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const cliRuntimeHost=new CliRuntimeHost(backendContext);
   pluginCenter.cliRuntimeHost=cliRuntimeHost;
   pluginCenter.agentContext=backendContext;
-  pluginCenter.resumeOutboundInstances();
+  await pluginCenter.resumeOutboundInstances();
   await pluginCenter.resumeCliRuntimeInstances();
   resources.beforeClose(()=>pluginControlHandle.close('shutdown'));
   // Binding control is prepared by memoryRuntime below, but its disposer keeps
@@ -570,9 +570,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   goalsAndIdeasRef=goalsAndIdeas;
   const contextRecall=new ContextRecallService(store,evidenceReader,{ownerIdentity,cards:assistantCards,commitments:assistantCommitments});
   pluginCenter.processingHost=createProcessingPackageHost(workflows,processing.runtime,()=>processingServices.port.phase==='active');
-  pluginCenter.registerPlugin(voiceprintPlugin.registration);
-  pluginCenter.registerPlugin(auxiliaryAsr.registration);
-  const localImages=assembleLocalImages({plugins:pluginCenter,mediaAssets,mediaPreparation,processing,media,usage:usageLedger});
+  await pluginCenter.registerPlugin(voiceprintPlugin.registration);
+  await pluginCenter.registerPlugin(auxiliaryAsr.registration);
+  const localImages=await assembleLocalImages({plugins:pluginCenter,mediaAssets,mediaPreparation,processing,media,usage:usageLedger});
   const memoryConfiguration=(id?:string,model?:string)=>{const selected=modelSettings.select('memory',id);return modelConfiguration(selected.id,{...selected.settings,...(model?{model}:{})},modelSettings.view().revision);};
   const disposeCaptureMemoryIntake=installCaptureMemoryIntake(store,materialMemoryWork,input=>modelAuthorizationHost.capture(input));
   resources.defer(disposeCaptureMemoryIntake);
@@ -726,7 +726,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Official connector packages install through Plugin Center into this live host.
   pluginCenter.connectorHost=connectors;
   for(const connectorPlugin of createBundledConnectorPlugins(()=>pluginCenter.connectorHost)){
-    pluginCenter.registerPlugin(connectorPlugin);
+    await pluginCenter.registerPlugin(connectorPlugin);
   }
   earlyCordisServices.connectors.bindHost(connectors);
   // Built-in Google/Lark calendar writes stay deployment connectors: they reuse
@@ -1051,11 +1051,11 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     createTimeAllocationHostPlugin(),
     createLifePulseHostPlugin(),
   ]){
-    pluginCenter.registerPlugin(insightPlugin.build);
+    await pluginCenter.registerPlugin(insightPlugin.build);
     insightCordisServices.routes.registerFeatureRoute(insightPlugin.routeFor(insightCordisServices.routes));
   }
   const agentViewPlugin=createAgentViewHostPlugin({archiveReader,diagnostics,evidenceReader});
-  pluginCenter.registerPlugin(agentViewPlugin.build);
+  await pluginCenter.registerPlugin(agentViewPlugin.build);
   insightCordisServices.routes.registerFeatureRoute(agentViewPlugin.routeFor(insightCordisServices.routes));
   migrateLegacyInsightTables(store.db,pluginCenter);
   // The same hosted control owns trusted builds and installed packages. Restore

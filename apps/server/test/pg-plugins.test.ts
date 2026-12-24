@@ -47,17 +47,20 @@ test('control commands serialize fresh revisions and publish an acknowledgement 
  let current=true;
  const control=createVaultPluginControlStore(store,()=>{if(!current)throw Error('retired');});
  const input={operationId:randomUUID(),expectedRevision:1};
+ const observed=await createVaultPluginControlStore(store,()=>{}).observeBuild('generated');
  const apply=()=>control.saveBuild({id:'generated',packageId:'generated',installationId:'local',revision:1,
     desired:null,retired:false,observed:'stopped',blockers:[],operationId:input.operationId});
  await assert.rejects(control.command('enable',input,control.revision,async()=>{await apply();current=false;}),/retired/);
  current=true;
  assert.equal(await control.revision(),1);
  assert.deepEqual(await control.builds(),[]);
+ assert.equal(observed(),undefined);
  assert.equal(await control.receipt(input.operationId),undefined);
  const race=await Promise.all([1,2].map(()=>control.command('enable',input,control.revision,apply)));
  assert.deepEqual(race.sort(),[false,true]);
  assert.equal(await control.revision(),2);
  assert.equal((await control.builds()).length,1);
+ assert.deepEqual(observed(),await control.build('generated'));
  assert.deepEqual(await control.receipt(input.operationId),{kind:'enable',operationId:input.operationId,revision:2});
  await assert.rejects(control.command('disable',input,control.revision,apply),/identity conflict/);
  await assert.rejects(control.command('enable',{...input,operationId:randomUUID()},control.revision,apply),/settings changed/);
@@ -76,4 +79,44 @@ test('an interrupted boot is counted across restarts, a handled failure is not',
  await guard.beginBoot('generated');
  await guard.finishBoot('generated');
  assert.deepEqual(await guard.state('generated'),{pluginId:'generated',booting:false,disabled:false,consecutiveCrashes:0});
+});
+
+import {Context} from '@deepseek-ai/cordis';
+import {PluginCenter} from '../src/plugin-center.js';
+import {JobQueue} from '../src/job-queue.js';
+import {GitHubPluginReleases} from '../src/plugin-release.js';
+
+test('plugin activation runs after receipt commit and rejected builds replay without disrupting siblings',async t=>{
+  const store=await setup(t),queue=new JobQueue(store),control=createVaultPluginControlStore(store,()=>{});
+  const root=new Context(),dir=await mkdtemp('/tmp/mote-pg-package-');
+  const center=new PluginCenter(store,queue,new GitHubPluginReleases(dir),control);
+  center.agentContext=root;
+  let attempts=0,disposed=0;
+  try{
+    const operationId=randomUUID();
+    await center.registerPlugin({id:'first',packageId:'fixture.first',version:'1.0.0',name:'First',defaultEnabled:false,
+      cordisPlugin:{name:'fixture.first',async apply(ctx){
+        assert.equal(store.db.inTransaction,false);
+        assert.ok(await control.receipt(operationId));
+        ctx.effect(()=>()=>{disposed++;});
+      }}});
+    await center.registerPlugin({id:'bad',packageId:'fixture.bad',version:'1.0.0',name:'Bad',defaultEnabled:false,
+      cordisPlugin:{name:'fixture.bad',apply(){attempts++;throw Error('activation rejected');}}});
+    await center.startBuilds();
+    const selection={packageId:'fixture.first',version:'1.0.0',configurationRevision:0};
+    const first=await center.selectBuild('first',{operationId,expectedRevision:1,selection});
+    assert.equal(first.observed,'active');
+    const command={expectedRevision:1,operationId:randomUUID(),selection:{...selection,packageId:'fixture.bad'}};
+    const failed=await center.selectBuild('bad',command);
+    assert.equal(failed.observed,'blocked');
+    assert.deepEqual(failed.blockers,['plugin_activation_failed']);
+    assert.deepEqual(await center.selectBuild('bad',command),failed);
+    assert.equal(attempts,1);
+    assert.equal((await center.buildView('first')).observed,'active');
+    assert.equal(disposed,0);
+    assert.equal((await center.view()).revision,3);
+  }finally{
+    await center.close();await root.fiber.dispose();await queue.close();await rm(dir,{recursive:true,force:true});
+  }
+  assert.equal(disposed,1);
 });
