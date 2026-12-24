@@ -139,7 +139,7 @@ export async function replayDataset(directory, { runDirectory, liveModel = false
             assert.equal(hash(response.rawPayload), f.hash);
             originals.set(f.id, response.rawPayload);
         }
-        const records = node.store.evidence(imported.captureIds).filter(row => row.provenance?.mimeType === 'text/markdown');
+        const records = (await node.store.evidence(imported.captureIds)).filter(row => row.provenance?.mimeType === 'text/markdown');
         assert.equal(records.length, batch.expectedRecords);
         for (const entry of diary) {
             const text = entry.day === '2025-03-07' ? entry.text.replaceAll('\n', '\r\n') : entry.text, recordedAt = `${entry.day}T${entry.time}+08:00`, row = records.find(r => r.provenance?.document?.recordedAt === recordedAt && r.ocrText.replaceAll('\r\n', '\n').includes(entry.text.trim()));
@@ -182,7 +182,7 @@ export async function replayDataset(directory, { runDirectory, liveModel = false
             await request('PUT', '/api/connectors/' + provider + '-recordings/selection', { enabled: true, start: persona.period.start, end: persona.period.end, autoSync: false, backupAudio: true });
         }
         for (let round = 0; round < 30; round++) {
-            const steps = node.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE 'recording.%' AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all(Date.now());
+            const steps = await node.store.db.all("SELECT id FROM jobs WHERE kind LIKE 'recording.%' AND state IN ('waiting','running') AND available_at<=$1 LIMIT 100",[Date.now()]);
             if (!steps.length)
                 break;
             await node.executor.drain(steps.map(s => s.id));
@@ -232,11 +232,11 @@ export async function replayDataset(directory, { runDirectory, liveModel = false
         }
         report.checks.push('real recording orchestration with local Provider substitutes; native TXT/JSON parsers; duplicate discovery; empty transcripts; exact transcript/export/audio original readback');
         await node.materialOrganizer.tick(100);
-        const before = node.store.db.prepare('SELECT count(*) n FROM captures').get().n;
+        const before = (await node.store.db.get("SELECT count(*) n FROM items WHERE kind='capture' AND deleted_at IS NULL")).n;
         await node.app.close();
         node = undefined;
         await start();
-        assert.equal(node.store.db.prepare('SELECT count(*) n FROM captures').get().n, before);
+        assert.equal((await node.store.db.get("SELECT count(*) n FROM items WHERE kind='capture' AND deleted_at IS NULL")).n, before);
         for (const e of dataset.events)
             assert.equal((await request('GET', '/api/captures/' + e.body.id)).json().id, e.body.id);
         const duplicate = (await request('POST', '/api/imports', importRequest)).json();

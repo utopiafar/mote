@@ -79,7 +79,7 @@ test('dataset loading rejects changed bytes, out-of-root paths and symlinked inp
     await symlink(join(root, 'outside'), p);
     await assert.rejects(loadDataset(join(root, 'a')), /inside/);
 });
-test('offline persona replay uses real authenticated HTTP, SQLite, archive, file and connector boundaries', { skip: process.env.MOTE_PERSONA_REPLAY !== '1' }, async (t) => {
+test('offline persona replay uses real authenticated HTTP, PostgreSQL, archive, file and connector boundaries', { skip: process.env.MOTE_PERSONA_REPLAY !== '1' }, async (t) => {
     const root = await fixture(t), dataset = join(root, 'dataset'), run = join(root, 'run');
     await generateDataset(dataset);
     const result = await replayDataset(dataset, { runDirectory: run });
