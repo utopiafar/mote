@@ -3,13 +3,13 @@ import type {ResolvedPluginRelease} from './plugin-release.js';
 import {PLUGIN_BUILDS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {lockEvidence} from './pg-evidence.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import type {PluginControlStore,PluginCommandReceipt,BuildInstance} from './plugins/plugin-control-store.js';
+import type {PluginControlRuntime,PluginCommandReceipt,BuildInstance} from './plugins/plugin-control-store.js';
 
 const observedBuilds=new WeakMap<Store,Map<string,BuildInstance|undefined>>();
 
 /** The vault owns the transaction and checks both leases before completion.
  * A command receipt acknowledges a committed intent, never a runtime effect. */
-export function createVaultPluginControlStore(store:Store,current:()=>void):PluginControlStore{
+export function createVaultPluginControlStore(store:Store,current:()=>void):PluginControlRuntime{
   current();
   const db=store.db;
   const observed=observedBuilds.get(store)??new Map<string,BuildInstance|undefined>();
@@ -36,8 +36,8 @@ export function createVaultPluginControlStore(store:Store,current:()=>void):Plug
       ON CONFLICT(key) DO UPDATE SET value=(r.value::bigint+1)::text,updated_at=now()`);
     await bumpProjectionRevision(db,PLUGIN_BUILDS_REVISION);
   }
-  const control:PluginControlStore={
-    boot:new PluginCrashLoopGuard(db),
+  const control:PluginControlRuntime={
+    boot:new PluginCrashLoopGuard(db,{current}),
     publishActivation:write,
     onCommitted:effect=>{current();db.afterCommit(effect);},
     savePreview:value=>write(async()=>{

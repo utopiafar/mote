@@ -13,6 +13,7 @@ export function assertNoNativeAddons(paths: Iterable<string>): void {
 }
 
 export interface PluginCrashLoopGuardOptions {
+  current?:()=>void;
   /** Number of consecutive interrupted boots before automatically disabling a plugin. Default: 2. */
   readonly maxCrashes?: number;
   readonly now?: () => number;
@@ -32,13 +33,19 @@ export class PluginCrashLoopGuard {
   private readonly maxCrashes: number;
   private readonly now: () => number;
 
-  constructor(private readonly db: PgDatabase, options: PluginCrashLoopGuardOptions = {}) {
+  readonly #db: PgDatabase;
+  readonly #current?:()=>void;
+
+  constructor(db: PgDatabase, options: PluginCrashLoopGuardOptions = {}) {
+    this.#db=db;
+    this.#current=options.current;
     this.maxCrashes = Math.max(1, options.maxCrashes ?? 2);
     this.now = options.now ?? (() => Date.now());
   }
 
   async state(pluginId:string):Promise<PluginBootGuardState>{
-    const row=await this.db.get<PluginBootGuardState>(`SELECT plugin_id AS "pluginId",booting,
+    this.#current?.();
+    const row=await this.#db.get<PluginBootGuardState>(`SELECT plugin_id AS "pluginId",booting,
       consecutive_crashes AS "consecutiveCrashes",disabled FROM plugin_boot_guard WHERE plugin_id=$1`,[pluginId]);
     return row??{pluginId,booting:false,consecutiveCrashes:0,disabled:false};
   }
@@ -47,7 +54,8 @@ export class PluginCrashLoopGuard {
 
   /** Commit the disable flag even when the caller must reject activation. */
   async beginBoot(pluginId:string){
-    const result=await this.db.get<{disabled:boolean}>(`INSERT INTO plugin_boot_guard AS g(plugin_id,booting,updated_at)
+    this.#current?.();
+    const result=await this.#db.get<{disabled:boolean}>(`INSERT INTO plugin_boot_guard AS g(plugin_id,booting,updated_at)
       VALUES($1,true,$2) ON CONFLICT(plugin_id) DO UPDATE SET
         consecutive_crashes=g.consecutive_crashes+g.booting::int,
         disabled=g.consecutive_crashes+g.booting::int >= $3,
@@ -57,15 +65,17 @@ export class PluginCrashLoopGuard {
   }
 
   async finishBoot(pluginId:string){
-    await this.db.run(`INSERT INTO plugin_boot_guard(plugin_id,updated_at) VALUES($1,$2)
+    this.#current?.();
+    await this.#db.run(`INSERT INTO plugin_boot_guard(plugin_id,updated_at) VALUES($1,$2)
       ON CONFLICT(plugin_id) DO UPDATE SET booting=false,consecutive_crashes=0,disabled=false,updated_at=excluded.updated_at`,[pluginId,new Date(this.now())]);
   }
 
   async abortBoot(pluginId:string){
-    await this.db.run('UPDATE plugin_boot_guard SET booting=false,updated_at=$2 WHERE plugin_id=$1',[pluginId,new Date(this.now())]);
+    this.#current?.();
+    await this.#db.run('UPDATE plugin_boot_guard SET booting=false,updated_at=$2 WHERE plugin_id=$1',[pluginId,new Date(this.now())]);
   }
 
-  async reset(pluginId:string){await this.db.run('DELETE FROM plugin_boot_guard WHERE plugin_id=$1',[pluginId]);}
+  async reset(pluginId:string){this.#current?.();await this.#db.run('DELETE FROM plugin_boot_guard WHERE plugin_id=$1',[pluginId]);}
 }
 
 export interface PluginCircuitBreakerOptions {

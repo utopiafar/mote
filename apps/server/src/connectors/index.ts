@@ -17,7 +17,7 @@ import {createLarkBinding,type LarkBinding} from './lark-binding.js';
 import {ConnectorError,type ConnectorContext} from './types.js';
 import type {FastifyInstance} from 'fastify';
 import {ZodError} from 'zod';
-import type {PluginControlStore} from '../plugins/plugin-control-store.js';
+import {pluginControlPort,type PluginControlStore} from '../plugins/plugin-control-store.js';
 import {bundledConnector,prepareBundledConnectors} from '../bundled-connectors.js';
 
 export type {ConnectorConfig,ConnectorContext} from './types.js';
@@ -80,7 +80,7 @@ export async function registerConnectors(app:FastifyInstance,owner:Context,conte
   if(removeMemory)app.addHook('onClose',async()=>removeMemory());
   const manifests=[...builtins(testing),...additionalManifests];
   const status=connectorScope(owner,'mote.connectors','status','Connector status scope disposal failed');
-  const control=storage.controlForScope(status.scope);
+  const control=pluginControlPort(storage.controlForScope(status.scope));
   const initiallyDisabled=await prepareBundledConnectors(control,manifests.map(manifest=>manifest.id));
   app.addHook('onClose',()=>status.close());
   const states=new WeakMap<HostScope,StateStore>();

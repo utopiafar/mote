@@ -33,11 +33,6 @@ export interface BuildInstanceRecord {view:PluginInstanceView;configurationId?:s
 /** Intent and read capabilities supplied by the Vault owner. No database, Store
  * or namespace chooser is part of the control consumer's value. */
 export interface PluginControlStore {
-  readonly boot:Pick<PluginCrashLoopGuard,'isDisabled'|'beginBoot'|'finishBoot'|'abortBoot'|'reset'|'state'>;
-  savePreview(value:ResolvedPluginRelease):Promise<void>;
-  preview(id:string):Promise<ResolvedPluginRelease>;
-  publishActivation(apply:()=>Promise<void>):Promise<void>;
-  onCommitted(effect:()=>void):void;
   revision():Promise<number>;
   bump():Promise<void>;
   command(kind:string,input:PluginCommand,revision:()=>number|Promise<number>,apply:()=>void|Promise<void>):Promise<boolean>;
@@ -48,4 +43,19 @@ export interface PluginControlStore {
   observeBuild(id:string):Promise<()=>BuildInstance|undefined>;
   builds():Promise<BuildInstance[]>;
   saveBuild(value:BuildInstance):Promise<void>;
+}
+
+/** Trusted assembly only. Release previews, boot and publication are never
+ * part of the control port delegated to a connector or settings client. */
+export interface PluginControlRuntime extends PluginControlStore {
+  readonly boot:Pick<PluginCrashLoopGuard,'isDisabled'|'beginBoot'|'finishBoot'|'abortBoot'|'reset'|'state'>;
+  savePreview(value:ResolvedPluginRelease):Promise<void>;
+  preview(id:string):Promise<ResolvedPluginRelease>;
+  publishActivation(apply:()=>Promise<void>):Promise<void>;
+  onCommitted(effect:()=>void):void;
+}
+
+export function pluginControlPort(runtime:PluginControlStore):PluginControlStore {
+  const {revision,bump,command,receipt,build,observeBuild,builds,saveBuild}=runtime;
+  return Object.freeze({revision,bump,command,receipt,build,observeBuild,builds,saveBuild});
 }

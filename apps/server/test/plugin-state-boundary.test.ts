@@ -51,7 +51,8 @@ test('PluginCenter control capability cannot reveal raw storage or bypass its in
   if(escaped)await escaped.db.run("INSERT INTO runtime_state(key,value) VALUES('plugin-center-revision','999') ON CONFLICT(key) DO UPDATE SET value='999'");
   assert.equal(await control.revision(),before,'control clients must not obtain SQL that bypasses the command CAS and receipt');
   assert.deepEqual(Object.keys(control).sort(),['build','builds','bump','command','observeBuild','receipt','revision','saveBuild']);assert.equal(Object.isFrozen(control),true);
-  for(const field of ['store','db','namespace'])assert.equal(Reflect.get(control,field),undefined);
+  for(const field of ['store','db','namespace','boot','preview','savePreview','onCommitted','publishActivation'])assert.equal(Reflect.get(control,field),undefined);
+  assert.equal(Reflect.get(platform.assembly.crashGuard,'db'),undefined);
 });
 
 for(const stopped of ['owner','consumer','vault'] as const)test(`Vault plugin storage rejects retained state and control after ${stopped} stops`,async t=>{
