@@ -95,7 +95,7 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
   const stopPoll=()=>{stopTimer?.();stopTimer=undefined;};
   const runPoll=()=>{
     if(phase!=='active'||inflight)return inflight??Promise.resolve();
-    const task=(async()=>{processing!.prepare();await dependencies.executor.tick();})();
+    const task=(async()=>{await processing!.prepare();await dependencies.executor.tick();})();
     inflight=task;
     void task.finally(()=>{if(inflight===task)inflight=undefined;}).catch(()=>{});
     return task;

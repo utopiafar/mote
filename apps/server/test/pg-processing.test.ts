@@ -157,3 +157,72 @@ test('competing media receipts preserve one terminal observation and a stable re
   await calls.erased(requestId);
   assert.equal(await other.get(requestId),undefined);
 });
+
+import {FileProcessing} from '../src/file-processing.js';
+import {ProcessorRegistry} from '../src/file-processors.js';
+import {defaultProcessingConfiguration} from '../src/processing-configuration.js';
+test('the file pipeline publishes generated text, chunks and a durable receipt once across replay',async t=>{
+  const {store,files}=await setup(t),root=createTestScope();
+  const configuration=defaultProcessingConfiguration();
+  configuration.settings.enabled=true;
+  configuration.settings.summarize=false;
+  for(const profile of configuration.policy.profiles)profile.summarize=false;
+  try{
+    const worker=new FileProcessing(root.scope,files,undefined,undefined,{configuration});
+    try{
+      await worker.initializeConfiguration();
+      const bytes=Buffer.from('Generated reading for the file pipeline.');
+      const manifest={sourceId:'generated',previousRevision:null,item:{externalId:'fixture.txt',revision:'1',observedAt:new Date().toISOString(),
+        title:'Generated',text:'',kind:'file',layer:'original',mimeType:'text/plain',deleted:false},
+        sizeBytes:bytes.length,sha256:sha256(bytes),relativePath:'fixture.txt'};
+      const upload=await files.begin(manifest,()=>{});
+      await files.part(upload.uploadId,0,bytes,()=>{});
+      const {id}=await files.commit(upload.uploadId,()=>{});
+      await worker.tick();
+      const first=await files.chunks(id);
+      assert.ok(first.some(c=>c.ocrText.includes(bytes.toString())));
+      await worker.tick();
+      assert.deepEqual(await files.chunks(id),first);
+      const receipts=await store.db.all("SELECT revision FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1",[id]);
+      assert.deepEqual(receipts,[{revision:'succeeded'}]);
+      assert.equal((await store.db.all("SELECT id FROM item_outputs WHERE kind='file_artifact' AND current AND item_id=$1",[id])).length,1);
+    }finally{await worker.settle();}
+  }finally{await root.close();}
+});
+
+test('the file pipeline discards a processor response after the owner suspends its source',async t=>{
+  const {store,files,sources}=await setup(t),root=createTestScope();
+  const configuration=defaultProcessingConfiguration();
+  configuration.settings.enabled=true;
+  let calls=0;
+  const plugin:import('@deepseek-ai/cordis').Plugin={name:'generated-processor',inject:['moteFileProcessors'],apply(ctx){
+    if(!('moteFileProcessors' in ctx)||!(ctx.moteFileProcessors instanceof ProcessorRegistry))throw Error('Missing file processor service');
+    const processors=ctx.moteFileProcessors;
+    const text=processors.get('text.utf8');
+    ctx.effect(()=>processors.register({...text,id:'generated.text',version:'1',async process(input){
+      const result=await text.process(input);
+      await sources.update('generated',{enabled:false});
+      calls++;
+      return result;
+    }}));
+  }};
+  const profile=configuration.policy.profiles.find(p=>p.processorId==='text.utf8')!;
+  profile.processorId='generated.text';
+  profile.summarize=false;
+  try{
+    const worker=new FileProcessing(root.scope,files,undefined,undefined,{configuration,plugins:[plugin]});
+    try{
+      await worker.initializeConfiguration();
+      const bytes=Buffer.from('Generated private data.');
+      const upload=await files.begin({sourceId:'generated',previousRevision:null,item:{externalId:'withdrawn.txt',revision:'1',observedAt:new Date().toISOString(),
+        title:'Generated',text:'',kind:'file',layer:'original',mimeType:'text/plain',deleted:false},
+        sizeBytes:bytes.length,sha256:sha256(bytes),relativePath:'withdrawn.txt'},()=>{});
+      await files.part(upload.uploadId,0,bytes,()=>{});
+      const {id}=await files.commit(upload.uploadId,()=>{});
+      await worker.tick();
+      assert.equal(calls,1);
+      assert.equal(await store.db.get("SELECT id FROM item_outputs WHERE kind='file_artifact' AND item_id=$1",[id]),undefined);
+      assert.equal(await store.db.get('SELECT id FROM item_chunks WHERE item_id=$1',[id]),undefined);
+    }finally{await worker.settle();}
+  }finally{await root.close();}
+});

@@ -33,7 +33,7 @@ function structured(answer:string,citations:{id:string}[]){
   return value;
 }
 export class FileReviews {
-  constructor(readonly files:FileStore,private processing:Pick<FileProcessing,'analyze'|'refreshSummaryReceipt'>){}
+  constructor(readonly files:FileStore,private processing:Pick<FileProcessing,'analyze'>&{refreshSummaryReceipt(id:string):void|Promise<void>}){}
   async list(id:string){
     await this.files.version(id);
     const rows=await this.files.store.db.all<{id:string;capture_id:string;artifact_id:string;status:string;created_at:Date;metadata_json:{kind:string;json:string}}>(

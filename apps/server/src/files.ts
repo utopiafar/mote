@@ -35,8 +35,8 @@ const fileListSignature=(args:Range&{query?:string;mimePrefix?:string})=>sha256(
 export class FileStore {
   /** Processing owns input authority and the transition after bounded resupply. */
   validateProcessingProfile?:(input:FileRevision)=>void;
-  processingReceiptCurrent?:(input:Record<string,unknown>,phase:'pipeline'|'summary')=>boolean;
-  snapshotInputResupplied?:(id:string)=>void;
+  processingReceiptCurrent?:(input:Record<string,unknown>,phase:'pipeline'|'summary')=>boolean|Promise<boolean>;
+  snapshotInputResupplied?:(id:string)=>void|Promise<void>;
   /** The retrieval service supplies its currently active model, not a grant. */
   embeddingConfiguration?:()=>{configured:boolean;model:string};
   readonly objects:string;
@@ -533,13 +533,13 @@ export class FileStore {
     const stepReceipts=receipts.filter(r=>r.slot==='file-pipeline'&&r.kind.startsWith('file-step.'));
     if(rawJob){
       const parent=receipts.find(r=>r.kind==='files.pipeline');
-      if(parent&&(!this.processingReceiptCurrent||this.processingReceiptCurrent(parent.input,'pipeline')))rawJob={...rawJob,
+      if(parent&&(!this.processingReceiptCurrent||await this.processingReceiptCurrent(parent.input,'pipeline')))rawJob={...rawJob,
         state:parent.optional&&parent.state==='blocked'&&parent.error==='archive_only'?'skipped':parent.state,
         attempts:parent.attempts,error:parent.error,availableAt:parent.available_at};
       const failed=stepReceipts.find(r=>r.state==='failed');
       if(failed&&rawJob.state==='blocked')rawJob={...rawJob,state:'failed',stage:String(failed.input.name),error:failed.error};
       const summary=receipts.find(r=>r.kind==='files.summary');
-      if(summary&&(!this.processingReceiptCurrent||this.processingReceiptCurrent(summary.input,'summary'))){
+      if(summary&&(!this.processingReceiptCurrent||await this.processingReceiptCurrent(summary.input,'summary'))){
         const state=summary.optional&&summary.state==='blocked'&&['archive_only','summary_disabled'].includes(String(summary.error))?'skipped':summary.state;
         summaryAvailableAt=summary.available_at;
         summaryExecution=executionEnvelope({state:state==='waiting'&&summary.error&&summaryAvailableAt>Date.now()?'retry_wait':state,

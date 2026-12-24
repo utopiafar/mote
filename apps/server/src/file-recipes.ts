@@ -29,7 +29,7 @@ export type FileRecipeStep={name:string;stage:ComponentRef;dependsOn:string[];en
 export type FileRecipe=ComponentRef&{steps:FileRecipeStep[];output:string};
 export type FileRecipeContext={
   input:ProcessorInput;dependencies:Readonly<Record<string,string>>;
-  readArtifact(id:string):unknown;
+  readArtifact(id:string):Promise<unknown>;
   /** Host validates, caches, fences and publishes every custom stage output. */
   transform(type:ComponentRef,execute:(signal:AbortSignal)=>Promise<unknown>,options?:{deterministic?:boolean}):Promise<string>;
   builtin(operation:'extract'|'diarize'|'align'|'turns'):Promise<string>;
@@ -63,14 +63,14 @@ export class FileRecipeRegistry {
     const pins=steps.filter(step=>step.active).map(step=>{const stage=this.stages.get(componentKey(step.stage));if(!stage)throw new StoreError('File recipe stage is unavailable',409);return {name:step.name,...step.stage};});
     return {recipe,steps,pins,fingerprint:recipeFingerprint({recipe,pins,flags})};
   }
-  async run(ref:ComponentRef,flags:RecipeFlags,context:(step:FileRecipeStep,dependencies:Record<string,string>)=>FileRecipeContext,verify:(artifactId:string)=>void){
+  async run(ref:ComponentRef,flags:RecipeFlags,context:(step:FileRecipeStep,dependencies:Record<string,string>)=>FileRecipeContext,verify:(artifactId:string)=>void|Promise<void>){
     const plan=this.resolve(ref,flags),outputs:Record<string,string>={};
     for(const step of plan.steps){
       const dependencies=Object.fromEntries(step.dependsOn.map(name=>[name,outputs[name]]));
       if(!step.active){if(step.dependsOn.length!==1)throw new StoreError('Disabled file step requires one passthrough dependency',422);outputs[step.name]=outputs[step.dependsOn[0]];continue;}
       const stage=this.stages.get(componentKey(step.stage));if(!stage)throw new StoreError('File stage was uninstalled',409);
       outputs[step.name]=await stage.run(context(step,dependencies));
-      verify(outputs[step.name]);
+      await verify(outputs[step.name]);
     }
     return outputs[plan.recipe.output];
   }
@@ -92,7 +92,7 @@ export function installFileRecipes(recipes:FileRecipeRegistry,outputs:FileOutput
     if(cleanup){if(cleanup.output.kind!=='dialogue')throw Error('Dialogue cleanup must project dialogue');dispose.push(outputs.register(cleanup.output));}
     dispose.push(recipes.registerStage({...cleanupStage,async run(context){
       if(!cleanup)throw new ExecutionFailure('blocked','dialogue_cleanup_unavailable');
-      const artifact=context.readArtifact(context.dependencies.align) as {transcript?:Transcript;output?:{payload?:unknown};inputArtifacts?:string[]};
+      const artifact=await context.readArtifact(context.dependencies.align) as {transcript?:Transcript;output?:{payload?:unknown};inputArtifacts?:string[]};
       if(artifact.output?.payload!==undefined){
         const response=parseFunasrResponse(artifact.output.payload);
         if(response.status!=='succeeded'||response.operation!=='diarize')throw new StoreError('Complete FunASR dialogue is required for cleanup',409);
@@ -100,7 +100,7 @@ export function installFileRecipes(recipes:FileRecipeRegistry,outputs:FileOutput
       }
       const extractId=artifact.inputArtifacts?.[0],diarizeId=artifact.inputArtifacts?.[1];
       if(!artifact.transcript||!extractId||!diarizeId)throw new StoreError('Complete FunASR dialogue is required for cleanup',409);
-      const recognition=parseFunasrResponse((context.readArtifact(extractId) as {output?:{payload?:unknown}}).output?.payload);
+      const recognition=parseFunasrResponse((await context.readArtifact(extractId) as {output?:{payload?:unknown}}).output?.payload);
       if(recognition.status!=='succeeded'||recognition.operation!=='recognize')throw new StoreError('Complete FunASR dialogue is required for cleanup',409);
       return context.transform(cleanup.output,async signal=>cleanup.process({transcript:transcriptSchema.parse(artifact.transcript),checkpoint:parseFunasrArchive(recognition.checkpoint),signal}),{deterministic:true});
     }}));

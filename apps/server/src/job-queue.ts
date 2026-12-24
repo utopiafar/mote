@@ -330,11 +330,11 @@ export class JobQueue {
   return {items:rows.slice(0,limit).map(view),nextCursor:rows.length>limit?rows[limit-1].queue_seq:null};
  }
 
- async reconcileActiveMembership(kinds:readonly string[],optional:(step:ExecutionStep)=>boolean|undefined){
+ async reconcileActiveMembership(kinds:readonly string[],optional:(step:ExecutionStep)=>MaybePromise<boolean|undefined>){
   const db=this.store.db;
   const rows=await db.all('SELECT e.* FROM jobs e WHERE e.active AND e.kind IN (SELECT value FROM jsonb_array_elements_text($1::jsonb))',[JSON.stringify(kinds)]) as Row[];
   for(const row of rows){
-   const desired=optional(view(row));
+   const desired=await optional(view(row));
    if(desired!==undefined&&desired!==row.optional)await updateStepMembershipOptional(this.store,row.operation_id,row.id,desired);
   }
  }
