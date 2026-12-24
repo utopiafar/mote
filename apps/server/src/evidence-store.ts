@@ -1,3 +1,6 @@
+import {moteText} from './i18n.js';
+import {mediaActivity,type MediaActivityRange} from './media-activity.js';
+import {captureSessionMembersSql} from './capture-session-members.js';
 import {PgDatabase,type PgTransaction} from './pg-database.js';
 import {openManagedPostgres,type ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.js';
 import {installPgEpoch8Schema} from './pg-schema.js';
@@ -617,4 +620,178 @@ export class EvidenceStore {
   }
   async collectDeletedEvidence(){await this.assets.sweep();}
   sweep(){return this.assets.sweep();}
+  imageReference(id:string){
+    return this.db.get<{deviceId:string;blobHash:string|null;mime:string}>(`SELECT i.device_id "deviceId",i.asset_hash "blobHash",i.mime
+      FROM items i WHERE i.id=$1 AND ${this.captureScope({},new PgParams()).where}`,[id]);
+  }
+  async hasRetainedBlob(hash:string){
+    return !!await this.db.get(`SELECT FROM items i JOIN assets a ON i.asset_hash=a.hash WHERE a.hash=$1 AND ${this.captureScope({},new PgParams()).where} LIMIT 1`,[hash]);
+  }
+  async image(id:string){
+    const r=await this.imageReference(id);
+    if(!r?.blobHash)throw new StoreError('Image not found',404);
+    const bytes=await this.assets.read(r.blobHash);
+    if((await this.imageReference(id))?.blobHash!==r.blobHash)throw new StoreError('Image not found',404);
+    return {bytes,mime:r.mime};
+  }
+  private async lockCapture(tx:PgTransaction,id:string){
+    await lockEvidence(tx,[id]);
+    const row=await tx.get<CaptureRow>(`SELECT i.* FROM items i WHERE i.id=$1 AND ${this.captureScope({},new PgParams()).where} FOR UPDATE OF i`,[id]);
+    if(!row)throw new StoreError('Capture not found',404);
+    return row;
+  }
+  async savePerception(id:string,kind:'ocr',result:{id:string;text:string;fingerprint:string;[key:string]:unknown},projectState=true){
+    return this.db.transaction(async tx=>{
+      const row=await this.lockCapture(tx,id);
+      if(!row.asset_hash)throw new StoreError('Capture not found',404);
+      const previous=(await this.evidence([id]))[0];
+      await tx.run("UPDATE item_outputs SET current=false WHERE item_id=$1 AND kind='perception_result' AND revision=$2 AND current",[id,kind]);
+      await tx.run(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json)
+        VALUES($1,$2,'perception_result',$3,$4,$5)`,[result.id,id,kind,result.fingerprint,result]);
+      if(projectState)await tx.run(`UPDATE pipeline_work_queue SET content_text='succeeded',metadata_json=metadata_json||'{"error":null}',updated_at=now()
+        WHERE id=$1 AND kind='perception_job'`,['pjob:'+id+':'+kind]);
+      const record=(await this.evidence([id]))[0];
+      if(!record||!previous)throw new StoreError('Capture changed',409);
+      const text=searchText(record)+'\n'+(record.summary??'');
+      await tx.run(`UPDATE items SET index_status=$2,embedding=NULL,embedding_model=NULL,content_text=$3,search_text=$3,
+        central_ocr_status='completed',updated_at=now() WHERE id=$1 AND search_text IS DISTINCT FROM $3`,
+        [id,this.options.embeddingEnabled&&record.ocrText.trim()?'pending':'text_ready',text]);
+      if(searchText(record)!==searchText(previous))await this.changed(tx,id,[row.observation_key]);
+    });
+  }
+  async completeOcr(id:string,update:{status:'completed'|'failed';ocrText:string}){
+    return this.db.transaction(async tx=>{
+      const row=await this.lockCapture(tx,id),previous=row.payload_json;
+      if(previous.source!=='screen'||!row.asset_hash)throw new StoreError('Only stored screenshots can receive OCR',409);
+      if(previous.ocr?.status===update.status&&previous.ocrText===update.ocrText)return {id,ocr:previous.ocr,duplicate:true};
+      if(!['pending','failed'].includes(previous.ocr?.status??''))throw new StoreError('OCR is not awaiting completion',409);
+      if(update.status==='failed'&&update.ocrText)throw new StoreError('Failed OCR cannot contain recognized text');
+      const ocr={status:update.status,updatedAt:new Date().toISOString()};
+      const next=captureSchema.innerType().parse({...await hydrateRawUiTree(tx,previous),ocrText:update.ocrText,ocr,imageMime:row.mime});
+      const prepared=this.preparedCapture(next,{hash:row.asset_hash,bytes:0,mime:row.mime!});
+      const key=observationKey(next);
+      await tx.run(`UPDATE items SET original_fingerprint=coalesce(original_fingerprint,fingerprint),payload_json=$2,fingerprint=$3,
+        body_text=$4,content_text=$5,search_text=$5,index_status=$6,ocr_status=$7,observation_key=$8,
+        embedding=NULL,embedding_model=NULL,summary=NULL,index_error=NULL,attempts=0,updated_at=now() WHERE id=$1`,
+        [id,prepared.payload.json,prepared.fingerprint,update.ocrText,searchText(next),
+          this.options.embeddingEnabled&&update.ocrText.trim()?'pending':'text_ready',ocr.status,key]);
+      if(next.metadata?.rawUiTree)await this.layouts.updatePendingFingerprint(id,row.fingerprint,prepared.fingerprint);
+      await this.changed(tx,id,[row.observation_key,key]);
+      return {id,ocr,duplicate:false};
+    });
+  }
+  async previews(range:Range={}){
+    const page=await this.list(range),hashes=page.items.flatMap(r=>r.blobHash?[r.blobHash]:[]);
+    const sizes=await this.db.all<{hash:string;bytes:number}>('SELECT hash,bytes FROM assets WHERE hash=ANY($1)',[hashes]);
+    const bytes=new Map(sizes.map(r=>[r.hash,r.bytes]));
+    return {...page,items:await Promise.all(page.items.map(r=>this.preview(r,bytes)))};
+  }
+  async sessionCaptureWindow(range:Range&{after:string;before:string},excludedSourceIds:readonly string[]){
+    if(!range.after||!range.before)throw new StoreError('Capture sessions require a bounded range');
+    const sources=(['activity','ui_page','screen'] as const).filter(s=>!range.sources||range.sources.includes(s));
+    const p=new PgParams(),{where}=this.captureScope({...range,capturedOrder:true,sources},p),excluded=p.bind(excludedSourceIds);
+    const rows=await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE ${where} AND NOT EXISTS(
+      SELECT FROM unnest(${excluded}::text[]) x WHERE x=i.source_id OR x='device:'||i.device_id)
+      ORDER BY i.occurred_at DESC,i.id DESC LIMIT 10001`,p.values);
+    return {ids:rows.slice(0,10000).map(r=>r.id).reverse(),scanTruncated:rows.length>10000};
+  }
+  captureBrowseScope(range:Range){
+    const {after,before,...rest}=range;
+    if(!after||!before)throw new StoreError('Timeline requires a bounded range');
+    const p=new PgParams(),{where}=this.captureScope(rest,p),lo=p.bind(after),hi=p.bind(before);
+    return {where:`${where} AND ((i.occurred_at>=${lo} AND i.occurred_at<${hi}) OR EXISTS(
+      SELECT FROM jsonb_array_elements(i.payload_json#>'{stateSeries,samples}') o
+      WHERE (o->>'at')::timestamptz>=${lo} AND (o->>'at')::timestamptz<${hi}))`,values:p.values};
+  }
+  async preview(record:CaptureRecord,blobBytes?:ReadonlyMap<string,number>):Promise<CapturePreview> {return {id:record.id,deviceId:record.deviceId,deviceName:record.deviceName,platform:record.platform,
+      capturedAt:record.capturedAt,source:record.source,appId:record.appId,appName:record.appName,windowTitle:record.windowTitle.slice(0,300),
+      ...(record.stateSeries?{stateSummary:{count:record.stateSeries.samples.length,lastAt:record.stateSeries.samples.at(-1)!.at}}:{}),durationMs:record.durationMs,hasImage:Boolean(record.blobHash),ocr:captureOcrState(record),
+      sizeBytes:Buffer.byteLength(record.ocrText)+(record.blobHash?(blobBytes?blobBytes.get(record.blobHash)??0:Number((await this.db.get<{bytes:number}>('SELECT bytes FROM assets WHERE hash=$1',[record.blobHash]))?.bytes??0)):Number(record.provenance?.metadata?.file?.sizeBytes??0)),
+      ...(record.metadata?.media?{media:record.metadata.media}:{}),
+      textPreview:(record.source==='media'?(record.metadata?.media?.sessions.map(s=>[s.title,s.artist,s.appName].filter(Boolean).join(' · ')).join(' / ')||({available:moteText("未观察到媒体会话"),disabled:moteText("媒体采集已关闭"),permission_required:moteText("媒体权限未授予"),unavailable:moteText("媒体信息暂不可用")}[record.metadata?.media?.status??'unavailable'])):record.source==='notification'||record.source==='device_event'?systemEventText(record.metadata):record.ocrText).slice(0,160)};}
+  async activity(range:Range={},onContributor?:(id:string)=>void):Promise<Activity> {
+    // Assign overlapping sample intervals once per device before applying content/app filters.
+    // A filtered query must not reassign another app's already measured interval to its own samples.
+    const extended:Range={deviceId:range.deviceId,sourceIds:range.sourceIds,after:range.after?new Date(Date.parse(range.after)-21600000).toISOString():undefined,before:range.before?new Date(Date.parse(range.before)+300000).toISOString():undefined};
+    const p=new PgParams(),{where}=this.captureScope({...extended,sources:['screen','activity']},p);
+    const rows=await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE ${where} ORDER BY i.occurred_at,i.id`,p.values);
+    type Counts={durationMs:number;captures:number;activityEvents:number;contentCaptures:number};
+    const apps=new Map<string,Counts&{appId:string;appName:string}>(),devices=new Map<string,Counts&{deviceId:string;deviceName:string}>(),ends=new Map<string,number>();
+    const lower=range.after?Date.parse(range.after):-Infinity,upper=range.before?Date.parse(range.before):Infinity;
+    let totalDurationMs=0,captures=0,activityEvents=0,contentCaptures=0;
+    const observations=(await this.evidenceMetadata(rows.map(r=>r.id))).flatMap(c=>stateSamples(c).map(s=>({...c,capturedAt:s.at,durationMs:s.durationMs}))).sort((a,b)=>a.capturedAt.localeCompare(b.capturedAt)||a.id.localeCompare(b.id));
+    for(const c of observations) {
+      if(c.source!=='screen'&&c.source!=='activity')continue;
+      const t=Date.parse(c.capturedAt),end=Math.min(t,upper),start=Math.max(t-c.durationMs,lower,ends.get(c.deviceId)??-Infinity),durationMs=Math.max(0,end-start);
+      if((t<lower||t>=upper)&&!durationMs)continue;
+      if(durationMs>0){
+        ends.set(c.deviceId,Math.max(ends.get(c.deviceId)??-Infinity,end));
+        // Earlier samples can clip a later selected app even when this sample
+        // is excluded by the requested app/source/collection filter.
+        onContributor?.(c.id);
+      }
+      const activity=c.source==='activity';
+      if(range.source&&c.source!==range.source||range.appId!==undefined&&c.appId!==range.appId||range.collection==='activity'&&!activity||range.collection==='content'&&(activity||c.privacy.collection==='activity'))continue;
+      onContributor?.(c.id);
+      const appKey=JSON.stringify(c.appId?['id',c.appId]:['name',c.appName]);
+      const app=apps.get(appKey)??{appId:c.appId,appName:c.appName||moteText("未识别应用"),durationMs:0,captures:0,activityEvents:0,contentCaptures:0};
+      const d=devices.get(c.deviceId)??{deviceId:c.deviceId,deviceName:c.deviceName,durationMs:0,captures:0,activityEvents:0,contentCaptures:0};
+      for(const bucket of [app,d]){bucket.durationMs+=durationMs;bucket.captures++;if(activity)bucket.activityEvents++;else bucket.contentCaptures++;}
+      apps.set(appKey,app);devices.set(c.deviceId,d);totalDurationMs+=durationMs;captures++;if(activity)activityEvents++;else contentCaptures++;
+    }
+    return {apps:[...apps.values()].sort((a,b)=>b.durationMs-a.durationMs),devices:[...devices.values()],totalDurationMs,captures,activityEvents,contentCaptures};
+  }
+  async mediaActivity(range:MediaActivityRange&Pick<Range,'sourceIds'>={},onContributor?:(id:string)=>void) {
+    const p=new PgParams(),{where}=this.captureScope({deviceId:range.deviceId,sourceIds:range.sourceIds,source:'media',
+      after:range.after,before:range.before?new Date(Date.parse(range.before)+60000).toISOString():undefined},p);
+    const rows=await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE ${where}
+      ORDER BY extract(epoch FROM i.occurred_at)*1000-(i.payload_json->>'durationMs')::bigint,i.occurred_at,i.id`,p.values);
+    return mediaActivity(await this.evidenceMetadata(rows.map(r=>r.id)),range,onContributor);
+  }
+  async gallery(range:{after:string;before:string;deviceId?:string;appId?:string;cursor?:string;limit:number},albums:boolean){
+    return this.screenGroups(range,albums?'albums':'images');
+  }
+  async sessions(range:{after:string;before:string;deviceId?:string;cursor?:string;limit:number;sessionId?:string}){
+    return this.screenGroups(range,range.sessionId?'members':'sessions');
+  }
+  private async screenGroups(range:Range&{limit:number},kind:'albums'|'images'|'sessions'|'members'){
+    const {sessionId,cursor,limit,...scope}=range,p=new PgParams();
+    const where=this.captureScope({...scope,source:'screen',capturedOrder:true},p).where;
+    const albums=kind==='albums',sessions=kind==='sessions';
+    const cte=captureSessionMembersSql(where)+`, selected AS (SELECT *,
+      date_bin(interval '15 minutes',captured_at,timestamptz 'epoch') bucket FROM members
+      ${kind==='members'?'WHERE session_id='+p.bind(sessionId):''})`;
+    const group=albums?'bucket,device_id,app_id':'session_id,device_id,app_id';
+    const sql=cte+(albums||sessions?`, page AS (
+      SELECT ${albums?'(array_agg(id ORDER BY captured_at DESC,id DESC))[1]':'session_id'} id,device_id "deviceId",app_id "appId",
+        (array_agg(app_name ORDER BY captured_at DESC,id DESC))[1] "appName",min(captured_at) "firstAt",max(captured_at) "capturedAt",
+        ${albums?'bucket':'min(captured_at)'} AS after,count(*) count,count(*) FILTER(WHERE has_image) "imageCount"
+      FROM selected GROUP BY ${group})`:`, page AS (
+      SELECT id,device_id "deviceId",app_id "appId",app_name "appName",captured_at "capturedAt",has_image "hasImage",
+        'screen' AS source FROM selected)`);
+    const counts=await this.db.get<{total:number;groups:number}>(`${sql} SELECT (SELECT count(*) FROM selected) total,count(*) groups FROM page`,p.values);
+    if(kind==='members'&&!counts!.total)throw new StoreError('Session changed or is no longer available; refresh the session list',404);
+    let seek='';
+    if(cursor)try{
+      const raw=JSON.parse(Buffer.from(cursor,'base64url').toString());
+      if(albums){
+        const pos=z.object({after:z.string().datetime(),deviceId:z.string(),appId:z.string()}).strict().parse(raw);
+        const at=p.bind(pos.after);
+        seek=`WHERE after<${at} OR (after=${at} AND ("deviceId","appId")>(${p.bind(pos.deviceId)},${p.bind(pos.appId)}))`;
+      }else{
+        const pos=z.object({at:z.string().datetime(),id:z.string().uuid()}).strict().parse(raw);
+        const at=p.bind(pos.at),id=p.bind(pos.id);
+        seek=sessions?`WHERE after<${at} OR (after=${at} AND id>${id})`:`WHERE ("capturedAt",id)<(${at},${id})`;
+      }
+    }catch{throw new StoreError('Invalid gallery or session cursor');}
+    const order=albums?'after DESC,"deviceId","appId"':sessions?'after DESC,id':'"capturedAt" DESC,id DESC';
+    type Screen={id:string;deviceId:string;appId:string;appName:string;capturedAt:Date;firstAt?:Date;after?:Date;hasImage?:boolean;count?:number;imageCount?:number};
+    const rows=await this.db.all<Screen>(`${sql} SELECT * FROM page ${seek} ORDER BY ${order} LIMIT ${p.bind(limit+1)}`,p.values);
+    const items=rows.slice(0,limit).map(({capturedAt,firstAt,after,...r})=>({...r,capturedAt:capturedAt.toISOString(),
+      ...(after&&firstAt?{firstAt:firstAt.toISOString(),after:after.toISOString(),before:new Date(albums?after.getTime()+900000:capturedAt.getTime()+1).toISOString()}:{})}));
+    const last=items.at(-1);
+    return {items,totalCount:counts!.total,...(albums?{albumCount:counts!.groups}:sessions?{sessionCount:counts!.groups,gapMs:300000}:{}),
+      nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify(albums?{after:last.after,deviceId:last.deviceId,appId:last.appId}:
+        {at:sessions?last.firstAt:last.capturedAt,id:last.id})).toString('base64url'):null};
+  }
 }

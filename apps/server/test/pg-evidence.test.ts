@@ -93,3 +93,29 @@ test('pgvector ranks only matching dimensions and models and rechecks a raced de
   await store.forget(records[1].id);
   assert.deepEqual((await revalidateCandidates(store.db,scope,scan)).map(c=>c.id),[records[0].id]);
 });
+
+test('screen OCR, session projections and byte reads track the authorized original',async t=>{
+  const {store}=await fixture(t);
+  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=';
+  const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z',limit:10};
+  const screen={...note(),ocrText:'',platform:'android',source:'screen',appId:'generated.app',appName:'Generated',
+    durationMs:1000,ocr:{status:'pending'},imageBase64:png,imageMime:'image/png'};
+  const ack=await store.ingest(screen);
+  assert.equal(await store.hasRetainedBlob(ack.blobHash!),true);
+  assert.equal((await store.image(ack.id)).bytes.toString('base64'),png);
+  const update={status:'completed' as const,ocrText:'离线识别'};
+  const results=await Promise.all([store.completeOcr(ack.id,update),store.completeOcr(ack.id,update)]);
+  assert.equal(results.filter(r=>!r.duplicate).length,1);
+  assert.equal((await store.ingest(screen)).duplicate,true);
+  assert.equal((await store.search({query:'识别'}))[0].id,ack.id);
+  assert.equal((await store.previews(range)).items[0].textPreview,'离线识别');
+  assert.equal((await store.gallery(range,true)).items.length,1);
+  assert.equal((await store.sessions(range)).items.length,1);
+  assert.equal((await store.activity(range)).totalDurationMs,1000);
+  assert.deepEqual((await store.sessionCaptureWindow(range,[])).ids,[ack.id]);
+  await store.savePerception(ack.id,'ocr',{id:randomUUID(),fingerprint:'synthetic',text:'补充文字'});
+  assert.equal((await store.search({query:'补充'})).length,1);
+  await store.releaseOriginal(ack.id);
+  await assert.rejects(store.image(ack.id),{statusCode:404});
+  await assert.rejects(store.savePerception(ack.id,'ocr',{id:randomUUID(),fingerprint:'stale',text:'过期'}),{statusCode:404});
+});
