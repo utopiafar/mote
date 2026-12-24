@@ -146,8 +146,10 @@ test('competing media receipts preserve one terminal observation and a stable re
   const step={id:randomUUID(),operationId:randomUUID(),input:{captureId},attempts:1,state:'running' as const,availableAt:0,pool:'files.pipeline',kind:'files.pipeline'};
   const [a,b]=await Promise.all([calls.scope(step.id,generation,requestId),other.scope(step.id,generation,requestId)]);
   assert.equal(a,b);
-  const call=await calls.begin({requestId,captureId,generation,step,configuration:'generated',stage:'ocr'});
+  const resourceKey='generated-ocr-worker';
+  const call=await calls.begin({resourceKey,requestId,captureId,generation,step,configuration:'generated',stage:'ocr'});
   assert.equal(call.scope,a);
+  assert.equal((await other.get(requestId))?.resourceKey,resourceKey);
   const base={version:1 as const,stage:'ocr' as const,requestId,incarnation:randomUUID(),acceptedAt:1,startedAt:2,finishedAt:3};
   const success={...base,state:'succeeded' as const},failure={...base,state:'failed' as const,failureCode:'processing_failed' as const};
   const observed=await Promise.all([calls.observe(requestId,success),other.observe(requestId,failure)]);

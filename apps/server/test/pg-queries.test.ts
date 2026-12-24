@@ -146,7 +146,7 @@ test('Ask routes await accepted messages, scoped history, query lists and cancel
     assert.match(stream.body,/event: done/);
     assert.doesNotMatch(stream.body,/Generated task/);
   }finally{
-    release.resolve();queue.close();await runs.stop();await app.close();authorization.close();await files.close();
+    release.resolve();await queue.close();await runs.stop();await app.close();authorization.close();await files.close();
   }
 });
 
