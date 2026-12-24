@@ -164,3 +164,29 @@ test('concurrent commitment replay, targeted owner correction and erasure of the
   assert.deepEqual((await commitments.page({scope})).items,[]);
   assert.doesNotMatch(JSON.stringify(await store.db.all('SELECT private_json FROM assistant_commitment_events')),/Generated (first|later)/);
 });
+
+import {AssistantIdeas} from '../src/assistant-ideas.js';
+import {OwnerQuestions} from '../src/owner-questions.js';
+import {NavStateReader} from '../src/nav-state.js';
+test('ideas and navigation share a live revision fence and withdraw a cached card after evidence erasure',async t=>{
+  const {store,reader,cards,card,first}=await fixture(t);
+  const ideas=new AssistantIdeas(store,cards,new OwnerQuestions(store),{get:async()=>{throw Error('Unexpected task');}},reader,store.invalidation);
+  const nav=new NavStateReader({store});
+  const unregister=ideas.registerBadge();
+  try{
+    const before=await nav.read();
+    assert.equal(JSON.parse(before.body).badges.ideas,0);
+    await cards.publish(card('first'),undefined,scope,()=>{});
+    const fresh=await nav.read();
+    assert.notEqual(fresh.etag,before.etag);
+    assert.equal(JSON.parse(fresh.body).badges.ideas,1);
+    const view=await ideas.viewResponseSwr(scope);
+    assert.equal(JSON.parse(view.body).yours.length,1);
+    assert.equal((await ideas.viewResponseSwr(scope)).etag,view.etag);
+    await store.forget(first.id);
+    assert.equal(JSON.parse((await nav.read()).body).badges.ideas,0);
+    const withdrawn=await ideas.viewResponseSwr(scope);
+    assert.equal(JSON.parse(withdrawn.body).yours.length,0);
+    assert.doesNotMatch(withdrawn.body,/Generated first/);
+  }finally{unregister();}
+});
