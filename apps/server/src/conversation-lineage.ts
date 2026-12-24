@@ -11,14 +11,13 @@ export async function resolveDependencies(store:Store,value:EvidenceDependencies
   if(!value)return;
   if(!value.ids.length)return {...value,ids:[]};
   // Bound each lookup, retaining all ancestors even for cycles across views.
-  const parents=`WITH selected(id) AS (SELECT unnest($1::text[]))
-    SELECT parent_id id FROM evidence_dependency_edges WHERE child_id IN (SELECT id FROM selected)
-    UNION SELECT target_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT id FROM selected)
-    UNION SELECT owner_id FROM evidence_links WHERE owner_type='file' AND target_type='item' AND role='file_evidence' AND target_id IN (SELECT id FROM selected)
-    UNION SELECT item_id FROM item_chunks WHERE id IN (SELECT id FROM selected)
-    UNION SELECT target_id FROM evidence_links WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND owner_id IN (SELECT id FROM selected)
+  const parents=`SELECT parent_id id FROM evidence_dependency_edges WHERE child_id=ANY($1::text[])
+    UNION SELECT target_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=ANY($1::text[])
+    UNION SELECT owner_id FROM evidence_links WHERE owner_type='file' AND target_type='item' AND role='file_evidence' AND target_id=ANY($1::text[])
+    UNION SELECT item_id FROM item_chunks WHERE id=ANY($1::text[])
+    UNION SELECT target_id FROM evidence_links WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND owner_id=ANY($1::text[])
     UNION SELECT e.content_text FROM evidence_links ce JOIN material_state e ON e.kind='material_evidence' AND e.item_id=ce.target_id AND e.revision=substr(ce.role,10)
-      WHERE ce.owner_type='ctx_artifact' AND ce.target_type='material' AND ce.role LIKE 'material:%' AND ce.owner_id IN (SELECT id FROM selected)
+      WHERE ce.owner_type='ctx_artifact' AND ce.target_type='material' AND ce.role LIKE 'material:%' AND ce.owner_id=ANY($1::text[])
     ORDER BY id`;
   const seen=new Set(value.ids),pending=[...seen];
   for(let offset=0;offset<pending.length;){

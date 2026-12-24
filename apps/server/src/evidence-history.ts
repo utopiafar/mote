@@ -33,14 +33,16 @@ export async function invalidateEvidenceHistory(db:PgDatabase,ids:readonly strin
   if(!db.inTransaction)throw new StoreError('History invalidation requires a transaction');
   if(mode==='retired'&&!ids)throw new StoreError('Ordinary retirement requires exact evidence IDs');
   const values=[ids??null];
-  const affects=(body:string)=>`($1::text[] IS NULL OR (${body}#>'{evidenceDependencies,ids}') ?| $1
+  const affects=(body:string,unknownLineage=mode===true)=>`($1::text[] IS NULL OR (${body}#>'{evidenceDependencies,ids}') ?| $1
     OR (${body}#>'{originalEvidenceDependencies,ids}') ?| $1
     OR EXISTS(SELECT FROM jsonb_array_elements(${body}->'citations') c WHERE c->>'id'=ANY($1))
-    ${mode===true?`OR (${body}#>'{evidenceDependencies,complete}') IS DISTINCT FROM 'true'::jsonb
+    ${unknownLineage?`OR (${body}#>'{evidenceDependencies,complete}') IS DISTINCT FROM 'true'::jsonb
       OR (${body}#>'{evidenceDependencies,version}') IS DISTINCT FROM '1'::jsonb`:''})`;
+  // Ordinary removal cannot rule out an uncited read on legacy turns.
+  // Preserve their answers as stale. Revisions still target known edges.
   const affected=await db.all<SavedTurn>(`SELECT id,conversation_id,json FROM conversation_turns
     WHERE json->>'evidenceDeleted' IS DISTINCT FROM 'true' AND jsonb_typeof(json->'result')='object'
-      AND (${affects("(json->'result')")} OR json#>'{historyEvidenceDependencies,ids}' ?| $1 OR
+      AND (${affects("(json->'result')",mode!==false)} OR json#>'{historyEvidenceDependencies,ids}' ?| $1 OR
         EXISTS(SELECT FROM conversation_retired_turn_roots r WHERE r.turn_id=conversation_turns.id AND r.evidence_id=ANY($1)))
     ORDER BY id FOR UPDATE`,values);
   const changed=new Set<string>();
