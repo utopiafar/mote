@@ -25,3 +25,9 @@ test('generated stores use private databases and reopen committed state only in 
     await reopened.close();
   }
 });
+
+test('server suite starts without an inherited external database target', () => {
+  // Never print a URL or a password in an assertion message.
+  assert.equal(Boolean(process.env.MOTE_DATABASE_URL?.trim()), false);
+  assert.equal(Boolean(process.env.PGHOSTADDR?.trim()), false);
+});

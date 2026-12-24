@@ -9,8 +9,8 @@
     "start": "node dist/index.js",
     "build": "tsc -b --stopBuildOnErrors && node scripts/build-assets.mjs",
     "typecheck": "tsc -b tsconfig.check.json --stopBuildOnErrors",
-    "test": "node --import tsx --test --test-concurrency=4 --test-timeout=120000 test/*.test.ts",
-    "test:file": "node --import tsx --test --test-concurrency=4 --test-timeout=120000"
+    "test": "node --import ./scripts/test-environment.mjs --import tsx --test --test-concurrency=4 --test-timeout=120000 test/*.test.ts",
+    "test:file": "node --import ./scripts/test-environment.mjs --import tsx --test --test-concurrency=4 --test-timeout=120000"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.0.4",
