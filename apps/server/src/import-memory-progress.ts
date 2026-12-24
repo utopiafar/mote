@@ -37,29 +37,27 @@ function memberProgress(job:Job,batches:Batch[],checkpoints:Set<string>,sourceId
 }
 
 /** Read-only projection of the original receipt queue. Never authorizes or creates work. */
-export function importMemoryProgress(store:Store,captureIds:readonly string[]):ImportMemoryProgress|undefined {
-  if(!captureIds.length||!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_input_authorizations'").get())return;
+export async function importMemoryProgress(store:Store,captureIds:readonly string[]):Promise<ImportMemoryProgress|undefined> {
+  if(!captureIds.length)return;
   const progress:ImportMemoryProgress={total:new Set(captureIds).size,receipts:0,completed:0,pending:0,running:0,failed:0,waitingForModel:0,paused:0,cancelled:0,disabled:0,unavailable:0,superseded:0,jobIds:[]};
   const records=new Map<string,State[]>(),jobs=new Set<string>(),receipts=new Set<string>(),jobValues=new Map<string,Job>();
-  // json_each keeps large imports within SQLite's bound-parameter limit.
-  const rows=store.db.prepare(`SELECT DISTINCT original.value AS id,c.id AS present,h.content_text AS current_id,
-    a.source_id,a.input_key,a.scope,a.authorized,a.revoked_at,a.job_id,j.json,json_extract(r.metadata_json,'$.error') AS error
-    FROM json_each(?) original LEFT JOIN items c ON c.id=original.value AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
+  const rows=await store.db.all<{id:string;present:string|null;current_id:string|null;source_id:string|null;input_key:string|null;scope:string|null;authorized:boolean|null;revoked_at:Date|null;job_id:string|null;json:Job|null;error:string|null}>(`SELECT DISTINCT original.value AS id,c.id AS present,h.content_text AS current_id,
+    a.source_id,a.input_key,a.scope,a.authorized,a.revoked_at,a.job_id,j.json,r.metadata_json->>'error' AS error
+    FROM unnest($1::text[]) original(value) LEFT JOIN items c ON c.id=original.value AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
     LEFT JOIN connector_sync_state v ON v.kind='source_version' AND v.content_text=c.id
     LEFT JOIN connector_sync_state h ON h.kind='source_head' AND h.item_id=v.item_id AND h.revision=v.revision
     LEFT JOIN memory_input_authorizations a ON a.capture_id=c.id
     LEFT JOIN memory_jobs j ON j.id=a.job_id
     LEFT JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.content_text=a.input_key AND r.revision=a.scope
-      AND EXISTS(SELECT 1 FROM material_state m WHERE m.id='mh:'||r.item_id AND m.kind='material_head' AND m.content_text=a.source_id)`)
-    .all(JSON.stringify([...new Set(captureIds)]));
-  for(const row of rows)if(row.job_id&&row.json&&!jobValues.has(String(row.job_id)))jobValues.set(String(row.job_id),JSON.parse(String(row.json)) as Job);
+      AND EXISTS(SELECT 1 FROM material_state m WHERE m.id='mh:'||r.item_id AND m.kind='material_head' AND m.content_text=a.source_id)`,[[...new Set(captureIds)]]);
+  for(const row of rows)if(row.job_id&&row.json&&!jobValues.has(String(row.job_id)))jobValues.set(String(row.job_id),row.json);
   const packageIds=[...jobValues].filter(([,job])=>job.workPackage).map(([id])=>id),batches=new Map<string,Batch[]>(),checkpointKeys=new Set<string>();
-  for(const row of store.db.prepare('SELECT job_id,json FROM memory_batches WHERE job_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(packageIds))){
-    const id=String(row.job_id),batch=JSON.parse(String(row.json)) as Batch,list=batches.get(id)??[];list.push(batch);batches.set(id,list);
+  for(const row of await store.db.all<{job_id:string;json:Batch}>('SELECT job_id,json FROM memory_batches WHERE job_id=ANY($1)',[packageIds])){
+    const id=String(row.job_id),batch=row.json,list=batches.get(id)??[];list.push(batch);batches.set(id,list);
     for(const chunk of batch.chunks??[])checkpointKeys.add(chunk.key);
   }
   for(const id of packageIds)for(const chunk of jobValues.get(id)!.authorizedChunks)checkpointKeys.add(chunk.key);
-  const checkpoints=new Set(store.db.prepare('SELECT key FROM memory_checkpoints WHERE key IN (SELECT value FROM json_each(?))').all(JSON.stringify([...checkpointKeys])).map(row=>String(row.key)));
+  const checkpoints=new Set((await store.db.all<{key:string}>('SELECT key FROM memory_checkpoints WHERE key=ANY($1)',[[...checkpointKeys]])).map(row=>String(row.key)));
   for(const row of rows){
     const id=String(row.id),states=records.get(id)??[];records.set(id,states);
     if(row.scope)receipts.add(JSON.stringify([row.source_id,row.input_key,row.scope]));

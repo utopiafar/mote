@@ -5,8 +5,6 @@ import {rm} from 'node:fs/promises';
 import {z} from 'zod';
 import type {FastifyInstance} from 'fastify';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
-import {installSchemaPlan} from './schema-installation.js';
-import {importUploadsSchemaInstallation} from './import-schema.js';
 import {ArchivedFileStore,archiveRelativePath} from './archived-files.js';
 import {FILE_MAX_BYTES,FILE_PART_RECEIPTS} from '@mote/shared';
 import {privateDirectory,readContentFile,writeContentFile} from './private-storage.js';
@@ -19,7 +17,7 @@ type Session=z.infer<typeof manifestSchema>&{id:string;fileId?:string;parts:Reco
 /** Bounded binary upload staged on disk without SQLite upload tables. */
 export class ImportUploads {
  private directory:string;private pending=new Map<string,Promise<unknown>>();private closing=new AbortController();private closed=false;private closingTask?:Promise<void>;
- constructor(private store:Store,private files:ArchivedFileStore){this.directory=join(store.directory,'import-uploads');privateDirectory(this.directory);installSchemaPlan(store.db,[importUploadsSchemaInstallation]);}
+ constructor(private store:Store,private files:ArchivedFileStore){this.directory=join(store.directory,'import-uploads');privateDirectory(this.directory);}
  private assertOpen(){if(this.closed)throw new StoreError('Import uploads are closed',503);}
  private sessionPath(id:string){return join(this.directory,`${id}.session.json`);}
  private readSession(id:string):Session|undefined{const p=this.sessionPath(id);if(!existsSync(p))return undefined;return JSON.parse(readFileSync(p,'utf8')) as Session;}
@@ -59,12 +57,12 @@ export class ImportUploads {
  }
  private async commitOnce(id:string,signal?:AbortSignal){
   const cancellation=AbortSignal.any([this.closing.signal,...(signal?[signal]:[])]);cancellation.throwIfAborted();
-  const manifest=this.load(id);if(manifest.fileId){const file=this.files.get(manifest.fileId);await this.releaseParts(id);return file;}
+  const manifest=this.load(id);if(manifest.fileId){const file=await this.files.get(manifest.fileId);await this.releaseParts(id);return file;}
   const parts=Object.values(manifest.parts).sort((a,b)=>a.part-b.part);
   if(parts.length!==Math.ceil(manifest.sizeBytes/PART))throw new StoreError('Import upload incomplete',409);
   const directory=this.directory;
   function* buffers(){let index=0;for(const part of parts){if(Number(part.part)!==index)throw new StoreError('Missing import part',409);const bytes=readContentFile(join(directory,id,String(index++)));if(bytes.length!==part.bytes||sha256(bytes)!==part.hash)throw new StoreError('Import checksum mismatch',409);yield bytes;}}
-  const file=manifest.sizeBytes<=PART?this.files.putParts({name:manifest.name,mimeType:manifest.mimeType},buffers(),manifest.sizeBytes):await this.files.putUpload({name:manifest.name,mimeType:manifest.mimeType},join(directory,id),parts,manifest.sizeBytes,cancellation,()=>{this.load(id);});
+  const file=manifest.sizeBytes<=PART?await this.files.putParts({name:manifest.name,mimeType:manifest.mimeType},buffers(),manifest.sizeBytes):await this.files.putUpload({name:manifest.name,mimeType:manifest.mimeType},join(directory,id),parts,manifest.sizeBytes,cancellation,()=>{this.load(id);});
   cancellation.throwIfAborted();this.load(id);
   this.writeSession({...manifest,fileId:file.id,parts:{}});
   await rm(join(this.directory,id),{force:true,recursive:true});return file;

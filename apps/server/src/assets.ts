@@ -152,7 +152,7 @@ export class AssetStore {
    },{maxRetries:0});
   }finally{await rm(staging,{recursive:true,force:true});}
  }
- async putParts(chunks:Iterable<Buffer>,expectedBytes:number,expectedHash?:string,authorize?:()=>void):Promise<Asset & {release:()=>Promise<void>}> {
+ async putParts(chunks:Iterable<Buffer>|AsyncIterable<Buffer>,expectedBytes:number,expectedHash?:string,authorize?:()=>void):Promise<Asset & {release:()=>Promise<void>}> {
   if(!Number.isSafeInteger(expectedBytes)||expectedBytes<0||expectedBytes>FILE_MAX_BYTES||expectedHash!==undefined&&!/^[a-f0-9]{64}$/.test(expectedHash))throw new StoreError('Invalid asset size or hash',413);
   await authorize?.();
   this.directories();
@@ -161,7 +161,7 @@ export class AssetStore {
   const singlePart=expectedBytes>0&&expectedBytes<=FILE_PART_BYTES;
   const write=(bytes:Buffer)=>{if(!singlePart)writeAssetPart(metadataFd!,{part,hash:hashOf(bytes),bytes:bytes.length});writeContentFile(join(staging,String(part++)),bytes);};
   try{
-   for(const chunk of chunks){
+   for await(const chunk of chunks){
     if(!Buffer.isBuffer(chunk)||size+chunk.length>expectedBytes)throw new StoreError('Asset exceeds declared size',409);
     size+=chunk.length;digest.update(chunk);let offset=0;
     if(pending.length){const take=Math.min(FILE_PART_BYTES-pending.length,chunk.length);pending=Buffer.concat([pending,chunk.subarray(0,take)]);offset=take;if(pending.length===FILE_PART_BYTES){write(pending);pending=Buffer.alloc(0);}}

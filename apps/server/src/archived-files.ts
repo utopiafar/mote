@@ -46,7 +46,7 @@ export class ArchivedFileStore {
     await authorize();const relativePath=archiveRelativePath(input.name),asset=await this.store.assets.putParts([input.bytes],input.bytes.length,undefined,authorize);
     return this.savePrepared({relativePath,name:basename(relativePath),mimeType:input.mimeType},input.bytes.length,asset,authorize);
   }
-  async putParts(input:{name:string;mimeType?:string;relativePath?:string},parts:Iterable<Buffer>,sizeBytes:number,authorize?:()=>void):Promise<ArchivedFile> {
+  async putParts(input:{name:string;mimeType?:string;relativePath?:string},parts:Iterable<Buffer>|AsyncIterable<Buffer>,sizeBytes:number,authorize?:()=>void):Promise<ArchivedFile> {
     const relativePath=archiveRelativePath(input.relativePath??input.name),name=basename(relativePath),mimeType=input.mimeType?.trim()||'application/octet-stream';
     if(mimeType.length>200||/[\r\n\u0000]/.test(mimeType))throw new StoreError('Invalid file MIME type');
     const asset=await this.store.assets.putParts(parts,sizeBytes,undefined,authorize);
