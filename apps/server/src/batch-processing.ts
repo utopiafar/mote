@@ -149,7 +149,7 @@ export class BatchProcessing {
   }
   private async valid(step:ExecutionStep){
     if(this.closed)return false;
-    try{return await this.engine.readBatch(async()=>{
+    try{return await this.engine.readBatch((step.input as StepInput).batchId,async()=>{
       const parent=await this.parent(step),input=step.input as StepInput;
       const authority=this.readAuthority(parent);
       await this.tasks.evidenceDependencies(parent.id,parent.revision,authority.parent);
@@ -184,7 +184,7 @@ export class BatchProcessing {
     await yieldTurn();signal.throwIfAborted();
     const started=performance.now(),input=step.input as StepInput;
     if(input.itemId)await this.product?.prepareEvidence?.(step,signal,assertGrant);
-    const {parent,plan,itemInput}=await this.engine.readBatch(async()=>{
+    const {parent,plan,itemInput}=await this.engine.readBatch(input.batchId,async()=>{
       const parent=await this.parent(step),authority=this.readAuthority(parent);
       const plan=await this.tasks.input<Plan>(parent.id,parent.revision,authority.parent),item=input.itemId?await this.tasks.get(input.itemId):undefined;
       return {parent,plan,itemInput:item&&await this.itemInput(step,item,authority.item(item))};
@@ -280,7 +280,7 @@ export class BatchProcessing {
     return batch;
   }
   progress(id:string){
-    return this.engine.readBatch(async()=>{
+    return this.engine.readBatch(id,async()=>{
       const task=await this.batch(id),steps=await this.engine.batchSteps(id),items=steps.filter(step=>step.kind==='batch.item');
       return {task,completed:items.filter(step=>step.state==='succeeded').length,total:items.length,items,reduce:steps.find(step=>step.kind==='batch.reduce')};
     });

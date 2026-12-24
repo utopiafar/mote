@@ -240,6 +240,17 @@ test('batch tasks, evidence pins and job admission race once and project a verif
    assert.equal((await batches.progress(a.id)).completed,2);
    assert.equal((await batches.result(a.id))?.answer,'sum');
    assert.equal(calls,3);
+   // A nested claim cannot promote its outer transaction to repeatable read.
+   // A sibling may update a different item, but not this parent mid-validation.
+   let enter!:()=>void,release!:()=>void;
+   const entered=new Promise<void>(done=>{enter=done;}),held=new Promise<void>(done=>{release=done;});
+   const claim=store.db.transaction(()=>queue.readBatch(a.id,async()=>{enter();await held;}));
+   try{
+     await Promise.race([entered,claim]);
+     const free=await store.db.all("SELECT id FROM task_records WHERE kind IN ('batch','batch.item') FOR UPDATE SKIP LOCKED");
+     assert.equal(free.length,2);
+     assert.equal(free.some(row=>row.id===a.id),false);
+   }finally{release();await claim;}
    assert.equal((await store.db.all("SELECT id FROM task_records WHERE kind IN ('batch','batch.item')")).length,3);
    assert.equal((await store.db.all("SELECT id FROM jobs WHERE kind LIKE 'batch.%'")).length,3);
  }finally{await batches.close();await queue.close();authority.close();}

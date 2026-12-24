@@ -316,8 +316,14 @@ export class JobQueue {
    return write();
   });
  }
- readBatch<T>(read:()=>Promise<T>){
-  return this.store.db.transaction(read,{isolation:'repeatable read'});
+ async readBatch<T>(id:string,read:()=>Promise<T>){
+  const db=this.store.db;
+  if(!db.inTransaction)return db.transaction(read,{isolation:'repeatable read'});
+  // A claim already owns its job. A savepoint cannot upgrade the parent's
+  // snapshot. Hold the batch task while validating and projecting this
+  // transition so a sibling's progress cannot appear to revoke its inputs.
+  await db.get("SELECT id FROM task_records WHERE kind='batch' AND id=$1 FOR UPDATE",[id]);
+  return read();
  }
  async batchSteps(id:string){
   return (await this.store.db.all<Row>(`SELECT * FROM jobs WHERE kind IN ('batch.item','batch.reduce')
