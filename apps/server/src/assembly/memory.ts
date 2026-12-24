@@ -187,7 +187,7 @@ export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   const boundedQuery:typeof query=async input=>{
     const capacity=nativeCapacityForRequest(input);
     if(capacity){
-      assertMemoryRequestFits(input,memories.readEvidence(input.evidenceIds??[]),capacity);
+      assertMemoryRequestFits(input,await memories.readEvidence(input.evidenceIds??[]),capacity);
       if(input.traceContext?.phase==='review'&&input.modelBudget?.contextWindowSource==='configured'){
         diagnostics.agentTrace({type:'memory.review_budget',stage:'starting',payload:{
           contextWindow:capacity.contextWindow,outputReserve:capacity.maxOutputTokens,
@@ -196,10 +196,10 @@ export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
     }
     return queryWithMemoryValidationFeedback(input,query);
   };
-  const memoryPipelineOptions:MemoryPhasePipelineOptions={allowQueryImages:()=>configService.current(perceptionConfigDomain).allowQueryImages,...(dependencies.ambientContext?{ambientContext:dependencies.ambientContext}:{}),onPublished:(step,items,job)=>{if(dependencies.scheduleMemoryTopics!==false)topics.current?.enqueue(step,items,job.configuration?.profileId??job.modelProfileId,job.configuration?.model??job.modelOverride);},assertIntegrationAuthority:()=>modelAuthorization.assertCurrent(),withIntegrationAuthority:(id,manual,evidenceIds,task)=>manual?modelAuthorization.run('owner-integration:'+id,task):modelAuthorizationHost.automatic('automatic-integration:'+id,'integration',modelAuthorizationHost.evidenceTriggers(evidenceIds),task),integrationReadInput:cards=>memoryIntegrationImageInputs(store,materials,cards.flatMap(card=>card.evidence)),assertIntegrationReadable:cards=>memoryRead.assertMemoryReadable(cards),ownerPublication:memoryOwnerPublication,batchCharacters:()=>configService.current(memoryConfigDomain).batchCharacters,strategies:memoryStrategies,executor,store,memories,concurrency:()=>runtimeSettings.execution().memoryConcurrency,admission:{materialSourceCurrent:(pin,id)=>inputReader.materialSourceCurrent(pin,id),materialPlanAllowed:id=>inputReader.materialPlanAllowed(id,new EvidenceExposurePolicy()),materialInput:(ref,required)=>materials.input(ref,required),materialRequirements:ref=>materialMemoryWork.sourceRequirements(ref),automaticAllowed:async job=>await materialMemoryWork.authorized(job)&&[...(job.automaticGrants??[]),...(job.automaticGrant?[job.automaticGrant]:[])].every(grant=>sourcePipelines.memoryAllowed(grant.sourceId)),deletionEvidenceAllowedForMemory:id=>inputReader.deletionContextAllowed(id,new EvidenceExposurePolicy()),materialAllowedForMemory:(ref,profileId,required,selectionReady)=>inputReader.materialAllowedForMemory(ref,new EvidenceExposurePolicy(),required,selectionReady)},models:{capacity:requestCapacity,configuration:memoryConfiguration,model:id=>modelSettings.select('memory',id).settings.model,configured:id=>{try{return agent.configuredFor(modelSettings.select('memory',id).id);}catch{return false;}}},phases:{defaultReviewMode:dependencies.defaultMemoryReviewMode??'direct',understand,onValidationFailure:event=>diagnostics.record('agent.memory_validation_failed',{jobId:event.jobId,batchId:event.batchId,batchIndex:event.batchIndex,attempt:event.attempt,runId:event.runId,validationCode:event.code,validationPhase:event.phase,...event.details},'warn'),query:boundedQuery,skillVersion:`memory-extraction@${skillCatalog().find(s=>s.id==='memory-extraction')!.version}`}};
+  const memoryPipelineOptions:MemoryPhasePipelineOptions={allowQueryImages:()=>configService.current(perceptionConfigDomain).allowQueryImages,...(dependencies.ambientContext?{ambientContext:dependencies.ambientContext}:{}),onPublished:(step,items,job)=>{if(dependencies.scheduleMemoryTopics!==false)topics.current?.enqueue(step,items,job.configuration?.profileId??job.modelProfileId,job.configuration?.model??job.modelOverride);},assertIntegrationAuthority:()=>modelAuthorization.assertCurrent(),withIntegrationAuthority:(id,manual,evidenceIds,task)=>manual?modelAuthorization.run('owner-integration:'+id,task):modelAuthorizationHost.automatic('automatic-integration:'+id,'integration',()=>modelAuthorizationHost.evidenceTriggers(evidenceIds),task),integrationReadInput:cards=>memoryIntegrationImageInputs(store,materials,cards.flatMap(card=>card.evidence)),assertIntegrationReadable:cards=>memoryRead.assertMemoryReadable(cards),ownerPublication:memoryOwnerPublication,batchCharacters:()=>configService.current(memoryConfigDomain).batchCharacters,strategies:memoryStrategies,executor,store,memories,concurrency:()=>runtimeSettings.execution().memoryConcurrency,admission:{materialSourceCurrent:(pin,id)=>inputReader.materialSourceCurrent(pin,id),materialPlanAllowed:id=>inputReader.materialPlanAllowed(id,new EvidenceExposurePolicy()),materialInput:(ref,required)=>materials.input(ref,required),materialRequirements:ref=>materialMemoryWork.sourceRequirements(ref),automaticAllowed:async job=>await materialMemoryWork.authorized(job)&&[...(job.automaticGrants??[]),...(job.automaticGrant?[job.automaticGrant]:[])].every(grant=>sourcePipelines.memoryAllowed(grant.sourceId)),deletionEvidenceAllowedForMemory:id=>inputReader.deletionContextAllowed(id,new EvidenceExposurePolicy()),materialAllowedForMemory:(ref,profileId,required,selectionReady)=>inputReader.materialAllowedForMemory(ref,new EvidenceExposurePolicy(),required,selectionReady)},models:{capacity:requestCapacity,configuration:memoryConfiguration,model:id=>modelSettings.select('memory',id).settings.model,configured:id=>{try{return agent.configuredFor(modelSettings.select('memory',id).id);}catch{return false;}}},phases:{defaultReviewMode:dependencies.defaultMemoryReviewMode??'direct',understand,onValidationFailure:event=>diagnostics.record('agent.memory_validation_failed',{jobId:event.jobId,batchId:event.batchId,batchIndex:event.batchIndex,attempt:event.attempt,runId:event.runId,validationCode:event.code,validationPhase:event.phase,...event.details},'warn'),query:boundedQuery,skillVersion:`memory-extraction@${skillCatalog().find(s=>s.id==='memory-extraction')!.version}`}};
   let memoryPhasePipeline!:MemoryPhasePipelinePlatform;
   memoryPhasePipeline=createMemoryPhasePipeline({pipeline:memoryPipelineOptions,review:{query:boundedQuery,deletions:memories.deletions,
-    prepareReviewRequest:(input,{resumedFromExtraction,withExtractionContext})=>{
+    prepareReviewRequest:async(input,{resumedFromExtraction,withExtractionContext})=>{
       const settings=modelSettings.select('memory',input.modelProfileId).settings;
       const configuredWindow=settings.contextWindow;
       if(!resumedFromExtraction&&(configuredWindow===undefined||!withExtractionContext))return input;
@@ -210,13 +210,13 @@ export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
       if(withExtractionContext){
         const candidate=modelBudget?{...withExtractionContext,modelBudget}:withExtractionContext;
         const reviewCapacity=nativeCapacityForRequest(candidate);
-        if(reviewCapacity&&memoryRequestUsage(candidate,memories.readEvidence(candidate.evidenceIds??[]),reviewCapacity).fits)return candidate;
+        if(reviewCapacity&&memoryRequestUsage(candidate,await memories.readEvidence(candidate.evidenceIds??[]),reviewCapacity).fits)return candidate;
       }
       return resumedFromExtraction&&modelBudget?{...input,modelBudget}:input;
     },
-    snapshot:(input,result)=>{
+    snapshot:async(input,result)=>{
       const ids=input.evidenceReadRanges?[...new Set([...(input.evidenceIds??[]),...memoryReadRanges(result,input.evidenceRanges??[],input.evidenceReadRanges).map(range=>range.id)])]:input.evidenceIds??[];
-      const records=memories.readEvidenceIfCurrent(ids);
+      const records=await memories.readEvidenceIfCurrent(ids);
       if(!records)throw new StoreError('Memory evidence changed during review',409);
       const visible=new Set(records.map(record=>record.id));
       if(ids.some(id=>!visible.has(id)))throw new StoreError('Memory evidence changed during review',409);
@@ -238,7 +238,7 @@ export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
     files,memories,pipeline:memoryPipeline,integrationSettings:memoryIntegrationSettings,
     semanticArtifacts:lifecycleRuntime.semanticArtifacts,providerCooldownCheck:lifecycleRuntime.providerCooldownCheck,
     insights:lifecycleRuntime.insights,insightTimeout:lifecycleRuntime.insightTimeout,
-    defaultTimeZone:()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone}),
+    defaultTimeZone:async()=>resolveDefaultTimeZone({devices:await store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone}),
     query:lifecycleRuntime.query,
     model:()=>modelSettings.select('memory').settings.model,extensions:lifecycleRuntime.replacements,
     automatic:lifecycleRuntime.automatic,whenReady:lifecycleRuntime.whenReady,

@@ -18,8 +18,8 @@ export type MemoryReviewInput=QueryInput&{memoryReviewQuestion?:string;memoryRev
 export type PrepareMemoryReviewRequest=(input:QueryInput,context:{
   resumedFromExtraction:boolean;
   withExtractionContext?:QueryInput;
-})=>QueryInput;
-type ReviewOptions={draftOrigin?:MemoryDraftOrigin;deletions?:MemoryDeletions;snapshot?:()=>string;strategy?:MemoryReviewStrategy|null;recipe?:MemoryRecipeBinding;taskInstructions?:string;prepareReviewRequest?:PrepareMemoryReviewRequest};
+})=>QueryInput|Promise<QueryInput>;
+type ReviewOptions={draftOrigin?:MemoryDraftOrigin;deletions?:MemoryDeletions;snapshot?:()=>string|Promise<string>;strategy?:MemoryReviewStrategy|null;recipe?:MemoryRecipeBinding;taskInstructions?:string;prepareReviewRequest?:PrepareMemoryReviewRequest};
 
 export const memoryReviewSupportsEdits=(input:QueryInput)=>
   (input.taskContext?.memoryWork as {workContract?:MemoryWorkContract}|undefined)?.workContract==='range-evaluation@1'&&!input.processingImages?.length;
@@ -70,8 +70,8 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   try{value=JSON.parse(draft.answer);if(!Array.isArray(value.memories))throw Error();}catch{throw new MemoryOutputValidationError('json','Invalid memory draft');}
   let draftImages:ReturnType<typeof memoryImageReadReceipts>;
   try{draftImages=memoryImageReadReceipts(draft);}catch{throw new MemoryOutputValidationError('image_evidence','Invalid extraction image delivery proof');}
-  const deletionSnapshot=options?.deletions?.snapshot();
-  const finish=async(result:QueryResult)=>{const reviewed=options?.deletions?await options.deletions.review(input,result):result;if(deletionSnapshot!==options?.deletions?.snapshot())throw new StoreError('Memory deletion policy changed during review',409);return reviewed;};
+  const deletionSnapshot=await options?.deletions?.snapshot();
+  const finish=async(result:QueryResult)=>{const reviewed=options?.deletions?await options.deletions.review(input,result):result;if(deletionSnapshot!==await options?.deletions?.snapshot())throw new StoreError('Memory deletion policy changed during review',409);return reviewed;};
   const receipt=(result:QueryResult,decision:MemoryReviewReceipt['decision'],inputHash?:string,model=result.usage?.model)=>{
     receipts.set(result,{deletionSnapshot,resultHash:sha256(result.answer),strategy:memoryStrategyPin(strategy??defaultMemoryReviewStrategy),policy:'bounded-exact-review@1',decision,draftRunId:draft.runId,reviewRunId:decision==='empty'?undefined:result.runId,checkedAt:new Date().toISOString(),contextTime:input.contextTime,inputHash,model});return result;
   };
@@ -79,14 +79,14 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   if(options?.strategy===null){
     const recipe=options.recipe!==undefined?memoryRecipeBindingSchema.parse(options.recipe):undefined;
     if(!input.validateOutput||(recipe?recipe.review!==null:!['memory-extraction','coding-memory','memory-strategy'].includes(input.skill??'')||options.draftOrigin==='native-engine'))throw new StoreError('Direct Memory publication requires an explicit direct decision and host validation',409);
-    const snapshot=options.snapshot?.();
+    const snapshot=await options.snapshot?.();
     const validate=async(result:QueryResult)=>{
       input.signal?.throwIfAborted();
-      if(snapshot!==options.snapshot?.())throw new StoreError('Memory extraction inputs changed',409);
+      if(snapshot!==await options.snapshot?.())throw new StoreError('Memory extraction inputs changed',409);
       const failure=await input.validateOutput!({...result,trace:[]});
       if(failure)throw new MemoryOutputValidationError(Object.hasOwn(validationFeedback,failure.code)?failure.code as MemoryOutputValidationCode:'schema','Memory extraction failed host validation',{workContract:contract});
       input.signal?.throwIfAborted();
-      if(snapshot!==options.snapshot?.())throw new StoreError('Memory extraction inputs changed',409);
+      if(snapshot!==await options.snapshot?.())throw new StoreError('Memory extraction inputs changed',409);
     };
     // Native implementations selecting this path must already produce the Mote
     // output contract; an upstream draft does not bypass canonical validation.
@@ -99,16 +99,16 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
     return result;
   }
   const native=options?.draftOrigin==='native-engine';
-  const snapshot=options?.snapshot?.();
+  const snapshot=await options?.snapshot?.();
   const {signal,validateOutput,onProgress:_onProgress,onTrace:_onTrace,onUsage:_onUsage,traceContext,modelSessionId,...semanticInput}=input;
   const key=snapshot!==undefined&&input.validateOutput&&input.contextTime&&input.evidenceIds?.length&&input.evidenceRanges?.length&&['memory-extraction','coding-memory','memory-strategy'].includes(input.skill??'')?sha256(JSON.stringify(['bounded-exact-review@1',native?'native-engine':'mote',strategy??defaultMemoryReviewStrategy,options?.taskInstructions,semanticInput,value,draft.citations,snapshot,deletionSnapshot,...(contextPagesRequired?['review-context-pages-required@1']:[])])):undefined;
   const validate=async(result:QueryResult)=>{
     signal?.throwIfAborted();
-    if(snapshot!==undefined&&options!.snapshot!()!==snapshot)throw new StoreError('Memory review inputs changed',409);
+    if(snapshot!==undefined&&await options!.snapshot!()!==snapshot)throw new StoreError('Memory review inputs changed',409);
     const failure=await validateOutput?.({...result,trace:[]});
     if(failure)throw new MemoryOutputValidationError(Object.hasOwn(validationFeedback,failure.code)?failure.code as MemoryOutputValidationCode:'schema','Memory review failed host validation',{workContract:contract});
     signal?.throwIfAborted();
-    if(snapshot!==undefined&&options!.snapshot!()!==snapshot)throw new StoreError('Memory review inputs changed',409);
+    if(snapshot!==undefined&&await options!.snapshot!()!==snapshot)throw new StoreError('Memory review inputs changed',409);
   };
   // Native facts are unreviewed proposals with an upstream schema. The
   // independent model must inspect originals and produce Mote's contract.
@@ -123,7 +123,7 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
     ...request,evidenceIds:[...new Set([...(request.evidenceIds??[]),...extractionPages.map(page=>page.id)])],
     evidenceRanges:[...(request.evidenceRanges??[]),...extractionPages],
   }:undefined;
-  const prepared=options?.prepareReviewRequest?.(request,{resumedFromExtraction:resumeReviewFromExtraction===true,withExtractionContext});
+  const prepared=await options?.prepareReviewRequest?.(request,{resumedFromExtraction:resumeReviewFromExtraction===true,withExtractionContext});
   const reviewed=await query(prepared??request);
   await validate(reviewed);
   let reviewedImages:ReturnType<typeof memoryImageReadReceipts>;

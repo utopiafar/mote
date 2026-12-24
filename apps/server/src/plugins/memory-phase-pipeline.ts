@@ -20,7 +20,7 @@ export interface MemoryPhaseReviewDependencies {
   readonly prepareReviewRequest?:PrepareMemoryReviewRequest;
   readonly deletions?:MemoryDeletions;
   /** Exact current original/model snapshot for review freshness checks. */
-  readonly snapshot?:(input:QueryInput,result:QueryResult)=>string;
+  readonly snapshot?:(input:QueryInput,result:QueryResult)=>string|Promise<string>;
   readonly taskInstructions?:string;
 }
 export interface MemoryPhasePipelineDependencies {

@@ -155,3 +155,51 @@ test('the lifecycle job grant commits a checkpoint and the automatic stop rolls 
     assert.equal(await automation.accepting(),true);
   }finally{await lifecycle.close();await executor.close();}
 });
+
+import {Conversations} from '../src/conversations.js';
+import {EvidenceReader} from '../src/evidence-reader.js';
+import {FileStore} from '../src/files.js';
+import {SourceStore} from '../src/sources.js';
+import {MemoryPipeline} from '../src/memory-pipeline.js';
+import {createMemoryLifecycleService} from '../src/plugins/memory-lifecycle-service.js';
+import {recoverableMemoryJobs} from '../src/lifecycle-extensions.js';
+import {reviewMemory,memoryReviewReceipt} from '../src/memory-review.js';
+
+test('Cordis memory service awaits registration and recovers only activated detached jobs',async t=>{
+  const store=await setup(t),sources=new SourceStore(store),files=new FileStore(store,sources);
+  const {memories}=new EvidenceReader(store,sources,files),conversations=new Conversations(store);
+  const query=async()=>{throw Error('no model call expected');};
+  const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>false,model:()=> 'generated'},phases:{query}});
+  const integrationSettings=new MemoryIntegrationSettings(store,pipeline.strategies);
+  await integrationSettings.initialize();
+  const service=createMemoryLifecycleService({store,files,memories,conversations,pipeline,integrationSettings,
+    configured:()=>false,automatic:false,whenReady:()=>{},query,model:()=> 'generated'});
+  try{
+    await service.prepare();
+    service.start();
+    const ids=(await service.lifecycle.view()).extensions.map(item=>item.id);
+    assert.deepEqual(ids,['extraction','consolidation','working','insights']);
+    for(const [id,extra] of Object.entries({detached:{},manual:{activationRequired:true},material:{originKey:'material:generated'},
+      scheduled:{importJobId:'lifecycle:generated'},parked:{status:'waiting_for_input',inputPlanVersion:1,errorCode:'memory_owner_input_required'}})){
+      await store.db.run('INSERT INTO memory_jobs(id,json) VALUES($1,$2)',[id,JSON.stringify({status:'queued',activationRequired:false,...extra})]);
+    }
+    assert.deepEqual(await recoverableMemoryJobs(store,service.lifecycle),['detached']);
+    await service.stop();
+    service.start();
+    assert.deepEqual((await service.lifecycle.view()).extensions.map(item=>item.id),ids);
+  }finally{await service.close();await pipeline.close();}
+});
+
+test('review rechecks the deletion ledger and original snapshot before issuing its receipt',async t=>{
+  const store=await setup(t),{memories}=new EvidenceReader(store,new SourceStore(store));
+  const draft={runId:randomUUID(),answer:JSON.stringify({memories:[]}),citations:[],trace:[]};
+  const review=(check:()=>Promise<undefined>)=>reviewMemory({skill:'memory-extraction',question:'generated',validateOutput:check},
+    draft,async()=>{throw Error('no review model expected');},{strategy:null,draftOrigin:'mote',deletions:memories.deletions,
+      snapshot:async()=>String((await store.db.get("SELECT value FROM runtime_state WHERE key='review-version'"))?.value)});
+  const reviewed=await review(async()=>undefined);
+  assert.equal(memoryReviewReceipt(reviewed)?.deletionSnapshot,await memories.deletions.snapshot());
+  await assert.rejects(review(async()=>{
+    await store.db.run("INSERT INTO runtime_state(key,value) VALUES ('review-version','changed')");
+    return undefined;
+  }),/inputs changed/);
+});
