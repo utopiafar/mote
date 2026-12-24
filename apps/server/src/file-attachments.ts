@@ -9,7 +9,7 @@ import {PgParams,writeChanges} from './pg-evidence.js';
 export async function fileProcessingObjectHash(store:Store,captureId:string){
  const row=await store.db.get<{hash:string|null}>(`SELECT coalesce(f.asset_hash,s.content_text) AS hash FROM files f
    LEFT JOIN file_control_state s ON s.id='fsi:'||f.id AND s.kind='file_snapshot_input' WHERE f.id=$1`,[captureId]);
- return row?.hash??undefined;
+ return row?.hash&&/^[a-f0-9]{64}$/.test(row.hash)?row.hash:undefined;
 }
 
 /** A manifest alone cannot grant a read. captureScope verifies the link, source, hash and both heads. */

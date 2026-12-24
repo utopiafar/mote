@@ -36,7 +36,7 @@ import {broadenedTextSearch,textSearch} from './text-search.js';
 import {dirtyObservationGroups,lockEvidence,PgParams,removeArtifacts,writeChanges} from './pg-evidence.js';
 import {openManagedPostgres,type ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.js';
 import {installPgEpoch8Schema} from './pg-schema.js';
-import {centralOcrState} from './plugins/central-ocr-state.js';
+import {centralOcrState,centralOcrStatusSql} from './plugins/central-ocr-state.js';
 import {privateDirectory} from './private-storage.js';
 import {bumpProjectionRevision} from './projection-revisions.js';
 import {StorageLedger,type StorageMeters} from './storage-ledger.js';
@@ -125,7 +125,7 @@ function searchMetaText(record:Pick<CaptureInput,'appId'|'appName'>){
 
 type StoreOptions=Omit<ManagedPostgresOptions,'dataDir'>&{embeddingEnabled?:boolean;maintenance?:boolean;backfillDays?:number};
 type Ack={id:string;duplicate:boolean;blobHash:string|null;indexingStatus:string};
-type CaptureRow={id:string;payload_json:CaptureInput;created_at:Date;asset_hash:string|null;mime:CaptureRecord['imageMime'];
+type CaptureRow={id:string;search_text:string;payload_json:CaptureInput;created_at:Date;asset_hash:string|null;mime:CaptureRecord['imageMime'];
   index_status:CaptureRecord['indexingStatus'];summary:string|null;fingerprint:string;original_fingerprint:string|null;
   deleted_at:Date|null;observation_key:string;ocr_result?:string;ocr_kind?:string;file_index?:string;central_ocr_status?:NonNullable<CaptureInput['ocr']>['status']};
 
@@ -478,7 +478,7 @@ export class EvidenceStore {
   }
   private async records(ids:readonly string[],metadataOnly=false,history=false,ownerArchive=false):Promise<CaptureRecord[]>{
     if(!ids.length)return [];
-    const rows=await this.db.all<CaptureRow>(`SELECT i.id,i.created_at,i.asset_hash,i.mime,i.index_status,i.central_ocr_status,
+    const rows=await this.db.all<CaptureRow>(`SELECT i.id,i.created_at,i.asset_hash,i.mime,i.index_status,${centralOcrStatusSql} AS central_ocr_status,
       ${metadataOnly?"(i.payload_json-'ocrText'-'summary')||jsonb_build_object('ocrText',CASE WHEN i.payload_json->>'ocrText'<>'' THEN 'x' ELSE '' END) AS payload_json,NULL AS summary":"i.payload_json,i.summary"},
       o.kind ocr_kind,${metadataOnly?"(o.metadata_json-ARRAY['text','transcript','payload'])":"o.metadata_json"}::text ocr_result,
       f.metadata_json::text file_index FROM items i
@@ -785,11 +785,14 @@ export class EvidenceStore {
       if(!record||!previous)throw new StoreError('Capture changed',409);
       const indexable=hasIndexableCaptureText(record);
       const text=[searchText(record),record.summary].filter(Boolean).join('\n');
-      if(searchText(record)!==searchText(previous)){
+      // An image product may already supply the new OCR during hydration.
+      // Refresh the stored search projection without retiring that first publication.
+      const changed=searchText(record)!==searchText(previous);
+      if(changed||row.search_text!==text){
         await tx.run(`UPDATE items SET index_status=$2,embedding=NULL,embedding_model=NULL,content_text=$3,search_text=$3,
           indexable_capture_text=$4,index_error=NULL,attempts=0,central_ocr_status='completed',updated_at=now() WHERE id=$1`,
           [id,this.options.embeddingEnabled&&indexable?'pending':'text_ready',text,indexable]);
-        await this.changed(tx,id,[row.observation_key]);
+        if(changed)await this.changed(tx,id,[row.observation_key]);
       }else await tx.run("UPDATE items SET central_ocr_status='completed',updated_at=now() WHERE id=$1",[id]);
     });
   }

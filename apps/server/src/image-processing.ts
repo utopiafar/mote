@@ -111,8 +111,9 @@ export class ImageProcessing {
   }));
   processing.imageControl=this;
   const materials=this.materials();if(materials){
-   const unsubscribe=materials.invalidation.subscribe('itemUpdated',async event=>{if(event.materialId&&event.cause!=='derived')await this.invalidateAttribution(event.materialId);});
-   this.unregister.push(async()=>{unsubscribe();});
+   const withdraw=(id:string)=>this.invalidateAttribution(id);
+   materials.onAttributionChanging=withdraw;
+   this.unregister.push(async()=>{if(materials.onAttributionChanging===withdraw)materials.onAttributionChanging=undefined;});
   }
   for(const kind of ['ocr','understanding','derived'])this.unregister.push(engine.register({kind:'images.'+kind,pool:'images.'+kind,concurrency:()=>this.settings().concurrency,policy:kind==='ocr'?EXECUTION_POLICIES.localProcessing:kind==='understanding'?EXECUTION_POLICIES.modelCall:EXECUTION_POLICIES.deterministic,timeoutMs:()=>kind==='ocr'?this.processing.currentSettings().timeoutMs:kind==='derived'?900000:null,
    resourceKeys:async step=>{const endpoint=await this.processorEndpoint(step);return ['image-product:'+String(step.input.fingerprint),...(endpoint&&this.processorAdmission.resourceKey(endpoint)===this.processorAdmission.resourceKey(this.media.ocrEndpoint)?[this.processorAdmission.resourceKey(endpoint)]:[])];},validate:async step=>await this.valid(step),

@@ -1,3 +1,4 @@
+import {centralOcrStatusSql} from './plugins/central-ocr-state.js';
 import type {PgParams} from './pg-evidence.js';
 import type {Range} from './evidence-store.js';
 import type {PgDatabase} from './pg-database.js';
@@ -81,6 +82,6 @@ export function captureRangeSql(db:PgDatabase,range:Range,p:PgParams,byId=false)
       const app=p.bind(range.appId);
       clauses.push(`(CASE WHEN i.capture_source='media' THEN EXISTS(SELECT FROM jsonb_array_elements(i.payload_json#>'{metadata,media,sessions}') v WHERE v->>'appId'=${app}) ELSE i.app_id=${app} END)`);
     }
-    if(range.ocrStatus)clauses.push(`(CASE WHEN i.ocr_status='disabled' THEN coalesce(i.central_ocr_status,i.ocr_status) ELSE i.ocr_status END)=${p.bind(range.ocrStatus)}`);
+    if(range.ocrStatus)clauses.push(`(CASE WHEN i.ocr_status='disabled' THEN coalesce(${centralOcrStatusSql},i.ocr_status) ELSE i.ocr_status END)=${p.bind(range.ocrStatus)}`);
     return {where:clauses.join(' AND '),order};
   }

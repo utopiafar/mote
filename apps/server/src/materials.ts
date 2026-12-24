@@ -172,6 +172,9 @@ export class MaterialStore {
   /** Trusted host event journal hook. It runs inside the publication
    * transaction and must never perform network I/O. */
   onPublished?:(event:MaterialPublicationEvent)=>void|Promise<void>;
+  /** Withdraw dependent interpretations before rebuilding any affected manifests.
+   * This work must roll back with the attribution change. */
+  onAttributionChanging?:(materialId:string)=>Promise<void>;
   private publication=new AsyncLocalStorage<{id:string;value:MaterialDerivation}>();
   private derivedRead?:(material:MaterialRecord,derivation:MaterialDerivation)=>boolean|Promise<boolean>;
   readonly catalog=new MaterialCatalog(this);
@@ -408,6 +411,7 @@ export class MaterialStore {
     if(cause==='attribution'){
       const captures=(await this.store.db.all(`SELECT target_id AS ref FROM evidence_links WHERE owner_type='${MATERIAL_REV_OWNER}' AND owner_id=$1 AND target_type='capture'`,[materialRevOwnerId(material.id,material.revision)])).map(member=>String(member.ref).slice('capture:'.length));
       await this.invalidateCaptureSemantics(captures);
+      await this.onAttributionChanging?.(material.id);
     }
     await this.invalidation.onItemUpdated({materialId:material.id,cause,sourceId:material.origin.sourceId,revision:material.revision});
     const rawSnapshot=await this.store.db.get("SELECT metadata_json::text FROM material_state WHERE id=$1 AND kind='material_coding_snapshot'",[`mat_cs:${material.id}:${material.revision}`]) as {metadata_json:string}|undefined;
