@@ -36,30 +36,30 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
   const input:AssistantCardPublication={id:randomUUID(),kind:['activity','suggestion','question','artifact'][index] as AssistantCardPublication['kind'],matterId:null,version:'v1',state:'open',
    title:`Generated journey card ${index}`,body:`Generated assistant body ${index}`,category:index%2?'工作':'回顾',gist:`Generated gist ${index}`,
    evidence:[{id:evidenceId,quote:`Generated assistant journey original ${index}`,offset:0}],evidenceDependencies:dependencies([evidenceId])};
-  published.push(cards.publish(input,undefined,all,()=>{}));
+  published.push(await cards.publish(input,undefined,all,()=>{}));
  }
  const tasks=new TaskRecords(node.store);
  for(let index=0;index<2;index++){
-  const task=tasks.create({operationId:`generated-followup-${index}`,kind:'assistant.change',requestId:`generated-request-${index}`,
+  const task=await tasks.create({operationId:`generated-followup-${index}`,kind:'assistant.change',requestId:`generated-request-${index}`,
    input:{question:'Generated follow-up work'},evidenceDependencies:dependencies([captures[index]!])},()=>{});
-  tasks.setState(task.id,task.revision,'blocked');
+  await tasks.setState(task.id,task.revision,'blocked');
   const materialId=randomUUID(),now=new Date().toISOString();
-  node.store.db.prepare(`INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-   VALUES(?,?,'material_head','1','',?,1,?,?)`).run('mh:'+materialId,materialId,JSON.stringify({sequence:1,min_visible_sequence:1,last_at:Date.now()}),now,now);
-  node.store.db.prepare(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-   VALUES(?,?,'assistant_change_work','','generated-source',?,1,?,?)`).run('aw:'+randomUUID(),task.id,JSON.stringify({capture_id:captures[index],material_id:materialId}),now,now);
+  await node.store.db.run(`INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+   VALUES($1,$2,'material_head','1','',$3,true,$4,$5)`, ['mh:'+materialId,materialId,JSON.stringify({sequence:1,min_visible_sequence:1,last_at:now}),now,now]);
+  await node.store.db.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+   VALUES($1,$2,'assistant_change_work','','generated-source',$3,true,$4,$5)`, ['aw:'+randomUUID(),task.id,JSON.stringify({capture_id:captures[index],material_id:materialId}),now,now]);
  }
  const questions=node.featureServices.ownerQuestions,provider={id:'generated.perf.questions',version:'1'};
- questions.register({...provider,installationEpoch:'generated-installation',validate:()=>true,answer:()=>({kind:'closed',outcome:'Generated answer'})});
- for(let index=0;index<2;index++)questions.create(provider,{key:`generated-question-${index}`,operationId:`generated-operation-${index}`,workId:`generated-work-${index}`,
+ await questions.register({...provider,installationEpoch:'generated-installation',validate:()=>true,answer:()=>({kind:'closed',outcome:'Generated answer'})});
+ for(let index=0;index<2;index++)await questions.create(provider,{key:`generated-question-${index}`,operationId:`generated-operation-${index}`,workId:`generated-work-${index}`,
   title:`Generated owner question ${index}`,prompt:'Confirm this generated assistant context?',choices:[{id:'yes',label:'Yes',answer:'Generated confirmation'}],evidence:[],dependencyIds:[],context:{index}});
  const matterResponse=await node.app.inject({method:'POST',url:'/api/assistant/matter-commands',headers,payload:{type:'create',requestId:randomUUID(),goal:'Generated assistant workbench goal',template:'project',scope:all,taskIds:[],evidenceIds:[captures[0]],correction:null}});
  assert.equal(matterResponse.statusCode,200,matterResponse.body);
  const matter=matterResponse.json() as Matter;
- node.featureServices.assistantCommitments.publish({commitmentId:randomUUID(),eventId:randomUUID(),kind:'commitment',occurredAt:null,summary:'Generated commitment setup',
+ await node.featureServices.assistantCommitments.publish({commitmentId:randomUUID(),eventId:randomUUID(),kind:'commitment',occurredAt:null,summary:'Generated commitment setup',
   evidence:[{id:captures[0]!,quote:'Generated assistant journey original 0',offset:0}],evidenceDependencies:dependencies([captures[0]!]),
   changes:{title:'Generated linked commitment',status:'pending_confirmation',matterId:matter.id}},undefined,all,()=>{});
- assert.equal(questions.page({state:'open',limit:10}).items.length,2);
+ assert.equal((await questions.page({state:'open',limit:10})).items.length,2);
 
  const feedUrl='/api/assistant-cards?'+new URLSearchParams({scope:JSON.stringify(all),limit:'50'});
  const inline=t.mock.method(cards,'feed');
@@ -90,7 +90,7 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
  const workbenchRequest={template:'project',scope:all,matterId:matter.id};
  const workbenchUrl='/api/assistant/workbench?'+new URLSearchParams({request:JSON.stringify(workbenchRequest)});
  const matters=node.featureServices.assistantMatters,originalMatterPage=matters.page;let workbenchCompositions=0;
- t.mock.method(matters,'page',(...args:Parameters<typeof originalMatterPage>)=>{workbenchCompositions++;return originalMatterPage.apply(matters,args);});
+ t.mock.method(matters,'page',async (...args:Parameters<typeof originalMatterPage>)=>{workbenchCompositions++;return await originalMatterPage.apply(matters,args);});
  const coldWorkbench=await node.app.inject({url:workbenchUrl,headers});
  assert.equal(coldWorkbench.statusCode,200,coldWorkbench.body);
  const coldView=coldWorkbench.json() as WorkspaceView;
@@ -105,12 +105,12 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
  assert.ok(durationWorkbench<20,`cached workbench took ${durationWorkbench.toFixed(2)}ms`);
  assert.equal(workbenchCompositions,1,'cached workbench did not enumerate matters again');
 
- const assistantBeforeWrite=readProjectionRevision(node.store.db,ASSISTANT_REVISION);
+ const assistantBeforeWrite=await readProjectionRevision(node.store.db,ASSISTANT_REVISION);
  const feedback=await node.app.inject({method:'POST',url:`/api/assistant-cards/${published[0]!.id}/feedback?${scope}`,headers,
   payload:{expectedRevision:published[0]!.revision,action:'read'}});
  assert.equal(feedback.statusCode,200,feedback.body);
  assert.ok(feedback.json().readAt);
- const assistantAfterWrite=readProjectionRevision(node.store.db,ASSISTANT_REVISION);
+ const assistantAfterWrite=await readProjectionRevision(node.store.db,ASSISTANT_REVISION);
  assert.ok(assistantAfterWrite>assistantBeforeWrite,'owner feedback advances the assistant projection immediately');
  const changedFeed=await node.app.inject({url:feedUrl,headers:{...headers,'if-none-match':etag!}});
  assert.equal(changedFeed.statusCode,200,changedFeed.body);
@@ -122,10 +122,10 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
  assert.equal(changedWorkbench.statusCode,200,changedWorkbench.body);
  assert.equal(workbenchCompositions,2,'assistant revision also invalidates workbench');
 
- const contentBefore=readProjectionRevision(node.store.db,IDEAS_CONTENT_REVISION);
- node.store.invalidation.onContentChanged({occurredAt:[new Date().toISOString()]});
- assert.equal(readProjectionRevision(node.store.db,IDEAS_CONTENT_REVISION),contentBefore,'ingest owns the content revision exactly once');
- assert.equal(readProjectionRevision(node.store.db,ASSISTANT_REVISION),assistantAfterWrite+1);
+ const contentBefore=await readProjectionRevision(node.store.db,IDEAS_CONTENT_REVISION);
+ await node.store.invalidation.onContentChanged({occurredAt:[new Date().toISOString()]});
+ assert.equal(await readProjectionRevision(node.store.db,IDEAS_CONTENT_REVISION),contentBefore,'ingest owns the content revision exactly once');
+ assert.equal(await readProjectionRevision(node.store.db,ASSISTANT_REVISION),assistantAfterWrite+1);
  const invalidated=await node.app.inject({url:feedUrl,headers:{...headers,'if-none-match':changedFeed.headers.etag!}});
  assert.equal(invalidated.statusCode,304,invalidated.body);
  assert.equal(assemblies(),3,'domain invalidation bypasses the snapshot even when the unchanged body keeps its ETag');
@@ -134,6 +134,6 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
   command:{id:'matter.pause',apiVersion:'1',matterId:matter.id,expectedRevision:matter.revision},input:{}}});
  assert.equal(command.statusCode,200,command.body);
  assert.equal((command.json() as WorkspaceView).data.state,'paused');
- assert.equal(readProjectionRevision(node.store.db,ASSISTANT_REVISION),assistantAfterWrite+2);
+ assert.equal(await readProjectionRevision(node.store.db,ASSISTANT_REVISION),assistantAfterWrite+2);
  t.diagnostic(`304 ${duration304.toFixed(2)}ms; cached workbench ${durationWorkbench.toFixed(2)}ms; feed assemblies ${assemblies()}`);
 });
