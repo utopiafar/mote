@@ -146,9 +146,9 @@ function AnswerActions({api, conversationId, turn, answer, onOpen, openReference
       </div>
     </details>
     {copyState !== 'idle' && <span role="status">{copyState === 'copied' ? moteText('已复制') : moteText('复制失败')}</span>}
-    <ConversationTurnDetails api={api} conversationId={conversationId} id={turn.id} question={turn.question}
+    {details && <ConversationTurnDetails api={api} conversationId={conversationId} id={turn.id} question={turn.question}
       answer={answer} open={details} onClose={() => setDetails(false)} onOpen={ref => {setDetails(false); openReference(ref);}}
-      pollError=""/>
+      pollError=""/>}
   </div>;
 }
 

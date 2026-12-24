@@ -979,6 +979,8 @@ export class PluginCenter {
         const live=liveMap.get(page.pageId);
         const source=live??page;
         const enabled=plugin.cordisPlugin&&liveService?Boolean(live):pluginActive;
+        // Contextual pages have no dormant sidebar pin to restore.
+        if(!enabled&&source.pinnable===false)continue;
         seen.add(page.pageId);
         pages.push({
           pageId:page.pageId,

@@ -1,3 +1,4 @@
+import {setAgentView} from './fixtures/agent-view.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -16,6 +17,7 @@ test('owner Agent inspector reads long segments page by page through the scoped 
  const text='A'.repeat(4000)+'B'.repeat(4000)+'C'.repeat(4000),id='a'.repeat(64),revision='b'.repeat(64);
  node.store.archive.save(id,id,revision,{kind:'segment',text,metadata:{complete:true}},[{id:captureId,fingerprint:node.store.archive.fingerprint(captureId)!}],'generated','1','generated');
  const ref=`artifact:${id}:${revision}`,url='/api/agent-view/segments?id='+encodeURIComponent(ref),headers={authorization:'Bearer '+config.privateCredential!.token};
+ await setAgentView(node.app,headers);
  assert.equal((await node.app.inject(url)).statusCode,401);
  for(const offset of [0,4000,8000,12000]){
   const response=await node.app.inject({url:url+'&deviceId='+deviceId+'&offset='+offset,headers});assert.equal(response.statusCode,200,response.body);
@@ -46,6 +48,7 @@ for(const endpoint of ['context/read','agent-view/evidence'] as const)test(endpo
  const value='😀a🌱';
  await node.store.ingest({id,deviceId,deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-12T00:00:00.000Z',durationMs:0,ocrText:value});
  const headers={authorization:'Bearer '+token};
+ if(endpoint==='agent-view/evidence')await setAgentView(node.app,headers);
  const read=(offset:number,length:number,device=deviceId)=>endpoint==='context/read'
   ?node.app.inject({method:'POST',url:'/api/context/read',headers,payload:{refs:['capture:'+id],deviceId:device,offset,length}})
   :node.app.inject({url:'/api/agent-view/evidence?'+new URLSearchParams({id,deviceId:device,offset:String(offset),length:String(length)}),headers});
@@ -63,4 +66,40 @@ for(const endpoint of ['context/read','agent-view/evidence'] as const)test(endpo
   combined+=text;
  }
  assert.equal(combined,value);
+});
+
+test('run filter scans unrelated windows and resumes exactly at the byte budget',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-run-pages-')),token=randomUUID(),headers={authorization:'Bearer '+token};
+ const node=await buildApp({path:join(directory,'mote.yaml'),privateCredential:{token,tokenPath:'fixture'},initialDocument:{
+  version:1,revision:0,storage:{dataDir:directory},server:{host:'127.0.0.1',port:0},
+ }},{backgroundWorker:false});
+ t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+ await setAgentView(node.app,headers);
+ await node.diagnostics.configure({enabled:true,debug:false,traceEnabled:true,level:'info'});
+ const runId=randomUUID(),seqs:number[]=[];
+ for(let i=0;i<7;i++){
+  if(i===0||i===4)for(let j=0;j<220;j++)node.diagnostics.record('queue.snapshot');
+  node.diagnostics.agentTrace({type:'tool.completed',runId,payload:{text:i===0?'🌱'.repeat(4000):'X'.repeat(15000)}});
+  seqs.push(node.diagnostics.snapshot().lastSeq);
+ }
+ let afterSeq=0;
+ const seen:number[]=[];
+ for(let i=0;i<7;i++){
+  const page=await node.app.inject({url:'/api/agent-view/events?runId='+runId+'&afterSeq='+afterSeq,headers});
+  assert.equal(page.statusCode,200,page.body);
+  const body=page.json();
+  assert.ok(body.recording.enabled&&body.oldestSeq>0);
+  assert.ok(body.items.length>0&&page.rawPayload.byteLength<=60000);
+  for(const event of body.items){
+   assert.ok(event.trace.truncated);
+   const preview=event.trace.payload.preview;
+   assert.equal(Buffer.byteLength(preview),event.seq===seqs[0]?11997:12000);
+   assert.ok(!preview.includes('�'));
+   seen.push(event.seq);
+  }
+  assert.ok(body.nextSeq>afterSeq);
+  afterSeq=body.nextSeq;
+  if(!body.hasMore)break;
+ }
+ assert.deepEqual(seen,seqs);
 });

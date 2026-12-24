@@ -10,7 +10,7 @@ import {Loading} from '../../Loading';
 import {NavStateContext} from '../../use-nav-state';
 import {useForegroundResources} from '../../useForegroundResources';
 import {useResource} from '../../useResource';
-import {AiAccessOverview} from '../agent-access/AiAccessOverview';
+import {AgentViewLink, AiAccessOverview} from '../agent-access/AiAccessOverview';
 import {DeviceSheet, RecordingSourcesSheet} from '../library/DeviceSheet';
 import {
   connectionReadState, connectionTarget, refreshConnections, servicesPath, setConnectionEnabled, sourcesPath, type ConnectionTarget,
@@ -187,7 +187,10 @@ export function ConnectionsPage({api, onOpen}: {api: Api; onOpen?: (ref: string)
   return <section className="connections-overview" aria-labelledby="connections-heading" data-state={failure ?? (loading ? 'loading' : sources.error ? 'partial' : 'ready')}>
     <header className="connection-line connections-heading">
       <h1 id="connections-heading">{moteText('连接')}</h1>
-      <a className="button" href={'#/' + connectionCatalogRoute}><Plus size={16} aria-hidden="true"/>{moteText('新建')}</a>
+      <div className="connection-actions-inline">
+        {view && !loading && !hasContent && <AgentViewLink api={api}/>}
+        <a className="button" href={'#/' + connectionCatalogRoute}><Plus size={16} aria-hidden="true"/>{moteText('新建')}</a>
+      </div>
     </header>
     {loading && <Loading/>}
     {failure && <p className="connection-feedback" role="alert">{failure === 'expired' ? moteText('已失效') : failure === 'offline' ? moteText('没连上') : moteText('读取失败')}

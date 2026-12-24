@@ -5,7 +5,8 @@ import type {ServiceItem} from '@mote/shared';
 import {dateTime, type Api} from '../../api';
 import {useResource} from '../../useResource';
 import {AccessRevocation, revokeAccess} from './AccessRevocation';
-import {agentInspectorHref, aiAccessHref} from './routes';
+import {useAgentViewHref} from './availability';
+import {aiAccessHref} from './routes';
 
 const scopes = {
   'mcp-read': () => moteText('只读'),
@@ -13,6 +14,11 @@ const scopes = {
   'mcp-calendar': () => moteText('创建日程'),
 };
 type AccessDetails = {id: string; scope: keyof typeof scopes; expiresAt?: string; revokedAt?: string};
+
+export function AgentViewLink({api}: {api: Api}) {
+  const href = useAgentViewHref(api);
+  return href ? <a className="text-button" href={href}>{moteText('Agent 视角')}</a> : null;
+}
 
 export function AiAccessOverview({api, items, onRevoked}: {
   api: Api; items: readonly ServiceItem[]; onRevoked: () => void;
@@ -57,7 +63,7 @@ export function AiAccessOverview({api, items, onRevoked}: {
     <header className="connection-line">
       <h2 id="connection-ai-title"><a href={aiAccessHref()}>{moteText('AI 接入')}</a></h2>
       <div className="connection-actions-inline">
-        <a className="text-button" href={agentInspectorHref()}>{moteText('Agent 视角')}</a>
+        <AgentViewLink api={api}/>
         <a className="text-button" href={aiAccessHref('new')}><Plus size={15} aria-hidden="true"/>{moteText('新增')}</a>
       </div>
     </header>

@@ -136,6 +136,12 @@
       "require": "./dist/time-allocation.js",
       "default": "./dist/time-allocation.js"
     },
+    "./agent-view": {
+      "types": "./dist/agent-view.d.ts",
+      "import": "./dist/agent-view.js",
+      "require": "./dist/agent-view.js",
+      "default": "./dist/agent-view.js"
+    },
     "./life-pulse": {
       "types": "./dist/life-pulse.d.ts",
       "import": "./dist/life-pulse.js",
@@ -306,6 +312,9 @@
       ],
       "time-allocation": [
         "dist/time-allocation.d.ts"
+      ],
+      "agent-view": [
+        "dist/agent-view.d.ts"
       ],
       "life-pulse": [
         "dist/life-pulse.d.ts"

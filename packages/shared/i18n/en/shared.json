@@ -88,7 +88,6 @@
   "技术详情": "Technical details",
   "技术执行记录、尝试次数与依赖用于排查问题。": "Execution receipts, attempts and dependencies help diagnose problems.",
   "技术执行记录": "Technical execution records",
-  "Agent 读取轨迹": "Agent read trace",
   "活动": "Activity",
   "活动状态": "Activity status",
   "查看底层执行记录，排查依赖与失败原因。": "Inspect execution receipts to diagnose dependencies and failures.",

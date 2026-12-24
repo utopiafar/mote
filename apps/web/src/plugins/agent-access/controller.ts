@@ -1,6 +1,4 @@
-/** Owns the Agent access page's route-backed tab/scope state and the hash
- * subscription. Retained-run reads stay explicit in the workspace components;
- * this controller never expands a run or reconstructs missing history. */
+/** The inspector owns its tab, scope and deep-linked run across hash changes. */
 export type AgentAccessTab = 'catalog' | 'startup' | 'input';
 
 export interface AgentAccessState {
@@ -8,8 +6,6 @@ export interface AgentAccessState {
   readonly deviceId: string;
   readonly after: string;
   readonly before: string;
-  readonly catalogOpen: boolean;
-  readonly browserOpen: boolean;
   readonly runId: string;
 }
 
@@ -20,7 +16,6 @@ export interface AgentAccessScope {
 }
 
 export interface AgentAccessSnapshot extends AgentAccessState {
-  readonly tracePage: boolean;
   readonly scope: AgentAccessScope;
   readonly scopeKey: string;
 }
@@ -28,16 +23,6 @@ export interface AgentAccessSnapshot extends AgentAccessState {
 export interface AgentAccessControllerOptions {
   readonly window?: Window;
 }
-
-const emptyState = (): AgentAccessState => ({
-  tab: 'catalog',
-  deviceId: '',
-  after: '',
-  before: '',
-  catalogOpen: false,
-  browserOpen: false,
-  runId: '',
-});
 
 const scopeOf = (state: AgentAccessState): AgentAccessScope => ({
   ...(state.deviceId ? { deviceId: state.deviceId } : {}),
@@ -52,19 +37,12 @@ export class AgentAccessController {
   readonly #listeners = new Set<() => void>();
   #state: AgentAccessState;
   #snapshot: AgentAccessSnapshot;
-  #previousTrace: boolean;
   #started = false;
   #disposed = false;
 
   constructor(options: AgentAccessControllerOptions = {}) {
     this.#window = options.window ?? (typeof window === 'undefined' ? undefined : window);
-    const query = this.#query();
-    this.#state = {
-      ...emptyState(),
-      tab: query.has('runId') || query.get('tab') === 'input' ? 'input' : 'catalog',
-      runId: query.get('runId') ?? '',
-    };
-    this.#previousTrace = this.#isTrace(query);
+    this.#state = {deviceId: '', after: '', before: '', ...this.#route()};
     this.#snapshot = this.#buildSnapshot();
   }
 
@@ -101,33 +79,21 @@ export class AgentAccessController {
     this.#emit();
   }
 
-  #query(): URLSearchParams {
-    return new URLSearchParams(this.#window?.location.hash.split('?')[1] ?? '');
-  }
-
-  #isTrace(query: URLSearchParams): boolean {
-    return query.has('runId') || query.get('tab') === 'input';
+  #route(): Pick<AgentAccessState,'runId'|'tab'> {
+    const query = new URLSearchParams(this.#window?.location.hash.split('?')[1] ?? '');
+    const candidate = query.get('runId')?.trim() ?? '';
+    const runId = candidate.length <= 200 && query.getAll('runId').length === 1 ? candidate : '';
+    const tab = query.get('tab');
+    return {runId, tab: !runId && (tab === 'catalog' || tab === 'startup') ? tab : 'input'};
   }
 
   #onHash = (): void => {
-    if (!this.#started || this.#disposed) return;
-    const query = this.#query();
-    const trace = this.#isTrace(query);
-    const changed = this.#previousTrace !== trace;
-    this.#previousTrace = trace;
-    this.#state = {
-      ...this.#state,
-      tab: trace ? 'input' : changed ? 'catalog' : this.#state.tab,
-      ...(query.has('runId') ? { runId: query.get('runId') ?? '' } : {}),
-    };
-    this.#snapshot = this.#buildSnapshot();
-    this.#emit();
+    if (this.#started) this.update(this.#route());
   };
 
   #buildSnapshot(): AgentAccessSnapshot {
-    const tracePage = this.#isTrace(this.#query());
     const scope = scopeOf(this.#state);
-    return { ...this.#state, tracePage, scope, scopeKey: JSON.stringify(scope) };
+    return { ...this.#state, scope, scopeKey: JSON.stringify(scope) };
   }
 
   #emit(): void {

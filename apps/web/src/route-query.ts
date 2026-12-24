@@ -15,11 +15,21 @@ export function pluginTabFromHash(hash:string):'installed'|'discover' {
 /** A return link is local navigation to an installed destination, never an arbitrary URL. */
 export function validatedReturnTarget(candidate:string|null|undefined,pages:readonly PageEntry[],collections:readonly CollectionEntry[]):string|undefined {
  if(!candidate?.startsWith('#/')||/[\\\r\n]/.test(candidate)||candidate.includes('#',1))return;
- const [route,queryText]=candidate.slice(2).split('?');
+ const [route,queryText,extra]=candidate.slice(2).split('?');
+ if(extra!==undefined)return;
  const page=pages.find(entry=>(entry.route??entry.id)===route||entry.aliases?.includes(route));
  if(!page)return;
  const query=new URLSearchParams(queryText);
- const allowed=new Set(['origin','view','evidence','source','sourceId','kind','type','device','after','before','search','asOf','category','setup','provider','tab','package','work','question','insight','query','cursor','memory','selected','memoryCursor','history','deviceId','recordingTool','prepare']);
+ if(page.id==='agentView'){
+  for(const [key,value] of query){
+   if(query.getAll(key).length!==1||!['tab','runId','returnTo'].includes(key))return;
+   if(key==='tab'&&!['input','catalog','startup'].includes(value))return;
+   if(key==='runId'&&(!value.trim()||value.length>200||/[\\\r\n]/.test(value)))return;
+   if(key==='returnTo'&&!validatedReturnTarget(value,pages.filter(entry=>entry.id!=='agentView'),collections))return;
+  }
+  return candidate;
+ }
+ const allowed=new Set(['origin','view','evidence','source','sourceId','kind','type','device','after','before','search','asOf','category','setup','provider','tab','package','work','question','insight','query','cursor','memory','selected','memoryCursor','history','deviceId','recordingTool','prepare','turn','conversation','about','materialId','coding']);
  for(const [key,value] of query){
   if(!allowed.has(key)||query.getAll(key).length!==1)return;
   if(key==='selected'&&page.id!=='archive')return;
@@ -34,10 +44,14 @@ export function validatedReturnTarget(candidate:string|null|undefined,pages:read
   if(key==='category'&&(page.id!=='settings'||!settingsCategories.includes(value as SettingsCategory)))return;
   if(key==='recordingTool'){const reference=parseEvidenceRef(query.get('evidence')??'');if(page.id!=='archive'||reference?.kind!=='capture'||!recordingToolFromHash(candidate,reference.id))return;}
   if(key==='prepare'&&(page.id!=='settings'||!preparationTargetFromHash(candidate,query.get('category') as 'images'|'audio'|'documents')))return;
-  if(key==='tab'&&!((page.id==='extensions'&&['installed','discover','memory'].includes(value))||(page.id==='agentView'&&value==='input')))return;
+  if(key==='tab'&&!(page.id==='extensions'&&['installed','discover','memory'].includes(value)))return;
   if(key==='package'&&page.id!=='extensions')return;
   if(key==='setup'&&(page.id!=='sources'||!['gmail','google','mcp','reference'].includes(value)))return;
   if(key==='provider'&&page.id!=='recordings')return;
+  if((key==='turn'||key==='conversation')&&page.id!=='ask')return;
+  if(key==='about'&&(page.id!=='ask'||!value||value.length>256))return;
+  if(key==='materialId'&&page.id!=='activity')return;
+  if(key==='coding'&&(page.id!=='activity'||value!=='receipts'))return;
   if(key==='work'&&page.id!=='activity')return;
   if(key==='question'&&page.id!=='ask')return;
   if(key==='insight'&&page.id!=='insights')return;

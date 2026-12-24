@@ -70,7 +70,6 @@
   "这项工作直接推进，目前没有独立分支。": "This work is proceeding directly, with no separate branches.",
   "查看成果": "View results",
   "成果确认保存后会出现在这里。": "Results appear here after they have been saved.",
-  "共 {0} 条来源资料。展开原文或查看 Agent 实际读取的内容。": "{0} source records. Open an original or inspect what the Agent actually read.",
   "原始 Operation": "Original Operation",
   "待办标题": "Task title",
   "保存设备名称": "Save device name",
@@ -878,7 +877,6 @@
   "中央资料与附件导出": "Export central data and attachments",
   "诊断设置": "Diagnostic settings",
   "导出支持包": "Export support bundle",
-  "实际读取记录": "Recorded reads",
   "选择 Google 日历": "Select Google calendars",
   "MCP 地址": "MCP URL",
   "访问令牌（可选）": "Access token (optional)",
@@ -1994,5 +1992,6 @@
   "同步网络：{0} · 仅充电采集：{1} · 低于 {2}% 暂停（0 关闭）\n": "Sync network: {0} · Charging-only collection: {1} · Pause below {2}% (0 disables)\n",
   "中央提取正文，不保留原件（暂不可用）": "Extract text on Central and discard the original (unavailable)",
   "已确认 {0} 条": "{0} confirmed",
-  "当前同步协议不支持提取后删除原件。此来源未上传，请选择仅引用或原件归档。": "Sync cannot discard the original after text extraction. This source is paused. Choose references only or archive originals."
+  "当前同步协议不支持提取后删除原件。此来源未上传，请选择仅引用或原件归档。": "Sync cannot discard the original after text extraction. This source is paused. Choose references only or archive originals.",
+  "共 {0} 条来源资料。": "Source records · {0}"
 }

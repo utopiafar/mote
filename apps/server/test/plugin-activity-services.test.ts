@@ -11,7 +11,8 @@ import {ExecutionEngine,ExecutionFailure,type ExecutionHandler} from '../src/exe
 import {Operations} from '../src/operations.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {UsageLedger} from '../src/usage.js';
-import {createAgentViewServices,type AgentViewRouteDependencies} from '../src/plugins/agent-view-routes.js';
+import {mountAgentView} from './fixtures/agent-view.js';
+import type {AgentViewRouteDependencies} from '../src/plugins/agent-view-routes.js';
 import {createActivityServices,type ActivityServicesDependencies} from '../src/plugins/activity-services.js';
 
 const model='generated-activity-model';
@@ -34,7 +35,7 @@ test('stop, restart and close gate Activity routes cleanly without mounting reti
   const f=fixture(t),service=createActivityServices(dependencies(f));
   service.prepare();service.start();service.start();
   const app=Fastify();app.setErrorHandler<Error>((error,_request,reply)=>reply.code(error.name==='ZodError'?400:(error as {statusCode?:number}).statusCode??500).send({error:error.message}));t.after(()=>app.close());
-  service.routes(app);const view=createAgentViewServices(viewDependencies(f));view.prepare();view.start();view.routes(app);await app.ready();
+  service.routes(app);const view=await mountAgentView(app,viewDependencies(f));await app.ready();
   assert.equal((await app.inject({url:'/api/work-activity'})).statusCode,200);
   assert.equal((await app.inject({url:'/api/processing/activity'})).statusCode,404,'retired automatic-activity route is no longer mounted');
   assert.equal((await app.inject({url:'/api/agent-view/runs'})).statusCode,200,'the Agent view has its own read-only route owner');
@@ -42,20 +43,19 @@ test('stop, restart and close gate Activity routes cleanly without mounting reti
   service.quiesce('shutdown');
   assert.equal((await app.inject({url:'/api/work-activity'})).statusCode,503);
   assert.equal((await app.inject({url:'/api/agent-view/runs'})).statusCode,200,'stopping Activity leaves the independent Agent view usable');
-  view.quiesce();assert.equal((await app.inject({url:'/api/agent-view/runs'})).statusCode,503,'the read-only view still has its own activation fence');
+  await view.stop();assert.equal((await app.inject({url:'/api/agent-view/runs'})).statusCode,503,'the read-only view still has its own activation fence');
   await service.stop('disabled');
   assert.throws(()=>service.activity,{statusCode:503});
   service.start();
   assert.equal((await app.inject({url:'/api/work-activity'})).statusCode,200,'the same route table resumes without remounting');
   assert.equal((await app.inject({url:'/api/agent-view/runs'})).statusCode,503,'restarting Activity cannot re-enable the Agent view');
-  view.start();assert.equal((await app.inject({url:'/api/agent-view/runs'})).statusCode,200);
+  await view.start();assert.equal((await app.inject({url:'/api/agent-view/runs'})).statusCode,200);
   const firstClose=service.close(),secondClose=service.close(),disposed=service.dispose() as Promise<void>;
   assert.equal(secondClose,firstClose);assert.equal(disposed,firstClose);
   await firstClose;
   assert.equal((await app.inject({url:'/api/work-activity'})).statusCode,503,'disposing the activation fences the mounted route');
   assert.throws(()=>service.activity,{statusCode:503});
   assert.throws(()=>service.start(),{statusCode:503});
-  await view.close();
 });
 
 test('the activity projection reads the exact operation, attempt and usage receipts produced for the same work',async t=>{
@@ -97,10 +97,8 @@ test('the Agent view reads only actual execution traces with status, time, meter
   const diagnostics=new ServerDiagnostics({directory,traceEnabled:true});
   t.after(async()=>{await diagnostics.close();rmSync(directory,{recursive:true,force:true});});
   await diagnostics.init();
-  const service=createAgentViewServices({...viewDependencies(f),diagnostics});
-  service.prepare();service.start();
   const app=Fastify();app.setErrorHandler<Error>((error,_request,reply)=>reply.code(error.name==='ZodError'?400:(error as {statusCode?:number}).statusCode??500).send({error:error.message}));
-  t.after(()=>app.close());service.routes(app);await app.ready();
+  t.after(()=>app.close());await mountAgentView(app,{...viewDependencies(f),diagnostics});await app.ready();
   // A declared execution step that has not run is not a recorded Agent run.
   f.engine.register({kind:'fixture.declared',pool:'fixture.declared',concurrency:()=>1,validate:()=>true,execute:async()=>({generated:true}),commit:()=>{}});
   f.engine.enqueue('workflow:generated-declared','fixture.declared',{generated:true});
@@ -109,7 +107,7 @@ test('the Agent view reads only actual execution traces with status, time, meter
   const runId=randomUUID();
   f.engine.register({kind:'fixture.agent-view',pool:'fixture.agent-view',concurrency:()=>1,validate:()=>true,execute:async()=>{
     diagnostics.agentTrace({type:'run.started',runId,payload:{model:'generated-model',provider:'generated-provider'}});
-    for(let index=0;index<100;index++)diagnostics.agentTrace({type:'tool.completed',runId,tool:'evidence',status:'succeeded',durationMs:index,payload:{index}});
+    for(let index=0;index<100;index++)diagnostics.agentTrace({type:'tool.completed',runId,tool:'evidence',status:'succeeded',durationMs:index,payload:{index,text:'x'.repeat(450)}});
     diagnostics.agentTrace({type:'model.completed',runId,status:'succeeded',durationMs:42.5,payload:{response:'Generated answer'}});
     diagnostics.agentTrace({type:'run.completed',runId,status:'succeeded',payload:{citations:[]}});
     diagnostics.record('queue.snapshot',{queueDepth:0});
@@ -126,8 +124,8 @@ test('the Agent view reads only actual execution traces with status, time, meter
   const seen:Event[]=[];let afterSeq=0,pages=0;
   for(let page=0;page<5;page++){
     const response=await app.inject({url:'/api/agent-view/events?runId='+encodeURIComponent(runId)+'&afterSeq='+afterSeq});assert.equal(response.statusCode,200,response.body);
-    const body=response.json() as {items:Event[];nextSeq:number};seen.push(...body.items);pages++;
-    if(body.nextSeq<=afterSeq)break;afterSeq=body.nextSeq;
+    const body=response.json() as {items:Event[];nextSeq:number;hasMore:boolean};seen.push(...body.items);pages++;
+    if(!body.hasMore)break;assert.ok(body.nextSeq>afterSeq);afterSeq=body.nextSeq;
   }
   assert.ok(pages>1,'the retained run spans more than one bounded page');
   assert.equal(seen.length,103,'every actual trace event is reachable across bounded pages');
@@ -138,5 +136,4 @@ test('the Agent view reads only actual execution traces with status, time, meter
   assert.equal(modelEvent.trace.status,'succeeded');assert.equal(modelEvent.trace.durationMs,42.5);
   assert.equal(seen.find(event=>event.trace.type==='run.completed')!.trace.status,'succeeded');
   assert.equal((await app.inject({url:'/api/agent-view/events?afterSeq=-1'})).statusCode,400,'invalid pagination is a visible error branch');
-  await service.close();
 });

@@ -1,3 +1,4 @@
+import {setAgentView} from './fixtures/agent-view.js';
 import {holdNextCheckpoint} from './fixtures/plugin-storage.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -90,6 +91,7 @@ async function materialBody(f:Awaited<ReturnType<typeof fixture>>,externalId:str
   await new Promise(resolve=>setTimeout(resolve,10));
  }
  const record=await f.request('/api/materials/'+materialId(id,externalId));
+ await setAgentView(f.node.app,f.headers);
  const model=await f.request('/api/agent-view/material-read?ref='+encodeURIComponent(record.ref)+'&length=4000');
  assert.deepEqual(model.material.coverage,record.coverage);
  return {record,model};

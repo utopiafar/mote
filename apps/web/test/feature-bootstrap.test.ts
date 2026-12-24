@@ -22,7 +22,9 @@ test('view imports leave the host empty until application bootstrap; repeated st
   assert.ok(webFeatures.page('archive'));
   assert.ok(webFeatures.page('agentView'));
   assert.ok(webFeatures.collections().some(entry => entry.id === 'materials'));
-  assert.ok(webFeatures.homes().some(entry => entry.id === 'agent-view'));
+  assert.equal(webFeatures.homes().some(entry => entry.id === 'agent-view'),false);
+  assert.equal(webFeatures.page('agentView')?.pinnable,false);
+  assert.deepEqual(webFeatures.page('agentView')?.requires,['runs','catalog'].map(name=>({host:'server',id:'http:GET:/api/agent-view/'+name,version:'1'})));
   assert.match(renderToStaticMarkup(React.createElement(runtime.FeaturePanels, props)), /Generated saved record/);
   assert.deepEqual(webFeatures.views('renderer', {kind: 'mote.message', schemaVersion: 1, representation: 'owner-material'}).map(entry => entry.id), ['source-item.message']);
   assert.ok(inventory.features.some(feature => feature.id === 'mote.owner-questions'));

@@ -51,7 +51,6 @@ internal class CentralAdmin(
             "usage" -> usage()
             "vault" -> vault()
             "developer" -> diagnostics()
-            "agentView" -> agent()
             "lark" -> lark()
             "imports" -> imports()
             "about" -> { preferences(); ui.text(ui.server); softwareUpdate(); ui.button(MoteI18n.text("连接设置")) { ui.startActivity(Intent(ui, MainActivity::class.java).putExtra("page", "CONNECTION")) } }
@@ -549,47 +548,6 @@ internal class CentralAdmin(
     private fun softwareUpdate() {
         val target = ui.card(); read("/api/software-update", target)
         ui.button(MoteI18n.text("检查更新")) { action("/api/software-update/check") { target.removeAllViews(); values(it, target) } }
-    }
-    private fun agent(path: String = "/context") {
-        body.removeAllViews(); if (path != "/context") screens.setBack { agent() }
-        listOf("/context", "/context/memory", "/context/episodes", "/context/sources").forEach { folder ->
-            ui.button(folder) { agent(folder) }
-        }
-        library.paged("/api/agent-view/catalog?path=" + enc(path) + "&limit=12", ui.card()) { row, card ->
-            ui.text(row.optString("title", row.optString("path", row.optString("id"))), NativeFontRole.ROW, card); ui.text(row.optString("preview"), parent = card)
-            ui.button(MoteI18n.text("展开"), parent = card) {
-                if (row.has("path")) agent(row.getString("path"))
-                else if (row.optString("expand") == "source_items") {
-                    library.paged("/api/agent-view/source-items?sourceId=" + enc(row.getString("id")) + "&limit=12", card) { item, child ->
-                        ui.text(item.optString("title"), parent = child); ui.button(MoteI18n.text("查看原文"), parent = child) { library.evidence(item.getString("ref")) }
-                    }
-                } else agentDetail(row, path)
-            }
-        }
-        ui.button(MoteI18n.text("实际读取记录")) { read("/api/agent-view/events?afterSeq=0") }
-        val question = ui.field(MoteI18n.text("你的问题"), multiline = true)
-        ui.button(MoteI18n.text("首次上下文"), true) { action("/api/agent-view/startup", JSONObject().put("question", question.text.toString()).put("timeZone", ZoneId.systemDefault().id)) { values(it, ui.card()) } }
-    }
-    private fun agentDetail(row: JSONObject, path: String, offset: Int = 0) {
-        val kind = row.optString("expand")
-        val endpoint = when (kind) { "memories" -> "memories"; "segments" -> "segments"; else -> "evidence" }
-        val id = if (kind == "segments") row.getString("ref") else row.optString("id", row.optString("ref"))
-        val extra = if (kind == "memories") "&includeEvidence=true" else if (endpoint == "evidence") "&offset=$offset" else ""
-        val api = client
-        ui.work(MoteI18n.text("正在读取…"), { api.get("/api/agent-view/$endpoint?id=" + enc(id) + extra) }) { result ->
-            body.removeAllViews(); screens.setBack { agent(path) }; values(result, ui.card())
-            val items = result.optJSONArray("items") ?: JSONArray()
-            for (i in 0 until items.length()) {
-                val item = items.getJSONObject(i)
-                val evidence = item.optJSONArray("evidence") ?: JSONArray()
-                for (j in 0 until evidence.length()) ui.button(MoteI18n.text("查看原文依据")) { library.captureEvidence(evidence.getJSONObject(j).getString("id")) }
-                val members = item.optJSONArray("members") ?: JSONArray()
-                for (j in 0 until members.length()) ui.button(MoteI18n.text("查看原文依据") + " " + (j + 1)) { library.captureEvidence(members.getString(j)) }
-                item.optJSONObject("textRange")?.let { range ->
-                    if (!range.isNull("nextOffset")) ui.button(MoteI18n.text("下一页")) { agentDetail(row, path, range.getInt("nextOffset")) }
-                }
-            }
-        }
     }
     fun connectors() {
         body.removeAllViews(); screens.setBack { screens.refresh() }

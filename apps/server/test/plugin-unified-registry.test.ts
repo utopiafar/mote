@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { AGENT_VIEW_BUILD_ID } from '@mote/shared/agent-view';
 import { LIFE_PULSE_BUILD_ID } from '@mote/shared/life-pulse';
 import { fileURLToPath } from 'node:url';
 import type { PluginBuildView } from '@mote/shared';
@@ -19,7 +20,7 @@ import { pluginManifestSchema } from '../src/plugin-release.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
-test('T2-3 all 5 official-plugins manifests validate, plugin-center has zero bundledConnector/TrustedPluginBuild branches, and all 13 compiled-in plugins share one lifecycle', async t => {
+test('T2-3 all 5 official-plugins manifests validate, plugin-center has zero bundledConnector/TrustedPluginBuild branches, and compiled-in plugins share one lifecycle', async t => {
   // 1. Validate all 5 standalone official-plugins/* manifests against pluginManifestSchema
   assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 5);
   for (const entry of OFFICIAL_PLUGIN_CATALOG) {
@@ -36,7 +37,7 @@ test('T2-3 all 5 official-plugins manifests validate, plugin-center has zero bun
   assert.equal(/\bTrustedPluginBuild\b/.test(pluginCenterSrc), false, 'no TrustedPluginBuild in plugin-center.ts');
   assert.equal(/\bBundledPluginRegistration\b/.test(pluginCenterSrc), false, 'no BundledPluginRegistration in plugin-center.ts');
 
-  // 3. Verify all 5 bundled connectors (incl. lark & feishu-recordings), 5 insight plugins, and 3 local processors
+  // 3. Verify the bundled connectors, insight plugins, Agent View and local processors
   //    register and toggle through the exact same unified MotePluginRegistration path in buildApp
   const dir = mkdtempSync(join(tmpdir(), 'mote-t2-3-unified-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -71,11 +72,11 @@ test('T2-3 all 5 official-plugins manifests validate, plugin-center has zero bun
     assert.equal(view.sourceConnector, true);
     assert.equal(view.observed, 'active');
   }
-  for (const id of [CLIMATE_MAP_BUILD_ID, BROWSING_FOOTPRINT_BUILD_ID, SPENDING_LEDGER_BUILD_ID, TIME_ALLOCATION_BUILD_ID, LIFE_PULSE_BUILD_ID, 'local-image']) {
+  for (const id of [CLIMATE_MAP_BUILD_ID, BROWSING_FOOTPRINT_BUILD_ID, SPENDING_LEDGER_BUILD_ID, TIME_ALLOCATION_BUILD_ID, LIFE_PULSE_BUILD_ID, AGENT_VIEW_BUILD_ID, 'local-image']) {
     assert.ok(byId.has(id), `compiled-in plugin ${id} present in /api/plugin-builds`);
   }
 
-  for (const id of [SPENDING_LEDGER_BUILD_ID, 'local-image', 'bundled:lark']) {
+  for (const id of [SPENDING_LEDGER_BUILD_ID, AGENT_VIEW_BUILD_ID, 'local-image', 'bundled:lark']) {
     const before = byId.get(id)!;
     const url = '/api/plugin-builds/' + encodeURIComponent(id);
     const invalid = await node.app.inject({
