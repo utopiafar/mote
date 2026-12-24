@@ -104,7 +104,7 @@ export class ManagedCalendar {
   const target=action.target,operationId=action.operationId;
   if(!target||!isCentralConnectorActionTarget(target)||!operationId||!this.connectorAction)return;
   if(this.store.db.inTransaction)throw new StoreError('Connector execution requires a committed claim',409);
-  const choice:ActionConnectorChoice|undefined=this.capabilities.centralConnectors().find(value=>this.sameTarget(value.target,target));
+  const choice:ActionConnectorChoice|undefined=(await this.capabilities.centralConnectors()).find(value=>this.sameTarget(value.target,target));
   if(!choice)return;
   let claimed:ActionProposal|undefined;
   try{

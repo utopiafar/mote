@@ -59,18 +59,11 @@ const pageName=(value:string,max=80)=>{const text=value.replace(controlChars,' '
 const safeCount=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?value:undefined;
 const validTime=(value:unknown)=>typeof value==='string'&&value.length<=64&&/(?:Z|[+-]\d{2}:\d{2})$/i.test(value)&&Number.isFinite(Date.parse(value))?value:undefined;
 
-function rows(store:Pick<Store,'db'>,sql:string){
-  try{return store.db.prepare(sql).all() as {json:string}[];}catch{return [];}
+async function readSources(store:Pick<Store,'db'>):Promise<SourceConnection[]>{
+  return (await store.db.all<{json:SourceConnection}>("SELECT config_json AS json FROM sources WHERE config_json->>'id' IS NOT NULL ORDER BY id")).map(row=>row.json);
 }
-function readSources(store:Pick<Store,'db'>):SourceConnection[]{
-  return rows(store,"SELECT config_json AS json FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL ORDER BY id").flatMap(row=>{
-    try{return [JSON.parse(row.json) as SourceConnection];}catch{return [];}
-  });
-}
-function readDevices(store:Pick<Store,'db'>):DeviceRecord[]{
-  return rows(store,'SELECT json FROM devices ORDER BY id').flatMap(row=>{
-    try{return [JSON.parse(row.json) as DeviceRecord];}catch{return [];}
-  });
+async function readDevices(store:Pick<Store,'db'>):Promise<DeviceRecord[]>{
+  return (await store.db.all<{json:DeviceRecord}>('SELECT json FROM devices ORDER BY id')).map(row=>row.json);
 }
 function deviceStateFor(report:DeviceRecord|undefined,now:number,allExpired:boolean):ConnectedDeviceState{
   if(report&&(deviceContactLost(report,now)||report.status==='offline'))return 'offline';
@@ -136,13 +129,11 @@ function buildConnectedDevices(reports:readonly DeviceRecord[],tokens:readonly T
     };
   });
 }
-function readBuilds(store:Pick<Store,'db'>):BuildRecord[]{
-  return rows(store,"SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_build_instance' ORDER BY rowid").flatMap(row=>{
-    try{return [JSON.parse(row.json) as BuildRecord];}catch{return [];}
-  });
+async function readBuilds(store:Pick<Store,'db'>):Promise<BuildRecord[]>{
+  return (await store.db.all<{json:BuildRecord}>("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_build_instance' ORDER BY control_seq")).map(row=>row.json);
 }
-function readPluginRevision(store:Pick<Store,'db'>){
-  try{return Number((store.db.prepare("SELECT value FROM runtime_state WHERE key='plugin-center-revision'").get() as {value?:string}|undefined)?.value??0);}catch{return 0;}
+async function readPluginRevision(store:Pick<Store,'db'>){
+  return Number((await store.db.get("SELECT value FROM runtime_state WHERE key='plugin-center-revision'"))?.value??0);
 }
 function everyLabel(intervalMs:number|undefined){
   if(!intervalMs||!Number.isFinite(intervalMs)||intervalMs<1000)return;
@@ -195,9 +186,9 @@ function serviceItem(input:{id:string;name:string;state:ServiceState;kinds:Reado
 }
 
 /** Build the current owner-facing card list from durable state only. */
-export function buildConnectionServices(dependencies:ConnectionServicesDependencies):ServicesView{
+export async function buildConnectionServices(dependencies:ConnectionServicesDependencies):Promise<ServicesView>{
   const {store,connections,connectorConfig}=dependencies,now=dependencies.now?.()??Date.now();
-  const sources=readSources(store),builds=readBuilds(store),every=everyLabel(connectorConfig?.syncIntervalMs);
+  const sources=await readSources(store),builds=await readBuilds(store),every=everyLabel(connectorConfig?.syncIntervalMs);
   const usedKinds=new Set<string>(),services:ServiceItem[]=[];
 
   for(const catalog of bundledConnectors){
@@ -241,13 +232,13 @@ export function buildConnectionServices(dependencies:ConnectionServicesDependenc
     services.push(serviceItem({id:kind,name:kind,state,kinds:new Set([kind]),sources:related,enabled,tools:[],...(every?{every}:{})}));
   }
 
+  const reports=await readDevices(store),control=await readPluginRevision(store);
   const allTokens=connections.inventory().items as TokenView[];
   const tokens=allTokens.filter(token=>Boolean(token.id&&token.scope&&aiScopes.has(token.scope))&&!token.revokedAt);
   for(const token of tokens){
     const expired=Boolean(token.expiresAt&&Date.parse(token.expiresAt)<=now);
     services.push(serviceItem({id:token.id!,name:token.label??token.scope!,state:expired?'reauth':'connected',kinds:new Set(),sources:[],enabled:true,tools:[],kind:'ai-access'}));
   }
-  const reports=readDevices(store);
   const devices=buildConnectedDevices(reports,allTokens,sources,now);
   let nextRefreshAt=nextDeviceContactChange(reports,now);
   for(const token of allTokens){
@@ -257,7 +248,7 @@ export function buildConnectionServices(dependencies:ConnectionServicesDependenc
   }
 
   const revision=createHash('sha256').update(JSON.stringify({
-    control:readPluginRevision(store),
+    control,
     interval:connectorConfig?.syncIntervalMs??null,
     services:services.map(service=>[service.id,service.kind,service.state,service.jobs,service.tools,service.actions]),
     devices:devices.map(device=>[device.id,device.name,device.platform,device.state,device.lastSeenAt??null,device.lastCaptureAt??null,device.queueDepth??null,device.syncMode??null,device.connectionIds,device.sources]),
@@ -281,6 +272,6 @@ export function registerConnectionServiceRoutes(app:FastifyInstance,dependencies
   });
   app.post('/api/connections/services/:id/dry-run',async request=>{
     const id=(request.params as {id:string}).id;
-    return connectionServiceDryRun(buildConnectionServices(dependencies),id);
+    return connectionServiceDryRun(await buildConnectionServices(dependencies),id);
   });
 }

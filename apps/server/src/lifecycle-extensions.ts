@@ -78,7 +78,7 @@ export async function registerMemoryExtensions({integrationSettings,lifecycle,st
     const runs=insights??new InsightRuns(store,{executor:pipeline.engine});
     try{
     if(window.checkpoint?.startsWith('insight:')){try{
-      const prior=runs.get(window.checkpoint.slice(8));if(prior.status==='completed')return;if(prior.status==='running')throw new ExecutionFailure('waiting','insight_running',1000);
+      const prior=await runs.get(window.checkpoint.slice(8));if(prior.status==='completed')return;if(prior.status==='running')throw new ExecutionFailure('waiting','insight_running',1000);
       // Only the window's finite typed recovery decision can replace its own
       // failed observation. Keep that receipt terminal; startup/parent replay,
       // cancellation and unclassified outcomes cannot authorize a new call.
@@ -87,11 +87,16 @@ export async function registerMemoryExtensions({integrationSettings,lifecycle,st
     }catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}}
     const id=randomUUID(),prompt=modelPrompt('scheduledInsight');
     execution?.signal.throwIfAborted();await checkpoint('insight:'+id);if(execution)await execution.commit(async ()=>await linkOperationParent(store,execution.operationId,'insight:'+id));
-    const abort=()=>{try{runs.cancel(id);}catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}};execution?.signal.addEventListener('abort',abort,{once:true});
+    let cancellation:Promise<void>|undefined;
+    const abort=()=>{
+      cancellation=runs.cancel(id).then(()=>{},error=>{if(!(error instanceof StoreError&&error.statusCode===404))throw error;});
+      void cancellation.catch(()=>{}); // joined in finally
+    };
+    execution?.signal.addEventListener('abort',abort,{once:true});
     try{await runs.perform(id,{prompt,timeZone:await defaultTimeZone?.()??'UTC'},async(observe,signal,snapshot)=>{
       const result=insightResult(await query({...snapshot.scope,contextTime:snapshot.asOf,insightSnapshot:snapshot,signal,traceContext:{operationId:'insight:'+id,jobId:window.id},onProgress:observe,memoryCoverage:{scope:'archive',pendingBatches:coverage.pendingBatches??0,failedBatches:coverage.failedBatches??0,lastSavedAt},skill:'personal-insight',responseMode:'personal-insight',question:'Completed semantic artifact IDs (expand selectively using segments): '+JSON.stringify(current.slice(0,30))+'\n'+prompt},'insights'));
       signal.throwIfAborted();execution?.signal.throwIfAborted();return {...result,snapshot};
-    },{beforeCommit:execution?async ()=>await execution.commit(()=>{}):undefined});}finally{execution?.signal.removeEventListener('abort',abort);}
+    },{beforeCommit:execution?async ()=>await execution.commit(()=>{}):undefined});}finally{execution?.signal.removeEventListener('abort',abort);await cancellation;}
     }finally{if(!insights)await runs.stop();}
 
   }});

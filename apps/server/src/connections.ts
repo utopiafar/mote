@@ -152,11 +152,11 @@ export class Connections {
   }
   /** A trusted Actions route resolves the owner's choice inside the issuance
    * queue. Reading the calendar catalog alone does not confer a grant. */
-  mintMcpCalendar(raw:unknown,resolve:(target:McpCalendarGrant['target'])=>McpCalendarGrant){
+  mintMcpCalendar(raw:unknown,resolve:(target:McpCalendarGrant['target'])=>McpCalendarGrant|Promise<McpCalendarGrant>){
     const input=z.object({serverUrl:z.string().max(2048),label,target:calendarTarget}).strict().parse(raw);
     const url=serverUrl(input.serverUrl);
-    return this.serialize(()=>{
-      const grant=calendarGrant.parse(resolve(input.target));
+    return this.serialize(async()=>{
+      const grant=calendarGrant.parse(await resolve(input.target));
       return this.issueMcp({label:input.label,scope:'mcp-calendar',serverUrl:url,calendarGrant:grant});
     });
   }

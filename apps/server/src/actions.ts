@@ -40,7 +40,7 @@ export class Actions {
   readonly engine:ExecutionEngine;private owned:boolean;private unregister:()=>Promise<void>;private closing?:Promise<void>;
   private runtimeSettings:ActionsRuntimeSettings;
   private settingsTail:Promise<void>=Promise.resolve();
-  constructor(readonly store:Store,private files:FileStore,private query:(input:QueryInput)=>Promise<QueryResult>,private configured:()=>boolean,private options:{executor?:ExecutionEngine;semanticArtifacts?:(ids:string[],operationId?:string,mode?:'lifecycle')=>Promise<string[]>;configService?:ConfigService;connectorTargets?:()=>ActionConnectorChoice[];messageSendAuthorized?:(target:CentralConnectorActionTarget)=>boolean|Promise<boolean>;proposalCurrent?:(id:string)=>boolean|Promise<boolean>;ownerInstructionCurrent?:(action:ActionProposal)=>boolean|Promise<boolean>;externalCalendarCurrent?:(action:ActionProposal)=>boolean|Promise<boolean>;readEvidence?:(ids:string[])=>Promise<CaptureRecord[]>;currentEvidence?:(id:string)=>Promise<boolean>}={}){
+  constructor(readonly store:Store,private files:FileStore,private query:(input:QueryInput)=>Promise<QueryResult>,private configured:()=>boolean,private options:{executor?:ExecutionEngine;semanticArtifacts?:(ids:string[],operationId?:string,mode?:'lifecycle')=>Promise<string[]>;configService?:ConfigService;connectorTargets?:()=>ActionConnectorChoice[]|Promise<ActionConnectorChoice[]>;messageSendAuthorized?:(target:CentralConnectorActionTarget)=>boolean|Promise<boolean>;proposalCurrent?:(id:string)=>boolean|Promise<boolean>;ownerInstructionCurrent?:(action:ActionProposal)=>boolean|Promise<boolean>;externalCalendarCurrent?:(action:ActionProposal)=>boolean|Promise<boolean>;readEvidence?:(ids:string[])=>Promise<CaptureRecord[]>;currentEvidence?:(id:string)=>Promise<boolean>}={}){
     this.runtimeSettings=options.configService?.current(actionsConfigDomain)??actionsRuntimeSettingsSchema.parse({});
     this.engine=options.executor??new ExecutionEngine(store);this.owned=!options.executor;
     this.unregister=this.engine.register({kind:'actions.extract',pool:'actions.extract',concurrency:()=>1,policy:EXECUTION_POLICIES.orchestration,
@@ -209,8 +209,8 @@ export class Actions {
     });
   }
   async targets():Promise<ActionTarget[]>{return (await this.store.db.all('SELECT json::text AS json FROM action_targets ORDER BY device_id') as {json:string}[]).map(r=>JSON.parse(r.json));}
-  connectorTargets(){return this.options.connectorTargets?.()??[];}
-  private connectorChoice(target:ActionProposalTarget){return this.connectorTargets().find(choice=>isDeepStrictEqual(choice.target,target));}
+  async connectorTargets(){return this.options.connectorTargets?.()??[];}
+  private async connectorChoice(target:ActionProposalTarget){return (await this.connectorTargets()).find(choice=>isDeepStrictEqual(choice.target,target));}
   async messageProposalRevision(){return (await this.meta('message-proposals',{revision:0})).revision;}
   /** The owner query commit and the external calendar admission both pin
    * their exact request before inserting a durable Action. */
@@ -261,7 +261,7 @@ export class Actions {
   async proposeMessage(raw:unknown){
     return await this.write(async()=>{
       const input=messageProposalCommandSchema.parse(raw);if(!await this.options.messageSendAuthorized?.(input.target))throw new StoreError('A message.send grant is required before proposing a send',403);
-      if(!this.connectorChoice(input.target))throw new StoreError('The message send connector is unavailable or changed',409);
+      if(!await this.connectorChoice(input.target))throw new StoreError('The message send connector is unavailable or changed',409);
       const db=this.store.db,fingerprint=sha256(JSON.stringify(input)),commandKey='message-command:'+input.operationId;
       const priorRow=await db.get('SELECT json::text AS json FROM action_meta WHERE key=$1',[commandKey]) as {json:string}|undefined;
       if(priorRow){const prior=JSON.parse(priorRow.json) as {fingerprint:string;receipt:{proposal:ActionProposal;revision:number}};if(prior.fingerprint!==fingerprint)throw new StoreError('Message proposal operation identity conflicts with its original request',409);return prior.receipt;}
@@ -308,7 +308,7 @@ export class Actions {
       if(a.kind==='message.send'){
         if(managed||!a.message||input.event!==undefined||(input.message!==undefined&&!isDeepStrictEqual(input.message,a.message)))throw new StoreError('The message proposal changed; refresh before confirming it',409);
         const target=input.target??a.target;
-        if(!target||!isCentralConnectorActionTarget(target)||target.capabilityId!=='message.send'||target.capabilityVersion!==1||!this.connectorChoice(target)||!await this.options.messageSendAuthorized?.(target))throw new StoreError('The message send grant or connector is unavailable',403);
+        if(!target||!isCentralConnectorActionTarget(target)||target.capabilityId!=='message.send'||target.capabilityVersion!==1||!await this.connectorChoice(target)||!await this.options.messageSendAuthorized?.(target))throw new StoreError('The message send grant or connector is unavailable',403);
         a.target=target;a.operationId=randomUUID();a.status='approved';a.version++;return await this.save(a);
       }
       const event=input.event;
@@ -326,7 +326,7 @@ export class Actions {
       if(a.kind==='calendar.create'||native){
         if(!target)throw new StoreError(moteText("目标日历不可用，在客户端重新连接日历"),409);
         if('executionLocation' in target){
-          if(target.capabilityId!=='calendar.manage'||target.capabilityVersion!==1||!this.connectorChoice(target))throw new StoreError(moteText("目标连接器不可用，刷新后重试"),409);
+          if(target.capabilityId!=='calendar.manage'||target.capabilityVersion!==1||!await this.connectorChoice(target))throw new StoreError(moteText("目标连接器不可用，刷新后重试"),409);
         }else if(!managed&&!(await this.targets()).some(t=>t.deviceId===target.deviceId&&t.calendars.some(c=>c.id===target.calendarId)))throw new StoreError(moteText("目标日历不可用，在客户端重新连接日历"),409);
       }
       a.event=event;a.target=input.target;a.operationId=randomUUID();a.status='approved';a.version++;
@@ -522,7 +522,7 @@ export function registerActions(app:FastifyInstance,actions:Actions,connections:
   const own=async (req:FastifyRequest,deviceId:string)=>{const c=await access(req);if(c&&c.deviceId!==deviceId)throw new StoreError(moteText("只能操作本设备日历"),403);return deviceId;};
   app.get('/api/actions/by-evidence/:id',async req=>{await access(req);return await actions.byEvidence(z.object({id:z.string().uuid()}).parse(req.params).id);});
   app.get('/api/actions/:id',async req=>{await access(req);return await actions.get(z.object({id:z.string().uuid()}).parse(req.params).id);});
-  app.get('/api/actions',async req=>{await access(req);const {cursor}=z.object({cursor:z.coerce.number().int().min(0).default(0)}).strict().parse(req.query);return {...await actions.page(cursor),...await actions.configurationView(),settings:await actions.settings(),targets:await actions.targets(),connectorTargets:actions.connectorTargets(),messageRevision:await actions.messageProposalRevision(),progress:await actions.progress()};});
+  app.get('/api/actions',async req=>{await access(req);const {cursor}=z.object({cursor:z.coerce.number().int().min(0).default(0)}).strict().parse(req.query);return {...await actions.page(cursor),...await actions.configurationView(),settings:await actions.settings(),targets:await actions.targets(),connectorTargets:await actions.connectorTargets(),messageRevision:await actions.messageProposalRevision(),progress:await actions.progress()};});
   app.post('/api/actions/messages',{bodyLimit:16384},async req=>{if(credential(req)||(owner&&!owner(req)))throw new StoreError('Only the owner can create a message send proposal',403);return await actions.proposeMessage(req.body);});
   app.get('/api/actions/deliveries',async req=>{const {deviceId}=z.object({deviceId:z.string().min(1).max(200)}).strict().parse(req.query);return {items:await actions.deliveries(await own(req,deviceId))};});
   app.put('/api/actions/settings',{bodyLimit:16384},async(req,reply)=>{

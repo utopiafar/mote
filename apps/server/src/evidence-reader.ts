@@ -165,7 +165,7 @@ export interface EvidenceReaderAgentOptions {
   currentOwnerChat?:()=>boolean;
   currentProcessingEvidence?:()=>Readonly<Record<string,string>>|undefined;
   currentMaterialInputs?:()=>readonly MaterialInputPin[]|undefined;
-  materialWorkPage?:(material:MaterialRecord,scope:QueryScope,ranges:{id:string;offset:number;length:number}[])=>ReturnType<typeof projectWorkPage>|undefined;
+  materialWorkPage?:(material:MaterialRecord,scope:QueryScope,ranges:{id:string;offset:number;length:number}[])=>Promise<ReturnType<typeof projectWorkPage>|undefined>;
 }
 
 export type ReadExposureSnapshot={
@@ -1928,7 +1928,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const originalDependencies=await this.materialDisclosureDependencies([material.ref]);
         const {after,before,deviceId,sourceIds}=args as typeof args&Range;
         const scope:QueryScope={...(sourceIds===undefined?{kind:'all'}:{kind:'selection',sourceIds:[...sourceIds]}),after,before,deviceId};
-        const work=args.includeWorkRecords&&sourceSpans.length?options.materialWorkPage?.(material,scope,sourceSpans.map(({record,offset,length})=>({id:record.id,offset,length}))):undefined;
+        const work=args.includeWorkRecords&&sourceSpans.length?await options.materialWorkPage?.(material,scope,sourceSpans.map(({record,offset,length})=>({id:record.id,offset,length}))):undefined;
         if(work?.workRecords.length)await options.assertEvidence?.(work.disclosureDependencies.ids);
         return {...page,originalRefs,originalRefsTotal,originalRefsTruncated:page.originalRefsTruncated||originalRefsTotal>originalRefs.length,sourceSpans,
           ...(work?.workRecords.length?{workRecords:work.workRecords,sourceContextDependencies:work.sourceContextDependencies}:{}),

@@ -17,7 +17,7 @@ export function registerAssistantCommandRoutes(app:FastifyInstance,commands:Pick
   const acceptance=assistantTaskInputSchema.extend({cardId:z.string().uuid(),expectedRevision:z.number().int().positive().safe()});
   app.post('/api/assistant/tasks',{bodyLimit:65536},async request=>{
     owner(request);const {cardId,expectedRevision,...input}=acceptance.parse(request.body);
-    const task=tasks.acceptSuggestion(input,{cardId,expectedRevision});
+    const task=await tasks.acceptSuggestion(input,{cardId,expectedRevision});
     return {requestId:input.requestId,taskId:task.id};
   });
   app.get('/api/conversations/:id/messages/:messageId/assistant-tasks',async(request,reply)=>{
@@ -25,11 +25,11 @@ export function registerAssistantCommandRoutes(app:FastifyInstance,commands:Pick
     const {id,messageId}=z.object({id:z.string().uuid(),messageId:z.string().uuid()}).parse(request.params);
     const query=z.object({scope:z.string().max(16000)}).strict().parse(request.query);
     let value:unknown;try{value=JSON.parse(query.scope);}catch{throw new StoreError('Invalid assistant task scope');}
-    return sendConditionalJson(request,reply,tasks.byTurn(id,messageId,queryScopeSchema.parse(value)));
+    return sendConditionalJson(request,reply,await tasks.byTurn(id,messageId,queryScopeSchema.parse(value)));
   });
   app.get('/api/conversations/:id/assistant-tasks',async(request,reply)=>{
     owner(request);const {id}=z.object({id:z.string().uuid()}).parse(request.params);
-    return sendConditionalJson(request,reply,tasks.byConversation(id));
+    return sendConditionalJson(request,reply,await tasks.byConversation(id));
   });
   app.post('/api/conversations/:id/assistant-tasks/:taskId/cancel',async request=>{
     owner(request);const {id,taskId}=z.object({id:z.string().uuid(),taskId:z.string().uuid()}).parse(request.params);
@@ -39,7 +39,7 @@ export function registerAssistantCommandRoutes(app:FastifyInstance,commands:Pick
     owner(request);const {id}=z.object({id:z.string().uuid()}).parse(request.params);
     const query=z.object({scope:z.string().max(16000)}).strict().parse(request.query);
     let value:unknown;try{value=JSON.parse(query.scope);}catch{throw new StoreError('Invalid assistant task scope');}
-    return sendConditionalJson(request,reply,tasks.get(id,queryScopeSchema.parse(value)));
+    return sendConditionalJson(request,reply,await tasks.get(id,queryScopeSchema.parse(value)));
   });
   // These owner commands configure rules; the occurrence admission itself is
   // intentionally not an HTTP or query-tool capability.

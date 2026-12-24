@@ -84,7 +84,10 @@ test('command receipts pin the connector build and owner scope, with revocation 
     operations:['message.send'],executionLocation:'central-connector',risk:'message-send',constraints:{confirmsEveryMessage:true,currentEvidence:true}});
   const plugin={packageId:target.packageId,instanceId:target.instanceId,instanceRevision:1,releaseDigest:'c'.repeat(64),capabilityDigest:sha256(JSON.stringify(capability))};
   let revision=1;
-  const capabilities=new ActionCapabilities(store,sources,connections,()=>[{name:'Generated',identity:{...plugin,instanceRevision:revision},capability}]);
+  const capabilities=new ActionCapabilities(store,sources,connections,async()=>{
+    await store.db.get('SELECT 1');
+    return [{name:'Generated',identity:{...plugin,instanceRevision:revision},capability}];
+  });
   const request={operationId:randomUUID(),expectedRevision:0,id:randomUUID(),capability:{id:'message.send',version:1},target,
     inputs:{sources:[{sourceId:'generated-source',kind:'custom',deviceId:'generated-input',platform:'import'}],existingArchived:true,futureInputs:true}};
   const [draft,replay]=await Promise.all([capabilities.saveDraft(request),capabilities.saveDraft(request)]);
@@ -153,7 +156,7 @@ async function calendarFixture(t:import('node:test').TestContext){
     assert.ok(input.historyContext);
     await chat.assertHistoryContext(input.historyContext);
     if(revoked)throw Error('revoked');
-  }},current=>capabilities.resolveCentralTarget(current)?.identity);
+  }},async current=>(await capabilities.resolveCentralTarget(current))?.identity);
   external=new ExternalCalendarActions(store,actions,capabilities,connections,{enabled:()=>true},id=>wakes.push(id));
   t.after(async()=>{await external.close();await actions.close();await files.close();await connections.close();await store.close();await rm(dir,{recursive:true,force:true});});
   return {store,actions,chat,owner,external,wakes,withdraw:()=>{revoked=true;}};
@@ -182,7 +185,7 @@ test('the exact owner instruction and history must survive through the conversat
 
 test('generated external calendar receipts replay once and publish a wake only after commit',async t=>{
   const {store,external,wakes}=await calendarFixture(t);
-  const [choice]=external.targets();
+  const [choice]=await external.targets();
   const {credential}=await external.mint({label:'Generated',serverUrl:'http://127.0.0.1:39999',target:choice.target},()=>{});
   const input={requestId:randomUUID(),instruction:'Create the generated appointment',event};
   const submit=()=>external.create(credential.id,input,new AbortController().signal);

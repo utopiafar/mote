@@ -12,7 +12,7 @@ import type {Connections,ConnectionCredential} from '../connections.js';
 /** Owner control plane; installing a plugin or saving a draft never authorizes execution. */
 export class ActionCapabilities {
  readonly inputs:ActionInputScope;
- constructor(private store:ConstructorParameters<typeof ActionInputScope>[0],private sources:SourceStore,private connections:Connections,private providers:()=>ActionPluginProvider[]=()=>[]){this.inputs=new ActionInputScope(store,sources);}
+ constructor(private store:ConstructorParameters<typeof ActionInputScope>[0],private sources:SourceStore,private connections:Connections,private providers:()=>ActionPluginProvider[]|Promise<ActionPluginProvider[]>=()=>[]){this.inputs=new ActionInputScope(store,sources);}
  private active(connectionId:string){return this.connections.inventory().items.some(item=>item.id===connectionId&&!item.revokedAt&&(!item.expiresAt||Date.parse(item.expiresAt)>Date.now()));}
  private kindKey(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants'){return table==='action_device_capabilities'?{kind:'action_dev_cap',prefix:'adc:'}:table==='action_capability_drafts'?{kind:'action_cap_draft',prefix:'acd:'}:{kind:'action_cap_grant',prefix:'acg:'};}
  private async read<T>(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string):Promise<T|undefined>{const {kind,prefix}=this.kindKey(table);const row=await this.store.db.get('SELECT metadata_json::text AS json FROM plugin_control_state WHERE id=$1 AND kind=$2',[prefix+key,kind]);return row?JSON.parse(String(row.json)):undefined;}
@@ -39,13 +39,13 @@ export class ActionCapabilities {
  }
  async declaration(deviceId:string){const value=await this.read<ActionDeviceCapability>('action_device_capabilities',deviceId);return value?{...value,connectionActive:this.active(value.connectionId)}:undefined;}
  async declarations():Promise<ActionDeviceCapability[]>{return (await this.store.db.all("SELECT metadata_json::text AS json FROM plugin_control_state WHERE kind='action_dev_cap' ORDER BY item_id")).map(row=>JSON.parse(String(row.json)) as ActionDeviceCapability).map(value=>({...value,connectionActive:this.active(value.connectionId)}));}
- private centralProviders(){return this.providers().filter(provider=>provider.capability.executionLocation==='central-connector');}
- private deviceProviders(){return this.providers().filter(provider=>provider.capability.executionLocation==='device');}
- private centralProvider(target:CentralConnectorActionTarget){return this.centralProviders().find(provider=>provider.identity.packageId===target.packageId&&provider.identity.instanceId===target.instanceId&&provider.identity.instanceRevision===target.instanceRevision&&provider.capability.id===target.capabilityId&&provider.capability.version===target.capabilityVersion&&provider.calendarId===target.calendarId);}
+ private async centralProviders(){return (await this.providers()).filter(provider=>provider.capability.executionLocation==='central-connector');}
+ private async deviceProviders(){return (await this.providers()).filter(provider=>provider.capability.executionLocation==='device');}
+ private async centralProvider(target:CentralConnectorActionTarget){return (await this.centralProviders()).find(provider=>provider.identity.packageId===target.packageId&&provider.identity.instanceId===target.instanceId&&provider.identity.instanceRevision===target.instanceRevision&&provider.capability.id===target.capabilityId&&provider.capability.version===target.capabilityVersion&&provider.calendarId===target.calendarId);}
  /** Enabled Central connector write declarations, exposed as selectable
   * execution locations. Selecting or authorizing one never executes by itself. */
- centralConnectors():ActionConnectorChoice[]{
-  return this.centralProviders().map(provider=>({
+ async centralConnectors():Promise<ActionConnectorChoice[]>{
+  return (await this.centralProviders()).map(provider=>({
    name:provider.name,
    capability:{id:provider.capability.id,version:provider.capability.version},
    target:{executionLocation:'central-connector' as const,packageId:provider.identity.packageId,instanceId:provider.identity.instanceId,instanceRevision:provider.identity.instanceRevision,capabilityId:provider.capability.id,capabilityVersion:provider.capability.version,...(provider.calendarId?{calendarId:provider.calendarId}:{})},
@@ -65,7 +65,7 @@ export class ActionCapabilities {
   * `authorized` from the owner grant, and `waitingDevice` only when an installed
   * capability has no live device. */
  private async capabilityProjections(deviceId?:string):Promise<DeviceCapabilityProjection[]>{
-  const providers=this.deviceProviders(),declarations=(await this.declarations()).filter(value=>deviceId===undefined||value.deviceId===deviceId);
+  const providers=await this.deviceProviders(),declarations=(await this.declarations()).filter(value=>deviceId===undefined||value.deviceId===deviceId);
   const grants=await asyncMap((await this.grants()).filter(value=>!('executionLocation' in value.target)&&(deviceId===undefined||value.target.deviceId===deviceId)),async value=>({...value,available:await this.available(value)}));
   const identities=new Map<string,{id:string;version:number}>();
   for(const value of [calendarManageCapability,...providers.map(provider=>provider.capability),...declarations.map(value=>value.capability),...grants.map(grant=>grant.capability)])identities.set(value.id+'@'+value.version,{id:value.id,version:value.version});
@@ -78,12 +78,12 @@ export class ActionCapabilities {
  async deviceProjection(deviceId:string){return (await this.capabilityProjections(deviceId)).find(value=>value.id===calendarManageCapability.id&&value.version===calendarManageCapability.version)??null;}
  async inventory(){
   const grants=await asyncMap((await this.grants()),async grant=>({...grant,available:await this.available(grant)}));
-  return {providers:this.providers(),grants,sources:await this.inputs.catalog(),capabilities:[calendarManageCapability],centralConnectors:this.centralConnectors(),executionEnabled:grants.some(grant=>grant.available),deviceCapabilities:await this.capabilityProjections(),declarations:await this.declarations(),drafts:(await this.store.db.all("SELECT metadata_json::text AS json FROM plugin_control_state WHERE kind='action_cap_draft' ORDER BY item_id")).map(row=>JSON.parse(String(row.json)) as ActionCapabilityDraft)};
+  return {providers:await this.providers(),grants,sources:await this.inputs.catalog(),capabilities:[calendarManageCapability],centralConnectors:await this.centralConnectors(),executionEnabled:grants.some(grant=>grant.available),deviceCapabilities:await this.capabilityProjections(),declarations:await this.declarations(),drafts:(await this.store.db.all("SELECT metadata_json::text AS json FROM plugin_control_state WHERE kind='action_cap_draft' ORDER BY item_id")).map(row=>JSON.parse(String(row.json)) as ActionCapabilityDraft)};
  }
  async saveDraft(raw:unknown){const input=actionCapabilityDraftSchema.parse(raw);return await this.command('draft',input,async ()=>{
   const prior=await this.read<ActionCapabilityDraft>('action_capability_drafts',input.id);if((prior?.revision??0)!==input.expectedRevision||prior?.state==='revoked')throw new StoreError('Capability draft changed; refresh before retrying',409);
   if('executionLocation' in input.target){
-   const provider=this.centralProvider(input.target);if(!provider||provider.capability.id!==input.capability.id||provider.capability.version!==input.capability.version)throw new StoreError('The Central connector declaration is unavailable or changed',409);
+   const provider=await this.centralProvider(input.target);if(!provider||provider.capability.id!==input.capability.id||provider.capability.version!==input.capability.version)throw new StoreError('The Central connector declaration is unavailable or changed',409);
   }else{
    const target=input.target,declaration=await this.declaration(target.deviceId);if(!declaration?.connectionActive||!calendarCapabilityIdentitySchema.safeParse(declaration.capability).success||declaration.permission!=='granted'||declaration.revision!==target.declarationRevision||!declaration.calendars.some(item=>item.id===target.calendarId))throw new StoreError('The device calendar declaration is unavailable or changed',409);
   }
@@ -97,14 +97,14 @@ export class ActionCapabilities {
  });}
  async grant(id:string){return await this.read<ActionGrant>('action_capability_grants',id);}
  async grants():Promise<ActionGrant[]>{return (await this.store.db.all("SELECT metadata_json::text AS json FROM plugin_control_state WHERE kind='action_cap_grant' ORDER BY item_id")).map(row=>JSON.parse(String(row.json)));}
- private pluginAvailable(identity:ActionPluginIdentity){return this.providers().some(provider=>isDeepStrictEqual(provider.identity,identity));}
- private centralScopeValid(grant:ActionGrant){const provider=this.centralProvider({executionLocation:'central-connector',packageId:grant.plugin.packageId,instanceId:grant.plugin.instanceId,instanceRevision:grant.plugin.instanceRevision,capabilityId:grant.capability.id,capabilityVersion:grant.capability.version,...(grant.target.calendarId?{calendarId:grant.target.calendarId}:{})});return !!provider&&isDeepStrictEqual(provider.identity,grant.plugin)&&provider.capability.id===grant.capability.id&&provider.capability.version===grant.capability.version;}
+ private async pluginAvailable(identity:ActionPluginIdentity){return (await this.providers()).some(provider=>isDeepStrictEqual(provider.identity,identity));}
+ private async centralScopeValid(grant:ActionGrant){const provider=await this.centralProvider({executionLocation:'central-connector',packageId:grant.plugin.packageId,instanceId:grant.plugin.instanceId,instanceRevision:grant.plugin.instanceRevision,capabilityId:grant.capability.id,capabilityVersion:grant.capability.version,...(grant.target.calendarId?{calendarId:grant.target.calendarId}:{})});return !!provider&&isDeepStrictEqual(provider.identity,grant.plugin)&&provider.capability.id===grant.capability.id&&provider.capability.version===grant.capability.version;}
  /** Owner authorization remains scoped even while the target device is offline
   * or its OS grant is withdrawn; live availability is a separate check. */
  private async scopeValid(grant:ActionGrant){
-  if(grant.state!=='active'||!this.pluginAvailable(grant.plugin))return false;
+  if(grant.state!=='active'||!await this.pluginAvailable(grant.plugin))return false;
   if('executionLocation' in grant.target){
-   if(!this.centralScopeValid(grant))return false;
+   if(!await this.centralScopeValid(grant))return false;
   }else{
    if(!calendarCapabilityIdentitySchema.safeParse(grant.capability).success)return false;
    const target=grant.target,declaration=await this.declaration(target.deviceId);
@@ -124,7 +124,7 @@ export class ActionCapabilities {
   if(!draft||!actionPluginCapabilityIdentitySchema.safeParse(draft.capability).success||draft.state!=='draft'||draft.revision!==input.draftRevision)throw new StoreError('Action scope draft changed; review it again',409);
   let connectionId='';
   if('executionLocation' in draft.target){
-   const provider=this.centralProvider(draft.target);
+   const provider=await this.centralProvider(draft.target);
    if(!provider||!isDeepStrictEqual(provider.identity,input.plugin)||provider.capability.id!==draft.capability.id||provider.capability.version!==draft.capability.version)throw new StoreError('Central connector scope changed; review before authorizing',409);
    if(draft.capability.id==='message.send'?input.acknowledgeMessageSends!==true:input.acknowledgeCalendarWrites!==true)throw new StoreError('Acknowledge this action write scope before authorizing',400);
   }else{

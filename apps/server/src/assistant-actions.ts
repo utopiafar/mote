@@ -38,7 +38,7 @@ export class AssistantActions {
   return true;
  }
  private async targets(source:Awaited<ReturnType<AssistantTasks['actionSource']>>,kind:'calendar.create'|'message.send'){
-  const choices=[...this.actions.connectorTargets(),...(await this.actions.targets()).flatMap(device=>device.calendars.map(calendar=>({name:device.deviceName+' · '+calendar.title,target:{deviceId:device.deviceId,calendarId:calendar.id} as ActionProposalTarget})))];
+  const choices=[...await this.actions.connectorTargets(),...(await this.actions.targets()).flatMap(device=>device.calendars.map(calendar=>({name:device.deviceName+' · '+calendar.title,target:{deviceId:device.deviceId,calendarId:calendar.id} as ActionProposalTarget})))];
   return await asyncFilter(choices,async choice=>await this.managed.proposalGranted(kind,choice.target,source.records));
  }
  async get(taskId:string,scope:QueryScope):Promise<AssistantActionResults>{

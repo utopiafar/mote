@@ -1,4 +1,4 @@
-import {asyncFilter} from './async-collections.js';
+import {asyncFlatMap,asyncFilter} from './async-collections.js';
 import {lockEvidence} from './pg-evidence.js';
 import {randomUUID} from 'node:crypto';
 import {calendarEventSchema,currentCalendarProposalSchema,type ActionConnectorChoice,type ActionPluginProvider,type CentralConnectorActionTarget,type ActionProposal,type CurrentActionReference,type CurrentCalendarProposal} from '@mote/shared';
@@ -36,7 +36,7 @@ const payloadHash=(action:Pick<ActionProposal,'kind'|'event'|'target'|'related'>
 /** One current owner message can authorize one exact existing Action. Offers
  * and semantic proposals are private preparation, never executable grants. */
 export class OwnerCalendarInstructions {
- constructor(private store:Store,private actions:Actions,private authority:OwnerCalendarAuthority,private targetIdentity:(target:CentralConnectorActionTarget)=>ActionPluginProvider['identity']|undefined){}
+ constructor(private store:Store,private actions:Actions,private authority:OwnerCalendarAuthority,private targetIdentity:(target:CentralConnectorActionTarget)=>ActionPluginProvider['identity']|undefined|Promise<ActionPluginProvider['identity']|undefined>){}
  private async read(messageId:string){const row=await this.store.db.get('SELECT json::text AS json FROM action_meta WHERE key=$1',[key(messageId)]);return row?parseStoredJson<OwnerReceipt>(JSON.parse(String(row.json)).private):undefined;}
  private async save(receipt:OwnerReceipt){await this.store.db.run('INSERT INTO action_meta VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET json=excluded.json',[key(receipt.messageId),JSON.stringify({private:JSON.stringify(receipt)})]);}
  private async atomic<T>(work:()=>Promise<T>){
@@ -58,7 +58,7 @@ export class OwnerCalendarInstructions {
   await this.assertAccepted(receipt);return true;
  }
  private async targets(message:OwnerMessage){
-  const targets=this.actions.connectorTargets().filter(choice=>choice.capability.id==='calendar.manage'&&choice.capability.version===1).slice(0,20).flatMap(choice=>{const identity=this.targetIdentity(choice.target);return identity?[{id:randomUUID(),choice:structuredClone(choice),identity:structuredClone(identity)}] as OfferedTarget[]:[];});
+  const targets=await asyncFlatMap((await this.actions.connectorTargets()).filter(choice=>choice.capability.id==='calendar.manage'&&choice.capability.version===1).slice(0,20),async choice=>{const identity=await this.targetIdentity(choice.target);return identity?[{id:randomUUID(),choice:structuredClone(choice),identity:structuredClone(identity)}] as OfferedTarget[]:[];});
   if(!targets.length)return targets;
   // Read current-owner metadata only. Actions.list validates archived proof;
   // offering these private events must not open any original evidence reader.
@@ -92,8 +92,8 @@ export class OwnerCalendarInstructions {
   return (await asyncFilter(receipt.targets,async target=>await this.targetCurrent(target,message))).map(target=>this.targetView(target));
  });}
  private async targetCurrent(target:OfferedTarget,message:OwnerMessage){
-  const identity=this.targetIdentity(target.choice.target);
-  if(!identity||canonicalRecipeJson(identity)!==canonicalRecipeJson(target.identity)||!this.actions.connectorTargets().some(current=>canonicalRecipeJson(current)===canonicalRecipeJson(target.choice)))return false;
+  const identity=await this.targetIdentity(target.choice.target);
+  if(!identity||canonicalRecipeJson(identity)!==canonicalRecipeJson(target.identity)||!(await this.actions.connectorTargets()).some(current=>canonicalRecipeJson(current)===canonicalRecipeJson(target.choice)))return false;
   if(!target.change)return true;
   try{const row=await this.store.db.get('SELECT json::text AS json FROM action_proposals WHERE id=$1',[target.change.original.actionId]);if(!row)return false;const original=JSON.parse(String(row.json)) as ActionProposal;return await this.originalCurrent(original,message)&&canonicalRecipeJson(this.originalSnapshot(original))===canonicalRecipeJson(target.change.original);}catch{return false;}
  }

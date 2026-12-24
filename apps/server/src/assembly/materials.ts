@@ -146,8 +146,8 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
   resources.beforeClose(()=>dependencies.disableCatalogChanges());
   const createMaterialWorkPage=(policy:EvidenceExposurePolicy):NonNullable<EvidenceReaderAgentOptions['materialWorkPage']>=>{
     const work=new AssistantUnderstandingReader(store,materials,evidenceReader,policy);
-    return (material,scope,ranges)=>{
-      try{return projectWorkPage(work.read({ref:material.ref,scope,limit:10}),ranges);}
+    return async(material,scope,ranges)=>{
+      try{return projectWorkPage(await work.read({ref:material.ref,scope,limit:10}),ranges);}
       catch(error){if(!(error instanceof StoreError&&(error.statusCode===404||error.statusCode===409)))throw error;}
     };
   };
