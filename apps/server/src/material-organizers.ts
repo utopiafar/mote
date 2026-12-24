@@ -1233,7 +1233,21 @@ export class MaterialOrganizerRuntime {
       const waiting=await this.store.db.all("SELECT id FROM jobs WHERE kind=$1 AND state='waiting' AND available_at<=$2 ORDER BY available_at LIMIT 500",[ORGANIZER_STEP,Date.now()]) as {id:string}[];
       await this.executor.drain([...new Set([...stepIds,...waiting.map(row=>row.id)])]);
       await this.executor.drain(await this.retryReadyRetirements());
-      for(const id of stepIds){const failure=this.failures.get(id);if(failure)throw failure;}
+      for(const id of stepIds){
+        const failure=this.failures.get(id);
+        if(!failure)continue;
+        // An input can change between the engine grant check and the commit
+        // guard. Both fences must leave the same durable superseded outcome.
+        // Only the engine can confirm that the rejected commit rolled back.
+        if(failure instanceof ExecutionFailure&&failure.category==='stale'&&failure.code==='input_changed'){
+          const step=await this.executor.get(id);
+          if(step?.state==='superseded'&&step.error===failure.code){
+            this.failures.delete(id);
+            continue;
+          }
+        }
+        throw failure;
+      }
       await this.materials.index?.tick();
       return count;
     }finally{this.running=undefined;release();if(this.accepting&&!this.closed)await this.afterTick?.();}

@@ -231,7 +231,16 @@ export async function replayDataset(directory, { runDirectory, liveModel = false
             }
         }
         report.checks.push('real recording orchestration with local Provider substitutes; native TXT/JSON parsers; duplicate discovery; empty transcripts; exact transcript/export/audio original readback');
-        await node.materialOrganizer.tick(100);
+        // Finish every generation discovered during the recording sync. A
+        // superseded snapshot can leave a newer generation for the next poll.
+        for (let page = 0; page < 30; page++) {
+            if (await node.materialOrganizer.tick(100) === 0) break;
+        }
+        const progress = await node.materialOrganizer.status();
+        assert.equal(progress.pendingChanges, 0);
+        assert.equal(progress.pendingSteps, 0);
+        assert.equal(progress.failedSteps, 0);
+        assert.equal(progress.blockedSteps, 0);
         const before = (await node.store.db.get("SELECT count(*) n FROM items WHERE kind='capture' AND deleted_at IS NULL")).n;
         await node.app.close();
         node = undefined;
