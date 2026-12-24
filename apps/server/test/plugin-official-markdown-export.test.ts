@@ -266,7 +266,7 @@ test('path safety rejects traversal, repository/data/home roots and symlink esca
   await plugins.action(instance.id,'check',{expectedRevision:instance.revision,operationId:randomUUID()});
   await waitFor(async ()=>(await plugins.instanceView(instance.id)).observed==='ready','safety check');
   await plugins.action(instance.id,'enable',{expectedRevision:(await plugins.instanceView(instance.id)).revision,operationId:randomUUID()});
-  await waitFor(async ()=>(await plugins.instanceView(instance.id)).desired,'safety enable');
+  await waitFor(async ()=>{const view=await plugins.instanceView(instance.id);return view.desired&&view.observed==='ready';},'safety enable');
   await assert.rejects(plugins.outboundSync(instance.id,{expectedRevision:(await plugins.instanceView(instance.id)).revision,operationId:randomUUID()}),/symbolic link|escapes/);
   assert.equal(files(outside).length,0,'a symlink below the root cannot redirect a write');
 });
@@ -287,7 +287,7 @@ test('an empty target or empty scope enables nothing and never dumps the library
   await plugins.action(noScope.id,'check',{expectedRevision:noScope.revision,operationId:randomUUID()});
   await waitFor(async ()=>(await plugins.instanceView(noScope.id)).observed==='ready','no-scope check');
   await plugins.action(noScope.id,'enable',{expectedRevision:(await plugins.instanceView(noScope.id)).revision,operationId:randomUUID()});
-  await waitFor(async ()=>(await plugins.instanceView(noScope.id)).desired,'no-scope enable');
+  await waitFor(async ()=>{const view=await plugins.instanceView(noScope.id);return view.desired&&view.observed==='ready';},'no-scope enable');
   const noScopeStatus=await plugins.outboundSync(noScope.id,{expectedRevision:(await plugins.instanceView(noScope.id)).revision,operationId:randomUUID()});
   assert.ok(noScopeStatus.issues.includes('outbound_scope_empty'));
   assert.equal(noScopeStatus.exported,0);
@@ -297,7 +297,7 @@ test('an empty target or empty scope enables nothing and never dumps the library
   await plugins.action(noTarget.id,'check',{expectedRevision:noTarget.revision,operationId:randomUUID()});
   await waitFor(async ()=>(await plugins.instanceView(noTarget.id)).observed==='ready','no-target check');
   await plugins.action(noTarget.id,'enable',{expectedRevision:(await plugins.instanceView(noTarget.id)).revision,operationId:randomUUID()});
-  await waitFor(async ()=>(await plugins.instanceView(noTarget.id)).desired,'no-target enable');
+  await waitFor(async ()=>{const view=await plugins.instanceView(noTarget.id);return view.desired&&view.observed==='ready';},'no-target enable');
   const noTargetStatus=await plugins.outboundSync(noTarget.id,{expectedRevision:(await plugins.instanceView(noTarget.id)).revision,operationId:randomUUID()});
   assert.ok(noTargetStatus.issues.includes('outbound_target_not_configured'));
   assert.equal(noTargetStatus.targetConfigured,false);

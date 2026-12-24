@@ -209,6 +209,7 @@ test('a real file recipe output and processor declaration bind one product name,
   assert.equal(accepted.statusCode,202,accepted.body);
   const id=(accepted.json() as {one:string}).one;
   await node.processingServices.tick();
+  await node.workflows.engine.drain([id]);
   const view=(await node.workflows.view()).jobs.find(job=>job.id===id)!;
   assert.equal(view.state,'succeeded');
   assert.equal(view.outputs.length,1);
@@ -225,6 +226,7 @@ test('a real file recipe output and processor declaration bind one product name,
   assert.equal(mismatched.statusCode,202,mismatched.body);
   const badId=(mismatched.json() as {bad:string}).bad;
   await node.processingServices.tick();
+  await node.workflows.engine.drain([badId]);
   const failed=(await node.workflows.engine.get(badId))!;
   assert.equal(failed.state,'failed');assert.equal(failed.error,'product_contract_mismatch');
   assert.equal((await node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact' AND metadata_json->>'processor'='generated.prc01-mismatch'"))!.n,0);
