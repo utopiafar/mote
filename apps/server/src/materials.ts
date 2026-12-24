@@ -1459,7 +1459,7 @@ export class MaterialStore {
       await this.setSearchable(id,false);
       for(const anchor of await db.all("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id=$1",[id]))await this.store.invalidateMemoryEvidence(String(anchor.id),true);
       const anchors=await tx.all<{id:string}>("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id=$1",[id]);
-      const deleted=await forgetMaterialRows(tx,id);
+      const deleted=await forgetMaterialRows(this.store.db,tx,id);
       await retireMemoryProducts(this.store.db,anchors.map(row=>row.id),true);
       if(deleted)await this.invalidation.onItemsForgotten({materialIds:[id]});
       return deleted;

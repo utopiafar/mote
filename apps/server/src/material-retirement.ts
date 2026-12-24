@@ -1,12 +1,13 @@
+import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {allocateSequence,type PgDatabase,type PgTransaction} from './pg-database.js';
 import {lockEvidence,removeArtifacts} from './pg-evidence.js';
 import {bumpProjectionRevision,IDEAS_BASE_REVISION,LIBRARY_REVISION} from './projection-revisions.js';
 
-async function withdrawArtifacts(tx:PgTransaction,id:string,exceptRevision?:string){
+async function withdrawArtifacts(db:PgDatabase,tx:PgTransaction,id:string,exceptRevision?:string){
   const linked=await tx.all<{owner_id:string}>(`SELECT owner_id FROM evidence_links WHERE owner_type='ctx_artifact'
     AND target_type='material' AND target_id=$1 AND role LIKE 'material:%'
     AND ($2::text IS NULL OR role<>'material:'||$2)`,[id,exceptRevision??null]);
-  if(linked.length)await removeArtifacts(tx,linked.map(row=>row.owner_id));
+  if(linked.length)await revokeMemoryEvidence(db,await removeArtifacts(tx,linked.map(row=>row.owner_id)),false);
 }
 
 async function withdrawWork(tx:PgTransaction,id:string,erase=false){
@@ -27,7 +28,7 @@ async function withdrawWork(tx:PgTransaction,id:string,erase=false){
 
 export async function onMaterialHeadUpdated(db:PgDatabase,id:string,sourceId:string,sequence:number,revision:string,retired:number,minVisibleSequence:number){
   await db.transaction(async tx=>{
-    await withdrawArtifacts(tx,id,retired?undefined:revision);
+    await withdrawArtifacts(db,tx,id,retired?undefined:revision);
     if(sequence>0)await tx.run(`INSERT INTO assistant_change_log(seq,kind,identity,source_id,at)
       VALUES($1,'material',$2,$3,clock_timestamp())`,[await allocateSequence(tx,'assistant_change_log'),id,sourceId]);
     if(retired||minVisibleSequence>sequence)await withdrawWork(tx,id);
@@ -36,8 +37,8 @@ export async function onMaterialHeadUpdated(db:PgDatabase,id:string,sourceId:str
 }
 
 /** Called after authority withdrawal in the same transaction as the head deletion. */
-export async function forgetMaterialRows(tx:PgTransaction,id:string){
-  await withdrawArtifacts(tx,id);
+export async function forgetMaterialRows(db:PgDatabase,tx:PgTransaction,id:string){
+  await withdrawArtifacts(db,tx,id);
   await withdrawWork(tx,id,true);
   await tx.run(`DELETE FROM owner_questions WHERE material_id=$1 OR id IN
     (SELECT l.owner_id FROM evidence_links l JOIN material_state e ON e.content_text=l.target_id
