@@ -101,11 +101,16 @@ async function cloneUrl() {
   return url.href;
 }
 
-export async function openTestStore(directory: string, options: Parameters<typeof EvidenceStore.open>[1] = {}) {
+// Process-crash tests leave the postmaster owned by the parent runner.
+export function testDatabaseUrl(directory: string) {
   const path = resolve(directory);
   const url = databasesByDirectory.get(path) ?? cloneUrl();
   databasesByDirectory.set(path, url);
-  const store = await EvidenceStore.open(path, {...options, databaseUrl: await url});
+  return url;
+}
+
+export async function openTestStore(directory: string, options: Parameters<typeof EvidenceStore.open>[1] = {}) {
+  const store = await EvidenceStore.open(resolve(directory), {...options, databaseUrl: await testDatabaseUrl(directory)});
   stores.add(store);
   return store;
 }

@@ -5,10 +5,13 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {parseStoredJson} from './private-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
+// Retiring shared job instructions leaves unrelated batches authorized for
+// their own checkpoints. Revocation marks each affected batch in the same
+// transaction. Shared extraction still requires an intact job below.
 async function assertMemoryPhaseAuthority(db:PgDatabase,batchId:string){
   const ok=await db.get(`SELECT 1 FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id WHERE b.id=$1
     AND b.status NOT IN ('superseded','completed') AND coalesce((b.json->>'privateRetired')::boolean,false)=false
-    AND j.status NOT IN ('cancelled','paused','superseded') AND coalesce((j.json->>'privateRetired')::boolean,false)=false
+    AND j.status NOT IN ('cancelled','paused','superseded')
     FOR UPDATE OF b,j`,[batchId]);
   if(!ok)throw new ExecutionFailure('stale','memory_phase_retired');
 }
@@ -20,7 +23,7 @@ export async function pruneCompletedMemoryPhaseOutputs(db:PgDatabase){
   return (await db.run(`DELETE FROM memory_phase_drafts d USING memory_batches b,memory_jobs j
     WHERE d.kind='memory_phase_output' AND b.id=d.item_id AND j.id=b.job_id AND (
       j.status IN ('completed','cancelled','superseded') OR b.status='superseded' OR b.json->>'privateRetired'='true'
-      OR j.json->>'privateRetired'='true' OR (b.status='completed' AND (d.revision='review' OR NOT EXISTS(
+      OR (b.status='completed' AND (d.revision='review' OR NOT EXISTS(
         SELECT 1 FROM memory_batches s WHERE s.job_id=b.job_id AND s.status IN ('pending','running','failed')))))`)).changes;
 }
 
