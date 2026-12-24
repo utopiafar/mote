@@ -1,15 +1,15 @@
+import {createTestPgDatabase,openTestStore} from './helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import type {StatementSync} from 'node:sqlite';
 import type {NavRevisionKey,NavState} from '@mote/shared';
 import {buildApp,type QueryAgent} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {EvidenceStore} from '../src/evidence-store.js';
-import {registerNavBadge} from '../src/nav-state.js';
+import {readNavAggregates,registerNavBadge} from '../src/nav-state.js';
 
 const owner='synthetic-owner-for-nav-state-tests';
 const headers={authorization:`Bearer ${owner}`};
@@ -19,9 +19,9 @@ const revisionKeys:NavRevisionKey[]=['library','cards','commitments','matters','
 function config(directory:string):ConfigurationPlatformOptions{return {path:join(directory,'mote.yaml'),privateCredential:{token:owner,tokenPath:join(directory,'owner-token')},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:4*1024*1024},server:{host:'127.0.0.1',port:0,profile:'test',allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',baseUrl:'https://api.deepseek.com',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:true}}};}
 
 async function fixture(t:TestContext,store?:EvidenceStore){
-  const directory=await mkdtemp(join(tmpdir(),'mote-nav-state-')),value=store??new EvidenceStore(directory);
+  const directory=await mkdtemp(join(tmpdir(),'mote-nav-state-')),value=store??await openTestStore(directory);
   const result=await buildApp(config(directory),{store:value,agent:inactive,backgroundWorker:false});
-  t.after(async()=>{await result.app.close();value.close();await rm(directory,{recursive:true,force:true});});
+  t.after(async()=>{await result.app.close();await value.close();await rm(directory,{recursive:true,force:true});});
   return {...result,directory};
 }
 
@@ -101,53 +101,30 @@ test('NV2-05 one failing badge is omitted, diagnosed, and the rest still answer'
 
 test('NV2-06 the connections dot follows existing source health',async t=>{
   const {app,sources}=await fixture(t);
-  sources.register({id:'generated-source',name:'Generated source',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'snapshot',enabled:true});
-  sources.reportStatus('generated-source',{state:'permission_required',code:'generated_permission_required'});
+  await sources.register({id:'generated-source',name:'Generated source',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'snapshot',enabled:true});
+  await sources.reportStatus('generated-source',{state:'permission_required',code:'generated_permission_required'});
   const attention=state(await read(app));
   assert.equal(attention.badges.connections,true);
-  sources.reportStatus('generated-source',{state:'idle'});
+  await sources.reportStatus('generated-source',{state:'idle'});
   const settled=state(await read(app));
   assert.equal(settled.badges.connections,false);
 });
 
 test('NV2-07 a 100k item library still executes a fixed number of statements',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'mote-nav-state-scale-'));
-  const store=new EvidenceStore(directory);
-  const executed:string[]=[];
-  const original=store.db.prepare.bind(store.db);
-  (store.db as unknown as {prepare:(sql:string)=>StatementSync}).prepare=(sql:string)=>{
-    const statement=original(sql),get=statement.get.bind(statement);
-    statement.get=((...args:Parameters<StatementSync['get']>)=>{executed.push(sql);return get(...args);}) as StatementSync['get'];
-    return statement;
-  };
-  const {app,interactiveWorker}=await buildApp(config(directory),{store,agent:inactive,backgroundWorker:false});
-  t.after(async()=>{await app.close();store.close();await rm(directory,{recursive:true,force:true});});
-  for(let start=1;start<=100000;start+=10000)store.db.exec(`WITH RECURSIVE generated(x) AS (SELECT ${start} UNION ALL SELECT x+1 FROM generated WHERE x<${start+9999}) INSERT INTO changes(id,operation,changed_at) SELECT 'generated-library-'||x,'upsert','2026-01-01T00:00:00.000Z' FROM generated`);
-  const navSql=new Set([
-    'SELECT COALESCE(MAX(seq),0) AS value FROM changes',
-    'SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_cards',
-    'SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_commitments',
-    'SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_matters',
-    "SELECT COUNT(*) AS count,COALESCE(SUM(json_extract(json,'$.version')),0) AS total FROM memories",
-    "SELECT COUNT(*) AS count,MAX(json_extract(config_json,'$.updatedAt')) AS latest FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL",
-    "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM runtime_state WHERE key='plugin-center-revision'),0)+COALESCE((SELECT value FROM projection_revisions WHERE name='plugin-builds'),0) AS value",
-    "SELECT EXISTS(SELECT 1 FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL AND COALESCE(json_extract(config_json,'$.enabled'),1)=1 AND json_extract(config_json,'$.status.state') IN ('permission_required','error')) AS value",
-  ]);
-  executed.length=0;
+  const {app,store}=await fixture(t);
+  await store.db.exec(`INSERT INTO changes(seq,id,operation,changed_at)
+    SELECT x,'generated-library-'||x,'upsert','2026-01-01T00:00:00Z' FROM generate_series(1,100000) x`);
+  const execute=t.mock.method(store.db,'get');
   const response=await read(app);
   assert.equal(response.statusCode,200);
-  assert.equal(Number((store.db.prepare('SELECT COUNT(*) AS count FROM changes').get() as {count:number}).count),100000);
-  const navExecutions=executed.filter(sql=>navSql.has(sql));
   assert.equal(state(response).revisions.library,'100000');
-  assert.equal(navExecutions.length,interactiveWorker?0:8,'no main-thread aggregates when isolated');
-  if(interactiveWorker){
-    assert.ok(interactiveWorker.stats().lastThreadId);
-    const {readNavAggregates}=await import('../src/nav-state.js');
-    assert.deepEqual(readNavAggregates(store.db).revisions,state(response).revisions);
-  }
-  const measured=executed.filter(sql=>navSql.has(sql));
-  assert.equal(measured.length,8,'one aggregate per revision plus the connections flag');
-  assert.equal(new Set(measured).size,8,'each navigation aggregate runs once per poll');
+  // PostgreSQL computes all seven revisions and the connection badge in a single snapshot.
+  const aggregates=execute.mock.calls.filter(({arguments:[sql]})=>sql.includes(' AS library'));
+  assert.equal(aggregates.length,1);
+  const [sql]=aggregates[0].arguments;
+  for(const name of [...revisionKeys,'connections'])assert.equal(sql.split(' AS '+name).length,2,name);
+  assert.deepEqual((await readNavAggregates(store.db)).revisions,state(response).revisions);
+  assert.equal(Number((await store.db.get('SELECT COUNT(*) AS count FROM changes'))?.count),100000);
 });
 
 test('NV2-08 scoped Agent credentials are refused while the owner token succeeds',async t=>{
@@ -160,16 +137,29 @@ test('NV2-08 scoped Agent credentials are refused while the owner token succeeds
 });
 
 test('nav-state revision aggregates use covering indexes without full-row JSON scans',async t=>{
-  const {store}=await fixture(t);
-  const queries=[
-    ['assistant_cards_revision','SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_cards'],
-    ['assistant_commitments_revision','SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_commitments'],
-    ['assistant_matters_revision','SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_matters'],
-    ['memories_version',"SELECT COUNT(*) AS count,COALESCE(SUM(json_extract(json,'$.version')),0) AS total FROM memories"],
-  ] as const;
-  for(const [indexName,sql] of queries){
-    const rows=store.db.prepare('EXPLAIN QUERY PLAN '+sql).all() as Array<{detail?:string}>;
-    const plan=rows.map(row=>String(row.detail??'')).join(' | ');
-    assert.match(plan,new RegExp(`USING COVERING INDEX ${indexName}`),`${sql} plan was: ${plan}`);
-  }
+  const {db,close}=await createTestPgDatabase();t.after(close);
+  // Include the cursor and JSON bodies skipped by the production revision query.
+  await db.transaction(async tx=>{
+    await tx.exec('SET LOCAL synchronous_commit = on');
+    await tx.exec(`
+    INSERT INTO assistant_cards(seq,id,cursor_key,kind,revision,current_version,state)
+      SELECT i,'c'||i,repeat(md5(i::text),16),'idea',i%5,'generated','active' FROM generate_series(1,2000) i;
+    INSERT INTO assistant_commitments(seq,id,cursor_key,revision)
+      SELECT i,'c'||i,repeat(md5(i::text),16),i%5 FROM generate_series(1,2000) i;
+    INSERT INTO assistant_matters(id,state,revision,request_id,request_hash,json)
+      SELECT 'm'||i,'active',i%5,i,'generated',jsonb_build_object('title',repeat('generated ',60)) FROM generate_series(1,2000) i;
+    INSERT INTO memories(id,json)
+      SELECT 'm'||i,jsonb_build_object('version',i%5,'statement',repeat('generated ',60)) FROM generate_series(1,2000) i`);
+  });
+  // Freeze the generated rows, then analyze a fully visible heap for the covering-index check.
+  await db.exec('VACUUM (FULL, FREEZE) assistant_cards,assistant_commitments,assistant_matters,memories');
+  await db.exec('VACUUM (FREEZE, ANALYZE) assistant_cards,assistant_commitments,assistant_matters,memories');
+  const execute=t.mock.method(db,'get');
+  const {revisions}=await readNavAggregates(db);
+  for(const key of ['cards','commitments','matters','memory'] as const)assert.equal(revisions[key],'2000:4000');
+  const [sql]=execute.mock.calls[0].arguments;
+  const plan=(await db.all('EXPLAIN (ANALYZE, BUFFERS) '+sql)).map(row=>String(row['QUERY PLAN'])).join('\n');
+  for(const index of ['assistant_cards_revision','assistant_commitments_revision','matters_revision','memories_version'])
+    assert.match(plan,new RegExp('Index Only Scan using '+index+' on '),plan);
+  assert.doesNotMatch(plan,/Seq Scan on (assistant_cards|assistant_commitments|assistant_matters|memories)\b/,plan);
 });

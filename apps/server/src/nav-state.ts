@@ -44,7 +44,7 @@ export async function readNavAggregates(db:PgDatabase){
       (SELECT count(*)||':'||coalesce(sum(revision),0) FROM assistant_cards) AS cards,
       (SELECT count(*)||':'||coalesce(sum(revision),0) FROM assistant_commitments) AS commitments,
       (SELECT count(*)||':'||coalesce(sum(revision),0) FROM assistant_matters) AS matters,
-      (SELECT count(*)||':'||coalesce(sum((json->>'version')::bigint),0) FROM memories) AS memory,
+      (SELECT count(*)||':'||coalesce(sum(nav_version),0) FROM memories) AS memory,
       (SELECT count(*)||':'||coalesce(max(config_json->>'updatedAt'),'') FROM sources WHERE config_json->>'id' IS NOT NULL) AS sources,
       (coalesce((SELECT value::bigint FROM runtime_state WHERE key='plugin-center-revision'),0)
         +coalesce((SELECT value FROM projection_revisions WHERE name='plugin-builds'),0))::text AS plugins,

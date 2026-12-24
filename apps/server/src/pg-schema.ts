@@ -293,6 +293,9 @@ function memory(embedding: string) {
     json JSONB NOT NULL DEFAULT '{}', fingerprint TEXT GENERATED ALWAYS AS (json->>'fingerprint') STORED,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
+  ALTER TABLE memories ADD COLUMN IF NOT EXISTS nav_version bigint
+    GENERATED ALWAYS AS ((json->>'version')::bigint) STORED;
+  CREATE INDEX IF NOT EXISTS memories_version ON memories (nav_version);
   CREATE INDEX IF NOT EXISTS memories_related_ids ON memories USING gin ((json->'relatedMemoryIds'));
   CREATE INDEX IF NOT EXISTS memories_search ON memories USING gin (search_text gin_trgm_ops);
   CREATE INDEX IF NOT EXISTS memories_recent ON memories (sort_at DESC, created_at DESC, id DESC);
