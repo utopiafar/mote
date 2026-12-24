@@ -99,12 +99,16 @@ test('architecture gates reject business triggers, ambient fields in persistence
         return ctx.sources.getItem('example','ok');
       }`);
     await writeFile(join(root,'apps/server/src/connection-services.ts'),"import {Client} from 'pg'; store.db.get('SELECT id FROM sources');");
+    await writeFile(join(root,'apps/server/src/assistant-followup.ts'),"const obsolete = store['db'];");
+    await writeFile(join(root,'apps/server/src/managed-calendar.ts'),"const raw = 'SELECT id FROM action_proposals';");
     const bad = run();
     for(const call of ['getSource','update','compareAndSet','current'])assert.ok(bad.stderr.includes('await or return ')&&bad.stderr.includes('.'+call),bad.stderr);
     for(const access of ['reads.getItem','load',"ctx.sources['resetCoverage']",'get','links.update',"ctx['sources'].getSource"])assert.ok(bad.stderr.includes('await or return '+access),bad.stderr);
     assert.doesNotMatch(bad.stderr,/await or return ctx.sources.getItem/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*connection-services.*storage import/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*raw storage access/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*assistant-followup.*raw storage access/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*managed-calendar.*storage import or SQL/);
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /gate-1:zero-business-triggers.*biz_cascade/);
     assert.match(bad.stderr, /gate-2:ambient-isolation.*voiceprintSpeakers/);
