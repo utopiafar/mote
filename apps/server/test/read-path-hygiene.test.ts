@@ -1,3 +1,4 @@
+import {observeRowWrites} from './fixtures/pg-writer.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
@@ -116,15 +117,7 @@ test('E2E: image, thumbnail, and multi-part file reads perform zero PostgreSQL w
   // Prime /api/status so StorageLedger cache is warm.
   const statusWarm=await fetch(`${base}/api/status`,{headers});
   assert.equal(statusWarm.status,200);
-  // Loopback HTTP uses multiple backends. A sequence records even rolled-back
-  // row writes in the isolated database, unlike per-connection DML counters.
-  await store.db.exec(`CREATE SEQUENCE generated_reads;
-    CREATE FUNCTION count_writes() RETURNS trigger LANGUAGE plpgsql AS $$
-      BEGIN PERFORM nextval('generated_reads'); RETURN NULL; END $$;
-    DO $$ DECLARE tab regclass;
-    BEGIN FOR tab IN SELECT oid FROM pg_class WHERE relkind='r' AND relnamespace='public'::regnamespace LOOP
-      EXECUTE format('CREATE TRIGGER counted_write AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION count_writes()',tab);
-    END LOOP; END $$`);
+  const wrote=await observeRowWrites(store);
   const queries=t.mock.method(store.db,'all');
   try{
     const captureImg=await fetch(`${base}/api/captures/${captureId}/image`,{headers});
@@ -147,7 +140,7 @@ test('E2E: image, thumbnail, and multi-part file reads perform zero PostgreSQL w
     assert.equal(fileFull.status,200);
     assert.deepEqual(Buffer.from(await fileFull.arrayBuffer()),multiPartBytes);
 
-    assert.equal((await store.db.get('SELECT is_called FROM generated_reads'))!.is_called,false,'asset reads perform no row writes');
+    assert.equal(await wrote(),false,'asset reads perform no row writes');
 
 
     // Subsequent /api/status must hit the warm StorageLedger cache with zero table SUM scans.

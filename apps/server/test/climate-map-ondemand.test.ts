@@ -1,3 +1,5 @@
+import {observeRowWrites} from './fixtures/pg-writer.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
@@ -15,9 +17,9 @@ import { InsightAutoAnalyzer } from '../src/plugins/insight-auto-analyzer.js';
 import { createQueryAgentClimateRunner } from '../src/plugins/climate-map/analyzer.js';
 import { createClimateMapPlugin } from '../src/plugins/climate-map/index.js';
 
-async function until<T>(read: () => T | undefined, label: string): Promise<T> {
+async function until<T>(read: () => T | undefined|Promise<T | undefined>, label: string): Promise<T> {
   for (let attempt = 0; attempt < 200; attempt++) {
-    const value = read();
+    const value = await read();
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
@@ -44,7 +46,7 @@ async function insertCapture(store: EvidenceStore, date: string, text: string): 
 
 test('dirty dates bypass the 24h scan gate with debounce and only scan the dirty day', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-dirty-'));
-  const store = new EvidenceStore(directory);
+  const store = await openTestStore(directory);
   const executor = new ExecutionEngine(store);
   let now = Date.parse('2026-12-19T06:00:00.000Z');
   let hasEvidence = false;
@@ -62,7 +64,7 @@ test('dirty dates bypass the 24h scan gate with debounce and only scan the dirty
   t.after(async () => {
     await analyzer.close();
     await executor.close();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
   analyzer.register({
@@ -85,9 +87,9 @@ test('dirty dates bypass the 24h scan gate with debounce and only scan the dirty
 
   hasEvidence = true;
   analyzer.markDirtyDates(['2026-12-18', '2025-01-01']);
-  await until(() => executor.list({ kind: 'plugin.insight.analyze' }).items[0], 'dirty-day enqueue');
+  await until(async () => (await executor.list({ kind: 'plugin.insight.analyze' })).items[0], 'dirty-day enqueue');
   assert.deepEqual([...new Set(plannedDates)], ['2026-12-18']);
-  assert.equal(executor.list({ kind: 'plugin.insight.analyze' }).items[0]?.input.date, '2026-12-18');
+  assert.equal((await executor.list({ kind: 'plugin.insight.analyze' })).items[0]?.input.date, '2026-12-18');
 
   now += 60_000;
   assert.equal(await analyzer.scanPlugin('test.dirty', false), 0, 'dirty scan does not advance the full-scan clock');
@@ -95,7 +97,7 @@ test('dirty dates bypass the 24h scan gate with debounce and only scan the dirty
 
 test('failed insight steps retry with exponential backoff at most three times and then project failed', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-retry-'));
-  const store = new EvidenceStore(directory);
+  const store = await openTestStore(directory);
   const executor = new ExecutionEngine(store);
   let now = Date.parse('2026-12-19T06:00:00.000Z');
   let runs = 0;
@@ -111,7 +113,7 @@ test('failed insight steps retry with exponential backoff at most three times an
   t.after(async () => {
     await analyzer.close();
     await executor.close();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
   const pluginId = 'test.retry';
@@ -129,8 +131,8 @@ test('failed insight steps retry with exponential backoff at most three times an
   });
   const digest = createHash('sha256').update(`${pluginId}:${date}:same-hash`).digest('hex').slice(0, 24);
   const stepId = `insight-auto:${digest}`;
-  executor.enqueue('generated-retry', 'plugin.insight.analyze', { pluginId, date, timeZone: 'UTC', inputHash: 'same-hash' }, { id: stepId });
-  executor.fail(stepId, 'generated_failure');
+  await executor.enqueue('generated-retry', 'plugin.insight.analyze', { pluginId, date, timeZone: 'UTC', inputHash: 'same-hash' }, { id: stepId });
+  await executor.fail(stepId, 'generated_failure');
 
   for (let retry = 1; retry <= 3; retry++) {
     const scheduled = await analyzer.ensureDates(pluginId, [date]);
@@ -141,20 +143,20 @@ test('failed insight steps retry with exponential backoff at most three times an
     assert.deepEqual((await analyzer.ensureDates(pluginId, [date])).queuedDates, [date], `retry ${retry} requeues the same step`);
     await executor.drain([stepId]);
     assert.equal(runs, retry);
-    executor.fail(stepId, 'generated_failure');
+    await executor.fail(stepId, 'generated_failure');
   }
 
   const exhausted = await analyzer.ensureDates(pluginId, [date]);
   assert.deepEqual(exhausted.queuedDates, []);
   assert.equal(runs, 3, 'no fourth automatic retry');
-  assert.equal(analyzer.getDateStates(pluginId, [date]).get(date), 'failed');
-  executor.retry(stepId, true);
-  assert.equal(executor.get(stepId)?.state, 'waiting', 'manual queue retry remains available');
+  assert.equal((await analyzer.getDateStates(pluginId, [date])).get(date), 'failed');
+  await executor.retry(stepId, true);
+  assert.equal((await executor.get(stepId))?.state, 'waiting', 'manual queue retry remains available');
 });
 
 test('terminal execution failures schedule their own bounded retries without another full scan', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-retry-wake-'));
-  const store = new EvidenceStore(directory);
+  const store = await openTestStore(directory);
   const executor = new ExecutionEngine(store);
   let runs = 0;
   const analyzer = new InsightAutoAnalyzer({
@@ -168,7 +170,7 @@ test('terminal execution failures schedule their own bounded retries without ano
   t.after(async () => {
     await analyzer.close();
     await executor.close();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
   analyzer.register({
@@ -184,14 +186,14 @@ test('terminal execution failures schedule their own bounded retries without ano
   });
   const digest = createHash('sha256').update('test.retry-wake:2026-12-18:wake-hash').digest('hex').slice(0, 24);
   const stepId = `insight-auto:${digest}`;
-  executor.enqueue('generated-retry-wake', 'plugin.insight.analyze', {
+  await executor.enqueue('generated-retry-wake', 'plugin.insight.analyze', {
     pluginId: 'test.retry-wake', date: '2026-12-18', timeZone: 'UTC', inputHash: 'wake-hash',
   }, { id: stepId, initial: { state: 'waiting', attempts: 2, availableAt: 0 } });
   await executor.drain([stepId]);
-  assert.equal(executor.get(stepId)?.state, 'failed');
+  assert.equal((await executor.get(stepId))?.state, 'failed');
   assert.equal(runs, 1);
   await until(() => runs === 4 ? true : undefined, 'three timer-driven retries');
-  await until(() => analyzer.getDateStates('test.retry-wake', ['2026-12-18']).get('2026-12-18') === 'failed' ? true : undefined, 'exhausted state');
+  await until(async () => (await analyzer.getDateStates('test.retry-wake', ['2026-12-18'])).get('2026-12-18') === 'failed' ? true : undefined, 'exhausted state');
   const runsAtExhaustion = runs;
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(runs, runsAtExhaustion, 'no retry is scheduled after the third retry fails');
@@ -199,7 +201,7 @@ test('terminal execution failures schedule their own bounded retries without ano
 
 test('month GET is read-only with five analysis states and ensure is idempotent and authorization-safe', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-month-'));
-  const store = new EvidenceStore(directory);
+  const store = await openTestStore(directory);
   const executor = new ExecutionEngine(store);
   let authorized = true;
   let configured = true;
@@ -229,7 +231,7 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
     await app.close();
     await root.fiber.dispose();
     await executor.close();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
   await routes.install(plugin.route);
@@ -250,23 +252,23 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
 
   const inputFor = (date: string) => ({ pluginId: CLIMATE_MAP_PLUGIN_ID, date, timeZone: 'UTC', inputHash: `fixture-${date}` });
   const terminalStepIds = new Map<string, string>();
-  executor.enqueue('generated-pending', 'plugin.insight.analyze', inputFor('2026-11-02'), { id: 'generated-pending-02' });
-  executor.enqueue('generated-failed', 'plugin.insight.analyze', inputFor('2026-11-05'), { id: 'generated-failed-05' });
-  executor.fail('generated-failed-05', 'generated_failure');
+  await executor.enqueue('generated-pending', 'plugin.insight.analyze', inputFor('2026-11-02'), { id: 'generated-pending-02' });
+  await executor.enqueue('generated-failed', 'plugin.insight.analyze', inputFor('2026-11-05'), { id: 'generated-failed-05' });
+  await executor.fail('generated-failed-05', 'generated_failure');
   const terminalDates = ['2026-11-07', '2026-11-08'];
   assert.deepEqual((await analyzer.ensureDates(CLIMATE_MAP_PLUGIN_ID, terminalDates)).queuedDates, terminalDates);
-  const autoJobs = executor.list({ kind: 'plugin.insight.analyze', limit: 100 }).items;
+  const autoJobs = (await executor.list({ kind: 'plugin.insight.analyze', limit: 100 })).items;
   for (const [date, state] of [['2026-11-07', 'superseded'], ['2026-11-08', 'cancelled']] as const) {
     const stepId = autoJobs.find(step => step.input.date === date)!.id;
     terminalStepIds.set(date, stepId);
-    if (state === 'cancelled') executor.cancel(stepId);
-    else store.db.prepare("UPDATE jobs SET state='superseded' WHERE id=?").run(stepId);
+    if (state === 'cancelled') await executor.cancel(stepId);
+    else await store.db.run("UPDATE jobs SET state='superseded' WHERE id=$1", [stepId]);
   }
   await analyzer.ensureDates(CLIMATE_MAP_PLUGIN_ID, ['2026-11-04']);
-  store.db.prepare('INSERT INTO plugin_insight_auto_retries(step_id, retry_count, next_retry_at) VALUES(?,?,0)').run('generated-failed-05', 3);
+  await store.db.run('INSERT INTO plugin_insight_auto_retries(step_id, retry_count, next_retry_at) VALUES($1,$2,0)', ['generated-failed-05', 3]);
 
   authorized = false;
-  const writesBefore = store.db.prepare('PRAGMA total_changes').get()?.total_changes;
+  const wrote = await observeRowWrites(store);
   const monthResponse = await app.inject('/api/climate-map/month?year=2026&month=11&tz=UTC');
   assert.equal(monthResponse.statusCode, 200, monthResponse.body);
   const month = monthResponse.json() as ClimateMonthResponse;
@@ -278,19 +280,19 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
   assert.equal(byDate.get('2026-11-04')?.analysisState, 'quiet');
   assert.equal(byDate.get('2026-11-05')?.analysisState, 'failed');
   assert.equal(byDate.get('2026-11-06')?.analysisState, 'analyzed');
-  assert.equal(store.db.prepare('PRAGMA total_changes').get()?.total_changes, writesBefore, 'GET performs zero database writes');
+  assert.equal(await wrote(), false, 'GET performs zero database writes');
 
-  const jobsBeforeUnauthorizedEnsure = store.db.prepare('SELECT * FROM jobs ORDER BY id').all();
+  const jobsBeforeUnauthorizedEnsure = await store.db.all('SELECT * FROM jobs ORDER BY id');
   const unauthorized = await app.inject({ method: 'POST', url: '/api/climate-map/month/ensure', payload: { year: 2026, month: 11 } });
   assert.equal(unauthorized.statusCode, 200, unauthorized.body);
   assert.deepEqual(unauthorized.json(), { queuedDates: [], pendingDates: [], alreadyAnalyzed: 0, modelAuthorized: false });
-  assert.deepEqual(store.db.prepare('SELECT * FROM jobs ORDER BY id').all(), jobsBeforeUnauthorizedEnsure);
+  assert.deepEqual(await store.db.all('SELECT * FROM jobs ORDER BY id'), jobsBeforeUnauthorizedEnsure);
 
   authorized = true;
   configured = false;
   const unconfigured = await app.inject({ method: 'POST', url: '/api/climate-map/month/ensure', payload: { year: 2026, month: 11 } });
   assert.deepEqual(unconfigured.json(), { queuedDates: [], pendingDates: [], alreadyAnalyzed: 0, modelAuthorized: false });
-  assert.deepEqual(store.db.prepare('SELECT * FROM jobs ORDER BY id').all(), jobsBeforeUnauthorizedEnsure);
+  assert.deepEqual(await store.db.all('SELECT * FROM jobs ORDER BY id'), jobsBeforeUnauthorizedEnsure);
 
   configured = true;
   const first = (await app.inject({ method: 'POST', url: '/api/climate-map/month/ensure', payload: { year: 2026, month: 11 } })).json() as ClimateMonthEnsureResponse;
@@ -301,13 +303,13 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
   for (const date of ['2026-11-07', '2026-11-08']) {
     const stepId = terminalStepIds.get(date)!;
     assert.ok(retries.mock.calls.some(call => call.arguments[0] === stepId && call.arguments[1] === false), `${date} retries ${stepId}`);
-    assert.equal(executor.get(stepId)?.state, 'waiting');
+    assert.equal((await executor.get(stepId))?.state, 'waiting');
   }
-  const jobCount = store.db.prepare('SELECT COUNT(*) AS count FROM jobs').get()?.count;
+  const jobCount = (await store.db.get('SELECT COUNT(*) AS count FROM jobs'))?.count;
   const second = (await app.inject({ method: 'POST', url: '/api/climate-map/month/ensure', payload: { year: 2026, month: 11 } })).json() as ClimateMonthEnsureResponse;
   assert.deepEqual(second.queuedDates, []);
   for (const date of ['2026-11-02', '2026-11-03', '2026-11-07', '2026-11-08']) assert.ok(second.pendingDates.includes(date));
-  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM jobs').get()?.count, jobCount, 'repeated ensure never duplicates jobs');
+  assert.equal((await store.db.get('SELECT COUNT(*) AS count FROM jobs'))?.count, jobCount, 'repeated ensure never duplicates jobs');
 });
 
 test('steady passes model schema validation and evidence-backed blank is rejected', async () => {

@@ -16,3 +16,16 @@ export async function rejectPgWrites(store:Pick<EvidenceStore,'db'>,table:string
   return (current:Pick<EvidenceStore,'db'>=store)=>current.db.exec(
     `DROP TRIGGER ${name} ON ${relation}; DROP FUNCTION ${name}()`);
 }
+
+export async function observeRowWrites(store:Pick<EvidenceStore,'db'>){
+  // Loopback HTTP uses multiple backends. A sequence records even rolled-back
+  // row writes in the isolated database, unlike per-connection DML counters.
+  await store.db.exec(`CREATE SEQUENCE generated_reads;
+    CREATE FUNCTION count_writes() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM nextval('generated_reads'); RETURN NULL; END $$;
+    DO $$ DECLARE tab regclass;
+    BEGIN FOR tab IN SELECT oid FROM pg_class WHERE relkind='r' AND relnamespace='public'::regnamespace LOOP
+      EXECUTE format('CREATE TRIGGER counted_write AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION count_writes()',tab);
+    END LOOP; END $$`);
+  return async()=>(await store.db.get<{is_called:boolean}>('SELECT is_called FROM generated_reads'))!.is_called;
+}
