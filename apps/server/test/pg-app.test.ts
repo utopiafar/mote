@@ -22,7 +22,7 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.equal((await app.inject({url:'/api/export'})).statusCode,401);
   const scope={kind:'all'};
   for(const url of [
-    '/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity',
+    '/api/memory-settings','/api/memory-jobs','/api/memories','/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity',
     '/api/owner-identity/reprocess-candidates','/api/nav-state',
     '/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(scope)}),
     '/api/assistant/goals?'+new URLSearchParams({group:'matter',scope:JSON.stringify(scope)}),
@@ -77,7 +77,20 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.doesNotMatch(revoked.body,/AAAAAA/);
   store.archive.get=get;
   await setAgentView(app,headers);
+  const retry=await app.inject({method:'POST',url:'/api/memory-jobs/retry-failed',headers,payload:{limit:3}});
+  assert.equal(retry.statusCode,202,retry.body);
+  assert.deepEqual(retry.json(),{retried:0,skipped:0,jobIds:[],skippedReasons:{}});
+  const extract=()=>app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:[captureId]}});
+  const created=await extract();
+  assert.equal(created.statusCode,202,created.body);
+  const jobUrl='/api/memory-jobs/'+created.json().id;
+  const detail=await app.inject({url:jobUrl,headers});
+  assert.equal(detail.statusCode,200,detail.body);
+  assert.equal(detail.json().id,created.json().id);
+  const cancel=await app.inject({url:jobUrl+'/cancel',method:'POST',headers});
+  assert.equal(cancel.statusCode,200,cancel.body);
   await store.forget(captureId);
+  assert.equal((await extract()).statusCode,409);
   assert.deepEqual((await readSegments()).json().items,[]);
   await setAgentView(app,headers,false);
   assert.notEqual((await readSegments()).statusCode,200);

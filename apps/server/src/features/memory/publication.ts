@@ -30,10 +30,10 @@ export interface MemoryOwnerPublication {
 
 export function createLocalMemoryOwnerPublication(memories:Pick<MemoryStore,'publish'|'correct'|'delete'>):MemoryOwnerPublication {
   return Object.freeze({
-    withOwnerWork:async<T>(work:()=>Promise<T>)=>work(),
-    publish:async(id:string,version?:number)=>memories.publish(id,version),
-    correct:async(id:string,input:unknown)=>memories.correct(id,input),
-    delete:async(id:string)=>memories.delete(id),
+    withOwnerWork:async<T>(work:()=>Promise<T>)=>await work(),
+    publish:async(id:string,version?:number)=>await memories.publish(id,version),
+    correct:async(id:string,input:unknown)=>await memories.correct(id,input),
+    delete:async(id:string)=>await memories.delete(id),
   });
 }
 
@@ -68,9 +68,9 @@ const routeGuard=(readable:()=>boolean,writable:()=>boolean)=>async(request:{met
 export function registerMemoryOwnerRoutes(app:FastifyInstance,dependencies:MemoryOwnerRouteDependencies){
   app.register(async child=>{
     child.addHook('onRequest',routeGuard(dependencies.readable,dependencies.writable));
-    child.post('/api/memories/:id/publish',async req=>{const body=z.object({version:z.number().int().positive().optional()}).strict().parse(req.body??{});return dependencies.owner.withOwnerWork(()=>dependencies.owner.publish((req.params as {id:string}).id,body.version));});
-    child.post('/api/memories/:id/correct',async req=>dependencies.owner.withOwnerWork(()=>dependencies.owner.correct((req.params as {id:string}).id,req.body)));
-    child.delete('/api/memories/:id',async req=>dependencies.owner.delete((req.params as {id:string}).id));
+    child.post('/api/memories/:id/publish',async req=>{const body=z.object({version:z.number().int().positive().optional()}).strict().parse(req.body??{});return await dependencies.owner.withOwnerWork(async ()=>await dependencies.owner.publish((req.params as {id:string}).id,body.version));});
+    child.post('/api/memories/:id/correct',async req=>await dependencies.owner.withOwnerWork(async ()=>await dependencies.owner.correct((req.params as {id:string}).id,req.body)));
+    child.delete('/api/memories/:id',async req=>await dependencies.owner.delete((req.params as {id:string}).id));
   });
 }
 
@@ -83,31 +83,31 @@ export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:Memo
       const execute=async()=>{
         const pipeline=dependencies.pipeline();
         const {modelProfileId,review,...scope}=z.object({...scopeFields,modelProfileId:modelProfileIdSchema.optional(),review:z.boolean().optional()}).strict().refine(validRange).parse(req.body??{}),profile=dependencies.modelSettings.select('memory',modelProfileId);
-        const selected=dependencies.inputReader.memorySelection(scope,undefined,new EvidenceExposurePolicy());
+        const selected=await dependencies.inputReader.memorySelection(scope,undefined,new EvidenceExposurePolicy());
         if(!selected.evidenceIds.length)throw new StoreError('No processed evidence in this range',409);
-        const records=dependencies.memories.readEvidence(selected.evidenceIds),expectedFingerprints=Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)]));
+        const records=await dependencies.memories.readEvidence(selected.evidenceIds),expectedFingerprints=Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)]));
         const evidenceRanges=records.map(record=>({id:record.id,offset:0,length:record.ocrText.length}));
         const question=MEMORY_EXTRACTION_PROMPT+'\n'+MEMORY_CONTEXT_PRIORITY_CONTRACT+(review?'':'\nThis direct extraction publishes host-validated memories without an additional independent semantic review. Assess admission, attribution, and uncertainty in this call.');
         const input:QueryInput={...scope,evidenceRanges,evidenceIds:selected.evidenceIds,modelProfileId:profile.id,modelOverride:profile.settings.model,skill:'memory-extraction',responseMode:'memory-extraction',question};
         const validatedAnswers=new Set<string>();
-        input.validateOutput=result=>{
+        input.validateOutput=async result=>{
           const key=JSON.stringify([result.runId,result.answer,result.citations.map(c=>c.id)]);
           try{
-            pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
+            await pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
             if(!validatedAnswers.has(key)){
-              dependencies.memories.extract(result,profile.settings.model,{validateOnly:true,expectedFingerprints});
+              await dependencies.memories.extract(result,profile.settings.model,{validateOnly:true,expectedFingerprints});
               validatedAnswers.add(key);
             }
           }catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}
         };
         const draft=await dependencies.query(input);
-        pipeline.inputs.assert(draft.citations.map(c=>c.id),profile.id);
+        await pipeline.inputs.assert(draft.citations.map(c=>c.id),profile.id);
         const result=await dependencies.reviewExtraction(input,draft,review?undefined:null,'mote');
         const options={expectedFingerprints,reviewRunId:memoryReviewReceipt(result)?.reviewRunId,reviewReceipt:memoryReviewReceipt(result)};
-        pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
-        return pipeline.inputs.withCurrent(result.citations.map(c=>c.id),()=>dependencies.memories.extract(result,profile.settings.model,options),profile.id);
+        await pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
+        return await pipeline.inputs.withCurrent(result.citations.map(c=>c.id),async ()=>await dependencies.memories.extract(result,profile.settings.model,options),profile.id);
       };
-      return dependencies.modelAuthorizationHost.manual('owner-extract:'+randomUUID(),dependencies.availableModelConnections(),()=>dependencies.owner.withOwnerWork(execute));
+      return await dependencies.modelAuthorizationHost.manual('owner-extract:'+randomUUID(),dependencies.availableModelConnections(),async ()=>await dependencies.owner.withOwnerWork(execute));
     });
   });
 }
