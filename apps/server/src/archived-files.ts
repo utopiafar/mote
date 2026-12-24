@@ -10,6 +10,7 @@ import {privateDirectory} from './private-storage.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import type {Asset} from './assets.js';
 import {validBase64} from './base64.js';
+import {moteText} from './i18n.js';
 
 export const MAX_FILE_BYTES=64*1024*1024;
 const PORTABLE_FILE_BYTES=512*1024*1024;
@@ -131,15 +132,45 @@ export class ArchivedFileStore {
     return (await this.store.db.get<{n:number}>(`SELECT coalesce(sum(octet_length(i.metadata_json::text)+4*((a.bytes+2)/3)+100),0)::bigint AS n
       FROM items i JOIN assets a ON a.hash=i.asset_hash WHERE i.kind='archived_file' AND i.deleted_at IS NULL AND NOT i.privacy_excluded`))!.n;
   }
+  /** Read links and current authorization together. A lost link must not turn a
+   * revoked attachment into an apparently independent file during export. */
+  private async portableSnapshot(){
+    const result=await this.store.db.get<{
+      images:boolean;versions:boolean;pipelines:boolean;denied:boolean;
+      files:{file:ArchivedFile;version:string}[];links:[string,string,string][];
+    }>(`WITH links AS (
+        SELECT a.item_id,a.content_text,a.xmin::text AS version
+        FROM file_control_state a WHERE a.kind='capture_file'
+      ) SELECT
+      EXISTS(SELECT FROM item_outputs WHERE kind='image_product') AS images,
+      EXISTS(SELECT FROM file_control_state WHERE kind='file_version') AS versions,
+      EXISTS(SELECT FROM connector_sync_state WHERE kind='source_pipeline_binding') AS pipelines,
+      EXISTS(SELECT FROM links a WHERE NOT EXISTS(
+        SELECT FROM items i WHERE i.id=a.item_id AND ${this.store.captureScope({},new PgParams()).where}
+      )) AS denied,
+      coalesce((SELECT jsonb_agg(jsonb_build_array(item_id,content_text,version) ORDER BY item_id,content_text)
+        FROM links),'[]') AS links,
+      coalesce((SELECT jsonb_agg(jsonb_build_object('file',metadata_json,'version',xmin::text) ORDER BY id)
+        FROM items WHERE kind='archived_file' AND deleted_at IS NULL AND NOT privacy_excluded AND asset_hash IS NOT NULL),'[]') AS files`);
+    if(!result||result.denied)throw new StoreError('Attachment evidence is unavailable',409);
+    if(result.images)throw new StoreError(moteText('图片处理成果用 npm run backup 完整备份。JSON 导出不包含图片理解版本。'),409);
+    if(result.versions)throw new StoreError(moteText('文件归档用 npm run backup 完整备份。JSON 导出不包含文件原件和转写。'),409);
+    if(result.pipelines)throw new StoreError('Source archives require a complete backup',409);
+    if(result.files.length>10000||result.files.reduce((sum,{file})=>sum+file.sizeBytes,0)>PORTABLE_FILE_BYTES)
+      throw new StoreError('Attachments exceed the portable archive limit',413);
+    const ids=new Set(result.files.map(({file})=>file.id));
+    if(result.links.some(([,id])=>!ids.has(id)))throw new StoreError('Attachment bytes are unavailable',409);
+    return result;
+  }
   async exportPortable(){
-    const rows=await this.store.db.all<{file:ArchivedFile}>(`SELECT metadata_json AS file FROM items WHERE kind='archived_file'
-      AND deleted_at IS NULL AND NOT privacy_excluded AND asset_hash IS NOT NULL ORDER BY id`);
+    const snapshot=await this.portableSnapshot();
     const files=[];
-    for(const {file} of rows){
+    for(const {file} of snapshot.files){
       const parts:Buffer[]=[];
       for await(const part of this.bytes(file.id))parts.push(part);
       files.push({...file,dataBase64:Buffer.concat(parts).toString('base64')});
     }
+    if(JSON.stringify(snapshot)!==JSON.stringify(await this.portableSnapshot()))throw new StoreError('Attachments changed during export',409);
     return files;
   }
   preparePortable(raw:unknown):PreparedPortableFile[]{
@@ -151,7 +182,7 @@ export class ArchivedFileStore {
       if(file.name!==basename(file.relativePath)||/[\r\n\u0000]/.test(file.mimeType))throw new StoreError('Invalid portable file metadata');
       if(seen.has(file.id))throw new StoreError('Duplicate portable file ID');seen.add(file.id);
       if(!validBase64(dataBase64))throw new StoreError('Invalid portable file base64');
-      const bytes=Buffer.from(dataBase64,'base64');total+=bytes.length;if(total>512*1024*1024)throw new StoreError('Portable files exceed 512 MiB',413);
+      const bytes=Buffer.from(dataBase64,'base64');total+=bytes.length;if(total>PORTABLE_FILE_BYTES)throw new StoreError('Portable files exceed 512 MiB',413);
       if(bytes.length!==file.sizeBytes||sha256(bytes)!==file.hash)throw new StoreError('Portable file checksum or size mismatch');
       return {file,bytes};
     });

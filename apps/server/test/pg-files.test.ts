@@ -219,3 +219,27 @@ test('catalog seeks over authorized current heads and discards pages raced by a 
   });
   assert.deepEqual(page.directories,[]);
 });
+
+test('portable JSON refuses incomplete exports and rechecks attachment grants after reading bytes',async t=>{
+  const {store,sources}=await setup(t);
+  class RevokingArchive extends ArchivedFileStore {
+    override async *bytesAsync(id:string){
+      yield* super.bytesAsync(id);
+      await sources.update('generated',{enabled:false});
+    }
+  }
+  const archive=new ArchivedFileStore(store);
+  const attachment=await archive.put({name:'test.txt',bytes:Buffer.from('synthetic')});
+  const {id}=await sources.upsert('generated',{externalId:'parent',revision:'1',observedAt:'2026-09-16T00:00:00Z',
+    kind:'message',layer:'original',text:'Generated parent'});
+  await archive.attach(id,[attachment.id]);
+  await store.db.run("INSERT INTO item_outputs(id,item_id,kind) VALUES('generated-product',$1,'image_product')",[id]);
+  await assert.rejects(archive.exportPortable(),{statusCode:409,message:/backup/});
+  await store.db.run("DELETE FROM item_outputs WHERE id='generated-product'");
+  await store.db.run("INSERT INTO file_control_state(id,item_id,kind) VALUES('generated-version',$1,'file_version')",[id]);
+  await assert.rejects(archive.exportPortable(),{statusCode:409,message:/backup/});
+  await store.db.run("DELETE FROM file_control_state WHERE id='generated-version'");
+  assert.equal((await archive.exportPortable()).length,1);
+  await assert.rejects(new RevokingArchive(store).exportPortable(),{statusCode:409});
+  await assert.rejects(archive.exportPortable(),{statusCode:409});
+});
