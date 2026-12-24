@@ -33,8 +33,17 @@ export async function readProcessorJson(response:Response,limit=32*1024*1024){
   finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
 }
-const postLocalProcessor=(endpoint:string,headers:Record<string,string>,body:AsyncIterable<Buffer>,signal:AbortSignal,requireOfflineExecution=true,request?:MediaRequestIdentity,authorizeModel?:()=>void|Promise<void>)=>requestLocalJson(endpoint,{method:'POST',headers:{...headers,...(request?{'X-Mote-Request-Id':request.requestId,'X-Mote-Request-Scope':request.requestScope}:{})},body,signal,requireOfflineExecution,
-  onRequest:async()=>{await authorizeModel?.();await request?.onRequest();},...(request?{onResponseHeaders:headers=>request.onExecutionFacts?.(headers['x-mote-receipt-id']===request.requestId)}:{})});
+const postLocalProcessor=async (endpoint:string,headers:Record<string,string>,body:AsyncIterable<Buffer>,signal:AbortSignal,requireOfflineExecution=true,request?:MediaRequestIdentity,authorizeModel?:()=>void|Promise<void>)=>{
+  let offline=false;
+  const result=await requestLocalJson(endpoint,{method:'POST',headers:{...headers,...(request?{'X-Mote-Request-Id':request.requestId,'X-Mote-Request-Scope':request.requestScope}:{})},body,signal,requireOfflineExecution,
+    onRequest:async()=>{await authorizeModel?.();await request?.onRequest();},
+    onResponseHeaders:async headers=>{
+      offline=headers['x-mote-execution']==='local';
+      if(request)await request.onExecutionFacts?.(headers['x-mote-receipt-id']===request.requestId);
+    }});
+  if(requireOfflineExecution&&!offline)throw new StoreError('Processor did not confirm offline execution',502);
+  return result;
+};
 export class HttpTranscriptionProvider implements TranscriptionProvider {
   async transcribe(input:Parameters<TranscriptionProvider['transcribe']>[0]){
     const {settings,signal,localOnly=false}=input;
