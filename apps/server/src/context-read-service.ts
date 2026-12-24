@@ -191,7 +191,7 @@ export class ContextReadService {
   isExcluded(sourceId:string,deviceId:string|null,excluded:ReadonlySet<string>){
     return excluded.has(sourceId)||Boolean(deviceId&&excluded.has('device:'+deviceId));
   }
-  private async select(options:ContextQueryOptions,filter:{id?:string;term?:string;root?:string}={}){
+  private async select(options:ContextQueryOptions,filter:{id?:string;ids?:readonly string[];term?:string;root?:string}={}){
     if(options.mode==='background'&&!await this.isBackgroundAuthorized())return [];
     const p=new PgParams();
     const excluded=p.bind([...await this.excludedSourceIds(options.excludedSourceIds)]);
@@ -204,6 +204,7 @@ export class ContextReadService {
       if(values)clauses.push(`i.${field}=ANY(${p.bind(values)}::text[])`);
     if(options.after)clauses.push('i.occurred_at>='+p.bind(options.after));
     if(options.before)clauses.push('i.occurred_at<'+p.bind(options.before));
+    if(filter.ids)clauses.push('i.id=ANY('+p.bind(filter.ids)+')');
     if(filter.id!==undefined)clauses.push('i.id='+p.bind(filter.id));
     if(filter.root)clauses.push('coalesce(i.canonical_item_id,i.id)='+p.bind(filter.root));
     if(filter.term)clauses.push('i.search_text ILIKE '+p.bind(substringPattern(filter.term)));
@@ -226,6 +227,10 @@ export class ContextReadService {
       .map(r=>({...mapRow(r,text),...(facts.has(r.id)?{outputs:facts.get(r.id)}:{})}));
   }
 
+  async getByIds(ids:readonly string[],options:ContextQueryOptions={}){
+    if(!ids.length)return [];
+    return this.select({...options,limit:ids.length},{ids});
+  }
   async getById(id:string,options:ContextQueryOptions={}){
     return (await this.select({...options,includeShadowed:true},{id}))[0];
   }

@@ -362,3 +362,30 @@ test('retention prunes expired captures, scoped history and deletion dependencie
   assert.deepEqual(await db.all('SELECT json FROM memory_deletions'),[{json:{dependencies:[b.id],originKeys:['retained'],lineageKeys:[],originalTexts:[]}}]);
   assert.deepEqual(await store.existingCaptureIds([a.id,b.id]),[b.id]);
 });
+
+import {FactStreamReader} from '../src/fact-stream.js';
+import {IngestPipeline} from '../src/ingest-pipeline.js';
+
+test('PG fact windows combine canonical and capture evidence, honor device grants and split duration across civil midnight',async t=>{
+  const {store}=await fixture(t),n=note();
+  await store.ingest(n);
+  const canonical=await new IngestPipeline(store.db).ingest({modality:'document',sourceId:'generated-notes',
+    sourceKind:'note',externalId:'fixture',revision:'1',deviceId:'fixture',platform:'macos',observedAt:n.capturedAt,text:'另一份资料'});
+  const at='2026-09-20T16:00:01.000Z';
+  await store.ingest({id:randomUUID(),deviceId:'activity',deviceName:'Generated',platform:'android',source:'activity',
+    capturedAt:at,durationMs:2000,appId:'app',appName:'App',ocrText:'',metadata:{version:1,observedAt:at},privacy:{collection:'activity',mode:'none'}});
+  const exclude:string[]=[];
+  const facts=new FactStreamReader(store,{getExcludedSourceIds:()=>exclude});
+  const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z'};
+  const day=()=>facts.queryDay({date:'2026-09-21',timeZone:'Asia/Shanghai',sources:['note']});
+  assert.deepEqual(new Set((await facts.query({...range,sources:['note']})).map(r=>r.id)),new Set([n.id,canonical.id]));
+  assert.equal((await day()).totalMatched,2);
+  const durations=()=>Array.fromAsync(facts.durationFactsByDay({from:'2026-09-20',to:'2026-09-21',timeZone:'Asia/Shanghai'}));
+  assert.deepEqual((await durations()).map(d=>[d.date,d.durationMs]),[['2026-09-20',1000],['2026-09-21',1000]]);
+  exclude.push('device:activity','generated-notes');
+  assert.deepEqual(await durations(),[]);
+  assert.equal((await day()).totalMatched,1);
+  assert.equal((await facts.windows(range)).length,1);
+  await store.forget(n.id);
+  assert.equal((await day()).totalMatched,0);
+});

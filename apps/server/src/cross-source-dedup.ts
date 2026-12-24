@@ -1,3 +1,4 @@
+import {captureRangeSql} from './file-access.js';
 import {PgParams} from './pg-evidence.js';
 import {ingestSourcePrecedence} from './ingest-pipeline.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
@@ -10,12 +11,12 @@ export interface CanonicalDuplicateMatch {
 
 
 /** Compare only currently readable copies. Never return a source identity from a paused grant. */
-async function duplicates(store:Store,ids?:readonly string[]){
+async function duplicates(store:Pick<Store,'db'>,ids?:readonly string[]){
   const rows=await store.db.all<{id:string;source_id:string;kind:string;asset_hash:string;occurred_at:Date}>(`
     SELECT i.id,f.source_id,s.kind,f.asset_hash,i.occurred_at
     FROM files f JOIN items i ON i.id=f.id JOIN sources s ON s.id=f.source_id
     WHERE f.asset_hash IS NOT NULL AND ($1::text[] IS NULL OR f.asset_hash IN (SELECT asset_hash FROM files WHERE id=ANY($1)))
-      AND ${store.captureScope({},new PgParams()).where} ORDER BY i.occurred_at,f.source_id,i.id`,[ids??null]);
+      AND ${captureRangeSql(store.db,{},new PgParams()).where} ORDER BY i.occurred_at,f.source_id,i.id`,[ids??null]);
   const winners=new Map<string,typeof rows[number]>();
   for(const r of rows){
     const prev=winners.get(r.asset_hash);
@@ -32,7 +33,7 @@ async function duplicates(store:Store,ids?:readonly string[]){
 export async function findCanonicalDuplicateCapture(store:Store,captureId:string){
   return (await duplicates(store,[captureId])).get(captureId);
 }
-export async function listShadowedCaptureIds(store:Store,restrictTo?:readonly string[]){
+export async function listShadowedCaptureIds(store:Pick<Store,'db'>,restrictTo?:readonly string[]){
   return new Set((await duplicates(store,restrictTo)).keys());
 }
 export async function findShadowedMaterialDuplicate(store:Store,captureIds:readonly string[]){

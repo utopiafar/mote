@@ -32,9 +32,9 @@ const SESSION_GAP_MS=5*60_000;
 
 /** Every model scans at most `limit` facts (never above 2000) inside the
  * explicit `[after, before)` window; `truncated` reports a full scan. */
-function readWindow(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):FactWindow{
+async function readWindow(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):Promise<FactWindow>{
   const range=factReadRangeSchema.parse(raw);
-  const facts=new FactStreamReader(store,options).query({
+  const facts=await new FactStreamReader(store,options).query({
     after:range.after,before:range.before,limit:range.limit,
     ...(range.deviceId?{deviceId:range.deviceId}:{}),
     ...(range.appId?{appIds:[range.appId]}:{}),
@@ -148,8 +148,8 @@ function listingOf(fact:NormalizedFact):{title:string;price:number;currency:stri
   return {title,price,currency:'CNY'};
 }
 
-export function querySpendingAndComparisonReadModel(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):SpendingAndComparisonReadModel{
-  const window=readWindow(store,raw,options),{range}=window;
+export async function querySpendingAndComparisonReadModel(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):Promise<SpendingAndComparisonReadModel>{
+  const window=await readWindow(store,raw,options),{range}=window;
   const transactions:SpendingRecord[]=[];
   const groups=new Map<string,ComparisonGroup&{key:string}>();
   for(const fact of window.facts){
@@ -231,8 +231,8 @@ function commitmentLines(fact:NormalizedFact):{text:string;owner:boolean}[]{
   return [...lines,...notification,...messages];
 }
 
-export function queryCommitmentReadModel(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):CommitmentReadModel{
-  const window=readWindow(store,raw,options),{range}=window;
+export async function queryCommitmentReadModel(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):Promise<CommitmentReadModel>{
+  const window=await readWindow(store,raw,options),{range}=window;
   const commitments:CommitmentRecord[]=[],seen=new Set<string>();
   for(const fact of window.facts){
     for(const line of commitmentLines(fact)){
@@ -290,15 +290,15 @@ export interface ActivitySummaryReadModel{
   evidenceIds:string[];
 }
 
-export function queryActivitySummaryReadModel(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):ActivitySummaryReadModel{
-  const window=readWindow(store,raw,options),{range,timeZone,facts}=window,reader=new FactStreamReader(store,options);
+export async function queryActivitySummaryReadModel(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):Promise<ActivitySummaryReadModel>{
+  const window=await readWindow(store,raw,options),{range,timeZone,facts}=window,reader=new FactStreamReader(store,options);
   const from=localDateKey(range.after,timeZone),to=localDateKey(new Date(Date.parse(range.before)-1).toISOString(),timeZone);
   const days=expandDateRange(from,to,366);
   const appMap=new Map<string,{appId:string;appName:string;durationMs:number;samples:number;starts:{start:number;end:number}[]}>();
   const dailyMap=new Map<string,{activeDurationMs:number;mediaPlaybackMs:number;captures:number;apps:Map<string,{appId:string;appName:string;durationMs:number}>}>();
   for(const date of days)dailyMap.set(date,{activeDurationMs:0,mediaPlaybackMs:0,captures:0,apps:new Map()});
   let totalMediaPlaybackMs=0;
-  for(const fact of reader.durationFactsByDay({from,to,timeZone,...(options.sourceIds!==undefined?{sourceIds:options.sourceIds}:{})})){
+  for await(const fact of reader.durationFactsByDay({from,to,timeZone,...(options.sourceIds!==undefined?{sourceIds:options.sourceIds}:{})})){
     if(fact.durationMs<=0)continue;
     if(range.deviceId&&fact.deviceId!==range.deviceId)continue;
     if(range.appId&&fact.appId!==range.appId)continue;
