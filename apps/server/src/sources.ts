@@ -1,3 +1,4 @@
+import {onSourceConnectionChangedForCards,onSourceConnectionDeletedForCards} from './assistant-card-storage.js';
 import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
 import {PgParams,lockEvidence,removeArtifacts,writeChanges} from './pg-evidence.js';
 import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
@@ -108,6 +109,7 @@ export class SourceStore {
     return this.control(async()=>{
       const removed=await this.store.db.run('DELETE FROM sources WHERE id=$1',[id]);
       if(removed.changes){
+        await onSourceConnectionDeletedForCards(this.store.db,id);
         await bumpProjectionRevision(this.store.db,'connections','ideas-base','library');
         this.store.db.afterCommit(()=>{this.capabilityEpoch++;for(const listener of this.authorizationListeners)listener(id);});
       }
@@ -121,6 +123,7 @@ export class SourceStore {
         kind=excluded.kind,name=excluded.name,device_id=excluded.device_id,platform=excluded.platform,
         enabled=excluded.enabled,owner_account_json=excluded.owner_account_json,config_json=excluded.config_json,updated_at=now()`,
       [value.id,value.kind,value.name,value.deviceId,value.platform,value.enabled,value.ownerAccount,persisted]);
+    if(previous)await onSourceConnectionChangedForCards(this.store.db,value.id,previous,persisted);
     await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,CONNECTIONS_REVISION);
     if(previous&&(previous.enabled!==value.enabled||previous.retention!==value.retention||previous.syncScopeVersion!==value.syncScopeVersion||
       (previous.status?.state==='permission_required')!==(value.status?.state==='permission_required'))){

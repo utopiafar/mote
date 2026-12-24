@@ -1,3 +1,4 @@
+import {retireCardEvidence} from './assistant-card-storage.js';
 import {retireOwnerQuestions} from './owner-questions-schema.js';
 import {deleteTaskRecordsByIds,retireTaskRecordsByIds} from './task-evidence.js';
 import {materialAnchors} from './evidence-dependencies.js';
@@ -210,11 +211,13 @@ export class DeletionService {
       const owners=(...types:string[])=>[...new Set(links.filter(l=>types.includes(l.owner_type)).map(l=>l.owner_id))];
       const retiredCardIds=owners('assistant_card'),retiredTaskIds=owners('task'),retiredQuestionIds=owners('owner_question');
       const retiredCommitmentEventIds=owners('assistant_commitment_event','assistant_commitment');
+      await retireCardEvidence(this.db,[...all,...retiredMemoryIds,...materialIds],sources,mode!=='hide');
       await retireTaskRecordsByIds(this.db,retiredTaskIds);
       await retireActionEvidence(this.db,tx,all);
       await retireOwnerQuestions(this.db,retiredQuestionIds);
       if(mode==='forget'){
-        await tx.run('DELETE FROM assistant_cards WHERE id=ANY($1)',[retiredCardIds]);
+        await tx.run(`DELETE FROM assistant_cards c WHERE c.id=ANY($1) AND NOT EXISTS (
+          SELECT 1 FROM assistant_card_versions v WHERE v.card_id=c.id AND v.private_json IS NOT NULL)`,[retiredCardIds]);
         await tx.run('DELETE FROM assistant_commitment_events WHERE event_id=ANY($1)',[retiredCommitmentEventIds]);
         await tx.run('DELETE FROM owner_questions WHERE id=ANY($1)',[retiredQuestionIds]);
         await deleteTaskRecordsByIds(this.db,retiredTaskIds);
@@ -224,7 +227,6 @@ export class DeletionService {
         await tx.run("DELETE FROM assistant_card_feedback WHERE seq IN (SELECT feedback_seq FROM assistant_card_feedback_evidence WHERE evidence_id=ANY($1))",[all]);
       }else{
         if(mode==='delete'&&options.retireMemories!==false)await pruneRejections(tx,all);
-        await tx.run("UPDATE assistant_cards SET state='stale',updated_at=now() WHERE id=ANY($1)",[retiredCardIds]);
         await tx.run('UPDATE assistant_commitment_events SET stale=true,private_json=NULL WHERE event_id=ANY($1)',[retiredCommitmentEventIds]);
       }
       const promotedItemIds=await this.promote(tx,ids);

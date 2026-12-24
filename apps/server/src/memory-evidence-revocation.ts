@@ -1,3 +1,4 @@
+import {retireCardEvidence} from './assistant-card-storage.js';
 import {recordMemoryOperationChange} from './memory-storage-schema.js';
 import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
 import type {PgDatabase} from './pg-database.js';
@@ -98,15 +99,7 @@ export async function retireMemoryProducts(db:PgDatabase,ids:readonly string[],d
         private_json=CASE WHEN $2 THEN NULL ELSE private_json END WHERE event_id=ANY($1) RETURNING commitment_id)
         UPDATE assistant_commitments SET revision=revision+1,updated_at=now() WHERE id IN (SELECT commitment_id FROM changed)`,[events,deleted]);
     }
-    const versions=rows.filter(r=>r.owner_type==='assistant_card').map(r=>({card:r.owner_id,version:r.role.replace(/^(evidence|context):/,'')}));
-    if(versions.length){
-      await tx.run(`WITH changed AS (UPDATE assistant_card_versions SET stale=true,private_json=CASE WHEN $2 THEN NULL ELSE private_json END
-        WHERE (card_id,version) IN (SELECT card,version FROM jsonb_to_recordset($1) v(card text,version text)) RETURNING card_id,version)
-        UPDATE assistant_cards SET state='stale',revision=revision+1,updated_at=now(),accepted_task_id=CASE WHEN $2 THEN NULL ELSE accepted_task_id END
-        WHERE (id,current_version) IN (SELECT card_id,version FROM changed)`,[JSON.stringify(versions),deleted]);
-    }
-    await tx.run(`UPDATE assistant_card_feedback SET stale=true,private_json=CASE WHEN $2 THEN NULL ELSE private_json END
-      WHERE seq IN (SELECT feedback_seq FROM assistant_card_feedback_evidence WHERE evidence_id=ANY($1))`,[ids,deleted]);
+    await retireCardEvidence(db,ids,[],deleted);
     if(deleted){
       await tx.run(`UPDATE task_records SET state='stale',revision=revision+1,input_json=NULL,result_json=NULL,
         updated_at=now() WHERE id=ANY($1)`,[owners('task')]);

@@ -1,3 +1,4 @@
+import {onSourceConnectionChangedForCards} from './assistant-card-storage.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {
@@ -129,6 +130,7 @@ export class SourceContextStore {
       next.ownerRelationVersion=(Number(source.ownerRelationVersion??0))+1;
     }
     await this.store.db.run('UPDATE sources SET config_json=$1,updated_at=$2 WHERE id=$3',[next,next.updatedAt,sourceId]);
+    await onSourceConnectionChangedForCards(this.store.db,sourceId,source,next);
     await this.store.invalidation.bumpProjection('connections','library');
   }
   /** Caller owns the surrounding transaction. Repeating an acknowledged value is

@@ -103,7 +103,7 @@ import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
 import {storageSummary} from './storage-reads.js';
-import {responseReadFences} from './read-lanes.js';
+import {responseReadFences} from './response-read-fences.js';
 import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
@@ -836,7 +836,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     const compressed=await compressApiBuffer(raw,encoding);
     if(ownerRead){
       assertRequestActive(req);
-      if(responseReadFences.get(req)?.()===false){
+      if(await responseReadFences.get(req)?.()===false){
         reply.removeHeader('etag');
         throw new StoreError('Projection changed during compression',503);
       }

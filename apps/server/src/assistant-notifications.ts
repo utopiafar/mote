@@ -4,7 +4,7 @@ import type {AssistantCards} from './assistant-cards.js';
 import {notificationSettingsSchema,type NotificationSettings} from './notification-configuration.js';
 import {resolveRoutineWallClock} from './routines-time.js';
 
-type Card=ReturnType<AssistantCards['notificationCandidates']>[number];
+type Card=Awaited<ReturnType<AssistantCards['notificationCandidates']>>[number];
 const MAX_AGE_MS=24*60*60*1000;
 
 /** Use the same gap/overlap resolution as routine occurrences. A quiet window
@@ -26,11 +26,11 @@ function quietEnd(at:number,settings:NotificationSettings):number|undefined {
  * identity, revision, evidence, feedback and read state remain in that store. */
 export class AssistantNotifications {
  constructor(private readonly cards:AssistantCards,private readonly settings:()=>NotificationSettings,private readonly now=()=>Date.now()){}
- snapshot(scope:QueryScope){
+ async snapshot(scope:QueryScope){
   const settings=notificationSettingsSchema.parse(this.settings()),now=this.now();
   if(!settings.enabled||quietEnd(now,settings)!==undefined)return {items:[]};
   const candidates:{card:Card;at:number;proposedAt:number;blocked:boolean}[]=[];
-  for(const card of this.cards.notificationCandidates(scope)){
+  for(const card of await this.cards.notificationCandidates(scope)){
    // Passive reading never reserves a reminder slot, including legacy cards.
    if(card.track==='browsing')continue;
    const origin=Date.parse(card.origin),laters=card.feedback.filter(value=>value.action==='later');

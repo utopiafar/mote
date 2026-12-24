@@ -1,5 +1,4 @@
 import type {DatabaseSync} from 'node:sqlite';
-import type {FastifyRequest} from 'fastify';
 import {BackgroundWorkerRunner} from './background-worker-runner.js';
 import {resolveDiskSqlitePath} from './background-worker-protocol.js';
 
@@ -26,7 +25,3 @@ export function openReadLanes(db:DatabaseSync){
 }
 
 export function readLanes(db:DatabaseSync){return lanes.get(db);}
-
-/** Compression yields to the event loop after route authorization. Check
- * the revision again before sending compressed owner content. */
-export const responseReadFences=new WeakMap<FastifyRequest,()=>boolean>();

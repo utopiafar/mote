@@ -80,12 +80,12 @@ export class AssistantTaskAcceptance {
     const frozen=await this.tasks.input<FrozenAcceptance>(task.id,task.revision,assertCurrent);
     if(!isDeepStrictEqual(frozen.request,request)||!isDeepStrictEqual(frozen.card,cardRef))
      throw new StoreError('Task request ID was reused with different content',409);
-    const card=this.cards.get(cardRef.cardId,request.scope);
+    const card=await this.cards.get(cardRef.cardId,request.scope);
     if(card.state==='stale'||card.version!==frozen.cardVersion||card.acceptedTaskId!==task.id)
      throw new StoreError('Suggestion is no longer current',409);
     return task;
    }
-   const card=this.cards.get(cardRef.cardId,request.scope);
+   const card=await this.cards.get(cardRef.cardId,request.scope);
    if(card.kind!=='suggestion'||card.state!=='open'||card.revision!==cardRef.expectedRevision||card.acceptedTaskId)
     throw new StoreError('Suggestion changed; reload before continuing',409);
    if(!card.taskScope||!isDeepStrictEqual(card.taskScope,request.scope))throw new StoreError('Suggestion evidence scope changed; reload before continuing',409);
@@ -96,12 +96,12 @@ export class AssistantTaskAcceptance {
     const matter=await this.matters.get(card.matterId);
     // The task selects the suggestion's evidence within the saved matter. It
     // never changes the matter's broader scope or admits evidence outside it.
-    this.cards.get(card.id,matter.scope);
+    await this.cards.get(card.id,matter.scope);
     await this.matters.attachTask(matter.id,matter.revision,task.id,authority);
    }
    if(options?.noUsableEvidence){
     if(!this.suggestionHooks)throw new StoreError('Task execution was not enqueued',409);
-    await this.suggestionHooks.validate(request,[]);this.cards.associateTask(card.id,cardRef.expectedRevision,task.id,request.scope);
+    await this.suggestionHooks.validate(request,[]);await this.cards.associateTask(card.id,cardRef.expectedRevision,task.id,request.scope);
     await this.suggestionHooks.accepted(task,request,[]);return await this.tasks.setState(task.id,task.revision,'blocked');
    }
    // Reject an asynchronous adapter: releasing the savepoint before enqueue
@@ -123,7 +123,7 @@ export class AssistantTaskAcceptance {
      (!record.provenance?.sourceId||!scope.sourceIds.includes(record.provenance.sourceId))))
      throw new StoreError('Task execution is outside the owner scope',409);
    }
-   this.cards.associateTask(card.id,cardRef.expectedRevision,task.id,request.scope);
+   await this.cards.associateTask(card.id,cardRef.expectedRevision,task.id,request.scope);
    await this.suggestionHooks?.accepted(task,request,work.evidenceIds);
    return task;
   });

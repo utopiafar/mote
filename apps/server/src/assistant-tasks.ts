@@ -55,7 +55,7 @@ export class AssistantTasks implements BatchProductProjection {
   });
   this.questions=new AssistantTaskQuestions(store,questions,contexts,async id=>await this.questionWork(id),async (work,questionId,requestId,input)=>{
    const frozen=await this.draft(work.task) as FrozenDraftTask&{card?:{cardId:string}};
-   const origin=frozen.card?this.suggestionInput(this.cards.get(frozen.card.cardId,frozen.request.scope)):undefined;
+   const origin=frozen.card?this.suggestionInput(await this.cards.get(frozen.card.cardId,frozen.request.scope)):undefined;
    await this.tasks.setState(work.task.id,work.task.revision,'waiting');
    await this.batch().submit({operationId:work.task.operationId,requestId:'owner-reply:'+questionId+':'+requestId,
     items:[{question:work.goal,evidenceIds:work.evidence.map(record=>record.id),...input,
@@ -261,8 +261,8 @@ export class AssistantTasks implements BatchProductProjection {
   try{
    const frozen=await this.tasks.input<FrozenDraftTask&{card?:{cardId:string};cardVersion?:string;matterId?:string|null;routine?:RoutineRef}>(task.id,task.revision,this.assertCurrent);
    if(frozen.routine){if(!await this.routines?.current(frozen.routine))return false;}
-   else if(frozen.card){const card=this.cards.get(frozen.card.cardId,frozen.request.scope);if(card.state==='stale'||card.version!==frozen.cardVersion||card.acceptedTaskId!==task.id)return false;
-    if(frozen.matterId)this.cards.get(frozen.card.cardId,(await this.matters.get(frozen.matterId)).scope);}
+   else if(frozen.card){const card=await this.cards.get(frozen.card.cardId,frozen.request.scope);if(card.state==='stale'||card.version!==frozen.cardVersion||card.acceptedTaskId!==task.id)return false;
+    if(frozen.matterId)await this.cards.get(frozen.card.cardId,(await this.matters.get(frozen.matterId)).scope);}
    else{
     const turn=await this.conversations.message(frozen.turnId);
     if(turn.conversationId!==frozen.conversationId||turn.status!=='completed'||!turn.result?.draft||turn.evidenceDeleted||turn.evidenceUnavailable||turn.evidenceStale)return false;
@@ -339,7 +339,7 @@ export class AssistantTasks implements BatchProductProjection {
   const prior=await this.store.db.get('SELECT id FROM task_records WHERE request_id=$1',[request.requestId]);
   if(prior){const task=await this.tasks.get(String(prior.id));if(task.kind!=='assistant.task')throw new StoreError('Task request ID was reused with different content',409);
    if(!await this.current(task)){await this.retire(task);throw new StoreError('Assistant task input is no longer current',409);}}
-  const selected=this.cards.get(card.cardId,request.scope);
+  const selected=await this.cards.get(card.cardId,request.scope);
   if(!selected.taskScope||!isDeepStrictEqual(selected.taskScope,request.scope))throw new StoreError('Suggestion evidence scope changed; reload before continuing',409);
   const ids=(await this.discover(request.scope,false,true)).ids;
   return await this.acceptance.acceptSuggestion(request,card,authority,this.assertCurrent,async (task,input)=>{
@@ -351,7 +351,7 @@ export class AssistantTasks implements BatchProductProjection {
   * or a narrower read grant. Keep its exact quotes and the complete original
   * metadata in the ordinary frozen Batch context so every send budgets it.
   * Mutable read/acceptance/feedback state is not part of that version's prose. */
- private suggestionInput(card:ReturnType<AssistantCards['get']>):Pick<BatchQuery,'taskContext'|'contextSourceContextDependencies'>{
+ private suggestionInput(card:Awaited<ReturnType<AssistantCards['get']>>):Pick<BatchQuery,'taskContext'|'contextSourceContextDependencies'>{
   const {id,kind,version,matterId,title,body,evidence,reminderReason,taskScope,taskEvidence,evidenceDependencies,sourceContextDependencies,createdAt}=card;
   return {taskContext:{turns:[],originatingSuggestion:{id,kind,version,matterId,title,body,evidence,
    ...(reminderReason?{reminderReason}:{}),taskScope,taskEvidence,evidenceDependencies,
@@ -534,7 +534,7 @@ export class AssistantTasks implements BatchProductProjection {
    }
    try{
     if(cardId){
-     const visible=this.cards.get(cardId,{kind:'all'});
+     const visible=await this.cards.get(cardId,{kind:'all'});
      if(visible.state==='stale'||visible.acceptedTaskId!==task.id||!await this.current(task))return [];
     }
     const {goal,scope}=(await this.draft(task)).request;
@@ -556,7 +556,7 @@ export class AssistantTasks implements BatchProductProjection {
     const card=await this.isMainConversation(conversationId)?await db.get("SELECT id FROM assistant_cards WHERE accepted_task_id=$1 AND state!='stale'",[taskId]):undefined;
     if(!card)throw new StoreError('Assistant task not found in this conversation',404);
     try{
-     const visible=this.cards.get(String(card.id),{kind:'all'});
+     const visible=await this.cards.get(String(card.id),{kind:'all'});
      if(visible.state==='stale'||visible.acceptedTaskId!==taskId)throw new StoreError('Assistant task not found in this conversation',404);
     }catch(error){
      if(error instanceof StoreError&&[403,404,409,410].includes(error.statusCode))throw new StoreError('Assistant task not found in this conversation',404);
@@ -588,7 +588,7 @@ export class AssistantTasks implements BatchProductProjection {
     if(!unrestricted||await this.store.db.get("SELECT 1 FROM assistant_control_state WHERE id=$1 AND kind='assistant_task_turn'",['att:'+id]))throw new StoreError('Assistant task not found',404);
    }else{
     const frozen=await this.tasks.input<{card?:{cardId:string}}>(id,task.revision,this.assertCurrent);
-    if(!frozen.card||this.cards.get(frozen.card.cardId,scope).acceptedTaskId!==id)throw new StoreError('Assistant task not found',404);
+    if(!frozen.card||(await this.cards.get(frozen.card.cardId,scope)).acceptedTaskId!==id)throw new StoreError('Assistant task not found',404);
    }
   }
   const origin=await this.store.db.get("SELECT CAST((metadata_json->>'draft_revision') AS INTEGER) AS draft_revision FROM assistant_control_state WHERE id=$1 AND kind='assistant_task_turn'",['att:'+id]);
