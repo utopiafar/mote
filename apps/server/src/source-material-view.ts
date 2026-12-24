@@ -135,9 +135,9 @@ export function sourceMaterialFileExcerpt(blocks:readonly Pick<MaterialStoredBlo
 }
 
 const query=z.object({revision:z.string().regex(/^[a-f0-9]{64}$/),block:z.coerce.number().int().nonnegative().default(0),offset:z.coerce.number().int().nonnegative().max(250000).default(0),length:z.coerce.number().int().min(2).max(8000).default(4000)}).strict();
-export function sourceMaterialView(materials:MaterialStore,id:string,input:unknown){
- return materials.withReadMetadata(()=>{
-  const args=query.parse(input),ref=formatMaterialRef(id,args.revision),material=materials.get(ref);
+export async function sourceMaterialView(materials:MaterialStore,id:string,input:unknown){
+ return await materials.withReadMetadata(async()=>{
+  const args=query.parse(input),ref=formatMaterialRef(id,args.revision),material=await materials.get(ref);
   const captureView=material&&collectedMaterialVersions[material.kind]===material.schemaVersion;
   if(!material||!captureView&&(!sourceItemKinds.some(kind=>material.kind==='mote.'+kind)||![1,2].includes(material.schemaVersion)))throw new StoreError('Source material view is unavailable',404);
   let index=args.block,offset=args.offset,remaining=args.length;
@@ -145,7 +145,7 @@ export function sourceMaterialView(materials:MaterialStore,id:string,input:unkno
   const items:(Omit<Display,'text'>&{attributionContext:MaterialStoredBlock['attributionContext'];locator?:MaterialStoredBlock['locator'];blockId:string;text:string;offset:number;total:number;continued:boolean})[]=[];
   const readUntil=captureView?Math.min(material.blockCount,index+128):material.blockCount;
   while(index<readUntil&&items.length<32&&remaining>0){
-    const entry=materials.block(ref,index);if(!entry)break;
+    const entry=await materials.block(ref,index);if(!entry)break;
     const body=captureView?captureDisplay(material.kind,material.title,entry.block):material.kind==='mote.file'?fileDisplay(entry.block):display(entry.block);
     if(!body){
       if(offset)throw new StoreError('Invalid material view offset');
@@ -165,11 +165,12 @@ export function sourceMaterialView(materials:MaterialStore,id:string,input:unkno
   }
   // Even an empty/end page must honor a newly invalidated current revision.
   if(material.coverage.reason==='source_evidence_changed')throw new StoreError('Material source evidence changed; reconstruction is pending',409);
+  await materials.assertDelivery(material);
   return {material,items,next:index<material.blockCount?{block:index,offset}:null};
  });
 }
 
 /** Owner-only transport contributed by the source presentation feature. */
 export function registerSourceMaterialView(app:FastifyInstance,materials:MaterialStore){
-  app.get('/api/materials/:id/source-view',async req=>sourceMaterialView(materials,z.string().regex(/^mat_[a-f0-9]{64}$/).parse((req.params as {id:string}).id),req.query));
+  app.get('/api/materials/:id/source-view',async req=>await sourceMaterialView(materials,z.string().regex(/^mat_[a-f0-9]{64}$/).parse((req.params as {id:string}).id),req.query));
 }

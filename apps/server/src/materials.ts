@@ -227,7 +227,7 @@ export class MaterialStore {
       return this.derivedAllowed(material);
     });
   }
-  private async assertDelivery(material:MaterialRecord){
+  async assertDelivery(material:MaterialRecord){
     if(!await this.stillReadable(material))throw new StoreError('Material authority changed during read',409);
   }
   private async assertDerivedRead(material:MaterialRecord){if(!await this.derivedAllowed(material))throw new StoreError('Derived Material context is no longer available',409);}

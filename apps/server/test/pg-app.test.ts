@@ -22,7 +22,7 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.equal((await app.inject({url:'/api/export'})).statusCode,401);
   const scope={kind:'all'};
   for(const url of [
-    '/api/hotwords','/api/audio-auxiliary-asr','/api/audio-refinement/settings','/api/context-trees','/api/context-trees/topics/nodes/personal','/api/memory-settings','/api/memory-jobs','/api/memories','/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity',
+    '/api/materials','/api/materials/status','/api/library/descriptor','/api/library/catalog','/api/library/browse','/api/hotwords','/api/audio-auxiliary-asr','/api/audio-refinement/settings','/api/context-trees','/api/context-trees/topics/nodes/personal','/api/memory-settings','/api/memory-jobs','/api/memories','/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity',
     '/api/owner-identity/reprocess-candidates','/api/nav-state',
     '/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(scope)}),
     '/api/assistant/goals?'+new URLSearchParams({group:'matter',scope:JSON.stringify(scope)}),
@@ -63,6 +63,11 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.equal(savedItem.statusCode,200,savedItem.body);
   const head=await app.inject({url:sourceUrl+'/item?externalId=record',headers});
   assert.equal(head.json().item.revision,item.revision);
+  const originalView=await app.inject({url:'/api/library/source-view',method:'POST',headers,payload:{after:'2026-01-01T00:00:00Z',before:'2027-01-01T00:00:00Z',
+    stream:'originals',candidates:[{sourceId:source.id,deviceId:source.deviceId,externalId:item.externalId,revision:item.revision}]}});
+  assert.equal(originalView.statusCode,200,originalView.body);
+  assert.equal(originalView.json().matches[0].state,'readable');
+  assert.equal(originalView.json().matches[0].original.captureId,savedItem.json().id);
   const bytes=Buffer.from('generated recording');
   const manifest={sourceId:source.id,previousRevision:null,item:{externalId:'generated.wav',revision:'1',
     observedAt:'2026-01-01T00:00:00.000Z',title:'Generated audio',text:'',kind:'file',layer:'original',mimeType:'audio/wav',

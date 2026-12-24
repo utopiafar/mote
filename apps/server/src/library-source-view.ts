@@ -1,3 +1,4 @@
+import {asyncFlatMap,asyncMap} from './async-collections.js';
 import {createHash} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
@@ -13,16 +14,18 @@ const query=z.object({after:z.string().datetime({offset:true}),before:z.string()
 
 /** Owner-only, bounded metadata projection. No ingestion, ACK or material publication. */
 export function registerLibrarySourceView(app:FastifyInstance,{store,sources,materials,evidenceReader,credential}:{store:Store;sources:SourceStore;materials:MaterialStore;evidenceReader:EvidenceReader;credential:(req:FastifyRequest)=>ConnectionCredential|undefined}){
-  const sourceName=(id:string)=>{try{return sources.getSource(id).name;}catch{return undefined;}};
-  const original=(id:string)=>{
-    const record=evidenceReader.archivedEvidence(['capture:'+id])[0];
+  const sourceName=async (id:string)=>{try{return (await sources.getSource(id)).name;}catch{return undefined;}};
+  const original=async (id:string)=>{
+    const record=(await evidenceReader.archivedEvidence(['capture:'+id]))[0];
     const p=record?.provenance;
     if(!record||!p?.sourceId||!p.externalId||!p.revision||p.deleted)return undefined;
-    const file=store.db.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+id);
-    const materialRef=evidenceReader.currentMemoryMaterialRef(record);
-    return {type:'original' as const,captureId:id,deviceId:record.deviceId,sourceId:p.sourceId,sourceName:sourceName(p.sourceId),externalId:p.externalId,revision:p.revision,libraryVersion:storedCaptureLibraryVersion(store,id),sortAt:record.capturedAt,title:record.windowTitle,kind:record.source,layer:p.layer,metadata:p.metadata,attribution:record.attributionContext,...(file?{fileArchive:{captureId:id}}:{}),...(materialRef?{materialRef}:{})};
+    const file=await store.db.get("SELECT item_id AS capture_id FROM file_control_state WHERE id=$1 AND kind='file_version'",['fv:'+id]);
+    const materialRef=await evidenceReader.currentMemoryMaterialRef(record);
+    const result={type:'original' as const,captureId:id,deviceId:record.deviceId,sourceId:p.sourceId,sourceName:await sourceName(p.sourceId),externalId:p.externalId,revision:p.revision,libraryVersion:await storedCaptureLibraryVersion(store,id),sortAt:record.capturedAt,title:record.windowTitle,kind:record.source,layer:p.layer,metadata:p.metadata,attribution:record.attributionContext,...(file?{fileArchive:{captureId:id}}:{}),...(materialRef?{materialRef}:{})};
+    if(!(await evidenceReader.archivedEvidence(['capture:'+id]))[0])return;
+    return result;
   };
-  app.post('/api/library/source-view',{bodyLimit:131072},req=>{
+  app.post('/api/library/source-view',{bodyLimit:131072},async req=>{
     if(credential(req))throw new ConnectionError('connection_scope_denied',403,'Owner access required');
     const q=query.parse(req.body);
     const scope=createHash('sha256').update(JSON.stringify([store.directory,q.stream,q.after,q.before,q.sourceId??null,q.kind??null,q.limit])).digest('hex');
@@ -31,14 +34,14 @@ export function registerLibrarySourceView(app:FastifyInstance,{store,sources,mat
     let items:unknown[],nextCursor:string|null;
     try{
       if(q.stream==='originals'){
-        const page=sources.listItems({...q,cursor,collectedOrder:true});items=page.items.flatMap(item=>{const row=original(item.captureId);return row?[row]:[];});nextCursor=page.nextCursor;
+        const page=await sources.listItems({...q,cursor,collectedOrder:true});items=await asyncFlatMap(page.items,async item=>{const row=await original(item.captureId);return row?[row]:[];});nextCursor=page.nextCursor;
       }else{
-        const page=materials.list({...q,cursor,order:'library'});items=page.items.map(item=>({...item,type:'material',sourceName:sourceName(item.origin.sourceId),sortAt:item.origin.lastAt??item.updatedAt}));nextCursor=page.nextCursor;
+        const page=await materials.list({...q,cursor,order:'library'});items=await asyncMap(page.items,async item=>({...item,type:'material',sourceName:await sourceName(item.origin.sourceId),sortAt:item.origin.lastAt??item.updatedAt}));nextCursor=page.nextCursor;
       }
     }catch(error){if(q.cursor&&error instanceof StoreError)throw new StoreError('Invalid library cursor',409);throw error;}
-    const matches=q.candidates.map(candidate=>{
-      const version=store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.revision')=?").get(candidate.sourceId,candidate.externalId,candidate.revision);
-      const row=version&&(!candidate.captureId||candidate.captureId===version.capture_id)?original(String(version.capture_id)):undefined;
+    const matches=await asyncMap(q.candidates,async candidate=>{
+      const version=await store.db.get("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=$1 AND revision=$2 AND metadata_json->>'revision'=$3",[candidate.sourceId,candidate.externalId,candidate.revision]);
+      const row=version&&(!candidate.captureId||candidate.captureId===version.capture_id)?await original(String(version.capture_id)):undefined;
       const exact=row&&row.sourceId===candidate.sourceId&&row.externalId===candidate.externalId&&row.revision===candidate.revision&&row.deviceId===candidate.deviceId;
       return {...candidate,state:exact?'readable':'unavailable',...(exact?{original:row}:{})};
     });

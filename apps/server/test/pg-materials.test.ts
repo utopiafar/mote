@@ -212,6 +212,34 @@ test('organizer backfill and a new source change converge and preserve the exact
     const note=result.items.find(m=>m.kind==='mote.note');
     const source=result.items.find(m=>m.origin.sourceId==='feed');
     assert.ok(note);assert.ok(source);
+    const {OwnerLibraryBrowse}=await import('../src/owner-library-browse.js');
+    const {sourceMaterialView}=await import('../src/source-material-view.js');
+    const {EvidenceReader}=await import('../src/evidence-reader.js');
+    const reader=new EvidenceReader(store,sources,files);
+    const browse=new OwnerLibraryBrowse(materials,reader,files);
+    const unpinned=await browse.list({limit:12},'owner');
+    assert.ok(unpinned.items.some(entry=>entry.ref==='capture:'+id));
+    const {storedCaptureLibraryVersion}=await import('../src/capture-library-version.js');
+    const version=await storedCaptureLibraryVersion(store,id);
+    assert.ok(version);
+    const pinned=await materials.publish({...draft('Generated complete original','pinned'),kind:'mote.note',
+      members:[{id,kind:'capture',ref:'capture:'+id,revision:version}],
+      blocks:[{id:'body',kind:'text',format:'plain',text:'Generated complete original',memberIds:[id]}]});
+    const all=await browse.list({limit:12},'owner');
+    assert.ok(all.items.some(entry=>entry.ref===note.ref));
+    assert.ok(all.items.some(entry=>entry.ref===pinned.ref));
+    assert.ok(!all.items.some(entry=>entry.ref==='capture:'+id));
+    const originals=await browse.list({limit:12,origin:'notes'},'owner');
+    assert.ok(originals.items.some(entry=>entry.ref==='capture:'+id));
+    const first=await browse.list({limit:1},'owner');
+    assert.ok(first.nextCursor);
+    const second=await browse.list({limit:1,cursor:first.nextCursor},'owner');
+    assert.notEqual(first.items[0].ref,second.items[0].ref);
+    await assert.rejects(browse.list({limit:1,cursor:first.nextCursor},'other'),{statusCode:409});
+    assert.match((await materials.read(note.ref,{length:200})).text,/Generated complete original/);
+    await assert.rejects(sourceMaterialView(materials,note.id,{revision:note.revision}),{statusCode:404});
+    const view=await sourceMaterialView(materials,source.id,{revision:source.revision});
+    assert.match(view.items.map(item=>item.text).join(''),/new source/);
     assert.equal((await runtime.status()).pendingChanges,0);
     const [alias]=await materials.evidenceIds(note.ref);
     assert.ok(alias);
