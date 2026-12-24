@@ -40,7 +40,7 @@ import {openManagedPostgres,type ManagedPostgresRuntime,type ManagedPostgresOpti
 import {installPgEpoch8Schema} from './pg-schema.js';
 import {centralOcrState,centralOcrStatusSql} from './plugins/central-ocr-state.js';
 import {privateDirectory} from './private-storage.js';
-import {bumpProjectionRevision} from './projection-revisions.js';
+import {bumpProjectionRevision,lockProjectionRevisions} from './projection-revisions.js';
 import {StorageLedger,type StorageMeters} from './storage-ledger.js';
 import {StoreError} from './store-error.js';
 import {vaultStorageMeters} from './vault-storage-meters.js';
@@ -131,7 +131,7 @@ async function captureSettings(tx:PgTransaction){
     ('capture-policy-effective','perception-effective','image-file-policy-effective') FOR SHARE`);
   return new Map(config.map(r=>[r.key,JSON.parse(r.value)]));
 }
-type CaptureBatchMember={settings:Awaited<ReturnType<typeof captureSettings>>;occurredAt?:string};
+type CaptureBatchMember={firstPublication:boolean;settings:Awaited<ReturnType<typeof captureSettings>>;occurredAt?:string};
 function notificationIdentity(input:CaptureInput){
   return input.platform==='ios'&&input.source==='notification'&&input.metadata?.notification?.action==='posted'
     ?input.metadata.notification.notificationKey:undefined;
@@ -402,8 +402,12 @@ export class EvidenceStore {
       lastSeenAt:at,metadata:p.payload.deviceMetadata};
     const registration=await tx.run('INSERT INTO devices(id,name,platform,json) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
       [deviceId,input.deviceName,platform,device]);
-    if(registration.changes)await bumpProjectionRevision(this.db,'connections');
     await writeChanges(tx,[id],'upsert');
+    // Registration, library and content invalidation share the task writer's
+    // projection rows. Acquire them in one order after the change journal.
+    // A rolled-back member does not count as the first publication.
+    if(!batch||batch.firstPublication)await lockProjectionRevisions(this.db,'assistant','connections','ideas-content','library');
+    if(registration.changes)await bumpProjectionRevision(this.db,'connections');
     if(batch)batch.occurredAt=time.effectiveAt;
     else{
       await bumpProjectionRevision(this.db,'ideas-content','library');
@@ -491,7 +495,7 @@ export class EvidenceStore {
             const {id,deviceId}=raw[offset+j];
             if(p.status==='rejected'){batch.push({id,error:p.reason});continue;}
             try{
-              const member:CaptureBatchMember={settings};
+              const member:CaptureBatchMember={settings,firstPublication:occurredAt.length===0};
               const result=await this.db.transaction(async savepoint=>{
                 const ack=await this.insert(savepoint,p.value,true,member);
                 await transaction?.(ack,offset+j);
