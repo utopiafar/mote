@@ -971,19 +971,6 @@ export function onExecutionJobsDeleted(db:DatabaseSync,stepIds:readonly string[]
     db.prepare("DELETE FROM memory_control_state WHERE kind='mem_int_delivery' AND content_text IN (SELECT value FROM json_each(?))").run(ids);
 }
 
-/** Explicit replacement for `memory_phase_late_insert` trigger. */
-export function assertMemoryPhaseAuthority(db:DatabaseSync,batchId:string):void{
-  if(!hasTable(db,'memory_batches')||!hasTable(db,'memory_jobs'))return;
-  const ok=db.prepare(
-    `SELECT 1 FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id
-     WHERE b.id=?
-       AND json_extract(b.json,'$.status') NOT IN ('superseded','completed')
-       AND coalesce(json_extract(b.json,'$.privateRetired'),0)=0
-       AND json_extract(j.json,'$.status') NOT IN ('cancelled','paused','superseded')`,
-  ).get(batchId);
-  if(!ok)throw new Error('Memory phase authority retired');
-}
-
 /** Delete `memory_job` rows' `evidence_links`. */
 export function deleteMemoryJobLinks(db:DatabaseSync,jobIds:readonly string[]):void{
   deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.memoryJob,jobIds);

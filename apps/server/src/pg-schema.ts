@@ -307,6 +307,7 @@ function memory(embedding: string) {
     id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES memory_jobs(id) ON DELETE CASCADE,
     material_id TEXT NOT NULL, json JSONB NOT NULL
   );
+  ALTER TABLE memory_input_plans ADD COLUMN IF NOT EXISTS plan_seq BIGINT GENERATED ALWAYS AS IDENTITY;
   CREATE INDEX IF NOT EXISTS memory_input_job ON memory_input_plans (job_id);
   CREATE INDEX IF NOT EXISTS memory_input_material ON memory_input_plans (material_id);
   CREATE TABLE IF NOT EXISTS memory_input_authorizations (

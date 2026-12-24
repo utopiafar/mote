@@ -77,3 +77,56 @@ test('memory paging, correction, rejection identity, rollback and replay across 
   await assert.rejects(memories.extract(drafts[0],'generated'),/deletion review/);
   assert.equal((await memories.delete(corrected.id)).deleted,0);
 });
+
+test('receive grants preserve denial, serialize competing claims and roll back the whole package',async t=>{
+  const {store}=await setup(t);
+  const {MemoryInputAuthorization}=await import('../src/memory-input-authorization.js');
+  const db=store.db,sources=new SourceStore(store);
+  await sources.register({id:'generated',name:'Generated',deviceId:'generated',kind:'upload',platform:'import',retention:'archive',enabled:true});
+  let enabled=false;
+  const grants=new MemoryInputAuthorization(store,()=>enabled);
+  const grant=(inputKey:string)=>({inputKey,sourceId:'generated',scope:'memory.default'});
+  await db.transaction(async()=>{await grants.receive(grant('denied'));});
+  enabled=true;
+  await db.transaction(async()=>{for(const key of ['denied','a','b','c'])await grants.receive(grant(key));});
+  assert.equal(await grants.available('generated','denied'),false);
+  const outcomes=await Promise.all(['one','two'].map(job=>db.transaction(async()=>grants.claimMany([grant('a'),grant('b')],job))));
+  assert.equal(outcomes.filter(Boolean).length,1);
+  const winner=outcomes[0]?'one':'two';
+  await grants.assertClaimed(grant('b'),winner);
+  assert.equal(await db.transaction(async()=>grants.claimMany([grant('c'),grant('a')],'other')),false);
+  assert.equal(await grants.available('generated','c'),true);
+  await assert.rejects(db.transaction(async()=>{await grants.forgetSource('generated');throw Error('rollback');}),/rollback/);
+  await grants.assertClaimed(grant('a'),winner);
+  await grants.forgetSource('generated');
+  await assert.rejects(grants.assertClaimed(grant('a'),winner),/unavailable/);
+});
+
+test('phase output replay never repeats execution and an in-flight retired batch cannot save a draft',async t=>{
+  const {store}=await setup(t);
+  const {JobQueue}=await import('../src/job-queue.js');
+  const {MemoryPhaseOutputs,pruneCompletedMemoryPhaseOutputs}=await import('../src/memory-phase-outputs.js');
+  const db=store.db,queue=new JobQueue(store);
+  const phases=new MemoryPhaseOutputs(store,queue);
+  const jobId=randomUUID(),batchId=randomUUID();
+  await db.run('INSERT INTO memory_jobs(id,json) VALUES($1,$2)',[jobId,{status:'running'}]);
+  await db.run('INSERT INTO memory_batches(id,job_id,idx,json) VALUES($1,$2,0,$3)',[batchId,jobId,{status:'running'}]);
+  let calls=0;
+  const input={jobId,batchId,phase:'extract' as const,inputHash:'hash',generation:'v1',signal:new AbortController().signal,
+    validate:async()=>Boolean(await db.get('SELECT 1')),execute:async()=>({n:++calls}),assertCommit:()=>{}};
+  try{
+    assert.deepEqual(await phases.run(input),{n:1});
+    assert.deepEqual(await phases.run(input),{n:1});
+    assert.equal(calls,1);
+    assert.equal(await phases.hasExtraction(batchId),true);
+    assert.deepEqual(await phases.findSharedExtraction('hash'),{n:1});
+    await assert.rejects(phases.run({...input,phase:'review',execute:async()=>{
+      await db.run('UPDATE memory_batches SET json=$1 WHERE id=$2',[{status:'superseded',privateRetired:true},batchId]);
+      return {n:2};
+    }}));
+    assert.equal(await phases.read(phases.id(batchId,'review','hash'),'hash'),undefined);
+    assert.equal(await phases.findSharedExtraction('hash'),undefined);
+    await db.run('UPDATE memory_jobs SET json=$1 WHERE id=$2',[{status:'cancelled'},jobId]);
+    assert.equal(await pruneCompletedMemoryPhaseOutputs(db),1);
+  }finally{await queue.close();}
+});

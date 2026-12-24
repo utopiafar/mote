@@ -61,10 +61,10 @@ export interface MemoryRead {
 export interface MemoryRecordHostState { status:Memory['status']; staleReason?:Memory['staleReason']; updatedAt?:string }
 /** Record reads over the canonical stored bodies and their read-only catalog projection. */
 export interface MemoryRecordRead {
-  memoryRecord(id:string):Memory;
+  memoryRecord(id:string):Promise<Memory>;
   memoryRecordPage(args?:Parameters<MemoryStore['page']>[0]):ReturnType<MemoryStore['page']>;
-  memoryRecordCount():number;
-  memoryRecordText(id:string):string;
+  memoryRecordCount():Promise<number>;
+  memoryRecordText(id:string):Promise<string>;
 }
 
 /** Selection validates a fixed host input; it does not grant model disclosure. */
@@ -84,8 +84,8 @@ export interface MemoryInputAccess extends MemoryInputSelection {
 /** Canonical host lineage/currentness only. A current record is not an
  * authorization to disclose it through a model tool or external transport. */
 export interface MemoryEvidenceLineage {
-  readEvidence(ids:string[]):Array<CaptureRecord & {fileEvidence?:unknown}>;
-  readCurrentEvidence(ids:readonly string[]):Array<CaptureRecord & {fileEvidence?:unknown}>;
-  isCurrentEvidence(id:string):boolean;
-  dependencyIds(id:string):string[];
+  readEvidence(ids:string[]):Promise<Array<CaptureRecord & {fileEvidence?:unknown}>>;
+  readCurrentEvidence(ids:readonly string[]):Promise<Array<CaptureRecord & {fileEvidence?:unknown}>>;
+  isCurrentEvidence(id:string):Promise<boolean>;
+  dependencyIds(id:string):Promise<string[]>;
 }
