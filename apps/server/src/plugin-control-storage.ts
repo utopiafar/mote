@@ -1,6 +1,7 @@
+import type {ActionDeviceCapability,ActionCapabilityDraft,ActionGrant} from '@mote/shared';
 import {PluginCrashLoopGuard} from './plugins/plugin-guardrails.js';
 import type {ResolvedPluginRelease} from './plugin-release.js';
-import {PLUGIN_BUILDS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ACTIONS_REVISION,PLUGIN_BUILDS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {lockEvidence} from './pg-evidence.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import type {PluginControlRuntime,PluginCommandReceipt,BuildInstance} from './plugins/plugin-control-store.js';
@@ -101,4 +102,46 @@ export function createVaultPluginControlStore(store:Store,current:()=>void):Plug
     }),
   };
   return Object.freeze(control);
+}
+
+type ActionRecord={device:ActionDeviceCapability;draft:ActionCapabilityDraft;grant:ActionGrant};
+const capabilityKeys={
+  device:{kind:'action_dev_cap',prefix:'adc:'},
+  draft:{kind:'action_cap_draft',prefix:'acd:'},
+  grant:{kind:'action_cap_grant',prefix:'acg:'},
+};
+
+/** Device declarations, reviewed drafts and execution grants share the
+ * plugin control journal. An operation receipt commits with its transition. */
+export class ActionCapabilityStorage {
+ constructor(private readonly store:Store){}
+ async get<K extends keyof ActionRecord>(type:K,id:string){
+  const {prefix,kind}=capabilityKeys[type];
+  const row=await this.store.db.get<{metadata_json:ActionRecord[K]}>(
+    'SELECT metadata_json FROM plugin_control_state WHERE id=$1 AND kind=$2',[prefix+id,kind]);
+  return row?.metadata_json;
+ }
+ async list<K extends keyof ActionRecord>(type:K){
+  const rows=await this.store.db.all<{metadata_json:ActionRecord[K]}>(
+    'SELECT metadata_json FROM plugin_control_state WHERE kind=$1 ORDER BY item_id',[capabilityKeys[type].kind]);
+  return rows.map(row=>row.metadata_json);
+ }
+ async save<K extends keyof ActionRecord>(type:K,id:string,value:ActionRecord[K]){
+  const {prefix,kind}=capabilityKeys[type];
+  await this.store.db.run(`INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    VALUES($1,$2,$3,'1','',$4,true,now(),now()) ON CONFLICT(id) DO UPDATE SET
+    metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,[prefix+id,id,kind,value]);
+  await bumpProjectionRevision(this.store.db,ACTIONS_REVISION);
+ }
+ async command<T>(kind:string,input:{operationId:string;expectedRevision:number},work:()=>Promise<T>):Promise<T>{
+  const db=this.store.db,fingerprint=sha256(JSON.stringify([kind,input]));
+  return await db.transaction(async tx=>{
+   await lockEvidence(tx,['actions:proposals']);
+   const prior=await db.get("SELECT revision AS fingerprint,content_text AS receipt FROM plugin_control_state WHERE id=$1 AND kind='action_cap_cmd'",['acc:'+input.operationId]);
+   if(prior){if(prior.fingerprint!==fingerprint)throw new StoreError('Capability operation identity conflicts with its original request',409);return JSON.parse(String(prior.receipt)) as T;}
+   if(input.expectedRevision===Number.MAX_SAFE_INTEGER)throw new StoreError('Capability revision is exhausted',503);
+   const result=await work(),receipt=JSON.stringify(result),now=new Date().toISOString();
+   await db.run("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'action_cap_cmd',$3,$4,'{}',true,$5,$6)",['acc:'+input.operationId,input.operationId,fingerprint,receipt,now,now]);return result;
+  });
+ }
 }
