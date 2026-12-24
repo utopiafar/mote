@@ -170,6 +170,10 @@ export class EvidenceStore {
     try{
       privateDirectory(directory);
       await installPgEpoch8Schema(db,{hasPgVector:runtime.hasPgVector});
+      // Recover stale export receipts after an interrupted Material removal.
+      // The host must never remove the owner's external Markdown files.
+      await db.run(`DELETE FROM outbound_exports e WHERE e.kind='outbound_export_item'
+        AND NOT EXISTS (SELECT 1 FROM material_state m WHERE m.id='mh:'||e.item_id AND m.kind='material_head')`);
       return new EvidenceStore(directory,db,options,runtime);
     }catch(error){
       await db.close();
