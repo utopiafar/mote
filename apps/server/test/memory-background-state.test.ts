@@ -87,7 +87,20 @@ test('Memory waiting for its existing semantic preparation keeps frozen batches 
   const step=await node.executor.get(batchId);
   return step?.state==='waiting'&&step.error==='semantic_processing_pending';
  },{timeout:10000});
+ // Force a real retry after the job state has been written and before
+ // its steps are withdrawn. Sequences survive the aborted transaction.
+ await node.store.db.exec(`CREATE SEQUENCE cancel_attempt;
+   CREATE FUNCTION retry_cancellation() RETURNS trigger LANGUAGE plpgsql AS $$
+   BEGIN
+    IF nextval('cancel_attempt')=1 THEN RAISE serialization_failure; END IF;
+    RETURN NEW;
+   END $$;
+   CREATE TRIGGER interrupt_first_cancel BEFORE UPDATE ON jobs FOR EACH ROW
+   WHEN (NEW.kind='memory.batch' AND NEW.state='cancelled' AND OLD.state='waiting')
+   EXECUTE FUNCTION retry_cancellation()`);
  await node.memoryPipeline.cancel(String(parent.job_id),{cause:'authority'});
+ assert.ok(Number((await node.store.db.get('SELECT last_value FROM cancel_attempt'))!.last_value)>=2);
+ await node.store.db.exec('DROP TRIGGER interrupt_first_cancel ON jobs; DROP FUNCTION retry_cancellation(); DROP SEQUENCE cancel_attempt');
  assert.equal((await node.memoryPipeline.state(String(parent.job_id))).status,'cancelled');assert.equal(await node.executor.isCurrentInputAuthority(batchId),false,'withdrawal revokes a waiting child even when its old execution fence remains persisted');
  const pendingChild=String((await node.store.db.get("SELECT id FROM jobs WHERE (payload_json#>>'{parentGrant,stepId}')=$1", [ids[1]]))!.id);
  assert.equal((await node.executor.get(pendingChild))?.state,'waiting');

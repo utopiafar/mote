@@ -404,9 +404,11 @@ export class MemoryPipeline {
     return await this.get(id);
   }
   async cancel(id:string,options?:{cause:'authority'}){
-    const cause=options?.cause??'owner',pending=[id],seen=new Set<string>(),stopped:string[]=[],db=this.store.db;
-
+    const cause=options?.cause??'owner',db=this.store.db;
     await db.transaction(async()=>{
+        // A serialization failure rolls back both the job and its steps.
+        // Traverse the whole cancellation tree again on each retry.
+        const pending=[id],seen=new Set<string>(),stopped:string[]=[];
         while(pending.length){
           const current=pending.pop()!;if(seen.has(current))continue;seen.add(current);const job=await this.storedJob(current);
           if(!['completed','cancelled','superseded'].includes(job.status)){job.status='cancelled';job.cancellationCause=cause;delete job.waitReason;await this.saveJob(job);stopped.push(current);}
