@@ -1,3 +1,4 @@
+import {asyncFind} from '../src/async-collections.js';
 import {structuredObject} from './fixtures/structured-page.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -159,6 +160,6 @@ test('verified browser state URLs join visible fragments and provenance without 
   assert.ok(blocks.some(block=>block.kind==='text'&&JSON.stringify(JSON.parse(block.text))===JSON.stringify({name:'url',source:'state',text:'https://fixture.invalid/article/1'})),'the observed URL retains its state provenance');
   for(const value of values){
     assert.equal((await store.evidence([value.id]))[0].ocrText,value.ocrText,'original fields remain immutable literal evidence');
-    if(value!==first&&value!==second){const material=all.find(async material=>(await materials.members(material.id)).items.some(member=>member.id===value.id));assert.ok(material);assert.equal(material.memberCount,1,'distinct URLs, ordinary state values, state titles and repeated messages stay independent');}
+    if(value!==first&&value!==second){const material=await asyncFind(all,async material=>(await materials.members(material.id)).items.some(member=>member.id===value.id));assert.ok(material);assert.equal(material.memberCount,1,'distinct URLs, ordinary state values, state titles and repeated messages stay independent');}
   }
 });

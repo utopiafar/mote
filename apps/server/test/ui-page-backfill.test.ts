@@ -1,3 +1,4 @@
+import {asyncFind} from '../src/async-collections.js';
 import {structuredObject} from './fixtures/structured-page.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -33,9 +34,9 @@ test('durable screen version upgrade and field-page backfill preserve rebuild st
   const observe=(runtime:Awaited<ReturnType<typeof buildApp>>)=>{
     const changes:{kind:string;change:MaterialMemoryObservation['change']}[]=[];
     const original=runtime.materialMemoryWork.observe.bind(runtime.materialMemoryWork);
-    runtime.materialMemoryWork.observe=(id,required,observation,settle)=>{
-      changes.push({kind:runtime.materials.get(id)!.kind,change:observation.change});
-      original(id,required,observation,settle);
+    runtime.materialMemoryWork.observe=async (id,required,observation,settle)=>{
+      changes.push({kind:(await runtime.materials.get(id))!.kind,change:observation.change});
+      await original(id,required,observation,settle);
     };
     return changes;
   };
@@ -46,27 +47,27 @@ test('durable screen version upgrade and field-page backfill preserve rebuild st
   }
   await application.materialOrganizer.tick(100);
   assert.deepEqual(initial.map(item=>item.change).sort(),['source','source','source']);
-  const receipts=application.store.db.prepare('SELECT * FROM memory_input_authorizations ORDER BY source_id,input_key,scope').all();
-  const authorized=application.store.db.prepare('SELECT material_id,scope,input_key,auto_authorized FROM material_memory_requests ORDER BY material_id,scope').all();
+  const receipts=await application.store.db.all('SELECT * FROM memory_input_authorizations ORDER BY source_id,input_key,scope');
+  const authorized=await application.store.db.all("SELECT item_id AS material_id,revision AS scope,content_text AS input_key,(metadata_json->>'auto_authorized')::int AS auto_authorized FROM pipeline_work_queue WHERE kind='material_memory_request' ORDER BY material_id,scope");
   await application.app.close();application=undefined;
 
   // Persist prior organizer versions, then reopen through the product startup path.
   // No new captures or raw receipts are issued by this deterministic migration.
-  const previous=new Store(directory);
-  previous.db.prepare("UPDATE material_organizer_backfills SET version='3' WHERE organizer_id='mote.screen-segment'").run();
-  previous.db.prepare("UPDATE material_organizer_groups SET version='3' WHERE organizer_id='mote.screen-segment'").run();
-  previous.db.prepare("UPDATE material_organizer_backfills SET version='0' WHERE organizer_id='mote.ui-page-object'").run();
-  previous.db.prepare("UPDATE material_organizer_groups SET version='0' WHERE organizer_id='mote.ui-page-object'").run();
-  previous.close();
+  const previous=await Store.open(directory,{databaseUrl:''});
+  for(const [organizer,version] of [['mote.screen-segment','3'],['mote.ui-page-object','0']]){
+    assert.equal((await previous.db.run("UPDATE pipeline_work_queue SET revision=$2 WHERE kind='mo_backfill' AND item_id=$1",[organizer,version])).changes,1);
+    assert.ok((await previous.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{version}',to_jsonb($2::text)) WHERE kind='mo_group' AND revision=$1",[organizer,version])).changes);
+  }
+  await previous.close();
 
   application=await buildApp(settings,{agent,backgroundWorker:false});
   const rebuilt=observe(application);
-  for(let pass=0;pass<10&&application.materialOrganizer.status().backfills.some(item=>!item.complete);pass++)await application.materialOrganizer.tick(100);
-  assert.ok(application.materialOrganizer.status().backfills.every(item=>item.complete));
+  for(let pass=0;pass<10&&(await application.materialOrganizer.status()).backfills.some(item=>!item.complete);pass++)await application.materialOrganizer.tick(100);
+  assert.ok((await application.materialOrganizer.status()).backfills.every(item=>item.complete));
   assert.deepEqual([...new Set(rebuilt.map(item=>item.kind))].sort(),['mote.capture-event','mote.screen-segment','mote.ui-page-object']);
   assert.ok(rebuilt.every(item=>item.change==='rebuild'),'every repeated backfill publication remains deterministic rebuilding');
-  assert.deepEqual(application.store.db.prepare('SELECT * FROM memory_input_authorizations ORDER BY source_id,input_key,scope').all(),receipts,'backfill cannot mint or renew automatic raw receipts');
-  assert.deepEqual(application.store.db.prepare('SELECT material_id,scope,input_key,auto_authorized FROM material_memory_requests ORDER BY material_id,scope').all(),authorized,'backfill only retains existing unused authority');
+  assert.deepEqual(await application.store.db.all('SELECT * FROM memory_input_authorizations ORDER BY source_id,input_key,scope'),receipts,'backfill cannot mint or renew automatic raw receipts');
+  assert.deepEqual(await application.store.db.all("SELECT item_id AS material_id,revision AS scope,content_text AS input_key,(metadata_json->>'auto_authorized')::int AS auto_authorized FROM pipeline_work_queue WHERE kind='material_memory_request' ORDER BY material_id,scope"),authorized,'backfill only retains existing unused authority');
 
   rebuilt.length=0;
   for(const source of ['screen','ui_page'] as const){
@@ -92,18 +93,18 @@ test('retired selected-node pages are rejected while current Desktop and Android
     const response=await runtime.app.inject({method:'POST',url:'/api/captures',headers,payload});
     assert.equal(response.statusCode,201,response.body);
   }
-  const groups=runtime.store.db.prepare('SELECT group_key FROM context_observations WHERE id IN (?,?)').all(desktop.id,current.id);
+  const groups=await runtime.store.db.all('SELECT observation_key AS group_key FROM items WHERE id IN ($1,$2)', [desktop.id,current.id]);
   assert.equal(groups.length,2);assert.notEqual(groups[0]?.group_key,groups[1]?.group_key,'independent active devices keep their mechanical observation groups');
   await runtime.materialOrganizer.tick(100);
-  assert.equal(runtime.materials.list({kind:'mote.screen-segment'}).items.length,0,'retired selected-node pages no longer create screen materials');
-  const fields=runtime.materials.list({kind:'mote.ui-page-object'}).items;
+  assert.equal((await runtime.materials.list({kind:'mote.screen-segment'})).items.length,0,'retired selected-node pages no longer create screen materials');
+  const fields=(await runtime.materials.list({kind:'mote.ui-page-object'})).items;
   assert.equal(fields.length,2);
-  const desktopMaterial=fields.find(material=>runtime.materials.members(material.id).items.some(item=>item.id===desktop.id))!,androidMaterial=fields.find(material=>runtime.materials.members(material.id).items.some(item=>item.id===current.id))!;
+  const desktopMaterial=(await asyncFind(fields,async material=>(await runtime.materials.members(material.id)).items.some(item=>item.id===desktop.id)))!,androidMaterial=(await asyncFind(fields,async material=>(await runtime.materials.members(material.id)).items.some(item=>item.id===current.id)))!;
   assert.ok(desktopMaterial&&androidMaterial);
-  assert.deepEqual(runtime.materials.members(desktopMaterial.id).items.map(item=>item.id),[desktop.id]);
-  assert.deepEqual(runtime.materials.members(androidMaterial.id).items.map(item=>item.id),[current.id]);
-  assert.match(runtime.materials.read(desktopMaterial.id).text,/Generated retained paragraph/);
-  assert.match(runtime.materials.read(androidMaterial.id).text,/Generated retained paragraph/);
+  assert.deepEqual((await runtime.materials.members(desktopMaterial.id)).items.map(item=>item.id),[desktop.id]);
+  assert.deepEqual((await runtime.materials.members(androidMaterial.id)).items.map(item=>item.id),[current.id]);
+  assert.match((await runtime.materials.read(desktopMaterial.id)).text,/Generated retained paragraph/);
+  assert.match((await runtime.materials.read(androidMaterial.id)).text,/Generated retained paragraph/);
 });
 
 test('a long repeated article group keeps every original and chunks the full text without a total-text cap',async t=>{
@@ -119,31 +120,31 @@ test('a long repeated article group keeps every original and chunks the full tex
     const response=await runtime.app.inject({method:'POST',url:'/api/captures',headers,payload:value});
     assert.equal(response.statusCode,201,response.body);
   }
-  const targetCursor=Number(runtime.store.db.prepare('SELECT MAX(seq) seq FROM changes').get()?.seq??0);
+  const targetCursor=Number((await runtime.store.db.get('SELECT MAX(seq) seq FROM changes'))?.seq??0);
   const deadline=Date.now()+30_000;
   // Startup and periodic organizer ticks still run with backgroundWorker:false.
   // A tick while one is running returns immediately; awaiting it does not join
   // that work. Wait for discovery and the latest publication to both converge.
   for(;;){
     await runtime.materialOrganizer.tick(100);
-    const current=runtime.materials.list({kind:'mote.ui-page-object'}).items[0];
-    const status=runtime.materialOrganizer.status();
-    if(status.cursor>=targetCursor&&current&&runtime.materials.members(current.id,{limit:200}).items.some(item=>item.id===originals.at(-1)!.id))break;
+    const current=(await runtime.materials.list({kind:'mote.ui-page-object'})).items[0];
+    const status=await runtime.materialOrganizer.status();
+    if(status.cursor>=targetCursor&&current&&(await runtime.materials.members(current.id,{limit:200})).items.some(item=>item.id===originals.at(-1)!.id))break;
     assert.ok(Date.now()<deadline,`latest article publication did not converge: ${JSON.stringify(status)}`);
     await new Promise<void>(resolve=>setImmediate(resolve));
   }
-  const material=runtime.materials.list({kind:'mote.ui-page-object'}).items[0]!;
+  const material=(await runtime.materials.list({kind:'mote.ui-page-object'})).items[0]!;
   assert.ok(material);assert.equal(material.coverage.state,'partial');assert.equal(material.coverage.reason,'visible_window');
   assert.equal(material.memberCount,originals.length);
-  const members=runtime.materials.members(material.id,{limit:200}).items.map(item=>item.id);
+  const members=(await runtime.materials.members(material.id,{limit:200})).items.map(item=>item.id);
   assert.ok(members.includes(originals.at(-1)!.id),'newest full original participates');
   assert.ok(members.includes(originals[0]!.id),'older originals are no longer dropped by a total text budget');
   let text='',offset=0;
-  do{const page=runtime.materials.read(material.id,{offset,length:12000});text+=page.text;offset=page.textRange.nextOffset??-1;}while(offset>=0);
+  do{const page=await runtime.materials.read(material.id,{offset,length:12000});text+=page.text;offset=page.textRange.nextOffset??-1;}while(offset>=0);
   assert.ok(text.length>4_000_000,'the former total-text cap no longer drops the tail');
   assert.ok(material.blockCount>1,'long field text remains losslessly chunked');
   assert.match(text,/Generated observation 79, paragraph 2\./);
-  assert.equal(runtime.store.db.prepare("SELECT count(*) AS n FROM captures WHERE json_extract(json,'$.source')='ui_page'").get()?.n,80);
+  assert.equal((await runtime.store.db.get("SELECT count(*) AS n FROM items WHERE capture_source='ui_page' AND fingerprint IS NOT NULL"))?.n,80);
   for(const value of [originals[0]!,originals.at(-1)!]){
     const response=await runtime.app.inject({url:`/api/capture-browser/${value.id}`,headers});
     assert.equal(response.statusCode,200,response.body);assert.equal(response.json().ocrText,value.ocrText);
