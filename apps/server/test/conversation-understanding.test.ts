@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testScope} from './fixtures/plugin-scope.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION} from '@mote/shared';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
@@ -24,18 +25,18 @@ const assistant=`## assistant · Recorded: ${assistantTime}\n\nGenerated fixture
 const body=user+assistant+'Generated unselected original remains searchable.';
 const config={owner:'models' as const,fingerprint:'a'.repeat(64),revision:1,profileId:'generated',provider:'openai',model:'fixture',configured:true};
 async function fixture(t:TestContext,originalBody=body){
- const dir=mkdtempSync(join(tmpdir(),'mote-conversation-understanding-')),store=new Store(dir),materials=new MaterialStore(store);
- t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+ const dir=mkdtempSync(join(tmpdir(),'mote-conversation-understanding-')),store=await openTestStore(dir),materials=new MaterialStore(store);
+ t.after(async ()=>{await store.close();rmSync(dir,{recursive:true,force:true});});
  const id='00000000-0000-4000-8000-000000000123';
  await store.ingest({id,deviceId:'fixture',deviceName:'Generated',platform:'import',source:'message',capturedAt:'2026-01-01T00:00:00Z',durationMs:0,ocrText:'Generated source membership'});
- const material=materials.publish({id:materialId('fixture','conversation'),kind:'mote.coding-session',schemaVersion:CODING_DIALOGUE_SCHEMA_VERSION,title:'Generated session',
+ const material=await materials.publish({id:materialId('fixture','conversation'),kind:'mote.coding-session',schemaVersion:CODING_DIALOGUE_SCHEMA_VERSION,title:'Generated session',
   origin:{sourceId:'fixture',externalId:'conversation',deviceId:'fixture',provider:'codex',projectKey:'generated-project',projectIdentity:'workspace',sessionId:'generated-session'},
   blocks:[{id:'section-0',kind:'text',format:'markdown-fragment',text:originalBody,memberIds:['source']}],members:[{id:'source',kind:'capture',ref:'capture:'+id}],
   coverage:{state:'complete'},artifacts:[{key:'conversation',state:'ready'}],fidelity:{state:'derived',limitations:['metadata_projected','tools_excluded']},retention:{original:'retained',policy:'keep'}});
- const anchor=materials.evidenceIds(material.ref)[0],records=materials.evidence([anchor]);
+ const anchor=(await materials.evidenceIds(material.ref))[0],records=await materials.evidence([anchor]);
  // Preserve the host read fields on versions predating the read-span extension.
- const page=(offset=0,length=12000):MaterialReadPage=>{const read=materials.read(material.ref,{offset,length});return {...read,spans:read.spans.map(span=>({...span,evidenceId:anchor,evidenceOffset:offset}))};};
- const memories=new MemoryStore(store,ids=>[...store.evidence(ids),...materials.evidence(ids)],id=>store.isCurrentEvidence(id)||materials.isCurrentEvidence(id));
+ const page=async (offset=0,length=12000):Promise<MaterialReadPage>=>{const read=await materials.read(material.ref,{offset,length});return {...read,spans:read.spans.map(span=>({...span,evidenceId:anchor,evidenceOffset:offset}))};};
+ const memories=new MemoryStore(store,async ids=>[...await store.evidence(ids),...await materials.evidence(ids)],async id=>await store.isCurrentEvidence(id)||await materials.isCurrentEvidence(id));
  const resolveEvidence:ConversationUnderstandingOptions['resolveEvidence']=read=>({records,ranges:[{id:anchor,offset:read.textRange.offset,length:read.text.length}]});
  return {store,materials,memories,anchor,records,page,resolveEvidence};
 }
@@ -70,8 +71,8 @@ test('one restricted interpretation supplies grounded work, source-timed events 
   calls++;assert.equal(query.executionLane,'background');assert.equal(query.modelOverride,'fixture');assert.deepEqual(query.evidenceIds,[f.anchor]);
   assert.deepEqual(query.evidenceRanges,[{id:f.anchor,offset:0,length:body.length}]);assert.match(query.question,/Assistant claims of tests passing/);
   const response=result(f.anchor,products(f.anchor));assert.equal(await query.validateOutput!(response),undefined);return response;
- }).process(input(f.page()));
- assert.equal(calls,1);assert.equal(f.memories.list().length,0);const metadata=outputs[0].metadata;
+ }).process(input(await f.page()));
+ assert.equal(calls,1);assert.equal((await f.memories.list()).length,0);const metadata=outputs[0].metadata;
  assert.equal(metadata.productsVersion,1);assert.equal(metadata.complete,true);assert.equal((metadata.memoryCandidates as unknown[]).length,1);
  const event=(metadata.events as ReturnType<typeof products>['events'])[0];assert.equal(event.sourceTime,userTime);assert.equal('occurredAt' in event,false);
  const work=(metadata.workRecords as ReturnType<typeof products>['workRecords'])[0];assert.equal(work.results[0].basis,'assistant_reported');assert.equal(work.results[0].status,'reported_outcome');
@@ -81,8 +82,8 @@ test('one restricted interpretation supplies grounded work, source-timed events 
 });
 
 test('no candidates is valid and still preserves full bounded input coverage for downstream reuse',async t=>{
- const f=await fixture(t),outputs=await processor(f,async()=>result(f.anchor,products(f.anchor,false))).process(input(f.page()));
- assert.deepEqual(outputs[0].metadata.memoryCandidates,[]);assert.deepEqual(outputs[0].metadata.evidenceRanges,[{id:f.anchor,offset:0,length:body.length}]);assert.equal(f.memories.list().length,0);
+ const f=await fixture(t),outputs=await processor(f,async()=>result(f.anchor,products(f.anchor,false))).process(input(await f.page()));
+ assert.deepEqual(outputs[0].metadata.memoryCandidates,[]);assert.deepEqual(outputs[0].metadata.evidenceRanges,[{id:f.anchor,offset:0,length:body.length}]);assert.equal((await f.memories.list()).length,0);
 });
 
 test('source times accept equivalent ISO instants in exact quoted support without changing the reported representation',async t=>{
@@ -90,7 +91,7 @@ test('source times accept equivalent ISO instants in exact quoted support withou
  const originalTime=`2099-01-01T10:00:00.${fraction}Z`,original=`## user · Recorded: ${originalTime}\n\nGenerated owner requests independent client releases.\n`,f=await fixture(t,original);
  for(const time of [`2099-01-01T10:00:00.${fraction}+00:00`,`2099-01-01T18:00:00.${fraction}+08:00`,`2099-01-01T10:00:00.${fraction}000000Z`]){
   const response=result(f.anchor,timedProducts(f.anchor,original,time));
-  const output=await processor(f,async request=>{assert.equal(await request.validateOutput!(response),undefined);return response;}).process(input(f.page()));
+  const output=await processor(f,async request=>{assert.equal(await request.validateOutput!(response),undefined);return response;}).process(input(await f.page()));
   assert.equal((output[0].metadata.events as {sourceTime:string}[])[0].sourceTime,time);
   assert.equal((output[0].metadata.workRecords as {requirements:{sourceTime:string}[]}[])[0].requirements[0].sourceTime,time);
  }
@@ -101,19 +102,19 @@ test('source times accept an equivalent explicit recordedAt but never observatio
  const original='Generated owner requests independent client releases.',f=await fixture(t,original),record=f.records[0];
  const recorded='2099-01-01T18:00:00.123+08:00',reported='2099-01-01T10:00:00.123Z';
  record.provenance!.document={...record.provenance!.document,recordedAt:recorded};
- const response=result(f.anchor,timedProducts(f.anchor,original,reported)),outputs=await processor(f,async()=>response).process(input(f.page()));
+ const response=result(f.anchor,timedProducts(f.anchor,original,reported)),outputs=await processor(f,async()=>response).process(input(await f.page()));
  assert.equal((outputs[0].metadata.events as {sourceTime:string}[])[0].sourceTime,reported);
  delete record.provenance!.document.recordedAt;
  record.capturedAt=recorded;record.receivedAt=recorded;record.provenance!.document.occurredAt=recorded;
- await assert.rejects(processor(f,async()=>response).process(input(f.page())),{category:'permanent',message:'invalid_model_output'});
+ await assert.rejects(processor(f,async()=>response).process(input(await f.page())),{category:'permanent',message:'invalid_model_output'});
 });
 
 test('source-time normalization rejects any different instant and does not borrow unquoted message headers',async t=>{
  const originalTime='2099-01-01T10:00:00.123Z',body='Generated owner requests independent client releases.',original=`## user · Recorded: ${originalTime}\n\n${body}\n`,f=await fixture(t,original);
  for(const time of ['2099-01-01T10:00:00.123000001Z','2099-01-01T10:00:00.123000000001Z','2099-01-01T10:00:00.124Z','2099-01-01T10:00:00.123+08:00']){
-  await assert.rejects(processor(f,async()=>result(f.anchor,timedProducts(f.anchor,original,time))).process(input(f.page())),{category:'permanent',message:'invalid_model_output'});
+  await assert.rejects(processor(f,async()=>result(f.anchor,timedProducts(f.anchor,original,time))).process(input(await f.page())),{category:'permanent',message:'invalid_model_output'});
  }
- await assert.rejects(processor(f,async()=>result(f.anchor,timedProducts(f.anchor,body,originalTime))).process(input(f.page())),{category:'permanent',message:'invalid_model_output'});
+ await assert.rejects(processor(f,async()=>result(f.anchor,timedProducts(f.anchor,body,originalTime))).process(input(await f.page())),{category:'permanent',message:'invalid_model_output'});
 });
 
 test('Coding repair distinguishes missing citations, unknown originals, ambiguous quotes and wrong offsets by evidence path',async t=>{
@@ -137,8 +138,8 @@ test('Coding repair distinguishes missing citations, unknown originals, ambiguou
   assert.match(uncited.feedback,/events\[0\]\.evidence\[0\]\.id.*authorized originals/);
   assert.equal(await request.validateOutput!(result(f.anchor,valid)),undefined);
   return result(f.anchor,valid);
- }).process(input(f.page()));
- assert.equal(artifacts.length,1);assert.equal(f.memories.list().length,0);
+ }).process(input(await f.page()));
+ assert.equal(artifacts.length,1);assert.equal((await f.memories.list()).length,0);
 });
 
 test('only an isolated oversized summary list offers evidence selection; incomplete artifact references request their full claim',async t=>{
@@ -158,7 +159,7 @@ test('only an isolated oversized summary list offers evidence selection; incompl
    assert.ok(!issue.feedback.includes('PR #123'));
   }
   return result(f.anchor,valid);
- }).process(input(f.page()));
+ }).process(input(await f.page()));
 });
 
 test('episode schema failures expose the exact candidate and host rule in repairs and terminal receipts',async t=>{
@@ -176,7 +177,7 @@ test('episode schema failures expose the exact candidate and host rule in repair
   await assert.rejects(processor(f,async request=>{
    feedback=(await request.validateOutput!(invalid))?.feedback??'';
    throw new AgentResponseError('Generated terminal failure','host_validation');
-  }).process(input(f.page())),error=>{
+  }).process(input(await f.page())),error=>{
    const receipt=failureContext(error);assert.equal(receipt.causeCode,'schema',field);
    assert.ok(receipt.errorDetail?.includes('fieldPath=memoryCandidates[1].'+field),receipt.errorDetail);
    assert.ok(receipt.errorDetail.includes('problem='+rule)&&receipt.errorDetail.includes('candidateIndex=1'));
@@ -185,7 +186,7 @@ test('episode schema failures expose the exact candidate and host rule in repair
   assert.ok(feedback.includes('memoryCandidates[1].'+field)&&feedback.includes(rule));
   assert.ok(!feedback.includes(candidate.statement));
  }
- assert.equal(f.memories.list().length,0);
+ assert.equal((await f.memories.list()).length,0);
 });
 
 test('source-time repair identifies every affected claim and keeps valid times and exact original evidence',async t=>{
@@ -193,7 +194,7 @@ test('source-time repair identifies every affected claim and keeps valid times a
  const bodyQuote='Keep the monorepo and release each client independently.';
  const unsupported=[output.events[0],output.workRecords[0].requirements[0]];
  for(const claim of unsupported)claim.evidence=[{id:f.anchor,quote:bodyQuote}];
- await assert.rejects(processor(f,async()=>result(f.anchor,output)).process(input(f.page())),error=>{
+ await assert.rejects(processor(f,async()=>result(f.anchor,output)).process(input(await f.page())),error=>{
   const receipt=failureContext(error);assert.equal(receipt.causeCode,'unsupported_source_time');
   assert.match(receipt.errorDetail!,/events\[0\]\.sourceTime/);assert.match(receipt.errorDetail!,/responseBytes=/);
   assert.ok(!receipt.errorDetail!.includes(bodyQuote));return true;
@@ -206,7 +207,7 @@ test('source-time repair identifies every affected claim and keeps valid times a
   Object.assign(output.events[0],{sourceTime:null});
   output.workRecords[0].requirements[0].evidence.push({id:f.anchor,quote:'## user · Recorded: '+userTime});
   const corrected=result(f.anchor,output);assert.equal(await request.validateOutput!(corrected),undefined);return corrected;
- }).process(input(f.page()));
+ }).process(input(await f.page()));
  const saved=artifacts[0].metadata as ReturnType<typeof products>;
  assert.equal(saved.events[0].sourceTime,null);assert.equal(saved.events[0].evidence[0].quote,bodyQuote);
  assert.equal(saved.workRecords[0].requirements[0].sourceTime,userTime);
@@ -223,13 +224,13 @@ test('assistant reports cannot be promoted to confirmed outcomes or owner confir
    const response=result(f.anchor,output),rejection=await request.validateOutput!(response);
    assert.equal(rejection?.code,'conversation_products');assert.match(rejection!.feedback,/assistant.*report/i);
    return response;
-  }).process(input(f.page())),{category:'permanent',message:'invalid_model_output'});
+  }).process(input(await f.page())),{category:'permanent',message:'invalid_model_output'});
  }
- assert.equal(f.memories.list().length,0);
+ assert.equal((await f.memories.list()).length,0);
 });
 
 test('partial pages forbid quotes from the unsupplied beginning, preserve absolute offsets and allow unknown source time',async t=>{
- const f=await fixture(t),page=f.page(user.length,assistant.length),valid=products(f.anchor,false);
+ const f=await fixture(t),page=await f.page(user.length,assistant.length),valid=products(f.anchor,false);
  valid.evidence=[{id:f.anchor,quote:assistant}];valid.workRecords=[];
  valid.events=[claim(f.anchor,assistant,{sourceTime:null,actor:'assistant',status:'reported_outcome',basis:'assistant_reported'})] as typeof valid.events;
  const outputs=await processor(f,async()=>result(f.anchor,valid)).process(input(page));
@@ -243,14 +244,14 @@ test('fabricated times and uncited or incomplete claims are rejected while singl
  for(const mutate of [
   (value:ReturnType<typeof products>)=>{value.events[0].sourceTime='2099-02-01T10:00:00Z';},
   (value:ReturnType<typeof products>)=>{delete (value.events[0] as Partial<typeof value.events[0]>).actor;},
- ]){const value=products(f.anchor);mutate(value);await assert.rejects(processor(f,async()=>result(f.anchor,value)).process(input(f.page())));}
- await assert.rejects(processor(f,async()=>({...result(f.anchor,products(f.anchor)),citations:[]})).process(input(f.page())),{category:'permanent',message:'invalid_model_output'});
- assert.equal(f.memories.list().length,0);
+ ]){const value=products(f.anchor);mutate(value);await assert.rejects(processor(f,async()=>result(f.anchor,value)).process(input(await f.page())));}
+ await assert.rejects(processor(f,async()=>({...result(f.anchor,products(f.anchor)),citations:[]})).process(input(await f.page())),{category:'permanent',message:'invalid_model_output'});
+ assert.equal((await f.memories.list()).length,0);
 
  // Single ungrounded artifactRef is dropped instead of failing the whole conversation batch.
  const withBadRef=products(f.anchor);
  withBadRef.workRecords[0].artifactRefs[0].ref='PR #999';
- const outputs=await processor(f,async()=>result(f.anchor,withBadRef)).process(input(f.page()));
+ const outputs=await processor(f,async()=>result(f.anchor,withBadRef)).process(input(await f.page()));
  assert.equal((outputs[0].metadata.workRecords as {artifactRefs:unknown[]}[])[0].artifactRefs.length,0);
 });
 
@@ -265,13 +266,13 @@ test('failed conversation validation retains the final safe field and run throug
   throw new AgentResponseError('Generated private provider feedback and bearer credential','host_validation');
  });
  runtime.registry.register(generated);
- const id=runtime.enqueue([{name:'understand',processor:generated.id,materialInputs:[{ref:f.page().material.ref,offset:0,length:body.length}],config:input(f.page()).config}]).understand;
+ const id=(await runtime.enqueue([{name:'understand',processor:generated.id,materialInputs:[{ref:(await f.page()).material.ref,offset:0,length:body.length}],config:input(await f.page()).config}])).understand;
  await runtime.engine.drain([id]);
- const receipt=runtime.engine.failure(id)!;
- assert.equal(runtime.engine.get(id)?.state,'failed');assert.equal(receipt.code,'invalid_model_output');assert.equal(receipt.causeCode,'schema');assert.equal(receipt.runId,'generated-understanding');
+ const receipt=(await runtime.engine.failure(id))!;
+ assert.equal((await runtime.engine.get(id))?.state,'failed');assert.equal(receipt.code,'invalid_model_output');assert.equal(receipt.causeCode,'schema');assert.equal(receipt.runId,'generated-understanding');
  assert.equal(receipt.errorName,'ZodError');assert.match(receipt.errorDetail!,/workRecords\[0\]\.results\[0\]\.status/);assert.match(receipt.errorDetail!,/missing_required_field/);
  assert.doesNotMatch(JSON.stringify(receipt),/private|provider feedback|bearer|credential/);
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n,0);assert.equal(f.memories.list().length,0);
+ assert.equal((await f.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact'"))!.n,0);assert.equal((await f.memories.list()).length,0);
 });
 
 test('conversation failure context keeps the final rejection and excludes model-authored keys, quotes and provider prose',async t=>{
@@ -285,7 +286,7 @@ test('conversation failure context keeps the final rejection and excludes model-
    if(final==='quote')last.workRecords[0].results[0].evidence=[{id:f.anchor,quote:'Generated private fabricated quote'}];
    if(final!=='transport')assert.equal((await request.validateOutput!(result(f.anchor,last)))?.code,'conversation_products');
    throw new AgentResponseError('Generated private provider feedback',final==='transport'?'invalid_shape':'host_validation');
-  }).process(input(f.page())),error=>{
+  }).process(input(await f.page())),error=>{
    const context=failureContext(error);
    assert.equal(context.causeCode,final==='schema'?'schema':final==='quote'?'quote_not_found':'invalid_shape');
    if(final==='schema')assert.match(context.errorDetail!,/invalid_enum_value/);
@@ -298,21 +299,21 @@ test('conversation failure context keeps the final rejection and excludes model-
    return true;
   });
  }
- assert.equal(f.memories.list().length,0);
+ assert.equal((await f.memories.list()).length,0);
 });
 
 test('legacy unfiltered conversation versions and expanded original resolvers cannot enter the model',async t=>{
- const f=await fixture(t),query=async()=>{throw Error('Invalid scope must not query');},legacy=f.page();legacy.material={...legacy.material,schemaVersion:4};
+ const f=await fixture(t),query=async()=>{throw Error('Invalid scope must not query');},legacy=await f.page();legacy.material={...legacy.material,schemaVersion:4};
  await assert.rejects(processor(f,query).process(input(legacy)),/rule-cleaned Coding dialogue/);
- await assert.rejects(processor(f,query,{resolveEvidence:page=>({records:f.records,ranges:[{id:f.anchor,offset:0,length:body.length+1}]})}).process(input(f.page())),/expanded/);
- const tampered=f.page();tampered.text='X'+tampered.text.slice(1);await assert.rejects(processor(f,query).process(input(tampered)),/original anchor/);
+ await assert.rejects(processor(f,query,{resolveEvidence:page=>({records:f.records,ranges:[{id:f.anchor,offset:0,length:body.length+1}]})}).process(input(await f.page())),/expanded/);
+ const tampered=await f.page();tampered.text='X'+tampered.text.slice(1);await assert.rejects(processor(f,query).process(input(tampered)),/original anchor/);
 });
 
 test('model changes and cancellation fence results; usage follows the executing operation',async t=>{
- const f=await fixture(t);let selected={...config};const read=input(f.page());const execution={operationId:'generated-operation',jobId:'generated-job',stepId:'generated-step'};
+ const f=await fixture(t);let selected={...config};const read=input(await f.page());const execution={operationId:'generated-operation',jobId:'generated-job',stepId:'generated-step'};
  await assert.rejects(processor(f,async query=>{assert.equal(query.traceContext?.operationId,execution.operationId);selected={...selected,fingerprint:'b'.repeat(64)};return result(f.anchor,products(f.anchor));},{selection:()=>selected}).process({...read,execution}),{statusCode:409});
- const receipt=JSON.parse(String(f.store.db.prepare('SELECT json FROM model_usage').get()!.json));assert.equal(receipt.status,'failed');assert.equal(receipt.attribution.operationId,execution.operationId);assert.equal(receipt.attribution.jobId,execution.jobId);
- const controller=new AbortController();await assert.rejects(processor(f,async()=>{controller.abort();return result(f.anchor,products(f.anchor));}).process({...read,signal:controller.signal}),{name:'AbortError'});assert.equal(f.memories.list().length,0);
+ const receipt=JSON.parse(String((await f.store.db.get('SELECT json::text AS json FROM model_usage'))!.json));assert.equal(receipt.status,'failed');assert.equal(receipt.attribution.operationId,execution.operationId);assert.equal(receipt.attribution.jobId,execution.jobId);
+ const controller=new AbortController();await assert.rejects(processor(f,async()=>{controller.abort();return result(f.anchor,products(f.anchor));}).process({...read,signal:controller.signal}),{name:'AbortError'});assert.equal((await f.memories.list()).length,0);
 });
 
 test('shared quote resolver uses only authorized positions and rejects cross-window or ambiguous support',async t=>{
@@ -330,25 +331,25 @@ test('shared quote resolver uses only authorized positions and rejects cross-win
 });
 
 test('the pinned extraction policy governs only memory candidates and retains its validation profile and receipt',async t=>{
- const f=await fixture(t),policy={prompt:'GENERATED_PINNED_CANDIDATE_POLICY',profile:'personal' as const,fingerprint:'d'.repeat(64)},read=input(f.page());let validations=0;
+ const f=await fixture(t),policy={prompt:'GENERATED_PINNED_CANDIDATE_POLICY',profile:'personal' as const,fingerprint:'d'.repeat(64)},read=input(await f.page());let validations=0;
  const p=processor(f,async request=>{assert.ok(request.question.includes(policy.prompt));assert.ok(!request.question.includes('Review this batch of original agent conversation evidence using coding-memory'));assert.ok(request.question.includes('Each workRecord'));return result(f.anchor,products(f.anchor,false));},
-  {memories:{extract:(value,model,options)=>{validations++;assert.equal(options?.profile,'personal');return f.memories.extract(fixtureMemoryResult(f.memories,value),model,options);}}});
+  {memories:{extract:async (value,model,options)=>{validations++;assert.equal(options?.profile,'personal');return await f.memories.extract(await fixtureMemoryResult(f.memories,value),model,options);}}});
  const outputs=await p.process({...read,config:{...read.config,candidatePolicy:policy}});assert.equal(outputs[0].metadata.candidatePolicyFingerprint,policy.fingerprint);assert.ok(validations);
  await assert.rejects(p.process({...read,config:{...read.config,candidatePolicy:{...policy,unexpected:'captured override'}}}));
 });
 
 test('range-evaluation conversation products preserve 80 selected candidates and their contract without a semantic capacity envelope',async t=>{
  const lines=Array.from({length:80},(_,index)=>`Generated owner requires option ${index} for the project.`),originalBody=user+lines.join('\n')+'\n\n'+assistant;
- const f=await fixture(t,originalBody),base=input(f.page()),member={key:'a'.repeat(64),id:f.anchor,offset:0,length:originalBody.length,fingerprint:'c'.repeat(64),contextTime:userTime,state:'pending' as const,memoryIds:[]};
+ const f=await fixture(t,originalBody),base=input(await f.page()),member={key:'a'.repeat(64),id:f.anchor,offset:0,length:originalBody.length,fingerprint:'c'.repeat(64),contextTime:userTime,state:'pending' as const,memoryIds:[]};
  const work={workContract:'range-evaluation@1',members:[member],instruction:'Assess this complete original and choose useful generated project context'},value=products(f.anchor);
  value.memoryCandidates=lines.map((quote,index)=>({...value.memoryCandidates[0],title:'Generated selected project requirement '+index,statement:`The owner requires generated option ${index} in the project [${f.anchor}]`,evidence:[{id:f.anchor,quote}]}));
  const coverage=[{key:member.key,state:'checked',candidateIndexes:lines.map((_,index)=>index)}];
  const outputs=await processor(f,async request=>{assert.equal((request.taskContext!.memoryWork as {workContract:string}).workContract,'range-evaluation@1');return result(f.anchor,{...value,coverage});}).process({...base,config:{...base.config,memoryWork:work,generationContract:'d'.repeat(64)}});
- const metadata=outputs[0].metadata;assert.equal(metadata.productsVersion,3);assert.equal(metadata.workContract,'range-evaluation@1');assert.equal((metadata.memoryCandidates as unknown[]).length,80);assert.deepEqual(metadata.memoryCoverage,coverage);assert.equal(metadata.memoryCapacity,undefined);assert.equal(metadata.generationContract,'d'.repeat(64));assert.equal(f.memories.list().length,0,'unreviewed shared candidates remain private products');
+ const metadata=outputs[0].metadata;assert.equal(metadata.productsVersion,3);assert.equal(metadata.workContract,'range-evaluation@1');assert.equal((metadata.memoryCandidates as unknown[]).length,80);assert.deepEqual(metadata.memoryCoverage,coverage);assert.equal(metadata.memoryCapacity,undefined);assert.equal(metadata.generationContract,'d'.repeat(64));assert.equal((await f.memories.list()).length,0,'unreviewed shared candidates remain private products');
 });
 
 test('conversation coverage repairs keep the unified envelope through invalid coverage, schema and quote corrections',async t=>{
- const f=await fixture(t),base=input(f.page()),member={key:'a'.repeat(64),id:f.anchor,offset:0,length:body.length,fingerprint:'c'.repeat(64),contextTime:userTime,state:'pending' as const,memoryIds:[]};
+ const f=await fixture(t),base=input(await f.page()),member={key:'a'.repeat(64),id:f.anchor,offset:0,length:body.length,fingerprint:'c'.repeat(64),contextTime:userTime,state:'pending' as const,memoryIds:[]};
  {
   const work={workContract:'range-evaluation@1' as const,members:[member],instruction:'Return {memories:[...],coverage:[...]}'},value=products(f.anchor);
   const coverage=[{key:member.key,state:'checked',candidateIndexes:[0]}],valid={...value,coverage};
@@ -373,7 +374,7 @@ test('conversation coverage repairs keep the unified envelope through invalid co
   }).process({...base,config:{...base.config,memoryWork:work,generationContract:'d'.repeat(64)}});
   assert.deepEqual(outputs[0].metadata.memoryCoverage,coverage);assert.equal((outputs[0].metadata.memoryCandidates as unknown[]).length,1);
  }
- assert.equal(f.memories.list().length,0,'repair never publishes unreviewed candidates');
+ assert.equal((await f.memories.list()).length,0,'repair never publishes unreviewed candidates');
 });
 
 // Metering during a real background-model authorization wait. The admission
@@ -383,58 +384,58 @@ import {BackgroundModelAuthorization} from '../src/background-model-authorizatio
 import {ProviderFailure} from '@mote/shared';
 import {randomUUID} from 'node:crypto';
 const meteringConnection={id:'generated-metering-connection',fingerprint:'b'.repeat(64)};
-function metering(f:Awaited<ReturnType<typeof fixture>>,outcome:'wait'|'usage-wait'|'admitted-wait'|'trace-wait'){
+async function metering(f:Awaited<ReturnType<typeof fixture>>,outcome:'wait'|'usage-wait'|'admitted-wait'|'trace-wait'){
  const ledger=new UsageLedger(f.store),authorization=new BackgroundModelAuthorization(f.store,()=>[meteringConnection]);
  const action=outcome==='usage-wait'||outcome==='admitted-wait'?'on':'off';
- authorization.command({revision:authorization.view().revision,operationId:randomUUID(),action});
- f.store.db.exec('BEGIN IMMEDIATE');authorization.receive(f.anchor,{sourceId:'fixture'});f.store.db.exec('COMMIT');
+ await authorization.command({revision:(await authorization.view()).revision,operationId:randomUUID(),action});
+ await f.store.db.transaction(async()=>{await authorization.receive(f.anchor,{sourceId:'fixture'});});
  let sawOnTrace=false;
  const query=async(input:QueryInput):Promise<QueryResult>=>{
   sawOnTrace=typeof input.onTrace==='function';
   if(outcome==='trace-wait'){
    input.onTrace!({type:'model.started',stage:'model'} as never);
-   authorization.automatic('conversation-work',[f.anchor],'semantic');
+   await authorization.automatic('conversation-work',[f.anchor],'semantic');
   }
-  if(outcome!=='trace-wait')authorization.automatic('conversation-work',[f.anchor],'semantic');
+  if(outcome!=='trace-wait')await authorization.automatic('conversation-work',[f.anchor],'semantic');
   if(outcome==='admitted-wait'){
    input.onTrace!({type:'model.admitted',stage:'model'} as never);
   }else input.onUsage?.({requests:1,reportedRequests:1,inputTokens:19,outputTokens:3,totalTokens:22});
   if(outcome==='usage-wait'||outcome==='admitted-wait'){
-   authorization.command({revision:authorization.view().revision,operationId:randomUUID(),action:'off'});
-   authorization.automatic('conversation-work-2',[f.anchor],'semantic');
+   await authorization.command({revision:(await authorization.view()).revision,operationId:randomUUID(),action:'off'});
+   await authorization.automatic('conversation-work-2',[f.anchor],'semantic');
   }
   throw new Error('Generated unmet model admission');
  };
  const processor=conversationUnderstandingProcessor({memories:f.memories,usage:ledger,resolveEvidence:f.resolveEvidence,selection:()=>config,query});
- const rows=()=>f.store.db.prepare('SELECT json FROM model_usage').all().map(row=>JSON.parse(String((row as {json:string}).json)) as {status:string;tokens?:{totalTokens:number}});
+ const rows=async ()=>(await f.store.db.all('SELECT json::text AS json FROM model_usage')).map(row=>JSON.parse(String((row as {json:string}).json)) as {status:string;tokens?:{totalTokens:number}});
  const admissionWait=(error:unknown)=>error instanceof ProviderFailure&&error.details.code==='background_model_authorization_required'&&error.details.admissionWaiting===true&&error.details.executionStarted===false;
- return {processor,rows,input:input(f.page()),admissionWait,onTraceWired:()=>sawOnTrace};
+ return {processor,rows,input:input(await f.page()),admissionWait,onTraceWired:()=>sawOnTrace};
 }
 
 test('conversation metering: repeated authorization waits create no usage receipt',async t=>{
- const f=await fixture(t),metered=metering(f,'wait');
+ const f=await fixture(t),metered=await metering(f,'wait');
  for(let attempt=0;attempt<2;attempt++)await assert.rejects(metered.processor.process(metered.input as never),metered.admissionWait);
- assert.equal(metered.rows().length,0);
+ assert.equal((await metered.rows()).length,0);
 });
 
 test('conversation metering: usage before a later admission wait keeps one failed partial receipt',async t=>{
- const f=await fixture(t),metered=metering(f,'usage-wait');
+ const f=await fixture(t),metered=await metering(f,'usage-wait');
  await assert.rejects(metered.processor.process(metered.input as never),metered.admissionWait);
- const usage=metered.rows();assert.equal(usage.length,1);assert.equal(usage[0].status,'failed');assert.equal(usage[0].tokens?.totalTokens,22);
+ const usage=await metered.rows();assert.equal(usage.length,1);assert.equal(usage[0].status,'failed');assert.equal(usage[0].tokens?.totalTokens,22);
 });
 
 test('conversation metering: a model trace without admission is discarded on a real wait',async t=>{
- const f=await fixture(t),metered=metering(f,'trace-wait');
+ const f=await fixture(t),metered=await metering(f,'trace-wait');
  await assert.rejects(metered.processor.process(metered.input as never),metered.admissionWait);
  assert.equal(metered.onTraceWired(),true,'the conversation processor must wire onTrace into the real query surface');
- assert.equal(metered.rows().length,0,'a trace is not an admitted model operation');
+ assert.equal((await metered.rows()).length,0,'a trace is not an admitted model operation');
 });
 
 test('conversation metering: an admitted call without a token sample survives a later admission wait',async t=>{
- const f=await fixture(t),metered=metering(f,'admitted-wait');
+ const f=await fixture(t),metered=await metering(f,'admitted-wait');
  await assert.rejects(metered.processor.process(metered.input as never),metered.admissionWait);
  assert.equal(metered.onTraceWired(),true,'the conversation processor must wire onTrace into the real query surface');
- const usage=metered.rows();assert.equal(usage.length,1);assert.equal(usage[0].status,'failed');assert.equal(usage[0].tokens,undefined);
+ const usage=await metered.rows();assert.equal(usage.length,1);assert.equal(usage[0].status,'failed');assert.equal(usage[0].tokens,undefined);
 });
 
 test('conversation understanding reports structured validation failure details without leaking private prose',async t=>{
@@ -448,7 +449,7 @@ test('conversation understanding reports structured validation failure details w
   assert.ok(issue);
   return {...result(f.anchor,products(f.anchor)),runId};
  },{onValidationFailure:event=>events.push(event)});
- await p.process(input(f.page()));
+ await p.process(input(await f.page()));
  assert.equal(events.length,1);
  assert.deepEqual(events[0],{
   runId,
@@ -474,7 +475,7 @@ test('omitted sourceTime derives deterministically from verified quotes/metadata
   assert.equal(q.structuredAnswer?.allowBare,true);
   assert.equal(await q.validateOutput!(result(f.anchor,omitted)),undefined);
   return result(f.anchor,omitted);
- }).process(input(f.page()));
+ }).process(input(await f.page()));
  const work=(outputs[0].metadata.workRecords as any)[0];
  assert.equal(work.requirements[0].sourceTime,userTime);
  assert.equal(work.results[0].sourceTime,assistantTime);
@@ -491,7 +492,7 @@ test('omitted sourceTime derives deterministically from verified quotes/metadata
  delete viaCodingMsg.events[0].sourceTime;
  viaCodingMsg.events[0].evidence=[{id:f.anchor,quote:bodyOnly}];
  viaCodingMsg.workRecords=[];
- const outputs2=await processor(f,async()=>result(f.anchor,viaCodingMsg)).process(input(f.page()));
+ const outputs2=await processor(f,async()=>result(f.anchor,viaCodingMsg)).process(input(await f.page()));
  assert.equal((outputs2[0].metadata.events as any)[0].sourceTime,userTime);
 });
 
@@ -522,7 +523,7 @@ test('lossless null uncertainty/arrays, workRecord string-claim guidance and can
 
   assert.equal(await q.validateOutput!(result(f.anchor,base)),undefined);
   return result(f.anchor,base);
- }).process(input(f.page()));
+ }).process(input(await f.page()));
 
  const meta=outputs[0].metadata as any;
  assert.equal(meta.workRecords[0].requirements[0].uncertainty,'');
@@ -576,7 +577,7 @@ test('compact segment anchor references expand into verbatim quotes, preserve ar
 
   assert.equal(await q.validateOutput!(result(f.anchor,compactOutput)),undefined);
   return result(f.anchor,compactOutput);
- }).process(input(f.page()));
+ }).process(input(await f.page()));
 
  const meta=outputs[0].metadata as any;
  assert.equal(meta.workRecords[0].requirements[0].sourceTime,userTime);
@@ -616,14 +617,14 @@ test('multi-error claim validation aggregates all claim errors, includes ambiguo
   assert.deepEqual((quoteIssue!.memoryRepair as {targets:string[]}).targets,['evidence[0]']);
 
   return result(f.anchor,products(f.anchor,false));
- }).process(input(f.page()));
+ }).process(input(await f.page()));
 });
 
 test('compact raw anchor JSON expanding beyond 64 KB succeeds while raw output over 64 KB fails with size_exceeded',async t=>{
  const longText='## user · Recorded: 2026-10-01T09:00:00Z\n\n'+Array.from({length:24},(_,i)=>`Decision paragraph ${i+1}: `+'架构设计约束与方案说明，保留上下文并避免冗余拷贝。'.repeat(7)).join('\n\n');
  const f=await fixture(t,longText);
- const page=f.page();
- const scope=f.resolveEvidence(page);
+ const page=await f.page();
+ const scope=await f.resolveEvidence(page);
  const {anchors}=buildEvidenceAnchorsFromRanges(scope.records,scope.ranges);
  assert.ok(anchors.length>=10);
  const manyWorkRecords=Array.from({length:8},(_,w)=>({
@@ -658,7 +659,7 @@ test('compact raw anchor JSON expanding beyond 64 KB succeeds while raw output o
 });
 
 test('host strips harmless extra model keys, derives omitted evidenceIds & coverage candidateIndexes, and omits actionCues cleanly',async t=>{
- const f=await fixture(t),page=f.page();
+ const f=await fixture(t),page=await f.page();
  const member={key:'a'.repeat(64),id:f.anchor,offset:0,length:body.length,fingerprint:'c'.repeat(64),contextTime:userTime,state:'pending' as const,memoryIds:[]};
  const work={workContract:'range-evaluation@1' as const,members:[member],instruction:'Return {memories:[...],coverage:[...]}'};
  const base=products(f.anchor) as Record<string,unknown>;
@@ -694,10 +695,10 @@ test('dense conversation understanding output bounds derived artifact text to 12
 
  const p=processor(f,async()=>result(f.anchor,dense));
  runtime.registry.register(p);
- const id=runtime.enqueue([{name:'understand',processor:p.id,materialInputs:[{ref:f.page().material.ref,offset:0,length:body.length}],config:input(f.page()).config}]).understand;
+ const id=(await runtime.enqueue([{name:'understand',processor:p.id,materialInputs:[{ref:(await f.page()).material.ref,offset:0,length:body.length}],config:input(await f.page()).config}])).understand;
  await runtime.engine.drain([id]);
- assert.equal(runtime.engine.get(id)?.state,'succeeded');
- const artifactRow=f.store.db.prepare("SELECT content_text,metadata_json FROM item_outputs WHERE kind='ctx_artifact' ORDER BY rowid DESC LIMIT 1").get() as {content_text:string;metadata_json:string};
+ assert.equal((await runtime.engine.get(id))?.state,'succeeded');
+ const artifactRow=await f.store.db.get("SELECT content_text,metadata_json::text AS metadata_json FROM item_outputs WHERE kind='ctx_artifact' ORDER BY output_seq DESC LIMIT 1") as {content_text:string;metadata_json:string};
  assert.ok(artifactRow.content_text.length<=ARTIFACT_OUTPUT_TEXT_MAX_CHARS);
  assert.ok(artifactRow.content_text.endsWith('…'));
  const stored=JSON.parse(artifactRow.metadata_json) as {metadata:{workRecords:unknown[];characters:number}};

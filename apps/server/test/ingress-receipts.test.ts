@@ -26,11 +26,11 @@ test('receipts promise recoverable input before Coding publication and remain id
   assert.deepEqual(first.json().receipt,{version:2,id:first.json().id,kind:'source-item',state:'received',duplicate:false,sourceId:source.id,externalId:item.externalId,revision:item.revision});
   // Coding creates the session shell synchronously. The first part is
   // recoverable before the conversation can be published as complete.
-  const sessions=node.materials.list().items;
+  const sessions=(await node.materials.list()).items;
   assert.equal(sessions.length,1);
   assert.equal(sessions[0].kind,'mote.coding-session');
   assert.deepEqual(sessions[0].coverage,{state:'partial',reason:'missing_event_parts'});
-  const stored=node.store.db.prepare('SELECT item_json FROM coding_session_events WHERE source_id=? AND external_id=? AND revision=?').get(source.id,item.externalId,item.revision);
+  const stored=await node.store.db.get('SELECT item_json::text AS item_json FROM coding_session_events WHERE source_id=$1 AND external_id=$2 AND revision=$3', [source.id,item.externalId,item.revision]);
   assert.equal(JSON.parse(String(stored?.item_json)).text,item.text);
   const retry=await send();assert.equal(retry.statusCode,200,retry.body);
   assert.deepEqual(retry.json().receipt,{...first.json().receipt,duplicate:true});
@@ -40,7 +40,7 @@ test('receipts promise recoverable input before Coding publication and remain id
   assert.equal(oldClient.statusCode,200,oldClient.body);
   assert.equal(oldClient.json().receipt.state,'received');
   assert.equal(oldClient.json().receipt.duplicate,false);
-  assert.deepEqual(node.materials.list().items.map(m=>m.coverage),[{state:'complete'}]);
+  assert.deepEqual((await node.materials.list()).items.map(m=>m.coverage),[{state:'complete'}]);
   const upgraded=await node.app.inject({method:'PUT',url:'/api/sources/generated-coding/items',headers:{...collectorHeaders,'x-mote-ingress-version':'2'},payload:second});
   assert.equal(upgraded.statusCode,200,upgraded.body);
   assert.equal(upgraded.json().receipt.state,'received');
