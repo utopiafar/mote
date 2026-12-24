@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testPluginStorage} from './fixtures/plugin-storage.js';
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -45,7 +46,7 @@ const owner = (request: FastifyRequest) => {
 
 async function platform(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'mote-c08-'));
-  const store = new Store(directory), executor = new ExecutionEngine(store), host = new PluginHost({kind: 'central', id: randomUUID()});
+  const store = await openTestStore(directory), executor = new ExecutionEngine(store), host = new PluginHost({kind: 'central', id: randomUUID()});
   const control = createPluginControlPlatform({
     store, executor, host, releases: new GitHubPluginReleases(join(directory, 'packages')),
   controlForScope:testPluginStorage(store).controlForScope}, [testPlugin('fixture.restart', 'restart'), testPlugin('fixture.broken', 'hot', true)]);
@@ -67,7 +68,7 @@ async function platform(t: TestContext) {
   });
   await app.ready();
   t.after(async () => {
-    await app.close(); await handle.close('shutdown'); await host.close(); await executor.close(); store.close();
+    await app.close(); await handle.close('shutdown'); await host.close(); await executor.close(); await store.close();
     rmSync(directory, {recursive: true, force: true});
   });
   return {app, control};
@@ -76,17 +77,17 @@ async function platform(t: TestContext) {
 test('build control HTTP keeps owner auth, CAS and real restart/blocked facts', async t => {
   const {app, control} = await platform(t);
   const ownerHeaders = {authorization: 'Bearer owner-token'}, collector = {authorization: 'Bearer collector-token'};
-  const before = control.assembly.revision();
+  const before = await control.assembly.revision();
   assert.equal((await app.inject({url: '/api/plugin-builds'})).statusCode, 401);
   assert.equal((await app.inject({url: '/api/plugin-builds', headers: collector})).statusCode, 403);
-  assert.equal(control.assembly.revision(), before, 'rejected collector requests never mutate');
+  assert.equal(await control.assembly.revision(), before, 'rejected collector requests never mutate');
   const list = await app.inject({url: '/api/plugin-builds', headers: ownerHeaders});
   assert.equal(list.statusCode, 200);
   assert.deepEqual(list.json(), []);
 
   const selected = await app.inject({
     method: 'PATCH', url: '/api/plugin-builds/restart', headers: ownerHeaders,
-    payload: {operationId: randomUUID(), expectedRevision: control.assembly.revision(), selection: selection('fixture.restart')},
+    payload: {operationId: randomUUID(), expectedRevision: await control.assembly.revision(), selection: selection('fixture.restart')},
   });
   assert.equal(selected.statusCode, 200);
   const view = selected.json();
@@ -96,12 +97,12 @@ test('build control HTTP keeps owner auth, CAS and real restart/blocked facts', 
   assert.equal(view.restartPlan, undefined);
   assert.equal(packageStateLabel('restart-required'), '等待节点重启');
 
-  const revision = control.assembly.revision();
+  const revision = await control.assembly.revision();
   assert.equal((await app.inject({
     method: 'PATCH', url: '/api/plugin-builds/restart', headers: collector,
     payload: {operationId: randomUUID(), expectedRevision: revision, selection: null},
   })).statusCode, 403);
-  assert.equal(control.assembly.revision(), revision);
+  assert.equal(await control.assembly.revision(), revision);
   const stale = await app.inject({
     method: 'PATCH', url: '/api/plugin-builds/restart', headers: ownerHeaders,
     payload: {operationId: randomUUID(), expectedRevision: view.revision + 1, selection: null},
@@ -123,7 +124,7 @@ test('build control HTTP keeps owner auth, CAS and real restart/blocked facts', 
 
   const blocked = await app.inject({
     method: 'PATCH', url: '/api/plugin-builds/broken', headers: ownerHeaders,
-    payload: {operationId: randomUUID(), expectedRevision: control.assembly.revision(), selection: selection('fixture.broken')},
+    payload: {operationId: randomUUID(), expectedRevision: await control.assembly.revision(), selection: selection('fixture.broken')},
   });
   assert.equal(blocked.statusCode, 200);
   assert.equal(blocked.json().observed, 'blocked');
@@ -143,7 +144,7 @@ test('feature inventory keeps the Web contract and content-hash revision', async
   assert.equal(typeof inventory.revision, 'number');
   const expected = parseInt(sha256(JSON.stringify({features: inventory.features, capabilities: inventory.capabilities})).slice(0, 12), 16);
   assert.equal(inventory.revision, expected, 'inventory revision is the content digest, not a command CAS revision');
-  assert.notEqual(inventory.revision, node.pluginCenter.revision());
+  assert.notEqual(inventory.revision, await node.pluginCenter.revision());
   const snapshot = node.foundation.pluginHost.snapshot(), expectedFeatures = [...new Set(snapshot.contributions.map(contribution => contribution.identity.scope.packageId))];
   assert.equal(new Set(inventory.features.map((feature: {id: string}) => feature.id)).size, inventory.features.length, 'each feature appears exactly once');
   assert.equal(new Set(inventory.capabilities.map((capability: {id: string}) => capability.id)).size, inventory.capabilities.length, 'each capability appears exactly once');
