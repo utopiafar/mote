@@ -3,7 +3,7 @@ import {lockEvidence} from './pg-evidence.js';
 import {StoreError} from './store-error.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {existsSync,renameSync,rmSync,readdirSync,statSync,openSync,closeSync,fsyncSync,unlinkSync} from 'node:fs';
-import {open,rm} from 'node:fs/promises';
+import {open,opendir,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {FILE_PART_BYTES,FILE_MAX_BYTES} from '@mote/shared';
 import {contentFileExists,privateDirectory,privateFile,readContentFile,readContentFileAsync,statPrivateFileAsync,writeContentFile,writeContentFileAsync} from './private-storage.js';
@@ -268,6 +268,12 @@ export class AssetStore {
      await rm(join(this.directory,hash),{recursive:true,force:true});
    });
   }
+ }
+ async hasSweepCandidates(){
+  if(await this.store.db.get('SELECT 1 FROM assets LIMIT 1'))return true;
+  if(existsSync(join(this.store.directory,'cache','thumbnails')))return true;
+  const entries=await opendir(this.directory);
+  try{return await entries.read()!==null;}finally{await entries.close();}
  }
  async sweep(now=Date.now(),only?:string){
   const db=this.store.db;

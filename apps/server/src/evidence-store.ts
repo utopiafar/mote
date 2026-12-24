@@ -762,7 +762,9 @@ export class EvidenceStore {
     if(this.db.inTransaction)throw new StoreError('Evidence collection requires a committed transaction');
     await this.assets.sweep();
   }
-  sweep(){return this.assets.sweep();}
+  // A startup sweep still checks for unregistered content and orphaned
+  // thumbnails, even when no asset metadata survived the previous process.
+  async sweep(){return await this.assets.hasSweepCandidates()?this.assets.sweep():0;}
   imageReference(id:string){
     return this.db.get<{deviceId:string;blobHash:string|null;mime:string}>(`SELECT i.device_id "deviceId",i.asset_hash "blobHash",i.mime
       FROM items i WHERE i.id=$1 AND ${this.captureScope({},new PgParams()).where}`,[id]);
