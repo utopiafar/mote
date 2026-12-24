@@ -9,9 +9,9 @@ type Store=FileStore['store'];
 export const mediaExecutionFact=z.object({version:z.literal(1),requestId:z.string().uuid(),incarnation:z.string().uuid().optional(),stage:z.enum(['ocr','transcribe','diarize']).optional(),state:z.enum(['accepted','running','succeeded','failed','unknown']),acceptedAt:z.number().int().positive().optional(),startedAt:z.number().int().positive().optional(),finishedAt:z.number().int().positive().optional(),outcome:z.enum(['completed','processing_failed','worker_restarted','receipt_unavailable']).optional(),failureCode:z.enum(['processing_failed','processing_timeout','unsupported_input']).optional()}).strict();
 export type MediaExecutionFact=z.infer<typeof mediaExecutionFact>;
 export type MediaStage='ocr'|'transcribe'|'diarize';
-export type MediaExecutionCall={requestId:string;scope:string;captureId:string;stepId:string;input:Record<string,unknown>;generation:string;configuration:string;stage:MediaStage;issuedAttempt:number;supported:number;fact?:MediaExecutionFact;state:'issued'|'settled'|'cleanup'};
-type Row={request_id:string;scope:string;capture_id:string;step_id:string;input:string;generation:string;configuration:string;stage:MediaStage;issued_attempt:number;supported:number;fact:string|null;state:MediaExecutionCall['state']};
-const view=(row:Row):MediaExecutionCall=>({requestId:row.request_id,scope:row.scope,captureId:row.capture_id,stepId:row.step_id,input:JSON.parse(row.input),generation:row.generation,configuration:row.configuration,stage:row.stage,issuedAttempt:row.issued_attempt,supported:row.supported,...(row.fact?{fact:mediaExecutionFact.parse(JSON.parse(row.fact))}:{}),state:row.state});
+export type MediaExecutionCall={resourceKey?:string;requestId:string;scope:string;captureId:string;stepId:string;input:Record<string,unknown>;generation:string;configuration:string;stage:MediaStage;issuedAttempt:number;supported:number;fact?:MediaExecutionFact;state:'issued'|'settled'|'cleanup'};
+type Row={resource_key?:string;request_id:string;scope:string;capture_id:string;step_id:string;input:string;generation:string;configuration:string;stage:MediaStage;issued_attempt:number;supported:number;fact:string|null;state:MediaExecutionCall['state']};
+const view=(row:Row):MediaExecutionCall=>({resourceKey:row.resource_key,requestId:row.request_id,scope:row.scope,captureId:row.capture_id,stepId:row.step_id,input:JSON.parse(row.input),generation:row.generation,configuration:row.configuration,stage:row.stage,issuedAttempt:row.issued_attempt,supported:row.supported,...(row.fact?{fact:mediaExecutionFact.parse(JSON.parse(row.fact))}:{}),state:row.state});
 
 /** Identities and fixed execution metadata only. This is not a result cache or
  * an execution authority; the current domain grant still decides all replay. */
@@ -24,11 +24,11 @@ export class MediaExecutionCalls {
   if(!row)throw new StoreError('Media execution scope unavailable',409);
   return sha256(JSON.stringify([row.value,stepId,generation,requestId]));
  }
- async begin(input:{requestId:string;captureId:string;step:ExecutionStep;generation:string;configuration:string;stage:MediaStage}){
+ async begin(input:{resourceKey:string;requestId:string;captureId:string;step:ExecutionStep;generation:string;configuration:string;stage:MediaStage}){
   const {requestId,captureId,step,generation,configuration,stage}=input;
   if(step.state!=='running'||!Number.isSafeInteger(step.attempts)||step.attempts<1)throw new StoreError('Media request needs a current execution attempt',409);
   const scope=await this.scope(step.id,generation,requestId),canonical=JSON.stringify(step.input),db=this.store.db,nowIso=new Date().toISOString();
-  const row:Row={request_id:requestId,scope,capture_id:captureId,step_id:step.id,input:canonical,generation,configuration,stage,issued_attempt:step.attempts,supported:-1,fact:null,state:'issued'};
+  const row:Row={resource_key:input.resourceKey,request_id:requestId,scope,capture_id:captureId,step_id:step.id,input:canonical,generation,configuration,stage,issued_attempt:step.attempts,supported:-1,fact:null,state:'issued'};
   await db.run("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'media_execution_call','issued','',$3,true,$4,$4)",[`mec:${requestId}`,captureId,JSON.stringify(row),nowIso]);
   return view(row);
  }

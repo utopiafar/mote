@@ -246,6 +246,15 @@ export class DeletionService {
         await tx.run("UPDATE material_state SET current=false WHERE kind='material_head' AND item_id=ANY($1)",[materialIds]);
       }else{
         await tx.run("DELETE FROM item_outputs WHERE item_id=ANY($1) AND kind<>'ctx_artifact'",[all]);
+        // A physical worker may still hold an accepted request. Detach
+        // and erase all evidence and execution inputs, keeping only the
+        // scoped cleanup address until that worker confirms erasure.
+        await tx.run(`UPDATE file_control_state SET item_id=id,revision='cleanup',
+          metadata_json=jsonb_build_object('state','cleanup','request_id',metadata_json->'request_id',
+            'scope',metadata_json->'scope','configuration',metadata_json->'configuration',
+            'stage',metadata_json->'stage','supported',metadata_json->'supported','input','{}',
+            'capture_id','','step_id','','generation','','issued_attempt',0)
+          WHERE item_id=ANY($1) AND kind='media_execution_call'`,[all]);
         await tx.run('DELETE FROM file_control_state WHERE item_id=ANY($1)',[all]);
         await tx.run("DELETE FROM file_uploads WHERE metadata_json#>>'{ack,id}'=ANY($1) OR source_id=ANY($2)",[ids,sources]);
         await tx.run('DELETE FROM material_state WHERE item_id=ANY($1)',[materialIds]);

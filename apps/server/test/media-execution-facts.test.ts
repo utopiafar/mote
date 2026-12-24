@@ -87,48 +87,54 @@ def recognize_image(image, predict):
 test('actual Central and copied Python worker recover a lost response and refunded attempt through restart, then succeed on the third call',async t=>{
  const f=await fixture(t),node=await f.start(),id=await f.intake();
  const running=node.perception.tick().catch(()=>{});await until(async()=>await readFile(join(f.root,'count'),'utf8').catch(()=>null)==='1','issued recognizer before shutdown');
- const call=node.processing.mediaCalls.pending()[0];assert.ok(call);assert.equal(node.executor.get(call.stepId)!.attempts,1);
+ const call=(await node.processing.mediaCalls.pending())[0];assert.ok(call);assert.equal((await node.executor.get(call.stepId))!.attempts,1);
  const transport={endpoint:f.config.initialDocument!.media!.ocrEndpoint,apiKey:f.config.initialDocument!.media!.workerToken,requestId:call.requestId,scope:call.scope,signal:new AbortController().signal};
  assert.equal((await readMediaExecutionFact(transport))?.state,'running');assert.equal((await readMediaExecutionFact(transport))?.state,'running');
- assert.equal(node.executor.get(call.stepId)!.attempts,1,'status reads do not create attempts');
+ assert.equal((await node.executor.get(call.stepId))!.attempts,1,'status reads do not create attempts');
  await f.close();await running;await f.release();
- const restarted=await f.start();assert.equal(restarted.executor.get(call.stepId)!.attempts,0,'ordinary host shutdown refunded the interrupted local frame');
- await until(async()=>{await restarted.processing.tick();return Number(restarted.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='ocr'").get(id)!.n)===1;},'authenticated failed settlement and third-attempt OCR',()=>({
+ const restarted=await f.start();assert.equal(restarted.processing.imageProcessorWait(id),'unknown');assert.equal((await restarted.executor.get(call.stepId))!.attempts,0,'ordinary host shutdown refunded the interrupted local frame');
+ await until(async()=>{await restarted.processing.tick();return Number((await restarted.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=$1 AND metadata_json->>'kind'='ocr'", [id]))!.n)===1;},'authenticated failed settlement and third-attempt OCR',async ()=>({
   posts:f.posts.length,probes:f.probes(),
-  steps:restarted.store.db.prepare('SELECT kind,state,attempts,error,available_at FROM jobs WHERE id=?').all(call.stepId),
-  calls:restarted.processing.mediaCalls.pending().map(({state,issuedAttempt,supported,fact})=>({state,issuedAttempt,supported,factState:fact?.state,failureCode:fact?.failureCode})),
+  steps:await restarted.store.db.all('SELECT kind,state,attempts,error,available_at FROM jobs WHERE id=$1', [call.stepId]),
+  calls:(await restarted.processing.mediaCalls.pending()).map(({state,issuedAttempt,supported,fact})=>({state,issuedAttempt,supported,factState:fact?.state,failureCode:fact?.failureCode})),
   waits:restarted.processing.imageProcessorWait(id),
  }));
- assert.equal(f.posts.length,3);assert.equal(new Set(f.posts).size,3);assert.equal(restarted.executor.get(call.stepId)!.attempts,3,'each genuine failed issuance is restored exactly once');
- assert.match(restarted.store.evidence([id])[0].ocrText,/Generated retained OCR proof/);
- await restarted.materialOrganizer.tick(200);assert.ok(restarted.materials.list().items.length>0,'real intake reaches Material');
- assert.equal(restarted.store.db.prepare('SELECT count(*) n FROM model_usage').get()!.n,0,'status GETs and OCR do not fabricate model usage');
+ assert.equal(f.posts.length,3);assert.equal(new Set(f.posts).size,3);assert.equal((await restarted.executor.get(call.stepId))!.attempts,3,'each genuine failed issuance is restored exactly once');
+ assert.match((await restarted.store.evidence([id]))[0].ocrText,/Generated retained OCR proof/);
+ await restarted.materialOrganizer.tick(200);assert.ok((await restarted.materials.list()).items.length>0,'real intake reaches Material');
+ assert.equal((await restarted.store.db.get('SELECT count(*) n FROM model_usage'))!.n,0,'status GETs and OCR do not fabricate model usage');
  await f.close();const again=await f.start();await again.processing.tick();assert.equal(f.posts.length,3,'a committed successful stage is reused after restart');
 });
 
 test('successful worker facts cannot replace a lost body, and authenticated status cannot cross scopes',async t=>{
  const f=await fixture(t,'success',false),node=await f.start(),id=await f.intake();await node.perception.tick();
- const call=node.processing.mediaCalls.pending()[0];assert.ok(call);
+ const call=(await node.processing.mediaCalls.pending())[0];assert.ok(call);
  const url=f.worker()+'/executions/'+call.requestId;
  assert.equal((await fetch(url)).status,401);assert.equal((await fetch(url,{method:'DELETE'})).status,401);
  assert.equal((await(await fetch(url,{headers:{...f.headers,'X-Mote-Request-Scope':'b'.repeat(64)}})).json()).state,'unknown');
- await until(async()=>{await node.processing.tick();return node.processing.mediaCalls.get(call.requestId)?.fact?.state==='succeeded';},'succeeded fact without result body');
- node.store.logicalBytes();const savedCall=node.store.db.prepare('SELECT input,fact FROM media_execution_calls WHERE request_id=?').get(call.requestId)!;
- assert.equal(node.store.tableBytes('media_execution_calls'),Buffer.byteLength(String(savedCall.input))+Buffer.byteLength(String(savedCall.fact))+1024,'issued input and authenticated execution fact count against the vault quota');
- assert.ok(node.store.tableBytes('media_execution_instance')>128);
- const pinned=node.processing.mediaCalls.get(call.requestId)!.fact!;
- assert.equal(node.processing.mediaCalls.observe(call.requestId,{...pinned,incarnation:randomUUID()}),false,'another physical incarnation cannot substitute its outcome');
- assert.equal(node.processing.mediaCalls.observe(call.requestId,{...pinned,stage:'diarize'}),false);
+ await until(async()=>{await node.processing.tick();return (await node.processing.mediaCalls.get(call.requestId))?.fact?.state==='succeeded';},'succeeded fact without result body');
+ // Calls are metered as native JSONB rows in the control table.
+ await node.store.logicalBytes();
+ const callBytes=(await node.store.db.get(`SELECT pg_column_size(c) AS bytes FROM file_control_state c
+   WHERE id=$1 AND kind='media_execution_call' AND metadata_json->>'input' IS NOT NULL AND metadata_json->>'fact' IS NOT NULL`,['mec:'+call.requestId]))!.bytes;
+ assert.ok(callBytes>0);
+ assert.equal(await node.store.tableBytes('file_control_state'),(await node.store.db.get('SELECT sum(pg_column_size(c)) AS bytes FROM file_control_state c'))!.bytes);
+ const instance=(await node.store.db.get("SELECT pg_column_size(r) AS bytes FROM runtime_state r WHERE key='media-execution-nonce'"))!;
+ assert.ok(instance.bytes>0);
+ assert.ok(await node.store.tableBytes('runtime_state')>=instance.bytes);
+ const pinned=(await node.processing.mediaCalls.get(call.requestId))!.fact!;
+ assert.equal(await node.processing.mediaCalls.observe(call.requestId,{...pinned,incarnation:randomUUID()}),false,'another physical incarnation cannot substitute its outcome');
+ assert.equal(await node.processing.mediaCalls.observe(call.requestId,{...pinned,stage:'diarize'}),false);
  const probes=f.probes();assert.equal(await readMediaExecutionFact({endpoint:f.config.initialDocument!.media!.ocrEndpoint,apiKey:'',requestId:call.requestId,scope:call.scope,signal:new AbortController().signal}),undefined);assert.equal(f.probes(),probes,'missing credentials do not send a status request');
- const metadata=JSON.stringify(node.store.db.prepare('SELECT * FROM media_execution_calls').all());assert.ok(!metadata.includes(f.config.initialDocument!.media!.workerToken));assert.ok(!metadata.includes('Generated retained OCR proof'));assert.ok(!metadata.includes(f.root));
- for(let i=0;i<3;i++)await node.processing.tick();assert.equal(f.posts.length,1);assert.equal(node.store.db.prepare('SELECT count(*) n FROM image_products WHERE capture_id=?').get(id)!.n,0);
+ const metadata=JSON.stringify(await node.store.db.all("SELECT * FROM file_control_state WHERE kind='media_execution_call'"));assert.ok(!metadata.includes(f.config.initialDocument!.media!.workerToken));assert.ok(!metadata.includes('Generated retained OCR proof'));assert.ok(!metadata.includes(f.root));
+ for(let i=0;i<3;i++)await node.processing.tick();assert.equal(f.posts.length,1);assert.equal((await node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=$1", [id]))!.n,0);
  await f.close();const restarted=await f.start();for(let i=0;i<3;i++)await restarted.processing.tick();assert.equal(f.posts.length,1,'success without body remains guarded through restart');
 });
 
 for(const mode of ['fail','unsupported'])test(`authenticated ${mode} facts preserve finite failure budgets without replaying terminal work`,async t=>{
  const f=await fixture(t,mode,false),node=await f.start();await f.intake();
- await until(async()=>{await node.processing.tick();return node.executor.list({kind:'images.ocr'}).items.some(step=>step.state==='failed');},'terminal OCR failure');
- const step=node.executor.list({kind:'images.ocr'}).items[0],expected=mode==='fail'?3:1;
+ await until(async()=>{await node.processing.tick();return (await node.executor.list({kind:'images.ocr'})).items.some(step=>step.state==='failed');},'terminal OCR failure');
+ const step=(await node.executor.list({kind:'images.ocr'})).items[0],expected=mode==='fail'?3:1;
  assert.equal(f.posts.length,expected);assert.equal(step.attempts,expected);assert.equal(step.state,'failed');
  for(let i=0;i<5;i++)await node.processing.tick();await f.close();const restarted=await f.start();for(let i=0;i<3;i++)await restarted.processing.tick();
  assert.equal(f.posts.length,expected,'restart and repeated status reads never reset an exhausted or permanent budget');
@@ -137,13 +143,19 @@ for(const mode of ['fail','unsupported'])test(`authenticated ${mode} facts prese
 for(const action of ['cancel','delete'])test(`a ${action} during real recognition permits only terminal receipt cleanup, with no late artifact`,async t=>{
  const f=await fixture(t,'success',true),node=await f.start(),id=await f.intake();const running=node.perception.tick().catch(()=>{});
  await until(async()=>await readFile(join(f.root,'count'),'utf8').catch(()=>null)==='1','held physical recognition');
- const call=node.processing.mediaCalls.pending()[0];assert.ok(call);
+ const call=(await node.processing.mediaCalls.pending())[0];assert.ok(call);
  const response=await f.request(action==='delete'?'/api/captures/'+id:'/api/images/'+id+'/cancel',action==='delete'?'DELETE':'POST');assert.equal(response.status,200,await response.text());
+ if(action==='delete'){
+  const cleanup=await node.store.db.get("SELECT * FROM file_control_state WHERE kind='media_execution_call' AND id=$1",['mec:'+call.requestId]);
+  assert.equal(cleanup?.revision,'cleanup');
+  assert.ok(!JSON.stringify(cleanup).includes(id));
+  assert.ok(!JSON.stringify(cleanup).includes(call.stepId));
+ }
  await f.release();await running;
- await until(async()=>{await node.processing.tick();return !node.processing.mediaCalls.get(call.requestId);},'terminal-only exact receipt cleanup');
- node.store.logicalBytes();assert.equal(node.store.tableBytes('media_execution_calls'),0,'terminal receipt cleanup releases its accounted bytes');
+ await until(async()=>{await node.processing.tick();return !await node.processing.mediaCalls.get(call.requestId);},'terminal-only exact receipt cleanup');
+ await node.store.logicalBytes();assert.equal((await node.store.db.get("SELECT coalesce(sum(pg_column_size(c)),0) AS bytes FROM file_control_state c WHERE kind='media_execution_call'"))!.bytes,0,'terminal receipt cleanup releases its accounted bytes');
  assert.equal(node.processing.imageProcessorWait(id),null);
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM image_products WHERE capture_id=?').get(id)!.n,0);assert.equal(f.posts.length,1);
+ assert.equal((await node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=$1", [id]))!.n,0);assert.equal(f.posts.length,1);
  const status=await(await fetch(f.worker()+'/executions/'+call.requestId,{headers:{...f.headers,'X-Mote-Request-Scope':call.scope}})).json();assert.equal(status.state,'unknown');
  const replay=await fetch(f.worker()+'/ocr',{method:'POST',headers:{...f.headers,'X-Mote-Request-Id':call.requestId,'X-Mote-Request-Scope':call.scope},body:'generated replay'});assert.equal(replay.status,409,'cleanup retains the consumed request identity');
  assert.equal(await readFile(join(f.root,'count'),'utf8'),'1');
@@ -153,8 +165,8 @@ for(const action of ['cancel','delete'])test(`a ${action} during real recognitio
 test('a worker process restart retains an unknown physical outcome and does not resend its accepted request',async t=>{
  const f=await fixture(t,'success',true),node=await f.start();await f.intake();const running=node.perception.tick().catch(()=>{});
  await until(async()=>await readFile(join(f.root,'count'),'utf8').catch(()=>null)==='1','worker active before process loss');
- const call=node.processing.mediaCalls.pending()[0];assert.ok(call);await f.stopWorker();await running;await f.startWorker();
- await until(async()=>{await node.processing.tick();return node.processing.mediaCalls.get(call.requestId)?.fact?.state==='unknown';},'new worker incarnation reports unknown');
- for(let i=0;i<3;i++)await node.processing.tick();assert.equal(f.posts.length,1);assert.equal(node.processing.mediaCalls.get(call.requestId)!.fact!.outcome,'worker_restarted');
+ const call=(await node.processing.mediaCalls.pending())[0];assert.ok(call);await f.stopWorker();await running;await f.startWorker();
+ await until(async()=>{await node.processing.tick();return (await node.processing.mediaCalls.get(call.requestId))?.fact?.state==='unknown';},'new worker incarnation reports unknown');
+ for(let i=0;i<3;i++)await node.processing.tick();assert.equal(f.posts.length,1);assert.equal((await node.processing.mediaCalls.get(call.requestId))!.fact!.outcome,'worker_restarted');
  assert.equal((await fetch(f.worker()+'/executions/'+call.requestId,{method:'DELETE',headers:{...f.headers,'X-Mote-Request-Scope':call.scope}})).status,409,'unknown facts cannot be erased to permit replay');
 });

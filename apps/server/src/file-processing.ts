@@ -194,7 +194,18 @@ export class FileProcessing {
   installImageRecipes(){return this.runtime.installImageRecipes();}
   uninstallImageRecipes(){this.runtime.uninstallImageRecipes();}
   /** Validate installed-processor contracts before the application serves requests. */
-  async initializeConfiguration(){await this.runtime.ready;await this.publishImagePolicy();parseFilePolicy(this.saved.policy,this.saved.policy,this.runtime.registry,{preserveCredentials:false,applyParameterDefaults:false});}
+  async initializeConfiguration(){
+    await this.runtime.ready;
+    await this.publishImagePolicy();
+    parseFilePolicy(this.saved.policy,this.saved.policy,this.runtime.registry,{preserveCredentials:false,applyParameterDefaults:false});
+    // The worker can outlive the host. Restore the wait before admitting a
+    // new attempt, even if shutdown refunded the interrupted local frame.
+    for(const call of await this.mediaCalls.pending()){
+      if(call.state!=='issued'||this.hasProcessorWaitByToken(call.requestId))continue;
+      const key=call.resourceKey??(call.stage==='ocr'?'image-product:'+String(call.input.fingerprint):call.requestId);
+      this.processorWaitMap.set(call.requestId,{resource_key:key,capture_id:call.captureId,token:call.requestId,state:'unknown'});
+    }
+  }
   private log(event:string,id?:string,fields:EventFields={},level:'debug'|'info'|'warn'|'error'='info') {
     this.options.diagnostics?.record(event,{jobId:id,...fields},level);
   }
@@ -432,10 +443,10 @@ export class FileProcessing {
     const expected=new URL(stage==='ocr'?this.media.ocrEndpoint:this.media.asrEndpoint);if(stage==='diarize')expected.pathname=expected.pathname.replace(/\/transcribe\/?$/,'/diarize');
     return new URL(endpoint).toString()===expected.toString()?{endpoint:expected.toString(),apiKey}:undefined;
   }
-  private async requestForMedia(token:string,input:{step:ExecutionStep;generation:string;endpoint:string;apiKey:string;stage:MediaStage;assert:()=>void|Promise<void>}):Promise<MediaRequestIdentity|undefined>{
+  private async requestForMedia(token:string,resourceKey:string,input:{step:ExecutionStep;generation:string;endpoint:string;apiKey:string;stage:MediaStage;assert:()=>void|Promise<void>}):Promise<MediaRequestIdentity|undefined>{
     const address=this.mediaAddress(input.stage,input.endpoint,input.apiKey);if(!address)return;
     return {requestId:token,requestScope:await this.mediaCalls.scope(input.step.id,input.generation,token),onRequest:async ()=>{
-      this.assertOpen();await input.assert();await this.mediaCalls.begin({requestId:token,captureId:String(input.step.input.captureId),step:input.step,generation:input.generation,configuration:sha256(JSON.stringify(address)),stage:input.stage});
+      this.assertOpen();await input.assert();await this.mediaCalls.begin({requestId:token,resourceKey,captureId:String(input.step.input.captureId),step:input.step,generation:input.generation,configuration:sha256(JSON.stringify(address)),stage:input.stage});
     },onExecutionFacts:async supported=>{if(!this.stopping&&!this.closing)await this.mediaCalls.support(token,supported);}};
   }
   /** Called only inside the engine's successful artifact transaction. */
@@ -515,6 +526,7 @@ export class FileProcessing {
   private async reconcileMediaCall(call:MediaExecutionCall,address:{endpoint:string;apiKey:string}){
     const transport={...address,scope:call.scope,requestId:call.requestId,signal:this.abort.signal};
     if(call.state==='cleanup'){
+      this.deleteProcessorWaitByToken(call.requestId);
       if(call.supported===0){await this.mediaCalls.erased(call.requestId);return;}
       if(await eraseMediaExecutionFact(transport)){this.abort.signal.throwIfAborted();await this.mediaCalls.erased(call.requestId);}return;
     }
@@ -549,7 +561,7 @@ export class FileProcessing {
     const token=randomUUID();this.processorWaitMap.set(key,{resource_key:key,capture_id:id,token,state:'running'});this.activeProcessorCalls.add(token);
     const clear=()=>{const cur=this.processorWaitMap.get(key);if(!this.stopping&&cur?.token===token)this.processorWaitMap.delete(key);};
     const unknown=()=>{const cur=this.processorWaitMap.get(key);if(!this.stopping&&cur?.token===token)cur.state='unknown';};signal.addEventListener('abort',unknown,{once:true});
-    const request=media?await this.requestForMedia(token,{...media,stage:'ocr'}):undefined;
+    const request=media?await this.requestForMedia(token,key,{...media,stage:'ocr'}):undefined;
     try{const result=await execute(request);this.assertOpen();if(!await this.mediaCalls.get(token))clear();return result;}
     catch(error){this.assertOpen();const tracked=await this.mediaCalls.get(token),notIssued=request&&!tracked,known=error instanceof z.ZodError||error instanceof StoreError&&[400,409,413,415,422].includes(error.statusCode)||error instanceof ProviderFailure&&(error.details.executionStarted===false||!['provider_timeout','provider_unavailable'].includes(error.details.code));if(notIssued||!tracked&&known&&!signal.aborted)clear();else if(error instanceof ProviderFailure&&error.details.executionStarted===false){this.deleteProcessorWaitByToken(token);await this.mediaCalls.cleanup(token);await this.mediaCalls.erased(token);}else unknown();if(tracked&&!(error instanceof ProviderFailure&&error.details.executionStarted===false)&&!signal.aborted)throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}
     finally{signal.removeEventListener('abort',unknown);this.activeProcessorCalls.delete(token);}
@@ -595,7 +607,7 @@ export class FileProcessing {
     const unknown=()=>{const cur=this.processorWaitMap.get(key);if(!this.stopping&&cur?.token===token)cur.state='unknown';};
     signal.addEventListener('abort',unknown,{once:true});
     if(signal.aborted)unknown();
-    const request=media?await this.requestForMedia(token,media):undefined;
+    const request=media?await this.requestForMedia(token,key,media):undefined;
     try{const result=await execute(signal,request);this.assertOpen();if(!await this.mediaCalls.get(token))clear();return result;}
     catch(error){
       this.assertOpen();
