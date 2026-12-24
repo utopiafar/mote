@@ -21,14 +21,15 @@ export function memorySource(sources:SourceStore){
 export async function publishMemorySource(sources:SourceStore,sourceId:string,item:{externalId:string;observedAt:string;text:string;[key:string]:unknown}){
  const original=await sources.upsert(sourceId,item);
  const materials=new MaterialStore(sources.store),{externalId,observedAt,text}=item;
+ const id=materialId(sourceId,externalId);
  const material=await materials.publish({
-  id:materialId(sourceId,externalId),kind:'mote.note',schemaVersion:1,title:'Generated note',
+  id,kind:'mote.note',schemaVersion:1,title:'Generated note',
   origin:{sourceId,externalId,firstAt:observedAt,lastAt:observedAt},
   members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
   blocks:[{id:'body',kind:'text',format:'plain',text,memberIds:[original.id]}],
   artifacts:[{key:'source-body',state:'ready',blockIds:['body']}],
   coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
- });
+ },{expectedRevision:await materials.revisionForWrite(id)});
  const selection=await materials.input(material.ref,['source-body']);
  if(!selection?.ready||selection.evidenceIds.length!==1)throw new Error('Expected one published Memory input');
  return {id:selection.evidenceIds[0],originalId:original.id};

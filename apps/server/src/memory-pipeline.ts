@@ -1267,9 +1267,22 @@ export class MemoryPipeline {
     if(['failed','blocked','cancelled'].includes(state)){await this.engine.retry(stepId,false,{project:projectRetry});return true;}
     return false;
   }
-  async run(id:string):Promise<MemoryJobDetail> {
+  run(id:string):Promise<MemoryJobDetail> {
     try{this.assertAdmission();}catch(error){return Promise.reject(error);}
     const existing=this.active.get(id);if(existing)return existing;
+    // Return the same completion that acceptRetry hands to a caller joining
+    // an active run. Register it only after the activation commits.
+    let resolve!:(job:MemoryJobDetail|PromiseLike<MemoryJobDetail>)=>void,reject!:(error:unknown)=>void;
+    const task=new Promise<MemoryJobDetail>((yes,no)=>{resolve=yes;reject=no;});
+    void this.activate(id,{task,resolve,reject}).catch(reject);
+    return task;
+  }
+  private async activate(id:string,completion:{
+    task:Promise<MemoryJobDetail>;
+    resolve:(job:MemoryJobDetail|PromiseLike<MemoryJobDetail>)=>void;
+    reject:(error:unknown)=>void;
+  }){
+    const {task,resolve,reject}=completion;
     const db=this.store.db;let blockedEarly=false;
     const job=await db.transaction(async()=>{
       const job=await this.storedJob(id);let changed=false;
@@ -1301,13 +1314,11 @@ export class MemoryPipeline {
       if(changed)await this.saveJob(job);
     return job;
     });
-    const competing=this.active.get(id);if(competing)return competing;
-    if(blockedEarly)return Promise.resolve(this.get(id));
-    let resolve!:(job:MemoryJobDetail)=>void,reject!:(error:unknown)=>void;
-    const task=new Promise<MemoryJobDetail>((yes,no)=>{resolve=yes;reject=no;});
+    const competing=this.active.get(id);
+    if(competing||blockedEarly)return resolve(competing??this.get(id));
     this.completions.set(id,{resolve,reject});this.active.set(id,task);this.dirtyJobs.add(id);
     try{await this.prepareJob(id,job);}catch(error){this.completions.delete(id);this.active.delete(id);this.dirtyJobs.delete(id);reject(error);}
-    this.wake();return task;
+    this.wake();
   }
   /** A yielded coordinator can observe its terminal preparation on the next
    * available turn. Only the normal re-entry can decide the parent's outcome. */
