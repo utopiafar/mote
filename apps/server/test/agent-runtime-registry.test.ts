@@ -38,7 +38,7 @@ function registry(
 ){
   const dependencies:AgentRuntimeRegistryDependencies={
     codex:undefined,createModelAgent,
-    authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
+    authorization:{async assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
     runModelFor:()=>async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:input=>input,
     modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
     archiveImagesEnabled:()=>false,agentStarted(){},recordTiming(){},...overrides,
@@ -82,7 +82,7 @@ test('scoped background Memory reads and interactive queries keep evidence check
     close:async()=>{},
   }),{
     assertEvidenceAsync:async()=>{events.push('validate scope');},
-    assertEvidence:()=>{events.push('recheck scope');},
+    assertEvidence:async()=>{events.push('recheck scope');},
   });
   t.after(()=>runtime.close());
   const agent=await runtime.factory(environment,reader,undefined,{kind:'profile',id:'generated-profile'});
@@ -196,7 +196,7 @@ test('cli-plugin agent reserves an interactive CLI lane and records cliGateWaitM
   const timings:{question:string;lane:'interactive'|'background';cliGateWaitMs?:number;status:string}[]=[];
   const runtime=new AgentRuntimeRegistry({
     codex:undefined,cliRuntimeHost:cliHost,
-    authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
+    authorization:{async assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
     runModelFor:()=>async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:value=>value,
     modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
     archiveImagesEnabled:()=>false,agentStarted(){},

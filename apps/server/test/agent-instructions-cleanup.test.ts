@@ -71,7 +71,7 @@ test('memory extraction uses coding_scope with candidateIndex for unresolved pro
     coding:{provider:'codex',sessionId:'sess-1',projectKey:'a'.repeat(64),projectIdentity:'session_only'},
    }},
   };
-  const memories=new MemoryStore(store,ids=>ids.includes(id)?[record]:[],candidate=>candidate===id);
+  const memories=new MemoryStore(store,async ids=>ids.includes(id)?[record]:[],async candidate=>candidate===id);
   const makeResult=(scope:'project'|'session',offset?:number):QueryResult=>({
    runId:'gen-run',trace:[],citations:[{id,capturedAt:record.capturedAt,appName:'Code',excerpt:tailQuote}],
    answer:JSON.stringify({memories:[{

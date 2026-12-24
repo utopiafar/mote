@@ -22,7 +22,7 @@ const settings:ModelSettings={
   headers:{},extraBody:{},reasoningEffort:'off',maxTokens:1024,modelRequestTimeoutMs:10000,agentTimeoutMs:15000,allowUnauthenticatedLocal:false,
 };
 
-async function fixture(t:any,options:{capability?:ImportCapabilityFactory;hostAuthorization?:Pick<BackgroundModelAuthorization,'capture'>;assertCurrent?:()=>void;settings?:ModelSettings;codex?:AgentOptions['codex']}={}){
+async function fixture(t:any,options:{capability?:ImportCapabilityFactory;hostAuthorization?:Pick<BackgroundModelAuthorization,'capture'>;assertCurrent?:()=>Promise<void>;settings?:ModelSettings;codex?:AgentOptions['codex']}={}){
   const directory=mkdtempSync(join(tmpdir(),'mote-agent-import-host-')),store=await openTestStore(directory),files=new ArchivedFileStore(store),sources=new SourceStore(store);
   const selected=options.settings??settings;
   const connection=modelConnection('profile:generated-profile:'+selected.model,selected),authorization=new BackgroundModelAuthorization(store,()=>[connection]);
@@ -34,7 +34,7 @@ async function fixture(t:any,options:{capability?:ImportCapabilityFactory;hostAu
     modelSettings:{select:()=>({id:'generated-profile',name:'Generated profile',settings:selected})},
     modelAuthorization:options.hostAuthorization??authorization,
     authorizeModelRequest:assertCurrent,
-    runModelFor:()=>async(task,signal)=>{signal?.throwIfAborted();assertCurrent();return task();},
+    runModelFor:()=>async(task,signal)=>{signal?.throwIfAborted();await assertCurrent();return task();},
     codex:options.codex,
     admittedUsage:()=>usage,
     modelOperation:{run:(_id,task)=>task()},
@@ -313,7 +313,7 @@ test('a cancelled import cannot publish a late manifest from the HTTP fixture',{
 
 test('revoked model authority stops further sends and rejects the returned manifest',{timeout:30000},async t=>{
   let sends=0,blocked=false,closed=0,revoked=false;
-  const assertCurrent=()=>{if(revoked)throw new Error('Background model processing needs owner authorization');};
+  const assertCurrent=async()=>{if(revoked)throw new Error('Background model processing needs owner authorization');};
   const {store,files,imports,authorization,connection}=await fixture(t,{
     hostAuthorization:{capture:()=>assertCurrent},
     assertCurrent,

@@ -40,7 +40,7 @@ async function fixture(t:import('node:test').TestContext,scenario:Scenario={}){
   const identity=(id:string):ScopeIdentity=>({packageId:'generated',installationId:'generated-install',instanceId:id,activationId:randomUUID(),host:hostIdentity});
   const scope=Object.assign(resources,{identity:identity('consumer')}),runId=randomUUID(),operationId=randomUUID();
   const rawMeter=createAdmittedUsage(ledger)('generated-provider','generated-model','query',{operationId,agentId:'query',moduleId:'query',skillId:null});
-  const counts={updates:0,completed:0,failed:0},meter:AdmittedUsageMeter={modelStarted:()=>rawMeter.modelStarted(),update:usage=>{counts.updates++;rawMeter.update(usage);},complete:async ()=>{counts.completed++;return await rawMeter.complete();},fail:async ()=>{counts.failed++;return await rawMeter.fail();}};
+  const counts={updates:0,completed:0,failed:0},meter:AdmittedUsageMeter={modelStarted:()=>rawMeter.modelStarted(),update:usage=>{counts.updates++;rawMeter.update(usage);},complete:()=>{counts.completed++;return rawMeter.complete();},fail:()=>{counts.failed++;return rawMeter.fail();}};
   const events:HostEvent[]=[],observe=createHostRunUsageObserver({runId,meter,diagnostics:{record:(...args)=>{const result=diagnostics.record(...args);if(scenario.observerThrows)throw Error('Generated diagnostic observer error');return result;}}});
   let session:HostRunSession|undefined,port:HostRunPort|undefined,modelCalls=0;
   t.after(async()=>{await session?.close();await resources.close();await host.close();await diagnostics.close();await store.close();rmSync(directory,{recursive:true,force:true});assert.equal(existsSync(directory),false);});

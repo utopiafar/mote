@@ -28,7 +28,7 @@ const identity={kind:'profile' as const,id:'generated-profile'};
 const reader:ContextReader={search:async()=>[],timeline:async()=>({items:[],nextCursor:null,totalCount:0}),evidence:async()=>[],activity:async()=>({captures:0}),devices:async()=>[]};
 function unitHost(factory:NonNullable<AgentRuntimeRegistryDependencies['createModelAgent']>,gate?:ConcurrencyGate){
   const host=new AgentRuntimeRegistry({codex:undefined,createModelAgent:factory,
-    authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
+    authorization:{async assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
     runModelFor:()=>gate?(task,signal)=>gate.run(task,signal):async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:input=>input,
     modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
     archiveImagesEnabled:()=>false,agentStarted(){},recordTiming(){},

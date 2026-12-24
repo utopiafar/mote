@@ -15,7 +15,7 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ModelAgentFactory} from '../src/model-agent.js';
 import {readAgentCredential} from './login-fixture.js';
-async function fixture(t:import('node:test').TestContext,factory:ModelAgentFactory,embedding:Partial<import('../src/model-settings.js').ModelDomain['embedding']>={},limits?:ConstructorParameters<typeof Store>[1]){
+async function fixture(t:import('node:test').TestContext,factory:ModelAgentFactory,embedding:Partial<import('../src/model-settings.js').ModelDomain['embedding']>={},limits?:Parameters<typeof Store.open>[1]){
  const directory=await mkdtemp(join(tmpdir(),'mote-authorization-http-'));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-owner-only',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'https://fixture.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  Object.assign((config.initialDocument!.models as {embedding:object}).embedding,embedding);
@@ -260,7 +260,7 @@ test('historical image confirmation persists only frozen owner intents and execu
 test('assembled image understanding publishes when the switch is on without conversation access',async t=>{
  let calls=0,pixels=0;
  const f=await fixture(t,async(_settings,reader,host)=>({configured:true,close:async()=>{},query:async input=>{
-  calls++;host?.authorizeModelRequest?.();input.assertContextAuthority?.();
+  calls++;await host?.authorizeModelRequest?.();await input.assertContextAuthority?.();
   const image=await reader.readImage!({id:input.directImages![0].id});assert.ok(image.data);pixels++;
   return {answer:JSON.stringify({text:'Generated blue rectangle, attribution unknown.',regions:[]}),citations:[],trace:[],runId:randomUUID()};
  }}));

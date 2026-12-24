@@ -32,15 +32,15 @@ test('roots serves context reads from one evidence factory, MCP consumes it, and
   assert.equal(segments.statusCode,200,segments.body);
   // MCP must consume the injected reader: a sentinel proves no fallback reader
   // is constructed inside the connector composition.
-  const sentinel=new Proxy({},{get:()=>()=>({sentinel:true})}) as unknown as EvidenceReader;
+  const sentinel=new Proxy({},{get:()=>async()=>({sentinel:true})}) as unknown as EvidenceReader;
   const connectorContext={store:node.store,sources:node.sources,evidenceReader:sentinel,config:{dataDir,token:config.privateCredential!.token,allowedOrigins:[]}} as ConnectorContext;
-  assert.deepEqual((mcpContext(connectorContext).read.reader.queryPage as (input?:unknown)=>{sentinel:boolean})(),{sentinel:true});
+  assert.deepEqual(await mcpContext(connectorContext).read.reader.queryPage({}),{sentinel:true});
   const view=node.evidenceReader.agent({diagnostics:node.diagnostics});
   const memoryRead=node.evidenceReader;
   await node.app.close();
   assert.equal(node.evidenceReader.disposed,true,'close must dispose the evidence reader');
   await assert.rejects(async ()=>await memoryRead.memory('memory:'+randomUUID()),(error:any)=>error?.statusCode===503,'a saved memory reader port must reject after disposal');
-  await assert.rejects(()=>view.evidence([] as never,undefined),(error:any)=>error?.statusCode===503,'a saved agent view must reject after disposal');
+  await assert.rejects(()=>view.evidence({ids:[]}),(error:any)=>error?.statusCode===503,'a saved agent view must reject after disposal');
 });
 
 test('an accepted read finishes before close disposes the evidence factory',async t=>{
