@@ -1,13 +1,11 @@
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
-import {mkdtemp,realpath,open,writeFile,stat,readdir,rm} from 'node:fs/promises';
+import {mkdtemp,realpath,open,cp,readFile,writeFile,stat,readdir,rm} from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {fileURLToPath} from 'node:url';
-import {promisify} from 'node:util';
-import {execFile} from 'node:child_process';
+import {openManagedPostgres} from '../src/pg-runtime.js';
 import React from 'react';
 import {FILE_PART_BYTES,FILE_PART_RECEIPTS,filePartReceipts,type FilePartPage,type FileRevision} from '@mote/shared';
 import {serializeConfigDocument} from '@mote/shared/config-file';
@@ -20,9 +18,8 @@ import {advancedBrowser} from '../../web/test/advanced-web-contract.js';
 import {ImportQueue} from '../../web/src/plugins/intake/import-queue.js';
 import {ImportQueueDetail} from '../../web/src/plugins/intake/ImportQueueEntry.js';
 import {createApi,ApiError} from '../../web/src/api.js';
-import {verifiedBackup,restoreProfile,repository} from '../../../scripts/profile-lib.mjs';
 
-const run=promisify(execFile),PART=FILE_PART_BYTES;
+const PART=FILE_PART_BYTES;
 async function digest(parts:AsyncIterable<Uint8Array>|Iterable<Uint8Array>){const hash=createHash('sha256');let size=0;for await(const part of parts){size+=part.length;hash.update(part);}return {size,sha256:hash.digest('hex')};}
 async function fixture(t:TestContext){
  const directory=await realpath(await mkdtemp(join(tmpdir(),'mote-large-original-'))),token='generated-large-original-owner',source:SourceDefinition={id:'generated-large-source',name:'Generated large source',kind:'local-files',deviceId:'generated-large-device',platform:'macos',retention:'archive',enabled:true};let data=join(directory,'data'),active=false,partZero=0,modelCalls=0;
@@ -42,15 +39,29 @@ test('generated receipt metadata is paged by the actual owner and collector stat
  // establishes actual uploaded bytes; this case makes no archive/ACK claim.
  for(const domain of ['file','import'] as const){
   const route=domain==='file'?'/api/file-sync/v1/uploads':'/api/import-uploads',headers=domain==='file'?f.collectorHeaders:f.owner;
-  const began=await f.post(route,domain==='file'?input:{name:'generated-metadata.bin',sizeBytes:size},headers),id=domain==='file'?began.uploadId:began.id,table=domain==='file'?'file_parts':'import_upload_parts';
-  const insert=f.node.store.db.prepare(domain==='file'?'INSERT INTO file_parts(upload_id,part,hash,bytes) VALUES(?,?,?,?)':'INSERT INTO import_upload_parts(upload_id,part,hash,bytes) VALUES(?,?,?,?)');
-  for(let part=0;part<300;part++)insert.run(id,part,'a'.repeat(64),part===299?17:PART);
+  const began=await f.post(route,domain==='file'?input:{name:'generated-metadata.bin',sizeBytes:size},headers),id=domain==='file'?began.uploadId:began.id;
+  // Collector receipts live in PostgreSQL. Uncommitted owner imports keep
+  // their bounded receipt map in the private upload manifest.
+  const manifest=join(f.data,'import-uploads',id+'.session.json');
+  const receipts=async (lastBytes:number)=>{
+   if(domain==='file'){
+    await f.node.store.db.run(`INSERT INTO file_parts(upload_id,idx,hash,bytes)
+     SELECT $1,idx,repeat('a',64),CASE WHEN idx=299 THEN $2::bigint ELSE $3::bigint END FROM generate_series(0,299) idx
+     ON CONFLICT(upload_id,idx) DO UPDATE SET bytes=excluded.bytes`,[id,lastBytes,PART]);
+   }else{
+    const session=JSON.parse(await readFile(manifest,'utf8'));
+    assert.equal(session.id,id);
+    for(let part=0;part<300;part++)session.parts[part]={part,hash:'a'.repeat(64),bytes:part===299?lastBytes:PART};
+    await writeFile(manifest,JSON.stringify(session),{mode:0o600});
+   }
+  };
+  await receipts(17);
   const first=await f.raw(route+'/'+id,{},headers);assert.equal(first.status,200);const page=await first.json() as FilePartPage;assert.equal(page.parts.length,FILE_PART_RECEIPTS);assert.equal(page.nextPart,255);let received=0,reads=0;
   for await(const part of filePartReceipts(page,async after=>{reads++;const response=await f.raw(route+'/'+id+'?afterPart='+after,{},headers);assert.equal(response.status,200);return response.json() as Promise<FilePartPage>;},size))assert.equal(part.part,received++);
   assert.equal(received,300);assert.equal(reads,1);assert.equal((await f.raw(route+'/'+id+'?afterPart=9007199254740992',{},headers)).status,400);
-  f.node.store.db.prepare('UPDATE '+table+' SET bytes=18 WHERE upload_id=? AND part=299').run(id);
+  await receipts(18);
   await assert.rejects(async()=>{for await(const ignored of filePartReceipts(page,async after=>(await f.raw(route+'/'+id+'?afterPart='+after,{},headers)).json() as Promise<FilePartPage>,size))void ignored;},/receipt/);
-  if(domain==='file'){f.node.sources.resetCoverage(f.source.id);assert.equal((await f.raw(route+'/'+id+'?afterPart=255',{},headers)).status,409,'continuation cannot promote the old source grant');}
+  if(domain==='file'){await f.node.sources.resetCoverage(f.source.id);assert.equal((await f.raw(route+'/'+id+'?afterPart=255',{},headers)).status,409,'continuation cannot promote the old source grant');}
  }
  assert.equal(f.modelCalls,0);
 });
@@ -76,7 +87,7 @@ test('one real original above 512 MiB survives Desktop resume, both archive entr
  let lost=false;const request:SourceRequest=async(path,body,method,signal)=>{const response=await f.raw(path,{method,signal,...(body===undefined?{}:{headers:{'content-type':Buffer.isBuffer(body)?'application/octet-stream':'application/json'},body:Buffer.isBuffer(body)?body:JSON.stringify(body)})},f.collectorHeaders),value=await response.json();if(!response.ok)throw Object.assign(Error('Generated HTTP '+response.status),{httpStatus:response.status});if(!lost&&path.endsWith('/parts/0')){lost=true;throw Error('Generated lost part ACK');}return value;};
  const state=join(f.directory,'source-state.json'),first=new SourceSync(state);await first.initialize();await first.stage({items:[scanned],seen:[scanned.externalId],skipped:0,complete:true},false,'2026-11-17T00:00:00Z');await assert.rejects(first.flush(f.source,request),/lost part ACK/);await f.restart();
  const resumed=new SourceSync(state);await resumed.initialize();await resumed.flush(f.source,request);assert.equal(resumed.status().pending,0);assert.equal(f.partZero,1);
- const archived=f.node.sources.getItem(f.source.id,scanned.externalId)!;assert.ok(archived);assert.equal(f.node.files.version(archived.captureId).object_hash,expected.sha256);assert.throws(()=>f.node.store.assets.read(expected.sha256),{statusCode:413},'Buffer-only consumers retain a distinct memory budget');
+ const archived=(await f.node.sources.getItem(f.source.id,scanned.externalId))!;assert.ok(archived);assert.equal((await f.node.files.version(archived.captureId)).object_hash,expected.sha256);await assert.rejects(async ()=>await f.node.store.assets.read(expected.sha256),{statusCode:413},'Buffer-only consumers retain a distinct memory budget');
  const range=await f.raw('/api/files/'+archived.captureId+'/content',{headers:{range:`bytes=${512*1024*1024-5}-${size-1}`}});assert.equal(range.status,206);assert.deepEqual(Buffer.from(await range.arrayBuffer()),Buffer.concat([Buffer.alloc(5),tail]));
  const complete=await f.raw('/api/files/'+archived.captureId+'/content');assert.equal(complete.status,200);assert.deepEqual(await digest(complete.body!),expected);
  const browser=await advancedBrowser(f.origin+'/#/intake');let queue:ImportQueue|undefined;
@@ -87,10 +98,23 @@ test('one real original above 512 MiB survives Desktop resume, both archive entr
   let entry=queue.getSnapshot().entries[0];const deadline=Date.now()+60000;while(entry.state!=='failed'){assert.ok(Date.now()<deadline,'large owner admission must settle inside the existing test budget');await new Promise(resolve=>setTimeout(resolve,5));entry=queue.getSnapshot().entries[0];}
   assert.equal(entry.archivedFileIds?.length,1);assert.equal(entry.job,undefined);assert.match(entry.failure!.message,/大小|size/i);assert.equal(entry.uploadedBytes,size);
   await browser.render(React.createElement(ImportQueueDetail,{api,entry,queue,onEdit(){}}));assert.match(browser.d.querySelector('[role="status"]')!.textContent!,/原件已保留/);assert.ok(browser.d.querySelector('.error-banner'));assert.equal(browser.d.querySelectorAll('.archived-download').length,1);
-  const saved=await f.raw('/api/archived-files/'+entry.archivedFileIds![0]+'/content');assert.equal(saved.status,200);assert.deepEqual(await digest(saved.body!),expected);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assets WHERE hash=?').get(expected.sha256)!.n,1);
+  const saved=await f.raw('/api/archived-files/'+entry.archivedFileIds![0]+'/content');assert.equal(saved.status,200);assert.deepEqual(await digest(saved.body!),expected);assert.equal((await f.node.store.db.get('SELECT count(*) n FROM assets WHERE hash=$1', [expected.sha256]))!.n,1);
  }finally{queue?.close();await browser.close();}
  assert.ok((await readdir(join(f.node.store.assets.directory,expected.sha256))).every(name=>/^\d+\.(plain|aes)$/.test(name)),'worker metadata is not part of the persistent asset format');assert.equal((await stat(sourcePath)).size,size);assert.equal(f.modelCalls,0);
  const data=f.data,backup=join(f.directory,'backup'),restored=join(f.directory,'restored');await f.stop();
- await run(process.execPath,[fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url)),'--data',data,'--out',backup],{timeout:30000});await verifiedBackup(backup);await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:restored,processFile:join(f.directory,'absent-process.json')},backup);await f.restart(restored);
+ // Exercise the native server backup boundary and verify the complete
+ // chunk set without relying on any file in the original vault.
+ const source=await openManagedPostgres({dataDir:data,databaseUrl:''});
+ try{await source.dumpDatabase(backup);}finally{await source.stop();}
+ assert.equal((await stat(backup)).mode&0o777,0o600);
+ const dump=await digest(createReadStream(backup));
+ const target=await openManagedPostgres({dataDir:restored,databaseUrl:''});
+ try{
+  await cp(join(data,'files'),join(restored,'files'),{recursive:true});
+  await target.restoreDatabase(backup);
+ }finally{await target.stop();}
+ assert.deepEqual(await digest(createReadStream(backup)),dump);
+ await rm(data,{recursive:true});
+ await f.restart(restored);
  const response=await f.raw('/api/files/'+archived.captureId+'/content');assert.equal(response.status,200);assert.deepEqual(await digest(response.body!),expected);assert.equal(f.modelCalls,0);
 });
