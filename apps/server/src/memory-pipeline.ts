@@ -1960,7 +1960,10 @@ export class MemoryPipeline {
           // also requires the same extractor policy and model configuration.
           // A review-only provider switch retains its pinned extraction identity.
           const extractionFingerprint=(batch.extractionConfiguration??job.configuration)?.fingerprint;
-          const draftKeyFor=(generation:string)=>sha256(JSON.stringify(['memory-extraction-draft@3',generation,this.options.phases.skillVersion,extractionFingerprint,(batch.artifactRefs??[]).map(ref=>({...ref})).sort((a,b)=>a.id.localeCompare(b.id)),summaries.slice().sort((a,b)=>a.id.localeCompare(b.id))]));
+          // A follow-up may revisit the same targets with new context. Its
+          // draft must reflect the exact additional evidence shown to the model.
+          const contextKey=(batch.contextChunks??[]).map(({id,offset,length,fingerprint})=>[id,offset,length,fingerprint]);
+          const draftKeyFor=(generation:string)=>sha256(JSON.stringify(['memory-extraction-draft@3',generation,...(contextKey.length?[contextKey]:[]),this.options.phases.skillVersion,extractionFingerprint,(batch.artifactRefs??[]).map(ref=>({...ref})).sort((a,b)=>a.id.localeCompare(b.id)),summaries.slice().sort((a,b)=>a.id.localeCompare(b.id))]));
           const draftKey=draftKeyFor(generationContract);
           const priorModel=batch.extractionConfiguration;
           const savedDraftKey=draftKey;
