@@ -564,6 +564,7 @@ const actionsAndPlugins = `
   CREATE INDEX IF NOT EXISTS external_calendar_event ON external_calendar_actions (calendar_id, event_id);
   CREATE TABLE IF NOT EXISTS action_meta (key TEXT PRIMARY KEY, json JSONB NOT NULL);
   CREATE TABLE IF NOT EXISTS action_proposals (
+    proposal_seq BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE,
     id TEXT PRIMARY KEY, json JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
   CREATE INDEX IF NOT EXISTS action_proposals_recent ON action_proposals (created_at DESC, id DESC);

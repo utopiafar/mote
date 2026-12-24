@@ -27,7 +27,7 @@ export interface ActionsInputDependencies {
   readonly connectorAction?:(input:{target:CentralConnectorActionTarget;request:ConnectorActionExecution})=>Promise<ConnectorActionReceipt>;
   readonly query:(input:QueryInput)=>Promise<QueryResult>;readonly configured:()=>boolean;
   readonly assistantTasks?:Pick<AssistantTasks,'actionSource'|'actionCurrent'>;
-  readonly readEvidence?:(ids:string[])=>CaptureRecord[];readonly currentEvidence?:(id:string)=>boolean;
+  readonly readEvidence?:(ids:string[])=>Promise<CaptureRecord[]>;readonly currentEvidence?:(id:string)=>Promise<boolean>;
   readonly semanticArtifacts?:(ids:string[],operationId?:string,mode?:'lifecycle')=>Promise<string[]>;
   readonly configService?:ConfigService;
   readonly ownerCalendarAuthority?:OwnerCalendarAuthority;
@@ -49,7 +49,7 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
       if(errors.length)throw new AggregateError(errors,'Actions domain disposal failed');
     })();
     try{
-      if(deps.store.db.isTransaction)throw new StoreError('Actions services preparation requires an idle vault transaction',503);
+      if(deps.store.db.inTransaction)throw new StoreError('Actions services preparation requires an idle vault transaction',503);
       let capabilities:ActionCapabilities|undefined,assistant:AssistantActions|undefined,ownerCalendar:OwnerCalendarInstructions|undefined;
       actions=new Actions(deps.store,deps.files,deps.query,deps.configured,{executor:deps.executor,semanticArtifacts:deps.semanticArtifacts,configService:deps.configService,
         connectorTargets:()=>capabilities?.centralConnectors()??[],messageSendAuthorized:target=>capabilities?.messageSendGranted(target)??false,
@@ -68,7 +68,8 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
         if(!closed)void track(managed.dispatchApprovedAction(id)).catch(()=>{});
       }):undefined;
       externalCalendar=calendar;
-      current.recoverCurrentCalendar();
+      await current.initialize();
+      await current.recoverCurrentCalendar();
       assemblyActions=current;
       return Object.freeze({
         ...(calendar?{externalCalendar:{
@@ -80,7 +81,7 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
             // This callback may be requested inside the query transaction. It
             // reads the durable accepted receipt only after that synchronous
             // transaction returned; rollback leaves no executable Action.
-            queueMicrotask(()=>{if(!closed&&!deps.store.db.isTransaction&&ownerCalendar!.accepted(id))void tickManaged().catch(()=>{});});
+            queueMicrotask(()=>{if(!closed&&!deps.store.db.inTransaction&&ownerCalendar!.accepted(id))void tickManaged().catch(()=>{});});
           },
         }}:{}),
         async tick(){if(closed)throw new StoreError('Actions services are unavailable',503);await current.tick();if(!closed)await tickManaged();},

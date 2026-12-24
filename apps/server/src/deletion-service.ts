@@ -7,8 +7,25 @@ import type {InvalidationCoordinator} from './invalidation-coordinator.js';
 import {ingestSourcePrecedence} from './ingest-pipeline.js';
 import {dirtyObservationGroups,lockEvidence,removeArtifacts,writeChanges} from './pg-evidence.js';
 import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
-import {bumpProjectionRevision} from './projection-revisions.js';
+import {ACTIONS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {StoreError} from './store-error.js';
+
+// Scrub proposal bodies and their quotes in the deletion transaction, even
+// when no client subsequently opens the action. Keep claimed effect receipts.
+async function retireActionEvidence(db:PgDatabase,tx:PgTransaction,ids:readonly string[]){
+  if(!ids.length)return;
+  await lockEvidence(tx,['actions:proposals']);
+  const event={title:'来源已删除的日程建议',start:null,end:null,timeZone:null,allDay:false,location:'',description:''};
+  const changed=await tx.run(`UPDATE action_proposals SET json=(
+    CASE WHEN json->>'status' IN ('proposed','approved','dismissed','stale') THEN
+      (CASE WHEN jsonb_typeof(json->'related')='object' THEN jsonb_set(json,'{related,event}',$2::jsonb) ELSE json END - 'message')
+      ||jsonb_build_object('event',$2::jsonb,'status','stale')
+    ELSE json END
+    ||jsonb_build_object('evidence','[]'::jsonb,'version',(json->>'version')::bigint+1,'uncertainty',''))
+    WHERE EXISTS(SELECT FROM jsonb_array_elements(json->'evidence') e WHERE e->>'id'=ANY($1::text[]))`,[ids,event]);
+  await tx.run("DELETE FROM pipeline_work_queue WHERE kind='action_job' AND item_id=ANY($1)",[ids]);
+  if(changed.changes)await bumpProjectionRevision(db,ACTIONS_REVISION);
+}
 
 export interface DeletionResult {
   readonly deletedItemIds: readonly string[];
@@ -194,6 +211,7 @@ export class DeletionService {
       const retiredCardIds=owners('assistant_card'),retiredTaskIds=owners('task'),retiredQuestionIds=owners('owner_question');
       const retiredCommitmentEventIds=owners('assistant_commitment_event','assistant_commitment');
       await retireTaskRecordsByIds(this.db,retiredTaskIds);
+      await retireActionEvidence(this.db,tx,all);
       await retireOwnerQuestions(this.db,retiredQuestionIds);
       if(mode==='forget'){
         await tx.run('DELETE FROM assistant_cards WHERE id=ANY($1)',[retiredCardIds]);
