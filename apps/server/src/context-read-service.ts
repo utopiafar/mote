@@ -184,9 +184,14 @@ export class ContextReadService {
     return !setting||setting.state==='on';
   }
   async excludedSourceIds(extra:readonly string[]=[]){
-    const ids=await this.options.getExcludedSourceIds?.()??(await this.setting())?.excludedSourceIds??[];
-    const rows=await this.db.all<{id:string}>('SELECT id FROM sources WHERE excluded OR NOT enabled');
-    return new Set([...ids,...extra,...rows.map(r=>r.id)]);
+    const configured=this.options.getExcludedSourceIds?await this.options.getExcludedSourceIds():undefined;
+    // Read both persisted exclusion sources from one PostgreSQL snapshot.
+    const row=await this.db.get<{setting:string|null;disabled:string[]}>(`SELECT
+      CASE WHEN $1 THEN (SELECT value FROM runtime_state WHERE key='background-model-authorization') END AS setting,
+      ARRAY(SELECT id FROM sources WHERE excluded OR NOT enabled) AS disabled`,[configured==null]);
+    if(!row)throw new Error('Missing source visibility snapshot');
+    const ids=configured??(row.setting===null?[]:(JSON.parse(row.setting) as Auth)?.excludedSourceIds??[]);
+    return new Set([...ids,...extra,...row.disabled]);
   }
   isExcluded(sourceId:string,deviceId:string|null,excluded:ReadonlySet<string>){
     return excluded.has(sourceId)||Boolean(deviceId&&excluded.has('device:'+deviceId));

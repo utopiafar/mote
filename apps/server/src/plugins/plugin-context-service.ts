@@ -17,7 +17,7 @@ import {
 } from '../fact-stream.js';
 import { captureRangeSql } from '../file-access.js';
 import { hydrateDerivedCaptureText } from '../ingest-adapters.js';
-import { readAllProjectionRevisions } from '../projection-revisions.js';
+import { projectionFence } from '../projection-revisions.js';
 import { readDailyEvidenceStats, type DailyEvidenceCountRow } from '../daily-evidence-stats.js';
 import { hiddenDependencies, readAssistantCards, touchesExcluded, type AssistantCardSummary } from './plugin-card-context.js';
 import { localDateKey, localDayUtcBounds } from './insight-dates.js';
@@ -117,15 +117,20 @@ class PgContextReader implements MoteContextPort {
 
   async defaultTimeZone(explicit?:string){return this.resolveTz(explicit);}
   async excludedSourceIds(){return [...await this.reader.excludedSourceIds()];}
-  async readRevision(){
-    const {library,assistant,'memory-results':memory,connections}=await readAllProjectionRevisions(this.db);
-    return JSON.stringify([library,assistant,memory,connections,(await this.excludedSourceIds()).sort()]);
+  private async snapshot(){
+    const revisions=await projectionFence(this.db,['library','assistant','memory-results','connections']);
+    const denied=await this.reader.excludedSourceIds();
+    return {denied,revision:JSON.stringify([revisions,[...denied].sort()])};
   }
+  async readRevision(){return (await this.snapshot()).revision;}
   private async read<T>(fn:(denied:ReadonlySet<string>)=>Promise<T>){
     for(let attempt=0;attempt<3;attempt++){
-      const result=await this.db.transaction(async()=>({
-        revision:await this.readRevision(),value:await fn(await this.reader.excludedSourceIds()),
-      }),{isolation:'repeatable read'});
+      const result=await this.db.transaction(async()=>{
+        // Bind the exact permission set used by the read to its revision.
+        // A second authority lookup here can observe a transient grant.
+        const {revision,denied}=await this.snapshot();
+        return {revision,value:await fn(denied)};
+      },{isolation:'repeatable read'});
       if(result.revision===await this.readRevision())return result.value;
     }
     throw new StoreError('Context changed during retrieval',409);

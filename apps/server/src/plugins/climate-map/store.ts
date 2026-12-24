@@ -586,9 +586,9 @@ export class ClimateMapStore {
     const startDate = keys[0]!;
     const endDate = keys[keys.length - 1]!;
     const today = localDateKey(new Date(), tz);
-    const [stored, evidenceCounts] = await Promise.all([
-      this.getStoredRange(startDate, endDate),
+    const [evidenceCounts, stored] = await Promise.all([
       this.countEvidenceByDate(startDate, endDate, tz, settings.sources),
+      this.getStoredRange(startDate, endDate),
     ]);
 
     const counts: Record<ClimateWeather, number> = {
@@ -657,9 +657,9 @@ export class ClimateMapStore {
     const startDate = keys[0]!;
     const endDate = keys[keys.length - 1]!;
     const today = localDateKey(new Date(), tz);
-    const [stored, evidenceCounts] = await Promise.all([
-      this.getStoredRange(startDate, endDate),
+    const [evidenceCounts, stored] = await Promise.all([
       this.countEvidenceByDate(startDate, endDate, tz, settings.sources),
+      this.getStoredRange(startDate, endDate),
     ]);
 
     const counts: Record<ClimateWeather, number> = {
