@@ -239,3 +239,32 @@ test('reclaim keeps scoped dialogue but forget erases inherited answers, working
   assert.deepEqual(await db.all('SELECT id FROM insights'),[{id:other.id}]);
   assert.deepEqual((await db.get("SELECT json->'events' events FROM query_runs WHERE id=$1",[old.id]))?.events,[{count:1}]);
 });
+
+import {CaptureTimeline} from '../src/capture-timeline.js';
+
+test('timeline binds keyset cursors to authorized members, owner, civil day and unfiltered session boundaries',async t=>{
+  const {store}=await fixture(t),timeline=new CaptureTimeline(store);
+  const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z',timeZone:'Asia/Shanghai',limit:1};
+  const activity=(at:string)=>({id:randomUUID(),deviceId:'device',deviceName:'Generated',platform:'android',source:'activity',
+    capturedAt:at,durationMs:1000,appId:'app',appName:'App',ocrText:'',metadata:{version:1,observedAt:at},privacy:{collection:'activity',mode:'none'}});
+  const a=activity('2026-09-20T18:00:00Z'),b=activity('2026-09-20T18:01:00Z');
+  await store.ingestBatch([a,b,note()]);
+  const first=await timeline.page(range,'owner');
+  assert.equal(first.items[0].type,'record');
+  const group=(await timeline.page({...range,cursor:first.nextCursor!},'owner')).items[0];
+  assert.ok(group.type==='group');
+  assert.equal(group.day,'2026-09-21');
+  assert.equal(group.recordCount,2);
+  assert.equal(group.sampleCount,null);
+  const members=await timeline.members(range,'owner',group.id);
+  assert.equal(members.items[0].record.id,b.id);
+  assert.equal((await timeline.members({...range,cursor:members.nextCursor!},'owner',group.id)).items[0].record.id,a.id);
+  await assert.rejects(timeline.members(range,'other',group.id),{statusCode:409});
+  await store.forget(a.id);
+  await assert.rejects(timeline.members(range,'owner',group.id),{statusCode:409});
+  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=';
+  await store.ingestBatch(['A','B','A'].map((appId,i)=>({...note(),platform:'android',source:'screen',appId,appName:appId,
+    capturedAt:new Date(Date.parse(range.after)+i*1000).toISOString(),imageBase64:png,imageMime:'image/png',ocr:{status:'completed'}})));
+  const screens=await timeline.page({...range,source:'screen',appId:'A',limit:10},'owner');
+  assert.deepEqual(screens.items.map(i=>i.type==='group'&&i.imageCount),[1,1]);
+});

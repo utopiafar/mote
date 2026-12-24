@@ -1,143 +1,134 @@
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import {z} from 'zod';
-import type {CapturePreview,CaptureTimelineGroup,CaptureTimelinePage,CaptureTimelineMembers} from '@mote/shared';
+import type {CaptureRecord,CapturePreview,CaptureTimelineGroup,CaptureTimelinePage,CaptureTimelineMembers} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,type Range} from './evidence-store.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
+import {PgParams} from './pg-evidence.js';
 import {dayBuckets} from './civil-dates.js';
 
 export type TimelineRange=Pick<Range,'deviceId'|'appId'|'source'|'collection'|'ocrStatus'>&{after:string;before:string;timeZone:string;limit:number;cursor?:string};
 type Position={type:'group'|'groups-page'|'members-page';scope:string;revision:string;key?:string;at?:string;id?:string};
 const positionSchema=z.object({type:z.enum(['group','groups-page','members-page']),scope:z.string().length(64),revision:z.string().length(64),key:z.string().max(2048).optional(),at:z.string().datetime().optional(),id:z.string().max(2048).optional()}).strict();
-type GroupRow={group_key:string;kind:'record'|'screen-session'|'source';source:CapturePreview['source'];device_id:string;day:string;first_at:string;last_at:string;record_count:number;image_count:number;sample_count:number|null;representative:string};
+type GroupRow={group_key:string;kind:'record'|'screen-session'|'source';source:CapturePreview['source'];device_id:string;day:string;first_at:Date;last_at:Date;record_count:number;image_count:number;sample_count:number|null;representative:string};
 
 /** Read-only grouping of existing observations; no inferred document identity. */
 export class CaptureTimeline {
  private secret=randomBytes(32);
- private grouped=new Map<string,GroupRow[]>();
- private revisions=new Map<string,{watermark:string;revision:string}>();
- constructor(private store:Store){
-  // One streamed hash per range instead of one JSON.stringify + SHA256 per row.
-  store.db.aggregate('mote_timeline_digest',{
-   start:()=>'',
-   step:(state:string,value:unknown)=>state+String(value??'')+'\u0000',
-   result:(state:string)=>createHash('sha256').update(state).digest('hex'),
-  });
- }
+ constructor(private store:Store){}
  private seal(value:Position){const body=Buffer.from(JSON.stringify(value)).toString('base64url');return body+'.'+createHmac('sha256',this.secret).update(body).digest('base64url');}
  private open(raw:string,type:Position['type']){
   try{const [body,signature,extra]=raw.split('.');if(extra||!body||!signature)throw Error();const actual=Buffer.from(signature,'base64url'),expected=createHmac('sha256',this.secret).update(body).digest();if(actual.length!==expected.length||!timingSafeEqual(actual,expected))throw Error();const value=positionSchema.parse(JSON.parse(Buffer.from(body,'base64url').toString()));if(value.type!==type)throw Error();return value;}
   catch{throw new StoreError('Invalid timeline reference');}
  }
- private snapshot<T>(read:()=>T):T{
-  if(this.store.db.isTransaction)return read();
-  this.store.db.exec('BEGIN');try{const value=read();this.store.db.exec('COMMIT');return value;}catch(error){this.store.db.exec('ROLLBACK');throw error;}
- }
- private digest(sql:string,values:readonly (string|number)[]){
-  return String(this.store.db.prepare(sql).get(...values)?.d??'');
- }
- /** Aggregate range fingerprint. Membership, original inputs, screen session
-  * boundaries and the processing switch all participate; derived OCR only
-  * participates when its status filters members. A cheap write watermark lets
-  * an unchanged scope reuse its revision without rescanning the range. */
- private rangeRevision(scope:string,range:Pick<TimelineRange,'after'|'before'|'deviceId'|'ocrStatus'>,filter:{where:string;values:(string|number)[]},liveFilter:string,enabled:string){
-  const inScope=`SELECT id FROM items${liveFilter}`;
-  const ocr=range.ocrStatus?[
-   this.digest(`SELECT mote_timeline_digest(item_id || char(31) || COALESCE(content_text,'') || char(31) || COALESCE(json_extract(metadata_json,'$.error'),'')) AS d
-    FROM (SELECT item_id,content_text,metadata_json FROM pipeline_work_queue WHERE kind='perception_job' AND revision='ocr' AND item_id IN (${inScope}) ORDER BY item_id)`,filter.values),
-   this.digest(`SELECT mote_timeline_digest(item_id || char(31) || COALESCE(content_text,'')) AS d
-    FROM (SELECT item_id,content_text FROM item_outputs WHERE kind='perception_result' AND revision='ocr' AND current=1 AND item_id IN (${inScope}) ORDER BY item_id)`,filter.values),
-  ].join('|'):'';
-  const watermark=[this.store.changeCursor(),this.store.db.prepare('PRAGMA data_version').get()?.data_version??0,enabled,ocr].join('|');
-  const hit=this.revisions.get(scope);
-  if(hit&&hit.watermark===watermark){this.revisions.delete(scope);this.revisions.set(scope,hit);return hit.revision;}
-  const screenArgs=[range.after,range.before,...(range.deviceId?[range.deviceId]:[])];
-  // An excluded app can still be a real A → B → A session boundary.
-  const revision=createHash('sha256').update([scope,
-   this.digest(`SELECT mote_timeline_digest(id || char(31) || COALESCE(fingerprint,'') || char(31) || COALESCE(json_extract(payload_json,'$.stateSeries'),'')) AS d
-    FROM (SELECT id,fingerprint,payload_json FROM items${liveFilter} ORDER BY id)`,filter.values),
-   enabled,
-   this.digest(`SELECT mote_timeline_digest(id || char(31) || occurred_at || char(31) || COALESCE(json_extract(payload_json,'$.appId'),'')) AS d
-    FROM (SELECT id,occurred_at,payload_json FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND capture_source='screen' AND occurred_at>=? AND occurred_at<? ${range.deviceId?'AND device_id=?':''} ORDER BY id)`,screenArgs),
-   ocr].join('|')).digest('hex');
-  this.revisions.set(scope,{watermark,revision});
-  while(this.revisions.size>16)this.revisions.delete(this.revisions.keys().next().value!);
-  return revision;
- }
- private prepare(input:TimelineRange,ownerIdentity:string){
-  const {cursor,limit,timeZone,...raw}=input,range={...raw,after:new Date(raw.after).toISOString(),before:new Date(raw.before).toISOString()};
+ private async prepare(input:TimelineRange,ownerIdentity:string){
+  const {cursor,limit,timeZone,...raw}=input;
+  const range={...raw,after:new Date(raw.after).toISOString(),before:new Date(raw.before).toISOString()};
   const scope=createHash('sha256').update(JSON.stringify(['capture-timeline-v1',ownerIdentity,range,timeZone])).digest('hex');
-  const filter=this.store.captureBrowseScope(range);
-  const liveFilter=`${filter.where}${filter.where?' AND ':' WHERE '}items.fingerprint IS NOT NULL AND items.deleted_at IS NULL`;
-  const enabled=String(this.store.db.prepare("SELECT json_extract(value,'$.enabled') enabled FROM runtime_state WHERE key='perception-effective'").get()?.enabled??'');
-  const revision=this.rangeRevision(scope,range,filter,liveFilter,enabled);
-  const screenArgs=[range.after,range.before,...(range.deviceId?[range.deviceId]:[])];
-  const days=dayBuckets(range.after,range.before,timeZone),dayValues=days.flatMap(day=>[day.day,day.after,day.before]);
-  const sql=captureSessionMembersSql(range.deviceId)+`, dates(day,first_at,last_at) AS (VALUES ${days.map(()=>'(?,?,?)').join(',')}), scope_records AS (
-   SELECT id,device_id,occurred_at,asset_hash,capture_source source,
-    json_extract(payload_json,'$.stateSeries.samples') series FROM items${liveFilter}
-  ), observations AS (
-   SELECT scope_records.*,strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(observation.value,'$.at')) observation_at,1 has_series
-   FROM scope_records JOIN json_each(scope_records.series) observation
-   UNION ALL SELECT *,occurred_at observation_at,0 has_series FROM scope_records WHERE COALESCE(json_array_length(series),0)=0
-  ), filtered AS (
-   SELECT observations.*,dates.day,members.session_id
-   FROM observations JOIN dates ON observations.observation_at>=dates.first_at AND observations.observation_at<dates.last_at
-   LEFT JOIN members ON members.id=observations.id
-  ), classified AS (
-   SELECT *,CASE WHEN source='screen' AND session_id IS NOT NULL THEN 'screen-session'
-    WHEN source IN ('ui_page','notification','device_event','activity','media') THEN 'source' ELSE 'record' END kind FROM filtered
-  ), identified AS (
-   SELECT *,CASE WHEN kind='screen-session' THEN json_array(kind,device_id,day,session_id)
-    WHEN kind='source' THEN json_array(kind,device_id,day,source) ELSE json_array(kind,id,day) END group_key FROM classified
-  ), ranked AS (
-   SELECT *,ROW_NUMBER() OVER (PARTITION BY group_key ORDER BY observation_at DESC,id DESC) rn FROM identified
-  ), grouped AS (
-   SELECT group_key,kind,source,device_id,day,MIN(observation_at) first_at,MAX(observation_at) last_at,COUNT(DISTINCT id) record_count,
-    COUNT(DISTINCT CASE WHEN asset_hash IS NOT NULL THEN id END) image_count,
-    CASE WHEN SUM(has_series)=COUNT(*) THEN COUNT(*) ELSE NULL END sample_count,
-    MAX(CASE WHEN rn=1 THEN id END) representative FROM ranked GROUP BY group_key
-  ), member_rows AS (
-   SELECT group_key,id,MIN(observation_at) first_at,MAX(observation_at) last_at,
-    CASE WHEN SUM(has_series)=COUNT(*) THEN COUNT(*) ELSE NULL END sample_count FROM identified GROUP BY group_key,id
+  const p=new PgParams();
+  // Segment every authorized screen before the app/OCR filter so A → B → A stays two sessions.
+  const screens=this.store.captureScope({after:range.after,before:range.before,deviceId:range.deviceId,source:'screen',capturedOrder:true},p);
+  const {where}=this.store.captureBrowseScope(range,p);
+  const base=captureSessionMembersSql(screens.where)+`, scope_records AS (
+    SELECT i.id,i.device_id,i.occurred_at,i.asset_hash,i.capture_source source,i.fingerprint,
+      i.payload_json#>'{stateSeries,samples}' series,m.session_id
+    FROM items i LEFT JOIN members m ON m.id=i.id WHERE ${where}
   )`;
-  return {scope,revision,sql,values:[...screenArgs,...dayValues,...filter.values]};
+  // Recompute against the same database snapshot as the page. A generation for
+  // all writes would also invalidate signed cursors on unrelated imports.
+  const state=await this.store.db.get<{digest:string;enabled:string}>(base+`
+    SELECT coalesce((SELECT value::jsonb->>'enabled' FROM runtime_state WHERE key='perception-effective'),'') enabled,
+      encode(sha256(convert_to(coalesce(string_agg(jsonb_build_array(id,fingerprint,session_id,asset_hash,series)::text,
+        E'\\n' ORDER BY id),''),'UTF8')),'hex') AS digest FROM scope_records`,p.values);
+  const revision=createHash('sha256').update(JSON.stringify([scope,state])).digest('hex');
+  const days=p.bind(JSON.stringify(dayBuckets(range.after,range.before,timeZone)));
+  const sql=base+`, dates AS (
+    SELECT * FROM jsonb_to_recordset(${days}::jsonb) d(day text,"after" timestamptz,"before" timestamptz)
+  ), observations AS (
+    SELECT s.*,coalesce((v.sample->>'at')::timestamptz,s.occurred_at) AS at,v.sample IS NOT NULL has_series
+    FROM scope_records s LEFT JOIN LATERAL jsonb_array_elements(s.series) v(sample) ON true
+  ), classified AS (
+    SELECT o.*,d.day,CASE WHEN source='screen' AND session_id IS NOT NULL THEN 'screen-session'
+      WHEN source IN ('ui_page','notification','device_event','activity','media') THEN 'source' ELSE 'record' END kind
+    FROM observations o JOIN dates d ON o.at>=d."after" AND o.at<d."before"
+  ), identified AS (
+    SELECT *,jsonb_build_array(kind,device_id,day,CASE kind WHEN 'screen-session' THEN session_id
+      WHEN 'source' THEN source ELSE id END)::text group_key FROM classified
+  ), member_rows AS (
+    SELECT group_key,kind,source,device_id,day,id,asset_hash IS NOT NULL has_image,min(at) first_at,max(at) last_at,
+      CASE WHEN bool_and(has_series) THEN count(*) END sample_count
+    FROM identified GROUP BY group_key,kind,source,device_id,day,id,asset_hash
+  ), grouped AS (
+    SELECT group_key,kind,source,device_id,day,min(first_at) first_at,max(last_at) last_at,count(*) record_count,
+      count(*) FILTER(WHERE has_image) image_count,
+      CASE WHEN count(sample_count)=count(*) THEN sum(sample_count)::bigint END sample_count,
+      (array_agg(id ORDER BY last_at DESC,id DESC))[1] representative
+    FROM member_rows GROUP BY group_key,kind,source,device_id,day
+  )`;
+  return {scope,revision,sql,p};
  }
- private current(value:Position,context:ReturnType<CaptureTimeline['prepare']>){if(value.scope!==context.scope||value.revision!==context.revision)throw new StoreError('Timeline changed; reload the selected range',409);}
- private cachedGroups(context:ReturnType<CaptureTimeline['prepare']>){
-  const key=context.scope+':'+context.revision,hit=this.grouped.get(key);
-  if(hit){this.grouped.delete(key);this.grouped.set(key,hit);}return hit;
+ private current(value:Position,context:{scope:string;revision:string}){
+  if(value.scope!==context.scope||value.revision!==context.revision)throw new StoreError('Timeline changed; reload the selected range',409);
  }
- private groupedRows(context:ReturnType<CaptureTimeline['prepare']>){
-  const hit=this.cachedGroups(context);if(hit)return hit;
-  const rows=this.store.db.prepare(context.sql+' SELECT * FROM grouped ORDER BY last_at DESC,group_key DESC LIMIT 5001').all(...context.values) as unknown as GroupRow[];
-  if(rows.length>5000)return undefined;
-  this.grouped.set(context.scope+':'+context.revision,rows);while(this.grouped.size>8)this.grouped.delete(this.grouped.keys().next().value!);
-  return rows;
+ private group(row:GroupRow,record:CaptureRecord,id:string):CaptureTimelineGroup{
+  return {type:'group',id,kind:row.kind==='screen-session'?'screen-session':'source',source:row.source,
+    deviceId:row.device_id,deviceName:record.deviceName,day:row.day,firstAt:row.first_at.toISOString(),lastAt:row.last_at.toISOString(),
+    recordCount:row.record_count,imageCount:row.image_count,sampleCount:row.sample_count,
+    ...(row.kind==='screen-session'?{appId:record.appId,appName:record.appName}:{})};
  }
- private group(row:GroupRow,context:ReturnType<CaptureTimeline['prepare']>):CaptureTimelineGroup{
-  const record=this.store.evidence([row.representative])[0];if(!record)throw new StoreError('Timeline changed; reload the selected range',409);
-  return {type:'group',id:this.seal({type:'group',scope:context.scope,revision:context.revision,key:row.group_key}),kind:row.kind==='screen-session'?'screen-session':'source',source:row.source,deviceId:row.device_id,deviceName:record.deviceName,day:row.day,firstAt:row.first_at,lastAt:row.last_at,recordCount:Number(row.record_count),imageCount:Number(row.image_count),sampleCount:row.sample_count===null?null:Number(row.sample_count),...(row.kind==='screen-session'?{appId:record.appId,appName:record.appName}:{})};
+ private async records(ids:string[]){
+  const items=await this.store.evidence(ids);
+  if(items.length!==ids.length)throw new StoreError('Timeline changed; reload the selected range',409);
+  const hashes=items.flatMap(r=>r.blobHash?[r.blobHash]:[]);
+  const sizes=hashes.length?await this.store.db.all<{hash:string;bytes:number}>('SELECT hash,bytes FROM assets WHERE hash=ANY($1)',[hashes]):[];
+  return {items,bytes:new Map(sizes.map(r=>[r.hash,r.bytes]))};
  }
- page(input:TimelineRange,ownerIdentity:string):CaptureTimelinePage{return this.snapshot(()=>{
-  const context=this.prepare(input,ownerIdentity),position=input.cursor?this.open(input.cursor,'groups-page'):undefined;if(position)this.current(position,context);
-  if(position&&(!position.at||!position.key))throw new StoreError('Invalid timeline cursor');
-  const grouped=this.groupedRows(context),key=position?Buffer.from(position.key!):undefined,start=position&&grouped?grouped.findIndex(row=>row.last_at<position.at!||row.last_at===position.at&&Buffer.compare(Buffer.from(row.group_key),key!)<0):0;
-  const rows=grouped?(start<0?[]:grouped.slice(start,start+input.limit+1)):this.store.db.prepare(context.sql+` SELECT * FROM grouped ${position?'WHERE last_at<? OR (last_at=? AND group_key<?)':''} ORDER BY last_at DESC,group_key DESC LIMIT ?`).all(...context.values,...(position?[position.at!,position.at!,position.key!]:[]),input.limit+1) as unknown as GroupRow[];
-  const selected=rows.slice(0,input.limit),items:CaptureTimelinePage['items']=selected.map(row=>row.kind==='record'?{type:'record',id:this.seal({type:'group',scope:context.scope,revision:context.revision,key:row.group_key}),day:row.day,firstAt:row.first_at,lastAt:row.last_at,sampleCount:row.sample_count===null?null:Number(row.sample_count),record:this.store.preview(this.store.evidence([row.representative])[0])}:this.group(row,context)),last=selected.at(-1);
-  return {revision:context.revision,items,nextCursor:rows.length>input.limit&&last?this.seal({type:'groups-page',scope:context.scope,revision:context.revision,at:last.last_at,key:last.group_key}):null};
- });}
- members(input:TimelineRange,ownerIdentity:string,groupId:string):CaptureTimelineMembers{return this.snapshot(()=>{
-  const context=this.prepare(input,ownerIdentity),group=this.open(groupId,'group');this.current(group,context);
-  const position=input.cursor?this.open(input.cursor,'members-page'):undefined;if(position){this.current(position,context);if(position.key!==group.key||!position.at||!position.id)throw new StoreError('Timeline member cursor does not match this group',409);}
-  const cached=this.cachedGroups(context),memberSql=` SELECT * FROM member_rows WHERE group_key=? ${position?'AND (last_at<? OR (last_at=? AND id<?))':''} ORDER BY last_at DESC,id DESC LIMIT ?`,memberValues=[group.key!,...(position?[position.at!,position.at!,position.id!]:[]),input.limit+1];
-  // A group locator can outlive its LRU entry, or refer to an oversized range.
-  // On that path read the summary and page together, preserving empty pages.
-  const combined=cached?undefined:this.store.db.prepare(context.sql+` SELECT grouped.*,page.id member_id,page.first_at member_first_at,page.last_at member_last_at,page.sample_count member_sample_count
-   FROM grouped LEFT JOIN (${memberSql}) page ON page.group_key=grouped.group_key WHERE grouped.group_key=? ORDER BY page.last_at DESC,page.id DESC`).all(...context.values,...memberValues,group.key!);
-  const row=(cached?cached.find(row=>row.group_key===group.key):combined?.[0]) as GroupRow|undefined;
-  if(!row||row.kind==='record')throw new StoreError('Timeline group is unavailable',404);
-  const rows=cached?this.store.db.prepare(context.sql+memberSql).all(...context.values,...memberValues):combined!.filter(row=>row.member_id!==null).map(row=>({id:row.member_id,first_at:row.member_first_at,last_at:row.member_last_at,sample_count:row.member_sample_count}));
-  const selected=rows.slice(0,input.limit),items=selected.map(row=>({record:this.store.preview(this.store.evidence([String(row.id)])[0]),firstAt:String(row.first_at),lastAt:String(row.last_at),sampleCount:row.sample_count===null?null:Number(row.sample_count)})),last=selected.at(-1);
-  return {revision:context.revision,group:this.group(row,context),items,nextCursor:rows.length>input.limit&&last?this.seal({type:'members-page',scope:context.scope,revision:context.revision,key:group.key,at:String(last.last_at),id:String(last.id)}):null};
- });}
+ page(input:TimelineRange,ownerIdentity:string):Promise<CaptureTimelinePage>{
+  return this.store.db.transaction(async tx=>{
+   const context=await this.prepare(input,ownerIdentity),{p,scope,revision}=context;
+   const position=input.cursor?this.open(input.cursor,'groups-page'):undefined;
+   if(position)this.current(position,context);
+   if(position&&(!position.at||!position.key))throw new StoreError('Invalid timeline cursor');
+   const after=position?`WHERE (last_at,group_key)<(${p.bind(position.at)},${p.bind(position.key)})`:'';
+   const rows=await tx.all<GroupRow>(context.sql+` SELECT * FROM grouped ${after}
+     ORDER BY last_at DESC,group_key DESC LIMIT ${p.bind(input.limit+1)}`,p.values);
+   const selected=rows.slice(0,input.limit),last=selected.at(-1);
+   const records=await this.records(selected.map(row=>row.representative));
+   const items:CaptureTimelinePage['items']=[];
+   for(const [i,row] of selected.entries()){
+    const id=this.seal({type:'group',scope,revision,key:row.group_key});
+    if(row.kind==='record')items.push({type:'record',id,day:row.day,firstAt:row.first_at.toISOString(),lastAt:row.last_at.toISOString(),
+      sampleCount:row.sample_count,record:await this.store.preview(records.items[i],records.bytes)});
+    else items.push(this.group(row,records.items[i],id));
+   }
+   return {revision,items,nextCursor:rows.length>input.limit&&last?this.seal({
+     type:'groups-page',scope,revision,at:last.last_at.toISOString(),key:last.group_key}):null};
+  },{isolation:'repeatable read'});
+ }
+ members(input:TimelineRange,ownerIdentity:string,groupId:string):Promise<CaptureTimelineMembers>{
+  return this.store.db.transaction(async tx=>{
+   const context=await this.prepare(input,ownerIdentity),{scope,revision,p}=context;
+   const group=this.open(groupId,'group');
+   this.current(group,context);
+   const position=input.cursor?this.open(input.cursor,'members-page'):undefined;
+   if(position){
+     this.current(position,context);
+     if(position.key!==group.key||!position.at||!position.id)throw new StoreError('Timeline member cursor does not match this group',409);
+   }
+   const key=p.bind(group.key);
+   const after=position?` AND (last_at,id)<(${p.bind(position.at)},${p.bind(position.id)})`:'';
+   type Member=GroupRow&{member_id:string|null;member_first:Date;member_last:Date;member_samples:number|null};
+   const rows=await tx.all<Member>(context.sql+` SELECT g.*,m.id member_id,m.first_at member_first,
+     m.last_at member_last,m.sample_count member_samples FROM grouped g LEFT JOIN (
+       SELECT * FROM member_rows WHERE group_key=${key}${after} ORDER BY last_at DESC,id DESC LIMIT ${p.bind(input.limit+1)}
+     ) m ON m.group_key=g.group_key WHERE g.group_key=${key} ORDER BY m.last_at DESC,m.id DESC`,p.values);
+   const row=rows[0];
+   if(!row||row.kind==='record')throw new StoreError('Timeline group is unavailable',404);
+   const selected=rows.filter(r=>r.member_id!==null).slice(0,input.limit),last=selected.at(-1);
+   const records=await this.records([row.representative,...selected.map(r=>r.member_id!)]);
+   const items=await Promise.all(selected.map(async(r,i)=>({record:await this.store.preview(records.items[i+1],records.bytes),
+     firstAt:r.member_first.toISOString(),lastAt:r.member_last.toISOString(),sampleCount:r.member_samples})));
+   return {revision,group:this.group(row,records.items[0],groupId),items,nextCursor:rows.length>input.limit&&last?
+     this.seal({type:'members-page',scope,revision,key:group.key,at:last.member_last.toISOString(),id:last.member_id!}):null};
+  },{isolation:'repeatable read'});
+ }
 }

@@ -743,10 +743,10 @@ export class EvidenceStore {
       ORDER BY i.occurred_at DESC,i.id DESC LIMIT 10001`,p.values);
     return {ids:rows.slice(0,10000).map(r=>r.id).reverse(),scanTruncated:rows.length>10000};
   }
-  captureBrowseScope(range:Range){
+  captureBrowseScope(range:Range,p=new PgParams()){
     const {after,before,...rest}=range;
     if(!after||!before)throw new StoreError('Timeline requires a bounded range');
-    const p=new PgParams(),{where}=this.captureScope(rest,p),lo=p.bind(after),hi=p.bind(before);
+    const {where}=this.captureScope(rest,p),lo=p.bind(after),hi=p.bind(before);
     return {where:`${where} AND ((i.occurred_at>=${lo} AND i.occurred_at<${hi}) OR EXISTS(
       SELECT FROM jsonb_array_elements(i.payload_json#>'{stateSeries,samples}') o
       WHERE (o->>'at')::timestamptz>=${lo} AND (o->>'at')::timestamptz<${hi}))`,values:p.values};
