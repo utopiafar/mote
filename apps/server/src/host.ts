@@ -541,13 +541,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const ownerIdentity=new OwnerIdentityService(store,{voiceprints,configService,invalidation});
   const ambientContext=new AmbientContextResolver({store,ownerIdentity,voiceprints});
   late.ambientContext=ambientContext;
-  resources.defer(invalidation.subscribe('identityUpdated',({profile})=>{
+  resources.defer(invalidation.subscribe('identityUpdated',async({profile})=>{
     if(!profile.confirmed)return;
-    const shadowed=configService.current(assistantConfigDomain).dedupCrossSourceContent?listShadowedCaptureIds(store):new Set<string>();
-    ownerQuestions.resolveWhere(question=>{
+    const shadowed=configService.current(assistantConfigDomain).dedupCrossSourceContent?await listShadowedCaptureIds(store):new Set<string>();
+    await ownerQuestions.resolveWhere(async question=>{
       if(question.provider.id!=='mote.memory-owner-question')return false;
-      let mat:ReturnType<typeof materials.get>|undefined;
-      if(question.materialId){try{mat=materials.get(question.materialId);}catch{mat=undefined;}}
+      let mat:Awaited<ReturnType<typeof materials.get>>|undefined;
+      if(question.materialId){try{mat=await materials.get(question.materialId);}catch{mat=undefined;}}
       const callCtx=mat?ownerIdentity.resolveCallContext(mat.title):undefined;
       if(callCtx?.ownerAlwaysPresent)return true;
       const text=`${question.title}\n${question.prompt}\n${question.reason??''}`;

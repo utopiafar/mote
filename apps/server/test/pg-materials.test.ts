@@ -289,3 +289,49 @@ test('outbound receipts preserve owner edits and a revoked source cannot publish
   assert.equal((await host.status('other',next)).exported,0);
   await assert.rejects(readFile(next.targetFolder+'/Mote/'+sourceIds+'/'+name),{code:'ENOENT'});
 });
+
+import {computeContentHash} from '@mote/shared/fingerprints';
+import {OwnerQuestions} from '../src/owner-questions.js';
+import {installMemoryOwnerQuestions} from '../src/memory-owner-questions.js';
+import type {MemoryOwnerContinuationPort,MemoryOwnerQuestionHandler} from '../src/memory-owner-continuation.js';
+
+test('memory questions repin the exact authorized range to the annotated material before waking continuation',async t=>{
+  const {store,materials}=await setup(t),questions=new OwnerQuestions(store);
+  const capture=randomUUID();
+  await store.ingest(captureSchema.parse({id:capture,capturedAt:'2026-09-24T01:03:00Z',platform:'import',source:'note',deviceId:'generated',
+    deviceName:'Generated',durationMs:0,ocrText:'Generated note'}));
+  const original=await materials.publish({...draft('Generated note'),kind:'mote.note',members:[{id:'member',kind:'capture',ref:'capture:'+capture}]});
+  const [id]=await materials.evidenceIds(original.ref);
+  assert.ok(id);
+  const range={id,offset:0,length:9},anchorKey=computeContentHash({text:'Generated'});
+  const member={...range,key:'member',anchorKey,fingerprint:'fixture',state:'needs_owner_input' as const,memoryIds:[],materialRef:original.ref};
+  const job={id:'parent',contextTime:new Date().toISOString()},source={id:job.id,batches:[{id:'batch',evidenceRanges:[range]}]};
+  let handler:MemoryOwnerQuestionHandler|undefined,linked=false,woken=false;
+  const port:MemoryOwnerContinuationPort={
+    setQuestions:value=>{handler=value;},
+    dependencies:ids=>materials.evidenceIds(original.ref).then(current=>current.filter(i=>ids.includes(i))),
+    read:async key=>{await store.db.get('SELECT 1');return {...source,id:key,status:'pending'};},
+    scope:async()=>{await store.db.get('SELECT 1');return {job,member};},
+    create:async input=>{
+      const latest=await materials.get(original.id);
+      assert.ok(latest&&latest.revision!==original.revision);
+      const [current]=await materials.evidenceIds(latest.ref);
+      assert.deepEqual(input.evidenceRanges,[{...range,id:current}]);
+      return {id:'next',batches:[]};
+    },
+    assertCurrent:async(_job,ref,ids)=>assert.deepEqual(ids,await materials.evidenceIds(ref)),
+    link:async()=>{assert.equal(store.db.inTransaction,true);await store.db.get('SELECT 1');linked=true;},
+    wakeResolved:async(_id,next)=>{assert.equal(store.db.inTransaction,false);assert.equal(next,'next');assert.ok(await store.db.get('SELECT 1 FROM owner_question_replies'));woken=true;},
+    closeGap:async()=>{throw Error('unexpected gap');},
+  };
+  const remove=await installMemoryOwnerQuestions({store,questions,materials,continuations:port,query:async()=>{throw Error('unexpected model');}});
+  try{
+    assert.ok(handler);
+    const questionId=await handler.create({job,batchId:'batch',member,question:{prompt:'Who?',evidence:[{id,quote:'Generated'}],choices:[{id:'me',label:'Me',answer:'Owner'}]}});
+    assert.equal(await handler.pending(job.id),true);
+    const result=await questions.reply(questionId,{requestId:randomUUID(),expectedRevision:1,action:'answer',choiceId:'me'});
+    assert.equal(result.continuationId,'memory:next');
+    assert.ok(linked&&woken);
+    assert.equal(await handler.pending(job.id),false);
+  }finally{await remove();}
+});

@@ -88,7 +88,7 @@ export function createMemoryOwnerContinuations(pipeline:MemoryPipeline):MemoryOw
 export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDependencies):MemoryPhasePipelinePlatform {
   let phase:'created'|'preparing'|'prepared'|'active'|'quiescing'|'stopped'='created';
   let pipeline:MemoryPipeline|undefined,continuations:MemoryOwnerContinuationPort|undefined,closing:Promise<void>|undefined;
-  let disposeQuestions:(()=>void)|undefined;
+  let disposeQuestions:(()=>Promise<void>)|undefined;
   let stopTimer:(()=>void)|undefined,draining=false;
   const mounted=new WeakSet<FastifyInstance>();
   const clearPoll=()=>{stopTimer?.();stopTimer=undefined;};
@@ -127,7 +127,7 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
     const errors:unknown[]=[];
     phase='stopped';clearPoll();
     pipeline=undefined;continuations=undefined;disposeQuestions=undefined;
-    try{withdrawQuestions?.();}catch(error){errors.push(error);}
+    try{await withdrawQuestions?.();}catch(error){errors.push(error);}
     if(owned)try{await owned.close();}catch(error){errors.push(error);}
     if(errors.length)throw new AggregateError(errors,'Memory phase pipeline disposal failed');
   })().finally(()=>{closing=undefined;});
@@ -160,12 +160,12 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
         throw error;
       }
     },
-    start(){
+    async start(){
       if(phase!=='prepared'&&phase!=='quiescing')throw unavailable();
       const owned=readable().pipeline,current=readable().continuations;
       owned.start();
       try{
-        if(dependencies.ownerQuestions&&dependencies.materials)disposeQuestions=installMemoryOwnerQuestions({
+        if(dependencies.ownerQuestions&&dependencies.materials)disposeQuestions=await installMemoryOwnerQuestions({
           questions:dependencies.ownerQuestions,continuations:current,
           materials:dependencies.materials,store:dependencies.pipeline.store,query:dependencies.review.query,
         });
@@ -173,17 +173,17 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
         startPoll();
       }catch(error){
         phase='quiescing';
-        disposeQuestions?.();disposeQuestions=undefined;
+        await disposeQuestions?.();disposeQuestions=undefined;
         owned.quiesce();
         throw error;
       }
     },
-    quiesce(_reason?:StopReason){
+    async quiesce(_reason?:StopReason){
       if(phase!=='active')return;
       phase='quiescing';clearPoll();
       // A withdrawn provider rejects a late reply before it can create a
       // continuation; the accepted pipeline work keeps draining.
-      disposeQuestions?.();disposeQuestions=undefined;
+      await disposeQuestions?.();disposeQuestions=undefined;
       pipeline?.quiesce();
     },
     async stop(_reason?:StopReason){await close();},
