@@ -1,3 +1,5 @@
+import {PgTransaction} from '../src/pg-database.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -35,7 +37,7 @@ test('mixed time browsing counts all originals and paginates both groups and exa
  const members:string[]=[];cursor=undefined;
  do{const page=await node.request('/api/capture-browser/timeline/members',{...scope,group:group.id,limit:17,...(cursor?{cursor}:{})}) as CaptureTimelineMembers;assert.equal(page.group.recordCount,71);members.push(...page.items.map(item=>item.record.id));cursor=page.nextCursor??undefined;}while(cursor);
  assert.deepEqual(new Set(members),new Set(ids));assert.equal(members.length,71);
- const body=await node.request('/api/capture-browser/'+ids[0]);assert.equal(body.id,ids[0]);assert.equal(node.store.list().totalCount,76,'Read projections do not write originals');
+ const body=await node.request('/api/capture-browser/'+ids[0]);assert.equal(body.id,ids[0]);assert.equal((await node.store.list()).totalCount,76,'Read projections do not write originals');
 });
 
 test('screen app and OCR filtering cannot join an observed A to another A across B or a real session gap',async t=>{
@@ -43,7 +45,7 @@ test('screen app and OCR filtering cannot join an observed A to another A across
  for(const [minute,app,pending] of [[0,'a',false],[1,'b',true],[2,'a',false],[9,'a',false]] as const){const at=`2026-10-29T10:${String(minute).padStart(2,'0')}:00.000Z`;await node.add({id:randomUUID(),deviceId:'generated-screen',deviceName:'Generated screen',platform:'android',capturedAt:at,durationMs:0,appId:app,appName:app,windowTitle:'Generated window',source:'screen',imageMime:'image/png',imageBase64:image,ocrText:pending?'':'Generated recognized text',ocr:{status:pending?'pending':'completed'},privacy:{collection:'content',mode:'none'}});}
  const page=await node.request('/api/capture-browser/timeline',{...scope,appId:'a',source:'screen',ocrStatus:'completed'}) as CaptureTimelinePage;
  assert.equal(page.items.length,3);assert.ok(page.items.every(item=>item.type==='group'&&item.kind==='screen-session'&&item.recordCount===1&&item.imageCount===1));
- const old=node.store.sessions({...scope,deviceId:'generated-screen',limit:30});assert.equal(old.items.length,4,'The existing session endpoint retains its exact segmentation');assert.equal(old.totalCount,4);
+ const old=await node.store.sessions({...scope,deviceId:'generated-screen',limit:30});assert.equal(old.items.length,4,'The existing session endpoint retains its exact segmentation');assert.equal(old.totalCount,4);
 });
 
 test('date grouping uses exact observations across midnight, offsets and the repeated DST hour',async t=>{
@@ -73,7 +75,7 @@ test('deleting an unloaded member or changing OCR invalidates a previous group a
  const node=await fixture(t);for(let i=0;i<3;i++)await node.add(node.activity(`2026-10-29T01:0${i}:00.000Z`));
  await node.note('2026-10-29T02:00:00.000Z');const page=await node.request('/api/capture-browser/timeline',{...scope,limit:1}) as CaptureTimelinePage;assert.ok(page.nextCursor);
  const all=await node.request('/api/capture-browser/timeline',scope) as CaptureTimelinePage,group=all.items.find((item):item is CaptureTimelineGroup=>item.type==='group')!,member=await node.request('/api/capture-browser/timeline/members',{...scope,group:group.id,limit:1}) as CaptureTimelineMembers;assert.ok(member.nextCursor);
- const ids=node.store.list({source:'activity'}).items.map(item=>item.id),unloaded=ids.find(id=>id!==member.items[0].record.id)!;const deleted=await node.app.inject({method:'DELETE',url:'/api/captures/'+unloaded,headers:headers()});assert.equal(deleted.statusCode,200,deleted.body);
+ const ids=(await node.store.list({source:'activity'})).items.map(item=>item.id),unloaded=ids.find(id=>id!==member.items[0].record.id)!;const deleted=await node.app.inject({method:'DELETE',url:'/api/captures/'+unloaded,headers:headers()});assert.equal(deleted.statusCode,200,deleted.body);
  await node.request('/api/capture-browser/timeline',{...scope,cursor:page.nextCursor!},owner,409);await node.request('/api/capture-browser/timeline/members',{...scope,group:group.id,cursor:member.nextCursor!},owner,409);
  const image=(await sharp({create:{width:8,height:8,channels:3,background:'#698373'}}).png().toBuffer()).toString('base64'),id=randomUUID();await node.add({id,deviceId:'generated-screen',deviceName:'Generated screen',platform:'android',capturedAt:'2026-10-29T10:00:00.000Z',durationMs:0,appId:'generated',appName:'Generated',windowTitle:'',source:'screen',imageMime:'image/png',imageBase64:image,ocrText:'',ocr:{status:'pending'},privacy:{collection:'content',mode:'none'}});
  const before=await node.request('/api/capture-browser/timeline',{...scope,limit:1}) as CaptureTimelinePage;assert.ok(before.nextCursor);const response=await node.app.inject({method:'POST',url:'/api/capture-browser/'+id+'/ocr',headers:headers(),payload:{status:'completed',ocrText:'Generated OCR result'}});assert.equal(response.statusCode,200,response.body);
@@ -81,38 +83,38 @@ test('deleting an unloaded member or changing OCR invalidates a previous group a
 });
 
 test('central OCR jobs and results preserve unfiltered page and member cursors while OCR-filtered locators expire',async t=>{
- const dir=await mkdtemp(join(tmpdir(),'mote-timeline-ocr-')),store=new Store(dir,{maintenance:false});
- t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
+ const dir=await mkdtemp(join(tmpdir(),'mote-timeline-ocr-')),store=await openTestStore(dir,{maintenance:false});
+ t.after(async()=>{await store.close();await rm(dir,{recursive:true,force:true});});
  const image=(await sharp({create:{width:8,height:8,channels:3,background:'#6e8179'}}).png().toBuffer()).toString('base64');
  const records=Array.from({length:6},(_,index)=>({id:randomUUID(),deviceId:'generated-ocr-'+Math.floor(index/3),deviceName:'Generated OCR device',platform:'android',capturedAt:new Date(Date.parse(scope.after)+3600000*Math.floor(index/3)+(index%3)*60000).toISOString(),durationMs:0,appId:'generated.app',appName:'Generated app',windowTitle:'Generated screenshot',source:'screen',imageMime:'image/png',imageBase64:image,ocrText:'',ocr:{status:'disabled'},privacy:{collection:'content',mode:'none'}}));
  await store.ingestBatch(records);
- const originals=store.db.prepare('SELECT id,payload_json AS json,fingerprint FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY id').all();
- const timeline=new CaptureTimeline(store),range={...scope,limit:1},first=timeline.page(range,owner),group=first.items[0] as CaptureTimelineGroup;
+ const originals=await store.db.all('SELECT id,payload_json AS json,fingerprint FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY id');
+ const timeline=new CaptureTimeline(store),range={...scope,limit:1},first=await timeline.page(range,owner),group=first.items[0] as CaptureTimelineGroup;
  assert.equal(group.kind,'screen-session');assert.equal(group.recordCount,3);assert.ok(first.nextCursor);
- const second=timeline.page({...range,cursor:first.nextCursor},owner),firstMembers=timeline.members(range,owner,group.id);assert.ok(firstMembers.nextCursor);
- const secondMembers=timeline.members({...range,cursor:firstMembers.nextCursor},owner,group.id),id=secondMembers.items[0].record.id;
- const stable=()=>{
-  assert.deepEqual(timeline.page(range,owner),first,'OCR does not replace the group locator or page cursor');
-  assert.deepEqual(timeline.page({...range,cursor:first.nextCursor!},owner),second);
-  const members=timeline.members({...range,cursor:firstMembers.nextCursor!},owner,group.id);
+ const second=await timeline.page({...range,cursor:first.nextCursor},owner),firstMembers=await timeline.members(range,owner,group.id);assert.ok(firstMembers.nextCursor);
+ const secondMembers=await timeline.members({...range,cursor:firstMembers.nextCursor},owner,group.id),id=secondMembers.items[0].record.id;
+ const stable=async ()=>{
+  assert.deepEqual(await timeline.page(range,owner),first,'OCR does not replace the group locator or page cursor');
+  assert.deepEqual(await timeline.page({...range,cursor:first.nextCursor!},owner),second);
+  const members=await timeline.members({...range,cursor:firstMembers.nextCursor!},owner,group.id);
   assert.equal(members.revision,first.revision);assert.equal(members.group.id,group.id);assert.deepEqual(members.items.map(item=>item.record.id),[id]);
   return members.items[0].record;
  };
- const pending={...range,ocrStatus:'pending' as const},queued=timeline.page(pending,owner),pendingGroup=queued.items[0] as CaptureTimelineGroup;assert.ok(queued.nextCursor);
- store.db.prepare("UPDATE pipeline_work_queue SET content_text='running' WHERE item_id=? AND kind='perception_job' AND revision='ocr'").run(id);
- assert.equal(stable().ocr?.status,'pending');
- assert.throws(()=>timeline.page({...pending,cursor:queued.nextCursor!},owner),{statusCode:409});assert.throws(()=>timeline.members(pending,owner,pendingGroup.id),{statusCode:409});
- const running=timeline.page(pending,owner),runningGroup=running.items[0] as CaptureTimelineGroup;assert.ok(running.nextCursor);
- store.savePerception(id,'ocr',{id:randomUUID(),fingerprint:'generated-ocr-v1',text:'Generated central OCR preview',generatedAt:'2026-10-29T03:00:00.000Z'});
- assert.equal(stable().textPreview,'Generated central OCR preview');assert.equal(stable().ocr?.status,'completed');
- assert.throws(()=>timeline.page({...pending,cursor:running.nextCursor!},owner),{statusCode:409});assert.throws(()=>timeline.members(pending,owner,runningGroup.id),{statusCode:409});
- const completed={...range,ocrStatus:'completed' as const},recognized=timeline.page(completed,owner),recognizedGroup=recognized.items[0] as CaptureTimelineGroup;
- store.savePerception(id,'ocr',{id:randomUUID(),fingerprint:'generated-ocr-v2',text:'Generated replacement OCR preview',generatedAt:'2026-10-29T03:01:00.000Z'});
- assert.equal(stable().textPreview,'Generated replacement OCR preview');
- assert.notEqual(timeline.page(completed,owner).revision,recognized.revision);assert.throws(()=>timeline.members(completed,owner,recognizedGroup.id),{statusCode:409});
- assert.deepEqual(store.db.prepare('SELECT id,payload_json AS json,fingerprint FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY id').all(),originals,'Central OCR preserves original content and membership');
- store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('perception-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({enabled:false}));
- assert.throws(()=>timeline.page({...range,cursor:first.nextCursor!},owner),{statusCode:409});assert.throws(()=>timeline.members(range,owner,group.id),{statusCode:409},'the existing processing-switch invalidation remains intact');
+ const pending={...range,ocrStatus:'pending' as const},queued=await timeline.page(pending,owner),pendingGroup=queued.items[0] as CaptureTimelineGroup;assert.ok(queued.nextCursor);
+ await store.db.run("UPDATE pipeline_work_queue SET content_text='running' WHERE item_id=$1 AND kind='perception_job' AND revision='ocr'", [id]);
+ assert.equal((await stable()).ocr?.status,'pending');
+ await assert.rejects(async ()=>await timeline.page({...pending,cursor:queued.nextCursor!},owner),{statusCode:409});await assert.rejects(async ()=>await timeline.members(pending,owner,pendingGroup.id),{statusCode:409});
+ const running=await timeline.page(pending,owner),runningGroup=running.items[0] as CaptureTimelineGroup;assert.ok(running.nextCursor);
+ await store.savePerception(id,'ocr',{id:randomUUID(),fingerprint:'generated-ocr-v1',text:'Generated central OCR preview',generatedAt:'2026-10-29T03:00:00.000Z'});
+ assert.equal((await stable()).textPreview,'Generated central OCR preview');assert.equal((await stable()).ocr?.status,'completed');
+ await assert.rejects(async ()=>await timeline.page({...pending,cursor:running.nextCursor!},owner),{statusCode:409});await assert.rejects(async ()=>await timeline.members(pending,owner,runningGroup.id),{statusCode:409});
+ const completed={...range,ocrStatus:'completed' as const},recognized=await timeline.page(completed,owner),recognizedGroup=recognized.items[0] as CaptureTimelineGroup;
+ await store.savePerception(id,'ocr',{id:randomUUID(),fingerprint:'generated-ocr-v2',text:'Generated replacement OCR preview',generatedAt:'2026-10-29T03:01:00.000Z'});
+ assert.equal((await stable()).textPreview,'Generated replacement OCR preview');
+ assert.notEqual((await timeline.page(completed,owner)).revision,recognized.revision);await assert.rejects(async ()=>await timeline.members(completed,owner,recognizedGroup.id),{statusCode:409});
+ assert.deepEqual(await store.db.all('SELECT id,payload_json AS json,fingerprint FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY id'),originals,'Central OCR preserves original content and membership');
+ await store.db.run("INSERT INTO runtime_state(key,value) VALUES('perception-effective',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [JSON.stringify({enabled:false})]);
+ await assert.rejects(async ()=>await timeline.page({...range,cursor:first.nextCursor!},owner),{statusCode:409});await assert.rejects(async ()=>await timeline.members(range,owner,group.id),{statusCode:409},'the existing processing-switch invalidation remains intact');
 });
 
 test('existing owner and collector authority also applies to the new read projection',async t=>{
@@ -126,7 +128,7 @@ test('existing owner and collector authority also applies to the new read projec
 
 test('an unloaded source-head replacement invalidates locators and never presents an older version as current',async t=>{
  const node=await fixture(t);await node.add(node.activity('2026-10-29T01:00:00.000Z'));
- node.sources.register({id:'generated-versioned',name:'Generated versions',kind:'custom',deviceId:'generated-version-device',platform:'import'});
+ await node.sources.register({id:'generated-versioned',name:'Generated versions',kind:'custom',deviceId:'generated-version-device',platform:'import'});
  const input={externalId:'same-head',revision:'1',observedAt:'2026-10-29T02:00:00.000Z',title:'Generated same title',kind:'message' as const,layer:'snapshot' as const,text:'Generated first version',deleted:false};
  const old=await node.sources.upsert('generated-versioned',input),first=await node.request('/api/capture-browser/timeline',{...scope,limit:1}) as CaptureTimelinePage;assert.ok(first.nextCursor);
  const all=await node.request('/api/capture-browser/timeline',scope) as CaptureTimelinePage,group=all.items.find((item):item is CaptureTimelineGroup=>item.type==='group')!;
@@ -148,57 +150,70 @@ test('a retained metadata-only screen series has distinct date rows when its ori
 });
 
 async function groupedFixture(t:TestContext,groups:number){
- const dir=await mkdtemp(join(tmpdir(),'mote-timeline-group-reuse-')),store=new Store(dir,{maintenance:false});
- t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
+ const dir=await mkdtemp(join(tmpdir(),'mote-timeline-group-reuse-')),store=await openTestStore(dir,{maintenance:false});
+ t.after(async()=>{await store.close();await rm(dir,{recursive:true,force:true});});
  const records=Array.from({length:groups*2},(_,index)=>{const group=Math.floor(index/2),day=group%3,at=new Date(Date.parse(scope.after)+day*86400000+3600000+(index%2)*1000).toISOString();return {id:randomUUID(),deviceId:'generated-group-'+group,deviceName:'Generated device',platform:'android',capturedAt:at,durationMs:1000,appId:'generated.app',appName:'Generated app',windowTitle:'',source:'activity',ocrText:'',metadata:{version:1,observedAt:at},privacy:{collection:'activity',mode:'none'}};});
  for(let index=0;index<records.length;index+=500)await store.ingestBatch(records.slice(index,index+500));
  const range={...scope,before:'2026-11-01T00:00:00.000Z',limit:100};
- const reads={grouped:0,ctes:0,groupRows:[] as number[],pagedRows:[] as number[]},prepare=store.db.prepare.bind(store.db);
- store.db.prepare=sql=>new Proxy(prepare(sql),{get(target,key){const value=Reflect.get(target,key,target);if(typeof value!=='function')return value;return (...args:unknown[])=>{if(key==='all'||key==='get'){if(/SELECT \* FROM grouped\b/.test(sql))reads.grouped++;if(sql.includes('member_rows AS'))reads.ctes++;}const result=value.apply(target,args);if(key==='all'&&/SELECT \* FROM grouped\b/.test(sql)){reads.groupRows.push(result.length);if(sql.endsWith('LIMIT ?'))reads.pagedRows.push(result.length);}return result;};}});
+ // The PostgreSQL path has no in-process group LRU. Every page must use one
+ // bounded keyset query, including a repeat visit after changing scopes.
+ const reads={grouped:0,ctes:0,groupRows:[] as number[]};
+ const all=PgTransaction.prototype.all;
+ t.mock.method(PgTransaction.prototype,'all',async function(this:PgTransaction,sql:string,params?:readonly unknown[]){
+  const result=await all.call(this,sql,params);
+  if(sql.includes('member_rows AS'))reads.ctes++;
+  if(/SELECT \* FROM grouped\b/.test(sql)){
+   reads.grouped++;
+   assert.match(sql,/LIMIT \$\d+\s*$/);
+   assert.ok(result.length<=Number(params!.at(-1)));
+   reads.groupRows.push(result.length);
+  }
+  return result;
+ });
  return {store,range,reads,records,timeline:new CaptureTimeline(store)};
 }
 const comparablePage=(page:CaptureTimelinePage)=>({...page,items:page.items.map(item=>({...item,id:item.id.split('.')[0]})),nextCursor:page.nextCursor?.split('.')[0]??null});
 
-test('three days and 300 groups reuse grouping across pages and expansion with identical cold and warm results',async t=>{
+test('three days and 300 groups use one bounded SQL query per page and expansion with identical cold and warm results',async t=>{
  const {store,range,reads,timeline,records}=await groupedFixture(t,300),pages:CaptureTimelinePage[]=[];let cursor:string|undefined;
- do{const page=timeline.page({...range,...(cursor?{cursor}:{})},owner);pages.push(page);cursor=page.nextCursor??undefined;}while(cursor);
+ do{const page=await timeline.page({...range,...(cursor?{cursor}:{})},owner);pages.push(page);cursor=page.nextCursor??undefined;}while(cursor);
  assert.equal(pages.length,3);assert.equal(pages.flatMap(page=>page.items).length,300);assert.equal(new Set(pages.flatMap(page=>page.items.map(item=>item.id))).size,300);
  assert.deepEqual(new Set(pages.flatMap(page=>page.items.map(item=>item.day))),new Set(['2026-10-29','2026-10-30','2026-10-31']));
- const group=pages[0].items[0] as CaptureTimelineGroup,before=reads.ctes,members=timeline.members(range,owner,group.id);
+ const group=pages[0].items[0] as CaptureTimelineGroup,before=reads.ctes,members=await timeline.members(range,owner,group.id);
  assert.equal(reads.ctes-before,1,'Expansion executes one member CTE');assert.equal(members.group.recordCount,2);assert.equal(members.items.length,2);
  assert.deepEqual(new Set(members.items.map(item=>item.record.id)),new Set(records.filter(record=>record.deviceId===group.deviceId).map(record=>record.id)));
- assert.equal(reads.grouped,1,'Pagination and expansion calculate grouped rows once');
- for(const [index,page] of pages.entries()){const hit=timeline.page({...range,...(index?{cursor:pages[index-1].nextCursor!}:{})},owner);assert.deepEqual(hit,page);}
+ assert.equal(reads.grouped,3);assert.deepEqual(reads.groupRows,[101,101,100]);
+ for(const [index,page] of pages.entries()){const hit=await timeline.page({...range,...(index?{cursor:pages[index-1].nextCursor!}:{})},owner);assert.deepEqual(hit,page);}
  const cold=new CaptureTimeline(store);cursor=undefined;
- for(const expected of pages){const page=cold.page({...range,...(cursor?{cursor}:{})},owner);assert.deepEqual(comparablePage(page),comparablePage(expected));cursor=page.nextCursor??undefined;}
+ for(const expected of pages){const page=await cold.page({...range,...(cursor?{cursor}:{})},owner);assert.deepEqual(comparablePage(page),comparablePage(expected));cursor=page.nextCursor??undefined;}
 });
 
-test('LRU eviction preserves group expansion with one CTE and keeps recently used scopes',async t=>{
- const {range,reads,timeline}=await groupedFixture(t,9),first=timeline.page(range,owner),group=first.items[0] as CaptureTimelineGroup;
- for(let i=0;i<7;i++)timeline.page({...range,deviceId:'generated-group-'+i},owner);
- const beforeHit=reads.grouped;timeline.page(range,owner);assert.equal(reads.grouped,beforeHit,'Touch the full range before adding a ninth scope');
- timeline.page({...range,deviceId:'generated-group-7'},owner);
- const beforeRecent=reads.grouped;timeline.page(range,owner);assert.equal(reads.grouped,beforeRecent,'Recent range survives eviction');
- const beforeEvicted=reads.grouped;timeline.page({...range,deviceId:'generated-group-0'},owner);assert.equal(reads.grouped,beforeEvicted+1,'Least recent scope must be recomputed');
- for(let i=0;i<9;i++)timeline.page({...range,deviceId:'generated-group-'+i},owner);
- const before=reads.ctes,members=timeline.members({...range,limit:1},owner,group.id);
- assert.equal(reads.ctes-before,1,'An evicted summary and its member page use one CTE');assert.equal(members.group.recordCount,2);assert.equal(members.items.length,1);assert.ok(members.nextCursor);
- const nextBefore=reads.ctes,last=timeline.members({...range,limit:1,cursor:members.nextCursor!},owner,group.id);assert.equal(reads.ctes-nextBefore,1);assert.equal(last.items.length,1);assert.equal(last.nextCursor,null);
+test('alternating nine scopes preserves exact groups and one-CTE expansion without cross-scope reuse',async t=>{
+ const {range,reads,timeline}=await groupedFixture(t,9),first=await timeline.page(range,owner),group=first.items[0] as CaptureTimelineGroup;
+ for(let i=0;i<7;i++)await timeline.page({...range,deviceId:'generated-group-'+i},owner);
+ const beforeHit=reads.grouped;assert.deepEqual(await timeline.page(range,owner),first);assert.equal(reads.grouped,beforeHit+1);
+ await timeline.page({...range,deviceId:'generated-group-7'},owner);
+ const beforeRecent=reads.grouped;assert.deepEqual(await timeline.page(range,owner),first);assert.equal(reads.grouped,beforeRecent+1);
+ const beforeEvicted=reads.grouped;await timeline.page({...range,deviceId:'generated-group-0'},owner);assert.equal(reads.grouped,beforeEvicted+1,'Earlier scope needs exactly one query');
+ for(let i=0;i<9;i++)await timeline.page({...range,deviceId:'generated-group-'+i},owner);
+ const before=reads.ctes,members=await timeline.members({...range,limit:1},owner,group.id);
+ assert.equal(reads.ctes-before,1,'A revisited summary and its member page use one CTE');assert.equal(members.group.recordCount,2);assert.equal(members.items.length,1);assert.ok(members.nextCursor);
+ const nextBefore=reads.ctes,last=await timeline.members({...range,limit:1,cursor:members.nextCursor!},owner,group.id);assert.equal(reads.ctes-nextBefore,1);assert.equal(last.items.length,1);assert.equal(last.nextCursor,null);
 });
 
-test('cached group cursors preserve SQLite byte ordering for tied timestamps',async t=>{
+test('group cursors preserve PostgreSQL key ordering for tied timestamps',async t=>{
  const {range,store,records,timeline}=await groupedFixture(t,3);
  await store.ingestBatch(['generated-Z','generated_a'].map(deviceId=>({...records[1],id:randomUUID(),deviceId})));
- const expected=timeline.page(range,owner).items,seen:CaptureTimelinePage['items']=[];let cursor:string|undefined;
- do{const page=timeline.page({...range,limit:1,...(cursor?{cursor}:{})},owner);seen.push(...page.items);cursor=page.nextCursor??undefined;}while(cursor);
+ const expected=(await timeline.page(range,owner)).items,seen:CaptureTimelinePage['items']=[];let cursor:string|undefined;
+ do{const page=await timeline.page({...range,limit:1,...(cursor?{cursor}:{})},owner);seen.push(...page.items);cursor=page.nextCursor??undefined;}while(cursor);
  assert.equal(expected.length,5);assert.deepEqual(seen,expected);
 });
 
-test('a range above 5000 groups never enters the cache or evicts a reusable small scope',async t=>{
+test('a range above 5000 groups never materializes an extra page or disrupts a narrow scope',async t=>{
  const {range,reads,timeline}=await groupedFixture(t,5002),small={...range,deviceId:'generated-group-0'},large={...range,limit:1};
- timeline.page(small,owner);const first=timeline.page(large,owner),before=reads.grouped;assert.ok(first.nextCursor);
- assert.ok(reads.groupRows.every(count=>count<=5001),'Admission never materializes more than 5001 grouped rows');assert.deepEqual(reads.pagedRows,[2],'Oversized page retains SQL limit + 1');
- const second=timeline.page({...large,cursor:first.nextCursor!},owner);assert.equal(reads.grouped,before+2,'Oversized grouping probes and then uses bounded SQL pagination');assert.notEqual(second.items[0].id,first.items[0].id);assert.deepEqual(reads.pagedRows,[2,2]);
- const beforeSmall=reads.grouped;timeline.page(small,owner);assert.equal(reads.grouped,beforeSmall,'Oversized range does not displace a cached scope');
- const group=first.items[0] as CaptureTimelineGroup,cteBefore=reads.ctes,members=timeline.members(range,owner,group.id);assert.equal(reads.ctes-cteBefore,1,'Uncached expansion uses one CTE');assert.equal(members.items.length,2);assert.equal(members.group.recordCount,2);
+ const narrow=await timeline.page(small,owner);const first=await timeline.page(large,owner),before=reads.grouped;assert.ok(first.nextCursor);
+ assert.deepEqual(reads.groupRows,[1,2]);
+ const second=await timeline.page({...large,cursor:first.nextCursor!},owner);assert.equal(reads.grouped,before+1,'No unbounded admission probe');assert.notEqual(second.items[0].id,first.items[0].id);assert.deepEqual(reads.groupRows,[1,2,2]);
+ const beforeSmall=reads.grouped;assert.deepEqual(await timeline.page(small,owner),narrow);assert.equal(reads.grouped,beforeSmall+1);assert.deepEqual(reads.groupRows,[1,2,2,1]);
+ const group=first.items[0] as CaptureTimelineGroup,cteBefore=reads.ctes,members=await timeline.members(range,owner,group.id);assert.equal(reads.ctes-cteBefore,1,'Uncached expansion uses one CTE');assert.equal(members.items.length,2);assert.equal(members.group.recordCount,2);
 });

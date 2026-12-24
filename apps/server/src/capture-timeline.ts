@@ -35,9 +35,16 @@ export class CaptureTimeline {
   )`;
   // Recompute against the same database snapshot as the page. A generation for
   // all writes would also invalidate signed cursors on unrelated imports.
+  // A job can move from queued to running without leaving the pending
+  // filter. Replaced OCR previews likewise keep the same completed status.
+  const ocr=range.ocrStatus?`,
+    (SELECT jsonb_build_array(q.content_text,q.metadata_json->>'error') FROM pipeline_work_queue q
+      WHERE q.id='pjob:'||scope_records.id||':ocr' AND q.kind='perception_job'),
+    (SELECT o.content_text FROM item_outputs o WHERE o.item_id=scope_records.id
+      AND o.kind='perception_result' AND o.revision='ocr' AND o.current)`:'';
   const state=await this.store.db.get<{digest:string;enabled:string}>(base+`
     SELECT coalesce((SELECT value::jsonb->>'enabled' FROM runtime_state WHERE key='perception-effective'),'') enabled,
-      encode(sha256(convert_to(coalesce(string_agg(jsonb_build_array(id,fingerprint,session_id,asset_hash,series)::text,
+      encode(sha256(convert_to(coalesce(string_agg(jsonb_build_array(id,fingerprint,session_id,asset_hash,series${ocr})::text,
         E'\\n' ORDER BY id),''),'UTF8')),'hex') AS digest FROM scope_records`,p.values);
   const revision=createHash('sha256').update(JSON.stringify([scope,state])).digest('hex');
   const days=p.bind(JSON.stringify(dayBuckets(range.after,range.before,timeZone)));
