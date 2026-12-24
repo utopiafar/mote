@@ -356,7 +356,9 @@ export class JobQueue {
  async deferLocalEffects(write:()=>MaybePromise<void>){
   const parent=this.deferredLocalEffects.getStore(),effects:Array<()=>void>=[];
   await this.deferredLocalEffects.run(effects,write);
-  if(parent){parent.push(...effects);return ()=>{};}
+  // Nested cancellations populate their effect list on commit. Forward it
+  // after those hooks run, before the outer owner invokes its cleanup.
+  if(parent){this.store.db.afterCommit(()=>{parent.push(...effects);});return ()=>{};}
   let applied=false;
   return ()=>{if(applied)return;applied=true;const errors:unknown[]=[];for(const effect of effects)try{effect();}catch(error){errors.push(error);}if(errors.length)throw new AggregateError(errors,'Execution local cleanup failed');};
  }
@@ -489,7 +491,10 @@ export class JobQueue {
  async isCurrentInputGrant(id:string,fence:string){const step=await this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&await this.isCurrentGrant(id,fence)&&await handler.validate(step)&&(await handler.validateGrant?.(step)??true));}
  async isCurrentInputAuthority(id:string){const step=await this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&['running','waiting'].includes(step.state)&&await handler.validate(step)&&(await handler.validateGrant?.(step)??true));}
  hasActive(kind:string){return [...this.active.values()].some(entry=>entry.kind===kind);}
- isActiveStep(id:string){return this.active.has(id)||this.isVaultActiveStep(id);}
+ // Revoking a grant stops scheduling immediately. A transport that ignores
+ // AbortSignal can still be settling when Memory reports stop progress.
+ private readonly executing=new Map<string,number>();
+ isActiveStep(id:string,includeSettling=false){return this.active.has(id)||this.isVaultActiveStep(id)||includeSettling&&this.executing.has(id);}
 
  private scheduleTick(){
   if(this.stopping||this.quiescing||this.scheduled)return;
@@ -788,7 +793,16 @@ export class JobQueue {
     },{maxRetries:0});
    }});
    await assertGrant();
-   const result=await withExecutionCancellation(signal,()=>this.currentStepId.run(row.id,()=>this.continuation.run(assertContinuation,()=>this.modelAuthority?this.modelAuthority.runStep(step,authorizedSignal=>handler.execute(step,authorizedSignal,grant),signal):handler.execute(step,signal,grant))));
+   const execute=async (authorizedSignal:AbortSignal)=>{
+    this.executing.set(row.id,(this.executing.get(row.id)??0)+1);
+    try{return await handler.execute(step,authorizedSignal,grant);}
+    finally{
+     const remaining=this.executing.get(row.id)!-1;
+     if(remaining)this.executing.set(row.id,remaining);else this.executing.delete(row.id);
+    }
+   };
+   const result=await withExecutionCancellation(signal,()=>this.currentStepId.run(row.id,()=>this.continuation.run(assertContinuation,
+    ()=>this.modelAuthority?this.modelAuthority.runStep(step,execute,signal):execute(signal))));
    signal.throwIfAborted();
    await db.transaction(async tx=>{
     await lockGrant();

@@ -34,9 +34,9 @@ export function createMemoryControl({store,pipeline,lifecycle,executor,now=Date.
   const automaticParents=new Set((await lifecycle.view()).extensions.filter(extension=>['extraction','consolidation'].includes(extension.id)&&extension.active&&!extension.active.manual).map(extension=>'lifecycle:'+extension.active!.id));
   for(const row of await db.all<{id:string;json:MemoryJob}>("SELECT b.id,j.json FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id WHERE j.status='cancelled'")){
    const job=row.json;
-   if(executor.isActiveStep(String(row.id))&&(!automaticOnly||job.automatic||job.automaticGrant||job.automaticGrants?.length||automaticParents.has(job.importJobId!)))active++;
+   if(executor.isActiveStep(String(row.id),true)&&(!automaticOnly||job.automatic||job.automaticGrant||job.automaticGrants?.length||automaticParents.has(job.importJobId!)))active++;
   }
-  for(const extension of (await lifecycle.view()).extensions)if(['extraction','consolidation'].includes(extension.id)&&extension.active&&extension.status==='cancelled'&&(!automaticOnly||!extension.active.manual)&&executor.isActiveStep('lifecycle:'+extension.active.id))active++;
+  for(const extension of (await lifecycle.view()).extensions)if(['extraction','consolidation'].includes(extension.id)&&extension.active&&extension.status==='cancelled'&&(!automaticOnly||!extension.active.manual)&&executor.isActiveStep('lifecycle:'+extension.active.id,true))active++;
   return active;
  };
  return {
