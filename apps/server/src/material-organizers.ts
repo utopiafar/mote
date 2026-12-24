@@ -149,6 +149,14 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
     if(record&&await current(store,record.id)){allowed.add(record.id);return record;}
     return undefined;
   };
+  // Preserve the group's query order and recheck eligibility after hydration,
+  // without one pair of round trips per member inside the fenced commit.
+  const permittedGroup=async (rows:{id:string}[])=>{
+    const records=await store.evidence(rows.map(row=>row.id));
+    const eligible=await store.currentEvidenceIds(records.map(record=>record.id));
+    for(const id of eligible)allowed.add(id);
+    return {records:records.filter(record=>eligible.has(record.id))};
+  };
   const sourceHead=async ()=>{
     if(!group.sourceId||!group.externalId)return;
     const row=await store.db.get("SELECT content_text AS capture_id,CASE WHEN current=false THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2",[group.sourceId,group.externalId]) as {capture_id:string;deleted:number}|undefined;
@@ -161,7 +169,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
       AND (c.payload_json#>>'{provenance,document,coding,projectKey}')=$3
       AND (c.payload_json#>>'{provenance,document,coding,sessionId}')=$4
       ORDER BY c.occurred_at DESC,c.id DESC`,[group.sourceId,group.provider,group.projectKey,group.sessionId]) as {id:string}[];
-    return {records:(await asyncMap(rows,async row=>await permit(await capture(store,row.id)))).filter((r):r is CaptureRecord=>Boolean(r))};
+    return permittedGroup(rows);
   };
   const screenGroup=async ()=>{
     if(!group.groupKey||!group.deviceId)return {records:[]};
@@ -169,7 +177,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
       WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND c.observation_key=$1 AND c.device_id=$2
       AND (c.capture_source='screen' OR (c.capture_source='ui_page' AND c.payload_json#>>'{metadata,uiPage,version}'='1'))
       ORDER BY c.occurred_at,c.id`,[group.groupKey,group.deviceId]) as {id:string}[];
-    return {records:(await asyncMap(rows,async row=>await permit(await capture(store,row.id)))).filter((r):r is CaptureRecord=>Boolean(r))};
+    return permittedGroup(rows);
   };
   const uiPageGroup=async()=>{
     if(group.captureId)return {records:[await permit(await capture(store,group.captureId))].filter((r):r is CaptureRecord=>Boolean(r))};
@@ -263,7 +271,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
       WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=$1 AND occurred_at>=$2 AND occurred_at<$3
       AND capture_source IN ('notification','activity','media','device_event','ui_page','screen')
       ORDER BY occurred_at ASC,id ASC LIMIT 256`,[group.deviceId,group.windowStart,group.windowEnd]) as {id:string}[];
-    return {records:(await asyncMap(rows,async row=>await permit(await capture(store,row.id)))).filter((r):r is CaptureRecord=>Boolean(r))};
+    return permittedGroup(rows);
   };
   return Object.freeze({capture:async ()=>group.captureId?await permit(await capture(store,group.captureId)):undefined,sourceHead,codingSession,screenGroup,uiPageGroup,mediaIntervals,activityWindow,file});
 }
