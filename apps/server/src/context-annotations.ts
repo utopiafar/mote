@@ -125,6 +125,7 @@ export class ContextAnnotationStore {
   }
   async delete(targetType:AnnotationTargetType,targetId:string){
     return this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,[JSON.stringify(['annotation',targetType,targetId])]);
       const result=await tx.run('DELETE FROM context_annotations WHERE target_type=$1 AND target_id=$2',[targetType,targetId]);
       if(result.changes)await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
       return !!result.changes;
@@ -155,14 +156,17 @@ export class ContextAnnotationStore {
   /** Merge an answered owner question into an item's unified annotation note,
    * preserving exact leading/trailing whitespace of the owner's reply. */
   async appendItemNote(targetId:string,entry:string){
-    if(!entry.trim())return {annotation:await this.get('item',targetId),changed:false};
-    const existing=await this.get('item',targetId);
-    const prior=existing?.note??'';
-    if(prior===entry||prior.split('\n\n').includes(entry)){
-      return {annotation:existing,changed:false};
-    }
-    const combined=prior?`${prior}\n\n${entry}`:entry;
-    return this.set('item',targetId,{note:combined.slice(0,12000)});
+    return this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,[JSON.stringify(['annotation','item',targetId])]);
+      if(!entry.trim())return {annotation:await this.get('item',targetId),changed:false};
+      const existing=await this.get('item',targetId);
+      const prior=existing?.note??'';
+      if(prior===entry||prior.split('\n\n').includes(entry)){
+        return {annotation:existing,changed:false};
+      }
+      const combined=prior?`${prior}\n\n${entry}`:entry;
+      return this.set('item',targetId,{note:combined.slice(0,12000)});
+    });
   }
   /** Resolve effective annotation with `item > source > default` precedence. */
   async resolveForItem(itemId:string,sourceId?:string):Promise<ResolvedContextAnnotation> {
@@ -197,6 +201,7 @@ export class ContextAnnotationStore {
       if(seen.has(key))throw new StoreError('Duplicate portable context annotation');
       seen.add(key);
       if(row.revision<1)continue;
+      await lockEvidence(tx,[JSON.stringify(['annotation',row.targetType,row.targetId])]);
       const existing=await this.get(row.targetType,row.targetId);
       if(existing){
         if(existing.revision===row.revision&&(existing.ownerRelation!==row.ownerRelation||existing.note!==row.note)){
@@ -230,19 +235,19 @@ function emptySourceAnnotation(sourceId:string,ownerRelation:OwnerRelation|null)
   return {targetType:'source',targetId:sourceId,ownerRelation,note:'',revision:0};
 }
 
-function assertSourceExists(store:Store,sourceId:string){
-  const row=store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId);
+async function assertSourceExists(store:Store,sourceId:string){
+  const row=await store.db.get("SELECT 1 FROM sources WHERE id=$1 AND config_json ? 'id' FOR UPDATE",[sourceId]);
   if(!row)throw new StoreError('Source not found',404);
 }
 
-function resolveItemTarget(store:Store,itemId:string):{kind:'material'|'capture';sourceId?:string} {
+async function resolveItemTarget(store:Store,itemId:string):Promise<{kind:'material'|'capture';sourceId?:string}> {
   if(materialIdPattern.test(itemId)){
-    const row=store.db.prepare("SELECT content_text AS source_id FROM material_state WHERE id='mh:'||? AND kind='material_head' AND current=1").get(itemId) as {source_id:string}|undefined;
+    const row=await store.db.get<{source_id:string}>("SELECT content_text AS source_id FROM material_state WHERE id='mh:'||$1 AND kind='material_head' AND current FOR SHARE",[itemId]);
     if(!row)throw new StoreError('Material not found',404);
     return {kind:'material',sourceId:String(row.source_id)};
   }
   if(uuidPattern.test(itemId)){
-    const row=store.db.prepare("SELECT source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(itemId) as {source_id:string|null}|undefined;
+    const row=await store.db.get<{source_id:string|null}>("SELECT source_id FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded FOR SHARE",[itemId]);
     if(!row)throw new StoreError('Capture not found',404);
     return {kind:'capture',sourceId:row.source_id??undefined};
   }
@@ -254,38 +259,33 @@ export function registerContextAnnotationRoutes(app:FastifyInstance,deps:Context
   const {store,annotations,owner}=deps;
 
   app.get('/api/annotations/source/:sourceId',async request=>{
-    owner(request);
+    await owner(request);
     const sourceId=sourceDescriptionDeclarationSchema.shape.sourceId.parse((request.params as {sourceId:string}).sourceId);
-    assertSourceExists(store,sourceId);
-    return annotations.get('source',sourceId)??emptySourceAnnotation(sourceId,deps.getSourceOwnerRelation(sourceId));
+    await assertSourceExists(store,sourceId);
+    return await annotations.get('source',sourceId)??emptySourceAnnotation(sourceId,await deps.getSourceOwnerRelation(sourceId));
   });
 
   app.put('/api/annotations/source/:sourceId',{bodyLimit:32768},async request=>{
-    owner(request);
+    await owner(request);
     const sourceId=sourceDescriptionDeclarationSchema.shape.sourceId.parse((request.params as {sourceId:string}).sourceId);
-    assertSourceExists(store,sourceId);
+    await assertSourceExists(store,sourceId);
     const body=sourceAnnotationUpdateSchema.parse(request.body??{});
     const reprocessExisting=body.reprocessExisting===true;
-    let saved:{annotation:ContextAnnotation|undefined;changed:boolean};
     let refreshedMaterialIds:string[]=[];
-    const db=store.db,own=!db.isTransaction;
-    if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      saved=annotations.set('source',sourceId,{
+    const saved=await store.db.transaction(async()=>{
+      await assertSourceExists(store,sourceId);
+      const saved=await annotations.set('source',sourceId,{
         ...(body.ownerRelation!==undefined?{ownerRelation:body.ownerRelation}:{}),
         ...(body.note!==undefined?{note:body.note}:{}),
       });
       if(saved.changed){
-        deps.syncSourceRecord(sourceId,saved.annotation);
+        await deps.syncSourceRecord(sourceId,saved.annotation);
       }
       if(reprocessExisting){
-        refreshedMaterialIds=deps.refreshSourceMaterials(sourceId);
+        refreshedMaterialIds=await deps.refreshSourceMaterials(sourceId);
       }
-      if(own)db.exec('COMMIT');
-    }catch(error){
-      if(own&&db.isTransaction)db.exec('ROLLBACK');
-      throw error;
-    }
+      return saved;
+    });
     const reprocessedJobIds=reprocessExisting&&refreshedMaterialIds.length
       ?await deps.reprocess({
         materialIds:refreshedMaterialIds,
@@ -299,66 +299,56 @@ export function registerContextAnnotationRoutes(app:FastifyInstance,deps:Context
   });
 
   app.delete('/api/annotations/source/:sourceId',async request=>{
-    owner(request);
+    await owner(request);
     const sourceId=sourceDescriptionDeclarationSchema.shape.sourceId.parse((request.params as {sourceId:string}).sourceId);
-    assertSourceExists(store,sourceId);
-    let deleted=false;
-    const db=store.db,own=!db.isTransaction;
-    if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      deleted=annotations.delete('source',sourceId);
-      if(deleted)deps.syncSourceRecord(sourceId,undefined);
-      if(own)db.exec('COMMIT');
-    }catch(error){
-      if(own&&db.isTransaction)db.exec('ROLLBACK');
-      throw error;
-    }
+    await assertSourceExists(store,sourceId);
+    const deleted=await store.db.transaction(async()=>{
+      await assertSourceExists(store,sourceId);
+      const deleted=await annotations.delete('source',sourceId);
+      if(deleted)await deps.syncSourceRecord(sourceId,undefined);
+      return deleted;
+    });
     return {deleted,targetType:'source' as const,targetId:sourceId};
   });
 
   app.get('/api/annotations/item/:itemId',async request=>{
-    owner(request);
+    await owner(request);
     const itemId=annotationTargetIdSchema.parse((request.params as {itemId:string}).itemId);
-    const target=resolveItemTarget(store,itemId);
-    const annotation=annotations.get('item',itemId)??null;
+    const target=await resolveItemTarget(store,itemId);
+    const annotation=await annotations.get('item',itemId)??null;
     return {
       annotation,
-      resolved:annotations.resolveForItem(itemId,target.sourceId),
+      resolved:await annotations.resolveForItem(itemId,target.sourceId),
     };
   });
 
   app.put('/api/annotations/item/:itemId',{bodyLimit:32768},async request=>{
-    owner(request);
+    await owner(request);
     const itemId=annotationTargetIdSchema.parse((request.params as {itemId:string}).itemId);
-    const target=resolveItemTarget(store,itemId);
+    const target=await resolveItemTarget(store,itemId);
     const body=contextAnnotationUpdateSchema.parse(request.body??{});
-    let saved:{annotation:ContextAnnotation|undefined;changed:boolean};
     let materialRef:string|undefined;
     let affectedMaterialIds:string[]=[];
-    const db=store.db,own=!db.isTransaction;
-    if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      saved=annotations.set('item',itemId,{
+    const saved=await store.db.transaction(async()=>{
+      await resolveItemTarget(store,itemId);
+      const saved=await annotations.set('item',itemId,{
         ...(body.ownerRelation!==undefined?{ownerRelation:body.ownerRelation}:{}),
         ...(body.note!==undefined?{note:body.note}:{}),
       });
       if(saved.changed){
         if(target.kind==='material'){
-          materialRef=deps.refreshMaterial(itemId);
+          materialRef=await deps.refreshMaterial(itemId);
           affectedMaterialIds=[itemId];
         }else{
-          affectedMaterialIds=deps.findMaterialsForCapture(itemId);
+          affectedMaterialIds=await deps.findMaterialsForCapture(itemId);
           for(const matId of affectedMaterialIds){
-            const ref=deps.refreshMaterial(matId);
+            const ref=await deps.refreshMaterial(matId);
             if(!materialRef&&ref)materialRef=ref;
           }
         }
       }
-      if(own)db.exec('COMMIT');
-    }catch(error){
-      if(own&&db.isTransaction)db.exec('ROLLBACK');
-      throw error;
-    }
+      return saved;
+    });
     const reprocessedJobIds=saved.changed
       ?await deps.reprocess({
         materialIds:affectedMaterialIds,
@@ -368,40 +358,35 @@ export function registerContextAnnotationRoutes(app:FastifyInstance,deps:Context
       :[];
     return {
       annotation:saved.annotation??null,
-      resolved:annotations.resolveForItem(itemId,target.sourceId),
+      resolved:await annotations.resolveForItem(itemId,target.sourceId),
       ...(materialRef?{materialRef}:{}),
       reprocessedJobIds,
     };
   });
 
   app.delete('/api/annotations/item/:itemId',async request=>{
-    owner(request);
+    await owner(request);
     const itemId=annotationTargetIdSchema.parse((request.params as {itemId:string}).itemId);
-    const target=resolveItemTarget(store,itemId);
-    let deleted=false;
+    const target=await resolveItemTarget(store,itemId);
     let materialRef:string|undefined;
     let affectedMaterialIds:string[]=[];
-    const db=store.db,own=!db.isTransaction;
-    if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      deleted=annotations.delete('item',itemId);
+    const deleted=await store.db.transaction(async()=>{
+      await resolveItemTarget(store,itemId);
+      const deleted=await annotations.delete('item',itemId);
       if(deleted){
         if(target.kind==='material'){
-          materialRef=deps.refreshMaterial(itemId);
+          materialRef=await deps.refreshMaterial(itemId);
           affectedMaterialIds=[itemId];
         }else{
-          affectedMaterialIds=deps.findMaterialsForCapture(itemId);
+          affectedMaterialIds=await deps.findMaterialsForCapture(itemId);
           for(const matId of affectedMaterialIds){
-            const ref=deps.refreshMaterial(matId);
+            const ref=await deps.refreshMaterial(matId);
             if(!materialRef&&ref)materialRef=ref;
           }
         }
       }
-      if(own)db.exec('COMMIT');
-    }catch(error){
-      if(own&&db.isTransaction)db.exec('ROLLBACK');
-      throw error;
-    }
+      return deleted;
+    });
     const reprocessedJobIds=deleted
       ?await deps.reprocess({
         materialIds:affectedMaterialIds,
@@ -411,7 +396,7 @@ export function registerContextAnnotationRoutes(app:FastifyInstance,deps:Context
       :[];
     return {
       deleted,
-      resolved:annotations.resolveForItem(itemId,target.sourceId),
+      resolved:await annotations.resolveForItem(itemId,target.sourceId),
       ...(materialRef?{materialRef}:{}),
       reprocessedJobIds,
     };

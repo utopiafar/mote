@@ -139,3 +139,32 @@ test('hide and reclaim preserve only authorized memory scope until a later expli
     assert.equal(await store.db.get("SELECT id FROM memory_provider_evidence_revocations WHERE id=$1 AND json ? 'releasedOriginal'",[n.id]),undefined);
   }
 });
+
+import {ContextAnnotationStore,registerContextAnnotationRoutes} from '../src/context-annotations.js';
+import Fastify from 'fastify';
+
+test('concurrent annotation appends serialize and failed annotation refresh rolls the mutation back',async t=>{
+  const {store}=await fixture(t);
+  const {id}=await store.ingest(note());
+  const annotations=new ContextAnnotationStore(store);
+  await Promise.all(['one','two','three'].map(entry=>annotations.appendItemNote(id,entry)));
+  const prior=await annotations.get('item',id);
+  assert.deepEqual(prior?.note.split('\n\n').sort(),['one','three','two']);
+  const app=Fastify();
+  t.after(()=>app.close());
+  let fail=true;
+  registerContextAnnotationRoutes(app,{store,annotations,owner:()=>{},syncSourceRecord:()=>{},
+    refreshMaterial:()=>undefined,refreshSourceMaterials:()=>[],findMaterialsForCapture:()=>{
+      if(fail)throw Error('synthetic failure');
+      return [];
+    },getSourceOwnerRelation:()=>null,reprocess:async()=>[]});
+  const url='/api/annotations/item/'+id;
+  assert.equal((await app.inject({method:'PUT',url,payload:{note:'new'}})).statusCode,500);
+  assert.deepEqual(await annotations.get('item',id),prior);
+  fail=false;
+  const saved=await app.inject({method:'PUT',url,payload:{note:'new'}});
+  assert.equal(saved.statusCode,200);
+  assert.equal(saved.json().annotation.note,'new');
+  await store.forget(id);
+  assert.equal((await app.inject({method:'GET',url})).statusCode,404);
+});
