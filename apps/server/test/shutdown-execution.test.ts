@@ -96,7 +96,12 @@ test('app.close preserves 180 model waits, queues, retry deadlines and explicit 
  // tick() admits new work without waiting for older work. Include the separate
  // text task, which can already own the file pool before model waits resume.
  await next.executor.drain([...await next.processing.prepare(),(await fileStep(next,queued)).id]);await next.processing.tick();await next.processing.tick();
- assert.equal(calls,180);for(const id of [...missing,queued])assert.equal((await next.files.detail(id)).job.state,'succeeded');
+ assert.equal(calls,180);
+ for(const id of [...missing,queued]){
+  const {job}=await next.files.detail(id);
+  assert.ok(job);
+  assert.equal(job.state,'succeeded',JSON.stringify({id,state:job.state,stage:job.stage,error:job.error}));
+ }
  assert.equal((await fileStep(next,backoff)).attempts,2);assert.equal((await fileStep(next,backoff)).availableAt,deadline);
  assert.equal((await fileStep(next,failed)).state,'failed');assert.equal((await fileStep(next,cancelled)).state,'cancelled');
 });
