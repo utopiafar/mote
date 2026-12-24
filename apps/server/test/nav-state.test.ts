@@ -9,7 +9,8 @@ import type {NavRevisionKey,NavState} from '@mote/shared';
 import {buildApp,type QueryAgent} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {EvidenceStore} from '../src/evidence-store.js';
-import {readNavAggregates,registerNavBadge} from '../src/nav-state.js';
+import {publishOperations} from '../src/operation-journal.js';
+import {NavStateReader,readNavAggregates,registerNavBadge} from '../src/nav-state.js';
 
 const owner='synthetic-owner-for-nav-state-tests';
 const headers={authorization:`Bearer ${owner}`};
@@ -162,4 +163,28 @@ test('nav-state revision aggregates use covering indexes without full-row JSON s
   for(const index of ['assistant_cards_revision','assistant_commitments_revision','matters_revision','memories_version'])
     assert.match(plan,new RegExp('Index Only Scan using '+index+' on '),plan);
   assert.doesNotMatch(plan,/Seq Scan on (assistant_cards|assistant_commitments|assistant_matters|memories)\b/,plan);
+});
+
+test('operations and query progress from a peer cannot starve navigation reads',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'mote-nav-progress-'));
+  const store=await openTestStore(directory),peer=await openTestStore(directory);
+  t.after(async()=>{await peer.close();await store.close();await rm(directory,{recursive:true,force:true});});
+  const reader=new NavStateReader({store});
+  const get=store.db.get.bind(store.db);
+  let writes=0;
+  t.mock.method(store.db,'get',async(sql:string,params?:readonly unknown[])=>{
+    const row=await get(sql,params);
+    if(sql.includes(' AS library')){
+      await publishOperations(peer.db,['generated-operation']);
+      await publishOperations(peer.db,['generated-query'],true);
+      writes++;
+    }
+    return row;
+  });
+  const first=await reader.read();
+  assert.equal(JSON.parse(first.body).revisions.library,'0');
+  assert.equal(writes,1);
+  await publishOperations(peer.db,['generated-operation']);
+  assert.equal((await reader.read()).etag,first.etag);
+  assert.equal(writes,1,'unrelated progress must not evict the cached navigation snapshot');
 });

@@ -5,7 +5,7 @@ import type {PgDatabase} from './pg-database.js';
 import type {NavRevisionKey,NavState} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {StoreError} from './evidence-store.js';
-import {NAV_REVISION,projectionFence,readProjectionRevision,projectionRevisionSource} from './projection-revisions.js';
+import {ALL_SCOPES,OPERATIONS_REVISION,QUERY_REVISION,projectionFence,projectionRevisionSource} from './projection-revisions.js';
 import {registerEventsSseRoute} from './events-sse.js';
 
 type NavBadgeRead=()=>number|boolean|Promise<number|boolean>;
@@ -56,6 +56,9 @@ export async function readNavAggregates(db:PgDatabase){
 }
 
 type Snapshot={body:string;etag:string};
+// Progress notifications can continue throughout a read. They update neither
+// the navigation aggregates nor Ideas. Live plugin badges supply their own value.
+const navScopes=ALL_SCOPES.filter(scope=>scope!==OPERATIONS_REVISION&&scope!==QUERY_REVISION);
 export class NavStateReader {
   readonly projections;
   private cached?:{key:string;expires:number;snapshot:Snapshot};
@@ -79,7 +82,11 @@ export class NavStateReader {
         if(id==='connections')continue;
         try{this.assign(badges,id,await read());}catch(error){this.report(error);}
       }
-      const key=async()=>JSON.stringify([await readProjectionRevision(db,NAV_REVISION),await projectionFence(db),await ideas?.authority(),badges]);
+      const key=async()=>{
+        const revisions=await projectionFence(db,navScopes);
+        if(revisions.some(value=>value===undefined))throw new StoreError('Navigation revisions unavailable',503);
+        return JSON.stringify([revisions,await ideas?.authority(),badges]);
+      };
       const before=await key(),now=Date.now();
       if(!db.inTransaction&&this.cached?.key===before&&now<this.cached.expires&&before===await key()&&ideasBadges.get(db)===ideas)return this.cached.snapshot;
       const cachedCount=await ideas?.cached(now);
