@@ -5,12 +5,12 @@ import type {EvidenceStore as Store} from './evidence-store.js';
 import {moteText} from './i18n.js';
 import type {FastifyInstance} from 'fastify';
 import type {MemoryRead} from './evidence-read-ports.js';
-import type {Memory} from './memory-schema.js';
 import {navigationScopeSchema} from './context-navigation.js';
 import {StoreError,sha256} from './evidence-store.js';
 import {formatEvidenceRef} from '@mote/shared';
+type PageItem=Awaited<ReturnType<MemoryRead['memoryPageAsync']>>['items'][number];
 export type TreeMemoryRead=Pick<MemoryRead,'memoryPageAsync'> & {
-  memoryListStillPresent(items:Memory[],ownerArchive:boolean):Promise<Memory[]>;
+  memoryListStillPresent(items:PageItem[],ownerArchive:boolean):Promise<PageItem[]>;
 };
 
 const identity=z.string().regex(/^[a-z][a-z0-9.-]{0,99}$/);
@@ -30,8 +30,16 @@ export class ContextTreeRegistry {
   private store?:Store;
   private canPublish=()=>true;
   automatic?:AutomaticTopics;
+  // Cordis contributions return a disposer immediately. Join their journal
+  // writes at activation, reads and shutdown, preserving registration order.
+  private pending=Promise.resolve();
+  flush(){return this.pending;}
   private publishChange(kind:'registry'|'classifier'){
-    if(this.store?.db.isOpen&&this.canPublish())publishOperationChange(this.store,'context-trees:'+kind);
+    const store=this.store;
+    if(!store||!this.canPublish())return;
+    this.pending=this.pending.then(async()=>{await publishOperationChange(store,'context-trees:'+kind);});
+    void this.pending.catch(()=>{}); // flush reports the failure to the host
+
   }
   /** Attach the plugin-owned automatic topic index. The registry never
    * constructs it; classifier changes flow back through this catalog. */
@@ -103,17 +111,19 @@ export class ContextTreeRegistry {
     return false;
   }
   async catalog(reader?:TreeMemoryRead,scope:unknown={}){
+    await this.flush();
     const registered:ContextTree[]=[];
     for(const tree of this.trees.values())if(await this.registeredTreeVisible(reader,scope,tree))registered.push(tree);
     return {classification:this.automatic?.state()??{state:'unavailable'},items:[...(await this.automaticTrees(reader,scope)??[]),...registered].map(tree=>({...tree,label:moteText(tree.label),nodes:tree.nodes.map(({select:_,...node})=>({...node,label:moteText(node.label)}))}))};
   }
   async page(reader:TreeMemoryRead,treeId:string,nodeId:string,raw:unknown,ownerArchive=true){
+    await this.flush();
     const automatic=treeId.startsWith('auto.');
     const {cursor,limit,...scope}=querySchema.parse(raw);
     const navigation=Object.fromEntries(Object.keys(navigationScopeSchema.shape).filter(key=>scope[key as keyof typeof scope]!==undefined).map(key=>[key,scope[key as keyof typeof scope]]));
     const tree=automatic?(await this.automaticTrees(reader,navigation,treeId))?.find(tree=>tree.id===treeId):this.trees.get(treeId),node=tree?.nodes.find(value=>value.id===nodeId);
     if(!tree||!node||!automatic&&!await this.registeredTreeVisible(reader,navigation,tree))throw new StoreError('Context tree node not found',404);
-    const items:Memory[]=[];
+    const items:PageItem[]=[];
     let nextCursor:string|null=null;
     try{
       const signature=sha256(JSON.stringify({tree,node,revision:this.revision,scope}));
@@ -121,10 +131,10 @@ export class ContextTreeRegistry {
       if(cursor){try{const p=positionSchema.parse(JSON.parse(Buffer.from(cursor,'base64url').toString()));if(p.signature!==signature)throw Error();start=p.start;offset=p.offset;expectedPage=p.page;}catch{throw new StoreError('Context tree changed; restart browsing',409);}}
       const encode=(page:string)=>Buffer.from(JSON.stringify({signature,start,offset,page})).toString('base64url');
       const selectedIds=node.select.memoryIds&&new Set(node.select.memoryIds);
-      const matches=(memory:Memory)=>{const s=node.select;return (!s.domain||memory.domain===s.domain)&&(!s.kind||memory.kind===s.kind)&&(!s.codingKind||memory.coding?.kind===s.codingKind)&&(!selectedIds||selectedIds.has(memory.id));};
+      const matches=(memory:PageItem)=>{const s=node.select;return (!s.domain||memory.domain===s.domain)&&(!s.kind||memory.kind===s.kind)&&(!s.codingKind||memory.coding?.kind===s.codingKind)&&(!selectedIds||selectedIds.has(memory.id));};
       scan: for(let batch=0;batch<10;batch++){
         const page=await reader.memoryPageAsync({...scope,includeHistory:scope.includeHistory==='true',includeStale:scope.includeStale==='true',cursor:start??undefined,limit:100},ownerArchive);
-        const hash=sha256(JSON.stringify(page.items.map(item=>[item.id,item.revision??item.fingerprint,item.status])));
+        const hash=sha256(JSON.stringify(page.items.map(item=>[item.id,'revision' in item?item.revision:item.fingerprint,item.status])));
         if(expectedPage&&expectedPage!==hash)throw new StoreError('Context tree contents changed; restart browsing',409);
         expectedPage=undefined;
         for(;offset<page.items.length;offset++){

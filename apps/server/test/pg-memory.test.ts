@@ -272,3 +272,48 @@ test('batch settlement rejects an asynchronous disclosure withdrawal during an o
    assert.deepEqual(await store.db.all('SELECT id FROM task_records WHERE result_json IS NOT NULL'),[]);
  }finally{resume.resolve();await batches.close();await queue.close();authority.close();}
 });
+
+test('topic replay checks all original pins, committed heads, classifier lifetime and disclosure after asynchronous reads',async t=>{
+  const {AutomaticTopics}=await import('../src/automatic-topics.js');
+  const {memories,reader,store,original}=await setup(t);
+  const {createContextTrees}=await import('../src/context-trees.js');
+  const registry=createContextTrees();
+  const topics=new AutomaticTopics(store,reader);
+  registry.attachAutomatic(topics,{store});
+  const pins:string[]=[],ids:string[]=[];
+  for(const text of ['Generated topic input','Another unassigned input']){
+    const result=await original(text),card=(await memories.extract(result,'generated')).items[0];
+    pins.push(result.citations[0].id);
+    ids.push((await memories.publish(card.id,card.version)).id);
+  }
+  const input={operationId:randomUUID(),classifierId:'generated',memoryIds:ids};
+  const authority={admissionId:randomUUID(),signal:new AbortController().signal,assertCurrent:async()=>{await store.db.get('SELECT 1');}};
+  let calls=0;
+  const dispose=topics.register({id:'generated',version:'1',classify:async()=>{
+    calls++;
+    return {trees:[{id:'one',label:'Generated topic',nodes:[{id:'leaf',label:'First',memoryIds:ids.slice(0,1)}]}]};
+  }});
+  await assert.rejects(topics.classify(input,{...authority,assertCurrent:async()=>{
+    await authority.assertCurrent();
+    if(await store.db.get("SELECT 1 FROM memory_control_state WHERE kind='topic_head'"))throw Error('grant revoked');
+  }}),/grant revoked/);
+  assert.equal(await store.db.get("SELECT 1 FROM pipeline_work_queue WHERE kind='topic_batch'"),undefined);
+  await topics.classify(input,authority);
+  await topics.classify(input,authority);
+  assert.equal(calls,2);
+  const [tree]=await topics.trees({});
+  assert.equal(tree.label,'Generated topic');
+  assert.deepEqual(await topics.trees({},tree.id),[tree]);
+  const page=await registry.page(reader,tree.id,'leaf',{});
+  assert.deepEqual(page.items.map(item=>item.id),ids.slice(0,1));
+  assert.equal('statement' in page.items[0],false);
+  assert.ok('revision' in page.items[0]&&page.items[0].revision);
+  assert.deepEqual(await topics.trees(async(_,pass)=>{
+    if(pass==='confirm')await store.forget(pins[1]);
+    return true;
+  }),[]);
+  assert.deepEqual(await topics.trees(),[]);
+  dispose();
+  await registry.flush();
+  topics.close();
+});

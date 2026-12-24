@@ -871,7 +871,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     });
   }
   /** Final availability check for lists assembled across asynchronous reads. */
-  async memoryListStillPresent(items:Memory[],ownerArchive:boolean){
+  async memoryListStillPresent<T extends {id:string}>(items:T[],ownerArchive:boolean){
     const ids=items.map(memory=>memory.id);if(!ids.length)return items;
     const live=new Set((await this.store.db.all('SELECT id FROM memories WHERE id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb))',[JSON.stringify(ids)])).map(row=>String(row.id)));
     const withdrawn=await this.withdrawnMemoryIds(ids);

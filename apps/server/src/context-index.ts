@@ -93,7 +93,7 @@ export async function contextIndex(store:Store,memories:{page:(args:Parameters<M
  }
  if(path==='/context'||path==='/context/memory'){
   const page=await memories.page({...args,layer:'memory',limit});if(path==='/context/memory')nextCursor=page.nextCursor;
-  for(const item of page.items)entries.push({layer:'memory',ref:formatEvidenceRef('memory',item.id),id:item.id,title:item.title,revision:item.revision,status:item.status,evidenceCount:item.evidenceCount,estimatedCharacters:6000,expand:'memories'});
+  for(const item of page.items)entries.push({layer:'memory',ref:formatEvidenceRef('memory',item.id),id:item.id,title:item.title,revision:'revision' in item?item.revision:item.fingerprint,status:item.status,evidenceCount:'evidenceCount' in item?item.evidenceCount:item.evidenceIds.length,estimatedCharacters:6000,expand:'memories'});
  }
  if(path==='/context'||path==='/context/episodes'){
   const page=await segments({...args,limit,maxCharacters:6000});if(path==='/context/episodes')nextCursor=page.nextCursor;

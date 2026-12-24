@@ -108,7 +108,7 @@ const memoryOverviewProjectionSql=`jsonb_build_object('id',id,'revision',fingerp
   'validFrom',json->'validFrom',
   'validUntil',json->'validUntil',
   'correction',json->'correction')`;
-type OverviewRow={id:string;created_at:Date;sort_at:number;json:Pick<Memory,'id'|'title'|'admission'|'domain'|'status'|'version'|'tier'|'kind'|'coding'|'scopeRefs'|'supersededBy'>;context_priority:Memory['contextPriority']};
+type OverviewRow={id:string;created_at:Date;sort_at:number;json:Pick<Memory,'id'|'title'|'admission'|'domain'|'status'|'version'|'tier'|'kind'|'coding'|'scopeRefs'|'supersededBy'>&{revision:string;evidenceCount:number};context_priority:Memory['contextPriority']};
 const memoryCursorSchema=z.object({sortAt:z.number().int(),at:z.string().datetime({offset:true}),id:z.string().uuid()}).strict();
 function encodeMemoryCursor(row:Pick<OverviewRow,'id'|'created_at'|'sort_at'>,order:'created'|'event'='event'){
   return Buffer.from(JSON.stringify({...(order==='created'?{}:{sortAt:row.sort_at}),at:row.created_at.toISOString(),id:row.id})).toString('base64url');

@@ -27,7 +27,7 @@ export interface MemoryRuntimeRouteDependencies {
   readonly files:FileStore;
   readonly inputReader:MemoryInputSelection;
   readonly memories:MemoryStore;
-  readonly retryTopics:(operationId:string)=>void;
+  readonly retryTopics:(operationId:string)=>Promise<void>;
   readonly modelSettings:ModelSettingsStore;
   readonly modelAuthorizationHost:ModelAuthorizationHost;
   readonly availableModelConnections:()=>ModelConnection[];
@@ -263,7 +263,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
         if(batchId)throw new StoreError('Selected Memory batch is not available for retry',409);
         if(modelProfileId!==undefined)throw new StoreError('A model profile can only be selected for unfinished Memory extraction',409);
         if(['paused','pausing','cancelled'].includes(job.status))throw new StoreError('Memory job is paused or cancelled',409);
-        dependencies.retryTopics(operationId);
+        await dependencies.retryTopics(operationId);
         return reply.code(202).send(job);
       }
       const selectedProvider=modelProfileId===undefined?undefined:dependencies.modelSettings.select('memory',modelProfileId).settings.provider;

@@ -22,7 +22,7 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.equal((await app.inject({url:'/api/export'})).statusCode,401);
   const scope={kind:'all'};
   for(const url of [
-    '/api/memory-settings','/api/memory-jobs','/api/memories','/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity',
+    '/api/context-trees','/api/context-trees/topics/nodes/personal','/api/memory-settings','/api/memory-jobs','/api/memories','/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity',
     '/api/owner-identity/reprocess-candidates','/api/nav-state',
     '/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(scope)}),
     '/api/assistant/goals?'+new URLSearchParams({group:'matter',scope:JSON.stringify(scope)}),
