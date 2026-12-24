@@ -19,7 +19,7 @@ import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import type {ContextRecord,ContextRange} from '@mote/agent';
 
 import {EvidenceStore as Store,StoreError,sha256,type Range} from './evidence-store.js';
-import {SourceStore} from './sources.js';
+import {SourceStore,sourceRevisionHash} from './sources.js';
 import {privateDirectory,writeContentFile} from './private-storage.js';
 import {readFileSpeakerAttributions} from './file-speaker-attribution.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
@@ -42,6 +42,7 @@ export class FileStore {
   embeddingConfiguration?:()=>{configured:boolean;model:string};
   readonly objects:string;
   readonly uploads:string;
+  private readonly admittedRevisions=new Set<Pick<FileRevision,'sourceId'|'item'>>();
   private pending=new Map<string,Promise<unknown>>();
   private readonly closing=new AbortController();
   private closed=false;
@@ -103,8 +104,14 @@ export class FileStore {
   async manifestBatch(raw:unknown,authorize:Authorize,admitUpload?:()=>void){
     this.assertAdmitting();
     const batch=z.object({items:z.array(z.record(z.unknown())).min(1).max(100)}).strict().parse(raw);
+    const admitted=batch.items.map(entry=>({sourceId:z.string().parse(entry.sourceId),item:sourceItemSchema.parse(entry.item)}));
+    for(const input of admitted)this.admittedRevisions.add(input);
+    try{return await this.admitManifestBatch(batch.items,authorize,admitUpload);}
+    finally{for(const input of admitted)this.admittedRevisions.delete(input);}
+  }
+  private async admitManifestBatch(items:Record<string,unknown>[],authorize:Authorize,admitUpload?:()=>void){
     const results=[];
-    for(const entry of batch.items){
+    for(const entry of items){
       const sourceId=z.string().parse(entry.sourceId),{externalId,revision}=z.object({externalId:z.string(),revision:z.string()}).parse(entry.item);
       try{
         await authorize(sourceId);
@@ -151,7 +158,7 @@ export class FileStore {
       (metadata_json->>'scope')::int scope_version,metadata_json->'ack' ack FROM file_uploads WHERE id=$1
       AND (expires_at IS NULL OR expires_at>now()) ${db.inTransaction?'FOR UPDATE':''}`,[id]);
     if(!row)throw new StoreError('Upload session expired or missing',404);
-    if(!Number.isSafeInteger(row.scope_version))throw new StoreError('Upload authorization unavailable',409);
+    if(!Number.isSafeInteger(row.scope_version))throw new StoreError('Upload authorization is unavailable',409);
     await this.allowed(row.manifest,authorize,row.scope_version);
     const parts=await db.all<UploadPart>('SELECT idx part,hash,bytes FROM file_parts WHERE upload_id=$1 ORDER BY idx',[id]);
     return {...row,parts};
@@ -237,7 +244,11 @@ export class FileStore {
   async revision(raw:unknown,authorize:Authorize,onCommit?:(id:string)=>unknown){
     this.assertAdmitting();
     const input=fileRevisionSchema.parse(raw);
-    return this.store.db.transaction(async tx=>this.publish(tx,input,authorize,!!onCommit,onCommit));
+    this.admittedRevisions.add(input);
+    try{
+      return await this.serialize('item:'+input.sourceId+':'+input.item.externalId,()=>
+        this.store.db.transaction(async tx=>this.publish(tx,input,authorize,!!onCommit,onCommit)));
+    }finally{this.admittedRevisions.delete(input);}
   }
   private async publish(tx:PgTransaction,input:FileRevision,authorize:Authorize,verified:boolean,onCommit?:(id:string)=>unknown){
     const scope=await this.allowed(input,authorize);
@@ -468,7 +479,18 @@ export class FileStore {
       if(!retainPublishedMemory)await this.store.revokeReleasedMemory({file:{sourceId,externalId}});
       if(forgetFuture)await tx.run(`INSERT INTO connector_sync_state(id,item_id,kind,revision)
         VALUES($1,$2,'file_forgotten',$3) ON CONFLICT DO NOTHING`,['ffg:'+sourceId+':'+externalId,sourceId,externalId]);
-      const uploads=await tx.all<{id:string}>(`DELETE FROM file_uploads WHERE source_id=$1 AND external_id=$2 RETURNING id`,[sourceId,externalId]);
+      const uploads=await tx.all<{id:string;manifest:FileRevision}>(`DELETE FROM file_uploads WHERE source_id=$1 AND external_id=$2
+        RETURNING id,metadata_json->'manifest' AS manifest`,[sourceId,externalId]);
+      // A revision admitted before deletion must stay withdrawn through a
+      // restart, even if its writer has not acquired the source lock yet.
+      // Retain only the normal version identity and semantic fingerprint.
+      for(const input of [...this.admittedRevisions,...uploads.map(row=>row.manifest)]){
+        if(input.sourceId!==sourceId||input.item.externalId!==externalId)continue;
+        const {revision}=input.item;
+        await tx.run(`INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current)
+          VALUES($1,$2,'source_version',$3,$4,$5,false) ON CONFLICT DO NOTHING`,
+          [sourceVersionId(sourceId,externalId,revision),sourceId,externalId,randomUUID(),{revision,hash:sourceRevisionHash(input.item)}]);
+      }
       const ids=await tx.all<{id:string}>('SELECT id FROM files WHERE source_id=$1 AND external_id=$2 ORDER BY id',[sourceId,externalId]);
       for(const row of ids)await this.store.deleteInTransaction(row.id,preserveDialogue,retainPublishedMemory);
       await tx.run("DELETE FROM file_control_state WHERE id=$1 AND kind='file_head'",[fileHeadId(sourceId,externalId)]);

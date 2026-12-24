@@ -235,7 +235,9 @@ export class DeletionService {
       }
       const promotedItemIds=await this.promote(tx,ids);
       await dirtyObservationGroups(tx,rows.flatMap(r=>r.observation_key?[r.observation_key]:[]));
-      await tx.run("UPDATE connector_sync_state SET current=false,updated_at=now() WHERE kind='source_head' AND content_text=ANY($1)",[ids]);
+      // The source head timestamp orders producer observations. Deletion
+      // must not replace that time with the server clock.
+      await tx.run("UPDATE connector_sync_state SET current=false WHERE kind='source_head' AND content_text=ANY($1)",[ids]);
       // Forget the removed member's queue payload immediately. Rediscover
       // each affected group through one remaining, readable member.
       const regroup=await tx.all<Id>(`SELECT min(peer.item_id) id FROM pipeline_work_queue gone

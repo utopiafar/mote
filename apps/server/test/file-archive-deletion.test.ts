@@ -1,3 +1,4 @@
+import {rejectPgWrites} from './fixtures/pg-writer.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
@@ -57,12 +58,12 @@ test('history deletion preserves independent origins and differs from explicit f
  assert.equal((await f.request('PUT','/api/file-sync/v1/revisions',missing,f.collectorHeaders)).statusCode,200);
  assert.equal((await f.request('GET','/api/files/'+first.id+'/content')).body,bytes.toString(),'source disappearance retains the authorized historical original');
  const removed=await f.request('DELETE','/api/files/'+second.id);assert.equal(removed.statusCode,200,removed.body);assert.deepEqual(removed.json(),{deleted:3});
- assert.equal((await f.request('GET','/api/files/'+other.id+'/content')).body,bytes.toString());assert.equal(f.node.store.assets.retained(sha256(bytes)),true,'the independent source still owns the deduplicated bytes');
+ assert.equal((await f.request('GET','/api/files/'+other.id+'/content')).body,bytes.toString());assert.equal(await f.node.store.assets.retained(sha256(bytes)),true,'the independent source still owns the deduplicated bytes');
  for(const input of [manifest(bytes),manifest(bytes,'v2','v1')])assert.equal((await f.begin(input)).statusCode,410);
  const next=await f.upload(manifest(bytes,'v3','source-missing'),bytes);assert.notEqual(next.id,first.id);
- f.node.files.remove(next.id);assert.deepEqual(f.node.files.syncHead('visible','generated-report'),{revision:'v3',forgotten:false});
- const afterRemove=await f.upload(manifest(bytes,'v4','v3'),bytes);f.node.files.forget(afterRemove.id);
- assert.deepEqual(f.node.files.syncHead('visible','generated-report'),{revision:'v4',forgotten:true});
+ await f.node.files.remove(next.id);assert.deepEqual(await f.node.files.syncHead('visible','generated-report'),{revision:'v3',forgotten:false});
+ const afterRemove=await f.upload(manifest(bytes,'v4','v3'),bytes);await f.node.files.forget(afterRemove.id);
+ assert.deepEqual(await f.node.files.syncHead('visible','generated-report'),{revision:'v4',forgotten:true});
  assert.equal((await f.begin(manifest(bytes,'v5','v4'))).statusCode,410,'explicit forget retains its stronger future suppression');
  const allowed=await f.request('POST','/api/files/'+afterRemove.id+'/allow-again',{sourceId:'visible',externalId:'generated-report'});assert.equal(allowed.statusCode,200,allowed.body);
  assert.equal((await f.begin(manifest(bytes,'v4','v3'))).statusCode,410,'allow-again never restores a deleted immutable revision');
@@ -80,10 +81,10 @@ test('archive deletion fences an already written upload before its late commit a
  await Promise.race([ready,committing.then(response=>{throw Error('Commit did not reach the controlled publish gate: '+response.body);})]);
  const deleted=await f.request('DELETE','/api/files/'+first.id);assert.equal(deleted.statusCode,200,deleted.body);cleanup();f.cleanup.delete(cleanup);
  assert.ok([404,410].includes((await committing).statusCode),'the late commit cannot publish an ACK or restore evidence');
- assert.equal((await f.begin(input)).statusCode,410);assert.equal(f.node.sources.getItem('visible','generated-report'),undefined);
+ assert.equal((await f.begin(input)).statusCode,410);assert.equal(await f.node.sources.getItem('visible','generated-report'),undefined);
  await f.restart();assert.equal((await f.begin(input)).statusCode,410,'the previously uncommitted revision is also durably withdrawn');
  const current=Buffer.from('Generated new version after history deletion');await f.upload(manifest(current,'v3','v1'),current);
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM asset_pins').get()!.n,0);
+ assert.equal((await f.node.store.db.get('SELECT count(*) n FROM asset_pins'))!.n,0);
 });
 
 test('queued metadata and manifest batches cannot publish a revision after owner history deletion',async t=>{
@@ -122,13 +123,16 @@ test('source scope generations fence partial uploads across restart and an ABA p
 test('an upload without an authority pin is never promoted to current and new admissions publish both records atomically',async t=>{
  const f=await fixture(t),bytes=Buffer.from('Generated legacy unpinned pending input'),input=manifest(bytes),begun=await f.begin(input);assert.equal(begun.statusCode,200,begun.body);const old=begun.json().uploadId,db=f.node.store.db;
  assert.equal((await f.request('PUT','/api/file-sync/v1/uploads/'+old+'/parts/0',bytes,f.collectorHeaders)).statusCode,200);
- db.prepare('DELETE FROM file_upload_scopes WHERE upload_id=?').run(old);db.prepare('UPDATE file_uploads SET fingerprint=? WHERE id=?').run(sha256(String(db.prepare('SELECT manifest FROM file_uploads WHERE id=?').get(old)!.manifest)),old);
- await f.restart();const denied=await f.request('GET','/api/file-sync/v1/uploads/'+old,undefined,f.collectorHeaders);assert.equal(denied.statusCode,409,denied.body);assert.equal(denied.json().error,'conflict');assert.throws(()=>f.node.files.session(old,()=>{}),/authorization is unavailable/);assert.deepEqual(readContentFile(join(f.node.files.uploads,old,'0')),bytes);
+ // The authorization pin and manifest now share the same upload row.
+ await db.run("UPDATE file_uploads SET metadata_json=metadata_json-'scope' WHERE id=$1",[old]);
+ await f.restart();const denied=await f.request('GET','/api/file-sync/v1/uploads/'+old,undefined,f.collectorHeaders);assert.equal(denied.statusCode,409,denied.body);assert.equal(denied.json().error,'conflict');await assert.rejects(async ()=>await f.node.files.session(old,()=>{}),/authorization is unavailable/);assert.deepEqual(readContentFile(join(f.node.files.uploads,old,'0')),bytes);
  const fresh=await f.begin(input);assert.equal(fresh.statusCode,200,fresh.body);assert.notEqual(fresh.json().uploadId,old);assert.deepEqual(fresh.json().parts,[]);assert.equal((await f.request('GET','/api/file-sync/v1/uploads/'+old,undefined,f.collectorHeaders)).statusCode,409);
- const current=f.node.store.db,count=current.prepare('SELECT count(*) n FROM file_uploads').get()!.n;
- current.exec("CREATE TRIGGER generated_pin_failure BEFORE INSERT ON file_upload_scopes BEGIN SELECT RAISE(ABORT,'generated pin failure'); END");
+ const current=f.node.store.db,count=(await current.get('SELECT count(*) n FROM file_uploads'))!.n;
+ const restore=await rejectPgWrites(f.node.store,'file_uploads');
  const failed=await f.begin(manifest(bytes,'another',null,'visible','generated-atomic'));assert.equal(failed.statusCode,500,failed.body);
- current.exec('DROP TRIGGER generated_pin_failure');assert.equal(current.prepare('SELECT count(*) n FROM file_uploads').get()!.n,count);assert.equal(current.prepare('SELECT count(*) n FROM file_upload_scopes WHERE upload_id NOT IN (SELECT id FROM file_uploads)').get()!.n,0);
+ await restore();assert.equal((await current.get('SELECT count(*) n FROM file_uploads'))!.n,count);
+ assert.equal((await current.get("SELECT count(*) n FROM file_uploads WHERE id<>$1 AND (metadata_json->>'scope' IS NULL OR metadata_json->'manifest' IS NULL)",[old]))!.n,0);
+ assert.equal((await current.get("SELECT count(*) n FROM file_parts p LEFT JOIN file_uploads u ON u.id=p.upload_id WHERE u.id IS NULL"))!.n,0);
 });
 
 test('a scope reset while original publication awaits blocks the old admission before actual commit',async t=>{
@@ -138,8 +142,8 @@ test('a scope reset while original publication awaits blocks the old admission b
  f.node.store.assets.putUpload=async(...args)=>{const result=await put(...args);entered();await gate;return result;};
  const cleanup=()=>{f.node.store.assets.putUpload=put;release();};f.cleanup.add(cleanup);
  const committing=f.request('POST','/api/file-sync/v1/uploads/'+id+'/commit',{},f.collectorHeaders);await Promise.race([ready,committing.then(response=>{throw Error('Commit did not reach its scope gate: '+response.body);})]);
- f.node.sources.resetCoverage('visible');cleanup();f.cleanup.delete(cleanup);const response=await committing;assert.equal(response.statusCode,409,response.body);
- assert.equal(f.node.sources.getItem('visible','generated-report'),undefined);assert.deepEqual(readContentFile(join(f.node.files.uploads,id,'0')),bytes);
+ await f.node.sources.resetCoverage('visible');cleanup();f.cleanup.delete(cleanup);const response=await committing;assert.equal(response.statusCode,409,response.body);
+ assert.equal(await f.node.sources.getItem('visible','generated-report'),undefined);assert.deepEqual(readContentFile(join(f.node.files.uploads,id,'0')),bytes);
  const fresh=await f.begin(input);assert.equal(fresh.statusCode,200,fresh.body);assert.notEqual(fresh.json().uploadId,id);await f.upload(input,bytes);
 });
 
@@ -154,12 +158,12 @@ test('a production Desktop queue restored after a lost ACK cannot replay deleted
  };
  const original=new SourceSync(path);await original.initialize();await original.stage({items:[scanned(bytes)],seen:['generated-report'],skipped:0,complete:true},false,'2026-11-16T00:00:00Z');
  await assert.rejects(original.flush(source,request),/lost final ACK/);assert.equal(original.status().pending,1);
- const first=f.node.sources.getItem('visible','generated-report')!;assert.ok(first);assert.equal((await f.request('DELETE','/api/files/'+first.captureId)).statusCode,200);await f.restart();
+ const first=(await f.node.sources.getItem('visible','generated-report'))!;assert.ok(first);assert.equal((await f.request('DELETE','/api/files/'+first.captureId)).statusCode,200);await f.restart();
  const restored=new SourceSync(path);await restored.initialize();await restored.flush(source,request);assert.equal(restored.status().pending,0);assert.deepEqual(restored.status().failures.map(value=>value.status),[410]);
  const retained=sourceState(path) as {quarantined?:Record<string,{item:{localOriginalBase64?:string}}>};assert.ok(Object.values(retained.quarantined??{}).some(value=>value.item.localOriginalBase64===bytes.toString('base64')),'the rejected old queue input remains retained rather than acknowledged or erased');
  const next=Buffer.from('Generated new backup report');await restored.stage({items:[scanned(next)],seen:['generated-report'],skipped:0,complete:true},false,'2026-11-17T00:00:00Z');const start=attempted.length;await restored.flush(source,request);
  assert.ok(attempted.slice(start).some(path=>path.startsWith('/api/file-sync/v1/head?')),'a client without a successful prior ACK consumes the actual head');assert.equal(predecessors.at(-1),first.revision);assert.equal(restored.status().pending,0);
- const current=f.node.sources.getItem('visible','generated-report')!;assert.notEqual(current.captureId,first.captureId);assert.equal((await f.request('GET','/api/files/'+current.captureId+'/content')).body,next.toString());assert.equal((await f.begin(manifest(bytes,first.revision))).statusCode,410);
+ const current=(await f.node.sources.getItem('visible','generated-report'))!;assert.notEqual(current.captureId,first.captureId);assert.equal((await f.request('GET','/api/files/'+current.captureId+'/content')).body,next.toString());assert.equal((await f.begin(manifest(bytes,first.revision))).statusCode,410);
 });
 
 test('a null predecessor only resumes centrally deleted history and preserves its immutable manifest on retry',async t=>{
@@ -168,7 +172,7 @@ test('a null predecessor only resumes centrally deleted history and preserves it
  assert.equal((await f.request('DELETE','/api/files/'+first.id)).statusCode,200);
  assert.equal((await f.request('PUT','/api/file-sync/v1/revisions',{...reference,previousRevision:'wrong'},f.collectorHeaders)).statusCode,409,'deletion does not excuse a wrong non-null predecessor');
  const accepted=await f.request('PUT','/api/file-sync/v1/revisions',reference,f.collectorHeaders);assert.equal(accepted.statusCode,200,accepted.body);
- assert.equal(JSON.parse(f.node.files.version(accepted.json().id).manifest).previousRevision,null,'normalization never rewrites the producer manifest');
+ assert.equal(JSON.parse((await f.node.files.version(accepted.json().id)).manifest).previousRevision,null,'normalization never rewrites the producer manifest');
  const repeated=await f.request('PUT','/api/file-sync/v1/revisions',reference,f.collectorHeaders);assert.equal(repeated.statusCode,200,repeated.body);assert.equal(repeated.json().id,accepted.json().id);assert.equal(repeated.json().duplicate,true);
  assert.equal((await f.request('PUT','/api/file-sync/v1/revisions',{...reference,item:{...reference.item,revision:'another'}},f.collectorHeaders)).statusCode,409,'the new live head closes the null-only recovery window');
 });
@@ -176,20 +180,36 @@ test('a null predecessor only resumes centrally deleted history and preserves it
 test('a competing real source head cannot be overwritten after a null-history admission awaits publication',async t=>{
  const f=await fixture(t),bytes=Buffer.from('Generated deleted predecessor'),first=await f.upload(manifest(bytes),bytes);assert.equal((await f.request('DELETE','/api/files/'+first.id)).statusCode,200);
  const incoming=manifest(Buffer.alloc(0),'waiting',null);incoming.item.layer='reference';delete incoming.sha256;
- let entered!:()=>void,release!:()=>void;const gate=new Promise<void>(resolve=>release=resolve),ready=new Promise<void>(resolve=>entered=resolve),upsert=f.node.sources.upsert.bind(f.node.sources);
- f.node.sources.upsert=async(...args)=>{if((args[1] as {revision?:string}).revision==='waiting'){entered();await gate;}return upsert(...args);};
- const cleanup=()=>{f.node.sources.upsert=upsert;release();};f.cleanup.add(cleanup);
+ let entered!:()=>void,release!:()=>void;const gate=new Promise<void>(resolve=>release=resolve),ready=new Promise<void>(resolve=>entered=resolve);
+ // Publication locks the source before checking the predecessor. Admit the
+ // competing head just before that lock so the later check sees its commit.
+ const getSource=f.node.sources.getSource.bind(f.node.sources);
+ let held=false;
+ f.node.sources.getSource=async(id,lock)=>{
+  if(!held&&id==='visible'&&lock){held=true;entered();await gate;}
+  return getSource(id,lock);
+ };
+ const cleanup=()=>{f.node.sources.getSource=getSource;release();};f.cleanup.add(cleanup);
  const writing=f.request('PUT','/api/file-sync/v1/revisions',incoming,f.collectorHeaders);await Promise.race([ready,writing.then(response=>{throw Error('Write did not reach its predecessor gate: '+response.body);})]);
  const concurrent=await f.request('PUT','/api/sources/visible/items',{...incoming.item,revision:'concurrent',observedAt:'2026-11-17T01:00:00Z'},f.collectorHeaders);assert.equal(concurrent.statusCode,200,concurrent.body);
- cleanup();f.cleanup.delete(cleanup);const refused=await writing;assert.equal(refused.statusCode,409,refused.body);assert.equal(f.node.files.syncHead('visible','generated-report').revision,'concurrent');assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM source_versions WHERE source_id='visible' AND revision='waiting'").get()!.n,0);
+ cleanup();f.cleanup.delete(cleanup);const refused=await writing;assert.equal(refused.statusCode,409,refused.body);assert.equal((await f.node.files.syncHead('visible','generated-report')).revision,'concurrent');assert.equal((await f.node.store.db.get("SELECT count(*) n FROM connector_sync_state WHERE kind='source_version' AND item_id='visible' AND metadata_json->>'revision'='waiting'"))!.n,0);
 });
 
 test('a failed owner deletion rolls back pending revision withdrawal and keeps its original admission recoverable',async t=>{
  const f=await fixture(t),firstBytes=Buffer.from('Generated archived original for rollback'),first=await f.upload(manifest(firstBytes),firstBytes),bytes=Buffer.from('Generated pending original for rollback'),input=manifest(bytes,'v2','v1'),begun=await f.begin(input);assert.equal(begun.statusCode,200,begun.body);const id=begun.json().uploadId;
  assert.equal((await f.request('PUT','/api/file-sync/v1/uploads/'+id+'/parts/0',bytes,f.collectorHeaders)).statusCode,200);
- const db=f.node.store.db,snapshot=()=>Object.fromEntries(['captures','source_versions','file_uploads','file_upload_scopes','file_parts','changes'].map(table=>[table,db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all()])),before=snapshot();
- db.exec(`CREATE TEMP TRIGGER generated_archive_failure BEFORE DELETE ON captures WHEN OLD.id='${first.id}' BEGIN SELECT RAISE(ABORT,'generated archive failure'); END`);
- const failed=await f.request('DELETE','/api/files/'+first.id);assert.equal(failed.statusCode,500,failed.body);assert.deepEqual(snapshot(),before);assert.deepEqual(readContentFile(join(f.node.files.uploads,id,'0')),bytes);
- db.exec('DROP TRIGGER generated_archive_failure');const committed=await f.request('POST','/api/file-sync/v1/uploads/'+id+'/commit',{},f.collectorHeaders);assert.equal(committed.statusCode,200,committed.body);assert.equal(committed.json().revision,'v2');
+ const db=f.node.store.db;
+ // Upload scopes live in the upload manifest. Assert the entire row and
+ // every part alongside source history and the ordered change journal.
+ const snapshot=async()=>({
+  items:await db.all('SELECT * FROM items ORDER BY id'),
+  versions:await db.all("SELECT * FROM connector_sync_state WHERE kind IN ('source_version','source_head') ORDER BY id"),
+  uploads:await db.all('SELECT * FROM file_uploads ORDER BY id'),
+  parts:await db.all('SELECT * FROM file_parts ORDER BY upload_id,idx'),
+  changes:await db.all('SELECT * FROM changes ORDER BY seq'),
+ });
+ const before=await snapshot(),restore=await rejectPgWrites(f.node.store,'items','DELETE');
+ const failed=await f.request('DELETE','/api/files/'+first.id);assert.equal(failed.statusCode,500,failed.body);assert.deepEqual(await snapshot(),before);assert.deepEqual(readContentFile(join(f.node.files.uploads,id,'0')),bytes);
+ await restore();const committed=await f.request('POST','/api/file-sync/v1/uploads/'+id+'/commit',{},f.collectorHeaders);assert.equal(committed.statusCode,200,committed.body);assert.equal(committed.json().revision,'v2');
  const deleted=await f.request('DELETE','/api/files/'+committed.json().id);assert.equal(deleted.statusCode,200,deleted.body);assert.deepEqual(deleted.json(),{deleted:2});assert.equal((await f.begin(input)).statusCode,410);
 });
