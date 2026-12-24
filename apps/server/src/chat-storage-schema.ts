@@ -1,6 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
-import {installUnifiedStorageSchema} from './unified-storage.js';
 
 // Each helper contains only its original DDL. The public consumer keeps its
 // storage registration, private history repair and recovery outside installation.
@@ -12,22 +11,4 @@ class QueryRunStorage {
 export const queryRunSchemaInstallation={
  owner:'query-run-storage',requires:[],
  install(db:DatabaseSync){new QueryRunStorage(db);},
-} as const satisfies SchemaInstallation;
-
-class AssistantTaskStorage {
- constructor(db:DatabaseSync){installUnifiedStorageSchema(db);db.exec(`DROP TRIGGER IF EXISTS assistant_task_record_deleted;
-   DROP TRIGGER IF EXISTS assistant_task_scope_stale;
-   DROP TRIGGER IF EXISTS assistant_task_turn_deleted;
-   DROP TABLE IF EXISTS assistant_task_scopes;
-   DROP TABLE IF EXISTS assistant_task_turns;
-   CREATE UNIQUE INDEX IF NOT EXISTS assistant_control_state_att_uniq ON assistant_control_state(json_extract(metadata_json,'$.conversation_id'),json_extract(metadata_json,'$.turn_id'),CAST(json_extract(metadata_json,'$.draft_revision') AS INTEGER)) WHERE kind='assistant_task_turn';`);}
-}
-
-export const assistantTaskStorageSchemaInstallation={
- owner:'assistant-task-storage',requires:[],
- prerequisites:[
-  {owner:'task-records',objects:[{type:'table',name:'task_records'}]},
-  {owner:'conversation-turn-storage',objects:[{type:'table',name:'conversation_turns'}]},
- ],
- install(db:DatabaseSync){new AssistantTaskStorage(db);},
 } as const satisfies SchemaInstallation;

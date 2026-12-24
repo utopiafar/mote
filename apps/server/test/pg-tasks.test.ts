@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtemp,rm} from 'node:fs/promises';
+import test from 'node:test';
+import {EvidenceStore} from '../src/evidence-store.js';
+async function setup(t:import('node:test').TestContext){
+  const dir=await mkdtemp('/tmp/mote-pg-tasks-');
+  const store=await EvidenceStore.open(dir,{databaseUrl:''});
+  t.after(async()=>{await store.close();await rm(dir,{recursive:true,force:true});});
+  return store;
+}
+import {captureSchema} from '@mote/shared';
+import {AssistantTasks} from '../src/assistant-tasks.js';
+import {AssistantDrafts} from '../src/assistant-drafts.js';
+import {AssistantCards} from '../src/assistant-cards.js';
+import {AssistantMatters} from '../src/assistant-matters.js';
+import {OwnerQuestions} from '../src/owner-questions.js';
+import {EvidenceReader} from '../src/evidence-reader.js';
+import {SourceStore} from '../src/sources.js';
+import {MaterialStore} from '../src/materials.js';
+import {Conversations} from '../src/conversations.js';
+import {SourceContextStore} from '../src/source-context.js';
+import {JobQueue} from '../src/job-queue.js';
+import {BackgroundModelAuthorization} from '../src/background-model-authorization.js';
+import {BatchProcessing} from '../src/batch-processing.js';
+
+for(const steering of [false,true])test('the owner starts a saved draft once and the conversation tracks the admitted task and batch, steering '+steering,async t=>{
+  const store=await setup(t),id=randomUUID(),capturedAt='2026-09-24T01:03:00Z';
+  await store.ingest(captureSchema.parse({id,capturedAt,platform:'import',source:'note',deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Generated note'}));
+  const queue=new JobQueue(store),auth=new BackgroundModelAuthorization(store,()=>[]),reader=new EvidenceReader(store,new SourceStore(store));
+  queue.bindModelAuthority(auth);
+  const chat=new Conversations(store),drafts=new AssistantDrafts(chat),questions=new OwnerQuestions(store);
+  const cards=new AssistantCards(store,reader),matters=new AssistantMatters(store);
+  let batches:BatchProcessing,calls=0;
+  const tasks=new AssistantTasks(store,cards,matters,reader,new MaterialStore(store),chat,new SourceContextStore(store),()=>batches,()=>[],questions,undefined,steering?{workState:id=>auth.workState(id),isCurrentGrant:(id,fence)=>queue.isCurrentGrant(id,fence),abortLocal:id=>queue.abortLocal(id)}:undefined);
+  const check=async(ids:readonly string[])=>assert.equal((await store.currentEvidenceIds(ids)).size,ids.length);
+  const evidenceDependencies={version:1 as const,complete:true,ids:[id]},citations=[{id,capturedAt,appName:'Generated',excerpt:'Generated note'}];
+  batches=new BatchProcessing(store,queue,auth,async input=>{
+    const prepared=await tasks.prepareQuery(await tasks.withTaskContext(input));
+    return tasks.execute(prepared,async value=>{
+      assert.deepEqual(value.evidenceIds,[id]);calls++;
+      return {answer:JSON.stringify({answer:'Verified summary',actions:[]}),trace:[],citations,runId:randomUUID(),evidenceDependencies};
+    },()=>({modelProfileId:"generated",modelOverride:"generated",configurationFingerprint:"generated",assertCurrent:async()=>{await store.db.get("SELECT 1");}}));
+  },check,check,async result=>check(result.evidenceDependencies?.ids??[]),()=>undefined,()=>1,true,reader.memories,tasks);
+  try{
+    await tasks.initialize();
+    await batches.start();
+    drafts.setVersionValidator(context=>tasks.validateDraftVersion(context));
+    drafts.register('assistant.task.start',context=>tasks.start(context));
+    const scope={kind:'all' as const,evidenceIds:[id]},draft=drafts.issue({goal:'Summarize the note',scope});
+    const {conversationId}=await chat.append(undefined,{question:'Generated question',evidenceIds:[id]},
+      {answer:'Draft',draft,citations,runId:randomUUID(),trace:[],evidenceDependencies});
+    const turnId=(await chat.get(conversationId)).turns[0].id;
+    const command={conversationId,turnId,scope,goal:draft.goal,expectedRevision:1,requestId:draft.requestId,capability:'assistant.task.start'};
+    await assert.rejects(store.db.transaction(async()=>{await drafts.command(command);throw Error('rollback');}),/rollback/);
+    for(const table of ['jobs','task_records','assistant_control_state'])assert.equal((await store.db.all('SELECT id FROM '+table)).length,0);
+    const [a,b]=await Promise.all([drafts.command(command),drafts.command(command)]);
+    assert.deepEqual(a,b);
+    const rows=await store.db.all<{id:string}>("SELECT id FROM jobs WHERE kind='batch.item'");
+    assert.equal(rows.length,1);
+    await queue.drain([rows[0].id]);
+    const {items}=await tasks.byTurn(conversationId,turnId,scope);
+    assert.equal(items.length,1);
+    assert.equal(items[0].task.state,'completed');
+    assert.equal(calls,1);
+    assert.deepEqual(await drafts.command(command),a);
+    const status=await tasks.byConversation(conversationId);
+    assert.equal(status.items.length,1);
+    assert.deepEqual((await tasks.byTurn(conversationId,turnId,{kind:'selection',sourceIds:[]})).items,[]);
+    await assert.rejects(drafts.command({...command,goal:'Changed'}),/changed/);
+  }finally{await batches.close();await tasks.close();await queue.close();auth.close();}
+});

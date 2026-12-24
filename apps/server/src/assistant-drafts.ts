@@ -60,7 +60,7 @@ export type AssistantDraftCommandHandler=(context:AssistantDraftCommandContext)=
  * domain owners; the task service owns the actual creation and acceptance receipt. */
 export class AssistantDrafts {
   private readonly handlers=new Map<AssistantDraftCapability,AssistantDraftCommandHandler>();
-  private validateVersion?:(context:AssistantDraftCommandContext)=>void;
+  private validateVersion?:(context:AssistantDraftCommandContext)=>void|Promise<void>;
   constructor(private readonly conversations:Pick<ConversationRepository,'get'|'referenceAvailability'>){
     // Preview is the side-effect-free command available before a task service.
     this.register('assistant.task.preview',({command,draft})=>({
@@ -79,7 +79,7 @@ export class AssistantDrafts {
     return ()=>{if(this.handlers.get(capability)===handler)this.handlers.delete(capability);};
   }
 
-  setVersionValidator(validate:(context:AssistantDraftCommandContext)=>void){this.validateVersion=validate;}
+  setVersionValidator(validate:(context:AssistantDraftCommandContext)=>void|Promise<void>){this.validateVersion=validate;}
 
   issue(input:{goal:string;scope:QueryScope;currentInstruction?:{requestId:string;input?:NonNullable<AssistantDraft['input']>}}):AssistantDraft{
     const capabilities=this.capabilities();
@@ -89,7 +89,7 @@ export class AssistantDrafts {
 
   async command(raw:unknown):Promise<unknown>{
     const parsed=assistantDraftCommandSchema.parse(raw),command={...parsed,goal:parsed.goal.trim()};
-    const conversation=this.conversations.get(command.conversationId);
+    const conversation=await this.conversations.get(command.conversationId);
     const turn=conversation.turns.find(item=>item.id===command.turnId);
     if(!turn||turn.status!=='completed'||!turn.result?.draft)throw new StoreError('Assistant draft not found',404);
     if(turn.evidenceDeleted||turn.evidenceUnavailable)throw new StoreError('Assistant draft evidence is no longer available',409);
@@ -110,12 +110,12 @@ export class AssistantDrafts {
     if(!draft.capabilities.includes(command.capability))
       throw new StoreError('This assistant draft does not offer that command',403);
     for(const evidenceId of draft.scope.evidenceIds??[])
-      if(!this.conversations.referenceAvailability(command.conversationId,evidenceId).available)
+      if(!(await this.conversations.referenceAvailability(command.conversationId,evidenceId)).available)
         throw new StoreError('Assistant draft evidence is no longer available',409);
     const handler=this.handlers.get(command.capability);
     if(!handler)throw new StoreError('Assistant draft capability is unavailable',409);
     const context={command,draft,conversationId:command.conversationId,turnId:command.turnId,turn};
-    this.validateVersion?.(context);
+    await this.validateVersion?.(context);
     return await handler(context);
   }
 }

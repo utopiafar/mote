@@ -442,6 +442,7 @@ const execution = `
     input_json JSONB, result_json JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
+  ALTER TABLE task_records ADD COLUMN IF NOT EXISTS task_seq BIGINT GENERATED ALWAYS AS IDENTITY;
   CREATE INDEX IF NOT EXISTS tasks_operation ON task_records (operation_id, created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS tasks_recent ON task_records (created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS tasks_active_changes ON task_records (id, state)

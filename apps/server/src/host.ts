@@ -468,8 +468,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     executor,modelSettings,agent,observabilityAssembly,modelEvidenceAuthority,assertModelEvidence,sourceContexts,assistantDrafts,conversations,
     conversationAction:()=>workDomains.actionsServices.conversationAction,
   });
-  const batchProcessing=new BatchProcessing(store,executor,modelAuthorization,input=>{
-    const prepared=late.assistantTasks?late.assistantTasks.prepareQuery(late.assistantTasks.withTaskContext(input)):input;
+  const batchProcessing=new BatchProcessing(store,executor,modelAuthorization,async input=>{
+    const prepared=late.assistantTasks?await late.assistantTasks.prepareQuery(await late.assistantTasks.withTaskContext(input)):input;
     const execute=(value:QueryInput)=>{
       const followup=late.assistantFollowup?.prepareQuery(value)??value;
       return query.queryAgent(late.assistantOnboarding?.prepareQuery(followup)??followup,'query','conversations');
@@ -478,10 +478,10 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       const select=(id?:string)=>{try{return modelSettings.select('chat',id);}catch(error){if(error instanceof ModelSettingsError&&error.code==='model_profile_missing')throw Object.assign(new ExecutionFailure('blocked','assistant_task_model_unavailable'),{cause:error});throw error;}};
       const profile=select(pin?.profileId??prepared.modelProfileId),model=pin?.model??prepared.modelOverride??profile.settings.model;
       const configuration=modelConfiguration(profile.id,{...profile.settings,model},modelSettings.view().revision);
-      return{modelProfileId:profile.id,modelOverride:model,configurationFingerprint:configuration.fingerprint,assertCurrent:()=>{
+      return{modelProfileId:profile.id,modelOverride:model,configurationFingerprint:configuration.fingerprint,assertCurrent:async()=>{
         const current=select(profile.id);
         if(modelConfiguration(profile.id,{...current.settings,model},modelSettings.view().revision).fingerprint!==configuration.fingerprint)throw new ExecutionFailure('blocked','assistant_task_model_changed');
-        modelAuthorization.assertCurrent(agentModelConnection({kind:'profile',id:profile.id},{...profile.settings,model}));
+        await modelAuthorization.assertCurrent(agentModelConnection({kind:'profile',id:profile.id},{...profile.settings,model}));
       }};
     }):execute(prepared);
   },async ids=>{
@@ -495,13 +495,14 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
         await late.assistantTasks?.commit(step,result);executor.localEffect(()=>queueMicrotask(()=>late.tickAssistantFollowup()));
       },
     });
-  const automaticEvidenceAllowed=(ids:readonly string[])=>{
-    const excluded=new Set(modelAuthorization.view().excludedSourceIds);
-    return !excluded.size||!modelAuthorizationHost.disclosure(ids).some(value=>excluded.has(value.sourceId));
+  const automaticEvidenceAllowed=async(ids:readonly string[])=>{
+    const excluded=new Set((await modelAuthorization.view()).excludedSourceIds);
+    return !excluded.size||!(await modelAuthorizationHost.disclosure(ids)).some(value=>excluded.has(value.sourceId));
   };
   const assistantTasks=new AssistantTasks(store,assistantCards,assistantMatters,evidenceReader,materials,conversations,sourceContexts,()=>batchProcessing,()=>late.availableModelConnections(),ownerQuestions,{
     input:ref=>late.assistantRoutines!.input(ref),current:ref=>late.assistantRoutines!.current(ref),allows:automaticEvidenceAllowed,control:modelAuthorization,
   },{workState:id=>modelAuthorization.workState(id),isCurrentGrant:(id,fence)=>executor.isCurrentGrant(id,fence),abortLocal:id=>executor.abortLocal(id)});
+  await assistantTasks.initialize();
   late.assistantTasks=assistantTasks;
   resources.defer(()=>assistantTasks.close());
   const assistantRoutines=new AssistantRoutines(store,modelAuthorization,ref=>assistantTasks.startRoutine(ref),async(ref,scope)=>{

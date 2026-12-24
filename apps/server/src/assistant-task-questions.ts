@@ -21,17 +21,15 @@ const instruction=`Carry out this owner-started assistant task using only its au
  * for the SAME task; the question receipt and queue admission share its transaction. */
 export class AssistantTaskQuestions {
  private readonly tasks:TaskRecords;
- private readonly unregister:()=>void;
+ private readonly unregister:Promise<()=>Promise<void>>;
  constructor(store:Store,private readonly questions:OwnerQuestionsPort,private readonly contexts:SourceContextStore,
-  private readonly work:(id:string)=>Work,private readonly resume:(work:Work,questionId:string,requestId:string,input:Pick<BatchQuery,'taskContext'|'contextSourceContextDependencies'>)=>void){
+  private readonly work:(id:string)=>Promise<Work>,private readonly resume:(work:Work,questionId:string,requestId:string,input:Pick<BatchQuery,'taskContext'|'contextSourceContextDependencies'>)=>Promise<void>){
   this.tasks=new TaskRecords(store);
-  // Cancellation/retirement cleanup now runs explicitly via `onTaskRecordsRetired`.
-  store.db.exec('DROP TRIGGER IF EXISTS assistant_task_question_retired;');
   this.unregister=questions.register({...provider,installationEpoch:'mote.assistant-task-question@1',
-   validate:record=>{
+   validate:async record=>{
     try{
-     const context=record.context as Context,current=this.work(context.taskId);
-     assertSourceContextDependencies(this.contexts,context.sourceContextDependencies);
+     const context=record.context as Context,current=await this.work(context.taskId);
+     await assertSourceContextDependencies(this.contexts,context.sourceContextDependencies);
      return record.question.operationId===current.task.operationId&&
       (context.continued===true||current.task.state==='blocked'&&current.task.revision===context.taskRevision);
     }catch{return false;}
@@ -39,10 +37,10 @@ export class AssistantTaskQuestions {
    // Interpretation belongs to the resumed task. Store the literal owner
    // input without a second model request or any new effect capability.
    answer:(record,reply)=>reply.action==='unknown'?{kind:'closed'}:{kind:'continued',continuationId:record.question.operationId},
-   commit:(record,reply,prepared)=>{
+   commit:async (record,reply,prepared)=>{
     if(prepared.kind!=='continued')return prepared;
-    const context=record.context as Context,current=this.work(context.taskId);
-    this.resume(current,record.question.id,reply.requestId,{
+    const context=record.context as Context,current=await this.work(context.taskId);
+    await this.resume(current,record.question.id,reply.requestId,{
      taskContext:{turns:[],ownerClarificationReply:[...context.replies,{questionId:record.question.id,revision:record.question.revision+1,
       question:record.question.prompt,reply:reply.answer!,history:record.question.messages} satisfies Clarification]},
      contextSourceContextDependencies:context.sourceContextDependencies,
@@ -51,7 +49,8 @@ export class AssistantTaskQuestions {
    },
   });
  }
- close(){this.unregister();}
+ async initialize(){await this.unregister;}
+ async close(){await (await this.unregister)();}
  private proposal(answer:string,work:Work,citations:QueryResult['citations']){
   let value:unknown;try{value=JSON.parse(answer);}catch{return;}
   if(!value||typeof value!=='object'||(value as {state?:unknown}).state!=='needs_owner_input')return;
@@ -67,22 +66,21 @@ export class AssistantTaskQuestions {
  /** Read-only validation shared with the completed-result adapter. A question
   * is an alternative response, not a completed action-bearing result. */
  isQuestion(work:Work,result:Pick<QueryResult,'answer'|'citations'>){return Boolean(this.proposal(result.answer,work,result.citations));}
- withOwnerQuestions(input:QueryInput,task:TaskRecord,currentTask:()=>TaskRecord):QueryInput{
-  assertSourceContextDependencies(this.contexts,input.contextSourceContextDependencies);
+ async withOwnerQuestions(input:QueryInput,task:TaskRecord,currentTask:()=>Promise<TaskRecord>):Promise<QueryInput>{
+  await assertSourceContextDependencies(this.contexts,input.contextSourceContextDependencies);
+  if((await currentTask()).revision!==task.revision)throw new StoreError('Assistant task changed before disclosure',409);
   return {...input,question:instruction+input.question,
-   assertContextAuthority:()=>{input.assertContextAuthority?.();assertSourceContextDependencies(this.contexts,input.contextSourceContextDependencies);
-    if(currentTask().revision!==task.revision)throw new StoreError('Assistant task changed before disclosure',409);},
    validateOutput:async result=>{
     const issue=await input.validateOutput?.(result);if(issue)return issue;
-    try{this.proposal(result.answer,this.work(task.id),result.citations);}
+    try{this.proposal(result.answer,await this.work(task.id),result.citations);}
     catch{return {code:'assistant_owner_question',feedback:'Return one concrete question using the specified existing owner-question fields. Quotes must be exact current authorized original spans with citation IDs. Never invent a default owner choice.'};}
    },
   };
  }
- commit(work:Work,result:QueryResult,input:QueryInput['taskContext']):boolean{
+ async commit(work:Work,result:QueryResult,input:QueryInput['taskContext']):Promise<boolean>{
   const proposal=this.proposal(result.answer,work,result.citations);if(!proposal)return false;
-  const task=this.tasks.setState(work.task.id,work.task.revision,'blocked');
-  this.questions.create(provider,{...proposal,key:String(task.revision),operationId:task.operationId,workId:task.operationId,
+  const task=await this.tasks.setState(work.task.id,work.task.revision,'blocked');
+  await this.questions.create(provider,{...proposal,key:String(task.revision),operationId:task.operationId,workId:task.operationId,
    title:work.goal.slice(0,500),dependencyIds:[...new Set([...work.dependencies,...(result.evidenceDependencies?.ids??[])])],
    context:{taskId:task.id,taskRevision:task.revision,sourceContextDependencies:result.sourceContextDependencies??[],
     replies:(input?.ownerClarificationReply as Clarification[]|undefined)??[]} satisfies Context});
