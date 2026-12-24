@@ -1,3 +1,4 @@
+import {setAgentView} from './fixtures/agent-view.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -45,4 +46,39 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.equal(saved.statusCode,200,saved.body);
   assert.equal((await read()).json().data.goal,'Updated project');
   assert.equal((await edit()).statusCode,409);
+  const captureId=randomUUID(),deviceId='generated-device',at='2026-10-12T00:00:00.000Z';
+  await store.ingest({id:captureId,deviceId,deviceName:'Generated',platform:'import',source:'note',capturedAt:at,durationMs:0,ocrText:'Generated original'});
+  const text='A'.repeat(4000)+'B'.repeat(4000),id='a'.repeat(64),revision='b'.repeat(64);
+  await store.archive.save(id,id,revision,{kind:'segment',text,metadata:{complete:true}},
+    [{id:captureId,fingerprint:(await store.archive.fingerprint(captureId))!}],'generated','1','generated');
+  const ref=`artifact:${id}:${revision}`,url='/api/agent-view/segments?id='+encodeURIComponent(ref);
+  const readSegments=async(suffix='')=>app.inject({url:url+suffix,headers});
+  assert.notEqual((await readSegments()).statusCode,200);
+  await setAgentView(app,headers);
+  assert.equal((await app.inject({url})).statusCode,401);
+  const segments=await readSegments('&deviceId='+deviceId+'&offset=4000');
+  assert.equal(segments.statusCode,200,segments.body);
+  assert.equal(segments.json().items[0].text,text.slice(4000));
+  assert.deepEqual(segments.json().items[0].textRange,{offset:4000,total:8000,nextOffset:null});
+  assert.deepEqual((await readSegments('&deviceId=other')).json().items,[]);
+  const raw=await app.inject({url:'/api/agent-view/evidence?id='+captureId,headers});
+  assert.equal(raw.statusCode,200,raw.body);
+  assert.equal(raw.json().items[0].ocrText,'Generated original');
+  const get=store.archive.get.bind(store.archive);
+  let stopped=false;
+  store.archive.get=async key=>{
+    const row=await get(key);
+    if(!stopped){stopped=true;await setAgentView(app,headers,false);}
+    return row;
+  };
+  const revoked=await readSegments();
+  assert.ok(stopped);
+  assert.equal(revoked.statusCode,503);
+  assert.doesNotMatch(revoked.body,/AAAAAA/);
+  store.archive.get=get;
+  await setAgentView(app,headers);
+  await store.forget(captureId);
+  assert.deepEqual((await readSegments()).json().items,[]);
+  await setAgentView(app,headers,false);
+  assert.notEqual((await readSegments()).statusCode,200);
 });

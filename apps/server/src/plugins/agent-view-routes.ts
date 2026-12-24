@@ -1,3 +1,5 @@
+import {responseReadFences} from '../response-read-fences.js';
+import {asyncFlatMap} from '../async-collections.js';
 import {StoreError} from '../evidence-store.js';
 import {readUtf16Range} from '../unicode-slice.js';
 import type {FastifyRequest} from 'fastify';
@@ -20,6 +22,7 @@ const scope={...navigationScopeSchema.shape,limit:z.coerce.number().int().min(1)
  * creating Activity projections or automatic model work. */
 export interface AgentViewRouteDependencies {
   readonly archiveReader:ContextReader;
+  readonly readRevision?:()=>Promise<string>;
   readonly diagnostics:Pick<ServerDiagnostics,'snapshot'|'events'>;
   readonly evidenceReader:Pick<EvidenceReader,'artifact'>;
 }
@@ -36,8 +39,9 @@ function payloadPreview(payload:string){
 
 // The host readers live only in this closure. Cordis holds the bounded, read-only
 // operations for the lifetime of the enabled build, never the readers themselves.
-function createController({archiveReader,diagnostics,evidenceReader}:AgentViewRouteDependencies){
+function createController({archiveReader,diagnostics,evidenceReader,readRevision}:AgentViewRouteDependencies){
   return {
+    readRevision,
     async catalog(raw:unknown){return archiveReader.catalog!(z.object({...scope,path:z.string().max(100).optional()}).strict().parse(raw));},
     async materials(raw:unknown){return archiveReader.materialCatalog!(z.object({...scope,kind:z.string().max(128).optional()}).strict().parse(raw));},
     async materialRead(raw:unknown){return archiveReader.materialRead!(z.object({...navigationScopeSchema.shape,ref:z.string().min(1).max(1600),offset:z.coerce.number().int().min(0).default(0),length:z.coerce.number().int().min(1).max(4000).default(4000)}).strict().parse(raw));},
@@ -55,8 +59,8 @@ function createController({archiveReader,diagnostics,evidenceReader}:AgentViewRo
       // Discover through the same Agent exposure guard before expanding the exact scoped revision.
       const page=await archiveReader.segments!(range);
       if(!range.id)return page;
-      return {...page,items:page.items.flatMap(item=>{
-        const artifact=typeof item.ref==='string'?evidenceReader.artifact(item.ref,range):undefined;
+      return {...page,items:await asyncFlatMap(page.items,async item=>{
+        const artifact=typeof item.ref==='string'?await evidenceReader.artifact(item.ref,range):undefined;
         if(!artifact)return [];
         const rangeText=readUtf16Range(artifact.text,offset,length);
         if(!rangeText)throw new StoreError('Invalid UTF-16 text range',416);
@@ -135,24 +139,35 @@ function createController({archiveReader,diagnostics,evidenceReader}:AgentViewRo
 }
 
 function routeFor(routes:MotePluginRoutesService):CordisPluginRouteRegistration{
-  const controller=(request:FastifyRequest)=>{
+  type Controller=ReturnType<typeof createController>;
+  const read=async<T>(request:FastifyRequest,run:(controller:Controller)=>Promise<T>)=>{
     routes.ownerGuard(request);
-    return routes.requireController<ReturnType<typeof createController>>(AGENT_VIEW_PLUGIN_ID);
+    const controller=routes.requireController<Controller>(AGENT_VIEW_PLUGIN_ID);
+    const revision=await controller.readRevision?.();
+    const current=async()=>{
+      const latest=await controller.readRevision?.();
+      routes.ownerGuard(request);
+      return revision===latest&&routes.controller(AGENT_VIEW_PLUGIN_ID)===controller;
+    };
+    const value=await run(controller);
+    if(!await current())throw new StoreError('Agent view changed during read',503);
+    responseReadFences.set(request,current);
+    return value;
   };
   return {
     id:AGENT_VIEW_PLUGIN_ID,version:'1',
     mount(app){
-      app.get('/api/agent-view/catalog',async req=>controller(req).catalog(req.query));
-      app.get('/api/agent-view/materials',async req=>controller(req).materials(req.query));
-      app.get('/api/agent-view/material-read',async req=>controller(req).materialRead(req.query));
-      app.get('/api/agent-view/memories',async req=>controller(req).memories(req.query));
-      app.get('/api/agent-view/source-items',async req=>controller(req).sourceItems(req.query));
-      app.get('/api/agent-view/segments',async req=>controller(req).segments(req.query));
-      app.post('/api/agent-view/startup',{bodyLimit:16384},async req=>controller(req).startup(req.body));
-      app.get('/api/agent-view/evidence',async req=>controller(req).evidence(req.query));
-      app.get('/api/agent-view/runs',async req=>controller(req).runs());
-      app.post('/api/agent-view/read',{bodyLimit:8192},async req=>controller(req).read(req.body));
-      app.get('/api/agent-view/events',async req=>controller(req).events(req.query));
+      app.get('/api/agent-view/catalog',req=>read(req,controller=>controller.catalog(req.query)));
+      app.get('/api/agent-view/materials',req=>read(req,controller=>controller.materials(req.query)));
+      app.get('/api/agent-view/material-read',req=>read(req,controller=>controller.materialRead(req.query)));
+      app.get('/api/agent-view/memories',req=>read(req,controller=>controller.memories(req.query)));
+      app.get('/api/agent-view/source-items',req=>read(req,controller=>controller.sourceItems(req.query)));
+      app.get('/api/agent-view/segments',req=>read(req,controller=>controller.segments(req.query)));
+      app.post('/api/agent-view/startup',{bodyLimit:16384},req=>read(req,controller=>controller.startup(req.body)));
+      app.get('/api/agent-view/evidence',req=>read(req,controller=>controller.evidence(req.query)));
+      app.get('/api/agent-view/runs',req=>read(req,controller=>controller.runs()));
+      app.post('/api/agent-view/read',{bodyLimit:8192},req=>read(req,controller=>controller.read(req.body)));
+      app.get('/api/agent-view/events',req=>read(req,controller=>controller.events(req.query)));
     },
   };
 }

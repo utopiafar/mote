@@ -476,7 +476,7 @@ export class AssistantFollowup {
    if(codingChild){
     codingRequests.push({materialId:material.id,requests});
    }
-   const ambientContext=this.runtimeOptions?.ambientContext?.resolveForMaterial(material.ref,material.title);
+   const ambientContext=await this.runtimeOptions?.ambientContext?.resolveForMaterial(material.ref,material.title);
    materialContext.push({ref:material.ref,title:material.title,origin:material.origin,attributionContext:material.attributionContext,...(ambientContext?{ambientContext}:{}),coverage:view.coverage,products:view.products.map(product=>({summary:product.summary,events:product.events,workRecords:product.workRecords,generatedAt:product.generatedAt})),
     productsTruncated:Boolean(view.nextCursor),...(body?{body}:{}),...(recording?{recording:recording.changed?'new':'context'}:{}),
     ...(codingChild?{parentRequests:requests.map(({id,offset,quote,recordedAt})=>({id,offset,length:quote.length,recordedAt}))}:{})});

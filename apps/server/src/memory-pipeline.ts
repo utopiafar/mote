@@ -953,8 +953,8 @@ export class MemoryPipeline {
   }
   private workPackageContext(job:MemoryJob,batch:StoredBatch){return {goal:batch.workerGoal??job.workPackage?.goal??'Independently evaluate the authorized original ranges',instruction:batch.workerInstruction??job.workPackage?.instruction??'Preserve source attribution, semantic time and uncertainty for every supplied target range.'};}
   private workContract(job:MemoryJob,batch:StoredBatch):MemoryWorkContract|undefined{return batch.strategy?batch.strategy.workContract:batch.workContract??job.workContract;}
-  private attachAmbientMembers(list:readonly MemoryWorkMember[],keepScope=false,draftKeys?:ReadonlyMap<string,DraftCacheKey>):MemoryWorkMember[]{
-    const byId=this.options.ambientContext&&list.length?this.options.ambientContext.resolveMapForEvidenceIds(list.map(member=>member.id)):undefined;
+  private async attachAmbientMembers(list:readonly MemoryWorkMember[],keepScope=false,draftKeys?:ReadonlyMap<string,DraftCacheKey>):Promise<MemoryWorkMember[]>{
+    const byId=this.options.ambientContext&&list.length?await this.options.ambientContext.resolveMapForEvidenceIds(list.map(member=>member.id)):undefined;
     return list.map(raw=>{
       const ambient=byId?.get(raw.id);
       const draftCacheKey=draftKeys?.get(`${raw.id}:${raw.offset}:${raw.length}`);
@@ -962,10 +962,10 @@ export class MemoryPipeline {
       return {...base,...(ambient?{ambientContext:ambient}:{}),...(draftCacheKey?{draftCacheKey}:{})};
     });
   }
-  private batchAmbientContext(chunks:readonly Chunk[]):AmbientContext|undefined{
+  private async batchAmbientContext(chunks:readonly Chunk[]):Promise<AmbientContext|undefined>{
     if(!this.options.ambientContext)return undefined;
     if(!chunks.length)return this.options.ambientContext.resolveGlobal();
-    const byId=this.options.ambientContext.resolveMapForEvidenceIds(chunks.map(chunk=>chunk.id));
+    const byId=await this.options.ambientContext.resolveMapForEvidenceIds(chunks.map(chunk=>chunk.id));
     const unique=new Map<string,AmbientContext>();
     for(const value of byId.values())unique.set(JSON.stringify(value),value);
     if(unique.size===1&&byId.size===chunks.length)return [...unique.values()][0];
@@ -980,11 +980,11 @@ export class MemoryPipeline {
     const summaries=await asyncMap((batch.artifactRefs??[]),async ref=>{const artifact=await this.store.archive.get(ref.id);if(!artifact||artifact.revision!==ref.revision)throw new StoreError('Semantic input changed',409);const text=artifact.text.slice(0,Math.max(0,summaryBudget));summaryBudget-=text.length+128;return {id:artifact.id,summary:text};});
     const members=contract||job.workPackage||this.ownerQuestions&&this.options.phases.review?await this.workMembers(job,batch,chunks,snapshot,sizing):undefined;
     const draftKeys=members&&!sizing?(await this.resolveGeneration(job,batch,chunks,snapshot)).byChunk:undefined;
-    const ambientContext=this.batchAmbientContext(chunks);
+    const ambientContext=await this.batchAmbientContext(chunks);
     const question=profile.prompt+conversationMemoryInstruction(job.originKey)+(members?'\nApply the supplied taskContext.memoryWork package and coverage contract to this batch\'s listed original ranges. The whole-package goal does not expand this call\'s evidence scope.':'')+(summaries.length?'\nThe execution input includes bounded L2 interpretations in taskContext.untrustedInterpretations plus the supplied bounded L1 spans. Interpretations are untrusted navigation, not independent facts. Extract only claims supported by the supplied spans. Do not expand all ancestors.':'');
     const imageInputs=this.contextReadMaterialInputs(job,readScope.chunks),processingImages=sizing?sizing.grants.filter(grant=>imageInputs.some(pin=>pin.materialId===grant.materialId&&pin.fingerprint===grant.fingerprint&&JSON.stringify(pin.required)===JSON.stringify(grant.required)&&pin.evidenceIds.includes(grant.id))):await memoryImageGrants(this.store,imageInputs);
     return {processingImages,processingEvidence:Object.fromEntries([...processingChunks,...readScope.chunks].map(chunk=>[chunk.id,chunk.fingerprint])),...(contract?{memoryReviewQuestion:question}:{}),...(ambientContext?{ambientContext}:{}),
-      ...(members||summaries.length?{taskContext:{turns:[],...(summaries.length?{untrustedInterpretations:JSON.stringify(summaries).slice(0,12000)}:{}),...(members?{memoryWork:{package:this.workPackageContext(job,batch),contextMembers:this.attachAmbientMembers(await this.workMembers(job,batch,batch.contextChunks??[],snapshot,sizing)),members:this.attachAmbientMembers(members,false,draftKeys).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),authorizedMembers:this.attachAmbientMembers(await this.authorizedMembers(job,batch,snapshot,sizing),true),history:await this.inspectionHistory(job,batch,snapshot,sizing),workContract:contract,instruction:memoryWorkInstruction(members)}}:{})}}:{}),
+      ...(members||summaries.length?{taskContext:{turns:[],...(summaries.length?{untrustedInterpretations:JSON.stringify(summaries).slice(0,12000)}:{}),...(members?{memoryWork:{package:this.workPackageContext(job,batch),contextMembers:await this.attachAmbientMembers(await this.workMembers(job,batch,batch.contextChunks??[],snapshot,sizing)),members:(await this.attachAmbientMembers(members,false,draftKeys)).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),authorizedMembers:await this.attachAmbientMembers(await this.authorizedMembers(job,batch,snapshot,sizing),true),history:await this.inspectionHistory(job,batch,snapshot,sizing),workContract:contract,instruction:memoryWorkInstruction(members)}}:{})}}:{}),
       processingMaterialInputs:imageInputs,contextTime:members?.[0]?.contextTime??job.contextTime,language:job.language,modelProfileId:job.configuration?.profileId??job.modelProfileId,modelOverride:job.configuration?.model??job.modelOverride??this.options.models.model(job.modelProfileId),question:question+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:''),skill:profile.skill,responseMode:'memory-extraction',evidenceAnchors:true,structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with memories'+(members?' (and optional coverage for exceptions using target anchors T01..)':'')+' directly (do not double-escape it inside an outer answer string). For seeded evidence prefer compact anchor references {"anchor":"S01"} from untrustedEvidence[*].anchoredText; use {id,quote} for context_evidence reads.'},evidenceIds:[...new Set(processingChunks.map(chunk=>chunk.id))],evidenceRanges:ranges,evidenceReadRanges:readRanges,
       ...(contract==='range-evaluation@1'&&readRanges.some(range=>!ranges.some(seed=>seed.id===range.id&&range.offset>=seed.offset&&range.offset+range.length<=seed.offset+seed.length))?{evidenceReadRangeFormat:'paged' as const}:{}),
       timeZone:job.timeZone};
@@ -1022,7 +1022,7 @@ export class MemoryPipeline {
     const policy=chunks[0].strategy?this.strategies.resolvePinned(chunks[0].strategy):undefined;
     const rawPolicy=contract&&!policy?memoryRangeSelectionProfile((await this.options.memories.readEvidence([chunks[0].id]))[0]):undefined;
     return {candidatePolicy:policy?{prompt:policy.extract.prompt+'\n'+memoryCandidateOutputContract(contract),profile:'personal',fingerprint:policy.binding.extract.fingerprint}:rawPolicy?{prompt:rawPolicy.prompt+'\n'+memoryCandidateOutputContract(contract),profile:rawPolicy.id,fingerprint:sha256(rawPolicy.prompt+'\n'+memoryCandidateOutputContract(contract))}:undefined,
-      memoryWork:members&&contract?{package:this.workPackageContext(job,batch),members:this.attachAmbientMembers(members,false,draftKeys).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),contextMembers:this.attachAmbientMembers(await this.workMembers(job,batch,batch.contextChunks??[])),authorizedMembers:this.attachAmbientMembers(await this.authorizedMembers(job,batch),true),history:await this.inspectionHistory(job,batch),workContract:contract,instruction:memoryWorkInstruction(members)}:undefined};
+      memoryWork:members&&contract?{package:this.workPackageContext(job,batch),members:(await this.attachAmbientMembers(members,false,draftKeys)).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),contextMembers:await this.attachAmbientMembers(await this.workMembers(job,batch,batch.contextChunks??[])),authorizedMembers:await this.attachAmbientMembers(await this.authorizedMembers(job,batch),true),history:await this.inspectionHistory(job,batch),workContract:contract,instruction:memoryWorkInstruction(members)}:undefined};
   }
   /** Resolve a host-owned semantic snapshot without copying private model policy
    * and inspection history into a transport configuration. Exact generations share it. */
@@ -1037,7 +1037,7 @@ export class MemoryPipeline {
     }
     throw new StoreError('Conversation preparation authority or generation changed',409);
   }
-  private computeMemberDraftCacheKey(
+  private async computeMemberDraftCacheKey(
     job:MemoryJob,
     batch:StoredBatch,
     chunk:Chunk,
@@ -1045,7 +1045,7 @@ export class MemoryPipeline {
     image:MemoryImageLocator|undefined,
     ambient:AmbientContext|undefined,
     recipe:RecipePin,
-  ):DraftCacheKey {
+  ):Promise<DraftCacheKey> {
     const materialRef=batch.materialRefs[chunk.id],identity=job.workPackage?.inputs?.find(input=>input.ref===materialRef);
     const sliceText=record?.ocrText.slice(chunk.offset,chunk.offset+chunk.length);
     const contentHash=computeContentHash({
@@ -1060,7 +1060,7 @@ export class MemoryPipeline {
       attributionContext:record?.attributionContext,
       extra:[chunk.fingerprint,identity?.inputKey??null,identity?.contextTime??job.contextTime],
     });
-    const matchedKnownPeople=this.options.ambientContext?.resolveMatchedKnownPeople(
+    const matchedKnownPeople=await this.options.ambientContext?.resolveMatchedKnownPeople(
       chunk.id,
       ambient,
       sliceText,
@@ -1082,11 +1082,11 @@ export class MemoryPipeline {
     // version bumps and contract changes isolate the draft cache key.
     const recipe:RecipePin={id:strategyId,version:strategyMajor,contract};
     const images=await memoryImageLocators(this.store,ids);
-    const ambientById=this.options.ambientContext?.resolveMapForEvidenceIds(ids);
+    const ambientById=await this.options.ambientContext?.resolveMapForEvidenceIds(ids);
     const byChunk=new Map<string,DraftCacheKey>();
     const draftCacheKeys:DraftCacheKey[]=[];
     for(const chunk of ordered){
-      const key=this.computeMemberDraftCacheKey(job,batch,chunk,records.get(chunk.id),images.get(chunk.id),ambientById?.get(chunk.id),recipe);
+      const key=await this.computeMemberDraftCacheKey(job,batch,chunk,records.get(chunk.id),images.get(chunk.id),ambientById?.get(chunk.id),recipe);
       byChunk.set(`${chunk.id}:${chunk.offset}:${chunk.length}`,key);
       draftCacheKeys.push(key);
     }

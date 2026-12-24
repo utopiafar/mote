@@ -108,7 +108,7 @@ import {responseReadFences} from './response-read-fences.js';
 import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
-import {ACTIONS_REVISION,CLIMATE_MAP_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
+import {projectionFence,ACTIONS_REVISION,CLIMATE_MAP_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
 import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
 import {createBrowsingFootprintHostPlugin} from './plugins/browsing-footprint/index.js';
 import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js';
@@ -814,7 +814,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
 
   app.addHook('onSend',async(req,reply,payload)=>{
     if(!req.url.startsWith('/api/')||req.method==='HEAD')return payload;
-    const ownerRead=reply.statusCode<400&&['/api/nav-state','/api/status','/api/storage-statistics','/api/assistant-cards','/api/assistant/followup/retry-blocked'].includes(req.routeOptions.url??'');
+    const ownerRead=reply.statusCode<400&&(responseReadFences.has(req)||['/api/nav-state','/api/status','/api/storage-statistics','/api/assistant-cards','/api/assistant/followup/retry-blocked'].includes(req.routeOptions.url??''));
     if(ownerRead)assertRequestActive(req);
     if(reply.statusCode<200||reply.statusCode>=300||reply.statusCode===204||reply.statusCode===205)return payload;
     if(req.url.startsWith('/api/login/')||req.url.startsWith('/api/connections/'))return payload;
@@ -1057,7 +1057,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     await pluginCenter.registerPlugin(insightPlugin.build);
     insightCordisServices.routes.registerFeatureRoute(insightPlugin.routeFor(insightCordisServices.routes));
   }
-  const agentViewPlugin=createAgentViewHostPlugin({archiveReader,diagnostics,evidenceReader});
+  const agentViewPlugin=createAgentViewHostPlugin({archiveReader,diagnostics,evidenceReader,
+    readRevision:async()=>JSON.stringify([await store.deletionRevision(),await projectionFence(store.db),evidenceReader.authorityEpoch()]),
+  });
   await pluginCenter.registerPlugin(agentViewPlugin.build);
   insightCordisServices.routes.registerFeatureRoute(agentViewPlugin.routeFor(insightCordisServices.routes));
   // The same hosted control owns trusted builds and installed packages. Restore
