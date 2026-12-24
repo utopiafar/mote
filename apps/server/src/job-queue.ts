@@ -1,3 +1,4 @@
+import {isSerializationOrDeadlock} from './pg-database.js';
 import {lockEvidence,PgParams} from './pg-evidence.js';
 import {asyncFlatMap} from './async-collections.js';
 import {ProviderFailure} from '@mote/shared';
@@ -314,8 +315,13 @@ export class JobQueue {
   let hostContext:FailureContext={};try{hostContext=await this.handlers.get(step.kind)?.failureContext?.(step)??{};}catch{/* ignore */}
   try{
    const context={...hostContext,...failureContext(error)},receipt:ExecutionFailureReceipt={...safeFailureContext(context),stepId:step.id,operationId:step.operationId,kind:step.kind,state,category:failure.category,code:/^[a-z][a-z0-9_.:-]{0,99}$/.test(failure.code)?failure.code:'execution_failed',attempt:step.attempts,at:new Date(this.now()).toISOString(),...(error instanceof ProviderFailure&&error.details.executionStarted===false?{executionStarted:false as const}:{}),...(error instanceof ProviderFailure&&error.details.admissionWaiting===true?{admissionWaiting:true as const}:{}),...(state==='waiting'&&step.availableAt>0?{availableAt:step.availableAt}:{})};
-   await this.store.db.run('UPDATE jobs SET failure_json=$1 WHERE id=$2',[JSON.stringify(receipt),step.id]);
-  }catch(error){this.failureReceiptWriteFailures++;throw error;}
+   // Optional diagnostics must not abort the fenced state transition or
+   // dispatch the failed operation again. Isolate the write in a savepoint.
+   await this.store.db.transaction(tx=>tx.run('UPDATE jobs SET failure_json=$1 WHERE id=$2',[receipt,step.id]));
+  }catch(error){
+   if(isSerializationOrDeadlock(error))throw error;
+   this.store.db.afterCommit(()=>{this.failureReceiptWriteFailures++;});
+  }
  }
 
  async list(args:{operationId?:string;kind?:string;state?:ExecutionState;cursor?:number;limit?:number}={}){
