@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {buildApp,type QueryAgent} from '../src/app.js';
+import type {EvidenceStore} from '../src/evidence-store.js';
 import {Conversations} from '../src/conversations.js';
 import {ProviderFailure} from '@mote/shared';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
@@ -25,6 +26,8 @@ test('background admission survives client departure, deduplicates and persists 
   const id=randomUUID(),payload={id,input:{question:'Generated question'}};
   const accepted=await app.inject({method:'POST',url:'/api/query-runs',headers,payload});assert.equal(accepted.statusCode,202);
   await started;
+  // Agent progress is queued for commit. Wait for that signal before reading it.
+  await t.waitFor(async()=>assert.equal((await store.db.get("SELECT json#>>'{events,0,phase}' phase FROM query_runs WHERE id=$1",[id]))?.phase,'started'));
   const active=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();assert.equal(active.status,'running');assert.equal(active.events[0].phase,'started');
   assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload})).statusCode,202);assert.equal(calls,1);
   assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'different'}}})).statusCode,409);
@@ -32,8 +35,9 @@ test('background admission survives client departure, deduplicates and persists 
   const invitation=(await app.inject({method:'POST',url:'/api/connections/invitations',headers,payload:{serverUrl:'https://synthetic.invalid',label:'fixture'}})).json();
   const credential=(await app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.invitation.code,deviceId:'fixture',deviceName:'fixture',platform:'android'}})).json();
   assert.equal((await app.inject({url:'/api/query-runs',headers:{authorization:`Bearer ${credential.token}`}})).statusCode,200);
-  complete();let finished:any;
-  for(let i=0;i<20;i++){await new Promise(r=>setImmediate(r));finished=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();if(finished.status==='completed')break;}
+  complete();
+  assert.equal(await settledStatus(store,id),'completed');
+  const finished=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();
   assert.equal(finished.status,'completed');assert.ok(!JSON.stringify(finished).includes('Generated question'));
   const conversation=(await app.inject({url:`/api/conversations/${finished.conversationId}`,headers})).json();assert.equal(conversation.turns[0].result.usage.tokens.totalTokens,40);
   assert.equal(conversation.turns[0].result.usage.attribution.operationId,`query:${id}`);assert.ok(conversation.turns[0].result.usage.attribution.requestId);
@@ -46,16 +50,16 @@ test('background admission survives client departure, deduplicates and persists 
   assert.equal((await app.inject({url:url+'&status=invalid',headers})).statusCode,400);
   assert.equal((await app.inject({method:'DELETE',url:`/api/conversations/${finished.conversationId}`,headers})).statusCode,404);
   assert.ok(!(await app.inject({url:`/api/query-runs/${id}`,headers})).body.includes('Generated answer'));
-  assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM model_usage').get() as any).n,1);
+  assert.equal((await store.db.get('SELECT COUNT(*) AS n FROM model_usage') as any).n,1);
 });
 
 test('failed background queries retain a retryable conversation history entry',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-query-run-failure-'));
-  const {app}=await buildApp(config(dir),{agent:{configured:true,close:async()=>{},query:async()=>{throw Object.assign(new Error('Generated provider secret'),{name:'AgentProviderError'});}}});
+  const {app,store}=await buildApp(config(dir),{agent:{configured:true,close:async()=>{},query:async()=>{throw Object.assign(new Error('Generated provider secret'),{name:'AgentProviderError'});}}});
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
   const id=randomUUID();await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated failed question'}}});
-  let run:any;
-  for(let attempt=0;attempt<30;attempt++){await new Promise(resolve=>setImmediate(resolve));run=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();if(run.status==='failed')break;}
+  assert.equal(await settledStatus(store,id),'failed');
+  const run=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();
   assert.equal(run.status,'failed');assert.ok(run.conversationId);assert.ok(!JSON.stringify(run).includes('Generated provider secret'));
   const conversation=(await app.inject({url:`/api/conversations/${run.conversationId}`,headers})).json();
   assert.equal(conversation.status,'failed');assert.equal(conversation.turns[0].status,'failed');assert.equal(conversation.turns[0].question,'Generated failed question');assert.equal(conversation.turns[0].error.message,'模型服务请求未完成，检查地址、凭据和模型配置。');
@@ -71,7 +75,7 @@ test('unrelated archive deletion does not fail a query, but deleting used eviden
     const capture=()=>({id:randomUUID(),deviceId:'fixture',deviceName:'Generated device',platform:'macos',source:'activity' as const,appId:'fixture.app',appName:'Generated activity',capturedAt:'2026-09-20T00:00:30.000Z',durationMs:30000,privacy:{excluded:false,redacted:false,mode:'none' as const,collection:'activity' as const}});
     const used=capture(),other=capture();await store.ingest(used);await store.ingest(other);
     const pending=app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated question'}});
-    await running;store.delete(deleteUsed?used.id:other.id);release();
+    await running;await store.delete(deleteUsed?used.id:other.id);release();
     const response=await pending;
     assert.equal(response.statusCode,deleteUsed?409:200,response.body);
   });
@@ -119,7 +123,7 @@ test('direct Memory extraction preserves a generated range beyond the retired co
   const response=await app.inject({method:'POST',url:'/api/memories/extract',headers,payload:{}});
   assert.equal(response.statusCode,200,response.body);assert.equal(seen.length,1,'default manual extract runs single-pass without a second review call');
   assert.equal(seen[0]!.ids.length,101);assert.equal(seen[0]!.ranges.length,101);
-  assert.deepEqual(memories.readEvidence(seen[0]!.ids).map(record=>record.ocrText).sort(),texts.sort());
+  assert.deepEqual((await memories.readEvidence(seen[0]!.ids)).map(record=>record.ocrText).sort(),texts.sort());
   assert.ok((seen[0]!.ranges as Array<{length:number}>).reduce((sum,range)=>sum+range.length,0)>100000);
   const reviewed=await app.inject({method:'POST',url:'/api/memories/extract',headers,payload:{review:true}});
   assert.equal(reviewed.statusCode,200,reviewed.body);assert.equal(seen.length,3,'opt-in review:true runs extract and independent review');
@@ -141,7 +145,7 @@ test('explicit cancellation reaches the executing agent and cannot archive a lat
   const cancelled=await app.inject({method:'POST',url:`/api/query-runs/${id}/cancel`,headers});assert.equal(cancelled.json().status,'cancelled');assert.equal(observed.aborted,true);
   release();await new Promise(r=>setTimeout(r,30));
   assert.equal((await app.inject({url:`/api/query-runs/${id}`,headers})).json().status,'cancelled');
-  assert.equal(new Conversations(store).list().items.length,0);
+  assert.equal((await new Conversations(store).list()).items.length,0);
 });
 
 test('export bundles require owner access, include originals and never include model credentials',async t=>{
@@ -152,20 +156,36 @@ test('export bundles require owner access, include originals and never include m
   const response=await app.inject({url:'/api/export-bundle?mode=metadata',headers});assert.equal(response.statusCode,200,response.body);
   const {gunzipSync}=await import('node:zlib');const tar=gunzipSync(response.rawPayload).toString();assert.ok(tar.includes('Generated note export'));assert.ok(!tar.includes('synthetic-key'));assert.ok(!tar.includes(token));
   const {ArchivedFileStore}=await import('../src/archived-files.js');const originals=new ArchivedFileStore(store);
-  originals.put({name:'generated.txt',bytes:Buffer.from('Synthetic original bytes')});
+  await originals.put({name:'generated.txt',bytes:Buffer.from('Synthetic original bytes')});
   const data=await app.inject({url:'/api/export-bundle?mode=data',headers});assert.equal(data.statusCode,200);
   assert.ok(gunzipSync(data.rawPayload).toString().includes('Synthetic original bytes'));
   const meta=await app.inject({url:'/api/export-bundle?mode=metadata',headers});assert.ok(!gunzipSync(meta.rawPayload).toString().includes('Synthetic original bytes'));
 });
 
-const runWrites=(t:any,store:any)=>{
-  const sql:string[]=[],original=store.db.prepare.bind(store.db);
-  t.mock.method(store.db,'prepare',(query:string)=>{sql.push(query);return original(query);});
-  return {sql,updates:()=>sql.filter(query=>query.startsWith('UPDATE query_runs')).length};
+// Count UPDATE statements from every connection, including zero-row attempts
+// and savepoint rollbacks. A sequence is independent of transaction rollback.
+const runWrites=async ({db}:EvidenceStore)=>{
+  await db.exec(`
+    CREATE SEQUENCE generated_run_writes MINVALUE 0 START 0;
+    CREATE FUNCTION count_run_writes() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM nextval('generated_run_writes'); RETURN NULL; END $$;
+    CREATE TRIGGER observe_run_update AFTER UPDATE ON query_runs
+      FOR EACH STATEMENT EXECUTE FUNCTION count_run_writes();
+    SELECT setval('generated_run_writes',0,true)`);
+  return {reset:()=>db.exec("SELECT setval('generated_run_writes',0,true)"),
+    updates:async()=>(await db.get<{last_value:number}>('SELECT last_value FROM generated_run_writes'))!.last_value};
 };
-const persistedRun=(store:any,id:string)=>String((store.db.prepare('SELECT json FROM query_runs WHERE id=?').get(id) as {json:string}).json);
-const settledStatus=async(store:any,id:string)=>{for(let i=0;i<30;i++){await new Promise(r=>setImmediate(r));const status=(store.db.prepare("SELECT json_extract(json,'$.status') status FROM query_runs WHERE id=?").get(id) as {status:string}|undefined)?.status;if(status!=='running')return status;}};
-const settleReads=async(app:any,store:any,id:string)=>{let last='',detail:any;for(let i=0;i<40;i++){await new Promise(r=>setImmediate(r));detail=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();const now=persistedRun(store,id);if(now===last)return detail;last=now;}return detail;};
+const persistedRun=async (store:any,id:string)=>String((await store.db.get('SELECT json::text AS json FROM query_runs WHERE id=$1', [id]) as {json:string}).json);
+const settledStatus=async(store:EvidenceStore,id:string)=>{
+  const end=performance.now()+5000;
+  while(performance.now()<end){
+    const status=(await store.db.get<{status:string}>("SELECT json->>'status' status FROM query_runs WHERE id=$1",[id]))?.status;
+    if(status&&status!=='running')return status;
+    await new Promise(resolve=>setTimeout(resolve,5));
+  }
+  assert.fail('Query did not commit a terminal receipt');
+};
+const settleReads=async(app:any,store:any,id:string)=>{let last='',detail:any;for(let i=0;i<40;i++){await new Promise(r=>setImmediate(r));detail=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();const now=await persistedRun(store,id);if(now===last)return detail;last=now;}return detail;};
 
 test('repeated reads of a completed run do not write to the store',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-query-run-readonly-'));
@@ -175,18 +195,18 @@ test('repeated reads of a completed run do not write to the store',async t=>{
   const id=randomUUID();
   assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated question'}}})).statusCode,202);
   assert.equal(await settledStatus(store,id),'completed','the run committed its completed receipt');
-  const log=runWrites(t,store);
+  const log=await runWrites(store);
   const first=await app.inject({url:`/api/query-runs/${id}`,headers});assert.equal(first.statusCode,200,first.body);assert.equal(first.json().status,'completed');
-  assert.equal(log.updates(),0,'completed receipt is already settled at commit time');
+  assert.equal(await log.updates(),0,'completed receipt is already settled at commit time');
   assert.equal((await settleReads(app,store,id)).status,'completed');
-  log.sql.length=0;
-  const before=persistedRun(store,id);
+  await log.reset();
+  const before=await persistedRun(store,id);
   for(let i=0;i<10;i++){const detail=await app.inject({url:`/api/query-runs/${id}`,headers});assert.equal(detail.statusCode,200,detail.body);assert.equal(detail.json().status,'completed');}
-  assert.equal(log.updates(),0,'repeated reads of a stable run must not UPDATE the row');
-  assert.equal(persistedRun(store,id),before,'persisted bytes stay identical');
+  assert.equal(await log.updates(),0,'repeated reads of a stable run must not UPDATE the row');
+  assert.equal(await persistedRun(store,id),before,'persisted bytes stay identical');
   const list=await app.inject({url:'/api/query-runs',headers});assert.equal(list.statusCode,200,list.body);
-  assert.equal(log.updates(),0,'listing does not rewrite stable runs');
-  assert.equal(persistedRun(store,id),before);
+  assert.equal(await log.updates(),0,'listing does not rewrite stable runs');
+  assert.equal(await persistedRun(store,id),before);
 });
 
 test('running reads return fresh usage without writes and the completed transition writes once',async t=>{
@@ -198,31 +218,31 @@ test('running reads return fresh usage without writes and the completed transiti
   const id=randomUUID();
   assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated question'}}})).statusCode,202);
   await running;
-  const log=runWrites(t,store);
+  const log=await runWrites(store);
   const first=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();
   assert.equal(first.status,'running');assert.ok(first.operationUsage,'a running read returns the live computed usage');
   assert.equal(first.operationUsage.total.totalTokens,40);
-  log.sql.length=0;
-  const whileRunning=persistedRun(store,id);
+  await log.reset();
+  const whileRunning=await persistedRun(store,id);
   hostUsage(held!,{requests:2,reportedRequests:2,inputTokens:60,outputTokens:20,totalTokens:80,cacheReadTokens:20,cacheWriteTokens:0},heldRun);
   const second=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();
   assert.equal(second.status,'running');assert.equal(second.operationUsage.total.totalTokens,80,'the next read recomputes live usage');
   const third=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();
   assert.equal(third.status,'running');
-  assert.equal(log.updates(),0,'running reads return fresh usage without persisting it');
-  assert.equal(persistedRun(store,id),whileRunning,'the stored row stays untouched while running');
+  assert.equal(await log.updates(),0,'running reads return fresh usage without persisting it');
+  assert.equal(await persistedRun(store,id),whileRunning,'the stored row stays untouched while running');
   release();
   assert.equal(await settledStatus(store,id),'completed','the commit persisted the terminal status');
-  log.sql.length=0;
+  await log.reset();
   const settled=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();
   assert.equal(settled.status,'completed');
-  assert.equal(log.updates(),0,'terminal receipt was already written during commit');
-  const persisted=JSON.parse(persistedRun(store,id));
+  assert.equal(await log.updates(),0,'terminal receipt was already written during commit');
+  const persisted=JSON.parse(await persistedRun(store,id));
   assert.equal(persisted.status,'completed');assert.equal(persisted.operationUsage.total.totalTokens,80,'stable terminal usage is written once with the receipt');
-  const stable=persistedRun(store,id);
+  const stable=await persistedRun(store,id);
   for(let i=0;i<5;i++){const detail=await app.inject({url:`/api/query-runs/${id}`,headers});assert.equal(detail.json().status,'completed');}
-  assert.equal(log.updates(),0,'stable terminal reads stop writing');
-  assert.equal(persistedRun(store,id),stable);
+  assert.equal(await log.updates(),0,'stable terminal reads stop writing');
+  assert.equal(await persistedRun(store,id),stable);
 });
 
 test('a held retry deadline returns a fresh countdown without rewriting the row',async t=>{
@@ -251,7 +271,7 @@ test('a held retry deadline returns a fresh countdown without rewriting the row'
     assert.equal(detail.execution?.status,'retry_wait','the real provider failure reaches the HTTP projection');
   }
   t.mock.timers.enable({apis:['Date'],now:Date.now()});
-  const log=runWrites(t,store),stable=persistedRun(store,id),stableWaiter=persistedRun(store,heldRunId);
+  const log=await runWrites(store),stable=await persistedRun(store,id),stableWaiter=await persistedRun(store,heldRunId);
   let countdown=0;
   for(let i=0;i<3;i++){
     t.mock.timers.tick(5000);
@@ -262,9 +282,9 @@ test('a held retry deadline returns a fresh countdown without rewriting the row'
     countdown=next;
   }
   const list=await app.inject({url:'/api/query-runs',headers});assert.equal(list.statusCode,200,list.body);
-  assert.equal(log.updates(),0,'detail and list issue zero updates while the deadline is held');
-  assert.equal(persistedRun(store,id),stable,'persisted bytes stay identical across clock ticks');
-  assert.equal(persistedRun(store,heldRunId),stableWaiter,'the foreground waiter row also stays byte-identical');
+  assert.equal(await log.updates(),0,'detail and list issue zero updates while the deadline is held');
+  assert.equal(await persistedRun(store,id),stable,'persisted bytes stay identical across clock ticks');
+  assert.equal(await persistedRun(store,heldRunId),stableWaiter,'the foreground waiter row also stays byte-identical');
   await app.inject({method:'POST',url:`/api/query-runs/${heldRunId}/cancel`,headers});
   const waiterResponse=await pending;assert.notEqual(waiterResponse.statusCode,200);
 });
