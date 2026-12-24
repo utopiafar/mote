@@ -47,6 +47,11 @@ excluded quote disappears from the badge even when a peer changes privacy
 after the cache is warm. Owner archive visibility and model authorization
 are checked independently.
 
+[Extraction recovery](file-extraction-reuse.test.ts) distinguishes an issued
+request with a durable receipt from an interrupted in-process transform.
+The first waits for explicit confirmation. The second can run again locally.
+Both paths check that the late result never becomes a reusable artifact.
+
 ## Running the tests
 
 From `apps/server`, use a disposable home and temporary directory, local

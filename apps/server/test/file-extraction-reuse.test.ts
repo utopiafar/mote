@@ -22,7 +22,7 @@ import {fixtureFilePolicy} from './fixtures/file-policy.js';
 
 const bytes=Buffer.from('Generated reusable file body.\nLast paragraph.');
 const transcript:Transcript={durationMs:0,segments:[{startMs:0,endMs:0,text:bytes.toString(),documentLocation:{paragraphNumber:1,offset:0,length:bytes.length}}]};
-async function fixture(t:TestContext,options:{native?:boolean;modelAuthority?:ModelProcessingAuthority}={}){
+async function fixture(t:TestContext,options:{issued?:boolean;native?:boolean;modelAuthority?:ModelProcessingAuthority}={}){
  const directory=mkdtempSync(join(tmpdir(),'mote-file-extraction-reuse-'));
  let store=await openTestStore(directory),sources=new SourceStore(store),files=new FileStore(store,sources);
  for(const [id,retention] of [['one','archive'],['two','archive'],['snapshot','snapshot']] as const)
@@ -32,13 +32,16 @@ async function fixture(t:TestContext,options:{native?:boolean;modelAuthority?:Mo
  const start=async()=>{
   const processing=new FileProcessing(testScope(t),files,undefined,undefined,{configuration:instances.at(-1)?.configurationSnapshot(),modelAuthority:options.modelAuthority});instances.push(processing);await processing.runtime.ready;
   processing.runtime.outputs.register({...output,kind:'text',parse:value=>payload.parse(value),project:value=>({...transcript,segments:[{...transcript.segments[0],text:payload.parse(value).text}]})});
-  processing.runtime.registry.register({id:'fixture.extract',name:'Generated extraction',version:'1',stage:'extract',mediaTypes:['text/'],localOnly:true,reuseByContent:true,output,
+  processing.runtime.registry.register({id:'fixture.extract',name:'Generated extraction',version:'1',stage:'extract',localOnly:true,reuseByContent:true,output,
+   ...(options.issued?{mediaTypes:['audio/'],managedModel:'dialogue' as const,serviceKind:'asr' as const}:{mediaTypes:['text/']}),
    parameters:[{key:'variant',label:'Generated variant',type:'string',default:'a'}],dependencies:{settings:[],parameters:['variant']},
    process:async input=>{calls++;return {text:bytes.toString()+' '+input.parameters?.variant,parser:'generated'};}});
   return processing;
  };
  let processing=await start();
- const settings={...processing.view().settings,enabled:true,summarize:false,typeProfiles:options.native?{}:{'text/*':'fixture.extract'}};
+ const typeProfiles:Record<string,string>=options.native||options.issued?{}:{'text/*':'fixture.extract'};
+ const settings={...processing.view().settings,enabled:true,summarize:false,typeProfiles,
+  ...(options.issued?{audioProcessor:'fixture.extract',localWorkerApiKey:'generated-only-worker'}:{})};
  await processing.update({revision:processing.view().revision,settings,policy:fixtureFilePolicy(settings,processing.runtime.registry)});
  const upload=async(sourceId:string,key:string,mimeType='text/plain')=>{
   const snapshot=sourceId==='snapshot',hash=sha256(bytes);
@@ -51,7 +54,7 @@ async function fixture(t:TestContext,options:{native?:boolean;modelAuthority?:Mo
  };
  t.after(async()=>{for(const instance of instances)await instance.settle();await files.close();await store.close();rmSync(directory,{recursive:true,force:true});});
  return {get store(){return store;},get sources(){return sources;},get files(){return files;},upload,output,calls:()=>calls,get processing(){return processing;},async restart(){
-  await processing.settle();await files.close();await store.close();store=await openTestStore(directory);sources=new SourceStore(store);files=new FileStore(store,sources);processing=await start();
+  await processing.settle();await files.close();await store.close();store=await openTestStore(directory);sources=new SourceStore(store);files=new FileStore(store,sources);processing=await start();await processing.initializeConfiguration();
  }};
 }
 
@@ -143,21 +146,57 @@ test('human corrections and confirmed speaker identities stay on their own origi
  assert.ok(!(await fileExportEntries(f.files,second)).some(e=>e.bytes.includes('Generated owner correction')));
 });
 
-test('restart never publishes an unfinished extraction as a ready cache entry',async t=>{
- const f=await fixture(t),processor=f.processing.runtime.registry.get('fixture.extract');
- let enter!:()=>void,release!:()=>void;const entered=new Promise<void>(r=>enter=r),held=new Promise<void>(r=>release=r);
- processor.process=async()=>{enter();await held;return {text:'Generated late private extraction',parser:'generated'};};
- const first=await f.upload('one','interrupted.txt'),running=f.processing.tick();await entered;
- await f.processing.close();release();await running;await f.restart();
- // A different pool cannot reclaim another worker's live lease. Recreate
- // the persisted expiration boundary and let the normal scheduler recover it.
+for(const issued of [true,false])test(issued?'restart never publishes an unfinished extraction as a ready cache entry':'a fresh local extraction after restart never publishes the interrupted result',async t=>{
+ const f=await fixture(t,{issued}),processor=f.processing.runtime.registry.get('fixture.extract');
+ const entered=Promise.withResolvers<void>(),held=Promise.withResolvers<void>();
+ processor.process=async input=>{
+  if(issued){
+   // Record the native request before blocking. An in-process transform
+   // has no external receipt to restore after its worker is closed.
+   assert.ok(input.request);
+   await input.request.onRequest();
+   await input.request.onExecutionFacts?.(false);
+  }
+  entered.resolve();
+  await held.promise;
+  return {text:'Generated late private extraction',parser:'generated'};
+ };
+ const mime=issued?'audio/wav':'text/plain',first=await f.upload('one','interrupted',mime);
+ const running=f.processing.tick();
+ try{
+  assert.ok(await Promise.race([entered.promise.then(()=>true),running.then(()=>false)]),'the original processor must start');
+  await f.processing.close();
+ }finally{held.resolve();await running;}
+ await f.restart();
+ assert.equal((await f.files.chunks(first)).length,0);
+ // A different pool cannot reclaim another worker's live lease.
  await f.store.db.run("UPDATE jobs SET lease_until=0 WHERE operation_id=$1 AND state='running'",['file:'+first]);
- const second=await f.upload('two','after-restart.txt');await f.processing.tick();
- assert.equal((await f.files.chunks(second)).length,0,'an unresolved issued call cannot become ready after restart');
- assert.notEqual((await f.files.detail(second)).job?.state,'succeeded');
- assert.equal(await f.store.db.get("SELECT 1 FROM item_outputs WHERE kind='file_artifact' AND item_id=$1 AND metadata_json::text LIKE '%Generated late private extraction%'", [first]),undefined);
- await f.processing.retry(first,'transcribe',true,true);await f.processing.tick();
- assert.match((await f.files.chunks(second))[0].ocrText,/Last paragraph/);assert.equal((await f.files.detail(second)).job?.state,'succeeded');
+ assert.equal((await f.processing.cancellation(first)).wait,issued?'unknown':null);
+ const second=await f.upload('two','after-restart',mime);
+ // The normal poll may admit a recovered parent after the new file.
+ // Join both real pipelines before checking cache visibility.
+ const drain=async()=>{
+  await f.processing.tick();
+  const steps=await f.store.db.all<{id:string}>("SELECT id FROM jobs WHERE kind='files.pipeline' AND operation_id=ANY($1::text[])",[['file:'+first,'file:'+second]]);
+  assert.equal(steps.length,2);
+  await f.processing.engine.drain(steps.map(step=>step.id));
+ };
+ const assertNoLateExtraction=async()=>assert.equal(await f.store.db.get("SELECT 1 FROM item_outputs WHERE kind='file_artifact' AND item_id=ANY($1::text[]) AND metadata_json::text LIKE '%Generated late private extraction%'", [[first,second]]),undefined);
+ await drain();
+ if(issued){
+  await assertNoLateExtraction();
+  assert.equal((await f.processing.cancellation(second)).wait,'unknown');
+  assert.equal((await f.files.chunks(second)).length,0,'an unresolved issued call cannot become ready after restart');
+  assert.notEqual((await f.files.detail(second)).job?.state,'succeeded');
+  assert.equal(f.calls(),0);
+  await assert.rejects(f.processing.retry(first,'transcribe',true),{statusCode:409});
+  await f.processing.retry(first,'transcribe',true,true);
+  await drain();
+ }
+ await assertNoLateExtraction();
+ assert.match((await f.files.chunks(second))[0].ocrText,/Last paragraph/);
+ assert.equal((await f.files.detail(second)).job?.state,'succeeded');
+ assert.equal(f.calls(),1);
 });
 
 test('a matching OCR cache cannot grant processing while target authorization is off',async t=>{
