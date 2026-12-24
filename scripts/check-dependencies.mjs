@@ -186,6 +186,7 @@ function checkDomainConsumers(root,violations){
   const ts=createRequire(import.meta.url)('typescript');
   const consumers=['action-input-scope','batch-processing','assistant-workbench','source-pipelines','configuration','connection-services','features/connections','library-source-view',
     'owner-library-browse','plugin-center','plugins/archive-export','plugins/vault-storage-routes','model-evidence-authority',
+    'plugins/query-preparation','plugins/query-runs','plugins/query-runtime',
     'plugins/plugin-context-service','plugins/climate-map/index','plugins/climate-map/store','plugins/spending-ledger/index',
     'plugins/browsing-footprint/index','plugins/time-allocation/index','connectors/registry','plugins/connector-host-adapter','plugins/service-plugin-loader','plugins/agent-view-routes']
       .map(file=>join(root,'apps/server/src',file+'.ts')).filter(file=>existsSync(file));

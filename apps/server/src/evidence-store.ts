@@ -700,6 +700,19 @@ export class EvidenceStore {
     return this.db.transaction(async()=>[await this.deletionRevision(),
       await projectionFence(this.db,[LIBRARY_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,PLUGIN_BUILDS_REVISION])],{isolation:'repeatable read'});
   }
+  async deletedSince(revision:number){
+    const rows=await this.db.all<{id:string}>("SELECT id FROM changes WHERE seq>$1 AND operation='delete'",[revision]);
+    return rows.map(row=>row.id);
+  }
+  async currentMemoryPins(pins:ReadonlyMap<string,{version?:number;fingerprint:string}>){
+    if(!pins.size)return true;
+    const rows=await this.db.all<{id:string;fingerprint:string;version:number}>(
+      "SELECT id,fingerprint,(json->>'version')::integer AS version FROM memories WHERE id=ANY($1)",[[...pins.keys()]]);
+    return rows.length===pins.size&&rows.every(row=>{
+      const pin=pins.get(row.id);
+      return pin?.fingerprint===row.fingerprint&&(pin.version===undefined||row.version===pin.version);
+    });
+  }
   async deletionRevision(){return (await this.db.get<{n:number}>("SELECT coalesce(max(seq),0) n FROM changes WHERE operation IN ('delete','supersede')"))!.n;}
   private async changed(tx:PgTransaction,id:string,keys:string[]){
     await dirtyObservationGroups(tx,keys);

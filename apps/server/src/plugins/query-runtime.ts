@@ -208,14 +208,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     const ownerChatContext=ownerChatScope?{...ownerChatScope,traceContext:input.traceContext}:{};
     const memoryPins=new Map<string,{version?:number;fingerprint:string}>();
     const assertMemoryPins=async()=>{
-      if(!memoryPins.size)return;
-      const rows=await store.db.all<{id:string;fingerprint:string;version:number}>(
-        "SELECT id,fingerprint,(json->>'version')::integer AS version FROM memories WHERE id=ANY($1)",[[...memoryPins.keys()]]);
-      if(rows.length!==memoryPins.size)throw contextFailure('context_evidence_restricted');
-      for(const row of rows){
-        const pin=memoryPins.get(row.id)!;
-        if(row.fingerprint!==pin.fingerprint||pin.version!==undefined&&row.version!==pin.version)throw contextFailure('context_evidence_restricted');
-      }
+      if(!await store.currentMemoryPins(memoryPins))throw contextFailure('context_evidence_restricted');
     };
     const observed:ModelQueryInput&{processingDisclosedEvidenceIds?:string[]}={...input,contextSourceContextDependencies:disclosedSourcePins,signal:taskSignal,traceContext,
       assertContextAuthority:()=>{taskSignal?.throwIfAborted();input.assertContextAuthority?.();},
@@ -327,8 +320,8 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       // its answer unsafe to publish; other archive changes belong to later runs.
       if(await store.deletionRevision()!==revision){
         const originals=await resolveDependencies(store,{version:1,complete:true,ids:[...originalIds]}),unknownUsed=new Set([...((await contextDependencies(input))?.ids??[]),...(evidenceDependencies?.ids??[])]);
-        for(const row of await store.db.all("SELECT id FROM changes WHERE seq>$1 AND operation='delete'",[revision])){
-          if(!evidenceDependencies?.complete||originals?.ids.includes(String(row.id))||!originalReceiptObserved&&unknownUsed.has(String(row.id)))throw new StoreError('Evidence used by this answer was deleted during the run',409);
+        for(const id of await store.deletedSince(revision)){
+          if(!evidenceDependencies?.complete||originals?.ids.includes(id)||!originalReceiptObserved&&unknownUsed.has(id))throw new StoreError('Evidence used by this answer was deleted during the run',409);
         }
       }
       // A contradiction or a Host success without its terminal latches before

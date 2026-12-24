@@ -33,7 +33,6 @@ import type {QueryRuntime} from './query-runtime.js';
 import {moteText} from '../i18n.js';
 import type {UsageLedger} from '../usage.js';
 import type {ModelConnection} from '../background-model-authorization.js';
-import {fileAttachmentAvailable} from '../file-attachments.js';
 import {conversationInputIdentity} from '../conversations.js';
 import {acceptedConversationAmendments,createConversationSteering,steeringPreparation} from '../conversation-steering.js';
 import type {AssistantTaskSteering} from '../assistant-task-steering.js';
@@ -59,7 +58,7 @@ export interface QueryRunDependencies {
   readonly cliRuntimeHost?:CliWindowHost;
   readonly archiveReader:ContextReader;
   readonly agent:Pick<AgentRuntimeRegistry,'configured'>;
-  readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'assert'|'contextDependencies'|'ownerChatMemoryScope'|'selectedQuerySources'|'selectedQueryEvidence'|'selectedQueryMaterial'>;
+  readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'assert'|'contextDependencies'|'ownerChatMemoryScope'|'sourceSelection'|'selectedQuerySources'|'selectedQueryEvidence'|'selectedQueryMaterial'>;
   readonly modelSettings:Pick<ModelSettingsStore,'select'|'view'>;
   /** Resolved from the already-active admitted query runtime. */
   readonly queryRuntime:()=>QueryRuntime;
@@ -101,14 +100,14 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
     const id=work.id.slice('query:'.length),states=await asyncMap(['owner-query:'+id,'automatic-conversations:'+work.operationId],async workId=>await modelAuthorizationHost.control.workState(workId));
     if(states.includes('revoked'))throw new ExecutionFailure('stale','ask_revoked');
   };
-  const prepareQuery=createQueryPreparation({store,files,conversations,runs:getRuns,modelSettings,working,lifecycleSettings,cliRuntimeHost:dependencies.cliRuntimeHost,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
+  const prepareQuery=createQueryPreparation({files,conversations,runs:getRuns,modelSettings,working,lifecycleSettings,cliRuntimeHost:dependencies.cliRuntimeHost,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
     diagnostics:dependencies.diagnostics,query:async input=>await queryRuntime.queryAgent(input,'query','conversations')});
   const steerConversation=createConversationSteering(dependencies,getRuns,queryRuntime);
   const assertMessage=async (id:string,body:unknown)=>{
-    const receipt=await store.db.get(`SELECT request_hash,json->>'turnId' AS "turnId" FROM query_runs WHERE id=$1`,[id]);
+    const receipt=await getRuns().messageReceipt(id);
     if(!receipt?.turnId)return;
     const message=await conversations.message(String(receipt.turnId)),request=parseQueuedQuery(body);
-    if(message.runId!==id||message.status!=='running'||message.conversationId!==request.conversationId||message.question.trim()!==request.question||receipt.request_hash!==sha256(JSON.stringify(conversationInputIdentity(message)))||JSON.stringify(request)!==JSON.stringify(parseQueuedQuery(await conversationQueryInput(dependencies,message))))throw new StoreError('Conversation message or scope changed during this answer',409);
+    if(message.runId!==id||message.status!=='running'||message.conversationId!==request.conversationId||message.question.trim()!==request.question||receipt.requestHash!==sha256(JSON.stringify(conversationInputIdentity(message)))||JSON.stringify(request)!==JSON.stringify(parseQueuedQuery(await conversationQueryInput(dependencies,message))))throw new StoreError('Conversation message or scope changed during this answer',409);
     return message;
   };
   return {
@@ -176,8 +175,8 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
       await assertModelEvidence(prepared);
       await assertSourceContextDependencies(sourceContexts,result.sourceContextDependencies);
       for(const image of prepared.directImages??[]){
-        const detail=await files.detail(image.id),version=await files.version(image.id);
-        if(!detail.hasOriginal||version.object_hash!==image.hash||detail.item.mimeType!==image.mimeType||detail.sizeBytes!==image.sizeBytes||!await store.isCurrentEvidence(image.id)||!await fileAttachmentAvailable(store,image.id)||!await evidenceReader.contextDependenciesAllowed([image.id]))throw new StoreError('Query attachment is no longer available',409);
+        const detail=await files.detail(image.id);
+        if(!detail.hasOriginal||detail.sha256!==image.hash||detail.item.mimeType!==image.mimeType||detail.sizeBytes!==image.sizeBytes||!await files.allowsDirectImage(image.id,image.hash)||!await evidenceReader.contextDependenciesAllowed([image.id]))throw new StoreError('Query attachment is no longer available',409);
       }
       const dependencyReceipt=await historyEvidenceDependencies(store,result.evidenceDependencies,[],result.originalEvidenceDependencies);
       runs.recordEvidence(work.id,[...(dependencyReceipt?.complete?dependencyReceipt.ids:result.evidenceDependencies?.ids??[]),...(result.originalEvidenceDependencies?.ids??[]),...result.citations.map(citation=>citation.id)]);
@@ -212,7 +211,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
         if(rememberCurrentMessage&&!stored.draft&&!stored.currentAction)await conversationMemory?.acceptSelection(message);
         return {conversationId:message.conversationId,turnId:message.id};
       }
-      if(await store.db.get("SELECT 1 FROM query_runs WHERE id=$1 AND json->>'turnId' IS NOT NULL",[work.id.slice('query:'.length)]))throw new StoreError('Conversation message is no longer available',409);
+      if(await getRuns().messageReceipt(work.id))throw new StoreError('Conversation message is no longer available',409);
       const previous=conversationId?await conversations.get(conversationId):undefined,scope:QueryScope={};for(const key of ['after','before','deviceId','timeZone','evidenceIds','anchorEvidenceIds','anchorMaterialRef'] as const)if(prepared[key]!==undefined)Object.assign(scope,{[key]:prepared[key]});
       if(prepared.historicalSelection)Object.assign(scope,prepared.historicalSelection);
       return await conversations.append(previous,{question,...scope,attachments:prepared.directImages?.filter(image=>attachmentIds.includes(image.id)).map(({id,name,mimeType})=>({id,name,mimeType}))},result);
@@ -224,7 +223,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
         await conversations.fail(message.id,{code:failure.category,message:failure.message},{expectedVersion:message.version});
         return {conversationId:message.conversationId,turnId:message.id};
       }
-      if(await store.db.get("SELECT 1 FROM query_runs WHERE id=$1 AND json->>'turnId' IS NOT NULL",[work.id.slice('query:'.length)]))throw new StoreError('Conversation message is no longer available',409);
+      if(await getRuns().messageReceipt(work.id))throw new StoreError('Conversation message is no longer available',409);
       return await conversations.appendFailure(conversationId?await conversations.get(conversationId):undefined,{question,...scope},{code:failure.category,message:failure.message});
     },
   };

@@ -1,6 +1,6 @@
 import {isAbsentSource} from './sources.js';
 import {assertQueryAuthority} from './query-authority.js';
-import {asyncFilter,asyncMap,asyncSome} from './async-collections.js';
+import {asyncMap,asyncSome} from './async-collections.js';
 import type {QueryInput} from '@mote/agent';
 import {ProviderFailure,type CaptureRecord,type EvidenceDependencies} from '@mote/shared';
 import type {EvidenceReader,MemoryCatalogMetadataReceipt} from './evidence-reader.js';
@@ -29,10 +29,18 @@ export interface ModelEvidenceAuthorityDependencies {
 /** One authority fence shared by preparation, outbound model requests and publication. */
 export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthorityDependencies){
   const {resolveLineage,reader:evidenceReader,conversations,sourceContexts,authorization:modelAuthorization,host:modelAuthorizationHost,readEvidence}=dependencies;
-  const sourceAllowed=async(id:string)=>{
-    try{const source=await evidenceReader.sources.getSource(id);return source.enabled&&source.retention!=='reference'&&(!modelAuthorization.currentId||await modelAuthorization.allowsDisclosure({sourceId:id}));}catch(error){if(!isAbsentSource(error))throw error;return false;}
+  const allowedSource=async(id:string)=>{
+    try{
+      const source=await evidenceReader.sources.getSource(id);
+      if(!source.enabled||source.retention==='reference'||modelAuthorization.currentId&&!await modelAuthorization.allowsDisclosure({sourceId:id}))return;
+      return source;
+    }catch(error){if(!isAbsentSource(error))throw error;}
   };
-  const selectedQuerySources=async (ids:readonly string[])=>await asyncFilter([...new Set(ids)],sourceAllowed);
+  const sourceSelection=async(ids:readonly string[])=>{
+    const sources=(await asyncMap([...new Set(ids)],allowedSource)).filter(source=>source!==undefined);
+    return {ids:sources.map(source=>source.id),codingOnly:sources.length>0&&sources.every(source=>source.kind==='coding-agent')};
+  };
+  const selectedQuerySources=async(ids:readonly string[])=>(await sourceSelection(ids)).ids;
   const policyFor=async(scope:QueryScope|undefined)=>{
     if(scope?.sourceIds===undefined)return querySourcePolicy(scope);
     // The representation predicate is synchronous. Resolve the live selection
@@ -76,7 +84,7 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
     }
     await assertSourceContextDependencies(sourceContexts,sourceContextDependencies(input));
     const sources=(input as QueryScope|undefined)?.sourceIds;
-    if(sources!==undefined&&await asyncSome(sourceContextDependencies(input),async pin=>!sources.includes(pin.sourceId)||!await sourceAllowed(pin.sourceId)))throw contextFailure('context_evidence_restricted');
+    if(sources!==undefined&&await asyncSome(sourceContextDependencies(input),async pin=>!sources.includes(pin.sourceId)||!await allowedSource(pin.sourceId)))throw contextFailure('context_evidence_restricted');
     if(await asyncSome(input?.derivedContextEvidenceIds??[],async id=>!await evidenceReader.deletionContextAllowed(id,new EvidenceExposurePolicy())))throw new StoreError('Derived context evidence is no longer permitted for this model',409);
     const conversationText=Boolean(input?.conversation?.workingMemory?.text||input?.conversation?.turns.some(turn=>!turn.evidenceDeleted&&turn.answer));
     const taskText=Boolean(input?.taskContext?.previousSummary||input?.taskContext?.turns?.length);
@@ -173,5 +181,5 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
     const missing=input.evidenceIds.filter(id=>!input.processingEvidence?.[id]);
     return missing.length?{...input,processingEvidence:{...Object.fromEntries((await readEvidence(missing)).map(record=>[record.id,memoryEvidenceFingerprint(record)])),...input.processingEvidence}}:input;
   };
-  return {contextDependencies,sourceContextDependencies,ownerChatMemoryScope,assertOwnerChatMemoryBodies,selectedQuerySources,selectedQueryEvidence,selectedQueryMaterial,pinProcessingEvidence,assert:assertModelEvidence,assertAsync:assertModelEvidenceAsync};
+  return {contextDependencies,sourceContextDependencies,ownerChatMemoryScope,assertOwnerChatMemoryBodies,sourceSelection,selectedQuerySources,selectedQueryEvidence,selectedQueryMaterial,pinProcessingEvidence,assert:assertModelEvidence,assertAsync:assertModelEvidenceAsync};
 }

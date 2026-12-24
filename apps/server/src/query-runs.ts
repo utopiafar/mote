@@ -215,6 +215,26 @@ export class QueryRuns {
     };
   }
 
+  async messageReceipt(workId:string){
+    return this.store.db.get<{turnId:string;requestHash:string}>(`SELECT request_hash AS "requestHash",json->>'turnId' AS "turnId"
+      FROM query_runs WHERE id=$1 AND json->>'turnId' IS NOT NULL`,[this.rawId(workId)]);
+  }
+
+  async commitPreparation<T>(workId:string,token:string,signal:AbortSignal,write:()=>Promise<T>,publish?:()=>void){
+    const check=async()=>{
+      signal.throwIfAborted();
+      if(!token||!await this.isCurrentRun(workId,token)||this.currentToken(workId)!==token)
+        throw new StoreError('Query preparation grant expired',409);
+    };
+    return this.store.db.transaction(async tx=>{
+      await check();
+      const result=await write();
+      await check();
+      if(publish)tx.afterCommit(()=>{if(!signal.aborted&&this.currentToken(workId)===token)publish();});
+      return result;
+    });
+  }
+
   recordEvidence(workOrRunId:string,ids:readonly string[]){
     const live=this.active.get(this.rawId(workOrRunId));
     if(!live)return;
