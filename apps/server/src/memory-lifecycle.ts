@@ -1,3 +1,4 @@
+import {memoryEventWatermark} from './memory-lifecycle-events.js';
 import {lockEvidence} from './pg-evidence.js';
 import {asyncMap,asyncFlatMap} from './async-collections.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
@@ -74,6 +75,17 @@ export class MemoryLifecycle {
       }else{
         const state=await this.state(extension.id);
         if(state.stream!==extension.stream)throw new StoreError('Unsupported lifecycle stream structure',409);
+        // Artifact and Memory events have independent PostgreSQL sequences.
+        // Never let a frozen window acknowledge events of a replacement journal.
+        if(extension.stream!=='evidence'){
+          const high=await memoryEventWatermark(this.store.db,extension.stream==='artifact'?'memory_events':'memory_lifecycle_events');
+          if(Math.max(state.cursor,state.drainThrough??0,state.resumeAfter??0,state.active?.through??0)>high){
+            if(state.cursor>high)state.cursor=0;
+            delete state.drainThrough;delete state.resumeAfter;
+            if(state.active&&state.active.through>high)state.active.from=state.active.through=0;
+            await this.saveState(extension.id,state);
+          }
+        }
         if(state.cancelled&&state.active)await extension.cancel?.(structuredClone(state.active),state.cancellationCause??(state.active.manual?'owner':'authority'));
       }
       this.store.db.afterCommit(()=>{this.extensions.set(extension.id,extension);});

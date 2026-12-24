@@ -1,3 +1,4 @@
+import {memoryEventWatermark} from './memory-lifecycle-events.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
@@ -19,7 +20,12 @@ export class MemoryIntegrationSettings {
       await lockEvidence(tx,['memory:integration']);
       if(!await tx.get('SELECT 1 FROM runtime_state WHERE key=$1',[settingKey])){
         await this.save(await this.newSelection(this.strategies.resolveIntegration(defaultMemoryIntegrationRecipe).binding));
-      }else await this.selection();
+      }else{
+        const saved=await this.selection();
+        // A replaced journal can reuse old numbers. Repair only an impossible
+        // cutoff, before a new episode is allowed to consume sequence one.
+        if(saved.afterSequence>await memoryEventWatermark(this.store.db))await this.save({...saved,afterSequence:0});
+      }
     });
   }
   private async newSelection(binding:MemoryIntegrationSelection['binding']):Promise<MemoryIntegrationSelection>{

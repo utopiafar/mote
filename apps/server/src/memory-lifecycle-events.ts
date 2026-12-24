@@ -1,8 +1,8 @@
 import {randomUUID} from 'node:crypto';
 import {allocateSequence,type PgDatabase} from './pg-database.js';
 
-export async function memoryEventWatermark(db:PgDatabase){
-  return (await db.get<{n:number}>("SELECT value n FROM change_sequences WHERE name='memory_lifecycle_events'"))?.n??0;
+export async function memoryEventWatermark(db:PgDatabase,sequence:'memory_lifecycle_events'|'memory_events'='memory_lifecycle_events'){
+  return (await db.get<{n:number}>('SELECT value n FROM change_sequences WHERE name=$1',[sequence]))?.n??0;
 }
 
 async function append(db:PgDatabase,id:string,kind:'memory'|'conversation',now:string){
