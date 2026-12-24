@@ -12,8 +12,9 @@ import {registerUsageStatisticsRoutes} from '../usage-statistics-routes.js';
 import {createUpdateService,registerUpdateRoutes,type ReleaseCheck,type UpdateContext} from '../updates.js';
 import type {UsageRecording} from './central-contracts.js';
 
-export function prepareUsageStatistics(store:ConstructorParameters<typeof UsageStatistics>[0]) {
+export async function prepareUsageStatistics(store:ConstructorParameters<typeof UsageStatistics>[0]) {
   const recorder=new UsageStatistics(store);
+  await recorder.initialize();
   return {recorder,routes:(app:Parameters<typeof registerUsageStatisticsRoutes>[0],owner:Parameters<typeof registerUsageStatisticsRoutes>[2])=>registerUsageStatisticsRoutes(app,recorder,owner)};
 }
 

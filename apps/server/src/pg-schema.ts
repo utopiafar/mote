@@ -633,6 +633,8 @@ function auxiliary(embedding: string) {
   );
   CREATE INDEX IF NOT EXISTS insights_recent ON insights (created_at DESC, id DESC);
   CREATE TABLE IF NOT EXISTS insight_runs (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, json JSONB NOT NULL);
+  CREATE INDEX IF NOT EXISTS usage_tool_window ON plugin_control_state(created_at DESC,id DESC) WHERE kind='usage_tool_attempt';
+  CREATE INDEX IF NOT EXISTS usage_tool_run ON plugin_control_state(item_id) WHERE kind='usage_tool_attempt' AND revision='failed';
   CREATE TABLE IF NOT EXISTS usage_events (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, operation_id TEXT, json JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()

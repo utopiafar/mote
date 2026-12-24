@@ -224,3 +224,53 @@ test('usage recovery marks interrupted counters incomplete and ordered samples s
   await consumer.close();
   assert.throws(()=>usage.start('generated','generated','query'),{statusCode:503});
 });
+
+import {UsageStatistics} from '../src/usage-statistics.js';
+import {hostTerminal} from './fixtures/host-run.js';
+import {captureSchema} from '@mote/shared';
+import {Conversations} from '../src/conversations.js';
+
+test('usage statistics preserve civil-day boundaries, tied cursors, interrupted attempts and terminal retry outcomes',async t=>{
+  const {store}=await activate(t);
+  let now=Date.parse('2026-10-29T12:00:00Z');
+  const statistics=new UsageStatistics(store,()=>now);
+  await statistics.initialize();
+  const at='2026-10-29T16:00:00.000Z';
+  now=Date.parse(at);
+  const runId=randomUUID(),id=randomUUID(),interrupted=randomUUID();
+  const start={kind:'started' as const,runId,attemptId:'first-attempt',tool:'search_context'};
+  statistics.observeTool({...start,id});
+  statistics.observeTool({...start,id});
+  statistics.observeTool({kind:'finished',id,result:'failed',reason:'invalid_tool_arguments',durationMs:19});
+  statistics.observeTool({kind:'finished',id,result:'completed',durationMs:21});
+  hostTerminal({onHostRunEvent:event=>statistics.observeRun(event)},'completed',runId);
+  statistics.observeTool({...start,id:interrupted,tool:'evidence'});
+  for(const capturedAt of [at,'2026-10-29T15:59:59.999Z']){
+    await store.ingest(captureSchema.parse({id:randomUUID(),capturedAt,platform:'import',source:'note',
+      deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Generated body'}));
+  }
+  await new Conversations(store).appendFailure(undefined,{question:'Generated'},{code:'generated_failure',message:'Generated'});
+  await store.db.run("UPDATE conversation_turns SET json=jsonb_set(json,'{createdAt}',to_jsonb($1::text))",[at]);
+  const range={from:'2026-10-30',to:'2026-10-30',timeZone:'Asia/Shanghai'};
+  const {total}=await statistics.summary(range);
+  assert.equal(total.captures.other,1);
+  assert.equal(total.turns,1);
+  assert.equal(total.turnFailures,1);
+  assert.deepEqual(total.toolCalls,{value:2,partial:false});
+  assert.deepEqual(total.toolFailures,{value:1,partial:true});
+  const restarted=new UsageStatistics(store,()=>now);
+  await restarted.initialize();
+  const failures=await restarted.failures(range,{kind:'tool',limit:1});
+  assert.deepEqual(failures.items,[{kind:'tool',id,at,tool:'search_context',reason:'invalid_tool_arguments',retry:'completed'}]);
+  assert.equal((await restarted.failures(range,{kind:'turn',limit:2})).items[0]?.reason,'generated_failure');
+  assert.equal((await restarted.failures(range,{kind:'processing',limit:2})).items.length,0);
+  const page=await restarted.day(range.from,range.timeZone,{limit:2});
+  assert.ok(page.nextCursor);
+  const next=await restarted.day(range.from,range.timeZone,{limit:2,cursor:JSON.parse(Buffer.from(page.nextCursor,'base64url').toString())});
+  assert.equal(next.nextCursor,null);
+  const rows=[...page.items,...next.items];
+  assert.equal(new Set(rows.map(row=>row.id)).size,4);
+  assert.ok(rows.some(row=>row.kind==='tool'&&row.id===interrupted&&row.state==='unknown'));
+  assert.ok(rows.some(row=>row.kind==='tool'&&row.id===id&&row.durationMs===19));
+  assert.equal(JSON.stringify(rows).includes('Generated body'),false);
+});

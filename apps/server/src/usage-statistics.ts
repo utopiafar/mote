@@ -6,7 +6,6 @@ import {
 } from '@mote/shared';
 import {dayBuckets, type CivilDay} from './civil-dates.js';
 import type {EvidenceStore} from './evidence-store.js';
-import {installSchemaPlan, type SchemaInstallation} from './schema-installation.js';
 
 type ToolObservation = Parameters<NonNullable<QueryInput['onHostToolAttempt']>>[0];
 type RunObservation = Parameters<NonNullable<QueryInput['onHostRunEvent']>>[0];
@@ -17,49 +16,35 @@ type Window = Pick<CivilDay,'after'|'before'>;
 const dayMs = 86_400_000;
 const iso = (at:number) => new Date(at).toISOString();
 
-export const usageStatisticsSchemaInstallation = {
-  owner:'usage-statistics', requires:[],
-  prerequisites:[
-    {owner:'conversation-turn-storage',objects:[{type:'table',name:'conversation_turns'}]},
-    {owner:'execution',objects:[{type:'table',name:'jobs'}]},
-  ],
-  install(db) { db.exec(`
-    CREATE INDEX IF NOT EXISTS statistics_turn_created ON conversation_turns(json_extract(json,'$.createdAt'),id);
-    CREATE INDEX IF NOT EXISTS statistics_failure_at ON jobs(json_extract(failure_json,'$.at'),id) WHERE failure_json IS NOT NULL;
-    DROP TABLE IF EXISTS usage_tool_coverage;
-    DROP TABLE IF EXISTS usage_tool_attempts;
-  `); },
-} as const satisfies SchemaInstallation;
-
 const captureKind = `CASE
-  WHEN json_extract(items.payload_json,'$.source')='screen' THEN CASE
-    WHEN json_extract(items.payload_json,'$.platform')='android' THEN CASE
-      WHEN json_extract(items.payload_json,'$.metadata.collector.method')='media_projection' THEN 'projection'
-      WHEN json_extract(items.payload_json,'$.metadata.collector.method') IS NULL THEN 'unknownScreen'
+  WHEN (items.payload_json#>>'{source}')='screen' THEN CASE
+    WHEN (items.payload_json#>>'{platform}')='android' THEN CASE
+      WHEN (items.payload_json#>>'{metadata,collector,method}')='media_projection' THEN 'projection'
+      WHEN (items.payload_json#>>'{metadata,collector,method}') IS NULL THEN 'unknownScreen'
       ELSE 'screen' END
     ELSE 'screen' END
-  WHEN json_extract(items.payload_json,'$.source')='ui_page' THEN 'page'
-  WHEN json_extract(items.payload_json,'$.source') IN ('notification','device_event') THEN 'system'
+  WHEN (items.payload_json#>>'{source}')='ui_page' THEN 'page'
+  WHEN (items.payload_json#>>'{source}') IN ('notification','device_event') THEN 'system'
   ELSE 'other' END`;
 // Capture activity covers collected observations and notes. Connector file
 // revisions and evidence excerpts belong to their own archive surfaces.
-const visibleCapture = `items.fingerprint IS NOT NULL AND items.deleted_at IS NULL
-  AND json_extract(items.payload_json,'$.source') IN ('screen','ui_page','notification','device_event','activity','media','note','event')
+const visibleCapture = `items.fingerprint IS NOT NULL AND items.deleted_at IS NULL AND NOT items.privacy_excluded
+  AND (items.payload_json#>>'{source}') IN ('screen','ui_page','notification','device_event','activity','media','note','event')
   AND (NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=items.id)
-    OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=items.id AND h.current=1))
+    OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=items.id AND h.current))
   AND NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||items.id AND v.kind='file_version')
   AND NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state v ON v.id='fv:'||l.owner_id AND v.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=items.id AND l.role='file_evidence')`;
-const turnAt = "json_extract(t.json,'$.createdAt')";
-const turnState = "coalesce(json_extract(t.json,'$.status'),'completed')";
-const processingAt = "json_extract(e.failure_json,'$.at')";
+const turnAt = "(t.json->>'createdAt')::timestamptz";
+const turnState = "coalesce((t.json#>>'{status}'),'completed')";
+const processingAt = "(e.failure_json->>'at')::timestamptz";
 const processingFrom = `FROM jobs e
-  JOIN items ON items.id=substr(e.operation_id,7) AND items.fingerprint IS NOT NULL AND items.deleted_at IS NULL
+  JOIN items ON items.id=substr(e.operation_id,7) AND items.fingerprint IS NOT NULL AND items.deleted_at IS NULL AND NOT items.privacy_excluded
   WHERE e.failure_json IS NOT NULL
   AND e.kind IN ('images.ocr','images.understanding','images.derived')
-  AND json_extract(e.failure_json,'$.state') IN ('failed','waiting')
-  AND json_extract(e.failure_json,'$.category') IN ('permanent','transient')
-  AND coalesce(json_extract(e.failure_json,'$.admissionWaiting'),0)=0
-  AND coalesce(json_extract(e.failure_json,'$.executionStarted'),1)=1`;
+  AND (e.failure_json#>>'{state}') IN ('failed','waiting')
+  AND (e.failure_json#>>'{category}') IN ('permanent','transient')
+  AND coalesce((e.failure_json->>'admissionWaiting')::boolean,false)=false
+  AND coalesce((e.failure_json->>'executionStarted')::boolean,true)=true`;
 
 function dates({from,to,timeZone}:Range) {
   return dayBuckets(iso(Date.parse(from)-dayMs),iso(Date.parse(to)+2*dayMs),timeZone).filter(day=>day.day>=from&&day.day<=to);
@@ -69,7 +54,11 @@ function emptyCaptureCounts():UsageStatisticsCounts['captures'] {
 }
 function safeCode(value:unknown) {return typeof value==='string'&&/^[a-z][a-z0-9_.:-]{0,99}$/.test(value)?value:null;}
 const keyOf = (item:{kind:string;id:string}) => `${item.kind}:${item.id}`;
-function seek(cursor?:StatisticsCursor) {return [cursor?.at??null,cursor?.at??null,cursor?.at??null,cursor?.key??null];}
+function seek(cursor?:StatisticsCursor){return [cursor?.at??null,cursor?.key??null];}
+function timestamp(value:unknown){
+  if(!(value instanceof Date))throw Error('Invalid activity timestamp');
+  return value.toISOString();
+}
 function page<T extends {at:string;kind:string;id:string}>(rows:T[],limit:number):UsageStatisticsPage<T> {
   rows.sort((a,b)=>a.at===b.at?(keyOf(a)<keyOf(b)?1:-1):a.at<b.at?1:-1);
   const items=rows.slice(0,limit),last=items.at(-1);
@@ -79,23 +68,38 @@ function page<T extends {at:string;kind:string;id:string}>(rows:T[],limit:number
 /** Owner-only read model. Captures and turns retain their domain deletion and
  * visibility rules; tool measurements store only Host execution metadata. */
 export class UsageStatistics {
-  private readonly startedAt:string;
-  private missingSince:string|null;
-  private missingUntil:string|null;
+  private startedAt:string;
+  private missingSince:string|null=null;
+  private missingUntil:string|null=null;
   private pendingCoverage=false;
+  private pending=Promise.resolve();
   constructor(private readonly store:EvidenceStore,private readonly now=Date.now) {
-    installSchemaPlan(store.db,[usageStatisticsSchemaInstallation]);
-    store.db.prepare("INSERT OR IGNORE INTO runtime_state(key,value) VALUES('usage-tool-coverage',?)").run(JSON.stringify({started_at:iso(now()),missing_since:null,missing_until:null}));
-    const coverage=JSON.parse(String(store.db.prepare("SELECT value FROM runtime_state WHERE key='usage-tool-coverage'").get()!.value)) as {started_at:string;missing_since:string|null;missing_until:string|null};
-    this.startedAt=String(coverage.started_at);
-    this.missingSince=typeof coverage.missing_since==='string'?coverage.missing_since:null;
-    this.missingUntil=typeof coverage.missing_until==='string'?coverage.missing_until:null;
-    // Interrupted deliveries have a measured start and an unknown outcome.
-    store.db.prepare("UPDATE plugin_control_state SET revision='unknown' WHERE kind='usage_tool_attempt' AND revision='running'").run();
+    this.startedAt=iso(now());
+  }
+  async initialize(){
+    const coverage=await this.store.db.transaction(async tx=>{
+      await tx.run(`INSERT INTO runtime_state(key,value) VALUES('usage-tool-coverage',$1) ON CONFLICT DO NOTHING`,
+        [JSON.stringify({started_at:this.startedAt,missing_since:null,missing_until:null})]);
+      const row=await tx.get<{value:string}>("SELECT value FROM runtime_state WHERE key='usage-tool-coverage' FOR UPDATE");
+      await tx.run("UPDATE plugin_control_state SET revision='unknown',updated_at=now() WHERE kind='usage_tool_attempt' AND revision='running'");
+      return JSON.parse(row!.value) as {started_at:string;missing_since:string|null;missing_until:string|null};
+    });
+    this.startedAt=coverage.started_at;
+    this.missingSince=coverage.missing_since;
+    this.missingUntil=coverage.missing_until;
   }
 
-  private record(write:()=>void) {
-    try {write();}
+  async drain(){await this.pending;}
+
+  private record(write:()=>Promise<unknown>){
+    // Host observers cannot await I/O. Preserve their order across terminal
+    // events and wait for every accepted write on reads and shutdown.
+    this.store.db.afterCommit(()=>{
+      this.pending=this.pending.then(()=>this.persist(write));
+    });
+  }
+  private async persist(write:()=>Promise<unknown>){
+    try {await write();}
     catch {
       // A full vault must not fail the owner action or turn lost observations
       // into exact zeroes. Preserve the first coverage gap when writing resumes.
@@ -105,21 +109,25 @@ export class UsageStatistics {
     }
     if(!this.pendingCoverage)return;
     try {
-      this.store.db.prepare("UPDATE runtime_state SET value=? WHERE key='usage-tool-coverage'").run(JSON.stringify({started_at:this.startedAt,missing_since:this.missingSince,missing_until:this.missingUntil}));
+      await this.store.db.run("UPDATE runtime_state SET value=$1,updated_at=now() WHERE key='usage-tool-coverage'",
+        [JSON.stringify({started_at:this.startedAt,missing_since:this.missingSince,missing_until:this.missingUntil})]);
       this.pendingCoverage=false;
     }catch {/* The live view reports the gap until the vault can write it. */}
   }
 
   observeTool(event:ToolObservation) {
-    this.record(()=>{
-      if(event.kind==='started'){
-        const tool=/^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(event.tool)?event.tool:'unknown_tool';
-        const at=iso(this.now());
-        this.store.db.prepare("INSERT OR IGNORE INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'usage_tool_attempt','running',?,?,1,?,?)")
-          .run(`uta:${event.id}`,event.runId,tool,JSON.stringify({id:event.id,attempt_id:event.attemptId,duration_ms:null,reason:null,retry:null}),at,at);
-      }else this.store.db.prepare("UPDATE plugin_control_state SET revision=?,metadata_json=json_set(metadata_json,'$.duration_ms',?,'$.reason',?) WHERE id=? AND kind='usage_tool_attempt' AND revision='running'")
-        .run(event.result,event.durationMs,safeCode(event.reason),`uta:${event.id}`);
-    });
+    if(event.kind==='started'){
+      const tool=/^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(event.tool)?event.tool:'unknown_tool';
+      const at=iso(this.now());
+      const args=['uta:'+event.id,event.runId,tool,{id:event.id,attempt_id:event.attemptId,duration_ms:null,reason:null,retry:null},at];
+      this.record(()=>this.store.db.run(`INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,created_at,updated_at)
+        VALUES($1,$2,'usage_tool_attempt','running',$3,$4,$5,$5) ON CONFLICT(id) DO NOTHING`,args));
+    }else{
+      const args=[event.result,event.durationMs,safeCode(event.reason),'uta:'+event.id];
+      this.record(()=>this.store.db.run(`UPDATE plugin_control_state SET revision=$1,updated_at=now(),
+        metadata_json=metadata_json||jsonb_build_object('duration_ms',$2::bigint,'reason',$3::text)
+        WHERE id=$4 AND kind='usage_tool_attempt' AND revision='running'`,args));
+    }
   }
 
   observeRun(envelope:RunObservation) {
@@ -129,55 +137,63 @@ export class UsageStatistics {
     const result=kind==='completed'?'completed':kind==='cancelled'?'cancelled':'failed';
     // The same Host run issued a different attempt. This records the run's
     // retry outcome, independent of which tools a later attempt invoked.
-    this.record(()=>{this.store.db.prepare("UPDATE plugin_control_state SET metadata_json=json_set(metadata_json,'$.retry',?) WHERE kind='usage_tool_attempt' AND item_id=? AND json_extract(metadata_json,'$.attempt_id')<>? AND revision='failed'")
-      .run(result,envelope.identity.runId,envelope.attemptId);});
+    const args=[result,envelope.identity.runId,envelope.attemptId];
+    this.record(()=>this.store.db.run(`UPDATE plugin_control_state SET
+      metadata_json=jsonb_set(metadata_json,'{retry}',to_jsonb($1::text)),updated_at=now()
+      WHERE kind='usage_tool_attempt' AND item_id=$2 AND metadata_json->>'attempt_id'<>$3 AND revision='failed'`,args));
   }
 
-  summary(range:Range):UsageStatisticsSummary {
+  async summary(range:Range):Promise<UsageStatisticsSummary>{
+    await this.drain();
+    return this.store.db.transaction(()=>this.readSummary(range),{isolation:'repeatable read'});
+  }
+  private async readSummary(range:Range):Promise<UsageStatisticsSummary> {
     const days=dates(range),window=days.length?{after:days[0].after,before:days.at(-1)!.before}:undefined;
     const unknown:MeasuredCount={value:null,partial:true};
     if(!window){
       return {total:{captures:emptyCaptureCounts(),turns:0,turnFailures:0,processingFailures:0,toolCalls:unknown,toolFailures:unknown},days:[],tools:[]};
     }
     const db=this.store.db;
-    const tools=db.prepare(`SELECT content_text AS name,count(*) AS calls,sum(revision='failed') AS failures FROM plugin_control_state
-      WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<? GROUP BY content_text ORDER BY calls DESC,content_text LIMIT 10`).all(window.after,window.before)
+    const tools=(await db.all(`SELECT content_text AS name,count(*) AS calls,count(*) FILTER (WHERE revision='failed') AS failures FROM plugin_control_state
+      WHERE kind='usage_tool_attempt' AND created_at>=$1 AND created_at<$2 GROUP BY content_text ORDER BY calls DESC,content_text LIMIT 10`,[window.after,window.before]))
       .map(row=>({name:String(row.name),calls:Number(row.calls),failures:Number(row.failures)}));
     const bucketParam=JSON.stringify(days.map((d,idx)=>({idx,after:d.after,before:d.before})));
-    const bucketCte="WITH b(idx,after_at,before_at) AS (SELECT CAST(json_extract(value,'$.idx') AS INTEGER),json_extract(value,'$.after'),json_extract(value,'$.before') FROM json_each(?))";
+    const bucketCte=`WITH b(idx,after_at,before_at) AS (
+      SELECT idx,"after","before" FROM jsonb_to_recordset($1::jsonb)
+      AS buckets(idx integer,"after" timestamptz,"before" timestamptz))`;
     const daily=days.map(d=>({
       day:d.day,after:d.after,before:d.before,captures:emptyCaptureCounts(),
       turns:0,turnFailures:0,processingFailures:0,toolTotal:0,toolFailed:0,toolUnknown:0,
     }));
-    for(const row of db.prepare(`${bucketCte} SELECT b.idx,${captureKind} AS capture_kind,count(*) AS total
-      FROM b CROSS JOIN items ON items.occurred_at>=b.after_at AND items.occurred_at<b.before_at
-      WHERE ${visibleCapture} GROUP BY b.idx,capture_kind`).all(bucketParam)){
+    for(const row of await db.all(`${bucketCte} SELECT b.idx,${captureKind} AS capture_kind,count(*) AS total
+      FROM b JOIN items ON items.occurred_at>=b.after_at AND items.occurred_at<b.before_at
+      WHERE ${visibleCapture} GROUP BY b.idx,capture_kind`,[bucketParam])){
       daily[Number(row.idx)]!.captures[row.capture_kind as UsageCaptureKind]=Number(row.total);
     }
-    for(const row of db.prepare(`${bucketCte} SELECT b.idx,count(*) AS total,sum(${turnState}='failed') AS failed
-      FROM b CROSS JOIN conversation_turns t ON ${turnAt}>=b.after_at AND ${turnAt}<b.before_at
-      GROUP BY b.idx`).all(bucketParam)){
+    for(const row of await db.all(`${bucketCte} SELECT b.idx,count(*) AS total,count(*) FILTER (WHERE ${turnState}='failed') AS failed
+      FROM b JOIN conversation_turns t ON ${turnAt}>=b.after_at AND ${turnAt}<b.before_at
+      GROUP BY b.idx`,[bucketParam])){
       const entry=daily[Number(row.idx)]!;
       entry.turns=Number(row.total);
       entry.turnFailures=Number(row.failed??0);
     }
-    for(const row of db.prepare(`${bucketCte} SELECT b.idx,count(*) AS n
-      FROM b CROSS JOIN jobs e ON e.failure_json IS NOT NULL AND ${processingAt}>=b.after_at AND ${processingAt}<b.before_at
-      JOIN items ON items.id=substr(e.operation_id,7) AND items.fingerprint IS NOT NULL AND items.deleted_at IS NULL
+    for(const row of await db.all(`${bucketCte} SELECT b.idx,count(*) AS n
+      FROM b JOIN jobs e ON e.failure_json IS NOT NULL AND ${processingAt}>=b.after_at AND ${processingAt}<b.before_at
+      JOIN items ON items.id=substr(e.operation_id,7) AND items.fingerprint IS NOT NULL AND items.deleted_at IS NULL AND NOT items.privacy_excluded
       WHERE e.kind IN ('images.ocr','images.understanding','images.derived')
-        AND json_extract(e.failure_json,'$.state') IN ('failed','waiting')
-        AND json_extract(e.failure_json,'$.category') IN ('permanent','transient')
-        AND coalesce(json_extract(e.failure_json,'$.admissionWaiting'),0)=0
-        AND coalesce(json_extract(e.failure_json,'$.executionStarted'),1)=1
-      GROUP BY b.idx`).all(bucketParam)){
+        AND (e.failure_json#>>'{state}') IN ('failed','waiting')
+        AND (e.failure_json#>>'{category}') IN ('permanent','transient')
+        AND coalesce((e.failure_json->>'admissionWaiting')::boolean,false)=false
+        AND coalesce((e.failure_json->>'executionStarted')::boolean,true)=true
+      GROUP BY b.idx`,[bucketParam])){
       daily[Number(row.idx)]!.processingFailures=Number(row.n);
     }
     const windowBeforeCoverage=window.before<=this.startedAt;
     if(!windowBeforeCoverage){
-      for(const row of db.prepare(`${bucketCte} SELECT b.idx,count(*) AS total,sum(a.revision='failed') AS failed,
-        sum(a.revision IN ('running','unknown')) AS unknown
-        FROM b CROSS JOIN plugin_control_state a ON a.kind='usage_tool_attempt' AND a.created_at>=b.after_at AND a.created_at<b.before_at
-        GROUP BY b.idx`).all(bucketParam)){
+      for(const row of await db.all(`${bucketCte} SELECT b.idx,count(*) AS total,count(*) FILTER (WHERE a.revision='failed') AS failed,
+        count(*) FILTER (WHERE a.revision IN ('running','unknown')) AS unknown
+        FROM b JOIN plugin_control_state a ON a.kind='usage_tool_attempt' AND a.created_at>=b.after_at AND a.created_at<b.before_at
+        GROUP BY b.idx`,[bucketParam])){
         const entry=daily[Number(row.idx)]!;
         entry.toolTotal=Number(row.total);
         entry.toolFailed=Number(row.failed??0);
@@ -208,63 +224,65 @@ export class UsageStatistics {
     return {total,days:daySummaries,tools};
   }
 
-  day(date:string,timeZone:string,query:PageQuery&{kind?:UsageActivityKind}):UsageStatisticsPage<UsageActivity> {
+  async day(date:string,timeZone:string,query:PageQuery&{kind?:UsageActivityKind}):Promise<UsageStatisticsPage<UsageActivity>> {
+    await this.drain();
     const window=dates({from:date,to:date,timeZone})[0];
     if(!window)return page([],query.limit);
     const db=this.store.db,rows:UsageActivity[]=[],{kind,limit,cursor}=query,{after,before}=window;
     const params=[after,before,...seek(cursor),limit+1];
     if(!kind||kind==='capture'){
-      for(const row of db.prepare(`SELECT id,occurred_at AS at,${captureKind} AS kind,asset_hash IS NOT NULL AS image,
-        json_extract(payload_json,'$.appName') AS app,json_extract(payload_json,'$.deviceName') AS device
-        FROM items WHERE occurred_at>=? AND occurred_at<? AND ${visibleCapture}
-        AND (? IS NULL OR occurred_at<? OR (occurred_at=? AND 'capture:' || items.id<?))
-        ORDER BY occurred_at DESC,id DESC LIMIT ?`).all(...params)){
-        rows.push({kind:'capture',id:String(row.id),at:String(row.at),captureKind:row.kind as UsageCaptureKind,
+      for(const row of await db.all(`SELECT id,occurred_at AS at,${captureKind} AS kind,asset_hash IS NOT NULL AS image,
+        (payload_json#>>'{appName}') AS app,(payload_json#>>'{deviceName}') AS device
+        FROM items WHERE occurred_at>=$1 AND occurred_at<$2 AND ${visibleCapture}
+        AND ($3::timestamptz IS NULL OR occurred_at<$3 OR (occurred_at=$3 AND 'capture:' || items.id<$4))
+        ORDER BY occurred_at DESC,id DESC LIMIT $5`,params)){
+        rows.push({kind:'capture',id:String(row.id),at:timestamp(row.at),captureKind:row.kind as UsageCaptureKind,
           hasImage:Boolean(row.image),appName:String(row.app??''),deviceName:String(row.device??'')});
       }
     }
     if(!kind||kind==='turn'){
-      for(const row of db.prepare(`SELECT t.id,${turnAt} AS at,${turnState} AS state FROM conversation_turns t
-        WHERE ${turnAt}>=? AND ${turnAt}<? AND (? IS NULL OR ${turnAt}<? OR (${turnAt}=? AND 'turn:' || t.id<?))
-        ORDER BY at DESC,t.id DESC LIMIT ?`).all(...params)){
-        rows.push({kind:'turn',id:String(row.id),at:String(row.at),state:row.state as UsageTurnResult});
+      for(const row of await db.all(`SELECT t.id,${turnAt} AS at,${turnState} AS state FROM conversation_turns t
+        WHERE ${turnAt}>=$1 AND ${turnAt}<$2 AND ($3::timestamptz IS NULL OR ${turnAt}<$3 OR (${turnAt}=$3 AND 'turn:' || t.id<$4))
+        ORDER BY at DESC,t.id DESC LIMIT $5`,params)){
+        rows.push({kind:'turn',id:String(row.id),at:timestamp(row.at),state:row.state as UsageTurnResult});
       }
     }
     if(!kind||kind==='tool'){
-      for(const row of db.prepare(`SELECT json_extract(metadata_json,'$.id') AS id,created_at AS at,content_text AS tool,revision AS result,json_extract(metadata_json,'$.duration_ms') AS duration_ms FROM plugin_control_state
-        WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<? AND (? IS NULL OR created_at<? OR (created_at=? AND 'tool:' || json_extract(metadata_json,'$.id')<?))
-        ORDER BY created_at DESC,json_extract(metadata_json,'$.id') DESC LIMIT ?`).all(...params)){
-        rows.push({kind:'tool',id:String(row.id),at:String(row.at),name:String(row.tool),state:row.result as UsageToolResult,
+      for(const row of await db.all(`SELECT (metadata_json#>>'{id}') AS id,created_at AS at,content_text AS tool,revision AS result,(metadata_json->>'duration_ms')::bigint AS duration_ms FROM plugin_control_state
+        WHERE kind='usage_tool_attempt' AND created_at>=$1 AND created_at<$2 AND ($3::timestamptz IS NULL OR created_at<$3 OR (created_at=$3 AND 'tool:' || (metadata_json#>>'{id}')<$4))
+        ORDER BY created_at DESC,(metadata_json#>>'{id}') DESC LIMIT $5`,params)){
+        rows.push({kind:'tool',id:String(row.id),at:timestamp(row.at),name:String(row.tool),state:row.result as UsageToolResult,
           durationMs:typeof row.duration_ms==='number'?row.duration_ms:null});
       }
     }
     return page(rows,limit);
   }
 
-  failures(range:Range,query:PageQuery&{kind:UsageFailureKind}):UsageStatisticsPage<UsageFailure> {
+  async failures(range:Range,query:PageQuery&{kind:UsageFailureKind}):Promise<UsageStatisticsPage<UsageFailure>> {
+    await this.drain();
     const days=dates(range),window=days.length?{after:days[0].after,before:days.at(-1)!.before}:undefined;
     if(!window)return page([],query.limit);
     const {kind,cursor,limit}=query,db=this.store.db;
     const params=[window.after,window.before,...seek(cursor),limit+1];
     if(kind==='tool'){
-      const rows=db.prepare(`SELECT json_extract(metadata_json,'$.id') AS id,created_at AS at,content_text AS tool,json_extract(metadata_json,'$.reason') AS reason,json_extract(metadata_json,'$.retry') AS retry FROM plugin_control_state
-        WHERE kind='usage_tool_attempt' AND revision='failed' AND created_at>=? AND created_at<? AND (? IS NULL OR created_at<? OR (created_at=? AND 'tool:' || json_extract(metadata_json,'$.id')<?))
-        ORDER BY created_at DESC,json_extract(metadata_json,'$.id') DESC LIMIT ?`).all(...params);
-      return page(rows.map(row=>({kind,id:String(row.id),at:String(row.at),tool:String(row.tool),reason:safeCode(row.reason),retry:(row.retry??'unrecorded') as UsageRetryResult})),limit);
+      const rows=await db.all(`SELECT (metadata_json#>>'{id}') AS id,created_at AS at,content_text AS tool,(metadata_json#>>'{reason}') AS reason,(metadata_json#>>'{retry}') AS retry FROM plugin_control_state
+        WHERE kind='usage_tool_attempt' AND revision='failed' AND created_at>=$1 AND created_at<$2 AND ($3::timestamptz IS NULL OR created_at<$3 OR (created_at=$3 AND 'tool:' || (metadata_json#>>'{id}')<$4))
+        ORDER BY created_at DESC,(metadata_json#>>'{id}') DESC LIMIT $5`,params);
+      return page(rows.map(row=>({kind,id:String(row.id),at:timestamp(row.at),tool:String(row.tool),reason:safeCode(row.reason),retry:(row.retry??'unrecorded') as UsageRetryResult})),limit);
     }
     if(kind==='turn'){
-      const rows=db.prepare(`SELECT t.id,${turnAt} AS at,coalesce(json_extract(t.json,'$.error.code'),json_extract(r.json,'$.error.code')) AS reason
-        FROM conversation_turns t LEFT JOIN query_runs r ON r.id=json_extract(t.json,'$.runId')
-        WHERE ${turnState}='failed' AND ${turnAt}>=? AND ${turnAt}<? AND (? IS NULL OR ${turnAt}<? OR (${turnAt}=? AND 'turn:' || t.id<?))
-        ORDER BY at DESC,t.id DESC LIMIT ?`).all(...params);
+      const rows=await db.all(`SELECT t.id,${turnAt} AS at,coalesce((t.json#>>'{error,code}'),(r.json#>>'{error,code}')) AS reason
+        FROM conversation_turns t LEFT JOIN query_runs r ON r.id=(t.json#>>'{runId}')
+        WHERE ${turnState}='failed' AND ${turnAt}>=$1 AND ${turnAt}<$2 AND ($3::timestamptz IS NULL OR ${turnAt}<$3 OR (${turnAt}=$3 AND 'turn:' || t.id<$4))
+        ORDER BY at DESC,t.id DESC LIMIT $5`,params);
       // A retained failed turn has no persisted link to a later owner resend.
-      return page(rows.map(row=>({kind,id:String(row.id),at:String(row.at),reason:safeCode(row.reason),retry:'unrecorded'})),limit);
+      return page(rows.map(row=>({kind,id:String(row.id),at:timestamp(row.at),reason:safeCode(row.reason),retry:'unrecorded'})),limit);
     }
-    const rows=db.prepare(`SELECT e.id AS id,${processingAt} AS at,json_extract(e.failure_json,'$.code') AS reason,e.state,e.attempts,
-      json_extract(e.failure_json,'$.attempt') AS failed_attempt ${processingFrom}
-      AND ${processingAt}>=? AND ${processingAt}<? AND (? IS NULL OR ${processingAt}<? OR (${processingAt}=? AND 'processing:' || e.id<?))
-      ORDER BY at DESC,e.id DESC LIMIT ?`).all(...params);
-    return page(rows.map(row=>({kind,id:String(row.id),at:String(row.at),reason:safeCode(row.reason),retry:processingRetry(row)})),limit);
+    const rows=await db.all(`SELECT e.id AS id,${processingAt} AS at,(e.failure_json#>>'{code}') AS reason,e.state,e.attempts,
+      (e.failure_json->>'attempt')::int AS failed_attempt ${processingFrom}
+      AND ${processingAt}>=$1 AND ${processingAt}<$2 AND ($3::timestamptz IS NULL OR ${processingAt}<$3 OR (${processingAt}=$3 AND 'processing:' || e.id<$4))
+      ORDER BY at DESC,e.id DESC LIMIT $5`,params);
+    return page(rows.map(row=>({kind,id:String(row.id),at:timestamp(row.at),reason:safeCode(row.reason),retry:processingRetry(row)})),limit);
   }
 }
 

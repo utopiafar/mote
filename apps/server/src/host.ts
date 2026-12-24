@@ -292,7 +292,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,setMaterialConsumerTick}=await assembleMaterials({routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
   const allEvidence=(ids:string[])=>evidenceReader.evidence(ids.map(id=>formatEvidenceRef('capture',id)));
   const {conversations}=await prepareConversations({store,routes,modelAuthorizationHost});
-  const usageStatistics=prepareUsageStatistics(store);
+  const usageStatistics=await prepareUsageStatistics(store);
+  resources.defer(()=>usageStatistics.recorder.drain());
   const assistantDrafts=new AssistantDrafts(conversations);
   const assistantMatters=new AssistantMatters(store);
   const assistantCards=new AssistantCards(store,evidenceReader);
