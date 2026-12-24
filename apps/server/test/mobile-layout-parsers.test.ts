@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -440,8 +441,8 @@ test('spending HTTP analysis accepts fully structured receipts without a configu
   const id=randomUUID();
   await node.store.ingest({id,deviceId:'generated-phone',deviceName:'Generated Phone',platform:'android',source:'screen',capturedAt:'2026-12-19T04:30:45.000Z',durationMs:0,appId:'com.tencent.mm',appName:'WeChat',ocrText:'Generated payment receipt',privacy:{excluded:false,redacted:false,mode:'local'}});
   const fact={kind:'payment_receipt' as const,app:'com.tencent.mm',amount:48.5,currency:'CNY',merchant:'Generated Zero-LLM Merchant',occurredAt:'2026-12-19T04:30:45.000Z'};
-  publishMobileLayoutOutputs(node.store.db,id,input('com.tencent.mm',[]),{matched:true,parserId:'generated-fixture',parserVersion:'1',confidence:0.98,fact});
-  const dayFacts=new FactStreamReader(node.store).queryDay({date:'2026-12-19',timeZone:'Asia/Shanghai'}).dated;
+  await publishMobileLayoutOutputs(node.store.db,id,input('com.tencent.mm',[]),{matched:true,parserId:'generated-fixture',parserVersion:'1',confidence:0.98,fact});
+  const dayFacts=(await new FactStreamReader(node.store).queryDay({date:'2026-12-19',timeZone:'Asia/Shanghai'})).dated;
   assert.equal(dayFacts.length,1);
   assert.ok(deterministicSpendingDraft(dayFacts[0]!),JSON.stringify(dayFacts[0]));
   const analyzed=await node.app.inject({method:'POST',url:'/api/plugins/spending-ledger/analyze',headers:{authorization:'Bearer generated-zero-llm-owner'},payload:{date:'2026-12-19',timeZone:'Asia/Shanghai'}});
@@ -454,7 +455,7 @@ test('spending HTTP analysis accepts fully structured receipts without a configu
 });
 
 test('model-free receipts survive unrelated text and leave the day open for later model analysis',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-mixed-')),store=new Store(directory),app=Fastify();
+  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-mixed-')),store=await openTestStore(directory),app=Fastify();
   const date='2026-12-19',noteId=randomUUID(),receiptId=randomUUID();
   let configured=false,calls=0;
   const plugin=createSpendingLedgerPlugin({
@@ -465,7 +466,7 @@ test('model-free receipts survive unrelated text and leave the day open for late
       return {answer:JSON.stringify({transactions:[{evidenceId:noteId,merchant:'Generated cafe',amount:8}]}),citations:[],trace:[],runId:randomUUID()};
     },
   });
-  t.after(async()=>{await app.close();await plugin.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await app.close();await plugin.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   const scope=new FeatureScope();
   t.after(()=>scope.close());
   plugin.route.mount(app,scope);
@@ -476,7 +477,7 @@ test('model-free receipts survive unrelated text and leave the day open for late
   assert.equal((await analyze()).statusCode,409,'unstructured text alone still needs a model');
   await store.ingest({...capture,id:receiptId,source:'screen',appId:'com.tencent.mm',appName:'WeChat',ocrText:'Generated receipt'});
   const fact={kind:'payment_receipt' as const,app:'com.tencent.mm',amount:42,currency:'CNY',merchant:'Generated restaurant',occurredAt:capture.capturedAt};
-  publishMobileLayoutOutputs(store.db,receiptId,input(fact.app,[]),{matched:true,parserId:'generated',parserVersion:'1',confidence:0.98,fact});
+  await publishMobileLayoutOutputs(store.db,receiptId,input(fact.app,[]),{matched:true,parserId:'generated',parserVersion:'1',confidence:0.98,fact});
   const local=await analyze();
   assert.equal(local.statusCode,200,local.body);
   assert.equal(local.json().entriesAdded,1);
@@ -494,38 +495,42 @@ test('model-free receipts survive unrelated text and leave the day open for late
 });
 
 test('plugin day facts batch current projections and hydrate before deduplicating in event order',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-day-')),store=new Store(directory);
-  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-day-')),store=await openTestStore(directory);
+  t.after(async ()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
   const facts=new FactStreamReader(store),context=createMoteContextPort({db:store.db,facts});
   const receipt=async(second:number,amount:number)=>{
     const id=randomUUID(),capturedAt=new Date(Date.parse('2026-12-19T04:30:00Z')+second*1000).toISOString();
     const image=await sharp({create:{width:16,height:16,channels:3,background:{r:second,g:20,b:30}}}).png().toBuffer();
     await store.ingest({id,deviceId:'generated-phone',deviceName:'Generated Phone',platform:'android',source:'screen',capturedAt,durationMs:0,appId:'com.tencent.mm',appName:'WeChat',ocrText:'',ocr:{status:'disabled'},imageMime:'image/png',imageBase64:image.toString('base64'),privacy:{excluded:false,redacted:false,mode:'local'}});
     const fact={kind:'payment_receipt' as const,app:'com.tencent.mm',amount,currency:'CNY',merchant:'Generated Merchant'};
-    publishMobileLayoutOutputs(store.db,id,input(fact.app,[],{appVersionName:'8.0.50'}),{matched:true,parserId:'generated',parserVersion:'1',confidence:0.98,fact});
+    await publishMobileLayoutOutputs(store.db,id,input(fact.app,[],{appVersionName:'8.0.50'}),{matched:true,parserId:'generated',parserVersion:'1',confidence:0.98,fact});
     return id;
   };
   const second=await receipt(20,25),duplicate=await receipt(30,25),first=await receipt(10,12);
   const query={date:'2026-12-19',timeZone:'UTC'};
-  const expected=facts.queryDay(query);
-  const prepare=t.mock.method(store.db,'prepare');
+  const expected=await facts.queryDay(query);
+  await store.db.exec(`INSERT INTO item_outputs(id,item_id,kind)
+    SELECT 'generated-output-'||i,'generated-other-'||i,'structured_fact' FROM generate_series(1,4000) i;
+    ANALYZE item_outputs`);
+  const queries=t.mock.method(store.db,'all');
   const day=await context.queryDayFacts(query);
   assert.deepEqual(day,expected);
   assert.equal(day.totalMatched,3);
   assert.deepEqual(day.dated.map(f=>[f.id,f.fields?.amount?.[0],f.appVersion,f.structuredConfidence]),[[first,'12','8.0.50',0.98],[second,'25','8.0.50',0.98]]);
   assert.match(day.dated[0]!.text,/Generated Merchant CNY 12/);
-  const reads=prepare.mock.calls.filter(call=>String(call.arguments[0]).includes("kind='structured_fact'"));
+  const reads=queries.mock.calls.filter(call=>String(call.arguments[0]).includes('FROM item_outputs o')&&call.arguments[1]?.[1]==='structured_fact');
   assert.equal(reads.length,1,'one structured output query serves all three captures');
-  const plan=store.db.prepare('EXPLAIN QUERY PLAN '+reads[0]!.arguments[0]).all(JSON.stringify([first,second,duplicate]));
-  assert.ok(plan.some(row=>String(row.detail).includes('item_outputs_item')),JSON.stringify(plan));
-  store.db.prepare("UPDATE item_outputs SET current=0 WHERE item_id=? AND kind='structured_fact'").run(second);
+  const [sql,params]=reads[0]!.arguments;
+  const plan=await store.db.all('EXPLAIN (ANALYZE, FORMAT JSON) '+sql,params);
+  assert.match(JSON.stringify(plan),/"Index Name":"item_outputs_item"/);
+  await store.db.run("UPDATE item_outputs SET current=false WHERE item_id=$1 AND kind='structured_fact'", [second]);
   const all=await context.queryDayFacts({...query,dedupeWindowMs:0});
   assert.deepEqual(all.dated.map(f=>f.id),[first,second,duplicate]);
   assert.equal(all.dated[1]!.structuredFact,undefined,'superseded receipt metadata cannot create a draft');
 });
 
 async function imagePipelineFixture(t:import('node:test').TestContext){
-  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-layout-image-')),store=new Store(directory),materials=new MaterialStore(store);
+  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-layout-image-')),store=await openTestStore(directory),materials=new MaterialStore(store);
   let clock=Date.now();
   const memoryWork=new MaterialMemoryWork(store,materials,()=>clock,()=>true),sources=new SourceStore(store,undefined,memoryWork.inputs),files=new FileStore(store,sources),engine=new ExecutionEngine(store);
   const processing=new FileProcessing(testScope(t),files,undefined,undefined,{executor:engine});
@@ -533,7 +538,7 @@ async function imagePipelineFixture(t:import('node:test').TestContext){
   const transcript=paymentTranscript();
   processing.runtime.registry.get('image.http').process=async()=>transcript;
   const disposeIntake=installCaptureMemoryIntake(store,memoryWork),images=new ImageProcessing(store,processing,engine,{materials,probeOcr:async()=>true}),organizer=new MaterialOrganizerRuntime(store,materials,[],engine,memoryWork);
-  t.after(async()=>{disposeIntake();await engine.close();await images.close();await organizer.close();await processing.close();await files.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{disposeIntake();await engine.close();await images.close();await organizer.close();await processing.close();await files.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   return {store,materials,images,organizer};
 }
 
@@ -552,27 +557,27 @@ test('polygon OCR publishes Clean v2 outputs and reaches FTS and Memory inputs',
   const f=await imagePipelineFixture(t),bytes=await sharp({create:{width:16,height:16,channels:3,background:'#aabbcc'}}).png().toBuffer(),id=randomUUID();
   await f.store.ingest({id,deviceId:'generated-android',deviceName:'Generated Phone',platform:'android',source:'screen',capturedAt:'2026-12-19T12:40:00+08:00',durationMs:0,appId:'com.eg.android.AlipayGphone',appName:'Alipay',ocrText:'',ocr:{status:'disabled'},privacy:{excluded:false,redacted:false,mode:'local'},imageMime:'image/png',imageBase64:bytes.toString('base64')});
   await f.images.tick();
-  const outputs=f.store.db.prepare("SELECT kind,content_text FROM item_outputs WHERE item_id=? AND kind IN ('ocr_layout','structured_fact') AND current=1").all(id) as Array<{kind:string;content_text:string}>;
+  const outputs=await f.store.db.all("SELECT kind,content_text FROM item_outputs WHERE item_id=$1 AND kind IN ('ocr_layout','structured_fact') AND current=true", [id]) as Array<{kind:string;content_text:string}>;
   assert.deepEqual(outputs.map(output=>output.kind).sort(),['ocr_layout','structured_fact']);
-  const evidence=f.store.evidence([id])[0]!;
+  const evidence=(await f.store.evidence([id]))[0]!;
   assert.ok(evidence.ocrText.includes('¥48.50'));
   assert.ok(evidence.ocrText.includes('示例餐饮有限公司 CNY 48.5'));
-  assert.ok(f.store.search({query:'示例餐饮'}).some(item=>item.id===id));
-  const fact=new FactStreamReader(f.store).query({appIds:['com.eg.android.AlipayGphone']})[0]!;
+  assert.ok((await f.store.search({query:'示例餐饮'})).some(item=>item.id===id));
+  const fact=(await new FactStreamReader(f.store).query({appIds:['com.eg.android.AlipayGphone']}))[0]!;
   assert.equal(fact.structuredKind,'payment_receipt');
   assert.equal(fact.fields?.amount?.[0],'48.5');
   for(let i=0;i<30;i++)if(await f.organizer.tick(100)===0)break;
-  const texts=f.materials.list({}).items.map(material=>f.materials.read(material.ref).text);
+  const texts=await Promise.all((await f.materials.list({})).items.map(async material=>(await f.materials.read(material.ref)).text));
   assert.ok(texts.some(text=>text.includes('示例餐饮有限公司')),'OCR text must reach the Material/Memory extraction input');
 });
 
 test('raw UI tree ingress publishes structured output without bypassing unified FactStream',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-tree-')),store=new Store(directory);
-  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-tree-')),store=await openTestStore(directory);
+  t.after(async ()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
   const id=randomUUID();
   await store.ingest({id,deviceId:'generated-android',deviceName:'Generated Phone',platform:'android',source:'screen',capturedAt:'2026-12-19T04:00:00Z',durationMs:0,appId:'com.zhihu.android',appName:'Zhihu',ocrText:'Generated raw tree text',privacy:{excluded:false,redacted:false,mode:'local'},metadata:{version:1,observedAt:'2026-12-19T04:00:00Z',collector:{method:'accessibility'},screenWidth:1080,screenHeight:2400,appVersionName:'10.0',appVersionCode:1000,activityName:'fixture.ArticleActivity',rawUiTree:{children:[{viewId:'title',text:'Generated raw tree article'},{viewId:'author',text:'Generated Author'},{viewId:'content',text:'Generated raw UI article body with enough detail for deterministic extraction.'},{viewId:'url',text:'https://example.com/raw-tree'}]}}});
   await store.flushLayoutOutputsAsync();
-  const fact=new FactStreamReader(store).query({appIds:['com.zhihu.android']})[0]!;
+  const fact=(await new FactStreamReader(store).query({appIds:['com.zhihu.android']}))[0]!;
   assert.equal(fact.structuredKind,'content_view');
   assert.equal(fact.pageKind,'qa');
   assert.equal(fact.url,'https://example.com/raw-tree');
@@ -582,8 +587,8 @@ test('raw UI tree ingress publishes structured output without bypassing unified 
 
 test('restarted layout queue publishes identical Clean v2 outputs from legacy inline and cold trees',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-layout-legacy-'));
-  let store=new Store(directory);
-  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+  let store=await openTestStore(directory);
+  t.after(async ()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
   const examples=[
     {kind:'chat_session',page:pixelInput(lark,'fixture.ChatWindowActivity',[larkTitle,chatList([
       {children:[chatSlot(520,'Generated message')]},
@@ -609,28 +614,29 @@ test('restarted layout queue publishes identical Clean v2 outputs from legacy in
   }));
   store.deferLayoutOutputs();
   await store.ingestBatch(inline);
-  // Recreate a pre-split epoch 7 vault with its unprocessed jobs intact.
-  for(const input of inline)store.db.prepare('UPDATE items SET payload_json=? WHERE id=?').run(JSON.stringify(input),input.id);
-  store.db.exec('DROP TABLE item_cold_payloads');
-  store.close();
-  store=new Store(directory);
-  store.deferLayoutOutputs();
+  // Preserve inline originals and pending jobs across PostgreSQL reopen.
+  for(const input of inline)await store.db.run('UPDATE items SET payload_json=$1 WHERE id=$2', [JSON.stringify(input),input.id]);
+  await store.db.run('DELETE FROM item_cold_payloads WHERE item_id=ANY($1)',[inline.map(item=>item.id)]);
+  await store.close();
+  store=await openTestStore(directory);
+  const resume=store.deferLayoutOutputs();
   const split=inline.map(input=>({...input,id:randomUUID()}));
   await store.ingestBatch(split);
   const parse=t.mock.method(defaultAppLayoutParserRegistry,'parse');
-  await store.flushLayoutOutputsAsync();
+  resume();await store.flushLayoutOutputsAsync();
   assert.equal(parse.mock.callCount(),2*examples.length);
-  const outputs=(id:string)=>store.db.prepare(`SELECT kind,revision,content_text,metadata_json FROM item_outputs
-    WHERE item_id=? AND kind IN ('ocr_layout','structured_fact') AND current=1 ORDER BY kind`).all(id);
+  const outputs=async (id:string)=>await store.db.all(`SELECT kind,revision,content_text,metadata_json FROM item_outputs
+    WHERE item_id=$1 AND kind IN ('ocr_layout','structured_fact') AND current=true ORDER BY kind`, [id]);
   for(const [index,{kind,page}] of examples.entries()){
     const a=inline[index]!,b=split[index]!;
-    assert.equal(store.db.prepare('SELECT 1 FROM item_cold_payloads WHERE item_id=?').get(a.id),undefined);
-    assert.ok(store.db.prepare('SELECT 1 FROM item_cold_payloads WHERE item_id=?').get(b.id));
-    const expected=outputs(a.id);
-    assert.deepEqual(outputs(b.id),expected,page.activityName);
-    if(kind)assert.equal(JSON.parse(String(expected[0]!.metadata_json)).fact.kind,kind);
+    assert.equal(await store.db.get('SELECT 1 FROM item_cold_payloads WHERE item_id=$1', [a.id]),undefined);
+    assert.ok(await store.db.get('SELECT 1 FROM item_cold_payloads WHERE item_id=$1', [b.id]));
+    const expected=await outputs(a.id);
+    assert.deepEqual(await outputs(b.id),expected,page.activityName);
+    if(kind)assert.equal(expected[0]!.metadata_json.fact.kind,kind);
     else assert.deepEqual(expected,[]);
-    const decisions=store.evidence([a.id,b.id]).map(record=>{
+    const decisions=(await Promise.all([a.id,b.id].map(id=>store.layoutCapture(id)))).map(record=>{
+      assert.ok(record);
       const {rawUiTree,screenWidth,screenHeight,activityName}=record.metadata!;
       assert.deepEqual(rawUiTree,page.rawUiTree);
       return evaluateScreenshotOcrPolicy({platform:record.platform,appId:record.appId,activityName,screenWidth,screenHeight,rawUiTree});
@@ -646,7 +652,7 @@ test('Owner calibration routes persist isolated samples without touching items o
   const node=await buildApp(config,{backgroundWorker:false});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
   await node.app.ready();
-  const headers={authorization:'Bearer generated-mobile-calibration-owner'},counts=()=>({items:Number(node.store.db.prepare('SELECT count(*) n FROM items').get()!.n),memories:Number(node.store.db.prepare('SELECT count(*) n FROM memories').get()!.n)}),before=counts();
+  const headers={authorization:'Bearer generated-mobile-calibration-owner'},counts=async ()=>({items:Number((await node.store.db.get('SELECT count(*) n FROM items'))!.n),memories:Number((await node.store.db.get('SELECT count(*) n FROM memories'))!.n)}),before=await counts();
   const payload={sampleId:'sample-001',capturedAt:'2026-12-19T04:00:00Z',deviceId:'generated-phone',platform:'android',packageName:'com.tencent.mm',activityName:'fixture.ChatActivity',appVersionName:'8.0.50',appVersionCode:8050,screenWidth:1080,screenHeight:2400,densityDpi:440,rawUiTree:{className:'android.widget.FrameLayout',children:[{text:'Generated sample'}]},screenshotBase64:Buffer.from('generated-screenshot').toString('base64'),screenshotMime:'image/png',notes:'Generated calibration only'};
   assert.equal((await node.app.inject({method:'POST',url:'/api/dev/calibration-samples',payload})).statusCode,401);
   const created=await node.app.inject({method:'POST',url:'/api/dev/calibration-samples',headers,payload});
@@ -665,5 +671,5 @@ test('Owner calibration routes persist isolated samples without touching items o
   assert.equal(listed.json().items[0].hasScreenshot,true);
   assert.equal('rawUiTree' in listed.json().items[0],false);
   assert.equal('screenshotBase64' in listed.json().items[0],false);
-  assert.deepEqual(counts(),before);
+  assert.deepEqual(await counts(),before);
 });
