@@ -15,8 +15,6 @@ import type { EvidenceStore } from './evidence-store.js';
 import { FactStreamReader } from './fact-stream.js';
 import { centralOcrState } from './plugins/central-ocr-state.js';
 import { CAPTURE_ITEM_SQL, CAPTURE_ROW_COLS, sourceCaptureCurrentSql } from './unified-storage.js';
-import type { VectorScan } from './vector-work.js';
-import { decodeVector, vectorDigest } from './vector-codec.js';
 
 if (isMainThread || !parentPort) {
   throw new Error('background-worker-entry must run inside a worker_threads.Worker');
@@ -295,82 +293,6 @@ function queryInsightDateStates(
   return out;
 }
 
-function runVectorScan(
-  requestId: number,
-  request: Extract<BackgroundWorkerRequest, { type: 'vector.scan' }>,
-): BackgroundWorkerResponseMap['vector.scan'] {
-  const db = openWorkerDb(request.dbPath);
-  const norm = Math.hypot(...request.vector);
-  const scans: VectorScan[] = [];
-  // Release each statement's WAL snapshot before scanning the next source.
-  for (const query of request.queries) {
-    if (cancelledRequests.has(requestId)) {
-      const err = new Error('The operation was aborted');
-      err.name = 'AbortError';
-      throw err;
-    }
-    const best: Array<{ id: string; score: number; embedding: unknown }> = [];
-    let scanned = 0;
-    let invalid = 0;
-    const iterator = db.prepare(query.sql).iterate(...query.values);
-    try {
-      for (const row of iterator) {
-        if ((scanned & 511) === 0 && cancelledRequests.has(requestId)) {
-          const err = new Error('The operation was aborted');
-          err.name = 'AbortError';
-          throw err;
-        }
-        scanned++;
-        const vector = decodeVector(row.embedding);
-        if (!vector || vector.length !== request.vector.length) {
-          invalid++;
-          continue;
-        }
-        let product = 0;
-        let squared = 0;
-        let finite = true;
-        for (let i = 0; i < vector.length; i++) {
-          const value = vector[i]!;
-          if (!Number.isFinite(value)) {
-            finite = false;
-            break;
-          }
-          product += value * request.vector[i]!;
-          squared += value * value;
-        }
-        if (!finite || !norm || !squared) {
-          invalid++;
-          continue;
-        }
-        const score = product / (Math.sqrt(squared) * norm);
-        if (!Number.isFinite(score)) {
-          invalid++;
-          continue;
-        }
-        const item = { id: String(row.id), score, embedding: row.embedding };
-        const last = best.at(-1);
-        if (best.length >= request.limit && last && (item.score < last.score || item.score === last.score && item.id.localeCompare(last.id) >= 0)) {
-          continue;
-        }
-        best.push(item);
-        best.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-        if (best.length > request.limit) best.pop();
-      }
-    } finally {
-      iterator.return?.();
-    }
-    scans.push({
-      candidates: best.map(({ id, score, embedding }) => ({
-        id,
-        score,
-        embeddingHash: vectorDigest(embedding),
-      })),
-      coverage: { candidateLimit: null, scanned, invalid, bounded: false, selection: 'all_indexed_within_scope' },
-    });
-  }
-  return { threadId, scans };
-}
-
 function runGatherSpendingDay(
   request: Extract<BackgroundWorkerRequest, { type: 'insight.gatherSpendingDay' }>,
 ): BackgroundWorkerResponseMap['insight.gatherSpendingDay'] {
@@ -509,8 +431,6 @@ async function dispatch(id: number, payload: BackgroundWorkerRequest): Promise<u
       const {organizerRepairs}=await import('./job-discovery.js');
       return {threadId,repairs:organizerRepairs(openWorkerDb(payload.dbPath),payload.kind,payload.previous)};
     }
-    case 'index.pending':
-    case 'index.counts':
     case 'storage.summary':
     case 'storage.meters':
     case 'storage.breakdown':
@@ -525,8 +445,6 @@ async function dispatch(id: number, payload: BackgroundWorkerRequest): Promise<u
       const {measureFileStorage}=await import('./storage-reads.js');
       return {threadId,report:await measureFileStorage(openWorkerDb(payload.dbPath),payload.directory,payload.objects)};
     }
-    case 'vector.scan':
-      return runVectorScan(id, payload);
     case 'insight.getDateStates': {
       const db = openWorkerDb(payload.dbPath);
       return {

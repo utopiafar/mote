@@ -11,7 +11,6 @@ import type {FollowupPolicy} from './assistant-followup-status.js';
 import type {readNavAggregates} from './nav-state.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { NormalizedFact } from './fact-stream.js';
-import type { VectorQuery, VectorScan } from './vector-work.js';
 
 export const BACKGROUND_WORKER_ENV = 'MOTE_BG_WORKER';
 export const BACKGROUND_WORKER_BUSY_TIMEOUT_MS = 10_000;
@@ -36,8 +35,6 @@ export type BackgroundWorkerRequest =
   | {type:'assistant.ready';dbPath:string;query:ReadyQuery}
   | {type:'jobs.candidates';dbPath:string;query:CandidateQuery}
   | {type:'organizer.repairs';dbPath:string;kind:string;previous:string}
-  | {type:'index.pending';dbPath:string;model?:string}
-  | {type:'index.counts';dbPath:string}
   | {type:'storage.summary'|'storage.meters'|'storage.breakdown';dbPath:string;meters:MeterGroups}
   | {type:'storage.statistics';dbPath:string;directory:string;objects:string}
   | {type:'assistant.feed';dbPath:string;query:FeedQuery;locale:Locale;exposure:ReadExposureSnapshot;status?:FeedFollowupStatus}
@@ -45,13 +42,6 @@ export type BackgroundWorkerRequest =
   | {type:'nav.questions';dbPath:string;exposure:ReadExposureSnapshot;filter:QuestionFilter}
   | {type:'nav.read';dbPath:string;now:number;exposure?:ReadExposureSnapshot}
   | { readonly type: 'ping'; readonly preload?: boolean }
-  | {
-      readonly type: 'vector.scan';
-      readonly dbPath: string;
-      readonly queries: readonly VectorQuery[];
-      readonly vector: readonly number[];
-      readonly limit: number;
-    }
   | {
       readonly type: 'insight.getDateStates';
       readonly dbPath: string;
@@ -96,8 +86,6 @@ export interface BackgroundWorkerResponseMap {
   'assistant.ready':{threadId:number;rows:ReadyRow[]};
   'jobs.candidates':{threadId:number;ids:string[]};
   'organizer.repairs':{threadId:number;repairs:ReturnType<typeof organizerRepairs>};
-  'index.pending':{threadId:number;captures:string[];files:string[]};
-  'index.counts':{threadId:number;counts:ReturnType<EvidenceStore['indexCounts']>};
   'storage.summary':{threadId:number;storage:ReturnType<EvidenceStore['stats']>};
   'storage.breakdown':{threadId:number;breakdown:StorageMeterBreakdown};
   'storage.meters':{threadId:number;totals:[string,number][]};
@@ -113,10 +101,6 @@ export interface BackgroundWorkerResponseMap {
     readonly sqliteConnections: number;
     readonly journalMode: string | null;
     readonly queryOnly: boolean;
-  };
-  'vector.scan': {
-    readonly threadId: number;
-    readonly scans: VectorScan[];
   };
   'insight.getDateStates': {
     readonly threadId: number;

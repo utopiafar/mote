@@ -519,6 +519,30 @@ export class EvidenceStore {
     const p=new PgParams(),{where}=this.scope(range,p);
     return {sql:`SELECT i.id,i.embedding FROM items i WHERE ${where} AND i.embedding_model=${p.bind(model)} AND i.embedding IS NOT NULL`,values:p.values};
   }
+  async pending(limit=10){
+    const ids=await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE ${this.scope({},new PgParams()).where}
+      AND i.index_status='pending' AND i.indexable_capture_text AND NOT EXISTS(SELECT FROM file_control_state
+        WHERE item_id=i.id AND kind='file_version') ORDER BY i.created_at,i.id LIMIT $1`,[limit]);
+    return this.records(ids.map(r=>r.id));
+  }
+  async indexCounts(){
+    return (await this.db.get<{pending:number;failed:number;indexed:number;textReady:number}>(`SELECT
+      count(*) FILTER(WHERE index_status='pending') pending,count(*) FILTER(WHERE index_status='failed') failed,
+      count(*) FILTER(WHERE index_status='indexed') indexed,count(*) FILTER(WHERE index_status='text_ready') AS "textReady"
+      FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL`))!;
+  }
+  async skipVectorIndex(id:string){
+    await this.db.run("UPDATE items SET index_status='text_ready',index_error=NULL WHERE id=$1 AND index_status='pending' AND deleted_at IS NULL",[id]);
+  }
+  async indexFailed(id:string,error:string){
+    await this.db.run("UPDATE items SET index_status='failed',index_error=$2,attempts=attempts+1 WHERE id=$1 AND deleted_at IS NULL",[id,error.slice(0,500)]);
+  }
+  retryIndex(){
+    return this.db.transaction(async tx=>{
+      await tx.run("UPDATE item_chunks SET metadata_json=metadata_json-'index_error' WHERE index_error IS NOT NULL");
+      return {queued:(await tx.run("UPDATE items SET index_status='pending' WHERE fingerprint IS NOT NULL AND indexable_capture_text AND deleted_at IS NULL AND NOT privacy_excluded")).changes};
+    });
+  }
   async indexed(id:string,embedding:number[],model:string,expectedText?:string){
     const result=await this.db.run(`UPDATE items i SET embedding=$2,embedding_model=$3,index_status='indexed',index_error=NULL
       WHERE i.id=$1 AND ${this.scope({},new PgParams()).where} AND ($4::text IS NULL OR i.search_text=$4)`,

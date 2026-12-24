@@ -36,15 +36,9 @@ function readCards(db:DatabaseSync,dbPath:string,exposure:ReadExposureSnapshot){
   return new AssistantCards(store,reader);
 }
 
-type Request=Extract<BackgroundWorkerRequest,{type:'index.pending'|'index.counts'|'storage.meters'|'storage.breakdown'|'storage.summary'|'assistant.feed'|'assistant.followupStatus'|'nav.questions'|'nav.read'}>;
+type Request=Extract<BackgroundWorkerRequest,{type:'storage.meters'|'storage.breakdown'|'storage.summary'|'assistant.feed'|'assistant.followupStatus'|'nav.questions'|'nav.read'}>;
 export function workerRead(db:DatabaseSync,request:Request):BackgroundWorkerResponseMap[Request['type']]{
   switch(request.type){
-    case 'index.pending':{
-      const store=readStore(db,request.dbPath);
-      const files=request.model===undefined?[]:new FileStore(store,new SourceStore(store)).pendingIndex(request.model).map(item=>item.id);
-      return {threadId,files,captures:store.pending(8).map(item=>item.id)};
-    }
-    case 'index.counts':return {threadId,counts:readStore(db,request.dbPath).indexCounts()};
     case 'storage.meters':
     case 'storage.breakdown':
     case 'storage.summary':{

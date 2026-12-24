@@ -78,3 +78,18 @@ test('archive, stale vectors, delete rollback, revocation and tombstones',async 
   assert.ok(await store.db.get("SELECT id FROM memory_provider_evidence_revocations WHERE id=$1 AND state='submitted'",[n.id]));
   await assert.rejects(store.ingest(n),{statusCode:410});
 });
+
+import {scanVectors,revalidateCandidates} from '../src/vector-work.js';
+
+test('pgvector ranks only matching dimensions and models and rechecks a raced delete',async t=>{
+  const {store}=await fixture(t);
+  const records=[note(),note(),note(),note()];
+  await store.ingestBatch(records);
+  for(const [i,v] of [[0,1],[1,0],[1,0,0],[1,0]].entries())await store.indexed(records[i].id,v,i===3?'other':'model');
+  const scope=store.vectorQuery('model');
+  const [scan]=await scanVectors({db:store.db,queries:[scope],vector:[1,0],limit:10},new AbortController().signal);
+  assert.deepEqual(scan.candidates.map(c=>c.id),[records[1].id,records[0].id]);
+  assert.equal(scan.coverage.invalid,1);
+  await store.forget(records[1].id);
+  assert.deepEqual((await revalidateCandidates(store.db,scope,scan)).map(c=>c.id),[records[0].id]);
+});

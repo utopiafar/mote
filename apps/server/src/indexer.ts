@@ -1,4 +1,3 @@
-import {readLanes} from './read-lanes.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {ProviderFailure,providerHttpFailure,type CaptureRecord,type TokenUsage} from '@mote/shared';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
@@ -9,10 +8,9 @@ import type {ModelDomain} from './model-settings.js';
 import type { EvidenceStore as Store, Range } from './evidence-store.js';
 import type { ServerDiagnostics } from './diagnostics.js';
 import { randomUUID } from 'node:crypto';
-import {join} from 'node:path';
-import {scanVectors,type VectorQuery,type VectorScan} from './vector-work.js';
+import {scanVectors,revalidateCandidates} from './vector-work.js';
 import {fuseRrfHybrid,type VectorHit} from './hybrid-retrieval.js';
-import {shapeVector,vectorDigest} from './vector-codec.js';
+import {shapeVector} from './vector-codec.js';
 
 const EMBEDDING_INPUT_CODE_UNITS=20000;
 const QWEN3_QUERY_INSTRUCTION='Instruct: Given a personal context search query, retrieve relevant activity episodes and records\nQuery: ';
@@ -46,32 +44,48 @@ export class Indexer {
       execute:async(step,signal)=>{
         const combined=AbortSignal.any([signal,this.abort.signal]);
         const task=(authorizedSignal:AbortSignal)=>withExecutionCancellation(authorizedSignal,async()=>{
-          const text=this.inputText(step);
+          const text=await this.inputText(step);
           return this.performEmbedding(text,45000,authorizedSignal,step.operationId);
         });
         const run=()=>this.options.authorize?this.options.authorize(String(step.input.evidenceId),combined,task):task(combined);
         const batch=this.draining;
         return this.diagnostics&&batch?.stepIds.has(step.id)?this.diagnostics.run(batch.requestId,run):run();
       },
-      commit:(step,result)=>{const id=String(step.input.evidenceId);if(kind==='capture')this.store.indexed(id,result as number[],this.embedding.model);else this.files!.indexed(id,result as number[],this.embedding.model);},
+      commit:async(step,result)=>this.store.db.transaction(async tx=>{
+        const id=String(step.input.evidenceId);
+        await tx.get(kind==='capture'?'SELECT id FROM items WHERE id=$1 FOR UPDATE':'SELECT id FROM item_chunks WHERE id=$1 FOR UPDATE',[id]);
+        if(!await this.valid(step))throw new ExecutionFailure('permanent','evidence_changed');
+        if(kind==='capture')await this.store.indexed(id,result as number[],this.embedding.model);
+        else await this.files!.indexed(id,result as number[],this.embedding.model);
+      }),
       project:step=>this.project(step),classify:error=>this.closing?new ExecutionFailure('waiting','interrupted'):new ExecutionFailure('permanent','embedding_invalid'),
     }));
   }
   private modelFingerprint(){return sha256(JSON.stringify([this.embedding.model,this.embedding.baseUrl,this.embedding.apiKey]));}
-  private fileInput(id:string){if(!this.files?.isCurrentEvidence(id))return;const row=this.store.db.prepare("SELECT c.id,c.item_id AS capture_id,c.text,COALESCE(json_extract(c.metadata_json,'$.metadata'),'{}') AS metadata,c.start_offset AS start_ms,c.end_offset AS end_ms,v.revision FROM item_chunks c JOIN file_control_state v ON v.id='fv:'||c.item_id AND v.kind='file_version' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE c.id=? AND json_extract(c.metadata_json,'$.artifact_id') IS NOT NULL").get(id);if(!row)return;return {id,captureId:String(row.capture_id),text:String(row.text),fingerprint:sha256(JSON.stringify([row.capture_id,row.text,row.metadata,row.start_ms,row.end_ms,row.revision]))};}
-  private valid(step:ExecutionStep){if(step.input.modelFingerprint!==this.modelFingerprint())return false;const id=String(step.input.evidenceId);return step.kind==='embedding.file'?this.fileInput(id)?.fingerprint===step.input.fingerprint:this.store.archive.fingerprint(id)===step.input.fingerprint;}
+  private async fileInput(id:string){
+    if(!await this.files?.isCurrentEvidence(id))return;
+    const row=await this.store.db.get(`SELECT c.item_id,c.content_text,c.metadata_json->'metadata' AS metadata,
+      c.start_offset,c.end_offset,v.revision,c.artifact_id FROM item_chunks c JOIN file_control_state v ON v.id='fv:'||c.item_id
+      WHERE c.id=$1 AND c.artifact_id IS NOT NULL`,[id]);
+    if(row)return {id,captureId:String(row.item_id),text:String(row.content_text),fingerprint:sha256(JSON.stringify(row))};
+  }
+  private async valid(step:ExecutionStep){
+    if(step.input.modelFingerprint!==this.modelFingerprint())return false;
+    const id=String(step.input.evidenceId);
+    return (step.kind==='embedding.file'?(await this.fileInput(id))?.fingerprint:await this.store.archive.fingerprint(id))===step.input.fingerprint;
+  }
   private captureIndexText(item:CaptureRecord){if(item.source==='notification')return [item.appName,notificationEmbeddingText(item)].filter(Boolean).join('\n');return [item.appName,item.windowTitle,item.ocrText,...(item.mood===undefined?[]:[`User-provided mood: ${item.mood}`])].join('\n');}
   /** Only the body decides whether a vector is worth storing. An app label or
    * window title can carry a body-less timing fragment into the index. */
   private captureBodyText(item:CaptureRecord){return item.source==='notification'?notificationEmbeddingText(item):(item.ocrText??'');}
-  private inputText(step:ExecutionStep){const id=String(step.input.evidenceId);if(step.kind==='embedding.file')return this.fileInput(id)!.text;return this.captureIndexText(this.store.evidence([id])[0]);}
-  private project(step:ExecutionStep){
-    if(!this.valid(step))return;
+  private async inputText(step:ExecutionStep){const id=String(step.input.evidenceId);if(step.kind==='embedding.file')return (await this.fileInput(id))!.text;return this.captureIndexText((await this.store.evidence([id]))[0]);}
+  private async project(step:ExecutionStep){
+    if(!await this.valid(step))return;
     const id=String(step.input.evidenceId),retry=step.state==='waiting',failed=['failed','blocked','cancelled'].includes(step.state)||retry&&!!step.error&&step.error!=='interrupted';
     if(step.kind==='embedding.capture'){
-      if(failed)this.store.db.prepare("UPDATE items SET index_status='failed',index_error=?,attempts=? WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").run(step.error??'embedding_failed',step.attempts,id);
-      else if(retry)this.store.db.prepare("UPDATE items SET index_status='pending',index_error=NULL WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").run(id);
-    }else if(failed)this.store.db.prepare("UPDATE item_chunks SET metadata_json=json_set(metadata_json,'$.index_error',?) WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL").run(step.error??'embedding_failed',id);
+      if(failed)await this.store.indexFailed(id,step.error??'embedding_failed');
+      else if(retry)await this.store.db.run("UPDATE items SET index_status='pending',index_error=NULL WHERE id=$1 AND deleted_at IS NULL",[id]);
+    }else if(failed)await this.files?.indexFailed(id,step.error??'embedding_failed');
   }
   private enqueue(kind:'capture'|'file',id:string,captureId:string,fingerprint:string){
     const input={evidenceId:id,fingerprint,modelFingerprint:this.modelFingerprint()},stepId='embedding:'+sha256(JSON.stringify([kind,input]));
@@ -79,7 +93,13 @@ export class Indexer {
     return stepId;
   }
 
-  retry(){const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=this.store.retryIndex();for(const row of db.prepare("SELECT id FROM jobs WHERE kind IN ('embedding.capture','embedding.file') AND state!='running'").all())this.engine.retry(String(row.id),true);if(own)db.exec('COMMIT');return result;}catch(error){if(own)db.exec('ROLLBACK');throw error;}}
+  retry(){
+    return this.store.db.transaction(async tx=>{
+      const result=await this.store.retryIndex();
+      for(const row of await tx.all("SELECT id FROM jobs WHERE kind IN ('embedding.capture','embedding.file') AND state!='running'"))await this.engine.retry(String(row.id),true);
+      return result;
+    });
+  }
   get configured() {return Boolean(this.embedding.model&&this.embedding.baseUrl);}
   private queryCache=new Map<string,{at:number;vector:number[]}>();
   embed(text:string,timeoutMs=45000,signal?:AbortSignal,operationId?:string):Promise<number[]> {
@@ -145,26 +165,19 @@ export class Indexer {
   }
   private lastSnapshotKey?:string;
   private async run() {
-    const pool=readLanes(this.store.db);
-    const pending=pool?await pool.background.run({type:'index.pending',dbPath:pool.dbPath,model:this.files?this.embedding.model:undefined},
-      {signal:this.abort.signal}):undefined;
+    const captures=await this.store.pending(8);
     if(this.closing)return;
-    // Discovery only returns eight IDs per kind. Recheck current membership
-    // on the owner before skipping or scheduling a provider operation.
-    const captures=pending?this.store.evidence(pending.captures).filter(item=>
-      item.indexingStatus==='pending'&&item.source!=='activity'&&
-      !this.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+item.id)):this.store.pending(8);
     for(const item of captures){
       // Body-less timing fragments and bare desktop labels never reach the vector
       // index; they leave the queue instead of starving substantive captures.
-      if(!hasHighSignalVectorText(this.captureBodyText(item))){this.store.skipVectorIndex(item.id);continue;}
-      const fingerprint=this.store.archive.fingerprint(item.id);if(fingerprint)this.enqueue('capture',item.id,item.id,fingerprint);
+      if(!hasHighSignalVectorText(this.captureBodyText(item))){await this.store.skipVectorIndex(item.id);continue;}
+      const fingerprint=await this.store.archive.fingerprint(item.id);if(fingerprint)this.enqueue('capture',item.id,item.id,fingerprint);
     }
-    for(const item of this.files?.pendingIndex(this.embedding.model,pending?.files)??[]){
-      if(!hasHighSignalVectorText(item.text)){this.files!.skipIndex(item.id);continue;}
-      const current=this.fileInput(item.id);if(current)this.enqueue('file',item.id,current.captureId,current.fingerprint);
+    for(const item of await this.files?.pendingIndex(this.embedding.model)??[]){
+      if(!hasHighSignalVectorText(item.text)){await this.files!.skipIndex(item.id);continue;}
+      const current=await this.fileInput(item.id);if(current)this.enqueue('file',item.id,current.captureId,current.fingerprint);
     }
-    const ids=this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('embedding.capture','embedding.file') AND (state='running' OR (state='waiting' AND available_at<=?)) ORDER BY rowid LIMIT 200").all(this.engine.clock()).map(row=>String(row.id));
+    const ids=(await this.store.db.all("SELECT id FROM jobs WHERE kind IN ('embedding.capture','embedding.file') AND (state='running' OR (state='waiting' AND available_at<=$1)) ORDER BY created_at,id LIMIT 200",[this.engine.clock()])).map(row=>String(row.id));
     if(ids.length){
       // A queue scan already waiting for the worker can claim this batch.
       // Carry only its diagnostics ID, never the submitting authorization scope.
@@ -174,7 +187,7 @@ export class Indexer {
       finally{this.draining=undefined;}
       for(const id of ids)this.engine.project(id);
     }
-    const counts=pool?(await pool.background.run({type:'index.counts',dbPath:pool.dbPath})).counts:this.store.indexCounts(),snapshotKey=`${counts.pending}:${counts.failed}`;
+    const counts=await this.store.indexCounts(),snapshotKey=`${counts.pending}:${counts.failed}`;
     if(ids.length||snapshotKey!==this.lastSnapshotKey){this.lastSnapshotKey=snapshotKey;this.diagnostics?.record('queue.snapshot',{pending:counts.pending,failed:counts.failed});}
   }
   close() {return this.closePromise??=(async()=>{this.closing=true;if(this.files?.embeddingConfiguration===this.fileEmbeddingConfiguration)this.files.embeddingConfiguration=undefined;this.abort.abort();const results=await Promise.allSettled(this.unregister.splice(0).map(stop=>stop()));if(this.owned)await this.engine.close();await Promise.allSettled([this.current,...this.requests]);const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);if(errors.length)throw new AggregateError(errors,'Indexer disposal failed');})();}
@@ -183,8 +196,8 @@ export class Indexer {
     // A completed vector scan is not full-text semantic coverage. Preserve this
     // distinction in the tool envelope, including empty and degraded results.
     const embeddingInput=this.configured?{maxUtf16CodeUnits:EMBEDDING_INPUT_CODE_UNITS,evidencePolicy:'prefix_per_capture_or_file_chunk',queryTruncated:(args.query?.length??0)>EMBEDDING_INPUT_CODE_UNITS,fullTextFallback:'lexical'}:undefined;
-    const readLexical=()=>[this.store.search(args),this.files?.search(args)??[],this.files?.searchMetadata?.(args)??[]];
-    const lexical=readLexical();
+    const readLexical=()=>Promise.all([this.store.search(args),this.files?.search(args)??[],this.files?.searchMetadata?.(args)??[]]);
+    let lexical=await readLexical();
     let degraded=Boolean(args.query&&!this.configured),vectorCoverage:unknown,reason:string|undefined=degraded?'embedding_not_configured':undefined;
     let vectorHits:VectorHit[]=[],vectorRecords:((typeof lexical)[number][number])[][]=[];
     const vectorEligible=Boolean(this.configured&&args.query&&args.source!=='activity'&&args.source!=='media'&&args.collection!=='activity');
@@ -201,15 +214,13 @@ export class Indexer {
         if(!cached||cached.vector!==vector){if(this.queryCache.size>=128)this.queryCache.delete(this.queryCache.keys().next().value!);this.queryCache.set(key,{at:Date.now(),vector});}
         const captureQuery=this.store.vectorQuery(this.embedding.model,args),fileQuery=this.files?.vectorQuery(this.embedding.model,args);
         scanning=true;
-        const scans=await scanVectors({path:join(this.store.directory,'mote.sqlite'),queries:[captureQuery,...(fileQuery?[fileQuery]:[])],vector,limit:Math.max(1,Math.min(args.limit??50,200))},signal);
+        const scans=await scanVectors({db:this.store.db,queries:[captureQuery,...(fileQuery?[fileQuery]:[])],vector,limit:Math.max(1,Math.min(args.limit??50,200))},signal);
         signal.throwIfAborted();
-        // The worker snapshot may predate a delete, revision or scope change.
-        // Recheck only the bounded Top-K against the same host query before disclosure.
-        const current=(query:VectorQuery,scan:VectorScan):VectorHit[]=>{const expected=new Map(scan.candidates.map(c=>[c.id,c.embeddingHash]));const rows=this.store.db.prepare(`SELECT * FROM (${query.sql}) WHERE id IN (SELECT value FROM json_each(?))`).all(...query.values,JSON.stringify([...expected.keys()]));const valid=new Set(rows.filter(row=>expected.get(String(row.id))===vectorDigest(row.embedding)).map(row=>String(row.id)));return scan.candidates.filter(c=>valid.has(c.id)).map(c=>({id:c.id,score:c.score}));};
-        const captureHits=current(captureQuery,scans[0]),fileHits=fileQuery&&scans[1]?current(fileQuery,scans[1]):[];
+        const captureHits=await revalidateCandidates(this.store.db,captureQuery,scans[0]);
+        const fileHits=fileQuery&&scans[1]?await revalidateCandidates(this.store.db,fileQuery,scans[1]):[];
         vectorCoverage={captures:scans[0].coverage,files:scans[1]?.coverage??null};
         vectorHits=[...captureHits,...fileHits];
-        vectorRecords=[this.store.evidence(captureHits.map(hit=>hit.id)),fileQuery&&scans[1]?this.files!.evidence(fileHits.map(hit=>hit.id)):[]];
+        vectorRecords=[await this.store.evidence(captureHits.map(hit=>hit.id)),fileQuery&&scans[1]?await this.files!.evidence(fileHits.map(hit=>hit.id)):[]];
       }catch(error){
         if(this.closing||args.signal?.aborted)throw error;
         const code=error instanceof ExecutionFailure?error.code:error instanceof ProviderFailure?error.details.code:undefined;
@@ -220,7 +231,7 @@ export class Indexer {
     }
     // An asynchronous provider/worker may overlap deletion or source replacement.
     // Refresh bounded lexical results as well before exposing this response.
-    if(this.configured&&args.query){const current=readLexical();for(let index=0;index<current.length;index++)lexical[index]=current[index];}
+    if(this.configured&&args.query)lexical=await readLexical();
     const records=new Map<string,(typeof lexical)[number][number]>();
     for(const channel of [...lexical,...vectorRecords])for(const record of channel)if(!records.has(record.id))records.set(record.id,record);
     // Reciprocal rank fusion across independent channels; no file-table priority.
