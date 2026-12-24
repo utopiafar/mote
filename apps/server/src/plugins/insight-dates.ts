@@ -60,6 +60,7 @@ export function isValidDateKey(value: string): boolean {
 export function localDateKey(input: string | Date, timeZone: string): string {
   const date = typeof input === 'string' ? new Date(input) : input;
   if (Number.isNaN(date.getTime())) return '';
+  if (timeZone === 'UTC' && date.getUTCFullYear() >= 1000 && date.getUTCFullYear() <= 9999) return date.toISOString().slice(0, 10);
   const parts = dateFormatter(timeZone).formatToParts(date);
   const y = parts.find(p => p.type === 'year')?.value ?? '1970';
   const m = parts.find(p => p.type === 'month')?.value ?? '01';

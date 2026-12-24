@@ -528,10 +528,9 @@ export class ClimateMapStore {
     const startDate = keys[0]!;
     const endDate = keys[keys.length - 1]!;
     const today = localDateKey(new Date(), tz);
-    const [stored, evidenceCounts] = await Promise.all([
-      this.getStoredRange(startDate, endDate),
-      this.countEvidenceByDate(startDate, endDate, tz, settings.sources),
-    ]);
+    const stored = await this.getStoredRange(startDate, endDate);
+    // Apply the visibility check after the stored notes have arrived.
+    const evidenceCounts = await this.countEvidenceByDate(startDate, endDate, tz, settings.sources);
 
     const counts: Record<ClimateWeather, number> = {
       flow: 0, bright: 0, calm: 0, steady: 0, tense: 0, drained: 0, blank: 0,
@@ -599,10 +598,9 @@ export class ClimateMapStore {
     const startDate = keys[0]!;
     const endDate = keys[keys.length - 1]!;
     const today = localDateKey(new Date(), tz);
-    const [stored, evidenceCounts] = await Promise.all([
-      this.getStoredRange(startDate, endDate),
-      this.countEvidenceByDate(startDate, endDate, tz, settings.sources),
-    ]);
+    const stored = await this.getStoredRange(startDate, endDate);
+    // Apply the visibility check after the stored notes have arrived.
+    const evidenceCounts = await this.countEvidenceByDate(startDate, endDate, tz, settings.sources);
 
     const counts: Record<ClimateWeather, number> = {
       flow: 0, bright: 0, calm: 0, steady: 0, tense: 0, drained: 0, blank: 0,
