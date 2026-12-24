@@ -925,52 +925,6 @@ export function finishCaptureDeletion(db:DatabaseSync,prepared:PreparedCaptureDe
   onFileArtifactsDeleted(db,prepared.fileArtifactIds);
 }
 
-/** Delete `memory_batch` rows' `evidence_links` and `memory_phase_drafts`. */
-export function deleteMemoryBatchLinks(db:DatabaseSync,batchIds:readonly string[]):void{
-  if(!batchIds.length)return;
-  const unique=[...new Set(batchIds)];
-  deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.memoryBatch,unique);
-  if(hasTable(db,'memory_phase_drafts')){
-    db.prepare("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(unique));
-  }
-}
-
-/** Explicit replacement for `memory_phase_batch_retired` / `memory_phase_batch_completed` triggers. */
-export function onMemoryBatchChanged(db:DatabaseSync,batchId:string,jobId:string,status:string,privateRetired=false):void{
-  if(!hasTable(db,'memory_phase_drafts'))return;
-  if(status==='superseded'||privateRetired){
-    db.prepare("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=?").run(batchId);
-    return;
-  }
-  if(status==='completed'){
-    db.prepare("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='review'").run(batchId);
-    if(hasTable(db,'memory_batches')){
-      const activeSibling=db.prepare(
-        "SELECT 1 FROM memory_batches WHERE job_id=? AND json_extract(json,'$.status') IN ('pending','running','failed') LIMIT 1",
-      ).get(jobId);
-      if(!activeSibling){
-        db.prepare("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id IN (SELECT id FROM memory_batches WHERE job_id=?)").run(jobId);
-      }
-    }
-  }
-}
-
-/** Explicit replacement for `memory_phase_job_retired` trigger. */
-export function onMemoryJobChanged(db:DatabaseSync,jobId:string,status:string):void{
-  if(!['cancelled','completed','superseded'].includes(status))return;
-  if(!hasTable(db,'memory_phase_drafts')||!hasTable(db,'memory_batches'))return;
-  db.prepare("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id IN (SELECT id FROM memory_batches WHERE job_id=?)").run(jobId);
-}
-
-/** Explicit replacement for `memory_phase_job_deleted` trigger. */
-export function onExecutionJobsDeleted(db:DatabaseSync,stepIds:readonly string[]):void{
-  if(!stepIds.length)return;
-  const ids=JSON.stringify([...new Set(stepIds)]);
-  if(hasTable(db,'memory_phase_drafts'))db.prepare("DELETE FROM memory_phase_drafts WHERE +kind='memory_phase_output' AND id IN (SELECT 'mpo:'||value FROM json_each(?))").run(ids);
-  if(stepIds.some(id=>id.startsWith('lifecycle:'))&&hasTable(db,'memory_control_state'))
-    db.prepare("DELETE FROM memory_control_state WHERE kind='mem_int_delivery' AND content_text IN (SELECT value FROM json_each(?))").run(ids);
-}
-
 /** Delete `memory_job` rows' `evidence_links`. */
 export function deleteMemoryJobLinks(db:DatabaseSync,jobIds:readonly string[]):void{
   deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.memoryJob,jobIds);

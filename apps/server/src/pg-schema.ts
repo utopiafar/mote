@@ -298,6 +298,8 @@ function memory(embedding: string) {
     idx INTEGER NOT NULL, json JSONB NOT NULL, status TEXT GENERATED ALWAYS AS (json->>'status') STORED
   );
   CREATE INDEX IF NOT EXISTS memory_batches_job ON memory_batches (job_id, idx);
+  CREATE INDEX IF NOT EXISTS memory_generation_context ON memory_batches ((json->>'generationContract'));
+  CREATE INDEX IF NOT EXISTS memory_continuation_parent ON memory_jobs ((json->>'continuationOf')) WHERE json->>'continuationOf' IS NOT NULL;
   CREATE INDEX IF NOT EXISTS memory_batches_ready ON memory_batches (job_id, status, idx);
   CREATE TABLE IF NOT EXISTS memory_checkpoints (
     key TEXT PRIMARY KEY, evidence_id TEXT NOT NULL, completed_at TIMESTAMPTZ NOT NULL

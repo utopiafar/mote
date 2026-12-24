@@ -1,3 +1,4 @@
+import {deleteEvidenceLinksByOwner,EVIDENCE_LINK_OWNER} from './evidence-links.js';
 import type {PgDatabase} from './pg-database.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt} from './execution-engine.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
@@ -157,4 +158,31 @@ export class MemoryPhaseOutputs {
   };
   if(!await retryPhase('review'))await retryPhase('extract');
  }
+}
+
+export async function deleteMemoryBatchLinks(db:PgDatabase,batchIds:readonly string[]){
+  await deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.memoryBatch,batchIds);
+  await db.run("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=ANY($1::text[])",[batchIds]);
+}
+
+export async function onMemoryBatchChanged(db:PgDatabase,batchId:string,jobId:string,status:string,privateRetired=false){
+  if(status==='superseded'||privateRetired){
+    await db.run("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1",[batchId]);
+  }else if(status==='completed'){
+    await db.run(`DELETE FROM memory_phase_drafts d WHERE d.kind='memory_phase_output' AND
+      ((d.item_id=$1 AND d.revision='review') OR
+        (d.item_id IN (SELECT id FROM memory_batches WHERE job_id=$2) AND NOT EXISTS
+        (SELECT 1 FROM memory_batches WHERE job_id=$2 AND status IN ('pending','running','failed'))))`,[batchId,jobId]);
+  }
+}
+
+export async function onMemoryJobChanged(db:PgDatabase,jobId:string,status:string){
+  if(['cancelled','completed','superseded'].includes(status))
+    await db.run("DELETE FROM memory_phase_drafts d USING memory_batches b WHERE d.kind='memory_phase_output' AND d.item_id=b.id AND b.job_id=$1",[jobId]);
+}
+
+export async function onExecutionJobsDeleted(db:PgDatabase,stepIds:readonly string[]){
+  await db.run("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND id=ANY($1::text[])",[stepIds.map(id=>'mpo:'+id)]);
+  if(stepIds.some(id=>id.startsWith('lifecycle:')))
+    await db.run("DELETE FROM memory_control_state WHERE kind='mem_int_delivery' AND content_text=ANY($1::text[])",[stepIds]);
 }

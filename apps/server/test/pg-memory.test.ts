@@ -39,8 +39,12 @@ test('concurrent extraction deduplicates, awaits atomic publication and rechecks
   const published=await memories.publish(proposal.id,proposal.version);
   assert.equal(published.status,'published');
   assert.equal((await reader.memory(ref))?.id,proposal.id);
-  assert.equal((await reader.memoryPageAsync({level:'detail',status:'published'})).items[0]?.statement,published.statement);
-  assert.equal((await reader.memoryPage({includeTotal:true},true)).total,1);
+  const detail=(await reader.memoryPageAsync({level:'detail',status:'published'})).items[0];
+  assert.ok(detail&&'statement' in detail);
+  assert.equal(detail.statement,published.statement);
+  const page=await reader.memoryPage({includeTotal:true},true);
+  assert.ok('total' in page);
+  assert.equal(page.total,1);
   assert.deepEqual(await memories.dependencyIds(id),[id]);
   await store.forget(id);
   assert.equal(await reader.memory(ref),undefined);
@@ -129,4 +133,66 @@ test('phase output replay never repeats execution and an in-flight retired batch
     await db.run('UPDATE memory_jobs SET json=$1 WHERE id=$2',[{status:'cancelled'},jobId]);
     assert.equal(await pruneCompletedMemoryPhaseOutputs(db),1);
   }finally{await queue.close();}
+});
+
+test('pipeline deduplicates concurrent submissions and settles a generated batch with the same receipt',async t=>{
+  const {memories,store,original}=await setup(t);
+  const result=await original('Generated pipeline fact'),id=result.citations[0].id;
+  const {MemoryPipeline}=await import('../src/memory-pipeline.js');
+  let calls=0;
+  const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'generated'},phases:{query:async input=>{
+    assert.deepEqual(input.evidenceIds,[id]);calls++;
+    return result;
+  }}});
+  try{
+    await pipeline.initialize();
+    const jobs=await Promise.all([1,2].map(()=>pipeline.create({evidenceIds:[id],originKey:'generated'})));
+    assert.equal(jobs[0].id,jobs[1].id);
+    const settled=await pipeline.run(jobs[0].id);
+    assert.equal(settled.status,'completed',JSON.stringify(settled.batches.map(b=>[b.status,b.errorCode])));
+    assert.equal(settled.batches.length,1);
+    assert.equal(settled.batches[0].memoryIds.length,1);
+    assert.equal((await pipeline.get(settled.id)).batches[0].memoryIds[0],settled.batches[0].memoryIds[0]);
+    assert.equal((await pipeline.page()).items.length,1);
+    assert.equal((await pipeline.state(settled.id)).status,'completed');
+    assert.equal(calls,1);
+  }finally{await pipeline.close();}
+});
+
+test('pipeline refuses a late model response after withdrawal of the underlying original',async t=>{
+  const {memories,store,original}=await setup(t);
+  const result=await original('Revoked during inference'),id=result.citations[0].id;
+  const {MemoryPipeline}=await import('../src/memory-pipeline.js');
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'generated'},phases:{query:async()=>{
+    entered.resolve();
+    await release.promise;
+    return result;
+  }}});
+  try{
+    await pipeline.initialize();
+    const job=await pipeline.create({evidenceIds:[id]});
+    const running=pipeline.run(job.id);
+    await entered.promise;
+    await store.forget(id);
+    release.resolve();
+    const finished=await running;
+    assert.equal(finished.status,'superseded');
+    assert.equal(await memories.count(),0);
+    assert.equal(await store.db.get('SELECT 1 FROM memory_phase_drafts WHERE item_id=$1',[job.batches[0].id]),undefined);
+  }finally{release.resolve();await pipeline.close();}
+});
+
+test('identity reprocessing marks are transactional and merged across independent batches',async t=>{
+  const {store}=await setup(t);
+  const {finalizeIdentityReprocessBatch}=await import('../src/owner-identity-reprocess.js');
+  const origin='identity-reprocess:'+'a'.repeat(64)+':fixture';
+  const ids=[randomUUID(),randomUUID()];
+  await assert.rejects(store.db.transaction(async()=>{
+    await finalizeIdentityReprocessBatch(store.db,[],['discard'],origin);
+    throw Error('rollback');
+  }),/rollback/);
+  await Promise.all(ids.map(id=>store.db.transaction(()=>finalizeIdentityReprocessBatch(store.db,[],[id],origin))));
+  const row=await store.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='owner-identity-reprocess-v1'");
+  assert.deepEqual(new Set(JSON.parse(row!.value).completedKeys),new Set(ids.flatMap(id=>[id,'evidence:'+id])));
 });

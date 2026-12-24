@@ -58,19 +58,19 @@ const unavailable=()=>new StoreError('Memory phase pipeline is unavailable',503)
  * writes the phase pipeline's durable job/range state but cannot admit work,
  * retry, call a model or publish. */
 export function createMemoryOwnerContinuations(pipeline:MemoryPipeline):MemoryOwnerContinuationPort {
-  const view=(id:string):MemoryOwnerWorkView=>{
-    const job=pipeline.get(id);
+  const view=async(id:string):Promise<MemoryOwnerWorkView>=>{
+    const job=await pipeline.get(id);
     return {id:job.id,status:job.status,batches:job.batches.map(({id,evidenceRanges})=>({id,evidenceRanges}))};
   };
   const continuations:MemoryOwnerContinuationPort={
     read:view,
-    scope:(jobId,batchId,key)=>{
-      const {job,member,strategy}=pipeline.ownerQuestionScope(jobId,batchId,key),{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters}=job;
+    scope:async(jobId,batchId,key)=>{
+      const {job,member,strategy}=await pipeline.ownerQuestionScope(jobId,batchId,key),{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters}=job;
       return {job:{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters},member,strategy};
     },
     validateScopes:requests=>pipeline.validateOwnerQuestionScopes(requests),
     assertCurrent:(jobId,ref,ids)=>pipeline.assertOwnerContinuationCurrent(jobId,ref,ids),
-    create:input=>view(pipeline.create(input).id),
+    create:async input=>view((await pipeline.create(input)).id),
     link:(jobId,batchId,continuation,key)=>pipeline.continuedOwnerQuestion(jobId,batchId,continuation,key),
     closeGap:(jobId,batchId,key,reason)=>pipeline.closeOwnerQuestion(jobId,batchId,key,reason),
     wakeResolved:(jobId,continuationJobId)=>pipeline.wakeOwnerQuestion(jobId,continuationJobId),
@@ -147,11 +147,12 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
         writable:()=>phase==='active',
       });
     },
-    prepare(){
+    async prepare(){
       if(phase!=='created'&&phase!=='stopped')throw unavailable();
       phase='preparing';
       try{
         const owned=new MemoryPipeline({...dependencies.pipeline,phases:{...dependencies.pipeline.phases,review:runReview}});
+        try{await owned.initialize();}catch(error){await owned.close();throw error;}
         pipeline=owned;continuations=createMemoryOwnerContinuations(owned);
         phase='prepared';
       }catch(error){
