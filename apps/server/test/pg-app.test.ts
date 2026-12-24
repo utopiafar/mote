@@ -48,6 +48,23 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.equal((await edit()).statusCode,409);
   const captureId=randomUUID(),deviceId='generated-device',at='2026-10-12T00:00:00.000Z';
   await store.ingest({id:captureId,deviceId,deviceName:'Generated',platform:'import',source:'note',capturedAt:at,durationMs:0,ocrText:'Generated original'});
+  const range={after:'2026-10-11T00:00:00Z',before:'2026-10-13T00:00:00Z'};
+  for(const url of ['/api/notes/'+captureId,'/api/captures/'+captureId,'/api/capture-browser/'+captureId]){
+    const response=await app.inject({url,headers});
+    assert.equal(response.statusCode,200,url+' '+response.body);
+    assert.equal(response.json().ocrText,'Generated original');
+    if(url.startsWith('/api/capture-browser'))assert.match(response.json().libraryVersion,/^[a-f0-9]{64}$/);
+  }
+  for(const url of ['/api/notes','/api/capture-browser','/api/devices','/api/devices/first-data','/api/capture-browser/updates?deviceId='+deviceId]){
+    const response=await app.inject({url,headers});
+    assert.equal(response.statusCode,200,url+' '+response.body);
+    if(url.endsWith('first-data'))assert.equal(response.json().state,'waiting');
+    else assert.ok(Array.isArray(response.json().items),url);
+  }
+  const deviceView=await app.inject({url:'/api/library/device-view',method:'POST',headers,payload:{...range,candidates:[{id:captureId,deviceId},{id:captureId,deviceId:'other'}]}});
+  assert.equal(deviceView.statusCode,200,deviceView.body);
+  assert.deepEqual(deviceView.json().matches.map((m:{state:string})=>m.state),['readable','unavailable']);
+  assert.equal(deviceView.json().items[0].libraryVersion,deviceView.json().matches[0].libraryVersion);
   const text='A'.repeat(4000)+'B'.repeat(4000),id='a'.repeat(64),revision='b'.repeat(64);
   await store.archive.save(id,id,revision,{kind:'segment',text,metadata:{complete:true}},
     [{id:captureId,fingerprint:(await store.archive.fingerprint(captureId))!}],'generated','1','generated');

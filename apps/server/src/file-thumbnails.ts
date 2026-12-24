@@ -184,20 +184,20 @@ function createDiskCache(options:ThumbnailDiskCacheOptions){
       const base=diskBase(key);
       return safeReadFile(`${base}.plain`);
     },
-    async write(key:string,bytes:Buffer,stillRetained?:()=>boolean):Promise<void>{
+    async write(key:string,bytes:Buffer,stillRetained?:()=>boolean|Promise<boolean>):Promise<void>{
       if(!(await ensureDir())||bytes.length>maxBytes)return;
-      if(stillRetained&&!stillRetained())return;
+      if(stillRetained&&!await stillRetained())return;
       const base=diskBase(key),targetName=`${base}.plain`;
       const targetPath=join(options.directory,targetName);
       const tempPath=join(options.directory,`${base}.${randomUUID()}.tmp`);
       try{
         await writeFile(tempPath,bytes,{mode:0o600,flag:'wx'});
-        if(stillRetained&&!stillRetained()){
+        if(stillRetained&&!await stillRetained()){
           await unlink(tempPath).catch(()=>{});
           return;
         }
         await rename(tempPath,targetPath);
-        if(stillRetained&&!stillRetained()){
+        if(stillRetained&&!await stillRetained()){
           await removeFile(targetName);
           return;
         }
@@ -236,7 +236,7 @@ function createDiskCache(options:ThumbnailDiskCacheOptions){
 type Job={
   key:string;
   produce:(signal:AbortSignal)=>Promise<Buffer>;
-  isRetained?:()=>boolean;
+  isRetained?:()=>boolean|Promise<boolean>;
   controller:AbortController;
   live:number;
   started:boolean;
@@ -291,7 +291,7 @@ export function createFileThumbnails(options:number|ThumbnailCacheOptions=FILE_T
     void (async()=>{
       try{
         const bytes=await job.produce(job.controller.signal);
-        if(retainedNow()){
+        if(await retainedNow()){
           store(job.key,bytes);
           await disk?.write(job.key,bytes,retainedNow);
         }else{
@@ -309,7 +309,7 @@ export function createFileThumbnails(options:number|ThumbnailCacheOptions=FILE_T
     })();
   };
   return {
-    async get(key:string,produce:(signal?:AbortSignal)=>Promise<Buffer>,signal?:AbortSignal,isRetained?:()=>boolean){
+    async get(key:string,produce:(signal?:AbortSignal)=>Promise<Buffer>,signal?:AbortSignal,isRetained?:()=>boolean|Promise<boolean>){
       if(signal?.aborted)throw unavailable();
       const hit=cache.get(key);
       if(hit){cache.delete(key);cache.set(key,hit);return hit;}

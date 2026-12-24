@@ -30,7 +30,7 @@ export async function contextBundle(reader:Pick<EvidenceReader,'queryPage'>,quer
     }else if(channel===1){const page=await query.materialCatalog?.({...scope,cursor:inner,limit:1,kind:'mote.coding-session'});
       const m=page?.items[0] as MaterialRecord|undefined;next=page?.nextCursor??null;
       if(m&&['sourceId','provider','projectKey','repositoryKey','sessionId'].every(key=>scope[key as keyof typeof scope]===undefined||m.origin[key as keyof typeof m.origin]===scope[key as keyof typeof scope]))card={id:m.id,ref:m.ref,revision:m.revision,kind:'session',title:m.title,snippet:'',matchReasons:['formal session material'],origin:{source:'coding-agent',sourceId:m.origin.sourceId,deviceId:m.origin.deviceId??'',appName:m.title,capturedAt:m.origin.firstAt??m.createdAt,receivedAt:m.updatedAt,provider:m.origin.provider as string|undefined,projectKey:m.origin.projectKey,repositoryKey:m.origin.repositoryKey,sessionId:m.origin.sessionId},evidenceRefs:[],status:m.coverage.state};
-    }else{const page=reader.queryPage({...scope,cursor:inner,limit:1},'search');card=page.items[0]?contextCard(page.items[0],scope.query):undefined;next=page.nextCursor;}
+    }else{const page=await reader.queryPage({...scope,cursor:inner,limit:1},'search');card=page.items[0]?contextCard(page.items[0],scope.query):undefined;next=page.nextCursor;}
     const candidate:Position=next?{v:1,h,p:channel,c:unpack(next)}:{v:1,h,p:channel+1};
     if(!card){position=candidate;continue;}
     const items=channel===0?result.stableMemories:channel===1?result.recentSessions:result.recentRecords;
