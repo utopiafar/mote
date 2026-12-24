@@ -34,6 +34,7 @@ type NewTurn = Omit<ConversationTurn,'seq'>;
 type Row = {id:string;title:string;created_at:Date;updated_at:Date;json:string};
 
 const scopeKeys=['after','before','deviceId','timeZone','evidenceIds','anchorEvidenceIds','anchorMaterialRef','kind','sourceIds'] as const;
+const changedContext=()=>new StoreError('Conversation changed; its context is no longer current',409);
 const terminalStatus="coalesce((json->>'status'),'completed') IN ('completed','failed','cancelled')";
 const pendingStatus=(prefix='')=>`(${prefix}json->>'status') IN ('accepted','queued','running')`;
 const scopeOf=(input:ConversationScope):ConversationScope=>{
@@ -145,7 +146,7 @@ export class Conversations {
       before=Number(row.idx)+1;
     }
     const size=Math.max(1,Math.min(Math.trunc(limit),50));
-    const value=await this.read(id,size+1,before,true),hasMore=value.turns.length>size;
+    const value=await this.read(id,size+1,before,'page'),hasMore=value.turns.length>size;
     if(hasMore)value.turns.shift();
     const oldest=value.turns[0]?.seq;
     return {...value,firstIndex:oldest??0,nextCursor:hasMore&&oldest!==undefined?String(oldest):null};
@@ -187,7 +188,8 @@ export class Conversations {
     }
     return turn;
   }
-  private async read(id:string,limit?:number,before?:number,includePending=false):Promise<Conversation&{firstIndex:number}> {
+  private async read(id:string,limit?:number,before?:number,mode:'history'|'page'|'reload'='history'):Promise<Conversation&{firstIndex:number}> {
+    const includePending=mode!=='history';
     const row=await this.store.db.get('SELECT id,title,created_at,updated_at,json::text FROM conversations WHERE id=$1',[id]) as Row|undefined;
     if(!row)throw new StoreError('Conversation not found',404);
     const value=JSON.parse(row.json);
@@ -195,8 +197,13 @@ export class Conversations {
     const rows=(await this.store.db.all(`SELECT idx,json::text FROM conversation_turns WHERE conversation_id=$1 AND idx<$2 ${includePending?'':`AND ${terminalStatus}`} ORDER BY idx DESC LIMIT $3`,[id,high,limit??null])).reverse();
     const turns=await asyncMap(rows,async r=>await this.visibleTurn(JSON.parse(String(r.json)) as ConversationTurn));
     const turnCount=includePending?Number((await this.store.db.get('SELECT count(*) n FROM conversation_turns WHERE conversation_id=$1',[id]))?.n??0):value.turnCount;
-    // Forget and retention may have rewritten a turn during asynchronous hydration.
-    await this.assertRevision(id,value.revision);
+    // Completion, forget and retention can all rewrite turns during hydration.
+    // Live pages may reload once. Never reuse any rows from the old revision
+    // or advance a frozen history read to a different revision.
+    if(!await this.revisionCurrent(id,value.revision)){
+      if(mode==='page')return this.read(id,limit,before,'reload');
+      throw changedContext();
+    }
     return {id:row.id,title:row.title,createdAt:row.created_at.toISOString(),updatedAt:row.updated_at.toISOString(),scope:value.scope,turnCount,status:value.status??'completed',revision:value.revision,turns,firstIndex:Number(rows[0]?.idx??0)};
   }
 
@@ -504,9 +511,8 @@ export class Conversations {
     return {conversationId:conversation.id,revision:this.historyRevision(active),turns:active.map(turn=>({id:turn.id,runId:turn.result!.runId})),evidenceDependencies:combineDependencies(active.map(turn=>turn.historyEvidenceDependencies))??{version:1,complete:!active.length,ids:[]}};
   }
   private historyRevision(turns:readonly ConversationTurn[]){return Number.parseInt(createHash('sha256').update(JSON.stringify(turns)).digest('hex').slice(0,13),16);}
-  private async assertRevision(id:string,revision:number|undefined){
-    if(!await this.store.db.get("SELECT 1 FROM conversations WHERE id=$1 AND (json->>'revision')::bigint IS NOT DISTINCT FROM $2::bigint",[id,revision]))
-      throw new StoreError('Conversation changed; its context is no longer current',409);
+  private async revisionCurrent(id:string,revision:number|undefined){
+    return Boolean(await this.store.db.get("SELECT 1 FROM conversations WHERE id=$1 AND (json->>'revision')::bigint IS NOT DISTINCT FROM $2::bigint",[id,revision]));
   }
   async assertHistoryContext(snapshot:NonNullable<QueryInput['historyContext']>){
     const row=await this.store.db.get<{revision:number}>("SELECT (json->>'revision')::bigint revision FROM conversations WHERE id=$1",[snapshot.conversationId]);
@@ -519,11 +525,11 @@ export class Conversations {
     const current=turns as ConversationTurn[];
     const expected=combineDependencies(current.map(turn=>turn.historyEvidenceDependencies))??{version:1,complete:!current.length,ids:[]};
     if(snapshot.evidenceDependencies.version!==1||snapshot.evidenceDependencies.complete!==expected.complete||JSON.stringify([...new Set(snapshot.evidenceDependencies.ids)].sort())!==JSON.stringify([...new Set(expected.ids)].sort()))throw new StoreError('Conversation history lineage changed',409);
-    if(this.historyRevision(current)!==snapshot.revision)throw new StoreError('Conversation changed; its context is no longer current',409);
+    if(this.historyRevision(current)!==snapshot.revision)throw changedContext();
     const retired=new Set((await this.store.db.all(`SELECT DISTINCT r.evidence_id FROM conversation_retired_turn_roots r JOIN conversation_turns t ON t.id=r.turn_id
       WHERE r.conversation_id=$1 AND r.turn_id=ANY($2) AND r.result_run_id=t.json#>>'{result,runId}'
        AND (t.json#>'{historyEvidenceDependencies,ids}') ? r.evidence_id`,[snapshot.conversationId,snapshot.turns.map(turn=>turn.id)])).map(value=>String(value.evidence_id)));
-    await this.assertRevision(snapshot.conversationId,row.revision);
+    if(!await this.revisionCurrent(snapshot.conversationId,row.revision))throw changedContext();
     return retired;
   }
 

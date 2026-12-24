@@ -105,7 +105,49 @@ test('task requests race once and deletion removes private inputs and results of
   await assert.rejects(tasks.result(task.id,result.revision,approve),/changed/);
 });
 
-test('a concurrent forget during history hydration cannot return the erased body or validate the old receipt',async t=>{
+test('a live page discards its in-flight rows when a peer completes a pending turn',async t=>{
+  const {chat,peer,store}=await setup(t);
+  const {conversationId}=await chat.append(undefined,{question:'First'},answer('first'));
+  const pending=await chat.receive({conversationId,question:'Second'});
+  const original=store.evidenceMetadata.bind(store);
+  let completed=false;
+  store.evidenceMetadata=async(...args)=>{
+    const records=await original(...args);
+    if(!completed){
+      completed=true;
+      await peer.complete(pending.id,answer('second'),{expectedVersion:pending.version});
+    }
+    return records;
+  };
+  const page=await chat.page(conversationId,{anchor:pending.id,limit:1});
+  assert.ok(completed);
+  assert.equal(page.nextCursor,'1');
+  assert.equal(page.turnCount,2);
+  assert.equal(page.status,'completed');
+  assert.deepEqual(page.turns.map(turn=>[turn.id,turn.status,turn.result?.runId]),[[pending.id,'completed','second']]);
+  assert.deepEqual(page,await peer.page(conversationId,{anchor:pending.id,limit:1}));
+});
+
+test('a second revision change while reloading a live page still fails closed',async t=>{
+  const {chat,peer,store}=await setup(t);
+  const {conversationId}=await chat.append(undefined,{question:'First'},answer('first'));
+  const pending=[await chat.receive({conversationId,question:'Second'}),await chat.receive({conversationId,question:'Third'})];
+  const original=store.evidenceMetadata.bind(store);
+  store.evidenceMetadata=async(...args)=>{
+    const records=await original(...args);
+    const next=pending.shift();
+    if(next)await peer.cancel(next.id);
+    return records;
+  };
+  // Only the first answer is in this window. Each hydration races a new
+  // terminal turn past the cursor, changing the conversation revision.
+  await assert.rejects(chat.page(conversationId,{cursor:'1'}),{statusCode:409});
+  assert.equal(pending.length,0);
+});
+
+for(const read of ['history','page'] as const)test(read==='page'
+  ?'a live page discards an answer forgotten during hydration'
+  :'a concurrent forget during history hydration cannot return the erased body or validate the old receipt',async t=>{
   const {chat,store}=await setup(t);
   const sources=new SourceStore(store);
   await sources.register({id:'generated',name:'Generated',deviceId:'device',kind:'upload',platform:'import',retention:'archive',enabled:true});
@@ -119,7 +161,12 @@ test('a concurrent forget during history hydration cannot return the erased body
     if(!forgotten){forgotten=true;await store.forget(id);}
     return records;
   };
-  await assert.rejects(chat.get(conversationId),/changed/);
+  if(read==='history')await assert.rejects(chat.get(conversationId),/changed/);
+  else{
+    const page=await chat.page(conversationId);
+    assert.equal(page.turns[0]?.evidenceDeleted,true);
+    assert.doesNotMatch(JSON.stringify(page),/Generated answer/);
+  }
   assert.ok(forgotten);
   await assert.rejects(chat.assertHistoryContext(receipt),/lineage|current/);
   assert.doesNotMatch(JSON.stringify(await chat.get(conversationId)),/Generated answer/);
