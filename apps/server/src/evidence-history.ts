@@ -64,6 +64,8 @@ export async function invalidateEvidenceHistory(db:PgDatabase,ids:readonly strin
   if(mode===true){
     await db.run('DELETE FROM conversation_retired_roots WHERE $1::text[] IS NULL OR id=ANY($1)',values);
     await db.run(`DELETE FROM insights WHERE ${affects('json')}`,values);
+  }
+  if(mode===true||ids===undefined){
     await db.run(`DELETE FROM runtime_state WHERE key LIKE 'wm:%'
       AND CASE WHEN value IS JSON OBJECT THEN ${affects('(value::jsonb)')} ELSE true END`,values);
   }
