@@ -34,6 +34,7 @@ function timeFormatter(timeZone: string): Intl.DateTimeFormat {
 
 export function normalizeTimeZone(raw?: string): string {
   const candidate = (raw ?? '').trim();
+  if (candidate === 'UTC') return candidate;
   if (candidate) {
     try {
       Intl.DateTimeFormat('en-US', { timeZone: candidate });
@@ -120,6 +121,7 @@ export function localDayStartMs(dateKey: string, timeZone: string): number {
   const tz = normalizeTimeZone(timeZone);
   const [y, m, d] = dateKey.split('-').map(Number);
   const approx = Date.UTC(y, m - 1, d, 0, 0, 0);
+  if (tz === 'UTC') return approx;
   let low = approx - 15 * 3600 * 1000;
   let high = approx + 15 * 3600 * 1000;
   while (low < high) {

@@ -45,7 +45,7 @@ import {
 import { SpendingLedgerStore } from './store.js';
 
 export interface SpendingLedgerPluginDeps {
-  readonly store: Pick<EvidenceStore, 'db'>;
+  readonly store: EvidenceStore;
   readonly facts: FactStreamReader;
   readonly owner: (request: FastifyRequest) => void;
   readonly isModelConfigured: () => boolean;

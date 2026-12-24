@@ -17,8 +17,7 @@ import {
   type ClimateYearResponse,
 } from '@mote/shared/climate-map';
 import { StoreError, type EvidenceStore } from '../../evidence-store.js';
-import { CLIMATE_MAP_REVISION, bumpProjectionRevision } from '../../projection-revisions.js';
-import { FactStreamReader } from '../../fact-stream.js';
+import { CLIMATE_MAP_REVISION } from '../../projection-scopes.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
 import type { BundledCordisConfig, MotePluginPage, MotePluginRegistration } from '../../plugin-center.js';
@@ -42,7 +41,7 @@ import { isValidDateKey, localDateKey, monthDateKeys, normalizeTimeZone } from '
 import { ClimateMapStore, ownerControlsDay } from './store.js';
 
 export interface ClimateMapPluginDeps {
-  readonly store: Pick<EvidenceStore, 'db'>;
+  readonly store: EvidenceStore;
   readonly owner: (request: FastifyRequest) => void;
   readonly isModelConfigured: () => boolean;
   readonly queryAgent?: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>;
@@ -597,7 +596,6 @@ export function createClimateMapHostPlugin(defaultEnabled = true, onChanged?: ()
 export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
   const harness = createStandaloneInsightHarness({
     store: deps.store,
-    facts: new FactStreamReader(deps.store as EvidenceStore),
     defaultTimeZone: deps.defaultTimeZone,
     owner: deps.owner,
     isModelConfigured: deps.isModelConfigured,
@@ -606,7 +604,7 @@ export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
     autoAnalyzer: deps.autoAnalyzer,
     registerAgentTools: deps.registerAgentTools,
   });
-  const onChanged = () => bumpProjectionRevision(deps.store.db, CLIMATE_MAP_REVISION);
+  const onChanged = () => deps.store.invalidation.bumpProjection(CLIMATE_MAP_REVISION);
   const dataStore = new ClimateMapStore(
     harness.storage.scope(CLIMATE_MAP_PLUGIN_ID),
     harness.context,

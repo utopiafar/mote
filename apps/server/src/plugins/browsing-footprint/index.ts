@@ -41,7 +41,7 @@ import {
 import { BrowsingFootprintStore } from './store.js';
 
 export interface BrowsingFootprintPluginDeps {
-  readonly store: Pick<EvidenceStore, 'db'>;
+  readonly store: EvidenceStore;
   readonly facts: FactStreamReader;
   readonly owner: (request: FastifyRequest) => void;
   readonly isModelConfigured: () => boolean;

@@ -36,7 +36,7 @@ import { createQueryAgentTimeAllocationRunner, type TimeAllocationModelRunner } 
 import { sameMeasurement, TimeAllocationStore } from './store.js';
 
 export interface TimeAllocationPluginDeps {
-  readonly store: Pick<EvidenceStore, 'db'>;
+  readonly store: EvidenceStore;
   readonly facts: FactStreamReader;
   readonly owner: (request: FastifyRequest) => void;
   readonly isModelConfigured: () => boolean;

@@ -262,6 +262,15 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
   excludedIds = [];
   const unfiltered = await climateStore.gatherDayContext('2026-12-10', 'UTC', allOn);
   assert.equal(unfiltered.evidence.length, 6);
+  // Revoking a mirrored capture must not surface it again as a standalone turn.
+  await store.db.run('INSERT INTO conversation_turns(conversation_id,idx,id,json) VALUES($1,2,$2,$3)', [
+    turnId, excludedCapId, {id:excludedCapId,createdAt:at,question:'Hidden mirrored turn'},
+  ]);
+  excludedIds = ['excluded-src'];
+  const visible = await climateStore.gatherDayContext('2026-12-10', 'UTC', allOn);
+  assert.ok(visible.evidence.some(item=>item.ref==='turn:'+turnId));
+  assert.ok(!visible.promptLines.some(line=>line.includes('Hidden mirrored turn')));
+  assert.equal((await climateStore.countEvidenceByDate('2026-12-10','2026-12-10','UTC',allOn)).get('2026-12-10'),3);
 });
 
 test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block OFF switch and excluded sources with 0 model calls', async t => {

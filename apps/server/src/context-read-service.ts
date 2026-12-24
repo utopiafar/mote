@@ -184,9 +184,13 @@ export class ContextReadService {
     return !setting||setting.state==='on';
   }
   async excludedSourceIds(extra:readonly string[]=[]){
-    const ids=await this.options.getExcludedSourceIds?.()??(await this.setting())?.excludedSourceIds??[];
-    const rows=await this.db.all<{id:string}>('SELECT id FROM sources WHERE excluded OR NOT enabled');
-    return new Set([...ids,...extra,...rows.map(r=>r.id)]);
+    const configured=await this.options.getExcludedSourceIds?.();
+    const snapshot=await this.db.get<{setting:string|null;disabled:string[]}>(`
+      SELECT (SELECT value FROM runtime_state WHERE key='background-model-authorization') setting,
+        ARRAY(SELECT id FROM sources WHERE excluded OR NOT enabled) disabled`);
+    if(!snapshot)throw new Error('Source authorization unavailable');
+    const ids=configured??(snapshot.setting?(JSON.parse(snapshot.setting) as Auth).excludedSourceIds:undefined)??[];
+    return new Set([...ids,...extra,...snapshot.disabled]);
   }
   isExcluded(sourceId:string,deviceId:string|null,excluded:ReadonlySet<string>){
     return excluded.has(sourceId)||Boolean(deviceId&&excluded.has('device:'+deviceId));
