@@ -39,8 +39,13 @@ function ContextContents({context,preview=false}:{context:InitialContext;preview
  </div>;
 }
 export function StartupPreview({api,scope}:{api:Api;scope:Scope}){
- const [question,setQuestion]=useState(''),[submitted,setSubmitted]=useState<string>(),[refresh,setRefresh]=useState(0),[state,setState]=useState<{data?:Preview;error?:unknown;loading:boolean}>({loading:false});
+ const [question,setQuestion]=useState('');
  const scopeKey=JSON.stringify(scope);
+ return <ScopedPreview key={scopeKey} api={api} scopeKey={scopeKey} question={question} setQuestion={setQuestion}/>;
+}
+
+function ScopedPreview({api,scopeKey,question,setQuestion}:{api:Api;scopeKey:string;question:string;setQuestion:(value:string)=>void}){
+ const [submitted,setSubmitted]=useState<string>(),[refresh,setRefresh]=useState(0),[state,setState]=useState<{data?:Preview;error?:unknown;loading:boolean}>({loading:false});
  useEffect(()=>{
   if(submitted===undefined)return;
   const controller=new AbortController();setState({loading:true});

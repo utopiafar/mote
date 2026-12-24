@@ -114,6 +114,6 @@ export function AgentInspector({api,onOpen,devices=[]}:{api:Api;onOpen:(ref:stri
   {tab==='input'&&<RecordedInput api={api} runId={runId} setRunId={id=>update({runId:id})} onOpen={onOpen}/>}
   {tab!=='input'&&<div className="agent-scope"><label>{moteText('设备范围')}<select value={deviceId} onChange={e=>update({deviceId:e.target.value})}><option value="">{moteText('全部设备')}</option>{devices.map(device=><option value={device.deviceId} key={device.deviceId}>{device.deviceName||device.deviceId}</option>)}{deviceId&&!devices.some(device=>device.deviceId===deviceId)&&<option value={deviceId}>{deviceId}</option>}</select></label><label>{moteText('开始时间')}<input type="datetime-local" value={after} onChange={e=>update({after:e.target.value})}/></label><label>{moteText('结束时间')}<input type="datetime-local" value={before} onChange={e=>update({before:e.target.value})}/></label></div>}
   {tab==='catalog'&&<Catalog key={scopeKey} api={api} scope={scope} onOpen={onOpen}/>}
-  {tab==='startup'&&<StartupPreview key={scopeKey} api={api} scope={scope}/>}
+  {tab==='startup'&&<StartupPreview api={api} scope={scope}/>}
  </div>;
 }

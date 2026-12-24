@@ -84,6 +84,45 @@ test('the default tab reports tracing without reading a run and startup waits fo
  assert.deepEqual(seen,['/api/agent-view/runs','/api/agent-view/startup']);
  assert.match(d.body.textContent!,/Generated preview/);
 });
+test('startup keeps the unsent draft but discards previews and pending requests across scope changes',async t=>{
+ const {root,d}=await fixture(t,'#/agent?tab=startup'),requests:RequestInit[]=[];
+ let finish!:()=>void;
+ const owner={request:async(path:string,init:RequestInit)=>{
+  assert.equal(path,'/api/agent-view/startup');requests.push(init);
+  if(requests.length===2)await new Promise<void>(resolve=>{finish=resolve;});
+  return {context:{request:'Old preview'},tools:[],modelCalls:0};
+ }} as Api;
+ const devices=[{deviceId:'phone',deviceName:'Phone',platform:'android',status:'online',queueDepth:0,lastSeenAt:'2026-10-01T00:00:00Z'}];
+ await act(async()=>root.render(React.createElement(AgentInspector,{api:owner,devices,onOpen:()=>{}})));
+ const draft=()=>d.querySelector<HTMLInputElement>('.agent-preview-form input')!;
+ async function type(input:HTMLInputElement,value:string){
+  await act(async()=>{
+   input.focus();
+   Object.getOwnPropertyDescriptor(d.defaultView!.HTMLInputElement.prototype,'value')!.set!.call(input,value);
+   input.dispatchEvent(new d.defaultView!.Event('input',{bubbles:true}));
+   input.dispatchEvent(new d.defaultView!.KeyboardEvent('keyup',{bubbles:true}));
+   input.blur();
+  });
+ }
+ await click(d,'预览首次上下文');
+ assert.match(d.body.textContent!,/Old preview/);
+ await type(draft(),'Unsent edit');
+ await act(async()=>{
+  const device=d.querySelector<HTMLSelectElement>('.agent-scope select')!;
+  device.value='phone';device.dispatchEvent(new d.defaultView!.Event('change',{bubbles:true}));
+ });
+ assert.equal(draft().value,'Unsent edit');
+ assert.doesNotMatch(d.body.textContent!,/Old preview/);
+ assert.equal(requests.length,1);
+ await click(d,'预览首次上下文');
+ assert.equal(JSON.parse(String(requests[1].body)).question,'Unsent edit');
+ await type(d.querySelector<HTMLInputElement>('.agent-scope input')!,'2026-10-01T10:00');
+ assert.equal(requests[1].signal?.aborted,true);
+ await act(async()=>finish());
+ assert.equal(draft().value,'Unsent edit');
+ assert.doesNotMatch(d.body.textContent!,/Old preview/);
+ assert.equal(requests.length,2);
+});
 test('catalog groups expand to memory UUIDs and capture members without expanding synthetic IDs',async t=>{
  const {root,d}=await fixture(t,'#/agent?tab=catalog'),reads:string[]=[];
  const owner={request:async(path:string)=>{
