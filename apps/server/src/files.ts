@@ -245,7 +245,7 @@ export class FileStore {
     return ack;
   }
   async commit(id:string,authorize:Authorize,signal?:AbortSignal){
-    this.assertOpen();
+    this.assertAdmitting();
     return this.serialize('upload:'+id,async()=>{
       const abort=AbortSignal.any([this.closing.signal,...(signal?[signal]:[])]);
       abort.throwIfAborted();
