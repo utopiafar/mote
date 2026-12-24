@@ -109,7 +109,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
       const {ownerAccount:_account,itemAnnotations:_items,sourceContexts:_sources,...context}=detailed.attributionContext;
       detailed.attributionContext=context;
     }
-    return {...detailed,deletion:credential(req)?{available:false,kind:null}:deletion.capability(record.id),libraryVersion:storedCaptureLibraryVersion(store,record.id)??materialEvidenceLibraryVersion(store,detailed),fileArchive:file?{captureId:record.id}:undefined,
+    return {...detailed,deletion:credential(req)?{available:false,kind:null}:await deletion.capability(record.id),libraryVersion:storedCaptureLibraryVersion(store,record.id)??materialEvidenceLibraryVersion(store,detailed),fileArchive:file?{captureId:record.id}:undefined,
       requiresMaterialForMemory,...(memoryMaterialRef?{memoryMaterialRef}:{})};
   });
   app.get('/api/capture-browser/:id/image',async(req,reply)=>{

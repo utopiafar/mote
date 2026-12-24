@@ -167,3 +167,29 @@ test('two planners share a single claimed material package and a withdrawn grant
   await work.observe(material.id,['source-body'],{inputKey:input.inputKey,change:'rebuild'});
   assert.deepEqual(await work.catalog(),[]);
 });
+
+import {createEvidenceDeletion} from '../src/plugins/evidence-deletion.js';
+import {MaterialNoteDeletion} from '../src/material-note-deletion.js';
+import {SourceStore} from '../src/sources.js';
+import {FileStore} from '../src/files.js';
+
+test('publication deletion denies a virtual excerpt and revalidates alias identity before a destructive write',async t=>{
+  const {store,materials}=await setup(t),files=new FileStore(store,new SourceStore(store));
+  const id=randomUUID();
+  await store.ingest(captureSchema.parse({id,capturedAt:'2026-09-24T01:03:00Z',platform:'import',source:'note',deviceId:'generated',
+    deviceName:'Generated',durationMs:0,ocrText:'Generated complete original'}));
+  const partial=draft('Generated');
+  partial.members=[{id:'member',kind:'capture',ref:'capture:'+id}];
+  const published=await materials.publish(partial);
+  const [anchor]=await materials.evidenceIds(published.ref);
+  assert.ok(anchor);
+  const owner=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteDeletion(store,materials)});
+  assert.deepEqual(await owner.capability(anchor),{available:false,kind:null});
+  await assert.rejects(owner.delete(anchor),/cannot directly delete/);
+  assert.deepEqual(await owner.capability(id),{available:true,kind:'capture'});
+  const stale=createEvidenceDeletion({captures:store,files,aliases:{resolve:async()=>({virtual:true,captureId:store.db.inTransaction?undefined:id})}});
+  await assert.rejects(stale.delete(anchor),/changed/);
+  assert.equal((await store.evidence([id])).length,1);
+  assert.equal((await owner.delete(id)).deleted,1);
+  assert.equal((await store.evidence([id])).length,0);
+});
