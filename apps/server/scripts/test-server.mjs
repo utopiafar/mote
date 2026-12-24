@@ -4,7 +4,7 @@ import { readdirSync } from 'node:fs';
 // Keep the long PostgreSQL workloads and cold latency probes off competing
 // test processes. Retain each journey's own parallel clients and deadlines.
 const serial = new Set([
-  'batch-processing', 'image-processing', 'import-media', 'memory-pipeline',
+  'assistant-task-journey', 'batch-processing', 'image-processing', 'import-media', 'memory-pipeline',
   'memory-processing-health', 'memory-prompt-slimming', 'persona-memory',
   'perf-p2-materialized-daily-journey', 'sync-ingress',
 ].map(name => name + '.test.ts'));
