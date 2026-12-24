@@ -80,8 +80,8 @@ export async function prepareWorkDomains(dependencies:WorkDomainDependencies){
   const insights=createInsightServices(insightServiceInputs(inputs));
   resources.beforeClose(()=>insights.quiesce('shutdown'));
   resources.defer(()=>insights.close());
-  insights.prepare();
-  insights.start();
+  await insights.prepare();
+  await insights.start();
   routes.add('mote.insights',insightFeature(insights));
 
   const actionsInput=createActionsServiceInputs({
