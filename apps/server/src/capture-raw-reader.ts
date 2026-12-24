@@ -1,3 +1,4 @@
+import {sourceRevisionHash} from './sources.js';
 import {parseRawPageCursor,encodeRawPageCursor} from './raw-page-cursor.js';
 import {createHash} from 'node:crypto';
 import {sourceItemSchema,type CaptureRecord,type SourceItem,type SourceItemRecord} from '@mote/shared';
@@ -77,8 +78,7 @@ export class CaptureRawReader implements RawReader {
       modifiedAt:p.modifiedAt,title:capture.windowTitle,text:p.layer==='reference'?'':capture.ocrText,uri:p.uri,kind:capture.source,
       layer:p.layer,calendar:p.calendar,mimeType:p.mimeType,deleted:p.deleted,metadata:p.metadata,document:p.document});
     if(!parsed.success)return;
-    const {observedAt:_,...semantic}=parsed.data;
-    if(createHash('sha256').update(JSON.stringify(semantic)).digest('hex')!==row.hash)return;
+    if(sourceRevisionHash(parsed.data)!==row.hash)return;
     return {...parsed.data,sourceId:row.source_id,captureId:row.capture_id,receivedAt:row.received_at.toISOString(),current:true};
   }
   /** One authorized typed snapshot for an organizer build; no paging/serialization round trip. */
