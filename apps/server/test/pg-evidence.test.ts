@@ -477,3 +477,30 @@ test('a single index tick waits for durable admission, generated embeddings and 
     await indexer.close();
   }
 });
+
+test('literal search and CJK fallback keep required terms, escaping and the authorized result count',async t=>{
+  const {store}=await fixture(t);
+  const wanted=note('Qwen3 退票规则，价格有变。');
+  const other=note('退票规则说明，办理日期有变。');
+  const explicit=note('QWEN3 价格，处理订单。');
+  const pattern=note('报价 50%_off\\literal 的订单。');
+  const decoy=note('报价 500xoffliteral 的订单。');
+  for(const item of [wanted,other,explicit,pattern,decoy])await store.ingest(item);
+  const ids=async(query:string)=>{
+    const page=await store.searchPage({query,limit:10});
+    assert.equal(page.totalCount,page.items.length);
+    return page.items.map(item=>item.id);
+  };
+  assert.deepEqual(await ids('退票规则 不存在词'),[]);
+  assert.deepEqual(await ids('QWEN3 价格 昨天看过的退票规则帖子'),[wanted.id]);
+  assert.deepEqual(await ids('50%_off\\literal'),[pattern.id]);
+  assert.deepEqual(await ids('不存在词 '+ '退票规则'.repeat(30)),[]);
+  assert.deepEqual(await ids('退票规则开车前均可办理退票手续费按票价计算 不存在词'),[]);
+  const exact=note('Qwen3 价格 昨天看过的退票规则帖子');
+  await store.ingest(exact);
+  assert.deepEqual(await ids('qwen3 价格 昨天看过的退票规则帖子'),[exact.id]);
+  await store.forget(exact.id);
+  assert.deepEqual(await ids('qwen3 价格 昨天看过的退票规则帖子'),[wanted.id]);
+  await store.forget(wanted.id);
+  assert.deepEqual(await ids('qwen3 价格 昨天看过的退票规则帖子'),[]);
+});

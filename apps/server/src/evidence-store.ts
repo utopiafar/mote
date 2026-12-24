@@ -23,13 +23,14 @@ import {invalidateEvidenceHistory,insightRecord,readInsights} from './evidence-h
 import {captureRangeSql,historicalCaptureSql,visibleCaptureSql} from './file-access.js';
 import {moteText} from './i18n.js';
 import {InvalidationCoordinator} from './invalidation-coordinator.js';
-import {LEXICAL_SCORE_TEXT_LIMIT,literalTerms,broadenedTerms,rankDocuments} from './lexical-bm25.js';
+import {LEXICAL_SCORE_TEXT_LIMIT,rankDocuments} from './lexical-bm25.js';
 import {mediaActivity,type MediaActivityRange} from './media-activity.js';
 import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope,type ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {MobileLayoutQueue} from './mobile-layout-parsers/queue.js';
 import {PgDatabase,type PgTransaction} from './pg-database.js';
-import {dirtyObservationGroups,lockEvidence,PgParams,removeArtifacts,substringPattern,writeChanges} from './pg-evidence.js';
+import {broadenedTextSearch,textSearch} from './text-search.js';
+import {dirtyObservationGroups,lockEvidence,PgParams,removeArtifacts,writeChanges} from './pg-evidence.js';
 import {openManagedPostgres,type ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.js';
 import {installPgEpoch8Schema} from './pg-schema.js';
 import {centralOcrState} from './plugins/central-ocr-state.js';
@@ -519,12 +520,11 @@ export class EvidenceStore {
     const query=range.query,cursor=this.cursor(range.cursor),limit=Math.max(1,Math.min(200,range.limit??50));
     const recall=async(broaden:boolean)=>{
       const p=new PgParams(),{where}=this.captureScope(range,p);
-      const terms=broaden?broadenedTerms(query):literalTerms(query);
       const corpus=(await this.db.get<{n:number}>(`SELECT count(*) n FROM items i WHERE ${where}`,p.values))!.n;
-      const predicate=terms.map(t=>'i.search_text ILIKE '+p.bind(substringPattern(t.text))).join(broaden?' OR ':' AND ');
+      const {terms,sql:predicate}=(broaden?broadenedTextSearch:textSearch)(query,{text:'i.search_text'},p);
       const rows=await this.db.all<{id:string;at:Date;body:string;appId:string;appName:string;total:number}>(`
         SELECT i.id,i.context_at at,left(i.search_text,${LEXICAL_SCORE_TEXT_LIMIT}) body,i.app_id AS "appId",
-          i.payload_json->>'appName' AS "appName",count(*) OVER() total FROM items i WHERE ${where} AND (${predicate||'false'})
+          i.payload_json->>'appName' AS "appName",count(*) OVER() total FROM items i WHERE ${where} AND (${predicate})
         ORDER BY i.context_at DESC,i.id DESC LIMIT 4096`,p.values);
       const documents=rows.map(r=>{
         const meta=searchMetaText(r);
