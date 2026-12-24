@@ -295,41 +295,41 @@ test('first-class notifications, durations, media, and device events aggregate i
   const bucket = activityWindowBucket('2026-11-02T10:05:00Z');
   const windowSourceId = activityWindowCaptureSource(deviceId);
   const windowMaterialId = materialId(windowSourceId, bucket.key);
-  const windowMat = f.node.materials.get(windowMaterialId);
+  const windowMat = await f.node.materials.get(windowMaterialId);
   assert.ok(windowMat, 'mote.activity-window Material must be published for the 15-minute bucket');
   assert.equal(windowMat.kind, 'mote.activity-window');
   assert.equal(windowMat.artifacts?.find(a => a.key === 'daily-events')?.state, 'ready');
 
-  const memberIds = f.node.materials.members(windowMat.ref, { limit: 100 }).items.map(m => m.id);
+  const memberIds = (await f.node.materials.members(windowMat.ref, { limit: 100 })).items.map(m => m.id);
   for (const id of [uiPageId, actTaobaoId, actXhsId, notifId, mediaId, devEvtId]) {
     assert.ok(memberIds.includes(id), `window Material must correlate member ${id}`);
   }
 
-  const matText = f.node.materials.read(windowMat.ref).text;
+  const matText = (await f.node.materials.read(windowMat.ref)).text;
   assert.ok(matText.includes('Sony WH-1000XM5'));
   assert.ok(matText.includes('1899.00'));
   assert.ok(matText.includes('Acquired Episode 142'));
   assert.ok(matText.includes('180000'));
 
   // Verify ONLY ONE material_memory_requests entry for the 15-minute window, pointing at the latest eligible capture!
-  const workRows = f.node.store.db.prepare('SELECT material_id, input_key, auto_authorized FROM material_memory_requests WHERE material_id=?').all(windowMaterialId);
+  const workRows = await f.node.store.db.all("SELECT item_id AS material_id,content_text AS input_key,(metadata_json->>'auto_authorized')::int AS auto_authorized FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id=$1", [windowMaterialId]);
   assert.equal(workRows.length, 1);
   assert.equal(workRows[0].input_key, actXhsId);
   assert.equal(workRows[0].auto_authorized, 1);
 
   // Drain Memory queue for the activity-window Material and run the job through the shared Memory pipeline!
-  f.node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0 WHERE material_id=?').run(windowMaterialId);
+  await f.node.store.db.run(`UPDATE pipeline_work_queue SET metadata_json=metadata_json||'{"ready_at":0}'::jsonb WHERE kind='material_memory_request' AND item_id=$1`, [windowMaterialId]);
   // Park unrelated per-capture requests so this test isolates the activity-window Memory job cleanly
-  f.node.store.db.prepare('UPDATE material_memory_requests SET ready_at=? WHERE material_id!=?').run(Date.now() + 86_400_000, windowMaterialId);
+  await f.node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb($1::bigint)) WHERE kind='material_memory_request' AND item_id!=$2", [Date.now() + 86_400_000, windowMaterialId]);
   await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline, true, 10);
 
-  const jobs = f.node.memoryPipeline.list();
+  const jobs = await f.node.memoryPipeline.list();
   assert.equal(jobs.length, 1, 'activity-window Material should enqueue exactly one Memory job');
   const runResult = await f.node.memoryPipeline.run(jobs[0].id);
   assert.equal(runResult.status, 'completed', JSON.stringify(runResult));
   assert.equal(f.stats().memoryExtractions, 1);
   assert.ok(f.stats().seenWindowTexts[0].includes('1899.00'));
-  const memories = f.node.memories.list({ layer: 'observation', level: 'detail' });
+  const memories = await f.node.memories.list({ layer: 'observation', level: 'detail' });
   assert.equal(memories.length, 1);
   assert.equal(memories[0].title, 'Purchased Sony WH-1000XM5 on Taobao');
 });
@@ -438,9 +438,9 @@ test('FactStreamReader and /api/facts HTTP API expose normalized cross-source fa
   assert.equal(windows[0].appDurations[0].durationMs, 240_000);
 
   // Deleting a capture immediately removes it from FactStreamReader
-  f.node.store.delete(chromeId);
+  await f.node.store.delete(chromeId);
   const reader = new FactStreamReader(f.node.store);
-  const summary = reader.summarizeRange({ after: '2026-11-02T14:00:00Z', before: '2026-11-02T15:00:00Z' });
+  const summary = await reader.summarizeRange({ after: '2026-11-02T14:00:00Z', before: '2026-11-02T15:00:00Z' });
   assert.equal(summary.totalFacts, 1);
   assert.equal(summary.totalActiveDurationMs, 240_000);
 });
