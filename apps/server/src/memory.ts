@@ -1,10 +1,11 @@
+import {asyncFilter,asyncEvery,asyncMap,asyncSome,asyncFlatMap} from './async-collections.js';
 import {memoryRangeEvaluationCoverageSchema,assertMemoryWorkAnswerSize} from './memory-work-contract.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
 import {openMemoryDeletions,type MemoryDeletions} from './plugins/memory-deletions.js';
 import {PERSONAL_CONTEXT_POLICY} from './memory-policy.js';
 import {codingProjectIdentity} from './coding-project.js';
 import {randomUUID} from 'node:crypto';
-import type {StatementSync} from 'node:sqlite';
+import {PgParams,lockEvidence,substringPattern} from './pg-evidence.js';
 import {z} from 'zod';
 import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {validateInlineCitations,SOURCE_TIME_INSTRUCTIONS,skillCatalog,type QueryInput} from '@mote/agent';
@@ -15,7 +16,7 @@ import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.j
 import type {FileStore} from './files.js';
 import {insertMemoryRow,updateMemoryRowJson} from './memory-storage-schema.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,insertEvidenceLink} from './evidence-links.js';
-import {onMemoriesUpdated} from './retirement-hooks.js';
+import {invalidateMemoryDescendants,retireMemoryProducts} from './memory-evidence-revocation.js';
 import {CODING_MEMORY_CONTRACT,codingMemorySchema,memorySchema,memoryAdmissionSchema,memoryRelationSchema,memoryReviewReceiptSchema,type Memory,type MemoryEvidence,type EvidenceRange,type MemoryReviewReceipt} from './memory-schema.js';
 import {memoryImageReadReceipts,memoryImageSelectorSchema} from './memory-image-proof.js';
 import {memoryImageInterpretation,memoryImageLocator} from './memory-image-grants.js';
@@ -43,7 +44,7 @@ export class MemoryOutputValidationError extends StoreError {
  * feedback for Memory's existing fresh attempt and retain the capacity cause. */
 export async function queryWithMemoryValidationFeedback<T extends QueryInput>(input:T,query:(input:T)=>Promise<QueryResult>):Promise<QueryResult> {
   const validate=input.validateOutput;
-  if(!validate)return query(input);
+  if(!validate)return await query(input);
   let rejected:MemoryOutputValidationError|undefined;
   try{
     return await query({...input,validateOutput:async result=>{
@@ -85,14 +86,35 @@ function formalMaterialUri(record:MemoryRecord):string|undefined {
   const uri=record.provenance?.uri;
   return record.appId==='mote.material'&&uri?.startsWith('material:')?uri:undefined;
 }
-const memoryScopeAtSql=`CASE json_extract(e.value,'$.timeBasis') WHEN 'occurred' THEN coalesce(json_extract(e.value,'$.occurredAt'),json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.inferredAt'),json_extract(e.value,'$.capturedAt')) ELSE coalesce(json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.inferredAt'),json_extract(e.value,'$.capturedAt')) END`;
-const memoryOverviewProjectionSql=`json_object('id',memories.id,'title',json_extract(memories.json,'$.title'),'admission',json_extract(memories.json,'$.admission'),'reviewRunId',json_extract(memories.json,'$.reviewRunId'),'domain',json_extract(memories.json,'$.domain'),'coding',json_extract(memories.json,'$.coding'),'scopeRefs',json_extract(memories.json,'$.scopeRefs'),'tier',json_extract(memories.json,'$.tier'),'kind',json_extract(memories.json,'$.kind'),'status',json_extract(memories.json,'$.status'),'createdAt',memories.created_at,'revision',json_extract(memories.json,'$.fingerprint'),'version',json_extract(memories.json,'$.version'),'relations',json_extract(memories.json,'$.relations'),'supersededBy',json_extract(memories.json,'$.supersededBy'),'supersededAt',json_extract(memories.json,'$.supersededAt'),'eventTime',json_extract(memories.json,'$.eventTime'),'eventTimeBasis',memories.event_time_basis,'validFrom',json_extract(memories.json,'$.validFrom'),'validUntil',json_extract(memories.json,'$.validUntil'),'correction',json_extract(memories.json,'$.correction'),'evidenceCount',json_array_length(memories.json,'$.evidenceIds'))`;
+const memoryScopeAtSql=`(CASE e.value->>'timeBasis' WHEN 'occurred'
+  THEN coalesce(e.value->>'occurredAt',e.value->>'recordedAt',e.value->>'inferredAt',e.value->>'capturedAt')
+  ELSE coalesce(e.value->>'recordedAt',e.value->>'inferredAt',e.value->>'capturedAt') END)::timestamptz`;
+const memoryOverviewProjectionSql=`jsonb_build_object('id',id,'revision',fingerprint,'eventTimeBasis',event_time_basis,
+  'evidenceCount',jsonb_array_length(json->'evidenceIds'),
+  'title',json->'title',
+  'admission',json->'admission',
+  'reviewRunId',json->'reviewRunId',
+  'domain',json->'domain',
+  'coding',json->'coding',
+  'scopeRefs',json->'scopeRefs',
+  'tier',json->'tier',
+  'kind',json->'kind',
+  'status',json->'status',
+  'version',json->'version',
+  'relations',json->'relations',
+  'supersededBy',json->'supersededBy',
+  'supersededAt',json->'supersededAt',
+  'eventTime',json->'eventTime',
+  'validFrom',json->'validFrom',
+  'validUntil',json->'validUntil',
+  'correction',json->'correction')`;
+type OverviewRow={id:string;created_at:Date;sort_at:number;json:Pick<Memory,'id'|'title'|'admission'|'domain'|'status'|'version'|'tier'|'kind'|'coding'|'scopeRefs'|'supersededBy'>;context_priority:Memory['contextPriority']};
 const memoryCursorSchema=z.object({sortAt:z.number().int(),at:z.string().datetime({offset:true}),id:z.string().uuid()}).strict();
-function encodeMemoryCursor(row:{sort_at?:unknown;created_at?:unknown;id?:unknown}):string{
-  return Buffer.from(JSON.stringify({sortAt:Number(row.sort_at),at:String(row.created_at),id:String(row.id)})).toString('base64url');
+function encodeMemoryCursor(row:Pick<OverviewRow,'id'|'created_at'|'sort_at'>,order:'created'|'event'='event'){
+  return Buffer.from(JSON.stringify({...(order==='created'?{}:{sortAt:row.sort_at}),at:row.created_at.toISOString(),id:row.id})).toString('base64url');
 }
 
-export type MemoryExtractOptions={workContract?:MemoryWorkContract;timeZone?:string;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void};
+export type MemoryExtractOptions={workContract?:MemoryWorkContract;timeZone?:string;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void|Promise<void>};
 export interface MemoryPageOptions {
   includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];
   projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;
@@ -103,72 +125,70 @@ export interface MemoryPageOptions {
 }
 export class MemoryStore {
   readonly deletions:MemoryDeletions;
-  // Retain compiled handles only. Each guard still reads the current transaction.
-  private materialEvidenceTableStatement?:StatementSync;
   private findMaterialEvidenceUris?:ReturnType<typeof prepareMaterialEvidenceUriLookup>;
-  constructor(public store:Store,public readEvidence:(ids:string[],options?:EvidenceReadOptions)=>MemoryRecord[]=ids=>store.evidence(ids),
-    private currentEvidence:(id:string)=>boolean=id=>store.isCurrentEvidence(id),
-    private currentEvidenceBatch?:(ids:readonly string[])=>ReadonlySet<string>){
-    this.deletions=openMemoryDeletions(store,{records:{read:ids=>this.readEvidence([...ids])}});
+  constructor(public store:Store,public readEvidence:(ids:string[],options?:EvidenceReadOptions)=>Promise<MemoryRecord[]>=async ids=>await store.evidence(ids),
+    private currentEvidence:(id:string)=>Promise<boolean>=async id=>await store.isCurrentEvidence(id),
+    private currentEvidenceBatch?:(ids:readonly string[])=>Promise<ReadonlySet<string>>){
+    this.deletions=openMemoryDeletions(store,{records:{read:async ids=>await this.readEvidence([...ids])}});
   }
   /** Native card inventory, including stale cards retained in the owner archive. */
-  count(){return Number(this.store.db.prepare('SELECT COUNT(*) AS n FROM memories').get()!.n);}
-  isCurrentEvidence(id:string):boolean {
-    const record=this.readEvidence([id])[0];
-    return Boolean(record&&this.recordIsCurrent(record,undefined,this.materialEvidenceUris([record])));
+  async count(){return Number((await this.store.db.get('SELECT COUNT(*) AS n FROM memories'))!.n);}
+  async isCurrentEvidence(id:string):Promise<boolean> {
+    const record=(await this.readEvidence([id]))[0];
+    return Boolean(record&&await this.recordIsCurrent(record,undefined,await this.materialEvidenceUris([record])));
   }
   /** Read canonical originals once for this synchronous guard. Callers provide
    * only IDs; they cannot substitute their own records for current authority. */
-  readCurrentEvidence(ids:readonly string[]):MemoryRecord[] {
-    const seen=new Set<string>(),records=this.readEvidence([...new Set(ids)]);
-    const current=this.currentEvidenceBatch?.(records.map(record=>record.id)),materialUris=this.materialEvidenceUris(records);
-    return records.filter(record=>{
+  async readCurrentEvidence(ids:readonly string[]):Promise<MemoryRecord[]> {
+    const seen=new Set<string>(),records=await this.readEvidence([...new Set(ids)]);
+    const current=await this.currentEvidenceBatch?.(records.map(record=>record.id)),materialUris=await this.materialEvidenceUris(records);
+    return await asyncFilter(records,async record=>{
       if(seen.has(record.id))return false;seen.add(record.id);
-      return this.recordIsCurrent(record,current,materialUris);
+      return await this.recordIsCurrent(record,current,materialUris);
     });
   }
   /** Preserve the resolver's missing-ID behavior, but reject any returned
    * original that is no longer current. Validate the same canonical read. */
-  readEvidenceIfCurrent(ids:readonly string[]):MemoryRecord[]|undefined {
-    const records=this.readEvidence([...ids]);
-    const current=this.currentEvidenceBatch?.(records.map(record=>record.id)),materialUris=this.materialEvidenceUris(records);
-    return records.every(record=>this.recordIsCurrent(record,current,materialUris))?records:undefined;
+  async readEvidenceIfCurrent(ids:readonly string[]):Promise<MemoryRecord[]|undefined> {
+    const records=await this.readEvidence([...ids]);
+    const current=await this.currentEvidenceBatch?.(records.map(record=>record.id)),materialUris=await this.materialEvidenceUris(records);
+    return await asyncEvery(records,async record=>await this.recordIsCurrent(record,current,materialUris))?records:undefined;
   }
   /** Resolve independent proofs in one synchronous read. Only the cited anchors
    * need bodies and attribution. Ancestors carry revocation, never a body grant. */
-  lineageEvidence(anchorIds:readonly string[],dependencyIds:readonly string[]){
+  async lineageEvidence(anchorIds:readonly string[],dependencyIds:readonly string[]){
     const wanted=new Set(anchorIds);
     const parts:EvidenceParts={materials:[],files:[]};
     const collect=(rows:EvidenceParts)=>{
       for(const record of rows.materials)parts.materials.push(record);
       for(const record of rows.files)parts.files.push(record);
     };
-    const anchors=this.readEvidence([...wanted],{collect});
+    const anchors=await this.readEvidence([...wanted],{collect});
     const others=[...new Set(dependencyIds)].filter(id=>!wanted.has(id));
-    const records=others.length?[...anchors,...this.readEvidence(others,{metadataOnly:true,collect})]:anchors;
-    const live=this.currentEvidenceBatch?.(records.map(record=>record.id)),uris=this.materialEvidenceUris(records);
+    const records=others.length?[...anchors,...await this.readEvidence(others,{metadataOnly:true,collect})]:anchors;
+    const live=await this.currentEvidenceBatch?.(records.map(record=>record.id)),uris=await this.materialEvidenceUris(records);
     const current=new Map<string,boolean>(),byId=new Map<string,MemoryRecord>(),ambiguous=new Set<string>();
     for(const record of records){
       // isCurrentEvidence uses the first record. On overlapping identities
       // keep readEvidenceIfCurrent's stricter all-representations check.
       if(current.has(record.id)){ambiguous.add(record.id);continue;}
-      const ok=this.recordIsCurrent(record,live,uris);
+      const ok=await this.recordIsCurrent(record,live,uris);
       current.set(record.id,ok);
       if(ok&&wanted.has(record.id))byId.set(record.id,record);
     }
     for(const id of others)if(!current.has(id))current.set(id,false);
     const formal=anchors.filter(record=>formalMaterialUri(record)!==undefined);
-    const ancestors=this.evidenceParents(formal.map(record=>record.id),anchors);
+    const ancestors=await this.evidenceParents(formal.map(record=>record.id),anchors);
     return {byId,ambiguous,current,ancestors,parts};
   }
-  private materialEvidenceUris(records:readonly MemoryRecord[]):ReadonlyMap<string,string> {
+  private async materialEvidenceUris(records:readonly MemoryRecord[]):Promise<ReadonlyMap<string,string>> {
     const ids=records.filter(record=>formalMaterialUri(record)!==undefined).map(record=>record.id);
-    if(!ids.length||!(this.materialEvidenceTableStatement??=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'")).get())return new Map();
-    return (this.findMaterialEvidenceUris??=prepareMaterialEvidenceUriLookup(this.store.db))(ids);
+    if(!ids.length)return new Map();
+    return await (this.findMaterialEvidenceUris??=prepareMaterialEvidenceUriLookup(this.store.db))(ids);
   }
-  private recordIsCurrent(record:MemoryRecord,current:ReadonlySet<string>|undefined,materialUris:ReadonlyMap<string,string>):boolean {
+  private async recordIsCurrent(record:MemoryRecord,current:ReadonlySet<string>|undefined,materialUris:ReadonlyMap<string,string>):Promise<boolean> {
     const id=record.id;
-    if(!(current?current.has(id):this.currentEvidence(id)))return false;
+    if(!(current?current.has(id):await this.currentEvidence(id)))return false;
     // Formal Material anchors keep their immutable origin revision even when
     // Coding append reuses an unchanged prefix. The injected currentEvidence
     // resolver checks that the block is still active in the current head.
@@ -180,12 +200,12 @@ export class MemoryStore {
     // derived records (including model summaries and memories) are not evidence.
     return file.success&&file.data.chunkId===id&&file.data.captureId!==id;
   }
-  dependencyIds(id:string):string[]{return this.dependenciesByEvidence([id]).get(id)!;}
-  dependenciesByEvidence(ids:readonly string[]):Map<string,string[]> {
+  async dependencyIds(id:string):Promise<string[]>{return (await this.dependenciesByEvidence([id])).get(id)!;}
+  async dependenciesByEvidence(ids:readonly string[]):Promise<Map<string,string[]>> {
     const selected=[...new Set(ids)];
-    return selected.length?this.evidenceParents(selected,this.readEvidence(selected)):new Map();
+    return selected.length?await this.evidenceParents(selected,await this.readEvidence(selected)):new Map();
   }
-  private evidenceParents(selected:string[],records:MemoryRecord[]):Map<string,string[]> {
+  private async evidenceParents(selected:string[],records:MemoryRecord[]){
     const parents=new Map(selected.map(id=>[id,new Set([id])]));
     if(!selected.length)return new Map();
     // The canonical reader batches Material metadata within one read. Use the
@@ -198,195 +218,154 @@ export class MemoryStore {
       const file=fileEvidenceSchema.safeParse(record.fileEvidence);
       if(file.success)values.add(file.data.captureId);
     }
-    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='evidence_links'").get()){
-      const rows=this.store.db.prepare(`SELECT owner_id AS anchor_id,target_id AS evidence_id FROM evidence_links
-        WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?)) ORDER BY owner_id,target_id`).all(JSON.stringify(selected));
-      for(const row of rows)parents.get(String(row.anchor_id))?.add(String(row.evidence_id));
-    }
+    const rows=await this.store.db.all<{anchor_id:string;evidence_id:string}>(`SELECT owner_id AS anchor_id,target_id AS evidence_id FROM evidence_links
+      WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND owner_id=ANY($1) ORDER BY owner_id,target_id`,[selected]);
+    for(const row of rows)parents.get(row.anchor_id)?.add(row.evidence_id);
     return new Map([...parents].map(([id,values])=>[id,[...values]]));
   }
-  cursorFor(id:string,order:'created'|'event'='event'):string|null {
-    const row=this.store.db.prepare('SELECT id,created_at,sort_at FROM memories WHERE id=?').get(id) as {id:string;created_at:string;sort_at:number}|undefined;
-    if(!row)return null;
-    return order==='created'?Buffer.from(JSON.stringify({at:row.created_at,id:row.id})).toString('base64url'):encodeMemoryCursor(row);
+  async cursorFor(id:string,order:'created'|'event'='event'){
+    const row=await this.store.db.get<Pick<OverviewRow,'id'|'created_at'|'sort_at'>>('SELECT id,created_at,sort_at FROM memories WHERE id=$1',[id]);
+    return row?encodeMemoryCursor(row,order):null;
   }
   private buildPageQuery(args:MemoryPageOptions){
-    const column=(name:string,_path:string)=>`memories.${name}`;
-    const conditions:string[]=[],values:(string|number)[]=[];
-    if(!args.includeStale)conditions.push(`${column('status','status')}!='stale'`);
-    if(args.excludeWithdrawn){
-      conditions.push(`NOT EXISTS(SELECT 1 FROM evidence_links d JOIN memory_provider_evidence_revocations r ON r.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND json_extract(r.json,'$.releasedOriginal.memoryFingerprints.'||memories.id)=json_extract(memories.json,'$.fingerprint'))`);
+    const p=new PgParams(),conditions:string[]=[];
+    if(!args.includeStale)conditions.push("status<>'stale'");
+    const links="d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id";
+    if(args.excludeWithdrawn)conditions.push(`NOT EXISTS(SELECT 1 FROM evidence_links d JOIN memory_provider_evidence_revocations r ON r.id=d.target_id
+      WHERE ${links} AND r.json#>>ARRAY['releasedOriginal','memoryFingerprints',memories.id]=memories.fingerprint)`);
+    if(!args.includeHistory){
+      const at=p.bind(args.asOf??new Date().toISOString());
+      conditions.push(`(superseded_by IS NULL OR superseded_at>${at}) AND (valid_from IS NULL OR valid_from<=${at}) AND (valid_until IS NULL OR valid_until>${at})`);
     }
-    if(!args.includeHistory){const at=args.asOf??new Date().toISOString();conditions.push(`(${column('superseded_by','supersededBy')} IS NULL OR julianday(${column('superseded_at','supersededAt')})>julianday(?))`);values.push(at);conditions.push(`(${column('valid_from','validFrom')} IS NULL OR julianday(${column('valid_from','validFrom')})<=julianday(?)) AND (${column('valid_until','validUntil')} IS NULL OR julianday(${column('valid_until','validUntil')})>julianday(?))`);values.push(at,at);}
-    for(const key of ['tier','kind','status'] as const)if(args[key]){conditions.push(`${column(key,key)}=?`);values.push(args[key]!);}
-    if(args.id){conditions.push('memories.id=?');values.push(args.id);}
-    if(args.layer&&args.layer!=='all'){conditions.push("json_extract(memories.json,'$.admission.layer')=?");values.push(args.layer);}
-    if(args.contextPriority){conditions.push("json_extract(memories.json,'$.contextPriority')=?");values.push(args.contextPriority);}
-    if(args.excludeCodingScoped===true)conditions.push("COALESCE(json_extract(memories.json,'$.domain'),'')!='coding' AND COALESCE(json_array_length(memories.json,'$.scopeRefs'),0)=0");
-    if(args.excludeStanding===true)conditions.push("json_extract(memories.json,'$.contextPriority') IS NOT 'standing'");
-    if(args.evidenceIds!==undefined){
-      conditions.push("EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND d.target_id NOT IN (SELECT value FROM json_each(?)))");
-      values.push(JSON.stringify(args.evidenceIds));
-    }
-    if(args.sourceIds!==undefined){
-      const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get());
-      const materialJoin=materialTables?" LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence' LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' ":'';
-      const source=materialTables?"coalesce(c.provenance_source_id,parent.provenance_source_id,h.content_text,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(c.provenance_source_id,parent.provenance_source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
-      conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN items c ON c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL LEFT JOIN item_chunks chunk ON chunk.id=d.target_id LEFT JOIN items parent ON parent.id=chunk.item_id AND parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source} NOT IN (SELECT value FROM json_each(?)))`);
-      values.push(JSON.stringify(args.sourceIds));
-    }
-    if(args.sourceId){
-      const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get());
-      const materialJoin=materialTables?" LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence' LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' ":'';
-      const source=materialTables?"coalesce(c.provenance_source_id,parent.provenance_source_id,h.content_text,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(c.provenance_source_id,parent.provenance_source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
-      conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN items c ON c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL LEFT JOIN item_chunks chunk ON chunk.id=d.target_id LEFT JOIN items parent ON parent.id=chunk.item_id AND parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source}!=?)`);values.push(args.sourceId);
-    }
-    if(args.query?.trim()){
-      const terms=args.query.trim().split(/\s+/u).slice(0,12),long=terms.filter(t=>Array.from(t).length>=3);
-      if(long.length){conditions.push("memories.id IN (SELECT item_id FROM items_fts WHERE items_fts MATCH ? AND kind='memory')");values.push(long.map(t=>'"'+t.replaceAll('"','""')+'"').join(' AND '));}
-      for(const term of terms.filter(t=>Array.from(t).length<3)){conditions.push("memories.id IN (SELECT item_id FROM items_fts WHERE kind='memory' AND instr(lower(title||' '||body),lower(?))>0)");values.push(term);}
-    }
-    if(args.deviceId||args.after||args.before){
-      const mismatch:string[]=[];
-      if(args.deviceId){mismatch.push("coalesce(json_extract(e.value,'$.deviceId'),'')!=?");values.push(args.deviceId);}
-      if(args.after){mismatch.push(`strftime('%Y-%m-%dT%H:%M:%fZ',${memoryScopeAtSql})<?`);values.push(new Date(args.after).toISOString());}
-      if(args.before){mismatch.push(`strftime('%Y-%m-%dT%H:%M:%fZ',${memoryScopeAtSql})>=?`);values.push(new Date(args.before).toISOString());}
-      conditions.push(`EXISTS(SELECT 1 FROM json_each(memories.json,'$.evidence') e) AND NOT EXISTS(SELECT 1 FROM json_each(memories.json,'$.evidence') e WHERE (${mismatch.join(' OR ')}))`);
-    }
-    if(args.eventAfter){
-      conditions.push("coalesce(memories.event_end,memories.event_start)>=?");
-      values.push(new Date(args.eventAfter).toISOString());
-    }
-    if(args.eventBefore){
-      conditions.push("memories.event_start<?");
-      values.push(new Date(args.eventBefore).toISOString());
-    }
-    const codingFilters=(['projectKey','repositoryKey','provider','sessionId'] as const).filter(key=>args[key]);
-    if(codingFilters.length){
-      conditions.push("json_array_length(memories.json,'$.scopeRefs')>0");
-      conditions.push(`NOT EXISTS(SELECT 1 FROM json_each(memories.json,'$.scopeRefs') scope WHERE ${codingFilters.map(key=>`coalesce(json_extract(scope.value,'$.${key}'),'')!=?`).join(' OR ')})`);
-      values.push(...codingFilters.map(key=>args[key]!));
-    }
-    const pageConditions=[...conditions],pageValues=[...values];
-    const byCreated=args.order==='created';
-    if(args.cursor){
-      if(byCreated){
-        let position:{at:string;id:string};
-        try{position=z.object({at:z.string().datetime({offset:true}),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}
-        catch{throw new StoreError('Invalid memory cursor');}
-        pageConditions.push('(memories.created_at<? OR (memories.created_at=? AND memories.id<?))');
-        pageValues.push(position.at,position.at,position.id);
-      }else{
-        let position:z.infer<typeof memoryCursorSchema>;
-        try{position=memoryCursorSchema.parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}
-        catch{throw new StoreError('Invalid memory cursor');}
-        pageConditions.push('(memories.sort_at<? OR (memories.sort_at=? AND (memories.created_at<? OR (memories.created_at=? AND memories.id<?))))');
-        pageValues.push(position.sortAt,position.sortAt,position.at,position.at,position.id);
+    for(const key of ['tier','kind','status','id'] as const)if(args[key])conditions.push(key+'='+p.bind(args[key]));
+    if(args.layer&&args.layer!=='all')conditions.push("json#>>'{admission,layer}'="+p.bind(args.layer));
+    if(args.contextPriority)conditions.push("json->>'contextPriority'="+p.bind(args.contextPriority));
+    if(args.excludeCodingScoped)conditions.push("domain<>'coding' AND coalesce(jsonb_array_length(json->'scopeRefs'),0)=0");
+    if(args.excludeStanding)conditions.push("json->>'contextPriority' IS DISTINCT FROM 'standing'");
+    if(args.evidenceIds!==undefined||args.sourceId||args.sourceIds!==undefined){
+      conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE ${links})`);
+      if(args.evidenceIds!==undefined)conditions.push(`NOT EXISTS(SELECT 1 FROM evidence_links d WHERE ${links} AND d.target_id<>ALL(${p.bind(args.evidenceIds)}))`);
+      const source="coalesce(c.provenance_source_id,parent.provenance_source_id,h.content_text,released.json#>>'{releasedOriginal,record,provenance,sourceId}','')";
+      for(const sources of [args.sourceIds,args.sourceId?[args.sourceId]:undefined])if(sources){
+        conditions.push(`NOT EXISTS(SELECT 1 FROM evidence_links d
+          LEFT JOIN items c ON c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
+          LEFT JOIN item_chunks chunk ON chunk.id=d.target_id
+          LEFT JOIN items parent ON parent.id=chunk.item_id AND parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL
+          LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence'
+          LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'
+          LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id
+          WHERE ${links} AND ${source}<>ALL(${p.bind(sources)}::text[]))`);
       }
     }
-    return {conditions,values,pageConditions,pageValues,byCreated};
-  }
-  private projectOverviewRow(row:Record<string,unknown>){
-    const sortMs=typeof row.sort_at==='number'&&Number.isFinite(row.sort_at)?row.sort_at:undefined;
-    return {...JSON.parse(String(row.json)),...(sortMs!==undefined?{eventAt:new Date(sortMs).toISOString()}:{}),...(row.context_priority?{contextPriority:row.context_priority}:{}),disclosure:{detail:'/api/memories/'+row.id,evidence:'/api/memories/'+row.id+'/evidence',text:'/api/memories/'+row.id+'/text'}};
-  }
-  *iterateOverview(args:MemoryPageOptions={},batchSize=200):Generator<{item:any;cursor:string}[]>{
-    const {pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
-    const orderBy=byCreated?'memories.created_at DESC,memories.id DESC':'memories.sort_at DESC,memories.created_at DESC,memories.id DESC';
-    const statement=this.store.db.prepare(`SELECT id,created_at,${memoryOverviewProjectionSql} AS json,memories.sort_at AS sort_at,json_extract(memories.json,'$.contextPriority') AS context_priority FROM memories ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy}`);
-    let chunk:{item:any;cursor:string}[]=[];
-    for(const row of statement.iterate(...pageValues)){
-      const cursor=byCreated?Buffer.from(JSON.stringify({at:String(row.created_at),id:String(row.id)})).toString('base64url'):encodeMemoryCursor(row);
-      chunk.push({item:this.projectOverviewRow(row),cursor});
-      if(chunk.length>=batchSize){yield chunk;chunk=[];}
+    if(args.query?.trim())for(const term of args.query.trim().split(/\s+/u).slice(0,12))conditions.push('search_text ILIKE '+p.bind(substringPattern(term)));
+    if(args.deviceId||args.after||args.before){
+      const mismatch:string[]=[];
+      if(args.deviceId)mismatch.push("coalesce(e.value->>'deviceId','')<>"+p.bind(args.deviceId));
+      if(args.after)mismatch.push(memoryScopeAtSql+'<'+p.bind(args.after));
+      if(args.before)mismatch.push(memoryScopeAtSql+'>='+p.bind(args.before));
+      conditions.push(`jsonb_array_length(json->'evidence')>0 AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(json->'evidence') e WHERE ${mismatch.join(' OR ')})`);
     }
-    if(chunk.length)yield chunk;
-  }
-  /** Lightweight metadata iterator for visibility counting without constructing overview JSON projections. */
-  *iterateVisibilityMeta(args:MemoryPageOptions={},batchSize=500):Generator<Array<{id:string;evidence:string;evidenceIds:string|null;status:string|null;contextPriority:string|null;domain:string|null;codingKind:string|null}>>{
-    const {conditions,values}=this.buildPageQuery(args);
-    const statement=this.store.db.prepare(`SELECT id,
-      json_extract(memories.json,'$.evidence') AS evidence,
-      json_extract(memories.json,'$.evidenceIds') AS evidence_ids,
-      json_extract(memories.json,'$.status') AS status,
-      json_extract(memories.json,'$.contextPriority') AS context_priority,
-      json_extract(memories.json,'$.domain') AS domain,
-      json_extract(memories.json,'$.coding.kind') AS coding_kind
-      FROM memories ${conditions.length?'WHERE '+conditions.join(' AND '):''}`);
-    let chunk:Array<{id:string;evidence:string;evidenceIds:string|null;status:string|null;contextPriority:string|null;domain:string|null;codingKind:string|null}>=[];
-    for(const row of statement.iterate(...values)){
-      chunk.push({
-        id:String(row.id),
-        evidence:String(row.evidence??'[]'),
-        evidenceIds:row.evidence_ids===null||row.evidence_ids===undefined?null:String(row.evidence_ids),
-        status:row.status===null||row.status===undefined?null:String(row.status),
-        contextPriority:row.context_priority===null||row.context_priority===undefined?null:String(row.context_priority),
-        domain:row.domain===null||row.domain===undefined?null:String(row.domain),
-        codingKind:row.coding_kind===null||row.coding_kind===undefined?null:String(row.coding_kind),
-      });
-      if(chunk.length>=batchSize){yield chunk;chunk=[];}
+    if(args.eventAfter)conditions.push('coalesce(event_end,event_start)>='+p.bind(args.eventAfter));
+    if(args.eventBefore)conditions.push('event_start<'+p.bind(args.eventBefore));
+    const codingFilters=(['projectKey','repositoryKey','provider','sessionId'] as const).filter(key=>args[key]);
+    if(codingFilters.length){
+      conditions.push("jsonb_array_length(json->'scopeRefs')>0");
+      conditions.push(`NOT EXISTS(SELECT 1 FROM jsonb_array_elements(json->'scopeRefs') scope WHERE ${codingFilters.map(key=>`coalesce(scope.value->>'${key}','')<>${p.bind(args[key])}`).join(' OR ')})`);
     }
-    if(chunk.length)yield chunk;
+    const byCreated=args.order==='created',pageConditions=[...conditions],values=[...p.values];
+    if(args.cursor){
+      try{
+        const raw=JSON.parse(Buffer.from(args.cursor,'base64url').toString());
+        if(byCreated){
+          const position=memoryCursorSchema.omit({sortAt:true}).parse(raw);
+          pageConditions.push(`(created_at,id)<(${p.bind(position.at)},${p.bind(position.id)})`);
+        }else{
+          const position=memoryCursorSchema.parse(raw);
+          pageConditions.push(`(sort_at,created_at,id)<(${p.bind(position.sortAt)},${p.bind(position.at)},${p.bind(position.id)})`);
+        }
+      }catch{throw new StoreError('Invalid memory cursor');}
+    }
+    const order=byCreated?'created_at DESC,id DESC':'sort_at DESC,created_at DESC,id DESC';
+    const where=(terms:string[])=>terms.length?' WHERE '+terms.join(' AND '):'';
+    return {where:where(conditions),values,pageWhere:where(pageConditions),p,byCreated,order};
   }
-  /** Earliest future validity/supersession timestamp after nowIso, or Infinity when none exists. */
-  nextTimedVisibilityBoundary(nowIso:string):number{
-    const validFrom='valid_from',validUntil='valid_until';
-    const supersededBy='superseded_by',supersededAt='superseded_at';
-    const row=this.store.db.prepare(`SELECT MIN(ts) AS next_at FROM (
-      SELECT ${validFrom} AS ts FROM memories WHERE ${validFrom} IS NOT NULL AND julianday(${validFrom})>julianday(?)
-      UNION ALL SELECT ${validUntil} AS ts FROM memories WHERE ${validUntil} IS NOT NULL AND julianday(${validUntil})>julianday(?)
-      UNION ALL SELECT ${supersededAt} AS ts FROM memories WHERE ${supersededBy} IS NOT NULL AND ${supersededAt} IS NOT NULL AND julianday(${supersededAt})>julianday(?)
-    )`).get(nowIso,nowIso,nowIso) as {next_at?:string|null}|undefined;
-    const parsed=row?.next_at?Date.parse(String(row.next_at)):NaN;
-    return Number.isFinite(parsed)?parsed:Infinity;
+  private projectOverviewRow(row:OverviewRow){
+    return {...row.json,createdAt:row.created_at.toISOString(),eventAt:new Date(row.sort_at).toISOString(),
+      ...(row.context_priority?{contextPriority:row.context_priority}:{}),
+      disclosure:{detail:'/api/memories/'+row.id,evidence:'/api/memories/'+row.id+'/evidence',text:'/api/memories/'+row.id+'/text'}};
   }
-  page(args:MemoryPageOptions={}):{items:any[];nextCursor:string|null;total?:number} {
+  private async pageRows(args:MemoryPageOptions,limit:number,offset=0){
+    const {pageWhere,p,order}=this.buildPageQuery(args);
+    const projection=args.level==='detail'?'json':memoryOverviewProjectionSql;
+    return await this.store.db.all<OverviewRow>(`SELECT id,created_at,${projection} AS json,sort_at,json->>'contextPriority' AS context_priority
+      FROM memories ${pageWhere} ORDER BY ${order} LIMIT ${p.bind(limit)} OFFSET ${p.bind(offset)}`,p.values);
+  }
+  async *iterateOverview(args:MemoryPageOptions={},batchSize=200){
+    let cursor=args.cursor;
+    for(;;){
+      const rows=await this.pageRows({...args,level:'overview',cursor},batchSize);
+      if(!rows.length)return;
+      const chunk=rows.map(row=>({item:this.projectOverviewRow(row),cursor:encodeMemoryCursor(row,args.order)}));
+      yield chunk;
+      if(rows.length<batchSize)return;
+      cursor=chunk[chunk.length-1].cursor;
+    }
+  }
+  async *iterateVisibilityMeta(args:MemoryPageOptions={},batchSize=500){
+    const {where,values}=this.buildPageQuery({...args,cursor:undefined});
+    let after='';
+    for(;;){
+      const rows=await this.store.db.all<{id:string;evidence:string;evidenceIds:string|null;status:string;contextPriority:string|null;domain:string;codingKind:string|null}>(`
+        SELECT id,json->>'evidence' evidence,json->>'evidenceIds' "evidenceIds",status,
+          json->>'contextPriority' "contextPriority",domain,json#>>'{coding,kind}' "codingKind" FROM memories
+        ${where} ${where?'AND':'WHERE'} id>$${values.length+1} ORDER BY id LIMIT $${values.length+2}`,[...values,after,batchSize]);
+      if(!rows.length)return;
+      yield rows;
+      if(rows.length<batchSize)return;
+      after=rows[rows.length-1].id;
+    }
+  }
+  async nextTimedVisibilityBoundary(nowIso:string){
+    const row=await this.store.db.get<{at:Date|null}>(`SELECT min(at) at FROM memories
+      CROSS JOIN LATERAL unnest(ARRAY[valid_from,valid_until,CASE WHEN superseded_by IS NOT NULL THEN superseded_at END]) at WHERE at>$1`,[nowIso]);
+    return row?.at?.getTime()??Infinity;
+  }
+  async page(args:MemoryPageOptions={}){
     if(args.cursor&&args.offset!==undefined)throw new StoreError('Cannot combine memory cursor and offset',400);
-    const limit=Math.max(1,Math.min(args.limit??30,200)),offset=args.offset===undefined?0:Math.max(0,Math.trunc(args.offset));
-    const {conditions,values,pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
-    const total=args.includeTotal?Number(this.store.db.prepare(`SELECT COUNT(*) AS n FROM memories ${conditions.length?'WHERE '+conditions.join(' AND '):''}`).get(...values)!.n):undefined;
-    const orderBy=byCreated?'memories.created_at DESC,memories.id DESC':'memories.sort_at DESC,memories.created_at DESC,memories.id DESC';
-    const rows=this.store.db.prepare(`SELECT id,created_at,${memoryOverviewProjectionSql} AS json,memories.sort_at AS sort_at,json_extract(memories.json,'$.contextPriority') AS context_priority FROM memories ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy} LIMIT ?${args.offset!==undefined?' OFFSET ?':''}`).all(...pageValues,limit+1,...(args.offset!==undefined?[offset]:[]));
-    const page=rows.slice(0,limit),last=page.at(-1);
-    const nextCursor=rows.length>limit&&last?(byCreated?Buffer.from(JSON.stringify({at:String(last.created_at),id:String(last.id)})).toString('base64url'):encodeMemoryCursor(last)):null;
-    return {items:page.map(row=>args.level==='detail'?this.get(String(row.id)):this.projectOverviewRow(row)),nextCursor,...(total===undefined?{}:{total})};
+    const limit=Math.max(1,Math.min(args.limit??30,200)),offset=Math.max(0,Math.trunc(args.offset??0));
+    const {where,values}=this.buildPageQuery(args);
+    const total=args.includeTotal?(await this.store.db.get<{n:number}>('SELECT count(*) n FROM memories'+where,values))!.n:undefined;
+    const rows=await this.pageRows(args,limit+1,offset);
+    const items=rows.slice(0,limit).map(row=>args.level==='detail'?memorySchema.parse(row.json):this.projectOverviewRow(row));
+    return {items,nextCursor:rows.length>limit?encodeMemoryCursor(rows[limit-1],args.order):null,...(total===undefined?{}:{total})};
   }
-  list(args:Parameters<MemoryStore['page']>[0]={}){return this.page(args).items;}
-  text(id:string){const m=this.get(id);return `# ${m.title}\n\n${m.statement}\n\n## Uncertainty\n\n${m.uncertainty}\n\n## Provenance\n\nStatus: ${m.status}\nTier: ${m.tier??'episode'}\nKind: ${m.kind??'episodic'}\nModel: ${m.model}\nSkill: ${m.skillVersion??'unknown'}\n\n${(m.evidence??[]).map(e=>`- ${e.id} (${e.occurredAt??e.recordedAt??e.capturedAt})${e.quote?'\n  '+e.quote.replaceAll('\n','\n  '):''}`).join('\n')}\n`;}
-  /** Fetch canonical cards for one synchronous visibility or transport check. */
-  getMany(ids:readonly string[],filter?:MemoryPageOptions){
+  async list(args:Parameters<MemoryStore['page']>[0]={}){return (await this.page(args)).items;}
+  async text(id:string){const m=await this.get(id);return `# ${m.title}\n\n${m.statement}\n\n## Uncertainty\n\n${m.uncertainty}\n\n## Provenance\n\nStatus: ${m.status}\nTier: ${m.tier??'episode'}\nKind: ${m.kind??'episodic'}\nModel: ${m.model}\nSkill: ${m.skillVersion??'unknown'}\n\n${(m.evidence??[]).map(e=>`- ${e.id} (${e.occurredAt??e.recordedAt??e.capturedAt})${e.quote?'\n  '+e.quote.replaceAll('\n','\n  '):''}`).join('\n')}\n`;}
+  async getMany(ids:readonly string[],filter?:MemoryPageOptions){
     const cards=new Map<string,Memory>();
     if(!ids.length)return cards;
-    const {conditions,values}=filter?this.buildPageQuery(filter):{conditions:[],values:[]};
-    const rows=this.store.db.prepare(`SELECT memories.id,memories.json FROM json_each(?) wanted CROSS JOIN memories ON memories.id=wanted.value
-      ${conditions.length?'WHERE '+conditions.join(' AND '):''}`).iterate(JSON.stringify([...new Set(ids)]),...values);
+    const {where,values}=this.buildPageQuery({...filter,cursor:undefined});
+    const rows=await this.store.db.all<{id:string;json:unknown}>(`SELECT id,json FROM memories ${where} ${where?'AND':'WHERE'} id=ANY($${values.length+1})`,[...values,ids]);
     for(const row of rows){
-      const card=memorySchema.parse(JSON.parse(String(row.json)));
+      const card=memorySchema.parse(row.json);
       if(card.id===row.id)cards.set(card.id,card);
     }
     return cards;
   }
-  get(id:string):Memory{const row=this.store.db.prepare('SELECT json FROM memories WHERE id=?').get(id) as {json:string}|undefined;if(!row)throw new StoreError('Memory not found',404);return memorySchema.parse(JSON.parse(row.json));}
-  /** Retire products of this interpretation, not the independent originals.
-   * The existing evidence invalidation also fences frozen task inputs and late
-   * query results. Owner correction itself remains a separate original note. */
-  private invalidateInterpretation(id:string,deleted=false){
-    const rows=this.store.db.prepare(`WITH RECURSIVE affected(id) AS (
-      SELECT ? UNION SELECT m.id FROM memories m JOIN affected a
-        JOIN json_each(m.json,'$.relatedMemoryIds') parent ON parent.value=a.id
-    ) SELECT id FROM affected`).all(id).map(row=>String(row.id));
-    if(rows.length>1){const updated=this.store.db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed') WHERE id IN (SELECT value FROM json_each(?)) AND id!=? RETURNING id,json_extract(json,'$.tier') AS tier").all(JSON.stringify(rows),id) as Array<{id:string;tier:string|null}>;if(updated.length)onMemoriesUpdated(this.store.db,updated);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);}
-    this.store.invalidateConversationAnswers(rows,deleted);
-    // Insight reports retain their own bodies across non-destructive edits.
-    // On explicit deletion, remove only reports directly referencing deleted rows.
-    if(deleted){
-      this.store.db.prepare(`DELETE FROM insights WHERE
-        EXISTS(SELECT 1 FROM json_each(insights.json,'$.citations') c JOIN json_each(?) changed ON changed.value=json_extract(c.value,'$.id'))
-        OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.evidenceDependencies.ids') d JOIN json_each(?) changed ON changed.value=d.value)
-        OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.originalEvidenceDependencies.ids') d JOIN json_each(?) changed ON changed.value=d.value)`).run(JSON.stringify(rows),JSON.stringify(rows),JSON.stringify(rows));
-    }
+  async get(id:string):Promise<Memory>{
+    const row=await this.store.db.get('SELECT json FROM memories WHERE id=$1',[id]);
+    if(!row)throw new StoreError('Memory not found',404);
+    return memorySchema.parse(row.json);
   }
-  extract(result:QueryResult,model:string,options:MemoryExtractOptions={}) {
+  private async invalidateInterpretation(id:string,deleted=false){
+    const db=this.store.db;
+    const rows=[id,...await invalidateMemoryDescendants(db,id,deleted?'memory_deleted':'evidence_changed')];
+    await this.store.invalidateConversationAnswers(rows,deleted);
+    if(deleted)await db.run(`DELETE FROM insights WHERE
+      EXISTS(SELECT 1 FROM jsonb_array_elements(json->'citations') c WHERE c.value->>'id'=ANY($1))
+      OR json#>'{evidenceDependencies,ids}' ?| $1 OR json#>'{originalEvidenceDependencies,ids}' ?| $1`,[rows]);
+  }
+  async extract(result:QueryResult,model:string,options:MemoryExtractOptions={}) {
     assertMemoryWorkAnswerSize(result.answer);
     let input:unknown;try{input=JSON.parse(result.answer);}catch{throw new MemoryOutputValidationError('json','Model returned an invalid memory format; no memories were saved');}
     if(options.timeZone&&input&&typeof input==='object'&&!Array.isArray(input)&&Array.isArray((input as {memories?:unknown}).memories)){
@@ -429,14 +408,14 @@ export class MemoryStore {
     const allowed=new Set(result.citations.map(c=>c.id)),now=options.at??new Date().toISOString(),items:Memory[]=[];
     if(parsed.data.citationIds){const repeated=new Set(parsed.data.citationIds);if(repeated.size!==allowed.size||[...repeated].some(id=>!allowed.has(id)))throw new MemoryOutputValidationError('citations','Repeated memory citation envelope does not match verified evidence');}
 
-    const own=!options.validateOnly&&!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');
-    try{
+    return await this.store.db.transaction(async tx=>{
       const evidenceIds=[...new Set([...Object.keys(options.expectedFingerprints??{}),...result.citations.map(c=>c.id)])];
-      const evidence=this.readEvidence(evidenceIds),evidenceById=new Map(evidence.map(record=>[record.id,record])),current=new Map<string,boolean>();
-      // This guard is synchronous: reuse its canonical read while checking the
+      if(!options.validateOnly)await lockEvidence(tx,['memory:ledger',...evidenceIds]);
+      const evidence=await this.readEvidence(evidenceIds),evidenceById=new Map(evidence.map(record=>[record.id,record])),current=new Map<string,boolean>();
+      // Reuse this canonical read while checking the
       // whole set against the live resolver. Later validation/commit calls read afresh.
-      const materialUris=this.materialEvidenceUris(evidence),currentIds=this.currentEvidenceBatch?.([...evidenceById.keys()]);
-      for(const record of evidence)if(!current.has(record.id))current.set(record.id,this.recordIsCurrent(record,currentIds,materialUris));
+      const materialUris=await this.materialEvidenceUris(evidence),currentIds=await this.currentEvidenceBatch?.([...evidenceById.keys()]);
+      for(const record of evidence)if(!current.has(record.id))current.set(record.id,await this.recordIsCurrent(record,currentIds,materialUris));
       let imageReads:ReturnType<typeof memoryImageReadReceipts>;
       try{imageReads=memoryImageReadReceipts(result);}catch{throw new MemoryOutputValidationError('image_evidence','Invalid host image read proof');}
       // Validate all batch inputs after model completion, including zero-candidate batches.
@@ -472,7 +451,7 @@ export class MemoryStore {
           ...(claimSchemaIssues.length>1?{schemaIssues:claimSchemaIssues,...(omittedClaimSchemaIssues?{omittedSchemaIssues:omittedClaimSchemaIssues}:{})}:{}),
         });
       }
-      const validateClaims=()=>parsed.data.memories.map((m,candidateIndex)=>{
+      const validateClaims=async ()=>await asyncMap(parsed.data.memories,async (m,candidateIndex)=>{
         const schemaError=(field:string,problem:keyof typeof candidateSchemaRules)=>new MemoryOutputValidationError('schema',candidateSchemaRules[problem],{
           candidateIndex,fieldPath:`memories[${candidateIndex}].${field}`,problem,workContract:options.workContract,
         });
@@ -509,12 +488,12 @@ export class MemoryStore {
           for(const [spanIndex,span] of spans.entries()){
             const record=records.get(span.id);
             if(span.image){
-              const selector=span.image,locator=memoryImageLocator(this.store,span.id);
+              const selector=span.image,locator=await memoryImageLocator(this.store,span.id);
               const image=imageReads.find(receipt=>receipt.id===span.id&&receipt.imageView.original.sha256===selector.originalSha256&&receipt.imageView.viewId===selector.viewId)?.imageView;
               if(!record||!locator||locator.sha256!==selector.originalSha256||!image)throw new MemoryOutputValidationError('image_evidence','Visual evidence requires this run\'s delivered current original image',{candidateIndex,spanIndex,evidenceId:span.id});
               evidence.push(reference(record,{image}));continue;
             }
-            if(memoryImageLocator(this.store,span.id)||memoryImageInterpretation(this.store,span.id))throw new MemoryOutputValidationError('image_evidence','Image locators and model interpretations are navigation, not verbatim original text',{candidateIndex,spanIndex,evidenceId:span.id});
+            if(await memoryImageLocator(this.store,span.id)||await memoryImageInterpretation(this.store,span.id))throw new MemoryOutputValidationError('image_evidence','Image locators and model interpretations are navigation, not verbatim original text',{candidateIndex,spanIndex,evidenceId:span.id});
             const quote=span.quote!,length=span.length??quote.length;
             const details:MemoryValidationDetails={candidateIndex,spanIndex,evidenceId:span.id,declaredOffset:span.offset,declaredLength:span.length,quoteLength:quote.length,sourceLength:record?.ocrText.length};
             if(!record)throw new MemoryOutputValidationError('quote_evidence_undeclared','Memory quote references evidence not declared by this candidate',details);
@@ -533,8 +512,8 @@ export class MemoryStore {
           if(missingId)throw new MemoryOutputValidationError('missing_quote','Every memory evidence ID needs a matching quote',{candidateIndex,evidenceId:missingId});
         }else for(const id of ids){const ranges=options.evidenceRanges?.filter(range=>range.id===id);if(ranges?.length)for(const range of ranges)evidence.push(reference(records.get(id)!,{offset:range.offset,length:range.length}));else evidence.push(reference(records.get(id)!));}
         for(const relation of m.relations??[]){
-          const target=this.get(relation.memoryId);
-          if(target.status==='stale'||target.supersededBy||target.fingerprint!==relation.fingerprint||target.version!==relation.version||target.evidenceIds.some(id=>!this.isCurrentEvidence(id)))throw new StoreError('Related memory changed during extraction',409);
+          const target=await this.get(relation.memoryId);
+          if(target.status==='stale'||target.supersededBy||target.fingerprint!==relation.fingerprint||target.version!==relation.version||await asyncSome(target.evidenceIds,async id=>!await this.isCurrentEvidence(id)))throw new StoreError('Related memory changed during extraction',409);
           if(!target.evidenceIds.some(id=>ids.includes(id)))throw new MemoryOutputValidationError('scope','A memory relationship requires retrieved original evidence from its target');
           if(target.domain!==domain)throw new MemoryOutputValidationError('scope','Memory relationship cannot cross domains');
           if(domain==='coding'&&target.coding?.scope!=='shared'&&m.coding?.scope==='shared')throw new MemoryOutputValidationError('scope','A project memory cannot be automatically replaced by global advice');
@@ -542,7 +521,7 @@ export class MemoryStore {
         }
         return {...m,admission:m.admission!,evidenceIds:ids,evidence,domain,...(scopeRefs.length?{scopeRefs}:{})};
       });
-      const claims=validateClaims();
+      const claims=await validateClaims();
       if(firstQuoteFailure){
         if(quoteIssues.length>1)firstQuoteFailure.details.quoteIssues=quoteIssues;
         if(omittedQuoteIssues)firstQuoteFailure.details.omittedQuoteIssues=omittedQuoteIssues;
@@ -558,81 +537,86 @@ export class MemoryStore {
       ))throw new StoreError('Memory direct-publication receipt does not match its selected recipe and extraction',409);
       const publish=Boolean(receipt?.resultHash&&(receipt.reviewRunId||receipt.decision==='not_required'));
       if(!options.validateOnly&&receipt?.resultHash&&receipt.resultHash!==sha256(result.answer))throw new StoreError('Memory review result changed before commit',409);
-      if(!options.validateOnly&&this.deletions.snapshot()!==(receipt?.deletionSnapshot??this.deletions.snapshot()) )throw new StoreError('Memory deletion policy changed before commit',409);
-      if(!options.validateOnly&&this.store.db.prepare('SELECT 1 FROM memory_deletions LIMIT 1').get()&&!receipt?.deletionSnapshot)throw new StoreError('Memory requires current deletion review before commit',409);
+      if(!options.validateOnly&&await this.deletions.snapshot()!==(receipt?.deletionSnapshot??await this.deletions.snapshot()) )throw new StoreError('Memory deletion policy changed before commit',409);
+      if(!options.validateOnly&&await this.store.db.get('SELECT 1 FROM memory_deletions LIMIT 1')&&!receipt?.deletionSnapshot)throw new StoreError('Memory requires current deletion review before commit',409);
       for(const m of claims){
         const parents=m.relatedMemoryIds??[];
         if(options.tier==='consolidated'){
-          for(const id of parents){const parent=this.get(id);if(parent.status==='stale'||parent.supersededBy||parent.domain!==m.domain||!parent.evidenceIds.some(e=>m.evidenceIds.includes(e)))throw new MemoryOutputValidationError('scope','Each current parent must contribute original evidence');}
-          if(parents.some(id=>this.get(id).statement===m.statement))throw new MemoryOutputValidationError('schema','Consolidation must add value, not copy an input');
+          for(const id of parents){const parent=await this.get(id);if(parent.status==='stale'||parent.supersededBy||parent.domain!==m.domain||!parent.evidenceIds.some(e=>m.evidenceIds.includes(e)))throw new MemoryOutputValidationError('scope','Each current parent must contribute original evidence');}
+          if(await asyncSome(parents,async id=>(await this.get(id)).statement===m.statement))throw new MemoryOutputValidationError('schema','Consolidation must add value, not copy an input');
         }
         const fingerprint=sha256(JSON.stringify([...(options.integration?[options.integration]:[]),...(options.strategy?[options.strategy]:[]),options.tier??'episode',m.admission??null,...(m.contextPriority?[m.contextPriority]:[]),m.coding??null,...(m.eventTime?[m.eventTime]:[]),...(m.relations?.length||m.validFrom||m.validUntil?[m.relations??null,m.validFrom??null,m.validUntil??null]:[]),m.statement,[...m.evidenceIds].sort(),m.evidence.map(e=>[e.id,e.contentHash,e.offset,e.length,...(e.image?[e.image]:[])])]));
-        const duplicate=this.store.db.prepare("SELECT json FROM memories WHERE json_extract(json,'$.fingerprint')=? AND json_extract(json,'$.status')!='stale'").get(fingerprint) as {json:string}|undefined;
-        if(duplicate){const existing=JSON.parse(duplicate.json) as Memory;if(existing.status==='proposed'&&publish){existing.reviewReceipt=receipt;existing.reviewRunId=receipt!.reviewRunId;const upd=updateMemoryRowJson(this.store.db,existing.id,existing,existing.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id:existing.id,tier:upd.tier}]);items.push(this.publish(existing.id,existing.version,now));}else items.push(existing);continue;}
+        const duplicate=await this.store.db.get("SELECT json FROM memories WHERE fingerprint=$1 AND status<>'stale' FOR UPDATE",[fingerprint]);
+        if(duplicate){const existing=memorySchema.parse(duplicate.json);if(existing.status==='proposed'&&publish){existing.reviewReceipt=receipt;existing.reviewRunId=receipt!.reviewRunId;const upd=await updateMemoryRowJson(this.store.db,existing.id,existing,existing.createdAt);if(upd.changes>0)await retireMemoryProducts(this.store.db,[existing.id]);items.push(await this.publish(existing.id,existing.version,now));}else items.push(existing);continue;}
         const value:Memory={...m,integration:options.integration,strategy:options.strategy,version:1,id:randomUUID(),tier:options.tier??'episode',kind:m.kind??'episodic',relatedMemoryIds:m.relatedMemoryIds,reviewRunId:options.reviewRunId,reviewReceipt:options.reviewReceipt,createdAt:now,status:'proposed',model:options.reviewReceipt?.model??result.usage?.model??model,runId:result.runId,skillVersion:options.skillVersion??MEMORY_SKILL_VERSION,fingerprint};
-        insertMemoryRow(this.store.db,value.id,now,value);
-        bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
-        addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memory,value.id,EVIDENCE_LINK_TARGET.item,[...new Set(value.evidenceIds.flatMap(id=>this.dependencyIds(id)))],EVIDENCE_LINK_ROLE.evidence,{ignore:true,createdAt:now});
-        items.push(publish?this.publish(value.id,value.version,now):value);
+        await insertMemoryRow(this.store.db,value.id,now,value);
+        await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
+        await addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memory,value.id,EVIDENCE_LINK_TARGET.item,[...new Set(await asyncFlatMap(value.evidenceIds,async id=>await this.dependencyIds(id)))],EVIDENCE_LINK_ROLE.evidence,{ignore:true,createdAt:now});
+        items.push(publish?await this.publish(value.id,value.version,now):value);
       }
-      options.onSaved?.(items);
-      if(own)this.store.db.exec('COMMIT');return {items,runId:result.runId};
-    }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}}throw error;}
+      await options.onSaved?.(items);
+      return {items,runId:result.runId};
+    });
   }
-  publish(id:string,version?:number,at=new Date().toISOString()){
-    const m=this.get(id);if(version!==undefined&&version!==m.version)throw new StoreError('Memory changed; refresh before activation',409);
-    if(m.status==='stale'||m.supersededBy||m.evidenceIds.some(e=>!this.isCurrentEvidence(e)))throw new StoreError('Evidence has changed; extract again before publishing',409);
+  async publish(id:string,version?:number,at=new Date().toISOString()){
+    return await this.store.db.transaction(async tx=>{
+    await lockEvidence(tx,['memory:ledger']);
+    await tx.get('SELECT id FROM memories WHERE id=$1 FOR UPDATE',[id]);
+    const m=await this.get(id);if(version!==undefined&&version!==m.version)throw new StoreError('Memory changed; refresh before activation',409);
+    if(m.status==='stale'||m.supersededBy||await asyncSome(m.evidenceIds,async e=>!await this.isCurrentEvidence(e)))throw new StoreError('Evidence has changed; extract again before publishing',409);
     if(m.status==='published')return m;
-    if(this.store.db.prepare('SELECT 1 FROM memory_deletions LIMIT 1').get()&&m.reviewReceipt?.deletionSnapshot!==this.deletions.snapshot())throw new StoreError('Memory requires current deletion review before activation',409);
+    if(await this.store.db.get('SELECT 1 FROM memory_deletions LIMIT 1')&&m.reviewReceipt?.deletionSnapshot!==await this.deletions.snapshot())throw new StoreError('Memory requires current deletion review before activation',409);
     if(m.relations?.length&&version===undefined)throw new StoreError('A reviewed memory version is required before applying relationships',409);
-    const own=!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');try{
-      for(const relation of m.relations??[]){const target=this.get(relation.memoryId);if(target.status==='stale'||target.supersededBy||target.fingerprint!==relation.fingerprint||target.version!==relation.version||target.evidenceIds.some(id=>!this.isCurrentEvidence(id)))throw new StoreError('Related memory changed; review the relationship again',409);
-        if(relation.kind==='supersedes'){target.supersededBy=m.id;target.supersededAt=m.validFrom??m.reviewReceipt?.contextTime??at;target.version=target.version+1;target.updatedAt=at;const upd=updateMemoryRowJson(this.store.db,target.id,target,target.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id:target.id,tier:upd.tier}]);this.invalidateInterpretation(target.id);}
+
+      for(const relation of m.relations??[]){const target=await this.get(relation.memoryId);if(target.status==='stale'||target.supersededBy||target.fingerprint!==relation.fingerprint||target.version!==relation.version||await asyncSome(target.evidenceIds,async id=>!await this.isCurrentEvidence(id)))throw new StoreError('Related memory changed; review the relationship again',409);
+        if(relation.kind==='supersedes'){target.supersededBy=m.id;target.supersededAt=m.validFrom??m.reviewReceipt?.contextTime??at;target.version=target.version+1;target.updatedAt=at;const upd=await updateMemoryRowJson(this.store.db,target.id,target,target.createdAt);if(upd.changes>0)await retireMemoryProducts(this.store.db,[target.id]);await this.invalidateInterpretation(target.id);}
       }
-      m.status='published';m.version=m.version+1;m.updatedAt=at;const upd=updateMemoryRowJson(this.store.db,id,m,m.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id,tier:upd.tier}]);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);if(own)this.store.db.exec('COMMIT');
-      this.store.invalidation.onContentChanged({occurredAt:[m.eventTime?.start??m.validFrom??m.createdAt]});return m;
-    }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}}throw error;}
+      m.status='published';m.version=m.version+1;m.updatedAt=at;const upd=await updateMemoryRowJson(this.store.db,id,m,m.createdAt);if(upd.changes>0)await retireMemoryProducts(this.store.db,[id]);await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
+      await this.store.invalidation.onContentChanged({occurredAt:[m.eventTime?.start??m.validFrom??m.createdAt]});return m;
+    });
   }
   /** An explicit owner correction is original user evidence, never an automatic model overwrite. */
-  async correct(id:string,raw:unknown,stage?: (records:Memory[],assert:()=>void)=>Promise<void>,identity?:{noteId:string;memoryId:string;at:string},committed?:()=>void){
+  async correct(id:string,raw:unknown,stage?: (records:Memory[],assert:()=>Promise<void>)=>Promise<void>,identity?:{noteId:string;memoryId:string;at:string},committed?:()=>void){
     const input=z.object({contextPriority:z.literal('standing').nullable().optional(),version:z.number().int().positive(),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:z.string().default(''),validFrom:z.string().datetime({offset:true}).optional(),validUntil:z.string().datetime({offset:true}).optional()}).strict().parse(raw);
-    const original=this.get(id);if(input.contextPriority==='standing'&&original.admission.layer!=='memory')throw new StoreError('Standing context requires selected memory',400);if(original.version!==input.version||original.supersededBy)throw new StoreError('Memory changed; refresh before correcting',409);
+    const original=await this.get(id);if(input.contextPriority==='standing'&&original.admission.layer!=='memory')throw new StoreError('Standing context requires selected memory',400);if(original.version!==input.version||original.supersededBy)throw new StoreError('Memory changed; refresh before correcting',409);
     if(input.validUntil&&Date.parse(input.validFrom??new Date().toISOString())>=Date.parse(input.validUntil))throw new StoreError('Correction validity dates are reversed',400);
     const noteId=identity?.noteId??randomUUID(),memoryId=identity?.memoryId??randomUUID(),now=identity?.at??new Date().toISOString();
     const text=input.statement;const capture=noteCapture({client:'web',id:noteId,deviceId:'mote-owner-review',deviceName:'Mote owner review',platform:'import',capturedAt:now,text,metadata:{version:1,observedAt:now,collector:{method:'manual'},memoryCorrection:{memoryId:id,domain:original.domain,scopeRefs:original.scopeRefs??[],...(original.coding?{coding:{...original.coding,validation:'user_confirmed'}}:{})}}});
     let saved:Memory|undefined;
-    const apply=(persist=true)=>{
-      const current=this.get(id);if(current.version!==input.version||current.supersededBy)throw new StoreError('Memory changed while saving correction',409);
-      const evidence=this.readEvidence([noteId])[0];if(!evidence)throw new StoreError('Correction evidence unavailable',409);
+    const apply=async (persist=true)=>{
+      if(persist)await this.store.db.get('SELECT id FROM memories WHERE id=$1 FOR UPDATE',[id]);
+      const current=await this.get(id);if(current.version!==input.version||current.supersededBy)throw new StoreError('Memory changed while saving correction',409);
+      const evidence=(await this.readEvidence([noteId]))[0];if(!evidence)throw new StoreError('Correction evidence unavailable',409);
       saved={id:memoryId,version:1,contextPriority:input.contextPriority===undefined?original.contextPriority:input.contextPriority??undefined,domain:original.domain,scopeRefs:original.scopeRefs,coding:original.coding?{...original.coding,validation:'user_confirmed'}:undefined,tier:original.tier,kind:original.kind,eventTime:original.eventTime,title:input.title,statement:input.statement+' ['+noteId+']',uncertainty:input.uncertainty,validFrom:input.validFrom??now,validUntil:input.validUntil,evidenceIds:[noteId],evidence:[reference(evidence,{offset:0,length:text.length,quote:text})],createdAt:now,status:'published',model:'owner',runId:'owner-correction:'+noteId,skillVersion:'owner-correction@1',admission:{layer:original.admission.layer,reason:'Explicit owner correction',scope:original.admission.scope,attribution:'user'},fingerprint:sha256(JSON.stringify([id,current.fingerprint,input,noteId])),relations:[{kind:'supersedes',memoryId:id,fingerprint:current.fingerprint,version:current.version}],correction:{memoryId:id,fingerprint:current.fingerprint,noteId}};
       current.supersededBy=memoryId;current.supersededAt=saved.validFrom;current.version=current.version+1;current.updatedAt=now;
       if(persist){
-        insertMemoryRow(this.store.db,memoryId,now,saved);
-        insertEvidenceLink(this.store.db,EVIDENCE_LINK_OWNER.memory,memoryId,EVIDENCE_LINK_TARGET.item,noteId,EVIDENCE_LINK_ROLE.evidence,'{}',now,{ignore:true});
-        const upd=updateMemoryRowJson(this.store.db,id,current,current.createdAt);
-        if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id,tier:upd.tier}]);
-        bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
-        this.invalidateInterpretation(id);
-        committed?.();
+        await insertMemoryRow(this.store.db,memoryId,now,saved);
+        await insertEvidenceLink(this.store.db,EVIDENCE_LINK_OWNER.memory,memoryId,EVIDENCE_LINK_TARGET.item,noteId,EVIDENCE_LINK_ROLE.evidence,'{}',now,{ignore:true});
+        const upd=await updateMemoryRowJson(this.store.db,id,current,current.createdAt);
+        if(upd.changes>0)await retireMemoryProducts(this.store.db,[id]);
+        await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
+        await this.invalidateInterpretation(id);
+        if(committed)this.store.db.afterCommit(committed);
       }return [saved!,current];
     };
-    if(!stage)await this.store.ingest(capture,()=>{apply();});
+    if(!stage)await this.store.ingest(capture,async()=>{await apply();});
     else{
-      await this.store.ingest(capture);const records=apply(false),assert=()=>{const current=this.get(id);if(current.version!==input.version||current.supersededBy||!this.isCurrentEvidence(noteId))throw new StoreError('Correction evidence or selected Memory changed',409);};
-      await stage(records,assert);const db=this.store.db;db.exec('BEGIN IMMEDIATE');try{assert();apply();db.exec('COMMIT');}catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
+      await this.store.ingest(capture);const records=await apply(false),assert=async ()=>{const current=await this.get(id);if(current.version!==input.version||current.supersededBy||!await this.isCurrentEvidence(noteId))throw new StoreError('Correction evidence or selected Memory changed',409);};
+      await stage(records,assert);
+      await this.store.db.transaction(async()=>{await assert();await apply();});
     }return saved!;
   }
-  delete(id:string){
-    const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      const row=db.prepare('SELECT json FROM memories WHERE id=?').get(id);if(!row){if(own)db.exec('COMMIT');return {deleted:0};}
-      this.deletions.remember(JSON.parse(String(row.json)) as Memory);
-      this.invalidateInterpretation(id,true);
-      // Existing consolidations depend on the deleted interpretation. Retain
-      // their history, but do not keep serving that claim through a child card.
-      const deleted=this.deletions.revoke(id);
-      if(own)db.exec('COMMIT');return {deleted};
-    }catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}throw error;}
+  async delete(id:string){
+    const db=this.store.db;
+    return await db.transaction(async tx=>{
+      await lockEvidence(tx,['memory:ledger']);
+      const row=await tx.get('SELECT json FROM memories WHERE id=$1 FOR UPDATE',[id]);
+      if(!row)return {deleted:0};
+      await this.deletions.remember(memorySchema.parse(row.json));
+      await this.invalidateInterpretation(id,true);
+      const deleted=await this.deletions.revoke(id);
+      return {deleted};
+    });
   }
 }
 
@@ -644,22 +628,23 @@ export function openMemoryRecords(store:Store,readEvidence?:ConstructorParameter
 /** Durable Memory dependencies use canonical Material anchors. Display
  * projections can attach context, but do not replace an anchor's identity. */
 export function openEvidenceMemoryRecords(store:Store,materials?:MaterialStore,files?:FileStore){
-  const currentCapture=(id:string)=>files?.readableFile(id)===id||store.isCurrentEvidence(id);
-  return openMemoryRecords(store,(ids,{metadataOnly=false,collect}={})=>{
-    const read=()=>{
-      const captures=metadataOnly?store.evidenceMetadata(ids):store.evidence(ids);
-      const formal=materials?.evidence(ids,false,metadataOnly)??[],chunks=files?.evidence(ids,metadataOnly)??[];
+  const currentCapture=async (id:string)=>await files?.readableFile(id)===id||await store.isCurrentEvidence(id);
+  return openMemoryRecords(store,async (ids,{metadataOnly=false,collect}={})=>{
+    const read=async ()=>{
+      const captures=metadataOnly?await store.evidenceMetadata(ids):await store.evidence(ids);
+      const formal=materials?.evidence(ids,false,metadataOnly)??[],chunks=await files?.evidence(ids,metadataOnly)??[];
       collect?.({materials:formal,files:chunks});
       const records=[...captures,...formal,...chunks];
       if(metadataOnly)return records;
       const contexts=materials?.contextsForEvidence(records);
       return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})}));
     };
-    return materials?materials.withReadMetadata(read):read();
-  },id=>Boolean(materials?.isCurrentEvidence(id)||files?.isCurrentEvidence(id)||currentCapture(id)),ids=>{
+    return materials?materials.withReadMetadata(read):await read();
+  },async id=>Boolean(materials?.isCurrentEvidence(id)||await files?.isCurrentEvidence(id)||await currentCapture(id)),async ids=>{
     const selected=[...new Set(ids)],current=materials?.currentEvidenceIds(selected)??new Set<string>();
-    const remaining=selected.filter(id=>!current.has(id)),chunks=files?.currentEvidenceIds(remaining);
-    for(const id of remaining)if(chunks?.has(id)||currentCapture(id))current.add(id);
+    const remaining=selected.filter(id=>!current.has(id)),chunks=await files?.currentEvidenceIds(remaining);
+    const captures=await store.currentEvidenceIds(remaining);
+    for(const id of remaining)if(chunks?.has(id)||captures.has(id)||await files?.readableFile(id)===id)current.add(id);
     return current;
   });
 }

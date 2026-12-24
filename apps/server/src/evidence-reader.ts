@@ -1,4 +1,4 @@
-import {asyncFlatMap,asyncFilter,asyncMap,asyncEvery,asyncSome} from './async-collections.js';
+import {asyncEvery,asyncFilter,asyncFlatMap,asyncMap,asyncSome} from './async-collections.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {isDeepStrictEqual} from 'node:util';
 import {openingMemoryLead,openingMemoryStandingIndexEntry} from './opening-memory.js';
@@ -142,6 +142,7 @@ function memoryLineageBatch():MemoryLineageBatch {
     declarations:{sources:new Map(),intact:new Map()},current:new Map(),ancestors:new Map()};
 }
 const ownerChatMemory=Symbol('owner chat Memory');
+type MemoryListItem=Awaited<ReturnType<MemoryStore['page']>>['items'][number];
 export type MemoryPageArgs=MemoryReadQuery;
 export type MemoryExposure=MemoryReadExposure&{[ownerChatMemory]?:true};
 export class MemoryOriginalWithdrawn extends StoreError {
@@ -298,17 +299,17 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     this.assertOpen();
     const parsed=parseEvidenceRef(ref);if(parsed?.kind!=='memory')return;
     if(!await this.memoryDetailVisible(parsed.id,scope,ownerArchive,{policy:defaultEvidenceExposurePolicy,operation:'expand',reportWithdrawn:true},true))return;
-    return await memoryWithOriginalAvailability(this.store,this.memories.get(parsed.id));
+    return await memoryWithOriginalAvailability(this.store,await this.memories.get(parsed.id));
   }
   async memoryPage(args:MemoryPageArgs={},ownerArchive=false){
     this.assertOpen();
-    return await this.memoryCatalogPage(args,ownerArchive);
+    return this.memoryPageAsync(args,ownerArchive);
   }
   async memoryAsync(ref:string,scope:Range={},ownerArchive=false,exposure:MemoryExposure={policy:defaultEvidenceExposurePolicy,operation:'expand'}):Promise<Memory|undefined>{
     this.assertOpen();
     const parsed=parseEvidenceRef(ref);if(parsed?.kind!=='memory')return;
     if(!await this.memoryDetailVisible(parsed.id,scope,ownerArchive,exposure,exposure.operation==='memory'))return;
-    return await memoryWithOriginalAvailability(this.store,memorySchema.parse(this.memories.get(parsed.id)));
+    return await memoryWithOriginalAvailability(this.store,memorySchema.parse(await this.memories.get(parsed.id)));
   }
   async memoryPageAsync(args:MemoryPageArgs={},ownerArchive=false,exposure:MemoryExposure={policy:defaultEvidenceExposurePolicy,operation:'discover'}){
     this.assertOpen();
@@ -318,7 +319,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(args.level!=='detail')return page;
     const items:Memory[]=[];
     for(const metadata of page.items){
-      try{items.push(await memoryWithOriginalAvailability(this.store,ownerArchive?this.memories.get(metadata.id):metadata));}
+      try{items.push(await memoryWithOriginalAvailability(this.store,ownerArchive||!('evidence' in metadata)?await this.memories.get(metadata.id):metadata));}
       catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
     }
     const present=await this.memoryListStillPresent(items,ownerArchive||exposure[ownerChatMemory]===true);
@@ -342,7 +343,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(!groups.length)return result;
     // An omitted scope is a direct host read. An empty scope still needs the
     // archive's current validity window and exactly one original for each link.
-    const cards=this.memories.getMany(groups.flat(),{...scope,status:'published',excludeWithdrawn:true,includeHistory:scope===undefined});
+    const cards=await this.memories.getMany(groups.flat(),{...scope,status:'published',excludeWithdrawn:true,includeHistory:scope===undefined});
     const eligible=groups.filter(group=>group.every(id=>{
       const card=cards.get(id);
       return card?.status==='published'&&!card.supersededBy;
@@ -378,7 +379,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
 
   private async topicLineageBatch(cards:Memory[],dependencies:string[]){
     const anchors=[...new Set(cards.flatMap(card=>card.evidenceIds))];
-    const proofs=this.memories.lineageEvidence(anchors,dependencies);
+    const proofs=await this.memories.lineageEvidence(anchors,dependencies);
     const ids=new Set([...dependencies,...anchors]);
     for(const card of cards)for(const reference of card.evidence)ids.add(reference.id);
     const receipts=new Set((await this.store.db.all('SELECT id FROM memory_provider_evidence_revocations WHERE id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb))',[JSON.stringify([...ids])])).map(row=>String(row.id)));
@@ -436,8 +437,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(evidenceIds){
       const selected=new Map<string,{material:MaterialRecord;ids:string[]}>();
       for(const id of new Set(evidenceIds)){
-        const record=this.memories.readEvidence([id])[0];
-        if(!record||!withinEvidenceScope(record,scope)||!this.memories.isCurrentEvidence(id))throw new StoreError('Selected evidence is missing or outside the selected range',409);
+        const record=(await this.memories.readEvidence([id]))[0];
+        if(!record||!withinEvidenceScope(record,scope)||!await this.memories.isCurrentEvidence(id))throw new StoreError('Selected evidence is missing or outside the selected range',409);
         const anchor=this.materials&&await this.store.db.get("SELECT item_id AS material_id FROM material_state WHERE id=$1 AND kind='material_evidence'",[`me:${id}`]);
         const material=anchor?this.materials!.get(String(anchor.material_id)):undefined;
         if(material){const entry=selected.get(material.id)??{material,ids:[]};entry.ids.push(id);selected.set(material.id,entry);}
@@ -452,7 +453,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         for(const record of page.items){
           if(await this.hasMaterialSource(record,scope,materialOriginals))continue;
           if(bindings.every(binding=>binding.requires!==undefined)||record.ocr?.status==='pending'||record.ocr?.status==='failed')continue;
-          if(record.ocrText.length&&this.memories.isCurrentEvidence(record.id)&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight'&&
+          if(record.ocrText.length&&await this.memories.isCurrentEvidence(record.id)&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight'&&
             await this.captureExposure(record,'memory',policy,'capture')&&admission.capture(record))raw.add(record.id);
           if(manualPlans.length+raw.size>maximum)throw new StoreError('Choose a smaller range or fewer recipes for memory extraction',413);
         }
@@ -464,8 +465,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   async memorySelection(scope:Range={},maximum=20000,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,requirements:readonly (readonly string[]|undefined)[]=[undefined]){
     const ids=new Set<string>(),waiting:string[]=[],unavailable:string[]=[],materialOriginals=new Set<string>();
     const admission=rangeCaptureAdmission(this.store);
-    const add=(id:string)=>{const record=this.memories.readEvidence([id])[0];
-      if(record&&withinEvidenceScope(record,scope)&&this.memories.isCurrentEvidence(id)&&record.ocrText.length&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight')ids.add(id);
+    const add=async (id:string)=>{const record=(await this.memories.readEvidence([id]))[0];
+      if(record&&withinEvidenceScope(record,scope)&&await this.memories.isCurrentEvidence(id)&&record.ocrText.length&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight')ids.add(id);
       if(ids.size>maximum)throw new StoreError('Choose a smaller range or fewer recipes for memory extraction',413);
     };
     let cursor:string|undefined;
@@ -482,7 +483,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         if(original)materialOriginals.add(original.id);
         const anchors=[...new Set(selections.flatMap(({input})=>input?.evidenceIds??this.materials!.evidenceIds(material.ref)))];
         if(anchors.length){anchors.forEach(add);continue;}
-        for(const member of scoped.members){const id=evidenceRefId(member.ref,'capture');if(id)add(id);}
+        for(const member of scoped.members){const id=evidenceRefId(member.ref,'capture');if(id)await add(id);}
       }
       cursor=page.nextCursor??undefined;
     }while(cursor);
@@ -493,7 +494,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         if(requirements.some(required=>required!==undefined)){unavailable.push(record.id);continue;}
         if(record.ocr?.status==='pending'){waiting.push(record.id);continue;}
         if(record.ocr?.status==='failed'){unavailable.push(record.id);continue;}
-        if(await this.captureExposure(record,'memory',policy,'capture')&&admission.capture(record))add(record.id);
+        if(await this.captureExposure(record,'memory',policy,'capture')&&admission.capture(record))await add(record.id);
       }
       cursor=page.nextCursor??undefined;
     }while(cursor);
@@ -572,9 +573,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const batchViews={scoped:new Map<string,MaterialMember[]|undefined>(),heads:new Map<string,CaptureRecord|undefined>()};
       const originalsCache=new Map<string,number>();
       const declarationCache={sources:new Map<string,boolean>(),intact:new Map<string,boolean>()};
-      const items:Memory[]=[];
+      const items:MemoryListItem[]=[];
       let lastCursor:string|null=null,matched=0,hasMore=false;
-      const consume=async (entries:{item:Memory;cursor:string}[])=>{
+      const consume=async (entries:{item:MemoryListItem;cursor:string}[])=>{
         const cursorById=new Map(entries.map(entry=>[entry.item.id,entry.cursor]));
         const visible=await this.ownerMemoryListVisible(entries.map(entry=>entry.item),args,batchViews,originalsCache,category,members,declarationCache);
         for(const item of visible){
@@ -583,7 +584,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           matched++;
         }
       };
-      const first=this.memories.page({...queryArgs,level:'overview',limit:Math.min(200,offset+limit+1)});
+      const first=await this.memories.page({...queryArgs,level:'overview',limit:Math.min(200,offset+limit+1)});
       const visible=await this.ownerMemoryListVisible(first.items,args,batchViews,originalsCache,category,members,declarationCache);
       for(const item of visible){
         if(matched>=offset&&items.length<limit)items.push(item);
@@ -591,13 +592,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         matched++;
       }
       if(!hasMore&&first.nextCursor){
-        for(const chunk of this.memories.iterateOverview({...queryArgs,cursor:first.nextCursor},200)){
+        for await(const chunk of this.memories.iterateOverview({...queryArgs,cursor:first.nextCursor},200)){
           await consume(chunk);
           if(hasMore)break;
         }
       }
       const last=items.at(-1);
-      const nextCursor=hasMore&&last?(lastCursor??this.memories.cursorFor(last.id)):null;
+      const nextCursor=hasMore&&last?(lastCursor??await this.memories.cursorFor(last.id)):null;
       if(!needTotal)return {items,nextCursor};
       if(!hasMore)return {items,nextCursor:null,total:matched};
       const total=await this.ownerMemoryTotal(args,queryArgs,batchViews,originalsCache,category,members,declarationCache);
@@ -615,7 +616,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     declarationCache:{sources:Map<string,boolean>;intact:Map<string,boolean>},
   ):Promise<number>{
     let total=0;
-    for(const chunk of this.memories.iterateVisibilityMeta(queryArgs,500)){
+    for await(const chunk of this.memories.iterateVisibilityMeta(queryArgs,500)){
       const ids=chunk.map(row=>row.id),dependencies=await this.memoryDependencyIds(ids);
       const originals=await this.memoryOriginalsInScope([...dependencies.values()].flat(),args,true,batchViews,originalsCache);
       for(const row of chunk){
@@ -641,9 +642,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const id=args.id===undefined?undefined:evidenceRefId(args.id,'memory');
     if(args.id!==undefined&&!id)return {items:[],nextCursor:null};
     const withdrawnOnly=visibility==='withdrawn';
-    const page=this.memories.page({...args,id,excludeWithdrawn:!withdrawnOnly,includeTotal:false,level:'overview'});
+    const page=await this.memories.page({...args,id,excludeWithdrawn:!withdrawnOnly,includeTotal:false,level:'overview'});
     const items=await this.memoryCatalogCandidates(page.items,args,ownerArchive,withdrawnOnly);
-    return {...page,items:!withdrawnOnly&&args.level==='detail'?await asyncMap(items,async value=>await memoryWithOriginalAvailability(this.store,this.memories.get(value.id))):items};
+    return {...page,items:!withdrawnOnly&&args.level==='detail'?await asyncMap(items,async value=>await memoryWithOriginalAvailability(this.store,await this.memories.get(value.id))):items};
   }
   private async memoryCatalogCandidates<T extends {id:string}>(cards:T[],args:Range,ownerArchive:boolean,withdrawnOnly=false){
     const ids=cards.map(value=>value.id);
@@ -660,7 +661,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const originalsOfMemory=dependencies.get(value.id);
         return originalsOfMemory?.length&&await asyncEvery(originalsOfMemory,async id=>originals.has(id)||withdrawnOnly&&await (async ()=>{
           const release=await releasedMemoryOriginal(this.store,id);
-          return release?.memoryFingerprints[value.id]===this.memories.get(value.id).fingerprint&&release!==undefined&&withinEvidenceScope(release.record,args);
+          return release?.memoryFingerprints[value.id]===(await this.memories.get(value.id)).fingerprint&&release!==undefined&&withinEvidenceScope(release.record,args);
         })());
       });
     }
@@ -687,7 +688,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!(await this.memoryCatalogPage(args,ownerArchive,'withdrawn')).items.length)return false;
     }
     if(!ownerArchive){
-      const card=this.memories.get(id);
+      const card=await this.memories.get(id);
       if(!await this.memoryLineageVisible(card,await this.memoryLineage(card),scope,false,exposure,strictProof))return false;
     }
     if(!available)throw new MemoryOriginalWithdrawn();
@@ -718,7 +719,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const allowPausedSource=exposure[ownerChatMemory]===true&&(batch?.paused??await this.memorySourceRevokedIds([memoryId])).has(memoryId);
     const readableFile=async (id:string)=>allowPausedSource?await this.files?.retainedMemoryFile(id):await this.files?.readableFile(id);
     const currentEvidence=async (id:string)=>{
-      const current=batch?.current.get(id)??this.memories.isCurrentEvidence(id);
+      const current=batch?.current.get(id)??await this.memories.isCurrentEvidence(id);
       batch?.current.set(id,current);
       return current||allowPausedSource&&Boolean(await readableFile(id));
     };
@@ -731,13 +732,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     };
     const proofs=batch?.proofs;
     let anchors:Awaited<ReturnType<MemoryStore['readEvidenceIfCurrent']>>;
-    if(allowPausedSource)anchors=this.memories.readEvidence(lineage.evidenceIds);
+    if(allowPausedSource)anchors=await this.memories.readEvidence(lineage.evidenceIds);
     else if(proofs&&!lineage.evidenceIds.some(id=>proofs.ambiguous.has(id))){
       // A missing record may have a release receipt. A returned stale record
       // must be rejected, exactly as in readEvidenceIfCurrent.
       if(lineage.evidenceIds.some(id=>proofs.current.get(id)===false))return false;
       anchors=lineage.evidenceIds.flatMap(id=>proofs.byId.get(id)??[]);
-    }else anchors=this.memories.readEvidenceIfCurrent(lineage.evidenceIds);
+    }else anchors=await this.memories.readEvidenceIfCurrent(lineage.evidenceIds);
     if(!anchors||await asyncSome(lineage.evidenceIds,async id=>!anchors.some(anchor=>anchor.id===id)&&!await retained(id))||anchors.some(anchor=>anchor.privacy.excluded))return false;
     if(await asyncSome(lineage.evidence,async proof=>{const anchor=anchors.find(value=>value.id===proof.id);return anchor?(strictProof||allowPausedSource||anchor.provenance?.uri?.startsWith('material:'))&&!memoryEvidenceProofMatches(anchor,proof,batch?.fingerprints):!await retained(proof.id);}))return false;
     const materialAncestors=new Set<string>();
@@ -747,7 +748,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       // readEvidenceIfCurrent checked this exact canonical record already.
       if(!allowPausedSource)batch?.current.set(anchor.id,true);
       if(anchor.provenance?.uri?.startsWith('material:')){
-        const parents=batch?.ancestors.get(anchor.id)??this.memories.dependencyIds(anchor.id);
+        const parents=batch?.ancestors.get(anchor.id)??await this.memories.dependencyIds(anchor.id);
         batch?.ancestors.set(anchor.id,parents);
         for(const id of parents)materialAncestors.add(id);
       }
@@ -802,7 +803,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return true;
   }
-  private async ownerMemoryListVisible(items:Memory[],scope:Range,batchViews?:EvidenceBatchViews,originalsCache?:Map<string,number>,category?:MemoryCategoryFilter,members?:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>},declarationCache?:{sources:Map<string,boolean>;intact:Map<string,boolean>}){
+  private async ownerMemoryListVisible(items:MemoryListItem[],scope:Range,batchViews?:EvidenceBatchViews,originalsCache?:Map<string,number>,category?:MemoryCategoryFilter,members?:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>},declarationCache?:{sources:Map<string,boolean>;intact:Map<string,boolean>}){
     if(!items.length)return items;
     const ids=items.map(value=>value.id),dependencies=await this.memoryDependencyIds(ids);
     const originals=await this.memoryOriginalsInScope([...dependencies.values()].flat(),scope,true,batchViews,originalsCache);
@@ -821,7 +822,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           :value.domain==='personal'?'preference':'all';
         if(resolved!==category)return [];
       }
-      return [{...value,...(stored.stale_reason?{staleReason:String(stored.stale_reason)}:{}),...(stored.updated_at?{updatedAt:String(stored.updated_at)}:{})} as Memory];
+      return [{...value,...(stored.stale_reason?{staleReason:memorySchema.shape.staleReason.parse(stored.stale_reason)}:{}),...(stored.updated_at?{updatedAt:String(stored.updated_at)}:{})}];
     });
   }
   private memoryCodingScopeMatches(scope:Range,refs:Memory['scopeRefs']){
@@ -836,7 +837,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       // pass. Every send still checks the current source and anchor proofs.
       const batch=memoryLineageBatch();
       for(const card of cards){
-        if(!await this.memoryLineageVisible(this.memories.get(card.id),await this.memoryLineage(card),{},false,{policy,operation:'memory'},true,batch))throw new StoreError('Integration Memory or its exact original proof is not readable',409);
+        if(!await this.memoryLineageVisible(await this.memories.get(card.id),await this.memoryLineage(card),{},false,{policy,operation:'memory'},true,batch))throw new StoreError('Integration Memory or its exact original proof is not readable',409);
       }
     };
     if(this.materials)this.materials.withReadMetadata(check);
@@ -853,7 +854,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private async currentOpeningCardsAllowed<T extends {id:string}>(entries:T[],project:(card:Memory)=>T|undefined,asOf?:string,ownerChatScope?:Range){
     if(!entries.length)return true;
     const ids=entries.map(entry=>entry.id);
-    const cards=this.memories.getMany(ids,{...ownerChatScope,status:'published',asOf,excludeWithdrawn:true});
+    const cards=await this.memories.getMany(ids,{...ownerChatScope,status:'published',asOf,excludeWithdrawn:true});
     const visible=await this.memoryCatalogCandidates([...cards.values()],ownerChatScope??{},ownerChatScope!==undefined);
     if(visible.length!==cards.size)return false;
     // A privacy change can precede derived-card invalidation. Check the
@@ -1165,7 +1166,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   /** Owner deletion rules carry derived text, not a grant to seed raw originals.
    * Check their retained lineage against current source revocation. */
   async deletionContextAllowed(id:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):Promise<boolean> {
-    const record=this.memories.readEvidence([id])[0];if(!record){
+    const record=(await this.memories.readEvidence([id]))[0];if(!record){
       if(!await this.store.db.get("SELECT 1 FROM evidence_links WHERE owner_type='memory_deletion' AND target_type='item' AND target_id=$1 LIMIT 1",[id]))return false;
       const release=await releasedMemoryOriginal(this.store,id);if(!release||release.restoredArchive)return false;
       const sourceId=release.record.provenance?.sourceId??undefined;let kind=release.sourceKind;
@@ -1313,7 +1314,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const selected=[...new Set(ids)],selectedIds=new Set(selected);
     if(!selected.length)return true;
     if(!fingerprints||selected.some(id=>!fingerprints[id]))return false;
-    const records=new Map(this.memories.readCurrentEvidence(selected).map(record=>[record.id,record]));
+    const records=new Map((await this.memories.readCurrentEvidence(selected)).map(record=>[record.id,record]));
     const materialPermissions=new Map<string,boolean>(),materials=new Map<string,MaterialRecord|undefined>(),granted=new Map<string,Set<string>>();
     const material=(id:string)=>{if(!materials.has(id))materials.set(id,this.materials?.get(id));return materials.get(id);};
     for(const pin of inputs??[]){
@@ -1783,14 +1784,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private async agentMemoryPage(args:MemoryPageArgs,exposure:MemoryExposure){
     return await this.withReadMetadata(async ()=>{
       const limit=Math.min(100,Math.max(1,args.limit??30));
-      const items:Awaited<ReturnType<EvidenceReader['memoryPage']>>['items']=[];
+      const items:MemoryListItem[]=[];
       const ownerChat=exposure[ownerChatMemory]===true;
       const batch=memoryLineageBatch();
       let cursor=args.cursor;
       for(let scan=0;scan<20;scan++){
         const page=await this.memoryCatalogPage({...args,level:'overview',cursor,limit:100},ownerChat);
         const ids=page.items.map(item=>item.id),dependencies=await this.memoryDependencyIds(ids);
-        const cards=this.memories.getMany(ids);
+        const cards=await this.memories.getMany(ids);
         if(ownerChat)batch.paused=await this.memorySourceRevokedIds(ids);
         for(let index=0;index<page.items.length;index++){
           const memory=page.items[index],card=cards.get(memory.id);
@@ -1801,7 +1802,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           items.push(args.level==='detail'?card:memory);
           if(items.length===limit){
             const more=index<page.items.length-1||page.nextCursor!==null;
-            return {items,nextCursor:more?this.memories.cursorFor(memory.id,args.order):null};
+            return {items,nextCursor:more?await this.memories.cursorFor(memory.id,args.order):null};
           }
         }
         cursor=page.nextCursor??undefined;
@@ -1821,10 +1822,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const {store,sources}=this,{diagnostics}=options;
     const policy=options.exposurePolicy??defaultEvidenceExposurePolicy;
     const operation=(normal:'discover'|'expand'):EvidenceOperation=>options.currentOperation?.()==='memory'?'memory':normal;
-    const processingPinAllowed=(id:string,canonicalRecord?:CaptureRecord)=>{
+    const processingPinAllowed=async (id:string,canonicalRecord?:CaptureRecord)=>{
       const pins=options.currentProcessingEvidence?.();
       if(!pins||!Object.hasOwn(pins,id))return true;
-      const canonical=canonicalRecord??this.memories.readEvidence([id])[0];
+      const canonical=canonicalRecord??(await this.memories.readEvidence([id]))[0];
       return Boolean(canonical&&memoryEvidenceFingerprint(canonical)===pins[id]);
     };
     const episodeAllowed=async (record:CaptureRecord)=>operation('discover')==='discover'&&!record.privacy.excluded&&
@@ -1843,7 +1844,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       }
       if(record.source!=='screen')return true;
       const pins=options.currentProcessingEvidence?.();
-      if(pins&&Object.hasOwn(pins,record.id))return processingPinAllowed(record.id,canonicalRecord);
+      if(pins&&Object.hasOwn(pins,record.id))return await processingPinAllowed(record.id,canonicalRecord);
       if(this.materials&&await this.store.db.get("SELECT 1 FROM evidence_links m JOIN material_state h ON h.id='mh:'||(m.metadata_json#>>'{material_id}') AND h.kind='material_head' AND h.revision=(m.metadata_json#>>'{revision}') WHERE m.owner_type='material_rev' AND m.target_type='capture' AND m.target_id=$1 AND h.current LIMIT 1",['capture:'+record.id]))return true;
       return Boolean(await this.store.db.get("SELECT 1 FROM item_outputs a,jsonb_array_elements(a.metadata_json->'_inputs') i WHERE a.kind='ctx_artifact' AND (i.value#>>'{id}')=$1 LIMIT 1",[record.id]));
     };
@@ -1851,7 +1852,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const inputs=batch?batch.inputs:options.currentMaterialInputs?.();
       const imageGrant=(options.currentGrantContext?.() as {processingImages?:readonly MemoryImageGrant[]}|undefined)?.processingImages?.find(grant=>grant.id===record.id);
       if((operation('expand')==='memory'||imageGrant)&&inputs?.length&&record.provenance?.uri?.startsWith('material:')){
-        const expected=options.currentProcessingEvidence?.()?.[record.id],canonical=expected&&(batch?batch.canonical.get(record.id):this.memories.readEvidence([record.id])[0]);
+        const expected=options.currentProcessingEvidence?.()?.[record.id],canonical=expected&&(batch?batch.canonical.get(record.id):(await this.memories.readEvidence([record.id]))[0]);
         if(!canonical||memoryEvidenceFingerprint(canonical)!==expected)return false;
         return await asyncSome(inputs,async pin=>{
           if(!pin.evidenceIds.includes(record.id))return false;
@@ -1862,7 +1863,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           batch?.selections.set(pin,allowed);return allowed;
         });
       }
-      if(!processingPinAllowed(record.id,batch?.canonical.get(record.id))||!await originalAllowed(record,batch?.canonical.get(record.id)))return false;
+      if(!await processingPinAllowed(record.id,batch?.canonical.get(record.id))||!await originalAllowed(record,batch?.canonical.get(record.id)))return false;
       return await this.captureExposure(record,operation('expand'),policy,'capture',false,batch?.materialAccess);
     };
     const view:ContextReader={
@@ -1884,7 +1885,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const recordMemoryDeps=async (memoryId:string)=>{
           const dependencies=await this.store.db.all("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=$1",[memoryId]);
           if(!dependencies.length){complete=false;return;}
-          ids.add(memoryId);for(const row of dependencies)for(const id of this.memories.dependencyIds(String(row.evidence_id)))ids.add(id);
+          ids.add(memoryId);for(const row of dependencies)for(const id of await this.memories.dependencyIds(String(row.evidence_id)))ids.add(id);
         };
         for(const value of page.entries){const entry=value as {layer?:string;id?:string;sourceId?:string;revision?:string;recentItems?:{id?:string}[]};
           if(entry.layer==='source'){if(entry.id)await options.assertSources?.([entry.id]);continue;}
@@ -1895,7 +1896,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           }
           if(!entry.id)continue;
           if(entry.layer==='memory'){await recordMemoryDeps(entry.id);}
-          else if(entry.revision){const originals=await this.artifactMembers(entry.id,entry.revision,args);if(!originals){complete=false;continue;}for(const id of originals.members)for(const dependency of this.memories.dependencyIds(id))ids.add(dependency);
+          else if(entry.revision){const originals=await this.artifactMembers(entry.id,entry.revision,args);if(!originals){complete=false;continue;}for(const id of originals.members)for(const dependency of await this.memories.dependencyIds(id))ids.add(dependency);
           }else complete=false;
         }
         if(overviewMaterialRefs.length){
@@ -1963,7 +1964,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const selected=await parent();if(!selected)throw new StoreError('Image not found in authorized evidence',404);
         return await readEvidenceImage(store,this.files,this.archivedFiles,{...input,id:selected.id,attachmentId},async ()=>{
           const record=await parent();return Boolean(options.allowQueryImages?.()&&record&&record.id===selected.id&&
-            processingPinAllowed(record.id)&&await originalAllowed(record)&&await this.captureExposure(record,operation('expand'),policy,'image'));
+            await processingPinAllowed(record.id)&&await originalAllowed(record)&&await this.captureExposure(record,operation('expand'),policy,'image'));
         });
       },
       readFileEvidence:async args=>{const requested=z.string().uuid().parse(args.id),id=await this.files?.readableFile(requested);if(!id)return {status:'unavailable'};const original=(await this.evidenceById([id],args))[0];if(!original||!await this.captureExposure(original,operation('expand'),policy))return {status:'unavailable'};const result=await this.readFileEvidence({...args,id:formatEvidenceRef('capture',id)});return await this.files?.readableFile(requested)===id?result:{status:'unavailable'};},
@@ -1997,10 +1998,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const exposure:MemoryExposure={policy,operation:operation('discover')};
         if(exposure.operation!=='memory'&&options.currentOwnerChat?.())exposure[ownerChatMemory]=true;
         const page=await this.memoryPageAsync({...args,id,asOf:args.asOf??options.currentContextTime?.(),level:args.id?'detail':'overview'},false,exposure);
-        const refs:Memory['evidence']=args.id?page.items.flatMap(item=>item.evidence??[]):[];
+        const refs:Memory['evidence']=args.id?page.items.flatMap(item=>'evidence' in item?item.evidence:[]):[];
         const references=refs.map(e=>({id:e.id,capturedAt:e.capturedAt,characters:e.length??0}));
         if(id&&exposure[ownerChatMemory]&&(await this.memorySourceRevokedIds(page.items.map(item=>item.id))).size){
-          const items=page.items.map((item:Memory)=>({...item,evidence:item.evidence.map(({quote,offset,length,image,fileEvidence,fileIndex,...proof})=>({...proof,originalAvailable:false}))}));
+          const items=page.items.map(item=>({...item,evidence:('evidence' in item?item.evidence:[]).map(({quote,offset,length,image,fileEvidence,fileIndex,...proof})=>({...proof,originalAvailable:false}))}));
           return {...page,items,references,...(args.includeEvidence?{sourceSpans:[],sourceCoverage:{references:refs.length,delivered:0,partial:refs.length>0}}:{})};
         }
         if(!args.id||!args.includeEvidence)return {...page,references};
@@ -2008,7 +2009,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         let partial=false;
         for(const ref of refs){
           if(sourceSpans.length===3){partial=true;break;}
-          const record=(await this.evidenceById([ref.id],args))[0],canonical=this.memories.readEvidence([ref.id])[0];
+          const record=(await this.evidenceById([ref.id],args))[0],canonical=(await this.memories.readEvidence([ref.id]))[0];
           const offset=ref.offset,quotedLength=ref.length;
           // Verify the stored locator against the original now, not a saved quote.
           // Historical immutable originals remain labelled historical by context().
@@ -2025,7 +2026,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       search:async args=>await diagnostics.measure('source','search',async()=>{const results=await this.agentSearch(args,policy,operation('discover'));return Object.assign(await this.context(results),{retrieval:results.retrieval});},rows=>({count:rows.length})),timeline:async args=>await diagnostics.measure('source','timeline',async ()=>{const page=await this.agentTimeline(args,policy,operation('discover'));return {...page,items:await this.context(page.items)};},page=>({count:page.items.length})),evidence:async args=>await diagnostics.measure('source','evidence',async ()=>{
         const read=async ()=>{
           const inputs=options.currentMaterialInputs?.(),canonical=new Map<string,CaptureRecord>();
-          if(inputs?.length)for(const record of this.memories.readEvidence(args.ids.map(ref=>evidenceRefId(ref,'capture')??ref)))if(!canonical.has(record.id))canonical.set(record.id,record);
+          if(inputs?.length)for(const record of await this.memories.readEvidence(args.ids.map(ref=>evidenceRefId(ref,'capture')??ref)))if(!canonical.has(record.id))canonical.set(record.id,record);
           const batch={inputs,canonical,selections:new Map<MaterialInputPin,boolean>(),materialAccess:new Map<string,boolean>()};
           return await this.context(await asyncFilter((await this.evidenceById(args.ids,args,{scoped:new Map(),heads:new Map()})),async record=>await boundedEvidenceAllowed(record,batch)));
         };

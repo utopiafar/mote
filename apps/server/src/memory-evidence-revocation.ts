@@ -83,3 +83,52 @@ export async function revokeMemoryEvidence(db:PgDatabase,ids:readonly string[],d
     return memories;
   });
 }
+
+// Changes to an interpretation revoke permission to reuse its downstream
+// products. The original capture is independent and remains available.
+export async function retireMemoryProducts(db:PgDatabase,ids:readonly string[],deleted=false){
+  if(!ids.length)return;
+  await db.transaction(async tx=>{
+    const rows=await tx.all<{owner_type:string;owner_id:string;role:string}>(`SELECT owner_type,owner_id,role FROM evidence_links
+      WHERE target_type='item' AND target_id=ANY($1) AND owner_type IN ('task','assistant_card','assistant_commitment_event')`,[ids]);
+    const owners=(kind:string)=>rows.filter(r=>r.owner_type===kind).map(r=>r.owner_id);
+    const events=owners('assistant_commitment_event');
+    if(events.length){
+      await tx.run(`WITH changed AS (UPDATE assistant_commitment_events SET stale=true,
+        private_json=CASE WHEN $2 THEN NULL ELSE private_json END WHERE event_id=ANY($1) RETURNING commitment_id)
+        UPDATE assistant_commitments SET revision=revision+1,updated_at=now() WHERE id IN (SELECT commitment_id FROM changed)`,[events,deleted]);
+    }
+    const versions=rows.filter(r=>r.owner_type==='assistant_card').map(r=>({card:r.owner_id,version:r.role.replace(/^(evidence|context):/,'')}));
+    if(versions.length){
+      await tx.run(`WITH changed AS (UPDATE assistant_card_versions SET stale=true,private_json=CASE WHEN $2 THEN NULL ELSE private_json END
+        WHERE (card_id,version) IN (SELECT card,version FROM jsonb_to_recordset($1) v(card text,version text)) RETURNING card_id,version)
+        UPDATE assistant_cards SET state='stale',revision=revision+1,updated_at=now(),accepted_task_id=CASE WHEN $2 THEN NULL ELSE accepted_task_id END
+        WHERE (id,current_version) IN (SELECT card_id,version FROM changed)`,[JSON.stringify(versions),deleted]);
+    }
+    await tx.run(`UPDATE assistant_card_feedback SET stale=true,private_json=CASE WHEN $2 THEN NULL ELSE private_json END
+      WHERE seq IN (SELECT feedback_seq FROM assistant_card_feedback_evidence WHERE evidence_id=ANY($1))`,[ids,deleted]);
+    if(deleted){
+      await tx.run(`UPDATE task_records SET state='stale',revision=revision+1,input_json=NULL,result_json=NULL,
+        updated_at=now() WHERE id=ANY($1)`,[owners('task')]);
+      await tx.run("DELETE FROM evidence_links WHERE (owner_type='memory' AND owner_id=ANY($1)) OR (target_type='item' AND target_id=ANY($1))",[ids]);
+      for(const id of ids)await tx.run(`UPDATE memory_provider_evidence_revocations
+        SET json=json #- ARRAY['releasedOriginal','memoryFingerprints',$1]
+        WHERE json#>'{releasedOriginal,memoryFingerprints}' ? $1`,[id]);
+      await recordMemoryOperationChange(db,ids);
+    }
+    await bumpProjectionRevision(db,'memory-results','assistant','ideas-base');
+  });
+}
+
+export async function invalidateMemoryDescendants(db:PgDatabase,id:string,reason:'memory_deleted'|'evidence_changed'){
+  const rows=await db.all<{id:string;tier:string|null}>(`WITH RECURSIVE affected(id) AS (
+    SELECT $1::text UNION SELECT m.id FROM affected a JOIN memories m ON (m.json->'relatedMemoryIds') ? a.id
+  ) UPDATE memories SET status='stale',updated_at=now(),embedding=NULL,embedding_model=NULL,
+    json=json||jsonb_build_object('status','stale','staleReason',$2::text,'updatedAt',now())
+    WHERE id IN (SELECT id FROM affected) AND id<>$1 RETURNING id,tier`,[id,reason]);
+  const ids=rows.map(r=>r.id);
+  for(const row of rows)await recordMemoryLifecycleEvent(db,row.id,row.tier);
+  await recordMemoryOperationChange(db,ids);
+  await retireMemoryProducts(db,ids);
+  return ids;
+}

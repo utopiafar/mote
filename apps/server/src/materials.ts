@@ -120,12 +120,11 @@ const currentEvidenceAllowed=(row:CurrentEvidenceRow|undefined)=>Boolean(row&&!r
 
 /** Load immutable original coordinates by the requested anchor IDs. */
 export function prepareMaterialEvidenceUriLookup(db:Store['db']){
-  // A head-first join can scan all retained evidence for a single requested ID.
-  const anchors=db.prepare(`SELECT e.content_text AS id,e.item_id AS material_id,e.revision,json_extract(e.metadata_json,'$.block_id') AS block_id FROM json_each(?) wanted
-    CROSS JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'
-    CROSS JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE h.current=1`);
-  return (ids:readonly string[]):ReadonlyMap<string,string>=>{
-    const rows=anchors.all(JSON.stringify([...new Set(ids)])) as {id:string;material_id:string;revision:string;block_id:string}[];
+  return async (ids:readonly string[])=>{
+    const rows=await db.all<{id:string;material_id:string;revision:string;block_id:string}>(`SELECT e.content_text AS id,e.item_id AS material_id,
+      e.revision,e.metadata_json->>'block_id' AS block_id FROM unnest($1::text[]) wanted(value)
+      JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'
+      JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE h.current`,[[...new Set(ids)]]);
     return new Map(rows.map(anchor=>[anchor.id,`material:${anchor.material_id}@${anchor.revision}#${anchor.block_id}`]));
   };
 }
