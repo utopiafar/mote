@@ -113,7 +113,7 @@ type RawItemRow = {
   payload_json: Record<string, unknown>;
   provider_meta_json: Record<string, unknown>;
   privacy_excluded: boolean | null;
-  updated_at: Date;
+  row_version: string;
   deleted_at: Date | null;
 };
 
@@ -158,7 +158,7 @@ const ITEM_COLUMNS = `
   i.canonical_item_id,i.semantic_fingerprint,i.device_id,i.device_name,i.platform,
   i.observed_at,i.modified_at,i.occurred_at,i.occurred_end,i.time_basis,i.time_source,
   i.participants_json,i.owner_role,i.title,i.body_text,i.content_text,i.summary,
-  i.uri,i.mime,i.asset_hash,i.payload_json,i.provider_meta_json,i.privacy_excluded,i.updated_at,i.deleted_at
+  i.uri,i.mime,i.asset_hash,i.payload_json,i.provider_meta_json,i.privacy_excluded,i.xmin::text AS row_version,i.deleted_at
 `;
 
 const ITEM_COLUMNS_NO_TEXT = `
@@ -166,7 +166,7 @@ const ITEM_COLUMNS_NO_TEXT = `
   i.canonical_item_id,i.semantic_fingerprint,i.device_id,i.device_name,i.platform,
   i.observed_at,i.modified_at,i.occurred_at,i.occurred_end,i.time_basis,i.time_source,
   i.participants_json,i.owner_role,i.title,'' AS body_text,'' AS content_text,i.summary,
-  i.uri,i.mime,i.asset_hash,i.payload_json,i.provider_meta_json,i.privacy_excluded,i.updated_at,i.deleted_at
+  i.uri,i.mime,i.asset_hash,i.payload_json,i.provider_meta_json,i.privacy_excluded,i.xmin::text AS row_version,i.deleted_at
 `;
 
 type Auth={state?:string;excludedSourceIds?:string[]};
@@ -215,12 +215,14 @@ export class ContextReadService {
     const ids=rows.map(r=>r.id);
     const facts=text?await this.getStructuredFactOutputs(ids):new Map<string,ContextItemOutputView[]>();
     // Recheck after hydration, including callbacks that may have changed during the awaits.
-    const current=new Map((await this.db.all<{id:string;updated_at:Date}>(`SELECT i.id,i.updated_at FROM items i
-      WHERE i.id=ANY($1) AND ${visibleCaptureSql(this.db)} ${options.includeDeleted?'':'AND i.deleted_at IS NULL'}
-      ${options.includePrivacyExcluded?'':'AND NOT i.privacy_excluded'}`,[ids])).map(r=>[r.id,r.updated_at.getTime()]));
     const denied=await this.excludedSourceIds(options.excludedSourceIds);
     if(options.mode==='background'&&!await this.isBackgroundAuthorized())return [];
-    return rows.filter(r=>current.get(r.id)===r.updated_at.getTime()&&!this.isExcluded(r.source_id,r.device_id,denied))
+    const current=new Map((await this.db.all<{id:string;row_version:string}>(`SELECT i.id,i.xmin::text AS row_version FROM items i
+      WHERE i.id=ANY($1) AND ${visibleCaptureSql(this.db)}
+      ${options.includeDeleted&&options.mode!=='background'?'':'AND i.deleted_at IS NULL'}
+      ${options.includePrivacyExcluded&&options.mode!=='background'?'':'AND NOT i.privacy_excluded'}
+      ${options.includeShadowed?'':'AND i.canonical_item_id IS NULL'}`,[ids])).map(r=>[r.id,r.row_version]));
+    return rows.filter(r=>current.get(r.id)===r.row_version&&!this.isExcluded(r.source_id,r.device_id,denied))
       .map(r=>({...mapRow(r,text),...(facts.has(r.id)?{outputs:facts.get(r.id)}:{})}));
   }
 

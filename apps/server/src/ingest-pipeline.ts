@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type {PgDatabase,PgTransaction} from './pg-database.js';
-import {lockEvidence,writeChanges} from './pg-evidence.js';
+import {visibleCaptureSql} from './file-access.js';
+import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
+import {lockEvidence,writeChanges,removeArtifacts} from './pg-evidence.js';
 import {bumpProjectionRevision} from './projection-revisions.js';
 import {
   canonicalIngestEnvelopeSchema,
@@ -371,8 +373,9 @@ export class IngestPipeline {
   async recordOutput(input: ItemOutputInput) {
     if(!OUTPUT_KIND_SET.has(input.kind))throw new StoreError('Disallowed item_outputs kind',422);
     return this.db.transaction(async tx=>{
-      const item=await tx.get<{revision:string;body_text:string}>(`SELECT revision,body_text FROM items
-        WHERE id=$1 AND deleted_at IS NULL AND NOT privacy_excluded AND canonical_item_id IS NULL FOR UPDATE`,[input.itemId]);
+      const item=await tx.get<{revision:string;body_text:string}>(`SELECT i.revision,i.body_text FROM items i
+        WHERE i.id=$1 AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.canonical_item_id IS NULL
+          AND ${visibleCaptureSql(this.db)} FOR UPDATE OF i`,[input.itemId]);
       if(!item)throw new StoreError('Item not found',404);
       if(input.expectedRevision!==undefined&&item.revision!==input.expectedRevision)throw new StoreError('Item revision changed',409);
       const id=input.id??randomUUID(), current=input.current!==false, ts=this.now();
@@ -424,13 +427,14 @@ export class IngestPipeline {
     const source=await tx.get<{owner_account_json:Record<string,unknown>;enabled:boolean;excluded:boolean}>(
       'SELECT owner_account_json,enabled,excluded FROM sources WHERE id=$1 FOR SHARE',[envelope.sourceId]);
     if(!envelope.deleted&&(!source?.enabled||source.excluded))throw new StoreError('Source unavailable',403);
-    const existing=await tx.get<{id:string;revision:string;payload_json:{turns?:IngestConversationTurn[]};canonical_item_id:string|null;
+    const existing=await tx.get<{id:string;revision:string;asset_hash:string|null;semantic_fingerprint:string|null;payload_json:{turns?:IngestConversationTurn[]};canonical_item_id:string|null;
       deleted_at:Date|null;occurred_at:Date;time_basis:EventTimeBasis;time_source:string;owner_role:IngestOwnerRole;signature:string}>(`
       SELECT *,metadata_json->>'ingestFingerprint' AS signature FROM items
       WHERE source_id=$1 AND external_id=$2 AND fingerprint IS NULL AND metadata_json ? 'ingestFingerprint' FOR UPDATE`,
       [envelope.sourceId,envelope.externalId]);
     const signature=createHash('sha256').update(JSON.stringify(envelope)).digest('hex');
     const isAppendConversation=Boolean(envelope.modality==='conversation'&&envelope.conversation?.appendOnly);
+    if(existing&&envelope.id&&existing.id!==envelope.id)throw new StoreError('Item identity conflict',409);
     if(existing?.deleted_at&&!envelope.deleted)throw new StoreError('Item deleted',410);
     if(existing?.revision===envelope.revision&&Boolean(existing.deleted_at)===Boolean(envelope.deleted)){
       if(existing.signature===signature)return {
@@ -502,6 +506,10 @@ export class IngestPipeline {
     };
     const names=Object.keys(fields),values=Object.values(fields);
     if(existing){
+      const chunks=await tx.all<{id:string}>('SELECT id FROM item_chunks WHERE item_id=$1 FOR UPDATE',[itemId]);
+      const inputs=[itemId,...chunks.map(r=>r.id)];
+      const obsolete=await removeArtifacts(tx,[],inputs);
+      await revokeMemoryEvidence(this.db,[...inputs,...obsolete],!!envelope.deleted||!!envelope.privacyExcluded);
       await tx.run(`UPDATE items SET ${names.map((n,i)=>n+'=$'+(i+2))} WHERE id=$1`,[itemId,...values]);
       await tx.run('UPDATE item_outputs SET current=false WHERE item_id=$1 AND current',[itemId]);
       await tx.run('DELETE FROM item_chunks WHERE item_id=$1',[itemId]);
@@ -521,11 +529,12 @@ export class IngestPipeline {
     await this.rebuildItemContentText(tx,itemId,bodyText);
     let canonicalItemId:string|null=null;
     const promotedSiblingIds:string[]=[];
-    if(assetHash||semanticFp){
+    const regroup=async(hash:string|null,semantic:string|null)=>{
+      if(!hash&&!semantic)return;
       const rows=await tx.all<Omit<SiblingCandidate,'observed_at'>&{observed_at:Date}>(`
         SELECT id,source_id,source_kind,observed_at,canonical_item_id FROM items
         WHERE (asset_hash=$1 OR semantic_fingerprint=$2) AND deleted_at IS NULL AND NOT privacy_excluded
-          AND metadata_json ? 'ingestFingerprint' ORDER BY id FOR UPDATE`,[assetHash,semanticFp]);
+          AND metadata_json ? 'ingestFingerprint' ORDER BY id FOR UPDATE`,[hash,semantic]);
       const ranked=rankSiblings(rows.map(row=>({...row,observed_at:row.observed_at.toISOString()})));
       const multiple=new Set(rows.map(row=>row.source_id)).size>1;
       for(const row of ranked){
@@ -533,9 +542,18 @@ export class IngestPipeline {
         if(row.id===itemId)canonicalItemId=winner;
         if(row.canonical_item_id===winner)continue;
         await tx.run('UPDATE items SET canonical_item_id=$2,updated_at=$3 WHERE id=$1',[row.id,winner,ts]);
-        if(row.id!==itemId)promotedSiblingIds.push(row.id);
+        if(row.id!==itemId){
+          if(!promotedSiblingIds.includes(row.id))promotedSiblingIds.push(row.id);
+          if(winner){
+            const stale=await removeArtifacts(tx,[],[row.id]);
+            await revokeMemoryEvidence(this.db,[row.id,...stale],false);
+          }
+        }
       }
-    }
+    };
+    if(existing&&(existing.asset_hash!==assetHash||existing.semantic_fingerprint!==semanticFp))
+      await regroup(existing.asset_hash,existing.semantic_fingerprint);
+    await regroup(assetHash,semanticFp);
     await writeChanges(tx,[itemId],envelope.deleted?'delete':'upsert');
     await writeChanges(tx,promotedSiblingIds,'supersede');
     const shadowed = canonicalItemId !== null;

@@ -52,3 +52,27 @@ test('scoped substring retrieval handles short CJK, literal wildcards and revoke
   assert.equal(await reader.getById(id),undefined);
   assert.deepEqual(await reader.getOutputs(id),[]);
 });
+
+import {hydrateDerivedCaptureText} from '../src/ingest-adapters.js';
+
+test('replacement promotes the old dedup group, revokes stale facts and refuses outputs on excluded sources',async t=>{
+  const {db,close}=await createTestPgDatabase();
+  t.after(close);
+  const ingest=new IngestPipeline(db),reader=new ContextReadService(db);
+  const fp='a'.repeat(64);
+  const a={...note,sourceKind:'local-files',semanticFingerprint:fp};
+  const {id}=await ingest.ingest(a);
+  const peer=await ingest.ingest({...note,sourceId:'upload',sourceKind:'upload',semanticFingerprint:fp});
+  assert.equal(peer.canonicalItemId,id);
+  await db.run("INSERT INTO memories(id,status) VALUES('old-memory','published')");
+  await db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id) VALUES('memory','old-memory','item',$1)",[id]);
+  await ingest.ingest({...a,revision:'2',text:'移动记录',semanticFingerprint:'b'.repeat(64)});
+  assert.equal((await reader.query()).length,2);
+  assert.equal((await db.get("SELECT status FROM memories WHERE id='old-memory'"))?.status,'stale');
+  assert.equal((await hydrateDerivedCaptureText(db,[id])).get(id),'移动记录');
+  await ingest.upsertSource({id:note.sourceId,kind:'local-files',excluded:true});
+  await assert.rejects(ingest.recordOutput({itemId:id,kind:'ocr',contentText:'late'}),{statusCode:404});
+  assert.equal((await hydrateDerivedCaptureText(db,[id])).size,0);
+  await ingest.ingest({...a,deleted:true,revision:'3'});
+  assert.equal(await db.get("SELECT id FROM memories WHERE id='old-memory'"),undefined);
+});
