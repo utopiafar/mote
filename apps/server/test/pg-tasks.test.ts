@@ -39,7 +39,7 @@ for(const steering of [false,true])test('the owner starts a saved draft once and
     const prepared=await tasks.prepareQuery(await tasks.withTaskContext(input));
     return tasks.execute(prepared,async value=>{
       assert.deepEqual(value.evidenceIds,[id]);calls++;
-      return {answer:JSON.stringify({answer:'Verified summary',actions:[]}),trace:[],citations,runId:randomUUID(),evidenceDependencies};
+      return {answer:JSON.stringify({answer:'Verified summary',actions:steering?[{kind:'todo.create',todo:{title:'Generated reminder'},evidence:[{id,quote:'Generated note'}]}]:[]}),trace:[],citations,runId:randomUUID(),evidenceDependencies};
     },()=>({modelProfileId:"generated",modelOverride:"generated",configurationFingerprint:"generated",assertCurrent:async()=>{await store.db.get("SELECT 1");}}));
   },check,check,async result=>check(result.evidenceDependencies?.ids??[]),()=>undefined,()=>1,true,reader.memories,tasks);
   try{
@@ -68,6 +68,29 @@ for(const steering of [false,true])test('the owner starts a saved draft once and
     assert.equal(status.items.length,1);
     assert.deepEqual((await tasks.byTurn(conversationId,turnId,{kind:'selection',sourceIds:[]})).items,[]);
     await assert.rejects(drafts.command({...command,goal:'Changed'}),/changed/);
+    if(steering){
+      const {FileStore}=await import('../src/files.js');
+      const {Connections}=await import('../src/connections.js');
+      const {createActionsServiceInputs}=await import('../src/action-service-inputs.js');
+      const {createActionsServices}=await import('../src/plugins/actions-services.js');
+      const sources=new SourceStore(store),files=new FileStore(store,sources),connections=new Connections(store,sources);
+      await connections.init();
+      const deps=createActionsServiceInputs({store,files,sources,connections,executor:queue,assistantTasks:tasks,
+        query:async()=>{throw Error('unexpected model request');},configured:()=>false,actionProviders:()=>[],
+        authorization:{credential:()=>undefined,connectionIdentity:()=>undefined}});
+      const service=createActionsServices(deps.inputs),app=(await import('fastify')).default();
+      try{
+        await service.prepare();await service.start();service.routes(app);
+        const request={taskId:items[0].task.id,expectedRevision:items[0].task.revision,index:0,scope};
+        const create=()=>app.inject({method:'POST',url:'/api/assistant/action-commands',payload:request});
+        const responses=await Promise.all([create(),create()]);
+        for(const response of responses)assert.equal(response.statusCode,200,response.body);
+        const linked=responses[0].json().drafts[0].linked;
+        assert.equal(linked.kind,'todo.create');assert.deepEqual(responses[1].json().drafts[0].linked,linked);
+        assert.equal((await store.db.all('SELECT id FROM todos')).length,1);
+        assert.equal((await store.db.all("SELECT id FROM assistant_control_state WHERE kind='assistant_action_link'")).length,1);
+      }finally{await app.close();await service.close();await connections.close();await files.close();}
+    }
   }finally{await batches.close();await tasks.close();await queue.close();auth.close();}
 });
 
