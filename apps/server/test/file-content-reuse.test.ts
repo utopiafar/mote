@@ -15,7 +15,7 @@ async function fixture(t:TestContext){
  let node=await start();
  await node.app.ready();
  for(const [id,deviceId,retention] of [['visible','device-a','archive'],['visible-other','device-a','archive'],['private','device-b','archive'],['snapshot','device-a','snapshot']] as const)
-  node.sources.register({id,name:'Generated '+id,kind:'local-files',deviceId,platform:'android',retention});
+  await node.sources.register({id,name:'Generated '+id,kind:'local-files',deviceId,platform:'android',retention});
  const {invitation}=node.connections.invite({serverUrl:'http://127.0.0.1:57569',label:'Generated collector',deviceId:'device-a'},'collector');
  const collector=await node.connections.redeem({code:invitation.code,deviceId:'device-a',deviceName:'Generated device',platform:'android'});
  const ownerHeaders={authorization:'Bearer '+token,'x-mote-ingress-version':'2'},collectorHeaders={authorization:'Bearer '+collector.token,'x-mote-ingress-version':'2'};
@@ -44,11 +44,11 @@ test('authorized current file content is received without retransmission and kee
  const f=await fixture(t),bytes=Buffer.from('Generated shared file content'),first=await f.upload(manifest('visible','first',bytes),bytes,f.collectorHeaders);await f.restart();
  const next=manifest('visible-other','second',bytes),response=await f.begin(next,f.collectorHeaders);assert.equal(response.statusCode,200,response.body);
  const received=response.json().ack;assert.ok(received,'the existing upload response contains a received ACK');assert.equal(received.receipt.state,'received');assert.equal(received.duplicate,false);assert.notEqual(received.id,first.id);assert.equal(received.sha256,sha256(bytes));
- assert.deepEqual(Buffer.concat([...f.node.files.bytes(received.id)]),bytes);
+ assert.deepEqual(Buffer.concat(await Array.fromAsync(f.node.files.bytes(received.id))),bytes);
  await f.restart();
  const retry=await f.begin(next,f.collectorHeaders);assert.equal(retry.json().ack.id,received.id);assert.equal(retry.json().ack.duplicate,true);
- f.node.files.forget(first.id);assert.deepEqual(Buffer.concat([...f.node.files.bytes(received.id)]),bytes);assert.equal(f.node.sources.getItem('visible-other','second')?.captureId,received.id);
- const revised=await f.begin(manifest('visible-other','second',bytes,'original','v2','v1'),f.collectorHeaders);assert.equal(revised.statusCode,200,revised.body);assert.ok(revised.json().ack);assert.notEqual(revised.json().ack.id,received.id);assert.equal(f.node.sources.getItem('visible-other','second')?.revision,'v2');
+ await f.node.files.forget(first.id);assert.deepEqual(Buffer.concat(await Array.fromAsync(f.node.files.bytes(received.id))),bytes);assert.equal((await f.node.sources.getItem('visible-other','second'))?.captureId,received.id);
+ const revised=await f.begin(manifest('visible-other','second',bytes,'original','v2','v1'),f.collectorHeaders);assert.equal(revised.statusCode,200,revised.body);assert.ok(revised.json().ack);assert.notEqual(revised.json().ack.id,received.id);assert.equal((await f.node.sources.getItem('visible-other','second'))?.revision,'v2');
 });
 
 test('collector cannot distinguish a private hash from an absent hash; metadata and old versions do not authorize reuse',async t=>{
@@ -60,10 +60,10 @@ test('collector cannot distinguish a private hash from an absent hash; metadata 
  const seed=await f.upload(manifest('visible','versioned',bytes),bytes,f.collectorHeaders),changed=Buffer.from('Generated different current bytes');
  await f.upload(manifest('visible','versioned',changed,'original','v2','v1'),changed,f.collectorHeaders);
  const stale=await f.begin(manifest('visible','stale-candidate',bytes),f.collectorHeaders);assert.equal(stale.json().ack,null);
- const sizeMismatch=manifest('private','wrong-size',bytes);sizeMismatch.sizeBytes++;assert.equal((await f.begin(sizeMismatch)).json().ack,null);
- assert.deepEqual(Buffer.concat([...f.node.files.bytes(privateFile.id)]),bytes);assert.deepEqual(Buffer.concat([...f.node.files.bytes(seed.id)]),bytes);
- const removedBytes=Buffer.from('Generated removed source content');f.node.sources.register({id:'removed',name:'Generated removed',kind:'local-files',deviceId:'device-b',platform:'android',retention:'archive'});
- await f.upload(manifest('removed','removed-file',removedBytes),removedBytes);f.node.store.db.prepare('DELETE FROM source_connections WHERE id=?').run('removed');
+ const sizeMismatch=manifest('private','wrong-size',bytes);sizeMismatch.sizeBytes++;const mismatch=await f.begin(sizeMismatch);assert.equal(mismatch.statusCode,200,mismatch.body);assert.equal(mismatch.json().ack,null);
+ assert.deepEqual(Buffer.concat(await Array.fromAsync(f.node.files.bytes(privateFile.id))),bytes);assert.deepEqual(Buffer.concat(await Array.fromAsync(f.node.files.bytes(seed.id))),bytes);
+ const removedBytes=Buffer.from('Generated removed source content');await f.node.sources.register({id:'removed',name:'Generated removed',kind:'local-files',deviceId:'device-b',platform:'android',retention:'archive'});
+ await f.upload(manifest('removed','removed-file',removedBytes),removedBytes);await f.node.store.db.run('DELETE FROM sources WHERE id=$1', ['removed']);
  const removed=await f.begin(manifest('visible','removed-source-probe',removedBytes));assert.equal(removed.statusCode,200,removed.body);assert.equal(removed.json().ack,null);
 });
 
@@ -75,57 +75,62 @@ test('snapshot reuse keeps only temporary processing inputs and batch manifests 
  const firstResponse=await f.request('POST',`/api/file-sync/v1/uploads/${start.json().uploadId}/commit`,{},f.collectorHeaders);assert.equal(firstResponse.statusCode,200,firstResponse.body);const first=firstResponse.json();
  const second=manifest('snapshot','snapshot-two',bytes,'snapshot'),batch=await f.request('POST','/api/file-sync/v1/manifests',{items:[second]},f.collectorHeaders);assert.equal(batch.statusCode,200,batch.body);
  const result=batch.json().results[0];assert.equal(result.state,'accepted');assert.equal(result.ack.receipt.state,'received');assert.notEqual(result.ack.id,first.id);
- f.node.files.releaseSnapshotInput(first.id);
+ await f.node.files.releaseSnapshotInput(first.id);
  const recovery=await f.request('POST',`/api/file-sync/v1/recovery/${first.id}/uploads`,{},f.collectorHeaders);assert.equal(recovery.statusCode,200,recovery.body);assert.equal(recovery.json().ack.id,first.id);assert.equal(recovery.json().ack.receipt.state,'received');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM file_versions WHERE source_id='snapshot'").get()!.n,2);
- for(const id of [first.id,result.ack.id]){assert.equal(f.node.files.detail(id).hasOriginal,false);assert.throws(()=>[...f.node.files.bytes(id)],{statusCode:404});assert.deepEqual(Buffer.concat([...f.node.files.processingBytes(id)]),bytes);}
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='file_version' AND metadata_json->>'source_id'='snapshot'"))!.n,2);
+ for(const id of [first.id,result.ack.id]){assert.equal((await f.node.files.detail(id)).hasOriginal,false);await assert.rejects(()=>Array.fromAsync(f.node.files.bytes(id)),{statusCode:404});assert.deepEqual(Buffer.concat(await Array.fromAsync(f.node.files.processingBytes(id))),bytes);}
  await f.node.processing.tick();
- for(const id of [first.id,result.ack.id]){assert.equal(f.node.files.detail(id).job?.state,'succeeded');assert.equal(f.node.files.chunks(id).map(chunk=>chunk.ocrText).join(''),bytes.toString());assert.throws(()=>[...f.node.files.processingBytes(id)],{statusCode:410});}
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM file_snapshot_inputs').get()!.n,0);
+ for(const id of [first.id,result.ack.id]){assert.equal((await f.node.files.detail(id)).job?.state,'succeeded');assert.equal((await f.node.files.chunks(id)).map(chunk=>chunk.ocrText).join(''),bytes.toString());await assert.rejects(()=>Array.fromAsync(f.node.files.processingBytes(id)),{statusCode:410});}
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='file_snapshot_input'"))!.n,0);
  // The archive remains only because its separate authorized origin still retains it.
- assert.deepEqual(Buffer.concat([...f.node.files.bytes(archive.id)]),bytes);f.node.files.forget(archive.id);assert.throws(()=>f.node.store.assets.get(sha256(bytes)),{statusCode:404});
+ assert.deepEqual(Buffer.concat(await Array.fromAsync(f.node.files.bytes(archive.id))),bytes);await f.node.files.forget(archive.id);await assert.rejects(async ()=>await f.node.store.assets.get(sha256(bytes)),{statusCode:404});
 });
 
 async function heldReuse(f:Awaited<ReturnType<typeof fixture>>,input:FileRevision,bytes:Buffer,headers=f.collectorHeaders){
- let unblock!:()=>void,locked!:()=>void,pinned!:()=>void;
- const gate=new Promise<void>(resolve=>unblock=resolve),entered=new Promise<void>(resolve=>locked=resolve),pinnedPromise=new Promise<void>(resolve=>pinned=resolve);
- const lock=f.node.files.serialize('item:'+input.sourceId+':'+input.item.externalId,async()=>{locked();await gate;});await entered;
- const hold=f.node.store.assets.hold.bind(f.node.store.assets);f.node.store.assets.hold=hash=>{const release=hold(hash);if(hash===sha256(bytes))pinned();return release;};
- const cancel=()=>{f.node.store.assets.hold=hold;unblock();};f.cleanup.add(cancel);
+ // Pause after a real, committed asset pin. Other sessions can still
+ // revoke the grant, replace the candidate, collect it or submit a part.
+ const gate=Promise.withResolvers<void>(),pinned=Promise.withResolvers<void>();
+ const hold=f.node.store.assets.hold.bind(f.node.store.assets);
+ f.node.store.assets.hold=async hash=>{
+   const release=await hold(hash);
+   if(hash===sha256(bytes)){pinned.resolve();await gate.promise;}
+   return release;
+ };
+ const cancel=()=>{f.node.store.assets.hold=hold;gate.resolve();};f.cleanup.add(cancel);
  const response=f.begin(input,headers);
- try{await Promise.race([pinnedPromise,response.then(result=>{throw Error('Reuse did not reach its asset hold: '+result.body);})]);}
- catch(error){cancel();f.cleanup.delete(cancel);await lock;throw error;}
- return {response,release:async()=>{cancel();f.cleanup.delete(cancel);await lock;}};
+ try{await Promise.race([pinned.promise,response.then(result=>{throw Error('Reuse did not reach its asset hold: '+result.body);})]);}
+ catch(error){cancel();f.cleanup.delete(cancel);throw error;}
+ return {response,release:()=>{cancel();f.cleanup.delete(cancel);}};
 }
 
 test('revoking the collector while reused content waits prevents publication',async t=>{
  const f=await fixture(t),bytes=Buffer.from('Generated revocation race');await f.upload(manifest('visible','revocation-seed',bytes),bytes,f.collectorHeaders);
  const held=await heldReuse(f,manifest('visible','revoked-target',bytes),bytes);
  await f.node.connections.revoke(f.collector.credentialId);await held.release();const response=await held.response;
- assert.equal(response.statusCode,401,response.body);assert.equal(f.node.sources.getItem('visible','revoked-target'),undefined);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM asset_pins').get()!.n,0);
+ assert.equal(response.statusCode,401,response.body);assert.equal(await f.node.sources.getItem('visible','revoked-target'),undefined);assert.equal((await f.node.store.db.get('SELECT count(*) n FROM asset_pins'))!.n,0);
 });
 
 test('a candidate changed while reuse waits falls back to a regular upload on retry',async t=>{
  const f=await fixture(t),bytes=Buffer.from('Generated candidate before change');await f.upload(manifest('visible','changing-seed',bytes),bytes,f.collectorHeaders);
  const target=manifest('visible','changing-target',bytes),held=await heldReuse(f,target,bytes);
  const changed=Buffer.from('Generated candidate after change');await f.upload(manifest('visible','changing-seed',changed,'original','v2','v1'),changed,f.collectorHeaders);
- await held.release();const rejected=await held.response;assert.equal(rejected.statusCode,409,rejected.body);assert.equal(f.node.sources.getItem('visible','changing-target'),undefined);
+ await held.release();const rejected=await held.response;assert.equal(rejected.statusCode,409,rejected.body);assert.equal(await f.node.sources.getItem('visible','changing-target'),undefined);
  const retry=await f.begin(target,f.collectorHeaders);assert.equal(retry.statusCode,200,retry.body);assert.equal(retry.json().ack,null);assert.deepEqual(retry.json().parts,[]);
- const received=await f.upload(target,bytes,f.collectorHeaders);assert.deepEqual(Buffer.concat([...f.node.files.bytes(received.id)]),bytes);
+ const received=await f.upload(target,bytes,f.collectorHeaders);assert.deepEqual(Buffer.concat(await Array.fromAsync(f.node.files.bytes(received.id))),bytes);
 });
 
 test('parts submitted while reuse waits cannot bypass ordinary digest validation',async t=>{
  const f=await fixture(t),bytes=Buffer.from('Generated expected content');await f.upload(manifest('visible','parts-seed',bytes),bytes,f.collectorHeaders);
- const target=manifest('visible','parts-target',bytes),session=f.node.files.begin(target,()=>{}),held=await heldReuse(f,target,bytes);
+ const target=manifest('visible','parts-target',bytes),session=await f.node.files.begin(target,()=>{}),held=await heldReuse(f,target,bytes);
  const wrong=Buffer.alloc(bytes.length,42),part=await f.request('PUT',`/api/file-sync/v1/uploads/${session.uploadId}/parts/0`,wrong,{...f.collectorHeaders,'content-type':'application/octet-stream'});assert.equal(part.statusCode,200,part.body);
  await held.release();const rejected=await held.response;assert.equal(rejected.statusCode,409,rejected.body);
  const retry=await f.begin(target,f.collectorHeaders);assert.equal(retry.statusCode,200,retry.body);assert.equal(retry.json().ack,null);assert.equal(retry.json().parts.length,1);
- const commit=await f.request('POST',`/api/file-sync/v1/uploads/${session.uploadId}/commit`,{},f.collectorHeaders);assert.equal(commit.statusCode,409,commit.body);assert.equal(f.node.sources.getItem('visible','parts-target'),undefined);
+ const commit=await f.request('POST',`/api/file-sync/v1/uploads/${session.uploadId}/commit`,{},f.collectorHeaders);assert.equal(commit.statusCode,409,commit.body);assert.equal(await f.node.sources.getItem('visible','parts-target'),undefined);
 });
 
 test('deletion and GC during reuse cannot leave a dangling published file',async t=>{
  const f=await fixture(t),bytes=Buffer.from('Generated deletion race'),seed=await f.upload(manifest('visible','gc-seed',bytes),bytes,f.collectorHeaders),held=await heldReuse(f,manifest('visible','gc-target',bytes),bytes);
- f.node.files.forget(seed.id);assert.equal(f.node.store.assets.retained(sha256(bytes)),true,'the existing hold protects bytes until the pending receive settles');
- await held.release();const response=await held.response;assert.equal(response.statusCode,409,response.body);assert.equal(f.node.sources.getItem('visible','gc-target'),undefined);
- f.node.files.sweep();assert.throws(()=>f.node.store.assets.get(sha256(bytes)),{statusCode:404});assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM asset_pins').get()!.n,0);
+ await f.node.files.forget(seed.id);assert.equal(await f.node.store.assets.retained(sha256(bytes)),true,'the existing hold protects bytes until the pending receive settles');
+ await held.release();const response=await held.response;assert.equal(response.statusCode,409,response.body);assert.equal(await f.node.sources.getItem('visible','gc-target'),undefined);
+ await f.node.files.sweep();await assert.rejects(async ()=>await f.node.store.assets.get(sha256(bytes)),{statusCode:404});assert.equal((await f.node.store.db.get('SELECT count(*) n FROM asset_pins'))!.n,0);
 });

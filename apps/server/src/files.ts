@@ -190,28 +190,44 @@ export class FileStore {
   }
 
   async reuse(id:string,authorize:Authorize){
-    return this.store.db.transaction(async tx=>{
-      const row=await this.session(id,authorize),input=row.manifest;
-      if(row.ack)return row.ack;
-      const source=await this.sources.getSource(input.sourceId);
-      const candidates=await tx.all<{source_id:string;id:string}>(`SELECT i.source_id,i.id FROM items i
-        JOIN file_control_state v ON v.id='fv:'||i.id JOIN file_control_state h ON h.item_id=i.id AND h.kind='file_head' AND h.current
-        WHERE i.deleted_at IS NULL AND NOT i.privacy_excluded AND ${visibleCaptureSql(this.store.db)}
-        AND v.metadata_json#>>'{manifest,item,layer}'=$2 AND (v.content_text=$1 OR EXISTS(
-          SELECT FROM file_control_state s WHERE s.id='fsi:'||i.id AND s.content_text=$1)) FOR SHARE OF i,v,h`,[input.sha256,input.item.layer]);
-      for(const candidate of candidates){
-        try{await authorize(candidate.source_id);}catch(error){
-          if(error&&typeof error==='object'&&'statusCode' in error&&[403,404].includes(Number(error.statusCode)))continue;
-          throw error;
-        }
-        const origin=await this.sources.getSource(candidate.source_id,true);
-        if(origin.enabled&&origin.retention===source.retention&&await this.store.assets.retained(input.sha256!)){
+    const row=await this.session(id,authorize),input=row.manifest;
+    if(row.ack)return row.ack;
+    // Once any part arrived the ordinary commit must verify the complete digest.
+    if(row.parts.length||!input.sha256)return;
+    const db=this.store.db,source=await this.sources.getSource(input.sourceId);
+    const eligible=`SELECT i.source_id,i.id FROM items i
+      JOIN file_control_state v ON v.id='fv:'||i.id JOIN file_control_state h ON h.item_id=i.id AND h.kind='file_head' AND h.current
+      JOIN assets a ON a.hash=$1 AND a.bytes=$3
+      WHERE i.deleted_at IS NULL AND NOT i.privacy_excluded AND ${visibleCaptureSql(db)}
+      AND v.metadata_json#>>'{manifest,item,layer}'=$2 AND (v.content_text=$1 OR EXISTS(
+        SELECT FROM file_control_state s WHERE s.id='fsi:'||i.id AND s.content_text=$1))`;
+    const params=[input.sha256,input.item.layer,input.sizeBytes];
+    for(const candidate of await db.all<{source_id:string;id:string}>(eligible,params)){
+      try{await authorize(candidate.source_id);}catch(error){
+        if(error&&typeof error==='object'&&'statusCode' in error&&[403,404].includes(Number(error.statusCode)))continue;
+        throw error;
+      }
+      const origin=await this.sources.getSource(candidate.source_id);
+      if(!origin.enabled||origin.retention!==source.retention)continue;
+      // Keep the bytes alive without holding a transaction across the handoff.
+      // A pin does not confer authority. Revalidate this exact origin under lock.
+      const release=await this.store.assets.hold(input.sha256);
+      try{
+        return await db.transaction(async tx=>{
+          const current=await this.session(id,authorize);
+          if(current.ack)return current.ack;
+          if(current.parts.length||!isDeepStrictEqual(current.manifest,input))throw new StoreError('Upload changed',409);
+          await authorize(candidate.source_id);
+          const live=await this.sources.getSource(candidate.source_id,true);
+          if(!live.enabled||live.retention!==source.retention||
+            !await tx.get(eligible+' AND i.id=$4 AND i.source_id=$5 FOR SHARE OF i,v,h',[...params,candidate.id,candidate.source_id])||
+            !await this.store.assets.retained(input.sha256!))throw new StoreError('Reuse candidate changed',409);
           const ack=await this.publish(tx,input,authorize,true);
           await authorize(candidate.source_id);
           return this.finish(tx,id,ack);
-        }
-      }
-    });
+        });
+      }finally{await release();}
+    }
   }
   private async finish(tx:PgTransaction,id:string,ack:FileAck){
     await tx.run(`UPDATE file_uploads SET state='committed',metadata_json=metadata_json||jsonb_build_object('ack',$2::jsonb),
