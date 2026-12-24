@@ -1,3 +1,4 @@
+import {eraseMaterialContent} from './material-retirement.js';
 import {retireCommitmentEvents} from './assistant-commitment-storage.js';
 import {retireCardEvidence} from './assistant-card-storage.js';
 import {retireOwnerQuestions} from './owner-questions-schema.js';
@@ -255,7 +256,11 @@ export class DeletionService {
       let removedEvidenceLinks=0,removedExports=0;
       if(mode==='hide'){
         await tx.run('UPDATE items SET deleted_at=now(),updated_at=now(),canonical_item_id=NULL WHERE id=ANY($1)',[ids]);
-        await tx.run("UPDATE material_state SET current=false WHERE kind='material_head' AND item_id=ANY($1)",[materialIds]);
+        // Hiding a member fences every published revision but leaves the
+        // identity available for a CAS rebuild from the surviving members.
+        await tx.run(`UPDATE material_state SET metadata_json=metadata_json||jsonb_build_object(
+          'min_visible_sequence',greatest(coalesce((metadata_json->>'min_visible_sequence')::int,1),(metadata_json->>'sequence')::int+1))
+          WHERE kind='material_head' AND item_id=ANY($1)`,[materialIds]);
       }else{
         await tx.run("DELETE FROM item_outputs WHERE item_id=ANY($1) AND kind<>'ctx_artifact'",[all]);
         // A physical worker may still hold an accepted request. Detach
@@ -269,7 +274,7 @@ export class DeletionService {
           WHERE item_id=ANY($1) AND kind='media_execution_call'`,[all]);
         await tx.run('DELETE FROM file_control_state WHERE item_id=ANY($1)',[all]);
         await tx.run("DELETE FROM file_uploads WHERE metadata_json#>>'{ack,id}'=ANY($1) OR source_id=ANY($2)",[ids,sources]);
-        await tx.run('DELETE FROM material_state WHERE item_id=ANY($1)',[materialIds]);
+        await eraseMaterialContent(tx,materialIds);
         await tx.run('DELETE FROM materials WHERE id=ANY($1)',[materialIds]);
         await tx.run('DELETE FROM asset_references WHERE owner_id=ANY($1)',[all]);
         await tx.run('DELETE FROM context_annotations WHERE target_id=ANY($1)',[[...all,...sources,...materialIds]]);

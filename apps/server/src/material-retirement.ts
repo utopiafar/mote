@@ -58,10 +58,17 @@ export async function forgetMaterialRows(db:PgDatabase,tx:PgTransaction,id:strin
   await tx.run(`DELETE FROM evidence_links l USING material_state r WHERE r.item_id=$1 AND
     ((l.owner_type='material_anchor' AND r.kind='material_evidence' AND l.owner_id=r.content_text)
     OR (l.owner_type='material_rev' AND r.kind='material_revision' AND l.owner_id=r.item_id||'@'||r.revision))`,[id]);
-  await tx.run(`DELETE FROM material_state c USING material_state a WHERE a.kind='material_evidence' AND a.item_id=$1
-    AND c.kind='material_evidence_ctx' AND c.id='mat_ec:'||a.content_text`,[id]);
+  return eraseMaterialContent(tx,[id]);
+}
+
+/** Contexts use anchor IDs and shared text uses content hashes. Neither is
+ * removed by deleting just the rows keyed by Material ID. */
+export async function eraseMaterialContent(tx:PgTransaction,ids:readonly string[]){
+  if(!ids.length)return false;
+  await tx.run(`DELETE FROM material_state c USING material_state a WHERE a.kind='material_evidence' AND a.item_id=ANY($1::text[])
+    AND c.kind='material_evidence_ctx' AND c.id='mat_ec:'||a.content_text`,[ids]);
   const rows=await tx.all<{kind:string;content_text:string}>(`DELETE FROM material_state
-    WHERE item_id=$1 AND kind<>'material_payload' RETURNING kind,content_text`,[id]);
+    WHERE item_id=ANY($1::text[]) AND kind<>'material_payload' RETURNING kind,content_text`,[ids]);
   const hashes=rows.filter(r=>['material_block','material_block_version'].includes(r.kind)).map(r=>r.content_text).filter(Boolean);
   if(hashes.length){
     await lockEvidence(tx,hashes.map(hash=>'material-payload:'+hash));

@@ -218,14 +218,20 @@ export class MaterialStore {
     const allowed=!derivation||Boolean(await this.derivedRead?.(material,derivation));
     return allowed;
   }
-  private async stillReadable(material:MaterialRecord,allowRetired=false){
+  private async stillReadable(material:MaterialRecord,allowRetired=false,pendingMetadata=false){
     return this.scopes.exit(async()=>{
       const head=await this.head(material.id);
       if(!head||!allowRetired&&(head.retired||material.sequence<head.min_visible_sequence))return false;
       if(!await this.version(material.id,material.revision))return false;
-      if(!allowRetired&&head.revision===material.revision&&await this.needsRebuild(material.id,material.revision,material.sequence))return false;
+      if(!allowRetired&&!pendingMetadata&&head.revision===material.revision&&await this.needsRebuild(material.id,material.revision,material.sequence))return false;
       return this.derivedAllowed(material);
     });
+  }
+  async assertMetadataDelivery(material:MaterialRecord){
+    // A pending owner manifest can describe the invalidation. A body or
+    // extraction selection must still pass the stricter delivery check.
+    const pending=material.coverage.state==='pending'&&material.coverage.reason==='source_evidence_changed';
+    if(!await this.stillReadable(material,false,pending))throw new StoreError('Material authority changed during read',409);
   }
   async assertDelivery(material:MaterialRecord){
     if(!await this.stillReadable(material))throw new StoreError('Material authority changed during read',409);

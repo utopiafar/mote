@@ -43,7 +43,7 @@ export function registerMaterialRoutes(app:FastifyInstance,materials:MaterialSto
       !anchors.length||(await materials.currentEvidenceIds(anchors)).size!==uniqueAnchors!.size?{status:'unavailable' as const,evidenceIds:[]}:
       {status:'ready' as const,evidenceIds:anchors};
     const codingContext=await materials.codingContext(material);
-    await materials.assertDelivery(material);
+    await materials.assertMetadataDelivery(material);
     return {...material,memorySource,...(codingContext?{codingContext}:{})};
   }));
   app.get('/api/materials/:id/read',async req=>{
