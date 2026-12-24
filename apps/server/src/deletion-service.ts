@@ -1,3 +1,4 @@
+import {retireOwnerQuestions} from './owner-questions-schema.js';
 import {deleteTaskRecordsByIds,retireTaskRecordsByIds} from './task-evidence.js';
 import {materialAnchors} from './evidence-dependencies.js';
 import {invalidateEvidenceHistory} from './evidence-history.js';
@@ -193,7 +194,7 @@ export class DeletionService {
       const retiredCardIds=owners('assistant_card'),retiredTaskIds=owners('task'),retiredQuestionIds=owners('owner_question');
       const retiredCommitmentEventIds=owners('assistant_commitment_event','assistant_commitment');
       await retireTaskRecordsByIds(this.db,retiredTaskIds);
-      await tx.run("UPDATE owner_questions SET json=(json-'private')||'{\"state\":\"retired\"}',updated_at=now() WHERE id=ANY($1)",[retiredQuestionIds]);
+      await retireOwnerQuestions(this.db,retiredQuestionIds);
       if(mode==='forget'){
         await tx.run('DELETE FROM assistant_cards WHERE id=ANY($1)',[retiredCardIds]);
         await tx.run('DELETE FROM assistant_commitment_events WHERE event_id=ANY($1)',[retiredCommitmentEventIds]);

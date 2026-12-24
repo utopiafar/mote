@@ -72,3 +72,64 @@ test('routine admission and the task share a transaction, a race admits once and
  assert.equal(await routines.current(ref),false);
  await assert.rejects(routines.admit(ref),/paused/);
 });
+
+import {OwnerQuestions} from '../src/owner-questions.js';
+import {retireOwnerQuestionsForEvidence} from '../src/owner-questions-schema.js';
+
+test('owner reply and continuation share a receipt, failed validation rolls back and redelivery is idempotent',async t=>{
+ const store=await setup(t),questions=new OwnerQuestions(store);
+ let valid=true,attempts=0;
+ const provider={id:'fixture.questions',version:'1',installationEpoch:'generated',validate:async()=>valid,
+  answer:async()=>({kind:'continued' as const,continuationId:'generated'}),
+  commit:async()=>{
+    await store.db.run("INSERT INTO runtime_state(key,value) VALUES('test:continuation','1')");
+    if(++attempts===1)valid=false;
+  }};
+ const remove=await questions.register(provider);
+ const input={operationId:'task',workId:'work',title:'Generated',prompt:'Which note?',key:'one',dependencyIds:['generated'],evidence:[]};
+ const [a,b]=await Promise.all([questions.create(provider,input),questions.create(provider,input)]);
+ assert.deepEqual(a,b);
+ const reply={action:'answer' as const,answer:'This note',requestId:randomUUID(),expectedRevision:1};
+ await assert.rejects(questions.reply(a.id,reply),/validation/);
+ assert.equal((await store.db.all("SELECT key FROM runtime_state WHERE key='test:continuation'")).length,0);
+ assert.equal((await store.db.all("SELECT * FROM owner_question_replies")).length,0);
+ assert.equal((await questions.get(a.id)).prompt,'');
+ valid=true;
+ const [one,two]=await Promise.all([questions.reply(a.id,reply),questions.reply(a.id,reply)]);
+ assert.deepEqual(one,two);
+ assert.equal(one.state,'answered');
+ assert.equal((await questions.reply(a.id,reply)).revision,2);
+ assert.equal(attempts,2);
+ await assert.rejects(questions.reply(a.id,{...reply,answer:'Different'}),/reused/);
+ await remove();
+});
+
+test('owner question pages recheck an asynchronously retired dependency before exposing private text',async t=>{
+ const store=await setup(t),questions=new OwnerQuestions(store,()=>new Date(0).toISOString());
+ const entered=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+ let hold=false;
+ const provider={id:'fixture.questions',version:'1',installationEpoch:'generated',validate:async()=>true,
+   validateMany:async(records:readonly unknown[])=>{if(hold){entered.resolve();await resume.promise;}return records.map(()=>true);},
+   answer:()=>({kind:'closed' as const})};
+ const remove=await questions.register(provider);
+ const input={operationId:'task',workId:'work',title:'Generated',prompt:'Private question',key:'one',dependencyIds:['generated'],evidence:[]};
+ const first=await questions.create(provider,input);
+ await questions.create(provider,{...input,key:'two',dependencyIds:[]});
+ const page=await questions.page({limit:1,state:'open',operationIds:['task']});
+ assert.ok(page.nextCursor);
+ assert.notEqual((await questions.page({cursor:page.nextCursor})).items[0].id,page.items[0].id);
+ hold=true;
+ const pending=questions.page({state:'open'});
+ try{
+   await entered.promise;
+   assert.deepEqual(await retireOwnerQuestionsForEvidence(store.db,['generated']),[first.id]);
+ }finally{resume.resolve();}
+ const visible=await pending;
+ assert.equal(visible.items.length,1);
+ assert.notEqual(visible.items[0].id,first.id);
+ const hidden=await questions.get(first.id);
+ assert.equal(hidden.state,'superseded');
+ assert.equal(hidden.prompt,'');
+ assert.equal((await store.db.get("SELECT json->>'private' AS payload FROM owner_questions WHERE id=$1",[first.id]))?.payload,null);
+ await remove();
+});
