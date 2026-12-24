@@ -18,11 +18,11 @@ export interface FilesFeatureDependencies {
   readonly withMediaOwnerIntent:<T>(id:string,task:()=>Promise<T>|T)=>Promise<T>;
   readonly processing:FileProcessing;
   readonly ingress:IngressService;
-  readonly sourceOwner:(request:FastifyRequest,id:string)=>void;
+  readonly sourceOwner:(request:FastifyRequest,id:string)=>Promise<void>;
   readonly credential:(request:FastifyRequest)=>ConnectionCredential|undefined;
   readonly evidenceReader:EvidenceReader;
   readonly diagnostics:ServerDiagnostics;
-  readonly setPlaybackAuthorization:(authorize:(request:FastifyRequest)=>boolean)=>void;
+  readonly setPlaybackAuthorization:(authorize:(request:FastifyRequest)=>Promise<boolean>)=>void;
   readonly filesSource?:FilesFeatureSource;
 }
 
@@ -34,6 +34,6 @@ export function filesFeature(dependencies:FilesFeatureDependencies):FeatureRoute
     source.routes(app,{processing:dependencies.processing,ingress:dependencies.ingress,authorize:dependencies.sourceOwner,device:req=>dependencies.credential(req)?.deviceId,evidence:dependencies.evidenceReader,diagnostics:dependencies.diagnostics,withOwnerIntent:dependencies.withMediaOwnerIntent,withOwnerBatch:dependencies.withMediaOwnerBatch,setPlaybackAuthorization:dependencies.setPlaybackAuthorization});
     // The app-level bypass must not outlive this route contribution. The plugin
     // separately retires the token registry when its own scope quiesces.
-    scope.defer(()=>dependencies.setPlaybackAuthorization(()=>false));
+    scope.defer(()=>dependencies.setPlaybackAuthorization(async()=>false));
   }});
 }

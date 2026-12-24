@@ -270,6 +270,12 @@ test('transcript corrections serialize conflicting owners, invalidate summaries 
   const current=await latestFileTranscript(files,id);
   assert.ok(['first','second'].includes(current.transcript.segments[0].text));
   assert.notEqual(current.artifactId,artifactId);
+  const {fileExportEntries}=await import('../src/file-export.js');
+  const entries=await fileExportEntries(files,id);
+  const manifest=JSON.parse(entries.find(entry=>entry.name==='manifest.json')!.bytes.toString());
+  assert.equal(manifest.selectedTranscript.artifactId,current.artifactId);
+  assert.ok(entries.some(entry=>entry.name==='artifacts/'+artifactId+'.json'));
+  await assert.rejects(fileExportEntries(files,id,32),{statusCode:413});
   assert.equal((await files.speakerAttributions(id,current.artifactId)).SPEAKER_01.name,'Generated');
   assert.equal(await store.db.get("SELECT 1 FROM item_outputs WHERE revision='summary' AND current"),undefined);
   assert.deepEqual(notified,[id,id]);
@@ -291,4 +297,13 @@ test('file review proposals revalidate source authority after generated analysis
   await assert.rejects(reviews.propose(id,{kind:'terms'}),{statusCode:409});
   assert.ok(analyzed);
   assert.equal(await store.db.get("SELECT id FROM item_outputs WHERE kind='file_review'"),undefined);
+});
+
+test('playback waits for source checks and a retired grant cannot authorize a late response',async()=>{
+  const {PlaybackGrants}=await import('../src/plugins/files-source.js');
+  const grants=new PlaybackGrants(),id=randomUUID();
+  const {token}=grants.issue(id,'generated',async()=>{await Promise.resolve();grants.retire();});
+  assert.equal(await grants.verify(id,token),false);
+  const next=new PlaybackGrants(),issued=next.issue(id,'generated',async()=>{throw Error('revoked');});
+  assert.equal(await next.verify(id,issued.token),false);
 });

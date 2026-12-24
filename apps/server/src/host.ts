@@ -242,13 +242,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     assistantOnboarding?:AssistantOnboarding;
     ambientContext?:AmbientContextResolver;
     tickAssistantFollowup:()=>void;
-    playbackAuthorization:(req:FastifyRequest)=>boolean;
+    playbackAuthorization:(req:FastifyRequest)=>Promise<boolean>;
   }={
     availableModelConnections:()=>[],
     additionalModelConnections:()=>[],
     catalogChangesEnabled:false,
     tickAssistantFollowup:()=>{},
-    playbackAuthorization:()=>false,
+    playbackAuthorization:async()=>false,
   };
   const availableModelConnections=()=>late.availableModelConnections();
   const {authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,llmGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor}=await assemblePlatform({
@@ -360,7 +360,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Device metadata does not narrow a human client's owner permissions.
   const credential=(req:FastifyRequest)=>{const c=connectionIdentity(req);return c&&!connections.isOwner(c)?c:undefined;};
   const assertRequestActive=(req:FastifyRequest)=>{const c=connectionIdentity(req);if(c)connections.assertActive(c);};
-  const sourceOwner=(req:FastifyRequest,id:string)=>{assertRequestActive(req);const c=credential(req);if(c)connections.assertOwnSource(c,id);};
+  const sourceOwner=async(req:FastifyRequest,id:string)=>{assertRequestActive(req);const c=credential(req);if(c)await connections.assertOwnSource(c,id);assertRequestActive(req);};
   const notesCapture={authority:captureC04,route:{request:(request:FastifyRequest)=>pins.get(request)},intake:captureIntake.ports.captureIntake};
   prepareDevicesDomain({foundation,routes,resources,store,files,reader:evidenceReader,diagnostics,notesCapture});
   const syncIngress=createSyncIngress({diagnostics,serverVersion},{
@@ -696,7 +696,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     reply.header('X-Content-Type-Options','nosniff').header('Referrer-Policy','no-referrer');
     if(isApi)reply.header('Cache-Control','no-store');
     if(req.method==='OPTIONS'||req.routeOptions.url==='/api/health'||!isApi||(req.method==='POST'&&['/api/connections/redeem','/api/login/exchange','/api/login/requests','/api/login/poll','/api/login/ack'].includes(req.routeOptions.url??'')))return;
-    const playback=late.playbackAuthorization(req);
+    const playback=await late.playbackAuthorization(req);
     if(validBearer(req)||playback){
       if(!playback)assignRequestPin(req,reply);
       return;

@@ -1,6 +1,6 @@
 import {setAgentView} from './fixtures/agent-view.js';
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import test from 'node:test';
 import {buildApp} from '../src/app.js';
@@ -63,10 +63,36 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.equal(savedItem.statusCode,200,savedItem.body);
   const head=await app.inject({url:sourceUrl+'/item?externalId=record',headers});
   assert.equal(head.json().item.revision,item.revision);
+  const bytes=Buffer.from('generated recording');
+  const manifest={sourceId:source.id,previousRevision:null,item:{externalId:'generated.wav',revision:'1',
+    observedAt:'2026-01-01T00:00:00.000Z',title:'Generated audio',text:'',kind:'file',layer:'original',mimeType:'audio/wav',
+    deleted:false},sizeBytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),relativePath:'generated.wav'};
+  const begin=await app.inject({url:'/api/file-sync/v1/uploads',method:'POST',headers,payload:manifest});
+  assert.equal(begin.statusCode,200,begin.body);
+  const upload='/api/file-sync/v1/uploads/'+begin.json().uploadId;
+  const part=await app.inject({url:upload+'/parts/0',method:'PUT',headers:{...headers,'content-type':'application/octet-stream'},payload:bytes});
+  assert.equal(part.statusCode,200,part.body);
+  const commit=await app.inject({url:upload+'/commit',method:'POST',headers});
+  assert.equal(commit.statusCode,200,commit.body);
+  const path='/api/files/'+commit.json().id;
+  for(const url of [path,path+'/view',path+'/chunks',path+'/reviews','/api/files','/api/file-processing']){
+    const res=await app.inject({url,headers});
+    assert.equal(res.statusCode,200,url+' '+res.body);
+  }
+  const playback=await app.inject({url:path+'/playback',method:'POST',headers});
+  assert.equal(playback.statusCode,200,playback.body);
+  const cookie=String(playback.headers['set-cookie']).split(';')[0];
+  const stream=()=>app.inject({url:path+'/content',headers:{cookie,range:'bytes=0-8'}});
+  const partial=await stream();
+  assert.equal(partial.statusCode,206,partial.body);
+  assert.equal(partial.body,'generated');
   const paused=await app.inject({url:sourceUrl,method:'PATCH',headers,payload:{enabled:false}});
   assert.equal(paused.statusCode,200,paused.body);
   assert.equal(paused.json().enabled,false);
   assert.equal((await put()).statusCode,409);
+  const hidden=await stream();
+  assert.ok([401,403,404].includes(hidden.statusCode),hidden.body);
+  assert.doesNotMatch(hidden.body,/generated recording/);
   const captureId=randomUUID(),deviceId='generated-device',at='2026-10-12T00:00:00.000Z';
   await store.ingest({id:captureId,deviceId,deviceName:'Generated',platform:'import',source:'note',capturedAt:at,durationMs:0,ocrText:'Generated original'});
   const range={after:'2026-10-11T00:00:00Z',before:'2026-10-13T00:00:00Z'};

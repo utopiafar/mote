@@ -59,7 +59,7 @@ type Saved={revision:string;settings:FileProcessingSettings;policy:FilePolicy};
 type Job={capture_id:string;state:string;stage:string;attempts:number;summary_state:string;policy_json:string|null;reuse_allowed:number};
 const FJ_COLS="item_id AS capture_id,revision AS state,(metadata_json#>>'{stage}') AS stage,CAST(COALESCE((metadata_json#>>'{attempts}'),'0') AS BIGINT) AS attempts,CAST(COALESCE((metadata_json#>>'{available_at}'),'0') AS BIGINT) AS available_at,(metadata_json#>>'{error}') AS error,(metadata_json#>>'{config_revision}') AS config_revision,content_text AS summary_state,(metadata_json#>>'{policy_json}') AS policy_json,current AS auto_eligible,CAST(COALESCE((metadata_json#>>'{reuse_allowed}'),'1') AS INTEGER) AS reuse_allowed";
 type Step={fingerprint:string;state:string;artifact_id:string|null;attempts:number};
-type MaintenanceAccess=(ids:readonly string[],scope:QueryScope)=>void;
+type MaintenanceAccess=(ids:readonly string[],scope:QueryScope)=>void|Promise<void>;
 type MaintenancePreview={revision:string;expires:number;scope:QueryScope;items:{id:string;fingerprint:string;requiresOriginal:boolean}[]};
 const transcriptCoverage=(transcript:Transcript)=>transcript.extraction
   ?transcript.extraction.status==='ready'?'full':transcript.segments.length?'partial':'none'
@@ -693,7 +693,7 @@ export class FileProcessing {
         catch{throw new StoreError('Selected file original is unavailable',409);}
       }else if(manifest.item.layer!=='snapshot')throw new StoreError('Selected file original is unavailable',409);
     }
-    access?.(ids,scope);
+    await access?.(ids,scope);
   }
   private async requiresOriginal(id:string){
     return (await this.files.detail(id,false)).item.layer==='snapshot'&&!await this.files.store.db.get("SELECT 1 FROM file_control_state WHERE id=$1 AND kind='file_snapshot_input'",[`fsi:${id}`]);
@@ -701,15 +701,15 @@ export class FileProcessing {
   private async assertMaintenanceDependencies(ids:readonly string[],access?:MaintenanceAccess){
     const records=await this.files.store.evidenceMetadata(ids),byId=new Map(records.map(record=>[record.id,record]));
     if(await asyncSome(ids,async id=>!byId.has(id)||byId.get(id)!.privacy.excluded||!await this.files.store.isCurrentEvidence(id)))throw new StoreError('Maintenance evidence is unavailable',409);
-    access?.(ids,{kind:'all'});
+    await access?.(ids,{kind:'all'});
   }
-  async preview(raw:unknown,access?:MaintenanceAccess,authorizeSource?:(id:string)=>void){
+  async preview(raw:unknown,access?:MaintenanceAccess,authorizeSource?:(id:string)=>void|Promise<void>){
     const q=z.object({revision:z.string(),scope:queryScopeSchema,type:fileTypePattern.default('*/*'),profileId:z.string().max(100).optional()}).strict().parse(raw);
     if(q.revision!==this.view().revision)throw new StoreError(moteText("设置已改变，刷新后重新预览"),409);
     if((q.scope.kind==='selection'&&q.scope.sourceIds&&q.scope.sourceIds.length>1000)||(q.scope.evidenceIds&&q.scope.evidenceIds.length>1000))throw new StoreError('Selection is too large',413);
     const empty=q.scope.kind==='selection'&&q.scope.sourceIds?.length===0||q.scope.evidenceIds?.length===0;
     if(!empty){
-      if(q.scope.kind==='selection')for(const id of q.scope.sourceIds??[]){const source=await this.files.sources.getSource(id);authorizeSource?.(id);if(!source.enabled||source.retention==='reference')throw new StoreError('Selected source is unavailable for file processing',409);}
+      if(q.scope.kind==='selection')for(const id of q.scope.sourceIds??[]){const source=await this.files.sources.getSource(id);await authorizeSource?.(id);if(!source.enabled||source.retention==='reference')throw new StoreError('Selected source is unavailable for file processing',409);}
       if(q.scope.evidenceIds?.length)await this.assertMaintenanceCurrent(q.scope.evidenceIds,q.scope,access);
     }
     const now=Date.now();for(const [key,p] of this.previews)if(p.expires<now)this.previews.delete(key);

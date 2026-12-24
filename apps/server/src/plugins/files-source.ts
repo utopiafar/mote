@@ -21,8 +21,8 @@ export interface PlaybackGrant {readonly token:string;readonly until:number;read
  * registry never invents authorization: it replays the caller's
  * authorization-backed check and expires with the issuing plugin scope. */
 export interface FilePlaybackGrants {
-  issue(fileId:string,sourceId:string,check:()=>void):PlaybackGrant;
-  verify(fileId:string,token:string|undefined):boolean;
+  issue(fileId:string,sourceId:string,check:()=>void|Promise<void>):PlaybackGrant;
+  verify(fileId:string,token:string|undefined):Promise<boolean>;
   purge():void;
   retire():void;
   readonly active:boolean;
@@ -36,14 +36,14 @@ export class PlaybackGrants implements FilePlaybackGrants {
   private readonly ttlMs:number;
   private readonly clock:()=>number;
   private readonly token:()=>string;
-  private readonly grants=new Map<string,{fileId:string;sourceId:string;until:number;check:()=>void}>();
+  private readonly grants=new Map<string,{fileId:string;sourceId:string;until:number;check:()=>void|Promise<void>}>();
   private retired=false;
   constructor(options:PlaybackGrantOptions={}){
     this.ttlMs=options.ttlMs??300_000;this.clock=options.clock??Date.now;this.token=options.token??(()=>randomBytes(32).toString('hex'));
     if(!Number.isSafeInteger(this.ttlMs)||this.ttlMs<=0)throw new StoreError('Invalid playback grant lifetime');
   }
   get active(){return !this.retired;}
-  issue(fileId:string,sourceId:string,check:()=>void):PlaybackGrant {
+  issue(fileId:string,sourceId:string,check:()=>void|Promise<void>):PlaybackGrant {
     if(this.retired)throw new StoreError('File playback is unavailable',503);
     if(typeof check!=='function')throw new StoreError('File playback authorization is unavailable',503);
     this.purge();
@@ -56,14 +56,17 @@ export class PlaybackGrants implements FilePlaybackGrants {
   }
   /** Missing, expired, retired, mismatched or no-longer-authorized grants fail closed.
    * A token presented for another file is rejected without revoking its real grant. */
-  verify(fileId:string,token:string|undefined):boolean {
+  async verify(fileId:string,token:string|undefined):Promise<boolean> {
     if(this.retired||!token)return false;
     const grant=this.grants.get(token);
     if(!grant)return false;
     if(grant.until<=this.clock()){this.grants.delete(token);return false;}
     if(grant.fileId!==fileId)return false;
-    try{grant.check();}catch{this.grants.delete(token);return false;}
-    return true;
+    try{await grant.check();}catch{
+      if(this.grants.get(token)===grant)this.grants.delete(token);
+      return false;
+    }
+    return !this.retired&&this.grants.get(token)===grant&&grant.until>this.clock();
   }
   purge(){
     const now=this.clock();for(const [token,grant] of this.grants)if(grant.until<=now)this.grants.delete(token);
@@ -77,22 +80,22 @@ export class PlaybackGrants implements FilePlaybackGrants {
 export interface FilesSourceRouteContext {
   readonly processing:FileProcessing;
   readonly ingress:IngressService;
-  readonly authorize:(request:FastifyRequest,sourceId:string)=>void;
+  readonly authorize:(request:FastifyRequest,sourceId:string)=>Promise<void>;
   readonly device:(request:FastifyRequest)=>string|undefined;
   readonly evidence:Pick<CaptureRead,'evidence'|'archivedEvidence'>&Pick<EvidenceReader,'contextDependenciesAllowed'>;
   readonly diagnostics?:ServerDiagnostics;
   readonly withOwnerIntent:<T>(id:string,task:()=>T|Promise<T>)=>Promise<T>;
   readonly withOwnerBatch:<T>(ids:readonly string[],task:()=>T)=>Promise<T>;
-  readonly setPlaybackAuthorization:(authorize:(request:FastifyRequest)=>boolean)=>void;
+  readonly setPlaybackAuthorization:(authorize:(request:FastifyRequest)=>Promise<boolean>)=>void;
 }
 /** The existing file transport table, supplied by trusted assembly so this
  * plugin never imports the HTTP module that consumes its playback port. */
 export type FilesRouteRegistrar=(app:FastifyInstance,files:FileStore,processing:FileProcessing,ingress:IngressService,
-  authorize:(request:FastifyRequest,sourceId:string)=>void,device:(request:FastifyRequest)=>string|undefined,
+  authorize:(request:FastifyRequest,sourceId:string)=>Promise<void>,device:(request:FastifyRequest)=>string|undefined,
   reader:Pick<CaptureRead,'evidence'|'archivedEvidence'>&Pick<EvidenceReader,'contextDependenciesAllowed'>,diagnostics:ServerDiagnostics|undefined,
   withOwnerIntent:<T>(id:string,task:()=>T|Promise<T>)=>Promise<T>,
   withOwnerBatch:<T>(ids:readonly string[],task:()=>T)=>Promise<T>,
-  playback:FilePlaybackGrants)=>(request:FastifyRequest)=>boolean;
+  playback:FilePlaybackGrants)=>(request:FastifyRequest)=>Promise<boolean>;
 
 /** Borrowed vault storage, borrowed source catalogue and the trusted
  * authorization/original-read policy. The plugin never closes its dependencies
@@ -161,8 +164,8 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
     app.register(async child=>{
       child.addHook('onRequest',async(_request,reply)=>{if(phase!=='active')return reply.code(503).send({error:'feature_unavailable'});});
       const verify=registerRoutes(child,current.files,context.processing,context.ingress,context.authorize,context.device,context.evidence,context.diagnostics,context.withOwnerIntent,context.withOwnerBatch,current.playback);
-      context.setPlaybackAuthorization(request=>phase==='active'&&verify(request));
-      child.addHook('onClose',async()=>context.setPlaybackAuthorization(()=>false));
+      context.setPlaybackAuthorization(async request=>phase==='active'&&await verify(request)&&phase==='active');
+      child.addHook('onClose',async()=>context.setPlaybackAuthorization(async()=>false));
     });
   }
   return Object.freeze({
