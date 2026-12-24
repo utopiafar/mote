@@ -1,3 +1,4 @@
+import {createVaultPluginControlStore} from '../../server/src/plugin-control-storage.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtemp, rm} from 'node:fs/promises';
@@ -125,10 +126,10 @@ test('CN3-01 CN1 revision replaces expired authorization actions and NV2 lights 
   const {api, node, writes} = await central(t);
   await installPages(t);
   const {document, render} = await dom(t);
-  node.sources.register(gmail);
-  node.sources.register(device);
+  await node.sources.register(gmail);
+  await node.sources.register(device);
   const at = new Date().toISOString();
-  node.sources.reportStatus(gmail.id, {state: 'idle', lastSyncAt: at,
+  await node.sources.reportStatus(gmail.id, {state: 'idle', lastSyncAt: at,
     coverage: {state: 'complete', window: {to: at}, processed: 0, remaining: 0, failed: 0, limitations: [], updatedAt: at}});
 
   await render(React.createElement(Workspace, {api}));
@@ -160,7 +161,7 @@ test('CN3-01 CN1 revision replaces expired authorization actions and NV2 lights 
   await until(() => card().getAttribute('data-state') === 'connected');
   assert.deepEqual(writes.slice(1), Array.from({length: 2}, () => ({method: 'PATCH', path: '/api/plugin-builds/bundled%3Agmail'})));
 
-  node.sources.reportStatus(gmail.id, {state: 'permission_required', code: 'generated_auth_expired'});
+  await node.sources.reportStatus(gmail.id, {state: 'permission_required', code: 'generated_auth_expired'});
   await act(async () => navStateReader(api).refresh());
   await until(() => Boolean(badge()) && card().getAttribute('data-state') === 'reauth');
   assert.deepEqual(actions(), ['reauth', 'settings']);
@@ -174,27 +175,26 @@ test('CN3-01 an installed external connector keeps its card and reauthorization 
   const serviceId = 'fixture-research-connector', packageId = 'mote.fixture.research';
   node.sources.capabilities.register(kind, {lifecycle: 'continuous', discovery: 'explicit-selection', listening: 'polling',
     readOriginal: 'none', synchronization: 'revisions', externalWrite: false});
-  node.sources.register({id: sourceId, name: 'Generated research source', kind, deviceId: 'generated-import', platform: 'import',
+  await node.sources.register({id: sourceId, name: 'Generated research source', kind, deviceId: 'generated-import', platform: 'import',
     retention: 'snapshot', enabled: true});
   const at = new Date().toISOString();
-  node.sources.reportStatus(sourceId, {state: 'idle', lastSyncAt: at,
+  await node.sources.reportStatus(sourceId, {state: 'idle', lastSyncAt: at,
     coverage: {state: 'complete', window: {to: at}, processed: 2, remaining: 0, failed: 0, limitations: [], updatedAt: at}});
-  const build = node.store.db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_build_instance','1','',?,1,?,?)");
-  const putBuild = (id: string, json: string) => build.run('pbi:'+id,id,json,at,at);
-  putBuild(packageId, JSON.stringify({
+  const control = createVaultPluginControlStore(node.store,()=>{});
+  await control.saveBuild({
     id: packageId, packageId, kind: 'package', desired: null, observed: 'stopped', blockers: [],
     package: {view: {state: 'installed'}, manifest: {
       name: 'Generated research connector',
       sourceCatalog: [{id: serviceId, title: 'Generated research connector', kinds: [kind]}],
       actionCapabilities: [{id: 'fixture.research.tool'}],
     }},
-  }));
-  putBuild('fixture-research-instance', JSON.stringify({
+  } as Parameters<typeof control.saveBuild>[0]);
+  await control.saveBuild({
     id: 'fixture-research-instance', packageId, kind: 'instance',
     desired: {packageId, version: '1', configurationRevision: 1}, observed: 'active', blockers: [],
     instance: {view: {packageId, desired: true, observed: 'ready', issues: [],
       capabilities: [{id: 'fixture.research.tool', state: 'verified'}]}},
-  }));
+  } as Parameters<typeof control.saveBuild>[0]);
 
   const {document, render} = await dom(t);
   await render(React.createElement(ConnectionsPage, {api}));
@@ -209,10 +209,10 @@ test('CN3-01 an installed external connector keeps its card and reauthorization 
   assert.equal(card()!.querySelector('[data-action=reauth]'), null);
   assert.equal(card()!.querySelector('[role=switch]')?.getAttribute('aria-checked'), 'true');
 
-  node.sources.register(gmail);
-  node.sources.reportStatus(gmail.id, {state: 'idle', lastSyncAt: at,
+  await node.sources.register(gmail);
+  await node.sources.reportStatus(gmail.id, {state: 'idle', lastSyncAt: at,
     coverage: {state: 'complete', window: {to: at}, processed: 0, remaining: 0, failed: 0, limitations: [], updatedAt: at}});
-  node.sources.reportStatus(sourceId, {state: 'permission_required', code: 'generated_auth_expired'});
+  await node.sources.reportStatus(sourceId, {state: 'permission_required', code: 'generated_auth_expired'});
   await act(async () => resources(api).invalidate(path => path === servicesPath || path === '/api/sources'));
   await until(() => card()?.getAttribute('data-state') === 'reauth' && Boolean(document.querySelector('[data-service-id=gmail]')));
   assert.deepEqual(actions(), ['reauth', 'settings']);
@@ -239,7 +239,7 @@ test('CN3-01 a paused installed connector keeps its card through its declared ki
 
 test('CN3-02 cancelling preserves AI access and confirmation removes the row and revokes the credential', async t => {
   const {api, node, writes} = await central(t);
-  node.sources.register(gmail);
+  await node.sources.register(gmail);
   const create = (label: string) => api.request<{credential: {id: string}; config: {mcpServers: {mote: {headers: {Authorization: string}}}}}>(
     '/api/connections/mcp', {method: 'POST', body: JSON.stringify({label, access: 'read', serverUrl: 'https://generated.invalid'})});
   const first = await create('Generated read agent');
@@ -398,7 +398,7 @@ test('connected devices render under 我的设备 with local Mac shortcut, attac
       sync: {mode: 'realtime', state: 'idle', intervalMinutes: 15, batchSize: 50, pendingRecords: 3},
     }),
   });
-  node.sources.register({id: 'generated-mac-coding', name: 'Coding Agent', kind: 'coding-agent', deviceId: macId, platform: 'macos', retention: 'archive', enabled: true});
+  await node.sources.register({id: 'generated-mac-coding', name: 'Coding Agent', kind: 'coding-agent', deviceId: macId, platform: 'macos', retention: 'archive', enabled: true});
 
   const invite = node.connections.invite({serverUrl: 'https://generated.invalid', label: 'Generated Android Phone'}, 'collector');
   const redeemed = await node.connections.redeem({code: invite.invitation.code, deviceId: 'generated-phone', deviceName: 'Generated Phone', platform: 'android'});
