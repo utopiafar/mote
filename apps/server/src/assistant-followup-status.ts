@@ -1,5 +1,6 @@
-import type {DatabaseSync} from 'node:sqlite';
+import type {PgDatabase} from './pg-database.js';
 import {isHistoricalContentBackfill,type FeedFollowupStatus} from '@mote/shared';
+import {readyFrom} from './assistant-discovery.js';
 
 export type FollowupPolicy={
   autoOn:boolean;
@@ -8,61 +9,51 @@ export type FollowupPolicy={
   maxAgeMs:number;
 };
 
-const initialized=new WeakSet<DatabaseSync>();
+type Work={
+  id:string;state:string;followup:string|null;content_at:Date|null;ingested_at:Date;
+  title:string|null;modified_at:string|null;zone:string|null;
+};
 
-/** Only active work is visited. Bound each WAL read to a keyset page, with
- * one row per task and just the aggregate counters crossing into JS. */
-export function readFollowupStatus(db:DatabaseSync,policy:FollowupPolicy):FeedFollowupStatus{
-  if(!initialized.has(db)){
-    db.function('mote_historical_followup',{deterministic:true},(content,ingested,title,modified,zone,maxAge)=>
-      Number(isHistoricalContentBackfill({contentAt:String(content),ingestedAt:String(ingested),
-        title:typeof title==='string'?title:undefined,modifiedAt:typeof modified==='string'?modified:undefined,
-        timeZone:typeof zone==='string'?zone:undefined},Number(maxAge))));
-    initialized.add(db);
-  }
-  const read=db.prepare(`
-    WITH active AS MATERIALIZED (
-      SELECT id,state FROM task_records
-       WHERE kind='assistant.change' AND state IN ('waiting','running','blocked') AND id>?
-       ORDER BY id LIMIT 256
-    ), work AS MATERIALIZED (
-      SELECT t.state,w.item_id,w.content_text AS source_id,w.revision,
-       json_extract(w.metadata_json,'$.capture_id') AS capture_id,
-       json_extract(w.metadata_json,'$.material_id') AS material_id
-      FROM active t CROSS JOIN pipeline_work_queue w ON w.item_id=t.id
-      WHERE w.kind='assistant_change_work' AND w.current=1 GROUP BY w.item_id
-    ), eligible AS MATERIALIZED (
-      SELECT w.item_id,w.state,
-       (SELECT f.state FROM task_records f WHERE f.kind='assistant.followup'
-         AND f.operation_id=b.operation_id ORDER BY f.created_at DESC,f.id DESC LIMIT 1) AS followup
-      FROM work w
-      CROSS JOIN material_state h ON h.id='mh:'||w.material_id AND h.kind='material_head'
-      LEFT JOIN items c ON c.id=w.capture_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
-      LEFT JOIN sources s ON s.id=w.source_id AND json_extract(s.config_json,'$.id') IS NOT NULL
-      LEFT JOIN task_records b ON b.id=w.revision AND w.revision!=''
-      WHERE w.material_id!='' AND h.current=1
-       AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER)
-       AND (w.capture_id IS NULL OR (c.id IS NOT NULL AND c.privacy_excluded=0
-         AND COALESCE(json_extract(c.payload_json,'$.privacy.excluded'),0)=0))
-       AND w.source_id NOT IN (SELECT value FROM json_each(?)) AND s.kind IS NOT 'upload'
-       AND NOT mote_historical_followup(
-         COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),''),
-         COALESCE(c.occurred_at,h.created_at,''),
-         COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')),
-         json_extract(c.payload_json,'$.provenance.modifiedAt'),COALESCE(json_extract(c.payload_json,'$.metadata.deviceTimeZone'),?),?)
-    )
-    SELECT (SELECT max(id) FROM active) AS last,(SELECT count(*) FROM active) AS size,
-     count(*) FILTER (WHERE state='blocked' OR followup='blocked') AS blocked,
-     count(*) FILTER (WHERE (state='running' OR (state='waiting' AND ?))
-       AND coalesce(followup,'') NOT IN ('blocked','stale','cancelled','succeeded')) AS pending FROM eligible`);
-  const excluded=JSON.stringify(policy.excludedSourceIds);
+/** Filter on live material and capture state before disclosing counts or
+ * retrying work. Use the shared owner-local date rules for history. */
+async function eligible(db:PgDatabase,policy:FollowupPolicy,selection:{tasks:string[]}|{batch:string}|{deferred:string[]}){
+  const filter='batch' in selection?'w.revision=$1':"t.id=ANY($1::text[])"+('deferred' in selection?" AND w.revision=''":'');
+  const rows=await db.all<Work>(`SELECT DISTINCT ON(t.id) t.id,t.state,
+    (SELECT f.state FROM task_records f WHERE f.kind='assistant.followup' AND f.operation_id=b.operation_id
+      ORDER BY f.created_at DESC,f.id DESC LIMIT 1) followup,
+    COALESCE((h.metadata_json->>'last_at')::timestamptz,c.context_at,c.occurred_at) content_at,
+    COALESCE(c.occurred_at,h.created_at) ingested_at,
+    COALESCE(c.payload_json->>'windowTitle',h.metadata_json->>'external_id') title,
+    c.payload_json#>>'{provenance,modifiedAt}' modified_at,
+    COALESCE(c.payload_json#>>'{metadata,deviceTimeZone}',c.payload_json#>>'{provenance,metadata,file,deviceTimeZone}') zone
+    ${readyFrom} LEFT JOIN task_records b ON b.id=w.revision AND w.revision<>''
+    WHERE ${filter} AND w.kind='assistant_change_work' AND w.current
+      AND t.kind='assistant.change' AND t.state IN ('waiting','running','blocked')
+      AND h.current AND (h.metadata_json->>'sequence')::bigint >= COALESCE((h.metadata_json->>'min_visible_sequence')::bigint,1)
+      AND (w.metadata_json->>'capture_id' IS NULL OR (c.id IS NOT NULL AND NOT c.privacy_excluded
+        AND NOT COALESCE((c.payload_json#>>'{privacy,excluded}')::boolean,false)))
+      AND w.content_text<>ALL($2::text[]) AND s.kind IS DISTINCT FROM 'upload'
+    ORDER BY t.id,w.id`,['batch' in selection?selection.batch:'tasks' in selection?selection.tasks:selection.deferred,policy.excludedSourceIds]);
+  return rows.filter(row=>!isHistoricalContentBackfill({contentAt:row.content_at?.toISOString(),ingestedAt:row.ingested_at.toISOString(),
+    title:row.title??undefined,modifiedAt:row.modified_at??undefined,timeZone:row.zone??policy.timeZone},policy.maxAgeMs));
+}
+
+export async function retryableChanges(db:PgDatabase,policy:FollowupPolicy,selection:{batch:string}|{deferred:string[]}){
+  return new Set((await eligible(db,policy,selection)).filter(row=>row.state==='blocked'||row.followup==='blocked').map(row=>row.id));
+}
+
+export async function readFollowupStatus(db:PgDatabase,policy:FollowupPolicy):Promise<FeedFollowupStatus>{
   let after='',pendingCount=0,blockedCount=0;
   for(;;){
-    const row=read.get(after,excluded,policy.timeZone??null,policy.maxAgeMs,Number(policy.autoOn))!;
-    pendingCount+=Number(row.pending);
-    blockedCount+=Number(row.blocked);
-    if(Number(row.size)<256)break;
-    after=String(row.last);
+    const page=await db.all<{id:string}>(`SELECT id FROM task_records WHERE kind='assistant.change'
+      AND state IN ('waiting','running','blocked') AND id>$1 ORDER BY id LIMIT 256`,[after]);
+    if(!page.length)break;
+    for(const row of await eligible(db,policy,{tasks:page.map(task=>task.id)})){
+      if(row.state==='blocked'||row.followup==='blocked')blockedCount++;
+      else if((row.state==='running'||policy.autoOn)&&!['stale','cancelled','succeeded'].includes(row.followup??''))pendingCount++;
+    }
+    if(page.length<256)break;
+    after=page.at(-1)!.id;
   }
   return {pendingCount,blockedCount,canRetry:policy.autoOn&&blockedCount>0};
 }

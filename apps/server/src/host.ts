@@ -914,6 +914,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     ownerIdentity,
     ambientContext,
   });
+  await assistantFollowup.initialize();
   const runAssistantLifecycleSweep=(nowIso?:string)=>{
     const cfg=configService.current(assistantConfigDomain);
     const timeZone=ownerDefaultTimeZone();

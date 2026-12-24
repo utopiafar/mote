@@ -32,9 +32,9 @@ import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records
 import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
 import type {EventFields,ServerDiagnostics} from './diagnostics.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
-import {readLanes} from './read-lanes.js';
+import {lockEvidence} from './pg-evidence.js';
 import {pendingFollowups,retryCandidates} from './assistant-discovery.js';
-import {readFollowupStatus,type FollowupPolicy} from './assistant-followup-status.js';
+import {readFollowupStatus,retryableChanges,type FollowupPolicy} from './assistant-followup-status.js';
 import {ASSISTANT_REVISION} from './projection-revisions.js';
 
 // The transport ceiling is not a packing target. Leave room for small context
@@ -302,7 +302,6 @@ export class AssistantFollowup {
    ambientContext?:AmbientContextResolver;
   }){
   this.tasks=new TaskRecords(store);this.understanding=new AssistantUnderstandingReader(store,materials,reader);this.files=new FileObservationReader(reader);
-  this.pruneSettledAutomaticFollowups();
  }
  private settings():AssistantSettings{
   return this.runtimeOptions?.getSettings?.()??DEFAULT_ASSISTANT_SETTINGS;
@@ -326,41 +325,32 @@ export class AssistantFollowup {
  /** Slim persisted payloads and redundant task_evidence on settled automatic
   * assistant-followup operations (keeping head rows + tiny summary result).
   * Never touches user-initiated assistant.task, manual followups, or active/blocked work. */
- private pruneSettledAutomaticFollowup(operationId:string){
+ private async pruneSettledAutomaticFollowup(operationId:string){
   if(!operationId.startsWith('assistant-followup:'))return;
-  const db=this.store.db;
-  const head=db.prepare("SELECT id,state,input_json FROM task_records WHERE operation_id=? AND kind='assistant.followup'").get(operationId) as {id:string;state:string;input_json:string|null}|undefined;
-  if(!head||!['succeeded','cancelled','stale'].includes(head.state))return;
-  let parsed:Record<string,unknown>|undefined;
-  if(head.input_json){
-   try{parsed=JSON.parse(head.input_json.startsWith('json:')?head.input_json.slice(5):head.input_json) as Record<string,unknown>;}catch{return;}
-   const admission=(parsed?.admission as {kind?:unknown}|undefined)?.kind;
-   if(admission!=='automatic')return;
-  }
-  const own=!db.isTransaction;
-  if(own)db.exec('BEGIN IMMEDIATE');
-  try{
-   db.prepare("UPDATE task_records SET input_json=NULL,result_json=NULL WHERE operation_id=? AND kind IN ('batch','batch.item') AND (input_json IS NOT NULL OR result_json IS NOT NULL)").run(operationId);
+  await this.store.db.transaction(async tx=>{
+   const head=await tx.get<{id:string;state:string;input_json:Record<string,unknown>|null}>(
+    "SELECT id,state,input_json FROM task_records WHERE operation_id=$1 AND kind='assistant.followup' FOR UPDATE",[operationId]);
+   if(!head||!['succeeded','cancelled','stale'].includes(head.state))return;
+   const parsed=head.input_json;
+   if(parsed&&(parsed.admission as {kind?:unknown}|undefined)?.kind!=='automatic')return;
+   await tx.run("UPDATE task_records SET input_json=NULL,result_json=NULL WHERE operation_id=$1 AND kind IN ('batch','batch.item') AND (input_json IS NOT NULL OR result_json IS NOT NULL)",[operationId]);
    if(head.state==='succeeded'&&parsed&&!parsed.settled&&parsed.input&&parsed.admission&&typeof parsed.batchId==='string'){
     const compact=JSON.stringify({settled:true,input:parsed.input,admission:parsed.admission,batchId:parsed.batchId});
-    db.prepare('UPDATE task_records SET input_json=? WHERE id=?').run(compact,head.id);
+    await tx.run('UPDATE task_records SET input_json=$1 WHERE id=$2',[compact,head.id]);
    }else if(head.state!=='succeeded'){
-    db.prepare('UPDATE task_records SET input_json=NULL,result_json=NULL WHERE id=? AND (input_json IS NOT NULL OR result_json IS NOT NULL)').run(head.id);
+    await tx.run('UPDATE task_records SET input_json=NULL,result_json=NULL WHERE id=$1 AND (input_json IS NOT NULL OR result_json IS NOT NULL)',[head.id]);
    }
-   db.prepare("DELETE FROM evidence_links WHERE owner_type='task' AND owner_id IN (SELECT id FROM task_records WHERE operation_id=? AND kind IN ('assistant.followup','batch','batch.item'))").run(operationId);
-   if(own)db.exec('COMMIT');
-  }catch(error){
-   if(own&&db.isTransaction)db.exec('ROLLBACK');
-   throw error;
-  }
+   await tx.run("DELETE FROM evidence_links WHERE owner_type='task' AND owner_id IN (SELECT id FROM task_records WHERE operation_id=$1 AND kind IN ('assistant.followup','batch','batch.item'))",[operationId]);
+  });
  }
- private pruneSettledAutomaticFollowups(){
-  const db=this.store.db;
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get())return;
-  if(db.prepare('SELECT 1 FROM runtime_state WHERE key=?').get(AssistantFollowup.SETTLED_PRUNE_KEY))return;
-  const ops=db.prepare("SELECT DISTINCT operation_id FROM task_records WHERE operation_id LIKE 'assistant-followup:%' AND kind='assistant.followup' AND state IN ('succeeded','cancelled','stale')").all() as {operation_id:string}[];
-  for(const {operation_id} of ops)this.pruneSettledAutomaticFollowup(operation_id);
-  db.prepare('INSERT OR REPLACE INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run(AssistantFollowup.SETTLED_PRUNE_KEY,'1',new Date().toISOString());
+ async initialize(){
+  await this.store.db.transaction(async tx=>{
+   await lockEvidence(tx,['assistant:followup:initialize']);
+   if(await tx.get('SELECT 1 FROM runtime_state WHERE key=$1',[AssistantFollowup.SETTLED_PRUNE_KEY]))return;
+   const ops=await tx.all<{operation_id:string}>("SELECT DISTINCT operation_id FROM task_records WHERE operation_id LIKE 'assistant-followup:%' AND kind='assistant.followup' AND state IN ('succeeded','cancelled','stale') ORDER BY operation_id");
+   for(const {operation_id} of ops)await this.pruneSettledAutomaticFollowup(operation_id);
+   await tx.run("INSERT INTO runtime_state(key,value) VALUES($1,'1')",[AssistantFollowup.SETTLED_PRUNE_KEY]);
+  });
  }
  private resolveTimeZone(explicit?:string,scopeZone?:string){
   return explicit??scopeZone??this.defaultTimeZone?.();
@@ -936,10 +926,9 @@ export class AssistantFollowup {
   const active=()=>{if(this.closed)throw new StoreError('Assistant consumer is closed',409);};
   // A completed analysis may have committed immediately before a restart.
   // The saved result completes the change records without another model request or publication.
-  const pool=readLanes(this.store.db);
   let running=false,after:[string,string]=['',''],pendingCount=0;
   while(this.store.db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision!='' LIMIT 1").get()){
-   const pending=pool?(await pool.background.run({type:'assistant.pending',dbPath:pool.dbPath,after})).rows:pendingFollowups(this.store.db,after);
+   const pending=await pendingFollowups(this.store.db,after);
    active();pendingCount+=pending.length;
    // Batch commit schedules this poll in a microtask. Let lease timers and HTTP
    // run before reopening the batch and follow-up evidence in a fresh read.
@@ -1951,20 +1940,19 @@ export class AssistantFollowup {
  }
  /** Bounded owner-facing count of eligible recent change-feed items still
   * waiting/running or blocked from publishing Dynamics cards. */
- followupPolicy():FollowupPolicy{
-  const control=this.control?.view();
+ async followupPolicy():Promise<FollowupPolicy>{
+  const control=await this.control?.view();
   return {autoOn:control?.state==='on',excludedSourceIds:control?.excludedSourceIds??[],
     timeZone:this.resolveTimeZone(),maxAgeMs:this.backfillMaxAgeMs()};
  }
- feedStatus():FeedFollowupStatus {
-  return readFollowupStatus(this.store.db,this.followupPolicy());
+ async feedStatus():Promise<FeedFollowupStatus> {
+  return readFollowupStatus(this.store.db,await this.followupPolicy());
  }
  /** Explicit owner action: release blocked automatic follow-up batches and
   * deferred items for isolated single-item re-analysis, newest content first. */
  async retryBlocked(changes:AssistantChangeFeed,assertActive:()=>void):Promise<FeedFollowupRetryResult> {
   if(this.closed)throw new StoreError('Assistant consumer is closed',409);
   if(!this.control||this.control.view().state!=='on')throw new StoreError('Automatic background assistant is not enabled',409);
-  const pool=readLanes(this.store.db);
   const addIsolated=(id:string)=>{
    this.deferredBackoff.delete(id);
    this.conflictRetries.delete(id);
@@ -1974,39 +1962,15 @@ export class AssistantFollowup {
   let retried=0,blockedBatches=0,blockedDeferred=0,eligibleDeferred=0;
   // Revalidate each discovered batch or page of task IDs on the writer.
   // No grant, active lease or task state is assumed to survive an await.
-  const eligible=(claimed:boolean,ids:string[],excluded:Set<string>)=>{
-   const rows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
-    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'') content_at,
-    COALESCE(c.occurred_at,h.created_at,'') ingested_at,
-    s.kind source_kind,
-    COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
-    json_extract(c.payload_json,'$.provenance.modifiedAt') modified_at,
-    json_extract(c.payload_json,'$.metadata.deviceTimeZone') device_time_zone
-    FROM pipeline_work_queue w
-    LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
-    LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
-    LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
-    WHERE w.kind='assistant_change_work' AND ${claimed?'w.revision=?':`w.revision='' AND w.current=1
-      AND w.item_id IN (SELECT value FROM json_each(?))`}`).iterate(claimed?ids[0]!:JSON.stringify(ids));
-   const selected=new Set<string>();
-   for(const row of rows){
-    if(excluded.has(String(row.source_id))||row.source_kind==='upload'||this.isHistoricalItem({
-     contentAt:String(row.content_at),ingestedAt:String(row.ingested_at),title:row.title_hint as string|null,
-     modifiedAt:row.modified_at as string|null,timeZone:row.device_time_zone as string|null}))continue;
-    selected.add(String(row.task_id));
-   }
-   return selected;
-  };
   for(const claimed of [true,false]){
    let after='';
    for(;;){
     const query={claimed,after};
-    const page=pool?(await pool.interactive.run({type:'assistant.retryPage',dbPath:pool.dbPath,query})).rows:
-      retryCandidates(this.store.db,query);
+    const page=await retryCandidates(this.store.db,query);
     assertActive();
     const control=this.control.view();
     if(this.closed||control.state!=='on')throw new StoreError('Automatic background assistant is not enabled',409);
-    const excluded=new Set(control.excludedSourceIds);
+    const policy=await this.followupPolicy();
     if(claimed){
      blockedBatches+=page.length;
      for(const {id,followup} of page){
@@ -2015,7 +1979,7 @@ export class AssistantFollowup {
        JOIN task_records f ON f.operation_id=b.operation_id AND f.kind='assistant.followup'
        WHERE w.kind='assistant_change_work' AND w.current=1 AND w.revision=? AND f.id=?
         AND (c.state='blocked' OR f.state='blocked') LIMIT 1`).get(id,followup))continue;
-      const ids=eligible(true,[id],excluded);
+      const ids=await retryableChanges(this.store.db,policy,{batch:id});
       if(!ids.size)continue;
       const released=changes.releaseBlockedBatch(id,()=>{
        this.batch.supersede(id);
@@ -2026,7 +1990,7 @@ export class AssistantFollowup {
      }
     }else if(page.length){
      blockedDeferred+=page.length;
-     const ids=eligible(false,page.map(row=>row.id),excluded);
+     const ids=await retryableChanges(this.store.db,policy,{deferred:page.map(row=>row.id)});
      eligibleDeferred+=ids.size;
      for(const id of changes.requeueBlockedWork([...ids])){addIsolated(id);retried++;}
     }
@@ -2038,7 +2002,7 @@ export class AssistantFollowup {
    this.store.invalidation.bumpProjection(ASSISTANT_REVISION);
    void this.tick(changes).catch(()=>{});
   }
-  const status=pool?(await pool.interactive.run({type:'assistant.followupStatus',dbPath:pool.dbPath,policy:this.followupPolicy()})).status:this.feedStatus();
+  const status=await this.feedStatus();
   assertActive();
   this.diagnostics?.record('agent.followup_retry',{count:retried,sizes:{retried,blockedBatches,blockedDeferred,
    eligibleDeferred,blockedAfter:status.blockedCount,pendingAfter:status.pendingCount}},'info');
