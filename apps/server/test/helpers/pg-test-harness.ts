@@ -1,14 +1,17 @@
 import {randomUUID} from 'node:crypto';
 import {existsSync, mkdtempSync, rmSync} from 'node:fs';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 import {after} from 'node:test';
 import {escapeIdentifier} from 'pg';
+import {EvidenceStore} from '../../src/evidence-store.js';
 import {PgDatabase} from '../../src/pg-database.js';
 import {ManagedPostgresRuntime} from '../../src/pg-runtime.js';
 import {installPgEpoch8Schema} from '../../src/pg-schema.js';
 
 const template = 'mote_epoch8_template';
 const clusters = new Set<ManagedPostgresRuntime>();
+const stores = new Set<EvidenceStore>();
+const databasesByDirectory = new Map<string, Promise<string>>();
 const openDatabases = new Set<PgDatabase>();
 let shared: Promise<{runtime: ManagedPostgresRuntime; admin: PgDatabase}> | undefined;
 
@@ -37,6 +40,7 @@ process.once('SIGINT', interrupt);
 process.once('SIGTERM', terminate);
 after(async () => {
   try {
+    await Promise.all(Array.from(stores, store => store.close()));
     await Promise.all(Array.from(openDatabases, db => db.close()));
     await Promise.all(Array.from(clusters, dispose));
   } finally {
@@ -77,11 +81,37 @@ async function initializeSharedCluster() {
   return {runtime, admin};
 }
 
-export async function createTestPgDatabase({max = 10} = {}) {
+async function cloneDatabase() {
   const {runtime, admin} = await (shared ??= initializeSharedCluster());
   const databaseName = 'mote_test_' + randomUUID().replaceAll('-', '');
   const identifier = escapeIdentifier(databaseName);
   await admin.exec(`CREATE DATABASE ${identifier} TEMPLATE ${template} STRATEGY FILE_COPY`);
+  return {runtime, admin, databaseName, identifier};
+}
+
+// Each generated directory owns a database for the lifetime of this test file.
+// Reopening the same directory exercises real pool shutdown and schema startup.
+// Tests of postmaster lifecycle or legacy files use managed startup directly.
+async function cloneUrl() {
+  const {runtime, databaseName} = await cloneDatabase();
+  const url = new URL('postgresql:///' + databaseName);
+  url.searchParams.set('host', runtime.socketDir);
+  url.searchParams.set('port', String(runtime.poolConfig.port));
+  url.searchParams.set('user', runtime.poolConfig.user!);
+  return url.href;
+}
+
+export async function openTestStore(directory: string, options: Parameters<typeof EvidenceStore.open>[1] = {}) {
+  const path = resolve(directory);
+  const url = databasesByDirectory.get(path) ?? cloneUrl();
+  databasesByDirectory.set(path, url);
+  const store = await EvidenceStore.open(path, {...options, databaseUrl: await url});
+  stores.add(store);
+  return store;
+}
+
+export async function createTestPgDatabase({max = 10} = {}) {
+  const {runtime, admin, databaseName, identifier} = await cloneDatabase();
   const db = new PgDatabase({
     ...runtime.poolConfig, database: databaseName, max, connectionTimeoutMillis: 5000, allowExitOnIdle: true,
   });
