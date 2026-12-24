@@ -320,9 +320,7 @@ export class MaterialStore {
     const key=JSON.stringify(['original',captureId,record.provenance?.sourceId??null]),cached=contexts?.originals.get(key);
     if(cached)return cached;
     const remember=(value:AttributionContext)=>{contexts?.originals.set(key,value);return value;};
-    // Keep the selected ancestor set outside the member join. Without CROSS
-    // JOIN, SQLite may use only the kind prefix and scan every capture member
-    // for each image fingerprint, delaying worker probes during bulk imports.
+    // Follow file ancestors before selecting their visible material revisions.
     const parents=await this.store.db.all(`WITH RECURSIVE originals(id) AS (SELECT $1::text UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.owner_type='file' AND l.target_type='item' AND l.target_id=o.id AND l.role='file_evidence')
       SELECT DISTINCT h.item_id AS id,h.revision,(r.metadata_json->>'manifest') AS manifest FROM originals o
       JOIN evidence_links m ON m.owner_type='${MATERIAL_REV_OWNER}' AND m.target_type='capture' AND m.target_id='capture:'||o.id

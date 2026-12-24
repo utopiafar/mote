@@ -60,7 +60,7 @@ export const DEFAULT_FEATURE_ORDER=Object.freeze([
 
 const noopLifecycle={prepare(){},start(){},quiesce(){},stop(){},dispose(){}};
 
-/** Direct server foundation: configuration, vault SQLite store, owner bearer
+/** Direct server foundation: configuration, PostgreSQL vault, owner bearer
  * verification, and the external plugin host for PluginCenter & connectors. */
 export async function createServerFoundation(input:ServerFoundationInput){
   const configurationPlatform=createConfigurationPlatform(input.configuration,input.configService?{configService:input.configService}:{});

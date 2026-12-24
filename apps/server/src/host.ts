@@ -1,3 +1,4 @@
+import {canonicalIngestEnvelopeSchema} from '@mote/shared';
 import {withQueryAuthority} from './query-authority.js';
 import {lockEvidence} from './pg-evidence.js';
 import {AssistantMatters} from './assistant-matters.js';
@@ -1062,7 +1063,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone,getExcludedSourceIds},
     ingest:{
       submitCapture:async input=>{
-        const res=await ingress.pipeline.ingest(input as unknown as import('@mote/shared').CanonicalIngestEnvelopeInput);
+        const res=await ingress.pipeline.ingest(canonicalIngestEnvelopeSchema.parse(input));
         return {id:res.id,duplicate:res.deduplicated||res.shadowed};
       },
     },

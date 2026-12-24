@@ -55,7 +55,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
     const q=z.object({cursor:z.coerce.number().int().min(0).default(0),deviceId:z.string().min(1).max(128),limit:z.coerce.number().int().min(1).max(100).default(100)}).strict().parse(req.query);
     const c=credential(req);if(c)connections.assertOwnDevice(c,q);
     const changes=await store.db.all('SELECT seq,id,operation FROM changes WHERE seq>$1 ORDER BY seq LIMIT $2',[q.cursor,q.limit]);
-    const items=await asyncFlatMap(changes,async change=>{if(change.operation!=='upsert')return [];const r=(await store.evidence([String(change.id)]))[0];if(!r||r.deviceId!==q.deviceId||r.source!=='screen')return [];return [{id:r.id,ocr:r.ocr,textPreview:r.ocrText.slice(0,1000),textLength:r.ocrText.length,summary:r.summary?.slice(0,1000),perception:(r as unknown as Record<string,unknown>).perception,perceptionJobs:(r as unknown as Record<string,unknown>).perceptionJobs}];});
+    const items=await asyncFlatMap(changes,async change=>{if(change.operation!=='upsert')return [];const r=(await store.evidence([String(change.id)]))[0];if(!r||r.deviceId!==q.deviceId||r.source!=='screen')return [];return [{id:r.id,ocr:r.ocr,textPreview:r.ocrText.slice(0,1000),textLength:r.ocrText.length,summary:r.summary?.slice(0,1000),perception:'perception' in r?r.perception:undefined,perceptionJobs:'perceptionJobs' in r?r.perceptionJobs:undefined}];});
     if(c)connections.assertActive(c);
     return {items,nextCursor:changes.at(-1)?.seq??q.cursor};
   });

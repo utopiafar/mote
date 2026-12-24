@@ -30,6 +30,14 @@ const savedSchema=z.object({version:z.literal(1),account:z.object({id:z.string()
 const defaults=():RecordingSelection=>({enabled:false,start:new Date(Date.now()-30*86400000).toISOString(),autoSync:true,backupAudio:true});
 const phases=['discover','metadata','transcript','media'] as const;
 type Phase=typeof phases[number];
+const recordingMetadata=z.object({
+ id:z.string(),title:z.string(),durationMs:z.number().nonnegative(),
+ createdAt:z.string().optional(),recordedAt:z.string().optional(),uri:z.string().optional(),
+});
+const transcriptReceipt=z.union([
+ z.object({id:z.string(),empty:z.literal(true),fileId:z.string(),metadata:recordingMetadata,observedAt:z.string()}),
+ z.object({id:z.string(),captureId:z.string()}),
+]);
 
 /** Shared durable synchronization. Providers supply transport and decoding;
  * receipts, publication, recovery and cancellation remain host services. */
@@ -152,7 +160,7 @@ class RecordingRuntime {
    this.observe(phase,'completed',step,{count:page.ids.length});return page;}
   const id=String(input.id);
   if(phase==='metadata'){const metadata=await this.provider.metadata(account,id,signal);await authorize();if(metadata.id!==id||!Number.isFinite(metadata.durationMs)||metadata.durationMs<0)throw new ExecutionFailure('permanent','recording_identity_invalid');return metadata;}
-  const metadata=input.metadata as unknown as RecordingMetadata;
+  const metadata=recordingMetadata.parse(input.metadata);
   if(phase==='transcript'){
    const result=await this.provider.transcript(account,metadata,signal);await authorize();if((await this.provider.account(signal)).id!==account.id)throw new ExecutionFailure('blocked','recording_account_changed');await authorize();this.observe('decode','completed',step,{count:result.transcript?.segments.length??0});
    if(await this.ctx.state.forgotten(sourceId,id))throw new ExecutionFailure('stale','recording_evidence_changed');
@@ -190,12 +198,14 @@ class RecordingRuntime {
   const file=await this.ctx.archives.putRecordingMedia({name:`recording-${hash([sourceId,id])}.${({'audio/wav':'wav','audio/mp4':'m4a','audio/mpeg':'mp3','audio/flac':'flac','audio/ogg':'ogg'} as Record<string,string>)[media.mimeType]??'audio'}`,mimeType:media.mimeType,bytes:media.bytes},requireAllowed);
   this.observe(phase,'completed',step,{bytes:media.bytes.length});return {fileId:file.id,id};
  }
- private async commit(phase:Phase,step:ExecutionStep,result:unknown){const value=result as any;
+ private async commit(phase:Phase,step:ExecutionStep,result:unknown){
   if(phase==='transcript'){
+   const value=transcriptReceipt.parse(result);
    if(await this.ctx.state.forgotten(this.sourceId()!,value.id))throw new ExecutionFailure('stale','recording_evidence_changed');
-   if(value.empty)await this.ctx.state.exportReceipt(this.sourceId()!,value.id,value.fileId,value.metadata,value.observedAt,'empty');
+   if('empty' in value)await this.ctx.state.exportReceipt(this.sourceId()!,value.id,value.fileId,value.metadata,value.observedAt,'empty');
    else await this.ctx.state.dropExport(this.sourceId()!,value.id);
   }else if(phase==='discover'){
+   const value=z.object({ids:z.array(z.string()).max(100),next:z.string().optional()}).parse(result);
    const sourceId=this.sourceId()!;
    for(const id of new Set<string>(value.ids)){
     if(!step.input.runFull&&await this.ctx.state.synced(sourceId,id,this.saved.selection.backupAudio))continue;
@@ -204,10 +214,12 @@ class RecordingRuntime {
    if(value.next)await this.enqueue('discover',step.operationId,{start:step.input.start,end:step.input.end,cursor:value.next,page:Number(step.input.page)+1,runEnd:step.input.runEnd,runFull:step.input.runFull});
    else {const others=await this.ctx.work.remainingDiscovery(step.operationId,this.kind('discover'),step.id);if(others===0)await this.ctx.state.advanceCursor(this.sourceId()!,this.saved.epoch,String(step.input.runEnd),step.input.runFull?Date.now():0);}
   }else if(phase==='metadata'){
+   const value=recordingMetadata.parse(result);
    const at=value.createdAt??value.recordedAt;if(at&&(Date.parse(at)<Date.parse(this.saved.selection.start)||this.saved.selection.end&&Date.parse(at)>Date.parse(this.saved.selection.end)))return;
    await this.enqueue('transcript',step.operationId,{id:step.input.id,metadata:value,discovery:step.input.discovery});
    if(this.saved.selection.backupAudio)await this.enqueue('media',step.operationId,{id:step.input.id,metadata:value});
   }else if(phase==='media'){
+   const value=z.object({fileId:z.string(),id:z.string()}).parse(result);
    if(await this.ctx.state.forgotten(this.sourceId()!,value.id))throw new ExecutionFailure('stale','recording_evidence_changed');
    await this.ctx.state.publishMedia(this.sourceId()!,value.id,value.fileId);
   }
@@ -224,7 +236,7 @@ class RecordingRuntime {
  async steps(args:{cursor?:number;limit?:number;problemsFirst?:boolean}={}){
   const limit=Math.max(1,Math.min(args.limit??50,100));
   const rows=await this.ctx.work.steps(phases.map(p=>this.kind(p)),this.saved.epoch,{...args,limit});
-  return {items:await asyncMap(rows.slice(0,limit),async row=>{const s=(await this.execution.get(String(row.id)))!;return {id:s.id,phase:s.kind.split('.').at(-1)!,state:s.state,attempts:s.attempts,availableAt:s.availableAt,...(s.input.metadata?{title:(s.input.metadata as unknown as RecordingMetadata).title}:{}),...(s.error?{error:s.error}:{})};}),nextCursor:rows.length>limit?Number(rows[limit-1]!.rowid):null};
+  return {items:await asyncMap(rows.slice(0,limit),async row=>{const s=(await this.execution.get(String(row.id)))!;return {id:s.id,phase:s.kind.split('.').at(-1)!,state:s.state,attempts:s.attempts,availableAt:s.availableAt,...(s.input.metadata?{title:recordingMetadata.parse(s.input.metadata).title}:{}),...(s.error?{error:s.error}:{})};}),nextCursor:rows.length>limit?Number(rows[limit-1]!.rowid):null};
  }
  async items(includeExports=false){
   const sourceId=this.sourceId(),binding=this.saved;if(!sourceId||this.closed)return {items:[]};

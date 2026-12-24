@@ -162,7 +162,7 @@ export class AssistantCards {
   return ids.flatMap(id=>records.get(id)??[]);
  }
  private async valid(ids:readonly string[],scope:QueryScope,historical=false,sourceIds:readonly string[]=[],review?:ReviewEvidence):Promise<boolean>{
-  // The internal review owns one scope and one SQLite snapshot. Authority
+  // The internal review owns one scope and one PostgreSQL snapshot. Authority
   // can depend on the complete group of originals, including its source pins.
   if(!review?.checks)return await this.validateEvidence(ids,scope,historical,sourceIds,review);
   const key=JSON.stringify([historical,ids,sourceIds]);

@@ -70,7 +70,7 @@ export class MemoryTopicsHost {
   const selected=this.options.select(profileId,model),published=memories.filter(memory=>memory.status==='published'&&!memory.supersededBy).sort((a,b)=>a.id.localeCompare(b.id));
   for(let offset=0;offset<published.length;offset+=100){
    const input:Input={parentId:parent.id,selection:selected,memories:published.slice(offset,offset+100).map(pin)},id='memory-topics:'+sha256(JSON.stringify([parent.id,input]));
-   await executor.enqueue(parent.operationId,'memory.topics',input as unknown as Record<string,unknown>,{id,dependencies:[parent.id],optional:true});
+   await executor.enqueue(parent.operationId,'memory.topics',{...input},{id,dependencies:[parent.id],optional:true});
    await control.inheritStep(parent.id,id);
   }
  }

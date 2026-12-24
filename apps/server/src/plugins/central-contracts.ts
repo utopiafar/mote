@@ -53,19 +53,18 @@ export interface CommitAuthority { readonly [commitAuthorityBrand]: true }
 export interface CommitAuthorization {
   /** Capture the already admitted request/job's domain grant, never a caller validator. */
   capture(): CommitAuthority;
-  /** Synchronously reject unknown, forged, cross-issuer and invalidated references and
+  /** Reject unknown, forged, cross-issuer and invalidated references and
    * revalidate the admitted domain grant/fence in trusted context. Writers must also keep
    * resource/action/owner checks against the actual write input in that same transaction;
    * reference validity is not their substitute. Never invoke a consumer-carried validator. */
   assertCurrent(authority: CommitAuthority): Promise<void>;
 }
 
-/** The vault owns SQLite/locks. Repository implementations close over their private SQL;
- * callers receive typed repositories separately, never a database argument or service bag.
- * The writer checks authority via the authorization platform's fixed CommitAuthorization, not a method on
- * the handle. No asynchronous work may run between that domain/fence check and commit. */
+/** The vault owns PostgreSQL transactions and locks. Repositories revalidate
+ * the grant in the same transaction after awaiting the writer. Plugin code
+ * receives only scoped repositories. */
 export interface VaultTransactions {
-  transaction<T>(authority: CommitAuthority, work: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
+  transaction<T>(authority:CommitAuthority,work:()=>T|Promise<T>):Promise<T>;
 }
 export type ArchivedContentRead = Pick<ArchivedFileStore, 'get' | 'read' | 'listForCapture'>;
 /** Exact originals, browsing, navigation and tree reads remain independently grantable.

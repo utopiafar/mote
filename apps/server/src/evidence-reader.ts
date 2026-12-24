@@ -1991,7 +1991,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           return view&&await this.captureExposure(view,operation('discover'),policy)?[view]:[];
         });
         return {...page,totalCount:undefined,items:await this.context(visible)};},
-      segments:async args=>await this.agentSegments(args,policy,operation('discover')) as any,
+      segments:args=>this.agentSegments(args,policy,operation('discover')),
       memories:async args=>{
         if(args.sourceId)await options.assertSources?.([args.sourceId]);
         const id=args.id===undefined?undefined:formatEvidenceRef('memory',z.string().uuid().parse(args.id));
