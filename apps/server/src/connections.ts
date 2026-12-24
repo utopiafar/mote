@@ -98,7 +98,7 @@ export class Connections {
     try{await this.file.write({version:1,credentials});}catch{throw new ConnectionError('connection_storage_failed',503,moteText("连接凭据未保存，操作未生效。检查中央存储后重试。"));}
     this.credentials=credentials;
     for(const listener of this.changed)listener();
-    this.store.invalidation.bumpProjection(CONNECTIONS_REVISION);
+    await this.store.invalidation.bumpProjection(CONNECTIONS_REVISION);
   }
   private pruneInvitations(){for(const [key,value] of this.invitations)if(value.expiresAt<=this.clock())this.invitations.delete(key);}
   invite(raw:unknown,scope:'owner'|'collector'='owner'){

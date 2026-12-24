@@ -120,3 +120,47 @@ test('plugin activation runs after receipt commit and rejected builds replay wit
   }
   assert.equal(disposed,1);
 });
+
+import {DeveloperAccessHost} from '../src/developer-access.js';
+import {Connections} from '../src/connections.js';
+import {SourceStore} from '../src/sources.js';
+
+test('developer events publish only committed scoped metadata and recheck revocation after the read',async t=>{
+  const store=await setup(t),connections=new Connections(store,new SourceStore(store));
+  const access=new DeveloperAccessHost({store,connections});
+  try{
+    await connections.init();
+    const endpoint=randomUUID(),id=randomUUID(),sourceId='generated';
+    await store.db.run(`INSERT INTO plugin_control_state(id,item_id,kind,content_text,revision,metadata_json)
+      VALUES($1,$2,'developer_delivery',$3,'pending',$4)`,['dev_del:'+id,'unavailable',endpoint,
+      JSON.stringify({id,attempts:0,next_attempt_at:Date.now(),event_sequence:1})]);
+    await access.init();
+    const inventory=await access.inventory();
+    assert.equal(inventory.deliveries[0].status,'failed');
+    assert.equal(inventory.deliveries[0].lastError,'endpoint_disabled');
+    const {token}=await access.mintCredential({label:'Local test',sourceIds:[sourceId]});
+    const credential=connections.authenticate('Bearer '+token)!;
+    const event={id:randomUUID(),sourceId,kind:'mote.note',revision:'1',occurredAt:new Date().toISOString()};
+    await assert.rejects(store.db.transaction(async()=>{await access.recordPublication(event);throw Error('outer');}),/outer/);
+    assert.deepEqual((await access.events(credential,{})).events,[]);
+    await access.recordPublication({...event,kind:'mote.coding-session'});
+    await access.recordPublication({...event,sourceId:'ungranted'});
+    await access.recordPublication(event);
+    await access.recordPublication({...event,revision:'2'});
+    const first=await access.events(credential,{limit:'1'});
+    assert.equal(first.events[0]?.material.revision,'1');
+    assert.equal(first.hasMore,true);
+    const last=await access.events(credential,{after:String(first.nextCursor)});
+    assert.deepEqual(last.events.map(e=>e.material.revision),['2']);
+    await store.db.run("INSERT INTO sources(id,kind,enabled) VALUES($1,'upload',false)",[sourceId]);
+    assert.deepEqual((await access.events(credential,{})).events,[]);
+    await store.db.run('UPDATE sources SET enabled=true WHERE id=$1',[sourceId]);
+    const inactive=connections.assertActive.bind(connections);
+    let calls=0;
+    connections.assertActive=value=>{inactive(value);if(++calls===2)throw Error('just revoked');};
+    await assert.rejects(access.events(credential,{}),/just revoked/);
+    connections.assertActive=inactive;
+    await access.revokeCredential(credential.id);
+    await assert.rejects(access.events(credential,{}));
+  }finally{await access.close();await connections.close();}
+});
