@@ -31,33 +31,34 @@ export function createConversationMemory({
   pipeline:Pick<MemoryPipeline,'create'|'wake'>;
   modelAuthorizationHost:Pick<ModelAuthorizationHost,'control'>;
   diagnostics:Pick<ServerDiagnostics,'record'>;
-  enabled:()=>boolean;
+  enabled:()=>boolean|Promise<boolean>;
 }){
   const {control}=modelAuthorizationHost;
-  const canSelect=(message:ConversationMessage)=>{
-    if(!ordinaryChat(message)||!enabled())return false;
-    const authority=control.view();
+  const canSelect=async(message:ConversationMessage)=>{
+    if(!ordinaryChat(message)||!await enabled())return false;
+    const authority=await control.view();
     return authority.state==='on'&&!authority.excludedSourceIds.includes(moteConversationSourceId);
   };
   return {
     canSelect,
-    acceptSelection(message:ConversationMessage){
+    async acceptSelection(message:ConversationMessage){
       try{
-        if(!canSelect(message))return;
+        if(!await canSelect(message))return;
         const {id,conversationId,question,createdAt,scope}=message;
-        store.projectOriginalText({
+        await store.projectOriginalText({
           id,source:'message',deviceId:moteConversationSourceId,deviceName:'Mote',platform:'import',
           capturedAt:createdAt,durationMs:0,appId:moteConversationSourceId,appName:'Mote',windowTitle:'',ocrText:question,
           privacy:{excluded:false,redacted:false,mode:'local'},
           provenance:{sourceId:moteConversationSourceId,externalId:id,revision:'1',layer:'original',deleted:false,
             uri:pageHash('chat',{conversation:conversationId,turn:id}),document:{contentRole:'authored'}},
-        },()=>{
-          control.derive(captureModelIdentity(id),[conversationModelIdentity(id)]);
-          pipeline.create({evidenceIds:[id],recipes:[SINGLE_PASS_PERSONAL_RECIPE],originKey:chatOriginPrefix+id,contextTime:createdAt,timeZone:scope.timeZone},{
+        },async()=>{
+          if(!await canSelect(message))throw new Error("Automatic memory admission changed");
+          await control.derive(captureModelIdentity(id),[conversationModelIdentity(id)]);
+          await pipeline.create({evidenceIds:[id],recipes:[SINGLE_PASS_PERSONAL_RECIPE],originKey:chatOriginPrefix+id,contextTime:createdAt,timeZone:scope.timeZone},{
             activateAutomatically:(jobId,enqueue)=>control.automaticCommand('automatic-memory:'+jobId,[captureModelIdentity(id)],'memory',enqueue),
           });
         });
-        pipeline.wake();
+        store.db.afterCommit(()=>pipeline.wake());
       }catch(error){
         diagnostics.record('memory.chat_intake_failed',{category:safeError(error).category},'warn');
       }

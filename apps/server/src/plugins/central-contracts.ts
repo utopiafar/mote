@@ -137,9 +137,9 @@ export type PluginControlRead = Pick<PluginCenter, 'view' | 'instanceView'>;
 export type MemoryAdmission = Pick<MemoryAutomation, 'state' | 'view' | 'accepting' | 'command' | 'freeze' | 'release' | 'touch'>;
 /** The built-in memory binding view and control projections. */
 export interface MemoryBindingControl {
-  view(): MemoryBindingView;
-  accepting(): boolean;
-  pendingTail(): number;
+  view(): Promise<MemoryBindingView>;
+  accepting(): Promise<boolean>;
+  pendingTail(): Promise<number>;
 }
 export type ProcessingSubmission = Pick<ProcessingRuntime, 'enqueue' | 'view' | 'retry' | 'cancel'>;
 export type MaterialMemoryCandidates = Pick<MaterialMemoryWork, 'observe' | 'withdraw' | 'planningInput' | 'sourceRequirements' | 'authorized'>;

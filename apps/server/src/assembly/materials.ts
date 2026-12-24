@@ -41,7 +41,7 @@ export interface MaterialInputDependencies {
   readonly store:Store;
   readonly resources:ServerResources;
   readonly memoryRecipeSettings:MemoryRecipeSettings;
-  readonly newInputAdmission:()=>boolean;
+  readonly newInputAdmission:()=>boolean|Promise<boolean>;
   readonly invalidation?:InvalidationCoordinator;
 }
 

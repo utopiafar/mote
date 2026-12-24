@@ -1,3 +1,5 @@
+import {asyncFilter} from './async-collections.js';
+import {lockEvidence} from './pg-evidence.js';
 import {estimateSerializedTokens,type ContextBudgetResult,type QueryInput} from '@mote/agent';
 import type {EvidenceDependencies,QueryResult} from '@mote/shared';
 import type {Conversation,ConversationTurn} from './conversations.js';
@@ -26,25 +28,29 @@ export function historyTokens(context?:QueryInput['conversation']){
 export class WorkingMemory {
   private active=new Map<string,Promise<void>>();
   private readonly sourceContexts:SourceContextStore;
-  constructor(private store:Store,private conversations:Conversations){this.sourceContexts=new SourceContextStore(store);const own=!store.db.isTransaction;if(own)store.db.exec('BEGIN IMMEDIATE');try{store.db.exec('DROP TRIGGER IF EXISTS working_memories_conv_delete; DROP TABLE IF EXISTS working_memories;');if(own)store.db.exec('COMMIT');}catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}store.installContextHistoryInvalidation();}
-  private state(id:string):ContextState {
-    const row=this.store.db.prepare("SELECT coalesce(json_extract(json,'$.workingContextStartSeq'),0) start_seq,coalesce(json_extract(json,'$.workingContextVersion'),0) version FROM conversations WHERE id=?").get(id);
+  constructor(private store:Store,private conversations:Conversations){this.sourceContexts=new SourceContextStore(store);}
+  private async state(id:string):Promise<ContextState> {
+    const row=await this.store.db.get(`SELECT json->>'workingContextStartSeq' start_seq,
+      json->>'workingContextVersion' version FROM conversations WHERE id=$1`,[id]);
     if(!row)throw new StoreError('Conversation not found',404);
     return {startSeq:Number(row.start_seq),version:Number(row.version)};
   }
   /** Start a new working context without changing the stable conversation or its history. */
-  reset(id:string):ContextState {
-    const db=this.store.db;db.exec('SAVEPOINT reset_working_context');
-    try{
-      const state=this.state(id),row=db.prepare("SELECT max(coalesce(json_extract(json,'$.nextSeq'),0),coalesce((SELECT max(idx)+1 FROM conversation_turns WHERE conversation_id=?),0)) next_seq FROM conversations WHERE id=?").get(id,id)!;
+  async reset(id:string):Promise<ContextState> {
+    return await this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['conversation:writer']);
+      const state=await this.state(id);
+      const row=await tx.get(`SELECT greatest(coalesce((json->>'nextSeq')::int,0),
+        coalesce((SELECT max(idx)+1 FROM conversation_turns WHERE conversation_id=$1),0)) next_seq
+        FROM conversations WHERE id=$1 FOR UPDATE`,[id]);
+      if(!row)throw new StoreError('Conversation not found',404);
       const next={startSeq:Number(row.next_seq),version:state.version+1};
-      const old=String(db.prepare('SELECT json FROM conversations WHERE id=?').get(id)!.json);
-      const json=JSON.stringify({...JSON.parse(old),workingContextStartSeq:next.startSeq,workingContextVersion:next.version});
-      db.prepare('DELETE FROM runtime_state WHERE key=?').run(`wm:${id}`);
-      db.prepare('UPDATE conversations SET json=? WHERE id=?').run(json,id);
-      recordConversationLifecycleEvent(db,id);
-      db.exec('RELEASE reset_working_context');return next;
-    }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO reset_working_context; RELEASE reset_working_context');}throw error;}
+      await tx.run('DELETE FROM runtime_state WHERE key=$1',['wm:'+id]);
+      await tx.run('UPDATE conversations SET json=json||$1::jsonb WHERE id=$2',
+        [JSON.stringify({workingContextStartSeq:next.startSeq,workingContextVersion:next.version}),id]);
+      await recordConversationLifecycleEvent(this.store.db,id);
+      return next;
+    });
   }
   private fingerprint(conversation:Conversation,startSeq:number,coveredThroughSeq:number){
     const stable=conversation.turns.filter(turn=>turn.seq>=startSeq&&turn.seq<=coveredThroughSeq).map(({evidenceStale:_s,evidenceUnavailable:_u,unavailableEvidenceIds:_ids,...turn})=>turn);
@@ -53,25 +59,25 @@ export class WorkingMemory {
   private commitFingerprint(conversation:Conversation,startSeq:number,coveredThroughSeq:number){
     return sha256(JSON.stringify([startSeq,coveredThroughSeq,conversation.turns.filter(turn=>turn.seq>=startSeq&&turn.seq<=coveredThroughSeq)]));
   }
-  get(conversation:Conversation):Summary|undefined {
-    const row=this.store.db.prepare('SELECT value AS json FROM runtime_state WHERE key=?').get(`wm:${conversation.id}`);if(!row)return;
-    const json=String(row.json),summary=JSON.parse(json) as Summary,state=this.state(conversation.id);
-    if(summary.contextVersion!==state.version||!Number.isSafeInteger(summary.coveredThroughSeq)||summary.coveredThroughSeq<state.startSeq||!sourceContextDependenciesCurrent(this.sourceContexts,summary.sourceContextDependencies)){
-      this.store.db.prepare('DELETE FROM runtime_state WHERE key=? AND value=?').run(`wm:${conversation.id}`,json);return;
+  async get(conversation:Conversation):Promise<Summary|undefined> {
+    const row=await this.store.db.get('SELECT value AS json FROM runtime_state WHERE key=$1',['wm:'+conversation.id]);if(!row)return;
+    const json=String(row.json),summary=JSON.parse(json) as Summary,state=await this.state(conversation.id);
+    if(summary.contextVersion!==state.version||!Number.isSafeInteger(summary.coveredThroughSeq)||summary.coveredThroughSeq<state.startSeq||!await sourceContextDependenciesCurrent(this.sourceContexts,summary.sourceContextDependencies)){
+      await this.store.db.run('DELETE FROM runtime_state WHERE key=$1 AND value=$2',['wm:'+conversation.id,json]);return;
     }
     if(summary.fingerprint!==this.fingerprint(conversation,state.startSeq,summary.coveredThroughSeq)){
       // A caller may hold an older snapshot while another writer has already
       // advanced the summary. Never delete a valid newer prefix in that case.
-      const current=this.conversations.get(conversation.id);
-      if(summary.fingerprint!==this.fingerprint(current,state.startSeq,summary.coveredThroughSeq))this.store.db.prepare('DELETE FROM runtime_state WHERE key=? AND value=?').run(`wm:${conversation.id}`,json);
+      const current=await this.conversations.get(conversation.id);
+      if(summary.fingerprint!==this.fingerprint(current,state.startSeq,summary.coveredThroughSeq))await this.store.db.run('DELETE FROM runtime_state WHERE key=$1 AND value=$2',['wm:'+conversation.id,json]);
       return;
     }
     return summary;
   }
-  context(conversation:Conversation,settings:LifecycleSettings):NonNullable<QueryInput['conversation']>{
-    const state=this.state(conversation.id),summary=this.get(conversation),through=summary?.coveredThroughSeq??state.startSeq-1;
+  async context(conversation:Conversation,settings:LifecycleSettings):Promise<NonNullable<QueryInput['conversation']>>{
+    const state=await this.state(conversation.id),summary=await this.get(conversation),through=summary?.coveredThroughSeq??state.startSeq-1;
     const tail={...conversation,turns:conversation.turns.filter(turn=>turn.seq>=state.startSeq&&turn.seq>through)};
-    const result=this.conversations.context(tail,20,Math.max(0,settings.contextCharacters-(summary?.text.length??0)));
+    const result=await this.conversations.context(tail,20,Math.max(0,settings.contextCharacters-(summary?.text.length??0)));
     const evidenceDependencies=combineDependencies([result.evidenceDependencies,...(summary?[summary.evidenceDependencies]:[])]);
     const sourceContextDependencies=combineSourceContextDependencies([result.sourceContextDependencies,summary?.sourceContextDependencies]);
     const selected=new Set(result.historyContext?.turns.map(turn=>turn.id)??[]);
@@ -86,10 +92,10 @@ export class WorkingMemory {
     const scoped={...settings,contextCharacters:available};let reducing=false;
     // An acknowledged turn must reproduce its original history prefix before
     // any new model call. Its caller verifies the complete preparation pin.
-    if(execution?.restoreOnly)return this.context(conversation,scoped);
+    if(execution?.restoreOnly)return await this.context(conversation,scoped);
     for(let attempt=0;attempt<=conversation.turns.length;attempt++){
       execution?.signal.throwIfAborted();
-      const current=this.conversations.get(conversation.id),state=this.state(current.id),summary=this.get(current),context=this.context(current,scoped);
+      const current=await this.conversations.get(conversation.id),state=await this.state(current.id),summary=await this.get(current),context=await this.context(current,scoped);
       const through=summary?.coveredThroughSeq??state.startSeq-1;
       const pending=current.turns.filter(turn=>turn.seq>=state.startSeq&&turn.seq>through&&turn.status!=='failed'&&turn.result);
       const used=historyTokens(context);
@@ -114,11 +120,11 @@ export class WorkingMemory {
         await this.compact(conversation.id,{...settings,recentTurns:0},query,target,execution);
       }catch(error){
         if(!(error instanceof CompactionInputLimit))throw error;
-        return this.context(this.conversations.get(conversation.id),scoped);
+        return await this.context(await this.conversations.get(conversation.id),scoped);
       }
-      if((this.get(this.conversations.get(conversation.id))?.coveredThroughSeq??state.startSeq-1)<=before)throw new StoreError('Unable to compact conversation within context budget',502);
+      if(((await this.get(await this.conversations.get(conversation.id)))?.coveredThroughSeq??state.startSeq-1)<=before)throw new StoreError('Unable to compact conversation within context budget',502);
     }
-    return this.context(this.conversations.get(conversation.id),scoped);
+    return await this.context(await this.conversations.get(conversation.id),scoped);
   }
   /** targetThroughSeq, when provided, is an inclusive absolute sequence, never an array index. */
   async compact(id:string,settings:LifecycleSettings,query:(input:QueryInput)=>Promise<QueryResult>,targetThroughSeq?:number,execution?:Execution){
@@ -127,15 +133,15 @@ export class WorkingMemory {
     try{await task;}finally{this.active.delete(id);}
   }
   private async compactThrough(id:string,settings:LifecycleSettings,query:(input:QueryInput)=>Promise<QueryResult>,targetThroughSeq?:number,execution?:Execution){
-    if(!this.store.db.prepare('SELECT 1 FROM conversations WHERE id=?').get(id))return;
-    const initial=this.conversations.get(id),state=this.state(id),eligible=initial.turns.filter(turn=>turn.seq>=state.startSeq);
+    if(!await this.store.db.get('SELECT 1 FROM conversations WHERE id=$1',[id]))return;
+    const initial=await this.conversations.get(id),state=await this.state(id),eligible=initial.turns.filter(turn=>turn.seq>=state.startSeq);
     const target=targetThroughSeq??eligible.slice(0,Math.max(0,eligible.length-settings.recentTurns)).at(-1)?.seq;
     if(target===undefined)return;
     while(true){
       execution?.signal.throwIfAborted();
-      const current=this.conversations.get(id),currentState=this.state(id);
+      const current=await this.conversations.get(id),currentState=await this.state(id);
       if(currentState.version!==state.version||currentState.startSeq!==state.startSeq)throw new StoreError('Working context changed while compacting',409);
-      const previous=this.get(current),start=previous?.coveredThroughSeq??state.startSeq-1;
+      const previous=await this.get(current),start=previous?.coveredThroughSeq??state.startSeq-1;
       if(start>=target)return;
       const pending=current.turns.filter(turn=>turn.seq>=state.startSeq&&turn.seq>start&&turn.seq<=target);
       if(!pending.length)return;
@@ -148,7 +154,7 @@ export class WorkingMemory {
     const size=(turns:CompactTurn[])=>JSON.stringify({previousSummary:'x'.repeat(settings.summaryCharacters),turns}).length;
     for(const turn of pending){
       if(turn.status==='failed'||!turn.result||turn.evidenceDeleted){coveredThroughSeq=turn.seq;continue;}
-      const contextStale=!sourceContextDependenciesCurrent(this.sourceContexts,turn.result.sourceContextDependencies);
+      const contextStale=!await sourceContextDependenciesCurrent(this.sourceContexts,turn.result.sourceContextDependencies);
       const common={turnId:turn.id,scope:turn.scope,createdAt:turn.createdAt,evidenceDeleted:turn.evidenceDeleted,evidenceStale:turn.evidenceStale,evidenceUnavailable:turn.evidenceUnavailable,...(turn.attachments?.length?{attachments:turn.attachments}:{}),...(contextStale?{contextStale:true}:{})};
       const entry={...common,question:turn.question,answer:turn.result.answer};
       if(size([...prefix,entry])>maxCharacters){
@@ -175,7 +181,7 @@ export class WorkingMemory {
     const newTurns=pending.filter(turn=>turn.seq<=coveredThroughSeq&&turn.result&&!turn.evidenceDeleted);
     const ids=new Set(previous?.evidenceDependencies.ids??[]);let complete=previous?.evidenceDependencies.complete??true;
     for(const turn of newTurns){const deps=turn.result!.evidenceDependencies;complete&&=deps?.complete===true;for(const id of deps?.ids??[])ids.add(id);}
-    let sourceContextDependencies=combineSourceContextDependencies([previous?.sourceContextDependencies,...newTurns.filter(turn=>sourceContextDependenciesCurrent(this.sourceContexts,turn.result!.sourceContextDependencies)).map(turn=>turn.result!.sourceContextDependencies)]);
+    let sourceContextDependencies=combineSourceContextDependencies([previous?.sourceContextDependencies,...(await asyncFilter(newTurns,async turn=>await sourceContextDependenciesCurrent(this.sourceContexts,turn.result!.sourceContextDependencies))).map(turn=>turn.result!.sourceContextDependencies)]);
     let summaryText=previous?.text??'';
     const covered=conversation.turns.filter(turn=>turn.seq>=state.startSeq&&turn.seq<=coveredThroughSeq);
     const historyContext=this.conversations.historyContext(conversation,covered);
@@ -191,18 +197,16 @@ export class WorkingMemory {
       summaryText=result.answer;
       sourceContextDependencies=combineSourceContextDependencies([sourceContextDependencies,result.sourceContextDependencies]);
     }
-    const commit=()=>{
-      const db=this.store.db;db.exec('SAVEPOINT commit_working_summary');
-      try{
-        assertSourceContextDependencies(this.sourceContexts,sourceContextDependencies);
-        const row=db.prepare('SELECT value AS json FROM runtime_state WHERE key=?').get(`wm:${conversation.id}`),actual=row?String(row.json):undefined;
-        if(!db.prepare('SELECT 1 FROM conversations WHERE id=?').get(conversation.id)||JSON.stringify(previous)!==actual||this.state(conversation.id).version!==state.version||this.commitFingerprint(this.conversations.get(conversation.id),state.startSeq,coveredThroughSeq)!==commitFingerprint)throw new StoreError('Conversation changed while compacting',409);
+    const commit=async ()=>await this.store.db.transaction(async db=>{
+        await lockEvidence(db,['conversation:writer']);
+        await assertSourceContextDependencies(this.sourceContexts,sourceContextDependencies);
+        const row=await db.get('SELECT value AS json FROM runtime_state WHERE key=$1',['wm:'+conversation.id]),actual=row?String(row.json):undefined;
+        if(!await db.get('SELECT 1 FROM conversations WHERE id=$1 FOR UPDATE',[conversation.id])||JSON.stringify(previous)!==actual||(await this.state(conversation.id)).version!==state.version||this.commitFingerprint(await this.conversations.get(conversation.id),state.startSeq,coveredThroughSeq)!==commitFingerprint)throw new StoreError('Conversation changed while compacting',409);
         const now=new Date().toISOString();
         const json=JSON.stringify({text:summaryText,coveredThroughSeq,contextVersion:state.version,generatedAt:now,fingerprint,evidenceDependencies,...(sourceContextDependencies.length?{sourceContextDependencies}:{})} satisfies Summary);
-        db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').run(`wm:${conversation.id}`,json,now);
-        db.exec('RELEASE commit_working_summary');
-      }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO commit_working_summary; RELEASE commit_working_summary');}throw error;}
-    };
-    if(execution)execution.commit(commit);else commit();
+        await db.run('INSERT INTO runtime_state(key,value,updated_at) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at',['wm:'+conversation.id,json,now]);
+        await assertSourceContextDependencies(this.sourceContexts,sourceContextDependencies);
+    });
+    if(execution)await execution.commit(commit);else await commit();
   }
 }

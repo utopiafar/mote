@@ -47,7 +47,7 @@ import type {MemoryPipeline,MemoryModelSelection,MemoryPhasePorts} from '../memo
 import type {AmbientContextResolver} from '../ambient-context.js';
 import {memoryReadRanges} from '../memory-read-context.js';
 import {createMemoryPhasePipeline,type MemoryPhasePipelineOptions,type MemoryPhasePipelinePlatform} from '../plugins/memory-phase-pipeline.js';
-import {projectMemoryLifecycleSettings,storedMemoryLifecycleSettings,type LifecycleExtension} from '../memory-lifecycle.js';
+import {projectMemoryLifecycleSettings,type LifecycleExtension} from '../memory-lifecycle.js';
 import {createMemoryLifecycleService} from '../plugins/memory-lifecycle-service.js';
 import type {InsightRuns} from '../insight-runs.js';
 import {AutomaticTopics,type TopicMemoryRead} from '../automatic-topics.js';
@@ -86,15 +86,18 @@ export interface MemoryLifecycleRuntimeDependencies {
  * in the runtime prepare stage; callbacks installed earlier ask the live object
  * instead of a `let` forward reference. Topics are still filled by the runtime
  * stage. */
-export function memoryInputs(dependencies:MemoryInputStageDependencies){
+export async function memoryInputs(dependencies:MemoryInputStageDependencies){
   const {store,configService,resources}=dependencies;
-  projectMemoryLifecycleSettings(store,configService.current(memoryConfigDomain));
+  await projectMemoryLifecycleSettings(store,configService.current(memoryConfigDomain));
   const memoryStrategies=new MemoryStrategies([]);
   const removeStrategies=installMemoryStrategyContributions(memoryStrategies,[defaultMemoryStrategyContribution]);
   resources.defer(()=>{removeStrategies();});
   const memoryRecipeSettings=new MemoryRecipeSettings(store,memoryStrategies);
   const memoryIntegrationSettings=new MemoryIntegrationSettings(store,memoryStrategies);
   const memoryAutomation=new MemoryAutomation(store);
+  await memoryRecipeSettings.initialize();
+  await memoryIntegrationSettings.initialize();
+  await memoryAutomation.initialize();
   const memoryBindingControl=createMemoryBindingControl({store,automation:memoryAutomation});
   return Object.freeze({memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,memoryAutomation,memoryBindingControl,
     openRecords:(materials:MaterialStore,files:FileStore)=>openEvidenceMemoryRecords(store,materials,files),
@@ -157,10 +160,10 @@ export interface MemoryRuntimeDependencies {
 
 /** Local Memory binding control, owner publication, pipeline, lifecycle and
  * automatic topics host. */
-export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
+export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   const {store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader,memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,availableModelConnections,queryAgent,agent,runtimeSettings,memoryConfiguration,memoryBindingControl,topics,lifecycle:lifecycleRuntime,understand,query}=dependencies;
   memoryBindingControl.attach({executor,pipeline:()=>memoryPipeline,lifecycle:()=>lifecycle});
-  memoryBindingControl.prepare();
+  await memoryBindingControl.prepare();
   const memoryOwnerPublication=createLocalMemoryOwnerPublication(memories);
   const evidenceDeletion=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteDeletion(store,materials)});
   registerEvidenceDeletionForAssembly(store,()=>evidenceDeletion);
@@ -193,7 +196,7 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
     }
     return queryWithMemoryValidationFeedback(input,query);
   };
-  const memoryPipelineOptions:MemoryPhasePipelineOptions={allowQueryImages:()=>configService.current(perceptionConfigDomain).allowQueryImages,...(dependencies.ambientContext?{ambientContext:dependencies.ambientContext}:{}),onPublished:(step,items,job)=>{if(dependencies.scheduleMemoryTopics!==false)topics.current?.enqueue(step,items,job.configuration?.profileId??job.modelProfileId,job.configuration?.model??job.modelOverride);},assertIntegrationAuthority:()=>modelAuthorization.assertCurrent(),withIntegrationAuthority:(id,manual,evidenceIds,task)=>manual?modelAuthorization.run('owner-integration:'+id,task):modelAuthorizationHost.automatic('automatic-integration:'+id,'integration',modelAuthorizationHost.evidenceTriggers(evidenceIds),task),integrationReadInput:cards=>memoryIntegrationImageInputs(store,materials,cards.flatMap(card=>card.evidence)),assertIntegrationReadable:cards=>memoryRead.assertMemoryReadable(cards),ownerPublication:memoryOwnerPublication,batchCharacters:()=>storedMemoryLifecycleSettings(store).batchCharacters,strategies:memoryStrategies,executor,store,memories,concurrency:()=>runtimeSettings.execution().memoryConcurrency,admission:{materialSourceCurrent:(pin,id)=>inputReader.materialSourceCurrent(pin,id),materialPlanAllowed:id=>inputReader.materialPlanAllowed(id,new EvidenceExposurePolicy()),materialInput:(ref,required)=>materials.input(ref,required),materialRequirements:ref=>materialMemoryWork.sourceRequirements(ref),automaticAllowed:job=>materialMemoryWork.authorized(job)&&[...(job.automaticGrants??[]),...(job.automaticGrant?[job.automaticGrant]:[])].every(grant=>sourcePipelines.memoryAllowed(grant.sourceId)),deletionEvidenceAllowedForMemory:id=>inputReader.deletionContextAllowed(id,new EvidenceExposurePolicy()),materialAllowedForMemory:(ref,profileId,required,selectionReady)=>inputReader.materialAllowedForMemory(ref,new EvidenceExposurePolicy(),required,selectionReady)},models:{capacity:requestCapacity,configuration:memoryConfiguration,model:id=>modelSettings.select('memory',id).settings.model,configured:id=>{try{return agent.configuredFor(modelSettings.select('memory',id).id);}catch{return false;}}},phases:{defaultReviewMode:dependencies.defaultMemoryReviewMode??'direct',understand,onValidationFailure:event=>diagnostics.record('agent.memory_validation_failed',{jobId:event.jobId,batchId:event.batchId,batchIndex:event.batchIndex,attempt:event.attempt,runId:event.runId,validationCode:event.code,validationPhase:event.phase,...event.details},'warn'),query:boundedQuery,skillVersion:`memory-extraction@${skillCatalog().find(s=>s.id==='memory-extraction')!.version}`}};
+  const memoryPipelineOptions:MemoryPhasePipelineOptions={allowQueryImages:()=>configService.current(perceptionConfigDomain).allowQueryImages,...(dependencies.ambientContext?{ambientContext:dependencies.ambientContext}:{}),onPublished:(step,items,job)=>{if(dependencies.scheduleMemoryTopics!==false)topics.current?.enqueue(step,items,job.configuration?.profileId??job.modelProfileId,job.configuration?.model??job.modelOverride);},assertIntegrationAuthority:()=>modelAuthorization.assertCurrent(),withIntegrationAuthority:(id,manual,evidenceIds,task)=>manual?modelAuthorization.run('owner-integration:'+id,task):modelAuthorizationHost.automatic('automatic-integration:'+id,'integration',modelAuthorizationHost.evidenceTriggers(evidenceIds),task),integrationReadInput:cards=>memoryIntegrationImageInputs(store,materials,cards.flatMap(card=>card.evidence)),assertIntegrationReadable:cards=>memoryRead.assertMemoryReadable(cards),ownerPublication:memoryOwnerPublication,batchCharacters:()=>configService.current(memoryConfigDomain).batchCharacters,strategies:memoryStrategies,executor,store,memories,concurrency:()=>runtimeSettings.execution().memoryConcurrency,admission:{materialSourceCurrent:(pin,id)=>inputReader.materialSourceCurrent(pin,id),materialPlanAllowed:id=>inputReader.materialPlanAllowed(id,new EvidenceExposurePolicy()),materialInput:(ref,required)=>materials.input(ref,required),materialRequirements:ref=>materialMemoryWork.sourceRequirements(ref),automaticAllowed:async job=>await materialMemoryWork.authorized(job)&&[...(job.automaticGrants??[]),...(job.automaticGrant?[job.automaticGrant]:[])].every(grant=>sourcePipelines.memoryAllowed(grant.sourceId)),deletionEvidenceAllowedForMemory:id=>inputReader.deletionContextAllowed(id,new EvidenceExposurePolicy()),materialAllowedForMemory:(ref,profileId,required,selectionReady)=>inputReader.materialAllowedForMemory(ref,new EvidenceExposurePolicy(),required,selectionReady)},models:{capacity:requestCapacity,configuration:memoryConfiguration,model:id=>modelSettings.select('memory',id).settings.model,configured:id=>{try{return agent.configuredFor(modelSettings.select('memory',id).id);}catch{return false;}}},phases:{defaultReviewMode:dependencies.defaultMemoryReviewMode??'direct',understand,onValidationFailure:event=>diagnostics.record('agent.memory_validation_failed',{jobId:event.jobId,batchId:event.batchId,batchIndex:event.batchIndex,attempt:event.attempt,runId:event.runId,validationCode:event.code,validationPhase:event.phase,...event.details},'warn'),query:boundedQuery,skillVersion:`memory-extraction@${skillCatalog().find(s=>s.id==='memory-extraction')!.version}`}};
   let memoryPhasePipeline!:MemoryPhasePipelinePlatform;
   memoryPhasePipeline=createMemoryPhasePipeline({pipeline:memoryPipelineOptions,review:{query:boundedQuery,deletions:memories.deletions,
     prepareReviewRequest:(input,{resumedFromExtraction,withExtractionContext})=>{
@@ -226,10 +229,10 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   resources.defer(()=>memoryPhasePipeline.close());
   const memoryPipeline=memoryPhasePipeline.pipeline,reviewExtraction=memoryPhasePipeline.review;
   const conversationMemory=createConversationMemory({store,pipeline:memoryPipeline,modelAuthorizationHost,diagnostics,
-    enabled:()=>dependencies.conversationAvailable()&&memoryBindingControl.accepting()&&agent.configuredFor(modelSettings.select('memory').id)});
+    enabled:async()=>dependencies.conversationAvailable()&&await memoryBindingControl.accepting()&&agent.configuredFor(modelSettings.select('memory').id)});
   memoryRecipeSettings.onChange=()=>materialMemoryWork.inputs.revokeDisabled();
   memoryRecipeSettings.onApplied=()=>materialMemoryWork.reconcile(memoryPipeline);
-  materialMemoryWork.reconcile(memoryPipeline);
+  await materialMemoryWork.reconcile(memoryPipeline);
   const memoryLifecycleService=createMemoryLifecycleService({
     store,configService,executor,semanticContextTime:dependencies.semanticContextTime,configured:()=>agent.configured,conversations,
     files,memories,pipeline:memoryPipeline,integrationSettings:memoryIntegrationSettings,
@@ -240,7 +243,7 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
     model:()=>modelSettings.select('memory').settings.model,extensions:lifecycleRuntime.replacements,
     automatic:lifecycleRuntime.automatic,whenReady:lifecycleRuntime.whenReady,
   });
-  memoryLifecycleService.prepare();memoryLifecycleService.start();
+  await memoryLifecycleService.prepare();memoryLifecycleService.start();
   resources.defer(()=>memoryLifecycleService.close());
   const lifecycle=memoryLifecycleService.lifecycle,working=memoryLifecycleService.working;
   memoryBindingControl.start();

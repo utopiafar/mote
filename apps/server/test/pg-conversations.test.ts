@@ -124,3 +124,28 @@ test('a concurrent forget during history hydration cannot return the erased body
   await assert.rejects(chat.assertHistoryContext(receipt),/lineage|current/);
   assert.doesNotMatch(JSON.stringify(await chat.get(conversationId)),/Generated answer/);
 });
+
+import {WorkingMemory} from '../src/working-memory.js';
+import {defaultLifecycleSettings} from '../src/memory-lifecycle.js';
+
+test('working summary compare and swap rejects a reset during generation and keeps the original history',async t=>{
+  const {chat,peer,store}=await setup(t);
+  const {conversationId:id}=await chat.append(undefined,{question:'First'},answer('a'));
+  const a=new WorkingMemory(store,chat),b=new WorkingMemory(store,peer);
+  const original=await chat.get(id);
+  await assert.rejects(a.compact(id,defaultLifecycleSettings,async()=>{
+    assert.equal((await b.reset(id)).version,1);
+    return answer('late');
+  },original.turns[0]!.seq),/changed while compacting/);
+  assert.equal(await a.get(await chat.get(id)),undefined);
+  await chat.append(await chat.get(id),{question:'Second'},answer('b'));
+  const current=await chat.get(id),through=current.turns.at(-1)!.seq;
+  await b.compact(id,defaultLifecycleSettings,async()=>answer('fresh'),through);
+  assert.equal((await a.get(current))?.coveredThroughSeq,through);
+  assert.equal((await a.get(original)),undefined);
+  assert.equal((await b.get(current))?.text,'Generated answer');
+  const [one,two]=await Promise.all([a.reset(id),b.reset(id)]);
+  assert.deepEqual([one.version,two.version].sort(),[2,3]);
+  assert.equal((await chat.get(id)).turns.length,2);
+  assert.equal(await a.get(current),undefined);
+});

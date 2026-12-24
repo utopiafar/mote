@@ -9,7 +9,7 @@ import {sendConditionalJson} from '../http-etag.js';
 
 export interface PluginControlHttpDeps {
   plugins: PluginCenter;
-  bindings: { view(): MemoryBindingView };
+  bindings: { view(): Promise<MemoryBindingView> };
   automation: Pick<MemoryAutomation,'command'>;
   owner: (request: FastifyRequest) => void;
   uiPagesConfig?: () => { revision: number; pinnedPages: readonly string[] };
@@ -67,7 +67,7 @@ export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindin
   });
   app.post('/api/plugin-builds/:id/retire', async request => { owner(request); return plugins.retireBuild(id(request), request.body); });
 
-  app.get('/api/memory-spaces/default/binding', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, bindings.view()); });
+  app.get('/api/memory-spaces/default/binding', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, await bindings.view()); });
   for (const action of ['pause', 'resume', 'stop'] as const)
-    app.post('/api/memory-spaces/default/binding/' + action, async request => { owner(request); automation.command(action, request.body); return bindings.view(); });
+    app.post('/api/memory-spaces/default/binding/' + action, async request => { owner(request); await automation.command(action, request.body); return bindings.view(); });
 }
