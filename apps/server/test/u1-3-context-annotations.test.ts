@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {DatabaseSync} from 'node:sqlite';
+import {createTestPgDatabase} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import {
   attributionContextMetadata,
@@ -16,7 +16,7 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {IngressService} from '../src/ingress.js';
 import {materialId} from '../src/materials.js';
-import {installUnifiedStorageSchema,installV2StorageSchema} from '../src/unified-storage.js';
+import {installPgEpoch8Schema} from '../src/pg-schema.js';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 
 const token='generated-u1-3-token';
@@ -57,24 +57,16 @@ async function createNode(
   return node;
 }
 
-test('context_annotations exists in both unified and v2 schemas and all 5 legacy stores + 3 memory_private triggers are absent',async t=>{
-  for(const [label,install] of [['unified',installUnifiedStorageSchema],['v2',installV2StorageSchema]] as const){
-    const db=new DatabaseSync(':memory:');
-    try{
-      install(db);
-      const table=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='context_annotations'").get() as {sql?:string}|undefined;
-      assert.ok(table?.sql,`context_annotations missing in ${label}`);
-      assert.match(table.sql,/target_type/);
-      assert.match(table.sql,/target_id/);
-      assert.match(table.sql,/owner_relation/);
-      assert.match(table.sql,/note/);
-      assert.match(table.sql,/revision/);
-      assert.match(table.sql,/updated_at/);
-      assert.throws(
-        ()=>db.prepare("INSERT INTO context_annotations VALUES('invalid','x','','',1,'2026-01-01T00:00:00Z')").run(),
-        /CHECK/,
-      );
-    }finally{db.close();}
+test('context annotations survive fresh and repeat installation without legacy stores or triggers',async t=>{
+  const {db,close}=await createTestPgDatabase({empty:true});
+  t.after(close);
+  // Epoch 8 has a single installer for both first boot and reopen.
+  for(const pass of ['initial','repeat']){
+    await installPgEpoch8Schema(db);
+    const columns=await db.all("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='context_annotations' ORDER BY ordinal_position");
+    assert.deepEqual(columns.map(row=>row.column_name),['target_type','target_id','owner_relation','note','revision','updated_at'],pass);
+    await assert.rejects(db.run("INSERT INTO context_annotations VALUES('invalid','x','','',1,'2026-01-01T00:00:00Z')"),
+      {code:'23514',constraint:'context_annotations_target_type_check'});
   }
 
   const node=await createNode(t);
@@ -86,7 +78,7 @@ test('context_annotations exists in both unified and v2 schemas and all 5 legacy
     'material_owner_declarations',
   ];
   for(const name of legacyTables){
-    const row=node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+    const row=await node.store.db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname=$1", [name]);
     assert.equal(row,undefined,`legacy table ${name} must be removed`);
   }
   const legacyTriggers=[
@@ -97,7 +89,7 @@ test('context_annotations exists in both unified and v2 schemas and all 5 legacy
     'memory_owner_declaration_retired',
   ];
   for(const name of legacyTriggers){
-    const row=node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?").get(name);
+    const row=await node.store.db.get("SELECT 1 FROM pg_trigger WHERE tgname=$1", [name]);
     assert.equal(row,undefined,`legacy trigger ${name} must be removed`);
   }
 });
@@ -147,13 +139,13 @@ test('source annotation defaults to forward-only (reprocessExisting=false) and r
       answer:JSON.stringify({memories:[],coverage:members.map(m=>({key:m.key,state:'no_candidates',candidateIndexes:[]}))}),
     };
   });
-  node.sources.register({id:'diary',name:'Diary',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
+  await node.sources.register({id:'diary',name:'Diary',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
   await node.sources.upsert('diary',{
     externalId:'entry-1',revision:'1',observedAt:'2026-12-17T08:00:00Z',
     title:'Day 1',kind:'message',layer:'original',text:'First entry text.',
   });
   while(await node.materialOrganizer.tick(50));
-  const m1Before=node.materials.get(materialId('diary','entry-1'))!;
+  const m1Before=(await node.materials.get(materialId('diary','entry-1')))!;
 
   // Default PUT: reprocessExisting omitted (false) -> forward-only.
   const putForward=await node.app.inject({
@@ -166,8 +158,8 @@ test('source annotation defaults to forward-only (reprocessExisting=false) and r
   assert.equal(forwardBody.annotation.ownerRelation,'owner');
   assert.equal(forwardBody.annotation.note,'这是我的个人日记');
   assert.deepEqual(forwardBody.reprocessedJobIds,[]);
-  assert.equal(node.materials.get(m1Before.id)!.revision,m1Before.revision,'forward-only edit does not republish existing material');
-  assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get(),undefined);
+  assert.equal((await node.materials.get(m1Before.id))!.revision,m1Before.revision,'forward-only edit does not republish existing material');
+  assert.equal(await node.store.db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='item_artifacts'"),undefined);
 
   // New material created after source edit inherits source annotation.
   await node.sources.upsert('diary',{
@@ -175,7 +167,7 @@ test('source annotation defaults to forward-only (reprocessExisting=false) and r
     title:'Day 2',kind:'message',layer:'original',text:'Second entry text.',
   });
   while(await node.materialOrganizer.tick(50));
-  const m2=node.materials.get(materialId('diary','entry-2'))!;
+  const m2=(await node.materials.get(materialId('diary','entry-2')))!;
   assert.equal(m2.attributionContext?.ownerRelation,'owner');
   assert.equal(m2.attributionContext?.basis,'owner_source');
   assert.equal(m2.attributionContext?.sourceContexts?.[0]?.description,'这是我的个人日记');
@@ -191,7 +183,7 @@ test('source annotation defaults to forward-only (reprocessExisting=false) and r
   assert.equal(reprocBody.annotation.ownerRelation,'owner','omitted ownerRelation preserves existing value');
   assert.equal(reprocBody.annotation.note,'更新后的日记说明');
   assert.ok(reprocBody.reprocessedJobIds.length>=1,'reprocessExisting=true enqueues memory job(s)');
-  const m1After=node.materials.get(m1Before.id)!;
+  const m1After=(await node.materials.get(m1Before.id))!;
   assert.notEqual(m1After.revision,m1Before.revision);
   assert.equal(m1After.attributionContext?.sourceContexts?.[0]?.description,'更新后的日记说明');
 });
@@ -204,7 +196,7 @@ test('item annotations allow editing any ingested item without 409, enforce item
       answer:JSON.stringify({memories:[],coverage:members.map(m=>({key:m.key,state:'no_candidates',candidateIndexes:[]}))}),
     };
   });
-  node.sources.register({id:'notes',name:'Notes',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
+  await node.sources.register({id:'notes',name:'Notes',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
   await node.app.inject({method:'PUT',url:'/api/annotations/source/notes',headers,payload:{ownerRelation:'owner',note:'来源默认'}});
   await node.sources.upsert('notes',{
     externalId:'n1',revision:'1',observedAt:'2026-12-17T08:00:00Z',
@@ -215,8 +207,8 @@ test('item annotations allow editing any ingested item without 409, enforce item
     title:'Note 2',kind:'message',layer:'original',text:'Unrelated note body.',
   });
   while(await node.materialOrganizer.tick(50));
-  const m1=node.materials.get(materialId('notes','n1'))!;
-  const m2=node.materials.get(materialId('notes','n2'))!;
+  const m1=(await node.materials.get(materialId('notes','n1')))!;
+  const m2=(await node.materials.get(materialId('notes','n2')))!;
 
   // Add item annotation overriding source (item > source) on already-ingested material.
   const put1=await node.app.inject({
@@ -232,8 +224,8 @@ test('item annotations allow editing any ingested item without 409, enforce item
   assert.ok(b1.materialRef&&b1.materialRef!==m1.ref);
   assert.equal(b1.reprocessedJobIds.length,1);
   // Only m1 was republished & targeted; m2 stays untouched.
-  assert.equal(node.materials.get(m2.id)!.revision,m2.revision);
-  const m1Updated=node.materials.get(m1.id)!;
+  assert.equal((await node.materials.get(m2.id))!.revision,m2.revision);
+  const m1Updated=(await node.materials.get(m1.id))!;
   assert.equal(m1Updated.attributionContext?.ownerRelation,'third_party');
   assert.equal(m1Updated.attributionContext?.itemAnnotations?.find(a=>a.targetId===m1.id)?.note,'这是摘录的他人文章');
 
@@ -253,10 +245,10 @@ test('item annotations allow editing any ingested item without 409, enforce item
   assert.equal(r1.duplicate,false);
   const r2=await ingress.capture({...baseCap,metadata:{version:1,observedAt:'2026-12-17T10:00:00Z',ownerDescription:'后补说明'}});
   assert.equal(r2.duplicate,true);
-  assert.equal(node.materials.annotations.get('item',capId)?.note,'后补说明');
+  assert.equal((await node.materials.annotations.get('item',capId))?.note,'后补说明');
   const r3=await ingress.capture({...baseCap,metadata:{version:1,observedAt:'2026-12-17T10:00:00Z',ownerDescription:'修改后的说明'}});
   assert.equal(r3.duplicate,true);
-  assert.equal(node.materials.annotations.get('item',capId)?.note,'修改后的说明');
+  assert.equal((await node.materials.annotations.get('item',capId))?.note,'修改后的说明');
 
   // DELETE clears item annotation and falls back to source ownerRelation.
   const del=await node.app.inject({method:'DELETE',url:`/api/annotations/item/${encodeURIComponent(m1.id)}`,headers});
@@ -265,12 +257,12 @@ test('item annotations allow editing any ingested item without 409, enforce item
   assert.equal(delBody.deleted,true);
   assert.equal(delBody.resolved.ownerRelation,'owner');
   assert.equal(delBody.resolved.basis,'source');
-  assert.equal(node.materials.get(m1.id)!.attributionContext?.ownerRelation,'owner');
-  assert.equal(node.materials.get(m1.id)!.attributionContext?.itemAnnotations,undefined);
+  assert.equal((await node.materials.get(m1.id))!.attributionContext?.ownerRelation,'owner');
+  assert.equal((await node.materials.get(m1.id))!.attributionContext?.itemAnnotations,undefined);
 
   // Answering an owner question via declareContext writes into context_annotations (item_artifacts is retired).
-  const currentM2=node.materials.get(m2.id)!;
-  const declared=node.materials.declareContext(currentM2.id,currentM2.revision,{id:randomUUID(),question:'Who spoke?',answer:'这是我本人说的。'});
+  const currentM2=(await node.materials.get(m2.id))!;
+  const declared=await node.materials.declareContext(currentM2.id,currentM2.revision,{id:randomUUID(),question:'Who spoke?',answer:'这是我本人说的。'});
   assert.equal(declared.attributionContext?.itemAnnotations?.find(a=>a.targetId===m2.id)?.note,'这是我本人说的。');
-  assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get(),undefined);
+  assert.equal(await node.store.db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='item_artifacts'"),undefined);
 });
