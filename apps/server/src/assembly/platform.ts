@@ -58,7 +58,7 @@ export async function assemblePlatform(dependencies:PlatformAssemblyDependencies
   },{usageForScope:consumer=>vault.usageForAssembly(foundation.hostScope,consumer)},observabilityScope);
   resources.defer(()=>observabilityPlatform.close());
   await observabilityPlatform.prepare();
-  observabilityPlatform.start();
+  await observabilityPlatform.start();
   const observabilityAssembly=observabilityPlatform.forAssembly(observabilityScope);
   const diagnostics=observabilityAssembly.diagnostics,eventLoop=observabilityAssembly.eventLoop,usageLedger=observabilityAssembly.usage,softwareUpdate=observabilityAssembly.softwareUpdate;
   const executionPlatform=createExecutionPlatform({vault,modelAuthorization,settings:runtimeSettings});

@@ -59,7 +59,7 @@ export function localImageUnderstanding(options:LocalImageUnderstandingBinding&{
      await check();const response=parseLocalImageResponse(raw,request);
      if(response.status==='error'){
       const failure=LOCAL_IMAGE_ERRORS[response.error.code],waiting=['model_missing','busy'].includes(response.error.code),unstarted=waiting||['invalid_request','version_mismatch'].includes(response.error.code);
-      if(unstarted){meter?.discard();meter=undefined;}
+      if(unstarted){await meter?.discard();meter=undefined;}
       // A worker can become unavailable after inference started. Only explicit
       // pre-execution codes prove no model call; permanent input/version errors
       // remain terminal even though they did not start inference.
@@ -71,7 +71,7 @@ export function localImageUnderstanding(options:LocalImageUnderstandingBinding&{
      await check();
      // Partial usage stays partial in the model receipt; the current usage
      // ledger needs both token totals and must never fill unknown counts with 0.
-     if(response.usage?.inputTokens!==undefined&&response.usage.outputTokens!==undefined)meter?.update({requests:1,reportedRequests:1,inputTokens:response.usage.inputTokens,outputTokens:response.usage.outputTokens,totalTokens:response.usage.inputTokens+response.usage.outputTokens});
+     if(response.usage?.inputTokens!==undefined&&response.usage.outputTokens!==undefined)await meter?.update({requests:1,reportedRequests:1,inputTokens:response.usage.inputTokens,outputTokens:response.usage.outputTokens,totalTokens:response.usage.inputTokens+response.usage.outputTokens});
      input.onReceipt?.({...selected.receipt,...response.model,model:response.model.id,elapsedMs:response.elapsedMs,...(response.usage?{usage:response.usage}:{})});
      await meter?.finish('completed');return response.result;
     }catch(error){

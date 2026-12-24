@@ -248,7 +248,7 @@ export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   await memoryLifecycleService.prepare();memoryLifecycleService.start();
   resources.defer(()=>memoryLifecycleService.close());
   const lifecycle=memoryLifecycleService.lifecycle,working=memoryLifecycleService.working;
-  memoryBindingControl.start();
+  await memoryBindingControl.start();
   const memoryControl=memoryBindingControl.control;
   const automaticTopics=new AutomaticTopics(store,memoryRead);
   contextTrees.attachAutomatic(automaticTopics,{store,canPublish:dependencies.topicsCanPublish});

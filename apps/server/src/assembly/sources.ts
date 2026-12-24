@@ -64,7 +64,7 @@ export async function assembleSources(dependencies:SourcesAssemblyDependencies){
   }});
   resources.defer(()=>filesPlatform.close());
   await filesPlatform.prepare();
-  filesPlatform.start();
+  await filesPlatform.start();
   const filesAssembly=filesPlatform.assemblyForRoutes(),files=filesAssembly.files,fileEvidence=filesAssembly.evidence;
   const fileRawReader=filesAssembly.originalRead;
   filesForAccess=files;

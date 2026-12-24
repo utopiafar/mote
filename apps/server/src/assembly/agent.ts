@@ -66,7 +66,7 @@ export async function assembleAgent(dependencies:AgentAssemblyDependencies){
     },
   });
   resources.defer(()=>services.close());
-  services.prepare();
+  await services.prepare();
   const runtime=services.agent,factory:ModelAgentFactory=runtime.factory,codex=services.codex;
   let initialAgent=dependencies.agent?runtime.wrap(dependencies.agent,dependencies.configService.current(modelsConfigDomain).deployment,{kind:'profile',id:DEPLOYMENT_MODEL_PROFILE_ID}):undefined;
   await dependencies.configurationPlatform.bindModels({
@@ -84,7 +84,7 @@ export async function assembleAgent(dependencies:AgentAssemblyDependencies){
       return {...candidate,query:input=>dependencies.modelAuthorizationHost.manual('model-probe:'+id,[connection],signal=>candidate.query({...input,signal}),input.signal,'probe')};
     }),
   });
-  services.start();
+  await services.start();
   dependencies.routes.add('mote.models',(app:FastifyInstance)=>services.routes(app));
   return Object.freeze({agent:runtime,factory,codex});
 }

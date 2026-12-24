@@ -378,7 +378,7 @@ export class ServerDiagnostics {
   private configurationQueue:Promise<unknown>=Promise.resolve();
   configure(value:{enabled:boolean;debug:boolean;traceEnabled:boolean;level:LogLevel;traceExpiresAt?:number}){if(this.closed)return Promise.reject(new Error('Diagnostics are closed'));const task=this.configurationQueue.then(async()=>{
     const candidate=await this.prepareConfiguration(value);
-    try{await candidate.apply();candidate.publish?.();candidate.complete?.();return this.snapshot();}
+    try{await candidate.apply();candidate.publish?.();await candidate.complete?.();return this.snapshot();}
     catch(error){await candidate.rollback?.();await candidate.dispose?.();throw error;}
   });this.configurationQueue=task.catch(()=>{});return task;}
   /** Prepare file ownership without enabling detailed traces before the transaction publishes. */

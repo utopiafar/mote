@@ -46,7 +46,10 @@ export function installServerLifecycleHooks(app:FastifyInstance,dependencies:Ser
     memoryLifecycleService.quiesce('shutdown');
     // Withdraw reply admission before source/model dependencies drain. An
     // accepted read must see a temporarily absent provider, not obsolete work.
-    memoryPhasePipeline.quiesce('shutdown');
+    try{await memoryPhasePipeline.quiesce('shutdown');}catch(error){
+      // Report the error from resource disposal after all owners have drained.
+      resources.beforeClose(()=>{throw error;});
+    }
     // Stop watcher/subscriptions and join accepted configuration transactions
     // while execution/model consumers are still alive; a config-service failure
     // must not abort the remaining cleanup. Bootstrap retains final close.

@@ -122,13 +122,13 @@ export interface FilesSourceAssembly {
   readonly attachments:FileAttachments;
   readonly originalRead:FileOriginalRead;
   readonly playback:FilePlaybackGrants;
-  sweep():void;
+  sweep():Promise<void>;
 }
 export interface FilesSource extends PluginLifecycle {
   assemblyForRoutes():FilesSourceAssembly;
   /** Mount the owned HTTP contribution once, before Fastify listen. */
   routes(app:FastifyInstance,context:FilesSourceRouteContext):void;
-  sweep():void;
+  sweep():Promise<void>;
   close():Promise<void>;
 }
 /** Construction, close and sweep all belong to this owner. prepare acquires the
@@ -148,9 +148,15 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
     return {files,playback};
   };
   const stopTimer=()=>{if(timer){timer();timer=undefined;}};
+  let sweeping:Promise<void>|undefined;
+  const sweep=()=>{
+    if(!files||closing||phase!=='prepared'&&phase!=='active')throw unavailable();
+    return sweeping??=files.sweep().finally(()=>{sweeping=undefined;});
+  };
   const closeOnce=()=>closing??=(async()=>{
     stopTimer();playback?.retire();
     const errors:unknown[]=[];
+    try{await sweeping;}catch(error){errors.push(error);}
     try{await files?.close();}catch(error){errors.push(error);}
     phase='stopped';
     if(errors.length)throw new AggregateError(errors,'Files source disposal failed');
@@ -187,7 +193,7 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
       if(phase!=='prepared')throw unavailable();
       phase='active';
       if(sweepIntervalMs>0){
-        timer=scheduler.register('plugin.files-source.sweep',sweepIntervalMs,()=>{files?.sweep();});
+        timer=scheduler.register('plugin.files-source.sweep',sweepIntervalMs,sweep);
       }
     },
     quiesce(_reason?:StopReason){
@@ -197,10 +203,10 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
     async stop(){if(phase!=='disposed')await closeOnce();},
     dispose:closeOnce,
     close:closeOnce,
-    sweep(){if(!files||phase==='created'||phase==='disposed')throw unavailable();files.sweep();},
+    sweep,
     assemblyForRoutes(){
       if(!files||!evidence||!attachments||!reader||!playback||phase!=='prepared'&&phase!=='active')throw unavailable();
-      return Object.freeze({files,evidence,attachments,originalRead:Object.freeze({read:reader.read.bind(reader),readFull:reader.readFull.bind(reader)}),playback,sweep:()=>files!.sweep()});
+      return Object.freeze({files,evidence,attachments,originalRead:Object.freeze({read:reader.read.bind(reader),readFull:reader.readFull.bind(reader)}),playback,sweep});
     },
     routes,
   });

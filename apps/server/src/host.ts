@@ -109,7 +109,7 @@ import {responseReadFences} from './response-read-fences.js';
 import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
-import {projectionFence,ACTIONS_REVISION,CLIMATE_MAP_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
+import {type ProjectionScope,projectionFence,ACTIONS_REVISION,CLIMATE_MAP_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
 import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
 import {createBrowsingFootprintHostPlugin} from './plugins/browsing-footprint/index.js';
 import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js';
@@ -212,15 +212,37 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.defer(()=>foundation.close());
   const routes=new ServerRouteRegistry();
   const configService=foundation.configService,configurationPlatform=foundation.configurationPlatform,store=foundation.store,facts=foundation.configurationBootstrap,invalidation=store.invalidation;
+  // Cordis registration and disposal are synchronous. Join their publications
+  // at startup, before owner reads, and before releasing the vault.
+  const publications=new Set<Promise<void>>();
+  const failedPublications=new Set<()=>Promise<void>>();
+  const publish=(work:()=>Promise<void>)=>{
+    if(store.db.inTransaction){store.db.afterCommit(work);return;}
+    const pending=work().catch(()=>{failedPublications.add(work);}).finally(()=>publications.delete(pending));
+    publications.add(pending);
+  };
+  const flushPublications=async()=>{
+    while(publications.size)await Promise.all(publications);
+    // These notifications only advance revision counters. A transient
+    // database failure must not permanently disable the host.
+    for(const retry of failedPublications){
+      await retry();
+      failedPublications.delete(retry);
+    }
+  };
+  resources.defer(flushPublications);
+  app.addHook('onReady',flushPublications);
+  app.addHook('preHandler',flushPublications);
   const pagePins=()=>JSON.stringify(configService.current(uiConfigDomain).pinnedPages);
   const actionPolicy=()=>JSON.stringify(configService.current(actionsConfigDomain));
   let pinned=pagePins(),policy=actionPolicy();
-  resources.defer(configService.onChange(()=>{
-    const next=pagePins();
-    if(next!==pinned){pinned=next;invalidation.bumpProjection(PLUGIN_BUILDS_REVISION);}
-    const nextPolicy=actionPolicy();
-    if(nextPolicy!==policy){policy=nextPolicy;invalidation.bumpProjection(ACTIONS_REVISION);}
-    invalidation.bumpAuthority('config');
+  resources.defer(configService.onChange(async()=>{
+    const next=pagePins(),nextPolicy=actionPolicy();
+    const scopes:ProjectionScope[]=[];
+    if(next!==pinned)scopes.push(PLUGIN_BUILDS_REVISION);
+    if(nextPolicy!==policy)scopes.push(ACTIONS_REVISION);
+    await invalidation.bumpAuthority('config',...scopes);
+    pinned=next;policy=nextPolicy;
   }));
   const config=configService.current(serverConfigDomain),embedding=configService.current(modelsConfigDomain).embedding;
   const readFeatureInventory=()=>{
@@ -259,7 +281,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     assertModelEvidence:input=>assertModelEvidence(input)});
   const startDispatch=executor.deferStartupDispatch();
   const {memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,memoryAutomation,memoryBindingControl,openRecords,topics}=await memoryInputs({store,configService,resources});
-  resources.defer(memoryStrategies.onChange(()=>{invalidation.bumpAuthority('memory-strategies');}));
+  resources.defer(memoryStrategies.onChange(()=>publish(async()=>{await invalidation.bumpAuthority('memory-strategies');})));
   const {materials,materialMemoryWork}=await prepareMaterials({store,resources,memoryRecipeSettings,newInputAdmission:()=>memoryBindingControl.accepting(),invalidation});
   let backendContext!:Context;
   const backend=foundation.pluginHost.context.plugin((context:Context)=>{backendContext=context;});
@@ -466,7 +488,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const queryWorking:Pick<WorkingMemory,'prepare'>={prepare:(...args)=>memoryWorkingHost!.prepare(...args)};
   const queryLifecycleSettings=()=>memoryLifecycleHost!.settings();
   const serverLifecycle=createServerLifecycle();
-  const {queryServices:queryRuntimeServices,query}=prepareQueryRuntime({
+  const {queryServices:queryRuntimeServices,query}=await prepareQueryRuntime({
     cliRuntimeHost,resources,store,lifecycle:serverLifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,
     executor,modelSettings,agent,observabilityAssembly,modelEvidenceAuthority,assertModelEvidence,sourceContexts,assistantDrafts,conversations,
     conversationAction:()=>workDomains.actionsServices.conversationAction,
@@ -1036,7 +1058,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   const factStream=new FactStreamReader(store,{getExcludedSourceIds});
   const insightCordisServices=await installInsightCordisHostServices(backendContext,{
-    pagesChanged:()=>{if(!serverLifecycle.isClosing())invalidation.bumpProjection(PLUGIN_BUILDS_REVISION);},
+    pagesChanged:()=>{if(!serverLifecycle.isClosing())publish(()=>invalidation.bumpProjection(PLUGIN_BUILDS_REVISION));},
     factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone,getExcludedSourceIds},
     ingest:{
       submitCapture:async input=>{

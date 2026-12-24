@@ -32,11 +32,11 @@ export interface QueryRuntimeAssemblyDependencies extends QueryRuntimeDependenci
   readonly resources:ServerResources;
 }
 
-export function prepareQueryRuntime(dependencies:QueryRuntimeAssemblyDependencies){
+export async function prepareQueryRuntime(dependencies:QueryRuntimeAssemblyDependencies){
   const platform=createQueryRuntimePlatform(dependencies);
   dependencies.resources.defer(()=>platform.close());
-  platform.prepare();
-  platform.start();
+  await platform.prepare();
+  await platform.start();
   return Object.freeze({queryServices:platform satisfies QueryRuntimeServices,query:platform.query});
 }
 

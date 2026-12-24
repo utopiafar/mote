@@ -154,7 +154,7 @@ export class ConfigService {
   private closePromise?: Promise<void>;
   private lastError: { code: string; domain?: string } | null = null;
   private failedDomains = new Set<string>();
-  private listeners = new Set<() => void>();
+  private listeners = new Set<() => void | Promise<void>>();
   private validateDocument?: (resolvedDocument: ConfigDocument) => void;
   private normalizeDocument?: (rawDocument: unknown, previous?: Readonly<ConfigDocument>) => unknown;
   constructor(private readonly options: ConfigServiceOptions) {
@@ -191,12 +191,12 @@ export class ConfigService {
         }
         await cleanup(() => candidate?.dispose?.());
         const error = new ConfigServiceError(uncertain ? 'config_commit_uncertain' : applied ? 'config_apply_failed' : 'config_prepare_failed', id);
-        this.recordError(error); throw error;
+        await this.recordError(error); throw error;
       }
       this.domains.set(id, entry); this.effective.set(id, value); this.effectiveInputs.set(id,resolvedInput); this.assignRaw(raw, entry, clone(input));
-      this.effective.set('plugins', this.pluginValues(this.effective.get('plugins'), child => clone(this.effective.get(child.id)))); this.notify();
+      this.effective.set('plugins', this.pluginValues(this.effective.get('plugins'), child => clone(this.effective.get(child.id)))); await this.notify();
       return async () => {
-        const remove = async () => { this.domains.delete(id); this.effective.delete(id); this.effectiveInputs.delete(id); this.notify(); };
+        const remove = async () => { this.domains.delete(id); this.effective.delete(id); this.effectiveInputs.delete(id); await this.notify(); };
         if (this.closing) await remove();
         else if (this.quiescing) { try { await this.quiesce(); } finally { await remove(); } }
         else await this.serialize(remove);
@@ -225,13 +225,17 @@ export class ConfigService {
     const domain = this.domains.get(id); if (!domain || this.closing) throw new ConfigServiceError('config_unavailable');
     domain.prepare = prepare;
   }
-  onChange(listener: () => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+  onChange(listener: () => void | Promise<void>): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   /** Internal bootstrap only; HTTP owners receive the redacted view. */
   document(): ConfigDocument { return clone(this.state()); }
   setValidator(validate: (resolvedDocument: ConfigDocument) => void): void { this.validateDocument = validate; }
   /** Startup has no previous document; updates receive a detached saved snapshot. */
   setNormalizer(normalize: (rawDocument: unknown, previous?: Readonly<ConfigDocument>) => unknown): void { this.normalizeDocument = normalize; }
-  private notify(): void { for (const listener of this.listeners) { try { listener(); } catch { /* observers cannot invalidate a committed configuration */ } } }
+  private async notify(): Promise<void> {
+    // Publish to every observer in this turn. A failed observer cannot undo a
+    // committed configuration, but its pending work must finish before reload.
+    await Promise.allSettled([...this.listeners].map(async listener => listener()));
+  }
   private state(): ConfigDocument { if (!this.raw) throw new ConfigServiceError('config_unavailable'); return this.raw; }
   private pluginValues(parent: unknown, read: (domain: RegisteredDomain) => unknown): unknown {
     if (!object(parent)) return parent;
@@ -410,7 +414,7 @@ export class ConfigService {
       const corrected = !isDeepStrictEqual(next, observed?.document);
       const uncertain = corrected ? await this.persist(next, observedText) : false;
       if (!corrected) this.diskText = observedText;
-      this.raw = next; this.effectiveInputs=nextInputs; this.lastError = uncertain ? { code: 'config_commit_uncertain' } : null; this.notify();
+      this.raw = next; this.effectiveInputs=nextInputs; this.lastError = uncertain ? { code: 'config_commit_uncertain' } : null; await this.notify();
       if (uncertain) throw new ConfigServiceError('config_commit_uncertain');
       return this.view();
     }
@@ -452,13 +456,13 @@ export class ConfigService {
           } catch { failedRollback ??= item.id; }
         }
         if (failedRollback) throw new ConfigServiceError('config_commit_uncertain', failedRollback);
-        this.raw = next; this.failedDomains = new Set(candidates.map(item => item.id)); this.lastError = { code: 'config_apply_failed' }; this.notify();
+        this.raw = next; this.failedDomains = new Set(candidates.map(item => item.id)); this.lastError = { code: 'config_apply_failed' }; await this.notify();
         throw new ConfigServiceError('config_apply_failed');
       }
       this.raw = next; this.effective = nextEffective; this.effectiveInputs=nextInputs; this.failedDomains.clear(); this.lastError = null;
       committed = true;
       for (const item of candidates) await item.candidate.complete?.();
-      this.notify();
+      await this.notify();
       if (uncertain) { this.lastError = { code: 'config_commit_uncertain' }; throw new ConfigServiceError('config_commit_uncertain'); }
       return this.view();
     } finally {
@@ -503,23 +507,23 @@ export class ConfigService {
           this.assignRaw(next, domain, preserveReferences(this.domainRaw(state, domain), saved, value));
         }
         return await this.commit(this.parse(next), disk);
-      } catch (error) { this.recordError(error); throw error; }
+      } catch (error) { await this.recordError(error); throw error; }
     });
   }
   private async reloadInternal(disk: Awaited<ReturnType<ConfigService['read']>>): Promise<ConfigServiceView> {
     if (!disk) throw new ConfigServiceError('config_invalid');
-    if (disk.text === this.diskText) { if (this.lastError?.code !== 'config_apply_failed') { this.lastError = null; this.notify(); } return this.view(); }
+    if (disk.text === this.diskText) { if (this.lastError?.code !== 'config_apply_failed') { this.lastError = null; await this.notify(); } return this.view(); }
     const parsed = this.parse(disk.document);
     const revision = this.state().revision;
     if (parsed.raw.revision !== revision && parsed.raw.revision !== revision + 1) throw new ConfigServiceError('config_conflict');
     return this.commit(parsed, disk);
   }
   reload(): Promise<ConfigServiceView> {
-    return this.serialize(async () => { try { return await this.reloadInternal(await this.read()); } catch (error) { this.recordError(error); throw error; } });
+    return this.serialize(async () => { try { return await this.reloadInternal(await this.read()); } catch (error) { await this.recordError(error); throw error; } });
   }
-  private recordError(error: unknown): void {
+  private async recordError(error: unknown): Promise<void> {
     this.lastError = error instanceof ConfigServiceError ? { code: error.code, ...(error.domain ? { domain: error.domain } : {}) } : { code: 'config_unavailable' };
-    this.notify();
+    await this.notify();
   }
   view(): ConfigServiceView {
     const state = this.state();

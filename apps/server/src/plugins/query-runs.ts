@@ -81,7 +81,7 @@ export interface QueryRunsPlatform extends Omit<PluginLifecycle,'start'> {
   readonly queryRuns:QueryRuns;
   readonly conversationQueue:ConversationQueue;
   start():void|Promise<void>;
-  quiesce(reason?:StopReason):void;
+  quiesce(reason?:StopReason):Promise<void>;
   stop(reason?:StopReason):Promise<void>;
   dispose():Promise<void>;
   close():Promise<void>;
@@ -302,7 +302,7 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
       }
       throw unavailable();
     },
-    quiesce(_reason?:StopReason){if(phase==='active'){phase='quiescing';current?.queue.close();current?.runs.quiesce();}},
+    async quiesce(_reason?:StopReason){if(phase==='active'){phase='quiescing';const drained=current?.queue.close();current?.runs.quiesce();await drained;}},
     stop:(reason?:StopReason)=>{stopping ??= stop(reason);return stopping.then(()=>{stopping=undefined;});},
     dispose:close,
     close,

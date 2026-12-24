@@ -192,3 +192,45 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   await setAgentView(app,headers,false);
   assert.notEqual((await readSegments()).statusCode,200);
 });
+
+test('startup dispatch, configuration observers and file sweeps finish inside the lifetime of their PostgreSQL host',async t=>{
+  const dataDir=await mkdtemp('/tmp/mote-pg-dispatch-');
+  const store=await EvidenceStore.open(dataDir,{databaseUrl:''});
+  const token=randomUUID(),headers={authorization:'Bearer '+token};
+  let close:(()=>Promise<void>)|undefined;
+  t.after(async()=>{try{await close?.();}finally{await store.close();await rm(dataDir,{recursive:true,force:true});}});
+  const host=await buildApp({path:dataDir+'/mote.yaml',privateCredential:{token,tokenPath:dataDir+'/generated'},
+    initialDocument:{version:1,revision:0,storage:{dataDir,maxExportBytes:1000000},
+      server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0}}},
+    {store,webRoot:dataDir+'/web',backgroundWorker:false,deferBackgroundStart:true,
+      agent:{configured:false,close:async()=>{},query:async()=>{throw Error('Unexpected model request');}}});
+  close=()=>host.app.close();
+  await host.app.ready();
+  host.startBackgroundWork();
+  host.startBackgroundWork();
+  await host.assistantChanges.tick();
+  await host.sourcePipelines.tick();
+  await host.materialOrganizer.tick(200);
+  const response=await host.app.inject({url:'/api/status',headers});
+  assert.equal(response.statusCode,200,response.body);
+  let observed=0;
+  const unsubscribe=host.configService.onChange(async()=>{
+    await store.db.get('SELECT 1');
+    observed++;
+  });
+  await host.configService.reload();
+  unsubscribe();
+  assert.equal(observed,1);
+  const sweeper=host.filesPlatform.assemblyForRoutes().files;
+  const sweep=sweeper.sweep.bind(sweeper);
+  let swept=0;
+  t.mock.method(sweeper,'sweep',async()=>{await sweep();swept++;});
+  await host.filesPlatform.sweep();
+  assert.equal(swept,1);
+  const accepted=host.filesPlatform.sweep();
+  await host.app.close();
+  close=undefined;
+  assert.equal(swept,2);
+  await accepted;
+  assert.equal((await store.db.get('SELECT 1 AS alive'))?.alive,1);
+});

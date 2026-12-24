@@ -66,7 +66,7 @@ export interface ImageProcessingService extends PluginLifecycle {
   tick():Promise<void>;
   bindAgent(configuredFor:(id:string)=>boolean):void;
   /** The trusted processing assembly binds the one optional local-image selection after control assembly. */
-  bindLocalImages(binding:LocalImageUnderstandingBinding):void;
+  bindLocalImages(binding:LocalImageUnderstandingBinding):Promise<void>;
 }
 
 const unavailable=()=>new StoreError('Image processing is unavailable',503);
@@ -193,7 +193,7 @@ export function createImageProcessingService(dependencies:ImageProcessingService
     close,
     tick(){return control.tick();},
     bindAgent:(configured:(id:string)=>boolean)=>{configuredFor=configured;},
-    bindLocalImages:(binding:LocalImageUnderstandingBinding)=>{activeUnderstanding=localUnderstanding(binding);images?.configurationChanged();},
+    bindLocalImages:async(binding:LocalImageUnderstandingBinding)=>{activeUnderstanding=localUnderstanding(binding);await images?.configurationChanged();},
     get perceptionForAssembly(){return readable();},
   });
 }
