@@ -144,3 +144,40 @@ test('host source admission rechecks pause and request lifetime when a write res
   }));
   assert.equal((await sources.getItem(sourceId,item.externalId))?.captureId,result.id);
 });
+
+test('host operation readers retain shared steps across parent cursors and report committed waiting reasons',async t=>{
+  const {execution,store}=await activate(t);
+  const {linkOperationParent,publishStepOperationChanges}=await import('../src/operation-projection.js');
+  const {operations}=execution.assembly;
+  const initial=await operations.page();
+  await store.db.transaction(async tx=>{
+    await tx.run(`INSERT INTO jobs(id,operation_id,kind,state,error,created_at,depends_on) VALUES
+      ('one','file:same','file-step.generated','blocked','processor_response_unknown',1,'[]'),
+      ('two','file:same','file-step.generated','succeeded',NULL,1,'["one"]'),
+      ('three','file:another','file-step.generated','succeeded',NULL,1,'[]')`);
+    await linkOperationParent(store,'workflow:parent','file:same');
+    await publishStepOperationChanges(store.db,'one');
+  });
+  const ids:string[]=[];
+  let cursor:number|undefined;
+  do{
+    const page=await operations.page({cursor,limit:1});
+    assert.ok(page.counts);
+    assert.equal(page.counts.attention,2);
+    assert.equal(page.counts.completed,1);
+    ids.push(...page.items.map(row=>row.id));
+    cursor=page.nextCursor??undefined;
+  }while(cursor!==undefined&&ids.length<4);
+  assert.deepEqual(ids.sort(),['file:another','file:same','workflow:parent']);
+  const scope=await operations.page({kind:'file',group:'attention'});
+  assert.equal(scope.items.length,1);
+  assert.equal(scope.items[0]?.waitingReason,'processor_response_unknown');
+  const first=await operations.detail('workflow:parent',0,1);
+  assert.equal(first.operation.total,2);
+  assert.equal(first.steps[0]?.id,'one');
+  assert.ok(first.nextCursor);
+  const second=await operations.detail('workflow:parent',first.nextCursor,1);
+  assert.deepEqual(second.steps[0]?.dependencies,['one']);
+  assert.equal(second.nextCursor,null);
+  assert.ok((await operations.changes(initial.changeCursor)).ids.includes('workflow:parent'));
+});

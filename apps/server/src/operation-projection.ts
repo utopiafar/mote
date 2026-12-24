@@ -47,10 +47,10 @@ export function publishStepOperationChanges(db:PgDatabase,stepId:string){
 }
 
 export const OPERATION_MEMBERSHIP_CTE_SQL=`
-  SELECT j.operation_id,j.created_at AS op_rowid,j.id AS step_id,j.created_at,j.updated_at,j.state,j.error,j.optional
+  SELECT j.operation_id,j.queue_seq AS op_rowid,j.id AS step_id,j.created_at,j.updated_at,j.state,j.error,j.optional
   FROM jobs j WHERE j.active
   UNION ALL
-  SELECT a->>'op',j.created_at,j.id,j.created_at,j.updated_at,j.state,j.error,coalesce((a->>'opt')::boolean,j.optional)
+  SELECT a->>'op',j.queue_seq,j.id,j.created_at,j.updated_at,j.state,j.error,coalesce((a->>'opt')::boolean,j.optional)
   FROM jobs j CROSS JOIN LATERAL jsonb_array_elements(j.ancestors_json) a WHERE j.active`;
 
 export const OPERATION_PROGRESS_SELECT_SQL=`
