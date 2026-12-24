@@ -1,3 +1,4 @@
+import {materialAnchors} from './evidence-dependencies.js';
 import {onSourceConnectionChangedForCards,onSourceConnectionDeletedForCards} from './assistant-card-storage.js';
 import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
 import {PgParams,lockEvidence,removeArtifacts,writeChanges} from './pg-evidence.js';
@@ -212,6 +213,15 @@ export class SourceStore {
             VALUES($1,$2,'source_version',$3,$4,$5,$6,$6)`,[identities[index],sourceId,item.externalId,id,{revision:item.revision,hash},item.observedAt]);
           if(!ack.duplicate)await this.memoryInputs?.receive({sourceId,inputKey:id,captureId:id},!item.deleted);
           if(!head||Date.parse(item.observedAt)>=head.at.getTime()){
+            if(head&&item.deleted){
+              // Pin every prior version and its formal anchors before the
+              // tombstone withdraws current evidence from the organizer.
+              const versions=await tx.all<{id:string}>(`SELECT content_text AS id FROM connector_sync_state
+                WHERE kind='source_version' AND item_id=$1 AND revision=$2 AND content_text<>$3`,[sourceId,item.externalId,id]);
+              const ids=versions.map(row=>row.id);
+              const anchors=await materialAnchors(tx,ids);
+              await this.store.invalidateConversationAnswers([...ids,...anchors.map(row=>row.id)],'retired');
+            }
             await tx.run(`INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,current,created_at,updated_at)
               VALUES($1,$2,'source_head',$3,$4,$5,$6,$6) ON CONFLICT(id) DO UPDATE SET
               content_text=excluded.content_text,current=excluded.current,updated_at=excluded.updated_at`,

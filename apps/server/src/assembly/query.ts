@@ -23,6 +23,7 @@ export interface ConversationInputDependencies {
 
 export async function prepareConversations(dependencies:ConversationInputDependencies){
   const conversations=new Conversations(dependencies.store);
+  await conversations.backfillHistoryReceipts();
   conversations.onTurnReceived=turnId=>dependencies.modelAuthorizationHost.conversation(turnId);
   dependencies.routes.add('mote.ask',(app:FastifyInstance)=>registerConversationRoutes(app,()=>conversations));
   return Object.freeze({conversations});

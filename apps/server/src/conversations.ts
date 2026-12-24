@@ -53,6 +53,34 @@ export class Conversations {
     this.sourceContexts=new SourceContextStore(store);
   }
 
+  /** Preserve original permission roots before a derived cache can be
+   * evicted. Never rebuild the body of an erased answer. */
+  async backfillHistoryReceipts(){
+    let cursor='';
+    for(;;){
+      const page=await this.store.db.transaction(async tx=>{
+        const rows=await tx.all<{id:string;conversation_id:string;json:ConversationTurn}>(`SELECT id,conversation_id,json
+          FROM conversation_turns WHERE id>$1 AND json->'result' IS NOT NULL
+            AND json->>'evidenceDeleted' IS DISTINCT FROM 'true'
+            AND json->'historyEvidenceDependencies' IS NULL ORDER BY id LIMIT 128 FOR UPDATE`,[cursor]);
+        for(const {id,conversation_id, json:turn} of rows){
+          if(!turn.result)continue;
+          const deps=await resolveDependencies(this.store,turn.result.evidenceDependencies);
+          const receipt=await historyEvidenceDependencies(this.store,deps,[],turn.result.originalEvidenceDependencies);
+          if(!receipt)continue;
+          const growth=Buffer.byteLength(JSON.stringify({...turn,historyEvidenceDependencies:receipt}))-Buffer.byteLength(JSON.stringify(turn));
+          await tx.run("UPDATE conversation_turns SET json=jsonb_set(json,'{historyEvidenceDependencies}',$2::jsonb) WHERE id=$1",[id,receipt]);
+          await tx.run(`UPDATE conversations SET json=jsonb_set(json,'{bytes}',
+            to_jsonb(coalesce((json->>'bytes')::bigint,0)+$2::bigint)) WHERE id=$1`,[conversation_id,growth]);
+          await recordConversationLifecycleEvent(this.store.db,conversation_id);
+        }
+        return rows.at(-1)?.id;
+      });
+      if(!page)break;
+      cursor=page;
+    }
+  }
+
   async list({limit=50,cursor}:{limit?:number;cursor?:string}={}) {
     let where='';const values:(string|number)[]=[];
     if(cursor) {
