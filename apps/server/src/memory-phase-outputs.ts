@@ -16,15 +16,27 @@ async function assertMemoryPhaseAuthority(db:PgDatabase,batchId:string){
   if(!ok)throw new ExecutionFailure('stale','memory_phase_retired');
 }
 
-/** Idempotently prune phase outputs belonging to already-settled batches/jobs.
- * Preserves extract outputs for jobs that still have pending/running/failed
- * sibling batches so findSharedExtraction can reuse them across retries. */
-export async function pruneCompletedMemoryPhaseOutputs(db:PgDatabase){
+// Two simultaneously admitted recipes may be separate jobs. Keep the
+// extraction only while a live peer still needs the same targets. Reuse
+// always requires the exact draft hash and current disclosure authority.
+const pendingPeer=`EXISTS(
+  SELECT FROM memory_batches s JOIN memory_jobs peer ON peer.id=s.job_id
+  WHERE s.job_id=ANY($1::text[]) AND s.job_id<>b.job_id
+    AND s.status IN ('pending','running') AND peer.status IN ('queued','running')
+    AND s.json->>'privateRetired' IS DISTINCT FROM 'true' AND peer.json->>'privateRetired' IS DISTINCT FROM 'true'
+    AND jsonb_array_length(s.json->'chunks')>0
+    AND jsonb_path_query_array(s.json,'$.chunks[*].id')=jsonb_path_query_array(b.json,'$.chunks[*].id')
+    AND jsonb_path_query_array(s.json,'$.chunks[*].fingerprint')=jsonb_path_query_array(b.json,'$.chunks[*].fingerprint')
+)`;
+
+/** Also called at startup with no active peers. */
+export async function pruneCompletedMemoryPhaseOutputs(db:PgDatabase,active:readonly string[]=[]){
   return (await db.run(`DELETE FROM memory_phase_drafts d USING memory_batches b,memory_jobs j
     WHERE d.kind='memory_phase_output' AND b.id=d.item_id AND j.id=b.job_id AND (
-      j.status IN ('completed','cancelled','superseded') OR b.status='superseded' OR b.json->>'privateRetired'='true'
-      OR (b.status='completed' AND (d.revision='review' OR NOT EXISTS(
-        SELECT 1 FROM memory_batches s WHERE s.job_id=b.job_id AND s.status IN ('pending','running','failed')))))`)).changes;
+      j.status IN ('cancelled','superseded') OR b.status='superseded' OR b.json->>'privateRetired'='true'
+      OR (j.status='completed' OR b.status='completed' AND (d.revision='review' OR NOT EXISTS(
+        SELECT 1 FROM memory_batches s WHERE s.job_id=b.job_id AND s.status IN ('pending','running','failed'))))
+        AND (d.revision<>'extract' OR NOT ${pendingPeer}))`,[active])).changes;
 }
 
 /** Owned execution checkpoints, not an evictable cache or query evidence. */
@@ -168,20 +180,21 @@ export async function deleteMemoryBatchLinks(db:PgDatabase,batchIds:readonly str
   await db.run("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=ANY($1::text[])",[batchIds]);
 }
 
-export async function onMemoryBatchChanged(db:PgDatabase,batchId:string,jobId:string,status:string,privateRetired=false){
+export async function onMemoryBatchChanged(db:PgDatabase,batchId:string,jobId:string,status:string,privateRetired=false,active:readonly string[]=[]){
   if(status==='superseded'||privateRetired){
     await db.run("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1",[batchId]);
   }else if(status==='completed'){
-    await db.run(`DELETE FROM memory_phase_drafts d WHERE d.kind='memory_phase_output' AND
-      ((d.item_id=$1 AND d.revision='review') OR
-        (d.item_id IN (SELECT id FROM memory_batches WHERE job_id=$2) AND NOT EXISTS
-        (SELECT 1 FROM memory_batches WHERE job_id=$2 AND status IN ('pending','running','failed'))))`,[batchId,jobId]);
+    await db.run(`DELETE FROM memory_phase_drafts d USING memory_batches b
+      WHERE d.kind='memory_phase_output' AND d.item_id=b.id AND b.job_id=$3 AND
+      ((d.item_id=$2 AND d.revision='review') OR
+        (NOT EXISTS(SELECT 1 FROM memory_batches WHERE job_id=$3 AND status IN ('pending','running','failed'))
+         AND NOT ${pendingPeer}))`,[active,batchId,jobId]);
   }
 }
 
-export async function onMemoryJobChanged(db:PgDatabase,jobId:string,status:string){
-  if(['cancelled','completed','superseded'].includes(status))
-    await db.run("DELETE FROM memory_phase_drafts d USING memory_batches b WHERE d.kind='memory_phase_output' AND d.item_id=b.id AND b.job_id=$1",[jobId]);
+export async function onMemoryJobChanged(db:PgDatabase,jobId:string,status:string,active:readonly string[]=[]){
+  if(['cancelled','completed','superseded','failed','paused','waiting_for_input','waiting_for_model'].includes(status))
+    await pruneCompletedMemoryPhaseOutputs(db,active.filter(id=>id!==jobId));
 }
 
 export async function onExecutionJobsDeleted(db:PgDatabase,stepIds:readonly string[]){
