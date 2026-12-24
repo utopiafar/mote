@@ -45,3 +45,12 @@ export async function removeArtifacts(tx:PgTransaction,ids:readonly string[],inp
   await tx.run("DELETE FROM memory_checkpoints WHERE evidence_id=ANY($1)",[removed]);
   return removed;
 }
+
+export async function recordActionChunkChangesForArtifacts(tx:PgTransaction,artifactIds:readonly string[]){
+  if(!artifactIds.length)return;
+  const chunks=await tx.all<{id:string}>('SELECT id FROM item_chunks WHERE artifact_id=ANY($1::text[]) ORDER BY id',[artifactIds]);
+  if(!chunks.length)return;
+  const last=await allocateSequence(tx,'action_chunk_changes',chunks.length);
+  await tx.run(`INSERT INTO action_chunk_changes(seq,id) SELECT $1::bigint+n,id
+    FROM unnest($2::text[]) WITH ORDINALITY c(id,n)`,[last-chunks.length,chunks.map(c=>c.id)]);
+}

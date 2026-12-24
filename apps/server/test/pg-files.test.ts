@@ -243,3 +243,52 @@ test('portable JSON refuses incomplete exports and rechecks attachment grants af
   await assert.rejects(new RevokingArchive(store).exportPortable(),{statusCode:409});
   await assert.rejects(archive.exportPortable(),{statusCode:409});
 });
+
+test('transcript corrections serialize conflicting owners, invalidate summaries and preserve current attribution',async t=>{
+  const {store,files}=await setup(t);
+  const {FileReviews,latestFileTranscript}=await import('../src/file-reviews.js');
+  const {fileSummaryInputFingerprint}=await import('../src/file-summary-lineage.js');
+  const item={externalId:'generated-correction',title:'Generated',kind:'file' as const,observedAt:'2026-02-01T00:00:00.000Z',deleted:false};
+  const transcript=transcriptSchema.parse({durationMs:1000,coverage:'full',segments:[{startMs:0,endMs:1000,text:'Generated transcript',speaker:'SPEAKER_01'}]});
+  const {id}=await files.transcriptRevision('generated',item,'raw',transcript,()=>{});
+  const {artifactId}=await latestFileTranscript(files,id);
+  const [chunk]=await files.chunks(id,0,1);
+  const notified:string[]=[];
+  const reviews=new FileReviews(files,{analyze:async()=>{throw Error('No model expected');},refreshSummaryReceipt:async key=>{
+    assert.equal(store.db.inTransaction,false);
+    notified.push(key);
+  }});
+  const before=await fileSummaryInputFingerprint(files,id);
+  await reviews.nameSpeakers(id,{artifactId,names:{SPEAKER_01:'Generated'}});
+  assert.notEqual(await fileSummaryInputFingerprint(files,id),before);
+  await store.db.run("INSERT INTO item_outputs(id,item_id,kind,revision) VALUES($1,$2,'file_artifact','summary')",[randomUUID(),id]);
+  const edits=await Promise.allSettled(['first','second'].map(correctedText=>reviews.correct(id,{
+    artifactId,chunkId:chunk.id,originalText:'Generated transcript',correctedText,
+  })));
+  assert.equal(edits.filter(result=>result.status==='fulfilled').length,1);
+  assert.equal(edits.find(result=>result.status==='rejected')?.reason.statusCode,409);
+  const current=await latestFileTranscript(files,id);
+  assert.ok(['first','second'].includes(current.transcript.segments[0].text));
+  assert.notEqual(current.artifactId,artifactId);
+  assert.equal((await files.speakerAttributions(id,current.artifactId)).SPEAKER_01.name,'Generated');
+  assert.equal(await store.db.get("SELECT 1 FROM item_outputs WHERE revision='summary' AND current"),undefined);
+  assert.deepEqual(notified,[id,id]);
+  assert.deepEqual((await reviews.list(id)).items,[]);
+});
+
+test('file review proposals revalidate source authority after generated analysis',async t=>{
+  const {store,files,sources}=await setup(t);
+  const {FileReviews}=await import('../src/file-reviews.js');
+  const item={externalId:'generated-review',title:'Generated',kind:'file' as const,observedAt:'2026-02-01T00:00:00.000Z',deleted:false};
+  const transcript=transcriptSchema.parse({durationMs:1000,coverage:'full',segments:[{startMs:0,endMs:1000,text:'Generated review'}]});
+  const {id}=await files.transcriptRevision('generated',item,'raw',transcript,()=>{});
+  let analyzed=false;
+  const reviews=new FileReviews(files,{analyze:async()=>{
+    analyzed=true;
+    await sources.update('generated',{enabled:false});
+    return {answer:'{"suggestions":[]}',citations:[],trace:[],runId:randomUUID()};
+  },refreshSummaryReceipt:()=>{}});
+  await assert.rejects(reviews.propose(id,{kind:'terms'}),{statusCode:409});
+  assert.ok(analyzed);
+  assert.equal(await store.db.get("SELECT id FROM item_outputs WHERE kind='file_review'"),undefined);
+});
