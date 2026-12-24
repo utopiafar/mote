@@ -47,40 +47,40 @@ async function fixture(t:TestContext,entry=source){
  let node=await start();const headers={authorization:'Bearer '+config.privateCredential!.token};
  t.after(async()=>{await writeFile(controlFile,'{}');await node.app.close();await rm(directory,{recursive:true,force:true});});
  const request=async(method:'GET'|'POST'|'PUT'|'PATCH',url:string,payload?:unknown)=>{const response=await node.app.inject({method,url,headers,...(payload===undefined?{}:{payload:payload as object})});assert.ok(response.statusCode<400,response.body);return response.json();};
- const preview=await request('POST','/api/plugins/resolve',{repository,tag});await request('POST','/api/plugins/install',{...command(node.pluginCenter.revision()),previewId:preview.id});await until(()=>node.pluginCenter.view().packages[0]?.state==='installed','the generated service archive installs');
- const pkg=node.pluginCenter.view().packages[0]!;assert.equal(sha256(await readFile(join(config.initialDocument!.storage.dataDir,'plugins/packages',preview.source.digest,'mote-source.zip'))),preview.source.digest);
- const configure=async(id?:string,processorId='generated.installed',mode='normal',label='first')=>request(id?'PATCH':'POST','/api/plugin-instances'+(id?'/'+id:''),{...command(id?node.pluginCenter.instanceView(id).revision:node.pluginCenter.revision()),...(id?{}:{packageId:pkg.id}),name:processorId,scope:'default',configuration:{processorId,mode,label,controlFile}});
- const action=async(id:string,kind:'check'|'enable'|'disable')=>request('POST','/api/plugin-instances/'+id+'/'+kind,command(node.pluginCenter.instanceView(id).revision));
- const check=async(id:string)=>{await action(id,'check');await until(()=>node.pluginCenter.instanceView(id).observed!=='checking','check settles');const result=node.pluginCenter.instanceView(id);if(result.observed==='blocked')t.diagnostic(JSON.stringify(result.issues));return result;};
- const enable=async(id:string)=>{const response=await action(id,'enable');assert.equal(response.observed,'checking','enable never reports ready before activation');await until(()=>node.pluginCenter.instanceView(id).observed!=='checking','activation settles');return node.pluginCenter.instanceView(id);};
+ const preview=await request('POST','/api/plugins/resolve',{repository,tag});await request('POST','/api/plugins/install',{...command(await node.pluginCenter.revision()),previewId:preview.id});await until(async ()=>(await node.pluginCenter.view()).packages[0]?.state==='installed','the generated service archive installs');
+ const pkg=(await node.pluginCenter.view()).packages[0]!;assert.equal(sha256(await readFile(join(config.initialDocument!.storage.dataDir,'plugins/packages',preview.source.digest,'mote-source.zip'))),preview.source.digest);
+ const configure=async(id?:string,processorId='generated.installed',mode='normal',label='first')=>request(id?'PATCH':'POST','/api/plugin-instances'+(id?'/'+id:''),{...command(id?(await node.pluginCenter.instanceView(id)).revision:await node.pluginCenter.revision()),...(id?{}:{packageId:pkg.id}),name:processorId,scope:'default',configuration:{processorId,mode,label,controlFile}});
+ const action=async(id:string,kind:'check'|'enable'|'disable')=>request('POST','/api/plugin-instances/'+id+'/'+kind,command((await node.pluginCenter.instanceView(id)).revision));
+ const check=async(id:string)=>{await action(id,'check');await until(async ()=>(await node.pluginCenter.instanceView(id)).observed!=='checking','check settles');const result=await node.pluginCenter.instanceView(id);if(result.observed==='blocked')t.diagnostic(JSON.stringify(result.issues));return result;};
+ const enable=async(id:string)=>{const response=await action(id,'enable');assert.equal(response.observed,'checking','enable never reports ready before activation');await until(async ()=>(await node.pluginCenter.instanceView(id)).observed!=='checking','activation settles');return await node.pluginCenter.instanceView(id);};
  const submit=async(processor:string)=>{const id=randomUUID();await node.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-01-01T00:00:00Z',durationMs:0,ocrText:'Generated\r\noriginal'});const job=await request('POST','/api/processing/workflows',{steps:[{name:'one',processor,inputs:[id]}]});return job.one as string;};
  return {directory,controlFile,request,configure,action,check,enable,submit,get node(){return node;},async control(value:object){await writeFile(controlFile,JSON.stringify(value));},async entered(key:string){await until(async()=>Boolean(await readFile(controlFile+'.'+key).catch(()=>undefined)),'generated '+key+' gate reached');},async restart(){await node.app.close();node=await start();}};
 }
 
 test('a verified service archive reaches the real processing registry, commits products, restores selection and releases a disabled in-flight instance',async t=>{
- const f=await fixture(t),before=f.node.modelAuthorization.view(),one=await f.configure(),two=await f.configure(undefined,'generated.sibling');
+ const f=await fixture(t),before=await f.node.modelAuthorization.view(),one=await f.configure(),two=await f.configure(undefined,'generated.sibling');
  assert.equal((await f.check(one.id)).observed,'ready');assert.equal((await f.check(two.id)).observed,'ready');
  assert.equal(f.node.workflows.registry.get('generated.installed'),undefined,'check never publishes a processing entry');
  assert.equal((await f.enable(one.id)).observed,'ready');assert.equal((await f.enable(two.id)).observed,'ready');
  const settings=await f.request('GET','/api/file-processing');settings.policy.profiles.push({id:'generated-profile',name:'Generated file pack',processorId:'generated.installed.file',parameters:{},diarizationProcessor:'audio.diarize',summarize:false});settings.policy.rules.unshift({type:'application/vnd.generated-pack',profileId:'generated-profile'});
  await f.request('PUT','/api/file-processing',{revision:settings.revision,settings:settings.settings,policy:settings.policy});
- f.node.sources.register({id:'generated-plugin-files',kind:'local-files',name:'Generated files',deviceId:'generated',platform:'import',retention:'archive'});
- const bytes=Buffer.from('Generated file original'),upload=f.node.files.begin({sourceId:'generated-plugin-files',item:{externalId:'generated-file',revision:'1',observedAt:'2026-01-01T00:00:00Z',title:'Generated file',kind:'file',layer:'original',text:'',mimeType:'application/vnd.generated-pack',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
- f.node.files.part(upload.uploadId,0,bytes,()=>{});const receipt=await f.node.files.commit(upload.uploadId,()=>{});
- for(let n=0;n<20&&f.node.files.detail(receipt.id).job?.state!=='succeeded';n++)await f.node.processingServices.tick();
- const detail=f.node.files.detail(receipt.id);assert.equal(detail.job?.state,'succeeded',JSON.stringify(detail.job));const transcript=detail.artifacts.find(value=>value.kind==='text');assert.ok(transcript);assert.match(JSON.stringify(f.node.processing.artifact(transcript.id).transcript),/first:Generated file original/);
+ await f.node.sources.register({id:'generated-plugin-files',kind:'local-files',name:'Generated files',deviceId:'generated',platform:'import',retention:'archive'});
+ const bytes=Buffer.from('Generated file original'),upload=await f.node.files.begin({sourceId:'generated-plugin-files',item:{externalId:'generated-file',revision:'1',observedAt:'2026-01-01T00:00:00Z',title:'Generated file',kind:'file',layer:'original',text:'',mimeType:'application/vnd.generated-pack',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+ await f.node.files.part(upload.uploadId,0,bytes,()=>{});const receipt=await f.node.files.commit(upload.uploadId,()=>{});
+ for(let n=0;n<20&&(await f.node.files.detail(receipt.id)).job?.state!=='succeeded';n++)await f.node.processingServices.tick();
+ const detail=await f.node.files.detail(receipt.id);assert.equal(detail.job?.state,'succeeded',JSON.stringify(detail.job));const transcript=detail.artifacts.find(value=>value.kind==='text');assert.ok(transcript);assert.match(JSON.stringify((await f.node.processing.artifact(transcript.id)).transcript),/first:Generated file original/);
  const job=await f.submit('generated.installed');await f.node.processingServices.tick();
  // A tick can coalesce with file processing already in progress. Wait for this job's admission and completion.
  await f.node.workflows.engine.drain([job]);
- assert.equal(f.node.workflows.engine.get(job)?.state,'succeeded');
- const output=f.node.workflows.view().jobs.find(value=>value.id===job)!.outputs[0]!;assert.equal(f.node.store.archive.get(output)?.text,'first:Generated\noriginal');assert.deepEqual(f.node.modelAuthorization.view(),before);
- await f.restart();await until(()=>f.node.pluginCenter.instanceView(one.id).observed==='ready','persisted processing instance restores');assert.ok(f.node.workflows.registry.get('generated.installed'));
+ assert.equal((await f.node.workflows.engine.get(job))?.state,'succeeded');
+ const output=(await f.node.workflows.view()).jobs.find(value=>value.id===job)!.outputs[0]!;assert.equal((await f.node.store.archive.get(output))?.text,'first:Generated\noriginal');assert.deepEqual(await f.node.modelAuthorization.view(),before);
+ await f.restart();await until(async ()=>(await f.node.pluginCenter.instanceView(one.id)).observed==='ready','persisted processing instance restores');assert.ok(f.node.workflows.registry.get('generated.installed'));
  await f.control({process:true});const slow=await f.submit('generated.installed'),running=f.node.processingServices.tick();await f.entered('process');
  await f.action(one.id,'disable');assert.equal(f.node.workflows.registry.get('generated.installed'),undefined,'disable immediately withdraws the registration');assert.ok(f.node.workflows.registry.get('generated.sibling'),'a sibling instance stays available');
- await f.control({});await running;assert.notEqual(f.node.workflows.engine.get(slow)?.state,'succeeded');assert.deepEqual(f.node.workflows.view().jobs.find(value=>value.id===slow)!.outputs,[]);
- await until(()=>!f.node.pluginCenter.buildView(one.id).active,'disable drains the owned host scope');
+ await f.control({});await running;assert.notEqual((await f.node.workflows.engine.get(slow))?.state,'succeeded');assert.deepEqual((await f.node.workflows.view()).jobs.find(value=>value.id===slow)!.outputs,[]);
+ await until(async ()=>!(await f.node.pluginCenter.buildView(one.id)).active,'disable drains the owned host scope');
  await f.configure(one.id,'generated.reconfigured','normal','second');assert.equal((await f.check(one.id)).observed,'ready');assert.equal((await f.enable(one.id)).observed,'ready');
- const next=await f.submit('generated.reconfigured');await f.node.processingServices.tick();assert.equal(f.node.workflows.engine.get(next)?.state,'succeeded');assert.equal(f.node.workflows.registry.get('generated.installed'),undefined);
+ const next=await f.submit('generated.reconfigured');await f.node.processingServices.tick();await f.node.workflows.engine.drain([next]);assert.equal((await f.node.workflows.engine.get(next))?.state,'succeeded');assert.equal(f.node.workflows.registry.get('generated.installed'),undefined);
 });
 
 test('processing checks reject empty, failed and duplicate declarations; a live collision rolls back only the failing instance',async t=>{
@@ -89,16 +89,16 @@ test('processing checks reject empty, failed and duplicate declarations; a live 
  const good=await f.configure(undefined,'generated.collision');await f.check(good.id);await f.enable(good.id);
  const bad=await f.configure(undefined,'generated.collision','collision');assert.equal((await f.check(bad.id)).observed,'ready');assert.equal((await f.enable(bad.id)).observed,'blocked');
  assert.equal(f.node.workflows.registry.get('generated.collision.partial'),undefined,'partial publication rolls back');assert.ok(f.node.workflows.registry.get('generated.collision'),'the already enabled provider is retained');
- const job=await f.submit('generated.collision');await f.node.processingServices.tick();assert.equal(f.node.workflows.engine.get(job)?.state,'succeeded');
+ const job=await f.submit('generated.collision');await f.node.processingServices.tick();assert.equal((await f.node.workflows.engine.get(job))?.state,'succeeded');
 });
 
 test('disabling a service during suspended apply prevents late registration and never projects the candidate ready',async t=>{
  const f=await fixture(t),instance=await f.configure();await f.check(instance.id);await f.control({activate:true});await f.action(instance.id,'enable');await f.entered('activate');
- assert.equal(f.node.pluginCenter.instanceView(instance.id).observed,'checking');assert.equal(f.node.workflows.registry.get('generated.installed'),undefined);
- assert.equal(f.node.pluginCenter.buildView(instance.id).active,null,'a suspended activation has no active selection');
- const build=f.node.pluginCenter.buildView(instance.id),stopping=f.request('PATCH','/api/plugin-builds/'+instance.id,{...command(build.revision),selection:null});
- await until(()=>!f.node.pluginCenter.instanceView(instance.id).desired,'disable revokes the pending selection before apply finishes');await f.control({});assert.equal((await stopping).observed,'stopped');
- assert.equal(f.node.workflows.registry.get('generated.installed'),undefined);assert.equal(f.node.pluginCenter.instanceView(instance.id).desired,false);
+ assert.equal((await f.node.pluginCenter.instanceView(instance.id)).observed,'checking');assert.equal(f.node.workflows.registry.get('generated.installed'),undefined);
+ assert.equal((await f.node.pluginCenter.buildView(instance.id)).active,null,'a suspended activation has no active selection');
+ const build=await f.node.pluginCenter.buildView(instance.id),stopping=f.request('PATCH','/api/plugin-builds/'+instance.id,{...command(build.revision),selection:null});
+ await until(async ()=>!(await f.node.pluginCenter.instanceView(instance.id)).desired,'disable revokes the pending selection before apply finishes');await f.control({});assert.equal((await stopping).observed,'stopped');
+ assert.equal(f.node.workflows.registry.get('generated.installed'),undefined);assert.equal((await f.node.pluginCenter.instanceView(instance.id)).desired,false);
  assert.equal((await f.enable(instance.id)).observed,'ready','a later explicit enable can publish the new scope');
 });
 
@@ -112,11 +112,11 @@ test('a packaged file extension publishes its format, typed output and recipe in
  const entry=await readFile(new URL('./fixtures/media-intake-plugin.mjs',import.meta.url),'utf8'),f=await fixture(t,entry),instance=await f.configure();
  assert.equal((await f.check(instance.id)).observed,'ready');assert.equal((await f.enable(instance.id)).observed,'ready');
  const settings=await f.request('GET','/api/file-processing');settings.policy.profiles.push({id:'generated-recipe',name:'Generated recipe',processorId:'community.text-extract',parameters:{},diarizationProcessor:'audio.diarize',summarize:false});settings.policy.rules.unshift({type:'application/vnd.mote.text',profileId:'generated-recipe'});await f.request('PUT','/api/file-processing',{revision:settings.revision,settings:settings.settings,policy:settings.policy});
- f.node.sources.register({id:'generated-recipe-files',kind:'local-files',name:'Generated recipe files',deviceId:'generated',platform:'import',retention:'archive'});
- const bytes=Buffer.from('MOTE-TEXT\nGenerated\r\nrecipe'),upload=f.node.files.begin({sourceId:'generated-recipe-files',item:{externalId:'generated-recipe',revision:'1',observedAt:'2026-01-01T00:00:00Z',title:'Generated recipe',kind:'file',layer:'original',text:'',mimeType:'application/vnd.mote.text',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});f.node.files.part(upload.uploadId,0,bytes,()=>{});const receipt=await f.node.files.commit(upload.uploadId,()=>{});
- for(let n=0;n<20&&f.node.files.detail(receipt.id).job?.state!=='succeeded';n++)await f.node.processingServices.tick();
- const detail=f.node.files.detail(receipt.id);assert.equal(detail.job?.state,'succeeded',JSON.stringify(detail.job));assert.ok(detail.artifacts.some(value=>value.kind==='text'));assert.ok(f.node.processing.runtime.intake.list().formats.some(value=>value.id==='community.text-format'));
- const text=detail.artifacts.filter(value=>value.kind==='text').map(value=>JSON.stringify(f.node.processing.artifact(value.id).transcript)).join('\n');assert.match(text,/Generated\\nrecipe/);
+ await f.node.sources.register({id:'generated-recipe-files',kind:'local-files',name:'Generated recipe files',deviceId:'generated',platform:'import',retention:'archive'});
+ const bytes=Buffer.from('MOTE-TEXT\nGenerated\r\nrecipe'),upload=await f.node.files.begin({sourceId:'generated-recipe-files',item:{externalId:'generated-recipe',revision:'1',observedAt:'2026-01-01T00:00:00Z',title:'Generated recipe',kind:'file',layer:'original',text:'',mimeType:'application/vnd.mote.text',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});await f.node.files.part(upload.uploadId,0,bytes,()=>{});const receipt=await f.node.files.commit(upload.uploadId,()=>{});
+ for(let n=0;n<20&&(await f.node.files.detail(receipt.id)).job?.state!=='succeeded';n++)await f.node.processingServices.tick();
+ const detail=await f.node.files.detail(receipt.id);assert.equal(detail.job?.state,'succeeded',JSON.stringify(detail.job));assert.ok(detail.artifacts.some(value=>value.kind==='text'));assert.ok(f.node.processing.runtime.intake.list().formats.some(value=>value.id==='community.text-format'));
+ const text=(await Promise.all(detail.artifacts.filter(value=>value.kind==='text').map(async value=>JSON.stringify((await f.node.processing.artifact(value.id)).transcript)))).join('\n');assert.match(text,/Generated\\nrecipe/);
  await f.action(instance.id,'disable');assert.ok(!f.node.processing.runtime.intake.list().formats.some(value=>value.id==='community.text-format'));assert.ok(!f.node.processing.runtime.recipes.list().recipes.some(value=>value.id==='community.text-pipeline'));
 });
 
@@ -158,11 +158,11 @@ for(const [kind,declaration] of Object.entries(classDeclarations))test('a regist
  const remove=direct.register(definition);assert.ok(direct.get('generated.prototype'),'the exact production registry accepts the class declaration');remove();
  const f=await fixture(t,entry),instance=await f.configure(undefined,'generated.prototype','normal',kind),checked=await f.check(instance.id);
  assert.equal(checked.observed,'ready','the installed declaration adapter must accept the same registry-valid instance shape');
- assert.equal((await f.enable(instance.id)).observed,'ready');const job=await f.submit('generated.prototype');await f.node.processingServices.tick();assert.equal(f.node.workflows.engine.get(job)?.state,'succeeded');
- const output=f.node.workflows.view().jobs.find(value=>value.id===job)!.outputs[0]!;assert.equal(f.node.store.archive.get(output)?.text,kind+':Generated\r\noriginal');
+ assert.equal((await f.enable(instance.id)).observed,'ready');const job=await f.submit('generated.prototype');await f.node.processingServices.tick();assert.equal((await f.node.workflows.engine.get(job))?.state,'succeeded');
+ const output=(await f.node.workflows.view()).jobs.find(value=>value.id===job)!.outputs[0]!;assert.equal((await f.node.store.archive.get(output))?.text,kind+':Generated\r\noriginal');
  const installed=f.node.workflows.registry.get('generated.prototype')!,callback=installed.process,calls=(installed as unknown as {calls?:number}).calls;
  if(kind!=='prototype')assert.equal(calls,1,'the original receiver state and its getters remain available');
- const reads=(installed as unknown as {reads?:number}).reads,build=f.node.pluginCenter.buildView(instance.id);assert.equal((await f.request('PATCH','/api/plugin-builds/'+instance.id,{...command(build.revision),selection:null})).observed,'stopped');
+ const reads=(installed as unknown as {reads?:number}).reads,build=await f.node.pluginCenter.buildView(instance.id);assert.equal((await f.request('PATCH','/api/plugin-builds/'+instance.id,{...command(build.revision),selection:null})).observed,'stopped');
  assert.throws(()=>installed.process,{code:'stale_scope'},'callback lookup is fenced before an original getter can execute');
  if(kind==='getterCallback')assert.equal((installed as unknown as {reads:number}).reads,reads,'the revoked getter never runs');
  await assert.rejects(async()=>callback({observations:[],materials:[],artifacts:[],config:{},signal:new AbortController().signal}),{code:'stale_scope'},'a retained prototype or getter callback must still check the withdrawn scope');
