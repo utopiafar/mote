@@ -91,7 +91,7 @@ test('in-repository Markdown export resolves without GitHub, rejects wrong tags,
   t.after(()=>{rmSync(state,{recursive:true,force:true});rmSync(vault,{recursive:true,force:true});});
   const store=await openTestStore(state),materials=new MaterialStore(store),plugins=new PluginCenter(new ExecutionEngine(store),
     new GitHubPluginReleases(join(state,'packages'),rejectingGitHub(githubCalls),repoRoot),testPluginControl(store));
-  const outbound=new OutboundExportHost({store,materials,repoRoot,dataDir:state,home:homedir(),sourceKind:()=>'custom',intervalMs:3_600_000});
+  const outbound=new OutboundExportHost({materials,repoRoot,dataDir:state,home:homedir(),intervalMs:3_600_000});
   plugins.outboundHost=outbound;
   t.after(async()=>{await plugins.close();await store.close();});
   const sourceId='generated-notes',screenId='generated-screen',codingId='generated-coding';
@@ -182,7 +182,7 @@ test('forgetting a Material clears outbound metadata transactionally and startup
   const configuration={targetFolder:target,sourceIds:sourceId};
   async function open(){
     const store=await openTestStore(state),materials=new MaterialStore(store);
-    const outbound=new OutboundExportHost({store,materials,repoRoot,dataDir:state,home:homedir()});
+    const outbound=new OutboundExportHost({materials,repoRoot,dataDir:state,home:homedir()});
     return {store,materials,outbound,async close(){await outbound.close();await store.close();}};
   }
   let node=await open();
@@ -242,7 +242,7 @@ test('path safety rejects traversal, repository/data/home roots and symlink esca
   t.after(()=>{for(const directory of [state,vault,escapeRoot,outside])rmSync(directory,{recursive:true,force:true});});
   const store=await openTestStore(state),materials=new MaterialStore(store);
   const plugins=new PluginCenter(new ExecutionEngine(store),new GitHubPluginReleases(join(state,'packages'),rejectingGitHub([]),repoRoot),testPluginControl(store));
-  const outbound=new OutboundExportHost({store,materials,repoRoot,dataDir:state,home:homedir(),sourceKind:()=>'custom',intervalMs:3_600_000});
+  const outbound=new OutboundExportHost({materials,repoRoot,dataDir:state,home:homedir(),intervalMs:3_600_000});
   plugins.outboundHost=outbound;
   t.after(async()=>{await plugins.close();await store.close();});
   assert.deepEqual(await outbound.inspectTarget(''),{ok:false,reason:'empty_path'});
@@ -276,7 +276,7 @@ test('an empty target or empty scope enables nothing and never dumps the library
   t.after(()=>{rmSync(state,{recursive:true,force:true});rmSync(target,{recursive:true,force:true});});
   const store=await openTestStore(state),materials=new MaterialStore(store);
   const plugins=new PluginCenter(new ExecutionEngine(store),new GitHubPluginReleases(join(state,'packages'),rejectingGitHub([]),repoRoot),testPluginControl(store));
-  plugins.outboundHost=new OutboundExportHost({store,materials,repoRoot,dataDir:state,home:homedir(),sourceKind:()=>'custom',intervalMs:3_600_000});
+  plugins.outboundHost=new OutboundExportHost({materials,repoRoot,dataDir:state,home:homedir(),intervalMs:3_600_000});
   t.after(async()=>{await plugins.close();await store.close();});
   await materials.publish(draft('generated-notes','empty','Generated empty-scope body'));
   const view=await plugins.view(),preview=await plugins.resolve({repository:official.repository,tag:official.tag});
@@ -309,7 +309,7 @@ test('an enabled export resumes its cursor after a Central process restart witho
   const store=await openTestStore(state),materials=new MaterialStore(store);
   const create=()=>{
     const plugins=new PluginCenter(new ExecutionEngine(store),new GitHubPluginReleases(join(state,'packages'),rejectingGitHub([]),repoRoot),testPluginControl(store));
-    plugins.outboundHost=new OutboundExportHost({store,materials,repoRoot,dataDir:state,home:homedir(),sourceKind:()=>'custom',intervalMs:3_600_000});
+    plugins.outboundHost=new OutboundExportHost({materials,repoRoot,dataDir:state,home:homedir(),intervalMs:3_600_000});
     return plugins;
   };
   let plugins=create();
@@ -346,7 +346,7 @@ test('an unsafe configured target fails check instead of enabling a sandbox',asy
   t.after(()=>rmSync(state,{recursive:true,force:true}));
   const store=await openTestStore(state),materials=new MaterialStore(store);
   const plugins=new PluginCenter(new ExecutionEngine(store),new GitHubPluginReleases(join(state,'packages'),rejectingGitHub([]),repoRoot),testPluginControl(store));
-  plugins.outboundHost=new OutboundExportHost({store,materials,repoRoot,dataDir:state,home:homedir(),sourceKind:()=>'custom',intervalMs:3_600_000});
+  plugins.outboundHost=new OutboundExportHost({materials,repoRoot,dataDir:state,home:homedir(),intervalMs:3_600_000});
   t.after(async()=>{await plugins.close();await store.close();});
   const view=await plugins.view(),preview=await plugins.resolve({repository:official.repository,tag:official.tag});
   await plugins.install({previewId:preview.id,expectedRevision:view.revision,operationId:randomUUID()});

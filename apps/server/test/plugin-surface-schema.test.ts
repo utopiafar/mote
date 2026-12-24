@@ -98,7 +98,7 @@ test('DeveloperAccessHost uses the installed epoch and inventory reads deliverie
 
 test('OutboundExportHost uses the installed epoch and status reads the instance cursor',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-plugin-surface-outbound-')),store=await openTestStore(directory),before=await schemaSnapshot(store.db);
- const materials=new MaterialStore(store),host=new OutboundExportHost({store,materials,repoRoot,dataDir:directory,home:directory,sourceKind:()=>undefined,intervalMs:3_600_000});
+ const materials=new MaterialStore(store),host=new OutboundExportHost({materials,repoRoot,dataDir:directory,home:directory,intervalMs:3_600_000});
  t.after(async()=>{await host.close();await store.close();rmSync(directory,{recursive:true,force:true});});
  assert.deepEqual(await schemaSnapshot(store.db),before);
  assert.deepEqual(await host.status('generated-instance'),{instanceId:'generated-instance',active:false,targetConfigured:false,scopeSourceIds:[],lastSyncAt:undefined,lastError:undefined,exported:0,conflicts:[],issues:['outbound_target_not_configured','outbound_scope_empty']});

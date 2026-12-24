@@ -1,3 +1,4 @@
+import {OutboundExports} from './outbound-exports.js';
 import {asyncFilter,asyncFlatMap,asyncMap} from './async-collections.js';
 import {forgetRetiredConversationRoots,retiredConversationRoot} from './conversation-retention.js';
 import {isDeepStrictEqual} from 'node:util';
@@ -178,6 +179,7 @@ export class MaterialStore {
   private publication=new AsyncLocalStorage<{id:string;value:MaterialDerivation}>();
   private derivedRead?:(material:MaterialRecord,derivation:MaterialDerivation)=>boolean|Promise<boolean>;
   readonly catalog=new MaterialCatalog(this);
+  readonly outbound=new OutboundExports(this);
   readonly annotations:ContextAnnotationStore;
   private readonly sourceContexts:SourceContextStore;
   constructor(readonly store:Store,invalidation?:InvalidationCoordinator){

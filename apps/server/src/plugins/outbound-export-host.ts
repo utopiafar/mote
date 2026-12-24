@@ -1,8 +1,7 @@
 import {scheduler} from '../scheduler.js';
 import {randomUUID} from 'node:crypto';
 import {access,lstat,mkdir,readFile,realpath,rename,rm,stat,writeFile} from 'node:fs/promises';
-import {lockEvidence} from '../pg-evidence.js';
-import type {PgDatabase} from '../pg-database.js';
+import type {ExportSelection} from '../outbound-exports.js';
 
 import {homedir} from 'node:os';
 import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
@@ -15,7 +14,6 @@ async function exists(path:string){
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
 }
 
-type OutboundStore={readonly db:PgDatabase};
 
 /** Screenshots and Coding Agent transcripts keep their existing Central
  * exposure restriction. An outbound package cannot widen that policy. */
@@ -38,18 +36,11 @@ export type OutboundExportStatus={
   exported:number;conflicts:OutboundExportConflict[];issues:string[];
 };
 export type OutboundExportTarget={ok:true;root:string;exists:boolean}|{ok:false;reason:string};
-type ExportItemRow={
-  instance_id:string;material_id:string;relative_path:string;revision:string|null;content_hash:string|null;
-  state:'exported'|'conflict';conflict_hash:string|null;conflict_at:string|null;updated_at:string;
-};
-
 export interface OutboundExportHostDependencies {
-  readonly store:OutboundStore;
-  readonly materials:MaterialStore;
+  readonly materials:Pick<MaterialStore,'list'|'read'|'outbound'>;
   readonly repoRoot:string;
   readonly dataDir:string;
   readonly home?:string;
-  readonly sourceKind?:(sourceId:string)=>string|undefined|Promise<string|undefined>;
   /** Background passes are deliberately slow: every pass re-reads targets to
    * detect edits, but unchanged material is never rewritten. */
   readonly intervalMs?:number;
@@ -132,7 +123,7 @@ export class OutboundExportHost {
   async status(instanceId:string,configuration?:Record<string,string|number|boolean>):Promise<OutboundExportStatus> {
     const values=configuration??this.active.get(instanceId)?.configuration??{};
     const target=typeof values.targetFolder==='string'?values.targetFolder.trim():'';
-    const scope=this.scope(values),row=await this.instanceRow(instanceId);
+    const scope=this.scope(values);
     const issues:[string,string|null][]=[];
     if(!target)issues.push(['outbound_target_not_configured',null]);
     else{
@@ -141,19 +132,9 @@ export class OutboundExportHost {
     }
     if(scope.issue)issues.push(['outbound_scope_invalid',scope.issue]);
     else if(!scope.ids.length)issues.push(['outbound_scope_empty',null]);
-    const conflicts=(await this.dependencies.store.db.all(`SELECT item_id AS material_id,
-      (metadata_json->>'relative_path') AS relative_path,
-      (metadata_json->>'revision') AS revision,
-      (metadata_json->>'content_hash') AS content_hash,
-      (metadata_json->>'conflict_hash') AS conflict_hash,
-      (metadata_json->>'conflict_at') AS conflict_at
-      FROM outbound_exports WHERE kind='outbound_export_item' AND content_text=$1 AND revision='conflict'
-      ORDER BY (metadata_json->>'conflict_at') DESC LIMIT 100`,[instanceId]) as Pick<ExportItemRow,'material_id'|'relative_path'|'revision'|'content_hash'|'conflict_hash'|'conflict_at'>[])
-      .map(row=>({materialId:row.material_id,relativePath:row.relative_path,revision:row.revision??'',expectedHash:row.content_hash,actualHash:row.conflict_hash??'',at:row.conflict_at??''}));
-    const exported=Number((await this.dependencies.store.db.get(`SELECT count(*) AS value FROM outbound_exports WHERE kind='outbound_export_item' AND content_text=$1 AND revision='exported'`,[instanceId]) as {value:number}).value);
+    const status=await this.dependencies.materials.outbound.status(instanceId);
     return {instanceId,active:this.active.has(instanceId),targetConfigured:Boolean(target),...(target?{targetFolder:target}:{}),
-      scopeSourceIds:scope.ids,lastSyncAt:row?.last_sync_at??undefined,lastError:row?.last_error??undefined,
-      exported,conflicts,issues:issues.map(([name,detail])=>detail?`${name}:${detail}`:name)};
+      scopeSourceIds:scope.ids,...status,issues:issues.map(([name,detail])=>detail?`${name}:${detail}`:name)};
   }
 
   sync(instanceId:string,configuration?:Record<string,string|number|boolean>):Promise<OutboundExportStatus> {
@@ -181,74 +162,52 @@ export class OutboundExportHost {
     const targetValue=typeof values.targetFolder==='string'?values.targetFolder.trim():'',target=targetValue?await this.inspectTarget(targetValue):undefined;
     const scope=this.scope(values);
     if(!target?.ok||!scope.ids.length){
-      await this.saveInstance(instanceId);
+      await this.dependencies.materials.outbound.finish(instanceId);
       return await this.status(instanceId,values);
     }
     try{
       for(const sourceId of scope.ids){
         current();
-        if(!await this.permitted(sourceId))continue;
+        const selection=await this.dependencies.materials.outbound.selection(sourceId);
+        if(!selection||selection.kind&&sensitiveSourceKinds.has(selection.kind))continue;
         let cursor:string|undefined,pages=0;
         do{
           if(++pages>1000)throw new StoreError('Outbound export source exceeds the host page budget',413);
           const page=await this.dependencies.materials.list({sourceId,limit:100,cursor});
-          for(const material of page.items)await this.exportMaterial(instanceId,target.root,descriptor,material,current);
+          for(const material of page.items)await this.exportMaterial(instanceId,target.root,descriptor,selection,material,current);
           cursor=page.nextCursor??undefined;
         }while(cursor);
       }
-      await this.saveInstance(instanceId);
+      await this.dependencies.materials.outbound.finish(instanceId);
       return await this.status(instanceId,values);
     }catch(error){
-      await this.noteError(instanceId,error);
+      await this.dependencies.materials.outbound.finish(instanceId,error instanceof Error?error.message:'outbound_export_failed');
       throw error;
     }
   }
 
-  private async permitted(sourceId:string){
-    const kind=await this.dependencies.sourceKind?.(sourceId);
-    const source=await this.dependencies.store.db.get<{kind:string;enabled:boolean;excluded:boolean}>(
-      'SELECT kind,enabled,excluded FROM sources WHERE id=$1 FOR SHARE',[sourceId]);
-    return !(kind&&sensitiveSourceKinds.has(kind))&&(!source||source.enabled&&!source.excluded&&!sensitiveSourceKinds.has(source.kind));
-  }
-
-  private async exportMaterial(instanceId:string,root:string,descriptor:OutboundExportDescriptor,material:MaterialRecord,current:()=>void){
+  private async exportMaterial(instanceId:string,root:string,descriptor:OutboundExportDescriptor,selection:ExportSelection,material:MaterialRecord,current:()=>void){
     current();
     if(sensitiveMaterialKinds.has(material.kind))return;
-    const previous=await this.item(instanceId,material.id),relativePath=previous?.relative_path??this.relativePath(descriptor,material);
+    const ledger=this.dependencies.materials.outbound;
+    const previous=await ledger.item(instanceId,material.id),relativePath=previous?.relativePath??this.relativePath(descriptor,material);
     const existing=await this.readTarget(root,relativePath),existingHash=existing===undefined?undefined:sha256(existing);
-    if(existingHash!==undefined){
-      if(!previous||previous.content_hash===null){
-        await this.recordConflict(instanceId,material,relativePath,null,existingHash);
-        return;
-      }
-      if(existingHash!==previous.content_hash){
-        await this.recordConflict(instanceId,material,relativePath,previous.content_hash,existingHash);
-        return;
-      }
+    if(existingHash!==undefined&&existingHash!==previous?.contentHash){
+      await ledger.conflict(instanceId,material,relativePath,existingHash);
+      return;
     }
-    if(previous?.state==='exported'&&previous.revision===material.revision&&existingHash===previous.content_hash)return;
-    const text=await this.materialText(material),content=this.render(descriptor,material,text),hash=sha256(content);
-    await this.dependencies.store.db.transaction(async tx=>{
-      await lockEvidence(tx,['material:'+material.id,'source:'+material.origin.sourceId,'outbound:'+instanceId+':'+material.id]);
-      const check=async()=>{
-        const latest=await this.dependencies.materials.get(material.id);
-        if(latest?.revision!==material.revision||!await this.permitted(material.origin.sourceId))
-          throw new StoreError('Outbound authority changed',409);
-        await this.dependencies.materials.read(material.ref,{offset:0,length:1});
-        current();
-      };
-      await check();
+    if(previous?.state==='exported'&&previous.revision===material.revision&&existingHash===previous.contentHash)return;
+    const text=await this.materialText(material),content=this.render(descriptor,material,text);
+    await ledger.publish(instanceId,selection,material,relativePath,sha256(content),async check=>{
+      current();
       const changed=await this.readTarget(root,relativePath);
       if(changed!==undefined&&sha256(changed)!==existingHash){
-        await this.recordConflict(instanceId,material,relativePath,previous?.content_hash??null,sha256(changed));
-        return;
+        await ledger.conflict(instanceId,material,relativePath,sha256(changed));
+        return false;
       }
-      await this.writeTarget(root,relativePath,content,check);
-      const now=new Date().toISOString();
-      await this.dependencies.store.db.run(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-        VALUES($1,$2,'outbound_export_item','exported',$3,$4,true,$5,$6) ON CONFLICT(id) DO UPDATE SET
-      revision='exported',metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,[`oei:${instanceId}:${material.id}`,material.id,instanceId,JSON.stringify({instance_id:instanceId,material_id:material.id,relative_path:relativePath,revision:material.revision,content_hash:hash,state:'exported',conflict_hash:null,conflict_at:null}),now,now]);
-    },{maxRetries:0});
+      await this.writeTarget(root,relativePath,content,async()=>{await check();current();});
+      return true;
+    });
   }
 
   private async materialText(material:MaterialRecord){
@@ -280,20 +239,6 @@ export class OutboundExportHost {
   private relativePath(descriptor:OutboundExportDescriptor,material:MaterialRecord){
     const id=material.id.replace(/^mat_/,'').slice(0,12);
     return [descriptor.format.folder,safeSlug(material.origin.sourceId,48),`${safeSlug(material.title,72)}-${id}.${descriptor.format.extension}`].join('/');
-  }
-
-  private async item(instanceId:string,materialId:string){
-    const row=await this.dependencies.store.db.get("SELECT metadata_json::text AS metadata_json,updated_at FROM outbound_exports WHERE id=$1 AND kind='outbound_export_item'",[`oei:${instanceId}:${materialId}`]) as {metadata_json:string;updated_at:Date}|undefined;
-    if(!row)return undefined;
-    return {...JSON.parse(row.metadata_json),updated_at:row.updated_at.toISOString()} as ExportItemRow;
-  }
-
-  private async recordConflict(instanceId:string,material:MaterialRecord,relativePath:string,expectedHash:string|null,actualHash:string){
-    const now=new Date().toISOString(),prior=await this.item(instanceId,material.id);
-    const meta={instance_id:instanceId,material_id:material.id,relative_path:relativePath,revision:prior?.revision??material.revision,content_hash:prior?prior.content_hash:expectedHash,state:'conflict',conflict_hash:actualHash,conflict_at:now};
-    await this.dependencies.store.db.run(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-      VALUES($1,$2,'outbound_export_item','conflict',$3,$4,true,$5,$6) ON CONFLICT(id) DO UPDATE SET
-      revision='conflict',metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,[`oei:${instanceId}:${material.id}`,material.id,instanceId,JSON.stringify(meta),now,now]);
   }
 
   private async readTarget(root:string,relativePath:string){
@@ -343,24 +288,6 @@ export class OutboundExportHost {
     if(values.some(value=>value==='*'))return {ids:[] as string[],issue:'wildcard' as const};
     if(values.some(value=>value.length>128||/[\0\r\n]/.test(value)))return {ids:[] as string[],issue:'invalid_source_id' as const};
     return {ids:values,issue:undefined};
-  }
-
-  private async instanceRow(instanceId:string){
-    const row=await this.dependencies.store.db.get("SELECT (metadata_json->>'last_sync_at') AS last_sync_at,(metadata_json->>'last_error') AS last_error FROM outbound_exports WHERE id=$1 AND kind='outbound_export_instance'",['oeinst:'+instanceId]) as {last_sync_at:string|null;last_error:string|null}|undefined;
-    return row;
-  }
-
-  private async saveInstance(instanceId:string){
-    const now=new Date().toISOString();
-    await this.dependencies.store.db.run(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-      VALUES($1,$2,'outbound_export_instance','1','',$3,true,$4,$5) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,['oeinst:'+instanceId,instanceId,JSON.stringify({last_sync_at:now,last_error:null}),now,now]);
-  }
-
-  private async noteError(instanceId:string,error:unknown){
-    const message=error instanceof StoreError?error.message:error instanceof Error?error.message:'outbound_export_failed';
-    const now=new Date().toISOString(),prior=await this.instanceRow(instanceId);
-    await this.dependencies.store.db.run(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-      VALUES($1,$2,'outbound_export_instance','1','',$3,true,$4,$5) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,['oeinst:'+instanceId,instanceId,JSON.stringify({last_sync_at:prior?.last_sync_at??now,last_error:message.slice(0,500)}),now,now]);
   }
 
   private ensureTimer(){

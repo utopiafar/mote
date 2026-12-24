@@ -289,7 +289,7 @@ import {readFile,writeFile,readdir} from 'node:fs/promises';
 test('outbound receipts preserve owner edits and a revoked source cannot publish a hydrated body',async t=>{
   const {store,materials}=await setup(t),directory=await mkdtemp('/tmp/mote-pg-outbound-');
   const targetFolder=directory+'/export',sourceIds='fixture-source',configuration={sourceIds,targetFolder};
-  const host=new OutboundExportHost({store,materials,repoRoot:directory+'/repo',dataDir:directory+'/profile',home:directory+'/owner'});
+  const host=new OutboundExportHost({materials,repoRoot:directory+'/repo',dataDir:directory+'/profile',home:directory+'/owner'});
   t.after(async()=>{await host.close();await rm(directory,{recursive:true,force:true});});
   assert.equal((await host.inspectTarget(directory+'/profile/files')).ok,false);
   await store.db.run("INSERT INTO sources(id,kind) VALUES($1,'upload')",[sourceIds]);
@@ -401,4 +401,30 @@ test('assistant material windows enforce the exact version, membership, original
   await sources.update('fixture-source',{enabled:true});
   await materials.publish({...input,title:'Changed title'},{expectedRevision:published.revision});
   await assert.rejects(understanding.readOriginal({...args,...range}),{statusCode:404});
+});
+
+test('pausing then resuming a selected source during outbound hydration fences that export until a fresh sync',async t=>{
+  const {store,materials}=await setup(t),sources=new SourceStore(store);
+  const directory=await mkdtemp('/tmp/mote-outbound-scope-'),targetFolder=directory+'/target';
+  const sourceIds='fixture-source',config={sourceIds,targetFolder};
+  await sources.register({id:sourceIds,name:'Generated',kind:'custom',deviceId:'generated',platform:'import',retention:'archive'});
+  await materials.publish({...draft('Generated paused original'),kind:'mote.note'});
+  const host=new OutboundExportHost({materials,repoRoot:directory+'/repo',dataDir:directory+'/profile',home:directory+'/owner'});
+  t.after(async()=>{await host.close();await rm(directory,{recursive:true,force:true});});
+  const read=materials.read.bind(materials);
+  let changed=false;
+  materials.read=async(...args)=>{
+    const result=await read(...args);
+    if(!changed){
+      changed=true;
+      await sources.update(sourceIds,{enabled:false});
+      await sources.update(sourceIds,{enabled:true});
+    }
+    return result;
+  };
+  await assert.rejects(host.sync('generated',config),/authority changed/);
+  assert.ok(changed);
+  assert.equal((await host.status('generated',config)).exported,0);
+  await assert.rejects(readdir(targetFolder+'/Mote/'+sourceIds),{code:'ENOENT'});
+  assert.equal((await host.sync('generated',config)).exported,1);
 });
