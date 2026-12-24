@@ -33,6 +33,11 @@ async function contents(db:PgDatabase) {
   return {assets,builds};
 }
 
+// The state contract reserves credentials for private configuration. Also
+// exclude earlier OAuth records, scalar credential slots and nested fields
+// from the portable snapshot. Leave unrelated cursors and revisions intact.
+const credentialField='(access[-_]?token|refresh[-_]?token|api[-_]?key|password|secret|client[-_]?secret|private[-_]?key|authorization|credentials?|token)';
+
 // Only the scratch copy is changed. Never install or upgrade a schema on the source.
 // ImportStore owns reconstruction and the reviewed-preview transition on next boot.
 async function prepareOfflineCopy(db:PgDatabase) {
@@ -45,7 +50,8 @@ async function prepareOfflineCopy(db:PgDatabase) {
       DELETE FROM runtime_state WHERE starts_with(key,'audio.auxiliaryAsr.');
       DELETE FROM plugin_control_state WHERE kind='plugin_release_preview';
       DELETE FROM plugin_control_state WHERE kind='plugin_instance_state' AND
-        (content_text IN ('slack','notion') OR metadata_json->>'json' ~* '"(access_?token|refresh_?token|api_?key|password|secret|client_?secret|authorization|token)"[[:space:]]*:');
+        (content_text IN ('slack','notion') OR content_text ~* '(^|[.:/_-])${credentialField}$'
+          OR metadata_json->>'json' ~* '"${credentialField}"[[:space:]]*:');
       UPDATE plugin_control_state SET metadata_json=metadata_json#-'{package,directory}'
         WHERE kind='plugin_build_instance' AND metadata_json->>'kind'='package';
     `);

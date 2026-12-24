@@ -8,6 +8,8 @@ import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createTestPgDatabase,openTestStore,testDatabaseUrl} from './helpers/pg-test-harness.js';
 import {EvidenceStore,sha256} from '../src/evidence-store.js';
+import {InstanceState} from '../src/plugin-instance-state-storage.js';
+import {testScope} from './fixtures/plugin-scope.js';
 import {ArchivedFileStore} from '../src/archived-files.js';
 import {repository,restoreProfile} from '../../../scripts/profile-lib.mjs';
 
@@ -25,10 +27,12 @@ test('external backup restores into an empty database only, without credentials,
  const sentinel=randomUUID();
  await original.db.run("INSERT INTO connections(id,scope,json) VALUES('test','owner',$1)",[{token:sentinel}]);
  await original.db.run("INSERT INTO runtime_state(key,value) VALUES('audio.auxiliaryAsr.apiKey',$1)",[sentinel]);
- for(const [key,value] of [['cursor',{page:7}],['oauth',{access_token:sentinel}]] as const){
-   const json=JSON.stringify(value);
-   await original.db.run("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json) VALUES($1,'generated','plugin_instance_state','1',$1,$2)",[key,{json,bytes:Buffer.byteLength(json)}]);
- }
+ const scope=testScope(t);
+ const state=new InstanceState(original,scope,scope.assertCurrent);
+ const cursor=await state.compareAndSet('cursor',null,{page:7});
+ await state.compareAndSet('oauth',null,{access_token:sentinel});
+ await state.compareAndSet('auth.refresh-token',null,sentinel);
+ await state.compareAndSet('settings',null,{provider:{'client-secret':sentinel}});
  const databaseUrl=await testDatabaseUrl(source);
  await original.close();
  assert.throws(()=>cli(['backup','--out',backup]),/external database URL is missing/);
@@ -43,7 +47,12 @@ test('external backup restores into an empty database only, without credentials,
  await assert.rejects(restore(databaseUrl),/empty external database/);
  assert.deepEqual(await readdir(target),[]);
  const sourceAgain=await openTestStore(source);
- try{assert.equal((await sourceAgain.db.get("SELECT json->>'token' AS value FROM connections WHERE id='test'"))?.value,sentinel);}finally{await sourceAgain.close();}
+ try{
+   const current=new InstanceState(sourceAgain,scope,scope.assertCurrent);
+   assert.equal((await current.get('auth.refresh-token'))?.value,sentinel);
+   assert.deepEqual(await current.get('cursor'),cursor);
+   assert.equal((await sourceAgain.db.get("SELECT json->>'token' AS value FROM connections WHERE id='test'"))?.value,sentinel);
+ }finally{await sourceAgain.close();}
  await restore(url.href);
  assert.deepEqual(await readdir(target),['files']);
  for(let round=0;round<2;round++){
@@ -51,6 +60,10 @@ test('external backup restores into an empty database only, without credentials,
    try{
      assert.equal((await new ArchivedFileStore(restored).read(file.id)).toString(),'retained attachment');
      assert.equal(await restored.db.get('SELECT 1 FROM connections'),undefined);
+     const recovered=new InstanceState(restored,scope,scope.assertCurrent);
+     assert.deepEqual(await recovered.list(),[cursor]);
+     assert.equal(await recovered.get('auth.refresh-token'),undefined);
+     assert.equal(await recovered.get('settings'),undefined);
      assert.deepEqual(await restored.db.all("SELECT content_text AS key,metadata_json->>'json' AS value FROM plugin_control_state WHERE kind='plugin_instance_state'"),[{key:'cursor',value:'{"page":7}'}]);
    }finally{await restored.close();}
  }
