@@ -1,3 +1,4 @@
+import {BROWSING_FOOTPRINT_PLUGIN_ID} from '@mote/shared/browsing-footprint';
 import {detachMaterialChunks,eraseMaterialContent} from './material-retirement.js';
 import {retireCommitmentEvents} from './assistant-commitment-storage.js';
 import {retireCardEvidence} from './assistant-card-storage.js';
@@ -190,6 +191,17 @@ export class DeletionService {
         const known=new Set(all);
         all.push(...anchorIds.filter(id=>!known.has(id)));
       }
+      // A day digest can include uncited originals. Erase the saved
+      // analysis in the same transaction even when its plugin is disabled.
+      await tx.run(`WITH removed AS (
+          DELETE FROM plugin_kv WHERE plugin_id=$1 AND namespace='items'
+            AND value_json->>'evidenceId'=ANY($2::text[])
+          RETURNING value_json->>'id' AS id,value_json->>'date' AS day
+        )
+        DELETE FROM plugin_kv WHERE plugin_id=$1 AND (
+          (namespace='item_index' AND key IN (SELECT id FROM removed)) OR
+          (namespace='digests' AND (key IN (SELECT day FROM removed) OR (value_json->'evidenceIds') ?| $2::text[])))`,
+        [BROWSING_FOOTPRINT_PLUGIN_ID,ids]);
       const artifacts=await removeArtifacts(tx,[],all);
       const fileOutputs=await tx.all<Id>("SELECT id FROM item_outputs WHERE kind='file_artifact' AND item_id=ANY($1)",[ids]);
       all.push(...fileOutputs.map(r=>r.id));
