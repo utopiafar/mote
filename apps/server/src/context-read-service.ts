@@ -1,6 +1,7 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type {PgDatabase} from './pg-database.js';
 import type { EventTimeBasis, IngestModality, IngestOwnerRole, IngestParticipant } from '@mote/shared';
-import { ftsQuote, isV2ExternalContentFts } from './unified-storage.js';
+import {PgParams,substringPattern} from './pg-evidence.js';
+import {visibleCaptureSql} from './file-access.js';
 import { localDayUtcBounds, normalizeTimeZone } from './plugins/insight-dates.js';
 
 export interface ContextItemView {
@@ -82,24 +83,6 @@ export interface ContextReadServiceOptions {
   readonly isBackgroundAuthorized?: () => boolean;
 }
 
-function readAuthSetting(db: DatabaseSync): { state?: unknown; excludedSourceIds?: unknown } | undefined {
-  for (const table of ['runtime_state']) {
-    try {
-      const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
-      if (!exists) continue;
-      const row = db.prepare(`SELECT value FROM ${table} WHERE key='background-model-authorization'`).get() as { value?: string } | undefined;
-      if (!row?.value) continue;
-      return JSON.parse(String(row.value)) as { state?: unknown; excludedSourceIds?: unknown };
-    } catch { /* ignore */ }
-  }
-  return undefined;
-}
-
-function parseJson<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try { return JSON.parse(raw) as T; } catch { return fallback; }
-}
-
 type RawItemRow = {
   id: string;
   modality: string;
@@ -112,13 +95,13 @@ type RawItemRow = {
   device_id: string | null;
   device_name: string | null;
   platform: string | null;
-  observed_at: string | null;
-  modified_at: string | null;
-  occurred_at: string;
-  occurred_end: string | null;
+  observed_at: Date | null;
+  modified_at: Date | null;
+  occurred_at: Date;
+  occurred_end: Date | null;
   time_basis: string | null;
   time_source: string | null;
-  participants_json: string | null;
+  participants_json: IngestParticipant[];
   owner_role: string | null;
   title: string;
   body_text: string;
@@ -127,10 +110,11 @@ type RawItemRow = {
   uri: string | null;
   mime: string | null;
   asset_hash: string | null;
-  payload_json: string | null;
-  provider_meta_json: string | null;
-  privacy_excluded: number | null;
-  deleted_at: string | null;
+  payload_json: Record<string, unknown>;
+  provider_meta_json: Record<string, unknown>;
+  privacy_excluded: boolean | null;
+  updated_at: Date;
+  deleted_at: Date | null;
 };
 
 function mapRow(row: RawItemRow, includeText: boolean): ContextItemView {
@@ -147,13 +131,13 @@ function mapRow(row: RawItemRow, includeText: boolean): ContextItemView {
     deviceId: row.device_id ?? '',
     deviceName: row.device_name ?? '',
     platform: row.platform ?? 'other',
-    observedAt: row.observed_at || row.occurred_at,
-    modifiedAt: row.modified_at,
-    occurredAt: row.occurred_at,
-    occurredEnd: row.occurred_end,
+    observedAt: (row.observed_at ?? row.occurred_at).toISOString(),
+    modifiedAt: row.modified_at?.toISOString()??null,
+    occurredAt: row.occurred_at.toISOString(),
+    occurredEnd: row.occurred_end?.toISOString()??null,
     timeBasis: (row.time_basis as EventTimeBasis) || 'unknown',
     timeSource: row.time_source || 'legacy',
-    participants: parseJson<IngestParticipant[]>(row.participants_json, []),
+    participants: row.participants_json,
     ownerRole: (row.owner_role as IngestOwnerRole) || 'unknown',
     title: row.title,
     bodyText: includeText ? row.body_text : '',
@@ -162,10 +146,10 @@ function mapRow(row: RawItemRow, includeText: boolean): ContextItemView {
     uri: row.uri,
     mime: row.mime,
     assetHash: row.asset_hash,
-    payload: parseJson<Record<string, unknown>>(row.payload_json, {}),
-    providerMeta: parseJson<Record<string, unknown>>(row.provider_meta_json, {}),
+    payload: row.payload_json,
+    providerMeta: row.provider_meta_json,
     privacyExcluded: Boolean(row.privacy_excluded),
-    deletedAt: row.deleted_at,
+    deletedAt: row.deleted_at?.toISOString()??null,
   };
 }
 
@@ -174,7 +158,7 @@ const ITEM_COLUMNS = `
   i.canonical_item_id,i.semantic_fingerprint,i.device_id,i.device_name,i.platform,
   i.observed_at,i.modified_at,i.occurred_at,i.occurred_end,i.time_basis,i.time_source,
   i.participants_json,i.owner_role,i.title,i.body_text,i.content_text,i.summary,
-  i.uri,i.mime,i.asset_hash,i.payload_json,i.provider_meta_json,i.privacy_excluded,i.deleted_at
+  i.uri,i.mime,i.asset_hash,i.payload_json,i.provider_meta_json,i.privacy_excluded,i.updated_at,i.deleted_at
 `;
 
 const ITEM_COLUMNS_NO_TEXT = `
@@ -182,264 +166,108 @@ const ITEM_COLUMNS_NO_TEXT = `
   i.canonical_item_id,i.semantic_fingerprint,i.device_id,i.device_name,i.platform,
   i.observed_at,i.modified_at,i.occurred_at,i.occurred_end,i.time_basis,i.time_source,
   i.participants_json,i.owner_role,i.title,'' AS body_text,'' AS content_text,i.summary,
-  i.uri,i.mime,i.asset_hash,i.payload_json,i.provider_meta_json,i.privacy_excluded,i.deleted_at
+  i.uri,i.mime,i.asset_hash,i.payload_json,i.provider_meta_json,i.privacy_excluded,i.updated_at,i.deleted_at
 `;
 
-/** Single read facade for normalized items, derived outputs, full-text search,
- * and cross-source provenance. Centrally enforces background authorization,
- * `excludedSourceIds`, `deleted_at IS NULL`, `privacy_excluded = 0`, and
- * `canonical_item_id` collapsing. */
+type Auth={state?:string;excludedSourceIds?:string[]};
+type OutputRow=Omit<ContextItemOutputView,'createdAt'|'updatedAt'>&{createdAt:Date;updatedAt:Date};
 export class ContextReadService {
-  private readonly externalFts: boolean;
+  constructor(private readonly db:PgDatabase,private readonly options:ContextReadServiceOptions={}){}
 
-  constructor(
-    private readonly db: DatabaseSync,
-    private readonly options: ContextReadServiceOptions = {},
-  ) {
-    this.externalFts = isV2ExternalContentFts(db);
+  private async setting(){
+    const row=await this.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='background-model-authorization'");
+    return row?JSON.parse(row.value) as Auth:undefined;
+  }
+  async isBackgroundAuthorized(){
+    if(this.options.isBackgroundAuthorized)return this.options.isBackgroundAuthorized();
+    const setting=await this.setting();
+    return !setting||setting.state==='on';
+  }
+  async excludedSourceIds(extra:readonly string[]=[]){
+    const ids=this.options.getExcludedSourceIds?.()??(await this.setting())?.excludedSourceIds??[];
+    const rows=await this.db.all<{id:string}>('SELECT id FROM sources WHERE excluded OR NOT enabled');
+    return new Set([...ids,...extra,...rows.map(r=>r.id)]);
+  }
+  isExcluded(sourceId:string,deviceId:string|null,excluded:ReadonlySet<string>){
+    return excluded.has(sourceId)||Boolean(deviceId&&excluded.has('device:'+deviceId));
+  }
+  private async select(options:ContextQueryOptions,filter:{id?:string;term?:string;root?:string}={}){
+    if(options.mode==='background'&&!await this.isBackgroundAuthorized())return [];
+    const p=new PgParams();
+    const excluded=p.bind([...await this.excludedSourceIds(options.excludedSourceIds)]);
+    const clauses=[visibleCaptureSql(this.db),`coalesce(i.source_id,'')<>ALL(${excluded}::text[])`,
+      `('device:'||coalesce(i.device_id,''))<>ALL(${excluded}::text[])`];
+    if(!options.includeDeleted||options.mode==='background')clauses.push('i.deleted_at IS NULL');
+    if(!options.includePrivacyExcluded||options.mode==='background')clauses.push('NOT i.privacy_excluded');
+    if(!options.includeShadowed)clauses.push('i.canonical_item_id IS NULL');
+    for(const [field,values] of [['source_id',options.sourceIds],['source_kind',options.sourceKinds],['modality',options.modalities]] as const)
+      if(values)clauses.push(`i.${field}=ANY(${p.bind(values)}::text[])`);
+    if(options.after)clauses.push('i.occurred_at>='+p.bind(options.after));
+    if(options.before)clauses.push('i.occurred_at<'+p.bind(options.before));
+    if(filter.id!==undefined)clauses.push('i.id='+p.bind(filter.id));
+    if(filter.root)clauses.push('coalesce(i.canonical_item_id,i.id)='+p.bind(filter.root));
+    if(filter.term)clauses.push('i.search_text ILIKE '+p.bind(substringPattern(filter.term)));
+    const text=options.includeText!==false;
+    const rows=await this.db.all<RawItemRow>(`SELECT ${text?ITEM_COLUMNS:ITEM_COLUMNS_NO_TEXT} FROM items i
+      WHERE ${clauses.join(' AND ')} ORDER BY i.occurred_at DESC,i.id DESC
+      LIMIT ${p.bind(Math.min(10000,Math.max(1,options.limit??200)))} OFFSET ${p.bind(Math.max(0,options.offset??0))}`,p.values);
+    if(!rows.length)return [];
+    const ids=rows.map(r=>r.id);
+    const facts=text?await this.getStructuredFactOutputs(ids):new Map<string,ContextItemOutputView[]>();
+    // Recheck after hydration, including callbacks that may have changed during the awaits.
+    const current=new Map((await this.db.all<{id:string;updated_at:Date}>(`SELECT i.id,i.updated_at FROM items i
+      WHERE i.id=ANY($1) AND ${visibleCaptureSql(this.db)} ${options.includeDeleted?'':'AND i.deleted_at IS NULL'}
+      ${options.includePrivacyExcluded?'':'AND NOT i.privacy_excluded'}`,[ids])).map(r=>[r.id,r.updated_at.getTime()]));
+    const denied=await this.excludedSourceIds(options.excludedSourceIds);
+    if(options.mode==='background'&&!await this.isBackgroundAuthorized())return [];
+    return rows.filter(r=>current.get(r.id)===r.updated_at.getTime()&&!this.isExcluded(r.source_id,r.device_id,denied))
+      .map(r=>({...mapRow(r,text),...(facts.has(r.id)?{outputs:facts.get(r.id)}:{})}));
   }
 
-  private attachStructuredFacts(items: ContextItemView[]): ContextItemView[] {
-    const byItem = this.getStructuredFactOutputs(items.map(item => item.id));
-    return items.map(item => byItem.has(item.id) ? {...item, outputs:byItem.get(item.id)} : item);
+  async getById(id:string,options:ContextQueryOptions={}){
+    return (await this.select({...options,includeShadowed:true},{id}))[0];
   }
-
-  /** Batch the current outputs for already scoped items, including capture
-   * queries that have read the item payload in their own indexed scan. */
-  getStructuredFactOutputs(itemIds: readonly string[]): Map<string, ContextItemOutputView[]> {
-    const byItem = new Map<string, ContextItemOutputView[]>();
-    if (!itemIds.length || !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_outputs'").get()) return byItem;
-    for (let offset = 0; offset < itemIds.length; offset += 400) {
-      const ids = itemIds.slice(offset, offset + 400);
-      const rows = this.db.prepare(
-        "SELECT id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='structured_fact' AND current=1 ORDER BY item_id,created_at ASC",
-      ).all(JSON.stringify(ids)) as Array<{id:string;item_id:string;kind:string;revision:string;content_text:string;metadata_json:string;current:number;created_at:string;updated_at:string}>;
-      for (const row of rows) {
-        const output: ContextItemOutputView = {id:row.id,itemId:row.item_id,kind:row.kind,revision:row.revision,contentText:row.content_text,metadata:parseJson<Record<string,unknown>>(row.metadata_json,{}),current:Boolean(row.current),createdAt:row.created_at,updatedAt:row.updated_at};
-        const list = byItem.get(row.item_id) ?? [];
-        list.push(output);
-        byItem.set(row.item_id, list);
-      }
+  query(options:ContextQueryOptions={}){return this.select(options);}
+  queryDay(date:string,timeZone?:string,options:ContextQueryOptions={}){
+    return this.query({...options,...localDayUtcBounds(date,date,normalizeTimeZone(timeZone))});
+  }
+  async searchFts(query:string,options:ContextQueryOptions={}){
+    if(!query.trim())return [];
+    return this.select({...options,limit:Math.min(2000,options.limit??50)},{term:query.trim()});
+  }
+  async listProvenance(itemId:string){
+    const item=await this.getById(itemId);
+    return item?this.select({includeShadowed:true},{root:item.canonicalItemId??item.id}):[];
+  }
+  private async outputs(ids:readonly string[],kind?:string,currentOnly=true){
+    const denied=await this.excludedSourceIds();
+    const rows=await this.db.all<OutputRow>(`SELECT o.id,o.item_id AS "itemId",o.kind,o.revision,o.content_text AS "contentText",
+      o.metadata_json AS metadata,o.current,o.created_at AS "createdAt",o.updated_at AS "updatedAt"
+      FROM item_outputs o JOIN items i ON i.id=o.item_id WHERE o.item_id=ANY($1) AND ($2::text IS NULL OR o.kind=$2)
+      AND (NOT $3 OR o.current) AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND ${visibleCaptureSql(this.db)}
+      AND coalesce(i.source_id,'')<>ALL($4) AND ('device:'||coalesce(i.device_id,''))<>ALL($4)
+      ORDER BY o.created_at,o.id`,[ids,kind,currentOnly,[...denied]]);
+    return rows.map(r=>({...r,createdAt:r.createdAt.toISOString(),updatedAt:r.updatedAt.toISOString()}));
+  }
+  getOutputs(itemId:string,options:{currentOnly?:boolean;kind?:string}={}){
+    return this.outputs([itemId],options.kind,options.currentOnly);
+  }
+  async getStructuredFactOutputs(ids:readonly string[]){
+    const byItem=new Map<string,ContextItemOutputView[]>();
+    if(ids.length)for(const output of await this.outputs(ids,'structured_fact')){
+      const list=byItem.get(output.itemId)??[];
+      list.push(output);
+      byItem.set(output.itemId,list);
     }
     return byItem;
   }
-
-  isBackgroundAuthorized(): boolean {
-    if (this.options.isBackgroundAuthorized) return this.options.isBackgroundAuthorized();
-    const setting = readAuthSetting(this.db);
-    if (!setting) return true;
-    return setting.state === 'on';
-  }
-
-  excludedSourceIds(extra?: readonly string[]): Set<string> {
-    const out = new Set<string>();
-    const fromCallback = this.options.getExcludedSourceIds?.();
-    if (fromCallback) {
-      for (const id of fromCallback) if (id) out.add(id);
-    } else {
-      const setting = readAuthSetting(this.db);
-      if (Array.isArray(setting?.excludedSourceIds)) {
-        for (const id of setting.excludedSourceIds) if (typeof id === 'string' && id) out.add(id);
-      }
-    }
-    try {
-      const rows = this.db.prepare('SELECT id FROM sources WHERE excluded=1').all() as Array<{ id: string }>;
-      for (const r of rows) out.add(r.id);
-    } catch { /* ignore if sources absent */ }
-    if (extra) for (const id of extra) if (id) out.add(id);
-    return out;
-  }
-
-  isExcluded(sourceId: string, deviceId: string | null, excluded: ReadonlySet<string>): boolean {
-    if (!excluded.size) return false;
-    if (excluded.has(sourceId)) return true;
-    if (deviceId && excluded.has(`device:${deviceId}`)) return true;
-    return false;
-  }
-
-  getById(id: string, options: Pick<ContextQueryOptions, 'mode' | 'includeDeleted' | 'includePrivacyExcluded' | 'excludedSourceIds'> = {}): ContextItemView | undefined {
-    if (options.mode === 'background' && !this.isBackgroundAuthorized()) return undefined;
-    const row = this.db.prepare(`SELECT ${ITEM_COLUMNS} FROM items i WHERE i.id=?`).get(id) as RawItemRow | undefined;
-    if (!row) return undefined;
-    if (!options.includeDeleted && row.deleted_at !== null) return undefined;
-    if (!options.includePrivacyExcluded && row.privacy_excluded) return undefined;
-    if (this.isExcluded(row.source_id, row.device_id, this.excludedSourceIds(options.excludedSourceIds))) return undefined;
-    return this.attachStructuredFacts([mapRow(row, true)])[0];
-  }
-
-  query(options: ContextQueryOptions = {}): ContextItemView[] {
-    if (options.mode === 'background' && !this.isBackgroundAuthorized()) return [];
-    const clauses: string[] = [];
-    const params: Array<string | number> = [];
-
-    if (!options.includeDeleted) clauses.push('i.deleted_at IS NULL');
-    if (!options.includePrivacyExcluded) clauses.push('COALESCE(i.privacy_excluded,0)=0');
-    if (!options.includeShadowed) clauses.push('i.canonical_item_id IS NULL');
-    if (options.modalities?.length) {
-      clauses.push(`i.modality IN (${options.modalities.map(() => '?').join(',')})`);
-      params.push(...options.modalities);
-    }
-    if (options.sourceIds?.length) {
-      clauses.push(`i.source_id IN (${options.sourceIds.map(() => '?').join(',')})`);
-      params.push(...options.sourceIds);
-    }
-    if (options.sourceKinds?.length) {
-      clauses.push(`i.source_kind IN (${options.sourceKinds.map(() => '?').join(',')})`);
-      params.push(...options.sourceKinds);
-    }
-    if (options.after) {
-      clauses.push('i.occurred_at>=?');
-      params.push(options.after);
-    }
-    if (options.before) {
-      clauses.push('i.occurred_at<?');
-      params.push(options.before);
-    }
-
-    const excluded = this.excludedSourceIds(options.excludedSourceIds);
-    const excludedList = [...excluded];
-    if (excludedList.length > 0 && excludedList.length <= 500) {
-      const marks = excludedList.map(() => '?').join(',');
-      clauses.push(`i.source_id NOT IN (${marks})`);
-      params.push(...excludedList);
-      clauses.push(`('device:' || COALESCE(i.device_id,'')) NOT IN (${marks})`);
-      params.push(...excludedList);
-    }
-
-    const includeText = options.includeText !== false;
-    const limit = Math.max(1, Math.min(options.limit ?? 200, 10_000));
-    const offset = Math.max(0, options.offset ?? 0);
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rows = this.db.prepare(
-      `SELECT ${includeText ? ITEM_COLUMNS : ITEM_COLUMNS_NO_TEXT} FROM items i ${where} ORDER BY i.occurred_at DESC, i.id DESC LIMIT ? OFFSET ?`,
-    ).all(...params, limit, offset) as RawItemRow[];
-
-    const filtered = excludedList.length > 500 ? rows.filter(r => !this.isExcluded(r.source_id, r.device_id, excluded)) : rows;
-    return this.attachStructuredFacts(filtered.map(r => mapRow(r, includeText)));
-  }
-
-  queryDay(date: string, timeZone?: string, options: Omit<ContextQueryOptions, 'after' | 'before'> = {}): ContextItemView[] {
-    const tz = normalizeTimeZone(timeZone);
-    const { after, before } = localDayUtcBounds(date, date, tz);
-    return this.query({ ...options, after, before });
-  }
-
-  searchFts(query: string, options: Omit<ContextQueryOptions, 'includeText'> = {}): ContextItemView[] {
-    if (options.mode === 'background' && !this.isBackgroundAuthorized()) return [];
-    const trimmed = query.trim();
-    if (!trimmed) return [];
-    const limit = Math.max(1, Math.min(options.limit ?? 50, 2000));
-    const excluded = this.excludedSourceIds(options.excludedSourceIds);
-
-    let rows: RawItemRow[];
-    if (trimmed.length >= 3) {
-      const matchExpr = ftsQuote(trimmed);
-      if (this.externalFts) {
-        rows = this.db.prepare(`
-          SELECT ${ITEM_COLUMNS}
-          FROM items_fts f
-          JOIN items i ON i.rowid=f.rowid
-          WHERE items_fts MATCH ?
-          ORDER BY bm25(items_fts) ASC, i.occurred_at DESC
-          LIMIT ?
-        `).all(matchExpr, limit * 4) as RawItemRow[];
-      } else {
-        rows = this.db.prepare(`
-          SELECT ${ITEM_COLUMNS}
-          FROM items_fts f
-          JOIN items i ON i.id=f.item_id
-          WHERE items_fts MATCH ?
-          ORDER BY i.occurred_at DESC
-          LIMIT ?
-        `).all(matchExpr, limit * 4) as RawItemRow[];
-      }
-    } else {
-      const like = `%${trimmed}%`;
-      rows = this.db.prepare(`
-        SELECT ${ITEM_COLUMNS}
-        FROM items i
-        WHERE i.title LIKE ? OR i.content_text LIKE ? OR i.body_text LIKE ?
-        ORDER BY i.occurred_at DESC
-        LIMIT ?
-      `).all(like, like, like, limit * 4) as RawItemRow[];
-    }
-
-    const out: ContextItemView[] = [];
-    for (const r of rows) {
-      if (!options.includeDeleted && r.deleted_at !== null) continue;
-      if (!options.includePrivacyExcluded && r.privacy_excluded) continue;
-      if (!options.includeShadowed && r.canonical_item_id !== null) continue;
-      if (options.modalities?.length && !options.modalities.includes(r.modality as IngestModality)) continue;
-      if (options.sourceIds?.length && !options.sourceIds.includes(r.source_id)) continue;
-      if (options.sourceKinds?.length && !options.sourceKinds.includes(r.source_kind)) continue;
-      if (options.after && r.occurred_at < options.after) continue;
-      if (options.before && r.occurred_at >= options.before) continue;
-      if (this.isExcluded(r.source_id, r.device_id, excluded)) continue;
-      out.push(mapRow(r, true));
-      if (out.length >= limit) break;
-    }
-    return out;
-  }
-
-  /** Return the canonical item plus all active shadowed sibling copies across
-   * other sources so Library UI can display "from N sources" provenance. */
-  listProvenance(itemId: string): ContextItemView[] {
-    const target = this.db.prepare(`SELECT ${ITEM_COLUMNS} FROM items i WHERE i.id=? AND i.deleted_at IS NULL`).get(itemId) as RawItemRow | undefined;
-    if (!target) return [];
-    const rootId = target.canonical_item_id ?? target.id;
-    const rows = this.db.prepare(
-      `SELECT ${ITEM_COLUMNS} FROM items i WHERE (i.id=? OR i.canonical_item_id=?) AND i.deleted_at IS NULL ORDER BY CASE WHEN i.canonical_item_id IS NULL THEN 0 ELSE 1 END, i.observed_at ASC`,
-    ).all(rootId, rootId) as RawItemRow[];
-    return rows.map(r => mapRow(r, true));
-  }
-
-  getOutputs(itemId: string, options: { currentOnly?: boolean; kind?: string } = {}): ContextItemOutputView[] {
-    const clauses = ['item_id=?'];
-    const params: Array<string | number> = [itemId];
-    if (options.currentOnly !== false) clauses.push('current=1');
-    if (options.kind) { clauses.push('kind=?'); params.push(options.kind); }
-    const rows = this.db.prepare(
-      `SELECT id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at FROM item_outputs WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC`,
-    ).all(...params) as Array<{
-      id: string; item_id: string; kind: string; revision: string; content_text: string;
-      metadata_json: string; current: number; created_at: string; updated_at: string;
-    }>;
-    return rows.map(r => ({
-      id: r.id,
-      itemId: r.item_id,
-      kind: r.kind,
-      revision: r.revision,
-      contentText: r.content_text,
-      metadata: parseJson<Record<string, unknown>>(r.metadata_json, {}),
-      current: Boolean(r.current),
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }));
-  }
-
-  queryEvidenceLinks(filter: { ownerType?: string; ownerId?: string; targetType?: string; targetId?: string; role?: string }): ContextEvidenceLinkView[] {
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (filter.ownerType) { clauses.push('owner_type=?'); params.push(filter.ownerType); }
-    if (filter.ownerId) { clauses.push('owner_id=?'); params.push(filter.ownerId); }
-    if (filter.targetType) { clauses.push('target_type=?'); params.push(filter.targetType); }
-    if (filter.targetId) { clauses.push('target_id=?'); params.push(filter.targetId); }
-    if (filter.role) { clauses.push('role=?'); params.push(filter.role); }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rows = this.db.prepare(
-      `SELECT owner_type,owner_id,target_type,target_id,role,metadata_json,created_at FROM evidence_links ${where} ORDER BY created_at ASC`,
-    ).all(...params) as Array<{
-      owner_type: string; owner_id: string; target_type: string; target_id: string;
-      role: string; metadata_json: string; created_at: string;
-    }>;
-    return rows.map(r => ({
-      ownerType: r.owner_type,
-      ownerId: r.owner_id,
-      targetType: r.target_type,
-      targetId: r.target_id,
-      role: r.role,
-      metadata: parseJson<Record<string, unknown>>(r.metadata_json, {}),
-      createdAt: r.created_at,
-    }));
+  async queryEvidenceLinks(filter:Partial<Omit<ContextEvidenceLinkView,'metadata'|'createdAt'>>){
+    const p=new PgParams(),clauses:string[]=[];
+    for(const [key,col] of Object.entries({ownerType:'owner_type',ownerId:'owner_id',targetType:'target_type',targetId:'target_id',role:'role'}) as [keyof typeof filter,string][])
+      if(filter[key])clauses.push(col+'='+p.bind(filter[key]));
+    const rows=await this.db.all<Omit<ContextEvidenceLinkView,'createdAt'>&{createdAt:Date}>(`SELECT owner_type AS "ownerType",
+      owner_id AS "ownerId",target_type AS "targetType",target_id AS "targetId",role,metadata_json AS metadata,created_at AS "createdAt"
+      FROM evidence_links ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY created_at`,p.values);
+    return rows.map(r=>({...r,createdAt:r.createdAt.toISOString()}));
   }
 }

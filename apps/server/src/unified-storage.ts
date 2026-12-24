@@ -722,12 +722,12 @@ export function ftsQuote(term:string):string{
   return '"'+term.replaceAll('"','""')+'"';
 }
 
-export const SOURCE_REGISTERED_SQL="json_extract(config_json,'$.id') IS NOT NULL";
-export const sourceRegisteredSql=(alias?:string)=>alias?`json_extract(${alias}.config_json,'$.id') IS NOT NULL`:SOURCE_REGISTERED_SQL;
+export const SOURCE_REGISTERED_SQL="(config_json->>'id') IS NOT NULL";
+export const sourceRegisteredSql=(alias?:string)=>alias?`(${alias}.config_json->>'id') IS NOT NULL`:SOURCE_REGISTERED_SQL;
 export const sourceHeadId=(sourceId:string,externalId:string)=>`sh:${JSON.stringify([sourceId,externalId])}`;
 export const sourceVersionId=(sourceId:string,externalId:string,revision:string)=>`sv:${JSON.stringify([sourceId,externalId,revision])}`;
 export const sourceCaptureCurrentSql=(captureExpr:string)=>
-  `(NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=${captureExpr}) OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=${captureExpr} AND h.current=1))`;
+  `(NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=${captureExpr}) OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=${captureExpr} AND h.current))`;
 export const IMPORT_JOB_KEY_PREFIX='import_job:';
 export const importJobKey=(id:string)=>`${IMPORT_JOB_KEY_PREFIX}${id}`;
 export const actionJobId=(key:string)=>`aj:${key}`;
