@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type {PgDatabase} from '../pg-database.js';
 import { Context, Service, type Plugin } from '@deepseek-ai/cordis';
 import { MoteAgentService, type QueryInput, type ToolDescriptor } from '@mote/agent';
 import { pluginNavIcon, type PluginNavIcon, type QueryResult } from '@mote/shared';
@@ -49,7 +49,7 @@ export interface CordisHostModelDeps {
 }
 
 export interface CordisFactStreamDeps {
-  readonly db: DatabaseSync;
+  readonly db: PgDatabase;
   readonly facts: FactStreamReader;
   readonly defaultTimeZone?: (explicit?: string) => string;
   readonly getExcludedSourceIds?: () => readonly string[];
@@ -498,8 +498,8 @@ export async function installInsightCordisHostServices(ctx: Context, deps: Insig
 }
 
 export interface StandaloneInsightHarnessDeps {
-  readonly db?: DatabaseSync;
-  readonly store?: { readonly db: DatabaseSync };
+  readonly db?: PgDatabase;
+  readonly store?: { readonly db: PgDatabase };
   readonly facts: FactStreamReader;
   readonly defaultTimeZone?: (explicit?: string) => string;
   readonly getExcludedSourceIds?: () => readonly string[];

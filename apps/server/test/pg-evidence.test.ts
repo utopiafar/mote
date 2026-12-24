@@ -422,3 +422,31 @@ test('Cordis context reads enforce source exclusions through versioned card and 
   assert.deepEqual(await port.queryAssistantCards(range),[]);
   assert.deepEqual(await port.queryFacts(range),[]);
 });
+
+import {PluginStorageEngine} from '../src/plugins/plugin-storage.js';
+import {SpendingLedgerStore} from '../src/plugins/spending-ledger/store.js';
+
+test('isolated plugin KV batches roll back and spending facts use the authorized PostgreSQL context port',async t=>{
+  const {store}=await fixture(t),db=store.db,engine=new PluginStorageEngine(db);
+  const a=engine.scope('generated-a'),b=engine.scope('generated-b');
+  await a.batch([{type:'set',key:'a%1',value:['first']},{type:'set',key:'ab',value:'other'},
+    {type:'delete',key:'a%1'},{type:'set',key:'a%1',value:{ok:true}}]);
+  assert.deepEqual((await a.list({prefix:'a%'})).map(r=>r.value),[{ok:true}]);
+  assert.equal(await b.get('a%1'),null);
+  await a.set('a%2','keep','other');
+  await assert.rejects(db.transaction(async()=>{
+    await a.batch([{type:'delete',key:'a%1'},{type:'set',key:'a%3',value:false}]);
+    assert.equal(await a.get('a%1'),null);
+    throw Error('abort');
+  }),/abort/);
+  assert.deepEqual(await a.get('a%1'),{ok:true});
+  assert.equal(await a.deleteRange({prefix:'a%'}),1);
+  assert.equal(await a.clear(),2);
+  const excluded:string[]=[],getExcludedSourceIds=()=>excluded;
+  const context=createMoteContextPort({db,facts:new FactStreamReader(store,{getExcludedSourceIds}),getExcludedSourceIds});
+  const ledger=new SpendingLedgerStore(a,context),event=note('Generated purchase');
+  await store.ingest(event);
+  assert.deepEqual((await ledger.gatherDayFacts('2026-09-20','UTC')).map(row=>row.id),[event.id]);
+  excluded.push('device:generated');
+  assert.deepEqual(await ledger.gatherDayFacts('2026-09-20','UTC'),[]);
+});
