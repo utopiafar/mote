@@ -1,3 +1,4 @@
+import {LIBRARY_REVISION,readProjectionRevision} from './projection-revisions.js';
 import {asyncEvery,asyncFlatMap,asyncMap} from './async-collections.js';
 import {lockEvidence} from './pg-evidence.js';
 import {isDeepStrictEqual} from 'node:util';
@@ -159,8 +160,16 @@ export class AssistantTasks implements BatchProductProjection {
   * The model still chooses which of these candidates to read. A bounded request
   * fails explicitly instead of presenting a truncated scope as complete. */
  private async discover(scope:QueryScope,automatic=false,fixed=false):Promise<{ids:string[];snapshot:string[]}>{
-  const discovery=this.discoverPages(scope,automatic,fixed);
-  for(let page=await discovery.next();;page=await discovery.next())if(page.done)return page.value;
+  // Browse reads Materials first, then unrepresented captures and files.
+  // A concurrent publication can move an original between those passes.
+  for(let attempt=0;;attempt++){
+   const before=scope.evidenceIds===undefined?await readProjectionRevision(this.store.db,LIBRARY_REVISION):undefined;
+   const discovery=this.discoverPages(scope,automatic,fixed);
+   let page=await discovery.next();
+   while(!page.done)page=await discovery.next();
+   if(before===undefined||before===await readProjectionRevision(this.store.db,LIBRARY_REVISION))return page.value;
+   if(attempt===2)throw new StoreError('Assistant task evidence changed during discovery',409);
+  }
  }
  private async *discoverPages(scope:QueryScope,automatic=false,fixed=false):AsyncGenerator<void,{ids:string[];snapshot:string[]}>{
   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return {ids:[],snapshot:[]};
@@ -538,7 +547,7 @@ export class AssistantTasks implements BatchProductProjection {
    :await this.store.db.all(`SELECT link.item_id AS task_id,(link.metadata_json->>'turn_id') AS turn_id,NULL AS card_id FROM assistant_control_state link
     JOIN task_records task ON task.id=link.item_id WHERE link.kind='assistant_task_turn' AND (link.metadata_json->>'conversation_id')=$1
     ORDER BY (task.state IN ('waiting','running','blocked')) DESC,task.updated_at DESC,task.id DESC LIMIT 24`,[conversationId]);
-  return {items:await asyncFlatMap(rows.reverse(),async (row):Promise<ConversationTaskStatus[]>=>{
+  return {items:await asyncFlatMap(rows.reverse(),row=>this.readTask(async():Promise<ConversationTaskStatus[]>=>{
    const task=await this.tasks.get(String(row.task_id));
    const turnId=row.turn_id===null?undefined:String(row.turn_id);
    const cardId=row.card_id===null?undefined:String(row.card_id);
@@ -554,10 +563,11 @@ export class AssistantTasks implements BatchProductProjection {
     }
     const {goal,scope}=(await this.draft(task)).request;
     return [{task:{...base,goal,scope},...(turnId?{turnId}:{}),workId:task.operationId,error:await this.taskError(task),resultAvailable:task.state==='succeeded'}];
-   }catch{
+   }catch(error){
+    if(error instanceof TaskRevisionConflict||error instanceof AssistantCardReadConflict)throw error;
     return cardId?[]:[{task:{...base,state:'stale' as const},...(turnId?{turnId}:{}),resultAvailable:false}];
    }
-  })};
+  }))};
  }
  async stopInConversation(conversationId:string,taskId:string){
   const db=this.store.db;
