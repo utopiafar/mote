@@ -48,7 +48,7 @@ test('first data requires a device original, not pairing, web notes, MCP or mode
  assert.deepEqual(first.json().receipt,{version:2,id:note.id,kind:'capture',state:'received',duplicate:false});
  const retry=await send();assert.equal(retry.statusCode,200,retry.body);assert.equal(retry.json().receipt.duplicate,true);
  const ready=await f.state();assert.equal(ready.state,'ready');assert.equal(ready.originalAvailable,true);assert.equal(ready.candidate.id,note.id);assert.equal(ready.candidate.deviceId,note.deviceId);assert.notEqual(ready.candidate.receivedAt,old);
- assert.equal(ready.candidate.receivedAt,f.node.store.db.prepare('SELECT created_at FROM items WHERE id=?').get(note.id)!.created_at);
+ assert.equal(ready.candidate.receivedAt,(await f.node.store.db.get('SELECT created_at FROM items WHERE id=$1', [note.id]))!.created_at.toISOString());
  assert.equal(Object.hasOwn(ready.candidate,'text'),false,'overview returns an identity, not original body');
  assert.equal((await f.node.app.inject({url:'/api/capture-browser/'+note.id,headers})).json().ocrText,note.text);
  await f.restart();assert.deepEqual((await f.state()).candidate,ready.candidate);
@@ -65,7 +65,7 @@ test('image availability does not read payloads; original opening verifies compl
  f.node.store.assets.bytes=function*(){throw Error('Overview must not read a whole physical part');};
  assert.equal((await f.state()).state,'ready');f.node.store.assets.read=read;f.node.store.assets.bytes=readBytes;
  const original=await f.node.app.inject({url:'/api/capture-browser/'+record.id+'/image',headers});assert.equal(original.statusCode,200,original.body);assert.deepEqual(original.rawPayload,bytes);
- const hash=f.node.store.imageReference(record.id)!.blobHash,path=join(f.node.store.assets.directory,hash,'0.plain');
+ const hash=(await f.node.store.imageReference(record.id))!.blobHash,path=join(f.node.store.assets.directory,hash,'0.plain');
  for(let n=0;n<6;n++)await sendMedia(f,collector,n);
  renameSync(path,path+'.fixture-missing');assert.equal((await f.state()).state,'received_unavailable');
  assert.notEqual((await f.node.app.inject({url:'/api/capture-browser/'+record.id+'/image',headers})).statusCode,200);
@@ -108,14 +108,14 @@ test('a staged file is not received; committed file and its original bytes share
  const commit=await f.node.app.inject({method:'POST',url:'/api/file-sync/v1/uploads/'+begin.json().uploadId+'/commit',headers:collector});assert.equal(commit.statusCode,200,commit.body);
  const id=commit.json().id;assert.equal(commit.json().receipt.state,'received');assert.equal((await f.state()).candidate.id,id);
  const original=await f.node.app.inject({url:'/api/files/'+id+'/content',headers});assert.equal(original.statusCode,200,original.body);assert.deepEqual(original.rawPayload,bytes);
- const version=f.node.files.version(id),stored=JSON.parse(version.manifest);
- f.node.store.db.prepare("UPDATE file_control_state SET metadata_json=json_set(metadata_json,'$.manifest',json(?)) WHERE id=? AND kind='file_version'").run(JSON.stringify({...stored,sizeBytes:bytes.length+1}),fileVersionId(id));
+ const version=await f.node.files.version(id),stored=JSON.parse(version.manifest);
+ await f.node.store.db.run("UPDATE file_control_state SET metadata_json=jsonb_set(metadata_json,'{manifest}',$1::jsonb) WHERE id=$2 AND kind='file_version'", [JSON.stringify({...stored,sizeBytes:bytes.length+1}),fileVersionId(id)]);
  assert.equal((await f.state()).state,'received_unavailable','manifest and authoritative original size must agree');
- f.node.store.db.prepare("UPDATE file_control_state SET metadata_json=json_set(metadata_json,'$.manifest',json(?)) WHERE id=? AND kind='file_version'").run(version.manifest,fileVersionId(id));
+ await f.node.store.db.run("UPDATE file_control_state SET metadata_json=jsonb_set(metadata_json,'{manifest}',$1::jsonb) WHERE id=$2 AND kind='file_version'", [version.manifest,fileVersionId(id)]);
  assert.equal((await f.state()).state,'ready');
  const reference={...manifest,item:{...manifest.item,externalId:'reference.txt',revision:'1',layer:'reference'},relativePath:'reference.txt'};delete (reference as Partial<typeof manifest>).sha256;
  const ref=await f.node.app.inject({method:'PUT',url:'/api/file-sync/v1/revisions',headers:collector,payload:reference});assert.equal(ref.statusCode,200,ref.body);
- assert.equal(f.node.files.detail(ref.json().id).hasOriginal,false,'onboarding does not change source retention');
+ assert.equal((await f.node.files.detail(ref.json().id)).hasOriginal,false,'onboarding does not change source retention');
 });
 
 test('checks at most four eligible records without claiming the whole archive is empty',async t=>{
@@ -129,9 +129,9 @@ test('checks at most four eligible records without claiming the whole archive is
   const image={id:randomUUID(),deviceId:note.deviceId,deviceName:note.deviceName,platform:'android',source:'screen',capturedAt,durationMs:0,ocrText:'',ocr:{status:'disabled'},imageMime:'image/png',imageBase64:bytes.toString('base64')};
   const response=await f.node.app.inject({method:'POST',url:'/api/captures',headers:collector,payload:image});assert.equal(response.statusCode,201,response.body);imageId=image.id;
  }
- const hash=f.node.store.imageReference(imageId)!.blobHash,path=join(f.node.store.assets.directory,hash,'0.plain');renameSync(path,path+'.fixture-missing');
+ const hash=(await f.node.store.imageReference(imageId))!.blobHash,path=join(f.node.store.assets.directory,hash,'0.plain');renameSync(path,path+'.fixture-missing');
  const result=await f.state();assert.equal(result.state,'received_unavailable');assert.equal(result.windowLimited,true);assert.equal(result.checkedRecords,4);assert.ok(result.candidate);
  assert.equal((await f.node.app.inject({url:'/api/capture-browser/'+note.id,headers})).statusCode,200,'the older record remains reachable through Library');
- for(let n=0;n<12;n++)f.node.store.heartbeat({deviceId:'generated-'+n,deviceName:'Generated bounded device',platform:'android',status:'paused',queueDepth:0});
+ for(let n=0;n<12;n++)await f.node.store.heartbeat({deviceId:'generated-'+n,deviceName:'Generated bounded device',platform:'android',status:'paused',queueDepth:0});
  const bounded=await f.state();assert.equal(bounded.checkedDevices,8);assert.ok(bounded.checkedRecords<=32);assert.equal(bounded.windowLimited,true);
 });
