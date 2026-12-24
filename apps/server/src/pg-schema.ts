@@ -407,6 +407,13 @@ const execution = `
   CREATE INDEX IF NOT EXISTS jobs_subject ON jobs (subject_item_id) WHERE subject_item_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS jobs_kind_state ON jobs (kind, state, updated_at DESC);
   CREATE INDEX IF NOT EXISTS jobs_ancestors ON jobs USING gin (ancestors_json jsonb_path_ops);
+  CREATE TABLE IF NOT EXISTS operation_changes (
+    seq BIGINT PRIMARY KEY, operation_id TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS operation_parents (
+    child_id TEXT NOT NULL, parent_id TEXT NOT NULL, PRIMARY KEY(child_id,parent_id), CHECK(child_id<>parent_id)
+  );
+  CREATE INDEX IF NOT EXISTS operation_parents_parent ON operation_parents(parent_id,child_id);
   CREATE TABLE IF NOT EXISTS operation_projections (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL, revision BIGINT NOT NULL DEFAULT 0,
     total INTEGER NOT NULL DEFAULT 0, not_scheduled INTEGER NOT NULL DEFAULT 0, waiting INTEGER NOT NULL DEFAULT 0,

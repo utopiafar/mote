@@ -19,7 +19,6 @@ import { availableFileAttachmentSql, readableFileSql } from '../file-access.js';
 import { hydrateDerivedCaptureText, listAllShadowedIds } from '../ingest-adapters.js';
 import { ASSISTANT_REVISION, LIBRARY_REVISION, readProjectionRevision } from '../projection-revisions.js';
 import { readDailyEvidenceStats, type DailyEvidenceCountRow } from '../daily-evidence-stats.js';
-import { hasUnmaterializedMemoryRows } from '../memory-storage-schema.js';
 import { hiddenDependencies, readAssistantCards, touchesExcluded, type AssistantCardSummary } from './plugin-card-context.js';
 import { localDateKey, localDayUtcBounds } from './insight-dates.js';
 
@@ -467,11 +466,10 @@ export class MoteContextService extends Service implements MoteContextPort {
 
   private async readHistoricalMemories(args: Parameters<MoteContextPort['queryHistoricalMemories']>[0], limit: number): Promise<HistoricalMemorySummary[]> {
     if (!this.hasTable('memories')) return [];
-    const materialized = !hasUnmaterializedMemoryRows(this.db);
-    const statusExpr = materialized ? 'status' : "json_extract(json,'$.status')";
-    const supersededExpr = materialized ? 'superseded_by' : "json_extract(json,'$.supersededBy')";
-    const validUntilExpr = materialized ? 'valid_until' : "json_extract(json,'$.validUntil')";
-    const validFromExpr = materialized ? 'valid_from' : "json_extract(json,'$.validFrom')";
+    const statusExpr = 'status';
+    const supersededExpr = 'superseded_by';
+    const validUntilExpr = 'valid_until';
+    const validFromExpr = 'valid_from';
     const afterMs = Date.parse(args.after);
     const beforeMs = Date.parse(args.before);
     const excluded = this.readExcluded();
@@ -487,7 +485,7 @@ export class MoteContextService extends Service implements MoteContextPort {
       params.push(args.after, args.before, afterMs, beforeMs, args.after, args.before, args.after, args.before);
     }
     if (args.consolidations) {
-      const tier = materialized ? 'tier' : "json_extract(json, '$.tier')";
+      const tier = 'tier';
       windows.push(`(created_at >= ? AND created_at < ? AND ${tier} = 'consolidated')`);
       params.push(args.after, args.before);
     }

@@ -13,7 +13,7 @@ import {withExecutionCancellation} from './execution-cancellation.js';
 import {failureContext,retainFailureContext,safeFailureContext,type FailureContext} from './execution-failures.js';
 import {EXECUTION_POLICIES,type ExecutionPolicy} from './execution-policy.js';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
-import {linkOperation,operationProjectionSchemaInstallation,publishOperationChangeDb,publishStepOperationChanges,syncActionJobForStep,updateStepMembershipOptional,type OperationMembership} from './operation-projection.js';
+import {linkOperation,publishOperationChangeDb,publishStepOperationChanges,syncActionJobForStep,updateStepMembershipOptional,type OperationMembership} from './operation-projection.js';
 
 export type ExecutionState='waiting'|'running'|'blocked'|'succeeded'|'failed'|'cancelled'|'superseded';
 export type ExecutionLane='background'|'interactive';
@@ -104,7 +104,7 @@ export const executionSchemaInstallation={
  },
 } as const satisfies SchemaInstallation;
 
-export const executionSchemaInstallations=[executionSchemaInstallation,operationProjectionSchemaInstallation] as const;
+export const executionSchemaInstallations=[executionSchemaInstallation] as const;
 export function installExecutionSchema(db:DatabaseSync){installSchemaPlan(db,executionSchemaInstallations);}
 
 const view=(row:Row):ExecutionStep=>({id:row.id,operationId:row.operation_id,kind:row.kind,pool:row.pool,input:JSON.parse(row.input),state:row.state,attempts:row.attempts,availableAt:row.available_at,...(row.subject_item_id?{subjectItemId:row.subject_item_id}:{}),...(row.error?{error:row.error}:{})});

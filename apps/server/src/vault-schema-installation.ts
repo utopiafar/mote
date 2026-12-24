@@ -3,7 +3,6 @@ import {installSchemaPlan,type SchemaInstallation} from './schema-installation.j
 import {vaultSchemaInstallation} from './vault-schema.js';
 import {unifiedStorageSchemaInstallation} from './unified-storage.js';
 import {perceptionSchemaInstallation} from './perception-schema.js';
-import {memoryStorageSchemaInstallation} from './memory-storage-schema.js';
 import {conversationSchemaInstallation} from './conversation-schema.js';
 import {insightSchemaInstallation} from './insight-schema.js';
 import {todoSchemaInstallation} from './todo-schema.js';
@@ -19,7 +18,6 @@ export const vaultSchemaInstallations:readonly SchemaInstallation[]=[
  vaultSchemaInstallation,
  unifiedStorageSchemaInstallation,
  perceptionSchemaInstallation,
- memoryStorageSchemaInstallation,
  conversationSchemaInstallation,
  insightSchemaInstallation,
  todoSchemaInstallation,

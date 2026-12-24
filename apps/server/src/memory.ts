@@ -14,9 +14,8 @@ import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {isQueryOnly,installSchemaPlan} from './schema-installation.js';
 import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.js';
 import type {FileStore} from './files.js';
-import {memoryStorageSchema,insertMemoryRow,updateMemoryRowJson,hasUnmaterializedMemoryRows} from './memory-storage-schema.js';
+import {insertMemoryRow,updateMemoryRowJson} from './memory-storage-schema.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,insertEvidenceLink} from './evidence-links.js';
-import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
 import {onMemoriesUpdated} from './retirement-hooks.js';
 import {memorySearchSchemaInstallation} from './memory-search-schema.js';
 import {CODING_MEMORY_CONTRACT,codingMemorySchema,memorySchema,memoryAdmissionSchema,memoryRelationSchema,memoryReviewReceiptSchema,type Memory,type MemoryEvidence,type EvidenceRange,type MemoryReviewReceipt} from './memory-schema.js';
@@ -225,8 +224,7 @@ export class MemoryStore {
     return order==='created'?Buffer.from(JSON.stringify({at:row.created_at,id:row.id})).toString('base64url'):encodeMemoryCursor(row);
   }
   private buildPageQuery(args:MemoryPageOptions){
-    const materialized=!hasUnmaterializedMemoryRows(this.store.db);
-    const column=(name:string,path:string)=>materialized?`memories.${name}`:`json_extract(memories.json,'$.${path}')`;
+    const column=(name:string,_path:string)=>`memories.${name}`;
     const conditions:string[]=[],values:(string|number)[]=[];
     if(!args.includeStale)conditions.push(`${column('status','status')}!='stale'`);
     if(args.excludeWithdrawn){
@@ -345,9 +343,8 @@ export class MemoryStore {
   }
   /** Earliest future validity/supersession timestamp after nowIso, or Infinity when none exists. */
   nextTimedVisibilityBoundary(nowIso:string):number{
-    const materialized=!hasUnmaterializedMemoryRows(this.store.db);
-    const validFrom=materialized?'valid_from':"json_extract(json,'$.validFrom')",validUntil=materialized?'valid_until':"json_extract(json,'$.validUntil')";
-    const supersededBy=materialized?'superseded_by':"json_extract(json,'$.supersededBy')",supersededAt=materialized?'superseded_at':"json_extract(json,'$.supersededAt')";
+    const validFrom='valid_from',validUntil='valid_until';
+    const supersededBy='superseded_by',supersededAt='superseded_at';
     const row=this.store.db.prepare(`SELECT MIN(ts) AS next_at FROM (
       SELECT ${validFrom} AS ts FROM memories WHERE ${validFrom} IS NOT NULL AND julianday(${validFrom})>julianday(?)
       UNION ALL SELECT ${validUntil} AS ts FROM memories WHERE ${validUntil} IS NOT NULL AND julianday(${validUntil})>julianday(?)
@@ -587,7 +584,6 @@ export class MemoryStore {
         if(duplicate){const existing=JSON.parse(duplicate.json) as Memory;if(existing.status==='proposed'&&publish){existing.reviewReceipt=receipt;existing.reviewRunId=receipt!.reviewRunId;const upd=updateMemoryRowJson(this.store.db,existing.id,existing,existing.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id:existing.id,tier:upd.tier}]);items.push(this.publish(existing.id,existing.version,now));}else items.push(existing);continue;}
         const value:Memory={...m,integration:options.integration,strategy:options.strategy,version:1,id:randomUUID(),tier:options.tier??'episode',kind:m.kind??'episodic',relatedMemoryIds:m.relatedMemoryIds,reviewRunId:options.reviewRunId,reviewReceipt:options.reviewReceipt,createdAt:now,status:'proposed',model:options.reviewReceipt?.model??result.usage?.model??model,runId:result.runId,skillVersion:options.skillVersion??MEMORY_SKILL_VERSION,fingerprint};
         insertMemoryRow(this.store.db,value.id,now,value);
-        recordMemoryLifecycleEvent(this.store.db,value.id,value.tier,now);
         bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
         addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memory,value.id,EVIDENCE_LINK_TARGET.item,[...new Set(value.evidenceIds.flatMap(id=>this.dependencyIds(id)))],EVIDENCE_LINK_ROLE.evidence,{ignore:true,createdAt:now});
         items.push(publish?this.publish(value.id,value.version,now):value);
@@ -625,7 +621,6 @@ export class MemoryStore {
       current.supersededBy=memoryId;current.supersededAt=saved.validFrom;current.version=current.version+1;current.updatedAt=now;
       if(persist){
         insertMemoryRow(this.store.db,memoryId,now,saved);
-        recordMemoryLifecycleEvent(this.store.db,memoryId,saved.tier,now);
         insertEvidenceLink(this.store.db,EVIDENCE_LINK_OWNER.memory,memoryId,EVIDENCE_LINK_TARGET.item,noteId,EVIDENCE_LINK_ROLE.evidence,'{}',now,{ignore:true});
         const upd=updateMemoryRowJson(this.store.db,id,current,current.createdAt);
         if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id,tier:upd.tier}]);
@@ -656,7 +651,6 @@ export class MemoryStore {
 
 export function openMemoryRecords(store:Store,readEvidence?:ConstructorParameters<typeof MemoryStore>[1],
  currentEvidence?:ConstructorParameters<typeof MemoryStore>[2],currentEvidenceBatch?:ConstructorParameters<typeof MemoryStore>[3]){
-  if(!isQueryOnly(store.db))memoryStorageSchema(store.db);
   return new MemoryStore(store,readEvidence,currentEvidence,currentEvidenceBatch);
 }
 
