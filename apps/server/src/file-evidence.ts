@@ -47,7 +47,15 @@ const rangeSchema=z.object({offset:z.number().int().min(0).max(10000000),length:
 /** Read authorized ranges from text interpreted and retained by Central. */
 export class FileEvidence {
  constructor(private sources:SourceStore){}
- private async current(captureId:string){const capture=(await this.sources.store.evidence([captureId]))[0];const p=capture?.provenance;
+ private async current(captureId:string){
+  const capture=(await this.sources.store.evidence([captureId]))[0];
+  if(!capture){
+   // A retained version can lose its grant while work is queued. Check
+   // only its identity and never return the retained text on this path.
+   const prior=(await this.sources.store.ownerArchiveEvidence([captureId],true))[0];
+   if(prior?.provenance?.document?.fileIndex)throw new StoreError('File version or permission changed',409);
+  }
+  const p=capture?.provenance;
   if(!p||p.deleted||!p.document?.fileIndex)throw new StoreError('File index not found',404);
   const source=await this.sources.getSource(p.sourceId),head=await this.sources.getItem(p.sourceId,p.externalId);
   const retained=await this.sources.store.db.get("SELECT 1 FROM file_control_state h JOIN connector_sync_state s ON s.kind='source_head' AND s.item_id=h.revision AND s.revision=h.content_text JOIN file_control_state missing ON missing.id='fv:'||s.content_text AND missing.kind='file_version' AND missing.metadata_json->>'source_id'=h.revision AND missing.metadata_json->>'external_id'=h.content_text WHERE h.kind='file_head' AND h.item_id=$1 AND NOT h.current AND NOT s.current",[captureId]);
@@ -65,8 +73,11 @@ export class FileEvidence {
    await this.sources.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',$1,'item',$2,'file_evidence','{}',$3) ON CONFLICT DO NOTHING",[id,saved.id,new Date().toISOString()]);
   });
   // A queued source write may yield; revoke access to a late excerpt as well.
+  // Excerpts intentionally stay out of general search. The parent grant
+  // authorizes exactly the saved revision while this read is still current.
   const record=(await this.sources.store.evidence([saved.id]))[0];
   await this.current(id);
+  if(!record)throw new StoreError('File excerpt changed',409);
   return {status:'ready',record};
  }
 }

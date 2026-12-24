@@ -47,7 +47,7 @@ export function historicalCaptureSql(db:PgDatabase,ownerArchive=false){
 }
 
 /** Shared by capture, context, daily counts and chunk ranking. Apply before LIMIT. */
-export function visibleCaptureSql(db:PgDatabase,alias='i'){
+export function visibleCaptureSql(db:PgDatabase,alias='i',byId=false){
   const id=alias+'.id';
   return `(${authorizedSourceSql(alias)}
     AND (${sourceCaptureCurrentSql(id)} OR EXISTS(SELECT 1 FROM file_control_state h WHERE h.kind='file_head' AND h.item_id=${id}))
@@ -55,14 +55,17 @@ export function visibleCaptureSql(db:PgDatabase,alias='i'){
     AND ${availableFileAttachmentSql(db,id)}
     AND (EXISTS(SELECT 1 FROM file_control_state own WHERE own.id='fv:'||${id} AND own.kind='file_version')
       OR NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state parent ON parent.id='fv:'||l.owner_id
-        AND parent.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=${id} AND l.role='file_evidence')))`;
+        AND parent.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=${id} AND l.role='file_evidence'
+        ${byId?`AND NOT EXISTS(SELECT 1 FROM items original_parent WHERE original_parent.id=l.owner_id
+          AND original_parent.deleted_at IS NULL AND NOT original_parent.privacy_excluded AND original_parent.canonical_item_id IS NULL
+          AND ${readableFileSql('original_parent.id')} AND ${availableFileAttachmentSql(db,'original_parent.id')})`:''})))`;
 }
 
 /** Artifact alias a. Only the preferred current dialogue may contribute chunks. */
 export const activeChunks="a.current AND NOT EXISTS (SELECT 1 FROM item_outputs preferred WHERE preferred.item_id=a.item_id AND preferred.kind='file_artifact' AND preferred.current AND ((preferred.revision='corrected-dialogue' AND a.revision!='corrected-dialogue') OR (preferred.revision='refined-dialogue' AND a.revision NOT IN ('corrected-dialogue','refined-dialogue')) OR (preferred.revision='dialogue' AND a.revision IN ('transcript','text','image-text'))))";
 
-export function captureRangeSql(db:PgDatabase,range:Range,p:PgParams){
-    const clauses=['i.fingerprint IS NOT NULL','i.deleted_at IS NULL','NOT i.privacy_excluded','i.canonical_item_id IS NULL',visibleCaptureSql(db)];
+export function captureRangeSql(db:PgDatabase,range:Range,p:PgParams,byId=false){
+    const clauses=['i.fingerprint IS NOT NULL','i.deleted_at IS NULL','NOT i.privacy_excluded','i.canonical_item_id IS NULL',visibleCaptureSql(db,'i',byId)];
     const order=range.capturedOrder?'i.occurred_at':'i.context_at';
     if(range.after)clauses.push((range.capturedOrder?order:'i.context_end')+'>='+p.bind(range.after));
     if(range.before)clauses.push(order+'<'+p.bind(range.before));
