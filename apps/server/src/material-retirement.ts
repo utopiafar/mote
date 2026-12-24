@@ -1,0 +1,71 @@
+import {allocateSequence,type PgDatabase,type PgTransaction} from './pg-database.js';
+import {lockEvidence,removeArtifacts} from './pg-evidence.js';
+import {bumpProjectionRevision,IDEAS_BASE_REVISION,LIBRARY_REVISION} from './projection-revisions.js';
+
+async function withdrawArtifacts(tx:PgTransaction,id:string,exceptRevision?:string){
+  const linked=await tx.all<{owner_id:string}>(`SELECT owner_id FROM evidence_links WHERE owner_type='ctx_artifact'
+    AND target_type='material' AND target_id=$1 AND role LIKE 'material:%'
+    AND ($2::text IS NULL OR role<>'material:'||$2)`,[id,exceptRevision??null]);
+  if(linked.length)await removeArtifacts(tx,linked.map(row=>row.owner_id));
+}
+
+async function withdrawWork(tx:PgTransaction,id:string,erase=false){
+  const removed=await tx.all<{item_id:string;revision:string}>(`DELETE FROM pipeline_work_queue
+    WHERE kind='assistant_change_work' AND metadata_json->>'material_id'=$1 RETURNING item_id,revision`,[id]);
+  const tasks=removed.map(r=>r.item_id);
+  if(erase){
+    const batches=removed.map(r=>r.revision).filter(Boolean);
+    const children=await tx.all<{id:string}>(`SELECT input->>'itemId' AS id FROM jobs
+      WHERE kind='batch.item' AND input->>'batchId'=ANY($1::text[])`,[batches]);
+    const selections=await tx.all<{id:string}>(`DELETE FROM assistant_control_state WHERE kind='assistant_onboarding_item'
+      AND content_text=$1 RETURNING metadata_json->>'selection_id' AS id`,[id]);
+    tasks.push(...batches,...children.map(r=>r.id),...selections.map(r=>r.id));
+  }
+  if(tasks.length)await tx.run(`UPDATE task_records SET state='stale',revision=revision+1,
+    input_json=NULL,result_json=NULL,updated_at=now() WHERE id=ANY($1::text[])`,[tasks]);
+}
+
+export async function onMaterialHeadUpdated(db:PgDatabase,id:string,sourceId:string,sequence:number,revision:string,retired:number,minVisibleSequence:number){
+  await db.transaction(async tx=>{
+    await withdrawArtifacts(tx,id,retired?undefined:revision);
+    if(sequence>0)await tx.run(`INSERT INTO assistant_change_log(seq,kind,identity,source_id,at)
+      VALUES($1,'material',$2,$3,clock_timestamp())`,[await allocateSequence(tx,'assistant_change_log'),id,sourceId]);
+    if(retired||minVisibleSequence>sequence)await withdrawWork(tx,id);
+    await bumpProjectionRevision(db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+  });
+}
+
+/** Called after authority withdrawal in the same transaction as the head deletion. */
+export async function forgetMaterialRows(tx:PgTransaction,id:string){
+  await withdrawArtifacts(tx,id);
+  await withdrawWork(tx,id,true);
+  await tx.run(`DELETE FROM owner_questions WHERE material_id=$1 OR id IN
+    (SELECT l.owner_id FROM evidence_links l JOIN material_state e ON e.content_text=l.target_id
+      WHERE l.owner_type='owner_question' AND e.kind='material_evidence' AND e.item_id=$1)`,[id]);
+  await tx.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text)
+      SELECT 'mat_mr:'||(metadata_json->>'job_id'),item_id,'material_mem_revocation',coalesce(metadata_json->>'revision',revision),metadata_json->>'job_id'
+      FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id=$1 AND metadata_json->>'job_id' IS NOT NULL
+      ON CONFLICT DO NOTHING`,[id]);
+  await tx.run(`DELETE FROM memory_input_authorizations a USING material_state h,pipeline_work_queue r
+    WHERE h.kind='material_head' AND h.item_id=$1 AND r.kind='material_memory_request' AND r.item_id=h.item_id
+    AND a.source_id=h.content_text AND a.input_key=r.content_text`,[id]);
+  await tx.run("DELETE FROM pipeline_work_queue WHERE item_id=$1 AND kind IN ('material_index_request','material_memory_request')",[id]);
+  await tx.run("DELETE FROM context_annotations WHERE target_type='item' AND target_id=$1",[id]);
+  await tx.run("DELETE FROM assistant_change_log WHERE kind='material' AND identity=$1",[id]);
+  await tx.run("DELETE FROM outbound_exports WHERE kind='outbound_export_item' AND item_id=$1",[id]);
+  await tx.run("DELETE FROM memory_input_plans WHERE material_id=$1",[id]);
+  await tx.run(`DELETE FROM evidence_links l USING material_state r WHERE r.item_id=$1 AND
+    ((l.owner_type='material_anchor' AND r.kind='material_evidence' AND l.owner_id=r.content_text)
+    OR (l.owner_type='material_rev' AND r.kind='material_revision' AND l.owner_id=r.item_id||'@'||r.revision))`,[id]);
+  await tx.run(`DELETE FROM material_state c USING material_state a WHERE a.kind='material_evidence' AND a.item_id=$1
+    AND c.kind='material_evidence_ctx' AND c.id='mat_ec:'||a.content_text`,[id]);
+  const rows=await tx.all<{kind:string;content_text:string}>(`DELETE FROM material_state
+    WHERE item_id=$1 AND kind<>'material_payload' RETURNING kind,content_text`,[id]);
+  const hashes=rows.filter(r=>['material_block','material_block_version'].includes(r.kind)).map(r=>r.content_text).filter(Boolean);
+  if(hashes.length){
+    await lockEvidence(tx,hashes.map(hash=>'material-payload:'+hash));
+    await tx.run(`DELETE FROM material_state p WHERE p.kind='material_payload' AND p.item_id=ANY($1::text[])
+      AND NOT EXISTS(SELECT FROM material_state b WHERE b.kind IN ('material_block','material_block_version') AND b.content_text=p.item_id)`,[hashes]);
+  }
+  return rows.some(r=>r.kind==='material_head');
+}

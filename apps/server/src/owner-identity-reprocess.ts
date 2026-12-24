@@ -205,14 +205,14 @@ export async function scanIdentityReprocessCandidates(
     WHERE h.id='mh:'||$1 AND h.kind='material_head'`,[id]);
   const materialCaptures=async (id:string,revision:string)=>await db.all(`SELECT target_id AS ref FROM evidence_links
     WHERE owner_type='material_rev' AND owner_id=$1||'@'||$2 AND target_type='capture' AND target_id LIKE 'capture:%'`,[id,revision]);
-  const materialText=async (id:string,revision:string)=>await db.all(`SELECT substr(COALESCE(sc.text,p.content_text,''),1,16000) AS text FROM material_state b
+  const materialText=async (id:string,revision:string)=>await db.all(`SELECT substr(COALESCE(sc.content_text,p.content_text,''),1,16000) AS text FROM material_state b
         LEFT JOIN item_chunks sc ON sc.id=b.metadata_json->>'source_chunk_id'
         LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload'
         WHERE b.kind='material_block' AND b.item_id=$1 AND b.revision=$2 LIMIT 20`,[id,revision]);
   const capture=async (id:string)=>await db.get(`SELECT id,payload_json->>'windowTitle' AS title,payload_json->>'ocrText' AS text,
     source_id,payload_json->>'appName' AS app_name FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded`,[id]);
-  const chunkText=async (id:string)=>await db.get('SELECT item_id AS capture_id,text FROM item_chunks WHERE id=$1',[id]);
-  const captureChunks=async (id:string)=>await db.all('SELECT text FROM item_chunks WHERE item_id=$1 LIMIT 20',[id]);
+  const chunkText=async (id:string)=>await db.get('SELECT item_id AS capture_id,content_text AS text FROM item_chunks WHERE id=$1',[id]);
+  const captureChunks=async (id:string)=>await db.all('SELECT content_text AS text FROM item_chunks WHERE item_id=$1 LIMIT 20',[id]);
 
   const groups=new Map<string,{
     key:string;

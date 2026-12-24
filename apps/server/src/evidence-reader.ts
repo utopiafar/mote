@@ -193,7 +193,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   /** The production Evidence owner binds this once, alongside its real ports. */
   bindDerivedMaterials(){this.releaseDerivedRead??=this.materials?.bindDerivedReadPolicy(async material=>await this.derivedMaterialAllowed(material,defaultEvidenceExposurePolicy));}
   private async derivedMaterialAllowed(material:MaterialRecord,policy:EvidenceExposurePolicy):Promise<boolean> {
-    const derivation=this.materials?.derivation(material.ref);if(!derivation)return true;
+    const derivation=await this.materials?.derivation(material.ref);if(!derivation)return true;
     const path=this.derivedChecks.getStore()??new Set<string>();
     if(path.has(material.ref))return false;
     return await this.derivedChecks.run(new Set([...path,material.ref]),async()=>{
@@ -223,7 +223,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   authorityEpoch():string {
     return `${this.sources.authorityEpoch()}:${this.sourcePipelines?.authorityEpoch()??''}`;
   }
-  hasCodingOriginals(ids:string[]){return this.materials?.hasCodingOriginals(ids)??false;}
+  async hasCodingOriginals(ids:string[]){return await this.materials?.hasCodingOriginals(ids)??false;}
   private static isEmptyRange(scope:Range):boolean {
     return scope.deviceId===undefined&&scope.source===undefined&&scope.sourceId===undefined&&scope.sourceIds===undefined&&
       scope.projectKey===undefined&&scope.repositoryKey===undefined&&scope.provider===undefined&&scope.sessionId===undefined&&
@@ -236,11 +236,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const metadataOnly=mode!=='full';
     const fastOwnerMembership=mode==='membership'&&includeHistorical&&EvidenceReader.isEmptyRange(scope);
     const parts=metadataOnly?batchViews?.parts:undefined,selectedIds=parts&&new Set(ids);
-    const rawMaterialRecords=parts?parts.materials.filter(record=>selectedIds!.has(record.id)):this.materials?.evidence(ids,false,metadataOnly)??[];
-    const currentMaterialIds=batchViews?.currentMaterials??(rawMaterialRecords.length?this.materials?.currentEvidenceIds(rawMaterialRecords.map(record=>record.id)):undefined);
+    const rawMaterialRecords=parts?parts.materials.filter(record=>selectedIds!.has(record.id)):await this.materials?.evidence(ids,false,metadataOnly)??[];
+    const currentMaterialIds=batchViews?.currentMaterials??(rawMaterialRecords.length?await this.materials?.currentEvidenceIds(rawMaterialRecords.map(record=>record.id)):undefined);
     const materialRecords=await asyncFlatMap(rawMaterialRecords,async record=>{
       const ref=record.provenance?.uri?.split('#')[0];if(!ref)return [];
-      const prior=this.materials?.get(ref),current=prior&&this.materials?.get(prior.id);
+      const prior=await this.materials?.get(ref),current=prior&&await this.materials?.get(prior.id);
       const active=current&&(fastOwnerMembership&&prior?.ref===current.ref?(currentMaterialIds?.has(record.id)?record:undefined):await this.currentMaterialAnchor(record,current,metadataOnly,currentMaterialIds));
       const material=active?current:includeHistorical?prior:undefined;
       if(!material)return [];
@@ -259,7 +259,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const chunks=parts?parts.files.filter(record=>selectedIds!.has(record.id)):await this.files?.evidence(ids,metadataOnly)??[];
     const records=[...captureRecords,...materialRecords,...chunks];
     if(fastOwnerMembership)return records;
-    const contexts=metadataOnly?undefined:this.materials?.contextsForEvidence(records);
+    const contexts=metadataOnly?undefined:await this.materials?.contextsForEvidence(records);
     const visible=await asyncFilter(records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})})),async record=>{
       if(!withinEvidenceScope(record,scope))return false;if(includeHistorical)return true;
       const file=!batchViews?.nonFiles?.has(record.id)&&await this.files?.fileForRead(record.id);if(file)return Boolean(await this.files!.readableFile(record.id));
@@ -273,7 +273,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   /** An unchanged block can reuse an anchor created by an earlier revision. Bind
    * it to the active block in the current head before exposing it to a model. */
   private async currentMaterialAnchor(record:CaptureRecord,current:MaterialRecord,metadataOnly=false,currentMaterialIds?:ReadonlySet<string>):Promise<CaptureRecord|undefined> {
-    const isCurrent=currentMaterialIds?currentMaterialIds.has(record.id):Boolean(this.materials?.isCurrentEvidence(record.id));
+    const isCurrent=currentMaterialIds?currentMaterialIds.has(record.id):Boolean(await this.materials?.isCurrentEvidence(record.id));
     if(!isCurrent||!record.provenance?.uri)return;
     const oldRef=record.provenance.uri.split('#')[0];
     const active=await this.store.db.get(metadataOnly
@@ -387,7 +387,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const batchViews:EvidenceBatchViews={
       parts:proofs.parts,captures,scoped:new Map(),heads:new Map(),sourceKinds:new Map(),membersAllowed:new Map(),
       nonFiles:await this.files?.nonFileEvidenceIds([...ids]),
-      currentMaterials:this.materials?.currentEvidenceIds(proofs.parts.materials.map(m=>m.id)),
+      currentMaterials:await this.materials?.currentEvidenceIds(proofs.parts.materials.map(m=>m.id)),
     };
     // Keep scopeRecord's precedence over Material and file representations.
     // The archive still counts *all* representations to reject ambiguity.
@@ -407,12 +407,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   async materialAllowedForMemory(ref:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,required?:readonly string[],selectionReady?:boolean){
     return await this.materials?.withReadMetadata(async ()=>{
-      const material=this.materials!.get(ref);
-      return Boolean(material&&this.materials!.get(material.id)?.ref===material.ref&&await this.materialExposure(material,'memory',policy,required,false,selectionReady));
+      const material=await this.materials!.get(ref);
+      return Boolean(material&&(await this.materials!.get(material.id))?.ref===material.ref&&await this.materialExposure(material,'memory',policy,required,false,selectionReady));
     })??false;
   }
   async materialPlanAllowed(id:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy){
-    const material=this.materials?.get(id);
+    const material=await this.materials?.get(id);
     return Boolean(material&&await this.materialExposure(material,'memory',policy,undefined,true));
   }
   async materialSourceCurrent(pin:MaterialSourcePin,id:string){
@@ -427,7 +427,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!evidenceIds&&!await admission.material(scoped.members))return;
       const sourcePin=await materialSourcePin(this.store,this.materials!,material,this.sourcePipelines);
       for(const strategy of bindings){
-        const required=[...(strategy.requires??(allowList?this.materials!.requirementsForEvidence(material.ref,allowList):this.sourcePipelines?.memoryWork.sourceRequirements(material.ref))??['material'])];
+        const required=[...(strategy.requires??(allowList?await this.materials!.requirementsForEvidence(material.ref,allowList):this.sourcePipelines?.memoryWork.sourceRequirements(material.ref))??['material'])];
         manualPlans.push({materialId:material.id,selectedRef:material.ref,sourcePin,strategy,required,...(allowList?{evidenceAllowList:allowList}:{})});
       }
       const original=await this.authoredMaterialOriginal(material);
@@ -440,7 +440,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const record=(await this.memories.readEvidence([id]))[0];
         if(!record||!withinEvidenceScope(record,scope)||!await this.memories.isCurrentEvidence(id))throw new StoreError('Selected evidence is missing or outside the selected range',409);
         const anchor=this.materials&&await this.store.db.get("SELECT item_id AS material_id FROM material_state WHERE id=$1 AND kind='material_evidence'",[`me:${id}`]);
-        const material=anchor?this.materials!.get(String(anchor.material_id)):undefined;
+        const material=anchor?await this.materials!.get(String(anchor.material_id)):undefined;
         if(material){const entry=selected.get(material.id)??{material,ids:[]};entry.ids.push(id);selected.set(material.id,entry);}
         else raw.add(id);
       }
@@ -472,7 +472,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     let cursor:string|undefined;
     do{const page=await this.materialCatalog({...scope,cursor,limit:100});
       for(const material of page.items){
-        const selections=requirements.map(required=>({required,input:required?this.materials!.input(material.ref,required):undefined}));
+        const selections=await asyncMap(requirements,async required=>({required,input:required?await this.materials!.input(material.ref,required):undefined}));
         if(await asyncSome(selections,async ({required})=>!await this.materialAllowedForMemory(material.ref,policy,required))){
           const pending=selections.some(({required,input})=>required?input?.dependencies.some(d=>d.state==='pending'):material.coverage.state!=='complete');
           (pending?waiting:unavailable).push(material.ref);continue;
@@ -481,7 +481,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         if(!scoped||!await admission.material(scoped.members))continue;
         const original=await this.authoredMaterialOriginal(material);
         if(original)materialOriginals.add(original.id);
-        const anchors=[...new Set(selections.flatMap(({input})=>input?.evidenceIds??this.materials!.evidenceIds(material.ref)))];
+        const anchors=[...new Set(await asyncFlatMap(selections,async ({input})=>input?.evidenceIds??await this.materials!.evidenceIds(material.ref)))];
         if(anchors.length){anchors.forEach(add);continue;}
         for(const member of scoped.members){const id=evidenceRefId(member.ref,'capture');if(id)await add(id);}
       }
@@ -604,7 +604,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const total=await this.ownerMemoryTotal(args,queryArgs,batchViews,originalsCache,category,members,declarationCache);
       return {items,nextCursor,total};
     };
-    return this.materials?this.materials.withReadMetadata(scan):await scan();
+    return this.materials?await this.materials.withReadMetadata(scan):await scan();
   }
   private async ownerMemoryTotal(
     args:MemoryPageArgs,
@@ -840,7 +840,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         if(!await this.memoryLineageVisible(await this.memories.get(card.id),await this.memoryLineage(card),{},false,{policy,operation:'memory'},true,batch))throw new StoreError('Integration Memory or its exact original proof is not readable',409);
       }
     };
-    if(this.materials)this.materials.withReadMetadata(check);
+    if(this.materials)await this.materials.withReadMetadata(check);
     else await check();
   }
   async currentMemoryLeadsAllowed(leads:NonNullable<QueryInput['openingMemories']>,asOf?:string,ownerChatScope?:Range){
@@ -880,17 +880,17 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   async context(records:CaptureRecord[]){
     const fileViews=new Map<string,Awaited<ReturnType<FileStore['fileView']>>>();
-    const contexts=this.materials?.contextsForEvidence(records);
+    const contexts=await this.materials?.contextsForEvidence(records);
     return await asyncMap(records,async (record,index)=>{
     const formal=this.materials&&await this.store.db.get("SELECT 1 FROM material_state WHERE id=$1 AND kind='material_evidence'",[`me:${record.id}`]);
     const nativeFile=this.files&&await this.store.db.get("SELECT item_id AS capture_id FROM file_control_state WHERE id=$1 AND kind='file_version' UNION SELECT item_id AS capture_id FROM item_chunks WHERE id=$2 LIMIT 1",[`fv:${record.id}`,record.id]);
     const chatOriginal=record.source==='message'&&record.provenance?.sourceId===moteConversationSourceId&&record.provenance.externalId===record.id;
-    const current=formal?this.materials!.isCurrentEvidence(record.id):nativeFile?await this.files!.isCurrentEvidence(record.id)||Boolean(await this.store.db.get("SELECT 1 FROM file_control_state WHERE item_id=$1 AND kind='file_head'",[record.id])):chatOriginal?await this.store.isCurrentEvidence(record.id):record.provenance?.externalId&&(await this.sources.getItem(record.provenance.sourceId,record.provenance.externalId))?.captureId===record.id;
+    const current=formal?await this.materials!.isCurrentEvidence(record.id):nativeFile?await this.files!.isCurrentEvidence(record.id)||Boolean(await this.store.db.get("SELECT 1 FROM file_control_state WHERE item_id=$1 AND kind='file_head'",[record.id])):chatOriginal?await this.store.isCurrentEvidence(record.id):record.provenance?.externalId&&(await this.sources.getItem(record.provenance.sourceId,record.provenance.externalId))?.captureId===record.id;
     // The built-in organizer declares these JSON wrappers. Neither raw capture
     // prose nor a custom organizer acquires a presentation type by looking like JSON.
     let evidencePresentation:ReturnType<typeof sourceTextFormat>;
     let evidencePresentationSpans:{start:number;end:number}[]|undefined;
-    const ref=formal&&record.provenance?.uri?.split('#')[0],material=ref?this.materials!.get(ref):undefined;
+    const ref=formal&&record.provenance?.uri?.split('#')[0],material=ref?await this.materials!.get(ref):undefined;
     if(material&&[1,2].includes(material.schemaVersion)&&sourceItemKinds.some(kind=>material.kind==='mote.'+kind)){
       const owners=await this.store.db.all("SELECT revision AS organizer_id,(metadata_json#>>'{version}') AS version FROM pipeline_work_queue WHERE kind='mo_group' AND item_id=$1 AND current",[material.id]);
       const version=owners.length===1&&owners[0].organizer_id==='mote.source-item'?Number(owners[0].version):NaN;
@@ -980,15 +980,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     for(const [ref,inputs] of materialRefs){
       if(!this.materials)return;
       let material:MaterialRecord|undefined;
-      try{material=this.materials.get(ref);}catch{return;}
-      if(!material||material.ref!==ref||this.materials.get(material.id)?.revision!==material.revision)return;
+      try{material=await this.materials.get(ref);}catch{return;}
+      if(!material||material.ref!==ref||(await this.materials.get(material.id))?.revision!==material.revision)return;
       const scoped=await this.scopedMaterial(ref,scope);if(!scoped)return;
       if(scoped.members[0]?.kind==='archive'){
         const add=(id:string)=>{members.add(id);archiveTimes.set(id,{firstAt:material.origin.firstAt,lastAt:material.origin.lastAt});};
         if(material.kind==='mote.coding-session'&&inputs.every(input=>Number.isSafeInteger(input.offset)&&Number.isSafeInteger(input.length))){
-          for(const input of inputs){let page;try{page=this.materials.read(ref,{offset:input.offset,length:input.length});}catch{return;}
+          for(const input of inputs){let page;try{page=await this.materials.read(ref,{offset:input.offset,length:input.length});}catch{return;}
             for(const span of page.spans){if(!span.evidenceId)return;add(span.evidenceId);}}
-        }else for(const id of this.materials.evidenceIds(ref))add(id);
+        }else for(const id of await this.materials.evidenceIds(ref))add(id);
         continue;
       }
       for(const member of scoped.members){
@@ -998,7 +998,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     let firstAt:string|undefined,lastAt:string|undefined;
     for(const member of members){
-      const record=await scopeRecord(this.store,member)??this.materials?.evidence([member])[0];if(!record||directMembers.has(member)&&!withinEvidenceScope(record,scope))return;
+      const record=await scopeRecord(this.store,member)??(await this.materials?.evidence([member]))?.[0];if(!record||directMembers.has(member)&&!withinEvidenceScope(record,scope))return;
       const time=archiveTimes.get(member),start=time?.firstAt??sourceContentTime(record),end=time?.lastAt??record.stateSeries?.samples.at(-1)?.at??start;
       if(scope.after&&Date.parse(start)<Date.parse(scope.after)||scope.before&&Date.parse(end)>=Date.parse(scope.before))return;
       if(!firstAt||Date.parse(start)<Date.parse(firstAt))firstAt=start;
@@ -1008,8 +1008,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   private async artifactAttribution(members:readonly string[]){
     return Object.fromEntries(await asyncFlatMap(members,async id=>{
-      const record=await scopeRecord(this.store,id)??this.materials?.evidence([id])[0];
-      return record&&this.materials?[[id,this.materials.contextForEvidence(record)]]:[];
+      const record=await scopeRecord(this.store,id)??(await this.materials?.evidence([id]))?.[0];
+      return record&&this.materials?[[id,await this.materials.contextForEvidence(record)]]:[];
     }));
   }
   /** Host-only full lineage for consumers which must authorize every original,
@@ -1052,18 +1052,18 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   async sourceHistory(args:Range&{id:string}){
     const id=evidenceRefId(args.id,'capture');if(!id)return [];const p=(await this.evidenceById([id],args))[0]?.provenance;if(!p)return [];
     const materialRef=p.uri?.startsWith('material:')?p.uri.split('#')[0]:undefined;
-    const material=materialRef?this.materials?.get(materialRef):undefined;
+    const material=materialRef?await this.materials?.get(materialRef):undefined;
     const sourceId=material?.origin.sourceId??p.sourceId,externalId=material?.origin.externalId??p.externalId;
     return await this.context(await this.evidenceById((await this.sources.history(sourceId,externalId)).map(i=>i.captureId),args));
   }
   /** A formal material is visible only when every original member remains in scope. */
   private async scopedMaterial(ref:string,scope:Range,captures?:ReadonlyMap<string,CaptureRecord>):Promise<{material:MaterialRecord;members:MaterialMember[]}|undefined> {
-    const material=this.materials?.get(ref);if(!material)return;
+    const material=await this.materials?.get(ref);if(!material)return;
     if(scope.sourceId&&material.origin.sourceId!==scope.sourceId)return;
     if(scope.sourceIds!==undefined&&!scope.sourceIds.includes(material.origin.sourceId))return;
     // Material source IDs are logical identities. Screen/state/authored records
     // need not carry the same ID in capture provenance.
-    const firstPage=this.materials!.members(material.ref,{limit:200});
+    const firstPage=await this.materials!.members(material.ref,{limit:200});
     const archiveMember=firstPage.items[0];
     if(material.memberCount===1&&archiveMember?.kind==='archive'){
       if(scope.deviceId&&scope.deviceId!==material.origin.deviceId||scope.after&&(!material.origin.firstAt||Date.parse(material.origin.firstAt)<Date.parse(scope.after))||scope.before&&(!material.origin.lastAt||Date.parse(material.origin.lastAt)>=Date.parse(scope.before))||scope.collection==='activity'||scope.appId&&scope.appId!=='mote.material'||scope.source&&scope.source!=='message'||scope.ocrStatus)return;
@@ -1073,7 +1073,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const memberScope={...scope,sourceId:undefined,sourceIds:undefined};
     const members:MaterialMember[]=[];
     for(let offset=0;offset<material.memberCount;offset+=200){
-      const page=offset?this.materials!.members(material.ref,{offset,limit:200}):firstPage;
+      const page=offset?await this.materials!.members(material.ref,{offset,limit:200}):firstPage;
       for(const member of page.items){
         if(member.kind!=='capture')return;
         const id=evidenceRefId(member.ref,'capture');if(!id)return;
@@ -1089,25 +1089,25 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   /** A selected locator is metadata only; actual pages retain normal read gates. */
   async queryMaterialReference(ref:string,scope:Range={},policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):Promise<boolean> {
     const scoped=await this.scopedMaterial(ref,scope);
-    return Boolean(scoped&&this.materials?.get(scoped.material.id)?.ref===ref&&
+    return Boolean(scoped&&(await this.materials?.get(scoped.material.id))?.ref===ref&&
       await this.materialExposure(scoped.material,'discover',policy)&&await this.materialExposure(scoped.material,'expand',policy));
   }
   async materialCatalog(args:Range&{sourceId?:string;kind?:string;query?:string}={}){
     if(!this.materials)return {items:[],nextCursor:null};
-    const page=this.materials.list({query:args.query,sourceIds:args.sourceIds,sourceId:args.sourceId,kind:args.kind,deviceId:args.deviceId,after:args.after,before:args.before,limit:args.limit,cursor:args.cursor});
+    const page=await this.materials.list({query:args.query,sourceIds:args.sourceIds,sourceId:args.sourceId,kind:args.kind,deviceId:args.deviceId,after:args.after,before:args.before,limit:args.limit,cursor:args.cursor});
     return {...page,items:await asyncFilter(page.items,async item=>Boolean(await this.scopedMaterial(item.ref,args)))};
   }
   /** Record all metadata/body contributors without loading their text or
    * expanding model read grants. Only genuinely missing lineage is incomplete. */
-  private materialDisclosureDependencies(refs:readonly string[]){
+  private async materialDisclosureDependencies(refs:readonly string[]){
     const ids=new Set<string>();let complete=true;
     for(const ref of refs){
-      const material=this.materials?.get(ref);if(!material){complete=false;continue;}
-      const anchors=this.materials!.evidenceIds(ref);
+      const material=await this.materials?.get(ref);if(!material){complete=false;continue;}
+      const anchors=await this.materials!.evidenceIds(ref);
       for(const id of anchors)ids.add(id);
       if(!material.memberCount)complete=false;
       for(let offset=0;offset<material.memberCount;offset+=200){
-        const page=this.materials!.members(ref,{offset,limit:200});
+        const page=await this.materials!.members(ref,{offset,limit:200});
         for(const member of page.items){
           if(member.kind==='archive'){if(!anchors.length)complete=false;continue;}
           const id=member.kind==='capture'?evidenceRefId(member.ref,'capture'):undefined;
@@ -1119,7 +1119,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   async materialRead(args:Range&{ref:string;offset?:number;length?:number}){
     const scoped=await this.scopedMaterial(args.ref,args);if(!scoped||!this.materials)throw new StoreError('Material not found in selected scope',404);
-    const page=this.materials.read(scoped.material.ref,{offset:args.offset,length:args.length});
+    const page=await this.materials.read(scoped.material.ref,{offset:args.offset,length:args.length});
     const relevant=new Set(page.spans.flatMap(span=>span.memberIds));
     if(scoped.members[0]?.kind==='archive'){
       const blocks=[...new Set(page.spans.map(span=>span.blockId))];
@@ -1179,7 +1179,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const p=record.provenance;
     if(await this.isSourceTombstoned(p?.sourceId,p?.externalId)&&!await this.files?.readableFile(id))return false;
     const anchor=this.materials&&await this.store.db.get("SELECT item_id AS material_id FROM material_state WHERE id=$1 AND kind='material_evidence'",[`me:${id}`]);
-    const material=anchor?this.materials?.get(String(anchor.material_id)):p?.sourceId&&p.externalId&&this.materials?this.materials.get(materialId(p.sourceId,p.externalId)):undefined;
+    const material=anchor?await this.materials?.get(String(anchor.material_id)):p?.sourceId&&p.externalId&&this.materials?await this.materials.get(materialId(p.sourceId,p.externalId)):undefined;
     if(material)return await this.materialExposure(material,'expand',policy)&&policy.allows({sourceKind:await this.materialKind(material),sourceId:material.origin.sourceId,representation:'material',operation:'expand',phase:material.coverage.state});
     return await this.captureExposure(record,'expand',policy,'capture');
   }
@@ -1221,7 +1221,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const derived=new Set((await db.all(`SELECT wanted.value id FROM jsonb_array_elements_text($1::jsonb) wanted WHERE
       EXISTS(SELECT 1 FROM memories m WHERE m.id=wanted.value) OR EXISTS(SELECT 1 FROM item_outputs a WHERE a.id=wanted.value AND a.kind IN ('ctx_artifact','file_artifact'))`,[encoded])).map(row=>String(row.id)));
     const metadata=new Map<string,MaterialRecord|undefined>(),materialAllowed=new Map<string,boolean>(),fileAllowed=new Map<string,boolean>(),attachmentAllowed=new Map<string,boolean>(),headDeleted=new Map<string,boolean>();
-    const material=(ref:string)=>{if(!metadata.has(ref))metadata.set(ref,this.materials?.authorizationMetadata(ref));return metadata.get(ref);};
+    const material=async (ref:string)=>{if(!metadata.has(ref))metadata.set(ref,await this.materials?.authorizationMetadata(ref));return metadata.get(ref);};
     const attachment=async (id:string)=>{
       if(!attachments)return await fileAttachmentAvailable(this.store,id,true);
       const capture=attachments.get(id);if(!capture)return true;
@@ -1240,7 +1240,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         if(!historical||!await this.fileHistoricalObservationAllowed(attachmentId,{kind:'all'},policy))return false;
       }
       const p=record.provenance;if(p?.sourceId&&p.externalId&&await tombstone(p.sourceId,p.externalId))return Boolean(await this.files?.readableFile(record.id)&&await this.captureExposure(record,'expand',policy,'capture',true));
-      const current=p?.sourceId&&p.externalId?material(materialId(p.sourceId,p.externalId)):undefined;
+      const current=p?.sourceId&&p.externalId?await material(materialId(p.sourceId,p.externalId)):undefined;
       return current?await allowMaterial(current):await this.captureExposure(record,'expand',policy,'capture',true);
     };
     const retainedClaims=new Set<string>();
@@ -1274,7 +1274,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       }
       const capture=captures.get(id);if(capture){if(!await allowRecord(capture))return false;continue;}
       const anchor=anchorMap.get(id);
-      if(anchor){const prior=material(historical?anchor.material_id:`material:${anchor.material_id}@${anchor.revision}`),current=prior&&material(prior.id);
+      if(anchor){const prior=await material(historical?anchor.material_id:`material:${anchor.material_id}@${anchor.revision}`),current=prior&&await material(prior.id);
         if(!prior||!current||!await attachment(id)||await tombstone(prior.origin.sourceId,prior.id)||!await allowMaterial(current))return false;continue;}
       const chunk=chunkMap.get(id);
       if(chunk){if(!fileAllowed.has(chunk.capture_id)){const parent=captures.get(chunk.capture_id);fileAllowed.set(chunk.capture_id,Boolean(parent&&await allowRecord({...parent,id,provenance:parent.provenance?{...parent.provenance,layer:'derived'}:undefined},chunk.capture_id)));}if(!fileAllowed.get(chunk.capture_id))return false;continue;}
@@ -1316,12 +1316,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(!fingerprints||selected.some(id=>!fingerprints[id]))return false;
     const records=new Map((await this.memories.readCurrentEvidence(selected)).map(record=>[record.id,record]));
     const materialPermissions=new Map<string,boolean>(),materials=new Map<string,MaterialRecord|undefined>(),granted=new Map<string,Set<string>>();
-    const material=(id:string)=>{if(!materials.has(id))materials.set(id,this.materials?.get(id));return materials.get(id);};
+    const material=async (id:string)=>{if(!materials.has(id))materials.set(id,await this.materials?.get(id));return materials.get(id);};
     for(const pin of inputs??[]){
       // A future context read grant is not an already-disclosed original.
       // Unused independent originals can change without retiring this seed.
       if(!pin.evidenceIds.some(id=>selectedIds.has(id)))continue;
-      const current=material(pin.materialId),selection=current&&this.materials?.input(current.ref,pin.required);
+      const current=await material(pin.materialId),selection=current&&await this.materials?.input(current.ref,pin.required);
       if(!current||!selection?.ready||selection.fingerprint!==pin.fingerprint||!await this.materialExposure(current,'memory',policy,pin.required,false,true))return false;
       const currentIds=new Set(selection.evidenceIds);if(pin.evidenceIds.some(id=>!currentIds.has(id)))return false;
       const permissions=granted.get(pin.materialId)??new Set<string>();for(const id of pin.evidenceIds)permissions.add(id);granted.set(pin.materialId,permissions);
@@ -1330,7 +1330,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const record=records.get(id);if(!record||memoryEvidenceFingerprint(record)!==fingerprints[id])return false;
       const ref=record.provenance?.uri?.startsWith('material:')?record.provenance.uri.split('#')[0]:undefined;
       if(ref){
-        const prior=material(ref),current=prior&&material(prior.id);if(!current)return false;
+        const prior=await material(ref),current=prior&&await material(prior.id);if(!current)return false;
         if(inputs?.length){if(!granted.get(current.id)?.has(id))return false;}
         else{if(!materialPermissions.has(current.ref))materialPermissions.set(current.ref,await this.materialExposure(current,'memory',policy));if(!materialPermissions.get(current.ref))return false;}
       }else if(!await this.captureExposure(record,'memory',policy,'capture'))return false;
@@ -1371,13 +1371,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const chunks=new Map(this.files?(await db.all('SELECT c.id,c.item_id AS capture_id FROM jsonb_array_elements_text($1::jsonb) wanted JOIN item_chunks c ON c.id=wanted.value',[encoded])).map(row=>[String(row.id),String(row.capture_id)]):[]);
     const captures=new Map((await this.store.evidenceMetadata([...ids,...chunks.values()])).map(record=>[record.id,record]));
     const currentMaterials=new Map<string,MaterialRecord|undefined>(),permissions=new Map<string,boolean>();
-    const material=(id:string)=>{if(!currentMaterials.has(id))currentMaterials.set(id,this.materials?.authorizationMetadata(id));return currentMaterials.get(id);};
+    const material=async (id:string)=>{if(!currentMaterials.has(id))currentMaterials.set(id,await this.materials?.authorizationMetadata(id));return currentMaterials.get(id);};
     const rawIds:string[]=[];
     for(const member of receipt.members){
       const materialId=anchors.get(member.id);
       if(member.materialId&&member.materialId!==materialId)return false;
       if(materialId){
-        const current=material(materialId);if(!current||member.sourceId&&member.sourceId!==current.origin.sourceId)return false;
+        const current=await material(materialId);if(!current||member.sourceId&&member.sourceId!==current.origin.sourceId)return false;
         if(!permissions.has(materialId))permissions.set(materialId,await this.materialExposure(current,'memory',policy,undefined,true,undefined,true));
         if(!permissions.get(materialId))return false;
       }else rawIds.push(member.id);
@@ -1385,7 +1385,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(!await this.contextDependenciesAllowed(rawIds,policy))return false;
     // The existing resolver joins only current manifests/declaration stores;
     // these placeholder records never load original or derived body payloads.
-    const records=ids.map(id=>({...captures.get(id)??captures.get(chunks.get(id)??''),id,ocrText:''}) as CaptureRecord),contexts=this.materials?.contextsForEvidence(records);
+    const records=ids.map(id=>({...captures.get(id)??captures.get(chunks.get(id)??''),id,ocrText:''}) as CaptureRecord),contexts=await this.materials?.contextsForEvidence(records);
     if(!contexts&&receipt.members.some(member=>member.attribution!==undefined))return false;
     const currentContexts=new Map(ids.map((id,index)=>[id,contexts?.[index]&&attributionMetadata(attributionContextSchema.parse(contexts[index]))]));
     return receipt.members.every(member=>member.attribution===undefined||member.attribution===currentContexts.get(member.id));
@@ -1393,7 +1393,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private async materialMembersAvailable(material:MaterialRecord,metadataOnly=false,allowPausedSource=false,members?:MaterialMember[]):Promise<boolean> {
     if(!this.materials)return false;
     for(let offset=0;offset<material.memberCount;offset+=200){
-      const items=members?.length===material.memberCount?members.slice(offset,offset+200):this.materials.members(material.ref,{offset,limit:200}).items;
+      const items=members?.length===material.memberCount?members.slice(offset,offset+200):(await this.materials.members(material.ref,{offset,limit:200})).items;
       if(!items.length)return false;
       for(const member of items){
         if(member.kind==='capture'){
@@ -1413,14 +1413,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     // latest version; the existing source/retention authority still decides.
     if(fileId&&!(allowPausedSource?await this.files!.retainedMemoryFile(record.id):await this.files!.readableFile(record.id))&&!(representation==='image'&&fileId===record.id&&await this.files!.readableHistoricalFile(fileId)))return false;
     const provenance=record.provenance,materialRef=provenance?.uri?.startsWith('material:')?provenance.uri.split('#')[0]:undefined;
-    const material=materialRef?this.materials?.get(materialRef):undefined;
+    const material=materialRef?await this.materials?.get(materialRef):undefined;
     if(materialRef){
       // A pinned old Material body remains in the owner archive, but a model
       // can read only anchors still active in the current formal revision.
       // Coding append keeps unchanged prefix anchors active across revisions.
       if(!material)return false;
-      const current=this.materials?.get(material.id);
-      if(!current||!batch?.currentMaterials?.has(record.id)&&!this.materials?.isCurrentEvidence(record.id))return false;
+      const current=await this.materials?.get(material.id);
+      if(!current||!batch?.currentMaterials?.has(record.id)&&!await this.materials?.isCurrentEvidence(record.id))return false;
       // A single synchronous evidence read can share the current Material's
       // policy result. Each anchor still proves its own currentness.
       const key=JSON.stringify([current.ref,operation,metadataOnly,allowPausedSource]);
@@ -1448,7 +1448,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const expectedSource='authored:'+createHash('sha256').update(JSON.stringify(group.deviceId)).digest('hex');
     if(material.origin.sourceId!==expectedSource||material.origin.externalId!==group.captureId||
       material.origin.deviceId!==group.deviceId||material.id!==materialId(expectedSource,group.captureId))return;
-    const members=this.materials.members(material.ref,{limit:2}).items;
+    const members=(await this.materials.members(material.ref,{limit:2})).items;
     if(members.length!==1||members[0].kind!=='capture'||evidenceRefId(members[0].ref,'capture')!==group.captureId)return;
     const original=(metadataOnly?await this.store.evidenceMetadata([group.captureId]):await this.store.evidence([group.captureId]))[0];
     if(!original||!await this.store.isCurrentEvidence(original.id)||original.deviceId!==group.deviceId||
@@ -1463,7 +1463,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const available=batch?.membersAllowed?.get(material.ref)??await this.materialMembersAvailable(material,metadataOnly,allowPausedSource,batch?.scoped.get(material.ref));
     batch?.membersAllowed?.set(material.ref,available);
     if(!available)return false;
-    if(!planning&&required&&!(selectionReady??this.materials?.input(material.ref,required)?.ready))return false;
+    if(!planning&&required&&!(selectionReady??(await this.materials?.input(material.ref,required))?.ready))return false;
     if(operation==='memory'&&this.sourceItemRecipes){
       const original=await this.authoredMaterialOriginal(material,metadataOnly);
       if(original){
@@ -1494,10 +1494,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const originals=await this.artifactMembers(item.id,item.revision,args);if(!originals)return false;
       const phase:EvidencePhase=item.metadata?.complete===true?'complete':'partial';
       return await asyncEvery(originals.members,async id=>{
-        const record=await scopeRecord(this.store,id)??this.materials?.evidence([id])[0];
+        const record=await scopeRecord(this.store,id)??(await this.materials?.evidence([id]))?.[0];
         if(!record)return false;
         const anchor=this.materials&&await this.store.db.get("SELECT item_id AS material_id FROM material_state WHERE id=$1 AND kind='material_evidence'",[`me:${id}`]);
-        const material=anchor&&this.materials?.get(String(anchor.material_id));
+        const material=anchor&&await this.materials?.get(String(anchor.material_id));
         if(material?.kind==='mote.coding-session'&&material.schemaVersion<CODING_DIALOGUE_SCHEMA_VERSION)return false;
         const sourceKind=record.source==='screen'||record.source==='ui_page'?'screen':record.provenance?.document?.coding?'coding-agent':await this.sourceKind(record.provenance?.sourceId,record.source);
         return await this.exposureAllows({sourceKind,sourceId:record.provenance?.sourceId,representation:'segment',operation,phase},policy);
@@ -1515,7 +1515,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const head=await this.sources.getItem(p.sourceId,p.externalId);
       const parent=linked?.record.id??original;
       if(!head||head.deleted||head.captureId!==parent)return;
-      const material=this.materials.get(materialId(p.sourceId,p.externalId));
+      const material=await this.materials.get(materialId(p.sourceId,p.externalId));
       if(!material||material.origin.sourceId!==p.sourceId||material.origin.externalId!==p.externalId)return;
       return (await this.materialHead(material,scope))?.id===head.captureId?material:undefined;
     }catch{return;}
@@ -1532,7 +1532,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
    * Neither an upstream URI nor captured prose can name another Material. */
   async currentMemoryMaterialRef(record:CaptureRecord):Promise<string|undefined> {
     const anchor=this.materials&&await this.store.db.get("SELECT item_id AS material_id FROM material_state WHERE id=$1 AND kind='material_evidence'",[`me:${record.id}`]);
-    if(anchor){const material=this.materials!.get(String(anchor.material_id));return material&&this.materials!.isCurrentEvidence(record.id)?material.ref:undefined;}
+    if(anchor){const material=await this.materials!.get(String(anchor.material_id));return material&&await this.materials!.isCurrentEvidence(record.id)?material.ref:undefined;}
     return (await this.sourceItemMaterial(record,{}))?.ref;
   }
   private async materialHead(material:MaterialRecord,scope:Range,scopedMembers?:MaterialMember[]):Promise<CaptureRecord|undefined> {
@@ -1553,7 +1553,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private async pickMaterialAnchor(material:MaterialRecord,query?:string,selected?:CaptureRecord):Promise<CaptureRecord|undefined> {
     if(!this.materials)return;
     if(selected)return selected;
-    const candidates=await asyncFlatMap(this.materials.evidence(this.materials.cardEvidenceIds(material.ref).filter(id=>this.materials!.isCurrentEvidence(id)).slice(0,query?64:1)),async record=>{const current=await this.currentMaterialAnchor(record,material);return current?[current]:[];});
+    const candidates=await asyncFlatMap(await this.materials.evidence((await asyncFilter((await this.materials.cardEvidenceIds(material.ref)),async id=>await this.materials!.isCurrentEvidence(id))).slice(0,query?64:1)),async record=>{const current=await this.currentMaterialAnchor(record,material);return current?[current]:[];});
     const needle=query?.trim().toLocaleLowerCase();
     return (needle?candidates.find(row=>row.ocrText.toLocaleLowerCase().includes(needle)):undefined)??candidates[0];
   }
@@ -1618,7 +1618,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const range={...args,query:query||undefined,cursor:undefined,limit:200,includeTotal:false};
     while(selected.length<limit&&!done){
       if(phase==='material'){
-        const page=this.materials!.list({query:query||undefined,sourceId:args.sourceId,deviceId:args.deviceId,
+        const page=await this.materials!.list({query:query||undefined,sourceId:args.sourceId,deviceId:args.deviceId,
           after:args.after,before:args.before,cursor:inner??undefined,limit:100});
         if(!page.items.length){phase='capture';inner=null;continue;}
         for(const material of page.items){
@@ -1858,7 +1858,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           if(!pin.evidenceIds.includes(record.id))return false;
           if(imageGrant&&(pin.materialId!==imageGrant.materialId||pin.fingerprint!==imageGrant.fingerprint||JSON.stringify(pin.required)!==JSON.stringify(imageGrant.required)))return false;
           if(batch?.selections.has(pin))return batch.selections.get(pin)!;
-          const material=this.materials?.get(pin.materialId),selection=material&&this.materials?.input(material.ref,pin.required);
+          const material=await this.materials?.get(pin.materialId),selection=material&&await this.materials?.input(material.ref,pin.required);
           const allowed=Boolean(selection?.ready&&selection.fingerprint===pin.fingerprint&&material&&await this.materialExposure(material,'memory',policy,pin.required));
           batch?.selections.set(pin,allowed);return allowed;
         });
@@ -1900,15 +1900,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           }else complete=false;
         }
         if(overviewMaterialRefs.length){
-          const matDeps=this.materialDisclosureDependencies(overviewMaterialRefs);
+          const matDeps=await this.materialDisclosureDependencies(overviewMaterialRefs);
           if(!matDeps.complete)complete=false;
           for(const id of matDeps.ids)ids.add(id);
         }
         return {...page,disclosureDependencies:{version:1 as const,complete,ids:[...ids]}};
       },
-      materialCatalog:async args=>{const page=await this.materialCatalog(args),items=await asyncFilter(page.items,async material=>await this.materialExposure(material,operation('discover'),policy));return {...page,items,disclosureDependencies:this.materialDisclosureDependencies(items.map(item=>item.ref))};},
+      materialCatalog:async args=>{const page=await this.materialCatalog(args),items=await asyncFilter(page.items,async material=>await this.materialExposure(material,operation('discover'),policy));return {...page,items,disclosureDependencies:await this.materialDisclosureDependencies(items.map(item=>item.ref))};},
       materialRead:async args=>{
-        const material=this.materials?.get(args.ref);if(!material||this.materials?.get(material.id)?.ref!==material.ref||!await this.materialExposure(material,operation('expand'),policy))throw new StoreError('Material not found in selected scope',404);
+        const material=await this.materials?.get(args.ref);if(!material||(await this.materials?.get(material.id))?.ref!==material.ref||!await this.materialExposure(material,operation('expand'),policy))throw new StoreError('Material not found in selected scope',404);
         const page=await this.materialRead(args);
         // Compressed screen blocks do not declare a capture OCR offset map.
         const mappedRefs=material.kind==='mote.screen-segment'?[]:page.spans.flatMap(span=>span.evidenceId?[formatEvidenceRef('capture',span.evidenceId)]:[]);
@@ -1925,7 +1925,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           return [{record,offset:offset!,length}];
         });
         const originalRefsTotal=Math.max(page.originalRefsTotal,new Set([...mappedRefs,...page.originalRefs]).size);
-        const originalDependencies=this.materialDisclosureDependencies([material.ref]);
+        const originalDependencies=await this.materialDisclosureDependencies([material.ref]);
         const {after,before,deviceId,sourceIds}=args as typeof args&Range;
         const scope:QueryScope={...(sourceIds===undefined?{kind:'all'}:{kind:'selection',sourceIds:[...sourceIds]}),after,before,deviceId};
         const work=args.includeWorkRecords&&sourceSpans.length?options.materialWorkPage?.(material,scope,sourceSpans.map(({record,offset,length})=>({id:record.id,offset,length}))):undefined;
@@ -1944,7 +1944,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           const grant=context?.processingImages?.find(grant=>grant.id===id);
           const authorized=async ()=>{
             if(!grant||attachmentId!==undefined||!this.materials||!options.allowQueryImages?.())return;
-            const material=this.materials.get(grant.materialId),selection=material&&this.materials.input(material.ref,grant.required);
+            const material=await this.materials.get(grant.materialId),selection=material&&await this.materials.input(material.ref,grant.required);
             if(!selection?.ready||selection.fingerprint!==grant.fingerprint||!selection.evidenceIds.includes(id)||
               !await this.materialExposure(material!,'memory',policy,grant.required))return;
             return await memoryImageOriginal(store,grant);
@@ -1957,8 +1957,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           const original=await scopeRecord(store,captureId.data);if(original)return original;
           // A source-item Material anchor carries the same attachment metadata.
           // Resolve a current root plus only its host-verified attachment members.
-          const anchor=(await this.evidenceById([captureId.data]))[0],ref=anchor?.provenance?.uri?.split('#')[0],material=ref&&this.materials?.get(ref);
-          if(!anchor||!material||!this.materials?.isCurrentEvidence(captureId.data)||!await this.captureExposure(anchor,operation('expand'),policy))return;
+          const anchor=(await this.evidenceById([captureId.data]))[0],ref=anchor?.provenance?.uri?.split('#')[0],material=ref&&await this.materials?.get(ref);
+          if(!anchor||!material||!await this.materials?.isCurrentEvidence(captureId.data)||!await this.captureExposure(anchor,operation('expand'),policy))return;
           return await this.materialHead(material,{});
         };
         const selected=await parent();if(!selected)throw new StoreError('Image not found in authorized evidence',404);
@@ -2030,7 +2030,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           const batch={inputs,canonical,selections:new Map<MaterialInputPin,boolean>(),materialAccess:new Map<string,boolean>()};
           return await this.context(await asyncFilter((await this.evidenceById(args.ids,args,{scoped:new Map(),heads:new Map()})),async record=>await boundedEvidenceAllowed(record,batch)));
         };
-        return this.materials?this.materials.withReadMetadata(read):await read();
+        return this.materials?await this.materials.withReadMetadata(read):await read();
       },rows=>({count:rows.length})),
       activity:async args=>await diagnostics.measure('source','activity',async ()=>{const ids=new Set<string>(),result=await store.activity(args,id=>ids.add(id));await options.assertEvidence?.([...ids]);return {...result,disclosureDependencies:{version:1 as const,complete:true,ids:[...ids]}};},result=>({count:result.captures})),
       facts:async args=>await diagnostics.measure('source','facts',async ()=>{

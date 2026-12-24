@@ -748,30 +748,6 @@ export const MATERIAL_ANCHOR_OWNER='material_anchor';
 export const MATERIAL_ANCHOR_ROLE='evidence';
 
 export const materialHeadsPrerequisite={owner:'unified-storage',objects:[{type:'table',name:'material_state'}]} as const satisfies SchemaPrerequisite;
-export const materialSchemaInstallation={
-  owner:'material',
-  requires:[],
-  prerequisites:[{owner:'unified-storage',objects:[{type:'table',name:'material_state'},{type:'table',name:'evidence_links'}]}],
-  install(db:DatabaseSync){
-    db.exec(`
-      ${RETIRED_U4_2_TABLES_DROP_SQL}
-      CREATE INDEX IF NOT EXISTS material_state_head_source ON material_state(content_text,updated_at DESC,item_id DESC) WHERE kind='material_head';
-      CREATE INDEX IF NOT EXISTS material_state_head_recent ON material_state(current,updated_at DESC,item_id DESC) WHERE kind='material_head';
-      CREATE INDEX IF NOT EXISTS material_state_head_library_order ON material_state(current,COALESCE(json_extract(metadata_json,'$.last_at'),updated_at) DESC,item_id DESC) WHERE kind='material_head';
-      CREATE UNIQUE INDEX IF NOT EXISTS material_state_rev_seq ON material_state(item_id,CAST(json_extract(metadata_json,'$.sequence') AS INTEGER)) WHERE kind='material_revision';
-      CREATE UNIQUE INDEX IF NOT EXISTS material_state_ev_anchor ON material_state(content_text) WHERE kind='material_evidence';
-      CREATE INDEX IF NOT EXISTS material_state_ev_parent ON material_state(item_id,revision) WHERE kind='material_evidence';
-      CREATE INDEX IF NOT EXISTS material_state_ev_invalidated ON material_state(item_id,content_text) WHERE kind='material_evidence' AND current=0;
-      CREATE INDEX IF NOT EXISTS material_state_block_rev ON material_state(item_id,revision,CAST(json_extract(metadata_json,'$.end_offset') AS INTEGER)) WHERE kind='material_block';
-      CREATE INDEX IF NOT EXISTS material_state_block_anchor ON material_state(item_id,revision,json_extract(metadata_json,'$.anchor_id')) WHERE kind='material_block';
-      CREATE UNIQUE INDEX IF NOT EXISTS material_state_block_id ON material_state(item_id,revision,json_extract(metadata_json,'$.block_id')) WHERE kind='material_block';
-      CREATE INDEX IF NOT EXISTS material_state_block_chunk ON material_state(json_extract(metadata_json,'$.source_chunk_id')) WHERE kind IN ('material_block','material_block_version') AND json_extract(metadata_json,'$.source_chunk_id') IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS material_state_bv_range ON material_state(item_id,CAST(json_extract(metadata_json,'$.start_offset') AS INTEGER),CAST(json_extract(metadata_json,'$.from_sequence') AS INTEGER),CAST(json_extract(metadata_json,'$.until_sequence') AS INTEGER)) WHERE kind='material_block_version';
-      CREATE INDEX IF NOT EXISTS material_state_bv_idx ON material_state(item_id,CAST(json_extract(metadata_json,'$.idx') AS INTEGER),CAST(json_extract(metadata_json,'$.from_sequence') AS INTEGER),CAST(json_extract(metadata_json,'$.until_sequence') AS INTEGER)) WHERE kind='material_block_version';
-      CREATE INDEX IF NOT EXISTS material_state_bv_anchor ON material_state(item_id,json_extract(metadata_json,'$.anchor_id'),CAST(json_extract(metadata_json,'$.from_sequence') AS INTEGER),CAST(json_extract(metadata_json,'$.until_sequence') AS INTEGER)) WHERE kind='material_block_version';
-    `);
-  },
-} as const satisfies SchemaInstallation;
 
 export function hasMaterialsSchema(db:DatabaseSync):boolean{
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='material_state_head_source'").get());

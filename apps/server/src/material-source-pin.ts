@@ -18,7 +18,7 @@ async function sourceHead(store:Store,materials:MaterialStore,material:MaterialR
   if(!head||head.deleted||!await store.isCurrentEvidence(head.capture_id))return;
   let found=false;
   for(let offset=0;offset<material.memberCount;offset+=200){
-    for(const member of materials.members(material.ref,{offset,limit:200}).items){
+    for(const member of (await materials.members(material.ref,{offset,limit:200})).items){
       const id=member.kind==='capture'?evidenceRefId(member.ref,'capture'):undefined;
       if(!id)return;
       if(id===head.capture_id)found=true;
@@ -39,7 +39,7 @@ export async function materialSourcePin(store:Store,materials:MaterialStore,mate
   return {kind:'material-revision',ref:material.ref};
 }
 export async function materialSourceCurrent(store:Store,materials:MaterialStore,pin:MaterialSourcePin,materialId:string,checkpoints?:CodingCheckpointLookup):Promise<boolean> {
-  const material=materials.get(materialId);if(!material)return false;
+  const material=await materials.get(materialId);if(!material)return false;
   if(pin.kind==='material-revision')return material.ref===pin.ref;
   if(material.origin.sourceId!==pin.sourceId)return false;
   if(pin.kind==='source-item')return material.origin.externalId===pin.externalId&&await sourceHead(store,materials,material)===pin.captureId;

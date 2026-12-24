@@ -4,7 +4,6 @@ import {sourceConnectionSchema} from '@mote/shared';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import type {SourceStore} from './sources.js';
 import {moteText} from './i18n.js';
-import type {StatementSync} from 'node:sqlite';
 
 export const captureContextChannelSchema=z.enum(['screen','structured','activity','notifications']);
 type Channel=z.infer<typeof captureContextChannelSchema>;
@@ -16,43 +15,40 @@ export function captureContextSourceId(source:string,deviceId:string):string|und
   const prefix=prefixBySource[source as keyof typeof prefixBySource];
   return prefix?`${prefix}:${sha256(JSON.stringify(deviceId))}`:undefined;
 }
-function matchingSource(store:Store,id:string,deviceId:string,platform:string){
-  const row=store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(id);
+async function matchingSource(store:Store,id:string,deviceId:string,platform:string){
+  const row=await store.db.get("SELECT config_json::text AS json FROM sources WHERE id=$1 AND (config_json->>'id') IS NOT NULL",[id]);
   if(!row)return false;
   // Stored sources also carry lifecycle fields; select the trusted identity explicitly.
   const source=JSON.parse(String(row.json)) as SourceConnection;
   return source.kind==='custom'&&source.deviceId===deviceId&&source.platform===platform;
 }
-const memberStatements=new WeakMap<Store,StatementSync>();
 /** Exact original lineage only. A neighboring record sharing the same app, file
  * or Material never acquires another device/channel's description. */
-export function captureContextMembers(store:Store,captureIds:string[]):Map<string,string[]> {
+export async function captureContextMembers(store:Store,captureIds:string[]):Promise<Map<string,string[]>> {
   const groups=new Map<string,string[]>();if(!captureIds.length)return groups;
-  // Keep exact ancestors outside the capture lookup. ORDER BY otherwise lets
-  // SQLite scan the entire capture archive for every synchronous Memory guard.
-  let statement=memberStatements.get(store);
-  if(!statement){statement=store.db.prepare(`WITH RECURSIVE originals(id) AS (
-    SELECT value FROM json_each(?) UNION SELECT item_id FROM item_chunks WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence')
-    SELECT DISTINCT c.id,c.device_id,json_extract(c.payload_json,'$.source') source,json_extract(c.payload_json,'$.platform') platform
-    FROM originals o CROSS JOIN items c ON c.id=o.id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL ORDER BY c.id`);memberStatements.set(store,statement);}
-  const rows=statement.all(JSON.stringify(captureIds),JSON.stringify(captureIds));
+  const rows=await store.db.all(`WITH RECURSIVE originals(id) AS (
+    SELECT unnest($1::text[]) UNION SELECT item_id FROM item_chunks WHERE id=ANY($1) AND artifact_id IS NOT NULL
+    UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id
+      WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence')
+    SELECT c.id,c.device_id,c.capture_source AS source,c.platform FROM originals o JOIN items c ON c.id=o.id
+    WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND NOT c.privacy_excluded ORDER BY c.id`,[captureIds]);
   for(const row of rows){
     const id=captureContextSourceId(String(row.source),String(row.device_id));
-    if(!id||!matchingSource(store,id,String(row.device_id),String(row.platform)))continue;
+    if(!id||!await matchingSource(store,id,String(row.device_id),String(row.platform)))continue;
     const members=groups.get(id)??[];members.push(String(row.id));groups.set(id,members);
   }
   return groups;
 }
-export function captureContextOriginals(store:Store,sourceId:string):string[]{
+export async function captureContextOriginals(store:Store,sourceId:string):Promise<string[]>{
   if(!isCaptureContextSourceId(sourceId))return [];
-  const row=store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId);if(!row)return [];
+  const row=await store.db.get("SELECT config_json::text AS json FROM sources WHERE id=$1 AND (config_json->>'id') IS NOT NULL",[sourceId]);if(!row)return [];
   const source=JSON.parse(String(row.json)) as SourceConnection;
   const channel=Object.values(sourceByChannel).find(kind=>captureContextSourceId(kind,source.deviceId)===sourceId);
   if(!channel||source.kind!=='custom')return [];
-  return store.db.prepare("SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND capture_source=? AND platform=? ORDER BY id").all(source.deviceId,channel,source.platform).map(row=>String(row.id));
+  return (await store.db.all("SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=$1 AND capture_source=$2 AND platform=$3 ORDER BY id",[source.deviceId,channel,source.platform])).map(row=>String(row.id));
 }
-function sourceIdentity(store:Store,deviceId:string,channel:Channel){
-  const row=store.db.prepare('SELECT json FROM devices WHERE id=?').get(deviceId);
+async function sourceIdentity(store:Store,deviceId:string,channel:Channel){
+  const row=await store.db.get('SELECT json::text FROM devices WHERE id=$1',[deviceId]);
   if(!row)throw new StoreError('Capture context device is not registered',404);
   const device=JSON.parse(String(row.json)),id=captureContextSourceId(sourceByChannel[channel],deviceId)!;
   const platform=sourceConnectionSchema.shape.platform.safeParse(device.platform);
@@ -63,14 +59,19 @@ function sourceIdentity(store:Store,deviceId:string,channel:Channel){
 }
 /** Owner routes call authorization before these methods. Device state and
  * processing grants are untouched; GET does not create a source. */
-export function readCaptureContext(store:Store,sources:SourceStore,deviceId:string,channel:Channel):SourceContextSnapshot {
-  const source=sourceIdentity(store,deviceId,channel);
-  if(!store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(source.id))return {sourceId:source.id,version:0,description:''};
-  if(!matchingSource(store,source.id,source.deviceId,source.platform))throw new StoreError('Capture context source identity changed',409);
-  return sources.contexts.current(source.id);
+export async function readCaptureContext(store:Store,sources:SourceStore,deviceId:string,channel:Channel):Promise<SourceContextSnapshot> {
+  const source=await sourceIdentity(store,deviceId,channel);
+  if(!await store.db.get("SELECT 1 FROM sources WHERE id=$1 AND (config_json->>'id') IS NOT NULL",[source.id]))return {sourceId:source.id,version:0,description:''};
+  if(!await matchingSource(store,source.id,source.deviceId,source.platform))throw new StoreError('Capture context source identity changed',409);
+  return await sources.contexts.current(source.id);
 }
-export function updateCaptureContext(store:Store,sources:SourceStore,deviceId:string,channel:Channel,patch:{expectedVersion:number;description:string},authorize?:()=>void):SourceContextSnapshot {
-  const source=sourceIdentity(store,deviceId,channel),db=store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
-  try{authorize?.();sources.register(source,()=>authorize?.());const result=sources.updateContext(source.id,patch,authorize);authorize?.();if(own)db.exec('COMMIT');return result;}
-  catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+export async function updateCaptureContext(store:Store,sources:SourceStore,deviceId:string,channel:Channel,patch:{expectedVersion:number;description:string},authorize?:()=>void):Promise<SourceContextSnapshot> {
+  return await store.db.transaction(async()=>{
+    authorize?.();
+    const source=await sourceIdentity(store,deviceId,channel);
+    await sources.register(source,()=>authorize?.());
+    const result=await sources.updateContext(source.id,patch,authorize);
+    authorize?.();
+    return result;
+  });
 }

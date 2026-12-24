@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import test from 'node:test';
+import {randomUUID} from 'node:crypto';
+import {captureSchema} from '@mote/shared';
+import {EvidenceStore} from '../src/evidence-store.js';
+import {ExecutionEngine} from '../src/execution-engine.js';
+import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
+
+async function setup(t:import('node:test').TestContext){
+  const dir=await mkdtemp('/tmp/mote-pg-material-');
+  const store=await EvidenceStore.open(dir,{databaseUrl:''});
+  const engine=new ExecutionEngine(store);
+  t.after(async()=>{await engine.close();await store.close();await rm(dir,{recursive:true,force:true});});
+  return {store,engine,materials:new MaterialStore(store)};
+}
+
+function draft(text:string,externalId='generated'):MaterialDraft{
+  const sourceId='fixture-source';
+  return {id:materialId(sourceId,externalId),kind:'coding.session',schemaVersion:1,title:'Generated session',
+    origin:{sourceId,externalId,firstAt:'2026-09-24T01:00:00.000Z',lastAt:'2026-09-24T01:05:00.000Z'},
+    members:[{id:'member',kind:'source-item',ref:'source-item:generated:1',revision:'v1',locator:{message:1}}],
+    blocks:[{id:'message',kind:'text',format:'plain',text,memberIds:['member'],locator:{message:1}}],
+    coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}};
+}
+
+test('immutable revisions serialize competing publishers and retire every original',async t=>{
+  const {materials,store}=await setup(t);
+  const id=randomUUID();
+  await store.ingest(captureSchema.parse({id,capturedAt:'2026-09-24T01:03:00Z',platform:'import',source:'note',deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Generated first message'}));
+  const first=draft('Generated first message');
+  first.members=[{id:'member',kind:'capture',ref:'capture:'+id}];
+  const a=await materials.publish(first);
+  assert.equal(a.changed,true);
+  assert.equal((await materials.publish(first)).changed,false);
+  assert.deepEqual((await materials.members(a.ref)).items,first.members);
+  assert.equal((await materials.read(a.ref,{offset:10,length:7})).text,'first m');
+  assert.equal((await materials.block(a.ref,0))?.block.text,'Generated first message');
+  const ids=await materials.evidenceIds(a.ref);
+  assert.equal(ids.length,1);
+  assert.equal(await materials.isCurrentEvidence(ids[0]),true);
+  const updates=await Promise.allSettled(['second','third'].map(text=>materials.publish({...draft(text),members:first.members},{expectedRevision:a.revision})));
+  assert.equal(updates.filter(result=>result.status==='fulfilled').length,1);
+  const conflict=updates.find(result=>result.status==='rejected');
+  assert.equal(conflict?.reason.statusCode,409);
+  assert.equal((await materials.read(a.ref)).text,'Generated first message\n');
+  const b=await materials.get(a.id);
+  assert.equal(b?.sequence,2);
+  assert.equal(await materials.isCurrentEvidence(ids[0]),false);
+  assert.ok(b);
+  await materials.retire(a.id,{expectedRevision:b.revision});
+  assert.equal(await materials.get(a.ref),undefined);
+  assert.equal(await materials.get(a.id),undefined);
+  assert.equal(await materials.forget(a.id),true);
+  assert.equal(await store.db.get("SELECT 1 FROM material_state WHERE kind IN ('material_payload','material_revision','material_evidence','material_head')"),undefined);
+});
+
+test('material search only exposes committed, indexed, current revisions and literal terms',async t=>{
+  const {materials,engine}=await setup(t);
+  const index=materials.bindIndexEngine(engine);
+  try{
+    const a=await materials.publish(draft('Generated %_ old'));
+    await materials.setSearchable(a.id,true);
+    assert.deepEqual((await materials.list({query:'Generated'})).items,[]);
+    await index.tick();
+    assert.equal((await materials.indexStatus(a.id)).state,'indexed');
+    assert.equal((await materials.list({query:'generated %_'})).items[0]?.ref,a.ref);
+    assert.equal((await materials.catalog.list({sourceId:a.origin.sourceId},'generated')).items[0]?.ref,a.ref);
+    const b=await materials.publish(draft('Generated newer'),{expectedRevision:a.revision});
+    assert.deepEqual((await materials.list({query:'old'})).items,[]);
+    await index.tick();
+    assert.equal((await materials.list({query:'newer'})).items[0]?.ref,b.ref);
+    assert.deepEqual((await materials.list({query:'%_'})).items,[]);
+    await materials.redactUntilRebuilt(a.id);
+    assert.equal(await materials.get(b.ref),undefined);
+    assert.deepEqual((await materials.list({query:'newer'})).items,[]);
+  }finally{await index.close();}
+});
+
+test('publication awaits the journal, rolls back failed receipts and rechecks async derived authority at delivery',async t=>{
+  const {store,materials}=await setup(t);
+  const first=draft('Generated protected body');
+  let changes=0;
+  materials.invalidation.subscribe('contentChanged',()=>changes++);
+  materials.onPublished=async()=>{await store.db.get('SELECT 1');throw Error('receipt failed');};
+  await assert.rejects(materials.publish(first),/receipt failed/);
+  assert.equal(changes,0);
+  assert.equal(await materials.get(first.id),undefined);
+  materials.onPublished=undefined;
+  const publish=materials.bindDerivedPublisher(first.origin.sourceId,async()=>{await store.db.get('SELECT 1');});
+  const a=await store.db.transaction(async()=>{
+    const saved=await publish(first,{version:1,sourceItem:{captureId:randomUUID(),revision:'v1'},groups:[]});
+    assert.equal(changes,0);
+    return saved;
+  });
+  assert.equal(changes,1);
+  const release=materials.bindDerivedReadPolicy(async()=>{await store.db.get('SELECT 1');return false;});
+  await assert.rejects(materials.read(a.ref),{statusCode:409});
+  release();
+  let reads=0;
+  const revoke=materials.bindDerivedReadPolicy(async()=>{await store.db.get('SELECT 1');return ++reads===1;});
+  await assert.rejects(materials.read(a.ref),{statusCode:409});
+  revoke();
+  await assert.rejects(materials.read(a.ref),{statusCode:409});
+});
+
+test('Coding append preserves prefix blocks and a repeated checkpoint never duplicates the body',async t=>{
+  const {materials}=await setup(t);
+  const first=draft('Generated');
+  first.kind='mote.coding-session';
+  first.members=[{id:'member',kind:'archive',ref:'archive:generated',locator:{ordinal:1,item:'generated'}}];
+  first.blocks=[{id:'section-0',memberIds:['member'],kind:'text',format:'markdown-fragment',text:'Generated '}];
+  const a=await materials.publish(first,{codingSnapshot:{checkpoint:'a',appendEpoch:1,headCount:1}});
+  const append={...first,mode:'append' as const,reuseBlocks:1,baseRevision:a.revision,blocks:[{id:'section-1',memberIds:['member'],kind:'text' as const,format:'markdown-fragment',text:'tail'}]};
+  const codingSnapshot={checkpoint:'b',appendEpoch:1,headCount:2};
+  const b=await materials.publish(append,{expectedRevision:a.revision,codingSnapshot});
+  assert.equal((await materials.read(b.ref)).text,'Generated tail');
+  assert.equal((await materials.read(a.ref)).text,'Generated ');
+  const same=await materials.publish({...append,reuseBlocks:2,blocks:[],baseRevision:b.revision},{expectedRevision:b.revision,codingSnapshot});
+  assert.equal(same.changed,false);
+  assert.equal(same.ref,b.ref);
+  assert.deepEqual((await materials.evidenceIds(b.ref)).slice(0,1),await materials.evidenceIds(a.ref));
+});

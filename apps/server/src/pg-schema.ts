@@ -222,6 +222,7 @@ const scoped = `
   CREATE UNIQUE INDEX IF NOT EXISTS assistant_task_turn ON assistant_control_state
     ((metadata_json->>'conversation_id'), (metadata_json->>'turn_id'), ((metadata_json->>'draft_revision')::bigint))
     WHERE kind = 'assistant_task_turn';
+  CREATE INDEX IF NOT EXISTS material_search_text ON material_state USING gin(content_text gin_trgm_ops) WHERE kind='material_searchable' AND current;
   CREATE INDEX IF NOT EXISTS material_head_source ON material_state (content_text, updated_at DESC, item_id DESC) WHERE kind = 'material_head';
   CREATE UNIQUE INDEX IF NOT EXISTS material_rev_seq ON material_state (item_id, ((metadata_json->>'sequence')::bigint)) WHERE kind = 'material_revision';
   CREATE UNIQUE INDEX IF NOT EXISTS material_anchor ON material_state (content_text) WHERE kind = 'material_evidence';

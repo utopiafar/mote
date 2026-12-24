@@ -59,9 +59,9 @@ export async function memoryIntegrationImageInputs(store:Store,materials:Materia
  const visual=evidence.filter(span=>span.image);if(!visual.length)return {};
  const pins:MaterialInputPin[]=[],fingerprints:Record<string,string>={};
  for(const span of visual){
-  const locator=await memoryImageLocator(store,span.id),row=await store.db.get("SELECT item_id AS material_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'",[span.id]),material=row&&materials.get(String(row.material_id));
+  const locator=await memoryImageLocator(store,span.id),row=await store.db.get("SELECT item_id AS material_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'",[span.id]),material=row&&await materials.get(String(row.material_id));
   if(!locator||!material||locator.sha256!==span.image!.original.sha256)throw new StoreError('Selected Memory original-image proof changed',409);
-  const required=materials.requirementsForEvidence(material.ref,[span.id]),pin=materials.input(material.ref,required);
+  const required=await materials.requirementsForEvidence(material.ref,[span.id]),pin=await materials.input(material.ref,required);
   if(!pin?.ready||!pin.evidenceIds.includes(span.id))throw new StoreError('Selected Memory original-image output is unavailable',409);
   pins.push({...pin,evidenceIds:[span.id]});fingerprints[span.id]=span.contentHash;
  }

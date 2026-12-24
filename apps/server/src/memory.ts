@@ -1,4 +1,4 @@
-import {asyncFilter,asyncEvery,asyncMap,asyncSome,asyncFlatMap} from './async-collections.js';
+import {asyncEvery,asyncFilter,asyncFlatMap,asyncMap,asyncSome} from './async-collections.js';
 import {memoryRangeEvaluationCoverageSchema,assertMemoryWorkAnswerSize} from './memory-work-contract.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
 import {openMemoryDeletions,type MemoryDeletions} from './plugins/memory-deletions.js';
@@ -632,16 +632,16 @@ export function openEvidenceMemoryRecords(store:Store,materials?:MaterialStore,f
   return openMemoryRecords(store,async (ids,{metadataOnly=false,collect}={})=>{
     const read=async ()=>{
       const captures=metadataOnly?await store.evidenceMetadata(ids):await store.evidence(ids);
-      const formal=materials?.evidence(ids,false,metadataOnly)??[],chunks=await files?.evidence(ids,metadataOnly)??[];
+      const formal=await materials?.evidence(ids,false,metadataOnly)??[],chunks=await files?.evidence(ids,metadataOnly)??[];
       collect?.({materials:formal,files:chunks});
       const records=[...captures,...formal,...chunks];
       if(metadataOnly)return records;
-      const contexts=materials?.contextsForEvidence(records);
+      const contexts=await materials?.contextsForEvidence(records);
       return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})}));
     };
-    return materials?materials.withReadMetadata(read):await read();
-  },async id=>Boolean(materials?.isCurrentEvidence(id)||await files?.isCurrentEvidence(id)||await currentCapture(id)),async ids=>{
-    const selected=[...new Set(ids)],current=materials?.currentEvidenceIds(selected)??new Set<string>();
+    return materials?await materials.withReadMetadata(read):await read();
+  },async id=>Boolean(await materials?.isCurrentEvidence(id)||await files?.isCurrentEvidence(id)||await currentCapture(id)),async ids=>{
+    const selected=[...new Set(ids)],current=await materials?.currentEvidenceIds(selected)??new Set<string>();
     const remaining=selected.filter(id=>!current.has(id)),chunks=await files?.currentEvidenceIds(remaining);
     const captures=await store.currentEvidenceIds(remaining);
     for(const id of remaining)if(chunks?.has(id)||captures.has(id)||await files?.readableFile(id)===id)current.add(id);
