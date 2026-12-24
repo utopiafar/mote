@@ -153,8 +153,8 @@ export class ImageProcessing {
   const meta=JSON.parse(row.metadata_json) as {error?:string|null;attempts?:number;available_at?:number;auto_eligible?:number};
   return {capture_id:row.capture_id,kind:row.kind,state:row.state,error:meta.error??null,attempts:meta.attempts??0,available_at:meta.available_at??0,auto_eligible:meta.auto_eligible??1};
  }
- private async exclusion(id:string){
-  const input=await this.row(id);if(!input?.hash)return undefined;
+ private async exclusion(id:string,known?:ImageInputRow){
+  const input=known??await this.row(id);if(!input?.hash)return undefined;
   const row=await this.store.db.get("SELECT content_text AS reason FROM file_control_state WHERE id=$1 AND kind='image_exclusion' AND revision=$2",[`img_excl:${id}`,input.hash]) as {reason:string}|undefined;
   return row?.reason;
  }
@@ -253,11 +253,13 @@ export class ImageProcessing {
   const {binding,fingerprint:recipe}=this.recipe(row),settings=this.settings(),processor=this.processing.runtime.registry.get(binding.applied.profile.processorId);
   const model=step.kind==='ocr'?null:this.options.understanding?.selection(binding.settings.analysisModel).fingerprint??'unconfigured';
   const record=(await this.store.evidence([row.capture_id]))[0];
+  if(!record)throw new ExecutionFailure('stale','input_changed');
   const attribution=step.kind==='ocr'?undefined:await this.materials()?.contextForEvidence(record);
   const meaningful=hasMeaningfulAttribution(attribution);
   // Truly unknown/default context retains the pre-attribution cache identity.
   // Declaration and correction versions (including cleared values) fence ABA.
   const privacy=await this.inputPrivacy(row);
+  if(!privacy)throw new ExecutionFailure('stale','input_changed');
   const context=step.kind==='ocr'&&privacy?.reusable&&processor.reuseByContent===true&&this.processing.runtime.imageRecipes.get(step.stage).reuseByContent===true?null:{...this.context(record),...(meaningful?{attributionContext:attribution}:{})};
   return sha256(JSON.stringify([row.hash,row.mime,processorContract(processor),processor.output?this.processing.runtime.outputs.list():null,processorSettingsFingerprint(processor,binding.settings,binding.applied.profile.parameters),settings.providerRevision,
    binding.settings.imageEndpoint===this.media.ocrEndpoint?MEDIA_CATALOG.ocr.version:'',step.stage,step.kind==='ocr'?null:recipe,dependencyProducts,model,context,...(step.kind==='ocr'?[privacy?.fingerprint]:[])]));
@@ -309,8 +311,24 @@ export class ImageProcessing {
    activityName,rawUiTree,screenWidth,screenHeight,clientOcrText:payload.ocrText,companion});
  }
  private async valid(step:ExecutionStep){
-  if(this.closed||await this.exclusion(String(step.input.captureId)))return false;if(step.kind!=='images.ocr'&&await this.semanticWithdrawn(String(step.input.captureId)))return false;const row=await this.row(String(step.input.captureId));if(!row||row.hash!==step.input.hash||row.generation!==step.input.generation||step.input.ownerIntentId!==await this.processing.modelIntent(row.capture_id,'image')||!await this.store.isCurrentEvidence(row.capture_id))return false;
-  try{const plan=this.recipe(row),stage=plan.steps.find(s=>s.name===step.input.name);return Boolean(await this.inputPrivacy(row)&&stage&&await this.fingerprint(row,stage)===step.input.fingerprint&&this.inputs.get(row.adapter)?.version===step.input.adapterVersion);}catch{return false;}
+  if(this.closed)return false;
+  const id=String(step.input.captureId),row=await this.row(id);
+  if(!row||row.hash!==step.input.hash||row.generation!==step.input.generation||
+     step.kind!=='images.ocr'&&row.semantic_withdrawn||await this.exclusion(id,row)||
+     step.input.ownerIntentId!==await this.processing.modelIntent(id,'image'))return false;
+  // fingerprint rechecks original visibility, attachment lineage and
+  // extraction privacy after reading dependencies. Never reuse it across grants.
+  let stage:PlanStep|undefined;
+  try{stage=this.recipe(row).steps.find(candidate=>candidate.name===step.input.name);}
+  catch{return false;}
+  if(!stage)return false;
+  try{
+   return await this.fingerprint(row,stage)===step.input.fingerprint&&this.inputs.get(row.adapter)?.version===step.input.adapterVersion;
+  }catch(error){
+   if(error instanceof ExecutionFailure&&error.category==='stale')return false;
+   if(error instanceof StoreError&&[403,404,410].includes(error.statusCode))return false;
+   throw error;
+  }
  }
  private async processorEndpoint(step:ExecutionStep){
   if(step.kind!=='images.ocr')return;const row=await this.row(String(step.input.captureId));if(!row)return;const plan=this.recipe(row),processor=this.processing.runtime.registry.get(plan.binding.applied.profile.processorId),endpoint=plan.binding.settings.imageEndpoint;
@@ -508,9 +526,10 @@ export class ImageProcessing {
      WHERE active AND state='running' AND kind IN ('images.ocr','images.understanding','images.derived','images.excluded')`);
    const ids=[...new Set([...prepared,...running.map(row=>row.id)])];
    if(!ids.length)break;
-   const before=await asyncMap(ids,async id=>(await this.engine.get(id))?.state);
+   const before=await this.engine.stepStates(ids);
    await this.engine.drain(ids);
-   if(await asyncEvery(ids,async (id,index)=>(await this.engine.get(id))?.state===before[index]))break;
+   const after=await this.engine.stepStates(ids);
+   if(ids.every(id=>before.get(id)===after.get(id)))break;
   }
  }
  private async execute(step:ExecutionStep,signal:AbortSignal){
@@ -601,11 +620,13 @@ export class ImageProcessing {
  }
  async cancellation(id:string){return {canCancel:Boolean(await this.store.db.get("SELECT 1 FROM pipeline_work_queue WHERE item_id=$1 AND kind='perception_job' AND content_text IN ('waiting','running','blocked','failed')",[id])),wait:this.processing.imageProcessorWait(id)};}
  async cancel(id:string,releaseInput=true){if(!await this.owns(id))throw new StoreError('Image not found',404);if(await this.exclusion(id))return {state:'skipped'};for(const step of (await this.engine.list({operationId:'image:'+id,limit:100})).items)if(!['succeeded','superseded','cancelled'].includes(step.state))await this.engine.cancel(step.id);await this.store.db.run("UPDATE pipeline_work_queue SET content_text='cancelled',metadata_json=metadata_json||jsonb_build_object('error','cancelled') WHERE item_id=$1 AND kind='perception_job' AND content_text!='succeeded'",[id]);await this.projectFile((await this.row(id))!);if(releaseInput&&(await this.row(id))!.adapter==='mote.file-image')await this.processing.files.releaseSnapshotInput(id);return {state:'cancelled'};}
- async retry(id:string,recompute=true,confirmUnknown=false){return await this.retryImage(id,recompute,confirmUnknown,true);}
+ async retry(id:string,recompute=true,confirmUnknown=false){
+  return this.store.db.transaction(()=>this.retryImage(id,recompute,confirmUnknown,true));
+ }
  private async retryImage(id:string,recompute:boolean,confirmUnknown:boolean,rememberIntent:boolean){
   const row=await this.row(id);if(!row||!await this.store.isCurrentEvidence(id))throw new StoreError('Image not found',404);
   if(await this.excludeMetadata(row))return {queued:false};
-  const wait=this.processing.imageProcessorWait(id);if(wait==='running'||wait==='unknown'&&(!confirmUnknown||!this.processing.ownerCanConfirmUnknown(id,this.options.modelAuthority)))throw new StoreError('Previous image processing has not finished or its completion is unknown',409);if(confirmUnknown)this.processing.clearImageProcessorWait(id);
+  const wait=this.processing.imageProcessorWait(id);if(wait==='running'||wait==='unknown'&&(!confirmUnknown||!this.processing.ownerCanConfirmUnknown(id,this.options.modelAuthority)))throw new StoreError('Previous image processing has not finished or its completion is unknown',409);if(confirmUnknown)await this.processing.confirmImageProcessorWait(id);
   const intentChanged=rememberIntent?await this.processing.rememberModelIntent(id,'image',this.options.modelAuthority):Boolean(await this.processing.modelIntent(id,'image'));
   const pinned=await this.pinnedUnderstanding(row);
   const nextScreenMode=row.adapter==='mote.capture-image'?resolveScreenImageProcessing(this.savedCapturePolicy,{platform:row.platform,appId:row.app_id}):null;

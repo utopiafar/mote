@@ -437,7 +437,22 @@ export class FileProcessing {
   private deleteProcessorWaitByToken(token:string){for(const [k,v] of this.processorWaitMap)if(v.token===token)this.processorWaitMap.delete(k);}
   private hasProcessorWaitByToken(token:string){for(const v of this.processorWaitMap.values())if(v.token===token)return true;return false;}
   imageProcessorWait(id:string,key?:string){const rows=[...this.processorWaitMap.values()].filter(r=>r.capture_id===id||(key!==undefined&&r.resource_key===key));return rows.some(r=>this.activeProcessorCalls.has(r.token))?'running' as const:rows.length?'unknown' as const:null;}
-  clearImageProcessorWait(id:string){for(const [k,v] of this.processorWaitMap)if(v.capture_id===id)this.processorWaitMap.delete(k);}
+  async confirmImageProcessorWait(id:string){
+    const waits=[...this.processorWaitMap.values()].filter(wait=>wait.capture_id===id);
+    await this.acknowledgeProcessorWaits(waits);
+  }
+  private async acknowledgeProcessorWaits(waits:readonly {token:string}[]){
+    const db=this.files.store.db;
+    if(!db.inTransaction)throw Error('Media acknowledgement requires a retry transaction');
+    for(const {token} of waits){
+      const call=await this.mediaCalls.get(token);
+      if(call?.state==='issued'){
+        await this.mediaCalls.cleanup(token);
+        if(call.supported===0)await this.mediaCalls.erased(token);
+      }
+    }
+    db.afterCommit(()=>{for(const row of waits)this.deleteProcessorWaitByToken(row.token);});
+  }
   private mediaAddress(stage:MediaStage,endpoint:string,apiKey:string){
     if(!apiKey||!isLoopback(endpoint))return;
     const expected=new URL(stage==='ocr'?this.media.ocrEndpoint:this.media.asrEndpoint);if(stage==='diarize')expected.pathname=expected.pathname.replace(/\/transcribe\/?$/,'/diarize');
@@ -452,7 +467,8 @@ export class FileProcessing {
   /** Called only inside the engine's successful artifact transaction. */
   async completeMediaStep(stepId:string){
     for(const call of (await this.mediaCalls.pending()).filter(call=>call.stepId===stepId&&call.state==='issued')){
-      this.deleteProcessorWaitByToken(call.requestId);await this.mediaCalls.cleanup(call.requestId);
+      await this.mediaCalls.cleanup(call.requestId);
+      this.files.store.db.afterCommit(()=>this.deleteProcessorWaitByToken(call.requestId));
     }
   }
   private currentMediaAddress(call:MediaExecutionCall){
@@ -488,7 +504,7 @@ export class FileProcessing {
       // authorization and capability waits keep their own explicit owners.
       const issuedCallError=job?.error===null||['processor_response_unknown','processor_still_running','processor_not_configured','interrupted'].includes(String(job?.error));
       if(!wait||!step||!job||!issuedCallError||['running','succeeded','cancelled','superseded'].includes(step.state)||['succeeded','cancelled','superseded'].includes(String(job.state))){return;}
-      this.deleteProcessorWaitByToken(call.requestId);
+      tx.afterCommit(()=>this.deleteProcessorWaitByToken(call.requestId));
       await this.mediaCalls.settle(call.requestId);await this.mediaCalls.cleanup(call.requestId);
       // An unknown worker fact cannot be erased remotely. Drop the local
       // ledger row so it is not probed forever; the consumed request ID stays
@@ -541,13 +557,20 @@ export class FileProcessing {
       await lockEvidence(tx,['media:receipt:'+call.requestId]);
       const current=await this.mediaCalls.get(call.requestId),wait=this.hasProcessorWaitByToken(call.requestId),step=await this.engine.get(call.stepId);
       if(!current||current.state!=='issued'){return;}
+      // The image consumer detaches before file-service shutdown. Absence
+      // of its adapter cannot prove that a completed OCR response was saved.
+      // A successful publish, owner retry, cancellation or erasure owns
+      // release of this durable receipt. A probe can never replace the body.
+      if(call.stage==='ocr'&&fact.state==='succeeded'&&wait&&step?.state!=='cancelled'&&step?.state!=='succeeded')return;
       const valid=this.currentMediaAddress(call)&&await this.mediaCallCurrent(call);
+      this.abort.signal.throwIfAborted();
       if(!wait||!valid||step&&['succeeded','failed','cancelled','superseded'].includes(step.state)){
         // Terminal physical proof can release only the owned wait/cleanup. It
         // cannot restore cancelled inputs or a missing body to publication.
-        this.deleteProcessorWaitByToken(call.requestId);await this.mediaCalls.cleanup(call.requestId);
+        await this.mediaCalls.cleanup(call.requestId);tx.afterCommit(()=>this.deleteProcessorWaitByToken(call.requestId));
       }else if(fact.state==='failed'&&await this.engine.recoverAttemptCount(call.stepId,call.input,call.issuedAttempt)){
-        this.deleteProcessorWaitByToken(call.requestId);await this.mediaCalls.settle(call.requestId);await this.mediaCalls.cleanup(call.requestId);
+        await this.mediaCalls.settle(call.requestId);await this.mediaCalls.cleanup(call.requestId);
+        tx.afterCommit(()=>this.deleteProcessorWaitByToken(call.requestId));
         if(fact.failureCode==='unsupported_input')await this.engine.fail(call.stepId,'unsupported_format');else await this.engine.retry(call.stepId,false);
       }
       // A successful worker fact without its committed artifact remains guarded.
@@ -662,14 +685,7 @@ export class FileProcessing {
     if(confirmUnknown&&waits.length){
       // A restored wait is keyed by request ID, a live one by resource.
       // Consume the acknowledged receipts atomically with the replacement job.
-      for(const {token} of waits){
-        const call=await this.mediaCalls.get(token);
-        if(call?.state==='issued'){
-          await this.mediaCalls.cleanup(token);
-          if(call.supported===0)await this.mediaCalls.erased(token);
-        }
-      }
-      tx.afterCommit(()=>{for(const row of waits)this.deleteProcessorWaitByToken(row.token);});
+      await this.acknowledgeProcessorWaits(waits);
     }
     await db.run("DELETE FROM file_control_state WHERE id=$1 AND kind='file_semantic_withdrawal'",[`fsw:${id}`]);
     if(stage==='summary'){

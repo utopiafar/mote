@@ -352,6 +352,11 @@ export class JobQueue {
    for(const step of steps)await this.cancel(step.id,reason!=='stop');
   });
  }
+ async stepStates(ids:readonly string[]){
+  const rows=await this.store.db.all<{id:string;state:ExecutionState}>('SELECT id,state FROM jobs WHERE id=ANY($1)',[ids]);
+  return new Map(rows.map(row=>[row.id,row.state]));
+ }
+
  async get(id:string){const row=await this.store.db.get<Row>('SELECT * FROM jobs WHERE id=$1',[id]);return row?view(row):undefined;}
  async failure(id:string):Promise<ExecutionFailureReceipt|undefined> {
   return (await this.store.db.get<{failure_json:ExecutionFailureReceipt|null}>('SELECT failure_json FROM jobs WHERE id=$1',[id]))?.failure_json??undefined;

@@ -170,3 +170,22 @@ test('a worker process restart retains an unknown physical outcome and does not 
  for(let i=0;i<3;i++)await node.processing.tick();assert.equal(f.posts.length,1);assert.equal((await node.processing.mediaCalls.get(call.requestId))!.fact!.outcome,'worker_restarted');
  assert.equal((await fetch(f.worker()+'/executions/'+call.requestId,{method:'DELETE',headers:{...f.headers,'X-Mote-Request-Scope':call.scope}})).status,409,'unknown facts cannot be erased to permit replay');
 });
+
+test('a successful OCR receipt cannot lose its missing-body guard while the image consumer is detached',async t=>{
+ const f=await fixture(t,'success',false),node=await f.start(),id=await f.intake();
+ await node.perception.tick();
+ const [call]=await node.processing.mediaCalls.pending();assert.ok(call);
+ // Shutdown stops the image consumer before the shared worker can finish
+ // reconciling its last authenticated probe. Its absence is not a withdrawal.
+ await node.perception.close();
+ await until(async()=>{
+   await node.processing.tick();
+   return (await node.processing.mediaCalls.get(call.requestId))?.fact?.state==='succeeded';
+ },'terminal OCR receipt during consumer shutdown');
+ await f.close();
+ const next=await f.start();
+ assert.equal(next.processing.imageProcessorWait(id),'unknown');
+ await next.processing.tick();
+ assert.equal(f.posts.length,1);
+ assert.equal((await next.processing.mediaCalls.get(call.requestId))?.state,'issued');
+});
