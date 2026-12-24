@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testPluginControl} from './fixtures/plugin-storage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,9 +30,9 @@ const groupMessageOne={message_id:'om_generated_group_1',msg_type:'text',create_
 const groupMessageTwo={message_id:'om_generated_group_2',msg_type:'text',create_time:String(nowMs-3600*1000),chat_id:'oc_generated_group',sender:{id:'ou_bob',id_type:'open_id',sender_type:'user'},body:{content:JSON.stringify({text:'Generated group follow-up'})}};
 const p2pMessage={message_id:'om_generated_p2p_1',msg_type:'text',create_time:String(nowMs-1800*1000),chat_id:'oc_generated_p2p',sender:{id:'ou_carol',id_type:'open_id',sender_type:'user'},body:{content:JSON.stringify({text:'Generated private message that must stay unread'})}};
 
-function waitFor(check:()=>boolean,description:string){
+function waitFor(check:()=>boolean|Promise<boolean>,description:string){
   const until=Date.now()+12000;
-  return (async()=>{while(Date.now()<until){if(check())return;await new Promise(resolve=>setTimeout(resolve,25));}throw new Error('Timed out waiting for '+description);})();
+  return (async()=>{while(Date.now()<until){if(await check())return;await new Promise(resolve=>setTimeout(resolve,25));}throw new Error('Timed out waiting for '+description);})();
 }
 function rejectingGitHub(calls:string[]):PluginReleaseTransport{
   return async url=>{calls.push(url);throw new Error('GitHub transport must not be used for the in-repo official Feishu session package: '+url);};
@@ -204,19 +205,19 @@ test('official Feishu session manifest, IM command guard and binding allowlist',
 test('official Feishu session check requires the host lark binding even before any account login',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-feishu-session-binding-check-')),githubCalls:string[]=[];
   t.after(()=>rmSync(directory,{recursive:true,force:true}));
-  const store=new Store(directory),executor=new ExecutionEngine(store);
+  const store=await openTestStore(directory),executor=new ExecutionEngine(store);
   const releases=new GitHubPluginReleases(join(directory,'packages'),rejectingGitHub(githubCalls),repoRoot);
   const plugins=new PluginCenter(store,executor,releases,testPluginControl(store));
   t.after(()=>plugins.close());
   plugins.connectorHost={async install(){},async stop(){},async restart(){},inventory:()=>[],supportsBinding:()=>false};
   const preview=await plugins.resolve({repository:feishu.repository,tag:feishu.tag});
-  plugins.install({previewId:preview.id,expectedRevision:plugins.view().revision,operationId:randomUUID()});
-  await waitFor(()=>plugins.view().packages[0]?.state==='installed','Feishu session package install');
-  const view=plugins.view();
-  const instance=plugins.configure(undefined,{packageId:view.packages[0]!.id,name:'Feishu binding check',scope:'default',configuration:{},expectedRevision:view.revision,operationId:randomUUID()});
-  plugins.action(instance.id,'check',{expectedRevision:instance.revision,operationId:randomUUID()});
-  await waitFor(()=>plugins.instanceView(instance.id).observed==='blocked','binding check failure');
-  const blocked=plugins.instanceView(instance.id);
+  await plugins.install({previewId:preview.id,expectedRevision:(await plugins.view()).revision,operationId:randomUUID()});
+  await waitFor(async ()=>(await plugins.view()).packages[0]?.state==='installed','Feishu session package install');
+  const view=await plugins.view();
+  const instance=await plugins.configure(undefined,{packageId:view.packages[0]!.id,name:'Feishu binding check',scope:'default',configuration:{},expectedRevision:view.revision,operationId:randomUUID()});
+  await plugins.action(instance.id,'check',{expectedRevision:instance.revision,operationId:randomUUID()});
+  await waitFor(async ()=>(await plugins.instanceView(instance.id)).observed==='blocked','binding check failure');
+  const blocked=await plugins.instanceView(instance.id);
   assert.equal(blocked.issues.some(issue=>issue.includes('account_binding_unavailable:lark')),true);
   assert.equal(blocked.capabilities.some(value=>value.id==='source.connector'&&value.state==='verified'),true);
   assert.equal(blocked.allowedActions.includes('enable'),false);
@@ -232,7 +233,7 @@ test('official Feishu session installs on the existing Lark account, archives se
   Object.defineProperty(node.pluginCenter.releases,'transport',{value:rejectingGitHub(githubCalls)});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
 
-  let view=node.pluginCenter.view();
+  let view=await node.pluginCenter.view();
   assert.ok(view.catalog.some(entry=>entry.repository===feishu.repository&&entry.tag===feishu.tag));
   assert.equal(view.sourceContributions?.length??0,0);
 
@@ -251,8 +252,8 @@ test('official Feishu session installs on the existing Lark account, archives se
 
   const install=await node.app.inject({method:'POST',url:'/api/plugins/install',headers,payload:{previewId:preview.id,expectedRevision:view.revision,operationId:randomUUID()}});
   assert.equal(install.statusCode,200);
-  await waitFor(()=>node.pluginCenter.view().packages[0]?.state==='installed','Feishu session install');
-  view=node.pluginCenter.view();
+  await waitFor(async ()=>(await node.pluginCenter.view()).packages[0]?.state==='installed','Feishu session install');
+  view=await node.pluginCenter.view();
   assert.equal(view.instances.length,0,'installation creates no default instance and starts no scan');
   assert.equal(view.sourceContributions?.[0]?.title,'飞书会话');
   assert.equal(view.sourceContributions?.[0]?.attachToBinding,'lark');
@@ -267,22 +268,22 @@ test('official Feishu session installs on the existing Lark account, archives se
 
   const check=await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/check',headers,payload:{expectedRevision:instance.revision,operationId:randomUUID()}});
   assert.equal(check.statusCode,200,check.body);
-  await waitFor(()=>node.pluginCenter.instanceView(instance.id).observed==='ready','Feishu session check');
-  const checkedView=node.pluginCenter.instanceView(instance.id);
+  await waitFor(async ()=>(await node.pluginCenter.instanceView(instance.id)).observed==='ready','Feishu session check');
+  const checkedView=await node.pluginCenter.instanceView(instance.id);
   assert.equal(checkedView.capabilities.some(value=>value.id==='source.connector'&&value.state==='verified'),true);
   assert.equal(checkedView.capabilities.some(value=>value.id==='message.send'&&value.state==='verified'),true);
   assert.equal(fake.calls.length,0,'check verifies package and host binding without a Feishu login');
 
   const enable=await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/enable',headers,payload:{expectedRevision:checkedView.revision,operationId:randomUUID()}});
   assert.equal(enable.statusCode,200);
-  await waitFor(()=>{const value=node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'Feishu session enable');
-  await waitFor(()=>node.pluginCenter.view().sourceContributions?.[0]?.state==='enabled','Feishu session source contribution enabled');
+  await waitFor(async ()=>{const value=await node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'Feishu session enable');
+  await waitFor(async ()=>(await node.pluginCenter.view()).sourceContributions?.[0]?.state==='enabled','Feishu session source contribution enabled');
   for(let attempt=0;attempt<200;attempt++){
     if((await node.app.inject({url:'/api/connectors/feishu-session',headers})).statusCode===200)break;
     if(attempt===199)throw new Error('Timed out waiting for Feishu session owner routes');
     await new Promise(resolve=>setTimeout(resolve,25));
   }
-  assert.equal(node.sources.listSources().length,0,'enabling is not authorization and starts no scan');
+  assert.equal((await node.sources.listSources()).length,0,'enabling is not authorization and starts no scan');
   assert.equal(fake.calls.length,0,'enabling does not log in or read Feishu');
   assert.equal((await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/archive/start',payload:{}})).statusCode,401,'Feishu session owner routes reject missing owner authorization');
 
@@ -326,10 +327,10 @@ test('official Feishu session installs on the existing Lark account, archives se
   }
   const larkStatusBefore=(await node.app.inject({url:'/api/connectors/lark',headers})).json() as {connected:boolean;selection:unknown};
   assert.equal(larkStatusBefore.connected,true);
-  const larkSourcesBefore=()=>node.sources.listSources().filter(source=>source.kind==='lark-docs'||source.kind==='lark-calendar');
-  assert.equal(larkSourcesBefore().length,2);
-  assert.equal(larkSourcesBefore().every(source=>source.enabled),true);
-  assert.equal(node.sources.listItems({kind:'file'}).items.length>=1,true);
+  const larkSourcesBefore=async ()=>(await node.sources.listSources()).filter(source=>source.kind==='lark-docs'||source.kind==='lark-calendar');
+  assert.equal((await larkSourcesBefore()).length,2);
+  assert.equal((await larkSourcesBefore()).every(source=>source.enabled),true);
+  assert.equal((await node.sources.listItems({kind:'file'})).items.length>=1,true);
   const storedLark=readFileSync(join(directory,'connectors','lark.json'),'utf8');
 
   fake.calls.length=0;
@@ -357,10 +358,10 @@ test('official Feishu session installs on the existing Lark account, archives se
   assert.equal(archiveLogin.includes('im:message.send_as_user'),false,'archive authorization never requests a send scope');
   assert.equal(archiveLogin.includes('im:message'),false,'archive authorization never requests the send-capable message scope');
   assert.equal(fake.calls.some(call=>call.kind==='im-chats'||call.kind==='im-messages'),false,'authorization alone reads no chat or message');
-  assert.equal(node.sources.listSources().filter(source=>source.kind===feishu.kind).length,0);
+  assert.equal((await node.sources.listSources()).filter(source=>source.kind===feishu.kind).length,0);
   const larkStatusAfterAuth=(await node.app.inject({url:'/api/connectors/lark',headers})).json() as {connected:boolean;selection:unknown};
   assert.deepEqual(larkStatusAfterAuth.selection,larkStatusBefore.selection,'adding message scopes leaves the document/calendar selection unchanged');
-  assert.equal(larkSourcesBefore().every(source=>source.enabled),true,'existing document/calendar sources stay enabled');
+  assert.equal((await larkSourcesBefore()).every(source=>source.enabled),true,'existing document/calendar sources stay enabled');
   assert.equal(readFileSync(join(directory,'connectors','lark.json'),'utf8'),storedLark,'the package never rewrites lark.json');
 
   const candidates=await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/candidates',headers,payload:{}});
@@ -375,27 +376,27 @@ test('official Feishu session installs on the existing Lark account, archives se
   const selectedGroup=await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/select',headers,payload:{selected:[{id:'oc_generated_group',type:'group'}]}});
   assert.equal(selectedGroup.statusCode,200,selectedGroup.body);
   const selectedStatus=selectedGroup.json() as {selected:{id:string;type:string;name:string}[]};
-  const officialSources=()=>node.sources.listSources().filter(source=>source.kind===feishu.kind);
-  assert.equal(officialSources().length,1,'only the explicitly checked group enters the scope');
-  assert.deepEqual(selectedStatus.selected,[{id:'oc_generated_group',type:'group',name:'Generated group',sourceId:officialSources()[0]!.id,initialSync:'all'}]);
-  assert.equal(officialSources()[0]!.enabled,true);
-  assert.equal(officialSources().some(source=>source.name.includes('私信')),false,'unchecked direct messages stay outside the scope');
+  const officialSources=async ()=>(await node.sources.listSources()).filter(source=>source.kind===feishu.kind);
+  assert.equal((await officialSources()).length,1,'only the explicitly checked group enters the scope');
+  assert.deepEqual(selectedStatus.selected,[{id:'oc_generated_group',type:'group',name:'Generated group',sourceId:(await officialSources())[0]!.id,initialSync:'all'}]);
+  assert.equal((await officialSources())[0]!.enabled,true);
+  assert.equal((await officialSources()).some(source=>source.name.includes('私信')),false,'unchecked direct messages stay outside the scope');
   assert.equal(fake.calls.some(call=>call.kind==='im-messages'),false,'selection alone reads no message body');
 
   const firstSync=await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/sync',headers,payload:{}});
   assert.equal(firstSync.statusCode,200,firstSync.body);
-  const sourceId=officialSources()[0]!.id;
+  const sourceId=(await officialSources())[0]!.id;
   const historyCalls=fake.calls.filter(call=>call.kind==='im-messages');
   assert.equal(historyCalls.length,1,'only the checked group is read');
   assert.equal(historyCalls[0]!.kind==='im-messages'?historyCalls[0]!.chatId:undefined,'oc_generated_group');
   const firstStart=Number(historyCalls[0]!.kind==='im-messages'?historyCalls[0]!.startTime:0);
   assert.equal(firstStart,0,'all reads the full authorized history instead of an implicit thirty-day window');
   assert.equal(fake.calls.some(call=>call.kind==='im-messages'&&call.chatId==='oc_generated_p2p'),false,'unchecked direct messages are never read');
-  const firstItem=node.sources.getItem(sourceId,'om_generated_group_1');
+  const firstItem=await node.sources.getItem(sourceId,'om_generated_group_1');
   assert.equal(firstItem?.title.includes('Generated group'),true);
   assert.match(firstItem?.text??'',/Generated group hello/);
-  assert.equal(node.sources.history(sourceId,'om_generated_group_1').length,1);
-  assert.equal(node.sources.getItem(sourceId,'om_generated_p2p_1'),undefined);
+  assert.equal((await node.sources.history(sourceId,'om_generated_group_1')).length,1);
+  assert.equal(await node.sources.getItem(sourceId,'om_generated_p2p_1'),undefined);
 
   fake.editMessage('om_generated_group_2','Generated group follow-up edited');
   fake.addMessage('oc_generated_group',{message_id:'om_generated_group_3',msg_type:'text',create_time:String(Date.now()-1),chat_id:'oc_generated_group',sender:{id:'ou_dave',id_type:'open_id',sender_type:'user'},body:{content:JSON.stringify({text:'Generated new group message'})}});
@@ -404,17 +405,17 @@ test('official Feishu session installs on the existing Lark account, archives se
   const secondHistory=fake.calls.filter(call=>call.kind==='im-messages').at(-1)!;
   assert.equal(secondHistory.kind==='im-messages'?secondHistory.chatId:undefined,'oc_generated_group');
   assert.equal(secondHistory.kind==='im-messages'?secondHistory.startTime:undefined,'0','later fixed-window sweeps also discover edits and new replies to old roots');
-  const followUpHistory=node.sources.history(sourceId,'om_generated_group_2');
+  const followUpHistory=await node.sources.history(sourceId,'om_generated_group_2');
   assert.equal(followUpHistory.length,2,'an edited message enters the version chain');
   assert.match(followUpHistory[0]!.text,/follow-up edited/);
   assert.match(followUpHistory[1]!.text,/follow-up/);
-  assert.equal(node.sources.getItem(sourceId,'om_generated_group_3')?.text.includes('Generated new group message'),true);
+  assert.equal((await node.sources.getItem(sourceId,'om_generated_group_3'))?.text.includes('Generated new group message'),true);
   assert.equal(fake.calls.some(call=>call.kind==='im-messages'&&call.chatId==='oc_generated_p2p'),false);
 
   inventory=(await node.app.inject({url:'/api/action-capabilities',headers})).json() as typeof inventory;
   const currentChoice=inventory.centralConnectors.find(value=>value.capability.id==='message.send')!;
   const provider=inventory.providers.find(value=>value.capability.id==='message.send')!;
-  const officialSource=officialSources()[0]!;
+  const officialSource=(await officialSources())[0]!;
   const sourceIdentity={sourceId:officialSource.id,kind:officialSource.kind,deviceId:officialSource.deviceId,platform:officialSource.platform};
   let actionsView=(await node.app.inject({url:'/api/actions',headers})).json() as {messageRevision:number};
   assert.equal(actionsView.messageRevision,0);
@@ -444,9 +445,9 @@ test('official Feishu session installs on the existing Lark account, archives se
   assert.equal(fake.sentCalls().length,0,'creating a proposal never sends');
   const readOnlyConfirm=await node.app.inject({method:'POST',url:'/api/actions/'+readOnlyProposal.proposal.id+'/confirm',headers,payload:{version:readOnlyProposal.proposal.version,target:currentChoice.target,message:readOnlyProposal.proposal.message}});
   assert.equal(readOnlyConfirm.statusCode,200,readOnlyConfirm.body);
-  await waitFor(()=>node.actions.get(readOnlyProposal.proposal.id).status==='uncertain','a send without the second authorization settles uncertain');
+  await waitFor(async ()=>(await node.actions.get(readOnlyProposal.proposal.id)).status==='uncertain','a send without the second authorization settles uncertain');
   assert.equal(fake.sentCalls().length,0,'archive authorization alone can never call the send path');
-  assert.equal(node.actions.get(readOnlyProposal.proposal.id).externalId,undefined);
+  assert.equal((await node.actions.get(readOnlyProposal.proposal.id)).externalId,undefined);
 
   const sendStart=await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/send/start',headers,payload:{}});
   assert.equal(sendStart.statusCode,200,sendStart.body);
@@ -466,7 +467,7 @@ test('official Feishu session installs on the existing Lark account, archives se
   for(const scope of LARK_IM_READ_SCOPES)assert.equal(sendLogin.includes(scope),true,'send authorization preserves the read scope '+scope);
   for(const scope of LARK_SCOPES)assert.equal(sendLogin.includes(scope),true,'send authorization preserves the document scope '+scope);
   assert.equal(readFileSync(join(directory,'connectors','lark.json'),'utf8'),storedLark,'send authorization never rewrites lark.json');
-  const scanBeforeSend=node.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session.scan.0'").get()!.json;
+  const scanBeforeSend=(await node.store.db.get("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session.scan.0'"))!.json;
 
   actionsView=(await node.app.inject({url:'/api/actions',headers})).json() as {messageRevision:number};
   const approvedProposalResponse=await node.app.inject({method:'POST',url:'/api/actions/messages',headers,payload:{operationId:randomUUID(),expectedRevision:actionsView.messageRevision,target:currentChoice.target,message:{conversationId:'oc_generated_group',conversationName:'Generated group',text:'Generated owner approved feishu message'}}});
@@ -475,27 +476,27 @@ test('official Feishu session installs on the existing Lark account, archives se
   assert.equal(fake.sentCalls().length,0,'an authorized proposal still waits for owner confirmation');
   const approvedConfirm=await node.app.inject({method:'POST',url:'/api/actions/'+approvedProposal.proposal.id+'/confirm',headers,payload:{version:approvedProposal.proposal.version,target:currentChoice.target,message:approvedProposal.proposal.message}});
   assert.equal(approvedConfirm.statusCode,200,approvedConfirm.body);
-  await waitFor(()=>node.actions.get(approvedProposal.proposal.id).status==='succeeded','the host dispatches the confirmed message');
+  await waitFor(async ()=>(await node.actions.get(approvedProposal.proposal.id)).status==='succeeded','the host dispatches the confirmed message');
   assert.equal(fake.sentCalls().length,1);
   const sentCall=fake.sentCalls()[0]!;
   assert.equal(sentCall.kind==='im-send'?sentCall.chatId:undefined,'oc_generated_group');
   assert.equal(sentCall.kind==='im-send'?sentCall.text:undefined,'Generated owner approved feishu message');
-  const completed=node.actions.get(approvedProposal.proposal.id);
+  const completed=await node.actions.get(approvedProposal.proposal.id);
   assert.equal(completed.target&&'executionLocation' in completed.target?completed.target.executionLocation:undefined,'central-connector');
   assert.ok(completed.operationId);
   const sentMessageId='om_generated_sent_1';
   assert.equal(completed.externalId,'oc_generated_group:'+sentMessageId);
-  const archivedSent=node.sources.getItem(sourceId,sentMessageId);
+  const archivedSent=await node.sources.getItem(sourceId,sentMessageId);
   assert.equal(archivedSent?.text.includes('Generated owner approved feishu message'),true,'the sent message is archived again');
-  assert.equal(node.sources.history(sourceId,sentMessageId).length,1);
-  assert.equal(node.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session.scan.0'").get()!.json,scanBeforeSend,'sending archives evidence without advancing history, fixed window or completion watermarks');
+  assert.equal((await node.sources.history(sourceId,sentMessageId)).length,1);
+  assert.equal((await node.store.db.get("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session.scan.0'"))!.json,scanBeforeSend,'sending archives evidence without advancing history, fixed window or completion watermarks');
 
   actionsView=(await node.app.inject({url:'/api/actions',headers})).json() as {messageRevision:number};
   const unselectedProposalResponse=await node.app.inject({method:'POST',url:'/api/actions/messages',headers,payload:{operationId:randomUUID(),expectedRevision:actionsView.messageRevision,target:currentChoice.target,message:{conversationId:'oc_generated_p2p',conversationName:'Unselected direct message',text:'Generated message outside the selected scope'}}});
   assert.equal(unselectedProposalResponse.statusCode,200);
   const unselectedProposal=unselectedProposalResponse.json() as {proposal:{id:string;version:number;message:{conversationId:string;text:string}}};
   assert.equal((await node.app.inject({method:'POST',url:'/api/actions/'+unselectedProposal.proposal.id+'/confirm',headers,payload:{version:unselectedProposal.proposal.version,target:currentChoice.target,message:unselectedProposal.proposal.message}})).statusCode,200);
-  await waitFor(()=>node.actions.get(unselectedProposal.proposal.id).status==='uncertain','an unselected conversation cannot be sent to');
+  await waitFor(async ()=>(await node.actions.get(unselectedProposal.proposal.id)).status==='uncertain','an unselected conversation cannot be sent to');
   assert.equal(fake.sentCalls().length,1,'no send leaves the selected scope');
 
   const sendDisconnect=await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/send/disconnect',headers,payload:{}});
@@ -506,19 +507,19 @@ test('official Feishu session installs on the existing Lark account, archives se
   assert.equal(revokedProposalResponse.statusCode,200);
   const revokedProposal=revokedProposalResponse.json() as {proposal:{id:string;version:number;message:{conversationId:string;text:string}}};
   assert.equal((await node.app.inject({method:'POST',url:'/api/actions/'+revokedProposal.proposal.id+'/confirm',headers,payload:{version:revokedProposal.proposal.version,target:currentChoice.target,message:revokedProposal.proposal.message}})).statusCode,200);
-  await waitFor(()=>node.actions.get(revokedProposal.proposal.id).status==='uncertain','a revoked send authorization stops execution');
+  await waitFor(async ()=>(await node.actions.get(revokedProposal.proposal.id)).status==='uncertain','a revoked send authorization stops execution');
   assert.equal(fake.sentCalls().length,1);
 
   const shrink=await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/select',headers,payload:{selected:[]}});
   assert.equal(shrink.statusCode,200,shrink.body);
-  assert.equal(officialSources().every(source=>!source.enabled),true);
+  assert.equal((await officialSources()).every(source=>!source.enabled),true);
   assert.equal((await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/sync',headers,payload:{}})).statusCode,409,'shrinking to no selection stops new sync');
   assert.equal(fake.calls.filter(call=>call.kind==='im-messages').length,2,'shrinking issues no new history read');
-  assert.equal(node.sources.getItem(sourceId,sentMessageId)?.text.includes('Generated owner approved feishu message'),true,'shrinking keeps archived messages');
+  assert.equal((await node.sources.getItem(sourceId,sentMessageId))?.text.includes('Generated owner approved feishu message'),true,'shrinking keeps archived messages');
 
   const reselect=await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/select',headers,payload:{selected:[{id:'oc_generated_group',type:'group'}]}});
   assert.equal(reselect.statusCode,200,reselect.body);
-  assert.equal(officialSources()[0]!.enabled,true);
+  assert.equal((await officialSources())[0]!.enabled,true);
   const beforeDisconnectCalls=fake.calls.length;
   const disconnected=await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/disconnect',headers,payload:{}});
   assert.equal(disconnected.statusCode,200,disconnected.body);
@@ -526,29 +527,29 @@ test('official Feishu session installs on the existing Lark account, archives se
   assert.equal(afterDisconnect.archiveAuthorized,false);
   assert.equal(afterDisconnect.sendAuthorized,false);
   assert.deepEqual(afterDisconnect.selected,[]);
-  assert.equal(officialSources().every(source=>!source.enabled),true);
+  assert.equal((await officialSources()).every(source=>!source.enabled),true);
   assert.equal(fake.calls.length,beforeDisconnectCalls,'disconnect issues no Feishu request');
   const beforeDisconnectedSync=fake.calls.length;
   assert.equal((await node.app.inject({method:'POST',url:'/api/connectors/feishu-session/sync',headers,payload:{}})).statusCode,403,'disconnect stops every new Feishu session read');
   assert.equal(fake.calls.slice(beforeDisconnectedSync).some(call=>call.kind==='im-messages'),false,'a disconnected source never reads history');
-  assert.equal(node.sources.getItem(sourceId,sentMessageId)?.text.includes('Generated owner approved feishu message'),true,'disconnect keeps archived messages');
-  assert.equal(node.sources.history(sourceId,'om_generated_group_2').length,2,'disconnect keeps the prior version chain');
-  const retainedState=node.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session'").all().map(row=>String((row as {json:string}).json)).join('\n');
+  assert.equal((await node.sources.getItem(sourceId,sentMessageId))?.text.includes('Generated owner approved feishu message'),true,'disconnect keeps archived messages');
+  assert.equal((await node.sources.history(sourceId,'om_generated_group_2')).length,2,'disconnect keeps the prior version chain');
+  const retainedState=(await node.store.db.all("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session'")).map(row=>String((row as {json:string}).json)).join('\n');
   assert.equal(retainedState.includes('private-generated-device-code'),false,'the device code is never persisted');
   assert.equal(retainedState.includes('accessToken'),false,'the package stores no Feishu token');
 
   const larkStatusAfter=(await node.app.inject({url:'/api/connectors/lark',headers})).json() as {connected:boolean;selection:unknown};
   assert.equal(larkStatusAfter.connected,true,'the existing Feishu connection stays connected');
   assert.deepEqual(larkStatusAfter.selection,larkStatusBefore.selection,'the existing document/calendar selection is untouched');
-  assert.equal(larkSourcesBefore().every(source=>source.enabled),true,'existing document/calendar sources stay enabled');
+  assert.equal((await larkSourcesBefore()).every(source=>source.enabled),true,'existing document/calendar sources stay enabled');
   assert.equal(readFileSync(join(directory,'connectors','lark.json'),'utf8'),storedLark,'disconnect never rewrites lark.json');
 
   const invitation=await node.app.inject({method:'POST',url:'/api/connections/collector-invitations',headers,payload:{serverUrl:'https://generated.invalid',label:'Generated Feishu session review device'}});
   const paired=await node.app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.json().invitation.code,deviceId:'generated-feishu-session-collector-device',deviceName:'Generated Feishu session collector',platform:'macos'}});
   const collector={authorization:'Bearer '+paired.json().token};
   assert.equal((await node.app.inject({method:'POST',url:'/api/actions/messages',headers:collector,payload:{operationId:randomUUID(),expectedRevision:0,target:currentChoice.target,message:{conversationId:'oc_generated_group',text:'Generated collector attempt'}}})).statusCode,403,'a collector cannot create a message send proposal');
-  assert.equal((await node.app.inject({method:'POST',url:'/api/actions/'+revokedProposal.proposal.id+'/confirm',headers:collector,payload:{version:node.actions.get(revokedProposal.proposal.id).version,target:currentChoice.target,message:revokedProposal.proposal.message}})).statusCode,403,'a collector cannot confirm a message send');
-  assert.equal(node.actions.catalog().items.some(item=>item.id===approvedProposal.proposal.id),false,'the read-only Ask catalog never exposes message sends');
+  assert.equal((await node.app.inject({method:'POST',url:'/api/actions/'+revokedProposal.proposal.id+'/confirm',headers:collector,payload:{version:(await node.actions.get(revokedProposal.proposal.id)).version,target:currentChoice.target,message:revokedProposal.proposal.message}})).statusCode,403,'a collector cannot confirm a message send');
+  assert.equal((await node.actions.catalog()).items.some(item=>item.id===approvedProposal.proposal.id),false,'the read-only Ask catalog never exposes message sends');
 
   assert.deepEqual(networkCalls,[],'the package uses no network transport');
   assert.equal(fake.calls.some(call=>['document','documents-search','calendars','events','minutes-search','minutes-metadata','minutes-transcript','minutes-media','setup','configure','install'].includes(call.kind)),false,'the official package calls no document, calendar, Minutes or setup command');

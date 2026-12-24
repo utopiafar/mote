@@ -26,9 +26,9 @@ const followTs=`${baseTs+1}.000100`;
 const newTs=`${baseTs+2}.000100`;
 const postedTsValue=`${baseTs+10}.000100`;
 
-function waitFor(check:()=>boolean,description:string){
+function waitFor(check:()=>boolean|Promise<boolean>,description:string){
   const until=Date.now()+10000;
-  return (async()=>{while(Date.now()<until){if(check())return;await new Promise(resolve=>setTimeout(resolve,25));}throw new Error('Timed out waiting for '+description);})();
+  return (async()=>{while(Date.now()<until){if(await check())return;await new Promise(resolve=>setTimeout(resolve,25));}throw new Error('Timed out waiting for '+description);})();
 }
 function rejectingGitHub(calls:string[]):PluginReleaseTransport{
   return async url=>{calls.push(url);throw new Error('GitHub transport must not be used for the in-repo official Slack package: '+url);};
@@ -181,7 +181,7 @@ test('official Slack install, read-only archive, separated send authorization an
   Object.defineProperty(node.pluginCenter.releases,'transport',{value:rejectingGitHub(githubCalls)});
   t.after(async()=>{delete process.env[secretName];await node.app.close();rmSync(directory,{recursive:true,force:true});});
 
-  let view=node.pluginCenter.view();
+  let view=await node.pluginCenter.view();
   assert.ok(view.catalog.some(entry=>entry.repository===slack.repository&&entry.tag===slack.tag));
   assert.equal(view.sourceContributions?.length??0,0);
 
@@ -201,8 +201,8 @@ test('official Slack install, read-only archive, separated send authorization an
 
   const install=await node.app.inject({method:'POST',url:'/api/plugins/install',headers,payload:{previewId:preview.id,expectedRevision:view.revision,operationId:randomUUID()}});
   assert.equal(install.statusCode,200);
-  await waitFor(()=>node.pluginCenter.view().packages[0]?.state==='installed','Slack install');
-  view=node.pluginCenter.view();
+  await waitFor(async ()=>(await node.pluginCenter.view()).packages[0]?.state==='installed','Slack install');
+  view=await node.pluginCenter.view();
   assert.equal(view.instances.length,0,'installation creates no default instance and starts no scan');
   assert.equal(view.sourceContributions?.[0]?.title,'Slack 归档');
   assert.equal(view.sourceContributions?.[0]?.state,'installed');
@@ -214,30 +214,30 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal(configured.statusCode,200);
   const instance=configured.json() as {id:string;revision:number;secretStatus:Record<string,boolean>};
   assert.equal(instance.secretStatus.clientSecret,true);
-  const stored=node.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_build_instance'").all().map(row=>String((row as {json:string}).json)).join('\n');
+  const stored=(await node.store.db.all("SELECT metadata_json::text AS json FROM plugin_control_state WHERE kind='plugin_build_instance'")).map(row=>String((row as {json:string}).json)).join('\n');
   assert.equal(stored.includes(secretValue),false,'the resolved secret is never persisted in the instance');
   assert.equal(stored.includes('${'+secretName+'}'),true,'only the opaque reference is persisted');
   assert.equal(transport.calls.length,0,'configuration does not contact Slack');
 
   const check=await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/check',headers,payload:{expectedRevision:instance.revision,operationId:randomUUID()}});
   assert.equal(check.statusCode,200);
-  await waitFor(()=>node.pluginCenter.instanceView(instance.id).observed==='ready','Slack check');
-  const checkedView=node.pluginCenter.instanceView(instance.id);
+  await waitFor(async ()=>(await node.pluginCenter.instanceView(instance.id)).observed==='ready','Slack check');
+  const checkedView=await node.pluginCenter.instanceView(instance.id);
   assert.equal(checkedView.capabilities.some(value=>value.id==='source.connector'&&value.state==='verified'),true);
   assert.equal(checkedView.capabilities.some(value=>value.id==='message.send'&&value.state==='verified'),true);
-  assert.equal(node.sources.listSources().length,0,'checking does not authorize or read Slack');
+  assert.equal((await node.sources.listSources()).length,0,'checking does not authorize or read Slack');
   assert.equal(transport.calls.length,0);
 
   const enable=await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/enable',headers,payload:{expectedRevision:checkedView.revision,operationId:randomUUID()}});
   assert.equal(enable.statusCode,200);
-  await waitFor(()=>{const value=node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'Slack enable');
-  await waitFor(()=>node.pluginCenter.view().sourceContributions?.[0]?.state==='enabled','Slack source contribution enabled');
+  await waitFor(async ()=>{const value=await node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'Slack enable');
+  await waitFor(async ()=>(await node.pluginCenter.view()).sourceContributions?.[0]?.state==='enabled','Slack source contribution enabled');
   for(let attempt=0;attempt<200;attempt++){
     if((await node.app.inject({url:'/api/connectors/slack',headers})).statusCode===200)break;
     if(attempt===199)throw new Error('Timed out waiting for Slack owner routes');
     await new Promise(resolve=>setTimeout(resolve,25));
   }
-  assert.equal(node.sources.listSources().length,0,'enabling is not authorization and starts no scan');
+  assert.equal((await node.sources.listSources()).length,0,'enabling is not authorization and starts no scan');
   assert.equal(transport.calls.length,0);
   assert.equal(transport.postCalls().length,0,'enable itself never sends a message');
 
@@ -280,7 +280,7 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal(readStatus.readOnly,true);
   assert.equal(readStatus.sendAuthorized,false,'archive authorization does not authorize sending');
   assert.deepEqual(readStatus.selected,[]);
-  assert.equal(node.sources.listSources().length,0,'authorization alone pulls no Slack content');
+  assert.equal((await node.sources.listSources()).length,0,'authorization alone pulls no Slack content');
 
   const candidates=await node.app.inject({method:'POST',url:'/api/connectors/slack/candidates',headers,payload:{}});
   assert.equal(candidates.statusCode,200);
@@ -295,15 +295,15 @@ test('official Slack install, read-only archive, separated send authorization an
   const selected=await node.app.inject({method:'POST',url:'/api/connectors/slack/select',headers,payload:{selected:[{id:'C1',type:'channel'}]}});
   assert.equal(selected.statusCode,200);
   const selectedStatus=selected.json() as {status:{selected:{id:string;type:string}[]}};
-  const slackSources=()=>node.sources.listSources().filter(source=>source.kind==='mote.official.slack');
-  assert.equal(slackSources().length,1,'only the explicitly checked channel enters the scope');
-  assert.deepEqual(selectedStatus.status.selected,[{id:'C1',type:'channel',name:'general',sourceId:slackSources()[0]!.id,initialSync:'all'}]);
-  assert.equal(slackSources()[0]!.enabled,true);
+  const slackSources=async ()=>(await node.sources.listSources()).filter(source=>source.kind==='mote.official.slack');
+  assert.equal((await slackSources()).length,1,'only the explicitly checked channel enters the scope');
+  assert.deepEqual(selectedStatus.status.selected,[{id:'C1',type:'channel',name:'general',sourceId:(await slackSources())[0]!.id,initialSync:'all'}]);
+  assert.equal((await slackSources())[0]!.enabled,true);
   assert.equal(transport.calls.some(call=>call.pathname==='/api/conversations.history'),false,'selection alone reads no message body');
 
   const firstSync=await node.app.inject({method:'POST',url:'/api/connectors/slack/sync',headers,payload:{}});
   assert.equal(firstSync.statusCode,200);
-  const sourceId=slackSources()[0]!.id;
+  const sourceId=(await slackSources())[0]!.id;
   const historyCalls=transport.calls.filter(call=>call.pathname==='/api/conversations.history');
   assert.equal(historyCalls.length,2,'the checked channel is scanned and its thread reference is located');
   assert.equal(historyCalls[1]!.search.oldest,parentTs);
@@ -312,13 +312,13 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal(firstOldest,0,'all history is not silently limited to thirty days');
   assert.equal(transport.calls.some(call=>call.pathname==='/api/conversations.history'&&call.search.channel!=='C1'),false,'unchecked channels and DMs are never read');
   assert.equal(transport.calls.some(call=>call.pathname==='/api/conversations.replies'),true,'thread replies are read for selected messages');
-  const firstItem=node.sources.getItem(sourceId,parentTs);
+  const firstItem=await node.sources.getItem(sourceId,parentTs);
   assert.equal(firstItem?.title.includes('general'),true);
   assert.match(firstItem?.text??'',/Generated general hello/);
   assert.doesNotMatch(firstItem?.text??'',/Generated thread reply/);
-  const replyItem=node.sources.getItem(sourceId,replyTs);assert.match(replyItem?.text??'',/Generated thread reply/);assert.equal(replyItem?.document?.originalMetadata?.parentExternalId,parentTs);
+  const replyItem=await node.sources.getItem(sourceId,replyTs);assert.match(replyItem?.text??'',/Generated thread reply/);assert.equal(replyItem?.document?.originalMetadata?.parentExternalId,parentTs);
   assert.match(firstItem?.uri??'',/^https:\/\/generated\.slack\.com\/archives\/C1\//);
-  assert.equal(node.sources.history(sourceId,parentTs).length,1);
+  assert.equal((await node.sources.history(sourceId,parentTs)).length,1);
 
   transport.setMessageText(followTs,'Generated general follow-up edited');
   transport.addMessage({ts:newTs,user:'U3',text:'Generated new message'});
@@ -327,26 +327,26 @@ test('official Slack install, read-only archive, separated send authorization an
   const secondHistory=transport.calls.filter(call=>call.pathname==='/api/conversations.history'&&call.search.oldest==='0').at(-1)!;
   assert.equal(secondHistory.search.channel,'C1');
   assert.equal(secondHistory.search.oldest,'0','bounded full-history review also discovers new replies on old roots');
-  const followUpHistory=node.sources.history(sourceId,followTs);
+  const followUpHistory=await node.sources.history(sourceId,followTs);
   assert.equal(followUpHistory.length,2,'an edited message enters the version chain');
   assert.match(followUpHistory[0]!.text,/follow-up edited/);
   assert.match(followUpHistory[1]!.text,/follow-up/);
-  assert.equal(node.sources.getItem(sourceId,newTs)?.text.includes('Generated new message'),true);
+  assert.equal((await node.sources.getItem(sourceId,newTs))?.text.includes('Generated new message'),true);
 
   const beforeLifecycle=transport.calls.length;
-  let current=node.pluginCenter.instanceView(instance.id);
+  let current=await node.pluginCenter.instanceView(instance.id);
   const disable=await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/disable',headers,payload:{expectedRevision:current.revision,operationId:randomUUID()}});
   assert.equal(disable.statusCode,200);
-  await waitFor(()=>!node.pluginCenter.instanceView(instance.id).desired,'Slack disable');
+  await waitFor(async ()=>!(await node.pluginCenter.instanceView(instance.id)).desired,'Slack disable');
   for(let attempt=0;attempt<200;attempt++){
     if((await node.app.inject({url:'/api/connectors/slack',headers})).statusCode===404)break;
     if(attempt===199)throw new Error('Timed out waiting for Slack routes to release');
     await new Promise(resolve=>setTimeout(resolve,25));
   }
-  current=node.pluginCenter.instanceView(instance.id);
+  current=await node.pluginCenter.instanceView(instance.id);
   const reenable=await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/enable',headers,payload:{expectedRevision:current.revision,operationId:randomUUID()}});
   assert.equal(reenable.statusCode,200);
-  await waitFor(()=>{const value=node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'Slack re-enable');
+  await waitFor(async ()=>{const value=await node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'Slack re-enable');
   for(let attempt=0;attempt<200;attempt++){
     if((await node.app.inject({url:'/api/connectors/slack',headers})).statusCode===200)break;
     if(attempt===199)throw new Error('Timed out waiting for Slack routes to remount');
@@ -361,7 +361,7 @@ test('official Slack install, read-only archive, separated send authorization an
   inventory=(await node.app.inject({url:'/api/action-capabilities',headers})).json() as typeof inventory;
   const currentChoice=inventory.centralConnectors.find(value=>value.capability.id==='message.send')!;
   const provider=inventory.providers.find(value=>value.capability.id==='message.send')!;
-  const slackSource=slackSources()[0]!;
+  const slackSource=(await slackSources())[0]!;
   const sourceIdentity={sourceId:slackSource.id,kind:slackSource.kind,deviceId:slackSource.deviceId,platform:slackSource.platform};
   let actionsView=(await node.app.inject({url:'/api/actions',headers})).json() as {messageRevision:number};
   assert.equal(actionsView.messageRevision,0);
@@ -401,9 +401,9 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal((await node.app.inject({url:'/api/actions/'+firstProposal.proposal.id,headers})).statusCode,200);
   const firstConfirm=await node.app.inject({method:'POST',url:'/api/actions/'+firstProposal.proposal.id+'/confirm',headers,payload:{version:firstProposal.proposal.version,target:currentChoice.target,message:firstProposal.proposal.message}});
   assert.equal(firstConfirm.statusCode,200,firstConfirm.body);
-  await waitFor(()=>node.actions.get(firstProposal.proposal.id).status==='uncertain','a send without the second authorization settles uncertain');
+  await waitFor(async ()=>(await node.actions.get(firstProposal.proposal.id)).status==='uncertain','a send without the second authorization settles uncertain');
   assert.equal(transport.postCalls().length,0,'the read token alone can never call chat.postMessage');
-  assert.equal(node.actions.get(firstProposal.proposal.id).externalId,undefined);
+  assert.equal((await node.actions.get(firstProposal.proposal.id)).externalId,undefined);
   assert.equal((await node.app.inject({url:'/api/connectors/slack',headers})).json().sendAuthorized,false);
 
   const sendStart=await node.app.inject({method:'POST',url:'/api/connectors/slack/send/start',headers,payload:{}});
@@ -432,27 +432,27 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal(transport.postCalls().length,0,'an authorized proposal still waits for owner confirmation');
   transport.setHistoryPages(21);
   const boundedSync=await node.app.inject({method:'POST',url:'/api/connectors/slack/sync',headers,payload:{}});assert.equal(boundedSync.statusCode,200,boundedSync.body);
-  const scanBeforeSend=node.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack.scan.0'").get()!.json;
+  const scanBeforeSend=(await node.store.db.get("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack.scan.0'"))!.json;
   assert.equal(JSON.parse(String(scanBeforeSend)).complete,false);assert.equal(JSON.parse(String(scanBeforeSend)).history.cursor,'20');
   const secondConfirm=await node.app.inject({method:'POST',url:'/api/actions/'+secondProposal.proposal.id+'/confirm',headers,payload:{version:secondProposal.proposal.version,target:currentChoice.target,message:secondProposal.proposal.message}});
   assert.equal(secondConfirm.statusCode,200,secondConfirm.body);
-  await waitFor(()=>node.actions.get(secondProposal.proposal.id).status==='succeeded','the host dispatches the confirmed message');
+  await waitFor(async ()=>(await node.actions.get(secondProposal.proposal.id)).status==='succeeded','the host dispatches the confirmed message');
   assert.equal(transport.postCalls().length,1);
-  assert.equal(node.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack.scan.0'").get()!.json,scanBeforeSend,'a real host-dispatched send cannot advance or rewrite incomplete history coverage');
+  assert.equal((await node.store.db.get("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack.scan.0'"))!.json,scanBeforeSend,'a real host-dispatched send cannot advance or rewrite incomplete history coverage');
   transport.setHistoryPages(0);
   const postedCall=transport.postCalls()[0]!;
   assert.equal(postedCall.form.channel,'C1');
   assert.equal(postedCall.form.text,'Generated owner approved message');
   assert.equal(postedCall.headers.authorization,'Bearer generated-send-token','only the send token calls chat.postMessage');
   assert.notEqual((transport.calls.find(call=>call.pathname==='/api/conversations.history')!).headers.authorization,'Bearer generated-send-token','the send token never reads history');
-  const completed=node.actions.get(secondProposal.proposal.id);
+  const completed=await node.actions.get(secondProposal.proposal.id);
   assert.equal(completed.target && 'executionLocation' in completed.target ? completed.target.executionLocation : undefined,'central-connector');
   assert.ok(completed.operationId);
   const postedTs=transport.lastPostedTs()!;
   assert.equal(completed.externalId,'C1:'+postedTs);
-  const archived=node.sources.getItem(sourceId,postedTs);
+  const archived=await node.sources.getItem(sourceId,postedTs);
   assert.equal(archived?.text.includes('Generated owner approved message'),true,'the sent message is archived again');
-  assert.equal(node.sources.history(sourceId,postedTs).length,1);
+  assert.equal((await node.sources.history(sourceId,postedTs)).length,1);
 
   transport.setPostFail(true);
   actionsView=(await node.app.inject({url:'/api/actions',headers})).json() as {messageRevision:number};
@@ -460,8 +460,8 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal(failureProposalResponse.statusCode,200);
   const failureProposal=failureProposalResponse.json() as {proposal:{id:string;version:number;message:{conversationId:string;text:string}}};
   assert.equal((await node.app.inject({method:'POST',url:'/api/actions/'+failureProposal.proposal.id+'/confirm',headers,payload:{version:failureProposal.proposal.version,target:currentChoice.target,message:failureProposal.proposal.message}})).statusCode,200);
-  await waitFor(()=>node.actions.get(failureProposal.proposal.id).status==='uncertain','a failed Slack send is not reported as success');
-  const failedAction=node.actions.get(failureProposal.proposal.id);
+  await waitFor(async ()=>(await node.actions.get(failureProposal.proposal.id)).status==='uncertain','a failed Slack send is not reported as success');
+  const failedAction=await node.actions.get(failureProposal.proposal.id);
   assert.equal(failedAction.status,'uncertain');
   assert.equal(failedAction.externalId,undefined);
   assert.equal(transport.postCalls().length,2,'the confirmed attempt reached Slack but its rejection is not success');
@@ -480,14 +480,14 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal(afterDisconnect.connected,false);
   assert.equal(afterDisconnect.sendAuthorized,false);
   assert.deepEqual(afterDisconnect.selected,[]);
-  assert.equal(slackSources().every(source=>!source.enabled),true);
+  assert.equal((await slackSources()).every(source=>!source.enabled),true);
   assert.equal((await node.app.inject({method:'POST',url:'/api/connectors/slack/sync',headers,payload:{}})).statusCode,401,'disconnect stops every new Slack read');
   assert.equal(transport.calls.length,beforeDisconnect,'disconnect issues no Slack request');
-  const retainedState=node.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack'").all().map(row=>String((row as {json:string}).json)).join('\n');
+  const retainedState=(await node.store.db.all("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack'")).map(row=>String((row as {json:string}).json)).join('\n');
   assert.equal(retainedState.includes('generated-read-token'),false,'disconnect deletes the local read token');
   assert.equal(retainedState.includes('generated-send-token'),false,'disconnect deletes the local send token');
-  assert.equal(node.sources.getItem(sourceId,postedTs)?.text.includes('Generated owner approved message'),true,'disconnect keeps archived messages');
-  assert.equal(node.sources.history(sourceId,followTs).length,2,'disconnect keeps the prior version chain');
+  assert.equal((await node.sources.getItem(sourceId,postedTs))?.text.includes('Generated owner approved message'),true,'disconnect keeps archived messages');
+  assert.equal((await node.sources.history(sourceId,followTs)).length,2,'disconnect keeps the prior version chain');
 
   transport.setTokenFail(true);
   const failedStart=await node.app.inject({method:'POST',url:'/api/connectors/slack/start',headers,payload:{}});
@@ -503,5 +503,5 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.deepEqual(writeCalls,[],'the archive path issued no Slack write request');
   assert.equal(transport.calls.some(call=>/chat\.(update|delete)|files\.upload|reactions\.|conversations\.join/.test(call.pathname)),false,'no other Slack write method was called');
   assert.equal(transport.postCalls().length,2,'only the two host-confirmed send attempts used chat.postMessage');
-  assert.equal(node.actions.catalog().items.some(item=>item.id===secondProposal.proposal.id),false,'the read-only Ask catalog never exposes message sends');
+  assert.equal((await node.actions.catalog()).items.some(item=>item.id===secondProposal.proposal.id),false,'the read-only Ask catalog never exposes message sends');
 });
