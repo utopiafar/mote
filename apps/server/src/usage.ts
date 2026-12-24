@@ -16,6 +16,7 @@ class UsageBackend {
   readonly #store:Store;
   readonly ready:Promise<void>;
   private readonly pending=new Set<Promise<unknown>>();
+  private readonly revocations=new WeakSet<Error>();
   constructor(store:Store,check:()=>void){
     this.#store=store;check();
     this.ready=store.db.transaction(async tx=>{
@@ -33,7 +34,15 @@ class UsageBackend {
     void work.then(release,release);
     return work;
   }
-  async drain(){await this.ready;await Promise.all([...this.pending]);}
+  async drain(){
+    await this.ready;
+    // A revoked meter rejects its own caller. Sibling reads still wait for
+    // rollback and must see every storage failure, including database outages.
+    await Promise.all([...this.pending].map(async write=>{
+      try{await write;}
+      catch(error){if(!(error instanceof Error&&this.revocations.has(error)))throw error;}
+    }));
+  }
   async prices(check:()=>void):Promise<ModelPrice[]>{
     check();await this.ready;
     const rows=await this.#store.db.all<{json:ModelPrice}>('SELECT json FROM model_prices ORDER BY id');
@@ -55,7 +64,11 @@ class UsageBackend {
       check();
     });
   }
-  start(check:()=>void,provider:string,model:string,operation:string,attribution?:UsageAttribution){
+  start(assertCurrent:()=>void,provider:string,model:string,operation:string,attribution?:UsageAttribution){
+    const check=()=>{
+      try{assertCurrent();}
+      catch(error){if(error instanceof Error)this.revocations.add(error);throw error;}
+    };
     check();
     const started=Date.now(),id=randomUUID(),identity=attribution?structuredClone(attribution):undefined;
     // Model callbacks can be synchronous. Copy each cumulative sample at the
@@ -102,7 +115,7 @@ class UsageBackend {
   /** Fold every durable fragment receipt, including yielded coordinators,
    * delegated research, working context, writers and independent reviewers. */
   async operation(check:()=>void,operationId:string,createdAt?:string,finishedAt?:string):Promise<OperationUsage>{
-    check();await this.drain();
+    check();await this.drain();check();
     const items=(await this.#store.db.all<{json:UsageReceipt}>('SELECT json FROM model_usage WHERE operation_id=$1 ORDER BY created_at,id',[operationId])).map(r=>r.json);
     check();
     const start=createdAt?Date.parse(createdAt):items.length?Math.min(...items.map(item=>Date.parse(item.createdAt))):Date.now();
@@ -155,7 +168,7 @@ export class UsageLedger {
     }
   }
   ready(){this.#current();return this.#backend.ready;}
-  drain(){return this.#backend.drain();}
+  async drain(){this.#current();await this.#backend.drain();this.#current();}
   start(provider:string,model:string,operation:string,attribution?:UsageAttribution){
     this.#current();const meter=this.#backend.start(this.#current,provider,model,operation,attribution);
     return {
