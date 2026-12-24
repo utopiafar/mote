@@ -103,3 +103,34 @@ test('an in-flight source cannot reuse the grant of a stopped and restarted pipe
   assert.equal((await materials.list()).items.length,0);
   assert.deepEqual(await readCodingSessionEvents(store.db,'coding',group),[]);
 });
+
+test('conversation understanding resolves the archived dialogue and generation policy before any model request',async t=>{
+  const {store,materials,sources}=await setup(t);
+  const {conversationUnderstandingProcessor}=await import('../src/conversation-understanding.js');
+  const {UsageLedger}=await import('../src/usage.js');
+  const {MemoryStore}=await import('../src/memory.js');
+  await sources.upsert('coding',event(1,'Generated request'));
+  const [material]=(await materials.list()).items;
+  const page=await materials.read(material.ref,{length:10000});
+  const pin=await materials.input(material.ref,['conversation']);
+  assert.ok(pin?.ready);
+  const fingerprint='c'.repeat(64);
+  let prepared=false,called=false;
+  const processor=conversationUnderstandingProcessor({
+    memories:new MemoryStore(store),usage:new UsageLedger(store),
+    selection:()=>({owner:'models',fingerprint,revision:1,profileId:'generated',provider:'openai',model:'generated',configured:true}),
+    resolveEvidence:async page=>({records:await materials.evidence(pin.evidenceIds),ranges:page.spans.map(span=>({
+      id:span.evidenceId!,offset:span.evidenceOffset!,length:span.pageRange.end-span.pageRange.start}))}),
+    resolveMemoryPreparation:async()=>{
+      await store.db.get('SELECT 1');
+      prepared=true;
+      throw Error('withdrawn generation policy');
+    },
+    query:async()=>{called=true;throw Error('unexpected query');},
+  });
+  await assert.rejects(processor.process({observations:[],artifacts:[],materials:[page],signal:new AbortController().signal,
+    config:{modelFingerprint:fingerprint,memoryPreparation:true,generationContract:fingerprint,
+      processingMaterialInputs:[{materialId:pin.materialId,required:pin.required,fingerprint:pin.fingerprint,evidenceIds:pin.evidenceIds}]}}),/withdrawn generation policy/);
+  assert.equal(prepared,true);
+  assert.equal(called,false);
+});

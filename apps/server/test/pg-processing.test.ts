@@ -93,9 +93,11 @@ test('Cordis processors receive hydrated evidence and parent outputs and publish
   assert.equal(page.jobs[0].state,'succeeded');
   const output=page.jobs[0].outputs![0];
   assert.equal((await store.archive.get(output))?.text,'Generated child');
+  assert.deepEqual(await runtime.completedOutputs(ids.child),[{id:output,revision:ids.child}]);
   assert.equal((await runtime.view({cursor:page.nextCursor!})).jobs[0].id,ids.parent);
   await store.forget(id);
   assert.equal(await store.archive.get(output),undefined);
+  await assert.rejects(runtime.completedOutputs(ids.child));
 });
 
 test('processor uninstalled during execution cannot publish a late artifact',async t=>{
@@ -273,4 +275,39 @@ test('image processing commits generated OCR once and fences historical replay a
       await assert.rejects(images.detail(id),{statusCode:404});
     }finally{await images.close();}
   }finally{await worker.settle();await root.close();}
+});
+
+test('semantic processors await original hydration and memory validation before accepting generated output',async t=>{
+  const {id,store}=await workflow(t);
+  const {semanticProcessor}=await import('../src/semantic-extraction.js');
+  const {UsageLedger}=await import('../src/usage.js');
+  const {MemoryStore}=await import('../src/memory.js');
+  const memories=new MemoryStore(store),usage=new UsageLedger(store);
+  const key='d'.repeat(64),fingerprint='e'.repeat(64);
+  await store.archive.save(key,key,key,{kind:'segment',text:'Generated input',metadata:{complete:true}},
+    [{id,fingerprint:(await store.archive.fingerprint(id))!}],'generated','1',fingerprint);
+  const artifact=await store.archive.get(key);
+  assert.ok(artifact);
+  const input={observations:[],materials:[],artifacts:[{id:key,outputs:[artifact]}],config:{artifactId:key,modelFingerprint:fingerprint},signal:new AbortController().signal};
+  let validations=0;
+  const extract=memories.extract.bind(memories);
+  memories.extract=async(...args)=>{
+    const value=await extract(...args);
+    validations++;
+    return value;
+  };
+  const processor=semanticProcessor({store,memories,usage,records:ids=>store.evidence(ids),
+    selection:()=>({owner:'models',fingerprint,revision:1,profileId:'generated',provider:'openai',model:'generated',configured:true}),
+    query:async request=>{
+      const result={answer:JSON.stringify({summary:'Generated',evidence:[{id,quote:'Generated input'}],events:[],memoryCandidates:[],actionCues:[]}),
+        citations:[{id,capturedAt:'2026-09-24T01:03:00Z',appName:'Generated',excerpt:'Generated input'}],trace:[],runId:randomUUID()};
+      assert.equal(await request.validateOutput?.(result),undefined);
+      assert.equal(validations,1);
+      return result;
+    }});
+  const [product]=await processor.process(input);
+  assert.equal(product.kind,'semantic');
+  assert.equal(product.text,'Generated');
+  assert.equal(validations,1);
+  assert.equal(await memories.count(),0);
 });

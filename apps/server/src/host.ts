@@ -593,7 +593,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     resolveMemoryPreparation:contract=>memoryPipeline.conversationPreparation(contract),
     selection:config=>{const selected=modelSettings.select('memory',typeof config?.profileId==='string'?config.profileId:undefined);
       return {...modelConfiguration(selected.id,{...selected.settings,...(typeof config?.modelOverride==='string'?{model:config.modelOverride}:{})},modelSettings.view().revision),configured:agent.configuredFor(selected.id)};},
-    resolveEvidence:page=>({records:materials.evidence([...new Set(page.spans.flatMap(span=>span.evidenceId?[span.evidenceId]:[]))]),
+    resolveEvidence:async page=>({records:await materials.evidence([...new Set(page.spans.flatMap(span=>span.evidenceId?[span.evidenceId]:[]))]),
       ranges:page.spans.map(span=>({id:span.evidenceId!,offset:span.evidenceOffset!,length:span.pageRange.end-span.pageRange.start}))}),
     // The processor owns one receipt through model, parsing and publication.
     // Keep queryAgent admission/diagnostics without metering the same run twice.
@@ -612,18 +612,18 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const semanticArtifacts=async(ids:string[],operationId?:string,mode?:'lifecycle')=>{
     const ready:string[]=[];
     for(const id of ids){
-      const artifact=store.archive.get(id);if(!artifact)continue;
+      const artifact=await store.archive.get(id);if(!artifact)continue;
       if(artifact.kind==='semantic'){ready.push(id);continue;}
       if(artifact.kind!=='segment'||artifact.metadata.complete!==true)continue;
-      const jobs=workflows.enqueue([{name:'semantic',processor:'mote.segment-understanding',inputs:[],artifactInputs:[{id,revision:artifact.revision}],config:{artifactId:id,modelFingerprint:semanticSelection().fingerprint}}]);
-      if(operationId)linkOperationParent(store,operationId,executor.get(jobs.semantic)!.operationId);
+      const jobs=await workflows.enqueue([{name:'semantic',processor:'mote.segment-understanding',inputs:[],artifactInputs:[{id,revision:artifact.revision}],config:{artifactId:id,modelFingerprint:semanticSelection().fingerprint}}]);
+      if(operationId)await linkOperationParent(store,operationId,(await executor.get(jobs.semantic))!.operationId);
       await workflows.tick();
-      const row=store.db.prepare('SELECT state,payload_json AS json,error,available_at FROM jobs WHERE id=?').get(jobs.semantic)!;
-      if(row.state==='stale')continue;
-      if(mode==='lifecycle'&&(row.state==='waiting'||row.state==='running'))throw new ExecutionFailure('waiting',String(row.error??'semantic_processing_pending'),Number(row.available_at)>Date.now()?Math.max(1000,Number(row.available_at)-Date.now()):5000);
+      const row=await executor.get(jobs.semantic);
+      if(!row||row.state==='superseded')continue;
+      if(mode==='lifecycle'&&(row.state==='waiting'||row.state==='running'))throw new ExecutionFailure('waiting',String(row.error??'semantic_processing_pending'),row.availableAt>Date.now()?Math.max(1000,row.availableAt-Date.now()):5000);
       if(mode==='lifecycle'&&(row.state==='failed'||row.state==='blocked'))throw new ExecutionFailure('blocked',row.state==='failed'?'semantic_processing_failed':'semantic_processing_blocked');
       if(row.state!=='succeeded')throw new StoreError('Semantic processing is pending or blocked',409);
-      ready.push(...JSON.parse(String(row.json)).outputs);
+      ready.push(...(await workflows.completedOutputs(jobs.semantic)).map(output=>output.id));
     }
     return [...new Set(ready)];
   };
@@ -754,28 +754,28 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const understandConversation:NonNullable<import('./memory-pipeline.js').MemoryPhasePorts['understand']>=async input=>{
     const refs=[...new Set(input.ranges.map(range=>input.materialRefs[range.id]))];
     if(refs.length!==1||!refs[0])return;
-    const material=materials.get(refs[0]);
+    const material=await materials.get(refs[0]);
     if(!material||material.kind!=='mote.coding-session')return;
     if(material.schemaVersion<CODING_DIALOGUE_SCHEMA_VERSION)throw new ExecutionFailure('blocked','coding_dialogue_not_clean');
-    const pages=materials.conversationInputs(material.ref,input.ranges);
+    const pages=await materials.conversationInputs(material.ref,input.ranges);
     const configuration=input.job.configuration!;
     return withQueryModelAuthority({question:'',traceContext:{jobId:input.job.id,batchId:input.parentGrant.stepId},signal:input.signal},'memories',async signal=>{
-    const jobs=workflows.enqueue([{name:'conversation',processor:'mote.coding-conversation-understanding',materialInputs:pages,
+    const jobs=await workflows.enqueue([{name:'conversation',processor:'mote.coding-conversation-understanding',materialInputs:pages,
       config:{memoryPreparation:true,modelFingerprint:configuration.fingerprint,profileId:configuration.profileId,modelOverride:configuration.model,
         contextTime:input.job.contextTime,timeZone:input.job.timeZone,language:input.job.language,generationContract:input.generationContract,processingMaterialInputs:input.materialInputs.map(pin=>({materialId:pin.materialId,required:pin.required,fingerprint:pin.fingerprint,evidenceIds:pin.evidenceIds.filter(id=>input.ranges.some(range=>range.id===id))}))}}],input.parentGrant);
-    linkOperationParent(store,'memory:'+input.job.id,executor.get(jobs.conversation)!.operationId);
+    await linkOperationParent(store,'memory:'+input.job.id,(await executor.get(jobs.conversation))!.operationId);
     const abort=()=>executor.abortLocal(jobs.conversation);signal.addEventListener('abort',abort,{once:true});
     try{await executor.drain([jobs.conversation]);signal.throwIfAborted();}
     finally{signal.removeEventListener('abort',abort);}
-    const step=executor.get(jobs.conversation)!;
+    const step=await executor.get(jobs.conversation);
+    if(!step)throw new ExecutionFailure('stale','evidence_changed');
     if(step.state==='waiting'||step.state==='running')throw new ExecutionFailure('waiting',step.error??'semantic_processing_pending',step.availableAt>Date.now()?Math.max(1000,step.availableAt-Date.now()):60000);
     if(step.state!=='succeeded'){
-      const receipt=executor.failure(step.id);
+      const receipt=await executor.failure(step.id);
       throw retainFailureContext(new ExecutionFailure(step.state==='superseded'?'stale':step.state==='failed'?'permanent':'blocked',step.state==='blocked'?'semantic_processing_blocked':step.error??'semantic_processing_failed'),
         {...receipt,jobId:input.job.id,batchId:input.parentGrant.stepId,phase:'understanding',causeStepId:step.id,causeCode:receipt?.causeCode??step.error??'semantic_processing_failed',causeState:step.state});
     }
-    const row=store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(jobs.conversation)!;
-    return (JSON.parse(String(row.json)).outputs as string[]).map(id=>({id,revision:String(store.archive.revision(id)!)}));
+    return workflows.completedOutputs(jobs.conversation);
     });
   };
   const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=await memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',defaultMemoryReviewMode:dependencies?.defaultMemoryReviewMode,ambientContext,topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
@@ -791,8 +791,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     conversationAction:()=>workDomains.actionsServices.conversationAction,
     assistantRoutines,assistantOwner:req=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);}});
   late.historyBeforeSeq=workId=>queryRunServices.queryRuns.hasPayload(workId)?queryRunServices.queryRuns.payload<import('./plugins/query-preparation.js').SavedQuery>(workId).historyBeforeSeq:undefined;
-  sourcePipelines.setMemoryCandidateAllowed(candidate=>{
-    try{const input=materialMemoryWork.planningInput(candidate);return evidenceReader.materialAllowedForMemory(candidate.ref,new EvidenceExposurePolicy(),input.required);}
+  sourcePipelines.setMemoryCandidateAllowed(async candidate=>{
+    try{const input=await materialMemoryWork.planningInput(candidate);return await evidenceReader.materialAllowedForMemory(candidate.ref,new EvidenceExposurePolicy(),input.required);}
     catch{return false;}
   });
   resources.defer(()=>{sourcePipelines.setMemoryCandidateAllowed(undefined);});

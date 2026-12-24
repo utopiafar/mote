@@ -202,6 +202,17 @@ export class ProcessingRuntime {
     if(!row)throw new StoreError('Workflow step unavailable',404);
     return row.payload_json;
   }
+  /** Recheck the durable receipt and exact output versions before a downstream handoff. */
+  async completedOutputs(id:string){
+    const job=await this.job(id);
+    if((await this.engine.get(id))?.state!=='succeeded'||!job.outputs.length||!await this.valid(job))
+      throw new ExecutionFailure('stale','evidence_changed');
+    return asyncMap(job.outputs,async output=>{
+      const revision=await this.store.archive.revision(output);
+      if(!revision||revision!==job.id)throw new ExecutionFailure('stale','evidence_changed');
+      return {id:output,revision};
+    });
+  }
   private async project(step:ExecutionStep){
     if(!['succeeded','failed','blocked','cancelled','superseded'].includes(step.state))return;
     const row=await this.store.db.get<{parent_id:string|null}>("SELECT payload_json #>> '{parentGrant,stepId}' AS parent_id FROM jobs WHERE id=$1",[step.id]);
