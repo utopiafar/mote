@@ -54,8 +54,7 @@ export function projectionRevisionSource(db?:PgDatabase){
 
 export function projectionRevisionSubscriberCount():number{return projectionListeners.size;}
 
-export async function bumpProjectionRevision(db:PgDatabase,...scopes:readonly ProjectionScope[]){
-  if(!scopes.length)return;
+function projectionScopes(scopes:readonly ProjectionScope[]){
   // Derived domains share the caller's transaction and SSE notification.
   // A rollback therefore also undoes every dependent revision.
   const affected=new Set(scopes);
@@ -65,12 +64,22 @@ export async function bumpProjectionRevision(db:PgDatabase,...scopes:readonly Pr
      affected.has(CONNECTIONS_REVISION)||affected.has(OWNER_QUESTIONS_REVISION)||affected.has(MEMORY_RESULTS_REVISION)||affected.has(PLUGIN_BUILDS_REVISION))
     affected.add(NAV_REVISION);
 
+  return [...affected];
+}
+
+export async function lockProjectionRevisions(db:PgDatabase,...scopes:readonly ProjectionScope[]){
+  if(!db.inTransaction)throw new Error('Projection locks require a transaction');
+  await db.query('SELECT name FROM projection_revisions WHERE name=ANY($1::text[]) ORDER BY name FOR UPDATE',[projectionScopes(scopes)]);
+}
+
+export async function bumpProjectionRevision(db:PgDatabase,...scopes:readonly ProjectionScope[]){
+  if(!scopes.length)return;
   const rows=await db.all<{name:string;value:number}>(`
     WITH locked AS (
       SELECT name FROM projection_revisions WHERE name=ANY($1::text[]) ORDER BY name FOR UPDATE
     )
     UPDATE projection_revisions p SET value=p.value+1 FROM locked
-    WHERE p.name=locked.name RETURNING p.name,p.value`,[[...affected]]);
+    WHERE p.name=locked.name RETURNING p.name,p.value`,[projectionScopes(scopes)]);
   db.afterCommit(()=>{for(const row of rows)notifyProjection(row.name,row.value,db);});
 }
 

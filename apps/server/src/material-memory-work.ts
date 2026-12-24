@@ -266,7 +266,10 @@ export class MaterialMemoryWork {
     try{
       if(!await this.cancelRevocations(runner,limit)||!enabled)return 0;
       await this.rejoinResumed(runner,limit);
-      const dueRows=(await this.store.db.all("SELECT metadata_json FROM pipeline_work_queue WHERE kind='material_memory_request' AND current AND (metadata_json->>'job_id') IS NOT NULL AND (metadata_json->>'ready_at')::bigint<=$1 ORDER BY (metadata_json->>'ready_at')::bigint LIMIT $2",[this.now(),limit])).map(r=>parseMmr(r.metadata_json));
+      // Keep the dormant rotation and intake pages large, but bound recovery
+      // separately. Each resumed job rechecks its live inputs and may enqueue
+      // several transport children before it reaches a model slot.
+      const dueRows=(await this.store.db.all("SELECT metadata_json FROM pipeline_work_queue WHERE kind='material_memory_request' AND current AND (metadata_json->>'job_id') IS NOT NULL AND (metadata_json->>'ready_at')::bigint<=$1 ORDER BY (metadata_json->>'ready_at')::bigint LIMIT $2",[this.now(),Math.min(limit,8)])).map(r=>parseMmr(r.metadata_json));
       const toLaunch:WorkRow[]=[];
       if(dueRows.length){
         const states=new Map<string,{status:string;waitReason?:string;errorCode?:string;availableAt?:number}|null>();

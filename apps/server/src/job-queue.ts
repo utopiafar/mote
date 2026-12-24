@@ -704,12 +704,15 @@ export class JobQueue {
    const running=await tx.get<{n:number}>(`SELECT count(*) n FROM jobs WHERE pool=$1 AND lane=$2 AND state='running'
      AND lease_until>$3`,[row.pool,lane,now]);
    if(running!.n>=this.limit(step.pool,lane))return;
+   // Handlers may already hold domain revision rows during admission or
+   // commit. Take the operation journal lock last on every exit, including
+   // failure, to avoid reversing that lock order across concurrent steps.
    const reject=async(state:ExecutionState,error:string,availableAt=0)=>{
     await tx.run(`UPDATE jobs SET state=$2,error=$3,updated_at=$4,available_at=$5,
        recovery_deadline=CASE WHEN $2='waiting' THEN 0 ELSE recovery_deadline END WHERE id=$1`,
        [row.id,state,error,now,availableAt]);
-    await publishStepOperationChanges(db,row.id);
     await this.project(row.id);
+    await publishStepOperationChanges(db,row.id);
    };
    if(!await handler.validate(step))return reject('superseded','input_changed');
    let admission:ExecutionFailure|undefined;
@@ -750,8 +753,8 @@ export class JobQueue {
        lease_until=$3,error=NULL,updated_at=$4,lane=$5,resource_keys=$6 WHERE id=$1 AND active AND state='waiting'
        AND available_at<=$4 AND ${dependenciesSatisfied} RETURNING *`,[row.id,fence,claimedAt+LEASE_MS,claimedAt,lane,keys]);
      if(!claimed)return;
-     await publishStepOperationChanges(db,row.id);
      await this.project(row.id);
+     await publishStepOperationChanges(db,row.id);
      return {step:view(claimed),policy,priorRecoveryDeadline,keys};
     });
    }catch(error){
@@ -821,9 +824,9 @@ export class JobQueue {
      const at=this.now();
      if(!(await tx.run(`UPDATE jobs SET state='succeeded',fence=NULL,lease_until=0,error=NULL,updated_at=$1
        WHERE id=$2 AND fence=$3 AND state='running' AND active AND lease_until>$1`,[at,row.id,fence])).changes)throw revoked();
-     await publishStepOperationChanges(db,row.id);
      terminalProjection=true;
      try{await this.project(row.id);}finally{terminalProjection=false;}
+     await publishStepOperationChanges(db,row.id);
     });
     if(this.modelAuthority)await this.modelAuthority.commitStep(step,commit);
     else await commit();
@@ -847,8 +850,8 @@ export class JobQueue {
       [state,attempts,code,availableAt,recoveryDeadline,at,row.id,fence]);
     if(!result.changes)return false;
     await this.retainFailure((await this.get(row.id))!,state,new ExecutionFailure(failure.category,code),error);
-    await publishStepOperationChanges(db,row.id);
     await this.project(row.id);
+    await publishStepOperationChanges(db,row.id);
     return true;
    });
    entry.claimed=false;

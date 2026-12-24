@@ -11,7 +11,7 @@ import {MemoryInputAdmission,type MemoryAdmitContext,type MemoryInputAdmissionOp
 import {automaticMemoryGrantSchema,type AutomaticMemoryGrant} from './memory-input-authorization.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt,type ExecutionStep} from './execution-engine.js';
 import {publishStepOperationChanges} from './operation-projection.js';
-import {IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,bumpProjectionRevision,lockProjectionRevisions} from './projection-revisions.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks} from './evidence-links.js';
 import {deleteMemoryBatchLinks,onExecutionJobsDeleted,onMemoryBatchChanged,onMemoryJobChanged} from './memory-phase-outputs.js';
 import {finalizeIdentityReprocessBatch} from './owner-identity-reprocess.js';
@@ -1770,6 +1770,9 @@ export class MemoryPipeline {
         await this.saveJob(job);
       }
       let index=Number((await this.store.db.get('SELECT coalesce(max(idx),-1)+1 n FROM memory_batches WHERE job_id=$1',[job.id]))!.n);
+      // Linking a child takes the journal lock. Reserve the parent's
+      // terminal projection first, in the same order as claim and failure.
+      await lockProjectionRevisions(this.store.db,IDEAS_BASE_REVISION);
       for(const child of output.transportBatches){child.index=index++;child.coverage=await this.workMembers(job,child,child.chunks);await this.insertBatch(job.id,child);await this.engine.enqueue('memory:'+job.id,'memory.batch',{jobId:job.id,batchId:child.id,evidenceIds:[...new Set([...child.chunks,...(child.contextChunks??[])].map(chunk=>chunk.id))]},{id:child.id});}
       for(const plan of await this.inputPlans.list(job.id))if(plan.batchIds?.includes(batch.id)){plan.batchIds=plan.batchIds.flatMap(id=>id===batch.id?output.transportBatches.map(child=>child.id):[id]);await this.inputPlans.put(plan);}
       batch.supersededBy=output.transportBatches.map(child=>child.id);delete batch.splitForCapacityRetry;await this.saveBatch(batch);return;
