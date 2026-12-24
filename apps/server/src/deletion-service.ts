@@ -1,3 +1,4 @@
+import {deleteTaskRecordsByIds,retireTaskRecordsByIds} from './task-evidence.js';
 import {materialAnchors} from './evidence-dependencies.js';
 import {invalidateEvidenceHistory} from './evidence-history.js';
 import type {PgDatabase,PgTransaction} from './pg-database.js';
@@ -191,13 +192,13 @@ export class DeletionService {
       const owners=(...types:string[])=>[...new Set(links.filter(l=>types.includes(l.owner_type)).map(l=>l.owner_id))];
       const retiredCardIds=owners('assistant_card'),retiredTaskIds=owners('task'),retiredQuestionIds=owners('owner_question');
       const retiredCommitmentEventIds=owners('assistant_commitment_event','assistant_commitment');
-      await tx.run("UPDATE task_records SET state='stale',input_json=NULL,result_json=NULL,revision=revision+1,updated_at=now() WHERE id=ANY($1)",[retiredTaskIds]);
+      await retireTaskRecordsByIds(this.db,retiredTaskIds);
       await tx.run("UPDATE owner_questions SET json=(json-'private')||'{\"state\":\"retired\"}',updated_at=now() WHERE id=ANY($1)",[retiredQuestionIds]);
       if(mode==='forget'){
         await tx.run('DELETE FROM assistant_cards WHERE id=ANY($1)',[retiredCardIds]);
         await tx.run('DELETE FROM assistant_commitment_events WHERE event_id=ANY($1)',[retiredCommitmentEventIds]);
         await tx.run('DELETE FROM owner_questions WHERE id=ANY($1)',[retiredQuestionIds]);
-        await tx.run('DELETE FROM task_records WHERE id=ANY($1)',[retiredTaskIds]);
+        await deleteTaskRecordsByIds(this.db,retiredTaskIds);
         const rejected=owners('memory_deletion');
         await tx.run('DELETE FROM memory_deletions WHERE id=ANY($1)',[rejected]);
         await tx.run("DELETE FROM evidence_links WHERE owner_type='memory_deletion' AND owner_id=ANY($1)",[rejected]);

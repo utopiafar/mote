@@ -1,3 +1,4 @@
+import type {PgDatabase} from './pg-database.js';
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 import {EVIDENCE_LINKS_DDL} from './unified-storage.js';
@@ -87,18 +88,13 @@ export function retireOwnerQuestionsForMaterials(
 
 /** Supersede `mote.assistant-task-question` entries when their parent assistant task
  * enters `stale` or `cancelled`. Replaces `assistant_task_question_retired` trigger. */
-export function retireOwnerQuestionsForAssistantTaskOperations(
- db:DatabaseSync,
- operationIds:readonly string[],
-):string[]{
- if(!operationIds.length||!hasTable(db,'owner_questions'))return [];
- const retired=db.prepare(
-  `UPDATE owner_questions SET ${RETIRE_SET_SQL}
-   WHERE json_extract(json,'$.provider.id')='mote.assistant-task-question'
-     AND json_extract(json,'$.operationId') IN (SELECT value FROM json_each(?))
-     AND json_extract(json,'$.state')!='superseded'
-   RETURNING id`,
- ).all(JSON.stringify([...new Set(operationIds)])).map(row=>String(row.id));
- if(retired.length)bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION,OWNER_QUESTIONS_REVISION);
- return retired;
+export async function retireOwnerQuestionsForAssistantTaskOperations(db:PgDatabase,operationIds:readonly string[]){
+ if(!operationIds.length)return [];
+ const retired=await db.all<{id:string}>(`UPDATE owner_questions SET
+   json=(json-'private'-'continuationId'-'ignoredAt')||jsonb_build_object('state','superseded','revision',(json->>'revision')::bigint+1),
+   updated_at=now()
+   WHERE json#>>'{provider,id}'='mote.assistant-task-question' AND operation_id=ANY($1) AND state!='superseded'
+   RETURNING id`,[operationIds]);
+ if(retired.length)await bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION,OWNER_QUESTIONS_REVISION);
+ return retired.map(row=>row.id);
 }
