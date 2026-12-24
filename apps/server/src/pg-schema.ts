@@ -203,6 +203,13 @@ const scoped = `
   ${scopedRecords('memory_phase_drafts', ['memory_phase_output'])}
   ${scopedRecords('memory_events', MEMORY_EVENTS_KINDS, ', seq BIGINT NOT NULL UNIQUE')}
   ${scopedRecords('memory_control_state', MEMORY_CONTROL_STATE_KINDS)}
+  -- Only per-source recipes depend on a source. Other controls and the
+  -- global recipe defaults must survive deletion of an unrelated source.
+  ALTER TABLE memory_control_state ADD COLUMN IF NOT EXISTS recipe_source_id text
+    GENERATED ALWAYS AS (CASE WHEN kind='memory_recipe_setting' THEN nullif(item_id,'') END) STORED
+    REFERENCES sources(id) ON DELETE CASCADE;
+  CREATE INDEX IF NOT EXISTS memory_recipe_source ON memory_control_state(recipe_source_id)
+    WHERE recipe_source_id IS NOT NULL;
   ${scopedRecords('file_control_state', FILE_CONTROL_STATE_KINDS)}
   ${scopedRecords('plugin_control_state', PLUGIN_CONTROL_STATE_KINDS)}
   ${scopedRecords('assistant_control_state', ASSISTANT_CONTROL_STATE_KINDS)}
