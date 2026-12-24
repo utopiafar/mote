@@ -80,7 +80,7 @@ Memory策略、不可变版本、输入授权和检查点保留在领域数据�
 | `connectors.syncIntervalMs` | 900000，范围60000–86400000 |
 | `media.dockerWorkers` | `[]`；Docker显式选择的受管资源，仅接受不重复的`ocr`、`asr`，需要full镜像，`start`应用 |
 
-Central 不设资料总量配额，也不按天自动删除原件或资料。新文件来源默认归档原件，已有明确保存选择保持不变；仅保留解析内容与仅引用在来源高级设置中选择。实际磁盘、文件系统或 SQLite 无法写入时，写入失败会保留诊断原因；容量耗尽返回 `507/storage_full`，已有资料和待传内容不会因此自动淘汰。单次传输、导出、处理输入及插件状态的资源边界继续按各自用途生效，诊断日志仍使用独立的保留设置。 当前配置格式不再接受 `storage.maxStorageBytes` 或 `storage.retentionDays`；旧 YAML 若仍显式声明这两个键，需移除后启动，本次不会自动改写配置或迁移。
+Central 不设资料总量配额，也不按天自动删除原件或资料。新文件来源默认归档原件，已有明确保存选择保持不变；仅保留解析内容与仅引用在来源高级设置中选择。实际磁盘、文件系统或 PostgreSQL 无法写入时，写入失败会保留诊断原因；容量耗尽返回 `507/storage_full`，已有资料和待传内容不会因此自动淘汰。单次传输、导出、处理输入及插件状态的资源边界继续按各自用途生效，诊断日志仍使用独立的保留设置。 当前配置格式不再接受 `storage.maxStorageBytes` 或 `storage.retentionDays`；旧 YAML 若仍显式声明这两个键，需移除后启动，本次不会自动改写配置或迁移。
 
 模型设置见[模型服务](model-providers.md)。文件策略使用`processing.policy.services/profiles/rules`；插件参数受已安装处理器schema校验。模型目录与测试连接通过设置操作发起，连接测试只用合成输入，可能产生模型费用。
 
@@ -92,6 +92,6 @@ Central 不设资料总量配额，也不按天自动删除原件或资料。新
 
 ## 存储、秘密与升级
 
-SQLite/WAL、原件和业务记录在数据目录；模型与运行配置在YAML，账户、插件实例、配对和撤销状态归各领域。Tunnel凭据保存在profile私有文件，仅交给Tunnel进程。在线配置API仅限所有者，包含私有路径，不作为可分享的支持包。
+托管 PostgreSQL 和原件在私有数据目录。外部数据库由 profile 的 `databaseUrlEnv` 指明环境变量名，连接串仅由运行环境提供；模型与运行配置在YAML，账户、插件实例、配对和撤销状态归各领域。Tunnel凭据保存在profile私有文件，仅交给Tunnel进程。在线配置API仅限所有者，包含私有路径，不作为可分享的支持包。
 
-旧`mote.env`、`model-settings.json`、`file-processing.json`及SQLite运行配置不再作为权威来源，不自动删除或转换。配置升级不重置资料库。数据目录、密钥或同代恢复按[备份与部署](deployment.md)处理；SQLite活动WAL使用本地块存储。Docker的宿主profile和容器数据卷分别识别，挂载配置父目录以支持原子替换；权限检查失败不放宽保护。
+旧`mote.env`、`model-settings.json`、`file-processing.json`及SQLite运行配置不再作为权威来源，不自动删除或转换。配置升级不重置资料库。数据目录或同代恢复按[备份与部署](deployment.md)处理；SQLite活动WAL使用本地块存储。Docker的宿主profile和容器数据卷分别识别，挂载配置父目录以支持原子替换；权限检查失败不放宽保护。

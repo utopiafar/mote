@@ -1,12 +1,12 @@
 # 独立中央节点部署、备份与迁移
 
-中央节点包含 API、SQLite 归档与索引、Agent 运行时和 Web 界面。采集 App 通过节点 URL 与令牌连接；中央可以独立部署在 Mac mini、Linux 服务器或 NAS。只部署中央不需要屏幕权限、端上 Qwen 权重、CMake 或 Android SDK。
+中央节点包含 API、PostgreSQL 归档与索引、Agent 运行时和 Web 界面。采集 App 通过节点 URL 与令牌连接；中央可以独立部署在 Mac mini、Linux 服务器或 NAS。只部署中央不需要屏幕权限、端上 Qwen 权重、CMake 或 Android SDK。
 
 配置字段、默认值、数据的真实存放位置见 [服务端配置参考](server-configuration.md)。家中 Mac mini 或服务器没有公网入站端口时，可用 [Cloudflare Tunnel](cloudflare-tunnel.md) 提供 HTTPS 入口；已有公网服务器也可使用下文 Caddy。
 
 ## 环境与私有目录
 
-原生部署需要 Node.js 24；Docker 部署可使用下文的 `ops/mote-docker`，宿主不需要 Node/npm。以下命令从仓库根目录执行。原生入口是 `node scripts/mote.mjs`，也可用 `npm run mote --`。默认选择 **dev**，即使 shell 继承了 `MOTE_PROFILE=prod` 也不会改变目标；正式节点必须显式传 `--profile prod`。也可使用 1–32 位小写字母、数字、下划线或连字符的独立环境名；其它名字默认使用开发端口，建议初始化时显式指定空闲 `--port`。CLI 拒绝 `legacy` 环境名；直接进程的默认环境名是 `default`，两者的默认入口不同。
+原生部署和 Docker profile 管理使用 Node.js 24。在源码目录运行 `npm ci` 和 `npm run build:libs`。使用 `node scripts/mote.mjs` 或 `npm run mote --`，显式指定 profile 和独立的 home。默认使用 dev。
 
 | 环境 | 默认 API 端口 | 默认配置 | 数据与日志 |
 |---|---:|---|---|
@@ -24,7 +24,9 @@ CLI 清除继承的普通 `MOTE_*`、`COMPOSE_*` 参数，只用 `MOTE_CONFIG_FI
 
 ## Mac mini / 原生 Node.js
 
-<a id="native-environment-checks"></a>
+安装 PostgreSQL 18 完整工具链（最低 17），含 `postgres`、`initdb`、`pg_ctl`、`pg_isready`、`pg_dump`、`pg_restore`、`psql` 以及 `pg_trgm`，使用向量扩展的库还需要 pgvector。将同一版本的工具放在 PATH 上，使用普通用户。托管实例在 profile 内初始化，使用私有 Unix 套接字，无需启动系统服务。保留已有托管集群时，二进制主版本须与集群一致。
+
+需要外部 PostgreSQL 时，在停止的 profile 的 `profile.json` 中设置 `"databaseUrlEnv": "MOTE_CENTRAL_DATABASE_URL"`。通过私有运行环境提供该变量，指向独立的当前库或为新环境预建的空库。启动、备份和恢复时都要提供。不要把连接串写进 YAML、命令参数或仓库。未配置此字段的 profile 默认使用托管实例。外部部署的离线校验仍需本地完整工具链和暂存空间，工具版本须能读取源库。远程连接须使用经验证的 TLS。
 
 ### 本机环境检查
 
@@ -46,7 +48,7 @@ npm --version
 
 确认 Node 输出 `v24.`，再在同一终端执行下方 npm/CLI 命令；npm 的子命令也必须使用同一个 Node。该 PATH 设置只影响当前终端。长期服务按下文 `launchd --node` 固定可执行路径。[Homebrew 的 Node 24 配方](https://formulae.brew.sh/formula/node@24)为 keg-only，不会自动替换默认 `node`。
 
-如果启动即出现 `dyld: Library not loaded: ...libsimdjson...dylib` 等错误，说明所选 Homebrew Node 的动态库链接失效，尚未执行 Mote。先用上面的命令选择可运行的 Node 24；如果 Node 24 本身也无法加载，再通过原安装方式修复或重装它（Homebrew 为 `brew reinstall node@24`），不要手工伪造缺失 dylib 的符号链接。切换 Node 主版本后，`better-sqlite3` 必须匹配当前 ABI；在选定的源码目录重新执行 `npm ci`，或定向执行 `npm rebuild better-sqlite3`。
+如果启动即出现 `dyld: Library not loaded: ...libsimdjson...dylib` 等错误，说明所选 Homebrew Node 的动态库链接失效，尚未执行 Mote。先用上面的命令选择可运行的 Node 24；如果 Node 24 本身也无法加载，再通过原安装方式修复或重装它（Homebrew 为 `brew reinstall node@24`），不要手工伪造缺失 dylib 的符号链接。
 
 从源码安装 npm 原生依赖或 Python 源码包时，macOS 还需要 Xcode Command Line Tools。用 `xcode-select -p` 检查；缺失时执行 `xcode-select --install` 并完成系统安装提示。仅运行 Central 不需要完整 Xcode、Android SDK、屏幕或麦克风权限。
 
@@ -129,28 +131,18 @@ launchctl bootout "gui/$(id -u)/$LABEL"
 
 ## Linux / NAS Docker
 
-Docker 部署入口 `ops/mote-docker` 需要宿主的 POSIX shell、标准系统工具和 Docker CLI，可连接本机 Unix socket 的 Linux Engine 或 macOS Docker Desktop。Node、YAML 解析器和固定版本 Docker/Compose 客户端在独立的 `deploy-cli` 镜像内运行；宿主不需要安装 Node、npm 或 Compose。该入口运行预先准备的镜像，先用宿主 Docker 构建或拉取 CLI 与 Central：
+Docker profile 使用本机 Docker Engine 或 Docker Desktop 及 Compose 2.30.0 以上版本。先构建所选镜像。运行 Central 的容器进程必须有可写的私有数据卷和非 root 身份，托管数据库不支持以 UID 0 初始化。请在启动前核对所选 Docker context。
 
 ```sh
-docker build --target deploy-cli --tag mote-central:cli .
 docker build --target core --tag mote-central:local-core .
-ops/mote-docker init --profile prod --home /srv/mote/profiles --image mote-central:local-core
+node scripts/mote.mjs init --runtime docker --profile prod --home /srv/mote/profiles --image mote-central:local-core
 # 编辑 /srv/mote/profiles/prod/mote.yaml
-ops/mote-docker start --profile prod --home /srv/mote/profiles
-ops/mote-docker status --profile prod --home /srv/mote/profiles
-ops/mote-docker token --profile prod --home /srv/mote/profiles
-ops/mote-docker stop --profile prod --home /srv/mote/profiles
+node scripts/mote.mjs start --profile prod --home /srv/mote/profiles
+node scripts/mote.mjs status --profile prod --home /srv/mote/profiles
+node scripts/mote.mjs stop --profile prod --home /srv/mote/profiles
 ```
 
-CLI 镜像默认名为 `mote-central:cli`，可用 `MOTE_DEPLOY_CLI_IMAGE=LOCAL_TOOLING_IMAGE` 明确选择。Docker/Compose 来自固定 digest 的官方 Docker CLI 镜像；Compose 支持 `env_file.format: raw`，避免密钥中的 `$` 或引号被再次解释。运行 CLI 容器不挂载宿主 Docker 配置或凭据目录，不自动登录注册表；需要私有镜像时先通过宿主的 Docker 凭据工具完成拉取。
-
-入口遵守宿主 Docker 的 [context 优先级](https://docs.docker.com/reference/cli/docker/#environment-variables)：显式 `DOCKER_CONTEXT` 优先于 `DOCKER_HOST`，否则使用当前 context。SSH/TCP endpoint、userns-remap 和不支持的主目录在写 profile 前拒绝。本机 Unix socket 会绑定到 CLI 容器，profile home 则以**相同绝对路径**挂载，以便 Compose 的配置目录、项目身份和卷身份仍由真实宿主路径生成。保持 `--home` 路径拼写一致；不接受 `.`/`..` 路径段、控制字符或逗号。CLI 使用宿主 UID/GID 和 socket 组，rootless Engine 使用映射后的 0:0。生命周期锁保存完整 CLI 容器 ID；活跃容器持锁时拒绝另一个写操作，容器退出后可恢复，无法核验 Docker 状态时不会抢锁。过期锁清理期间另持有短暂的私有 recovery claim，防止并发清理删掉新持有者的锁；清理本身被中断时会拒绝重试，需检查 `lifecycle.lock.recovery`。遗留的宿主 PID 锁需在宿主确认后处理。
-
-`ops/mote-docker` 支持 Docker profile 的初始化、启停、状态、配置、令牌、备份恢复、显式镜像升级/回滚及 Compose 运维。`backup --out` 和 `restore --from` 必须位于挂载的 home 内；未指定 `--out` 时仍使用 profile 的 `backups/`。容器不继承宿主 shell 的模型密钥，所需凭据写入私有 YAML。原生 profile、源码自动更新、宿主命令执行和源码构建使用现有 Node 入口；Docker 入口遇到原生 profile 会拒绝操作。
-
-仍可从源码运行 `node scripts/mote.mjs` 管理 Docker profile：宿主需要 Node 24、Compose 2.30.0 或更新版本，以及 `npm ci --ignore-scripts` 安装的锁定 YAML 依赖。普通 Docker profile 命令无需构建共享库或服务器，也无需在宿主安装服务器的原生依赖。`compose -- build` 只通过此源码入口使用本地完整源码上下文。Compose 的 raw 环境文件要求见 [Docker 官方文档](https://docs.docker.com/reference/compose-file/services/#env_file)。
-
-默认 Docker profile 选择 `core`，本地镜像标签为 `mote-central:<Central版本>-core`。`core` 包含 Central/Web、SQLite、Agent/DSH SDK、插件宿主和导入运行时；构建所用的 Python/C++ 工具链不会进入该运行镜像。OCR/ASR Python 环境、FFmpeg 和固定版本 Lark/DingTalk CLI 是可选资源，只安装在 `full`。两个目标共享同一 Central 层，均不包含模型权重。直接使用 `docker build` 时也默认 core；明确构建目标可用：
+默认 Docker profile 选择 `core`，本地镜像标签为 `mote-central:<Central版本>-core`。`core` 包含 Central/Web、PostgreSQL 18 和 pgvector、Agent/DSH SDK、插件宿主和导入运行时；构建所用的 Python/C++ 工具链不会进入该运行镜像。OCR/ASR Python 环境、FFmpeg 和固定版本 Lark/DingTalk CLI 是可选资源，只安装在 `full`。两个目标共享同一 Central 层，均不包含模型权重。直接使用 `docker build` 时也默认 core；明确构建目标可用：
 
 ```sh
 docker build --target core --tag mote-central:local-core .
@@ -163,8 +155,8 @@ docker build --target full --tag mote-central:local-full .
 
 ```sh
 docker build --target full --tag mote-central:local-full .
-ops/mote-docker init --profile prod --home /srv/mote/profiles --image mote-central:local-full --image-variant full --media-workers ocr,asr
-ops/mote-docker start --profile prod --home /srv/mote/profiles
+node scripts/mote.mjs init --runtime docker --profile prod --home /srv/mote/profiles --image mote-central:local-full --image-variant full --media-workers ocr,asr
+node scripts/mote.mjs start --profile prod --home /srv/mote/profiles
 ```
 
 `--media-workers` 接受 `none`（默认）、`ocr`、`asr` 或 `ocr,asr`，写入主 YAML 的 `media.dockerWorkers`。已有 profile 可直接编辑该数组，再执行 `start` 应用所选资源；取消的角色会先停止，`stop` 也会停止此前已选择的角色。Compose 使用独立的 `media-ocr` / `media-asr` [profiles](https://docs.docker.com/compose/how-tos/profiles/)，只有显式选择的角色参与普通启动。`profile.json` 的 `imageVariant` 记录构建目标，镜像标签不用于推断变体；`core` 选择受管媒体会在启动前拒绝，选择 full 但镜像缺少所需解释器/FFmpeg 也会明确拒绝。配置中的端口、endpoint 或 token 不启用角色。
@@ -186,7 +178,7 @@ node scripts/mote.mjs start --profile prod --home /srv/mote/profiles
 
 该命令仅递归调整 metadata 声明的数据卷与模型卷所有权，不启动中央、媒体或隧道，不修改 YAML 或资料内容；发现任何使用这些卷的运行容器会拒绝。请先备份，因为这是停机后的明确所有权迁移；普通 `start` 不替用户执行它。不支持远程 Docker / userns-remap 的边界仍适用。
 
-SQLite 和 blob 应使用 NAS/服务器的本地块存储或本地 Docker 卷，避免多实例共享网络文件系统上的 WAL 数据库。当前是单实例、单 owner 节点。容器中的 loopback 指容器本身；外部模型服务应使用容器可达的 HTTPS 地址。
+托管 PostgreSQL 和原件 应使用 NAS/服务器的本地块存储或本地 Docker 卷，避免多实例共享网络文件系统上的 WAL 数据库。当前是单实例、单 owner 节点。容器中的 loopback 指容器本身；外部模型服务应使用容器可达的 HTTPS 地址。
 
 ### 可选 Caddy HTTPS
 
@@ -209,83 +201,40 @@ TLS overlay 使用固定 Caddy 2.11.4 Alpine 镜像；与中央在独立 Compose
 - `frpc` 侧建议开启多路复用（`transport.tcpMux = true`）；中央节点已原生对 `/api/*` 响应协商 `zstd` / `br` / `gzip` 压缩，且静态资源与图片已压缩，FRP 代理规则无需额外开启 `useCompression = true`，避免重复压缩带来的延迟开销。
 - 中央 API 继续由中央返回 `Cache-Control: no-store` 与实时鉴权结果，不在 VPS 侧缓存任何私密 API 响应或图片。
 
-旧 profile 不会被自动转换。配置改造本身不删除资料；当前 epoch 7 不能打开 epoch 6 的库，需要新的空数据目录。不要把旧 JSON/SQLite 设置作为新版本的覆盖来源。手改文件与设置页共用主 YAML；端口、目录、插件模块、媒体 worker 资源、TLS/Tunnel 启停仍需重启或对应明确 CLI 操作。
+旧 profile 不会被自动转换。配置改造本身不删除资料；当前 epoch 8 拒绝其他代数据库，需要新的空数据目录。不要把旧 JSON/SQLite 设置作为新版本的覆盖来源。手改文件与设置页共用主 YAML；端口、目录、插件模块、媒体 worker 资源、TLS/Tunnel 启停仍需重启或对应明确 CLI 操作。
 
 ## 升级与回退
 
-当前配置为YAML version 1，Central为backend epoch 7，Mac/Android本机格式4，便携JSON为version 2。MVP只支持当前格式；旧目录保留，程序不自动转换、清空或用旧配置覆盖当前设置。未来长期使用需要保留数据的升级方案。跨历史基线前先由对应旧版本停写并备份完整旧目录、凭据和密钥，再明确选择新目录；只有明确放弃旧资料才执行reset。
+当前配置为YAML version 1，Central为backend epoch 8，Mac/Android本机格式4，便携JSON为version 2。MVP只支持当前格式；旧目录保留，程序不自动转换、清空或用旧配置覆盖当前设置。未来长期使用需要保留数据的升级方案。跨历史基线前先由对应旧版本停写并备份完整旧目录、凭据和密钥，再明确选择新目录；只有明确放弃旧资料才执行reset。
 
-当前Central发布源码包，不提供签名更新清单或GHCR镜像。用独立目录构建源码（含connectors:prepare），或自行构建固定镜像，再执行同代部署切换；不能把保留的check-update/update签名机制当当前下载通道。组件独立版本，Central的server/web一起部署，客户端按协议范围判断，不要求版本号相等。
-
-```sh
-node scripts/mote.mjs upgrade --profile prod --home /srv/mote/profiles --release /srv/mote/releases/next
-# Docker先准备明确的本地镜像，再选择--image；切换变体也显式声明
-ops/mote-docker upgrade --profile prod --home /srv/mote/profiles --image mote-central:next-full --image-variant full
-node scripts/mote.mjs rollback --profile prod --home /srv/mote/profiles --restore-data
-```
-
-服务器构建会生成 `apps/server/dist/deployment-contract.json`，CLI 镜像构建另生成 `deploy/deployment-contract.json`。当前合同为 `mote.deployment` version 1，并记录独立的 Central 版本；它声明本代 YAML、日志、存储及部署行为的共同边界，不以源码文件名或镜像标签推断兼容性。合同缺失、损坏或版本不等于 1 都会明确拒绝。原生/源码 CLI 可在构建前初始化配置；Docker 入口的 init 会先核验目标镜像。所有入口的 start、restore，以及 upgrade/rollback 的目标预检，都会读取实际构建目录或本地镜像中的合同；Docker 校验后使用解析出的不可变 image ID 启动，避免标签在校验和使用间切换。没有自动兼容、降级或资料迁移。
-
-upgrade 先核验合同和已选可选资源，确认目标可用后才停该环境并生成一致快照，再切换代码/镜像和验证健康。准备失败且未改动资料时恢复原运行意图；切换开始后的失败保留快照与状态，不让旧代码自动打开不兼容库。rollback额外保留当前资料；升级后新增内容不在恢复后的活动仓库中，但保留在pre-rollback副本/原目录或卷，不自动删除。当前连接器凭据另作私有移交，游标按恢复规则重建。
-
-launchd等自动管理须先停止接管，升级验收后恢复，避免迁移时自动重启写入。跨代回滚必须配套旧程序与完整旧备份。签名、不可变制品及客户端更新说明见[更新](updating.md)和[发布](releasing.md)。
+跨代时保留原目录和旧程序，选择全新 profile。遇到 SQLite 文件、旧加密格式或其他代数据库时停止操作。没有就地迁移或清库步骤。回退旧代需要匹配的程序与原资料。跨版本切换前暂停进程监督，防止旧实例重新连接。
 
 ## 备份、恢复和迁移
 
-更换机器或恢复完整中央资料库（包括对话历史），应使用停库后的离线备份。设备本机副本和外部服务数据需另行备份；此备份不含令牌、模型凭据或内容加密密钥，使用过内容加密时须另存原密钥。备份按私密数据保管。
+停止此 profile 的所有写入者，包括使用同一外部数据库的进程。备份必须放在数据目录外的新目录。为暂存库、原件和归档预留空间。操作耗时与资料量、磁盘和数据库工具有关。
 
 ```sh
 node scripts/mote.mjs stop --profile prod --home /srv/mote/profiles
-node scripts/mote.mjs backup --profile prod --home /srv/mote/profiles --out /srv/mote-backups/mote-2026-09-13
+node scripts/mote.mjs backup --profile prod --home /srv/mote/profiles --out /srv/mote-backups/epoch8
 ```
 
-CLI 复用 `ops/backup.ts`：SQLite backup API 生成一致数据库，只对 epoch 7 的完整当前库按资产目录复制截图与文件原件（`files/objects/` 分片，仅 `.plain` 后缀），包含当前 `source-archive/` 批次、索引与校验；不读取旧 `blobs/`、`files/<hash>`、未解密的 `.aes` 对象或旧内容包装，写 SHA-256 manifest。不复制导入脚本和临时工作目录；未完成的导入在备份中标记为需要重新分析，保留已经入库的证据 ID。恢复到新目录后按新仓库位置重建输入路径，重新生成预览并确认；已保存的记录去重，Memory 仍按实际新增证据处理。原生 `server.pid` 活跃时拒绝备份；Docker 必须已停止，先复制该环境卷到私有临时目录再备份，因此需预留约两份仓库的临时/备份磁盘空间。临时复制会在结束后清理。
-
-已安装原始 SDK APP 的密封 generation 也随离线备份保存：私有 SDK history、workspace 和 interaction 标记与同一 SQLite 快照中的 accepted/pending control、披露回执、权限及已发布 Material/Source 版本保持一致。备份只在持有该 profile 生命周期锁并确认 Central 停写后进行；仅复制出的数据库去掉已经失效的 APP 进程 writer 租约，原库不改写，accepted/pending 和权限不变。存在未密封 working、未知结构、缺失 generation、损坏密文或文件链接时拒绝备份，保留源资料；不从整个 HOME 或第三方 CLI 凭据库推断输入。含 APP 时请使用 profile 的正式 `backup` 入口，直接调用底层 `backup.ts` 不会绕过锁检查。
-
-APP 的备份与恢复会验证内部 manifest 和所有密封文件；恢复仍要求空资料目录／卷。
-
-此备份是明确的时间点快照。快照中已经撤回的披露仍不可读；恢复后的新交互继续核验当前配置、来源和权限，不推断快照之后未随备份提供的事件。恢复和普通启动不会自行发起旧 APP 交互或添加 native grant；在新节点显式选择模型、APP 组合与授权后，所有者可发起新的 SDK 续聊。既有执行恢复、自动 Memory 授权及外部效果的幂等边界保持不变。普通 `backup` 仍要求显式停库；可选调度入口负责下面的停库、验证和原状态恢复。
-
-### 可选的离线备份策略
-
-策略默认关闭。配置只写该 profile 的私有元数据，不安装 cron、launchd 或服务，也不启动后台任务。Native 与 Docker-only 入口使用相同操作；后者将下面的 `node scripts/mote.mjs` 换成 `ops/mote-docker`：
-
-```sh
-node scripts/mote.mjs backup-schedule status --profile prod --home /srv/mote/profiles
-node scripts/mote.mjs backup-schedule configure --enable --interval-hours 24 --keep-count 7 --keep-days 30 --profile prod --home /srv/mote/profiles
-node scripts/mote.mjs backup-schedule run-due --profile prod --home /srv/mote/profiles
-node scripts/mote.mjs backup-schedule watch --poll-seconds 30 --profile prod --home /srv/mote/profiles
-node scripts/mote.mjs backup-schedule restore-check --profile prod --home /srv/mote/profiles
-node scripts/mote.mjs backup-schedule configure --disable --profile prod --home /srv/mote/profiles
-```
-
-启用或重新配置后，下一次显式 `run-due` 即可执行当前到期备份；`watch` 是显式前台轮询，Ctrl+C 会让当前操作安全收尾后退出。轮询默认 30 秒，正整数秒数不得超过 Node 的单次 timer 范围。没有执行者时不会发生备份。迟到的执行只生成一份当前快照，下一次到期时间从成功完成时起按间隔计算，不补造错过时段。
-
-执行与普通备份、升级和恢复共用 profile lifecycle lock。工具先持久记录实际运行意图，再停库、执行正式备份并验证，最后恢复原状态；原本停止的环境保持停止。Docker 重启使用实际原 image，Native 使用实际原 release，待选部署不会被当作本次升级。失败或中断保留待完成意图；下一次 `run-due` 先恢复该意图，再判断新到期任务，已验证的同一备份不会重复复制。原运行状态恢复与保留处理完成后才推进 nextAt。未完成恢复时先用 `run-due` 重试，再重新配置策略。
-
-调度备份位于 profile 的 `backups/scheduled/`。保留策略仅移除本工具登记且 owner/receipt、manifest、全部内容及 SQLite integrity/FK 校验均通过的完成备份。`keep-count N` 至少保留最新 N 份有效备份，`keep-days D` 另设年龄下限；仅在份数以外且早于 D 天的备份才删除，D=0 表示只按份数。N 最小为 1，删除前重验最新有效保留结果。手工、未登记、未知结构、额外文件、损坏、半成品或链接路径保持原样；失败副本不作为唯一可恢复结果，也不自动清理。
-
-`restore-check` 默认选择最新有效的已登记备份，也可用 `--from BACKUP` 显式核验另一份本代备份；Docker-only 的路径须在挂载的 profile home 内。它共用正式 restore 的校验复制路径，恢复到自有临时目录，重验内容并执行 SQLite integrity/FK 检查，然后删除临时目录。不会启动 Central、模型、Action 或旧 APP；没有 Central 服务容器时也可按所选部署合同离线核验。加密 APP 仍要求原 key，由现有私有配置或原环境受保护文件取得，不会写入备份或策略元数据。
+工具从原生快照恢复私有暂存库，在该副本中移除连接、上传租约、安装预览、凭据状态和导入预览。备份含 `database.dump`、快照引用的 `files/objects/` 分片、来源归档批次、固定版本的插件包与 `backup-manifest.json`。保持备份私密，使用加密磁盘。资料正文和插件业务数据可能含敏感信息。主机配置、设备本地副本和第三方凭据另行保管。校验和可以检测损坏，不能证明备份来源。
 
 ### 在新的空环境恢复
 
-在另一台机器初始化本代新的空环境，然后恢复本代完整离线备份：
+选用同代程序、新 profile 和空数据目录。Docker 使用空卷与预先构建的本地镜像，初始化时加 `--runtime docker --image mote-central:local-core`。外部数据库需要新的空库和独立配置，不能指回备份源。
 
 ```sh
-node scripts/mote.mjs init --profile prod --home /srv/mote-new/profiles --runtime docker
-# 恢复要求目标空资料目录／卷
-node scripts/mote.mjs restore --profile prod --home /srv/mote-new/profiles --from /srv/mote-backups/mote-2026-09-13
+node scripts/mote.mjs init --profile prod --home /srv/mote-new/profiles --runtime native
+node scripts/mote.mjs restore --profile prod --home /srv/mote-new/profiles --from /srv/mote-backups/epoch8
 node scripts/mote.mjs start --profile prod --home /srv/mote-new/profiles
 ```
 
-恢复先核验当前目标部署合同，再验证备份 manifest、文件类型、所有 SHA-256、APP 密封结构与原密钥，并二次校验复制结果。启动仍要求数据库 epoch 7，不能通过恢复旧快照绕过格式边界。活动服务、非空数据目录/卷都会拒绝。Docker 恢复需已准备好 profile 选择的本地镜像。恢复不复制 `server.pid`、令牌、模型 API key 或数据加密 key；新节点使用自己的访问令牌。验证记录数量、原文、图片和时间线，再修改客户端 URL/令牌。保留旧节点备份直到迁移验收完成。
-
-静态数据保护依赖宿主操作系统的磁盘加密（FileVault / LUKS / BitLocker / 加密卷）与目录权限。若需从早期启用过应用层加密的资料库升级，请先离线运行 `node ops/decrypt-legacy-vault.mjs --data <dataDir>`，详见[内容存储](content-storage.md)。
+恢复工具检查格式代次、目录和文件类型、路径、SHA-256、分片长度与原件散列、插件包摘要和数据库内容。通过私有暂存库完成验证后发布，外部库使用单个原生恢复事务。校验失败时保留原备份，检查错误并使用干净目标。发生进程或主机中断时先检查数据库和文件目标，避免在部分发布的目录中继续写入。启动后检查归档原件、对话、来源与插件，重启再核验。重新配对设备和授权连接器，重新审核待确认导入。
 
 ### 进阶：JSON 便携归档
 
-中央界面的 JSON 便携归档只适用于满足当前导出条件的小资料库，不包含对话历史。库中存在文件归档、图片处理成果或来源处理档案时，当前实现会拒绝导出；JSON 不覆盖这些资料或持续 APP 的 SDK history/密封 generation，不能作为 APP 恢复路径。当前导入只接受完整 version 2 包；MVP 阶段不自动转换旧格式。 JSON 导出不能替代完整离线备份，导出文件须按私密数据保管。
+中央界面的 JSON 便携归档只适用于满足当前导出条件的小资料库，不包含对话历史。库中存在文件归档、图片处理成果或来源处理档案时，当前实现会拒绝导出；完整恢复请使用离线备份。当前导入只接受完整 version 2 包；MVP 阶段不自动转换旧格式。 JSON 导出不能替代完整离线备份，导出文件须按私密数据保管。
 
 ## 验证
 
@@ -296,4 +245,4 @@ node scripts/test-docker-images.mjs --variant core --image LOCAL_CORE_TAG
 node scripts/test-docker-images.mjs --variant full --image LOCAL_FULL_TAG
 ```
 
-脚本检查 Agent/导入依赖、SQLite/HTTP、默认资源选择和 full 的 worker 切换，离线读取镜像中的官方清单并加载入口，再用空数据卷验证 Plugin Center 的解析、安装与重启后的状态。该入口不构建镜像、不安装权重或执行模型推理，仅清理本次生成的 profile、容器和卷。Docker-only 入口可用 `node scripts/test-docker-deploy-cli.mjs --image LOCAL_CORE --cli LOCAL_DEPLOY_CLI` 按需验证；测试驱动使用 Node，但传给真实宿主入口的 PATH 只有 Docker 和必需系统工具，覆盖拒绝、锁、失败恢复、备份、升级和回滚，并核对测试前后的容器/卷清单。Docker/NAS权限、公网证书、系统服务和实际目标机器必须各自验证。已有历史通过数量不代表当前部署已验收，见[测试规范](testing.zh-CN.md)。
+脚本检查 Agent/导入依赖、PostgreSQL 重启、原生快照和 HTTP、默认资源选择和 full 的 worker 切换，离线读取镜像中的官方清单并加载入口，再用空数据卷验证 Plugin Center 的解析、安装与重启后的状态。该入口不构建镜像、不安装权重或执行模型推理，仅清理本次生成的 profile、容器和卷。Docker-only 入口可用 `node scripts/test-docker-deploy-cli.mjs --image LOCAL_CORE --cli LOCAL_DEPLOY_CLI` 按需验证；测试驱动使用 Node，但传给真实宿主入口的 PATH 只有 Docker 和必需系统工具，覆盖拒绝、锁、失败恢复、备份、升级和回滚，并核对测试前后的容器/卷清单。Docker/NAS权限、公网证书、系统服务和实际目标机器必须各自验证。已有历史通过数量不代表当前部署已验收，见[测试规范](testing.zh-CN.md)。

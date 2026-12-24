@@ -1,6 +1,6 @@
 # 当前内容存储
 
-当前中央资料库使用 `backend_epoch=7`，Android 与 Desktop 本机格式为 4。MVP 阶段仅支持当前格式，不自动迁移旧格式，也不会自动清空旧资料；未来面向长期使用时，需要提供保留资料的升级处理。当前旧库处置见 [MVP 基线 ADR](product.md)。
+当前中央资料库使用 `backend_epoch=8`，Android 与 Desktop 本机格式为 4。MVP 阶段仅支持当前格式，不自动迁移旧格式，也不会自动清空旧资料；未来面向长期使用时，需要提供保留资料的升级处理。当前旧库处置见 [MVP 基线 ADR](product.md)。
 
 ## 客户端
 
@@ -18,23 +18,10 @@ Mac现有事件／图片存储同时保留正式采集内容及每条真实ACK�
 
 中央资料库按明文 `.plain` 分块保存文件、截图、来源归档批次及私有工作载荷；应用层 AES-256-GCM 内容加密、`storage.contentEncryptionEnabled`、`storage.dataKey`、`content-key` 及运行时批量解密服务已移除。静态数据加密统一依赖宿主操作系统的磁盘加密（FileVault / LUKS / BitLocker / 容器加密卷）与目录权限（`0700` / `0600`）；HTTPS、访问授权、原件哈希校验和用户配置的隐私过滤继续生效。
 
-如升级前曾启用过旧版应用层加密（资料库存在 `settings.content-key-id`、`.aes` 文件或 `aes:` 行，或 `mote.yaml` 配置了 `storage.contentEncryptionEnabled: true`），中央服务与备份脚本会显式拒绝启动并保留原始数据。请先停止旧进程，使用独立离线脚本一次性解密转换：
+## Epoch 8 的资料边界
 
-```sh
-node ops/decrypt-legacy-vault.mjs --data <dataDir> [--dry-run] [--key <64-hex>]
-```
+中央使用托管或显式指定的外部 PostgreSQL。托管实例只接受私有套接字连接。业务数据经统一接收、上下文读取和删除服务处理。运行队列、待重建标记和回收租约与派生成果分开保存。
 
-转换完成后移除 `mote.yaml` 中的 `storage.contentEncryptionEnabled` 与 `storage.dataKey` 即可正常启动。
-
-## v2 统一存储 Schema 与离线迁移
-
-统一存储 v2 Schema（`apps/server/src/unified-storage.ts`）将核心表收敛至 `<= 40` 张（3 个 FTS5 触发器），配合 `IngestPipeline`、`ContextReadService` 与 `DeletionService`，并禁止在派生输出表中存放队列、脏标记或 GC 租约。停止服务后，可通过独立 CLI 执行离线演练或原子迁移（自动创建不可变 `0o600` 的 `<db>.pre-v2.bak` 备份）：
-
-```sh
-node scripts/mote.mjs migrate-v2 --dry-run --profile <name>
-node scripts/mote.mjs migrate-v2 --profile <name>
-```
-
-为避免一次性破坏仍在运行的线上读取路径，当前 `EvidenceStore` 在线服务仍保留遗留 v1 表（`captures` / `item_artifacts`）并通过覆盖层双写/按表存在性自动切换；彻底删除在线遗留 v1 表与 5 张遗留队列表将按分阶段 PR 推进。
+旧 SQLite 文件、旧版加密资料、其他代数据库与旧备份均不转换。保留旧目录和配套程序，另选空目录启动本代。离线备份只接受已停止的本代库，使用原生快照与同一快照引用的文件。禁止复制运行中的 `pgdata` 作为备份。恢复流程见[部署](deployment.md#备份恢复和迁移)。
 
 原件以固定4 MiB分块保存，大小和偏移使用精确安全整数，不以512 MiB限制归档。上传确认状态分页读取，资产校验和工作元数据逐行消费；临时元数据在发布前删除，不改变当前持久分块格式。下载与范围读取流式消费，整Buffer读取及便携JSON仍有各自内存/格式预算，见[文件](files.md)。离线备份按块复制并流式计算校验和，恢复同时检查数据库引用、规范分块路径和完整清单；既有16 MiB备份清单读取预算仍适用，不是单原件容量配额。
