@@ -1,4 +1,5 @@
 /// <reference lib="es2024.promise" />
+import {expectedTables} from './helpers/pg-catalog.js';
 import assert from 'node:assert/strict';
 import {
   existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
@@ -153,24 +154,6 @@ test('managed startup refuses a pre-existing socket directory symlink', async t 
     unlinkSync(socket);
   }
 });
-
-const expectedTables = `
-  runtime_state schema_meta projection_revisions change_sequences changes devices sources connections
-  assets asset_references asset_pins file_uploads file_parts files file_control_state materials material_state
-  items item_chunks item_outputs item_cold_payloads evidence_links context_annotations daily_evidence_stats daily_evidence_stats_state
-  coding_session_events coding_session_revisions import_create_requests pipeline_work_queue connector_sync_state outbound_exports
-  memories memory_jobs memory_batches memory_checkpoints memory_input_plans memory_input_authorizations memory_deletions
-  memory_lifecycle_events memory_provider_evidence_revocations memory_phase_drafts memory_events memory_control_state
-  conversations conversation_turns conversation_messages conversation_runs conversation_retired_roots conversation_retired_turn_roots
-  query_runs jobs operation_changes operation_parents operation_projections task_records assistant_cards assistant_card_versions assistant_card_feedback
-  assistant_card_feedback_evidence assistant_card_feedback_context assistant_commitments assistant_commitment_events
-  assistant_matters assistant_routines assistant_routine_occurrences assistant_change_log assistant_change_state
-  assistant_control_state owner_questions owner_question_replies todos actions external_calendar_actions action_meta
-  action_proposals action_semantic_checkpoints action_targets action_chunk_changes plugin_center plugin_instance_state
-  plugin_kv plugin_control_state plugin_boot_guard plugin_insight_auto_state plugin_insight_auto_runs plugin_insight_auto_retries
-  hotwords hotword_entries hotword_aliases voiceprints voiceprint_profiles voiceprint_samples insights insight_runs
-  usage_events model_usage model_prices storage_meters
-`.trim().split(/\s+/).sort();
 
 test('independent template clones, idempotent Epoch 8 schema, all domain tables and indexed materializations', async t => {
   const [db, other] = await Promise.all([fixture(t), fixture(t)]);

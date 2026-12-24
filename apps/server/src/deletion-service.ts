@@ -210,10 +210,31 @@ export class DeletionService {
       const preserveDialogue=mode==='hide'||mode==='delete'&&!!options.preserveDialogue;
       let retained:Record<string,string>|undefined;
       let retiredMemoryIds:string[]=[];
+      let removedEvidenceLinks=0;
       if(mode==='hide'||options.retireMemories===false){
         retained=await this.options.beforeHide?.(all,mode==='hide'?'hide':'release',preserveDialogue);
         preservedMemoryIds.push(...(await tx.all<Id>("SELECT DISTINCT owner_id id FROM evidence_links WHERE owner_type='memory' AND target_id=ANY($1)",[all])).map(r=>r.id));
       }else{
+        // Count direct links before revocation consumes them. Serializing by
+        // owner prevents two simultaneous removals both seeing a surviving link.
+        const direct=await tx.all<Id>(`SELECT m.id FROM memories m JOIN evidence_links d ON m.id=d.owner_id
+          WHERE d.owner_type='memory' AND d.target_type IN ('item','capture','ctx_artifact')
+            AND d.target_id=ANY($1) AND d.role IN ('evidence','artifact_dep')
+          ORDER BY m.id FOR UPDATE OF m,d`,[all]);
+        removedEvidenceLinks=direct.length;
+        if(mode==='delete'&&direct.length){
+          // An ordinary item purge may detach a corroborating link if another
+          // original still supports the record. Never detach a frozen citation
+          // or an artifact dependency, or retain a record on privacy forget.
+          await tx.run(`DELETE FROM evidence_links d USING memories m
+            WHERE d.owner_type='memory' AND d.owner_id=m.id AND d.owner_id=ANY($1)
+              AND d.target_id=ANY($2) AND d.target_type IN ('item','capture') AND d.role='evidence'
+              AND NOT (m.json ?| ARRAY['evidenceIds','evidence','evidenceRanges'])
+              AND EXISTS (SELECT FROM evidence_links r JOIN items i ON i.id=r.target_id
+                WHERE r.owner_type='memory' AND r.owner_id=d.owner_id AND r.target_type IN ('item','capture')
+                  AND r.role='evidence' AND r.target_id<>ALL($2) AND NOT i.privacy_excluded AND i.deleted_at IS NULL)`,
+            [direct.map(row=>row.id),all]);
+        }
         retiredMemoryIds=await revokeMemoryEvidence(this.db,all,true);
       }
       // A release receipt must bind to a still-current Material revision.
@@ -268,7 +289,7 @@ export class DeletionService {
       await tx.run("DELETE FROM runtime_state WHERE key=ANY($1)",[ids.map(id=>'mobile-layout:'+id)]);
       await tx.run("UPDATE memory_input_authorizations SET authorized=false,revoked_at=now() WHERE capture_id=ANY($1)",[ids]);
       await tx.run("UPDATE jobs SET active=false,state='superseded',fence=NULL,payload_json=NULL,result_json=NULL,input='{}' WHERE subject_item_id=ANY($1)",[all]);
-      let removedEvidenceLinks=0,removedExports=0;
+      let removedExports=0;
       if(mode==='hide'){
         await tx.run('UPDATE items SET deleted_at=now(),updated_at=now(),canonical_item_id=NULL WHERE id=ANY($1)',[ids]);
         // Hiding a member fences every published revision but leaves the
@@ -297,7 +318,7 @@ export class DeletionService {
         removedExports=(await tx.run('DELETE FROM outbound_exports WHERE item_id=ANY($1)',[[...all,...sources,...materialIds]])).changes;
         // A normal release retains the ID-only task lineage for later
         // erasure. Its input and result bodies have already been cleared.
-        removedEvidenceLinks=(await tx.run(`DELETE FROM evidence_links WHERE
+        removedEvidenceLinks+=(await tx.run(`DELETE FROM evidence_links WHERE
           (target_id=ANY($1) AND ($2 OR owner_type NOT IN ('memory','memory_deletion'))
             AND NOT ($4 AND owner_type='task' AND role='evidence'))
           OR (owner_id=ANY($1) AND owner_type IN ('capture','item','file','ctx_artifact','material_anchor'))
