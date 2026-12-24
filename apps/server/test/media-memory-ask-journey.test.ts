@@ -28,7 +28,7 @@ test('default Central exposes the existing optional image build without enabling
  const config={path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,server:{port:0},storage:{dataDir:join(directory,'data')},diagnostics:{enabled:false,level:'silent'}},privateCredential:{token:'generated-media-acceptance-owner',tokenPath:join(directory,'token')}};
  const node=await buildApp(config,{backgroundWorker:false});
  t.after(async()=>{try{await node.app.close();}finally{await rm(directory,{recursive:true,force:true});}});
- const headers={authorization:'Bearer '+config.privateCredential.token},before=node.modelAuthorization.view();
+ const headers={authorization:'Bearer '+config.privateCredential.token},before=await node.modelAuthorization.view();
  const build=await node.app.inject({url:'/api/plugin-builds/local-image',headers});
  assert.equal(build.statusCode,200,build.body);
  assert.equal(build.json().desired,null);
@@ -41,7 +41,7 @@ test('default Central exposes the existing optional image build without enabling
  const state=await node.app.inject({url:'/api/local-image-processing',headers});
  assert.equal(state.statusCode,200,state.body);
  assert.deepEqual(state.json(),{enabled:true,state:'waiting',reason:'model_missing'});
- assert.deepEqual(node.modelAuthorization.view(),before,'selecting an optional processor never grants model access');
+ assert.deepEqual(await node.modelAuthorization.view(),before,'selecting an optional processor never grants model access');
 });
 
 type Reply={tool:string;args:unknown}|{answer:string;citationIds:string[]};
@@ -196,12 +196,12 @@ test('generated audio and a 3 MiB image traverse default intake, independent Mem
    const topic=fixtureTopicResult(input);if(topic)return topic;
    const memory=Boolean(input.taskContext?.memoryWork),phase=memory?input.traceContext?.phase??'extract':'ask';
    const evidence=selectedEvidence,kind=selectedKind;
+   const record=(await node!.memories.readEvidence([evidence]))[0];assert.ok(record);
    provider.select((items,step)=>{
     if(!memory&&step===0)return {tool:'memories',args:{id:selectedMemory}};
     if(!memory&&step===1){assert.equal(lastResult(items).data.items[0].id,selectedMemory);return {tool:'evidence',args:{ids:[evidence]}};}
     if(kind==='image'&&step===(memory?0:2))return {tool:'read_image',args:{id:memory?input.processingImages![0].id:evidence}};
     if(kind==='audio'&&memory&&step===0)return {tool:'evidence',args:{ids:[evidence]}};
-    const record=node!.memories.readEvidence([evidence])[0];assert.ok(record);
     let proof:any;
     if(kind==='image'){assert.deepEqual(pixels(items),[imageBytes],'each independent native session receives exact archived pixels');proof={id:evidence,image:{originalSha256:sha256(imageBytes),viewId:lastResult(items).imageView.viewId}};}
     else {assert.ok(JSON.stringify(lastResult(items)).includes('完整尾段保留。'));proof={id:evidence,quote:record.ocrText};}
@@ -230,13 +230,13 @@ test('generated audio and a 3 MiB image traverse default intake, independent Mem
   await api('POST','/api/sources',{id:sourceId,name:'Generated '+kind,kind:'upload',deviceId:'generated-media-device',platform:'import',retention:'archive'});
   const upload=await api('POST','/api/file-sync/v1/uploads',{sourceId,sizeBytes:bytes.length,sha256:sha256(bytes),item:{externalId:'generated.'+kind,revision:'1',observedAt:'2026-11-14T00:00:00Z',title:'Generated media',kind:'file',layer:'original',text:'',mimeType,document:{contentRole:'reference',timeBasis:'unknown'}}});
   await api('PUT',`/api/file-sync/v1/uploads/${upload.uploadId}/parts/0`,bytes);const ack=await api('POST',`/api/file-sync/v1/uploads/${upload.uploadId}/commit`,{});originals.set(ack.id,bytes);
-  await node!.processing.tick();assert.equal(node!.files.detail(ack.id).job!.state,'succeeded',JSON.stringify(node!.files.detail(ack.id).job));
+  await node!.processing.tick();assert.equal((await node!.files.detail(ack.id)).job!.state,'succeeded',JSON.stringify((await node!.files.detail(ack.id)).job));
   for(let i=0;i<30;i++)if(await node!.materialOrganizer.tick(100)===0)break;
-  const material=node!.materials.get(materialId(sourceId,'generated.'+kind))!,pin=node!.materials.input(material.ref,kind==='audio'?['extracted-text']:['image-original'])!;assert.ok(pin.ready);
-  const records=node!.memories.readEvidence(pin.evidenceIds);selectedEvidence=kind==='image'?pin.evidenceIds[0]:records.find(record=>record.ocrText.includes('完整尾段保留。'))!.id;
+  const material=(await node!.materials.get(materialId(sourceId,'generated.'+kind)))!,pin=(await node!.materials.input(material.ref,kind==='audio'?['extracted-text']:['image-original']))!;assert.ok(pin.ready);
+  const records=await node!.memories.readEvidence(pin.evidenceIds);selectedEvidence=kind==='image'?pin.evidenceIds[0]:records.find(record=>record.ocrText.includes('完整尾段保留。'))!.id;
   const job=await api('POST','/api/memory-jobs',{evidenceIds:pin.evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]});
   const done=await node!.memoryPipeline.run(job.id);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);selectedMemory=done.memoryIds[0];memories.push(selectedMemory);
-  const saved=node!.memories.get(selectedMemory);assert.equal(saved.status,'published');assert.equal(saved.evidence[0].id,selectedEvidence);
+  const saved=await node!.memories.get(selectedMemory);assert.equal(saved.status,'published');assert.equal(saved.evidence[0].id,selectedEvidence);
   const answer=await api('POST','/api/query',{question:'Inspect the generated '+kind+' original and its retained Memory.',anchorMaterialRef:material.ref});
   assert.equal(answer.citations[0].id,selectedEvidence);assert.ok(answer.evidenceDependencies.ids.includes(selectedEvidence));
   if(kind==='image'){assert.equal(vision.requests.length,1);assert.equal(saved.evidence[0].image!.original.sha256,sha256(imageBytes));assert.equal(answer.imageReadReceipts.length,1);}
@@ -246,8 +246,8 @@ test('generated audio and a 3 MiB image traverse default intake, independent Mem
  assert.deepEqual(deliveries.map(value=>value.imageReads),[0,0,0,1,1,1]);assert.equal(ocrCalls,1);assert.deepEqual(node!.modelSettings.view(),models);
  const recognition=(await readFile(join(workerRoot,'calls.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));assert.deepEqual(recognition.map(value=>value.operation),['recognize','diarize']);
  await node!.app.close();await open();
- for(const id of memories)assert.equal(node!.memories.get(id).status,'published');
- for(const [id,bytes] of originals)assert.deepEqual(Buffer.concat([...node!.files.bytes(id)]),bytes);
+ for(const id of memories)assert.equal((await node!.memories.get(id)).status,'published');
+ for(const [id,bytes] of originals)assert.deepEqual(Buffer.concat(await Array.fromAsync(node!.files.bytes(id))),bytes);
  assert.equal((await api('GET','/api/local-image-processing')).state,'ready');assert.deepEqual(node!.modelSettings.view(),models);assert.equal(vision.requests.length,1,'restart does not re-interpret saved images');
  const enabled=await api('GET','/api/plugin-builds/local-image');await api('PATCH','/api/plugin-builds/local-image',{expectedRevision:enabled.revision,operationId:randomUUID(),selection:null});
  assert.equal(localRunning,false,'disabling the build joins its physical runtime stop');
@@ -255,6 +255,6 @@ test('generated audio and a 3 MiB image traverse default intake, independent Mem
  assert.equal((await(await fetch(`http://127.0.0.1:${port}/health`,{headers:{authorization:'Bearer '+vision.token}})).json() as {asr:boolean}).asr,true,'stopping image processing leaves ASR available');
  await node!.app.close();await open();
  assert.deepEqual(await api('GET','/api/local-image-processing'),{enabled:false,state:'stopped'});
- for(const id of memories)assert.equal(node!.memories.get(id).status,'published');
+ for(const id of memories)assert.equal((await node!.memories.get(id)).status,'published');
  t.diagnostic(JSON.stringify({evidence:'generated model boundaries',imageBytes:imageBytes.length,nativeRuns:deliveries,providerRequests:provider.calls(),audioOperations:recognition.map(value=>value.operation),memories:memories.length,restart:true,disabledRestart:true,realModels:false}));
 });
