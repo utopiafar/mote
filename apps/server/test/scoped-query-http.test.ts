@@ -52,7 +52,7 @@ test('selected deletion and cancellation fence late answers without publishing t
   const f=await fixture(sub,async input=>{entered();await gate;return {...answer(input),answer:'Generated late selected answer'};});sub.after(()=>release());const selected=await add(f.node),id=randomUUID();
   assert.equal((await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated blocked scoped query',evidenceIds:[selected.id]}}})).statusCode,202);await started;
   if(mode==='delete')assert.equal((await f.node.app.inject({method:'DELETE',url:'/api/notes/'+selected.id,headers})).statusCode,200);else assert.equal((await f.node.app.inject({method:'POST',url:'/api/query-runs/'+id+'/cancel',headers,payload:{}})).statusCode,200);
-  release();const run=await completed(f.node,id);assert.notEqual(run.status,'completed',JSON.stringify(run));const history=new Conversations(f.node.store).list();for(const summary of history.items){const conversation=(await f.node.app.inject({url:'/api/conversations/'+summary.id,headers})).json();assert.ok(!JSON.stringify(conversation).includes('Generated late selected answer'));}
+  release();const run=await completed(f.node,id);assert.notEqual(run.status,'completed',JSON.stringify(run));const history=await new Conversations(f.node.store).list();for(const summary of history.items){const conversation=(await f.node.app.inject({url:'/api/conversations/'+summary.id,headers})).json();assert.ok(!JSON.stringify(conversation).includes('Generated late selected answer'));}
  });
 });
 
@@ -63,10 +63,10 @@ test('A-only scoped follow-up excludes prior B-derived text until image B is exp
   return {...answer(input),answer:images.length?'Generated B-derived historical prose':'Generated A-only answer',evidenceDependencies:{version:1,complete:true,ids:[...(input.evidenceIds??[]),...images]}};
  });
  const selected=await add(f.node);
- f.node.sources.register({id:'generated-scope-image',name:'Generated scope image',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
+ await f.node.sources.register({id:'generated-scope-image',name:'Generated scope image',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
  const bytes=await sharp({create:{width:8,height:8,channels:3,background:'#554488'}}).png().toBuffer();
- const upload=f.node.files.begin({sourceId:'generated-scope-image',item:{externalId:'generated-image-b',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated image B',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length},()=>{});
- f.node.files.part(upload.uploadId,0,bytes,()=>{});const attachment=(await f.node.files.commit(upload.uploadId,()=>{})).captureId;
+ const upload=await f.node.files.begin({sourceId:'generated-scope-image',item:{externalId:'generated-image-b',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated image B',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length},()=>{});
+ await f.node.files.part(upload.uploadId,0,bytes,()=>{});const attachment=(await f.node.files.commit(upload.uploadId,()=>{})).captureId;
  const first=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated selected A with image B',evidenceIds:[selected.id],attachmentIds:[attachment]}});assert.equal(first.statusCode,200,first.body);const conversationId=first.json().conversationId;
  const second=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated A-only follow-up',conversationId}});assert.equal(second.statusCode,200,second.body);
  assert.deepEqual(seen.at(-1)!.evidenceIds,[selected.id]);assert.deepEqual(seen.at(-1)!.directImages,[]);
@@ -112,11 +112,12 @@ test('record anchors retain archive retrieval, persist across restart and follow
 
 test('invalid, missing, out-of-time, out-of-device and undisclosable record anchors are refused before model admission',async t=>{
  let calls=0;const f=await fixture(t,async input=>{calls++;return answer(input);});const anchor=await add(f.node);
- f.node.sources.register({id:'generated-withdrawn-source',name:'Generated source',kind:'custom',deviceId:'generated-device',platform:'import'});
+ await f.node.sources.register({id:'generated-withdrawn-source',name:'Generated source',kind:'custom',deviceId:'generated-device',platform:'import'});
  const sourceItem={externalId:'event-1',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated withdrawn original',text:'Generated archived original from a withdrawn source item',kind:'message',layer:'original'};
  const restricted=(await f.node.sources.upsert('generated-withdrawn-source',sourceItem)).id;
  await f.node.sources.upsert('generated-withdrawn-source',{...sourceItem,revision:'2',text:'',deleted:true});
- assert.ok(f.node.store.evidence([restricted]).length,'withdrawal retains owner archive history while revoking model disclosure');
+ assert.deepEqual(await f.node.store.evidence([restricted]),[]);
+ assert.ok((await f.node.store.historicalEvidence([restricted])).length,'withdrawal retains owner archive history while revoking model disclosure');
  for(const scope of [{anchorEvidenceIds:[]},{anchorEvidenceIds:[anchor.id,anchor.id]},{anchorEvidenceIds:Array.from({length:31},()=>randomUUID())},{anchorEvidenceIds:[anchor.id],evidenceIds:[anchor.id]}]){
   const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated invalid anchor request',...scope}});assert.equal(response.statusCode,400,response.body);
  }
@@ -134,7 +135,7 @@ test('deleting an anchor or cancelling its run fences a controlled late answer a
   const admitted=await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated controlled reference query',anchorEvidenceIds:[anchor.id]}}});assert.equal(admitted.statusCode,202,admitted.body);await started;
   if(mode==='delete')assert.equal((await f.node.app.inject({method:'DELETE',url:'/api/notes/'+anchor.id,headers})).statusCode,200);else assert.equal((await f.node.app.inject({method:'POST',url:'/api/query-runs/'+id+'/cancel',headers,payload:{}})).statusCode,200);
   release();await modelReturned;await new Promise<void>(resolve=>setImmediate(resolve));const run=await completed(f.node,id);assert.notEqual(run.status,'completed',JSON.stringify(run));assert.equal(run.turnId,undefined,'a retired background run cannot publish a late conversation turn');
-  const history=new Conversations(f.node.store).list();for(const summary of history.items){const conversation=(await f.node.app.inject({url:'/api/conversations/'+summary.id,headers})).json();assert.ok(!JSON.stringify(conversation).includes('Generated late anchor answer'));}
+  const history=await new Conversations(f.node.store).list();for(const summary of history.items){const conversation=(await f.node.app.inject({url:'/api/conversations/'+summary.id,headers})).json();assert.ok(!JSON.stringify(conversation).includes('Generated late anchor answer'));}
  });
 });
 
@@ -148,9 +149,9 @@ test('narrowing device or time never sends a wider conversation or its summary t
   });
   const a=await add(f.node,'generated-device-a'),b=await add(f.node,'generated-device-b');originals=[a.id,b.id];
   const first=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'GENERATED_PRIVATE_WIDE_QUESTION'}});assert.equal(first.statusCode,200,first.body);
-  const conversationId=first.json().conversationId,conversation=f.node.conversations.get(conversationId);
+  const conversationId=first.json().conversationId,conversation=await f.node.conversations.get(conversationId);
   const summary={text:'GENERATED_PRIVATE_WIDE_SUMMARY',coveredThroughSeq:0,contextVersion:0,generatedAt:'2026-10-03T00:00:00Z',fingerprint:sha256(JSON.stringify([0,0,conversation.turns])),evidenceDependencies:{version:1,complete:true,ids:originals}};
-  f.node.store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run('wm:'+conversationId,JSON.stringify(summary),summary.generatedAt);
+  await f.node.store.db.run('INSERT INTO runtime_state(key,value,updated_at) VALUES($1,$2,$3)', ['wm:'+conversationId,JSON.stringify(summary),summary.generatedAt]);
   const follow=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated current owner input',conversationId,...narrow}});assert.equal(follow.statusCode,200,follow.body);
   assert.equal(seen.length,2);
   assert.doesNotMatch(JSON.stringify(seen[1].conversation),/GENERATED_PRIVATE_WIDE/,'a narrowed request must not send old questions, answers or summaries outside its range');
@@ -170,20 +171,20 @@ test('a previously narrowed turn cannot launder a wider prior answer into anothe
  const seen:QueryInput[]=[],f=await fixture(t,async input=>{seen.push(input);return {...answer(input),answer:'GENERATED_WIDE_HISTORY_CONTENT'};});
  const a=await add(f.node,'generated-device-a');
  const first=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated unrestricted question'}});assert.equal(first.statusCode,200,first.body);
- const previous=f.node.conversations.get(first.json().conversationId);
+ const previous=await f.node.conversations.get(first.json().conversationId);
  // An older version could save an apparently narrow turn after reading the
  // unrestricted turn. Preserve that actual lineage in the existing store.
- f.node.conversations.append(previous,{question:'Generated narrow question',deviceId:'generated-device-b'},{answer:'GENERATED_WIDE_HISTORY_CONTENT',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[a.id]}});
+ await f.node.conversations.append(previous,{question:'Generated narrow question',deviceId:'generated-device-b'},{answer:'GENERATED_WIDE_HISTORY_CONTENT',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[a.id]}});
  const follow=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated current owner input',conversationId:previous.id,deviceId:'generated-device-b'}});assert.equal(follow.statusCode,200,follow.body);
  assert.doesNotMatch(JSON.stringify(seen.at(-1)!.conversation),/GENERATED_WIDE_HISTORY_CONTENT/);
 });
 
 test('newly attached images must also be inside the requested device and time scope',async t=>{
  const seen:QueryInput[]=[],f=await fixture(t,async input=>{seen.push(input);return answer(input);});
- f.node.sources.register({id:'generated-scoped-attachment',name:'Generated attachment',kind:'upload',deviceId:'generated-device-a',platform:'import',retention:'archive'});
+ await f.node.sources.register({id:'generated-scoped-attachment',name:'Generated attachment',kind:'upload',deviceId:'generated-device-a',platform:'import',retention:'archive'});
  const bytes=await sharp({create:{width:8,height:8,channels:3,background:'#225588'}}).png().toBuffer();
- const upload=f.node.files.begin({sourceId:'generated-scoped-attachment',item:{externalId:'generated-image',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated image',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length},()=>{});
- f.node.files.part(upload.uploadId,0,bytes,()=>{});const attachment=(await f.node.files.commit(upload.uploadId,()=>{})).captureId;
+ const upload=await f.node.files.begin({sourceId:'generated-scoped-attachment',item:{externalId:'generated-image',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated image',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length},()=>{});
+ await f.node.files.part(upload.uploadId,0,bytes,()=>{});const attachment=(await f.node.files.commit(upload.uploadId,()=>{})).captureId;
  for(const scope of [{deviceId:'generated-device-b'},{after:'2026-10-02T00:00:00Z'}]){
   const denied=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated image question',attachmentIds:[attachment],...scope}});
   assert.equal(denied.statusCode,409,denied.body);
