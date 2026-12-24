@@ -1,4 +1,3 @@
-import {FILE_PART_BYTES} from '@mote/shared';
 import {constants,createReadStream,existsSync} from 'node:fs';
 import {mkdir,mkdtemp,readdir,readFile,writeFile,copyFile,rm,realpath,lstat,chmod,rename,unlink} from 'node:fs/promises';
 import {resolve,join,dirname,relative,isAbsolute,basename,sep} from 'node:path';
@@ -41,6 +40,7 @@ async function archivePaths(source){
   return paths;
 }
 async function vaultFiles(root,snapshot,verifyPackage,checksums){
+  const {FILE_PART_BYTES}=await import('@mote/shared');
   const paths=await packageFiles(root,snapshot.builds,verifyPackage);
   for(const {hash,parts,bytes} of snapshot.assets){
     const digest=createHash('sha256');

@@ -32,19 +32,15 @@ function cliFixture(t,checkout='Application Support # % ? 中文'){
   };
 }
 
-test('MVP vault CLI resets evidence and preserves credentials from URL-escaped checkout paths',async t=>{
+test('MVP vault CLI preserves evidence and credentials from URL-escaped checkout paths',async t=>{
   for(const checkout of ['plain-checkout','Application Support','release#candidate','release%20candidate','release?candidate','发布目录']){
     await t.test(checkout,t=>{
       const fixture=cliFixture(t,checkout);
       const result=fixture.run(['--data-dir',fixture.directory,'--confirm-clear']);
-      assert.equal(result.status,0,result.stderr);
-      assert.equal(result.stderr,'');
-      const receipt=JSON.parse(result.stdout);
-      assert.equal(receipt.storageEpoch,7);
-      assert.equal(receipt.dataDir,fixture.directory);
-      assert.deepEqual(receipt.removed.sort(),fixture.evidence.map(name=>name.split('/')[0]).sort());
-      for(const name of fixture.evidence)assert.equal(existsSync(join(fixture.directory,name.split('/')[0])),false,name);
-      for(const name of fixture.preserved)assert.equal(readFileSync(join(fixture.directory,name),'utf8'),`generated content: ${name}`);
+      assert.equal(result.status,1,result.stderr);
+      assert.match(result.stderr,/Epoch 8 never resets/);
+      assert.equal(result.stdout,'');
+      fixture.assertIntact();
     });
   }
 });

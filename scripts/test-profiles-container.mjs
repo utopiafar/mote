@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, readdir, readFile, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { repository, loadProfile, profilePaths } from './profile-lib.mjs';
 import { cli, command, initializeFixture, updateEnvironment, request, note, capture, image } from './profile-fixtures.mjs';
 
@@ -61,7 +61,7 @@ try {
     assert.equal(configuration.configFile, '/config/mote.yaml');
     assert.equal(configuration.storage.kind, 'docker-volume'); assert.equal(configuration.storage.source, p.meta.volume);
     assert.equal(configuration.storage.mountPath, '/data'); assert.equal(configuration.storage.dataDir, '/data');
-    assert.equal(configuration.storage.sqlitePath, '/data/mote.sqlite'); assert.equal(configuration.storage.assetDir, '/data/files/objects');
+    assert.equal('sqlitePath' in configuration.storage,false); assert.equal(configuration.storage.assetDir, '/data/files/objects');
     assert.equal(configuration.storage.logDir, '/data/logs');assert.ok(domains.has('diagnostics'));
     assert.equal(Object.hasOwn(storage,'maxStorageBytes'),false);assert.equal(Object.hasOwn(storage,'retentionDays'),false);
     assert.equal(storage.maxExportBytes,Number(p.env.MOTE_MAX_EXPORT_MB)*1024*1024);assert.equal(domains.get('storage').saved.maxExportBytes,storage.maxExportBytes);
@@ -90,7 +90,7 @@ try {
   const legacyUid = process.getuid?.() === 1000 ? 1001 : 1000, legacyUser = `${legacyUid}:${legacyUid}`;
   await run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', '--user', '0:0', '--cap-add', 'CHOWN', '--cap-add', 'DAC_OVERRIDE', 'mote', 'chown', '-R', legacyUser, '/data', dev.modelDirectory]);
   await run(dev, 'start', [], { fail: true });
-  await run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', '--user', '0:0', '--cap-add', 'DAC_OVERRIDE', 'mote', 'node', '-e', `const fs=require('node:fs'),assert=require('node:assert/strict');assert.equal(fs.statSync('/data/mote.sqlite').uid,${legacyUid});`]);
+  await run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', '--user', '0:0', '--cap-add', 'DAC_OVERRIDE', 'mote', 'node', '-e', `const fs=require('node:fs'),assert=require('node:assert/strict');assert.equal(fs.statSync('/data/pgdata/PG_VERSION').uid,${legacyUid});`]);
   await run(dev, 'migrate-storage-owner');
   await run(dev, 'start');
   assert.equal((await request(dev, `/api/notes/${saved.id}`)).ocrText, saved.text);
@@ -101,9 +101,10 @@ try {
   assert.equal((await request(dev, `/api/notes/${saved.id}`)).ocrText, saved.text);
   await run(dev, 'stop');
   const snapshot = join(directory, 'snapshot'); await run(dev, 'backup', ['--out', snapshot]);
-  assert.deepEqual((await readdir(snapshot)).sort(), ['backup-manifest.json', 'files', 'mote.sqlite']);
+  assert.deepEqual((await readdir(snapshot)).sort(), ['backup-manifest.json', 'database.dump', 'files']);
   const manifest = JSON.parse(await readFile(join(snapshot, 'backup-manifest.json'), 'utf8'));
-  const blob = Object.keys(manifest.checksums).find(name => name.startsWith('files/objects/') && name.endsWith('/0.plain'));
+  const digest=createHash('sha256').update(image).digest('hex'),blob=`files/objects/${digest}/0.plain`;
+  assert.equal(manifest.checksums[blob],digest,'manifest covers the uploaded image');
   assert.deepEqual(await readFile(join(snapshot, blob)), image);
   const restored = await initializeFixture(restoredHome, 'test', { runtime: 'docker', image: imageTag }); profiles.push(restored); volumes.add(restored.meta.volume);
   await run(restored, 'restore', ['--from', snapshot]); await run(restored, 'start');
@@ -159,7 +160,7 @@ try {
   const backupFolders = await readdir(join(dev.directory, 'backups'));
   assert.equal(backupFolders.some(name => name.startsWith('.connectors-')), false, 'Private handoff must be removed after rollback');
   for (const path of [current.meta.previous.backup, upgraded.meta.previous.backup]) {
-    assert.deepEqual((await readdir(path)).sort(), ['backup-manifest.json', 'files', 'mote.sqlite']);
+    assert.deepEqual((await readdir(path)).sort(), ['backup-manifest.json', 'database.dump', 'files']);
     const snapshotManifest = JSON.parse(await readFile(join(path, 'backup-manifest.json'), 'utf8'));
     assert.ok(Object.keys(snapshotManifest.checksums).every(name => !name.includes('connectors')));
   }

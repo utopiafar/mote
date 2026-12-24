@@ -12,7 +12,13 @@ import {ArchivedFileStore} from '../src/archived-files.js';
 import {repository,restoreProfile} from '../../../scripts/profile-lib.mjs';
 
 test('external backup restores into an empty database only, without credentials, and rolls back staged files on refusal',async t=>{
- const root=await mkdtemp(join(tmpdir(),'mote-external-backup-')),source=join(root,'source'),backup=join(root,'snapshot'),target=join(root,'target');
+ const root=await mkdtemp(join(tmpdir(),'mote-external-backup-')),source=join(root,'test','data'),backup=join(root,'snapshot'),target=join(root,'target');
+ const cli=(args:string[],database?:string)=>execFileSync(process.execPath,[
+   fileURLToPath(new URL('../../../scripts/mote.mjs',import.meta.url)),...args,'--home',root,'--profile','test'],
+   {env:{...process.env,MOTE_DATABASE_URL:'ambient-must-never-be-used',MOTE_FIXTURE_DB:database},stdio:'pipe'});
+ cli(['init']);
+ const metadata=join(root,'test','profile.json'),profile=JSON.parse(await readFile(metadata,'utf8'));
+ await writeFile(metadata,JSON.stringify({...profile,databaseUrlEnv:'MOTE_FIXTURE_DB'}));
  const original=await openTestStore(source),empty=await createTestPgDatabase({empty:true});
  t.after(async()=>{await original.close();await empty.close();await rm(root,{force:true,recursive:true});});
  const file=await new ArchivedFileStore(original).put({name:'generated.txt',bytes:Buffer.from('retained attachment')});
@@ -24,8 +30,9 @@ test('external backup restores into an empty database only, without credentials,
  }
  const databaseUrl=await testDatabaseUrl(source);
  await original.close();
- execFileSync(process.execPath,[fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url)),'--data',source,'--out',backup],
-   {env:{...process.env,MOTE_DATABASE_URL:databaseUrl},stdio:'pipe'});
+ assert.throws(()=>cli(['backup','--out',backup]),/external database URL is missing/);
+ cli(['backup','--out',backup],databaseUrl);
+ assert.equal((await readFile(metadata,'utf8')).includes(databaseUrl),false);
  assert.deepEqual((await readdir(backup)).sort(),['backup-manifest.json','database.dump','files']);
  const url=new URL(databaseUrl);url.pathname='/'+empty.databaseName;
  const restore=(connection:string)=>restoreProfile({meta:{runtime:'native',release:repository},env:{MOTE_DATABASE_URL:connection},dataDir:target,processFile:join(root,'absent')},backup);

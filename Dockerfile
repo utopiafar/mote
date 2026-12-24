@@ -23,7 +23,23 @@ FROM dependency-base AS production-deps
 RUN npm ci --omit=dev --workspace=@mote/server --workspace=@mote/shared --workspace=@mote/agent --no-audit --no-fund && npm cache clean --force
 RUN mkdir -p apps/server/node_modules
 
+# Use the same Debian release as Node. Stage only the PostgreSQL distribution
+# and its runtime libraries. No system cluster, service, or data volume is copied.
+FROM postgres:18-bookworm AS postgres-tools
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-18-pgvector libnss-wrapper && \
+    mkdir -p /bundle && cp -a --parents /usr/lib/postgresql/18 /usr/share/postgresql/18 /bundle/ && \
+    find /usr/lib/postgresql/18 -type f \( -name '*.so' -o -perm /111 \) -exec ldd {} \; 2>/dev/null | \
+      awk '$2=="=>" && $3 ~ /^\// { print $3 }' | sort -u | while read -r so; do \
+      install -D -m 0755 "$so" "/bundle/usr/lib/$(basename "$(dirname "$so")")/$(basename "$so")" ; done && \
+    cp -L "$(dpkg-query -L libnss-wrapper | grep '/libnss_wrapper.so$')" /bundle/usr/lib/libnss_wrapper.so
+
 FROM node:24-bookworm-slim AS core
+COPY --from=postgres-tools /bundle/ /
+COPY scripts/pg-container-entry.sh /usr/local/bin/mote-entry
+ENTRYPOINT ["sh", "/usr/local/bin/mote-entry"]
+RUN /usr/lib/postgresql/18/bin/postgres --version && /usr/lib/postgresql/18/bin/pg_dump --version && \
+    /usr/lib/postgresql/18/bin/pg_restore --version && /usr/lib/postgresql/18/bin/psql --version && \
+    test -f /usr/share/postgresql/18/extension/vector.control
 WORKDIR /app
 ENV NODE_ENV=production MOTE_CONFIG_FILE=/config/mote.yaml ELECTRON_SKIP_BINARY_DOWNLOAD=1
 COPY \
@@ -38,6 +54,7 @@ COPY \
   scripts/media-workers.mjs \
   scripts/mote.mjs \
   scripts/mote-options.mjs \
+  scripts/vault-backup.mjs \
   scripts/plugin-memory-backup.mjs \
   scripts/profile-lib.mjs \
   scripts/storage-owner-entry.mjs \

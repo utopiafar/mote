@@ -60,6 +60,7 @@ services:
         format: raw
     environment:
       MOTE_CONFIG_FILE: /config/mote.yaml
+      MOTE_DATABASE_URL: ${MOTE_CENTRAL_DATABASE_URL:-}
     volumes:
       - type: volume
         source: mote-data

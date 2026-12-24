@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { verifyComponent } from './components.mjs';
 
 export const centralBuildInputs = [
+  'Dockerfile','scripts/pg-container-entry.sh','ops/backup.ts','scripts/vault-backup.mjs','scripts/plugin-memory-backup.mjs',
+  'apps/server/src/pg-runtime.ts','apps/server/src/pg-schema.ts','apps/server/src/pg-backup.ts',
   'tsconfig.base.json', 'apps/server/tsconfig.json', 'apps/server/src/index.ts', 'apps/server/src/start-server.ts',
   'apps/web/tsconfig.json', 'apps/web/index.html', 'apps/web/src/main.tsx',
   'packages/shared/package.json', 'packages/shared/tsconfig.json', 'packages/shared/src/index.ts',

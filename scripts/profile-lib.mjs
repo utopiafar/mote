@@ -195,10 +195,21 @@ export function inheritedProxyEnvironment(env = process.env) {
   return Object.fromEntries([...proxyEnvironmentNames.flatMap(name => [name, name.toLowerCase()]), 'NO_PROXY', 'no_proxy']
     .filter(name => env[name] !== undefined).map(name => [name, env[name]]));
 }
+// The profile opts into an environment variable by name. A missing secret
+// must not silently select a new managed cluster. Keep it out of child tools,
+// profile metadata, generated service files, workers, and command arguments.
+function storageEnvironment(p) {
+  const key=p.meta.databaseUrlEnv;
+  if(key===undefined)return p.env?.MOTE_DATABASE_URL?{MOTE_DATABASE_URL:p.env.MOTE_DATABASE_URL}:{};
+  if(typeof key!=='string'||!/^MOTE_[A-Z0-9_]+$/.test(key))throw Error('Invalid databaseUrlEnv in profile metadata');
+  const value=process.env[key]?.trim();
+  if(!value||!/^postgres(?:ql)?:\/\//.test(value)||/[\r\n]/.test(value))throw Error('The selected external database URL is missing or invalid');
+  return {MOTE_DATABASE_URL:value};
+}
 export function isolatedEnvironment(p, extra = {}) {
   const env = { ...process.env }, secretEnv = configSecretEnvironment(p.savedDocument ?? {}, env);
   for (const key of Object.keys(env)) if (key.startsWith('MOTE_') || key.startsWith('COMPOSE_') || key.startsWith('TUNNEL_') || key.startsWith('CLOUDFLARED_') || key === 'NO_AUTOUPDATE') delete env[key];
-  const result = { ...env, ...secretEnv, ...(p.env.MOTE_DATABASE_URL?{MOTE_DATABASE_URL:p.env.MOTE_DATABASE_URL}:{}), NODE_USE_ENV_PROXY: '1', NODE_ENV: p.profile === 'prod' ? 'production' : p.profile === 'test' ? 'test' : 'development',
+  const result = { ...env, ...secretEnv, NODE_USE_ENV_PROXY: '1', NODE_ENV: p.profile === 'prod' ? 'production' : p.profile === 'test' ? 'test' : 'development',
     MOTE_CONFIG_FILE: p.configFile, MOTE_PROFILE: p.profile, MOTE_URL: p.url, MOTE_TOKEN: p.env.MOTE_TOKEN, ...extra };
   for (const name of proxyEnvironmentNames) {
     const lower = name.toLowerCase(), value = result[lower] || result[name];
@@ -356,7 +367,7 @@ export async function startNative(p, foreground = false, options = {}) {
   await stat(entry).catch(() => { throw Error('Central build is missing. Run npm ci, build:libs, and build server/web in the selected release'); });
   await ensurePortFree(p);
   const marker = randomUUID(); await mkdir(join(p.directory, 'logs'), { recursive: true, mode: 0o700 });
-  const child = spawn(process.execPath, [join(repository, 'scripts/central-runner.mjs'), entry, join(resolve(p.directory, p.env.MOTE_LOG_DIR || 'logs'), 'central.log'), `--mote-instance=${marker}`], { cwd: resolve(p.meta.release), env: isolatedEnvironment(p, options.env), detached: !foreground, stdio: foreground ? 'inherit' : 'ignore' });
+  const child = spawn(process.execPath, [join(repository, 'scripts/central-runner.mjs'), entry, join(resolve(p.directory, p.env.MOTE_LOG_DIR || 'logs'), 'central.log'), `--mote-instance=${marker}`], { cwd: resolve(p.meta.release), env: isolatedEnvironment(p, {...options.env,...storageEnvironment(p)}), detached: !foreground, stdio: foreground ? 'inherit' : 'ignore' });
   let failure; child.once('error', error => { failure = error; });
   const exited = new Promise(resolvePromise => child.once('close', (code, signal) => resolvePromise({ code, signal })));
   if (!child.pid) throw Error('Could not start central process');
@@ -432,7 +443,7 @@ export async function compose(p, args, options = {}) {
     p.configUser = await dockerConfigurationUser(p);
   }
   // The mounted YAML remains authoritative. Only referenced secrets cross env_file.
-  const lines = Object.entries({...configSecretEnvironment(p.savedDocument),...(p.env.MOTE_DATABASE_URL?{MOTE_DATABASE_URL:p.env.MOTE_DATABASE_URL}:{})}).map(([key, value]) => { if (/[\r\n]/.test(value)) throw Error('Docker secret values must be single-line'); return `${key}=${value}`; });
+  const lines = Object.entries(configSecretEnvironment(p.savedDocument)).map(([key, value]) => { if (/[\r\n]/.test(value)) throw Error('Docker secret values must be single-line'); return `${key}=${value}`; });
   const file = join(p.directory, 'generated/secrets.env'), temp = `${file}.${randomUUID()}.tmp`;
   try { await writeFile(temp, lines.join('\n') + '\n', { flag: 'wx', mode: 0o600 }); await rename(temp, file); }
   finally { await rm(temp, { force: true }); }
@@ -440,7 +451,9 @@ export async function compose(p, args, options = {}) {
     const disabled=dockerMediaRoles.filter(role=>!dockerMediaSelection(p).workers.includes(role)).map(role=>role+'-worker');
     if(disabled.length)await execute('docker',composeArgs(p,['stop',...disabled]),{env:composeEnvironment(p),capture:true});
   }
-  return execute('docker', composeArgs(p, args), { env: composeEnvironment(p), ...options });
+  const env=composeEnvironment(p);
+  if(needsRuntime)env.MOTE_CENTRAL_DATABASE_URL=storageEnvironment(p).MOTE_DATABASE_URL??'';
+  return execute('docker', composeArgs(p, args), { env, ...options });
 }
 export async function migrateStorageOwner(p, dependencies = {}) {
   if (p.meta.runtime !== 'docker') throw Error('migrate-storage-owner requires a Docker profile');
@@ -489,7 +502,7 @@ export async function backupProfile(p, out, { instance } = {}) {
       await rename(join(stage,'vault'),destination);
     }finally{await rm(stage,{recursive:true,force:true});}
   }else{
-    await execute(process.execPath, [join(repository, 'ops/backup.ts'), '--data', p.dataDir, '--out', destination,...(instance?['--mote-backup-instance='+instance]:[])],{env:isolatedEnvironment(p)});
+    await execute(process.execPath, [join(repository, 'ops/backup.ts'), '--data', p.dataDir, '--out', destination,...(instance?['--mote-backup-instance='+instance]:[])],{env:isolatedEnvironment(p,storageEnvironment(p))});
   }
   return destination;
 }
@@ -509,7 +522,7 @@ export async function restoreProfile(p, backup) {
   try{
     if((await nativeIdentity(p)).running)throw Error('Stop this profile before restore');
     await assertVaultStopped(p.dataDir);
-    await publishRestore(stage,p.dataDir,p.env?.MOTE_DATABASE_URL||'');
+    await publishRestore(stage,p.dataDir,storageEnvironment(p).MOTE_DATABASE_URL||'');
     return {restored:true,source:checked.directory};
   }finally{await rm(stage,{recursive:true,force:true});}
 }

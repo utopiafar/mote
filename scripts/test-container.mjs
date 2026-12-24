@@ -169,7 +169,7 @@ async function assertPortableBackupExcludesVendorHome() {
     const out='/tmp/generated-portable-backup';
     execFileSync(process.execPath,['ops/backup.ts','--data','/data','--out',out],{stdio:'pipe',timeout:30000});
     const manifest=JSON.parse(readFileSync(out+'/backup-manifest.json','utf8'));
-    assert.ok(manifest.checksums['mote.sqlite']);
+    assert.ok(manifest.checksums['database.dump']);
     for(const prefix of ['.config','.dws']) {
       assert.equal(existsSync(out+'/'+prefix),false);
       assert.equal(Object.keys(manifest.checksums).some(key=>key.startsWith(prefix+'/')),false);

@@ -32,6 +32,8 @@ test('Central container includes every production workspace dependency before in
   for(const {path} of required.values())if(Object.entries(lock).some(([key,value])=>key.startsWith(path+'/node_modules/')&&!value.dev))assert.ok(runtime.includes(`COPY --from=production-deps /app/${path}/node_modules ./${path}/node_modules`),'Non-hoisted production dependencies: '+path);
   assert.equal(stages.get('runtime').base,'core','unqualified builds retain the lean runtime');
   assert.equal(stages.get('full').base,'core','media inherits the same actual Central runtime');
+  assert.match(runtime,/COPY --from=postgres-tools \/bundle\//);
+  for(const input of ['pg_dump','pg_restore','psql','vector.control','ops/backup.ts','scripts/vault-backup.mjs','scripts/pg-container-entry.sh'])assert.ok(runtime.includes(input),input);
   assert.ok(!/apt-get|pip install|RUN node scripts\/connector-runtime/.test(runtime),'core must not install optional Python environments or connector CLIs');
 });
 
