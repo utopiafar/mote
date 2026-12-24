@@ -278,19 +278,31 @@ export class ActivityProjection {
     FROM memory_input_plans p JOIN selected s ON s.id=p.job_id WHERE cardinality($4)=0
      AND coalesce(jsonb_array_length(p.json#>'{resolvedInput,evidenceIds}'),0)=0`;
   const pendingQuestion=authorityPendingQuestionSql('j.id','c.batch_id','c.idx');
-  const jobRows=await db.all<{id:string;created_at:Date;json:string}>('SELECT id,created_at,json::text FROM memory_jobs WHERE id=ANY($1) ORDER BY id',[group.jobIds]);
+  // Only the identifiers needed to group and count work belong in a list
+  // projection. Never hydrate instructions, private worker output or drafts.
+  const jobRows=await db.all<{id:string;created_at:Date;metadata:{
+    createdAt?:string;updatedAt?:string;status?:string;evidenceIds?:unknown[];memoryIds?:unknown[];
+    materialInputs?:Array<{materialId?:string;fingerprint?:string;evidenceIds?:unknown[]}>;
+    materialRefs?:Record<string,unknown>;
+    inputs?:Array<{materialId?:string;ref?:string;sourceId?:unknown;inputKey?:unknown}>;
+    grants?:Array<{sourceId?:unknown;inputKey?:unknown}>;
+  }}>(`SELECT j.id,j.created_at,jsonb_build_object(
+    'createdAt',j.json->'createdAt','updatedAt',j.json->'updatedAt','status',j.status,
+    'memoryIds',j.json->'memoryIds','evidenceIds',j.json->'evidenceIds','materialRefs',j.json->'materialRefs',
+    'materialInputs',(SELECT jsonb_agg(jsonb_build_object('materialId',p->'materialId',
+      'fingerprint',p->'fingerprint','evidenceIds',p->'evidenceIds') ORDER BY n)
+      FROM jsonb_array_elements(j.json->'materialInputs') WITH ORDINALITY a(p,n)),
+    'inputs',(SELECT jsonb_agg(jsonb_build_object('materialId',p->'materialId','ref',p->'ref',
+      'sourceId',p->'sourceId','inputKey',p->'inputKey') ORDER BY n)
+      FROM jsonb_array_elements(j.json#>'{workPackage,inputs}') WITH ORDINALITY a(p,n)),
+    'grants',(SELECT jsonb_agg(jsonb_build_object('sourceId',g->'sourceId','inputKey',g->'inputKey'))
+      FROM jsonb_array_elements(${grantArraySql('j')}) g)
+    ) metadata FROM memory_jobs j WHERE j.id=ANY($1) ORDER BY j.id`,[group.jobIds]);
   const selectedMeta:Array<[string,string,string,string]>=[];
   const jobMemoryIds=new Set<string>();
   const baseRows:Array<{job_id:string;ref:string;material_id:string|null;item_key:string}>=[];
   for(const row of jobRows){
-   const j=JSON.parse(row.json) as {
-    createdAt?:string;updatedAt?:string;status?:string;evidenceIds?:unknown[];memoryIds?:unknown[];
-    materialInputs?:Array<{materialId?:string;fingerprint?:string;evidenceIds?:unknown[]}>;
-    materialRefs?:Record<string,unknown>;
-    workPackage?:{inputs?:Array<{materialId?:string;ref?:string;sourceId?:unknown;inputKey?:unknown}>};
-    automaticGrant?:{sourceId?:unknown;inputKey?:unknown};
-    automaticGrants?:Array<{sourceId?:unknown;inputKey?:unknown}>;
-   };
+   const j=row.metadata;
    const createdAt=j.createdAt??row.created_at.toISOString();
    const updatedAt=j.updatedAt??row.created_at.toISOString();
    const status=j.status??'queued';
@@ -314,7 +326,7 @@ export class ActivityProjection {
    if(Array.isArray(j.materialInputs)){
     for(const pin of j.materialInputs){
      if(!pin||!Array.isArray(pin.evidenceIds))continue;
-     const materialId=pin.materialId!==undefined&&pin.materialId!==null?String(pin.materialId):null;
+     const materialId=pin.materialId!=null?String(pin.materialId):null;
      const itemKey=materialId!==null&&pin.fingerprint!==undefined&&pin.fingerprint!==null?`${materialId}:${String(pin.fingerprint)}`:null;
      for(const ev of pin.evidenceIds){
       if(ev===null||ev===undefined)continue;
@@ -331,9 +343,9 @@ export class ActivityProjection {
 
    const workByMaterial=new Map<string,{ordinal:number;itemKey:string}>();
    const workByRef=new Map<string,{ordinal:number;itemKey:string}>();
-   if(Array.isArray(j.workPackage?.inputs)){
-    for(let ordinal=0;ordinal<j.workPackage.inputs.length;ordinal++){
-     const w=j.workPackage.inputs[ordinal];
+   if(Array.isArray(j.inputs)){
+    for(let ordinal=0;ordinal<j.inputs.length;ordinal++){
+     const w=j.inputs[ordinal];
      if(!w)continue;
      const itemKey=JSON.stringify([w.sourceId??null,w.inputKey??null]);
      if(w.materialId!==undefined&&w.materialId!==null){
@@ -347,7 +359,7 @@ export class ActivityProjection {
     }
    }
 
-   const grants=Array.isArray(j.automaticGrants)?j.automaticGrants:j.automaticGrant&&typeof j.automaticGrant==='object'?[j.automaticGrant]:[];
+   const grants=j.grants??[];
    const singleGrantKey=grants.length===1?JSON.stringify([grants[0]?.sourceId??null,grants[0]?.inputKey??null]):null;
    const materialRefs=j.materialRefs&&typeof j.materialRefs==='object'?j.materialRefs:undefined;
 
