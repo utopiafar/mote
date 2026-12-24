@@ -76,11 +76,14 @@ async function seedMemoryQuestions(
     }))},
   });
   assert.equal(batchResp.statusCode,200,batchResp.body);
-  const lastExternalId=options.items[options.items.length-1]?.externalId;
+  // The worker pool can finish the last submitted item before earlier ones.
+  const expected=options.items.map(item=>materialId(options.sourceId,item.externalId));
   for(let tick=0;tick<10;tick++){
     await node.materialOrganizer.tick();
     await node.sourcePipelines.tick();
-    if(!lastExternalId||await materials.get(materialId(options.sourceId,lastExternalId)))break;
+    const ready=await store.db.get<{n:number}>(`SELECT count(*) AS n FROM material_state
+      WHERE kind='material_head' AND current AND item_id=ANY($1::text[])`,[expected]);
+    if(ready?.n===expected.length)break;
   }
 
   const seeded=[];
