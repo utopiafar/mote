@@ -75,3 +75,18 @@ export async function invalidateEvidenceHistory(db:PgDatabase,ids:readonly strin
   }
   if(changed.size)await bumpProjectionRevision(db,'assistant');
 }
+
+type InsightRow={id:string;created_at:Date;json:Record<string,unknown>};
+export function insightRecord(row:InsightRow){
+  return {...row.json,id:row.id,createdAt:row.created_at.toISOString()};
+}
+
+export async function readInsights(db:PgDatabase,limit:number,revision:number,position?:{at:string;id:string;revision:number}){
+  if(position&&position.revision!==revision)throw new StoreError('Insight history changed, restart browsing',409);
+  const rows=await db.all<InsightRow>(`SELECT id,created_at,json FROM insights
+    WHERE ($1::timestamptz IS NULL OR (created_at,id)<($1,$2)) ORDER BY created_at DESC,id DESC LIMIT $3`,
+    [position?.at,position?.id,limit+1]);
+  const items=rows.slice(0,limit).map(insightRecord),last=items.at(-1);
+  return {items,nextCursor:rows.length>limit&&last?
+    Buffer.from(JSON.stringify({at:last.createdAt,id:last.id,revision})).toString('base64url'):null};
+}

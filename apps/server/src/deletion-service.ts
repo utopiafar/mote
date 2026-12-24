@@ -59,6 +59,27 @@ type Target={itemIds?:readonly string[];captureIds?:readonly string[];materialId
 type Id={id:string};
 type Original=Id&{observation_key:string|null;asset_hash:string|null;fingerprint:string|null};
 
+// Expiry can remove only part of an owner's rejection. Rebuild identity from
+// the surviving edges and discard every copied quote, including mixed quotes.
+async function pruneRejections(tx:PgTransaction,ids:readonly string[]){
+  const rows=await tx.all<Id>(`SELECT id FROM memory_deletions WHERE id IN (
+    SELECT owner_id FROM evidence_links WHERE owner_type='memory_deletion' AND target_type='item' AND target_id=ANY($1)
+  ) ORDER BY id FOR UPDATE`,[ids]);
+  if(!rows.length)return;
+  const affected=rows.map(r=>r.id);
+  await tx.run(`DELETE FROM evidence_links WHERE owner_type='memory_deletion' AND owner_id=ANY($1)
+    AND target_type='item' AND target_id=ANY($2)`,[affected,ids]);
+  await tx.run(`WITH remaining AS (
+      SELECT owner_id,target_id,metadata_json FROM evidence_links WHERE owner_type='memory_deletion' AND owner_id=ANY($1)
+    ) UPDATE memory_deletions m SET json=json||jsonb_build_object(
+      'dependencies',ARRAY(SELECT DISTINCT target_id FROM remaining WHERE owner_id=m.id ORDER BY target_id),
+      'originKeys',ARRAY(SELECT DISTINCT k FROM remaining r CROSS JOIN LATERAL jsonb_array_elements_text(r.metadata_json->'originKeys') k
+        WHERE r.owner_id=m.id ORDER BY k),
+      'lineageKeys',ARRAY(SELECT DISTINCT k FROM remaining r CROSS JOIN LATERAL jsonb_array_elements_text(r.metadata_json->'lineageKeys') k
+        WHERE r.owner_id=m.id ORDER BY k),'originalTexts','[]'::jsonb) WHERE m.id=ANY($1)`,[affected]);
+  await tx.run(`DELETE FROM memory_deletions WHERE id=ANY($1) AND json->'dependencies'='[]'::jsonb`,[affected]);
+}
+
 export class DeletionService {
   constructor(private readonly db:PgDatabase,private readonly options:DeletionServiceOptions={}){}
 
@@ -177,9 +198,12 @@ export class DeletionService {
         await tx.run('DELETE FROM assistant_commitment_events WHERE event_id=ANY($1)',[retiredCommitmentEventIds]);
         await tx.run('DELETE FROM owner_questions WHERE id=ANY($1)',[retiredQuestionIds]);
         await tx.run('DELETE FROM task_records WHERE id=ANY($1)',[retiredTaskIds]);
-        await tx.run('DELETE FROM memory_deletions WHERE id=ANY($1)',[owners('memory_deletion')]);
+        const rejected=owners('memory_deletion');
+        await tx.run('DELETE FROM memory_deletions WHERE id=ANY($1)',[rejected]);
+        await tx.run("DELETE FROM evidence_links WHERE owner_type='memory_deletion' AND owner_id=ANY($1)",[rejected]);
         await tx.run("DELETE FROM assistant_card_feedback WHERE seq IN (SELECT feedback_seq FROM assistant_card_feedback_evidence WHERE evidence_id=ANY($1))",[all]);
       }else{
+        if(mode==='delete'&&options.retireMemories!==false)await pruneRejections(tx,all);
         await tx.run("UPDATE assistant_cards SET state='stale',updated_at=now() WHERE id=ANY($1)",[retiredCardIds]);
         await tx.run('UPDATE assistant_commitment_events SET stale=true,private_json=NULL WHERE event_id=ANY($1)',[retiredCommitmentEventIds]);
       }

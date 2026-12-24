@@ -330,3 +330,35 @@ test('retired chunks invalidate dependent anchors, questions and related memorie
   await store.forget(n.id);
   assert.deepEqual(await db.all('SELECT id FROM memories'),[]);
 });
+
+test('retention prunes expired captures, scoped history and deletion dependencies in one commit',async t=>{
+  const {store}=await fixture(t),db=store.db;
+  const a=note('expired'),b={...note('live'),capturedAt:'2026-10-05T00:00:00Z'};
+  await store.ingestBatch([a,b]);
+  const report=(id:string)=>({answer:'Generated report',citations:[],trace:[],evidenceDependencies:{version:1,complete:true,ids:[id]}});
+  const revision=await store.deletionRevision();
+  await store.saveInsight(report(a.id),'older',revision);
+  await store.saveInsight(report(b.id),'newer',revision);
+  const first=await store.insights({limit:1});
+  assert.ok(first.nextCursor);
+  assert.equal((await store.insights({limit:1,cursor:first.nextCursor})).items.length,1);
+  await db.run(`INSERT INTO conversation_retired_roots(id,json,expires_at) VALUES('history','{}','2026-09-01T00:00:00Z')`);
+  await db.run(`INSERT INTO memory_deletions(id,json) VALUES('intent',$1),('expired',$2)`,
+    [{dependencies:[a.id,b.id],originalTexts:['expired']},{dependencies:[a.id]}]);
+  await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,metadata_json) VALUES
+    ('memory_deletion','intent','item',$1,'{"originKeys":["old"]}'),('memory_deletion','intent','item',$2,'{"originKeys":["retained"]}'),
+    ('memory_deletion','expired','item',$1,'{}')`,[a.id,b.id]);
+  const prune=()=>store.prune('2026-10-01T00:00:00Z');
+  await assert.rejects(db.transaction(async()=>{assert.equal(await prune(),1);throw Error('undo');}),/undo/);
+  assert.equal((await store.insights()).items.length,2);
+  assert.equal(await prune(),1);
+  assert.equal(await prune(),0);
+  assert.equal((await store.insight('newer')).id,'newer');
+  await assert.rejects(store.insight('older'),{statusCode:404});
+  await assert.rejects(store.insights({cursor:first.nextCursor}),{statusCode:409});
+  await assert.rejects(store.saveInsight(report(a.id),'late',revision),{statusCode:409});
+  await assert.rejects(store.saveInsight(report(a.id),'late'),{statusCode:409});
+  assert.deepEqual(await db.all('SELECT id FROM conversation_retired_roots'),[]);
+  assert.deepEqual(await db.all('SELECT json FROM memory_deletions'),[{json:{dependencies:[b.id],originKeys:['retained'],lineageKeys:[],originalTexts:[]}}]);
+  assert.deepEqual(await store.existingCaptureIds([a.id,b.id]),[b.id]);
+});

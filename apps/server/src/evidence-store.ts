@@ -1,6 +1,6 @@
 import {retireAnchors} from './evidence-dependencies.js';
 import {retainConversationRoots} from './conversation-retention.js';
-import {invalidateEvidenceHistory} from './evidence-history.js';
+import {invalidateEvidenceHistory,insightRecord,readInsights} from './evidence-history.js';
 import {StorageLedger,type StorageMeters} from './storage-ledger.js';
 import {vaultStorageMeters} from './vault-storage-meters.js';
 import {readdir,stat} from 'node:fs/promises';
@@ -663,6 +663,56 @@ export class EvidenceStore {
       tx.afterCommit(()=>this.collectDeletedEvidence());
       return result;
     });
+  }
+  async prune(before:string){
+    const cutoff=z.string().datetime({offset:true}).parse(before);
+    return this.db.transaction(async tx=>{
+      const rows=await tx.all<{id:string}>(`SELECT id FROM items i WHERE i.fingerprint IS NOT NULL AND i.context_end<$1
+        AND NOT EXISTS(SELECT FROM file_control_state f WHERE f.kind='file_version' AND f.item_id=i.id)
+        ORDER BY i.id FOR UPDATE`,[cutoff]);
+      if(rows.length)await this.deletion.hardDeleteItems(rows.map(r=>r.id),{gcAssets:false});
+      const expired=await tx.all<{id:string}>('SELECT id FROM conversation_retired_roots WHERE expires_at<$1 ORDER BY id FOR UPDATE',[cutoff]);
+      if(expired.length)await this.invalidateConversationAnswers(expired.map(r=>r.id),true);
+      if(rows.length)tx.afterCommit(()=>this.collectDeletedEvidence());
+      return rows.length;
+    });
+  }
+  async saveInsight(result:unknown,id:string,expectedRevision?:number){
+    const stored=z.record(z.unknown()).parse(result);
+    const ids=new Set<string>();
+    for(const key of ['evidenceDependencies','originalEvidenceDependencies']){
+      if(stored[key]!==undefined)for(const ref of evidenceDependenciesSchema.parse(stored[key]).ids)ids.add(ref);
+    }
+    if(Array.isArray(stored.citations))for(const citation of stored.citations){
+      if(typeof citation?.id==='string')ids.add(citation.id);
+    }
+    return this.db.transaction(async tx=>{
+      const refs=[...ids];
+      await lockEvidence(tx,refs);
+      if(expectedRevision!==undefined&&expectedRevision!==await this.deletionRevision())throw new StoreError('Insight evidence changed',409);
+      const blocked=await tx.get(`SELECT FROM unnest($1::text[]) r(id)
+        WHERE EXISTS(SELECT FROM changes WHERE id=r.id AND operation='delete')
+          OR EXISTS(SELECT FROM memory_provider_evidence_revocations v WHERE v.id=r.id AND v.json->>'deleted'='true')
+          OR EXISTS(SELECT FROM items i WHERE i.id=r.id AND (i.deleted_at IS NOT NULL OR i.privacy_excluded
+            OR i.canonical_item_id IS NOT NULL OR NOT ${visibleCaptureSql(this.db)})) LIMIT 1`,[refs]);
+      if(blocked)throw new StoreError('Insight evidence changed',409);
+      await tx.run('INSERT INTO insights(id,created_at,json) VALUES($1,$2,$3)',[id,new Date(),stored]);
+    });
+  }
+  async insights(raw:unknown={}){
+    const {limit,cursor}=z.object({limit:z.coerce.number().int().min(1).max(100).default(30),cursor:z.string().max(2048).optional()}).strict().parse(raw);
+    let position:{at:string;id:string;revision:number}|undefined;
+    if(cursor){
+      try{position=z.object({at:z.string().datetime(),id:z.string().min(1).max(128),revision:z.number().int().nonnegative()})
+        .strict().parse(JSON.parse(Buffer.from(cursor,'base64url').toString()));}
+      catch{throw new StoreError('Invalid insight cursor');}
+    }
+    return this.db.transaction(async()=>readInsights(this.db,limit,await this.deletionRevision(),position),{isolation:'repeatable read'});
+  }
+  async insight(id:string){
+    const row=await this.db.get<Parameters<typeof insightRecord>[0]>('SELECT id,created_at,json FROM insights WHERE id=$1',[id]);
+    if(!row)throw new StoreError('Insight not found',404);
+    return insightRecord(row);
   }
   async collectDeletedEvidence(){await this.assets.sweep();}
   sweep(){return this.assets.sweep();}
