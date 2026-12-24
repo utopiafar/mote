@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -8,13 +9,12 @@ import { fileURLToPath } from 'node:url';
 import { EvidenceStore as Store } from '../src/evidence-store.js';
 import { ConfigService } from '../src/config-service.js';
 import { audioConfigDomain, identityConfigDomain, registerBuiltinDomains } from '../src/config.js';
-import { flushConfigDomainUpdates, migrateLegacyAudioAndIdentityConfig } from '../src/config-migration.js';
+import { flushConfigDomainUpdates } from '../src/config-migration.js';
 import { createAuxiliaryAsrPlugin } from '../src/plugins/auxiliary-asr.js';
 import { TranscriptRefinementService } from '../src/transcript-refinement.js';
 import { VoiceprintService } from '../src/voiceprints.js';
 import { OwnerIdentityService } from '../src/owner-identity.js';
 import { configGet, configSet, configValidate } from '../../../scripts/config-cli.js';
-import { installHotwordSchema } from '../src/hotwords.js';
 
 const repoRoot = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 
@@ -38,68 +38,75 @@ audio:
     mode: auto # inline refinement comment
 `;
 
-test('T5-2-01 legacy audio config tables and owner identity migrate once into ConfigService and are dropped while hotwords remain in SQLite', async t => {
-  const dir = makeDir(t);
-  const yamlPath = join(dir, 'mote.yaml');
-  writeFileSync(yamlPath, SAMPLE_YAML, { mode: 0o600 });
-
-  const store = new Store(join(dir, 'data'));
-  t.after(() => store.close());
-  installHotwordSchema(store);
-
-  // Seed legacy 3 dedicated audio tables and owner identity in runtime_state
-  store.db.exec(`
+// Epoch 8 refuses the old profile intact. Verify both sides of the former
+// one-time migration: no destructive import, then native domain persistence.
+test('T5-2-01 refuses legacy audio and identity tables without rewriting hotwords or YAML',async t=>{
+  const dir=makeDir(t),path=join(dir,'mote.sqlite'),yaml=join(dir,'mote.yaml');
+  writeFileSync(yaml,SAMPLE_YAML,{mode:0o600});
+  const {DatabaseSync}=await import('node:sqlite');
+  const legacy=new DatabaseSync(path);
+  try{legacy.exec(`
     CREATE TABLE audio_auxiliary_asr_config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     INSERT INTO audio_auxiliary_asr_config VALUES('enabled','true'),('endpoint','http://127.0.0.1:9199/asr'),('engine','Custom-ASR');
     CREATE TABLE audio_refinement_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     INSERT INTO audio_refinement_settings VALUES('mode','always');
     CREATE TABLE voiceprint_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     INSERT INTO voiceprint_settings VALUES('enabled','false');
-  `);
-  store.db
-    .prepare("INSERT OR REPLACE INTO runtime_state(key,value) VALUES('owner-identity-profile-v1',?)")
-    .run(JSON.stringify({ version: 2, canonicalName: 'Alex', aliases: ['Al'], phoneNumbers: [], knownPeople: [], rules: {}, confirmed: true, updatedAt: '2026-10-01T00:00:00.000Z', fingerprint: 'a'.repeat(64) }));
-  store.db
-    .prepare("INSERT INTO hotword_entries(id,term,normalized_term,phonetic_key,source,created_at,updated_at) VALUES('hw1','Mote','mote','mt','manual','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')")
-    .run();
+    CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+    INSERT INTO settings VALUES('owner-identity-profile-v1','{"version":2,"canonicalName":"Alex","confirmed":true}');
+    CREATE TABLE hotword_entries(id TEXT PRIMARY KEY,term TEXT NOT NULL);
+    INSERT INTO hotword_entries VALUES('hw1','Mote');
+  `);}finally{legacy.close();}
+  const original=readFileSync(path);
+  for(let attempt=0;attempt<2;attempt++){
+    await assert.rejects(Store.open(dir,{databaseUrl:''}),{code:'MOTE_EPOCH8_SQLITE_ARCHIVE_REQUIRED',statusCode:409});
+    assert.deepEqual(readFileSync(path),original);
+    assert.equal(readFileSync(yaml,'utf8'),SAMPLE_YAML);
+  }
+});
+
+test('T5-2-01 audio and identity persist in ConfigService, hotwords in PostgreSQL',async t=>{
+  const dir=makeDir(t),yamlPath=join(dir,'mote.yaml');
+  writeFileSync(yamlPath,SAMPLE_YAML,{mode:0o600});
+  const store=await openTestStore(join(dir,'data'));
+  t.after(()=>store.close());
+  await store.db
+    .run("INSERT INTO hotword_entries(id,term,normalized_term,phonetic_key,source,created_at,updated_at) VALUES('hw1','Mote','mote','mt','manual','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')");
 
   const configService = new ConfigService({ path: yamlPath });
   registerBuiltinDomains(configService);
   await configService.initialize();
   t.after(() => configService.close());
 
-  const mig = await migrateLegacyAudioAndIdentityConfig(store.db, configService);
-  assert.equal(mig.migratedAudio, true);
-  assert.equal(mig.migratedIdentity, true);
-  assert.deepEqual([...mig.droppedTables].sort(), [
-    'audio_auxiliary_asr_config',
-    'audio_refinement_settings',
-    'voiceprint_settings',
-  ]);
+  await configService.updateMany({
+    audio:{auxiliaryAsr:{enabled:true,endpoint:'http://127.0.0.1:9199/asr',engine:'Custom-ASR'},
+      refinement:{mode:'always'},voiceprint:{enabled:false}},
+    identity:{version:2,canonicalName:'Alex',aliases:['Al'],confirmed:true},
+  },configService.revision);
 
-  // Verify the 3 legacy tables are dropped, and services do NOT recreate them.
   const aux = createAuxiliaryAsrPlugin(store, { configService });
   const ref = new TranscriptRefinementService(store, undefined, aux.port, configService);
   const vp = new VoiceprintService(store, configService);
   const idSvc = new OwnerIdentityService(store, { voiceprints: vp, configService });
 
+  await idSvc.initialize();
   for (const tbl of ['audio_auxiliary_asr_config', 'audio_refinement_settings', 'voiceprint_settings']) {
-    assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tbl), undefined, `${tbl} must stay dropped`);
+    assert.equal(await store.db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname=$1", [tbl]), undefined, `${tbl} must stay dropped`);
   }
-  assert.equal(Number((store.db.prepare('SELECT count(*) n FROM hotword_entries').get() as { n: number }).n), 1, 'hotwords remain in SQLite');
+  assert.equal(Number((await store.db.get('SELECT count(*) n FROM hotword_entries') as { n: number }).n), 1, 'hotwords remain in PostgreSQL');
 
-  assert.equal(aux.port.state().enabled, true);
-  assert.equal(aux.port.state().endpoint, 'http://127.0.0.1:9199/asr');
-  assert.equal(aux.port.state().engine, 'Custom-ASR');
-  assert.equal(ref.mode(), 'always');
-  assert.equal(vp.isEnabled(), false);
+  assert.equal((await aux.port.state()).enabled, true);
+  assert.equal((await aux.port.state()).endpoint, 'http://127.0.0.1:9199/asr');
+  assert.equal((await aux.port.state()).engine, 'Custom-ASR');
+  assert.equal(await ref.mode(), 'always');
+  assert.equal(await vp.isEnabled(), false);
   assert.equal(idSvc.get().canonicalName, 'Alex');
   assert.equal(idSvc.get().confirmed, true);
 
   // Mutating through services updates ConfigService and preserves YAML comments!
-  ref.setMode('manual');
-  vp.setEnabled(true);
-  aux.port.configure({ engine: 'Updated-ASR' });
+  await ref.setMode('manual');
+  await vp.setEnabled(true);
+  await aux.port.configure({ engine: 'Updated-ASR' });
   await flushConfigDomainUpdates(configService);
 
   const diskYaml = readFileSync(yamlPath, 'utf8');
@@ -109,6 +116,16 @@ test('T5-2-01 legacy audio config tables and owner identity migrate once into Co
   assert.equal(configService.current(audioConfigDomain).voiceprint.enabled, true);
   assert.equal(configService.current(audioConfigDomain).auxiliaryAsr.engine, 'Updated-ASR');
   assert.equal(configService.current(identityConfigDomain).canonicalName, 'Alex');
+  const revision=configService.revision;
+  await configService.close();
+  const reopened=new ConfigService({path:yamlPath});
+  registerBuiltinDomains(reopened);
+  await reopened.initialize();
+  t.after(()=>reopened.close());
+  assert.equal(reopened.revision,revision);
+  assert.equal(reopened.current(identityConfigDomain).canonicalName,'Alex');
+  assert.equal(reopened.current(audioConfigDomain).auxiliaryAsr.engine,'Updated-ASR');
+  assert.deepEqual(await store.db.all('SELECT id,term FROM hotword_entries'),[{id:'hw1',term:'Mote'}]);
 });
 
 test('T5-2-02 mote config get/set/validate preserves comments, rejects invalid values & literal secrets, and redacts secrets', t => {
