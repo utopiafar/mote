@@ -140,7 +140,8 @@ export class AssistantCards {
  private async read<T>(load:()=>Promise<T>){
   // A background publication can move a shared projection during hydration.
   // Discard that read in full and repeat the scoped checks on fresh data.
-  for(let attempt=0;attempt<3;attempt++){
+  // One capture can publish separate library, material and assistant revisions.
+  for(let attempt=0;attempt<8;attempt++){
    const before=await this.readFence();
    const value=await load();
    if(before===await this.readFence())return value;
