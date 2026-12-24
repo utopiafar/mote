@@ -10,7 +10,7 @@ import {memorySource,publishMemorySource} from './fixtures/memory-source.js';
 import {SourceStore} from '../src/sources.js';
 import {MemoryPipeline} from '../src/memory-pipeline.js';
 
-test('45-day generated Persona preserves late authorship, closes every bounded batch and deduplicates replay',{timeout:480000},async t=>{
+test('45-day generated Persona preserves late authorship, closes every bounded batch and deduplicates replay',async t=>{
  const fixture=personaFixture(),directory=await mkdtemp(join(tmpdir(),'mote-persona-fixture-')),store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  let pipeline:MemoryPipeline|undefined;
  t.after(async()=>{await pipeline?.close();await store.close();await rm(directory,{recursive:true,force:true});});

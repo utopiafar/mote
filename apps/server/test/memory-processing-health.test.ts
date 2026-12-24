@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 
-test('Central serves health throughout 51 recording/note Memory jobs and preserves every original',{timeout:420000},async t=>{
+test('Central serves health throughout 51 recording/note Memory jobs and preserves every original',{timeout:120000},async t=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-memory-processing-health-'));
   const child=spawn(process.execPath,['--import','tsx',fileURLToPath(new URL('./fixtures/memory-processing-health.ts',import.meta.url)),directory],{
     stdio:['ignore','pipe','pipe','ipc'],env:{PATH:process.env.PATH,TMPDIR:tmpdir()},

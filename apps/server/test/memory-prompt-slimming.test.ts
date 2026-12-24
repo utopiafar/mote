@@ -33,7 +33,7 @@ function work(input: MemoryPipelineQuery) {
 }
 
 // This journey renders both versions of every batch across 128 authorized originals.
-test('eight Materials keep each split batch prompt local without weakening coverage or evidence authorization', {timeout:240_000}, async t => {
+test('eight Materials keep each split batch prompt local without weakening coverage or evidence authorization', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-memory-prompt-slimming-'));
   const config: ConfigurationPlatformOptions = {
     path: join(directory, 'mote.yaml'), privateCredential: { token: 'generated-prompt-owner', tokenPath: 'generated' },

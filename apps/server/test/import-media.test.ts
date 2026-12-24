@@ -121,7 +121,7 @@ test('a metadata-only original retains excluded accounting without a zero-output
 // restarts a managed PostgreSQL vault. Keep the poll deadline independent.
 for(const pollDuringOrganizing of [false,true])test(pollDuringOrganizing?
  '61 generated MP3 originals and receipts survive a processing poll during organizer publication without duplicate extraction':
- '61 generated MP3 container members use the Android file pipeline without model import or invented dates',{timeout:300000},async t=>{
+ '61 generated MP3 container members use the Android file pipeline without model import or invented dates',async t=>{
   const f=await fixture(t),originals=Object.fromEntries(Array.from({length:61},(_,i)=>[`2020-01-01-call-${i}.mp3`,Buffer.from('ID3-generated-'+i)])),zip=Buffer.from(zipSync(originals));
   const job=await f.create([entry('calls.zip',zip)]);assert.equal(job.status,'completed',JSON.stringify(job));assert.equal(job.files.length,62);assert.equal(job.media?.length,61);
   assert.equal(job.dispositions?.counts.processing,61);assert.equal(job.dispositions?.counts.container,1);assert.equal(job.dispositions?.counts.parsed,0);
