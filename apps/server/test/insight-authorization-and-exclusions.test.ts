@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -27,7 +28,10 @@ async function insertCapture(
   payload: Record<string, unknown>,
 ): Promise<string> {
   const id = randomUUID();
-  const { provenance, ...input } = payload;
+  // Pre-existing notes can have an origin attached by an importer. Preserve
+  // the note modality consumed by the ledger while adding its exclusion key.
+  const {provenance,...fields}=payload;
+  const input=payload.source==='note'?fields:{...payload};
   if (input.source === 'activity') {
     delete input.ocrText;
     input.durationMs = Math.min(300_000, Number(input.durationMs ?? 0));
@@ -43,23 +47,17 @@ async function insertCapture(
     privacy: { excluded: false, redacted: false, mode: 'none', collection: 'content' },
     ...input,
   });
-  if (provenance && typeof provenance === 'object') {
-    const sourceId = String((provenance as { sourceId?: unknown }).sourceId ?? '');
-    store.db.prepare("UPDATE items SET source_id=?,provenance_source_id=?,content_role=json_extract(?,'$.document.contentRole'),payload_json=json_set(payload_json,'$.provenance',json(?)) WHERE id=?")
-      .run(sourceId, sourceId, JSON.stringify(provenance), JSON.stringify(provenance), id);
-    const calendar = (provenance as { calendar?: { start?: string; end?: string } }).calendar;
-    if (calendar?.start) {
-      store.db.prepare('UPDATE items SET occurred_at=?,context_at=?,occurred_end=?,context_end=? WHERE id=?')
-        .run(calendar.start, calendar.start, calendar.end ?? calendar.start, calendar.end ?? calendar.start, id);
-    }
+  if(input.source==='note' && provenance){
+    await store.db.run(`UPDATE items SET source_id=$2::jsonb->>'sourceId',provenance_source_id=$2::jsonb->>'sourceId',
+      payload_json=jsonb_set(payload_json,'{provenance}',$2::jsonb) WHERE id=$1`,[id,provenance]);
   }
   return id;
 }
 
 test('T1-0-01 FactStreamReader filters excludedSourceIds across query, queryDay, durationFacts, windows, and summarizeRange', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-t1-0-facts-'));
-  const store = new EvidenceStore(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const store = await openTestStore(dir);
+  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const day = '2026-12-10';
   const at1 = '2026-12-10T04:00:00.000Z';
@@ -95,43 +93,41 @@ test('T1-0-01 FactStreamReader filters excludedSourceIds across query, queryDay,
   });
 
   // Persist background-model-authorization exclusion directly into runtime_state table
-  store.db.prepare(
-    "INSERT OR REPLACE INTO runtime_state(key, value) VALUES('background-model-authorization', ?)",
-  ).run(JSON.stringify({
+  await store.db.run("INSERT INTO runtime_state(key, value) VALUES('background-model-authorization', $1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [JSON.stringify({
     revision: 1,
     state: 'on',
     excludedSourceIds: ['lark-private', 'device:dev-secret'],
-  }));
+  })]);
 
   // Verify default fallback reader (without explicit callback) enforces persisted exclusions
   const reader = new FactStreamReader(store);
-  const queried = reader.query({ after: '2026-12-10T00:00:00.000Z', before: '2026-12-11T00:00:00.000Z' });
+  const queried = await reader.query({ after: '2026-12-10T00:00:00.000Z', before: '2026-12-11T00:00:00.000Z' });
   const queriedIds = queried.map(f => f.id);
   assert.ok(!queriedIds.includes(excludedSourceCapture), 'explicit sourceId excluded from query()');
   assert.ok(!queriedIds.includes(excludedDeviceCapture), 'device:<id> source excluded from query()');
   assert.ok(queriedIds.includes(allowedNote), 'allowed note remains visible');
   assert.ok(queriedIds.includes(allowedActivity), 'allowed activity remains visible');
 
-  const dayResult = reader.queryDay({ date: day, timeZone: 'UTC' });
+  const dayResult = await reader.queryDay({ date: day, timeZone: 'UTC' });
   const dayIds = [...dayResult.dated, ...dayResult.undated].map(f => f.id);
   assert.ok(!dayIds.includes(excludedSourceCapture), 'excluded source omitted from queryDay()');
   assert.ok(!dayIds.includes(excludedDeviceCapture), 'excluded device omitted from queryDay()');
   assert.ok(dayIds.includes(allowedNote));
 
-  const durations = [...reader.durationFactsByDay({ from: day, to: day, timeZone: 'UTC' })];
+  const durations = await Array.fromAsync(reader.durationFactsByDay({ from: day, to: day, timeZone: 'UTC' }));
   assert.equal(durations.length, 1, 'only allowed device duration fact is returned');
   assert.equal(durations[0]?.appId, 'com.allowed.editor');
   assert.equal(durations[0]?.durationMs, 300_000);
 
-  const summary = reader.summarizeRange({ after: '2026-12-10T00:00:00.000Z', before: '2026-12-11T00:00:00.000Z' });
+  const summary = await reader.summarizeRange({ after: '2026-12-10T00:00:00.000Z', before: '2026-12-11T00:00:00.000Z' });
   assert.equal(summary.totalFacts, 2);
   assert.equal(summary.totalActiveDurationMs, 300_000);
 });
 
 test('T1-0-02 FactStreamReader.windows() buckets records by occurredAt rather than capturedAt', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-t1-0-windows-'));
-  const store = new EvidenceStore(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const store = await openTestStore(dir);
+  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   // Calendar event synced on Dec 16, actually occurred on Dec 10 06:00–07:00 UTC
   const historicalId = await insertCapture(store, '2026-12-16T02:00:00.000Z', 'mac-1', {
@@ -148,7 +144,7 @@ test('T1-0-02 FactStreamReader.windows() buckets records by occurredAt rather th
   });
 
   const reader = new FactStreamReader(store);
-  const windows = reader.windows({
+  const windows = await reader.windows({
     after: '2026-12-10T00:00:00.000Z',
     before: '2026-12-11T00:00:00.000Z',
     windowMinutes: 60,
@@ -162,15 +158,8 @@ test('T1-0-02 FactStreamReader.windows() buckets records by occurredAt rather th
 
 test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, conversation_turns, and memories', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-t1-0-climate-'));
-  const store = new EvidenceStore(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-
-  // Ensure memories, evidence_links, and conversation_turns tables exist
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, json TEXT NOT NULL, sort_at INTEGER, event_start TEXT, event_end TEXT, event_time_basis TEXT);
-    CREATE TABLE IF NOT EXISTS evidence_links (owner_type TEXT NOT NULL, owner_id TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'evidence', metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, PRIMARY KEY(owner_type, owner_id, target_type, target_id, role)) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS conversation_turns (id TEXT PRIMARY KEY, json TEXT NOT NULL);
-  `);
+  const store = await openTestStore(dir);
+  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const at = '2026-12-10T06:00:00.000Z';
   const excludedCapId = await insertCapture(store, at, 'mac-1', {
@@ -188,14 +177,15 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
 
   // Conversation turn (belongs to moteConversationSourceId)
   const turnId = randomUUID();
-  store.db.prepare('INSERT INTO conversation_turns(id, json) VALUES(?, ?)').run(
+  await store.db.run('INSERT INTO conversations(id) VALUES($1)', [turnId]);
+  await store.db.run('INSERT INTO conversation_turns(conversation_id,idx,id,json) VALUES($1,1,$1,$2)', [
     turnId,
     JSON.stringify({ id: turnId, createdAt: at, question: 'Private owner chat question' }),
-  );
+  ]);
 
   // Memory 1: excluded via inline evidence[].sourceId
   const memExcludedInline = randomUUID();
-  store.db.prepare('INSERT INTO memories(id, created_at, json, event_start, event_time_basis) VALUES(?,?,?,?,?)').run(
+  await store.db.run('INSERT INTO memories(id, created_at, json, event_start, event_end, event_time_basis,status) VALUES($1,$2,$3,$4,$4,$5,$3::jsonb->>\'status\')', [
     memExcludedInline,
     at,
     JSON.stringify({
@@ -203,15 +193,15 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
       title: 'Excluded Inline Memory',
       statement: 'Backed by excluded-src',
       status: 'published',
-      evidence: [{ id: randomUUID(), sourceId: 'excluded-src', capturedAt: at }],
+      evidence: [{ id: excludedCapId, sourceId: 'excluded-src', capturedAt: at }],
     }),
     at,
     'occurred',
-  );
+  ]);
 
   // Memory 2: excluded via evidence_links -> excluded capture
   const memExcludedDep = randomUUID();
-  store.db.prepare('INSERT INTO memories(id, created_at, json, event_start, event_time_basis) VALUES(?,?,?,?,?)').run(
+  await store.db.run('INSERT INTO memories(id, created_at, json, event_start, event_end, event_time_basis,status) VALUES($1,$2,$3,$4,$4,$5,$3::jsonb->>\'status\')', [
     memExcludedDep,
     at,
     JSON.stringify({
@@ -223,12 +213,12 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
     }),
     at,
     'occurred',
-  );
-  store.db.prepare("INSERT INTO evidence_links(owner_type, owner_id, target_type, target_id, role, metadata_json, created_at) VALUES('memory', ?, 'item', ?, 'evidence', '{}', ?)").run(memExcludedDep, excludedCapId, at);
+  ]);
+  await store.db.run("INSERT INTO evidence_links(owner_type, owner_id, target_type, target_id, role, metadata_json, created_at) VALUES('memory', $1, 'item', $2, 'evidence', '{}', $3)", [memExcludedDep, excludedCapId, at]);
 
   // Memory 3: allowed memory
   const memAllowed = randomUUID();
-  store.db.prepare('INSERT INTO memories(id, created_at, json, event_start, event_time_basis) VALUES(?,?,?,?,?)').run(
+  await store.db.run('INSERT INTO memories(id, created_at, json, event_start, event_end, event_time_basis,status) VALUES($1,$2,$3,$4,$4,$5,$3::jsonb->>\'status\')', [
     memAllowed,
     at,
     JSON.stringify({
@@ -240,7 +230,7 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
     }),
     at,
     'occurred',
-  );
+  ]);
 
   let excludedIds: string[] = ['excluded-src', moteConversationSourceId];
   const climateStore = new ClimateMapStore(
@@ -281,8 +271,8 @@ test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block
   // Part A: standalone InsightAutoAnalyzer blocks BEFORE invoking target.runAutoDay when OFF
   const isolatedDir = mkdtempSync(join(tmpdir(), 'mote-t1-0-isolated-'));
   t.after(() => rmSync(isolatedDir, { recursive: true, force: true }));
-  const isolatedStore = new EvidenceStore(isolatedDir);
-  t.after(() => isolatedStore.close());
+  const isolatedStore = await openTestStore(isolatedDir);
+  t.after(async () => await isolatedStore.close());
   const executor = new ExecutionEngine(isolatedStore);
   t.after(async () => { await executor.close(); });
 
@@ -307,15 +297,15 @@ test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block
 
   const queued = await analyzer.scanPlugin('test.insight.guard', true);
   assert.equal(queued, 1);
-  const stepIds = executor.list({ kind: 'plugin.insight.analyze' }).items.map(s => s.id);
+  const stepIds = (await executor.list({ kind: 'plugin.insight.analyze' })).items.map(s => s.id);
   await executor.drain(stepIds);
   assert.equal(runAutoDayCalls, 0, 'runAutoDay is never invoked while background authorization is OFF');
-  const waitingStep = executor.list({ kind: 'plugin.insight.analyze' }).items[0];
+  const waitingStep = (await executor.list({ kind: 'plugin.insight.analyze' })).items[0];
   assert.equal(waitingStep?.state, 'waiting');
   assert.equal(waitingStep?.error, 'background_model_authorization_required');
 
   backgroundOn = true;
-  isolatedStore.db.prepare("UPDATE jobs SET available_at = 0 WHERE kind = 'plugin.insight.analyze'").run();
+  await isolatedStore.db.run("UPDATE jobs SET available_at = 0 WHERE kind = 'plugin.insight.analyze'");
   await executor.drain(stepIds);
   assert.equal(runAutoDayCalls, 1, 'runAutoDay executes once background authorization is ON');
 
@@ -396,8 +386,8 @@ test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block
   });
 
   // Exclude 'secret-vault-src' via ModelAuthorization command
-  const auth0 = node.modelAuthorization.view();
-  node.modelAuthorization.command({
+  const auth0 = await node.modelAuthorization.view();
+  await node.modelAuthorization.command({
     revision: auth0.revision,
     operationId: randomUUID(),
     action: 'exclude',
@@ -417,8 +407,8 @@ test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block
   assert.equal(queries.length, 0);
 
   // Turning global switch OFF blocks pluginQueryAutomatic even for allowed evidenceId
-  const auth1 = node.modelAuthorization.view();
-  node.modelAuthorization.command({ revision: auth1.revision, operationId: randomUUID(), action: 'off' });
+  const auth1 = await node.modelAuthorization.view();
+  await node.modelAuthorization.command({ revision: auth1.revision, operationId: randomUUID(), action: 'off' });
   await assert.rejects(
     pluginModel.queryAutomatic({
       question: 'Should be blocked while OFF',
@@ -429,8 +419,8 @@ test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block
   assert.equal(queries.length, 0);
 
   // Turn switch back ON (exclusion still active) -> manual & automatic Climate Map + Spending Ledger never see excluded source!
-  const auth2 = node.modelAuthorization.view();
-  node.modelAuthorization.command({ revision: auth2.revision, operationId: randomUUID(), action: 'on' });
+  const auth2 = await node.modelAuthorization.view();
+  await node.modelAuthorization.command({ revision: auth2.revision, operationId: randomUUID(), action: 'on' });
 
   const analyzeRes = await node.app.inject({
     method: 'POST',
