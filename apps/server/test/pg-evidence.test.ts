@@ -389,3 +389,36 @@ test('PG fact windows combine canonical and capture evidence, honor device grant
   await store.forget(n.id);
   assert.equal((await day()).totalMatched,0);
 });
+
+import {createMoteContextPort} from '../src/plugins/plugin-context-service.js';
+
+test('Cordis context reads enforce source exclusions through versioned card and memory lineage',async t=>{
+  const {store}=await fixture(t),db=store.db,n=note(),excluded:string[]=[];
+  const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z'},getExcludedSourceIds=()=>excluded;
+  const port=createMoteContextPort({db,facts:new FactStreamReader(store,{getExcludedSourceIds}),getExcludedSourceIds});
+  const before=await port.readRevision();
+  await store.ingest(n);
+  assert.notEqual(await port.readRevision(),before);
+  await db.run(`INSERT INTO memories(id,status,event_start,json) VALUES('parent','published',$1,$2)`,
+    [n.capturedAt,{status:'published',title:'Generated memory',statement:'Private',evidenceIds:[n.id]}]);
+  await db.run(`INSERT INTO assistant_cards(seq,id,cursor_key,kind,revision,current_version,state,created_at)
+    VALUES(1,'card','fixture','note',1,'new','open',$1)`,[n.capturedAt]);
+  await db.run(`INSERT INTO assistant_card_versions(seq,card_id,version,request_hash,state,private_json)
+    VALUES(1,'card','new','generated','open','{"title":"Generated card"}')`);
+  await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role) VALUES
+    ('assistant_card','card','memory','parent','evidence:new'),('assistant_card','card','item','unavailable','evidence:prev')`);
+  await db.run(`INSERT INTO conversations(id) VALUES ('generated')`);
+  await db.run(`INSERT INTO conversation_turns(conversation_id,idx,id,json) VALUES('generated',1,'turn',$1)`,
+    [{question:'Generated question',createdAt:n.capturedAt}]);
+  assert.equal((await port.queryConversationTurns(range))[0].question,'Generated question');
+  assert.equal((await port.queryVisibleCaptures({...range,sampleAcrossRange:true,limit:1}))[0].ocrText,n.ocrText);
+  assert.equal((await port.queryDayFacts({date:'2026-09-20',timeZone:'UTC'})).totalMatched,1);
+  assert.equal((await port.queryHistoricalMemories(range))[0].title,'Generated memory');
+  assert.deepEqual(new Set((await port.queryAssistantCards(range))[0].evidenceIds),new Set(['parent',n.id]));
+  excluded.push('device:generated');
+  assert.deepEqual(await port.queryVisibleCaptures(range),[]);
+  assert.deepEqual(await port.queryHistoricalMemories(range),[]);
+  assert.deepEqual(await port.queryDailyEvidence({startDate:'2026-09-20',endDate:'2026-09-20',timeZone:'UTC'}),[]);
+  assert.deepEqual(await port.queryAssistantCards(range),[]);
+  assert.deepEqual(await port.queryFacts(range),[]);
+});
