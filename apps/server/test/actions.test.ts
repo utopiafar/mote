@@ -118,7 +118,7 @@ test('a correctly dated historical model proposal is expired by the host instead
 });
 
 function changedResult(id:string,kind:'calendar.update'|'calendar.cancel'|'calendar.complete',sameAs:string,body:string,eventValue=event):QueryResult{return {answer:JSON.stringify({actions:[{kind,event:eventValue,uncertainty:'',sameAs,evidence:[{id,quote:body}]}]}),citations:[{id,capturedAt:'2026-09-17T01:00:00Z',appName:'fixture-mail',excerpt:body}],trace:[],runId:'fixture-update'};}
-async function saveNative(f:Awaited<ReturnType<typeof fixture>>,a:ReturnType<Actions['get']>){const approved=await f.actions.confirm(a.id,confirm(a));await f.actions.claim(a.id,'phone');return await f.actions.receipt(a.id,'phone',{operationId:approved.operationId,status:'succeeded',externalId:'fixture-existing-event'});}
+async function saveNative(f:Awaited<ReturnType<typeof fixture>>,a:Awaited<ReturnType<Actions['get']>>){const approved=await f.actions.confirm(a.id,confirm(a));await f.actions.claim(a.id,'phone');return await f.actions.receipt(a.id,'phone',{operationId:approved.operationId,status:'succeeded',externalId:'fixture-existing-event'});}
 test('cross-source update, cancellation and completion bind the prior version and never create another native event',async t=>{
  let next:(input:QueryInput)=>QueryResult=input=>result(input.evidenceIds![0]);const f=await fixture(t,async input=>next(input));await f.sources.upsert('fixtures',record());await f.actions.tick();const original=await saveNative(f,(await f.actions.list())[0]);
  await f.sources.register({id:'mail',name:'合成邮件',kind:'custom',deviceId:'fixture-device',platform:'import'});

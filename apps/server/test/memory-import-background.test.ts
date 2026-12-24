@@ -45,7 +45,7 @@ test('HTTP import of a thousand generated originals rolls through bounded backgr
  // consume a deadline that nearly expired while its receipt was still gated.
  // Fixture-only budgets accommodate CI scheduling; completeness has no wall-clock SLO.
  // Product leases, renewal and operation deadlines remain unchanged.
- const waitForPhase=async(phase:string,timeoutMs:number,ready:(imported:ReturnType<typeof node.imports.get>,checkpoints:number)=>boolean)=>{
+ const waitForPhase=async(phase:string,timeoutMs:number,ready:(imported:Awaited<ReturnType<typeof node.imports.get>>,checkpoints:number)=>boolean)=>{
   const started=Date.now(),deadline=started+timeoutMs;
   const snapshot=async ()=>{const imported=await node.imports.get(id),checkpoints=Number((await node.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n);return {imported,checkpoints};};
   const fail=async ()=>{const {imported,checkpoints}=await snapshot();assert.fail(JSON.stringify({phase,elapsedMs:Date.now()-started,importStatus:imported.status,progress:imported.progress,error:imported.error,execution:imported.execution,checkpoints,extracts,reviews,

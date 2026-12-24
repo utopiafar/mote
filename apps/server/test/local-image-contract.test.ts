@@ -94,7 +94,7 @@ async function imageMaterial(node:Node,id:string){
  const detail=await node.perception.detail(id),material=await asyncFind((await node.materials.list({sourceId})).items,async item=>(await node.materials.members(item.ref,{limit:100})).items.some(member=>member.ref==='capture:'+id));
  assert.ok(material,'real organizer publishes the uploaded original');return {detail,material};
 }
-async function originalAnchor(node:Node,material:ReturnType<typeof imageMaterial>['material']){
+async function originalAnchor(node:Node,material:Awaited<ReturnType<typeof imageMaterial>>['material']){
  const original=material.artifacts!.find(artifact=>artifact.key==='image-original');assert.equal(original?.state,'ready');
  const anchors=await node.materials.evidenceIds(material.ref),anchor=await asyncFind(anchors,async id=>(await node.store.db.get("SELECT (metadata_json#>>'{block_id}') AS block_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'", [id]))?.block_id===original!.blockIds[0]);assert.ok(anchor);return anchor;
 }
