@@ -9,11 +9,11 @@ import {sha256} from '../../src/evidence-store.js';
 
 /** Only inference is generated. The production Python serializer emits the
  * current wire/checkpoint bytes consumed by the real TypeScript processors. */
-export function generatedFunasr(input:{audio:Buffer;durationMs:number;segments:{startMs:number;endMs:number;text:string;speaker:number}[];speakers?:FunasrSpeakers}){
+export function generatedFunasr(input:{audio:Buffer;durationMs:number;segments:{startMs:number;endMs:number;text:string;speaker:number}[];speakers?:FunasrSpeakers;includeSample?:boolean}){
   const producer=spawnSync('python3',['-c',String.raw`
 import json,sys
 import mote_asr_contract as c
-from test_mote_asr_contract import generated_identity,generated_source
+from test_mote_asr_contract import generated_identity,generated_source,generated_preview
 data=json.load(sys.stdin)
 identity=generated_identity();identity['models']=data['models']
 source=generated_source(data['durationMs']);source['audioSha256']=data['audioSha256']
@@ -29,7 +29,8 @@ recognition=c.recognize_to_checkpoint(request,source,identity,{'value':windows},
 diarize={**request,'operation':'diarize','checkpoint':json.loads(recognition)['checkpoint'],'speakers':data['speakers']}
 result=c.speakers_from_sdk(c.read_checkpoint(diarize['checkpoint']),diarize['speakers'],
                          [{**row,'spk':s['speaker']} for row,s in zip(rows,data['segments'])],
-                         [[s['startMs']/1000,s['endMs']/1000,s['speaker']] for s in data['segments']],[])
+                         [[s['startMs']/1000,s['endMs']/1000,s['speaker']] for s in data['segments']],
+                         [{'speaker':0,'startMs':0,'endMs':20,'wavBase64':generated_preview()}] if data.get('includeSample') else [])
 diarization=c.diarize_from_checkpoint(diarize,source,identity,lambda cp,options:result)
 print(c.serialize({'identity':identity,'recognition':recognition,'diarization':diarization}))
 `],{cwd:fileURLToPath(new URL('../../../../workers/',import.meta.url)),encoding:'utf8',timeout:30000,maxBuffer:4*1024*1024,
