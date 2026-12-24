@@ -18,6 +18,21 @@ export const ASSET_BUFFER_MAX_BYTES=512*1024*1024;
 // A small object is exactly one canonical part (or no parts for an empty file).
 export const SMALL_BLOB_FAST_PATH_BYTES=FILE_PART_BYTES;
 const SYNC_UPLOAD_GRACE_MS=20*60_000;
+export function validateChunkMetadata(row:Pick<Asset,'hash'|'format'|'bytes'|'parts'>){
+  if(row.format!=='chunks')throw new StoreError('Invalid asset format',500);
+  if(!/^[a-f0-9]{64}$/.test(row.hash))throw new StoreError('Invalid asset metadata',500);
+  if(!Number.isSafeInteger(row.bytes)||Number(row.bytes)<0||Number(row.bytes)>FILE_MAX_BYTES||!Number.isSafeInteger(row.parts)||Number(row.parts)!==Math.ceil(Number(row.bytes)/FILE_PART_BYTES))throw new StoreError('Invalid asset metadata',500);
+}
+// Physical retention shared by garbage collection and the offline snapshot.
+// Upload pins belong to the live host only.
+export const durableAssetHashes=`
+     SELECT h FROM (
+      SELECT asset_hash h FROM items UNION SELECT asset_hash FROM files
+      UNION SELECT asset_hash FROM asset_references UNION SELECT metadata_json->>'objectHash' FROM file_control_state WHERE kind='file_asset'
+      UNION SELECT content_text FROM file_control_state WHERE kind IN ('file_version','file_snapshot_input')
+      UNION SELECT content_text FROM item_outputs WHERE kind='file_snapshot_text'
+      UNION SELECT metadata_json->>'asset_hash' FROM material_state WHERE kind IN ('material_block','material_block_version')
+     ) live WHERE h IS NOT NULL`;
 export class AssetStore {
  readonly directory:string;
  private uploads=new Map<string,Promise<unknown>>();
@@ -30,7 +45,7 @@ export class AssetStore {
   const row=await this.store.db.get<Asset>('SELECT hash,bytes,parts,format,mime,metadata_json::text FROM assets WHERE hash=$1',[hash]);
   if(!row)throw new StoreError('Asset unavailable',404);
   if(row.format==='blob')return row;
-  if(row.format!=='chunks'||!Number.isSafeInteger(row.bytes)||Number(row.bytes)<0||Number(row.bytes)>FILE_MAX_BYTES||!Number.isSafeInteger(row.parts)||Number(row.parts)!==Math.ceil(Number(row.bytes)/FILE_PART_BYTES))throw new StoreError('Invalid asset metadata',500);
+  validateChunkMetadata(row);
   return row;
  }
  async retained(hash:string){
@@ -280,13 +295,7 @@ export class AssetStore {
   return db.transaction(async tx=>{
    if(!only)await tx.run('DELETE FROM asset_pins WHERE expires_at<=$1',[new Date(now)]);
    const candidates=only?[{hash:only}]:await tx.all<{hash:string}>(`SELECT hash FROM assets WHERE hash NOT IN (
-     SELECT h FROM (
-      SELECT asset_hash h FROM items UNION SELECT asset_hash FROM files UNION SELECT asset_hash FROM asset_pins
-      UNION SELECT asset_hash FROM asset_references UNION SELECT metadata_json->>'objectHash' FROM file_control_state WHERE kind='file_asset'
-      UNION SELECT content_text FROM file_control_state WHERE kind IN ('file_version','file_snapshot_input')
-      UNION SELECT content_text FROM item_outputs WHERE kind='file_snapshot_text'
-      UNION SELECT metadata_json->>'asset_hash' FROM material_state WHERE kind IN ('material_block','material_block_version')
-     ) live WHERE h IS NOT NULL) ORDER BY hash`);
+     ${durableAssetHashes} UNION SELECT asset_hash FROM asset_pins) ORDER BY hash`);
    let removed=0;
    for(const {hash} of candidates){
     await lockEvidence(tx,[hash]);

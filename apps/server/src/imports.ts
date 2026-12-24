@@ -639,7 +639,9 @@ export class ImportStore {
   }
   private async finishStop(){
     await this.ready;
-    const ids=(await this.store.db.all("SELECT e.id FROM jobs e JOIN runtime_state j ON j.key='import_job:'||(e.input->>'jobId') WHERE e.kind IN ('imports.prepare','imports.commit') AND e.state IN ('waiting','running','blocked')")).map(row=>String(row.id));
+    // A blocked preview awaits the owner. Shutting down its worker is not an
+    // owner cancellation, and must not change the durable import decision.
+    const ids=(await this.store.db.all("SELECT e.id FROM jobs e JOIN runtime_state j ON j.key='import_job:'||(e.input->>'jobId') WHERE e.kind IN ('imports.prepare','imports.commit') AND e.state IN ('waiting','running')")).map(row=>String(row.id));
     for(const id of ids){const step=(await this.executor.get(id))!,job=await this.load(String(step.input.jobId));if(this.executor.closed&&step.state==='waiting'&&job.resourceWait){const waiters=this.phaseWaiters.get(id);this.phaseWaiters.delete(id);for(const resolve of waiters??[])resolve();continue;}if(this.executor.closed){if(['waiting','running'].includes(step.state))await this.executor.fail(id,'interrupted');}else await this.executor.cancel(id);}
     try{await Promise.all(this.unregister.splice(0).map(unregister=>unregister()));await this.executor.drain(ids);await Promise.allSettled([...this.creationJobs]);}finally{if(this.ownsExecutor)await this.executor.close();}
   }

@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir, rename, unlink, open, stat, lstat, readdir, copyFile, rm, rmdir, realpath, chmod } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, mkdtemp, rename, unlink, open, stat, lstat, readdir, copyFile, rm, rmdir, realpath, chmod } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { resolve, join, dirname, relative, isAbsolute } from 'node:path';
@@ -7,10 +7,9 @@ import { readConfigDocument, parseConfigDocument, serializeConfigDocument, redac
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createServer } from 'node:net';
-import { DatabaseSync } from 'node:sqlite';
-import {safePluginBackupPath} from './plugin-memory-backup.mjs';
+import {prepareBackupRestore,verifiedBackup,publishRestore} from './vault-backup.mjs';
+export {prepareBackupRestore,verifiedBackup};
 import { logRetentionFromDocument, MiB } from '../apps/server/src/log-retention-config.mjs';
-import { LEGACY_ENCRYPTION_ERROR, hasLegacyEncryptedSqliteState } from '../apps/server/src/legacy-encryption-check.mjs';
 import {dockerImageVariant,parseDockerMediaWorkers,dockerMediaSelection,assertDockerMediaSelection,dockerMediaRoles} from './docker-media.mjs';
 import {DEPLOYMENT_CONTRACT_VERSION,validateDeploymentContract} from './deployment-contract.mjs';
 
@@ -199,7 +198,7 @@ export function inheritedProxyEnvironment(env = process.env) {
 export function isolatedEnvironment(p, extra = {}) {
   const env = { ...process.env }, secretEnv = configSecretEnvironment(p.savedDocument ?? {}, env);
   for (const key of Object.keys(env)) if (key.startsWith('MOTE_') || key.startsWith('COMPOSE_') || key.startsWith('TUNNEL_') || key.startsWith('CLOUDFLARED_') || key === 'NO_AUTOUPDATE') delete env[key];
-  const result = { ...env, ...secretEnv, NODE_USE_ENV_PROXY: '1', NODE_ENV: p.profile === 'prod' ? 'production' : p.profile === 'test' ? 'test' : 'development',
+  const result = { ...env, ...secretEnv, ...(p.env.MOTE_DATABASE_URL?{MOTE_DATABASE_URL:p.env.MOTE_DATABASE_URL}:{}), NODE_USE_ENV_PROXY: '1', NODE_ENV: p.profile === 'prod' ? 'production' : p.profile === 'test' ? 'test' : 'development',
     MOTE_CONFIG_FILE: p.configFile, MOTE_PROFILE: p.profile, MOTE_URL: p.url, MOTE_TOKEN: p.env.MOTE_TOKEN, ...extra };
   for (const name of proxyEnvironmentNames) {
     const lower = name.toLowerCase(), value = result[lower] || result[name];
@@ -433,7 +432,7 @@ export async function compose(p, args, options = {}) {
     p.configUser = await dockerConfigurationUser(p);
   }
   // The mounted YAML remains authoritative. Only referenced secrets cross env_file.
-  const lines = Object.entries(configSecretEnvironment(p.savedDocument)).map(([key, value]) => { if (/[\r\n]/.test(value)) throw Error('Docker secret values must be single-line'); return `${key}=${value}`; });
+  const lines = Object.entries({...configSecretEnvironment(p.savedDocument),...(p.env.MOTE_DATABASE_URL?{MOTE_DATABASE_URL:p.env.MOTE_DATABASE_URL}:{})}).map(([key, value]) => { if (/[\r\n]/.test(value)) throw Error('Docker secret values must be single-line'); return `${key}=${value}`; });
   const file = join(p.directory, 'generated/secrets.env'), temp = `${file}.${randomUUID()}.tmp`;
   try { await writeFile(temp, lines.join('\n') + '\n', { flag: 'wx', mode: 0o600 }); await rename(temp, file); }
   finally { await rm(temp, { force: true }); }
@@ -478,111 +477,41 @@ export async function assertVaultStopped(directory) {
 export async function backupProfile(p, out, { instance } = {}) {
   if(instance!==undefined&&!/^[a-f0-9-]{36}$/.test(instance))throw Error('Invalid backup process identity');
   const destination = resolve(out ?? join(p.directory, 'backups', new Date().toISOString().replace(/[:.]/g, '-')));
-  let source = p.dataDir, stage;
-  try {
-    if (p.meta.runtime === 'docker') {
-      const id = await assertDockerStopped(p);
-      stage = join(p.directory, 'backups', `.copy-${randomUUID()}`); await mkdir(stage, { mode: 0o700 });
-      await execute('docker', ['cp', `${id}:/data/.`, stage], { capture: true });
-      // A stopped container's PID namespace is unrelated to host PIDs. Remove only the copied lock.
-      await rm(join(stage, 'server.pid'), { force: true }); source = stage;
-    }
-    await execute(process.execPath, [join(repository, 'ops/backup.ts'), '--data', source, '--out', destination,'--profile-lock',join(await realpath(p.directory),'lifecycle.lock'),...(instance?['--mote-backup-instance='+instance]:[])], { env: isolatedEnvironment(p,{...(process.env.MOTE_DEPLOY_DOCKER_CLI==='1'?{MOTE_DEPLOY_DOCKER_CLI:'1'}:{})}) });
-    return destination;
-  } finally { if (stage) await rm(stage, { recursive: true, force: true }); }
-}
-async function sha(path) { const hash = createHash('sha256'); for await (const chunk of createReadStream(path)) hash.update(chunk); return hash.digest('hex'); }
-export async function verifiedBackup(backup) {
-  const requested=resolve(backup),rootInfo=await lstat(requested);if(!rootInfo.isDirectory()||rootInfo.isSymbolicLink())throw Error('Backup root must be an ordinary directory');
-  const directory = await realpath(requested);
-  const manifestPath = join(directory, 'backup-manifest.json');
-  const manifestInfo=await lstat(manifestPath);if(!manifestInfo.isFile()||manifestInfo.isSymbolicLink()||manifestInfo.nlink!==1||await realpath(manifestPath)!==manifestPath)throw Error('Backup manifest links and special files are not allowed');
-  if (manifestInfo.size > 16 * 1024 * 1024) throw Error('Backup manifest exceeds 16 MiB');
-  const manifest = await readJson(manifestPath);
-  if (manifest.version !== 1 || !manifest.checksums || !Object.hasOwn(manifest.checksums, 'mote.sqlite')) throw Error('Invalid backup manifest');
-  if (manifest.storageEpoch !== 7) throw Error('Unsupported backup storage epoch; restore older backups with their matching older binary');
-  for (const [name, hash] of Object.entries(manifest.checksums)) {
-    const legacyAes =
-      /^files\/objects\/[a-f0-9]{64}\/(0|[1-9][0-9]*)\.aes$/.test(name) ||
-      /^source-archive\/[a-f0-9]{64}\/[a-f0-9]{64}\.aes$/.test(name) ||
-      /^native-applications\/[a-f0-9]{64}\/generations\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/(manifest|0|[1-9][0-9]*)\.aes$/.test(name);
-    if (legacyAes) throw Error(LEGACY_ENCRYPTION_ERROR);
-    const part=/^files\/objects\/[a-f0-9]{64}\/(0|[1-9][0-9]*)\.plain$/.exec(name);
-    const sourceBatch=/^source-archive\/[a-f0-9]{64}\/[a-f0-9]{64}\.plain$/.test(name);
-    if (!(name === 'mote.sqlite' || sourceBatch || (part && Number.isSafeInteger(Number(part[1])) && Number.isSafeInteger(Number(part[1])*4*1024*1024)) || safePluginBackupPath(name)) || !/^[a-f0-9]{64}$/.test(hash)) throw Error('Unsafe backup manifest entry');
-    const info = await lstat(join(directory, name));
-    if (!info.isFile() || info.nlink !== 1 || (await realpath(join(directory, name))) !== join(directory, name)) throw Error('Backup links are not allowed');
-    if (await sha(join(directory, name)) !== hash) throw Error('Backup checksum mismatch; active data was not changed');
+  if(p.meta.runtime==='docker'){
+    await assertDockerStopped(p);
+    await mkdir(dirname(destination),{recursive:true,mode:0o700});
+    if(await lstat(destination).catch(error=>{if(error.code!=='ENOENT')throw error;}))throw Error('Backup destination already exists');
+    const stage=await mkdtemp(join(dirname(destination),'.mote-backup-'));
+    try{
+      const mount=await realpath(stage);
+      if(mount.includes(':'))throw Error('Invalid backup mount');
+      await compose(p,['run','--rm','--no-deps','-v',mount+':/snapshot','mote','node','ops/backup.ts','--data','/data','--out','/snapshot/vault'],{capture:true});
+      await rename(join(stage,'vault'),destination);
+    }finally{await rm(stage,{recursive:true,force:true});}
+  }else{
+    await execute(process.execPath, [join(repository, 'ops/backup.ts'), '--data', p.dataDir, '--out', destination,...(instance?['--mote-backup-instance='+instance]:[])],{env:isolatedEnvironment(p)});
   }
-  const db = new DatabaseSync(join(directory, 'mote.sqlite'), { readOnly: true });
-  try {
-    const hasTable=name=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-    const settings=hasTable('settings');
-    const runtimeState=hasTable('runtime_state');
-    const isV2=hasTable('schema_meta')&&db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value==='2';
-    const isEpoch7=(runtimeState&&db.prepare("SELECT value FROM runtime_state WHERE key='backend_epoch'").get()?.value==='7')
-      ||(settings&&db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value==='7');
-    if (!isV2 && !isEpoch7) throw Error('Unsupported backup database epoch; existing destination data was not changed');
-    if (hasLegacyEncryptedSqliteState(db)) throw Error(LEGACY_ENCRYPTION_ERROR);
-    const hasAssetRefs=hasTable('asset_references');
-    const referenced=hasAssetRefs
-      ? db.prepare('SELECT a.hash,a.parts,a.format FROM assets a WHERE a.hash IN (SELECT hash FROM asset_references)')
-      : db.prepare('SELECT a.hash,a.parts,a.format FROM assets a');
-    for(const asset of referenced.iterate()){
-      if(!/^[a-f0-9]{64}$/.test(asset.hash)||asset.format!=='chunks'||!Number.isSafeInteger(asset.parts)||asset.parts<0||asset.parts>Math.ceil(Number.MAX_SAFE_INTEGER/(4*1024*1024)))throw Error('Invalid backup asset metadata');
-      for(let part=0;part<asset.parts;part++){
-        const path=`files/objects/${asset.hash}/${part}.plain`;
-        if(!Object.hasOwn(manifest.checksums,path))throw Error('Backup manifest does not match referenced asset parts');
-      }
-    }
-    const selected=hasAssetRefs
-      ? db.prepare('SELECT a.parts FROM assets a WHERE a.hash=? AND a.hash IN (SELECT hash FROM asset_references)')
-      : db.prepare('SELECT a.parts FROM assets a WHERE a.hash=?');
-    for(const name of Object.keys(manifest.checksums)){
-      const part=/^files\/objects\/([a-f0-9]{64})\/(0|[1-9][0-9]*)\.plain$/.exec(name);if(!part)continue;
-      const asset=selected.get(part[1]);if(!asset||Number(part[2])>=asset.parts)throw Error('Backup contains an undeclared asset part');
-    }
-  } finally { db.close(); }
-  return { directory, names: Object.keys(manifest.checksums), checksums: manifest.checksums };
-}
-/** Shared offline restore preparation. Callers own and remove the returned
- * stage; no Central/application is started and no active vault is changed. */
-export async function prepareBackupRestore(backup,parent) {
-  const checked = await verifiedBackup(backup);
-  const stage = join(parent, `.mote-restore-${randomUUID()}`); await mkdir(join(stage, 'blobs'), { recursive: true, mode: 0o700 });
-  try {
-    for (const name of checked.names) {
-      await mkdir(dirname(join(stage,name)),{recursive:true,mode:0o700});
-      await copyFile(join(checked.directory, name), join(stage, name));
-      await chmod(join(stage,name),0o600);
-      if (await sha(join(stage, name)) !== checked.checksums[name]) throw Error('Backup changed while copying; active data was not changed');
-    }
-    return {stage,checked};
-  }catch(error){await rm(stage,{recursive:true,force:true});throw error;}
+  return destination;
 }
 export async function restoreProfile(p, backup) {
   await assertDeploymentCompatible(p);
-  const {stage,checked}=await prepareBackupRestore(backup,p.meta.runtime==='native'?dirname(p.dataDir):p.directory);
-  try {
-    if (p.meta.runtime === 'docker') {
-      const existing = (await compose(p, ['ps', '--all', '--quiet', 'mote'], { capture: true })).trim();
-      if (existing) await assertDockerStopped(p);
-      await compose(p, ['create', '--no-build', 'mote'], { capture: true });
-      const id = await assertDockerStopped(p);
-      await compose(p, ['run', '--rm', '--no-deps', 'mote', 'node', '-e', "if(require('node:fs').readdirSync('/data').length)process.exit(2)"], { capture: true });
-      await execute('docker', ['cp', `${stage}/.`, `${id}:/data`], { capture: true });
-      await compose(p, ['run', '--rm', '--no-deps', '--user', '0:0', '--cap-add', 'CHOWN', '--cap-add', 'DAC_OVERRIDE', 'mote', 'chown', '-R', p.configUser || `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, '/data'], { capture: true });
-    } else {
-      if ((await nativeIdentity(p)).running) throw Error('Stop this profile before restore');
-      await assertVaultStopped(p.dataDir);
-      await mkdir(p.dataDir, { recursive: true, mode: 0o700 });
-      if ((await readdir(p.dataDir)).length) throw Error('Restore requires an empty data directory; existing data is never overwritten');
-      await rmdir(p.dataDir); await rename(stage, p.dataDir);
-    }
-    return { restored: true, source: checked.directory };
-  } finally {
-    await rm(stage, { recursive: true, force: true });
+  if(p.meta.runtime==='docker'){
+    if(!(await lstat(backup)).isDirectory())throw Error('Backup root must be an ordinary directory');
+    const directory=await realpath(backup);
+    if(directory.includes(':'))throw Error('Invalid backup mount');
+    const existing=(await compose(p,['ps','--all','--quiet','mote'],{capture:true})).trim();
+    if(existing)await assertDockerStopped(p);
+    await compose(p,['run','--rm','--no-deps','storage-init'],{capture:true});
+    await compose(p,['run','--rm','--no-deps','-v',directory+':/snapshot:ro','mote','node','ops/backup.ts','--data','/data','--from','/snapshot','--volume'],{capture:true});
+    return {restored:true,source:directory};
   }
+  const {stage,checked}=await prepareBackupRestore(backup,dirname(p.dataDir));
+  try{
+    if((await nativeIdentity(p)).running)throw Error('Stop this profile before restore');
+    await assertVaultStopped(p.dataDir);
+    await publishRestore(stage,p.dataDir,p.env?.MOTE_DATABASE_URL||'');
+    return {restored:true,source:checked.directory};
+  }finally{await rm(stage,{recursive:true,force:true});}
 }
 export function launchdXml(p, nodePath = process.execPath, env = process.env) {
   if (typeof nodePath !== 'string' || !isAbsolute(nodePath) || /[\x00-\x1f\x7f:]/.test(nodePath)) throw Error('LaunchAgent Node path must be absolute and contain no colon or control characters');

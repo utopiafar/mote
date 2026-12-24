@@ -31,18 +31,6 @@ export function privateFile(path:string,create=false) {
   if((info.mode&0o777)!==0o600)try{chmodSync(path,0o600);}catch{/* ignore chmod error on special FS */}
 }
 
-/** Ensure SQLite file exists with 0o600 mode without opening/closing an active database handle. */
-export function privateSqliteFile(path:string,create=false) {
-  if(!existsSync(path)){
-    if(!create)return;
-    try{const fd=openSync(path,'ax',0o600);closeSync(fd);}
-    catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
-  }
-  const info=statSync(path);
-  if(!info.isFile())throw new Error('Private storage requires a file');
-  if((info.mode&0o777)!==0o600)try{chmodSync(path,0o600);}catch{/* ignore chmod error */}
-}
-
 export function replaceContentFile(path:string,bytes:Buffer) {
   const temporary=path+'.'+randomUUID()+'.tmp';
   try {

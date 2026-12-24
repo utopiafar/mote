@@ -1,0 +1,54 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,mkdir,rm,readdir,readFile,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {execFileSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {createTestPgDatabase,openTestStore,testDatabaseUrl} from './helpers/pg-test-harness.js';
+import {EvidenceStore,sha256} from '../src/evidence-store.js';
+import {ArchivedFileStore} from '../src/archived-files.js';
+import {repository,restoreProfile} from '../../../scripts/profile-lib.mjs';
+
+test('external backup restores into an empty database only, without credentials, and rolls back staged files on refusal',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'mote-external-backup-')),source=join(root,'source'),backup=join(root,'snapshot'),target=join(root,'target');
+ const original=await openTestStore(source),empty=await createTestPgDatabase({empty:true});
+ t.after(async()=>{await original.close();await empty.close();await rm(root,{force:true,recursive:true});});
+ const file=await new ArchivedFileStore(original).put({name:'generated.txt',bytes:Buffer.from('retained attachment')});
+ const sentinel=randomUUID();
+ await original.db.run("INSERT INTO connections(id,scope,json) VALUES('test','owner',$1)",[{token:sentinel}]);
+ for(const [key,value] of [['cursor',{page:7}],['oauth',{access_token:sentinel}]] as const){
+   const json=JSON.stringify(value);
+   await original.db.run("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json) VALUES($1,'generated','plugin_instance_state','1',$1,$2)",[key,{json,bytes:Buffer.byteLength(json)}]);
+ }
+ const databaseUrl=await testDatabaseUrl(source);
+ await original.close();
+ execFileSync(process.execPath,[fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url)),'--data',source,'--out',backup],
+   {env:{...process.env,MOTE_DATABASE_URL:databaseUrl},stdio:'pipe'});
+ assert.deepEqual((await readdir(backup)).sort(),['backup-manifest.json','database.dump','files']);
+ const url=new URL(databaseUrl);url.pathname='/'+empty.databaseName;
+ const restore=(connection:string)=>restoreProfile({meta:{runtime:'native',release:repository},env:{MOTE_DATABASE_URL:connection},dataDir:target,processFile:join(root,'absent')},backup);
+ await mkdir(target);
+ await assert.rejects(restore(databaseUrl),/empty external database/);
+ assert.deepEqual(await readdir(target),[]);
+ const sourceAgain=await openTestStore(source);
+ try{assert.equal((await sourceAgain.db.get("SELECT json->>'token' AS value FROM connections WHERE id='test'"))?.value,sentinel);}finally{await sourceAgain.close();}
+ await restore(url.href);
+ assert.deepEqual(await readdir(target),['files']);
+ for(let round=0;round<2;round++){
+   const restored=await EvidenceStore.open(target,{databaseUrl:url.href,maintenance:true});
+   try{
+     assert.equal((await new ArchivedFileStore(restored).read(file.id)).toString(),'retained attachment');
+     assert.equal(await restored.db.get('SELECT 1 FROM connections'),undefined);
+     assert.deepEqual(await restored.db.all("SELECT content_text AS key,metadata_json->>'json' AS value FROM plugin_control_state WHERE kind='plugin_instance_state'"),[{key:'cursor',value:'{"page":7}'}]);
+   }finally{await restored.close();}
+ }
+ const dump=join(backup,'database.dump'),manifestPath=join(backup,'backup-manifest.json');
+ const manifest=JSON.parse(await readFile(manifestPath,'utf8')),bad=Buffer.from('PGDMP invalid');
+ manifest.checksums['database.dump']=sha256(bad);
+ await writeFile(dump,bad);await writeFile(manifestPath,JSON.stringify(manifest));
+ await assert.rejects(restore(url.href),/unsafe backup database/);
+ assert.deepEqual(await readdir(target),['files']);
+ assert.equal((await readdir(root)).some(name=>name.startsWith('.mote-restore-')),false);
+});

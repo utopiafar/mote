@@ -1,3 +1,5 @@
+import {createReadStream} from 'node:fs';
+import {createInterface} from 'node:readline';
 import {execFile, execFileSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
 import {
@@ -49,6 +51,8 @@ export type ManagedPostgresOptions = {
   databaseUrl?: string;
   binDir?: string;
   fastTestMode?: boolean;
+  /** Use a neutral database owner in disposable backup clusters. */
+  archiveOwner?: boolean;
   sharedBuffers?: string;
   maxConnections?: number;
 };
@@ -142,6 +146,7 @@ export class ManagedPostgresRuntime {
   }
 
   get binaries() { return this.tools ??= resolvePostgresBinaries(this.options.binDir); }
+  private get localUser() { return this.options.archiveOwner ? 'mote' : userInfo().username; }
   get pgdata() { return join(this.dataDir, 'pgdata'); }
 
   get socketDir() {
@@ -153,7 +158,7 @@ export class ManagedPostgresRuntime {
 
   get poolConfig(): PgPoolConfig {
     return this.databaseUrl ? {connectionString: this.databaseUrl} : {
-      host: this.socketDir, port, database: this.databaseName, user: userInfo().username, ssl: false,
+      host: this.socketDir, port, database: this.databaseName, user: this.localUser, ssl: false,
     };
   }
 
@@ -201,7 +206,7 @@ export class ManagedPostgresRuntime {
   private async readyOnSocket() {
     try {
       await run(this.binaries.pgIsReady, [
-        '-h', this.socketDir, '-p', String(port), '-U', userInfo().username, '-d', 'postgres', '-t', '3',
+        '-h', this.socketDir, '-p', String(port), '-U', this.localUser, '-d', 'postgres', '-t', '3',
       ], {env: localEnv(), timeout: 5000});
       return true;
     } catch { return false; }
@@ -230,7 +235,7 @@ export class ManagedPostgresRuntime {
       try {
         await run(this.binaries.initdb, [
           '-D', this.pgdata, '-E', 'UTF8', '--locale=C', '--lc-ctype=' + locale,
-          '--auth-local=trust', '--auth-host=reject', '-U', userInfo().username,
+          '--auth-local=trust', '--auth-host=reject', '-U', this.localUser,
           ...(this.options.fastTestMode ? ['--no-sync'] : []),
         ], {env: localEnv()});
         chmodSync(this.pgdata, 0o700);
@@ -241,19 +246,24 @@ export class ManagedPostgresRuntime {
     }
   }
 
-  private async startLocal() {
+  assertCleanStart() {
+    const legacy = ['mote.sqlite', 'mote.sqlite-wal', 'mote.sqlite-shm', 'mote.sqlite-journal'];
+    if (legacy.some(name => lstatSync(join(this.dataDir, name), {throwIfNoEntry: false}))) {
+      throw Object.assign(new StoreError(
+        'Mote Epoch 8 uses PostgreSQL with a clean start. Existing SQLite data in this directory was preserved untouched; use a new data directory or archive old SQLite files first.', 409,
+      ), {code: 'MOTE_EPOCH8_SQLITE_ARCHIVE_REQUIRED'});
+    }
+  }
+
+  private async startLocal(existingOnly = false) {
     // Inspect directory entries before any mkdir/chmod or postmaster start.
     // A dangling sidecar is also evidence of a previous archive.
     const base = lstatSync(this.dataDir, {throwIfNoEntry: false});
     if (base && (!base.isDirectory() || base.uid !== process.getuid?.())) {
       throw new StoreError('Managed PostgreSQL requires an owned directory', 409);
     }
-    const legacy = ['mote.sqlite', 'mote.sqlite-wal', 'mote.sqlite-shm', 'mote.sqlite-journal'];
-    if (!existsSync(this.pgdata) && legacy.some(name => lstatSync(join(this.dataDir, name), {throwIfNoEntry: false}))) {
-      throw Object.assign(new StoreError(
-        'Mote Epoch 8 uses PostgreSQL with a clean start. Existing SQLite data in this directory was preserved untouched; use a new data directory or archive old SQLite files first.', 409,
-      ), {code: 'MOTE_EPOCH8_SQLITE_ARCHIVE_REQUIRED'});
-    }
+    if(existingOnly && (!lstatSync(join(this.pgdata,'PG_VERSION'),{throwIfNoEntry:false})?.isFile() || this.postmaster()))
+      throw new StoreError('Backup requires an existing, stopped PostgreSQL vault',409);
     const {pgCtl} = this.binaries;
     mkdirSync(this.dataDir, {recursive: true, mode: 0o700});
     const settings = this.settings();
@@ -262,6 +272,7 @@ export class ManagedPostgresRuntime {
     this.socketCreated = true;
     const existing = this.postmaster();
     if (existing) {
+      if(existingOnly)throw new StoreError('Stop PostgreSQL before backup',409);
       if (!await this.readyOnSocket()) throw new StoreError('Managed PostgreSQL is running but unavailable', 503);
       this.master = existing;
     } else {
@@ -284,7 +295,7 @@ export class ManagedPostgresRuntime {
         throw new StoreError('Managed PostgreSQL must use only its private socket', 409);
       }
     });
-    await createDatabase(admin, this.databaseName);
+    if(!existingOnly)await createDatabase(admin, this.databaseName);
     if (!this.monitor) {
       this.monitor = setInterval(async () => {
         if (!await this.isReady() && this.monitor) process.emitWarning('Managed PostgreSQL health check failed');
@@ -292,7 +303,20 @@ export class ManagedPostgresRuntime {
     }
   }
 
+  /** No database creation, adoption of a live postmaster or schema installation. */
+  async openForBackup() {
+    this.assertCleanStart();
+    try {
+      if(!this.databaseUrl)await this.startLocal(true);
+      return this;
+    } catch(error) {
+      await this.shutdown();
+      throw error;
+    }
+  }
+
   private async boot() {
+    this.assertCleanStart();
     try {
       if (!this.databaseUrl) await this.startLocal();
       try {
@@ -348,7 +372,7 @@ export class ManagedPostgresRuntime {
 
   private connectionArgs() {
     if (!this.databaseUrl) return {
-      args: ['-h', this.socketDir, '-p', String(port), '-U', userInfo().username, '-d', this.databaseName],
+      args: ['-h', this.socketDir, '-p', String(port), '-U', this.localUser, '-d', this.databaseName],
       env: localEnv(),
     };
     // Avoid credentials in process listings and execFile error messages.
@@ -356,10 +380,10 @@ export class ManagedPostgresRuntime {
     const password = url.searchParams.get('password') ?? decodeURIComponent(url.password);
     url.password = '';
     url.searchParams.delete('password');
-    return {args: ['-d', url.href], env: {...process.env, ...(password && {PGPASSWORD: password})}};
+    return {args: ['-d', url.href], env: {...localEnv(), ...(password && {PGPASSWORD: password})}};
   }
 
-  async dumpDatabase(outFile: string) {
+  async dumpDatabase(outFile: string, dataOnly = false) {
     const {args, env} = this.connectionArgs();
     // Keep private contents owner-only even in a shared destination directory.
     // A failed dump must also leave the previous backup intact.
@@ -367,18 +391,37 @@ export class ManagedPostgresRuntime {
     const temp = `${output}.${randomUUID()}.tmp`;
     writeFileSync(temp, '', {flag: 'wx', mode: 0o600});
     try {
-      await run(this.binaries.pgDump, [...args, '--no-password', '-Fc', '--no-owner', '--no-privileges', '-f', temp], {env});
+      await run(this.binaries.pgDump, [...args, '--no-password', '-Fc', '--no-owner', '--no-privileges',
+        ...(dataOnly ? ['--data-only','--schema=public','--no-blobs'] : []), '-f', temp], {env});
       renameSync(temp, output);
     } finally {
       rmSync(temp, {force: true});
     }
   }
 
-  async restoreDatabase(dumpFile: string) {
+  async restoreDatabase(dumpFile: string, mode: 'replace'|'empty'|'vault-data' = 'replace') {
     const {args, env} = this.connectionArgs();
-    await run(this.binaries.pgRestore, [
-      ...args, '--no-password', '--clean', '--if-exists', '--no-owner', '--no-privileges', '--single-transaction', resolve(dumpFile),
-    ], {env});
+    if(mode==='vault-data'){
+      // Never run DDL, functions or commands supplied by an offline archive.
+      // Only import COPY rows into the host-created Epoch 8 schema.
+      let magic='';
+      for await(const chunk of createReadStream(dumpFile,{start:0,end:4}))magic+=chunk.toString('latin1');
+      if(magic!=='PGDMP')throw Error('Unsupported backup format');
+      const sql=join(this.dataDir,randomUUID()+'.sql');
+      writeFileSync(sql,'',{mode:0o600,flag:'wx'});
+      try {
+        await run(this.binaries.pgRestore,['--data-only','--no-owner','--no-privileges','--file',sql,resolve(dumpFile)],{env:localEnv()});
+        const required=await withClient(this.poolConfig,async client=>(await client.query<{tablename:string}>(
+          "SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.map(row=>row.tablename));
+        await validateDataScript(sql,required);
+        await run(this.binaries.psql,[...args,'-X','--no-password','--single-transaction','-v','ON_ERROR_STOP=1','-q','-f',sql],{env});
+      }finally{rmSync(sql,{force:true});}
+    }else{
+      await run(this.binaries.pgRestore, [
+        ...args, '--no-password', ...(mode==='replace'?['--clean','--if-exists']:[]), '--no-owner', '--no-privileges', '--single-transaction', resolve(dumpFile),
+      ], {env});
+      if(mode==='empty')return; // Fresh re-dump of an already recovered, verified stage.
+    }
     // A restored database has no live owners for the original cluster's
     // execution fences. Expire the claims, leaving retry accounting and
     // projections to normal scheduler recovery. Never do this on pool open.
@@ -398,4 +441,33 @@ export class ManagedPostgresRuntime {
 
 export function openManagedPostgres(options: ManagedPostgresOptions) {
   return new ManagedPostgresRuntime(options).start();
+}
+
+// pg_restore is a SQL generator. A valid checksum alone is no authority to
+// execute arbitrary SQL (or psql meta-commands). Reject unknown syntax.
+async function validateDataScript(file:string,required:string[]){
+  // Use exactly the same line framing as psql. A bare CR must never split a
+  // comment or a COPY terminator differently in validation and execution.
+  for await(const bytes of createReadStream(file))if(bytes.includes(0)||bytes.includes(13))throw Error('Invalid backup record');
+  const session=new Set([
+    'SET statement_timeout = 0;', 'SET lock_timeout = 0;', 'SET idle_in_transaction_session_timeout = 0;',
+    'SET transaction_timeout = 0;', "SET client_encoding = 'UTF8';", 'SET standard_conforming_strings = on;',
+    "SELECT pg_catalog.set_config('search_path', '', false);", 'SET check_function_bodies = false;',
+    'SET xmloption = content;', 'SET client_min_messages = warning;', 'SET row_security = off;',
+  ]);
+  let copying=false;
+  const tables=new Set<string>();
+  const stream=createReadStream(file);
+  try {
+    for await(const line of createInterface({input:stream,crlfDelay:Infinity})){
+      if(line.includes('\0'))throw Error('Invalid backup record');
+      if(copying){if(line==='\\.')copying=false;continue;}
+      if(!line||line.startsWith('--')||session.has(line)||/^\\(?:un)?restrict [A-Za-z0-9]+$/.test(line))continue;
+      if(/^SELECT pg_catalog\.setval\('public\.[a-z_0-9]+', [0-9]+, (?:true|false)\);$/.test(line))continue;
+      const copy=/^COPY public\.([a-z_0-9]+) \((?:(?:"[a-z_0-9]+"|[a-z_0-9]+), )*(?:"[a-z_0-9]+"|[a-z_0-9]+)\) FROM stdin;$/.exec(line);
+      if(!copy||tables.has(copy[1]))throw Error('Unsafe backup database entry');
+      tables.add(copy[1]);copying=true;
+    }
+  }finally{stream.destroy();}
+  if(copying||!tables.has('runtime_state')||tables.size!==required.length||required.some(table=>!tables.has(table)))throw Error('Unsupported backup database epoch');
 }

@@ -224,6 +224,7 @@ const scoped = `
   CREATE INDEX IF NOT EXISTS outputs_search ON item_outputs USING gin (content_text gin_trgm_ops) WHERE current;
   CREATE INDEX IF NOT EXISTS outputs_artifact ON item_outputs (item_id, revision) WHERE kind = 'file_artifact' AND current;
   CREATE INDEX IF NOT EXISTS pipeline_work_active ON pipeline_work_queue (kind, revision, updated_at, item_id) WHERE current;
+  CREATE INDEX IF NOT EXISTS pipeline_organizer_members ON pipeline_work_queue USING hash(content_text) WHERE kind='mo_input';
   CREATE INDEX IF NOT EXISTS pipeline_work_material ON pipeline_work_queue ((metadata_json->>'material_id')) WHERE kind = 'assistant_change_work';
   CREATE INDEX IF NOT EXISTS pipeline_work_capture ON pipeline_work_queue ((metadata_json->>'capture_id')) WHERE kind = 'assistant_change_work';
   ALTER TABLE pipeline_work_queue ADD COLUMN IF NOT EXISTS work_seq BIGINT GENERATED ALWAYS AS IDENTITY;
@@ -728,7 +729,7 @@ function auxiliary(embedding: string) {
   `;
 }
 
-export async function installPgEpoch8Schema(db: PgDatabase, options: {hasPgVector?: boolean} = {}) {
+export async function installPgEpoch8Schema(db: PgDatabase, options: {hasPgVector?: boolean; restoreData?:boolean} = {}) {
   await db.transaction(async tx => {
     // Serialize competing first opens, including extension creation and seeding.
     await tx.query('SELECT pg_advisory_xact_lock(hashtext(current_database()), $1)', [PG_EPOCH8_VERSION]);
@@ -769,6 +770,7 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {hasPgVecto
       execution, assistant, actionsAndPlugins, auxiliary(embedding),
     ]) await tx.exec(sql);
 
+    if(options.restoreData)return;
     await tx.run('INSERT INTO projection_revisions(name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING', [ALL_SCOPES]);
     await tx.run(`INSERT INTO change_sequences(name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING`, [[
       'changes', 'action_chunk_changes', 'assistant_change_log', 'assistant_cards', 'assistant_card_versions',

@@ -1,0 +1,107 @@
+import {durableAssetHashes,validateChunkMetadata,type Asset} from './assets.js';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {PgDatabase} from './pg-database.js';
+import {ManagedPostgresRuntime} from './pg-runtime.js';
+import {installPgEpoch8Schema,PG_EPOCH8_VERSION} from './pg-schema.js';
+import type {BuildInstance} from './plugins/plugin-control-store.js';
+import {GitHubPluginReleases} from './plugin-release.js';
+
+export const archiveName='database.dump';
+
+async function checkEpoch(db:PgDatabase) {
+  const version=String(PG_EPOCH8_VERSION);
+  if(!await db.get("SELECT 1 WHERE to_regclass('public.runtime_state') IS NOT NULL")||
+    !await db.get(`SELECT 1 FROM runtime_state WHERE key IN ('backend_epoch','schema_version')
+      AND value=$1 AND NOT EXISTS (SELECT FROM runtime_state WHERE key='content-key-id')
+      HAVING count(*)=2`,[version]))throw Error('Unsupported backup database epoch');
+}
+
+async function contents(db:PgDatabase) {
+  const assets=await db.all<{hash:string;parts:number;bytes:number;format:Asset['format']}>(`SELECT hash,parts,bytes,format FROM assets
+    ORDER BY hash`);
+  for(const asset of assets)validateChunkMetadata(asset);
+  const builds=(await db.all<{metadata_json:BuildInstance}>(
+    "SELECT metadata_json FROM plugin_control_state WHERE kind='plugin_build_instance' ORDER BY control_seq")).map(row=>row.metadata_json);
+  return {assets,builds};
+}
+
+// Only the scratch copy is changed. Never install or upgrade a schema on the source.
+// ImportStore owns reconstruction and the reviewed-preview transition on next boot.
+async function prepareOfflineCopy(db:PgDatabase) {
+  await db.transaction(async tx=>{
+    await tx.exec(`
+      DELETE FROM file_uploads;
+      DELETE FROM asset_pins;
+      DELETE FROM assets WHERE hash NOT IN (${durableAssetHashes});
+      DELETE FROM connections;
+      DELETE FROM plugin_control_state WHERE kind='plugin_release_preview';
+      DELETE FROM plugin_control_state WHERE kind='plugin_instance_state' AND
+        (content_text IN ('slack','notion') OR metadata_json->>'json' ~* '"(access_?token|refresh_?token|api_?key|password|secret|client_?secret|authorization|token)"[[:space:]]*:');
+      UPDATE plugin_control_state SET metadata_json=metadata_json#-'{package,directory}'
+        WHERE kind='plugin_build_instance' AND metadata_json->>'kind'='package';
+      UPDATE runtime_state SET value=(value::jsonb-'workspace'-'inputs')::text WHERE starts_with(key,'import_job:');
+    `);
+  });
+}
+
+export function verifyPackage(root:string,build:NonNullable<BuildInstance['package']>){
+  const digest=build.view.source.digest;
+  new GitHubPluginReleases(join(root,'plugins','packages')).verifyInstalled(join(root,'plugins','packages',digest),digest,build.manifest,true);
+}
+
+async function loadStage(directory:string,dump:string,vector:boolean,exportTo?:string){
+  const runtime=await new ManagedPostgresRuntime({dataDir:directory,databaseUrl:'',archiveOwner:Boolean(exportTo)}).start();
+  const db=new PgDatabase(runtime.poolConfig);
+  try{
+    if(vector&&!runtime.hasPgVector)throw Error('The backup requires the vector extension');
+    await installPgEpoch8Schema(db,{hasPgVector:vector,restoreData:true});
+    try {await runtime.restoreDatabase(dump,'vault-data');}
+    catch {throw Error('Invalid or unsafe backup database. Unsupported backup database epoch or contents');}
+    await checkEpoch(db);
+    await prepareOfflineCopy(db);
+    if(exportTo)await runtime.dumpDatabase(exportTo,true);
+    return await contents(db);
+  }finally{try{await db.close();}finally{await runtime.stop();}}
+}
+
+export async function backupDatabase(directory:string,out:string,databaseUrl:string){
+  const source=new ManagedPostgresRuntime({dataDir:directory,databaseUrl});
+  const scratch=await mkdtemp(join(tmpdir(),'mote-backup-'));
+  try{
+    const dump=join(scratch,'source.dump');
+    await source.openForBackup();
+    const db=new PgDatabase(source.poolConfig);
+    let vector:boolean;
+    try{
+      await checkEpoch(db);
+      vector=!!await db.get("SELECT FROM pg_extension WHERE extname='vector'");
+      await source.dumpDatabase(dump,true);
+    }finally{try{await db.close();}finally{await source.stop();}}
+    // Derive all file identities from the actual snapshot, never a second
+    // transaction against a moving database.
+    return {...await loadStage(scratch,dump,vector,join(out,archiveName)),vector,storageEpoch:PG_EPOCH8_VERSION};
+  }finally{await rm(scratch,{recursive:true,force:true});}
+}
+
+export function restoreDatabaseStage(directory:string,vector:boolean){
+  return loadStage(directory,join(directory,archiveName),vector);
+}
+
+/** External targets must be explicitly provisioned and empty. Publish the
+ * already checked, recovered local schema and data in one native transaction. */
+export async function exportExternalStage(stage:string,databaseUrl:string){
+  const target=new ManagedPostgresRuntime({dataDir:stage,databaseUrl});
+  if(!target.databaseUrl)throw Error('An external database must be selected explicitly');
+  const db=new PgDatabase(target.poolConfig);
+  try{
+    if(await db.get(`SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema' LIMIT 1`))
+      throw Error('Restore requires an empty external database');
+  }finally{await db.close();}
+  const runtime=await new ManagedPostgresRuntime({dataDir:stage,databaseUrl:''}).openForBackup();
+  const dump=join(stage,archiveName);
+  try {await runtime.dumpDatabase(dump);}finally{await runtime.stop();}
+  await target.restoreDatabase(dump,'empty');
+}
