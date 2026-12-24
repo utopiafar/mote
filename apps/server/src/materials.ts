@@ -283,8 +283,22 @@ export class MaterialStore {
   private async withContext<T extends MaterialDraft|MaterialAppendDraft>(draft:T):Promise<T> {
     const allCaptureIds=draft.members.filter(member=>member.kind==='capture'&&member.ref.startsWith('capture:')).map(member=>member.ref.slice('capture:'.length));
     const attributionContext=await this.withAnnotations(await this.resolveContext(draft.id,draft.origin.sourceId),draft.id,allCaptureIds,false,true);
-    return {...draft,attributionContext,blocks:await asyncMap(draft.blocks,async block=>block.kind==='text'&&block.evidenceContext?{...block,
-      evidenceContext:{...block.evidenceContext,attributionContext:await this.withAnnotations(attributionContext,draft.id,draft.members.filter(member=>member.kind==='capture'&&block.memberIds.includes(member.id)).map(member=>member.ref.slice('capture:'.length)),false,true)}}:block)};
+    // A transcript may have thousands of blocks with the same original.
+    // Resolve annotations once per distinct ordered set in this publication.
+    const contexts=new Map([[JSON.stringify(allCaptureIds),attributionContext]]);
+    const blocks=await asyncMap(draft.blocks,async block=>{
+      if(block.kind!=='text'||!block.evidenceContext)return block;
+      const ids=draft.members.filter(member=>member.kind==='capture'&&block.memberIds.includes(member.id))
+        .map(member=>member.ref.slice('capture:'.length));
+      const key=JSON.stringify(ids);
+      let current=contexts.get(key);
+      if(!current){
+        current=await this.withAnnotations(attributionContext,draft.id,ids,false,true);
+        contexts.set(key,current);
+      }
+      return {...block,evidenceContext:{...block.evidenceContext,attributionContext:current}};
+    });
+    return {...draft,attributionContext,blocks};
   }
   /** Host-owned projection for originals as well as formal evidence. */
   async contextForEvidence(record:CaptureRecord):Promise<AttributionContext> {
@@ -540,11 +554,12 @@ export class MaterialStore {
     const value=hash(JSON.stringify([id,revision,blockId]));
     return `${value.slice(0,8)}-${value.slice(8,12)}-5${value.slice(13,16)}-a${value.slice(17,20)}-${value.slice(20,32)}`;
   }
-  private async blockDependencies(block:MaterialBlock,members:MaterialMember[]):Promise<string[]> {
+  private async blockDependencies(block:MaterialBlock,members:MaterialMember[],chunks?:ReadonlyMap<string,{item_id:string}>):Promise<string[]> {
     const originals=new Set(members.filter(member=>block.memberIds.includes(member.id)&&member.kind==='capture').map(member=>member.ref.replace(/^capture:/,'')));
     const dependencies=new Set(originals);
     for(const input of block.evidenceIds??[]){
-      const parent=originals.has(input)?input:(await this.store.db.get('SELECT item_id AS capture_id FROM item_chunks WHERE id=$1',[input]))?.capture_id;
+      const parent=originals.has(input)?input:chunks?chunks.get(input)?.item_id:
+        (await this.store.db.get('SELECT item_id AS capture_id FROM item_chunks WHERE id=$1',[input]))?.capture_id;
       if(typeof parent!=='string'||!originals.has(parent))throw new StoreError('Material block evidence is outside its original members',409);
       dependencies.add(input);
     }
@@ -1004,11 +1019,12 @@ export class MaterialStore {
         if(!head&&options.expectedRevision!==undefined&&options.expectedRevision!==null)throw new StoreError('Material does not exist at expected revision',409);
         if(head&&(head.source_id!==draft.origin.sourceId||head.external_id!==draft.origin.externalId))throw new StoreError('Material identity cannot change',409);
         if(await this.version(id,revision))throw new StoreError('An older material revision cannot become the current head',409);
-        for(const member of draft.members)if(member.kind==='capture'){
+        const captureIds=new Set(draft.members.filter(member=>member.kind==='capture').map(member=>{
           if(!member.ref.startsWith('capture:'))throw new StoreError('Material capture members require a typed reference',400);
-          const captureId=z.string().uuid().parse(member.ref.slice('capture:'.length));
-          if(!await db.get('SELECT 1 FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL',[captureId]))throw new StoreError('Material source capture is missing',409);
-        }
+          return z.string().uuid().parse(member.ref.slice('capture:'.length));
+        }));
+        if(captureIds.size&&(await db.all('SELECT id FROM items WHERE id=ANY($1) AND fingerprint IS NOT NULL AND deleted_at IS NULL',[[...captureIds]])).length!==captureIds.size)
+          throw new StoreError('Material source capture is missing',409);
         const now=new Date().toISOString(),sequence=(head?.sequence??0)+1;
         const {blocks:_,members:__,...manifest}=draft;
         const manifestJson=JSON.stringify(manifest);
@@ -1022,40 +1038,76 @@ export class MaterialStore {
         if(coding)await db.run("INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'material_coding_snapshot',$3,'',$4,true,$5,$6) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at",[`mat_cs:${id}:${revision}`,id,revision,JSON.stringify({archive_checkpoint:options.codingSnapshot?.checkpoint??null,append_epoch:options.codingSnapshot?.appendEpoch??null,head_count:options.codingSnapshot?.headCount??null}),now,now]);
         const searchable=Boolean(await db.get("SELECT 1 FROM pipeline_work_queue WHERE id=$1 AND kind='material_index_request' AND current=true",[`mat_idx:${id}`]));
         const lineageIds=new Set(draft.members.filter(member=>member.kind==='archive'||member.kind==='capture').map(member=>member.id));
-
-
-
-
-
-
-
         const retained=new Set<string>();
-        for(const [index,block] of draft.blocks.entries()){
-          const display=block.kind==='text'?block.text:`[asset ${block.id} ${block.mimeType} ${block.hash}]`;
-          const payloadHash=hash(display);
-          let sourceChunkId:string|null=null;
-          if(block.kind==='text'&&display.length>0&&typeof block.locator?.chunkId==='string'){
-            const chunk=await db.get('SELECT content_text AS text FROM item_chunks WHERE id=$1',[block.locator.chunkId]) as {text?:string}|undefined;
-            if(chunk?.text===display)sourceChunkId=block.locator.chunkId;
+        const derivationIds=draft.derivation?.groups.flatMap(group=>[...group.evidenceDependencies.ids,...group.originalEvidenceIds])??[];
+        const previous=new Map<string,{identity:string;anchor:string}>();
+        if(!coding&&head){
+          const rows=await db.all<{block_id:string;identity:string;anchor:string}>(`
+            SELECT b.metadata_json->>'block_id' AS block_id,b.metadata_json->>'identity_hash' AS identity,
+              b.metadata_json->>'anchor_id' AS anchor
+            FROM material_state b JOIN material_state e ON e.id='me:'||(b.metadata_json->>'anchor_id')
+              AND e.kind='material_evidence' AND e.current
+            WHERE b.kind='material_block' AND b.item_id=$1 AND b.revision=$2`,[id,head.revision]);
+          for(const row of rows)previous.set(row.block_id,row);
+        }
+        // A page is only a transport bound. Every row and anchor belongs to
+        // this same revision transaction. Block conflicts must still abort it.
+        type StateRow={id:string;item_id:string;kind:string;revision:string;content_text:string;metadata_json:unknown};
+        const insertRows=async(rows:StateRow[],idempotent:boolean)=>{
+          if(!rows.length)return;
+          await db.run(`INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+            SELECT id,item_id,kind,revision,content_text,metadata_json,true,$2,$2
+            FROM jsonb_to_recordset($1::jsonb) AS x(id text,item_id text,kind text,revision text,content_text text,metadata_json jsonb)
+            ${idempotent?'ON CONFLICT DO NOTHING':''}`,[JSON.stringify(rows),now]);
+        };
+        for(let start=0;start<draft.blocks.length;start+=500){
+          const page=draft.blocks.slice(start,start+500),chunkIds=new Set<string>();
+          for(const block of page){
+            if(block.kind==='text'&&typeof block.locator?.chunkId==='string')chunkIds.add(block.locator.chunkId);
+            for(const input of block.evidenceIds??[])if(!captureIds.has(input))chunkIds.add(input);
           }
-          if(!sourceChunkId&&display.length>0)await lockEvidence(tx,['material-payload:'+payloadHash]);
-          if(!sourceChunkId&&display.length>0)await db.run("INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'material_payload','1',$3,'{}',true,$4,$5) ON CONFLICT DO NOTHING",[materialPayloadId(payloadHash),payloadHash,display,now,now]);
-          const end=offset+display.length+(block.kind==='text'&&block.format==='markdown-fragment'?0:1);
-          const members=draft.members.filter(member=>block.memberIds.includes(member.id));
-          const dependencies=[...new Set([...await this.blockDependencies(block,members),...(draft.derivation?.groups.flatMap(group=>[...group.evidenceDependencies.ids,...group.originalEvidenceIds])??[])])];
-          const identity=hash(JSON.stringify([draft.kind,draft.schemaVersion,draft.title,draft.origin,draft.attributionContext,draft.fidelity,draft.retention,block,members]));
-          const prior=!coding&&head?await db.get(`SELECT (b.metadata_json->>'anchor_id') AS anchor_id FROM material_state b JOIN material_state e ON e.id='me:'||(b.metadata_json->>'anchor_id') AND e.kind='material_evidence'
-            WHERE b.kind='material_block' AND b.item_id=$1 AND b.revision=$2 AND (b.metadata_json->>'block_id')=$3 AND (b.metadata_json->>'identity_hash')=$4 AND e.current=true`,[id,head.revision,block.id,identity]):undefined;
-          const anchor=block.kind==='text'&&block.memberIds.some(memberId=>lineageIds.has(memberId))?String(prior?.anchor_id??this.anchor(id,revision,block.id)):null;
-          if(coding){
-            await db.run("INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'material_block_version',$3,$4,$5,true,$6,$7)",[materialBlockVersionId(id,revision,index),id,revision,payloadHash,JSON.stringify({from_sequence:sequence,until_sequence:null,idx:index,block_id:block.id,kind:block.kind,format:block.kind==='text'?block.format:null,asset_hash:block.kind==='asset'?block.hash:null,mime_type:block.kind==='asset'?block.mimeType:null,member_ids:block.memberIds,locator:block.locator??null,start_offset:offset,end_offset:end,anchor_id:anchor,source_chunk_id:sourceChunkId}),now,now]);
-          }else await db.run("INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'material_block',$3,$4,$5,true,$6,$7)",[materialBlockId(id,revision,index),id,revision,payloadHash,JSON.stringify({idx:index,block_id:block.id,kind:block.kind,format:block.kind==='text'?block.format:null,asset_hash:block.kind==='asset'?block.hash:null,mime_type:block.kind==='asset'?block.mimeType:null,member_ids:block.memberIds,locator:block.locator??null,start_offset:offset,end_offset:end,anchor_id:anchor,identity_hash:identity,source_chunk_id:sourceChunkId}),now,now]);
-          if(anchor){
-            await db.run("INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'material_evidence',$3,$4,$5,true,$6,$7) ON CONFLICT DO NOTHING",[materialEvidenceId(anchor),id,revision,anchor,JSON.stringify({block_id:block.id}),now,now]);
-            if(block.kind==='text'&&block.evidenceContext)await db.run("INSERT INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'material_evidence_ctx','1','',$3,true,$4,$5) ON CONFLICT DO NOTHING",[`mat_ec:${anchor}`,anchor,JSON.stringify(block.evidenceContext),now,now]);
-            retained.add(anchor);for(const input of dependencies)await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('${MATERIAL_ANCHOR_OWNER}',$1,'item',$2,'${MATERIAL_ANCHOR_ROLE}','{}',$3) ON CONFLICT DO NOTHING`,[anchor,input,now]);
+          const chunks=new Map((chunkIds.size?await db.all<{id:string;item_id:string;content_text:string}>(
+            'SELECT id,item_id,content_text FROM item_chunks WHERE id=ANY($1)',[[...chunkIds]]):[]).map(row=>[row.id,row]));
+          const payloads=new Map<string,StateRow>(),blocks:StateRow[]=[],evidence:StateRow[]=[];
+          const links:{anchor:string;input:string}[]=[];
+          for(const [position,block] of page.entries()){
+            const index=start+position;
+            const display=block.kind==='text'?block.text:`[asset ${block.id} ${block.mimeType} ${block.hash}]`;
+            const payloadHash=hash(display);
+            const chunkId=block.kind==='text'?block.locator?.chunkId:undefined;
+            const sourceChunkId=display.length>0&&typeof chunkId==='string'&&chunks.get(chunkId)?.content_text===display?chunkId:null;
+            if(!sourceChunkId&&display.length>0)payloads.set(payloadHash,{id:materialPayloadId(payloadHash),item_id:payloadHash,
+              kind:'material_payload',revision:'1',content_text:display,metadata_json:{}});
+            const end=offset+display.length+(block.kind==='text'&&block.format==='markdown-fragment'?0:1);
+            const members=draft.members.filter(member=>block.memberIds.includes(member.id));
+            const dependencies=new Set([...await this.blockDependencies(block,members,chunks),...derivationIds]);
+            const identity=hash(JSON.stringify([draft.kind,draft.schemaVersion,draft.title,draft.origin,draft.attributionContext,draft.fidelity,draft.retention,block,members]));
+            const prior=previous.get(block.id);
+            const anchor=block.kind==='text'&&block.memberIds.some(memberId=>lineageIds.has(memberId))?
+              (prior?.identity===identity?prior.anchor:this.anchor(id,revision,block.id)):null;
+            blocks.push({id:coding?materialBlockVersionId(id,revision,index):materialBlockId(id,revision,index),
+              item_id:id,kind:coding?'material_block_version':'material_block',revision,content_text:payloadHash,
+              metadata_json:{...(coding?{from_sequence:sequence,until_sequence:null}:{identity_hash:identity}),
+                idx:index,block_id:block.id,kind:block.kind,format:block.kind==='text'?block.format:null,
+                asset_hash:block.kind==='asset'?block.hash:null,mime_type:block.kind==='asset'?block.mimeType:null,
+                member_ids:block.memberIds,locator:block.locator??null,start_offset:offset,end_offset:end,anchor_id:anchor,source_chunk_id:sourceChunkId}});
+            if(anchor){
+              evidence.push({id:materialEvidenceId(anchor),item_id:id,kind:'material_evidence',revision,content_text:anchor,metadata_json:{block_id:block.id}});
+              if(block.kind==='text'&&block.evidenceContext)evidence.push({id:`mat_ec:${anchor}`,item_id:anchor,
+                kind:'material_evidence_ctx',revision:'1',content_text:'',metadata_json:block.evidenceContext});
+              retained.add(anchor);
+              for(const input of dependencies)links.push({anchor,input});
+            }
+            offset=end;
+            if(block.kind==='asset')assetCount++;
           }
-          offset=end;if(block.kind==='asset')assetCount++;
+          await lockEvidence(tx,[...payloads.keys()].map(key=>'material-payload:'+key));
+          await insertRows([...payloads.values()],true);
+          await insertRows(blocks,false);
+          await insertRows(evidence,true);
+          if(links.length)await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at)
+            SELECT '${MATERIAL_ANCHOR_OWNER}',anchor,'item',input,'${MATERIAL_ANCHOR_ROLE}','{}',$2
+            FROM jsonb_to_recordset($1::jsonb) AS x(anchor text,input text) ON CONFLICT DO NOTHING`,[JSON.stringify(links),now]);
         }
         const revOwner=materialRevOwnerId(id,revision);
 
