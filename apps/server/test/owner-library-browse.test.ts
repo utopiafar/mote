@@ -61,7 +61,7 @@ test('browse source ordering normalizes ISO offsets and equivalent millisecond t
 });
 
 function observeBrowse(f:Awaited<ReturnType<typeof fixture>>){
- const reads={preflight:0,exact:0,exactShapes:new Set<string>(),perItemVisibility:0,facets:0},db=f.node.store.db,query=db.query.bind(db),list=f.node.materials.list.bind(f.node.materials),catalog=f.node.materials.catalog.list.bind(f.node.materials.catalog);
+ const reads={preflight:0,exact:0,exactShapes:new Set<string>(),perItemVisibility:0,facets:0},db=f.node.store.db,query=db.query.bind(db),list=f.node.materials.list.bind(f.node.materials),catalog=f.node.materials.catalog.facets.bind(f.node.materials.catalog);
  // PostgreSQL returns exact replacement pins in the preflight itself.
  // Count every round trip and distinct parameterized shape that returned pins.
  db.query=async <T>(sql:string,params?:readonly unknown[],name?:string)=>{
@@ -76,7 +76,7 @@ function observeBrowse(f:Awaited<ReturnType<typeof fixture>>){
   return result;
  };
  f.node.materials.list=async args=>{if(args?.id)reads.perItemVisibility++;return await list(args);};
- f.node.materials.catalog.list=async (...args)=>{reads.facets++;return await catalog(...args);};
+ f.node.materials.catalog.facets=async (...args)=>{reads.facets++;return await catalog(...args);};
  return reads;
 }
 

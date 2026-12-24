@@ -77,7 +77,7 @@ export class OwnerLibraryBrowse {
    materialDone:position.materialDone||!materialPage.nextCursor&&usedMaterials.length===materialEntries.length,
    notesDone:position.notesDone||notesExhausted&&usedNotes.length===notes.length};
   const more=materialEntries.length>usedMaterials.length||notes.length>usedNotes.length||!next.materialDone||!next.notesDone;
-  const catalog=await this.materials.catalog.facets();
+  const catalog=await this.materials.catalog.browseFacets(generation,ownerIdentity);
   for(const entry of usedMaterials)await this.materials.assertDelivery(entry.material);
   if(generation!==await this.materials.catalog.browseGeneration())throw new StoreError('Library changed; restart browsing',409);
   return {schemaVersion:1 as const,revision:generation,types:catalog.types,sources:catalog.sources,sourcesTruncated:catalog.sourcesTruncated,noteOrigin:{origin:'notes' as const,label:moteText('记录')},items,nextCursor:more?this.materials.catalog.sealPosition({scope,generation,inner:JSON.stringify(next)}):null};

@@ -35,7 +35,8 @@ export class MaterialCatalog {
   }
  async browseGeneration(){
   const epoch=await this.materials.store.db.get<{version:string}>(`SELECT concat_ws(':',(SELECT COALESCE(MAX(seq),0) FROM changes),
-   count(*),max(updated_at),count(*) FILTER(WHERE enabled AND NOT excluded)) AS version FROM sources`);
+   count(*),max(updated_at),count(*) FILTER(WHERE enabled AND NOT excluded),
+   md5(jsonb_agg(jsonb_build_array(id,name) ORDER BY id)::text)) AS version FROM sources`);
   return (await this.generation())+':'+epoch!.version;
  }
  // Only an exact, visible singleton note replacement can suppress its original.
@@ -67,6 +68,17 @@ export class MaterialCatalog {
   }
   sealPosition(value:{scope:string;generation:string;inner:string}){return this.seal(value);}
   openPosition(cursor:string){return this.open(cursor);}
+  private lastBrowseFacets?:{key:string;value:Awaited<ReturnType<MaterialCatalog['facets']>>};
+  async browseFacets(generation:string,ownerIdentity:string){
+    // One bounded entry. Never cache records, delivery decisions or an
+    // uncommitted view (a rolled-back generation may subsequently recur).
+    const key=hash([generation,ownerIdentity,this.registry.revision]);
+    if(this.materials.store.db.inTransaction)return this.facets();
+    if(this.lastBrowseFacets?.key===key)return structuredClone(this.lastBrowseFacets.value);
+    const value=await this.facets();
+    this.lastBrowseFacets={key,value};
+    return structuredClone(value);
+  }
   async facets(){
     // Metadata-only facets are bounded. Archived plugin labels fall back to stable source IDs.
     const sources=await this.materials.store.db.all(`SELECT h.content_text id,COUNT(*) count,max(s.name) label

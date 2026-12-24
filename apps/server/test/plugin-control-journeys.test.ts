@@ -103,7 +103,7 @@ test('a generated service plugin installs and follows the same enable, disable, 
   const pkg = (await f.plugins.view()).packages[0]!;
   assert.equal(pkg.runtime, 'service');
   assert.equal((await f.plugins.buildView(pkg.id)).package, true, 'the installed release is the build source');
-  assert.equal((await f.plugins.store.db.get("SELECT count(*) AS count FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname IN ('plugin_packages','plugin_instances','plugin_retired_instances')"))!.count, 0, 'service packages use the build/instance table');
+  assert.equal((await f.store.db.get("SELECT count(*) AS count FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname IN ('plugin_packages','plugin_instances','plugin_retired_instances')"))!.count, 0, 'service packages use the build/instance table');
 
   const instance = await f.plugins.configure(undefined, {...await pluginCommand(f), packageId: pkg.id, name: 'Generated service plugin', scope: 'default', configuration: f.configuration()});
   let build = await f.plugins.buildView(instance.id);
