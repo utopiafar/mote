@@ -106,7 +106,7 @@ async function fixture(t:TestContext){
     return ['approved','executing'].includes(value.status)?undefined:value;
   },'durable external Action receipt');
   const status=async(id:string)=>api('GET','/api/actions/'+id);
-  const rows=()=>f.node.actions.list().filter(action=>action.externalCalendar);
+  const rows=async ()=>(await f.node.actions.list()).filter(action=>action.externalCalendar);
   return {get node(){return f.node;},get serverUrl(){return serverUrl;},get roleChecks(){return roleChecks;},get logins(){return logins;},
     directory:f.directory,owner:f.headers,api,raw:f.api,choices,targets,settleLark,
     calls,reviews,credentials,connect,data,receipt,finish,status,rows,
@@ -182,7 +182,7 @@ test('external calendar admission validates payload deterministically without ca
     instruction,
     event:{...event,start:'2000-01-01T15:00:00Z',end:'2000-01-01T16:00:00Z'},
   },/calendar_target_unavailable/);
-  assert.equal(f.rows().length,0);
+  assert.equal((await f.rows()).length,0);
   assert.equal(f.calls.length,0);
   assert.equal(f.reviews.length,0);
 });
@@ -193,7 +193,7 @@ test('connection withdrawal and role loss block the selected destination',async 
   await f.api('DELETE','/api/connections/'+revoked.credential.id);
   await assert.rejects(()=>client.listTools(),/mcp_unauthorized/);
   await assert.rejects(()=>f.data(client,'mote_calendar_create',createRequest()),/mcp_unauthorized/);
-  assert.equal(f.rows().length,0);
+  assert.equal((await f.rows()).length,0);
   assert.equal(f.calls.length,0);
   const remaining=await f.credentials(),stillConnected=await f.connect(header(remaining));
   f.setReadOnly(0);

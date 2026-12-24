@@ -72,9 +72,9 @@ test('owner publish, correct, and delete routes write directly to local Memory s
   const {node,request}=await open(t);
   const at='2026-10-12T00:00:00Z',evidenceId=randomUUID();
   await node.store.ingest({id:evidenceId,deviceId:'generated-device',deviceName:'Generated',platform:'import',source:'message',capturedAt:at,durationMs:0,appId:'generated',appName:'Generated',ocrText:'Generated Memory route evidence.',privacy:{excluded:false,redacted:false,mode:'none'}});
-  const memory=memorySchema.parse({id:randomUUID(),version:1,title:'Generated route proposal',statement:'Generated route body.',uncertainty:'Generated only',status:'proposed',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[evidenceId],evidence:[],model:'fixture',runId:'fixture',fingerprint:memoryEvidenceFingerprint(node.store.evidence([evidenceId])[0]),admission:{layer:'memory',reason:'Generated',scope:'Generated fixture',attribution:'observed'}});
-  node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memory.id,at,JSON.stringify(memory));
-  node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(memory.id,evidenceId);
+  const memory=memorySchema.parse({id:randomUUID(),version:1,title:'Generated route proposal',statement:'Generated route body.',uncertainty:'Generated only',status:'proposed',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[evidenceId],evidence:[],model:'fixture',runId:'fixture',fingerprint:memoryEvidenceFingerprint((await node.store.evidence([evidenceId]))[0]),admission:{layer:'memory',reason:'Generated',scope:'Generated fixture',attribution:'observed'}});
+  await node.store.db.run('INSERT INTO memories(id,created_at,json) VALUES($1,$2,$3)', [memory.id,at,JSON.stringify(memory)]);
+  await node.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',$1,'item',$2,'evidence','{}',now())", [memory.id,evidenceId]);
 
   const published=await request('POST','/api/memories/'+memory.id+'/publish',{});
   assert.equal(published.statusCode,200,published.body);

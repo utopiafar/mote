@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -12,16 +13,16 @@ import {reviewMemory,memoryReviewReceipt} from '../src/memory-review.js';
 import {memoryReadRanges} from '../src/memory-read-context.js';
 
 test('all valid extraction receipts become reviewer seeds while unread quote authority remains independent',{timeout:15000},async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-generated-review-budget-')),store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
- t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+ const directory=mkdtempSync(join(tmpdir(),'mote-generated-review-budget-')),store=await openTestStore(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ t.after(async ()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
  const event='I repaired a generated bicycle.',context='This retrospective covers 2024.',text=event+'x'.repeat(40000)+context+'x'.repeat(40000),contextOffset=event.length+40000;
- sources.register({id:'generated-budget',name:'Generated budget diary',kind:'custom',deviceId:'generated',platform:'import'});
+ await sources.register({id:'generated-budget',name:'Generated budget diary',kind:'custom',deviceId:'generated',platform:'import'});
  const original=await sources.upsert('generated-budget',{externalId:'entry',revision:'1',observedAt:'2025-02-03T12:45:27Z',kind:'file',layer:'original',text});
  const otherText='y'.repeat(40000),other=await sources.upsert('generated-budget',{externalId:'other-entry',revision:'1',observedAt:'2025-02-03T12:45:28Z',kind:'file',layer:'original',text:otherText});
- const id=original.id,records=memories.readEvidence([id,other.id]),seeds=[{id,offset:0,length:event.length}],grant=[{id,offset:0,length:text.length},{id:other.id,offset:0,length:otherText.length}];
+ const id=original.id,records=await memories.readEvidence([id,other.id]),seeds=[{id,offset:0,length:event.length}],grant=[{id,offset:0,length:text.length},{id:other.id,offset:0,length:otherText.length}];
  const reader:ContextReader={search:async()=>[],timeline:async()=>({items:[],nextCursor:null}),evidence:async({ids})=>records.filter(record=>ids.includes(record.id)),activity:async()=>({}),devices:async()=>[]};
- const input:QueryInput={question:'Independently review the generated bicycle event and its retrospective year.',skill:'memory-extraction',responseMode:'memory-extraction',contextTime:'2026-10-01T00:00:00Z',evidenceIds:[id],evidenceRanges:seeds,evidenceReadRanges:grant,validateOutput:result=>{
-  try{memories.extract(result,'generated-only',{validateOnly:true,evidenceRanges:memoryReadRanges(result,seeds,grant)});return undefined;}
+ const input:QueryInput={question:'Independently review the generated bicycle event and its retrospective year.',skill:'memory-extraction',responseMode:'memory-extraction',contextTime:'2026-10-01T00:00:00Z',evidenceIds:[id],evidenceRanges:seeds,evidenceReadRanges:grant,validateOutput:async result=>{
+  try{await memories.extract(result,'generated-only',{validateOnly:true,evidenceRanges:memoryReadRanges(result,seeds,grant)});return undefined;}
   catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}
  }};
  const {startBridge}=await import('../../../packages/agent/dist/bridge.js');
@@ -53,8 +54,8 @@ test('all valid extraction receipts become reviewer seeds while unread quote aut
  };
  const reviewed=await reviewMemory(input,draft!,query,options);assert.equal(memoryReviewReceipt(reviewed)?.decision,'independent');assert.equal(calls.length,1);
  assert.deepEqual(reviewed.evidenceReadRanges,memoryReadRanges(draft!,seeds,grant),'the reviewer independently rediscloses every valid extraction receipt');
- assert.deepEqual(reviewed.evidenceReadRanges,draft!.evidenceReadRanges);assert.equal(memories.list().length,0,'both extraction and review fixtures are read-only');
- assert.equal(memories.readEvidence([id])[0].ocrText,text,'budget handling never rewrites generated originals');
+ assert.deepEqual(reviewed.evidenceReadRanges,draft!.evidenceReadRanges);assert.equal((await memories.list()).length,0,'both extraction and review fixtures are read-only');
+ assert.equal((await memories.readEvidence([id]))[0].ocrText,text,'budget handling never rewrites generated originals');
 });
 
 test('a resumed review keeps on-demand context when prior original pages exceed the request budget',async()=>{

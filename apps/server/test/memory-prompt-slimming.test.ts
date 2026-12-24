@@ -18,8 +18,8 @@ const at = '2026-11-01T08:00:00Z';
 
 type Call = { phase: string; input: MemoryPipelineQuery; promptCharacters: number };
 
-function renderPrompt(input: QueryInput, memories: MemoryStore): number {
-  const records = new Map(memories.readEvidence(input.evidenceIds ?? []).map(record => [record.id, record]));
+async function renderPrompt(input: QueryInput, memories: MemoryStore): Promise<number> {
+  const records = new Map((await memories.readEvidence(input.evidenceIds ?? [])).map(record => [record.id, record]));
   const seeds = (input.evidenceRanges ?? []).map(range => originalEvidenceReceipt(records.get(range.id)!, range.offset, range.length, input.timeZone));
   return assembleHostContext(input, seeds, 16_384).prompt.length;
 }
@@ -59,7 +59,7 @@ test('eight Materials keep each split batch prompt local without weakening cover
   let rejectedOutsideRead = false;
   const query = async (input: MemoryPipelineQuery) => {
     const phase = input.traceContext!.phase!;
-    calls.push({ phase, input, promptCharacters: renderPrompt(input, memories) });
+    calls.push({ phase, input, promptCharacters: await renderPrompt(input, memories) });
     if (phase === 'extract' && !rejectedOutsideRead) {
       const outside = await sources.upsert('generated-prompt', {
         externalId: 'outside', revision: '1', text: 'Generated original outside the authorized job.', observedAt: at, kind: 'file', layer: 'original',
@@ -76,7 +76,7 @@ test('eight Materials keep each split batch prompt local without weakening cover
   const pipeline = node.memoryPipeline;
   t.after(async () => { await node.app.close(); rmSync(directory, { recursive: true, force: true }); });
 
-  sources.register({ id: 'generated-prompt', name: 'Generated prompt source', kind: 'custom', deviceId: 'generated', platform: 'import' });
+  await sources.register({ id: 'generated-prompt', name: 'Generated prompt source', kind: 'custom', deviceId: 'generated', platform: 'import' });
   const evidenceIds: string[] = [];
   const packageInputs = [];
   for (let index = 0; index < 8; index++) {
@@ -93,7 +93,7 @@ test('eight Materials keep each split batch prompt local without weakening cover
       });
     }
     const blockIds = originals.map((_, block) => `body-${block}`);
-    const material = materials.publish({
+    const material = await materials.publish({
       id: materialId('generated-prompt', externalId), kind: 'mote.note', schemaVersion: 1, title: `Generated Material ${index}`,
       origin: { sourceId: 'generated-prompt', externalId, deviceId: 'generated', firstAt: at, lastAt: at },
       members: originals.map(({ original }) => ({ id: original.id, kind: 'capture', ref: `capture:${original.id}` })),
@@ -101,7 +101,7 @@ test('eight Materials keep each split batch prompt local without weakening cover
       artifacts: [{ key: 'source-body', state: 'ready', blockIds }, { key: 'material', state: 'ready', blockIds }],
       coverage: { state: 'complete' }, fidelity: { state: 'lossless' }, retention: { original: 'retained', policy: 'keep' },
     });
-    const selected = materials.input(material.ref, ['source-body'])!;
+    const selected = (await materials.input(material.ref, ['source-body']))!;
     evidenceIds.push(...selected.evidenceIds);
     packageInputs.push({
       materialId: material.id, ref: material.ref, sourceId: 'generated-prompt', inputKey: externalId,
@@ -109,8 +109,8 @@ test('eight Materials keep each split batch prompt local without weakening cover
     });
   }
   assert.equal(packageInputs.length, 8);
-  assert.equal(memories.readCurrentEvidence(evidenceIds).length, 128);
-  const job = pipeline.create({
+  assert.equal((await memories.readCurrentEvidence(evidenceIds)).length, 128);
+  const job = await pipeline.create({
     evidenceIds,
     batchCharacters: 1_000,
     recipes: [{ id: 'mote.personal-memory', version: '5' }],
@@ -150,7 +150,7 @@ test('eight Materials keep each split batch prompt local without weakening cover
         memoryWork: { ...current, authorizedMembers: [...allAuthorized.values()] },
       },
     };
-    const before = renderPrompt(legacyInput, memories);
+    const before = await renderPrompt(legacyInput, memories);
     const after = call.promptCharacters;
     reductions.push(1 - after / before);
     beforeCharacters.push(before);
@@ -164,6 +164,6 @@ test('eight Materials keep each split batch prompt local without weakening cover
   assert.equal(done.batches.flatMap(batch => batch.coverage ?? []).length, evidenceIds.length);
   assert.deepEqual(new Set(extracts.flatMap(call => work(call.input).members.map(member => member.id))), new Set(evidenceIds));
   assert.ok(done.batches.every(batch => batch.reviewReceipt?.decision === 'independent'));
-  assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n, evidenceIds.length);
+  assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n, evidenceIds.length);
   t.diagnostic(`${extracts.length} batches; rendered Prompt ${Math.min(...beforeCharacters)}-${Math.max(...beforeCharacters)} -> ${Math.min(...afterCharacters)}-${Math.max(...afterCharacters)} characters; minimum reduction ${(100 * Math.min(...reductions)).toFixed(1)}%`);
 });
