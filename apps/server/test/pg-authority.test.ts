@@ -116,3 +116,34 @@ test('automatic source checks resolve live capture lineage and abort deferred re
   await assert.rejects(result);
   assert.deepEqual(await authority.freshTriggers([captureModelIdentity(id)],'semantic'),[]);
 });
+
+import {createModelEvidenceAuthority} from '../src/model-evidence-authority.js';
+import {Conversations} from '../src/conversations.js';
+import {resolveDependencies} from '../src/conversation-lineage.js';
+import {SourceStore} from '../src/sources.js';
+import {FileStore} from '../src/files.js';
+import {EvidenceReader} from '../src/evidence-reader.js';
+
+test('interactive model boundaries await current source selection, explicit evidence and lazy scope checks',async t=>{
+  const {store,authority:authorization}=await setup(t);
+  const sources=new SourceStore(store),files=new FileStore(store,sources);
+  t.after(async()=>{await files.close();});
+  const reader=new EvidenceReader(store,sources,files);
+  const host=new ModelAuthorizationHost(authorization,store,new MaterialStore(store),files);
+  const conversations=new Conversations(store);
+  const authority=createModelEvidenceAuthority({reader,conversations,sourceContexts:sources.contexts,host,authorization,
+    resolveLineage:value=>resolveDependencies(store,value),readEvidence:ids=>store.evidence(ids)});
+  await sources.register({id:'generated',name:'Generated',deviceId:'device',kind:'upload',platform:'import',retention:'archive',enabled:true});
+  const {id}=await sources.upsert('generated',{externalId:'record',revision:'1',observedAt:'2026-09-16T00:00:00Z',kind:'message',layer:'original',text:'Generated'});
+  const input={question:'Generated',executionLane:'interactive' as const,evidenceIds:[id],sourceIds:['generated']};
+  assert.deepEqual(await authority.selectedQuerySources(['missing','generated','generated']),['generated']);
+  await authority.assert(input);
+  await authority.assertAsync(input);
+  const outside={...input,sourceIds:[]};
+  await assert.rejects(authority.assert(outside),/context_evidence_restricted/);
+  await assert.rejects(authority.assertAsync({...input,assertContextAuthority:async()=>{throw Error('withdrawn');}}),/withdrawn/);
+  await sources.update('generated',{enabled:false});
+  assert.deepEqual(await authority.selectedQuerySources(['generated']),[]);
+  await assert.rejects(authority.assert(input),/context_evidence_restricted/);
+  await assert.rejects(authority.assertAsync(input),/context_evidence_restricted/);
+});
