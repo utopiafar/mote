@@ -1,3 +1,4 @@
+import {assertQueryAuthority} from './query-authority.js';
 import {asyncFilter,asyncMap,asyncSome} from './async-collections.js';
 import type {QueryInput} from '@mote/agent';
 import {ProviderFailure,type CaptureRecord,type EvidenceDependencies} from '@mote/shared';
@@ -111,6 +112,7 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
       if((input?.taskContext as {turns?:unknown[]}|undefined)?.turns?.length)await modelAuthorization.assertDisclosure([{sourceId:'mote.conversations'}]);
     }
     if(input)await selectedQueryEvidence(input);
+    await assertQueryAuthority();
     await input?.assertContextAuthority?.();
     const catalog=(input as (QueryInput&{memoryCatalogMetadata?:MemoryCatalogMetadataReceipt})|undefined)?.memoryCatalogMetadata;
     if(catalog&&!await evidenceReader.memoryCatalogMetadataAllowed(catalog,new EvidenceExposurePolicy()))throw Object.assign(new ProviderFailure({category:'permanent',code:'context_evidence_restricted'}),{statusCode:409,code:'context_evidence_restricted'});
@@ -139,6 +141,7 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
     input.signal?.throwIfAborted();
     await selectedQueryMaterial(input);
     await selectedQueryEvidence(input);
+    await assertQueryAuthority();
     await input.assertContextAuthority?.();
     await assertModelContext(input);
     const policy=await policyFor(input);

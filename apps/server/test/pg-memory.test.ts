@@ -196,3 +196,65 @@ test('identity reprocessing marks are transactional and merged across independen
   const row=await store.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='owner-identity-reprocess-v1'");
   assert.deepEqual(new Set(JSON.parse(row!.value).completedKeys),new Set(ids.flatMap(id=>[id,'evidence:'+id])));
 });
+
+import {assertQueryAuthority} from '../src/query-authority.js';
+import {BatchProcessing} from '../src/batch-processing.js';
+import {BackgroundModelAuthorization} from '../src/background-model-authorization.js';
+import {JobQueue} from '../src/job-queue.js';
+
+test('batch tasks, evidence pins and job admission race once and project a verified reducer result',async t=>{
+ const {store,memories,original}=await setup(t);
+ const result=await original('Generated batch evidence'),id=result.citations[0].id;
+ const authority=new BackgroundModelAuthorization(store,()=>[]),queue=new JobQueue(store);
+ queue.bindModelAuthority(authority);
+ let calls=0;
+ const check=async(ids:readonly string[])=>{if((await memories.readCurrentEvidence(ids)).length!==ids.length)throw Error('withdrawn');};
+ const batches=new BatchProcessing(store,queue,authority,async input=>{
+   calls++;assert.deepEqual(input.evidenceIds,[id]);
+   input.assertContextAuthority?.();
+   return {...result,answer:input.question,evidenceDependencies:{version:1,complete:true,ids:[id]}};
+ },check,check,async answer=>check(answer.evidenceDependencies?.ids??[]),()=>undefined,()=>2,true,memories);
+ try{
+   await batches.start();
+   const request={requestId:randomUUID(),operationId:randomUUID(),items:['first','second'].map(question=>({question,evidenceIds:[id]})),reduce:'sum'};
+   const submit=()=>batches.submit(request,{kind:'manual',identities:[],connections:[]});
+   const [a,b]=await Promise.all([submit(),submit()]);
+   assert.equal(a.id,b.id);
+   const progress=await batches.progress(a.id);
+   assert.equal(progress.total,2);
+   await queue.drain([...progress.items.map(step=>step.id),progress.reduce!.id]);
+   assert.equal((await batches.progress(a.id)).completed,2);
+   assert.equal((await batches.result(a.id))?.answer,'sum');
+   assert.equal(calls,3);
+   assert.equal((await store.db.all("SELECT id FROM task_records WHERE kind IN ('batch','batch.item')")).length,3);
+   assert.equal((await store.db.all("SELECT id FROM jobs WHERE kind LIKE 'batch.%'")).length,3);
+ }finally{await batches.close();await queue.close();authority.close();}
+});
+
+test('batch settlement rejects an asynchronous disclosure withdrawal during an outstanding model response',async t=>{
+ const {store,memories,original}=await setup(t);
+ const result=await original('Generated withdrawal'),id=result.citations[0].id;
+ const authority=new BackgroundModelAuthorization(store,()=>[]),queue=new JobQueue(store);
+ queue.bindModelAuthority(authority);
+ const entered=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+ let permitted=true;
+ let rejectedAtBoundary=false;
+ const check=async()=>{await store.db.get('SELECT 1');if(!permitted)throw Error('withdrawn');};
+ const batches=new BatchProcessing(store,queue,authority,async()=>{
+   entered.resolve();await resume.promise;
+   await assert.rejects(assertQueryAuthority(),/withdrawn/);rejectedAtBoundary=true;
+   return {...result,evidenceDependencies:{version:1,complete:true,ids:[id]}};
+ },check,check,check,()=>undefined,()=>1,true,memories);
+ try{
+   await batches.start();
+   const task=await batches.submit({operationId:randomUUID(),requestId:randomUUID(),items:[{question:'Generated',evidenceIds:[id]}]},
+     {kind:'manual',identities:[],connections:[]});
+   const [step]=(await batches.progress(task.id)).items;
+   const drained=queue.drain([step.id]);
+   await Promise.race([entered.promise,drained.then(()=>{throw Error('task did not run');})]);
+   permitted=false;resume.resolve();await drained;
+   assert.equal(rejectedAtBoundary,true);
+   assert.notEqual(await batches.state(task.id),'succeeded');
+   assert.deepEqual(await store.db.all('SELECT id FROM task_records WHERE result_json IS NOT NULL'),[]);
+ }finally{resume.resolve();await batches.close();await queue.close();authority.close();}
+});

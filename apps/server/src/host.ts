@@ -484,15 +484,15 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
         modelAuthorization.assertCurrent(agentModelConnection({kind:'profile',id:profile.id},{...profile.settings,model}));
       }};
     }):execute(prepared);
-  },ids=>{
-    if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Batch evidence is no longer permitted',409);
+  },async ids=>{
+    if(!await evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Batch evidence is no longer permitted',409);
   },ids=>modelAuthorizationHost.assertEvidence(ids),result=>assertSourceContextDependencies(sourceContexts,result.sourceContextDependencies??[]),
     ()=>agent.configured?undefined:new ExecutionFailure('blocked','model_not_configured'),()=>1,true,memories,{
       assertDependencies:(id,ids)=>late.assistantFollowup?.assertBatchDependencies(id,ids)??false,
       prepareEvidence:async(step,signal,assertGrant)=>{await late.assistantTasks?.prepareEvidence(step,signal,assertGrant);},
       frozenEvidence:step=>late.assistantTasks?.frozenEvidence(step),
-      valid:step=>late.assistantTasks?.valid(step)??true,project:step=>late.assistantTasks?.project(step),commit:(step,result)=>{
-        late.assistantTasks?.commit(step,result);executor.localEffect(()=>queueMicrotask(()=>late.tickAssistantFollowup()));
+      valid:step=>late.assistantTasks?.valid(step)??true,project:step=>late.assistantTasks?.project(step),commit:async(step,result)=>{
+        await late.assistantTasks?.commit(step,result);executor.localEffect(()=>queueMicrotask(()=>late.tickAssistantFollowup()));
       },
     });
   const automaticEvidenceAllowed=(ids:readonly string[])=>{
@@ -628,7 +628,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(deferBackgroundStart)deferredBackgroundTicks.push(fn);
     else fn();
   };
-  app.addHook('onReady',async()=>{batchProcessing.start();});
+  app.addHook('onReady',async()=>{await batchProcessing.start();});
   app.addHook('onReady',async()=>{
     runOrDeferBackgroundTick(()=>{
       try{assistantChanges.tick();}
