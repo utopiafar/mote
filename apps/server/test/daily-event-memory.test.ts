@@ -87,7 +87,7 @@ test('generated screenshot and field HTTP intake runs daily extraction/review, s
   await node.perception.save({revision:node.configService.revision,settings:{...node.perception.settings(),allowQueryImages:true}});
   for(const event of events)for(const span of event.evidence){const original=(await node.memories.readEvidence([span.id]))[0];assert.equal(original.ocrText.slice(span.offset,span.offset!+span.length!),span.quote);}
   for(const value of data.all){assert.ok((await node.store.evidence([value.id])).length);if(value.imageBase64)assert.ok(await node.store.image(value.id));else assert.deepEqual((await node.store.evidence([value.id]))[0].metadata?.uiPage,value.metadata?.uiPage);}
-  const before=calls.length;await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();setup();
+  const before=calls.length;await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();await setup();
   for(const value of data.all){const r=await node.app.inject({method:'POST',url:'/api/captures',headers,payload:value});assert.equal(r.statusCode,200,r.body);}await publish();await run();assert.equal(calls.length,before);
   const removed=await node.app.inject({method:'DELETE',url:'/api/captures/'+data.article.id,headers});assert.equal(removed.statusCode,200,removed.body);await publish();
   assert.equal((await node.store.evidence([data.article.id])).length,0);assert.ok((await Promise.all((await node.memories.list({layer:'observation',level:'detail'})).map(async memory=>!(await Promise.all(memory.evidenceIds.map(async id=>(await node.memories.dependencyIds(id)).includes(data.article.id)))).some(Boolean)))).every(Boolean));

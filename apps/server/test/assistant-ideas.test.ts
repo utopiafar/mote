@@ -82,7 +82,8 @@ async function fixture(t:TestContext,options:{configured?:boolean;query?:(input:
  const taskInput=async(item:IdeaItem)=>{
   const response=await app.inject({url:'/api/assistant-cards/'+item.id+'?'+scoped(all),headers});
   assert.equal(response.statusCode,200,response.body);
-  const card=await response.json<ReturnType<typeof cards.get>>();
+  const card=response.json<Awaited<ReturnType<typeof cards.get>>>();
+  assert.ok(card);
   assert.equal(card.revision,item.revision);
   assert.ok(card.taskScope);
   return {cardId:item.id,expectedRevision:item.revision,goal:card.title,scope:card.taskScope,requestId:randomUUID()};

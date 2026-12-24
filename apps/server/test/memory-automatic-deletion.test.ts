@@ -21,7 +21,7 @@ async function fixture(t:TestContext){
  const directory=mkdtempSync(join(tmpdir(),'mote-automatic-memory-'));let store=await openTestStore(directory),memories=new MemoryStore(store),sources=new SourceStore(store);
  await sources.register({id:'generated',name:'Generated fixtures',kind:'custom',deviceId:'fixture',platform:'import'});
  t.after(async ()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
- return {get store(){return store;},get memories(){return memories;},async add(text:string,date='2026-01-01T00:00:00Z',externalId=randomUUID()){return (await sources.upsert('generated',{externalId,revision:'1',observedAt:date,kind:'message',layer:'original',text})).id;},async restart(options:ConstructorParameters<typeof Store>[1]={},beforeMemoryStore?:(store:Store)=>void){await store.close();store=await openTestStore(directory,options);beforeMemoryStore?.(store);memories=new MemoryStore(store);sources=new SourceStore(store);}};
+ return {get store(){return store;},get memories(){return memories;},async add(text:string,date='2026-01-01T00:00:00Z',externalId=randomUUID()){return (await sources.upsert('generated',{externalId,revision:'1',observedAt:date,kind:'message',layer:'original',text})).id;},async restart(options:Parameters<typeof Store.open>[1]={},beforeMemoryStore?:(store:Store)=>void){await store.close();store=await openTestStore(directory,options);beforeMemoryStore?.(store);memories=new MemoryStore(store);sources=new SourceStore(store);}};
 }
 type Fixture=Awaited<ReturnType<typeof fixture>>;
 // Explicit privacy erasure uses the strict SQL participant; ordinary owner

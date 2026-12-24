@@ -68,7 +68,7 @@ async function fixture(t: TestContext, release: () => void) {
 for (const outcome of ['success', 'apply-failure', 'publish-failure'] as const) {
   test(`Actions admission and Memory budgets remain atomic across a ${outcome} configuration transaction`, async t => {
     const entered = deferred(), release = deferred(), f = await fixture(t, release.resolve);
-    const before = await f.read(), observations: ReturnType<typeof f.read>[] = [];
+    const before = await f.read(), observations: Awaited<ReturnType<typeof f.read>>[] = [];
     const nextActions = { enabled: true, timeZone: 'Europe/Paris' };
     const nextMemory = { ...before.memory, batchCharacters: 256, contextCharacters: 16000, summaryCharacters: 4000 };
     f.service.setHandler(generatedResourceDomain, () => ({
@@ -81,7 +81,7 @@ for (const outcome of ['success', 'apply-failure', 'publish-failure'] as const) 
       publish() { if (outcome === 'publish-failure') throw Error('Generated synchronous publication failure'); },
       rollback() {},
     }));
-    const notifications: ReturnType<typeof f.read>[] = [];
+    const notifications: Awaited<ReturnType<typeof f.read>>[] = [];
     f.service.onChange(async () => { notifications.push(await f.read()); });
     const update = f.service.updateMany({ actions: nextActions, memory: nextMemory, 'generated-resource': { generation: 1 } }, 0);
     // Attach both settlement handlers before releasing the async failure, and

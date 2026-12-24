@@ -46,7 +46,6 @@ test('E1-01 resolveCaptureEventTime separates scheduled calendar, recorded, obse
 test('E1-02 Climate Map attributes calendar events, historical expired memories by event time, and bounds undated imports', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-e1-climate-'));
   const store = await openTestStore(dir);
-  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const plugin = createClimateMapPlugin({
     store,
@@ -54,8 +53,8 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
     isModelConfigured: () => false,
     defaultTimeZone: () => 'Asia/Shanghai',
   });
+  t.after(async () => { try { await plugin.close(); } finally { await store.close(); rmSync(dir, { recursive: true, force: true }); } });
   await plugin.build.enable();
-  t.after(() => plugin.close());
 
   const insertCapture = async (capturedAt: string, payload: Record<string, unknown>) => {
     const id = randomUUID();
@@ -149,14 +148,16 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
 test('E1-03 FactStreamReader eliminates 400-row morning truncation and splits midnight-spanning durations accurately', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-e1-facts-'));
   const store = await openTestStore(dir);
-  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const facts = new FactStreamReader(store);
   const spending = createSpendingLedgerPlugin({ store, facts, owner: () => {}, isModelConfigured: () => false });
   const timeAlloc = createTimeAllocationPlugin({ store, facts, owner: () => {}, isModelConfigured: () => false });
+  t.after(async () => {
+    try { await Promise.all([spending.close(), timeAlloc.close()]); }
+    finally { await store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
   await spending.build.enable();
   await timeAlloc.build.enable();
-  t.after(() => { spending.close(); timeAlloc.close(); });
 
   const tz = 'Asia/Shanghai';
   // Insert 420 distinct morning screen captures on 2026-12-10 (01:00–08:00 CST = 17:00 Dec 9–00:00 Dec 10 UTC)

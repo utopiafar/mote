@@ -565,7 +565,7 @@ test('GET /api/memories counts and paginates eligible scoped memories after with
  const notePending=await f.add('Generated pending draft note.');
  const draftOnly=(await f.node.memories.extract(await fixtureMemoryResult(f.node.memories,{answer:JSON.stringify({memories:[{title:'Generated pending memory',statement:`Generated pending draft note. [${notePending}]`,uncertainty:'Generated fixture',evidenceIds:[notePending]}]}),citations:[{id:notePending,capturedAt:'2026-10-01T00:00:00.000Z',appName:'Generated',excerpt:'Generated pending draft note.'}],trace:[],runId:randomUUID()}),'generated')).items[0]!;
  const standingOnly=(await f.memory(noteB,'Generated standing memory',{contextPriority:'standing'})).published;
- f.node.featureServices.evidenceReader.memoryCategoryMembers=()=>({personIds:new Set([memC.id]),matterEvidenceIds:new Set([msgA])});
+ f.node.featureServices.evidenceReader.memoryCategoryMembers=async()=>({personIds:new Set([memC.id]),matterEvidenceIds:new Set([msgA])});
  const byCategory=async(category:string)=>(await f.node.app.inject({url:`/api/memories?layer=memory&category=${category}&limit=10&offset=0`,headers})).json();
  assert.deepEqual((await byCategory('proposed')).items.map((item:any)=>item.id),[draftOnly.id]);
  assert.equal((await byCategory('proposed')).total,1);

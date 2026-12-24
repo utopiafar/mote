@@ -21,7 +21,7 @@ import {reviewMemory} from '../src/memory-review.js';
 
 const recipes=[{id:'fixture.body',version:'1'},{id:'fixture.transcript',version:'1'}];
 async function fixture(t:TestContext){
- const directory=mkdtempSync(join(tmpdir(),'mote-input-plans-')),options:ConstructorParameters<typeof Store>[1]={};let store:Store,materials:MaterialStore,sources:SourceStore,pipeline:MemoryPipeline;
+ const directory=mkdtempSync(join(tmpdir(),'mote-input-plans-')),options:Parameters<typeof Store.open>[1]={};let store:Store,materials:MaterialStore,sources:SourceStore,pipeline:MemoryPipeline;
  const calls:MemoryPipelineQuery[]=[],control:{allowed:boolean;failure?:Error}={allowed:true};
  const start=async ()=>{store=await openTestStore(directory,options);materials=new MaterialStore(store);sources=new SourceStore(store);const memories=new MemoryStore(store,async ids=>[...await store.evidence(ids),...await materials.evidence(ids)],async id=>await store.isCurrentEvidence(id)||await materials.isCurrentEvidence(id)),strategies=new MemoryStrategies();
   for(const [index,ref] of recipes.entries())strategies.registerRecipe({...ref,workContract:'range-evaluation@1',requires:[index?'transcript':'body'],extract:{id:'mote.selected-context-extraction',version:'1'},review:{id:'mote.personal-review',version:'5'}});

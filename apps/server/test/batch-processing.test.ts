@@ -291,7 +291,7 @@ test('an admitted automatic batch resumes after restart while the owner switch r
 
 
 test('a source context revision during reduce invalidates earlier item context before publication',async t=>{
-  const entered=gate(),release=gate();let pin:ReturnType<SourceContextStore['identity']>;t.after(()=>release.release());
+  const entered=gate(),release=gate();let pin:Awaited<ReturnType<SourceContextStore['identity']>>;t.after(()=>release.release());
   const f=await fixture(t,async input=>{
     if(input.question==='Summarize generated items'){assert.deepEqual(input.contextSourceContextDependencies,[pin]);entered.release();await release.promise;return answer(input);}
     return {...answer(input),sourceContextDependencies:[pin!]};

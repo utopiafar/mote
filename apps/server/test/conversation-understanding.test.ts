@@ -37,7 +37,7 @@ async function fixture(t:TestContext,originalBody=body){
  // Preserve the host read fields on versions predating the read-span extension.
  const page=async (offset=0,length=12000):Promise<MaterialReadPage>=>{const read=await materials.read(material.ref,{offset,length});return {...read,spans:read.spans.map(span=>({...span,evidenceId:anchor,evidenceOffset:offset}))};};
  const memories=new MemoryStore(store,async ids=>[...await store.evidence(ids),...await materials.evidence(ids)],async id=>await store.isCurrentEvidence(id)||await materials.isCurrentEvidence(id));
- const resolveEvidence:ConversationUnderstandingOptions['resolveEvidence']=read=>({records,ranges:[{id:anchor,offset:read.textRange.offset,length:read.text.length}]});
+ const resolveEvidence:ConversationUnderstandingOptions['resolveEvidence']=async read=>({records,ranges:[{id:anchor,offset:read.textRange.offset,length:read.text.length}]});
  return {store,materials,memories,anchor,records,page,resolveEvidence};
 }
 function claim(id:string,quote:string,overrides:Record<string,unknown>={}){
@@ -305,7 +305,7 @@ test('conversation failure context keeps the final rejection and excludes model-
 test('legacy unfiltered conversation versions and expanded original resolvers cannot enter the model',async t=>{
  const f=await fixture(t),query=async()=>{throw Error('Invalid scope must not query');},legacy=await f.page();legacy.material={...legacy.material,schemaVersion:4};
  await assert.rejects(processor(f,query).process(input(legacy)),/rule-cleaned Coding dialogue/);
- await assert.rejects(processor(f,query,{resolveEvidence:page=>({records:f.records,ranges:[{id:f.anchor,offset:0,length:body.length+1}]})}).process(input(await f.page())),/expanded/);
+ await assert.rejects(processor(f,query,{resolveEvidence:async page=>({records:f.records,ranges:[{id:f.anchor,offset:0,length:body.length+1}]})}).process(input(await f.page())),/expanded/);
  const tampered=await f.page();tampered.text='X'+tampered.text.slice(1);await assert.rejects(processor(f,query).process(input(tampered)),/original anchor/);
 });
 

@@ -30,7 +30,7 @@ test('default unknown keeps legacy evidence fingerprints while explicit correcti
   assert.notEqual(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint(record));
   const reset={...unknown,correction:{version:2,ownerRelation:null}};
   assert.notEqual(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint({...original,attributionContext:reset}));
-  const memories=new MemoryStore(store,ids=>ids.includes(id)?[record]:[]);
+  const memories=new MemoryStore(store,async ids=>ids.includes(id)?[record]:[]);
   const result=await fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated activity',statement:'Retained the completed transcript ['+id+']',uncertainty:'Fixture only',evidenceIds:[id]}]}),citations:[{id,capturedAt:record.capturedAt,appName:'Generated',excerpt:record.ocrText}],trace:[],runId:'generated'});
   const saved=(await memories.extract(result,'fixture')).items[0];
   assert.deepEqual((await memories.get(saved.id)).evidence[0].attributionContext,attributionContext);
