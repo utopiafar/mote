@@ -11,7 +11,7 @@ import {FileProcessing} from './file-processing.js';
 import {processorSettingsFingerprint,processorContract} from './file-configuration.js';
 import {fileExtractionPrivacy} from './file-extraction-cache.js';
 import type {AppliedFilePolicy} from './file-policy.js';
-import {ImageInputRegistry,ImageAttachmentIntake,installImageInputs,installImageSchema,type ImageInputRow,type ImageOriginal} from './image-inputs.js';
+import {ImageInputRegistry,ImageAttachmentIntake,installImageInputs,type ImageInputRow,type ImageOriginal} from './image-inputs.js';
 import {DEFAULT_IMAGE_RECIPE,ImageInterpretationError,ImagePixelsNotInspectedError,ImageRegionOutOfBoundsError,imageInterpretationSchema,type ImageInterpretation} from './image-recipes.js';
 import {retainErrorIdentity} from './execution-failures.js';
 import {linkOperationParent} from './operation-projection.js';
@@ -99,7 +99,7 @@ export class ImageProcessing {
    const value=next,previous=structuredClone(this.savedCapturePolicy);
    return {apply:()=>{},publish:()=>this.publishCapturePolicy(value),rollback:()=>this.publishCapturePolicy(previous)};
   });
-  this.engine=engine;this.inputs=processing.runtime.imageInputs;installImageSchema(store);
+  this.engine=engine;this.inputs=processing.runtime.imageInputs;
   this.disposeInputs=installImageInputs(store,processing.files,this.inputs);
   this.attachments=new ImageAttachmentIntake(store,processing.files);
   this.unregister.push(engine.register({kind:'images.excluded',pool:'images.excluded',concurrency:()=>1,policy:EXECUTION_POLICIES.deterministic,timeoutMs:300000,
