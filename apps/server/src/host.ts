@@ -504,14 +504,14 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   },{workState:id=>modelAuthorization.workState(id),isCurrentGrant:(id,fence)=>executor.isCurrentGrant(id,fence),abortLocal:id=>executor.abortLocal(id)});
   late.assistantTasks=assistantTasks;
   resources.defer(()=>assistantTasks.close());
-  const assistantRoutines=new AssistantRoutines(store,modelAuthorization,ref=>assistantTasks.startRoutine(ref),(ref,scope)=>{
+  const assistantRoutines=new AssistantRoutines(store,modelAuthorization,ref=>assistantTasks.startRoutine(ref),async(ref,scope)=>{
     if(scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(ref.sourceId))return;
-    const item=sources.getItem(ref.sourceId,ref.externalId);if(!item||item.deleted||!item.calendar)return;
+    const item=await sources.getItem(ref.sourceId,ref.externalId);if(!item||item.deleted||!item.calendar)return;
     if(scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(item.captureId))return;
-    const record=store.evidence([item.captureId])[0];
-    if(!record||!withinEvidenceScope(record,scope)||!evidenceReader.contextDependenciesAllowed([record.id],new EvidenceExposurePolicy())||!automaticEvidenceAllowed([record.id]))return;
+    const record=(await store.evidence([item.captureId]))[0];
+    if(!record||!withinEvidenceScope(record,scope)||!await evidenceReader.contextDependenciesAllowed([record.id],new EvidenceExposurePolicy())||!await automaticEvidenceAllowed([record.id]))return;
     return {revision:item.revision,calendar:item.calendar};
-  },(id,scope)=>{try{const matter=assistantMatters.get(id);return matter.state==='active'&&isDeepStrictEqual(matter.scope,scope);}catch{return false;}});
+  },async(id,scope)=>{try{const matter=await assistantMatters.get(id);return matter.state==='active'&&isDeepStrictEqual(matter.scope,scope);}catch{return false;}});
   late.assistantRoutines=assistantRoutines;
   let goalsAndIdeasRef:ReturnType<typeof prepareAssistantGoalAndIdeaRoutes>|undefined;
   routes.add('mote.ask',(app,scope)=>{

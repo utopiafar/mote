@@ -1,9 +1,9 @@
+import {asyncFlatMap} from './async-collections.js';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {matterTemplateSchema,queryScopeSchema,type OperationState,type QueryScope} from '@mote/shared';
 import {z} from 'zod';
-import {parseStoredJson} from './private-storage.js';
-import {schemaObjectsExist} from './schema-installation.js';
+import {lockEvidence} from './pg-evidence.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 
 /** Owner-authored assistant matters. A matter stores a goal, the scope the
@@ -67,8 +67,8 @@ export type MatterEvidenceView={id:string;title:string;sourceId?:string;deviceId
  * that its link expired; an unavailable task is omitted. */
 export type MatterTaskView={id:string;state:OperationState;revision:number;updatedAt:string};
 export type MatterAuthority={
-  currentEvidence(ids:readonly string[]):readonly MatterEvidenceView[];
-  currentTask(id:string):MatterTaskView|undefined;
+  currentEvidence(ids:readonly string[]):readonly MatterEvidenceView[]|Promise<readonly MatterEvidenceView[]>;
+  currentTask(id:string):MatterTaskView|undefined|Promise<MatterTaskView|undefined>;
 };
 export type MatterCoverage='complete'|'partial';
 /** `matter.taskIds`/`evidenceIds` are saved owner configuration. Render
@@ -79,7 +79,7 @@ export type MatterDetail={
   coverage:{tasks:MatterCoverage;evidence:MatterCoverage};
 };
 
-type MatterRow={id:string;created_at:string;updated_at:string;archived_at:string|null;state:MatterState;revision:number;request_id:string;request_hash:string;json:string};
+type MatterRow={id:string;created_at:Date;updated_at:Date;archived_at:Date|null;state:MatterState;revision:number;request_id:string;request_hash:string;json:unknown};
 
 /** Deterministic saved-scope filter. Scope is a selection the owner saved for
  * future work, not a permission grant; currentEvidence() has already applied
@@ -96,135 +96,82 @@ export function matterScopeContains(scope:QueryScope,evidence:MatterEvidenceView
   return true;
 }
 
-export function installAssistantMatters(store:Store){
-  if(!schemaObjectsExist(store.db,[
-    {type:'table',name:'assistant_matters'},
-    {type:'index',name:'assistant_matters_page'},
-    {type:'index',name:'assistant_matters_state'},
-    {type:'index',name:'assistant_matters_revision'},
-  ])){
-    store.db.exec(`CREATE TABLE IF NOT EXISTS assistant_matters(
-      id TEXT PRIMARY KEY,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,archived_at TEXT,
-      state TEXT NOT NULL,revision INTEGER NOT NULL,request_id TEXT NOT NULL UNIQUE,request_hash TEXT NOT NULL,json TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS assistant_matters_page ON assistant_matters(created_at DESC,id DESC);
-      CREATE INDEX IF NOT EXISTS assistant_matters_state ON assistant_matters(state,created_at DESC,id DESC);
-      CREATE INDEX IF NOT EXISTS assistant_matters_revision ON assistant_matters(revision);`);
-  }
-  store.registerStorage('assistant-matters',{
-    assistant_matters:'length(CAST(id AS BLOB))+length(CAST(request_id AS BLOB))+length(CAST(request_hash AS BLOB))+coalesce(length(CAST(json AS BLOB)),0)+256',
-  });
-  retireLegacyMatterRevisions(store);
-}
-
-/** Idempotently wipe and drop the retired matter revision history table on upgrade. */
-export function retireLegacyMatterRevisions(store:Store){
-  const db=store.db;
-  const inspect=()=>({
-    hasTable:Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_matter_revisions'").get()),
-    hasMeter:Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get())
-      &&Boolean(db.prepare("SELECT 1 FROM storage_ledger_meters WHERE name='assistant_matter_revisions' LIMIT 1").get()),
-  });
-  const initial=inspect();
-  if(!initial.hasTable&&!initial.hasMeter)return;
-  const own=!db.isTransaction,needSecureDelete=initial.hasTable&&own;
-  const previousSecureDelete=needSecureDelete?Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}|undefined)?.secure_delete??0):1;
-  try{
-    if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=ON');
-    if(own)db.exec('BEGIN IMMEDIATE');
-    // Re-check under the writer lock so concurrent vault opens remain idempotent.
-    const live=inspect();
-    if(live.hasTable){
-      db.exec('DELETE FROM assistant_matter_revisions');
-      db.exec('DROP TABLE IF EXISTS assistant_matter_revisions');
-    }
-    if(live.hasMeter)db.prepare("DELETE FROM storage_ledger_meters WHERE name='assistant_matter_revisions'").run();
-    if(own)db.exec('COMMIT');
-  }catch(error){
-    if(own&&db.isTransaction)db.exec('ROLLBACK');
-    throw error;
-  }finally{
-    if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
-  }
-}
-
 /** Durable matters with revision-checked typed commands. Read projections take
  * a fresh authority on every call, so an old scope snapshot never authorizes
  * disclosure or a new link. */
 export class AssistantMatters {
-  constructor(private readonly store:Store,private readonly now=()=>new Date().toISOString()){installAssistantMatters(store);}
+  constructor(private readonly store:Store,private readonly now=()=>new Date().toISOString()){}
 
-  private transaction<T>(run:()=>T):T{
-    const db=this.store.db;db.exec('SAVEPOINT assistant_matters_write');
-    try{const value=run();db.exec('RELEASE assistant_matters_write');return value;}
-    catch(error){if(db.isTransaction){db.exec('ROLLBACK TO assistant_matters_write; RELEASE assistant_matters_write');}throw error;}
+  private async transaction<T>(run:()=>Promise<T>):Promise<T>{
+    return await this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['assistant:matters']);
+      return await run();
+    });
   }
-  private row(id:string):MatterRow{
-    const row=this.store.db.prepare('SELECT * FROM assistant_matters WHERE id=?').get(id) as MatterRow|undefined;
+  private async row(id:string):Promise<MatterRow>{
+    const row=await this.store.db.get('SELECT * FROM assistant_matters WHERE id=$1',[id]) as MatterRow|undefined;
     if(!row)throw new StoreError('Matter not found',404);
     return row;
   }
-  private current(id:string,expectedRevision:number):MatterRow{
-    const row=this.row(id);
+  private async current(id:string,expectedRevision:number):Promise<MatterRow>{
+    const row=await this.row(id);
     if(!Number.isSafeInteger(expectedRevision)||expectedRevision<1||row.revision!==expectedRevision)
       throw new StoreError('Matter changed; reload before continuing',409);
     return row;
   }
   private payload(row:MatterRow):MatterPayload{
-    let decoded:unknown;
-    try{decoded=parseStoredJson(row.json);}catch{throw new StoreError('Stored matter is unavailable',409);}
-    const parsed=matterPayloadSchema.safeParse(decoded);
+    const parsed=matterPayloadSchema.safeParse(row.json);
     if(!parsed.success)throw new StoreError('Stored matter is unavailable',409);
     return parsed.data;
   }
   private encode(payload:MatterPayload){return JSON.stringify(matterPayloadSchema.parse(payload));}
   private matter(row:MatterRow):Matter{
     const parsed=matterSchema.safeParse({...this.payload(row),id:row.id,state:row.state,revision:row.revision,
-      createdAt:row.created_at,updatedAt:row.updated_at,archivedAt:row.archived_at});
+      createdAt:row.created_at.toISOString(),updatedAt:row.updated_at.toISOString(),archivedAt:row.archived_at?.toISOString()??null});
     if(!parsed.success)throw new StoreError('Stored matter is unavailable',409);
     return parsed.data;
   }
-  private checkLinks(payload:MatterPayload,authority:MatterAuthority){
-    const evidence=new Map(authority.currentEvidence(payload.evidenceIds).map(item=>[item.id,item]));
+  private async checkLinks(payload:MatterPayload,authority:MatterAuthority){
+    const evidence=new Map((await authority.currentEvidence(payload.evidenceIds)).map(item=>[item.id,item]));
     for(const id of payload.evidenceIds){
       const item=evidence.get(id);
       if(!item)throw new StoreError('Matter evidence link is not currently readable',409);
       if(!matterScopeContains(payload.scope,item))throw new StoreError('Matter evidence link is outside the saved scope',409);
     }
     for(const id of payload.taskIds){
-      const task=authority.currentTask(id);
+      const task=await authority.currentTask(id);
       if(!task)throw new StoreError('Matter task link is not currently readable',409);
       if(task.state==='stale')throw new StoreError('Matter task link is stale',409);
     }
   }
 
-  get(id:string):Matter{return this.matter(this.row(id));}
+  async get(id:string):Promise<Matter>{return this.matter(await this.row(id));}
 
   /** Stable creation ordering: status edits do not move matters across pages. */
-  page(args:{state?:MatterState;limit?:number;cursor?:string}={}){
+  async page(args:{state?:MatterState;limit?:number;cursor?:string}={}){
     const selected=z.object({state:matterStateSchema.optional(),limit:z.number().int().min(1).max(100).default(30),
       cursor:z.string().max(1000).optional()}).strict().parse(args);
     const where:string[]=[],values:(string|number)[]=[];
-    if(selected.state!==undefined){where.push('state=?');values.push(selected.state);}
+    if(selected.state!==undefined){where.push('state=$1');values.push(selected.state);}
     if(selected.cursor){
       let cursor:{at:string;id:string};
       try{cursor=z.object({at:timestamp,id:uuid}).strict().parse(JSON.parse(Buffer.from(selected.cursor,'base64url').toString()));}
       catch{throw new StoreError('Invalid matter cursor');}
-      where.push('(created_at<? OR (created_at=? AND id<?))');values.push(cursor.at,cursor.at,cursor.id);
+      where.push(`(created_at,id)<($${values.length+1},$${values.length+2})`);values.push(cursor.at,cursor.id);
     }
-    const rows=this.store.db.prepare(`SELECT * FROM assistant_matters ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY created_at DESC,id DESC LIMIT ?`)
-      .all(...values,selected.limit+1) as MatterRow[],items=rows.slice(0,selected.limit).map(row=>this.matter(row)),last=items.at(-1);
+    const rows=await this.store.db.all<MatterRow>(`SELECT * FROM assistant_matters ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY created_at DESC,id DESC LIMIT $${values.length+1}`,[...values,selected.limit+1]),items=rows.slice(0,selected.limit).map(row=>this.matter(row)),last=items.at(-1);
     return {items,nextCursor:rows.length>selected.limit&&last?Buffer.from(JSON.stringify({at:last.createdAt,id:last.id})).toString('base64url'):null};
   }
 
   /** Resolve links through current authority and the saved selection. Deleted
    * or revoked evidence disappears with its title; no stored body can leak. */
-  detail(id:string,authority:MatterAuthority):MatterDetail{
-    const matter=this.get(id);
-    const tasks=matter.taskIds.flatMap(id=>{
-      const task=authority.currentTask(id);
+  async detail(id:string,authority:MatterAuthority):Promise<MatterDetail>{
+    const matter=await this.get(id);
+    const tasks=await asyncFlatMap(matter.taskIds,async id=>{
+      const task=await authority.currentTask(id);
       return task?[{id:task.id,state:task.state,revision:task.revision,updatedAt:task.updatedAt}]:[];
     });
-    const current=new Map(authority.currentEvidence(matter.evidenceIds).map(item=>[item.id,item]));
+    const current=new Map((await authority.currentEvidence(matter.evidenceIds)).map(item=>[item.id,item]));
     const linkedEvidence=matter.evidenceIds.flatMap(id=>{
       const item=current.get(id);
       return item&&matterScopeContains(matter.scope,item)?[{...item,title:item.title.slice(0,300)}]:[];
@@ -235,59 +182,57 @@ export class AssistantMatters {
 
   /** A paused or archived matter admits no new automatic work. Existing tasks
    * keep their own lifecycle; this service never cancels or rewrites them. */
-  automaticWorkAllowed(id:string){return this.get(id).state==='active';}
-  assertAutomaticWorkAllowed(id:string){
-    const matter=this.get(id);
+  async automaticWorkAllowed(id:string){return (await this.get(id)).state==='active';}
+  async assertAutomaticWorkAllowed(id:string){
+    const matter=await this.get(id);
     if(matter.state!=='active')throw new StoreError(`Matter is ${matter.state}; new automatic work is not admitted`,409);
     return matter;
   }
 
   /** One typed product command. Model text cannot write state directly. */
-  command(raw:unknown,authority:MatterAuthority):Matter{
+  async command(raw:unknown,authority:MatterAuthority):Promise<Matter>{
     const command=matterCommandSchema.parse(raw);
-    if(command.type==='create')return this.create(command,authority);
-    if(command.type==='edit')return this.edit(command,authority);
-    return this.transition(command);
+    if(command.type==='create')return await this.create(command,authority);
+    if(command.type==='edit')return await this.edit(command,authority);
+    return await this.transition(command);
   }
 
   /** Attach a newly accepted task without deleting older links whose evidence
    * has since expired. Historical stale links remain metadata, not grants. */
-  attachTask(id:string,expectedRevision:number,taskId:string,authority:MatterAuthority):Matter{
+  async attachTask(id:string,expectedRevision:number,taskId:string,authority:MatterAuthority):Promise<Matter>{
     uuid.parse(taskId);
-    return this.transaction(()=>{
-      const row=this.current(id,expectedRevision);
+    return await this.transaction(async ()=>{
+      const row=await this.current(id,expectedRevision);
       if(row.state==='archived')throw new StoreError('Archived matters cannot be edited',409);
       const current=this.payload(row);
       if(current.taskIds.includes(taskId))return this.matter(row);
-      const task=authority.currentTask(taskId);
+      const task=await authority.currentTask(taskId);
       if(!task||task.state==='stale')throw new StoreError('Matter task link is not currently readable',409);
       const payload=matterPayloadSchema.parse({...current,taskIds:[...current.taskIds,taskId]});
       const at=this.now(),nextRevision=row.revision+1;
-      const changed=this.store.db.prepare('UPDATE assistant_matters SET json=?,revision=?,updated_at=? WHERE id=? AND revision=?')
-        .run(this.encode(payload),nextRevision,at,id,row.revision);
+      const changed=await this.store.db.run('UPDATE assistant_matters SET json=$1,revision=$2,updated_at=$3 WHERE id=$4 AND revision=$5',[this.encode(payload),nextRevision,at,id,row.revision]);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
-      return this.get(id);
+      return await this.get(id);
     });
   }
 
-  private create(command:Extract<MatterCommand,{type:'create'}>,authority:MatterAuthority):Matter{
+  private async create(command:Extract<MatterCommand,{type:'create'}>,authority:MatterAuthority):Promise<Matter>{
     const payload=matterPayloadSchema.parse({goal:command.goal,template:command.template??'project',scope:command.scope,
       taskIds:command.taskIds,evidenceIds:command.evidenceIds,correction:command.correction});
     const hash=sha256(JSON.stringify({type:'create',...payload}));
-    return this.transaction(()=>{
-      const prior=this.store.db.prepare('SELECT * FROM assistant_matters WHERE request_id=?').get(command.requestId) as MatterRow|undefined;
+    return await this.transaction(async ()=>{
+      const prior=await this.store.db.get('SELECT * FROM assistant_matters WHERE request_id=$1',[command.requestId]) as MatterRow|undefined;
       if(prior){if(prior.request_hash!==hash)throw new StoreError('Matter request ID was reused with different content',409);return this.matter(prior);}
-      this.checkLinks(payload,authority);
+      await this.checkLinks(payload,authority);
       const id=randomUUID(),at=this.now();
-      this.store.db.prepare('INSERT INTO assistant_matters VALUES(?,?,?,NULL,?,?,?,?,?)')
-        .run(id,at,at,'active',1,command.requestId,hash,this.encode(payload));
-      return this.get(id);
+      await this.store.db.run('INSERT INTO assistant_matters(id,created_at,updated_at,archived_at,state,revision,request_id,request_hash,json) VALUES($1,$2,$3,NULL,$4,$5,$6,$7,$8)',[id,at,at,'active',1,command.requestId,hash,this.encode(payload)]);
+      return await this.get(id);
     });
   }
 
-  private edit(command:Extract<MatterCommand,{type:'edit'}>,authority:MatterAuthority):Matter{
-    return this.transaction(()=>{
-      const row=this.current(command.matterId,command.expectedRevision);
+  private async edit(command:Extract<MatterCommand,{type:'edit'}>,authority:MatterAuthority):Promise<Matter>{
+    return await this.transaction(async ()=>{
+      const row=await this.current(command.matterId,command.expectedRevision);
       if(row.state==='archived')throw new StoreError('Archived matters cannot be edited',409);
       const current=this.payload(row);
       const payload=matterPayloadSchema.parse({...current,
@@ -297,21 +242,20 @@ export class AssistantMatters {
         ...(command.taskIds!==undefined?{taskIds:command.taskIds}:{}),
         ...(command.evidenceIds!==undefined?{evidenceIds:command.evidenceIds}:{}),
         ...(command.correction!==undefined?{correction:command.correction}:{})});
-      if(command.scope!==undefined||command.taskIds!==undefined||command.evidenceIds!==undefined)this.checkLinks(payload,authority);
+      if(command.scope!==undefined||command.taskIds!==undefined||command.evidenceIds!==undefined)await this.checkLinks(payload,authority);
       // A typed edit must change an actual value, not merely repeat one. This
       // keeps no-op saves from consuming a revision and causing false conflicts.
       if(isDeepStrictEqual(payload,current))throw new StoreError('Matter edit did not change any field');
       const at=this.now(),nextRevision=row.revision+1;
-      const changed=this.store.db.prepare('UPDATE assistant_matters SET json=?,revision=?,updated_at=? WHERE id=? AND revision=?')
-        .run(this.encode(payload),nextRevision,at,command.matterId,row.revision);
+      const changed=await this.store.db.run('UPDATE assistant_matters SET json=$1,revision=$2,updated_at=$3 WHERE id=$4 AND revision=$5',[this.encode(payload),nextRevision,at,command.matterId,row.revision]);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
-      return this.get(command.matterId);
+      return await this.get(command.matterId);
     });
   }
 
-  private transition(command:Extract<MatterCommand,{type:'pause'|'resume'|'archive'}>):Matter{
-    return this.transaction(()=>{
-      const row=this.current(command.matterId,command.expectedRevision);
+  private async transition(command:Extract<MatterCommand,{type:'pause'|'resume'|'archive'}>):Promise<Matter>{
+    return await this.transaction(async ()=>{
+      const row=await this.current(command.matterId,command.expectedRevision);
       if(row.state==='archived')throw new StoreError('Archived matters cannot change state',409);
       if(command.type==='pause'&&row.state!=='active')throw new StoreError('Only an active matter can be paused',409);
       if(command.type==='resume'&&row.state!=='paused')throw new StoreError('Only a paused matter can be resumed',409);
@@ -319,10 +263,9 @@ export class AssistantMatters {
       const at=this.now(),nextRevision=row.revision+1;
       const current=this.payload(row),payload=matterPayloadSchema.parse({...current,
         ...(command.correction!==undefined?{correction:command.correction}:{})});
-      const changed=this.store.db.prepare('UPDATE assistant_matters SET json=?,state=?,revision=?,updated_at=?,archived_at=? WHERE id=? AND revision=?')
-        .run(this.encode(payload),state,nextRevision,at,state==='archived'?at:row.archived_at,command.matterId,row.revision);
+      const changed=await this.store.db.run('UPDATE assistant_matters SET json=$1,state=$2,revision=$3,updated_at=$4,archived_at=$5 WHERE id=$6 AND revision=$7',[this.encode(payload),state,nextRevision,at,state==='archived'?at:row.archived_at,command.matterId,row.revision]);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
-      return this.get(command.matterId);
+      return await this.get(command.matterId);
     });
   }
 }
