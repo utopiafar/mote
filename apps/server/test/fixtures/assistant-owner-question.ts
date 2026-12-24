@@ -12,9 +12,9 @@ import type {ConfigurationPlatformOptions} from '../../src/config.js';
 
 export const ownerAnswer='Generated A10 exact owner answer: use the first option.';
 const goal='Generated A10 task goal',original='Generated A10 original: the choice is still unknown.';
-export async function until(check:()=>boolean){
+export async function until(check:()=>boolean|Promise<boolean>){
  const end=Date.now()+10000;
- while(Date.now()<end){if(check())return;await new Promise(resolve=>setTimeout(resolve,10));}
+ while(Date.now()<end){if(await check())return;await new Promise(resolve=>setTimeout(resolve,10));}
  throw Error('Timed out waiting for generated assistant continuation');
 }
 
@@ -78,7 +78,7 @@ export async function assistantQuestionFixture(t:TestContext){
   assert.equal(response.statusCode,200,response.body);return response.json().items as OwnerQuestion[];
  };
  const question=async()=>{
-  await until(()=>Boolean(node.store.db.prepare("SELECT 1 FROM owner_questions WHERE json_extract(json,'$.operationId')=?").get('assistant.task:'+command.requestId)));
+  await until(async ()=>Boolean(await node.store.db.get("SELECT 1 FROM owner_questions WHERE (json#>>'{operationId}')=$1", ['assistant.task:'+command.requestId])));
   const [value]=await questions();assert.ok(value);return value;
  };
  const read=async(taskId:string)=>{
