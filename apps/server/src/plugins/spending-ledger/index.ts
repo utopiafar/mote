@@ -17,8 +17,6 @@ import {
   type SpendingAnalyzeResponse,
   type SpendingLedgerSummaryResponse,
 } from '@mote/shared/spending-ledger';
-import { resolveDiskSqlitePath } from '../../background-worker-protocol.js';
-import { BackgroundWorkerRunner } from '../../background-worker-runner.js';
 import { StoreError, type EvidenceStore } from '../../evidence-store.js';
 import type { FactStreamReader, NormalizedFact } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
@@ -41,11 +39,8 @@ import {
 import { expandDateRangeRecent, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
 import {
   createQueryAgentSpendingRunner,
-  gatherSpendingDayOffThread,
   partitionSpendingFacts,
-  planSpendingBatchOffThread,
   type SpendingModelRunner,
-  type SpendingWorkerOptions,
 } from './analyzer.js';
 import { SpendingLedgerStore } from './store.js';
 
@@ -61,8 +56,6 @@ export interface SpendingLedgerPluginDeps {
   readonly registerAgentTools?: (descriptors: readonly ToolDescriptor[]) => () => void;
   readonly defaultEnabled?: boolean;
   readonly defaultTimeZone?: (explicit?: string) => string;
-  readonly worker?: BackgroundWorkerRunner;
-  readonly dbPath?: string;
   readonly getExcludedSourceIds?: () => readonly string[];
 }
 
@@ -226,7 +219,6 @@ export function createSpendingLedgerRouteRegistration(routes: MotePluginRoutesSe
 export function createSpendingLedgerCordisPlugin(overrides?: {
   readonly dataStore?: SpendingLedgerStore;
   readonly analyzeDayModel?: SpendingModelRunner;
-  readonly worker?: SpendingWorkerOptions;
 }): Plugin<BundledCordisConfig> {
   return {
     name: SPENDING_LEDGER_PLUGIN_ID,
@@ -281,14 +273,9 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
       }, `${SPENDING_LEDGER_PLUGIN_ID}:lifecycle`);
 
       const gatherDayFacts = async (date: string, timeZone: string, signal?: AbortSignal): Promise<NormalizedFact[]> => {
-        const { facts } = await gatherSpendingDayOffThread({
-          date,
-          timeZone,
-          undatedImportPolicy,
-          workerOptions: overrides?.worker,
-          signal,
-          fallback: () => dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy }),
-        });
+        signal?.throwIfAborted();
+        const facts = await dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
+        signal?.throwIfAborted();
         return facts;
       };
 
@@ -297,19 +284,6 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
         isActive: () => active,
         getAutoConfig: () => autoConfig,
         resolveTimeZone: () => resolveTz(),
-        planBatch: async (dates, timeZone, context) => {
-          const batch = await planSpendingBatchOffThread({
-            pluginId: SPENDING_LEDGER_PLUGIN_ID,
-            dates,
-            timeZone,
-            undatedImportPolicy,
-            minAmount,
-            onlyUnscanned: context.onlyUnscanned,
-            maxAutomaticRetries: context.maxAutomaticRetries,
-            workerOptions: overrides?.worker,
-          });
-          return batch?.plans;
-        },
         planDay: async (date, timeZone) => {
           const dayFacts = await gatherDayFacts(date, timeZone);
           return {
@@ -526,8 +500,8 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
 }
 
 /** Bundled Cordis host plugin registration for Central `host.ts`. */
-export function createSpendingLedgerHostPlugin(defaultEnabled = true, worker?: SpendingWorkerOptions) {
-  const cordisPlugin = createSpendingLedgerCordisPlugin({ worker });
+export function createSpendingLedgerHostPlugin(defaultEnabled = true) {
+  const cordisPlugin = createSpendingLedgerCordisPlugin();
   const build: MotePluginRegistration = {
     id: SPENDING_LEDGER_BUILD_ID,
     packageId: SPENDING_LEDGER_PLUGIN_ID,
@@ -557,6 +531,7 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
   const harness = createStandaloneInsightHarness({
     store: deps.store,
     facts: deps.facts,
+    getExcludedSourceIds: deps.getExcludedSourceIds,
     defaultTimeZone: deps.defaultTimeZone,
     owner: deps.owner,
     isModelConfigured: deps.isModelConfigured,
@@ -566,18 +541,10 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
     registerAgentTools: deps.registerAgentTools,
   });
   const dataStore = new SpendingLedgerStore(harness.storage.scope(SPENDING_LEDGER_PLUGIN_ID), harness.context);
-  const dbPath = resolveDiskSqlitePath(deps.store.db, deps.dbPath);
-  const ownedWorker = !deps.worker && dbPath
-    ? new BackgroundWorkerRunner({ name: 'spending-ledger-worker', maxWorkers: 1, idleTimeoutMs: 60_000 })
-    : undefined;
-  const workerOptions: SpendingWorkerOptions | undefined = (deps.worker ?? ownedWorker) && dbPath
-    ? { dbPath, worker: deps.worker ?? ownedWorker, getExcludedSourceIds: deps.getExcludedSourceIds }
-    : undefined;
-  const closePlugin = () => Promise.resolve(harness.close()).finally(() => ownedWorker?.close());
+  const closePlugin = () => harness.close();
   const cordisPlugin = createSpendingLedgerCordisPlugin({
     dataStore,
     analyzeDayModel: deps.analyzeDayModel,
-    worker: workerOptions,
   });
   const routeRegistration = createSpendingLedgerRouteRegistration(harness.routes);
   const route: FeatureRoute = Object.freeze({

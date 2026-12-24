@@ -7,24 +7,11 @@ import type {ReadExposureSnapshot} from './evidence-reader.js';
 import type {FollowupPolicy} from './assistant-followup-status.js';
 import type {readNavAggregates} from './nav-state.js';
 import type { DatabaseSync } from 'node:sqlite';
-import type { NormalizedFact } from './fact-stream.js';
 
 export const BACKGROUND_WORKER_ENV = 'MOTE_BG_WORKER';
 export const BACKGROUND_WORKER_BUSY_TIMEOUT_MS = 10_000;
 
 export type InsightAutoDateStateWire = 'pending' | 'failed';
-export type UndatedImportPolicyWire = 'annotated' | 'exclude';
-
-export interface SpendingDayBatchPlanWire {
-  readonly date: string;
-  readonly hasEvidence: boolean;
-  readonly inputHash: string;
-  readonly evidenceIds: readonly string[];
-  readonly alreadyAnalyzed: boolean;
-  readonly skippedState?: InsightAutoDateStateWire;
-  readonly facts?: readonly NormalizedFact[];
-}
-
 export type BackgroundWorkerRequest =
   | {type:'maintenance.discover';dbPath:string;directory:string;now:number}
   | {type:'assistant.pending';dbPath:string;after:[string,string]}
@@ -43,31 +30,6 @@ export type BackgroundWorkerRequest =
       readonly pluginId: string;
       readonly dates: readonly string[];
       readonly maxAutomaticRetries: number;
-    }
-  | {
-      readonly type: 'insight.gatherSpendingDay';
-      readonly dbPath: string;
-      readonly date: string;
-      readonly timeZone: string;
-      readonly undatedImportPolicy: UndatedImportPolicyWire;
-      readonly excludedSourceIds: readonly string[];
-      readonly maxDated?: number;
-      readonly maxUndated?: number;
-    }
-  | {
-      readonly type: 'insight.planSpendingBatch';
-      readonly dbPath: string;
-      readonly pluginId: string;
-      readonly dates: readonly string[];
-      readonly timeZone: string;
-      readonly undatedImportPolicy: UndatedImportPolicyWire;
-      readonly minAmount: number;
-      readonly excludedSourceIds: readonly string[];
-      readonly onlyUnscanned?: boolean;
-      readonly maxAutomaticRetries?: number;
-      readonly includeFacts?: boolean;
-      readonly maxDated?: number;
-      readonly maxUndated?: number;
     }
   | {
       readonly type: 'jobs.findBlockedDependents';
@@ -96,15 +58,6 @@ export interface BackgroundWorkerResponseMap {
   'insight.getDateStates': {
     readonly threadId: number;
     readonly states: Array<[string, InsightAutoDateStateWire]>;
-  };
-  'insight.gatherSpendingDay': {
-    readonly threadId: number;
-    readonly facts: NormalizedFact[];
-    readonly totalMatched: number;
-  };
-  'insight.planSpendingBatch': {
-    readonly threadId: number;
-    readonly plans: SpendingDayBatchPlanWire[];
   };
   'jobs.findBlockedDependents': {
     readonly threadId: number;

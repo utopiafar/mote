@@ -170,7 +170,7 @@ export class InsightAutoAnalyzer {
   private readonly db: DatabaseSync;
   private readonly executor: ExecutionEngine;
   private readonly isModelConfigured: () => boolean;
-  private readonly isBackgroundAuthorized: () => boolean;
+  private readonly isBackgroundAuthorized: () => boolean | Promise<boolean>;
   private readonly enabled: boolean;
   private readonly now: () => number;
   private readonly targets = new Map<string, InsightAutoTarget>();
@@ -208,7 +208,7 @@ export class InsightAutoAnalyzer {
       policy: EXECUTION_POLICIES.modelCall,
       admit: () => {
         if (this.closed) return new ExecutionFailure('waiting', 'insight_auto_closing', 1000);
-        if (!this.isBackgroundAuthorized()) {
+        if (options.isBackgroundAuthorized && !options.isBackgroundAuthorized()) {
           return new ExecutionFailure('waiting', 'background_model_authorization_required', BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS);
         }
         return undefined;
@@ -227,7 +227,7 @@ export class InsightAutoAnalyzer {
         const cfg = target.getAutoConfig();
         if (!cfg.autoAnalyze) return { skipped: true, reason: 'auto_disabled' };
         if (!this.isModelConfigured()) return { skipped: true, reason: 'model_unconfigured' };
-        if (!this.isBackgroundAuthorized()) {
+        if (!await this.isBackgroundAuthorized()) {
           throw new ExecutionFailure('waiting', 'background_model_authorization_required', BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS);
         }
         const plan = await target.planDay(date, timeZone);
@@ -464,7 +464,7 @@ export class InsightAutoAnalyzer {
 
   async ensureDates(pluginId: string, dates: readonly string[]): Promise<InsightAutoEnsureResult> {
     const target = this.targets.get(pluginId);
-    const modelAuthorized = this.isModelConfigured() && this.isBackgroundAuthorized();
+    const modelAuthorized = this.isModelConfigured() && await this.isBackgroundAuthorized();
     if (!modelAuthorized) return { queuedDates: [], pendingDates: [], alreadyAnalyzed: 0, modelAuthorized: false };
     if (this.closed || !target || !target.isActive() || !target.getAutoConfig().autoAnalyze) {
       return { queuedDates: [], pendingDates: [], alreadyAnalyzed: 0, modelAuthorized: true };
@@ -543,7 +543,7 @@ export class InsightAutoAnalyzer {
 
   private async scanDates(pluginId: string, dates: readonly string[], restrictBackfill: boolean, onlyUnscanned = false): Promise<InsightAutoEnsureResult> {
     const target = this.targets.get(pluginId);
-    const modelAuthorized = this.isModelConfigured() && this.isBackgroundAuthorized();
+    const modelAuthorized = this.isModelConfigured() && await this.isBackgroundAuthorized();
     if (this.closed || !target || !target.isActive() || !target.getAutoConfig().autoAnalyze || !this.isModelConfigured()) {
       return { queuedDates: [], pendingDates: [], alreadyAnalyzed: 0, modelAuthorized };
     }
