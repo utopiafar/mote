@@ -22,14 +22,14 @@ async function fixture(t:TestContext){
     await Promise.allSettled(pending);
     await node.app.close();rmSync(directory,{recursive:true,force:true});
   });
-  node.sources.register({id:'generated-files',name:'Generated',kind:'local-files',deviceId:'fixture',platform:'android',retention:'archive'});
+  await node.sources.register({id:'generated-files',name:'Generated',kind:'local-files',deviceId:'fixture',platform:'android',retention:'archive'});
   const bytes=Buffer.from('Generated recording fixture');
-  const begin=node.files.begin({sourceId:'generated-files',item:{externalId:'private-b',revision:'1',observedAt:'2026-01-01T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
-  node.files.part(begin.uploadId,0,bytes,()=>{});
+  const begin=await node.files.begin({sourceId:'generated-files',item:{externalId:'private-b',revision:'1',observedAt:'2026-01-01T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+  await node.files.part(begin.uploadId,0,bytes,()=>{});
   const privateId=(await node.files.commit(begin.uploadId,()=>{})).id;
   const candidateId=(await node.sources.upsert('generated-files',{externalId:'candidate-a',revision:'1',observedAt:'2026-01-01T00:00:00Z',kind:'message',layer:'original',text:'Generated candidate A.'})).id;
   assert.notEqual(candidateId,privateId);
-  assert.equal(node.featureServices.evidenceReader.deletionContextAllowed(privateId),true);
+  assert.equal(await node.featureServices.evidenceReader.deletionContextAllowed(privateId),true);
 
   async function queued(changePermission:()=>void|Promise<void>){
     let release!:()=>void,entered!:()=>void;
@@ -43,7 +43,7 @@ async function fixture(t:TestContext){
       .then(result=>({result,error:undefined}),error=>({result:undefined,error}));
     pending.push(query);
     try{
-      for(let i=0;i<100&&node.featureServices.llmGate.snapshot().waiting===0;i++)await new Promise<void>(resolve=>setImmediate(resolve));
+      await t.waitFor(()=>assert.equal(node.featureServices.llmGate.snapshot().waiting,1));
       assert.equal(node.featureServices.llmGate.snapshot().active,1);
       assert.equal(node.featureServices.llmGate.snapshot().waiting,1);
       assert.equal(node.featureServices.llmGate.snapshot().limit,1);
