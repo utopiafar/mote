@@ -1,3 +1,6 @@
+import {retireCardEvidence} from './assistant-card-storage.js';
+import {retireCommitmentEvents} from './assistant-commitment-storage.js';
+import {invalidateTaskEvidenceDb} from './task-evidence.js';
 import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
 import { createHash } from 'node:crypto';
 import {readdir,stat} from 'node:fs/promises';
@@ -497,7 +500,7 @@ export class EvidenceStore {
         ...(row.summary?{summary:row.summary}:{})}];
     });
   }
-  historicalEvidence(ids:readonly string[]){return this.records(ids,false,true);}
+  historicalEvidence(ids:readonly string[],metadataOnly=false){return this.records(ids,metadataOnly,true);}
   evidence(ids:readonly string[]){return this.records(ids);}
   evidenceMetadata(ids:readonly string[]){return this.records(ids,true);}
   async existingCaptureIds(ids:readonly string[]){
@@ -619,7 +622,13 @@ export class EvidenceStore {
     if(!ids.length)return;
     await this.db.transaction(async()=>{
       const memories=await revokeMemoryEvidence(this.db,ids,deleted,released);
-      await this.invalidateConversationAnswers([...ids,...memories],deleted&&preserveDialogue?'retired':deleted,released?.memoryFingerprints);
+      const affected=[...ids,...memories],reason=deleted&&preserveDialogue?'retired':deleted;
+      // Retire the projections in the same transaction as the superseding
+      // source version. Historical cards keep their payload until erasure.
+      await retireCardEvidence(this.db,affected,[],deleted);
+      await retireCommitmentEvents(this.db,affected,[],deleted);
+      await invalidateTaskEvidenceDb(this.db,affected,reason);
+      await this.invalidateConversationAnswers(affected,reason,released?.memoryFingerprints);
     });
   }
   retireMaterialEvidenceRevisions(ids:string[]){return retireAnchors(this,ids);}

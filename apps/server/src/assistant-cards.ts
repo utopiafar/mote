@@ -158,7 +158,7 @@ export class AssistantCards {
   return await listEvidenceLinkTargets(this.store.db,EVIDENCE_LINK_OWNER.assistantCard,id,EVIDENCE_LINK_TARGET.item,cardEvidenceRole(selected));
  }
  private async readEvidence(ids:readonly string[],historical:boolean,review?:ReviewEvidence){
-  const read=async (selection:readonly string[])=>historical?await this.reader.memories.readEvidence([...selection]):await this.reader.memories.readEvidenceIfCurrent(selection);
+  const read=async (selection:readonly string[])=>historical?await this.reader.memories.readEvidence([...selection],{historical:true}):await this.reader.memories.readEvidenceIfCurrent(selection);
   if(!review)return await read(ids);
   const records=historical?review.historical:review.current,missing=ids.filter(id=>!records.has(id));
   if(missing.length){

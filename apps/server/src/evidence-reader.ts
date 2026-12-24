@@ -1215,7 +1215,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       JOIN item_outputs a ON a.id=(c.metadata_json#>>'{artifact_id}') AND a.kind='file_artifact'
       JOIN file_control_state v ON v.id='fv:'||c.item_id AND v.kind='file_version' WHERE a.current`,[encoded]) as {id:string;capture_id:string}[]:[];
     const captureIds=[...new Set([...selected,...fileChunks.map(chunk=>chunk.capture_id)])];
-    const captures=new Map((await this.store.evidenceMetadata(captureIds)).map(record=>[record.id,record]));
+    // Historical cards may cite a superseded source version. The historical
+    // query still enforces source grants, exclusions, attachments and deletion.
+    const metadataFor=async (ids:readonly string[])=>historical?this.store.historicalEvidence(ids,true):this.store.evidenceMetadata(ids);
+    const captures=new Map((await metadataFor(captureIds)).map(record=>[record.id,record]));
     const attachments=this.files?await fileAttachmentVersions(this.store,captureIds):undefined;
     const anchorMap=new Map(anchors.map(anchor=>[anchor.id,anchor])),chunkMap=new Map(fileChunks.map(chunk=>[chunk.id,chunk]));
     const derived=new Set((await db.all(`SELECT wanted.value id FROM jsonb_array_elements_text($1::jsonb) wanted WHERE
@@ -1281,7 +1284,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(retainedClaims.has(id)||releasedDeletionContextIds?.has(id)&&await this.deletionContextAllowed(id,policy))continue;
       if(!derived.has(id))return false;
     }
-    const live=await this.store.currentEvidenceIds([...captures.keys()]);
+    const live=historical?new Set((await metadataFor([...captures.keys()])).map(r=>r.id)):
+      await this.store.currentEvidenceIds([...captures.keys()]);
     return [...captures.keys()].every(id=>live.has(id));
   }
   private async fileObservationAllowed(id:string,scope:QueryScope,policy:EvidenceExposurePolicy,mode:'reference'|'historical'|'tombstone'):Promise<boolean> {

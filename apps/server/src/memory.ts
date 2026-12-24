@@ -67,7 +67,7 @@ export const MEMORY_EXTRACTION_PROMPT=MEMORY_ADMISSION_PROMPT+'Inspect every sup
 
 type MemoryRecord=CaptureRecord&{fileEvidence?:unknown};
 type EvidenceParts={materials:CaptureRecord[];files:CaptureRecord[]};
-type EvidenceReadOptions={metadataOnly?:boolean;collect?:(parts:EvidenceParts)=>void};
+type EvidenceReadOptions={metadataOnly?:boolean;historical?:boolean;collect?:(parts:EvidenceParts)=>void};
 export function memoryEvidenceFingerprint(record:MemoryRecord):string {
   // A processing container can change while the exact versioned chunk remains identical.
   // Dynamic read-time ambient context lives outside AttributionContext and never enters fingerprints.
@@ -126,7 +126,7 @@ export interface MemoryPageOptions {
 export class MemoryStore {
   readonly deletions:MemoryDeletions;
   private findMaterialEvidenceUris?:ReturnType<typeof prepareMaterialEvidenceUriLookup>;
-  constructor(public store:Store,public readEvidence:(ids:string[],options?:EvidenceReadOptions)=>Promise<MemoryRecord[]>=async ids=>await store.evidence(ids),
+  constructor(public store:Store,public readEvidence:(ids:string[],options?:EvidenceReadOptions)=>Promise<MemoryRecord[]>=async (ids,options)=>options?.historical?store.historicalEvidence(ids,options.metadataOnly):store.evidence(ids),
     private currentEvidence:(id:string)=>Promise<boolean>=async id=>await store.isCurrentEvidence(id),
     private currentEvidenceBatch?:(ids:readonly string[])=>Promise<ReadonlySet<string>>){
     this.deletions=openMemoryDeletions(store,{records:{read:async ids=>await this.readEvidence([...ids])}});
@@ -629,9 +629,9 @@ export function openMemoryRecords(store:Store,readEvidence?:ConstructorParameter
  * projections can attach context, but do not replace an anchor's identity. */
 export function openEvidenceMemoryRecords(store:Store,materials?:MaterialStore,files?:FileStore){
   const currentCapture=async (id:string)=>await files?.readableFile(id)===id||await store.isCurrentEvidence(id);
-  return openMemoryRecords(store,async (ids,{metadataOnly=false,collect}={})=>{
+  return openMemoryRecords(store,async (ids,{metadataOnly=false,historical=false,collect}={})=>{
     const read=async ()=>{
-      const captures=metadataOnly?await store.evidenceMetadata(ids):await store.evidence(ids);
+      const captures=historical?await store.historicalEvidence(ids,metadataOnly):metadataOnly?await store.evidenceMetadata(ids):await store.evidence(ids);
       const formal=await materials?.evidence(ids,false,metadataOnly)??[],chunks=await files?.evidence(ids,metadataOnly)??[];
       collect?.({materials:formal,files:chunks});
       const records=[...captures,...formal,...chunks];
