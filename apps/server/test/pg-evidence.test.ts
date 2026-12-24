@@ -107,6 +107,9 @@ test('screen OCR, session projections and byte reads track the authorized origin
   const results=await Promise.all([store.completeOcr(ack.id,update),store.completeOcr(ack.id,update)]);
   assert.equal(results.filter(r=>!r.duplicate).length,1);
   assert.equal((await store.ingest(screen)).duplicate,true);
+  assert.deepEqual((await store.pending()).map(r=>r.id),[ack.id]);
+  assert.equal(await store.indexed(ack.id,[1,0],'model'),true);
+  await assert.rejects(store.savePerception(ack.id,'ocr',{id:randomUUID(),inputHash:'old',fingerprint:'stale',text:'错误'}),{statusCode:409});
   assert.equal((await store.search({query:'识别'}))[0].id,ack.id);
   assert.equal((await store.previews(range)).items[0].textPreview,'离线识别');
   assert.equal((await store.gallery(range,true)).items.length,1);
@@ -115,6 +118,7 @@ test('screen OCR, session projections and byte reads track the authorized origin
   assert.deepEqual((await store.sessionCaptureWindow(range,[])).ids,[ack.id]);
   await store.savePerception(ack.id,'ocr',{id:randomUUID(),fingerprint:'synthetic',text:'补充文字'});
   assert.equal((await store.search({query:'补充'})).length,1);
+  assert.deepEqual((await store.pending()).map(r=>r.ocrText),['补充文字']);
   await store.releaseOriginal(ack.id);
   await assert.rejects(store.image(ack.id),{statusCode:404});
   await assert.rejects(store.savePerception(ack.id,'ocr',{id:randomUUID(),fingerprint:'stale',text:'过期'}),{statusCode:404});
@@ -167,4 +171,30 @@ test('concurrent annotation appends serialize and failed annotation refresh roll
   assert.equal(saved.json().annotation.note,'new');
   await store.forget(id);
   assert.equal((await app.inject({method:'GET',url})).statusCode,404);
+});
+
+test('search and change readers observe committed replacement only and never aborted receipts',async t=>{
+  const {store}=await fixture(t);
+  const original=note('并发旧'),replacement=note('并发新');
+  await store.ingest(original);
+  const search=async()=> (await store.search({query:'并'})).map(r=>r.id);
+  for(const commit of [false,true]){
+    const written=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const writer=store.db.transaction(async()=>{
+      await store.ingest(replacement);
+      await store.forget(original.id);
+      assert.deepEqual(await search(),[replacement.id]);
+      written.resolve();
+      await release.promise;
+      if(!commit)throw Error('abort replacement');
+    });
+    try{
+      await Promise.race([written.promise,writer]);
+      assert.deepEqual(await Promise.all([search(),store.changeCursor()]),[[original.id],1]);
+    }finally{release.resolve();}
+    if(commit)await writer;
+    else await assert.rejects(writer,/abort replacement/);
+    assert.deepEqual(await search(),[commit?replacement.id:original.id]);
+    assert.equal(await store.changeCursor(),commit?3:1);
+  }
 });

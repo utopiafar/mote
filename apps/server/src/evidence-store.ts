@@ -666,6 +666,7 @@ export class EvidenceStore {
     return this.db.transaction(async tx=>{
       const row=await this.lockCapture(tx,id);
       if(!row.asset_hash)throw new StoreError('Capture not found',404);
+      if(result.inputHash!==undefined&&result.inputHash!==row.asset_hash)throw new StoreError('Perception input changed',409);
       const previous=(await this.evidence([id]))[0];
       await tx.run("UPDATE item_outputs SET current=false WHERE item_id=$1 AND kind='perception_result' AND revision=$2 AND current",[id,kind]);
       await tx.run(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json)
@@ -674,11 +675,14 @@ export class EvidenceStore {
         WHERE id=$1 AND kind='perception_job'`,['pjob:'+id+':'+kind]);
       const record=(await this.evidence([id]))[0];
       if(!record||!previous)throw new StoreError('Capture changed',409);
-      const text=searchText(record)+'\n'+(record.summary??'');
-      await tx.run(`UPDATE items SET index_status=$2,embedding=NULL,embedding_model=NULL,content_text=$3,search_text=$3,
-        central_ocr_status='completed',updated_at=now() WHERE id=$1 AND search_text IS DISTINCT FROM $3`,
-        [id,this.options.embeddingEnabled&&record.ocrText.trim()?'pending':'text_ready',text]);
-      if(searchText(record)!==searchText(previous))await this.changed(tx,id,[row.observation_key]);
+      const indexable=hasIndexableCaptureText(record);
+      const text=[searchText(record),record.summary].filter(Boolean).join('\n');
+      if(searchText(record)!==searchText(previous)){
+        await tx.run(`UPDATE items SET index_status=$2,embedding=NULL,embedding_model=NULL,content_text=$3,search_text=$3,
+          indexable_capture_text=$4,index_error=NULL,attempts=0,central_ocr_status='completed',updated_at=now() WHERE id=$1`,
+          [id,this.options.embeddingEnabled&&indexable?'pending':'text_ready',text,indexable]);
+        await this.changed(tx,id,[row.observation_key]);
+      }else await tx.run("UPDATE items SET central_ocr_status='completed',updated_at=now() WHERE id=$1",[id]);
     });
   }
   async completeOcr(id:string,update:{status:'completed'|'failed';ocrText:string}){
@@ -690,14 +694,15 @@ export class EvidenceStore {
       if(update.status==='failed'&&update.ocrText)throw new StoreError('Failed OCR cannot contain recognized text');
       const ocr={status:update.status,updatedAt:new Date().toISOString()};
       const next=captureSchema.innerType().parse({...await hydrateRawUiTree(tx,previous),ocrText:update.ocrText,ocr,imageMime:row.mime});
-      const prepared=this.preparedCapture(next,{hash:row.asset_hash,bytes:0,mime:row.mime!});
+      const fingerprint=sha256(JSON.stringify({...next,blobHash:row.asset_hash}));
+      const indexable=hasIndexableCaptureText(next);
       const key=observationKey(next);
       await tx.run(`UPDATE items SET original_fingerprint=coalesce(original_fingerprint,fingerprint),payload_json=$2,fingerprint=$3,
-        body_text=$4,content_text=$5,search_text=$5,index_status=$6,ocr_status=$7,observation_key=$8,
+        body_text=$4,content_text=$5,search_text=$5,index_status=$6,ocr_status=$7,observation_key=$8,indexable_capture_text=$9,
         embedding=NULL,embedding_model=NULL,summary=NULL,index_error=NULL,attempts=0,updated_at=now() WHERE id=$1`,
-        [id,prepared.payload.json,prepared.fingerprint,update.ocrText,searchText(next),
-          this.options.embeddingEnabled&&update.ocrText.trim()?'pending':'text_ready',ocr.status,key]);
-      if(next.metadata?.rawUiTree)await this.layouts.updatePendingFingerprint(id,row.fingerprint,prepared.fingerprint);
+        [id,hotPayload(next,row.asset_hash).json,fingerprint,update.ocrText,searchText(next),
+          this.options.embeddingEnabled&&indexable?'pending':'text_ready',ocr.status,key,indexable]);
+      if(next.metadata?.rawUiTree)await this.layouts.updatePendingFingerprint(id,row.fingerprint,fingerprint);
       await this.changed(tx,id,[row.observation_key,key]);
       return {id,ocr,duplicate:false};
     });
