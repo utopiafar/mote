@@ -13,7 +13,6 @@ import {requestLocale} from './i18n.js';
 import {MaterialStore} from './materials.js';
 import {readNavAggregates} from './nav-state.js';
 import {isQueryOnly} from './schema-installation.js';
-import {StorageLedger} from './storage-ledger.js';
 import {SourceStore} from './sources.js';
 
 /** Borrow the storage owner's read methods without opening a second vault
@@ -36,20 +35,9 @@ function readCards(db:DatabaseSync,dbPath:string,exposure:ReadExposureSnapshot){
   return new AssistantCards(store,reader);
 }
 
-type Request=Extract<BackgroundWorkerRequest,{type:'storage.meters'|'storage.breakdown'|'storage.summary'|'assistant.feed'|'assistant.followupStatus'|'nav.questions'|'nav.read'}>;
+type Request=Extract<BackgroundWorkerRequest,{type:'assistant.feed'|'assistant.followupStatus'|'nav.questions'|'nav.read'}>;
 export function workerRead(db:DatabaseSync,request:Request):BackgroundWorkerResponseMap[Request['type']]{
   switch(request.type){
-    case 'storage.meters':
-    case 'storage.breakdown':
-    case 'storage.summary':{
-      const ledger=new StorageLedger(db,['assets']);
-      ledger.registerAll(request.meters);
-      if(request.type==='storage.meters')return {threadId,totals:ledger.totals()};
-      if(request.type==='storage.breakdown')return {threadId,breakdown:ledger.breakdown()};
-      const store=readStore(db,request.dbPath);
-      Object.defineProperty(store,'ledger',{value:ledger});
-      return {threadId,storage:store.stats({maxAgeMs:60000})};
-    }
     case 'assistant.followupStatus':
       return {threadId,status:readFollowupStatus(db,request.policy)};
     case 'assistant.feed':

@@ -1,3 +1,6 @@
+import {StorageLedger,type StorageMeters} from './storage-ledger.js';
+import {vaultStorageMeters} from './vault-storage-meters.js';
+import {readdir,stat} from 'node:fs/promises';
 import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope} from './memory-original-retention.js';
 import {moteText} from './i18n.js';
 import {mediaActivity,type MediaActivityRange} from './media-activity.js';
@@ -121,6 +124,7 @@ export class EvidenceStore {
   captureInputReceived?:(input:CaptureInput)=>void|Promise<void>;
   readonly archive:EvidenceArchive;
   readonly assets:AssetStore;
+  private readonly ledger:StorageLedger;
   readonly deletion:DeletionService;
   readonly invalidation:InvalidationCoordinator;
   private readonly layouts:MobileLayoutQueue;
@@ -134,6 +138,8 @@ export class EvidenceStore {
       private readonly runtime:ManagedPostgresRuntime){
     this.invalidation=new InvalidationCoordinator(db);
     this.assets=new AssetStore(this);
+    this.ledger=new StorageLedger(db);
+    this.ledger.registerAll(vaultStorageMeters);
     this.archive=new EvidenceArchive(this);
     this.layouts=new MobileLayoutQueue(db);
     this.deletion=new DeletionService(db,{invalidation:this.invalidation,beforeHide:async(ids,mode)=>{
@@ -809,5 +815,50 @@ export class EvidenceStore {
     return {items,totalCount:counts!.total,...(albums?{albumCount:counts!.groups}:sessions?{sessionCount:counts!.groups,gapMs:300000}:{}),
       nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify(albums?{after:last.after,deviceId:last.deviceId,appId:last.appId}:
         {at:sessions?last.firstAt:last.capturedAt,id:last.id})).toString('base64url'):null};
+  }
+  logicalBytes(options?:{maxAgeMs?:number}){return this.ledger.bytes(options);}
+  tableBytes(name:string,options?:{maxAgeMs?:number}){return this.ledger.tableBytes(name,options);}
+  registerStorage(plugin:string,meters:StorageMeters){this.ledger.register(plugin,meters);}
+  storageBreakdown(){return this.ledger.breakdown();}
+  measureLogicalStorageAsync(){return this.ledger.measureAllAsync();}
+  async stats(options?:{maxAgeMs?:number}){
+    const counts=await this.db.get<{captures:number;imageCaptures:number;activityEvents:number;mediaEvents:number;first:Date|null;last:Date|null;
+      blobs:number;imageBytes:number;fileBytes:number;assetBytes:number;indexing:{status:string;count:number}[]}>(`
+      WITH captures AS MATERIALIZED (SELECT occurred_at,asset_hash,capture_source,index_status FROM items
+        WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded),
+      images AS (SELECT bytes FROM assets WHERE hash IN (SELECT asset_hash FROM captures))
+      SELECT count(*) captures,count(*) FILTER(WHERE asset_hash IS NOT NULL) "imageCaptures",
+        count(*) FILTER(WHERE capture_source='activity') "activityEvents",count(*) FILTER(WHERE capture_source='media') "mediaEvents",
+        min(occurred_at) first,max(occurred_at) last,(SELECT count(*) FROM images) blobs,
+        (SELECT coalesce(sum(bytes),0)::bigint FROM images) "imageBytes",
+        (SELECT coalesce(sum(bytes),0)::bigint FROM assets WHERE hash IN (SELECT asset_hash FROM items WHERE kind='archived_file')) "fileBytes",
+        (SELECT coalesce(sum(bytes),0)::bigint FROM assets) "assetBytes",
+        coalesce((SELECT jsonb_agg(idx) FROM (SELECT index_status status,count(*) count FROM captures GROUP BY index_status) idx),'[]') indexing
+      FROM captures`);
+    const physical=await this.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='physical-storage-snapshot'");
+    const snapshot:{bytes:number;asOf:string|null}=physical?JSON.parse(physical.value):{bytes:0,asOf:null};
+    const {first,last,...totals}=counts!;
+    return {...totals,firstCaptureAt:first?.toISOString()??null,lastCaptureAt:last?.toISOString()??null,...snapshot,
+      physicalPending:!snapshot.asOf,logicalBytes:await this.logicalBytes(options)};
+  }
+  measurePhysicalStorage(){return this.measurePhysicalStorageAsync();}
+  async measurePhysicalStorageAsync(){
+    let bytes=(await this.db.get<{n:number}>(`SELECT coalesce(sum(pg_total_relation_size(oid)),0)::bigint n
+      FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind='r'`))!.n;
+    const visit=async(path:string)=>{
+      try{
+        for(const entry of await readdir(path,{withFileTypes:true})){
+          const child=join(path,entry.name);
+          if(entry.isDirectory())await visit(child);
+          else if(entry.isFile())try{bytes+=(await stat(child)).size;}
+          catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+        }
+      }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    };
+    for(const name of ['files','blobs','source-archive'])await visit(join(this.directory,name));
+    const snapshot={bytes,asOf:new Date().toISOString()};
+    await this.db.run(`INSERT INTO runtime_state(key,value) VALUES('physical-storage-snapshot',$1)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()`,[JSON.stringify(snapshot)]);
+    return snapshot;
   }
 }

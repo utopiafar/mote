@@ -431,19 +431,12 @@ async function dispatch(id: number, payload: BackgroundWorkerRequest): Promise<u
       const {organizerRepairs}=await import('./job-discovery.js');
       return {threadId,repairs:organizerRepairs(openWorkerDb(payload.dbPath),payload.kind,payload.previous)};
     }
-    case 'storage.summary':
-    case 'storage.meters':
-    case 'storage.breakdown':
     case 'assistant.feed':
     case 'assistant.followupStatus':
     case 'nav.questions':
     case 'nav.read': {
       const {workerRead}=await import('./worker-reads.js');
       return workerRead(openWorkerDb(payload.dbPath),payload);
-    }
-    case 'storage.statistics': {
-      const {measureFileStorage}=await import('./storage-reads.js');
-      return {threadId,report:await measureFileStorage(openWorkerDb(payload.dbPath),payload.directory,payload.objects)};
     }
     case 'insight.getDateStates': {
       const db = openWorkerDb(payload.dbPath);

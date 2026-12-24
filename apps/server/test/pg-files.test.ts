@@ -110,3 +110,32 @@ test('provider file, chunks, processing receipt and speaker sample publish under
   await files.forget(ack.id);
   await assert.rejects(files.asset(ack.id,artifact,name),{statusCode:404});
 });
+
+import {ArchivedFileStore} from '../src/archived-files.js';
+import {storageBreakdown,storageSummary} from '../src/storage-reads.js';
+import {randomUUID} from 'node:crypto';
+
+test('archived attachments deduplicate, export verified bytes and honor live capture links during GC',async t=>{
+  const {store}=await setup(t),archive=new ArchivedFileStore(store);
+  const input={name:'test.txt',mimeType:'text/plain',bytes:Buffer.from('Generated text')};
+  const [a,b]=await Promise.all([archive.put(input),archive.put(input)]);
+  assert.equal(a.id,b.id);
+  const n={id:randomUUID(),deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',
+    capturedAt:'2026-09-20T20:00:00Z',durationMs:0,ocrText:'generated'};
+  await store.ingest(n,()=>archive.attach(n.id,[a.id,a.id]));
+  assert.deepEqual((await archive.listForCapture(n.id)).map(r=>r.id),[a.id]);
+  assert.equal((await archive.removeUnreferenced([b.id],new Set())).files,0);
+  const data=await archive.exportPortable();
+  assert.deepEqual(archive.preparePortable(data)[0].bytes,input.bytes);
+  assert.throws(()=>archive.preparePortable([{...data[0],dataBase64:'AA=='}]),/checksum/);
+  const summary=await storageSummary(store);
+  assert.equal(summary.captures,1);
+  assert.equal(summary.fileBytes,input.bytes.length);
+  assert.equal(summary.assetBytes,input.bytes.length);
+  assert.ok((await storageBreakdown(store)).bytes>0);
+  await store.delete(n.id);
+  assert.equal((await archive.removeUnreferenced([a.id],new Set())).files,1);
+  await assert.rejects(archive.get(a.id),{statusCode:404});
+  await archive.restorePortable(archive.preparePortable(data));
+  assert.deepEqual(await archive.read(a.id),input.bytes);
+});

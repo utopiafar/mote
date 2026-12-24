@@ -1,9 +1,6 @@
 import type {QuestionFilter} from './assistant-ideas.js';
 import type {ReadyQuery,ReadyRow,pendingFollowups,RetryQuery,retryCandidates} from './assistant-discovery.js';
 import type {CandidateQuery,organizerRepairs} from './job-discovery.js';
-import type {StorageStatistics} from '@mote/shared/storage-statistics';
-import type {MeterGroups,StorageMeterBreakdown} from './storage-ledger.js';
-import type {EvidenceStore} from './evidence-store.js';
 import type {FeedQuery,FeedFollowupStatus} from '@mote/shared';
 import type {Locale} from '@mote/shared/i18n';
 import type {ReadExposureSnapshot} from './evidence-reader.js';
@@ -35,8 +32,6 @@ export type BackgroundWorkerRequest =
   | {type:'assistant.ready';dbPath:string;query:ReadyQuery}
   | {type:'jobs.candidates';dbPath:string;query:CandidateQuery}
   | {type:'organizer.repairs';dbPath:string;kind:string;previous:string}
-  | {type:'storage.summary'|'storage.meters'|'storage.breakdown';dbPath:string;meters:MeterGroups}
-  | {type:'storage.statistics';dbPath:string;directory:string;objects:string}
   | {type:'assistant.feed';dbPath:string;query:FeedQuery;locale:Locale;exposure:ReadExposureSnapshot;status?:FeedFollowupStatus}
   | {type:'assistant.followupStatus';dbPath:string;policy:FollowupPolicy}
   | {type:'nav.questions';dbPath:string;exposure:ReadExposureSnapshot;filter:QuestionFilter}
@@ -86,10 +81,6 @@ export interface BackgroundWorkerResponseMap {
   'assistant.ready':{threadId:number;rows:ReadyRow[]};
   'jobs.candidates':{threadId:number;ids:string[]};
   'organizer.repairs':{threadId:number;repairs:ReturnType<typeof organizerRepairs>};
-  'storage.summary':{threadId:number;storage:ReturnType<EvidenceStore['stats']>};
-  'storage.breakdown':{threadId:number;breakdown:StorageMeterBreakdown};
-  'storage.meters':{threadId:number;totals:[string,number][]};
-  'storage.statistics':{threadId:number;report:StorageStatistics};
   'assistant.feed':{threadId:number;snapshot:{body:string;etag:string}};
   'assistant.followupStatus':{threadId:number;status:FeedFollowupStatus};
   'nav.questions':{threadId:number;visible:number[]};

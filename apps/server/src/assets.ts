@@ -156,7 +156,7 @@ export class AssetStore {
  }
  async putParts(chunks:Iterable<Buffer>,expectedBytes:number,expectedHash?:string,authorize?:()=>void):Promise<Asset & {release:()=>Promise<void>}> {
   if(!Number.isSafeInteger(expectedBytes)||expectedBytes<0||expectedBytes>FILE_MAX_BYTES||expectedHash!==undefined&&!/^[a-f0-9]{64}$/.test(expectedHash))throw new StoreError('Invalid asset size or hash',413);
-  authorize?.();
+  await authorize?.();
   this.directories();
   const staging=join(this.directory,(expectedHash??'0'.repeat(64))+'.'+randomUUID()+'.tmp');privateDirectory(staging);
   const digest=createHash('sha256');let size=0,part=0,pending=Buffer.alloc(0);const metadataPath=join(staging,'verified-parts');let metadataFd:number|undefined=openSync(metadataPath,'wx',0o600);
@@ -176,7 +176,7 @@ export class AssetStore {
    const db=this.store.db;
    return await db.transaction(async tx=>{
     await lockEvidence(tx,[hash]);
-    authorize?.();
+    await authorize?.();
     const destination=join(this.directory,hash),old=await db.get<Asset>('SELECT bytes FROM assets WHERE hash=$1',[hash]);
     if(old&&old.bytes!==size)throw new StoreError('Asset size conflict',409);
     const partChecksums:string[]=[];
@@ -189,7 +189,7 @@ export class AssetStore {
     unlinkSync(metadataPath);
     if(!existsSync(destination)){syncDirectory(staging);renameSync(staging,destination);syncDirectory(this.directory);}
     const release=await this.hold(hash);
-    authorize?.();
+    await authorize?.();
     return {hash,bytes:size,parts:part,format:'chunks' as const,release};
    },{maxRetries:0});
   }finally{if(metadataFd!==undefined)closeSync(metadataFd);rmSync(staging,{recursive:true,force:true});}
