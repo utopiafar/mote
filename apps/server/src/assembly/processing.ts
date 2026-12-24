@@ -260,8 +260,8 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
   const disposeHotwordProviders=registerBuiltinHotwordProviders(processing.runtime.hotwords,store);
   resources.defer(disposeHotwordProviders);
   refinement=new TranscriptRefinementService(store,hotwords,auxiliaryAsr.port,configService);
-  processing.onHotwordCaptured=entry=>{
-    hotwords?.upsert({term:entry.term,tier:'T1',source:'transcript-edit',weight:10,...(entry.alias?{aliases:[entry.alias]}:{})});
+  processing.onHotwordCaptured=async entry=>{
+    await hotwords?.upsert({term:entry.term,tier:'T1',source:'transcript-edit',weight:10,...(entry.alias?{aliases:[entry.alias]}:{})});
   };
   processingServices.start();
   routes.add('mote.processing',app=>processingServices.routes(app));

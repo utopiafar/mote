@@ -34,8 +34,8 @@ export interface AuxiliaryAsrTranscribeInput {
 }
 
 export interface AuxiliaryAsrPort {
-  state():AuxiliaryAsrConfig;
-  configure(patch:{enabled?:boolean;endpoint?:string;engine?:string;apiKey?:string|null}):AuxiliaryAsrConfig;
+  state():Promise<AuxiliaryAsrConfig>;
+  configure(patch:{enabled?:boolean;endpoint?:string;engine?:string;apiKey?:string|null}):Promise<AuxiliaryAsrConfig>;
   transcribe(input:AuxiliaryAsrTranscribeInput):Promise<AuxiliaryAsrTranscript|null>;
 }
 
@@ -59,35 +59,18 @@ export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof
   let active=true;
   const configService=options?.configService;
   const settingsKey=(key:string)=>`audio.auxiliaryAsr.${key}`;
-  const hasSettings=()=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get());
-  let override:{enabled?:boolean;endpoint?:string;engine?:string;apiKey?:string}={};
-  const readFallback=(key:string)=>hasSettings()?((store.db.prepare('SELECT value FROM runtime_state WHERE key=?').get(settingsKey(key)) as {value:string}|undefined)?.value):undefined;
-  const writeFallback=(key:string,value:string|undefined)=>{
-    if(!hasSettings())return;
-    if(value===undefined)store.db.prepare('DELETE FROM runtime_state WHERE key=?').run(settingsKey(key));
-    else store.db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(settingsKey(key),value);
-  };
-  const currentRaw=()=>{
+  const currentRaw=async()=>{
     const dom=tryReadDomain(configService,audioConfigDomain)?.auxiliaryAsr;
-    if(dom){
-      return {
-        enabled:override.enabled??dom.enabled,
-        endpoint:override.endpoint??(dom.endpoint||DEFAULT_AUX_ENDPOINT),
-        engine:override.engine??(dom.engine||DEFAULT_AUX_ENGINE),
-        apiKey:override.apiKey??dom.apiKey,
-      };
-    }
-    return {
-      enabled:override.enabled??(readFallback('enabled')==='true'),
-      endpoint:override.endpoint??(readFallback('endpoint')||DEFAULT_AUX_ENDPOINT),
-      engine:override.engine??(readFallback('engine')||DEFAULT_AUX_ENGINE),
-      apiKey:override.apiKey??(readFallback('apiKey')||''),
-    };
+    if(dom)return {enabled:dom.enabled,endpoint:dom.endpoint||DEFAULT_AUX_ENDPOINT,engine:dom.engine||DEFAULT_AUX_ENGINE,apiKey:dom.apiKey??''};
+    const rows=await store.db.all<{key:string;value:string}>('SELECT key,value FROM runtime_state WHERE key=ANY($1::text[])',
+      [['enabled','endpoint','engine','apiKey'].map(settingsKey)]);
+    const values=new Map(rows.map(row=>[row.key,row.value]));
+    return {enabled:values.get(settingsKey('enabled'))==='true',endpoint:values.get(settingsKey('endpoint'))||DEFAULT_AUX_ENDPOINT,
+      engine:values.get(settingsKey('engine'))||DEFAULT_AUX_ENGINE,apiKey:values.get(settingsKey('apiKey'))??''};
   };
-  const get=(key:'apiKey')=>currentRaw()[key];
 
-  const state=():AuxiliaryAsrConfig=>{
-    const cur=currentRaw();
+  const state=async():Promise<AuxiliaryAsrConfig>=>{
+    const cur=await currentRaw();
     return {
       enabled:active&&cur.enabled,
       endpoint:cur.endpoint,
@@ -96,8 +79,8 @@ export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof
     };
   };
 
-  const configure=(patch:{enabled?:boolean;endpoint?:string;engine?:string;apiKey?:string|null}):AuxiliaryAsrConfig=>{
-    const prev=currentRaw();
+  const configure=async(patch:{enabled?:boolean;endpoint?:string;engine?:string;apiKey?:string|null}):Promise<AuxiliaryAsrConfig>=>{
+    const prev=await currentRaw();
     let endpoint=prev.endpoint;
     if(patch.endpoint!==undefined){
       const trimmed=patch.endpoint.trim();
@@ -113,23 +96,29 @@ export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof
     const engine=patch.engine!==undefined?(patch.engine.trim().slice(0,120)||DEFAULT_AUX_ENGINE):prev.engine;
     const apiKey=(patch.apiKey===null||patch.apiKey==='')?'':typeof patch.apiKey==='string'?patch.apiKey:prev.apiKey;
     const enabled=patch.enabled!==undefined?Boolean(patch.enabled):prev.enabled;
-    override={enabled,endpoint,engine,apiKey};
     if(configService&&tryReadDomain(configService,audioConfigDomain)){
-      void enqueueConfigDomainUpdate(configService,audioConfigDomain,cur=>({...cur,auxiliaryAsr:{enabled,endpoint,engine,apiKey}}));
+      await enqueueConfigDomainUpdate(configService,audioConfigDomain,cur=>({...cur,auxiliaryAsr:{enabled,endpoint,engine,apiKey}}));
     }else{
-      writeFallback('enabled',enabled?'true':'false');
-      writeFallback('endpoint',endpoint);
-      writeFallback('engine',engine);
-      writeFallback('apiKey',apiKey||undefined);
+      await store.db.transaction(async tx=>{
+        for(const [key,value] of Object.entries({enabled:String(enabled),endpoint,engine,apiKey})){
+          if(key==='apiKey'&&!value)await tx.run('DELETE FROM runtime_state WHERE key=$1',[settingsKey(key)]);
+          else await tx.run('INSERT INTO runtime_state(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()',[settingsKey(key),value]);
+        }
+      });
     }
     return state();
   };
 
   const transcribe=async(input:AuxiliaryAsrTranscribeInput):Promise<AuxiliaryAsrTranscript|null>=>{
-    const current=state();
+    const current=await currentRaw();
+    const allowed=async()=>{
+      const live=await currentRaw();
+      return active&&live.enabled&&live.endpoint===current.endpoint&&live.engine===current.engine&&live.apiKey===current.apiKey;
+    };
+    if(!active)return null;
     if(!current.enabled||!current.endpoint)return null;
     if(input.sizeBytes<=0||input.sizeBytes>512*1024*1024)return null;
-    const apiKey=get('apiKey');
+    const apiKey=current.apiKey;
     const headers:Record<string,string>={
       'Content-Type':'application/octet-stream',
       'Content-Length':String(input.sizeBytes),
@@ -143,6 +132,8 @@ export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof
         input.signal.throwIfAborted();
         chunks.push(chunk);
       }
+      if(!await allowed())return null;
+      input.signal.throwIfAborted();
       const response=await fetcher(current.endpoint,{
         method:'POST',headers,
         body:Buffer.concat(chunks),
@@ -169,7 +160,7 @@ export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof
       }
       const parsed=auxResponseSchema.parse(JSON.parse(rawText));
       const text=(parsed.text??parsed.segments?.map(s=>s.text).join('\n')??'').trim();
-      if(!text)return null;
+      if(!text||!await allowed())return null;
       return {
         engine:parsed.engine||current.engine,
         text,

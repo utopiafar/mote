@@ -1,3 +1,5 @@
+import {asyncMap} from './async-collections.js';
+import {lockEvidence} from './pg-evidence.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
@@ -92,37 +94,7 @@ export class HotwordRegistry {
   list():HotwordProvider[]{return [...this.providers.values()];}
 }
 
-export function installHotwordSchema(store:Store){
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS hotword_entries (
-      id TEXT PRIMARY KEY,
-      term TEXT NOT NULL UNIQUE,
-      normalized_term TEXT NOT NULL,
-      phonetic_key TEXT NOT NULL,
-      category TEXT NOT NULL DEFAULT 'custom',
-      tier TEXT NOT NULL DEFAULT 'T2',
-      source TEXT NOT NULL,
-      weight REAL NOT NULL DEFAULT 1.0,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      hit_count INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_hotword_entries_phonetic ON hotword_entries(phonetic_key);
-    CREATE INDEX IF NOT EXISTS idx_hotword_entries_tier ON hotword_entries(tier, enabled, weight DESC);
-    CREATE TABLE IF NOT EXISTS hotword_aliases (
-      alias TEXT NOT NULL,
-      entry_id TEXT NOT NULL REFERENCES hotword_entries(id) ON DELETE CASCADE,
-      phonetic_key TEXT NOT NULL,
-      source TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      PRIMARY KEY(alias, entry_id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_hotword_aliases_alias ON hotword_aliases(alias);
-  `);
-}
-
-type EntryRow={id:string;term:string;normalized_term:string;phonetic_key:string;category:string;tier:string;source:string;weight:number;enabled:number;hit_count:number;created_at:string;updated_at:string};
+type EntryRow={id:string;term:string;normalized_term:string;phonetic_key:string;category:string;tier:string;source:string;weight:number;enabled:boolean;hit_count:number;created_at:Date;updated_at:Date;aliases?:string[]};
 
 /** Global cross-source personal hotword service with Tier-1/2/3 trust grading,
  * phonetic anti-poisoning, <=30 dynamic injection budget, two-stage phonetic
@@ -130,18 +102,17 @@ type EntryRow={id:string;term:string;normalized_term:string;phonetic_key:string;
 export class HotwordService {
   readonly registry:HotwordRegistry;
   constructor(private readonly store:Store,registry?:HotwordRegistry){
-    installHotwordSchema(store);
     this.registry=registry??new HotwordRegistry();
   }
 
-  private toEntry(row:EntryRow):HotwordEntry {
-    const aliases=(this.store.db.prepare('SELECT alias FROM hotword_aliases WHERE entry_id=? ORDER BY alias').all(row.id) as {alias:string}[]).map(r=>r.alias);
+  private async toEntry(row:EntryRow):Promise<HotwordEntry> {
+    const aliases=row.aliases??(await this.store.db.all('SELECT alias FROM hotword_aliases WHERE entry_id=$1 ORDER BY alias',[row.id]) as {alias:string}[]).map(r=>r.alias);
     return {
       id:row.id,term:row.term,normalizedTerm:row.normalized_term,phoneticKey:row.phonetic_key,
       category:(HOTWORD_CATEGORIES.includes(row.category as HotwordCategory)?row.category:'custom') as HotwordCategory,
       tier:(HOTWORD_TRUST_TIERS.includes(row.tier as HotwordTrustTier)?row.tier:'T2') as HotwordTrustTier,
-      source:row.source,weight:Number(row.weight),enabled:row.enabled!==0,hitCount:Number(row.hit_count),
-      aliases,createdAt:row.created_at,updatedAt:row.updated_at,
+      source:row.source,weight:Number(row.weight),enabled:row.enabled,hitCount:Number(row.hit_count),
+      aliases,createdAt:row.created_at.toISOString(),updatedAt:row.updated_at.toISOString(),
     };
   }
 
@@ -149,7 +120,14 @@ export class HotwordService {
    * - A T2/T3 candidate phonetically identical to an existing higher-tier term is BLOCKED
    *   from becoming an active hotword and auto-registered as a confusion alias instead.
    * - A T1 term demotes any existing T2/T3 homophones into confusion aliases on itself. */
-  upsert(candidate:HotwordCandidate):UpsertHotwordOutcome {
+  async upsert(candidate:HotwordCandidate):Promise<UpsertHotwordOutcome> {
+    return await this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['audio:hotwords']);
+      return await this.save(candidate);
+    });
+  }
+
+  private async save(candidate:HotwordCandidate):Promise<UpsertHotwordOutcome> {
     const term=normalizeHotwordTerm(candidate.term);
     if(!isValidHotwordTerm(term))return {action:'skipped_invalid'};
     const normalized=term.toLowerCase();
@@ -162,108 +140,85 @@ export class HotwordService {
     const db=this.store.db;
 
     // 1. Check exact normalized match first.
-    const existing=db.prepare('SELECT * FROM hotword_entries WHERE normalized_term=?').get(normalized) as EntryRow|undefined;
+    const existing=await db.get('SELECT * FROM hotword_entries WHERE normalized_term=$1',[normalized]) as EntryRow|undefined;
     if(existing){
       const existingTier=(HOTWORD_TRUST_TIERS.includes(existing.tier as HotwordTrustTier)?existing.tier:'T2') as HotwordTrustTier;
       const promotedTier=TIER_RANK[tier]>TIER_RANK[existingTier]?tier:existingTier;
       const nextTerm=TIER_RANK[tier]>TIER_RANK[existingTier]?term:existing.term;
       const nextWeight=Math.max(Number(existing.weight),weight);
       const nextCategory=existing.category==='custom'&&category!=='custom'?category:existing.category;
-      const own=!db.isTransaction;
-      if(own)db.exec('BEGIN IMMEDIATE');
-      try{
-        db.prepare('UPDATE hotword_entries SET term=?,tier=?,weight=?,category=?,updated_at=? WHERE id=?')
-          .run(nextTerm,promotedTier,nextWeight,nextCategory,now,existing.id);
-        this.addAliases(existing.id,candidate.aliases??[],candidate.source,now);
-        if(TIER_RANK[promotedTier]>TIER_RANK[existingTier]){
-          this.demoteWeakerHomophones(existing.id,normalized,pKey,promotedTier,now);
-        }
-        if(own)db.exec('COMMIT');
-      }catch(error){
-        if(own&&db.isTransaction)db.exec('ROLLBACK');
-        throw error;
+      await db.run('UPDATE hotword_entries SET term=$1,tier=$2,weight=$3,category=$4,updated_at=$5 WHERE id=$6',[nextTerm,promotedTier,nextWeight,nextCategory,now,existing.id]);
+      await this.addAliases(existing.id,candidate.aliases??[],candidate.source,now);
+      if(TIER_RANK[promotedTier]>TIER_RANK[existingTier]){
+        await this.demoteWeakerHomophones(existing.id,normalized,pKey,promotedTier,now);
       }
-      const updated=db.prepare('SELECT * FROM hotword_entries WHERE id=?').get(existing.id) as EntryRow;
-      return {action:'updated',entry:this.toEntry(updated)};
+      const updated=await db.get('SELECT * FROM hotword_entries WHERE id=$1',[existing.id]) as EntryRow;
+      return {action:'updated',entry:await this.toEntry(updated)};
     }
 
     // 2. Phonetic conflict / anti-poisoning check across existing active entries.
-    const homophones=db.prepare('SELECT * FROM hotword_entries WHERE phonetic_key=? AND enabled=1').all(pKey) as EntryRow[];
+    const homophones=await db.all('SELECT * FROM hotword_entries WHERE phonetic_key=$1 AND enabled',[pKey]) as EntryRow[];
     const stronger=homophones.find(row=>TIER_RANK[(row.tier as HotwordTrustTier)??'T2']>TIER_RANK[tier]);
     if(stronger){
       // Anti-poisoning: block weaker homophone and record it as a confusion alias on the authoritative term.
-      db.prepare('INSERT OR IGNORE INTO hotword_aliases(alias,entry_id,phonetic_key,source,created_at) VALUES(?,?,?,?,?)')
-        .run(term,stronger.id,pKey,candidate.source,now);
-      return {action:'blocked_as_alias',canonicalTerm:stronger.term,aliasRegistered:term,entry:this.toEntry(stronger)};
+      await db.run('INSERT INTO hotword_aliases(alias,entry_id,phonetic_key,source,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(alias,entry_id) DO NOTHING',[term,stronger.id,pKey,candidate.source,now]);
+      return {action:'blocked_as_alias',canonicalTerm:stronger.term,aliasRegistered:term,entry:await this.toEntry(stronger)};
     }
 
     // 3. Insert new authoritative term; if this is higher-tier (e.g. T1), demote weaker homophones into aliases.
     const id=randomUUID();
-    const own=!db.isTransaction;
-    if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      db.prepare('INSERT INTO hotword_entries(id,term,normalized_term,phonetic_key,category,tier,source,weight,enabled,hit_count,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,0,?,?)')
-        .run(id,term,normalized,pKey,category,tier,candidate.source,weight,now,now);
-      this.addAliases(id,candidate.aliases??[],candidate.source,now);
-      this.demoteWeakerHomophones(id,normalized,pKey,tier,now);
-      if(own)db.exec('COMMIT');
-    }catch(error){
-      if(own&&db.isTransaction)db.exec('ROLLBACK');
-      throw error;
-    }
-    const inserted=db.prepare('SELECT * FROM hotword_entries WHERE id=?').get(id) as EntryRow;
-    return {action:'inserted',entry:this.toEntry(inserted)};
+    await db.run('INSERT INTO hotword_entries(id,term,normalized_term,phonetic_key,category,tier,source,weight,enabled,hit_count,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,true,0,$9,$10)',[id,term,normalized,pKey,category,tier,candidate.source,weight,now,now]);
+    await this.addAliases(id,candidate.aliases??[],candidate.source,now);
+    await this.demoteWeakerHomophones(id,normalized,pKey,tier,now);
+    const inserted=await db.get('SELECT * FROM hotword_entries WHERE id=$1',[id]) as EntryRow;
+    return {action:'inserted',entry:await this.toEntry(inserted)};
   }
 
-  private demoteWeakerHomophones(authoritativeId:string,normalizedTerm:string,pKey:string,tier:HotwordTrustTier,now:string){
+  private async demoteWeakerHomophones(authoritativeId:string,normalizedTerm:string,pKey:string,tier:HotwordTrustTier,now:string){
     const db=this.store.db;
-    const homophones=db.prepare('SELECT * FROM hotword_entries WHERE phonetic_key=? AND id!=? AND enabled=1').all(pKey,authoritativeId) as EntryRow[];
+    const homophones=await db.all('SELECT * FROM hotword_entries WHERE phonetic_key=$1 AND id!=$2 AND enabled',[pKey,authoritativeId]) as EntryRow[];
     for(const weaker of homophones){
       if(TIER_RANK[tier]>TIER_RANK[(weaker.tier as HotwordTrustTier)??'T2']){
-        const carried=(db.prepare('SELECT alias,phonetic_key,source FROM hotword_aliases WHERE entry_id=?').all(weaker.id) as {alias:string;phonetic_key:string;source:string}[]);
-        db.prepare('INSERT OR IGNORE INTO hotword_aliases(alias,entry_id,phonetic_key,source,created_at) VALUES(?,?,?,?,?)')
-          .run(weaker.term,authoritativeId,weaker.phonetic_key,'anti-poisoning-demote',now);
+        const carried=(await db.all('SELECT alias,phonetic_key,source FROM hotword_aliases WHERE entry_id=$1',[weaker.id]) as {alias:string;phonetic_key:string;source:string}[]);
+        await db.run('INSERT INTO hotword_aliases(alias,entry_id,phonetic_key,source,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(alias,entry_id) DO NOTHING',[weaker.term,authoritativeId,weaker.phonetic_key,'anti-poisoning-demote',now]);
         for(const item of carried){
           if(item.alias.toLowerCase()!==normalizedTerm){
-            db.prepare('INSERT OR IGNORE INTO hotword_aliases(alias,entry_id,phonetic_key,source,created_at) VALUES(?,?,?,?,?)')
-              .run(item.alias,authoritativeId,item.phonetic_key,item.source,now);
+            await db.run('INSERT INTO hotword_aliases(alias,entry_id,phonetic_key,source,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(alias,entry_id) DO NOTHING',[item.alias,authoritativeId,item.phonetic_key,item.source,now]);
           }
         }
-        db.prepare('DELETE FROM hotword_entries WHERE id=?').run(weaker.id);
+        await db.run('DELETE FROM hotword_entries WHERE id=$1',[weaker.id]);
       }
     }
   }
 
-  private addAliases(entryId:string,aliases:readonly string[],source:string,now:string){
+  private async addAliases(entryId:string,aliases:readonly string[],source:string,now:string){
     const db=this.store.db;
     for(const raw of aliases){
       const alias=normalizeHotwordTerm(raw);
       if(!isValidHotwordTerm(alias))continue;
       const pKey=phoneticKey(alias);
       if(!pKey)continue;
-      db.prepare('INSERT OR IGNORE INTO hotword_aliases(alias,entry_id,phonetic_key,source,created_at) VALUES(?,?,?,?,?)')
-        .run(alias,entryId,pKey,source,now);
+      await db.run('INSERT INTO hotword_aliases(alias,entry_id,phonetic_key,source,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(alias,entry_id) DO NOTHING',[alias,entryId,pKey,source,now]);
     }
   }
 
-  list(options?:{tier?:HotwordTrustTier;enabledOnly?:boolean;limit?:number}):HotwordEntry[] {
+  async list(options?:{tier?:HotwordTrustTier;enabledOnly?:boolean;limit?:number}):Promise<HotwordEntry[]> {
     const limit=Math.max(1,Math.min(500,options?.limit??200));
-    const where:string[]=[];
-    const params:(string|number)[]=[];
-    if(options?.tier){where.push('tier=?');params.push(options.tier);}
-    if(options?.enabledOnly){where.push('enabled=1');}
-    const clause=where.length?`WHERE ${where.join(' AND ')}`:'';
-    const rows=this.store.db.prepare(`SELECT * FROM hotword_entries ${clause} ORDER BY CASE tier WHEN 'T1' THEN 0 WHEN 'T2' THEN 1 ELSE 2 END, weight DESC, hit_count DESC, updated_at DESC LIMIT ?`).all(...params,limit) as EntryRow[];
-    return rows.map(row=>this.toEntry(row));
+    const rows=await this.store.db.all<EntryRow>(`SELECT e.*,
+      ARRAY(SELECT a.alias FROM hotword_aliases a WHERE a.entry_id=e.id ORDER BY a.alias) AS aliases
+      FROM hotword_entries e WHERE ($1::text IS NULL OR tier=$1) AND (NOT $2::boolean OR enabled)
+      ORDER BY CASE tier WHEN 'T1' THEN 0 WHEN 'T2' THEN 1 ELSE 2 END, weight DESC, hit_count DESC, updated_at DESC,id LIMIT $3`,
+      [options?.tier??null,!!options?.enabledOnly,limit]);
+    return await asyncMap(rows,async row=>await this.toEntry(row));
   }
 
-  remove(id:string):boolean {
-    const result=this.store.db.prepare('DELETE FROM hotword_entries WHERE id=?').run(id);
+  async remove(id:string):Promise<boolean> {
+    const result=await this.store.db.run('DELETE FROM hotword_entries WHERE id=$1',[id]);
     return Number(result.changes)>0;
   }
 
-  setEnabled(id:string,enabled:boolean):boolean {
-    const result=this.store.db.prepare('UPDATE hotword_entries SET enabled=?,updated_at=? WHERE id=?').run(enabled?1:0,new Date().toISOString(),id);
+  async setEnabled(id:string,enabled:boolean):Promise<boolean> {
+    const result=await this.store.db.run('UPDATE hotword_entries SET enabled=$1,updated_at=$2 WHERE id=$3',[enabled,new Date().toISOString(),id]);
     return Number(result.changes)>0;
   }
 
@@ -278,7 +233,7 @@ export class HotwordService {
       catch{continue;}
       const sorted=[...candidates].sort((a,b)=>TIER_RANK[b.tier]-TIER_RANK[a.tier]);
       for(const candidate of sorted){
-        const res=this.upsert(candidate);
+        const res=await this.upsert(candidate);
         if(res.action==='inserted')inserted++;
         else if(res.action==='updated')updated++;
         else if(res.action==='blocked_as_alias')blockedAsAlias++;
@@ -289,7 +244,7 @@ export class HotwordService {
 
   /** Select <=30 high-value de-poisoned terms tailored to one recording:
    * 1) Call-recording filename terms, 2) T1 manual/edit terms, 3) top T1/T2 terms. */
-  selectForRecording(input:{title:string;sourceId?:string;limit?:number}):string[] {
+  async selectForRecording(input:{title:string;sourceId?:string;limit?:number}):Promise<string[]> {
     const cap=Math.max(1,Math.min(MAX_INJECTED_HOTWORDS,input.limit??MAX_INJECTED_HOTWORDS));
     const selected:string[]=[];
     const seen=new Set<string>();
@@ -305,14 +260,14 @@ export class HotwordService {
     for(const term of meta.filenameTerms)push(term);
 
     // Priority order: T1 owner/manual first, then T1 contacts/coding, then T2 memories. Never inject T3 directly.
-    const rows=this.store.db.prepare(`
+    const rows=await this.store.db.all(`
       SELECT term FROM hotword_entries
-      WHERE enabled=1 AND tier IN ('T1','T2')
+      WHERE enabled AND tier IN ('T1','T2')
       ORDER BY
         CASE WHEN source IN ('owner-manual','transcript-edit') THEN 0 WHEN tier='T1' THEN 1 ELSE 2 END,
         weight DESC, hit_count DESC, updated_at DESC
-      LIMIT ?
-    `).all(cap*2) as {term:string}[];
+      LIMIT $1
+    `,[cap*2]) as {term:string}[];
     for(const row of rows){
       if(selected.length>=cap)break;
       push(row.term);
@@ -323,9 +278,9 @@ export class HotwordService {
   /** Two-stage PhoneticHotwordSpotter: scan a Pass-1 transcript against the FULL
    * active hotword lexicon + registered confusion aliases to locate phonetic misses
    * for refinement triage or targeted chunk re-ASR. */
-  spotInTranscript(text:string):HotwordSpotMatch[] {
+  async spotInTranscript(text:string):Promise<HotwordSpotMatch[]> {
     if(!text||!text.trim())return [];
-    const entries=this.list({enabledOnly:true,limit:500}).filter(e=>e.tier!=='T3');
+    const entries=(await this.list({enabledOnly:true,limit:500})).filter(e=>e.tier!=='T3');
     if(!entries.length)return [];
     const matches:HotwordSpotMatch[]=[];
     const seenSpan=new Set<string>();
@@ -452,7 +407,7 @@ export class HotwordService {
       }).strict().parse(JSON.parse(cleaned));
       let distilled=0;
       for(const item of parsed.terms){
-        const outcome=this.upsert({term:item.term,category:item.category,tier:'T2',source:'llm-distill',weight:2.5,aliases:item.aliases});
+        const outcome=await this.upsert({term:item.term,category:item.category,tier:'T2',source:'llm-distill',weight:2.5,aliases:item.aliases});
         if(outcome.action==='inserted'||outcome.action==='updated')distilled++;
       }
       return {distilled};
@@ -472,13 +427,14 @@ export function registerBuiltinHotwordProviders(registry:HotwordRegistry,store:S
     id:'mote.hotwords.contacts',
     version:'1',
     defaultTier:'T1',
-    collect(){
-      const rows=store.db.prepare(`
-        SELECT DISTINCT json_extract(metadata_json,'$.manifest.item.title') AS title
-        FROM file_control_state
-        WHERE kind='file_version' AND json_extract(metadata_json,'$.manifest.item.mimeType') LIKE 'audio/%'
-        ORDER BY rowid DESC LIMIT 500
-      `).all() as {title:string|null}[];
+    async collect(){
+      const rows=await store.db.all(`
+        SELECT v.metadata_json#>>'{manifest,item,title}' AS title
+        FROM file_control_state v JOIN file_control_state h ON h.item_id=v.item_id AND h.kind='file_head' AND h.current
+        JOIN sources s ON s.id=h.revision AND s.enabled AND NOT s.excluded
+        WHERE v.kind='file_version' AND v.metadata_json#>>'{manifest,item,mimeType}' LIKE 'audio/%'
+        GROUP BY 1 ORDER BY max(v.created_at) DESC LIMIT 500
+      `) as {title:string|null}[];
       const freq=new Map<string,number>();
       for(const row of rows){
         if(!row.title)continue;
@@ -499,13 +455,13 @@ export function registerBuiltinHotwordProviders(registry:HotwordRegistry,store:S
     id:'mote.hotwords.coding',
     version:'1',
     defaultTier:'T1',
-    collect(){
-      const rows=store.db.prepare(`
-        SELECT json_extract(payload_json,'$.windowTitle') AS window_title, json_extract(payload_json,'$.provenance.document.coding.repository') AS repo
-        FROM items
-        WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.provenance.document.coding') IS NOT NULL
-        ORDER BY rowid DESC LIMIT 300
-      `).all() as {window_title:string|null;repo:string|null}[];
+    async collect(){
+      const rows=await store.db.all(`
+        SELECT i.payload_json->>'windowTitle' AS window_title, i.payload_json#>>'{provenance,document,coding,repository}' AS repo
+        FROM items i JOIN sources s ON s.id=coalesce(i.provenance_source_id,i.source_id) AND s.enabled AND NOT s.excluded
+        WHERE i.fingerprint IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.payload_json#>'{provenance,document,coding}' IS NOT NULL
+        ORDER BY i.ingest_seq DESC LIMIT 300
+      `) as {window_title:string|null;repo:string|null}[];
       const freq=new Map<string,number>();
       const tokenRe=/\b[A-Za-z][A-Za-z0-9._-]{2,28}\b/g;
       const stop=new Set(['src','app','apps','packages','test','tests','main','master','true','false','null','index','readme','json','yaml','http','https','localhost','users','documents','projects']);
@@ -534,12 +490,15 @@ export function registerBuiltinHotwordProviders(registry:HotwordRegistry,store:S
     id:'mote.hotwords.memories',
     version:'1',
     defaultTier:'T2',
-    collect(){
-      const rows=store.db.prepare(`
-        SELECT title, summary FROM memories
-        WHERE state='active'
-        ORDER BY rowid DESC LIMIT 200
-      `).all() as {title:string|null;summary:string|null}[];
+    async collect(){
+      const rows=await store.db.all(`
+        SELECT title, statement AS summary FROM memories m
+        WHERE status='published' AND superseded_by IS NULL
+          AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements_text(m.json->'evidenceIds') AS e(id)
+            LEFT JOIN items i ON i.id=e.id LEFT JOIN sources s ON s.id=coalesce(i.provenance_source_id,i.source_id)
+            WHERE i.id IS NULL OR i.deleted_at IS NOT NULL OR i.privacy_excluded OR s.enabled IS NOT TRUE OR s.excluded)
+        ORDER BY created_at DESC,id LIMIT 200
+      `) as {title:string|null;summary:string|null}[];
       const freq=new Map<string,number>();
       const tokenRe=/\b[A-Z][A-Za-z0-9._-]{2,28}\b/g;
       for(const row of rows){
@@ -574,7 +533,7 @@ export function registerHotwordRoutes(app:FastifyInstance,service:HotwordService
   app.get('/api/hotwords',async req=>{
     authorizeOwner(req);
     return {
-      items:service.list({limit:300}),
+      items:await service.list({limit:300}),
       providers:service.registry.list().map(p=>({id:p.id,version:p.version,defaultTier:p.defaultTier})),
       maxInjectedPerChunk:MAX_INJECTED_HOTWORDS,
     };
@@ -582,18 +541,18 @@ export function registerHotwordRoutes(app:FastifyInstance,service:HotwordService
   app.post('/api/hotwords',{bodyLimit:8192},async req=>{
     authorizeOwner(req);
     const body=addHotwordBody.parse(req.body);
-    const outcome=service.upsert({term:body.term,category:body.category,tier:'T1',source:body.source,weight:10,aliases:body.aliases});
+    const outcome=await service.upsert({term:body.term,category:body.category,tier:'T1',source:body.source,weight:10,aliases:body.aliases});
     if(outcome.action==='skipped_invalid')throw new StoreError('Invalid hotword term',400);
     return outcome;
   });
   app.delete('/api/hotwords/:id',async req=>{
     authorizeOwner(req);
     const id=z.string().uuid().parse((req.params as {id:string}).id);
-    if(!service.remove(id))throw new StoreError('Hotword not found',404);
+    if(!await service.remove(id))throw new StoreError('Hotword not found',404);
     return {deleted:true};
   });
   app.post('/api/hotwords/refresh',{bodyLimit:1024},async req=>{
     authorizeOwner(req);
-    return service.refreshFromProviders();
+    return await service.refreshFromProviders();
   });
 }

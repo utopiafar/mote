@@ -87,16 +87,16 @@ export function computeDualAsrDisagreement(primary:string,auxiliary:string):{rat
 
 /** Measure purely deterministic physical/statistical telemetry for auto-refinement gating.
  * Never performs semantic keyword dispatch — models interpret meaning when needed. */
-export function measureRefinementTelemetry(input:{
+export async function measureRefinementTelemetry(input:{
   transcript:Transcript;
   title:string;
   audioQuality?:FunasrAudioQuality;
   hotwords?:HotwordService;
   auxiliary?:AuxiliaryAsrTranscript|null;
-}):RefinementTelemetry {
+}):Promise<RefinementTelemetry> {
   const fullText=input.transcript.segments.map(s=>s.text).join('\n');
   const charCount=fullText.replace(/\s+/g,'').length;
-  const spottedHotwords=input.hotwords?input.hotwords.spotInTranscript(fullText):[];
+  const spottedHotwords=input.hotwords?await input.hotwords.spotInTranscript(fullText):[];
   const callMeta=parseCallRecordingFilename(input.title);
   const filenameContactMissing=Boolean(
     callMeta.isCallRecording&&callMeta.contactName&&!callMeta.isServiceNumber&&
@@ -199,7 +199,6 @@ export function applyVerifiedRefinementEdits(base:Transcript,proposed:readonly R
  * (`models.defaults.file`), personal hotwords, and optional Dual-ASR plugin.
  * Persists `mode` in `ConfigService` (`audio.refinement.mode`) when wired. */
 export class TranscriptRefinementService {
-  private cachedMode?:RefinementMode;
   constructor(
     private readonly store:Store,
     private readonly hotwords?:HotwordService,
@@ -207,23 +206,18 @@ export class TranscriptRefinementService {
     private readonly configService?:ConfigService,
   ){}
 
-  mode():RefinementMode {
-    if(this.cachedMode)return this.cachedMode;
+  async mode():Promise<RefinementMode> {
     const dom=tryReadDomain(this.configService,audioConfigDomain);
     if(dom)return dom.refinement.mode;
-    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
-      const row=this.store.db.prepare("SELECT value FROM runtime_state WHERE key='audio.refinement.mode'").get() as {value:string}|undefined;
-      if(row&&REFINEMENT_MODES.includes(row.value as RefinementMode))return row.value as RefinementMode;
-    }
-    return 'auto';
+    const row=await this.store.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='audio.refinement.mode'");
+    return REFINEMENT_MODES.find(mode=>mode===row?.value)??'auto';
   }
 
-  setMode(mode:RefinementMode):{mode:RefinementMode} {
-    this.cachedMode=mode;
+  async setMode(mode:RefinementMode) {
     if(this.configService&&tryReadDomain(this.configService,audioConfigDomain)){
-      void enqueueConfigDomainUpdate(this.configService,audioConfigDomain,cur=>({...cur,refinement:{...cur.refinement,mode}}));
-    }else if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
-      this.store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('audio.refinement.mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(mode);
+      await enqueueConfigDomainUpdate(this.configService,audioConfigDomain,cur=>({...cur,refinement:{...cur.refinement,mode}}));
+    }else{
+      await this.store.db.run("INSERT INTO runtime_state(key,value) VALUES('audio.refinement.mode',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",[mode]);
     }
     return {mode};
   }
@@ -242,18 +236,18 @@ export class TranscriptRefinementService {
     mimeType:string;
     sizeBytes:number;
   }):Promise<FileRefinementOutput|null> {
-    const mode=this.mode();
+    const mode=await this.mode();
     if(mode==='off'||mode==='manual')return null;
 
     // Optional Combo 3 Dual-ASR: only invoked when the auxiliary ASR plugin is explicitly enabled!
-    const auxState=this.auxiliaryAsr?.state();
+    const auxState=await this.auxiliaryAsr?.state();
     const auxiliary=auxState?.enabled
       ?await this.auxiliaryAsr!.transcribe({
         readOriginal:context.readOriginal,sizeBytes:context.sizeBytes,mimeType:context.mimeType,signal:context.signal,
       })
       :null;
 
-    const telemetry=measureRefinementTelemetry({
+    const telemetry=await measureRefinementTelemetry({
       transcript:context.transcript,title:context.title,audioQuality:context.audioQuality,
       hotwords:this.hotwords,auxiliary,
     });
@@ -333,11 +327,11 @@ Return JSON only: {"edits":[{"segmentIndex":0,"from":"exact substring in that se
 export function registerRefinementRoutes(app:FastifyInstance,service:TranscriptRefinementService,authorizeOwner:(req:FastifyRequest)=>void){
   app.get('/api/audio-refinement/settings',async req=>{
     authorizeOwner(req);
-    return {mode:service.mode()};
+    return {mode:await service.mode()};
   });
   app.post('/api/audio-refinement/settings',{bodyLimit:1024},async req=>{
     authorizeOwner(req);
     const body=z.object({mode:z.enum(REFINEMENT_MODES)}).strict().parse(req.body);
-    return service.setMode(body.mode);
+    return await service.setMode(body.mode);
   });
 }

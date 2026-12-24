@@ -32,3 +32,50 @@ test('voiceprint attribution, confirmation and wipe use transactional generated 
   assert.deepEqual(await service.getCallAttributions(captureId),[]);
   assert.equal((await service.ownerAnchorStatus()).state,'insufficient_data');
 });
+
+import {HotwordService,registerBuiltinHotwordProviders} from '../src/hotwords.js';
+import {createAuxiliaryAsrPlugin} from '../src/plugins/auxiliary-asr.js';
+import {TranscriptRefinementService} from '../src/transcript-refinement.js';
+
+test('hotword admission protects authoritative terms and their aliases across racing edits',async t=>{
+  const store=await setup(t),service=new HotwordService(store);
+  const dispose=registerBuiltinHotwordProviders(service.registry,store);
+  for(const provider of service.registry.list())assert.deepEqual(await provider.collect(),[]);
+  dispose();
+  await Promise.all([
+    service.upsert({term:'林墨',tier:'T1',source:'owner-manual'}),
+    service.upsert({term:'林末',tier:'T3',source:'generated'}),
+  ]);
+  const [entry]=await service.list({tier:'T1'});
+  assert.equal(entry.term,'林墨');
+  assert.deepEqual(entry.aliases,['林末']);
+  assert.equal((await service.list()).length,1);
+  assert.equal((await service.spotInTranscript('林末'))[0].canonicalTerm,'林墨');
+  assert.deepEqual(await service.selectForRecording({title:''}),['林墨']);
+  await assert.rejects(store.db.transaction(async()=>{
+    await service.remove(entry.id);
+    throw Error('receipt');
+  }),/receipt/);
+  assert.deepEqual(await service.list(),[entry]);
+  await service.setEnabled(entry.id,false);
+  assert.deepEqual(await service.list({enabledOnly:true}),[]);
+  assert.deepEqual(await service.selectForRecording({title:''}),[]);
+});
+
+test('auxiliary audio settings persist and a mid-read disable prevents transmission',async t=>{
+  const store=await setup(t);
+  let calls=0;
+  const {port}=createAuxiliaryAsrPlugin(store,{fetchImpl:async()=>{calls++;return new Response('{"text":"unexpected"}');}});
+  await port.configure({enabled:true,engine:'generated'});
+  assert.equal((await createAuxiliaryAsrPlugin(store).port.state()).engine,'generated');
+  const signal=new AbortController().signal;
+  const result=await port.transcribe({sizeBytes:4,mimeType:'audio/wav',signal,readOriginal:async function*(){
+    yield Buffer.from('test');
+    await port.configure({enabled:false});
+  }});
+  assert.equal(result,null);
+  assert.equal(calls,0);
+  const refinement=new TranscriptRefinementService(store);
+  await refinement.setMode('off');
+  assert.equal(await new TranscriptRefinementService(store).mode(),'off');
+});
