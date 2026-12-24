@@ -4,6 +4,7 @@ import test from 'node:test';
 import {randomUUID} from 'node:crypto';
 import {captureSchema} from '@mote/shared';
 import {EvidenceStore} from '../src/evidence-store.js';
+import {memoryImageLocators} from '../src/memory-image-grants.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 
@@ -53,6 +54,27 @@ test('immutable revisions serialize competing publishers and retire every origin
   assert.equal(await materials.get(a.id),undefined);
   assert.equal(await materials.forget(a.id),true);
   assert.equal(await store.db.get("SELECT 1 FROM material_state WHERE kind IN ('material_payload','material_revision','material_evidence','material_head')"),undefined);
+});
+
+test('Memory resolves the current image locator and its exact capture membership in one snapshot',async t=>{
+  const {materials,store}=await setup(t),id=randomUUID(),other=randomUUID();
+  for(const capture of [id,other])await store.ingest(captureSchema.parse({id:capture,capturedAt:'2026-09-24T01:03:00Z',
+    platform:'import',source:'note',deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:capture}));
+  const data=draft('Generated image fixture'),locator={captureId:id,sha256:'a'.repeat(64)};
+  data.members=[id,other].map(capture=>({id:capture,kind:'capture',ref:'capture:'+capture}));
+  data.blocks=[{id:'visual',kind:'text',format:'json',text:'Original',memberIds:[id],locator:{memoryImageOriginal:locator}},
+    {id:'different',kind:'text',format:'json',text:'Different member',memberIds:[other],locator:{memoryImageOriginal:locator}},
+    {id:'text',kind:'text',format:'plain',text:'Text only',memberIds:[id]}];
+  const material=await materials.publish(data),ids=await materials.evidenceIds(material.ref);
+  assert.equal(ids.length,3);
+  const calls=t.mock.method(store.db,'query');
+  const found=await memoryImageLocators(store,[...ids,ids[0],randomUUID()]);
+  const count=calls.mock.callCount();calls.mock.restore();
+  assert.deepEqual([...found],[[ids[0],locator]]);
+  assert.equal((await store.db.run(`DELETE FROM evidence_links WHERE owner_type='material_rev'
+    AND owner_id=$1 AND role=$2 AND target_type='capture'`,[material.id+'@'+material.revision,'member:'+id])).changes,1);
+  assert.equal((await memoryImageLocators(store,ids)).size,0,'a removed member cannot retain image authority');
+  assert.equal(count,1,'a separate membership read can see a later revision');
 });
 
 test('material search only exposes committed, indexed, current revisions and literal terms',async t=>{
