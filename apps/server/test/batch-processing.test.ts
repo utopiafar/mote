@@ -70,7 +70,7 @@ test('a failed reducer retries without repeating successful items, and one item 
   const one=await f.batch.submit(single,manual(f.node));await until(async ()=>(await f.batch.progress(one.id)).task.state==='succeeded');
   assert.equal((await f.batch.result(one.id))?.answer,'Generated answer: Generated single query');
   assert.equal((await f.batch.progress(one.id)).reduce,undefined);
-  assert.equal((await f.batch.submit(single,manual)).id,one.id);
+  assert.equal((await f.batch.submit(single,manual(f.node))).id,one.id);
   await new Promise(resolve=>setTimeout(resolve,25));assert.equal(calls.filter(q=>q==='Generated single query').length,1);
 });
 
@@ -251,7 +251,7 @@ for(const change of ['last-segment','source-disabled'] as const)test(`retrying a
   const transcript={durationMs:32000,coverage:'full' as const,engine:'generated',segments:Array.from({length:32},(_,index)=>({
     startMs:index*1000,endMs:(index+1)*1000,speaker:'Generated speaker',text:'Generated unchanged recording segment '+index,
   }))};
-  const original=await f.node.files.transcriptRevision(sourceId,{externalId:'recording',kind:'file',title:'Generated recording',observedAt:'2026-10-01T00:00:00Z'},'Generated original recording export',transcript,()=>{});
+  const original=await f.node.files.transcriptRevision(sourceId,{externalId:'recording',kind:'file',title:'Generated recording',deleted:false,observedAt:'2026-10-01T00:00:00Z'},'Generated original recording export',transcript,()=>{});
   const chunks=await f.node.files.chunks(original.id,0,200),ids=chunks.map(chunk=>chunk.id);
   assert.equal(ids.length,32);
   const batch=await f.batch.submit({operationId:'workflow:'+randomUUID(),requestId:randomUUID(),items:[{question:'Review every generated recording segment',evidenceIds:ids}]},manual(f.node));
@@ -435,7 +435,7 @@ test('restart recovers interrupted batch and conversation-backed owner query whi
  const ids=[await f.note('one'),await f.note('two'),await f.note('three')],batch=await f.batch.submit(request(ids),manual(f.node));await reached(batchEntered.promise);
  const progress=await f.batch.progress(batch.id),completed=progress.items.slice(0,2).map(step=>({stepId:step.id,taskId:String(step.input.itemId)}));
  assert.equal(progress.completed,2);
- const retained=async ()=>await Promise.all(completed.map(async ({stepId,taskId})=>({stepId,state:(await f.node.executor.get(stepId))?.state,...await f.node.store.db.get('SELECT input_json,result_json FROM task_records WHERE id=$1', [taskId])})));
+ const retained=async ()=>await Promise.all(completed.map(async ({stepId,taskId})=>({stepId,state:(await f.node.executor.get(stepId))?.state,...await f.node.store.db.get<{input_json:unknown;result_json:unknown}>('SELECT input_json,result_json FROM task_records WHERE id=$1', [taskId])})));
  const before=await retained();assert.ok(before.every(row=>row.state==='succeeded'&&Boolean(row.input_json)&&Boolean(row.result_json)));
  const mainId=(await f.node.app.inject({url:'/api/conversations/main',headers})).json().id;
  const accepted=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{conversationId:mainId,clientRequestId:randomUUID(),question:'Generated restart owner query',scope:{kind:'all'}}});
