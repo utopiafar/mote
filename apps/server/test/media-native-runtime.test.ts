@@ -56,13 +56,13 @@ test('cancellation also reaps a detached-output descendant that ignores TERM aft
  if(process.platform==='win32'){t.skip('POSIX process groups');return;}
  const folder=await mkdtemp(join(tmpdir(),'mote-dependency-descendant-'));t.after(()=>rm(folder,{recursive:true,force:true}));
  const ready=join(folder,'ready'),late=join(folder,'late'),controller=new AbortController();
- const descendant="const fs=require('node:fs');process.on('SIGTERM',()=>{});fs.writeFileSync(process.argv[1],String(process.pid));setTimeout(()=>fs.writeFileSync(process.argv[2],'late'),700);setInterval(()=>{},1000)";
+ const descendant="const fs=require('node:fs');process.on('SIGTERM',()=>{});const ready=process.argv[1];fs.writeFileSync(ready+'.tmp',String(process.pid));fs.renameSync(ready+'.tmp',ready);setTimeout(()=>fs.writeFileSync(process.argv[2],'late'),700);setInterval(()=>{},1000)";
  const parent="require('node:child_process').spawn(process.execPath,['-e',process.argv[1],process.argv[2],process.argv[3]],{stdio:'ignore'});setInterval(()=>{},1000)";
  const running=runMediaCommand(process.execPath,['-e',parent,descendant,ready,late],{signal:controller.signal});
  let pid;try{
   for(let i=0;i<200;i++){try{pid=Number(await readFile(ready,'utf8'));break;}catch{await delay(10);}}
-  assert.ok(pid,'generated child became ready');controller.abort();await assert.rejects(running);await delay(800);await assert.rejects(readFile(late));
- }finally{controller.abort();await running.catch(()=>{});if(pid)try{process.kill(pid,'SIGKILL');}catch(error){if(error.code!=='ESRCH')throw error;}}
+  assert.ok(typeof pid==='number'&&Number.isSafeInteger(pid)&&pid>1,'generated child became ready');controller.abort();await assert.rejects(running);await delay(800);await assert.rejects(readFile(late));
+ }finally{controller.abort();await running.catch(()=>{});if(pid&&Number.isSafeInteger(pid)&&pid>1)try{process.kill(pid,'SIGKILL');}catch(error){if(!(error instanceof Error&&'code' in error&&error.code==='ESRCH'))throw error;}}
 });
 
 async function isolatedInstaller(t:import('node:test').TestContext){

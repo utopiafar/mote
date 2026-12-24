@@ -116,6 +116,10 @@ test('failed insight steps retry with exponential backoff at most three times an
     await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
+  // This case advances the analyzer clock by hand. Keep its 1 ms wakeup
+  // from racing the explicit scan at the deadline while PostgreSQL yields.
+  // The next case exercises independent retries with real timers.
+  t.mock.timers.enable({apis:['setTimeout']});
   const pluginId = 'test.retry';
   const date = '2026-12-18';
   analyzer.register({
@@ -137,10 +141,15 @@ test('failed insight steps retry with exponential backoff at most three times an
   for (let retry = 1; retry <= 3; retry++) {
     const scheduled = await analyzer.ensureDates(pluginId, [date]);
     assert.deepEqual(scheduled.queuedDates, [], `retry ${retry} first waits for backoff`);
-    now += 60_000 * 2 ** (retry - 1) - 1;
+    const deadline = now + 60_000 * 2 ** (retry - 1);
+    assert.deepEqual(await store.db.get('SELECT retry_count, next_retry_at FROM plugin_insight_auto_retries WHERE step_id=$1',[stepId]),
+      {retry_count:retry - 1,next_retry_at:deadline});
+    now = deadline - 1;
     assert.deepEqual((await analyzer.ensureDates(pluginId, [date])).queuedDates, [], 'retry cannot run before its deadline');
     now += 1;
     assert.deepEqual((await analyzer.ensureDates(pluginId, [date])).queuedDates, [date], `retry ${retry} requeues the same step`);
+    assert.deepEqual(await store.db.get('SELECT retry_count, next_retry_at FROM plugin_insight_auto_retries WHERE step_id=$1',[stepId]),
+      {retry_count:retry,next_retry_at:0});
     await executor.drain([stepId]);
     assert.equal(runs, retry);
     await executor.fail(stepId, 'generated_failure');
@@ -225,7 +234,7 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
     }),
   });
   t.after(async () => {
-    plugin.close();
+    await plugin.close();
     await analyzer.close();
     await routes.close();
     await app.close();
