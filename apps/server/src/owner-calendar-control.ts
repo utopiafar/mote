@@ -19,11 +19,11 @@ export function createOwnerCalendarControl(input:{ownerActions:OwnerCalendarPort
    fields:{proposalJson:{type:'string',required:true,description:'JSON object matching the existing complete current-action calendar.create draft; no owner identity, message hash, grant or provider fields.'}},
   }],
   async execute(tool,args){
-   if(tool!==name){if(!input.channel?.definitions.some(value=>value.name===tool))throw rejected();return input.channel.execute(tool,args);}
+   if(tool!==name){if(!input.channel?.definitions.some(value=>value.name===tool))throw rejected();return await input.channel.execute(tool,args);}
    if(Object.keys(args).some(key=>key!=='proposalJson')||typeof args.proposalJson!=='string'||args.proposalJson.length>65536)throw rejected();
    let next:CurrentCalendarProposal;
    try{next=currentCalendarProposalSchema.parse(JSON.parse(args.proposalJson));}catch{throw rejected();}
-   if(next.action.kind!=='calendar.create'||!input.ownerActions.offerOwnerCalendar(input.messageId,input.sourceIds).some(target=>target.kind==='calendar.create'&&target.id===next.action.targetId))throw rejected();
+   if(next.action.kind!=='calendar.create'||!(await input.ownerActions.offerOwnerCalendar(input.messageId,input.sourceIds)).some(target=>target.kind==='calendar.create'&&target.id===next.action.targetId))throw rejected();
    if(proposal&&canonicalRecipeJson(proposal.action)!==canonicalRecipeJson(next.action))throw rejected();
    proposal??=next;
    return{data:{kind:'calendar.create',status:'proposed',externalEffect:'not_started'}};
@@ -40,33 +40,33 @@ export function createOwnerCalendarControl(input:{ownerActions:OwnerCalendarPort
  * The offer is tied to one running message; only the committed answer can
  * admit the durable Action. */
 export interface ConversationActionHandoff {
- offer(messageId:string,input:QueryInput,sourceIds?:readonly string[]):{
+ offer(messageId:string,input:QueryInput,sourceIds?:readonly string[]):Promise<{
   input:QueryInput;
-  propose(draft:AssistantDraftProposal|undefined,runId:string,assertMessageCurrent:()=>void):CurrentActionReference|undefined;
- };
- commit(messageId:string,reference:CurrentActionReference,runId:string):void;
+  propose(draft:AssistantDraftProposal|undefined,runId:string,assertMessageCurrent:()=>void|Promise<void>):Promise<CurrentActionReference|undefined>;
+ }>;
+ commit(messageId:string,reference:CurrentActionReference,runId:string):Promise<void>;
 }
 
 export function createConversationActionHandoff(calendar:()=>OwnerCalendarPort):ConversationActionHandoff{
  return {
-  offer(messageId,input,sourceIds){
+  async offer(messageId,input,sourceIds){
    const ownerActions=calendar();
-   const targets=ownerActions.offerOwnerCalendar(messageId,sourceIds);
+   const targets=await ownerActions.offerOwnerCalendar(messageId,sourceIds);
    const control=targets.some(target=>target.kind==='calendar.create')?
     createOwnerCalendarControl({ownerActions,messageId,sourceIds,channel:input.hostControlChannel}):undefined;
    return {
     input:{...input,ownerActionTargets:targets,...(control?{hostControlChannel:control.channel}:{})},
-    propose(draft,runId,assertMessageCurrent){
+    async propose(draft,runId,assertMessageCurrent){
      const proposal=control?.resolve(draft)??draft;
      if(proposal?.input!=='current-action')return;
-     assertMessageCurrent();
-     return calendar().proposeOwnerCalendar(messageId,proposal,runId);
+     await assertMessageCurrent();
+     return await calendar().proposeOwnerCalendar(messageId,proposal,runId);
     },
    };
   },
-  commit(messageId,reference,runId){
+  async commit(messageId,reference,runId){
    const ownerActions=calendar();
-   ownerActions.acceptOwnerCalendar(messageId,reference,runId);
+   await ownerActions.acceptOwnerCalendar(messageId,reference,runId);
    ownerActions.wakeOwnerCalendar(reference.id);
   },
  };

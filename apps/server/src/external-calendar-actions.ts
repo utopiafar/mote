@@ -1,3 +1,4 @@
+import {lockEvidence} from './pg-evidence.js';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {calendarExpired,isCentralConnectorActionTarget,type ActionProposal,type CentralConnectorActionTarget,type ExternalCalendarOrigin} from '@mote/shared';
@@ -42,8 +43,8 @@ export class ExternalCalendarActions {
     if(!this.authority.enabled())return [];
     return this.capabilities.centralConnectors().filter(({target})=>Boolean(target.calendarId)&&target.capabilityId==='calendar.manage'&&target.capabilityVersion===1);
   }
-  mint(raw:unknown,assertOwner:()=>void){
-    return this.connections.mintMcpCalendar(raw,target=>{
+  async mint(raw:unknown,assertOwner:()=>void){
+    return await this.connections.mintMcpCalendar(raw,target=>{
       assertOwner();
       if(!this.authority.enabled())throw new ConnectionError('mcp_disabled',409,moteText('在 mote.yaml 配置 connectors.mcpReadToken 并开启 connectors.mcpEnabled，再重启节点。'));
       const choice=this.targets().find(choice=>isDeepStrictEqual(choice.target,target));
@@ -70,68 +71,66 @@ export class ExternalCalendarActions {
     const grant=this.grant(connectionId);
     return {calendarName:grant.name,available:this.targetCurrent(grant)};
   }
-  private read(origin:ExternalCalendarOrigin){
-    const row=this.store.db.prepare('SELECT json FROM action_meta WHERE key=?').get(receiptKey(origin));
+  private async read(origin:ExternalCalendarOrigin){
+    const row=await this.store.db.get('SELECT json::text AS json FROM action_meta WHERE key=$1',[receiptKey(origin)]);
     return row?parseStoredJson<Admission>(JSON.parse(String(row.json)).private):undefined;
   }
-  private present(origin:ExternalCalendarOrigin,record:Admission):ExternalCalendarReceipt{
-    const action=this.actions.get(record.actionId);
+  private async present(origin:ExternalCalendarOrigin,record:Admission):Promise<ExternalCalendarReceipt>{
+    const action=await this.actions.get(record.actionId);
     if(action.kind!=='calendar.create'||!isDeepStrictEqual(action.externalCalendar,origin)||!action.operationId)throw new ConnectorError('calendar_receipt_unavailable',409);
+    this.grant(origin.connectionId);
     return {
       requestId:origin.requestId,actionId:action.id,operationId:action.operationId,status:action.status,
       ...(action.status==='succeeded'&&action.externalId?{externalId:action.externalId}:{}),
     };
   }
-  receipt(connectionId:string,requestId:string){
+  async receipt(connectionId:string,requestId:string){
     this.grant(connectionId);
-    const origin={connectionId,requestId},record=this.read(origin);
+    const origin={connectionId,requestId},record=await this.read(origin);
     if(!record)throw new ConnectorError('calendar_receipt_not_found',404);
-    return this.present(origin,record);
+    return await this.present(origin,record);
   }
   async create(connectionId:string,raw:ExternalCalendarCreate,signal:AbortSignal){
     const {requestId,instruction,event}=externalCalendarCreateSchema.parse(raw);
     const origin={connectionId,requestId},inputHash=recipeFingerprint({instruction,event});
     const currentSignal=AbortSignal.any([signal,this.stop.signal]);
     currentSignal.throwIfAborted();
-    const grant=this.grant(connectionId),prior=this.read(origin);
+    const grant=this.grant(connectionId),prior=await this.read(origin);
     if(prior){
       if(prior.inputHash!==inputHash)throw conflict();
-      return this.present(origin,prior);
+      return await this.present(origin,prior);
     }
     if(!this.targetCurrent(grant)||calendarExpired(event))throw unavailable();
-    const {receipt,created}=this.accept(origin,{actionId:randomUUID(),inputHash,eventHash:recipeFingerprint(event)},event,grant);
-    if(created)this.wake(receipt.actionId);
-    return receipt;
+    return await this.accept(origin,{actionId:randomUUID(),inputHash,eventHash:recipeFingerprint(event)},event,grant,currentSignal);
   }
-  private accept(origin:ExternalCalendarOrigin,record:Admission,event:ExternalCalendarCreate['event'],grant:McpCalendarGrant){
+  private async accept(origin:ExternalCalendarOrigin,record:Admission,event:ExternalCalendarCreate['event'],grant:McpCalendarGrant,signal:AbortSignal){
     const db=this.store.db;
-    db.exec('BEGIN IMMEDIATE');
-    try{
-      const prior=this.read(origin);
+    return await db.transaction(async tx=>{
+      await lockEvidence(tx,['actions:proposals']);
+      signal.throwIfAborted();
+      const prior=await this.read(origin);
       if(prior){
         if(prior.inputHash!==record.inputHash)throw conflict();
-        const receipt=this.present(origin,prior);
-        db.exec('COMMIT');
-        return {receipt,created:false};
+        const receipt=await this.present(origin,prior);
+        return receipt;
       }
       if(!isDeepStrictEqual(grant,this.grant(origin.connectionId))||!this.targetCurrent(grant)||calendarExpired(event))throw unavailable();
-      db.prepare('INSERT INTO action_meta VALUES(?,?)').run(receiptKey(origin),JSON.stringify({private:JSON.stringify(record)}));
-      const action=this.actions.proposeExternalCalendar(record.actionId,event,grant.target,origin);
-      this.actions.confirm(action.id,{version:action.version,event:action.event,target:action.target});
-      const receipt=this.present(origin,record);
-      db.exec('COMMIT');
-      return {receipt,created:true};
-    }catch(error){
-      if(db.isTransaction)db.exec('ROLLBACK');
-      throw error;
-    }
+      await db.run('INSERT INTO action_meta VALUES($1,$2)',[receiptKey(origin),JSON.stringify({private:JSON.stringify(record)})]);
+      const action=await this.actions.proposeExternalCalendar(record.actionId,event,grant.target,origin);
+      await this.actions.confirm(action.id,{version:action.version,event:action.event,target:action.target});
+      const receipt=await this.present(origin,record);
+      signal.throwIfAborted();
+      if(!isDeepStrictEqual(grant,this.grant(origin.connectionId))||!this.targetCurrent(grant))throw unavailable();
+      tx.afterCommit(()=>this.wake(receipt.actionId));
+      return receipt;
+    });
   }
-  current(action:ActionProposal){
+  async current(action:ActionProposal){
     const origin=action.externalCalendar;
     if(!origin||action.kind!=='calendar.create'||action.evidence.length||action.ownerInstruction||action.related||
       !isCentralConnectorActionTarget(action.target)||calendarExpired(action.event))return false;
     try{
-      const grant=this.grant(origin.connectionId),record=this.read(origin);
+      const grant=this.grant(origin.connectionId),record=await this.read(origin);
       return record?.actionId===action.id&&record.eventHash===recipeFingerprint(action.event)&&isDeepStrictEqual(grant.target,action.target)&&this.targetCurrent(grant);
     }catch{return false;}
   }

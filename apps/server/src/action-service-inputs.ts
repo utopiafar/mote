@@ -78,10 +78,11 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
         ...(ownerCalendar?{ownerCalendar:{
           offerOwnerCalendar:ownerCalendar.offer.bind(ownerCalendar),proposeOwnerCalendar:ownerCalendar.propose.bind(ownerCalendar),acceptOwnerCalendar:ownerCalendar.accept.bind(ownerCalendar),
           wakeOwnerCalendar(id:string){
-            // This callback may be requested inside the query transaction. It
-            // reads the durable accepted receipt only after that synchronous
-            // transaction returned; rollback leaves no executable Action.
-            queueMicrotask(()=>{if(!closed&&!deps.store.db.inTransaction&&ownerCalendar!.accepted(id))void tickManaged().catch(()=>{});});
+            deps.store.db.afterCommit(()=>{
+              if(!closed)void track((async()=>{
+                if(await ownerCalendar!.accepted(id)&&!closed)await tickManaged();
+              })()).catch(()=>{});
+            });
           },
         }}:{}),
         async tick(){if(closed)throw new StoreError('Actions services are unavailable',503);await current.tick();if(!closed)await tickManaged();},

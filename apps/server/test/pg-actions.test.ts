@@ -125,3 +125,70 @@ test('command receipts pin the connector build and owner scope, with revocation 
   assert.equal(executed,1);
   assert.equal((await actions.get(later)).status,'approved');
 });
+
+async function calendarFixture(t:import('node:test').TestContext){
+  const dir=await mkdtemp('/tmp/mote-pg-calendar-'),store=await EvidenceStore.open(dir,{databaseUrl:''});
+  const {Connections}=await import('../src/connections.js');
+  const {Conversations}=await import('../src/conversations.js');
+  const {OwnerCalendarInstructions}=await import('../src/owner-calendar-instructions.js');
+  const {ExternalCalendarActions}=await import('../src/external-calendar-actions.js');
+  const {ActionCapabilities}=await import('../src/plugins/action-capabilities.js');
+  const {centralCalendarPluginCapabilitySchema}=await import('@mote/shared');
+  const {sha256}=await import('../src/evidence-store.js');
+  const sources=new SourceStore(store),connections=new Connections(store,sources),files=new FileStore(store,sources);
+  await connections.init();
+  const capability=centralCalendarPluginCapabilitySchema.parse({id:'calendar.manage',version:1,inputSchema:'calendar.event.v1',outputSchema:'calendar.receipt.v1',
+    operations:['calendar.create','calendar.update','calendar.cancel','calendar.complete'],executionLocation:'central-connector',risk:'calendar-write',
+    constraints:{writableCalendar:true,completeEvent:true,currentEvidence:true,unexpiredCreatesAndUpdates:true,noParticipants:true,existingMoteEventsOnly:true,completionInMoteOnly:true}});
+  const identity={packageId:'generated-calendar',instanceId:'generated',instanceRevision:1,releaseDigest:'c'.repeat(64),capabilityDigest:sha256(JSON.stringify(capability))};
+  const capabilities=new ActionCapabilities(store,sources,connections,()=>[{name:'Generated calendar',calendarId:'generated',identity,capability}]);
+  const chat=new Conversations(store);
+  const wakes:string[]=[];
+  let owner:InstanceType<typeof OwnerCalendarInstructions>,external:InstanceType<typeof ExternalCalendarActions>,revoked=false;
+  const actions=new Actions(store,files,async()=>{throw Error('unexpected query');},()=>false,{
+    connectorTargets:()=>capabilities.centralConnectors(),ownerInstructionCurrent:action=>owner.current(action),externalCalendarCurrent:action=>external.current(action)
+  });
+  await actions.initialize();
+  owner=new OwnerCalendarInstructions(store,actions,{conversations:chat,assertContext:async input=>{
+    assert.ok(input.historyContext);
+    await chat.assertHistoryContext(input.historyContext);
+    if(revoked)throw Error('revoked');
+  }},current=>capabilities.resolveCentralTarget(current)?.identity);
+  external=new ExternalCalendarActions(store,actions,capabilities,connections,{enabled:()=>true},id=>wakes.push(id));
+  t.after(async()=>{await external.close();await actions.close();await files.close();await connections.close();await store.close();await rm(dir,{recursive:true,force:true});});
+  return {store,actions,chat,owner,external,wakes,withdraw:()=>{revoked=true;}};
+}
+
+test('the exact owner instruction and history must survive through the conversation and calendar commit',async t=>{
+  const {store,chat,owner,actions,withdraw}=await calendarFixture(t);
+  const message=await chat.receive({question:'Create the generated appointment'}),runId=randomUUID();
+  const queued=await chat.attachRun(message.id,runId,{expectedVersion:message.version});
+  const running=await chat.running(message.id,{expectedVersion:queued.version});
+  const [choice]=await owner.offer(message.id);
+  const reference=await owner.propose(message.id,{goal:'Create appointment',input:'current-action',action:{kind:'calendar.create',targetId:choice.id,event}},runId);
+  const accept=()=>store.db.transaction(async()=>{
+    await chat.complete(message.id,{runId,answer:'Generated',citations:[],trace:[],currentAction:reference,evidenceDependencies:{version:1,complete:true,ids:[]}},{expectedVersion:running.version});
+    await owner.accept(message.id,reference,runId);
+  });
+  await assert.rejects(store.db.transaction(async()=>{await accept();throw Error('rollback');}),/rollback/);
+  assert.equal((await chat.message(message.id)).status,'running');
+  assert.equal((await actions.page()).total,0);
+  await accept();
+  assert.equal(await owner.accepted(reference.id),true);
+  withdraw();
+  assert.equal(await owner.accepted(reference.id),false);
+  assert.equal((await actions.get(reference.id)).status,'stale');
+});
+
+test('generated external calendar receipts replay once and publish a wake only after commit',async t=>{
+  const {store,external,wakes}=await calendarFixture(t);
+  const [choice]=external.targets();
+  const {credential}=await external.mint({label:'Generated',serverUrl:'http://127.0.0.1:39999',target:choice.target},()=>{});
+  const input={requestId:randomUUID(),instruction:'Create the generated appointment',event};
+  const submit=()=>external.create(credential.id,input,new AbortController().signal);
+  await assert.rejects(store.db.transaction(async()=>{await submit();assert.deepEqual(wakes,[]);throw Error('rollback');}),/rollback/);
+  const [a,b]=await Promise.all([submit(),submit()]);
+  assert.deepEqual(a,b);assert.deepEqual(wakes,[a.actionId]);
+  assert.deepEqual(await external.receipt(credential.id,input.requestId),a);
+  await assert.rejects(external.create(credential.id,{...input,instruction:'changed'},new AbortController().signal));
+});
