@@ -233,7 +233,11 @@ const connector = {
       timer = undefined;
       if (!initialized || closed || !doc.archiveAuthorized || !doc.selected.length) return;
       timer = setInterval(() => {
-        if (!closed && doc.archiveAuthorized && doc.selected.length) void sync().catch(() => {});
+        if (!closed && doc.archiveAuthorized && doc.selected.length) void sync().catch(() => {
+          // No HTTP caller observes scheduled work. Surface an unexpected
+          // lease or host failure even when no checkpoint could be opened.
+          if (!closed && !code) {state = 'error'; code = 'feishu_session_sync_failed';}
+        });
       }, intervalMs);
       timer.unref?.();
     };
@@ -314,7 +318,8 @@ const connector = {
 
     const scanPin = (item, source) => {
       const accountId = doc.accountId, generation = selectionGeneration, lease = binding.captureRead({accountId, type: item.type});
-      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0};
+      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0,
+        ...(source.syncAccessVersion ? {syncAccessVersion: source.syncAccessVersion} : {})};
       const check = () => {
         if (closed || generation !== selectionGeneration || !doc.archiveAuthorized || doc.accountId !== accountId || !doc.selected.includes(item)) throw new FeishuSessionError('feishu_session_scope_changed', 409);
         lease();
@@ -322,10 +327,10 @@ const connector = {
       const current = async () => {
         try {
           check();
-          await ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion);
+          await ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion, condition.syncAccessVersion);
           check();
         } catch (error) {
-          if (![404, 409].includes(error?.statusCode)) throw error;
+          if (!['source_not_found', 'source_scope_changed', 'lark_im_scope_changed'].includes(error?.code)) throw error;
           throw new FeishuSessionError('feishu_session_scope_changed', 409);
         }
       };
@@ -476,9 +481,9 @@ const connector = {
           const source = await ctx.sources.getSource(sourceId(item.id));
           if (!source.enabled) continue;
           current = await openScan(item, source); await current.pin.current();
-          await ctx.sources.reportStatus(current.id, {state: 'syncing', coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion);
+          await ctx.sources.reportStatus(current.id, {state: 'syncing', coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion, current.pin.condition.syncAccessVersion);
           await readHistory(current, counts); await current.pin.current();
-          await ctx.sources.reportStatus(current.id, {state: 'idle', lastSyncAt: now(), coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion);
+          await ctx.sources.reportStatus(current.id, {state: 'idle', lastSyncAt: now(), coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion, current.pin.condition.syncAccessVersion);
           conversations++; current = undefined;
         }
         doc.lastSyncAt = now(); await persist(); state = 'idle';
@@ -497,7 +502,7 @@ const connector = {
           if (['feishu_session_page_changed', 'feishu_session_pagination_invalid'].includes(code)) {scan = {...scan, processed: 0, contentPartial: false, complete: false, history: position()};delete scan.thread;}
           try {await saveScan(current, scan);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
           if (await stale()) rejectStale();
-          try {await ctx.sources.reportStatus(current.id, {state, code, coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
+          try {await ctx.sources.reportStatus(current.id, {state, code, coverage: coverage(current.scan)}, current.pin.condition.syncScopeVersion, current.pin.condition.syncAccessVersion);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
         }
         throw failure;
       }

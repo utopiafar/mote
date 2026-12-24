@@ -1,5 +1,10 @@
+import {deleteEvidenceLinksByOwner} from './evidence-links.js';
+import {forgetRetiredConversationRoots} from './conversation-retention.js';
+import {codingGroupCheckpoint,forgetCodingSource,hasCodingConversationData,ingestCodingBatch,type CodingIngestOptions} from './coding-conversation.js';
+import type {MaterialMemoryWork} from './material-memory-work.js';
+import type {MaterialStore} from './materials.js';
 import {sourceItemToIngestEnvelope} from './ingest-adapters.js';
-import {regroupIngestSiblings} from './ingest-pipeline.js';
+import {IngestPipeline,regroupIngestSiblings} from './ingest-pipeline.js';
 import {materialAnchors} from './evidence-dependencies.js';
 import {onSourceConnectionChangedForCards,onSourceConnectionDeletedForCards} from './assistant-card-storage.js';
 import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
@@ -29,6 +34,11 @@ class SourceNotFound extends StoreError{
 }
 export function isAbsentSource(error:unknown){
   return error instanceof SourceNotFound;
+}
+
+export function matchesSyncScope(source:SourceConnection,scope:number,access?:number){
+  return source.enabled&&(source.syncScopeVersion??0)===scope&&
+    (access===undefined||(source.syncAccessVersion??0)===access);
 }
 
 export class SourceStore {
@@ -77,7 +87,7 @@ export class SourceStore {
     await lockEvidence(tx,['source:'+input.id]);
     await authorize?.(input);
     const existing=(await tx.get<{config_json:SourceConnection}>(`SELECT config_json FROM sources WHERE id=$1 AND ${SOURCE_REGISTERED_SQL} FOR UPDATE`,[input.id]))?.config_json;
-    if(input.syncScopeVersion!==undefined||input.syncPolicyVersion!==undefined)throw new StoreError('Source synchronization version is read-only',403);
+    if(input.syncScopeVersion!==undefined||input.syncPolicyVersion!==undefined||input.syncAccessVersion!==undefined)throw new StoreError('Source synchronization version is read-only',403);
     if(input.ownerAccount)throw new StoreError('Source owner account is host-managed metadata',403);
     if(input.sourceContext)throw new StoreError('Source context is owner control plane metadata; use the source context API',403);
     if(!this.capabilities.has(input.kind))throw new StoreError('Source adapter is not installed',409);
@@ -93,11 +103,12 @@ export class SourceStore {
   }
   update(id:string,patch:{name?:string;enabled?:boolean;retention?:SourceConnection['retention'];initialSync?:'all'|'new_only';ownerRelation?:OwnerRelation|null},authorize?:(source:SourceConnection)=>void|Promise<void>){
     return this.store.db.transaction(async tx=>{
-    if('syncScopeVersion' in patch||'syncPolicyVersion' in patch)throw new StoreError('Source synchronization version is read-only',403);
+    if('syncScopeVersion' in patch||'syncPolicyVersion' in patch||'syncAccessVersion' in patch)throw new StoreError('Source synchronization version is read-only',403);
     if('ownerAccount' in patch)throw new StoreError('Source owner account is host-managed metadata',403);
     const existing=await this.sourceForUpdate(id),{createdAt:_,updatedAt:__,status:___,capabilities:____,...fields}=existing,input=sourceConnectionSchema.parse({...fields,...patch,...('ownerRelation' in patch?{ownerRelation:patch.ownerRelation??undefined,ownerRelationVersion:(existing.ownerRelationVersion??0)+(patch.ownerRelation!==(existing.ownerRelation??null)?1:0)||undefined}:{})});
     if(input.enabled&&!this.capabilities.has(input.kind))throw new StoreError('Source adapter is not installed',409);
     const value={...existing,...input,updatedAt:new Date().toISOString()};
+    if(existing.enabled&&!input.enabled)value.syncAccessVersion=(existing.syncAccessVersion??0)+1;
     // A new owner-selected history policy has no coverage until its producer
     // starts the new range; ordinary pause/resume keeps the current checkpoint.
     if((existing.initialSync??'all')!==(input.initialSync??'all')){value.syncScopeVersion=(existing.syncScopeVersion??0)+1;value.syncPolicyVersion=(existing.syncPolicyVersion??0)+1;if(value.status){const {coverage,...status}=value.status;value.status=status;}}
@@ -136,7 +147,7 @@ export class SourceStore {
     });
   }
   private present(value:SourceConnection):SourceConnection{return this.capabilities.has(value.kind)?{...value,capabilities:{...this.capabilities.describe(value),...(value.kind==='coding-agent'?{codingEvidenceFieldsVersion:1 as const}:{})}}:{...value,enabled:false,status:{...value.status,state:'error',code:'source_adapter_unavailable'}};}
-  /** Notify consumers with frozen source selections in the source write transaction. */
+  /** Notify consumers with frozen source selections after the source write commits. */
   onAuthorizationChange(listener:(id:string)=>void|Promise<void>){
     this.authorizationListeners.add(listener);
     return ()=>{this.authorizationListeners.delete(listener);};
@@ -169,43 +180,43 @@ export class SourceStore {
   }
   /** A withdrawal is one authorization change. Never publish a cleared
    * checkpoint while the previous grant is still enabled. */
-  withdrawSync(id:string,code?:string,authorize?:(source:SourceConnection)=>void){
+  withdrawSync(id:string,code?:string,authorize?:(source:SourceConnection)=>void|Promise<void>){
     return this.control(async()=>{
       const value=await this.sourceForUpdate(id);
-      authorize?.(value);
+      await authorize?.(value);
       const status=code?sourceStatusSchema.parse({state:'permission_required',code}):undefined;
       await this.save({...value,enabled:false,status,syncScopeVersion:(value.syncScopeVersion??0)+1,updatedAt:new Date().toISOString()},value);
-      authorize?.(value);
+      await authorize?.(value);
     });
   }
-  private checkScope(value:SourceConnection,expectedVersion:number){
-    if(!value.enabled||(value.syncScopeVersion??0)!==expectedVersion)throw new StoreError('Source synchronization scope changed',409);
+  private checkScope(value:SourceConnection,expectedVersion:number,expectedAccess?:number){
+    if(!matchesSyncScope(value,expectedVersion,expectedAccess))throw Object.assign(new StoreError('Source synchronization scope changed',409),{code:'source_scope_changed'});
     return value;
   }
   /** Optimistic read. Mutations lock the live source and validate again at commit. */
-  async assertSyncScope(id:string,expectedVersion:number){
-    return this.checkScope(await this.getSource(id),expectedVersion);
+  async assertSyncScope(id:string,expectedVersion:number,expectedAccess?:number){
+    return this.checkScope(await this.getSource(id),expectedVersion,expectedAccess);
   }
-  reportStatus(id:string,status:NonNullable<SourceConnection['status']>,expectedScopeVersion?:number,authorize?:(source:SourceConnection)=>void){
+  reportStatus(id:string,status:NonNullable<SourceConnection['status']>,expectedScopeVersion?:number,authorize?:(source:SourceConnection)=>void|Promise<void>,expectedAccess?:number){
     return this.control(async()=>{
       const value=await this.sourceForUpdate(id);
-      authorize?.(value);
-      if(expectedScopeVersion!==undefined)this.checkScope(value,expectedScopeVersion);
+      await authorize?.(value);
+      if(expectedScopeVersion!==undefined)this.checkScope(value,expectedScopeVersion,expectedAccess);
       const input=sourceStatusSchema.parse(status),coverage=input.coverage??value.status?.coverage;
       const next={...value,status:{...input,...(coverage?{coverage}:{})},updatedAt:new Date().toISOString()};
       await this.save(next,value);
-      authorize?.(value);
+      await authorize?.(value);
     });
   }
   /** Explicit range/authorization changes withdraw coverage and advance the
    * durable generation even when no coverage has been published yet. */
-  resetCoverage(id:string,authorize?:(source:SourceConnection)=>void){
+  resetCoverage(id:string,authorize?:(source:SourceConnection)=>void|Promise<void>){
     return this.control(async()=>{
       const value=await this.sourceForUpdate(id),next={...value,syncScopeVersion:(value.syncScopeVersion??0)+1,updatedAt:new Date().toISOString()};
-      authorize?.(value);
+      await authorize?.(value);
       if(value.status){const {coverage,...status}=value.status;next.status=status;}
       await this.save(next,value);
-      authorize?.(value);
+      await authorize?.(value);
     });
   }
   private item(c:CaptureRecord,current:boolean):SourceItemRecord {
@@ -325,7 +336,7 @@ export class SourceStore {
         }
         await transaction?.(ack,index);
       },async()=>{
-        const live=this.checkScope(await this.sourceForUpdate(sourceId),source.syncScopeVersion??0);
+        const live=this.checkScope(await this.sourceForUpdate(sourceId),source.syncScopeVersion??0,source.syncAccessVersion??0);
         if(live.retention!==source.retention||live.kind!==source.kind||live.deviceId!==source.deviceId||live.platform!==source.platform)
           throw new StoreError('Source changed during intake',409);
         await authorize?.(source);
@@ -364,5 +375,108 @@ export class SourceStore {
       FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL GROUP BY layer`);
     return {sources:(await this.listSources()).length,layers,originals:'PostgreSQL retains authored text and source snapshots.',
       index:'pg_trgm and optional embeddings',history:'Immutable revisions with a current pointer.'};
+  }
+}
+
+type PipelineIdentity={id:string;storage:string};
+
+/** Durable source bindings, policy and conversation receipts share the source
+ * row. The runtime supplies admission and policy, never a transaction handle. */
+export class SourcePipelineStore {
+  private readonly ingest:IngestPipeline;
+  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly memoryWork:MaterialMemoryWork){
+    this.ingest=new IngestPipeline(store.db);
+  }
+
+  groupCheckpoint(sourceId:string,group:string){
+    return codingGroupCheckpoint(this.store.db,sourceId,group);
+  }
+
+  async options(sourceId:string){
+    const row=await this.store.db.get<{metadata_json:unknown}>(
+      "SELECT metadata_json FROM connector_sync_state WHERE id=$1 AND kind='source_pipeline_config'",['sp_cfg:'+sourceId]);
+    return row?.metadata_json??{};
+  }
+
+  binding(sourceId:string){
+    return this.store.db.get<PipelineIdentity>(
+      "SELECT revision AS id,content_text AS storage FROM connector_sync_state WHERE id=$1 AND kind='source_pipeline_binding'",['sp_bind:'+sourceId]);
+  }
+
+  async conversationScope(sourceId:string){
+    const row=await this.store.db.get<{source:SourceConnection|null;id:string;storage:string}>(`
+      SELECT s.config_json AS source,b.revision AS id,b.content_text AS storage
+      FROM connector_sync_state b LEFT JOIN sources s ON s.id=b.item_id AND s.config_json->>'id' IS NOT NULL
+      WHERE b.id=$1 AND b.kind='source_pipeline_binding'`,['sp_bind:'+sourceId]);
+    if(row)return {source:row.source,binding:{id:row.id,storage:row.storage}};
+  }
+
+  receive(source:SourceConnection,items:SourceItem[],pipeline:PipelineIdentity,
+      options:()=>Promise<CodingIngestOptions>,assertCurrent:()=>Promise<void>){
+    return this.store.db.transaction(async tx=>{
+      const current=await tx.get<{enabled:boolean;kind:string}>('SELECT enabled,kind FROM sources WHERE id=$1 FOR UPDATE',[source.id]);
+      if(!current?.enabled||current.kind!==source.kind)throw new StoreError('Source is paused or changed',409);
+      await assertCurrent();
+      const result=await ingestCodingBatch(this.store.db,this.ingest,this.materials,this.memoryWork,source,items,await options());
+      await tx.run(`INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text)
+        VALUES($1,$2,'source_pipeline_binding',$3,$4) ON CONFLICT(id) DO NOTHING`,
+        ['sp_bind:'+source.id,source.id,pipeline.id,pipeline.storage]);
+      await assertCurrent();
+      return result;
+    });
+  }
+
+  configure<T extends {pipelineId?:string}>(sourceId:string,value:T,
+      select:(source:SourceConnection|undefined)=>Promise<PipelineIdentity|undefined>,
+      assertCurrent:(selected:PipelineIdentity|undefined)=>void){
+    return this.store.db.transaction(async tx=>{
+      const row=await tx.get<{config_json:SourceConnection}>(
+        `SELECT config_json FROM sources WHERE id=$1 AND ${SOURCE_REGISTERED_SQL} FOR UPDATE`,[sourceId]);
+      const selected=await select(row?.config_json);
+      if(value.pipelineId&&selected){
+        await tx.run(`INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text)
+          VALUES($1,$2,'source_pipeline_binding',$3,$4)
+          ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,updated_at=now()`,
+          ['sp_bind:'+sourceId,sourceId,selected.id,selected.storage]);
+      }
+      await tx.run(`INSERT INTO connector_sync_state(id,item_id,kind,metadata_json)
+        VALUES($1,$2,'source_pipeline_config',$3)
+        ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=now()`,['sp_cfg:'+sourceId,sourceId,value]);
+      assertCurrent(selected);
+      return value;
+    });
+  }
+
+  async forget(sourceId:string,pause:(id:string)=>Promise<unknown>,assertCurrent:()=>void){
+    await this.store.db.transaction(async tx=>{
+      await tx.get('SELECT id FROM sources WHERE id=$1 FOR UPDATE',[sourceId]);
+      if(!await this.binding(sourceId)&&!await hasCodingConversationData(this.store.db,sourceId)){
+        throw new StoreError('Source has no pipeline',409);
+      }
+      await pause(sourceId);
+      await forgetRetiredConversationRoots(this.store,{sourceId});
+      await this.store.revokeReleasedMemory({sourceId});
+      const deleted=await tx.all<{id:string}>(`DELETE FROM memory_deletions WHERE id IN (
+          SELECT d.owner_id FROM evidence_links d
+          LEFT JOIN items c ON c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
+          LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence'
+          LEFT JOIN material_state m ON m.id='mh:'||e.item_id AND m.kind='material_head'
+          WHERE d.owner_type='memory_deletion' AND d.target_type='item'
+            AND (c.payload_json#>>'{provenance,sourceId}'=$1 OR m.content_text=$1))
+          OR (json->'derivationSourceIds') ? $1 RETURNING id`,[sourceId]);
+      await deleteEvidenceLinksByOwner(tx,'memory_deletion',deleted.map(row=>row.id));
+      const heads=await tx.all<{id:string}>("SELECT item_id AS id FROM material_state WHERE kind='material_head' AND content_text=$1 ORDER BY item_id",[sourceId]);
+      for(const {id} of heads){
+        await this.memoryWork.withdraw(id);
+        await this.materials.forget(id);
+      }
+      await this.memoryWork.inputs.forgetSource(sourceId);
+      await tx.run("DELETE FROM pipeline_work_queue WHERE kind='source_pipeline_work' AND item_id=$1",[sourceId]);
+      await tx.run("DELETE FROM connector_sync_state WHERE kind IN ('source_pipeline_binding','source_archive_version') AND item_id=$1",[sourceId]);
+      await forgetCodingSource(this.store.db,sourceId);
+      assertCurrent();
+      await this.store.invalidation.onItemsForgotten({sourceId});
+      assertCurrent();
+    });
   }
 }

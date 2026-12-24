@@ -1,3 +1,4 @@
+import {savedBuildsText,savedStateText} from './fixtures/plugin-storage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -214,7 +215,7 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal(configured.statusCode,200);
   const instance=configured.json() as {id:string;revision:number;secretStatus:Record<string,boolean>};
   assert.equal(instance.secretStatus.clientSecret,true);
-  const stored=(await node.store.db.all("SELECT metadata_json::text AS json FROM plugin_control_state WHERE kind='plugin_build_instance'")).map(row=>String((row as {json:string}).json)).join('\n');
+  const stored=await savedBuildsText(node.store);
   assert.equal(stored.includes(secretValue),false,'the resolved secret is never persisted in the instance');
   assert.equal(stored.includes('${'+secretName+'}'),true,'only the opaque reference is persisted');
   assert.equal(transport.calls.length,0,'configuration does not contact Slack');
@@ -432,13 +433,13 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal(transport.postCalls().length,0,'an authorized proposal still waits for owner confirmation');
   transport.setHistoryPages(21);
   const boundedSync=await node.app.inject({method:'POST',url:'/api/connectors/slack/sync',headers,payload:{}});assert.equal(boundedSync.statusCode,200,boundedSync.body);
-  const scanBeforeSend=(await node.store.db.get("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack.scan.0'"))!.json;
+  const scanBeforeSend=await savedStateText(node.store,'slack.scan.0');
   assert.equal(JSON.parse(String(scanBeforeSend)).complete,false);assert.equal(JSON.parse(String(scanBeforeSend)).history.cursor,'20');
   const secondConfirm=await node.app.inject({method:'POST',url:'/api/actions/'+secondProposal.proposal.id+'/confirm',headers,payload:{version:secondProposal.proposal.version,target:currentChoice.target,message:secondProposal.proposal.message}});
   assert.equal(secondConfirm.statusCode,200,secondConfirm.body);
   await waitFor(async ()=>(await node.actions.get(secondProposal.proposal.id)).status==='succeeded','the host dispatches the confirmed message');
   assert.equal(transport.postCalls().length,1);
-  assert.equal((await node.store.db.get("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack.scan.0'"))!.json,scanBeforeSend,'a real host-dispatched send cannot advance or rewrite incomplete history coverage');
+  assert.equal(await savedStateText(node.store,'slack.scan.0'),scanBeforeSend,'a real host-dispatched send cannot advance or rewrite incomplete history coverage');
   transport.setHistoryPages(0);
   const postedCall=transport.postCalls()[0]!;
   assert.equal(postedCall.form.channel,'C1');
@@ -483,7 +484,7 @@ test('official Slack install, read-only archive, separated send authorization an
   assert.equal((await slackSources()).every(source=>!source.enabled),true);
   assert.equal((await node.app.inject({method:'POST',url:'/api/connectors/slack/sync',headers,payload:{}})).statusCode,401,'disconnect stops every new Slack read');
   assert.equal(transport.calls.length,beforeDisconnect,'disconnect issues no Slack request');
-  const retainedState=(await node.store.db.all("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack'")).map(row=>String((row as {json:string}).json)).join('\n');
+  const retainedState=await savedStateText(node.store,'slack');
   assert.equal(retainedState.includes('generated-read-token'),false,'disconnect deletes the local read token');
   assert.equal(retainedState.includes('generated-send-token'),false,'disconnect deletes the local send token');
   assert.equal(await node.sources.getItem(sourceId,postedTs),undefined,'disconnected sources cannot deliver to normal readers');

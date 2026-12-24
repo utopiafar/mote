@@ -12,7 +12,7 @@ import type {EvidenceReader} from './evidence-reader.js';
 import type {Memory} from './memory-schema.js';
 import type {MemoryOwnerPublication} from './features/memory/publication.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
-import {ASSISTANT_REVISION,projectionFence} from './projection-revisions.js';
+import {ASSISTANT_REVISION} from './projection-scopes.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 
 const LIMIT=20;
@@ -53,8 +53,8 @@ export class AssistantWorkbench {
   }
   private async selected(id:string,scope:QueryScope){
     if(scope.evidenceIds===undefined||scope.evidenceIds.includes(id))return true;
-    const roots=await asyncFilter((await this.reader.memories.dependencyIds(id)),async parent=>parent!==id&&
-      Boolean(await this.store.db.get('SELECT 1 FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL',[parent])));
+    const parents=(await this.reader.memories.dependencyIds(id)).filter(parent=>parent!==id);
+    const roots=parents.length?await this.store.existingCaptureIds(parents):[];
     return roots.length>0&&roots.every(parent=>scope.evidenceIds!.includes(parent));
   }
   private async evidence(ids:readonly string[],scope:QueryScope){
@@ -90,11 +90,14 @@ export class AssistantWorkbench {
 
   async read(raw:unknown):Promise<WorkspaceView>{
     const request=workspaceRequestSchema.parse(raw);
-    const key=async()=>sha256(canonicalRecipeJson({request,revision:await projectionFence(this.store.db),
-      deletion:await this.store.deletionRevision(),authority:this.reader.authorityEpoch()}));
-    if(this.store.db.inTransaction)return await this.build(request);
+    const key=async()=>{
+      const revision=await this.store.publishedWorkspaceRevision();
+      if(revision)return sha256(canonicalRecipeJson({request,revision,authority:this.reader.authorityEpoch()}));
+    };
     for(let attempt=0;attempt<3;attempt++){
-      const before=await key(),pending=this.views.get(before)??this.build(request);
+      const before=await key();
+      if(!before)return this.build(request);
+      const pending=this.views.get(before)??this.build(request);
       this.rememberView(before,pending);
       try{
         const value=await pending;

@@ -602,6 +602,13 @@ test('installed connectors have no vault, deployment secrets, owner history or c
   await assert.rejects(host.sources.getSource('other-source'),{code:'connector_source_forbidden'});
   await assert.rejects(host.sources.update('other-source',{enabled:false}),{code:'connector_source_forbidden'});
   assert.equal((await f.sources.getSource('other-source')).enabled,true);
+  const previous=host.sources;
   await adapter.stop('generated-restricted');
-  await assert.rejects(host.sources.getSource('other-source'));
+  await assert.rejects(previous.getSource('other-source'));
+  await assert.rejects(adapter.restart('generated-restricted'),/activation does not match/);
+  await adapter.restart('generated-restricted',{configuration:{},secrets:{},catalog:[{kinds:['generated.connector']}]});
+  assert.notEqual(host.sources,previous);
+  assert.equal('store' in host,false);
+  await assert.rejects(host.sources.getSource('other-source'),{code:'connector_source_forbidden'});
+  await assert.rejects(previous.getSource('other-source'));
 });

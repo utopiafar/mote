@@ -137,3 +137,18 @@ test('host-only sync scope versions fence ABA status writes and advance only for
  await store.db.exec("CREATE FUNCTION generated_policy_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF new.id='fixture' THEN RAISE EXCEPTION 'generated owner policy failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER generated_policy_failure BEFORE UPDATE ON sources FOR EACH ROW EXECUTE FUNCTION generated_policy_failure();");
  await assert.rejects(async ()=>await sources.update('fixture',{initialSync:'new_only'}),/generated owner policy failure/);await store.db.exec('DROP TRIGGER generated_policy_failure ON sources; DROP FUNCTION generated_policy_failure()');assert.equal((await restored.getSource('fixture')).syncScopeVersion,version+3);assert.equal((await restored.getSource('fixture')).syncPolicyVersion,policy+2);
 });
+
+test('a late asynchronous denial rolls back status, coverage and withdrawal without publishing a new grant',async t=>{
+  const {sources}=await fixture(t);
+  const before=await sources.getSource('fixture');
+  for(const change of [
+    (check:()=>Promise<void>)=>sources.reportStatus('fixture',{state:'syncing'},before.syncScopeVersion,check),
+    (check:()=>Promise<void>)=>sources.resetCoverage('fixture',check),
+    (check:()=>Promise<void>)=>sources.withdrawSync('fixture','permission_required',check),
+  ]){
+    let checks=0;
+    await assert.rejects(change(async()=>{await Promise.resolve();if(++checks===2)throw Error('generated denial');}),/generated denial/);
+    assert.equal(checks,2);
+    assert.deepEqual(await sources.getSource('fixture'),before);
+  }
+});

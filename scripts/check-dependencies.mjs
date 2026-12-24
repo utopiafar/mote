@@ -184,25 +184,40 @@ function extractBlock(text, anchorRegex, openChar = '{', closeChar = '}') {
 // made after a dynamically loaded connector crosses the Cordis boundary.
 function checkDomainConsumers(root,violations){
   const ts=createRequire(import.meta.url)('typescript');
-  const consumers=['action-input-scope','configuration','connection-services','features/connections','library-source-view',
+  const consumers=['action-input-scope','assistant-workbench','source-pipelines','configuration','connection-services','features/connections','library-source-view',
     'owner-library-browse','plugin-center','plugins/archive-export','plugins/vault-storage-routes','model-evidence-authority',
     'connectors/registry','plugins/connector-host-adapter','plugins/service-plugin-loader','plugins/agent-view-routes']
       .map(file=>join(root,'apps/server/src',file+'.ts')).filter(file=>existsSync(file));
+  const journeys=['feishu-session-connector','feishu-sync','notion-connector','slack-connector','slack-sync']
+    .map(name=>join(root,'apps/server/test','plugin-official-'+name+'.test.ts'));
+  journeys.push(join(root,'apps/web/test/official-connector-flow.test.ts'));
+  consumers.push(...journeys.filter(file=>existsSync(file)));
   const official=walkSourceFiles(join(root,'official-plugins'));
   for(const file of [...consumers,...official]){
     const rel=relative(root,file),raw=readFileSync(file,'utf8');
     const tree=ts.createSourceFile(file,raw,ts.ScriptTarget.Latest,true);
     const reject=(node,reason)=>violations.push('[gate-4:domain-boundary] '+rel+':'+(tree.getLineAndCharacterOfPosition(node.getStart()).line+1)+' '+reason);
+    const rawAccess=new Set(['db','sqlitePath','pgdata','poolConfig']);
+    const asyncPorts=new Set(['ctx.sources','ctx.state','sources','state']);
+    const asyncMethods=new Set();
     function visit(node){
-      if(ts.isPropertyAccessExpression(node)&&['db','sqlitePath','pgdata','poolConfig'].includes(node.name.text))
+      if(ts.isVariableDeclaration(node)&&node.initializer&&asyncPorts.has(node.initializer.getText(tree))){
+        if(ts.isIdentifier(node.name))asyncPorts.add(node.name.text);
+        if(ts.isObjectBindingPattern(node.name))for(const part of node.name.elements)asyncMethods.add(part.name.getText(tree));
+      }
+      if(ts.isPropertyAccessExpression(node)&&rawAccess.has(node.name.text)||
+         ts.isElementAccessExpression(node)&&ts.isStringLiteral(node.argumentExpression)&&rawAccess.has(node.argumentExpression.text)||
+         ts.isBindingElement(node)&&rawAccess.has((node.propertyName??node.name).getText(tree)))
         reject(node,'raw storage access');
       if(ts.isStringLiteralLike(node)||ts.isTemplateHead(node)||ts.isTemplateMiddle(node)||ts.isTemplateTail(node)){
         if(/^(?:pg|pg-native|node:sqlite|better-sqlite3)$|(?:^|\/)pg-(?:database|runtime|schema|evidence)\b|\b(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b/is.test(node.text))
           reject(node,'storage import or SQL');
       }
-      if(official.includes(file)&&ts.isCallExpression(node)&&ts.isPropertyAccessExpression(node.expression)){
-        const call=node.expression,receiver=call.expression.getText(tree),method=call.name.text;
-        if(/^(?:ctx\.)?(?:sources|state)$/.test(receiver)||
+      if(official.includes(file)&&ts.isCallExpression(node)){
+        const call=node.expression;
+        const member=ts.isPropertyAccessExpression(call)||ts.isElementAccessExpression(call);
+        const receiver=member?call.expression.getText(tree):'',method=ts.isPropertyAccessExpression(call)?call.name.text:call.argumentExpression?.text;
+        if(asyncPorts.has(receiver)||asyncMethods.has(call.getText(tree))||
           (receiver==='binding'&&!['captureRead','onReadInvalidated'].includes(method))||
           (/(?:^|\.)pin$/.test(receiver)&&method==='current')){
           const parent=node.parent;

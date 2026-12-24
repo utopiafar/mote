@@ -78,6 +78,8 @@ export interface StateCheckpoint {
 export interface StateWriteCondition {
   readonly sourceId: string;
   readonly syncScopeVersion: number;
+  /** Zero until the first pause. An omitted value always means zero. */
+  readonly syncAccessVersion?: number;
 }
 
 /** Methods deliberately take no namespace or instance ID. The host binds them

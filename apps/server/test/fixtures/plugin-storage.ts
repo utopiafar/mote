@@ -1,3 +1,6 @@
+import {createHash} from 'node:crypto';
+import assert from 'node:assert/strict';
+import type {SourceStore} from '../../src/sources.js';
 import {escapeLiteral} from 'pg';
 import type {StateLimits,StateStore} from '@mote/shared/plugin-contracts';
 import type {TestContext} from 'node:test';
@@ -86,4 +89,58 @@ export async function failSourceWrite(store:Store,kind:string,stateKey:string,fa
     BEGIN RAISE EXCEPTION 'generated write failure'; END $$;
     CREATE TRIGGER generated_write_failure BEFORE UPDATE ON ${table} FOR EACH ROW WHEN (${condition}) EXECUTE FUNCTION generated_failure()`);
   return ()=>store.db.exec(`DROP TRIGGER generated_write_failure ON ${table}; DROP FUNCTION generated_failure()`);
+}
+
+// Check persistence independently of the in-memory connector under test.
+export async function savedPluginState(store:Store,key:string){
+  const row=await store.db.get<{json:string}>(
+    "SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text=$1",[key]);
+  return row?JSON.parse(row.json):undefined;
+}
+export async function savedStateText(store:Store,key:string){
+  const rows=await store.db.all<{json:string}>(
+    "SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text=$1",[key]);
+  assert.ok(rows.length,'expected persisted state for '+key);
+  return rows.map(row=>row.json).join('\n');
+}
+export async function savedBuildsText(store:Store){
+  const rows=await store.db.all<{json:string}>("SELECT metadata_json::text AS json FROM plugin_control_state WHERE kind='plugin_build_instance'");
+  assert.ok(rows.length,'expected at least one persisted build');
+  return rows.map(row=>row.json).join('\n');
+}
+export async function seedCheckpoint(store:Store,ownerKey:string,key:string,value:unknown,at:string){
+  const owner=await store.db.get<{item_id:string}>(
+    "SELECT item_id FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text=$1",[ownerKey]);
+  assert.ok(owner);
+  const id='pis:'+createHash('sha256').update(JSON.stringify([...JSON.parse(owner.item_id),key])).digest('hex');
+  const json=JSON.stringify(value);
+  await store.db.run(`INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,created_at,updated_at)
+    VALUES($1,$2,'plugin_instance_state','1',$3,$4,$5,$5)`,[id,owner.item_id,key,{json,bytes:Buffer.byteLength(json)},at]);
+}
+export async function stateSizes(store:Store,key?:string){
+  const rows=await store.db.all<{bytes:number}>(`SELECT (metadata_json->>'bytes')::int AS bytes
+    FROM plugin_control_state WHERE kind='plugin_instance_state'
+    AND ($1::text IS NULL OR content_text=$1 OR starts_with(content_text,$1||'.scan.'))`,[key??null]);
+  return {n:rows.length,maximum:Math.max(...rows.map(r=>r.bytes)),total:rows.reduce((sum,r)=>sum+r.bytes,0)};
+}
+export async function currentSourceItems(sources:SourceStore,sourceId:string){
+  const seen=new Set<string>();
+  let cursor:string|undefined;
+  do{
+    const page=await sources.listItems({sourceId,cursor,limit:200});
+    for(const item of page.items){
+      assert.ok(!seen.has(item.externalId),'source page repeated a current item');seen.add(item.externalId);
+    }
+    cursor=page.nextCursor??undefined;
+  }while(cursor);
+  const stored=await sources.store.db.get<{n:number}>(
+    "SELECT COUNT(*) n FROM connector_sync_state WHERE kind='source_head' AND item_id=$1",[sourceId]);
+  assert.equal(stored?.n,seen.size,'every persisted head must also be readable through source pages');
+  return seen.size;
+}
+export async function organizerDiagnostics(store:Store,id:string){
+  return {
+    groups:await store.db.all("SELECT * FROM pipeline_work_queue WHERE kind='mo_group' AND item_id=$1",[id]),
+    steps:await store.db.all("SELECT state,error,COUNT(*) n FROM jobs GROUP BY state,error"),
+  };
 }

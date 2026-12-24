@@ -209,7 +209,11 @@ const connector = {
       timer = undefined;
       if (!initialized || closed || !configured() || !readToken() || !doc.selected.length) return;
       timer = setInterval(() => {
-        if (!closed && readToken() && doc.selected.length) void sync().catch(() => {});
+        if (!closed && readToken() && doc.selected.length) void sync().catch(() => {
+          // No HTTP caller observes scheduled work. Surface an unexpected
+          // lease or host failure even when no checkpoint could be opened.
+          if (!closed && !code) {state = 'error'; code = 'slack_sync_failed';}
+        });
       }, intervalMs);
       timer.unref?.();
     };
@@ -348,17 +352,18 @@ const connector = {
     const validTs = value => typeof value === 'string' && /^\d+(?:\.\d{1,6})?$/.test(value) && Number.isFinite(Number(value));
     const scanPin = (item, source) => {
       const account = doc.read;
-      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0};
+      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0,
+        ...(source.syncAccessVersion ? {syncAccessVersion: source.syncAccessVersion} : {})};
       const check = () => {
         if (closed || doc.read !== account || !doc.selected.includes(item)) throw new SlackError('slack_scope_changed', 409);
       };
       const current = async () => {
         try {
           check();
-          await ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion);
+          await ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion, condition.syncAccessVersion);
           check();
         } catch (error) {
-          if (![404, 409].includes(error?.statusCode)) throw error;
+          if (!['source_not_found', 'source_scope_changed'].includes(error?.code)) throw error;
           throw new SlackError('slack_scope_changed', 409);
         }
       };
@@ -529,9 +534,9 @@ const connector = {
           const source = await ctx.sources.getSource(sourceId(item.id));
           if (!source.enabled) continue;
           active = await openScan(item, source); await active.pin.current();
-          await ctx.sources.reportStatus(active.id, {state: 'syncing', coverage: coverage(active.scan)}, active.pin.condition.syncScopeVersion);
+          await ctx.sources.reportStatus(active.id, {state: 'syncing', coverage: coverage(active.scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);
           await readHistory(active, counts); await active.pin.current();
-          await ctx.sources.reportStatus(active.id, {state: 'idle', lastSyncAt: now(), coverage: coverage(active.scan)}, active.pin.condition.syncScopeVersion);
+          await ctx.sources.reportStatus(active.id, {state: 'idle', lastSyncAt: now(), coverage: coverage(active.scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);
           conversations++; active = undefined;
         }
         doc.lastSyncAt = now(); await persist(); state = 'idle';
@@ -540,14 +545,14 @@ const connector = {
         const stale = async () => {if (!active) return closed;try {await active.pin.current();return false;} catch (cause) { if (cause?.code === 'slack_scope_changed') return true; throw cause; }};
         const rejectStale = () => {state = 'idle'; code = 'slack_scope_changed'; throw new SlackError(code, 409);};
         if (await stale()) rejectStale();
-        const failure = error instanceof SlackError ? error : new SlackError('slack_sync_failed', 502);
+        const failure = error instanceof SlackError || error?.name === 'ConnectorError' ? error : new SlackError('slack_sync_failed', 502);
         state = [401, 403].includes(failure.statusCode) ? 'permission_required' : 'error'; code = failure.code;
         if (active) {
           let scan = {...active.scan, failed: 1, ...(code === 'slack_content_unavailable' ? {contentPartial: true} : {})};
           if (code === 'slack_cursor_invalid') {scan = {...scan, processed: 0, complete: false, history: {cursor: ''}}; delete scan.thread;}
           try {await saveScan(active, scan);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
           if (await stale()) rejectStale();
-          try {await ctx.sources.reportStatus(active.id, {state, code, coverage: coverage(scan)}, active.pin.condition.syncScopeVersion);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
+          try {await ctx.sources.reportStatus(active.id, {state, code, coverage: coverage(scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
         }
         throw failure;
       }

@@ -6,7 +6,8 @@ import {
   type StateCheckpoint, type StateLimits, type StateRecord, type StateStore, type StateValue, type StateWriteCondition,
 } from '@mote/shared/plugin-contracts';
 import type {EvidenceStore as Store} from './evidence-store.js';
-import {sourceIdSchema} from '@mote/shared';
+import {sourceIdSchema,type SourceConnection} from '@mote/shared';
+import {matchesSyncScope} from './sources.js';
 
 type Row = {key: string; json: string; bytes: number; revision: number; updated_at: Date};
 type Namespace = {readonly packageId: string; readonly installationId: string; readonly instanceId: string};
@@ -57,8 +58,9 @@ export class InstanceState implements StateStore {
     return this.admit(async () => {
       this.rejectNamespace(namespace);
       if (condition !== undefined) {
-        if (!condition || typeof condition !== 'object' || Array.isArray(condition) || Object.keys(condition).sort().join(',') !== 'sourceId,syncScopeVersion') throw new StateError('invalid_namespace');
-        if (!sourceIdSchema.safeParse(condition.sourceId).success || !Number.isSafeInteger(condition.syncScopeVersion) || condition.syncScopeVersion < 0) throw new StateError('invalid_condition');
+        if (!condition || typeof condition !== 'object' || Array.isArray(condition) || !['sourceId,syncScopeVersion','sourceId,syncAccessVersion,syncScopeVersion'].includes(Object.keys(condition).sort().join(','))) throw new StateError('invalid_namespace');
+        if (!sourceIdSchema.safeParse(condition.sourceId).success || !Number.isSafeInteger(condition.syncScopeVersion) || condition.syncScopeVersion < 0 ||
+            (condition.syncAccessVersion!==undefined&&(!Number.isSafeInteger(condition.syncAccessVersion)||condition.syncAccessVersion<0))) throw new StateError('invalid_condition');
       }
       this.key(key);
       if (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) throw new StateError('invalid_revision');
@@ -102,11 +104,10 @@ export class InstanceState implements StateStore {
       await lockEvidence(tx,['plugin:state:'+this.nsKey()]);
       this.current();
       if(condition){
-        const source=await tx.get(`SELECT 1 FROM sources WHERE id=$1 AND kind=ANY($2::text[]) AND enabled AND NOT excluded
-          AND config_json->>'id'=id AND config_json->'enabled'='true'::jsonb
-          AND coalesce((config_json->>'syncScopeVersion')::bigint,0)=$3 FOR SHARE`,
-          [condition.sourceId,this.sourceKinds,condition.syncScopeVersion]);
-        if(!source)throw new StateError('condition_failed');
+        const source=await tx.get<{config_json:SourceConnection}>(`SELECT config_json FROM sources
+          WHERE id=$1 AND kind=ANY($2::text[]) AND enabled AND NOT excluded AND config_json->>'id'=id FOR SHARE`,
+          [condition.sourceId,this.sourceKinds]);
+        if(!source||!matchesSyncScope(source.config_json,condition.syncScopeVersion,condition.syncAccessVersion??0))throw new StateError('condition_failed');
       }
       const existing=await this.row(key);
       const usage=await tx.get<{bytes:number;records:number}>(`SELECT coalesce(sum((metadata_json->>'bytes')::integer+octet_length(content_text)),0) AS bytes,

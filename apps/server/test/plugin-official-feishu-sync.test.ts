@@ -1,6 +1,5 @@
-import {escapeLiteral} from 'pg';
 import {setAgentView} from './fixtures/agent-view.js';
-import {holdNextCheckpoint,rejectCheckpoint} from './fixtures/plugin-storage.js';
+import {holdNextCheckpoint,rejectCheckpoint,savedPluginState,stateSizes,currentSourceItems,organizerDiagnostics,failSourceWrite} from './fixtures/plugin-storage.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -71,7 +70,7 @@ async function fixture(t:TestContext,transport=fakeLark()){
  const authorize=async()=>{await request('/api/connectors/feishu-session/archive/start',{});await wait(async()=>{const status=await request('/api/connectors/feishu-session');return status.archiveAuthorized&&status.job?.state==='completed';});};
  await authorize();
  const select=()=>request('/api/connectors/feishu-session/select',{selected:[{id:chatId,type:'group'}]});await select();
- const scan=async ()=>{const row=await node.store.db.get("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session.scan.0'");return row?JSON.parse(String(row.json)):undefined;};
+ const scan=()=>savedPluginState(node.store,'feishu-session.scan.0');
  return {get node(){return node;},get binding(){return binding;},instance,transport,headers,request,scan,select,authorize,wait,
   source:async ()=>(await node.sources.listSources()).find(value=>value.kind==='mote.official.feishu-session'&&value.enabled)!,
   async sync(status=200){const before=transport.calls.filter(({command})=>isPage(command)).length;try{return await request('/api/connectors/feishu-session/sync',{},status);}finally{const count=transport.calls.filter(({command})=>isPage(command)).length-before;assert.ok(count<=20,'chat and thread pages share the actual 20-request budget: '+count);}},
@@ -88,7 +87,7 @@ async function materialBody(f:Awaited<ReturnType<typeof fixture>>,externalId:str
  for(;;){
   await f.node.materialOrganizer.tick(1000);const record=await f.node.materials.get(materialId(id,externalId)),head=await f.node.sources.getItem(id,externalId);
   if(record&&record.coverage.reason!=='source_evidence_changed'&&(await f.node.materials.members(record.ref)).items.some(member=>member.ref==='capture:'+head?.captureId))break;
-  assert.ok(Date.now()<until,'the actual source Material must finish the bounded generated batches: '+JSON.stringify({record,groups:await f.node.store.db.all("SELECT * FROM pipeline_work_queue WHERE kind='mo_group' AND item_id=$1", [materialId(id,externalId)]),steps:await f.node.store.db.all("SELECT state,error,COUNT(*) n FROM jobs GROUP BY state,error")}));
+  assert.ok(Date.now()<until,'the actual source Material must finish the bounded generated batches: '+JSON.stringify({record,...await organizerDiagnostics(f.node.store,materialId(id,externalId))}));
   await new Promise(resolve=>setTimeout(resolve,10));
  }
  const record=await f.request('/api/materials/'+materialId(id,externalId));
@@ -118,8 +117,8 @@ test('installed Feishu all persists over twenty same-second pages and resumes it
  const calls=f.transport.calls.filter(({command})=>command.kind==='im-messages');assert.equal(calls.length,20);assert.ok(calls.every(({command})=>command.kind==='im-messages'&&command.startTime==='0'&&command.pageSize===50));assert.equal(new Set(calls.map(({command})=>command.kind==='im-messages'&&command.endTime)).size,1);
  const sent=await confirmedSend(f);assert.match(sent.text,/acknowledged send during unfinished history/);assert.deepEqual(await f.scan(),first,'a real Actions send archive cannot advance an unfinished scan or completion watermark');
  const later=String(Date.parse(first.window.to)+1);f.transport.state.messages.push(message(1105,{create_time:later}));
- await f.restart();await f.sync();assert.deepEqual((await f.scan()).window,first.window);assert.equal((await f.scan()).processed,1105);assert.equal((await f.scan()).complete,true);assert.equal((await f.scan()).completeThrough,first.window.to);assert.equal(await f.node.sources.getItem(id,'om_generated_1105'),undefined);assert.equal((await f.node.store.db.get("SELECT COUNT(*) n FROM connector_sync_state WHERE kind='source_head' AND item_id=$1", [id]))!.n,1106,'1105 scanned historical messages plus the separately acknowledged send');assert.equal((await f.node.sources.history(id,'om_generated_1000')).length,1);
- const sizes=(await f.node.store.db.get("SELECT COUNT(*) n,MAX((metadata_json->>'bytes')::int) maximum,SUM((metadata_json->>'bytes')::int) total FROM plugin_control_state WHERE kind='plugin_instance_state'"))!;assert.equal(sizes.n,2);assert.ok(Number(sizes.maximum)<65536);assert.ok(Number(sizes.total)<1024*1024);
+ await f.restart();await f.sync();assert.deepEqual((await f.scan()).window,first.window);assert.equal((await f.scan()).processed,1105);assert.equal((await f.scan()).complete,true);assert.equal((await f.scan()).completeThrough,first.window.to);assert.equal(await f.node.sources.getItem(id,'om_generated_1105'),undefined);assert.equal(await currentSourceItems(f.node.sources,id),1106,'1105 scanned historical messages plus the separately acknowledged send');assert.equal((await f.node.sources.history(id,'om_generated_1000')).length,1);
+ const sizes=await stateSizes(f.node.store);assert.equal(sizes.n,2);assert.ok(Number(sizes.maximum)<65536);assert.ok(Number(sizes.total)<1024*1024);
 });
 
 test('Feishu thread paging retains full replies and replays a failed checkpoint without losing the current chat page',async t=>{
@@ -153,7 +152,7 @@ test('Feishu multiple root threads persist the current page when the common requ
  for(const root of f.transport.state.messages)f.transport.threads.set(String(root.thread_id),[root,message(1000+Number(root.message_id.replace('om_generated_','')),{thread_id:root.thread_id,root_id:root.message_id,parent_id:root.message_id})]);
  await f.sync();const first=await f.scan();assert.equal(first.complete,false);assert.equal(first.processed,39);assert.equal(first.thread.id,'omt_generated_19');assert.equal(first.history.done.length,19);const window=first.window;
  for(let round=0;round<3&&!(await f.scan()).complete;round++){await f.restart();await f.sync();assert.deepEqual((await f.scan()).window,window);}
- assert.equal((await f.scan()).complete,true);assert.equal((await f.scan()).processed,80);assert.equal((await f.node.store.db.get("SELECT COUNT(*) n FROM connector_sync_state WHERE kind='source_head' AND item_id=$1", [(await f.source()).id]))!.n,80);for(const root of f.transport.state.messages)assert.equal((await f.node.sources.history((await f.source()).id,root.message_id)).length,1);
+ assert.equal((await f.scan()).complete,true);assert.equal((await f.scan()).processed,80);assert.equal(await currentSourceItems(f.node.sources,(await f.source()).id),80);for(const root of f.transport.state.messages)assert.equal((await f.node.sources.history((await f.source()).id,root.message_id)).length,1);
 });
 
 for(const failed of [false,true])test(`Feishu owner mode ABA rejects a late ${failed?'failed':'successful'} page without old archive, checkpoint or coverage`,async t=>{
@@ -193,7 +192,7 @@ for(const failure of ['missing_items','missing_more','missing_token','bad_token'
   return body;
  };
  await f.sync(502);const brokenScan=await f.scan();assert.equal(brokenScan.complete,false);assert.equal(brokenScan.completeThrough,undefined);assert.equal(brokenScan.failed,1);assert.equal((await f.node.sources.getSource((await f.source()).id)).status?.coverage?.state,'partial');
- broken=false;await f.restart();await f.sync();assert.equal((await f.scan()).complete,true);assert.equal((await f.node.store.db.get("SELECT COUNT(*) n FROM connector_sync_state WHERE kind='source_head' AND item_id=$1", [(await f.source()).id]))!.n,101);assert.equal((await f.node.sources.history((await f.source()).id,'om_generated_0')).length,1);
+ broken=false;await f.restart();await f.sync();assert.equal((await f.scan()).complete,true);assert.equal(await currentSourceItems(f.node.sources,(await f.source()).id),101);assert.equal((await f.node.sources.history((await f.source()).id,'om_generated_0')).length,1);
 });
 
 test('Feishu unsupported bodies retain raw evidence and reach Material as partial without bounded metadata overflow',async t=>{
@@ -237,14 +236,10 @@ test('Feishu queued SourceStore intake rechecks the same observed binding lease 
 test('Feishu failed deselection restores read observation and retains its approved new-only range through reauthorization',async t=>{
  const f=await fixture(t);f.transport.state.messages=[message(0)];await f.sync();const source=await f.source(),id=source.id;
  const patched=await f.node.app.inject({method:'PATCH',url:'/api/sources/'+id,headers:f.headers,payload:{initialSync:'new_only'}});assert.equal(patched.statusCode,200,patched.body);await f.sync();const checkpoint=await f.scan(),policy=(await f.node.sources.getSource(id)).syncPolicyVersion;
- await f.node.store.db.exec(`
-   CREATE FUNCTION reject_pause() RETURNS trigger LANGUAGE plpgsql AS $$
-     BEGIN RAISE EXCEPTION 'generated removed source pause failure'; END $$;
-   CREATE TRIGGER generated_removed_pause_failure BEFORE UPDATE ON sources FOR EACH ROW
-     WHEN (NEW.id=${escapeLiteral(id)} AND NOT NEW.enabled) EXECUTE FUNCTION reject_pause()`);
+ const allowPause=await failSourceWrite(f.node.store,'feishu-session','feishu-session','pause',id);
  await f.request('/api/connectors/feishu-session/select',{selected:[]},502);
  const failed=await f.node.sources.getSource(id),status=await f.request('/api/connectors/feishu-session');assert.equal(failed.enabled,true);assert.equal(failed.initialSync,'new_only');assert.equal(status.selected.length,1);assert.equal(status.selected[0].sourceId,id);assert.equal(status.archiveAuthorized,true);assert.deepEqual(await f.scan(),checkpoint);assert.equal((await f.node.sources.history(id,'om_generated_0')).length,1);
- await f.node.store.db.exec('DROP TRIGGER generated_removed_pause_failure ON sources; DROP FUNCTION reject_pause()');
+ await allowPause();
  // Observe the existing shared binding directly, without a plugin check/sync
  // that could independently reinstall its watches and hide the failure path.
  const scopes=[...f.transport.state.scopes];f.transport.state.scopes=scopes.filter(scope=>scope!=='im:message:readonly');await f.binding.status();

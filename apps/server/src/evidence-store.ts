@@ -689,6 +689,13 @@ export class EvidenceStore {
   async changeCursor(){return (await this.db.get<{value:number}>("SELECT value FROM change_sequences WHERE name='changes'"))?.value??0;}
   // Job progress alone cannot change an authorized context. Preserve every
   // content, visibility and plugin revision through response delivery.
+  // A write in progress may see private changes that are unsafe to share
+  // with any other workspace read. Only committed views get a revision.
+  async publishedWorkspaceRevision(){
+    if(this.db.inTransaction)return;
+    return this.db.transaction(async()=>[await this.deletionRevision(),await projectionFence(this.db)],
+      {isolation:'repeatable read'});
+  }
   async contextRevision(){
     return this.db.transaction(async()=>[await this.deletionRevision(),
       await projectionFence(this.db,[LIBRARY_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,PLUGIN_BUILDS_REVISION])],{isolation:'repeatable read'});

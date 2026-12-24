@@ -288,17 +288,18 @@ const connector = {
     });
     const scanPin = (item, source) => {
       const token = doc.token, selection = item.selection;
-      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0};
+      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0,
+        ...(source.syncAccessVersion ? {syncAccessVersion: source.syncAccessVersion} : {})};
       const check = () => {
         if (closed || doc.token !== token || !doc.selected.some(value => value.id === item.id && value.type === item.type && value.selection === selection)) throw new NotionError('notion_scope_changed', 409);
       };
       const current = async () => {
         try {
           check();
-          await ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion);
+          await ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion, condition.syncAccessVersion);
           check();
         } catch (error) {
-          if (![404, 409].includes(error?.statusCode)) throw error;
+          if (!['source_not_found', 'source_scope_changed'].includes(error?.code)) throw error;
           throw new NotionError('notion_scope_changed', 409);
         }
       };
@@ -351,7 +352,11 @@ const connector = {
       timer = undefined;
       if (!initialized || closed || !configured() || !doc.token?.accessToken || !doc.selected.length) return;
       timer = setInterval(() => {
-        if (!closed && doc.token?.accessToken && doc.selected.length) void sync().catch(() => {});
+        if (!closed && doc.token?.accessToken && doc.selected.length) void sync().catch(() => {
+          // No HTTP caller observes scheduled work. Surface an unexpected
+          // lease or host failure even when no checkpoint could be opened.
+          if (!closed && !code) {state = 'error'; code = 'notion_sync_failed';}
+        });
       }, intervalMs);
       timer.unref?.();
     };
@@ -620,7 +625,7 @@ const connector = {
           active = {id, pin: scanPin(item, source)};
           active.record = await scanFor(item, source, active.pin);
           await active.pin.current();
-          await ctx.sources.reportStatus(id, {state: 'syncing', coverage: coverage(active.record.scan)}, active.pin.condition.syncScopeVersion);
+          await ctx.sources.reportStatus(id, {state: 'syncing', coverage: coverage(active.record.scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);
           const budget = {blocks: MAX_BLOCKS, text: MAX_TEXT};
           let batch;
           if (item.type === 'database') batch = await databaseItems(item, active.record.scan, source, budget, active.pin);
@@ -648,7 +653,7 @@ const connector = {
           if (closed) throw new NotionError('connector_closed', 503);
           active.record = await saveScan(active.record, scan, active.pin);
           if (closed) throw new NotionError('connector_closed', 503);
-          await ctx.sources.reportStatus(id, {state: 'idle', lastSyncAt: now(), coverage: coverage(scan)}, active.pin.condition.syncScopeVersion);
+          await ctx.sources.reportStatus(id, {state: 'idle', lastSyncAt: now(), coverage: coverage(scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);
           active = undefined;
         }
         doc.lastSyncAt = now();
@@ -659,7 +664,7 @@ const connector = {
         const stale = async () => {if (!active) return false;try { await active.pin.current();return false; } catch (cause) { if (cause?.code === 'notion_scope_changed') return true; throw cause; }};
         const rejectStale = () => {state = 'idle';code = 'notion_scope_changed';throw new NotionError(code, 409);};
         if (await stale()) rejectStale();
-        const failure = error instanceof NotionError ? error : new NotionError('notion_sync_failed', 502);
+        const failure = error instanceof NotionError || error?.name === 'ConnectorError' ? error : new NotionError('notion_sync_failed', 502);
         state = [401, 403].includes(failure.statusCode) ? 'permission_required' : 'error';
         code = failure.code;
         if (!closed && active?.record) {
@@ -672,7 +677,7 @@ const connector = {
           if (await stale()) rejectStale();
           // The host checks the pin inside the status transaction as well. A
           // failed old request cannot restore coverage for a newer owner range.
-          try { await ctx.sources.reportStatus(active.id, {state, code, coverage: coverage(scan)}, active.pin.condition.syncScopeVersion); } catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
+          try { await ctx.sources.reportStatus(active.id, {state, code, coverage: coverage(scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion); } catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
         }
         throw failure;
       }

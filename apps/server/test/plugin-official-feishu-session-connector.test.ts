@@ -1,5 +1,5 @@
 import {openTestStore} from './helpers/pg-test-harness.js';
-import {testPluginControl} from './fixtures/plugin-storage.js';
+import {testPluginControl,savedStateText} from './fixtures/plugin-storage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -467,7 +467,7 @@ test('official Feishu session installs on the existing Lark account, archives se
   for(const scope of LARK_IM_READ_SCOPES)assert.equal(sendLogin.includes(scope),true,'send authorization preserves the read scope '+scope);
   for(const scope of LARK_SCOPES)assert.equal(sendLogin.includes(scope),true,'send authorization preserves the document scope '+scope);
   assert.equal(readFileSync(join(directory,'connectors','lark.json'),'utf8'),storedLark,'send authorization never rewrites lark.json');
-  const scanBeforeSend=(await node.store.db.get("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session.scan.0'"))!.json;
+  const scanBeforeSend=await savedStateText(node.store,'feishu-session.scan.0');
 
   actionsView=(await node.app.inject({url:'/api/actions',headers})).json() as {messageRevision:number};
   const approvedProposalResponse=await node.app.inject({method:'POST',url:'/api/actions/messages',headers,payload:{operationId:randomUUID(),expectedRevision:actionsView.messageRevision,target:currentChoice.target,message:{conversationId:'oc_generated_group',conversationName:'Generated group',text:'Generated owner approved feishu message'}}});
@@ -489,7 +489,7 @@ test('official Feishu session installs on the existing Lark account, archives se
   const archivedSent=await node.sources.getItem(sourceId,sentMessageId);
   assert.equal(archivedSent?.text.includes('Generated owner approved feishu message'),true,'the sent message is archived again');
   assert.equal((await node.sources.history(sourceId,sentMessageId)).length,1);
-  assert.equal((await node.store.db.get("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session.scan.0'"))!.json,scanBeforeSend,'sending archives evidence without advancing history, fixed window or completion watermarks');
+  assert.equal(await savedStateText(node.store,'feishu-session.scan.0'),scanBeforeSend,'sending archives evidence without advancing history, fixed window or completion watermarks');
 
   actionsView=(await node.app.inject({url:'/api/actions',headers})).json() as {messageRevision:number};
   const unselectedProposalResponse=await node.app.inject({method:'POST',url:'/api/actions/messages',headers,payload:{operationId:randomUUID(),expectedRevision:actionsView.messageRevision,target:currentChoice.target,message:{conversationId:'oc_generated_p2p',conversationName:'Unselected direct message',text:'Generated message outside the selected scope'}}});
@@ -534,7 +534,7 @@ test('official Feishu session installs on the existing Lark account, archives se
   assert.equal(fake.calls.slice(beforeDisconnectedSync).some(call=>call.kind==='im-messages'),false,'a disconnected source never reads history');
   assert.equal((await node.sources.ownerHistory(sourceId,sentMessageId)).find(item=>item.current)?.text.includes('Generated owner approved feishu message'),true,'disconnect keeps archived messages');
   assert.equal((await node.sources.ownerHistory(sourceId,'om_generated_group_2')).length,2,'disconnect keeps the prior version chain');
-  const retainedState=(await node.store.db.all("SELECT metadata_json->>'json' AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='feishu-session'")).map(row=>String((row as {json:string}).json)).join('\n');
+  const retainedState=await savedStateText(node.store,'feishu-session');
   assert.equal(retainedState.includes('private-generated-device-code'),false,'the device code is never persisted');
   assert.equal(retainedState.includes('accessToken'),false,'the package stores no Feishu token');
 

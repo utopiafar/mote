@@ -100,16 +100,16 @@ function installedContext(host:ConnectorContext,activation:ConnectorActivation,s
     async getItem(id:string,externalId:string){
       const source=await getSource(id);
       const item=await sources.getItem(id,externalId);
-      if(item)current(await sources.assertSyncScope(id,source.syncScopeVersion??0));
+      if(item)current(await sources.assertSyncScope(id,source.syncScopeVersion??0,source.syncAccessVersion??0));
       scope.assertCurrent();return item;
     },
-    async assertSyncScope(id:string,version:number){
+    async assertSyncScope(id:string,version:number,access=0){
       scope.assertCurrent();
-      const value=await sources.assertSyncScope(id,version);current(value);return value;
+      const value=await sources.assertSyncScope(id,version,access);current(value);return value;
     },
     register:(input:unknown)=>sources.register(input,current),
     update:(id:string,patch:Parameters<typeof sources.update>[1])=>sources.update(id,patch,current),
-    reportStatus:(id:string,status:Parameters<typeof sources.reportStatus>[1],version?:number)=>sources.reportStatus(id,status,version,current),
+    reportStatus:(id:string,status:Parameters<typeof sources.reportStatus>[1],version?:number,access=0)=>sources.reportStatus(id,status,version,current,access),
     withdrawSync:(id:string,code?:string)=>sources.withdrawSync(id,code,current),
     resetCoverage:(id:string)=>sources.resetCoverage(id,current),
     upsert:(id:string,item:unknown,pin?:()=>void|Promise<unknown>)=>sources.upsert(id,item,async source=>{

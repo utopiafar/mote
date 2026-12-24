@@ -88,11 +88,17 @@ test('architecture gates reject business triggers, ambient fields in persistence
         if(ctx.sources.getSource('example').enabled)ctx.sources.update('example',{enabled:false});
         ctx.state.compareAndSet('scan',null,{});
         pin.current();
+        const reads=ctx.sources,{get:load}=ctx.state;
+        if(reads.getItem('example','id'))load('scan');
+        ctx.sources['resetCoverage']('example');
+        const {db:driver}=ctx;
+        driver['db'];
         return ctx.sources.getItem('example','ok');
       }`);
     await writeFile(join(root,'apps/server/src/connection-services.ts'),"import {Client} from 'pg'; store.db.get('SELECT id FROM sources');");
     const bad = run();
     for(const call of ['getSource','update','compareAndSet','current'])assert.ok(bad.stderr.includes('await or return ')&&bad.stderr.includes('.'+call),bad.stderr);
+    for(const access of ['reads.getItem','load',"ctx.sources['resetCoverage']"])assert.ok(bad.stderr.includes('await or return '+access),bad.stderr);
     assert.doesNotMatch(bad.stderr,/await or return ctx.sources.getItem/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*connection-services.*storage import/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*raw storage access/);
