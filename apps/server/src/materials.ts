@@ -808,10 +808,16 @@ export class MaterialStore {
   private async needsRebuild(id:string,revision:string,sequence:number):Promise<boolean> {
     const key=`${id}:${revision}:${sequence}`;
     if(this.readScope?.rebuilding.has(key))return this.readScope.rebuilding.get(key)!;
-    const result=Boolean(await this.store.db.get(`SELECT 1 FROM material_state e WHERE e.kind='material_evidence' AND e.current=false AND e.item_id=$1 AND (
-      EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block' AND b.item_id=e.item_id AND b.revision=$2 AND (b.metadata_json->>'anchor_id')=e.content_text)
-      OR EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block_version' AND b.item_id=e.item_id AND (b.metadata_json->>'anchor_id')=e.content_text
-        AND (b.metadata_json->>'from_sequence')::int<=$3 AND ((b.metadata_json->>'until_sequence') IS NULL OR (b.metadata_json->>'until_sequence')::int>$4))) LIMIT 1`,[id,revision,sequence,sequence]));
+    // Intersect the two sets once. A correlated lookup for every retired
+    // anchor can rescan all current blocks after a large revision.
+    const result=Boolean(await this.store.db.get(`SELECT e.content_text FROM material_state e
+      WHERE e.kind='material_evidence' AND e.current=false AND e.item_id=$1
+      INTERSECT
+      SELECT b.metadata_json->>'anchor_id' FROM material_state b WHERE b.item_id=$1 AND
+       ((b.kind='material_block' AND b.revision=$2) OR
+        (b.kind='material_block_version' AND (b.metadata_json->>'from_sequence')::int<=$3
+         AND ((b.metadata_json->>'until_sequence') IS NULL OR (b.metadata_json->>'until_sequence')::int>$3)))
+      LIMIT 1`,[id,revision,sequence]));
     this.readScope?.rebuilding.set(key,result);
     return result;
   }

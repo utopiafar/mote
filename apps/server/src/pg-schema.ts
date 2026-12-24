@@ -245,6 +245,8 @@ const scoped = `
   CREATE UNIQUE INDEX IF NOT EXISTS material_rev_seq ON material_state (item_id, ((metadata_json->>'sequence')::bigint)) WHERE kind = 'material_revision';
   CREATE UNIQUE INDEX IF NOT EXISTS material_anchor ON material_state (content_text) WHERE kind = 'material_evidence';
   CREATE UNIQUE INDEX IF NOT EXISTS material_block_id ON material_state (item_id, revision, (metadata_json->>'block_id')) WHERE kind = 'material_block';
+  CREATE INDEX IF NOT EXISTS material_block_anchor ON material_state (item_id, (metadata_json->>'anchor_id'), revision)
+    WHERE kind IN ('material_block', 'material_block_version');
   CREATE INDEX IF NOT EXISTS material_block_chunk ON material_state ((metadata_json->>'source_chunk_id'))
     WHERE kind IN ('material_block', 'material_block_version');
 `;

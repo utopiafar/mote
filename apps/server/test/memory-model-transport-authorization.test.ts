@@ -44,35 +44,44 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
 `,{mode:0o700});
   config.initialDocument!.models={deployment:{provider:'codex',protocol:'codex-app-server',model:'generated-provider'},codex:{executable,home:directory}};
  }
- node=await buildApp(config,{backgroundWorker:false,...(adapter==='codex'?{createModelAgent:async(settings,reader,host)=>{assert.equal(typeof host?.runModel,'function');assert.equal(typeof host?.authorizeModelRequest,'function');hooksReceived=true;return createModelAgent(settings,reader,{executable,home:directory},host!.runModel,host!.authorizeModelRequest);}}:{})});await node.app.ready();await authorizeFixtureModels(node);
+ // Trace callbacks are synchronous. Hold the real adapter at the next
+ // async boundary so the PostgreSQL mutation has actually committed when
+ // the host rechecks admission and the final transport grant.
+ let pending:Promise<unknown>|undefined;
+ node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(settings,reader,host)=>{
+  const {runModel,authorizeModelRequest}=host!;
+  assert.ok(runModel&&authorizeModelRequest);hooksReceived=true;
+  return createModelAgent(settings,reader,adapter==='codex'?{executable,home:directory}:undefined,
+    async(task,signal)=>{await pending;return runModel(async()=>{await pending;return task();},signal);},
+    async(...args)=>{await pending;return authorizeModelRequest(...args);});
+ }});
+ await node.app.ready();await authorizeFixtureModels(node);
  t.after(async()=>{await node.app.close();endpoint.closeAllConnections();await new Promise<void>(resolve=>endpoint.close(()=>resolve()));rmSync(directory,{recursive:true,force:true});});
  const id=randomUUID(),sourceId='generated-transport-source';await node.sources.register({id:sourceId,name:'Generated transport source',kind:'custom',deviceId:'generated',platform:'import'});
  await node.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'GENERATED_TRANSPORT_ORIGINAL generated retained text.'});
  const draft:MaterialDraft={id:materialId(sourceId,'generated-paragraphs'),kind:'mote.note',schemaVersion:1,title:'Generated original',origin:{sourceId,externalId:'generated-paragraphs',deviceId:'generated'},members:[{id,kind:'capture',ref:'capture:'+id}],blocks:[{id:'body',kind:'text',format:'plain',text:'GENERATED_TRANSPORT_ORIGINAL generated retained text.',memberIds:[id]}],artifacts:[{key:'source-body',state:'ready',revision:'generated-first',blockIds:['body']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}};
  const material=await node.materials.publish(draft),pin=(await node.materials.input(material.ref,['source-body']))!;
  const diagnostics=node.featureServices.diagnostics,trace=diagnostics.agentTrace.bind(diagnostics);
- diagnostics.agentTrace=async (event,context)=>{
+ diagnostics.agentTrace=(event,context)=>{
   if(event.type==='context.assembled'){assembled=true;assert.equal((event.payload as {seedEvidence:unknown[]}).seedEvidence.length,1);}
   if(!changed&&mutation!=='unchanged'&&event.type===(mutation==='after-admission'?'model.admitted':'context.assembled')){
    changed=true;
-   if(mutation==='deleted-original'||mutation==='after-admission')await node.store.delete(id);
-   else if(mutation==='owner-declaration')await node.materials.correctContext(material.id,material.revision,'third_party');
-   else await node.materials.publish({...draft,artifacts:[{key:'source-body',state:'ready',revision:'generated-second',blockIds:['body']}]},{expectedRevision:material.revision});
+   if(mutation==='deleted-original'||mutation==='after-admission')pending=node.store.delete(id);
+   else if(mutation==='owner-declaration')pending=node.materials.correctContext(material.id,material.revision,'third_party');
+   else pending=node.materials.publish({...draft,artifacts:[{key:'source-body',state:'ready',revision:'generated-second',blockIds:['body']}]},{expectedRevision:material.revision});
   }
   trace(event,context);
  };
  const created=await node.app.inject({method:'POST',url:'/api/memory-jobs',headers:{authorization:'Bearer '+token},payload:{evidenceIds:pin.evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});assert.equal(created.statusCode,202,created.body);
  const jobId=created.json().id;
- const result=await node.memoryPipeline.run(jobId);assert.equal(assembled,true);assert.notEqual(result.status,'completed');
+ const result=await node.memoryPipeline.run(jobId);await pending;assert.ok(hooksReceived);assert.equal(assembled,true);assert.notEqual(result.status,'completed');
  if(adapter==='codex'){assert.equal(hooksReceived,true);const native=existsSync(turns)?readFileSync(turns,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];providerStarts=native.length;wireHadOriginal=native.some(turn=>turn.hadOriginal);}
  assert.equal(providerStarts,mutation==='unchanged'?1:0,'a loaded original is never a retained model permission');assert.equal(wireHadOriginal,mutation==='unchanged');
  if(mutation==='unchanged')assert.equal(result.errorCode,'provider_authentication','the authorized seed reaches the generated provider refusal, not a startup failure');
  assert.equal((await node.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,0);assert.equal(result.memoryIds.length,0);
  if(mutation!=='unchanged'){
   assert.equal(changed,true);const step=(await node.store.db.get("SELECT state,error,attempts FROM jobs WHERE kind='memory.batch' AND operation_id=$1", ['memory:'+jobId]))!;
-  // HTTP revalidates the delivered owner context at the exposure gate.
-  // The native adapter detects this change in its frozen seed first.
-  const frozenInputChanged=mutation==='deleted-original'||adapter==='codex'&&mutation==='owner-declaration'||adapter==='http'&&mutation==='after-admission';
+  const frozenInputChanged=mutation==='deleted-original'||mutation==='owner-declaration'||adapter==='http'&&mutation==='after-admission';
   assert.equal(step.error,frozenInputChanged?'input_changed':'context_evidence_restricted',JSON.stringify(step));
   assert.equal(step.attempts,1,'revocation never becomes a network retry');
  }
@@ -82,6 +91,7 @@ test('Memory transport guard checks all 4097 frozen anchors once per call and re
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-full-grant-')),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-full-grant',tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-unused',baseUrl:'https://generated.invalid',apiKey:'generated-unused',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async()=>{throw Error('No model is authorized by this fixture');}}});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+ await node.app.ready();
  const id=randomUUID(),sourceId='generated-full-grant';await node.sources.register({id:sourceId,name:'Generated full grant',kind:'custom',deviceId:'generated',platform:'import',retention:'archive'});
  await node.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated full grant original.'});
  const draft:MaterialDraft={id:materialId(sourceId,'generated-paragraphs'),kind:'mote.note',schemaVersion:1,title:'Generated long original',origin:{sourceId,externalId:'generated-paragraphs',deviceId:'generated'},members:[{id,kind:'capture',ref:'capture:'+id}],blocks:Array.from({length:4097},(_,index)=>({id:'line-'+index,kind:'text' as const,format:'plain',text:'Generated '+index,memberIds:[id]})),artifacts:[{key:'source-body',state:'ready',blockIds:Array.from({length:4097},(_,index)=>'line-'+index)}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}};

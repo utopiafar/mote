@@ -86,7 +86,7 @@ test('parameterized Material metadata reads remain fresh across revisions, trans
   assert.equal((await materials.get(base.id))?.revision,second.revision,'PostgreSQL sees the new schema on the same connection');
   await store.invalidateMemoryEvidence((await materials.evidenceIds(second.ref))[0]);
   assert.equal((await materials.get(base.id))?.coverage.reason,'source_evidence_changed','revocation is read immediately');
-  for(const fragment of ["FROM material_state h WHERE h.id=$1 AND h.kind='material_head'","FROM material_state r WHERE r.id=$1 AND r.kind='material_revision'","SELECT 1 FROM material_state e WHERE e.kind='material_evidence' AND e.current=false AND e.item_id=$1"]){
+  for(const fragment of ["FROM material_state h WHERE h.id=$1 AND h.kind='material_head'","FROM material_state r WHERE r.id=$1 AND r.kind='material_revision'","WHERE e.kind='material_evidence' AND e.current=false AND e.item_id=$1"]){
     const calls=reads.mock.calls.filter(({arguments:[sql]})=>sql.includes(fragment));
     assert.ok(calls.length>=6,fragment);
     assert.equal(new Set(calls.map(({arguments:[sql]})=>sql)).size,1);
