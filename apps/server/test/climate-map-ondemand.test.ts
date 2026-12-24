@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import Fastify from 'fastify';
 import { Context } from '@deepseek-ai/cordis';
 import { CLIMATE_MAP_PLUGIN_ID, type ClimateMonthEnsureResponse, type ClimateMonthResponse } from '@mote/shared/climate-map';
-import type { QueryResult } from '@mote/shared';
+import type { QueryInput } from '@mote/agent';
 import { EvidenceStore } from '../src/evidence-store.js';
 import { ExecutionEngine, ExecutionFailure } from '../src/execution-engine.js';
 import { FeatureRoutes } from '../src/features/index.js';
@@ -244,6 +244,7 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
     rmSync(directory, { recursive: true, force: true });
   });
   await routes.install(plugin.route);
+  assert.ok(plugin.build.enable);
   await plugin.build.enable();
   await app.ready();
   t.mock.method(executor, 'tick', async () => {});
@@ -327,12 +328,13 @@ test('steady passes model schema validation and evidence-backed blank is rejecte
     summary: '专注推进代码与会议，节奏平稳', highlight: null,
     activityMix: { create: 70, collab: 30, life: 0, chores: 0 }, activities: [],
   });
-  let capturedValidate: ((result: QueryResult) => unknown) | undefined;
+  const generated = { answer, citations: [], trace: [], runId: randomUUID() };
+  let capturedValidate: QueryInput['validateOutput'];
   let prompt = '';
   const runner = createQueryAgentClimateRunner(async input => {
     prompt = input.question;
     capturedValidate = input.validateOutput;
-    return { answer, evidence: [], confidence: 'high', mode: 'other', followUps: [] } as QueryResult;
+    return generated;
   });
   const context = { date: '2026-12-18', evidence: [], totalEvidenceCount: 1, promptLines: ['[09:00] (note) Generated work'] };
   const result = await runner({ date: context.date, timeZone: 'UTC', locale: 'zh-CN', context, signal: new AbortController().signal });
@@ -340,7 +342,7 @@ test('steady passes model schema validation and evidence-backed blank is rejecte
   assert.match(prompt, /HONESTY RULE/);
   assert.match(prompt, /never use blank for a day with evidence/);
   assert.ok(capturedValidate);
-  assert.equal(capturedValidate({ answer, evidence: [], confidence: 'high', mode: 'other', followUps: [] } as QueryResult), undefined);
-  const invalid = capturedValidate({ answer: JSON.stringify({ ...JSON.parse(answer), weather: 'blank' }), evidence: [], confidence: 'high', mode: 'other', followUps: [] } as QueryResult) as { code?: string };
-  assert.equal(invalid.code, 'climate_map_invalid_json');
+  assert.equal(await capturedValidate(generated), undefined);
+  const invalid = await capturedValidate({ ...generated, answer: JSON.stringify({ ...JSON.parse(answer), weather: 'blank' }) });
+  assert.equal(invalid?.code, 'climate_map_invalid_json');
 });

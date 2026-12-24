@@ -9,7 +9,6 @@ import Fastify from 'fastify';
 import { Context } from '@deepseek-ai/cordis';
 import { CLIMATE_MAP_BUILD_ID, CLIMATE_MAP_PLUGIN_ID } from '@mote/shared/climate-map';
 import type { QueryInput } from '@mote/agent';
-import type { QueryResult } from '@mote/shared';
 import { buildApp } from '../src/app.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
 import { EvidenceStore } from '../src/evidence-store.js';
@@ -183,6 +182,7 @@ test('climate-map analyzer uses model for days with evidence, keeps empty days h
 
   // Plugin starts inactive until PluginCenter enables it (failed startup cannot expose routes)
   assert.equal((await app.inject('/api/climate-map/month?year=2026&month=12&tz=Asia/Shanghai')).statusCode, 503);
+  assert.ok(plugin.build.enable);
   await plugin.build.enable();
 
   // Insert a real capture at 2026-12-10T17:15:00.000Z -> local 2026-12-11 01:15 in Asia/Shanghai!
@@ -282,6 +282,7 @@ test('late climate analysis skips edited and confirmed days, including forced re
   });
   await routes.install(plugin.route);
   await app.ready();
+  assert.ok(plugin.build.enable);
   await plugin.build.enable();
   const date = '2026-12-11', timeZone = 'UTC';
   await store.ingest({
@@ -323,6 +324,7 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
     owner: () => {},
     isModelConfigured: () => false,
   });
+  assert.ok(plugin.build.enable);
   await plugin.build.enable();
   t.after(async () => { await plugin.close(); await store.close(); rmSync(directory, { recursive: true, force: true }); });
 
@@ -444,17 +446,12 @@ test('createQueryAgentClimateRunner disables host tools and validates bare JSON 
     activities: [{ time: '10:30', category: 'create', title: '编写核心逻辑' }],
   });
 
+  const generated = { answer: validJson, citations: [], trace: [], runId: randomUUID() };
   const runner = createQueryAgentClimateRunner(async (input, operation, moduleId) => {
     capturedInput = input;
     capturedOperation = operation;
     capturedModule = moduleId;
-    return {
-      answer: validJson,
-      evidence: [],
-      confidence: 'high',
-      mode: 'other',
-      followUps: [],
-    } as QueryResult;
+    return generated;
   });
 
   const synthesis = await runner({
@@ -480,31 +477,13 @@ test('createQueryAgentClimateRunner disables host tools and validates bare JSON 
   assert.equal(capturedInput.structuredAnswer?.allowBare, true);
   assert.equal(typeof capturedInput.validateOutput, 'function');
 
-  const invalidProse = capturedInput.validateOutput!({
-    answer: 'Here is a plain markdown summary without JSON.',
-    evidence: [],
-    confidence: 'medium',
-    mode: 'other',
-    followUps: [],
-  } as QueryResult);
+  const invalidProse = await capturedInput.validateOutput!({ ...generated, answer: 'Here is a plain markdown summary without JSON.' });
   assert.equal(invalidProse?.code, 'climate_map_invalid_json');
 
-  const invalidSchema = capturedInput.validateOutput!({
-    answer: JSON.stringify({ weather: 'stormy', keyword: 'oops', energy: 50, pressure: 50, summary: 'bad' }),
-    evidence: [],
-    confidence: 'medium',
-    mode: 'other',
-    followUps: [],
-  } as QueryResult);
+  const invalidSchema = await capturedInput.validateOutput!({ ...generated, answer: JSON.stringify({ weather: 'stormy', keyword: 'oops', energy: 50, pressure: 50, summary: 'bad' }) });
   assert.equal(invalidSchema?.code, 'climate_map_invalid_json');
 
-  const validCheck = capturedInput.validateOutput!({
-    answer: validJson,
-    evidence: [],
-    confidence: 'high',
-    mode: 'other',
-    followUps: [],
-  } as QueryResult);
+  const validCheck = await capturedInput.validateOutput!(generated);
   assert.equal(validCheck, undefined);
 
   assert.equal(synthesis.weather, 'flow');
@@ -525,6 +504,7 @@ test('climate-map keeps blank weather on note-only update and preserves true evi
     owner: () => {},
     isModelConfigured: () => false,
   });
+  assert.ok(plugin.build.enable);
   await plugin.build.enable();
   t.after(async () => { await plugin.close(); await store.close(); rmSync(directory, { recursive: true, force: true }); });
 
