@@ -14,6 +14,7 @@ export class StorageLedger {
   private meters=new Map<string,string>();
   private cache?:{at:number;bytes:Map<string,number>};
   private generation=0;
+  private refreshing?:Promise<void>;
   constructor(private db:PgDatabase,private excluded:readonly string[]=['assets']){}
   registerAll(groups:MeterGroups){
     for(const [plugin,meters] of Object.entries(groups))this.register(plugin,meters);
@@ -28,8 +29,17 @@ export class StorageLedger {
   }
   invalidate(){this.generation++;this.cache=undefined;}
   private async measure(options?:{maxAgeMs?:number}){
-    const now=Date.now(),generation=this.generation;
-    if(!this.db.inTransaction&&this.cache&&now-this.cache.at<(options?.maxAgeMs??0))return this.cache.bytes;
+    const now=Date.now(),maxAge=options?.maxAgeMs??0;
+    if(!this.db.inTransaction&&this.cache&&maxAge>0){
+      const cached=this.cache;
+      if(now-cached.at>=maxAge&&!this.refreshing){
+        // Keep quota checks exact. Only explicitly cached views can return
+        // the last sample, and the next read must retry a failed refresh.
+        void this.measureAllAsync().catch(()=>{if(this.cache===cached)this.invalidate();});
+      }
+      return cached.bytes;
+    }
+    const generation=this.db.inTransaction?this.generation:++this.generation;
     const tables=await this.db.all<{name:string}>(`SELECT relname AS name FROM pg_class
       WHERE relnamespace=current_schema()::regnamespace AND relkind='r' AND relname=ANY($1) ORDER BY relname`,[[...this.meters.keys()]]);
     const sql=tables.map(({name})=>`SELECT '${name}' AS name,coalesce(sum(${name==='assets'?'bytes':'pg_column_size(t)'}),0)::bigint bytes
@@ -39,7 +49,11 @@ export class StorageLedger {
     if(!this.db.inTransaction&&generation===this.generation)this.cache={at:now,bytes};
     return bytes;
   }
-  async measureAllAsync(){await this.measure();}
+  async measureAllAsync(){
+    if(this.db.inTransaction){await this.measure();return;}
+    return this.refreshing??=this.measure().then(()=>{}).finally(()=>{this.refreshing=undefined;});
+  }
+  async drain(){await this.refreshing;}
   async tableBytes(name:string,options?:{maxAgeMs?:number}){return (await this.measure(options)).get(name)??0;}
   async bytes(options?:{maxAgeMs?:number}){return (await this.breakdown(options)).bytes;}
   async breakdown(options?:{maxAgeMs?:number}):Promise<StorageMeterBreakdown>{

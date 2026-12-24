@@ -1,3 +1,4 @@
+import {projectionFence,LIBRARY_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,IDEAS_BASE_REVISION} from './projection-revisions.js';
 import {historicalCaptureSql} from './file-access.js';
 import {sourceCaptureCurrentSql} from './unified-storage.js';
 import {needsMarketTree} from './mobile-layout-parsers/surfaces.js';
@@ -559,6 +560,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return counts;
   }
+  private ownerTotal?:{key:string;total:number};
   private async ownerMemoryPage(args:MemoryPageArgs){
     if(args.cursor&&args.offset!==undefined)throw new StoreError('Cannot combine memory cursor and offset',400);
     const id=args.id===undefined?undefined:evidenceRefId(args.id,'memory');
@@ -609,7 +611,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const nextCursor=hasMore&&last?(lastCursor??await this.memories.cursorFor(last.id)):null;
       if(!needTotal)return {items,nextCursor};
       if(!hasMore)return {items,nextCursor:null,total:matched};
+      // A page with category membership or a private transaction snapshot
+      // cannot share a total with another owner read.
+      const cacheable=!category&&!this.store.db.inTransaction;
+      const totalKey=async()=>JSON.stringify([queryArgs,this.authorityEpoch(),await projectionFence(this.store.db,
+        [LIBRARY_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,IDEAS_BASE_REVISION])]);
+      const key=cacheable?await totalKey():undefined;
+      if(key&&this.ownerTotal?.key===key)return {items,nextCursor,total:this.ownerTotal.total};
       const total=await this.ownerMemoryTotal(args,queryArgs,batchViews,originalsCache,category,members,declarationCache);
+      if(key&&key===await totalKey())this.ownerTotal={key,total};
       return {items,nextCursor,total};
     };
     return this.materials?await this.materials.withReadMetadata(scan):await scan();

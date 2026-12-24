@@ -187,7 +187,7 @@ export class EvidenceStore {
   }
   close(){return this.closing??=this.shutdown();}
   private async shutdown(){
-    try{await this.layouts.close();}
+    try{await this.layouts.close();await this.ledger.drain();}
     finally{try{await this.db.close();}finally{await this.runtime.stop();}}
   }
   private signalInvalidation(ids:readonly string[]|undefined,deleted:boolean|'retired'){
