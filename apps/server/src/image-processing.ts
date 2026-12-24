@@ -491,7 +491,22 @@ export class ImageProcessing {
   }
   return ids;
  }
- async tick(){await this.attachments.prepare();if(await this.hasOcrProbeWork())await this.refreshWorker();for(let i=0;i<32;i++){const ids=await this.prepare();if(!ids.length)break;const before=await asyncMap(ids,async id=>(await this.engine.get(id))?.state);await this.engine.drain(ids);if(await asyncEvery(ids,async (id,index)=>(await this.engine.get(id))?.state===before[index]))break;}}
+ async tick(){
+  await this.attachments.prepare();
+  if(await this.hasOcrProbeWork())await this.refreshWorker();
+  for(let i=0;i<32;i++){
+   const prepared=await this.prepare();
+   // A concurrent pump can claim a stage before prepare reads its input.
+   // Running steps leave the candidate query but still belong to this drain.
+   const running=await this.store.db.all<{id:string}>(`SELECT id FROM jobs
+     WHERE active AND state='running' AND kind IN ('images.ocr','images.understanding','images.derived','images.excluded')`);
+   const ids=[...new Set([...prepared,...running.map(row=>row.id)])];
+   if(!ids.length)break;
+   const before=await asyncMap(ids,async id=>(await this.engine.get(id))?.state);
+   await this.engine.drain(ids);
+   if(await asyncEvery(ids,async (id,index)=>(await this.engine.get(id))?.state===before[index]))break;
+  }
+ }
  private async execute(step:ExecutionStep,signal:AbortSignal){
   const row=(await this.row(String(step.input.captureId)))!,plan=this.recipe(row),stage=plan.steps.find(s=>s.name===step.input.name)!;
   if(stage.kind!=='ocr'&&stage.kind!=='understanding')return await this.executeAuthorized(step,signal,()=>signal.throwIfAborted());
