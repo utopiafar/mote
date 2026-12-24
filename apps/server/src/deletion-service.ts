@@ -236,7 +236,15 @@ export class DeletionService {
       const promotedItemIds=await this.promote(tx,ids);
       await dirtyObservationGroups(tx,rows.flatMap(r=>r.observation_key?[r.observation_key]:[]));
       await tx.run("UPDATE connector_sync_state SET current=false,updated_at=now() WHERE kind='source_head' AND content_text=ANY($1)",[ids]);
+      // Forget the removed member's queue payload immediately. Rediscover
+      // each affected group through one remaining, readable member.
+      const regroup=await tx.all<Id>(`SELECT min(peer.item_id) id FROM pipeline_work_queue gone
+        JOIN pipeline_work_queue peer ON peer.kind='mo_input' AND peer.revision=gone.revision AND peer.content_text=gone.content_text
+        JOIN items i ON i.id=peer.item_id AND i.deleted_at IS NULL AND NOT i.privacy_excluded
+        WHERE gone.kind='mo_input' AND gone.item_id=ANY($1) AND peer.item_id<>ALL($1)
+        GROUP BY peer.revision,peer.content_text`,[all]);
       await tx.run('DELETE FROM pipeline_work_queue WHERE item_id=ANY($1)',[all]);
+      if(regroup.length)await writeChanges(tx,[...new Set(regroup.map(row=>row.id))],'upsert');
       await tx.run("DELETE FROM runtime_state WHERE key=ANY($1)",[ids.map(id=>'mobile-layout:'+id)]);
       await tx.run("UPDATE memory_input_authorizations SET authorized=false,revoked_at=now() WHERE capture_id=ANY($1)",[ids]);
       await tx.run("UPDATE jobs SET active=false,state='superseded',fence=NULL,payload_json=NULL,result_json=NULL,input='{}' WHERE subject_item_id=ANY($1)",[all]);
