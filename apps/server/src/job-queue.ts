@@ -54,7 +54,10 @@ type ProgramStep<T>=OperationMembership&{id:string;operationId:string;kind:strin
 type Row=JobCandidate&{created_at:number;fence:string|null;lease_until:number;recovery_deadline?:number;
  depends_on?:string[];failure_json?:string|null;payload_json?:string|null;slot?:string;generation?:string;
  active:boolean;optional?:boolean;ancestors_json:{op:string;opt?:number}[]};
-type ActiveExecution={controller:AbortController;task:Promise<void>;pool:string;kind:string;lane:ExecutionLane;fence:string;claimed:boolean;resources:string[]};
+// Cap speculative row locks, not running work. A large lane must still
+// yield to an owner cancellation before claiming its entire first wave.
+const MAX_PENDING_CLAIMS=4;
+type ActiveExecution={refill?:boolean;recoveredElsewhere?:boolean;controller:AbortController;task:Promise<void>;pool:string;kind:string;lane:ExecutionLane;fence:string;claimed:boolean;resources:string[]};
 
 // Leases are renewed independently of the handler timeout (which may be null).
 const LEASE_MS=30000;
@@ -649,7 +652,12 @@ export class JobQueue {
     if(!cancel){await this.project(row.id);await publishStepOperationChanges(db,row.id);}
     tx.afterCommit(()=>{
      for(const entry of vaultActiveSteps.get(this.vaultId)?.get(row.id)??[]){
-      if(entry.fence===row.fence){entry.controller.abort(interrupted);entry.claimed=false;this.unmarkVaultActive(row.id,entry);this.releaseResources(row.id,entry);}
+      if(entry.fence!==row.fence)continue;
+      // A different worker already owns the recovery pass. The interrupted
+      // worker must not race it with an extra wake from its stale attempt.
+      entry.recoveredElsewhere=this.active.get(row.id)!==entry;
+      entry.controller.abort(interrupted);entry.claimed=false;
+      this.unmarkVaultActive(row.id,entry);this.releaseResources(row.id,entry);
      }
     });
    }
@@ -738,7 +746,9 @@ export class JobQueue {
      const handlers=[...this.handlers.values()].filter(h=>h.pool===pool);
      if(!handlers.length)continue;
      const limit=this.limit(pool,lane);
-     if(this.activeCount(pool,lane)>=limit)continue;
+     const active=this.activeCount(pool,lane),pending=active-this.running(pool,lane);
+     const slots=Math.min(MAX_PENDING_CLAIMS-pending,limit-active);
+     if(slots<=0)continue;
      const now=this.now(),settlements=await asyncFlatMap(handlers,async handler=>(await handler.readyToSettle?.(now)??[]).map(entry=>({...entry,kind:handler.kind})));
      const query={pool,now,kinds:handlers.map(handler=>handler.kind),fairness:[...this.fairnessLast.get(pool)??[]],settlements,offset:0};
      const isEligible=async (candidate:JobCandidate)=>{
@@ -758,7 +768,8 @@ export class JobQueue {
      };
      // Bound a pass by the slots free at discovery. Give each operation
      // a turn before revisiting its backlog with updated fairness ranks.
-     const selected=new Set<string>(),slots=Math.min(JOB_PAGE_SIZE,limit-this.activeCount(pool,lane));
+     const selected=new Set<string>();
+     let lastClaim:ActiveExecution|undefined;
      for(;;){
       const page=await jobCandidates(db,query);
       for(const row of page){
@@ -766,19 +777,22 @@ export class JobQueue {
        if(selected.size>=slots||this.activeCount(pool,lane)>=this.limit(pool,lane))break;
        // A retry can be deferred again by its admission hook. Revisit
        // freshness after that decision before occupying another slot.
-       if(row.available_at>0&&(selected.size||[...this.active.values()].some(entry=>entry.pool===pool&&entry.lane===lane&&!entry.claimed)))break;
+       if(row.available_at>0&&(selected.size||pending))break;
        if(selected.has(row.operation_id)||!await isEligible(row)||this.isActiveStep(row.id))continue;
        if(this.stopping||this.quiescing)break admission;
        const handler=this.handlers.get(row.kind)!;
        const controller=new AbortController();let completed=true;
        const entry:ActiveExecution={controller,task:Promise.resolve(),pool,kind:row.kind,lane,fence:'',claimed:false,resources:[]};
-       selected.add(row.operation_id);
+       lastClaim=entry;selected.add(row.operation_id);
        this.markVaultActive(row.id,entry);
-       const task=withJobQueryScope(()=>this.execute(row,handler,entry)).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);this.wakeWaiterSet(this.poolWaiters,pool);if(completed)this.scheduleTick();});
+       const task=withJobQueryScope(()=>this.execute(row,handler,entry)).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);this.wakeWaiterSet(this.poolWaiters,pool);if(completed&&!entry.recoveredElsewhere)this.scheduleTick();});
        entry.task=task;
        void task.catch(()=>{});
        this.active.set(row.id,entry);started.set(row.id,task);
       }
+      // Only a backlog warrants a refill before completion. Otherwise an
+      // empty pump can race the next dependency check by an explicit tick.
+      if(lastClaim&&page.length>selected.size)lastClaim.refill=true;
       // Once claims are in flight the next page offset can shift.
       if(selected.size||page.length<JOB_PAGE_SIZE||this.activeCount(pool,lane)>=limit)break;
       query.offset+=page.length;
@@ -887,7 +901,6 @@ export class JobQueue {
   entry.fence=fence;entry.claimed=true;
   this.acquireResources(row.id,entry,keys);
   this.recordFairnessStart(row.pool,row.operation_id);
-  if(this.activeCount(row.pool,entry.lane)<this.limit(row.pool,entry.lane))this.scheduleTick();
   const deadline=timeout===null?undefined:setTimeout(()=>controller.abort(new DOMException('The operation was aborted due to timeout','TimeoutError')),timeout);deadline?.unref();
   let accepted=true,terminalProjection=false,dispatched=false;
   const revoked=()=>new ExecutionFailure('stale','grant_revoked');
@@ -924,6 +937,7 @@ export class JobQueue {
    await assertGrant();
    const execute=async (authorizedSignal:AbortSignal)=>{
     dispatched=true;
+    if(entry.refill&&this.activeCount(row.pool,entry.lane)<this.limit(row.pool,entry.lane))this.scheduleTick();
     this.executing.set(row.id,(this.executing.get(row.id)??0)+1);
     // The queue controller owns retry classification (including a
     // recoverable shutdown). A caller's signal also fences publication.

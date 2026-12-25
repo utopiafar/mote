@@ -97,7 +97,21 @@ test('live leases survive worker startup, expired leases are reclaimed and stale
     await b.tick();
     assert.equal((await b.get('lease'))?.state,'running');
     advance(row.lease_until-a.clock()+1);
+    // Let the interrupted attempt finish while the new worker still owns
+    // recovery. Its cleanup must not race to reclaim the same waiting row.
+    const oldWorker=t.mock.method(a,'tick'),all=db.all.bind(db);
+    let recovering=true;
+    t.mock.method(db,'all',async (...args:Parameters<typeof all>)=>{
+      if(recovering&&args[0].includes('SELECT DISTINCT pool')){
+        recovering=false;
+        await running;
+        await new Promise<void>(resolve=>setImmediate(resolve));
+      }
+      return all(...args);
+    });
     await b.tick();
+    assert.equal(recovering,false);
+    assert.equal(oldWorker.mock.callCount(),0);
     assert.equal((await b.get('lease'))?.state,'succeeded');
   }finally{resume.resolve();await running;}
   await checked.promise;
