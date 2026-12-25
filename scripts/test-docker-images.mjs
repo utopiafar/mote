@@ -91,7 +91,7 @@ import {createLarkRunner} from './apps/server/dist/connectors/lark-cli.js';
 import {createDwsRunner} from './apps/server/dist/connectors/dingtalk-recordings.js';
 import {cliReleases,managedCliBinary} from './apps/server/dist/connectors/cli-runtime.mjs';
 import * as agent from '@mote/agent';import {bundledSkills} from './packages/agent/dist/skills.js';
-assert.equal(typeof agent.createImportAgent,'function');assert.equal(typeof agent.createOfficialAgent,'function');
+assert.equal(typeof agent.createImportAgent,'function');assert.equal(typeof agent.createAgent,'function');
 for(const id of ['document-import','memory-extraction','coding-memory'])assert.ok(bundledSkills.some(skill=>skill.id===id&&skill.content.length));
 import {ManagedPostgresRuntime} from './apps/server/dist/pg-runtime.js';
 import {PgDatabase} from './apps/server/dist/pg-database.js';
