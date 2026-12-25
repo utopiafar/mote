@@ -466,6 +466,7 @@ const execution = `
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS resource_keys TEXT[] NOT NULL DEFAULT '{}';
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS automatic_model_sources TEXT[];
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS automatic_model_scope_pending BOOLEAN;
+  ALTER TABLE jobs ADD COLUMN IF NOT EXISTS model_admission_wait BOOLEAN NOT NULL DEFAULT false;
   CREATE UNIQUE INDEX IF NOT EXISTS jobs_queue_seq ON jobs(queue_seq);
   CREATE INDEX IF NOT EXISTS jobs_batch_id ON jobs ((input->>'batchId')) WHERE input->>'batchId' IS NOT NULL;
   CREATE INDEX IF NOT EXISTS jobs_ready_schedule ON jobs (pool,operation_id,created_at,queue_seq)

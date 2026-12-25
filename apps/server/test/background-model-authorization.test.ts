@@ -437,6 +437,12 @@ for(const action of ['stop','stop-on','exclude','off'] as const)test('owner '+ac
   await running;
   assert.equal(Boolean(await db.get("SELECT FROM runtime_state WHERE key='provider-result'")),action==='off');
   assert.equal((await engine.get('step'))?.state==='succeeded',action==='off');
+  if(action==='stop'){
+    const deadline=(await engine.get('step'))!.availableAt;
+    assert.ok(deadline>Date.now());
+    await f.command('on');
+    assert.equal((await engine.get('step'))!.availableAt,deadline,'reopening must preserve the deadline after dispatch');
+  }
 });
 
 test('one source lookup per trigger set, including mixed raw and capture IDs, and a fresh check after exclusion',async t=>{

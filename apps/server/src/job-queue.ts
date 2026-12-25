@@ -92,7 +92,7 @@ type AdmissionResult = {error:unknown} | {started:Map<string,Promise<void>>};
 export class JobQueue {
  /** Stop this program without issuing durable owner cancellation. */
  static interrupt(controller:AbortController){controller.abort(interrupted);}
- private modelAuthority?:{readyAfterDeferral?(step:ExecutionStep):Promise<boolean>;captureStep(step:ExecutionStep,replay?:boolean):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>MaybePromise<T>):MaybePromise<T>;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
+ private modelAuthority?:{wakeAfterDeferral?(step:ExecutionStep):Promise<boolean>;captureStep(step:ExecutionStep,replay?:boolean):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>MaybePromise<T>):MaybePromise<T>;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
  bindModelAuthority(authority:NonNullable<JobQueue['modelAuthority']>){if(this.modelAuthority)throw Error('Model authority is already installed');this.modelAuthority=authority;}
  private programs=new Map<string,Promise<unknown>>();
  private handlers=new Map<string,ExecutionHandler>();
@@ -868,7 +868,7 @@ export class JobQueue {
    try{
     return await db.transaction(async grantTx=>{
      const claimed=await grantTx.get<Row>(`UPDATE jobs e SET state='running',attempts=attempts+1,fence=$2,
-       lease_until=$3,error=NULL,updated_at=$4,lane=$5,resource_keys=$6 WHERE id=$1 AND active AND state='waiting'
+       lease_until=$3,error=NULL,model_admission_wait=false,updated_at=$4,lane=$5,resource_keys=$6 WHERE id=$1 AND active AND state='waiting'
        AND available_at<=$4 AND ${dependenciesSatisfied} RETURNING *`,[row.id,fence,claimedAt+LEASE_MS,claimedAt,lane,keys]);
      if(!claimed)return;
      await handler.project?.(view(claimed));
@@ -972,8 +972,8 @@ export class JobQueue {
    if(!stopping&&state==='waiting'&&failure.category==='transient'&&recoveryDeadline&&availableAt>=recoveryDeadline){state='failed';code='recovery_window_exhausted';}
    const changed=await db.transaction(async tx=>{
     const result=await tx.run(`UPDATE jobs SET state=$1,attempts=$2,error=$3,available_at=$4,recovery_deadline=$5,
-      fence=NULL,lease_until=0,updated_at=$6 WHERE id=$7 AND fence=$8 AND state='running' AND lease_until>$6`,
-      [state,attempts,code,availableAt,recoveryDeadline,at,row.id,fence]);
+      model_admission_wait=$9,fence=NULL,lease_until=0,updated_at=$6 WHERE id=$7 AND fence=$8 AND state='running' AND lease_until>$6`,
+      [state,attempts,code,availableAt,recoveryDeadline,at,row.id,fence,admissionWait&&!dispatched&&!stopping]);
     if(!result.changes)return false;
     await this.retainFailure((await this.get(row.id))!,state,new ExecutionFailure(failure.category,code),error);
     await this.project(row.id);
@@ -984,8 +984,8 @@ export class JobQueue {
    this.releaseResources(row.id,entry);
    // Reopening may have committed while this job was still running.
    // Only recheck an unstarted admission, never replay a dispatched call.
-   if(changed&&admissionWait&&!dispatched&&state==='waiting'&&await this.modelAuthority?.readyAfterDeferral?.(step))
-    await this.wakeWaitingStep(row.id,[code]);
+   if(changed&&admissionWait&&!dispatched&&state==='waiting'&&await this.modelAuthority?.wakeAfterDeferral?.(step))
+    this.scheduleTick();
    const waitMeta=changed&&state==='waiting'&&error&&typeof error==='object'?waitStepMeta.get(error):undefined;
    if(waitMeta){
     if(this.hasPoolCapacityNow(waitMeta.pool,waitMeta.resourceKeys))await this.wakeWaitingStep(row.id);

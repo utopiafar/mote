@@ -118,8 +118,7 @@ export class BackgroundModelAuthorization {
       tx.afterCommit(async()=>{
         // Wake deferred admissions after releasing the policy lock. The
         // executor rechecks source eligibility before any dispatch.
-        if(reopening)await this.store.db.run(`UPDATE jobs SET available_at=0 WHERE active AND state='waiting'
-          AND error='background_model_authorization_required' AND available_at>0`);
+        if(reopening)await this.wakeAdmissions();
         if(input.action==='stop')for(const authority of this.active)if(authority.work.kind==='automatic')authority.controller.abort(pending());
         if(input.action==='exclude')await this.revalidateActive();
       });
@@ -580,10 +579,18 @@ export class BackgroundModelAuthorization {
     this.put(this.stepWorks,step.id,saved.id);
     return {work:saved,inMemory:false};
   }
-  async readyAfterDeferral(step:ExecutionStep){
+  // A stopped provider and an unstarted child can report the same error.
+  // Check the current attempt's marker in the write, even for a single wake.
+  private async wakeAdmissions(id?:string){
+    const result=await this.store.db.run(`UPDATE jobs SET available_at=0,model_admission_wait=false
+      WHERE active AND state='waiting' AND model_admission_wait AND available_at>0
+        AND error='background_model_authorization_required' AND ($1::text IS NULL OR id=$1)`,[id??null]);
+    return result.changes>0;
+  }
+  async wakeAfterDeferral(step:ExecutionStep){
     const resolved=await this.resolveStepWork(step);
     if(resolved?.work.kind!=='automatic')return false;
-    try{await this.admit(resolved.work);return true;}
+    try{await this.admit(resolved.work);return this.wakeAdmissions(step.id);}
     catch(error){if(error instanceof ProviderFailure)return false;throw error;}
   }
   async assertStep(step:ExecutionStep){
