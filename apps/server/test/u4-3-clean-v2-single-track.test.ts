@@ -1,3 +1,4 @@
+import {readOnlyRequest} from './helpers/pg-test-harness.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import {assertNativeSearchIndexes,checkOldEpochRefusal} from './helpers/pg-catalog.js';
 import test from 'node:test';
@@ -206,17 +207,10 @@ test('U4-3: single-track Clean v2 schema, architecture gates, and full ingest ->
   assert.equal((await node.memoryPipeline.list()).length, jobsBeforeConfirm, 'confirming identity triggers 0 automatic jobs');
 
   // 5. Explicit doubtful-history reprocess: read-only GET preview, then explicit POST.
-  // A read-only transaction forbids SQL writes, while the per-transaction
-  // table counters also expose a write rolled back to a nested savepoint.
-  const previewRes=await db.transaction(async tx=>{
-    await tx.exec('SET TRANSACTION READ ONLY');
-    const writes=()=>tx.all('SELECT relname,n_tup_ins,n_tup_upd,n_tup_del FROM pg_stat_xact_user_tables ORDER BY relname');
-    const before=await writes();
-    const preview=await node.app.inject({url:'/api/owner-identity/reprocess-candidates',headers});
-    assert.equal(preview.statusCode,200,preview.body);
-    assert.deepEqual(await writes(),before);
-    return preview;
-  });
+  const previewRes=await readOnlyRequest(db,async()=>await node.app.inject({
+    url:'/api/owner-identity/reprocess-candidates',headers,
+  }));
+  assert.equal(previewRes.statusCode,200,previewRes.body);
   assert.equal(previewRes.json().count, 1);
   const triggerRes = await node.app.inject({ method: 'POST', url: '/api/owner-identity/reprocess-candidates', headers, payload: {} });
   assert.equal(triggerRes.statusCode, 200, triggerRes.body);

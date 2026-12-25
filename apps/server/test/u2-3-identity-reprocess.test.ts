@@ -1,3 +1,4 @@
+import {readOnlyRequest} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -176,16 +177,9 @@ test('GET/POST /api/owner-identity/reprocess-candidates: 0 auto-rerun, read-only
   assert.equal((await node.memoryPipeline.list()).length,jobsBeforeConfirm,'confirming identity triggers 0 automatic historical reprocess jobs');
   assert.equal(modelCalls.length,0);
 
-  // Replace connection-local total_changes() with PG DML statistics and
-  // reject even attempted writes during the complete HTTP request.
-  const previewRes=await node.store.db.transaction(async tx=>{
-    await tx.run('SET TRANSACTION READ ONLY');
-    const changes=async()=>(await tx.get('SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint n FROM pg_stat_xact_user_tables'))!.n;
-    const before=await changes();
-    const response=await node.app.inject({method:'GET',url:'/api/owner-identity/reprocess-candidates',headers});
-    assert.equal(await changes(),before);
-    return response;
-  });
+  const previewRes=await readOnlyRequest(node.store.db,async()=>await node.app.inject({
+    method:'GET',url:'/api/owner-identity/reprocess-candidates',headers,
+  }));
   assert.equal(previewRes.statusCode,200,previewRes.body);
   const preview=previewRes.json();
   assert.equal(preview.count,3);

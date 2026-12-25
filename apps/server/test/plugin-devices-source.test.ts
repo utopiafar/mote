@@ -31,7 +31,7 @@ async function fixture(t:TestContext,options:{releaseOnRequest?:boolean;releaseA
   const directory=mkdtempSync(join(tmpdir(),'mote-devices-source-'));
   const store=await openTestStore(directory),sources=new SourceStore(store),files=new FileStore(store,sources),materials=new MaterialStore(store);
   const reader=new EvidenceReader(store,sources,files);
-  const vault=await testVault(store,directory);
+  const vault=await testVault(store);
   const ingress=new IngressService(store,sources,files);
   const platform=createAuthorizationPlatform({ownerToken},{vault,availableModelConnections:()=>[]});
   await platform.prepare();platform.bindRepositories({sources,files,materials,ingress});await platform.start();

@@ -340,7 +340,7 @@ for(const failure of ['initialize','models'] as const)test(`adopted service clos
 test('platform quiesce fences raw and model writes and publishes accepted settings before C05 closes',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-config-drain-')),path=join(directory,'mote.yaml');
   const platform=createConfigurationPlatform({path,initialDocument:seed()});await platform.prepare();
-  const store=await openTestStore(join(directory,'vault')),vault=await testVault(store,directory),authority=new BackgroundModelAuthorization(store,()=>[]),execution=createExecutionPlatform({vault,modelAuthorization:authority,settings:platform.runtimeSettings});
+  const store=await openTestStore(join(directory,'vault')),vault=await testVault(store),authority=new BackgroundModelAuthorization(store,()=>[]),execution=createExecutionPlatform({vault,modelAuthorization:authority,settings:platform.runtimeSettings});
   t.after(async()=>{await platform.close();await execution.close();authority.close();await vault.close();await store.close();await rm(directory,{recursive:true,force:true});});
   await execution.prepare();execution.start();await platform.bindModels(modelDependencies());
   const service=platform.configService,models=platform.modelSettings,oldModels=models.current(),entered=barrier(),finish=barrier(),events:string[]=[];

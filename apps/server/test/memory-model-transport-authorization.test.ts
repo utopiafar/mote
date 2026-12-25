@@ -100,13 +100,25 @@ test('Memory transport guard checks all 4097 frozen anchors once per call and re
  // Publishing also schedules material planning on another async chain.
  // Count only the transport guard's calls, including its awaited children.
  const measuring=new AsyncLocalStorage<boolean>();
- let reads=0,selections=0;const read=node.memories.readEvidence,input=node.materials.input.bind(node.materials);
- node.memories.readEvidence=async ids=>{if(measuring.getStore()){reads++;assert.equal(ids.length,4097);}return await read(ids);};node.materials.input=async (ref,required)=>{if(measuring.getStore())selections++;return await input(ref,required);};
+ let reads=0,selections=0;
+ const read=node.memories.readEvidence,inputs=node.materials.inputs;
+ node.memories.readEvidence=async ids=>{
+  if(measuring.getStore()){reads++;assert.equal(ids.length,4097);assert.deepEqual(ids,pin.evidenceIds);}
+  return await read(ids);
+ };
+ // Both individual and batched pins now resolve through the same method.
+ node.materials.inputs=async requests=>{
+  if(measuring.getStore()){
+   selections++;
+   assert.deepEqual(requests,[{ref:pin.materialId,required:pin.required}]);
+  }
+  return await inputs.call(node.materials,requests);
+ };
  const started=performance.now();assert.equal(await measuring.run(true,()=>reader.processingEvidenceAllowed(pin.evidenceIds,fingerprints,[pin])),true);t.diagnostic('Generated 4097-anchor fresh guard: '+Math.round(performance.now()-started)+' ms');assert.equal(reads,1);assert.equal(selections,1,'one current Formal output selection per pin, not one per anchor');
  const deny=new EvidenceExposurePolicy([{sourceId,representation:'material',operation:'memory',allow:false}]);assert.equal(await reader.processingEvidenceAllowed(pin.evidenceIds,fingerprints,[pin],deny),false);
  const tail=records.at(-1)!;assert.equal(await reader.processingEvidenceAllowed(pin.evidenceIds,{...fingerprints,[tail.id]:'changed'},[pin]),false,'the last actually disclosed context original remains fenced independently of target accounting');
  await node.materials.correctContext(material.id,material.revision,'third_party');assert.equal(await reader.processingEvidenceAllowed(pin.evidenceIds,fingerprints,[pin]),false,'the next call reads the changed owner declaration afresh');
- node.memories.readEvidence=read;node.materials.input=input;
+ node.memories.readEvidence=read;node.materials.inputs=inputs;
  const raw=(await node.memories.readEvidence([id]))[0],rawFingerprint={[id]:memoryEvidenceFingerprint(raw)};
  assert.equal(await reader.processingEvidenceAllowed([id],rawFingerprint,undefined),true,'an explicit current raw authored grant stays readable');
  assert.equal(await reader.processingEvidenceAllowed([id],rawFingerprint,undefined,new EvidenceExposurePolicy([{representation:'capture',operation:'memory',allow:false}])),false);

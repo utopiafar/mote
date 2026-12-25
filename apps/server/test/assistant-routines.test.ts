@@ -6,7 +6,9 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {testDatabaseUrl} from './helpers/pg-test-harness.js';
+import {openTestStore,testDatabaseUrl} from './helpers/pg-test-harness.js';
+import {AssistantRoutines} from '../src/assistant-routines.js';
+import {BackgroundModelAuthorization} from '../src/background-model-authorization.js';
 import {PgDatabase} from '../src/pg-database.js';
 import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
@@ -28,10 +30,18 @@ const processScript=String.raw`
  const dataDir=config.initialDocument.storage.dataDir;
  const node=await buildApp(config,{databaseUrl:process.env.MOTE_TEST_ROUTINE_DATABASE,backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Unexpected model call in admission-only process');},close:async()=>{}}});let clock=Date.parse('2026-11-01T08:00:00Z');node.assistantRoutines.now=()=>clock;
  await node.app.ready();process.send({type:'ready'});
- process.on('message',async message=>{try{
+ process.once('message',async message=>{try{
   clock=Date.parse('2026-11-01T09:00:00Z');
   if(message.crash){const start=node.assistantRoutines.startTask;node.assistantRoutines.startTask=async ref=>{const task=await start(ref);writeFileSync(join(dataDir,'generated-crash-marker'),'enqueued');process.kill(process.pid,'SIGKILL');return task;};}
-  const result=await node.assistantRoutines.admit(message.ref);process.send({type:'result',...result});await node.app.close();process.exit(0);
+  const result=message.crash?await node.assistantRoutines.admit(message.ref):await node.store.db.transaction(async tx=>{
+   const admitted=await node.assistantRoutines.admit(message.ref);
+   const {pid}=await tx.get('SELECT pg_backend_pid() pid');
+   const release=new Promise(resolve=>process.once('message',resolve));
+   process.send({type:'staged',pid});
+   await release;
+   return admitted;
+  });
+  process.send({type:'result',...result});await node.app.close();process.exit(0);
  }catch(error){process.send({type:'error',message:String(error)});try{await node.app.close();}finally{process.exit(1);}}});`;
 
 async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<QueryResult>=async input=>answer(input),configured=true){
@@ -110,27 +120,41 @@ test('missed daily occurrences preserve the first DST overlap and resume at the 
  assert.equal((await f.node.assistantRoutines.get(rule.id)).nextDue,'2026-11-05T06:30:00.000Z');
 });
 
-test('two Central processes waking the same due rule commit only one occurrence and one task',async t=>{
+test('one Central owner and a concurrent routine replay in a second process commit only one occurrence and one task',async t=>{
  const f=await fixture(t);await f.note('generated-processes');await f.command('on');const rule=await f.create();
  await f.node.app.close();
- const cwd=fileURLToPath(new URL('..',import.meta.url));
- const children=[0,1].map(()=>spawn(process.execPath,['--import','tsx','--input-type=module','-e',processScript],{cwd,env:{...process.env,MOTE_TEST_ROUTINE_DATABASE:f.databaseUrl,MOTE_TEST_ROUTINE_CONFIG:JSON.stringify(f.config)},stdio:['ignore','ignore','pipe','ipc']}));
- t.after(()=>{for(const child of children)if(child.exitCode===null)child.kill();});
- const states=children.map(child=>{
-  let stderr='';child.stderr!.on('data',chunk=>{stderr+=String(chunk);});
-  let ready=false,result:{type:string;taskId?:string;message?:string}|undefined;
-  child.on('message',message=>{const value=message as typeof result;if(value?.type==='ready')ready=true;else result=value;});
-  return {child,get ready(){return ready;},get result(){return result;},get stderr(){return stderr;}};
+ const store=await openTestStore(f.dataDir),control=new BackgroundModelAuthorization(store,()=>[]);
+ const unexpected=()=>{throw Error('A concurrent replay must reuse the committed occurrence');};
+ const replay=new AssistantRoutines(store,control,unexpected,unexpected,unexpected,()=>Date.parse('2026-11-01T09:00:00Z'));
+ const child=spawn(process.execPath,['--import','tsx','--input-type=module','-e',processScript],{
+  cwd:fileURLToPath(new URL('..',import.meta.url)),env:{...process.env,MOTE_TEST_ROUTINE_DATABASE:f.databaseUrl,MOTE_TEST_ROUTINE_CONFIG:JSON.stringify(f.config)},stdio:['ignore','ignore','pipe','ipc']});
+ let ready=false,holder=0,taskId='',stderr='';
+ child.stderr!.on('data',chunk=>{stderr+=String(chunk);});
+ child.on('message',message=>{
+  const value=message as {type:string;pid:number;taskId:string;message:string};
+  if(value.type==='ready')ready=true;
+  else if(value.type==='staged')holder=value.pid;
+  else if(value.type==='result')taskId=value.taskId;
+  else stderr+=value.message;
  });
- await until(()=>states.every(state=>state.ready||state.child.exitCode!==null));
- for(const state of states)assert.equal(state.ready,true,state.stderr);
- const due={ruleId:rule.id,revision:rule.revision,scheduledAt:rule.nextDue};
- for(const state of states)state.child.send({ref:due});
- await until(()=>states.every(state=>state.result!==undefined||state.child.exitCode!==null));
- for(const state of states)assert.equal(state.result?.type,'result',state.result?.message??state.stderr);
- assert.equal(states[0].result?.taskId,states[1].result?.taskId);
- await until(()=>states.every(state=>state.child.exitCode!==null));
- for(const state of states)assert.equal(state.child.exitCode,0,state.stderr);
+ try{
+  await until(()=>ready||child.exitCode!==null);assert.ok(ready,stderr);
+  // Test contention below the owner lock. Two full hosts on the same vault
+  // are forbidden, even when the directory and credentials are identical.
+  await assert.rejects(store.borrowForCentral(f.dataDir,f.databaseUrl),{code:'MOTE_DATA_IN_USE'});
+  const due={ruleId:rule.id,revision:rule.revision,scheduledAt:rule.nextDue};
+  child.send({ref:due});
+  await until(()=>holder>0||child.exitCode!==null);assert.ok(holder,stderr);
+  const [second]=await Promise.all([replay.admit(due),(async()=>{
+   await until(async()=>!!await store.db.get("SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND $1=ANY(pg_blocking_pids(pid))",[holder]));
+   child.send({release:true});
+  })()]);
+  await until(()=>child.exitCode!==null);assert.equal(child.exitCode,0,stderr);
+  assert.ok(taskId);assert.equal(second.taskId,taskId);
+ }finally{
+  if(child.exitCode===null&&child.signalCode===null)child.kill();
+  control.close();await store.close();
+ }
  await f.restart();
  assert.equal((await f.node.store.db.get('SELECT count(*) n FROM assistant_routine_occurrences'))!.n,1);
  assert.equal((await f.node.store.db.get("SELECT count(*) n FROM task_records WHERE kind='assistant.task'"))!.n,1);

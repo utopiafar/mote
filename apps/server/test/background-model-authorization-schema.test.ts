@@ -98,7 +98,7 @@ for(const nested of [false,true]){
 
 test('authorization prepare checks durable owner state before publishing control',async t=>{
  const {store}=await fixture(t),options={ownerToken:'generated-owner'};
- const vault=await testVault(store,store.directory),dependencies={vault,availableModelConnections:()=>[]};
+ const vault=await testVault(store),dependencies={vault,availableModelConnections:()=>[]};
  t.after(()=>vault.close());
  const failed=createAuthorizationPlatform(options,dependencies);t.after(()=>failed.close());
  const before=await schemaSnapshot(store.db);

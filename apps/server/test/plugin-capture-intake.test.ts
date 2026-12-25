@@ -32,7 +32,7 @@ async function fixture(t:TestContext){
   await diagnostics.init();
   const captureOwner=createCaptureOwner({store,sources,files,materials}),intake=createCaptureIntake({diagnostics}, {port:captureOwner.port});
   await intake.prepare();
-  const vault=await testVault(store,directory);
+  const vault=await testVault(store);
   const platform=createAuthorizationPlatform({ownerToken},{vault,availableModelConnections:()=>[]});
   await platform.prepare();captureOwner.bindRepositories(platform);await platform.start();
   intake.bindAuthorization(captureOwner.c04Port(platform));intake.start();

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import {createBackup,restoreBackup} from '../../../../scripts/vault-backup.mjs';
 import {randomUUID} from 'node:crypto';
 import {existsSync, mkdtempSync, rmSync} from 'node:fs';
@@ -129,6 +130,29 @@ export function testDatabaseUrl(directory: string) {
   const url = databasesByDirectory.get(path) ?? cloneUrl(path);
   databasesByDirectory.set(path, url);
   return url;
+}
+
+/** Inject the whole HTTP exchange under PostgreSQL's write prohibition.
+ * The response releases its request authority. This outer observation scope
+ * has nothing to publish and must end with ROLLBACK, never a late COMMIT. */
+export async function readOnlyRequest<T>(db: PgDatabase, request: () => Promise<T>): Promise<T> {
+  const rollback = new Error('Finished read-only HTTP probe');
+  let response!: T;
+  try {
+    await db.transaction(async tx => {
+      await tx.exec('SET TRANSACTION READ ONLY');
+      const writes = () => tx.all('SELECT relname,n_tup_ins,n_tup_upd,n_tup_del FROM pg_stat_xact_user_tables ORDER BY relname');
+      const before = await writes();
+      response = await request();
+      assert.deepEqual(await tx.get('SHOW transaction_read_only'), {transaction_read_only: 'on'});
+      assert.deepEqual(await writes(), before);
+      throw rollback;
+    });
+  } catch (error) {
+    if (error !== rollback) throw error;
+    return response;
+  }
+  throw new Error('Read-only HTTP probe unexpectedly committed');
 }
 
 export async function openTestStore(directory: string, options: Parameters<typeof EvidenceStore.open>[1] = {}) {

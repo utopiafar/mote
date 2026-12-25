@@ -36,7 +36,7 @@ async function fixture(t:import('node:test').TestContext,withRecipes=false){
   const directory=mkdtempSync(join(tmpdir(),'mote-authorization-platform-')),store=await openTestStore(directory),materials=new MaterialStore(store);
   let now=Date.now();const recipes=withRecipes?new MemoryRecipeSettings(store,new MemoryStrategies()):undefined;
   const memory=new MaterialMemoryWork(store,materials,()=>now,()=>true,recipes),sources=new SourceStore(store,undefined,memory.inputs),files=new FileStore(store,sources);
-  const vault=await testVault(store,directory);
+  const vault=await testVault(store);
   let models=[modelConnection('generated-model',{model:'generated-original',apiKey:'fixture-only'})];
   const connectorConfig:ConnectorConfig={directory:join(directory,'connectors'),mcpEnabled:true,mcpReadToken:'generated-static-read-token',mcpWriteEnabled:true,mcpWriteToken:'generated-static-write-token',mcpWriteSourceIds:['generated-source-a']};
   const options={ownerToken,connectorConfiguration:()=>connectorConfig,allowedOrigins:['https://generated.invalid'],clock:()=>now};
@@ -61,7 +61,7 @@ async function fixture(t:import('node:test').TestContext,withRecipes=false){
   const http=async(path:string,token:string,body:unknown,method='POST')=>{const response=await fetch(url+path,{method,headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)});return {status:response.status,value:await response.json() as {error?:string;id?:string;receipt?:{version:number;state:string}}};};
   const collector=async()=>{const invitation=connections().invite({serverUrl:'https://generated.invalid',label:'Generated collector',deviceId:'generated-phone-a'},'collector');return connections().redeem({code:invitation.invitation.code,deviceId:'generated-phone-a',deviceName:'Generated phone',platform:'android'});};
   t.after(async()=>{await app.close();disposeCapture();await platform.close();await vault.close();await files.close();await store.close();rmSync(directory,{recursive:true,force:true});});
-  return {store,sources,files,memory,materials,recipes,http,collector,connections,connectorConfig,
+  return {vault,store,sources,files,memory,materials,recipes,http,collector,connections,connectorConfig,
     get platform(){return platform;},get model(){return models[0];},advance(ms:number){now+=ms;},
     addModel(){models=[...models,modelConnection('generated-replacement',{model:'generated-new',apiKey:'fixture-only'})];},
     withdrawOriginalModel(){models=models.slice(1);},
@@ -182,7 +182,7 @@ test('expired real connection sessions and opaque handles remain rejected across
 test('failed credential initialization disposes authorization hooks without closing the borrowed vault',async t=>{
   const f=await fixture(t);await f.platform.close();
   const path=join(f.store.directory,'connectors');mkdirSync(path,{recursive:true,mode:0o700});writeFileSync(join(path,'client-connections.json'),'generated invalid JSON',{mode:0o600});
-  const previous=f.memory.inputs.onOriginalInput,platform=createAuthorizationPlatform({ownerToken},{vault:await testVault(f.store,f.store.directory),availableModelConnections:()=>[f.model]});
+  const previous=f.memory.inputs.onOriginalInput,platform=createAuthorizationPlatform({ownerToken},{vault:f.vault,availableModelConnections:()=>[f.model]});
   await platform.prepare();platform.bindRepositories({sources:f.sources,files:f.files,materials:f.materials,memoryInputs:f.memory.inputs,memoryWork:f.memory});
   await assert.rejects(platform.start(),{code:'connection_storage_invalid'});await platform.close();
   assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);assert.ok(await f.store.stats());assert.equal(f.memory.inputs.onOriginalInput,previous);assert.equal(platform.validOwnerBearer('Bearer '+ownerToken),false);
@@ -224,7 +224,7 @@ for(const committed of [false,true])test(`source invalidation after a real trans
 
 test('partial binding rejects a foreign-vault Connections without taking ownership of it',async t=>{
   const f=await fixture(t),foreign=await fixture(t),connections=foreign.connections(),session=await connections.session('https://generated.invalid','Generated foreign owner',undefined,0);
-  const platform=createAuthorizationPlatform({ownerToken},{vault:await testVault(f.store,f.store.directory),availableModelConnections:()=>[f.model],connections});
+  const platform=createAuthorizationPlatform({ownerToken},{vault:f.vault,availableModelConnections:()=>[f.model],connections});
   try{await platform.prepare();assert.throws(()=>platform.bindRepositories({sources:f.sources,files:f.files,materials:f.materials,memoryInputs:f.memory.inputs,memoryWork:f.memory}),{code:'authorization_repository_mismatch'});}
   finally{await platform.close();}
   assert.equal(connections.authenticate('Bearer '+session.token)?.id,session.credentialId,'rejected foreign dependencies remain with their original owner');

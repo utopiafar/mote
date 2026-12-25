@@ -1,3 +1,4 @@
+import {readOnlyRequest} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -131,15 +132,10 @@ test('auto-archive sweep archives stale cards and unconfirmed commitments, prese
   assert.deepEqual(swept.archivedCommitmentIds,[staleCommitmentId]);
 
   await app.ready();
-  // A PostgreSQL read-only transaction fails on writes, including those from
-  // the HTTP handler, without counting unrelated background activity.
-  const ideasRes=await store.db.transaction(async tx=>{
-    await tx.exec('SET TRANSACTION READ ONLY');
-    const response=await app.inject({url:'/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(all)}),headers});
-    assert.equal(response.statusCode,200,response.body);
-    assert.deepEqual(await tx.get('SHOW transaction_read_only'),{transaction_read_only:'on'});
-    return response;
-  });
+  const ideasRes=await readOnlyRequest(store.db,async()=>await app.inject({
+    url:'/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(all)}),headers,
+  }));
+  assert.equal(ideasRes.statusCode,200,ideasRes.body);
   const ideas=ideasViewSchema.parse(ideasRes.json());
   assert.deepEqual(ideas.mine.map(i=>i.id),[freshSuggestion.id]);
   assert.deepEqual(ideas.autoArchived?.map(i=>i.id),[oldSuggestion.id]);
