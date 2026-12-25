@@ -26,8 +26,9 @@ RUN mkdir -p apps/server/node_modules
 # Use the same Debian release as Node. Stage only the PostgreSQL distribution
 # and its runtime libraries. No system cluster, service, or data volume is copied.
 FROM postgres:18-bookworm AS postgres-tools
+# Debian's versioned templates link into the parent PostgreSQL share tree.
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql-18-pgvector libnss-wrapper && \
-    mkdir -p /bundle && cp -a --parents /usr/lib/postgresql/18 /usr/share/postgresql/18 /bundle/ && \
+    mkdir -p /bundle && cp -a --parents /usr/lib/postgresql/18 /usr/share/postgresql /bundle/ && \
     find /usr/lib/postgresql/18 -type f \( -name '*.so' -o -perm /111 \) -exec ldd {} \; 2>/dev/null | \
       awk '$2=="=>" && $3 ~ /^\// { print $3 }' | sort -u | while read -r so; do \
       install -D -m 0755 "$so" "/bundle/usr/lib/$(basename "$(dirname "$so")")/$(basename "$so")" ; done && \
@@ -102,6 +103,11 @@ COPY official-plugins/notion/mote-plugin.json official-plugins/notion/plugin.mjs
 COPY official-plugins/qoder-cli/mote-plugin.json official-plugins/qoder-cli/plugin.mjs ./official-plugins/qoder-cli/
 COPY official-plugins/slack/mote-plugin.json official-plugins/slack/plugin.mjs ./official-plugins/slack/
 USER node
+# Startup and the offline backup/restore clusters all require a working initdb.
+# Exercise the assembled tree with the runtime UID, including linked templates.
+RUN cluster="$(mktemp -d)" && \
+    /usr/lib/postgresql/18/bin/initdb -D "$cluster" -E UTF8 --locale=C.UTF-8 --auth-local=trust --auth-host=reject && \
+    rm -rf "$cluster"
 VOLUME ["/data"]
 EXPOSE 47832
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD node apps/server/dist/healthcheck.js
