@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {lstatSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
 import {privateDirectory} from './private-storage.js';
-import type {PgExecutor} from './pg-database.js';
+import {PgTransaction,type PgExecutor} from './pg-database.js';
 import {escapeLiteral} from 'pg';
 import type {PgDatabase} from './pg-database.js';
 import {ALL_SCOPES} from './projection-scopes.js';
@@ -743,8 +743,12 @@ export async function verifyVaultIdentity(db:PgExecutor,directory:string,initial
   if(!row&&!entry&&initialize){
     privateDirectory(files);
     const id=randomUUID();
-    writeFileSync(path,id,{mode:0o600,flag:'wx'});
     await db.run("INSERT INTO runtime_state(key,value) VALUES('vault-id',$1)",[id]);
+    // Never leave a file marker for a rolled-back schema transaction. If
+    // publication itself fails, the bound database still refuses adoption.
+    const publish=()=>writeFileSync(path,id,{mode:0o600,flag:'wx'});
+    if(db instanceof PgTransaction)db.afterCommit(publish);
+    else publish();
     return;
   }
   if(!row||!entry?.isFile()||entry.nlink!==1||!lstatSync(files).isDirectory()||
@@ -779,15 +783,15 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?
   return db.transaction(async tx => {
     // Serialize competing first opens, including extension creation and seeding.
     await tx.query('SELECT pg_advisory_xact_lock(hashtext(current_database()), $1)', [PG_EPOCH8_VERSION]);
-    const initialize=!options.external||!await tx.get("SELECT WHERE to_regclass('public.runtime_state') IS NOT NULL");
-    if(options.external){
-      if(!options.directory)throw new StoreError('External database requires a file vault',409);
+    const initialize=!await tx.get("SELECT WHERE to_regclass('public.runtime_state') IS NOT NULL");
+    if(options.external&&!options.directory)throw new StoreError('External database requires a file vault',409);
+    if(options.directory){
       if(!initialize)await verifyVaultIdentity(tx,options.directory);
       else{
         const files=join(options.directory,'files');
         if(lstatSync(files,{throwIfNoEntry:false})&&readdirSync(files).some(name=>
           name!=='objects'||readdirSync(join(files,name)).length>0)||!await emptyExternalVault(tx))
-          throw Object.assign(new StoreError('External database or original files have no vault identity',409),{code:'MOTE_PG_VAULT_MISMATCH'});
+          throw Object.assign(new StoreError('Database or original files have no vault identity',409),{code:'MOTE_PG_VAULT_MISMATCH'});
       }
     }
     await tx.exec(vault);

@@ -200,3 +200,46 @@ test('a cancelled backup releases the managed cluster and never publishes a snap
  await createBackup(source,out);
  assert.ok(existsSync(join(out,'backup-manifest.json')));
 });
+
+test('managed startup refuses unbound originals and existing unmarked databases without changing bytes',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'unpaired-')),source=join(root,'source'),bytes=Buffer.from('generated original');
+ const objects=join(source,'files','objects',sha256(bytes)),part=join(objects,'0.plain');
+ t.after(()=>rm(root,{force:true,recursive:true}));
+ await mkdir(objects,{recursive:true});await writeFile(part,bytes);
+ const reopen=async()=>{const store=await EvidenceStore.open(source,{maintenance:true});try{await store.assets.sweep();}finally{await store.close();}};
+ await assert.rejects(reopen(),{code:'MOTE_PG_VAULT_MISMATCH'});
+ assert.deepEqual(await readFile(part),bytes);
+ assert.equal(existsSync(join(source,'files','.vault-id')),false);
+ const existing=join(root,'existing'),store=await EvidenceStore.open(existing);
+ await store.db.run("DELETE FROM runtime_state WHERE key='vault-id'");
+ await store.close();await rm(join(existing,'files','.vault-id'));
+ await assert.rejects(async()=>{await (await EvidenceStore.open(existing)).close();},{code:'MOTE_PG_VAULT_MISMATCH'});
+});
+
+test('rollback of first schema installation leaves no orphan marker and allows a clean retry',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'binding-')),empty=await createTestPgDatabase({empty:true});
+ t.after(async()=>{await empty.close();await rm(root,{force:true,recursive:true});});
+ await assert.rejects(empty.db.transaction(async()=>{
+   await installPgEpoch8Schema(empty.db,{directory:root});
+   throw Error('generated rollback');
+ }),/generated rollback/);
+ assert.equal(existsSync(join(root,'files','.vault-id')),false);
+ await installPgEpoch8Schema(empty.db,{directory:root});
+ await verifyVaultIdentity(empty.db,root);
+});
+
+for(const damage of ['metadata','import reference'] as const)test('snapshot refuses a broken archived original '+damage,async t=>{
+ const root=await mkdtemp(join(tmpdir(),'archive-binding-')),source=join(root,'source'),out=join(root,'out');
+ const store=await openTestStore(source),database=await testDatabaseUrl(source);
+ t.after(async()=>{await store.close();await rm(root,{force:true,recursive:true});});
+ const bytes=Buffer.from('generated original'),file=await new ArchivedFileStore(store).put({name:'generated.txt',bytes});
+ if(damage==='metadata')await store.db.run('UPDATE items SET metadata_json=$2 WHERE id=$1',[file.id,{...file,hash:sha256(Buffer.from('other'))}]);
+ else{
+   const id=randomUUID();
+   await store.db.run('INSERT INTO runtime_state(key,value) VALUES ($1,$2)',['import_job:'+id,JSON.stringify({id,status:'completed',files:[file]})]);
+   await store.db.run('DELETE FROM items WHERE id=$1',[file.id]);
+ }
+ await assert.rejects(createBackup(source,out,database),/archived original/i);
+ assert.equal(existsSync(out),false);
+ assert.deepEqual(await readFile(join(source,'files','objects',file.hash,'0.plain')),bytes);
+});

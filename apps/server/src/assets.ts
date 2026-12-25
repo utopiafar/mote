@@ -32,7 +32,8 @@ export const durableAssetHashes=`
      SELECT h FROM (
       SELECT asset_hash h FROM items UNION SELECT asset_hash FROM files
       UNION SELECT asset_hash FROM asset_references UNION SELECT metadata_json->>'objectHash' FROM file_control_state WHERE kind='file_asset'
-      UNION SELECT content_text FROM file_control_state WHERE kind IN ('file_version','file_snapshot_input')
+      UNION SELECT nullif(content_text,'') FROM file_control_state WHERE kind='file_version'
+      UNION SELECT content_text FROM file_control_state WHERE kind='file_snapshot_input'
       UNION SELECT content_text FROM item_outputs WHERE kind='file_snapshot_text'
       UNION SELECT metadata_json->>'asset_hash' FROM material_state WHERE kind IN ('material_block','material_block_version')
      ) live WHERE h IS NOT NULL`;

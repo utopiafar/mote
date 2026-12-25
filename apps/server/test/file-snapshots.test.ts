@@ -205,3 +205,20 @@ test('source-item cards surface the processed body block instead of the transpor
   assert.equal((await materials.evidence(await materials.cardEvidenceIds(metadataOnly.ref)))[0]!.ocrText,'{"captureId":"generated"}');
  }finally{await organizers.close();}
 });
+
+import {testDatabaseUrl} from './helpers/pg-test-harness.js';
+import {createBackup,restoreBackup} from '../../../scripts/vault-backup.mjs';
+test('snapshot with an empty version digest preserves the pending original in a portable backup',async t=>{
+ const {files,store,cleanup}=await fixture(t),bytes=Buffer.from('generated snapshot bytes');
+ const root=mkdtempSync(join(tmpdir(),'snapshot-restore-')),out=join(root,'backup'),target=join(root,'target');
+ cleanup.push(()=>files.close(),async()=>rmSync(root,{recursive:true,force:true}));
+ const ack=await upload(files,bytes,true);
+ assert.equal((await files.version(ack.id)).object_hash,null);
+ await createBackup(store.directory,out,await testDatabaseUrl(store.directory));
+ await restoreBackup(target,out);
+ const restored=await Store.open(target);
+ try{
+   assert.deepEqual(await restored.assets.read(sha256(bytes)),bytes);
+   assert.equal((await restored.db.get("SELECT content_text FROM file_control_state WHERE item_id=$1 AND kind='file_snapshot_input'",[ack.id]))?.content_text,sha256(bytes));
+ }finally{await restored.close();}
+});
