@@ -132,6 +132,17 @@ reload once if a turn completes or an original disappears during the read.
 A second change fails with HTTP 409. Frozen history reads reject the first
 change and old receipts cannot authorize a forgotten body.
 
+[Draft replay](assistant-drafts.test.ts) advances the task in a second
+PostgreSQL session between the metadata and input reads. An identical
+command must return the original receipt through a progress change during
+validation or acceptance. Cancellation still rejects it. The [J1 journey](assistant-j1-journey.test.ts)
+drops the first HTTP reply, waits for the Web client's decoded receipt
+and checks the one durable task and its citations across a restart.
+
+[Navigation](swr-and-async-stream-e2e.test.ts) holds the application date
+steady across a real feedback commit. The badge must change immediately,
+keep its ETag through 149 ms and wake at 150 ms with unchanged revisions.
+
 [Extraction recovery](file-extraction-reuse.test.ts) distinguishes an issued
 request with a durable receipt from an interrupted in-process transform.
 The first waits for explicit confirmation. The second can run again locally.
