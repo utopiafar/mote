@@ -42,7 +42,11 @@ try{
   for(let group=0;group<notes/8;group++)selections.push((await Promise.all(Array.from({length:8},(_,index)=>node.materials.evidenceIds(materialId(sourceId,'note-'+(group*8+index)))))).flat());
   // Count actual driver calls in this disposable process, including transaction
   // commands, background work and the independent parent's database probes.
-  const counts=()=>({sql:0,materialRefs:0,checkpoints:0,published:0,checkouts:0,maxCheckoutMs:0,maxQueue:0});
+  const counts=()=>({sql:0,materialRefs:0,checkpoints:0,published:0,checkouts:0,checkoutMs:0,maxCheckoutMs:0,maxQueue:0,
+    templates:new Map<string,{calls:number;ms:number}>()});
+  const report=({templates,...stats}:ReturnType<typeof counts>)=>({...stats,
+    busiest:[...templates].sort((a,b)=>b[1].ms-a[1].ms).slice(0,12)
+      .map(([sql,{calls,ms}])=>({sql:sql.trim().replace(/\s+/g,' ').slice(0,100),calls,ms:Math.round(ms)}))});
   const creating=counts(),processing=counts();
   let phase=creating;
   const query=Client.prototype.query,connect=Pool.prototype.connect;
@@ -52,11 +56,19 @@ try{
     if(sql.startsWith('SELECT e.content_text evidence_id,h.item_id'))phase.materialRefs++;
     if(sql.startsWith('SELECT key FROM memory_checkpoints'))phase.checkpoints++;
     if(sql.startsWith('INSERT INTO memory_checkpoints'))phase.published++;
-    return Reflect.apply(query,this,args);
+    const sample=phase.templates.get(sql)??{calls:0,ms:0};
+    if(!sample.calls)phase.templates.set(sql,sample);
+    sample.calls++;
+    const start=performance.now(),finished=()=>{sample.ms+=performance.now()-start;};
+    const callback=args.at(-1);
+    if(typeof callback==='function')args[args.length-1]=(...result:unknown[])=>{finished();return callback(...result);};
+    const pending=Reflect.apply(query,this,args);
+    if(pending instanceof Promise)pending.then(finished,finished);
+    return pending;
   } as typeof query;
   Pool.prototype.connect=function(this:Pool,...args:unknown[]){
     const stats=phase,start=performance.now(),callback=args[0];
-    const acquired=()=>{stats.checkouts++;stats.maxCheckoutMs=Math.max(stats.maxCheckoutMs,performance.now()-start);};
+    const acquired=()=>{const elapsed=performance.now()-start;stats.checkouts++;stats.checkoutMs+=elapsed;stats.maxCheckoutMs=Math.max(stats.maxCheckoutMs,elapsed);};
     if(typeof callback==='function')args[0]=(...result:unknown[])=>{acquired();return callback(...result);};
     const pending=Reflect.apply(connect,this,args);
     stats.maxQueue=Math.max(stats.maxQueue,this.waitingCount);
@@ -84,7 +96,7 @@ try{
     materials:await node.store.db.all("SELECT item_id,revision FROM material_state WHERE kind='material_head' ORDER BY item_id"),
   })),saved=await originals();
   assert.equal(jobs.length,51);assert.equal(selections.flat().length,2712);
-  process.send!({type:'ready',creating,admissionReads,creationMs});
+  process.send!({type:'ready',creating:report(creating),admissionReads,creationMs});
   await new Promise<void>(resolve=>process.once('message',()=>resolve()));
   phase=processing;
   process.send!({type:'processing'});
@@ -105,7 +117,7 @@ try{
   const operations=[creating.materialRefs-admissionReads,creating.checkpoints,processing.checkpoints,processing.published];
   assert.deepEqual(operations,[jobs.length,jobs.length,batches.length,batches.length]);
   const selected=operations.reduce((sum,n)=>sum+n,0);
-  process.send!({type:'done',creating,processing,admissionReads,creationMs,selected,durationMs:performance.now()-began,jobs:completed.length,batches:batches.length,originals:coverage.length,dispatches,followupCalls});
+  process.send!({type:'done',creating:report(creating),processing:report(processing),admissionReads,creationMs,selected,durationMs:performance.now()-began,jobs:completed.length,batches:batches.length,originals:coverage.length,dispatches,followupCalls});
   await new Promise<void>(resolve=>process.once('message',()=>resolve()));
 }catch(error){
   process.send!({type:'failed',error:error instanceof Error?error.stack:String(error)});

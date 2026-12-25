@@ -1,5 +1,5 @@
-import {asyncEvery} from './async-collections.js';
-import type {MemoryEvidenceLineage} from './evidence-read-ports.js';
+import {asyncEvery,asyncMap} from './async-collections.js';
+import type {MemoryEvidenceLineage,MemoryMaterialRequest} from './evidence-read-ports.js';
 import type {MaterialInputPin,MaterialDependencyStatus} from './material-readiness.js';
 import type {MaterialSourcePin} from './material-source-pin.js';
 import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
@@ -16,6 +16,8 @@ export type MemoryInputAdmissionOptions={
   materialSourceCurrent?:(pin:MaterialSourcePin,materialId:string)=>boolean|Promise<boolean>;
   materialPlanAllowed?:(materialId:string,profileId?:string)=>boolean|Promise<boolean>;
   deletionEvidenceAllowedForMemory?:(id:string,profileId?:string)=>boolean|Promise<boolean>;
+  materialInputs?:(requests:readonly Required<MemoryMaterialRequest>[])=>Promise<Selection[]>;
+  materialsAllowedForMemory?:(requests:readonly MemoryMaterialRequest[],profileId?:string)=>Promise<boolean>;
   materialInput?:(ref:string,required:readonly string[])=>Selection|Promise<Selection>;
   materialRequirements?:(ref:string)=>string[]|undefined|Promise<string[]|undefined>;
   automaticAllowed?:(job:MemoryAutomaticAuthority)=>boolean|Promise<boolean>;
@@ -64,8 +66,11 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
   async planAllowed(materialId:string,profileId?:string){return Boolean(await this.options.materialPlanAllowed?.(materialId,profileId));}
   async evidenceAllowed(id:string,profileId?:string){return this.options.evidenceAllowedForMemory?await this.options.evidenceAllowedForMemory(id,profileId):true;}
   async automaticAllowed(job:MemoryAutomaticAuthority){return Boolean(await this.options.automaticAllowed?.(job));}
-  get hasSelection(){return Boolean(this.options.materialInput);}
-  async selection(ref:string,required:readonly string[]){return await this.options.materialInput?.(ref,required);}
+  get hasSelection(){return Boolean(this.options.materialInputs||this.options.materialInput);}
+  async selection(ref:string,required:readonly string[]){return (await this.selections([{ref,required}]))[0];}
+  async selections(requests:readonly Required<MemoryMaterialRequest>[]){
+    return this.options.materialInputs?this.options.materialInputs(requests):asyncMap(requests,async ({ref,required})=>this.options.materialInput?.(ref,required));
+  }
   async requirements(ref:string){return await this.options.materialRequirements?.(ref);}
   async admit(ids:readonly string[],pinned?:Readonly<Record<string,string>>,profileId?:string,inputs:readonly MaterialInputPin[]=[],expected:readonly {id:string;fingerprint:string}[]=[],context?:MemoryAdmitContext):Promise<Record<string,string>> {
     // Scope metadata to this validation only. Later grants, model dispatch
@@ -80,7 +85,7 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
       const current=fingerprints.get(pin.id)??memoryEvidenceFingerprint(record);fingerprints.set(pin.id,current);
       if(current!==pin.fingerprint)throw new StoreError('Memory evidence changed',409);
     }
-    const byEvidence=new Map<string,MaterialInputPin[]>(),checked=new Map<MaterialInputPin,{ref:string;allowed:boolean}>();
+    const byEvidence=new Map<string,MaterialInputPin[]>();
     for(const input of inputs)for(const id of input.evidenceIds){const selected=byEvidence.get(id)??[];selected.push(input);byEvidence.set(id,selected);}
     const materialRefs=context?.materialRefs??await this.currentMaterialRefs(ids);
     const checkEvidenceAllowed=async (id:string)=>{
@@ -90,33 +95,40 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
       if(allowed===undefined){allowed=await this.evidenceAllowed(id,profileId);context.evidenceAllowed.set(key,allowed);}
       return allowed;
     };
-    const readSelection=async (ref:string,required:readonly string[])=>{
-      if(!context?.selections)return await this.selection(ref,required);
-      const key=JSON.stringify([ref,required]);
-      if(context.selections.has(key))return context.selections.get(key);
-      const result=await this.selection(ref,required);
-      context.selections.set(key,result);
-      return result;
-    };
-    const checkMaterialAllowed=async (ref:string,required?:readonly string[],selectionReady?:boolean)=>{
-      if(!context?.materialAllowed)return await this.options.materialAllowedForMemory?.(ref,profileId,required,selectionReady);
-      const key=JSON.stringify([ref,profileId??null,required??null,selectionReady??null]);
-      let allowed=context.materialAllowed.get(key);
-      if(allowed===undefined){allowed=Boolean(await this.options.materialAllowedForMemory?.(ref,profileId,required,selectionReady));context.materialAllowed.set(key,allowed);}
-      return allowed;
-    };
+    const pending=new Map<string,Required<MemoryMaterialRequest>>(),checks=new Map<string,MemoryMaterialRequest>();
+    const selections=context?.selections??new Map<string,Selection>(),pins=new Map<MaterialInputPin,string>();
+    const changed=()=>new StoreError('Memory Material dependency is not ready or changed',409);
     for(const id of ids){
       if(!await checkEvidenceAllowed(id))throw new StoreError('Memory evidence is not allowed for this model',409);
       const ref=materialRefs.get(id);
       if(!ref){if(await this.rawSourceItem(id))throw new StoreError('Source item Memory requires a published Material',409);if(pinned?.[id])throw new StoreError('Memory Material changed',409);continue;}
-      const selections=byEvidence.get(id)??[];
-      const allowed=selections.length?await asyncEvery(selections,async input=>{
-        const prior=checked.get(input);if(prior?.ref===ref)return prior.allowed;
-        const current=await readSelection(ref,input.required),allowed=Boolean(current?.ready&&current.materialId===input.materialId&&current.fingerprint===input.fingerprint&&await checkMaterialAllowed(ref,input.required,true));
-        checked.set(input,{ref,allowed});return allowed;
-      }):await checkMaterialAllowed(ref);
-      if(!currentEvidence.has(id)||!allowed||pinned&&!selections.length&&pinned[id]!==ref)throw new StoreError('Memory Material dependency is not ready or changed',409);
+      const selected=byEvidence.get(id)??[];
+      if(!currentEvidence.has(id)||pinned&&!selected.length&&pinned[id]!==ref)throw changed();
+      if(!selected.length)checks.set(JSON.stringify([ref,profileId]),{ref});
+      for(const input of selected){
+        const key=JSON.stringify([ref,input.required]);
+        if(pins.has(input)&&pins.get(input)!==key)throw changed();
+        pins.set(input,key);
+        if(!selections.has(key))pending.set(key,{ref,required:input.required});
+        checks.set(JSON.stringify([ref,profileId,input.required]),{ref,required:input.required});
+      }
       refs[id]=ref;
+    }
+    if(pending.size){
+      const values=await this.selections([...pending.values()]);
+      let i=0;for(const key of pending.keys())selections.set(key,values[i++]);
+    }
+    for(const [pin,key] of pins){
+      const current=selections.get(key);
+      if(!current?.ready||current.materialId!==pin.materialId||current.fingerprint!==pin.fingerprint)throw changed();
+    }
+    const unchecked=[...checks].filter(([key])=>!context?.materialAllowed?.get(key));
+    if(unchecked.length){
+      const requests=unchecked.map(([,request])=>request);
+      const allowed=this.options.materialsAllowedForMemory?await this.options.materialsAllowedForMemory(requests,profileId):
+        await asyncEvery(requests,async ({ref,required})=>Boolean(await this.options.materialAllowedForMemory?.(ref,profileId,required,required?true:undefined)));
+      if(!allowed)throw changed();
+      for(const [key] of unchecked)context?.materialAllowed?.set(key,true);
     }
     if(pinned&&Object.keys(pinned).length!==Object.keys(refs).length)throw new StoreError('Memory Material pin changed',409);
     return refs;

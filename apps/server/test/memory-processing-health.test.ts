@@ -16,7 +16,7 @@ test('Central serves health throughout 51 recording/note Memory jobs and preserv
   });
   assert.ok(child.stderr&&child.stdout);
   let errors='';child.stderr.on('data',chunk=>{errors=(errors+chunk.toString()).slice(-8000);});child.stdout.resume();
-  const closed=once(child,'close'),messages:{type:string;port?:number;durationMs?:number;creationMs?:number;selected?:number;jobs?:number;batches?:number;originals?:number;dispatches?:Record<string,number>;followupCalls?:number;error?:string}[]=[];
+  const closed=once(child,'close'),messages:{type:string;port?:number;durationMs?:number;creationMs?:number;selected?:number;creating?:{sql:number};processing?:{sql:number};jobs?:number;batches?:number;originals?:number;dispatches?:Record<string,number>;followupCalls?:number;error?:string}[]=[];
   child.on('message',message=>messages.push(message as typeof messages[number]));
   t.after(async()=>{
     if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
@@ -69,6 +69,10 @@ test('Central serves health throughout 51 recording/note Memory jobs and preserv
   t.diagnostic(JSON.stringify(done));
   assert.equal(done.selected,236,'one plan and checkpoint read per job, one recheck and publication per batch');
   assert.equal(done.jobs,51);assert.equal(done.batches,67);assert.equal(done.originals,2712);assert.deepEqual(done.dispatches,{extract:67,review:67});
+  // Total driver traffic, including transactions and independent HTTP probes.
+  // The four counters above alone miss per-note reads inside permission checks.
+  assert.ok(done.creating&&done.creating.sql<15500,`creation issued ${done.creating?.sql} queries`);
+  assert.ok(done.processing&&done.processing.sql<230000,`processing issued ${done.processing?.sql} queries`);
   child.send('finish');const [code]=await closed;assert.equal(code,0,errors);
   t.diagnostic(`${latencies.length} HTTP health probes; max ${Math.max(...latencies).toFixed(0)} ms; ${done.durationMs?.toFixed(0)} ms processing; ${done.originals} exact originals; ${done.followupCalls} independent assistant checks`);
 });

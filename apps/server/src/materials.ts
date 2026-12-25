@@ -748,17 +748,32 @@ export class MaterialStore {
     const material=await this.get(ref);return material?(await this.evidenceAnchors(material,blockIds,maximum)).map(row=>row.anchor_id):[];
   }
   private async evidenceAnchors(material:MaterialRecord,blockIds?:readonly string[],maximum?:number){
+    return (await this.anchorPages([{material,blockIds}],maximum))[0];
+  }
+  private async anchorPages(requests:readonly {material:MaterialRecord;blockIds?:readonly string[]}[],maximum?:number){
     if(maximum!==undefined&&(!Number.isSafeInteger(maximum)||maximum<1||maximum>20000))throw new StoreError('Invalid material evidence limit');
-    const coding=await this.codingLayout(material.id,material.revision);
-    return await this.store.db.all<{anchor_id:string;active:boolean}>(`SELECT b.metadata_json->>'anchor_id' AS anchor_id,
-      e.current IS TRUE AS active FROM material_state b
-      LEFT JOIN material_state e ON e.id='me:'||(b.metadata_json->>'anchor_id') AND e.kind='material_evidence' AND e.item_id IS NOT DISTINCT FROM b.item_id
-      WHERE b.item_id=$1 AND b.kind=$2 AND
-       (($2='material_block' AND b.revision=$3) OR ($2='material_block_version'
-          AND (b.metadata_json->>'from_sequence')::int<=$4 AND coalesce((b.metadata_json->>'until_sequence')::int,2147483647)>$4))
-       AND b.metadata_json->>'anchor_id' IS NOT NULL AND ($5::text[] IS NULL OR b.metadata_json->>'block_id'=ANY($5))
-      ORDER BY (b.metadata_json->>'idx')::int LIMIT $6`,
-      [material.id,coding?'material_block_version':'material_block',material.revision,material.sequence,blockIds??null,maximum??null]);
+    if(!requests.length)return [];
+    const pages=requests.map(()=>[] as {anchor_id:string;active:boolean}[]);
+    const wanted=await asyncMap(requests,async ({material,blockIds},n)=>({
+      n,id:material.id,revision:material.revision,seq:material.sequence,blocks:blockIds,
+      kind:await this.codingLayout(material.id,material.revision)?'material_block_version':'material_block'
+    }));
+    // Bound the ordered scan to each requested output, including Coding's
+    // retained prefix. Different outputs of the same revision remain separate.
+    const rows=await this.store.db.all<{n:number;anchor_id:string;active:boolean}>(`
+      SELECT w.n,a.anchor_id,a.active FROM jsonb_to_recordset($1) w(n int,id text,revision text,seq int,blocks text[],kind text)
+      CROSS JOIN LATERAL (
+        SELECT b.metadata_json->>'anchor_id' AS anchor_id,(b.metadata_json->>'idx')::int idx,e.current IS TRUE AS active
+        FROM material_state b LEFT JOIN material_state e ON e.id='me:'||(b.metadata_json->>'anchor_id')
+          AND e.kind='material_evidence' AND e.item_id=b.item_id
+        WHERE b.item_id=w.id AND b.kind=w.kind AND
+          ((b.kind='material_block' AND b.revision=w.revision) OR (b.kind='material_block_version'
+            AND (b.metadata_json->>'from_sequence')::int<=w.seq AND coalesce((b.metadata_json->>'until_sequence')::int,2147483647)>w.seq))
+          AND b.metadata_json->>'anchor_id' IS NOT NULL AND (w.blocks IS NULL OR b.metadata_json->>'block_id'=ANY(w.blocks))
+        ORDER BY idx LIMIT $2
+      ) a ORDER BY w.n,a.idx`,[JSON.stringify(wanted),maximum??null]);
+    for(const row of rows)pages[row.n].push(row);
+    return pages;
   }
   /** A listing card represents the item itself: its own body text first, then
    * processed text (for example a visual interpretation). The transport metadata
@@ -791,30 +806,34 @@ export class MaterialStore {
   }
   /** A named output pins its declared blocks, not unrelated processing state.
    * Older organizers without block mappings retain whole-revision semantics. */
-  async input(ref:string,rawRequired:readonly string[]):Promise<(MaterialInputPin&ReturnType<typeof materialDependencyStatus>)|undefined> {
-    return await this.withReadMetadata(async()=>{
-      const required=materialRequirementsSchema.parse([...rawRequired]);
-      const reqKey=JSON.stringify([ref,required]);
-      if(this.readScope?.inputs.has(reqKey))return this.readScope.inputs.get(reqKey);
-      const material=await this.get(ref);
-      if(!material||(await this.get(material.id))?.ref!==material.ref){this.readScope?.inputs.set(reqKey,undefined);return;}
-      const canonicalKey=JSON.stringify([material.ref,required]);
-      if(this.readScope?.inputs.has(canonicalKey)){
-        const hit=this.readScope.inputs.get(canonicalKey);
-        this.readScope.inputs.set(reqKey,hit);
-        return hit;
+  async input(ref:string,required:readonly string[]){
+    return (await this.inputs([{ref,required}]))[0];
+  }
+  async inputs(requests:readonly {ref:string;required:readonly string[]}[]){
+    return this.withReadMetadata(async()=>{
+      const cache=this.readScope!.inputs;
+      await this.readMetadata(requests.map(({ref})=>parseMaterialRef(ref)));
+      const pending=new Map<string,{material:MaterialRecord;required:string[];blockIds?:string[]}>();
+      const keys=await asyncMap(requests,async ({ref,required:raw})=>{
+        const required=materialRequirementsSchema.parse([...raw]),material=await this.get(ref);
+        if(!material||(await this.get(material.id))?.ref!==material.ref)return;
+        const key=JSON.stringify([material.ref,required]);
+        if(!cache.has(key)&&!pending.has(key)){
+          const artifacts=required.map(k=>material.artifacts?.find(a=>a.key===k));
+          const mapped=required.every((k,i)=>k!=='material'&&artifacts[i]?.blockIds!==undefined);
+          pending.set(key,{material,required,blockIds:mapped?[...new Set(artifacts.flatMap(a=>a!.blockIds!))]:undefined});
+        }
+        return key;
+      });
+      const pages=await this.anchorPages([...pending.values()]);
+      let index=0;
+      for(const [key,{material,required,blockIds}] of pending){
+        const status=materialDependencyStatus(material,required),anchors=pages[index++],evidenceIds=anchors.map(row=>row.anchor_id);
+        const version=blockIds?required.map(k=>{const a=material.artifacts!.find(a=>a.key===k)!;return [k,a.revision??null,a.blockIds];}):material.ref;
+        cache.set(key,{...status,ready:status.ready&&anchors.length>0&&anchors.every(row=>row.active===true),materialId:material.id,required,evidenceIds,
+          fingerprint:hash(JSON.stringify([material.id,material.attributionContext,required,version,evidenceIds]))});
       }
-      const status=materialDependencyStatus(material,required),artifacts=required.map(key=>material.artifacts?.find(a=>a.key===key));
-      const mapped=required.every((key,i)=>key!=='material'&&artifacts[i]?.blockIds!==undefined);
-      // The current visible head already selects active snapshot or Coding blocks.
-      // Check anchor invalidation in the ordered block read used for the pin.
-      const anchors=await this.evidenceAnchors(material,mapped?[...new Set(artifacts.flatMap(a=>a!.blockIds!))]:undefined);
-      const evidenceIds=anchors.map(row=>row.anchor_id);
-      const pin={...status,ready:status.ready&&anchors.length>0&&anchors.every(row=>row.active===true),materialId:material.id,required,evidenceIds,
-        fingerprint:hash(JSON.stringify([material.id,material.attributionContext,required,mapped?artifacts.map(a=>[a!.key,a!.revision??null,a!.blockIds]):material.ref,evidenceIds]))};
-      this.readScope?.inputs.set(canonicalKey,pin);
-      this.readScope?.inputs.set(reqKey,pin);
-      return pin;
+      return keys.map(key=>key?cache.get(key):undefined);
     });
   }
   /** includeRetired is only for host archive proof validation; product readers
@@ -938,7 +957,7 @@ export class MaterialStore {
   }
   // Only populate the existing invocation-local metadata cache. Source grants
   // and delivery checks still read live state after the content has been read.
-  private async readMetadata(requests:readonly {id:string;revision?:string}[]){
+  private async readMetadata(requests:readonly {id:string;revision?:string}[],open=true){
     const scope=this.readScope;
     if(!scope)return;
     const wanted=new Map(requests.filter(r=>!scope.heads.has(r.id)).map(r=>[r.id+':'+(r.revision??''),r]));
@@ -965,7 +984,7 @@ export class MaterialStore {
       if(version.revision===head.revision)scope.rebuilding.set(key+':'+version.sequence,invalid);
       scope.indexStatus.set(head.id,index_revision==null?{state:'disabled'}:{revision:index_revision,state:index_state,...(index_error?{reason:index_error}:{})});
     }
-    if(rows.length>1){
+    if(open&&rows.length>1){
       const groups=rows.map(({id})=>({materialId:id,ids:scope.members.get(id)!}));
       const entries=await this.annotations.itemEntriesForLineages(groups);
       groups.forEach(({materialId},i)=>scope.annotations.set(materialId,entries[i]));
@@ -982,6 +1001,13 @@ export class MaterialStore {
   }
   /** Private permission checks need current representation metadata, not owner
    * declarations or import statements decrypted for model context. */
+  async authorizationMetadataFor(ids:readonly string[]){
+    return this.withReadMetadata(async()=>{
+      const refs=[...new Set(ids)];
+      await this.readMetadata(refs.map(ref=>parseMaterialRef(ref)),false);
+      return new Map(await asyncMap(refs,async ref=>[ref,await this.authorizationMetadata(ref)] as const));
+    });
+  }
   async authorizationMetadata(ref:string):Promise<MaterialRecord|undefined> {
     if(this.readScope?.authRecords.has(ref))return this.readScope.authRecords.get(ref);
     const {id,revision}=parseMaterialRef(ref),head=await this.head(id);
@@ -1615,11 +1641,26 @@ export class MaterialStore {
   async members(ref:string,args:{offset?:number;limit?:number}={}):Promise<MaterialMemberPage> {
     const material=await this.get(ref);if(!material)throw new StoreError('Material not found',404);
     const offset=args.offset??0,limit=args.limit??100;
+    const items=(await this.memberPages([material],offset,limit)).get(material.ref)!;
+    return {items,nextOffset:offset+items.length<material.memberCount?offset+items.length:null,total:material.memberCount};
+  }
+  /** A bounded member page per immutable revision. The caller still checks
+   * every file, attachment and authored-original binding before disclosure. */
+  async memberPages(materials:readonly MaterialRecord[],offset=0,limit=200){
     if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>200)throw new StoreError('Invalid member range');
-    const {id,revision}=parseMaterialRef(material.ref);
-    const rows=await this.store.db.all(`SELECT (metadata_json->>'id') AS id,target_type AS kind,target_id AS ref,(metadata_json->>'source_revision') AS source_revision,(metadata_json->>'locator') AS locator FROM evidence_links WHERE owner_type='${MATERIAL_REV_OWNER}' AND owner_id=$1 AND CAST((metadata_json->>'idx') AS INTEGER)>=$2 ORDER BY CAST((metadata_json->>'idx') AS INTEGER) LIMIT $3`,[materialRevOwnerId(id,revision!),offset,limit]) as {id:string;kind:string;ref:string;source_revision:string|null;locator:string|null}[];
-    return {items:rows.map(row=>({id:row.id,kind:row.kind,ref:row.ref,...(row.source_revision?{revision:row.source_revision}:{}),...(row.locator?{locator:JSON.parse(row.locator)}:{})})),
-      nextOffset:offset+rows.length<material.memberCount?offset+rows.length:null,total:material.memberCount};
+    const pages=new Map(materials.map(m=>[m.ref,[] as MaterialMember[]]));
+    if(!pages.size)return pages;
+    const owners=new Map(materials.map(m=>[materialRevOwnerId(m.id,m.revision),m.ref]));
+    const rows=await this.store.db.all<{owner_id:string;id:string;kind:MaterialMember['kind'];ref:string;source_revision:string|null;locator:string|null}>(`
+      SELECT w.owner_id,page.* FROM unnest($1::text[]) w(owner_id) CROSS JOIN LATERAL (
+        SELECT metadata_json->>'id' AS id,target_type AS kind,target_id AS ref,metadata_json->>'source_revision' AS source_revision,
+          metadata_json->>'locator' AS locator,(metadata_json->>'idx')::int idx FROM evidence_links
+        WHERE owner_type='${MATERIAL_REV_OWNER}' AND owner_id=w.owner_id AND (metadata_json->>'idx')::int>=$2
+        ORDER BY idx LIMIT $3
+      ) page ORDER BY w.owner_id,page.idx`,[[...owners.keys()],offset,limit]);
+    for(const row of rows)pages.get(owners.get(row.owner_id)!)!.push({id:row.id,kind:row.kind,ref:row.ref,
+      ...(row.source_revision?{revision:row.source_revision}:{}),...(row.locator?{locator:JSON.parse(row.locator)}:{})});
+    return pages;
   }
 
   async retire(id:string,options:{expectedRevision:string}):Promise<{id:string;revision:string;retired:true}> {

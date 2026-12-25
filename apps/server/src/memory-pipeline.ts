@@ -696,16 +696,17 @@ export class MemoryPipeline {
     const currentRefs=await this.inputAdmission.currentMaterialRefs(selectedIds);
     const plans=await asyncMap((selectedRecipes??[undefined]),async recipe=>{
       const pins=new Map<string,MaterialInputPin>();
-      const selections=new Map<string,MaterialInputPin&{ready:boolean}>();
-      const ids=await asyncFilter(selectedIds,async id=>{
-        const ref=currentRefs.get(id);let selection=ref?selections.get(ref):undefined;
-        if(!selection){
-          const required=recipe?.binding.requires??(ref&&this.inputAdmission.hasSelection?await this.inputAdmission.requirements(ref)??['material']:undefined);
-          if(!required)return true;
-          selection=ref?await this.inputAdmission.selection(ref,required):undefined;
-          if(!ref||!selection?.ready)throw new StoreError('Memory recipe input is not ready',409);
-          selections.set(ref,selection);
-        }
+      const requested=await asyncMap([...new Set(currentRefs.values())],async ref=>({
+        ref,required:recipe?.binding.requires??(this.inputAdmission.hasSelection?await this.inputAdmission.requirements(ref)??['material']:undefined)
+      }));
+      const named=requested.flatMap(({ref,required})=>required?[{ref,required}]:[]);
+      const values=await this.inputAdmission.selections(named);
+      const selections=new Map(named.map(({ref},i)=>[ref,values[i]]));
+      const ids=selectedIds.filter(id=>{
+        const ref=currentRefs.get(id);
+        if(!ref&&!recipe?.binding.requires||ref&&!selections.has(ref))return true;
+        const selection=ref?selections.get(ref):undefined;
+        if(!selection?.ready)throw new StoreError('Memory recipe input is not ready',409);
         const {materialId,required:keys,fingerprint,evidenceIds}=selection;
         pins.set(materialId,{materialId,required:keys,fingerprint,evidenceIds});
         return evidenceIds.includes(id);

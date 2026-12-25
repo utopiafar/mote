@@ -73,11 +73,13 @@ export interface MemoryInputSelection {
   memorySelection(scope?:Range, maximum?:number, policy?:EvidenceExposurePolicy, requirements?:readonly (readonly string[] | undefined)[]):Promise<{evidenceIds:string[];waiting:string[];unavailable:string[]}>;
 }
 
+export type MemoryMaterialRequest={ref:string;required?:readonly string[]};
+
 /** Live checks made by Memory admission before planning or sending originals. */
 export interface MemoryInputAccess extends MemoryInputSelection {
   materialSourceCurrent(pin:MaterialSourcePin,id:string):Promise<boolean>;
   materialPlanAllowed(id:string,policy?:EvidenceExposurePolicy):Promise<boolean>;
-  materialAllowedForMemory(ref:string,policy?:EvidenceExposurePolicy,required?:readonly string[],selectionReady?:boolean):Promise<boolean>;
+  materialsAllowedForMemory(requests:readonly MemoryMaterialRequest[],policy?:EvidenceExposurePolicy):Promise<boolean>;
   deletionContextAllowed(id:string,policy?:EvidenceExposurePolicy):Promise<boolean>;
 }
 

@@ -25,6 +25,32 @@ function draft(sourceId='fixture-source',externalId='fixture-session'):MaterialD
     coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}};
 }
 
+test('Memory reads mixed named outputs in one ordered set and checks changed anchors on the next admission',async t=>{
+  const {materials,store}=await fixture(t);
+  const refs=[];
+  for(let i=0;i<8;i++){
+    const base=draft('fixture-source','note-'+i),captureId=randomUUID();
+    await store.ingest({id:captureId,deviceId:'fixture-device',deviceName:'Generated',platform:'import',source:'note',
+      capturedAt:'2026-09-24T01:00:00.000Z',durationMs:0,ocrText:'Generated '+i});
+    base.members=[{id:'source-1',kind:'capture',ref:'capture:'+captureId}];
+    refs.push((await materials.publish({...base,blocks:[base.blocks[0],{...base.blocks[0],id:'second',text:'Second'}],
+      artifacts:[{key:'body',state:'ready',blockIds:['message-1']},{key:'extra',state:'ready',blockIds:['second']}]})).ref);
+  }
+  const requests=[...refs.map(ref=>({ref,required:['body']})),{ref:refs[0],required:['extra']},{ref:refs[1],required:['material']}];
+  const one=await Promise.all(requests.map(({ref,required})=>materials.input(ref,required)));
+  assert.ok(one.every(pin=>pin?.ready));
+  const queries=t.mock.method(store.db,'query');
+  const page=await materials.inputs(requests);
+  assert.deepEqual(page,one);
+  assert.equal(queries.mock.calls.filter(({arguments:[sql]})=>sql.includes('AS anchor_id')&&sql.includes('AS active')).length,1);
+  assert.equal(queries.mock.calls.filter(({arguments:[sql]})=>sql.includes("h.kind='material_head'")).length,1);
+  await store.invalidateMemoryEvidence(one[0]!.evidenceIds[0]);
+  const next=await materials.inputs(requests);
+  assert.equal(next[0]?.ready,false);
+  assert.equal(next[8]?.ready,true,'a different mapped output remains ready');
+  assert.deepEqual(next.slice(1,8),one.slice(1,8));
+});
+
 test('formal material revisions are immutable, independently readable, deduplicated and CAS fenced',async t=>{
   const {store,materials}=await fixture(t),first=draft();
   const published=await materials.publish(first);

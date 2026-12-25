@@ -646,7 +646,9 @@ export function openEvidenceMemoryRecords(store:Store,materials?:MaterialStore,f
     return materials?await materials.withReadMetadata(read):await read();
   },async id=>Boolean(await materials?.isCurrentEvidence(id)||await files?.isCurrentEvidence(id)||await currentCapture(id)),async ids=>{
     const selected=[...new Set(ids)],current=await materials?.currentEvidenceIds(selected)??new Set<string>();
-    const remaining=selected.filter(id=>!current.has(id)),chunks=await files?.currentEvidenceIds(remaining);
+    const remaining=selected.filter(id=>!current.has(id));
+    if(!remaining.length)return current;
+    const chunks=await files?.currentEvidenceIds(remaining);
     const captures=await store.currentEvidenceIds(remaining);
     for(const id of remaining)if(chunks?.has(id)||captures.has(id)||await files?.readableFile(id)===id)current.add(id);
     return current;
