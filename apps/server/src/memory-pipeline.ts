@@ -87,7 +87,7 @@ export interface MemoryPhasePorts {
   query:(input:MemoryPipelineQuery)=>Promise<QueryResult>;
   skillVersion?:string;
 }
-export type MemoryPipelineOptions={allowQueryImages?:()=>boolean;ambientContext?:AmbientContextResolver;models:MemoryModelSelection;phases:MemoryPhasePorts;onPublished?:(step:ExecutionStep,memories:readonly import('./memory-schema.js').Memory[],job:MemoryJob)=>void|Promise<void>;assertIntegrationAuthority?:()=>void;withIntegrationAuthority?:<T>(id:string,manual:boolean,evidenceIds:string[],task:()=>Promise<T>)=>Promise<T>;integrationReadInput?:(cards:readonly Memory[])=>Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>|Promise<Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>>;assertIntegrationReadable?:(cards:readonly Memory[])=>void|Promise<void>;admission?:MemoryInputAdmissionOptions;ownerPublication?:MemoryOwnerPublication;strategies?:MemoryStrategies;executor?:ExecutionEngine;concurrency?:()=>number;store:Store;memories:MemoryStore;batchCharacters?:number|(()=>number)};
+export type MemoryPipelineOptions={allowQueryImages?:()=>boolean;ambientContext?:AmbientContextResolver;models:MemoryModelSelection;phases:MemoryPhasePorts;onPublished?:(step:ExecutionStep,memories:readonly import('./memory-schema.js').Memory[],job:MemoryJob)=>void|Promise<void>;assertIntegrationAuthority?:()=>Promise<void>;withIntegrationAuthority?:<T>(id:string,manual:boolean,evidenceIds:string[],task:()=>Promise<T>)=>Promise<T>;integrationReadInput?:(cards:readonly Memory[])=>Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>|Promise<Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>>;assertIntegrationReadable?:(cards:readonly Memory[])=>void|Promise<void>;admission?:MemoryInputAdmissionOptions;ownerPublication?:MemoryOwnerPublication;strategies?:MemoryStrategies;executor?:ExecutionEngine;concurrency?:()=>number;store:Store;memories:MemoryStore;batchCharacters?:number|(()=>number)};
 
 type EvaluatedBatchOutput={contextReadChunks?:Chunk[];workContract?:MemoryWorkContract;feedbackPlan?:MemoryFeedbackPlan;coverage?:MemoryWorkCoverage;strategy?:MemoryRecipeBinding;result:QueryResult;reviewReceipt?:MemoryReviewReceipt;model:string;profile:'personal'|'coding';skillVersion:string;ranges:EvidenceRange[];chunks:Chunk[]};
 type BatchOutput={transportBatches:StoredBatch[];chunkSplits?:Map<string,Chunk[]>}|EvaluatedBatchOutput;
@@ -137,8 +137,8 @@ export class MemoryPipeline {
    * a domain contribution. */
   get ownerPublication(){return this.options.ownerPublication;}
   assertIntegrationReadable(cards:readonly Memory[]){return this.options.assertIntegrationReadable?.(cards);}
-  assertIntegrationAuthority(){this.options.assertIntegrationAuthority?.();}
-  async withIntegrationAuthority<T>(id:string,manual:boolean,evidenceIds:string[],task:()=>Promise<T>){return await this.options.withIntegrationAuthority?.(id,manual,evidenceIds,task)??await task();}
+  async assertIntegrationAuthority(){await this.options.assertIntegrationAuthority?.();}
+  async withIntegrationAuthority<T>(id:string,manual:boolean,evidenceIds:string[],task:()=>Promise<T>){return this.options.withIntegrationAuthority?this.options.withIntegrationAuthority(id,manual,evidenceIds,task):task();}
   async integrationReadInput(cards:readonly Memory[]){return await this.options.integrationReadInput?.(cards)??{};}
   private phaseOutputs!:MemoryPhaseOutputs;
   private ownerQuestions?:MemoryOwnerQuestionHandler;

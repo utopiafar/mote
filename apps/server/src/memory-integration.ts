@@ -100,6 +100,7 @@ export async function registerMemoryIntegration({lifecycle,memories,pipeline,set
         void pending.catch(()=>{});
       };
       const checkReadAuthority=async()=>{
+        await pipeline.assertIntegrationAuthority();
         await assertInputs();await pipeline.inputs.assert(evidence);await assertReadInput();
       };
       const runQuery=async(request:QueryInput)=>{
@@ -127,13 +128,13 @@ export async function registerMemoryIntegration({lifecycle,memories,pipeline,set
       };
       const evidenceIds=[...new Set([...evidence,...result.citations.map(c=>c.id)])];
       const assertAuthority=async ()=>{
-        const assert=async ()=>{pipeline.assertIntegrationAuthority();await assertInputs();await pipeline.inputs.assert(evidenceIds);await assertReadInput();};
+        const assert=async ()=>{await pipeline.assertIntegrationAuthority();await assertInputs();await pipeline.inputs.assert(evidenceIds);await assertReadInput();};
         if(execution)await execution.commit(assert);else await assert();
       };
       await assertAuthority();await assertReadInput();assertDelivered(delivery);
       const commit=async ()=>await memories.store.db.transaction(async tx=>{
         await lockEvidence(tx,['memory:ledger','memory:integration']);
-        pipeline.assertIntegrationAuthority();await assertInputs();await assertReadInput();
+        await pipeline.assertIntegrationAuthority();await assertInputs();await assertReadInput();
         await pipeline.inputs.withCurrent(evidenceIds,async ()=>{
           await memories.extract(result,generationModel,{
             ...extractOptions,
@@ -145,6 +146,7 @@ export async function registerMemoryIntegration({lifecycle,memories,pipeline,set
       }catch(error){failures.push(error);}
     }
     if(failures.length)throw failures[0];
+    await pipeline.assertIntegrationAuthority();
     await checkpoint('completed');
     });
   }});

@@ -259,3 +259,17 @@ test('maximum declared strategy and card inputs fit the Agent question contract 
   assert.ok(usage.fits,JSON.stringify({phase:call.traceContext?.phase,...capacity,...usage}));
  }
 });
+
+test('integration runs one void callback and waits for rejected publication authority',async t=>{
+ const f=await fixture(t),pipeline=f.node.memoryPipeline;
+ const {products}=await f.add('generated-authorization');
+ const queued=await f.queue(products.map(p=>p.id));
+ let calls=0;
+ await pipeline.withIntegrationAuthority(queued.id,true,products.flatMap(p=>p.evidenceIds),async()=>{calls++;});
+ assert.equal(calls,1);
+ let checks=0;
+ t.mock.method(pipeline,'assertIntegrationAuthority',async()=>{await Promise.resolve();checks++;throw Error('generated authorization failure');});
+ await f.node.lifecycle.tick();
+ assert.ok(checks>0);assert.deepEqual(await f.products(),[]);
+ assert.ok((await f.view()).error);
+});
