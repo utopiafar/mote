@@ -41,6 +41,28 @@ test('a recording receipt without its archive cannot be published in a portable 
   await store.db.run('DELETE FROM items WHERE id=$1',[file.id]);
   await assert.rejects(backup(),/archived original/i);
 });
+for(const kind of ['recording_media','import_job']){
+  test('GC cannot destroy the last bytes of an unresolved '+kind+' receipt',async t=>{
+    const {store,file,input,backup}=await fixture(t);
+    if(kind==='import_job')await store.db.run('INSERT INTO runtime_state(key,value) VALUES($1,$2)',['import_job:lost',JSON.stringify({files:[file]})]);
+    else await store.db.run("INSERT INTO connector_sync_state(id,item_id,kind,content_text) VALUES('receipt','source','recording_media',$1)",[file.id]);
+    await store.db.run('DELETE FROM items WHERE id=$1',[file.id]);
+    await assert.rejects(backup(),/archived original/i);
+    await assert.rejects(store.assets.sweep(),/archived original/i);
+    assert.ok(await store.db.get('SELECT FROM assets WHERE hash=$1',[file.hash]));
+    await store.db.run('DELETE FROM assets WHERE hash=$1',[file.hash]);
+    // Physical unlink is an afterCommit hook. Inspect the underlying refusal
+    // as well as the transaction's hook error and the actual bytes on disk.
+    await assert.rejects(store.assets.sweep(),error=>{
+      assert.ok(error instanceof AggregateError);
+      assert.equal(error.errors.length,1);
+      assert.equal(error.errors[0].statusCode,409);
+      assert.match(error.errors[0].message,/archived original/i);
+      return true;
+    });
+    assert.deepEqual(await readFile(join(store.assets.directory,file.hash,'0.plain')),input.bytes);
+  });
+}
 test('a missing registry row never makes a referenced chunk safe to unlink',async t=>{
   const {store,file,input}=await fixture(t);
   await store.db.run('DELETE FROM assets WHERE hash=$1',[file.hash]);

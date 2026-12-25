@@ -1,7 +1,7 @@
 import type {ExecutionGrant} from './execution-engine.js';
 import {historicalCaptureSql} from './file-access.js';
 import {lockEvidence,writeChanges,PgParams} from './pg-evidence.js';
-import type {PgExecutor,PgTransaction} from './pg-database.js';
+import type {PgTransaction} from './pg-database.js';
 import {bumpProjectionRevision} from './projection-revisions.js';
 import {randomUUID} from 'node:crypto';
 import {Readable} from 'node:stream';
@@ -10,7 +10,7 @@ import {z} from 'zod';
 import {FILE_MAX_BYTES,type ArchivedFile} from '@mote/shared';
 import {privateDirectory} from './private-storage.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
-import {durableAssetHashes,type Asset} from './assets.js';
+import {archiveOwners,consistentArchive,durableAssetHashes,verifyArchivedOriginals,type Asset} from './assets.js';
 import {validBase64} from './base64.js';
 import {moteText} from './i18n.js';
 
@@ -23,33 +23,6 @@ export function archiveRelativePath(raw:string):string {
   if(!raw||raw.length>1000||/[\u0000-\u001f]/.test(raw)||raw.includes('\\')||raw.startsWith('/')||/^[a-zA-Z]:/.test(raw))throw new StoreError('Invalid archive path');
   const parts=raw.split('/');if(parts.some(p=>!p||p==='.'||p==='..'))throw new StoreError('Archive paths must be relative and cannot traverse directories');
   return parts.join('/');
-}
-
-// A standalone owner upload is itself durable. These additional owners
-// must survive deletion of an import that reused the same archive ID.
-const archiveOwners=`
-  SELECT content_text id,metadata_json->>'hash' hash,metadata_json->>'fileId' file_id,true checked
-    FROM file_control_state WHERE kind='capture_file'
-  UNION ALL
-  SELECT f->>'id',f->>'hash',f->>'id',true FROM
-    (SELECT value FROM runtime_state WHERE starts_with(key,'import_job:')) jobs,
-    LATERAL jsonb_array_elements(jobs.value::jsonb->'files') f
-  UNION ALL
-  SELECT CASE kind WHEN 'recording_media' THEN content_text ELSE metadata_json->>'file_id' END,NULL,NULL,false
-    FROM connector_sync_state WHERE kind IN ('recording_media','recording_export')`;
-
-// Only a validated archive can supply a digest to a reader, deduplication
-// callback or portable export. The relational columns bind the JSON receipt.
-const consistentArchive=`f.metadata_json->>'id'=f.id AND f.metadata_json->>'hash'=f.asset_hash
-  AND EXISTS(SELECT FROM assets a WHERE a.hash=f.asset_hash AND f.metadata_json->'sizeBytes'=to_jsonb(a.bytes))`;
-
-export async function verifyArchivedOriginals(db:PgExecutor){
-  if(await db.get(`SELECT FROM items f WHERE f.kind='archived_file' AND (${consistentArchive}) IS NOT TRUE
-    UNION ALL
-    SELECT FROM (${archiveOwners}) r LEFT JOIN items f ON f.kind='archived_file' AND f.id=r.id
-      WHERE f.id IS NULL OR f.deleted_at IS NOT NULL OR f.privacy_excluded
-        OR (r.checked AND (r.file_id IS DISTINCT FROM f.id OR r.hash IS DISTINCT FROM f.asset_hash))
-    LIMIT 1`))throw new StoreError('Missing or inconsistent archived original',409);
 }
 
 type ArchiveRow={file:ArchivedFile;valid:boolean};

@@ -1,7 +1,6 @@
-import {verifyArchivedOriginals} from './archived-files.js';
 import {discardImportPreview} from './import-recovery.js';
 import type {InternalJob} from './imports.js';
-import {assetPartChecksums,durableAssetHashes,validateChunkMetadata,UnsupportedAssetFormat} from './assets.js';
+import {assetPartChecksums,durableAssetHashes,verifyArchivedOriginals,validateChunkMetadata,UnsupportedAssetFormat} from './assets.js';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';

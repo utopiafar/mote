@@ -1,4 +1,4 @@
-import type {PgDatabase,PgTransaction} from './pg-database.js';
+import type {PgDatabase,PgExecutor,PgTransaction} from './pg-database.js';
 import {lockEvidence} from './pg-evidence.js';
 import {StoreError} from './store-error.js';
 import {createHash,randomUUID} from 'node:crypto';
@@ -27,6 +27,33 @@ export function validateChunkMetadata(row:Pick<Asset,'hash'|'bytes'|'parts'>&{fo
   if(!Number.isSafeInteger(row.bytes)||Number(row.bytes)<0||Number(row.bytes)>FILE_MAX_BYTES||!Number.isSafeInteger(row.parts)||Number(row.parts)!==Math.ceil(Number(row.bytes)/FILE_PART_BYTES))throw new StoreError('Invalid asset metadata',500);
 }
 // Physical retention shared by garbage collection and the offline snapshot.
+// A standalone owner upload is itself durable. These additional owners
+// must survive deletion of an import that reused the same archive ID.
+export const archiveOwners=`
+  SELECT content_text id,metadata_json->>'hash' hash,metadata_json->>'fileId' file_id,true checked
+    FROM file_control_state WHERE kind='capture_file'
+  UNION ALL
+  SELECT f->>'id',f->>'hash',f->>'id',true FROM
+    (SELECT value FROM runtime_state WHERE starts_with(key,'import_job:')) jobs,
+    LATERAL jsonb_array_elements(jobs.value::jsonb->'files') f
+  UNION ALL
+  SELECT CASE kind WHEN 'recording_media' THEN content_text ELSE metadata_json->>'file_id' END,NULL,NULL,false
+    FROM connector_sync_state WHERE kind IN ('recording_media','recording_export')`;
+
+// Only a validated archive can supply a digest to a reader, deduplication
+// callback or portable export. The relational columns bind the JSON receipt.
+export const consistentArchive=`f.metadata_json->>'id'=f.id AND f.metadata_json->>'hash'=f.asset_hash
+  AND EXISTS(SELECT FROM assets a WHERE a.hash=f.asset_hash AND f.metadata_json->'sizeBytes'=to_jsonb(a.bytes))`;
+
+export async function verifyArchivedOriginals(db:PgExecutor){
+  if(await db.get(`SELECT FROM items f WHERE f.kind='archived_file' AND (${consistentArchive}) IS NOT TRUE
+    UNION ALL
+    SELECT FROM (${archiveOwners}) r LEFT JOIN items f ON f.kind='archived_file' AND f.id=r.id
+      WHERE f.id IS NULL OR f.deleted_at IS NOT NULL OR f.privacy_excluded
+        OR (r.checked AND (r.file_id IS DISTINCT FROM f.id OR r.hash IS DISTINCT FROM f.asset_hash))
+    LIMIT 1`))throw new StoreError('Missing or inconsistent archived original',409);
+}
+
 // Upload pins belong to the live host only.
 export const durableAssetHashes=`
      SELECT h FROM (
@@ -53,6 +80,9 @@ export async function collectUnownedAssets(tx:PgTransaction,hashes:readonly (str
   if(!locked.length)return [];
   const removed=await tx.all<{hash:string}>(`DELETE FROM assets WHERE hash=ANY($1)
     AND hash NOT IN (${retainedAssets}) RETURNING hash`,[locked.map(row=>row.hash)]);
+  // Some durable receipts store only an archive ID. If it no longer
+  // resolves, we cannot prove which digest is free. Roll back the deletion.
+  if(removed.length)await verifyArchivedOriginals(tx);
   return removed.map(row=>row.hash);
 }
 export function assetPartChecksums(asset:Pick<Asset,'parts'|'metadata_json'>):readonly string[]|undefined{
@@ -301,13 +331,19 @@ export class AssetStore {
  // A failed transaction can leave installed bytes behind. Recheck under
  // the same lock as publication, including when another pool retried first.
  async discardUnregistered(hashes:Iterable<string>){
-  for(const hash of new Set(hashes)){
-   if(!/^[a-f0-9]{64}$/.test(hash))continue;
+  const candidates=[...new Set(hashes)].filter(hash=>/^[a-f0-9]{64}$/.test(hash));
+  for(let i=0;i<candidates.length;i+=64){
+   const page=candidates.slice(i,i+64);
    await this.store.db.transaction(async tx=>{
-    await lockEvidence(tx,[hash]);
-    if(!await tx.get('SELECT 1 WHERE pg_try_advisory_xact_lock(hashtextextended($1,9))',['asset:'+hash]))return;
-    if(!await tx.get(`SELECT FROM assets WHERE hash=$1 UNION ALL SELECT FROM (${retainedAssets}) live WHERE h=$1 LIMIT 1`,[hash]))
-     await rm(join(this.directory,hash),{recursive:true,force:true});
+    await lockEvidence(tx,page);
+    const locked=await tx.all<{hash:string}>(`SELECT hash FROM unnest($1::text[]) w(hash)
+      WHERE pg_try_advisory_xact_lock(hashtextextended('asset:'||hash,9))`,[page]);
+    if(!locked.length)return;
+    const stale=await tx.all<{hash:string}>(`SELECT hash FROM unnest($1::text[]) w(hash)
+      WHERE NOT EXISTS(SELECT FROM assets a WHERE a.hash=w.hash) AND hash NOT IN (${retainedAssets})`,[locked.map(row=>row.hash)]);
+    if(!stale.length)return;
+    await verifyArchivedOriginals(tx);
+    for(const {hash} of stale)await rm(join(this.directory,hash),{recursive:true,force:true});
    });
   }
  }
