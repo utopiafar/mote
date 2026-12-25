@@ -1,10 +1,10 @@
+import {memoryImageGrants,memoryImageLocators} from '../src/memory-image-grants.js';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import test from 'node:test';
 import {randomUUID} from 'node:crypto';
 import {captureSchema} from '@mote/shared';
 import {EvidenceStore} from '../src/evidence-store.js';
-import {memoryImageLocators} from '../src/memory-image-grants.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 
@@ -620,4 +620,33 @@ test('pausing then resuming a selected source during outbound hydration fences t
   assert.equal((await host.status('generated',config)).exported,0);
   await assert.rejects(readdir(targetFolder+'/Mote/'+sourceIds),{code:'ENOENT'});
   assert.equal((await host.sync('generated',config)).exported,1);
+});
+
+test('Memory resolves image locators and exact member links in one read of the requested anchors',async t=>{
+  const {store,materials}=await setup(t);
+  const original=randomUUID(),digest='c'.repeat(64),input=draft('Generated','image-batch');
+  await store.ingest(captureSchema.parse({id:original,capturedAt:'2026-09-24T01:03:00Z',platform:'import',source:'note',
+    deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Generated'}));
+  input.kind='mote.file';
+  input.members=[{id:original,kind:'capture',ref:'capture:'+original}];
+  const locator={memoryImageOriginal:{captureId:original,sha256:digest}};
+  input.blocks=Array.from({length:48},(_,i)=>({id:'block-'+i,kind:'text',format:'plain',text:'generated',memberIds:[original],
+    ...(i===0||i===47?{locator}:{})}));
+  const material=await materials.publish(input),ids=await materials.evidenceIds(material.ref);
+  assert.equal(ids.length,48);
+  const queries=t.mock.method(store.db,'query');
+  const selected=[ids.at(-1)!,...ids,'missing'];
+  const locators=await memoryImageLocators(store,selected);
+  assert.deepEqual([...locators], [ids.at(-1),ids[0]].map(id=>[id,{captureId:original,sha256:digest}]));
+  assert.equal(queries.mock.callCount(),1);
+  queries.mock.restore();
+  const pin={materialId:material.id,required:['image-original'],evidenceIds:selected,fingerprint:'generated'};
+  const grantReads=t.mock.method(store.db,'query');
+  const grants=await memoryImageGrants(store,[pin,{...pin,materialId:'foreign'}]);
+  assert.equal(grantReads.mock.callCount(),1,'material identity must come from the same membership snapshot');
+  grantReads.mock.restore();
+  assert.deepEqual(grants.map(g=>[g.id,g.materialId,g.originalSha256]),[ids.at(-1),ids[0]].map(id=>[id,material.id,digest]));
+  await store.db.run("DELETE FROM evidence_links WHERE owner_type='material_rev' AND owner_id=$1 AND target_type='capture'",[material.id+'@'+material.revision]);
+  assert.equal((await memoryImageLocators(store,selected)).size,0);
+  assert.deepEqual(await memoryImageGrants(store,[pin]),[]);
 });

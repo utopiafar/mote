@@ -14,53 +14,57 @@ export async function memoryImageInterpretation(store:Store,id:string):Promise<b
  const locator=row?.locator&&JSON.parse(String(row.locator));return Boolean(locator&&locator.imageEvidence&&typeof locator.productVersion==='string');
 }
 export type MemoryImageLocator={captureId:string;sha256:string};
-/** Resolve each distinct original once per read. Every call reads current
- * state; returned identities are a planning snapshot, not an authority grant. */
-export async function memoryImageLocators(store:Store,ids:readonly string[]):Promise<Map<string,MemoryImageLocator>> {
- const result=new Map<string,MemoryImageLocator>();if(!ids.length)return result;
- // Read the locator and membership from one statement snapshot. A separate
- // member check could authorize a locator from a superseded head.
- const rows=await store.db.all<{id:string;locator:MemoryImageLocator}>(`SELECT wanted.id,
-   b.metadata_json#>'{locator,memoryImageOriginal}' AS locator
-  FROM unnest($1::text[]) WITH ORDINALITY wanted(id,n)
-  JOIN material_state e ON e.id='me:'||wanted.id AND e.kind='material_evidence' AND e.current
-  JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current
-  JOIN material_state b ON b.kind='material_block' AND b.item_id=h.item_id AND b.revision=h.revision
-   AND b.metadata_json->>'anchor_id'=e.content_text
-  WHERE (b.metadata_json->'member_ids') ? (b.metadata_json#>>'{locator,memoryImageOriginal,captureId}')
-   AND EXISTS(SELECT FROM evidence_links m WHERE m.owner_type='material_rev' AND m.owner_id=b.item_id||'@'||b.revision
-    AND m.role='member:'||(b.metadata_json#>>'{locator,memoryImageOriginal,captureId}')
-    AND m.target_type='capture' AND m.target_id='capture:'||(b.metadata_json#>>'{locator,memoryImageOriginal,captureId}'))
-  ORDER BY wanted.n`,[[...new Set(ids)]]);
- for(const {id,locator} of rows){
-  if(typeof locator?.captureId!=='string'||typeof locator.sha256!=='string'||!/^[a-f0-9]{64}$/.test(locator.sha256))continue;
-  result.set(id,{captureId:locator.captureId,sha256:locator.sha256});
+/** Resolve anchors, their current head and the host member link in one
+ * statement. This snapshot is local to the call and never authorizes bytes. */
+async function imageMembers(store:Store,ids:readonly string[]) {
+ const members=new Map<string,{materialId:string;locator:MemoryImageLocator}>();
+ if(!ids.length)return members;
+ const rows=await store.db.all<{id:string;material_id:string;original:MemoryImageLocator}>(`
+   SELECT w.id,b.item_id AS material_id,b.metadata_json#>'{locator,memoryImageOriginal}' AS original
+   FROM unnest($1::text[]) WITH ORDINALITY w(id,position)
+   JOIN material_state e ON e.id='me:'||w.id AND e.kind='material_evidence' AND e.current
+   JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current
+   JOIN material_state b ON b.kind='material_block' AND b.item_id=h.item_id AND b.revision=h.revision
+     AND b.metadata_json->>'anchor_id'=e.content_text
+   WHERE jsonb_typeof(b.metadata_json->'member_ids')='array'
+     AND b.metadata_json->'member_ids' ? (b.metadata_json#>>'{locator,memoryImageOriginal,captureId}')
+     AND EXISTS (SELECT 1 FROM evidence_links l WHERE l.owner_type='material_rev'
+      AND l.owner_id=b.item_id||'@'||b.revision AND l.target_type='capture'
+      AND l.role='member:'||(b.metadata_json#>>'{locator,memoryImageOriginal,captureId}')
+      AND l.target_id='capture:'||(b.metadata_json#>>'{locator,memoryImageOriginal,captureId}'))
+   ORDER BY w.position`,[[...new Set(ids)]]);
+ for(const {id,material_id,original} of rows){
+  if(typeof original?.captureId==='string'&&typeof original.sha256==='string'&&/^[a-f0-9]{64}$/.test(original.sha256))
+   members.set(id,{materialId:material_id,locator:{captureId:original.captureId,sha256:original.sha256}});
  }
- return result;
+ return members;
+}
+export async function memoryImageLocators(store:Store,ids:readonly string[]):Promise<Map<string,MemoryImageLocator>> {
+ return new Map(Array.from(await imageMembers(store,ids),([id,member])=>[id,member.locator]));
 }
 export async function memoryImageLocator(store:Store,id:string):Promise<MemoryImageLocator|undefined> {
- return (await memoryImageLocators(store,[id])).get(id);
+ return (await imageMembers(store,[id])).get(id)?.locator;
 }
 export async function memoryImageGrants(store:Store,pins:readonly MaterialInputPin[]):Promise<MemoryImageGrant[]>{
- const result:MemoryImageGrant[]=[],locators=await memoryImageLocators(store,pins.flatMap(pin=>pin.evidenceIds));
- const read=async (id:string)=>await store.db.get("SELECT item_id AS material_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'",[id]);
+ const result:MemoryImageGrant[]=[],members=await imageMembers(store,pins.flatMap(pin=>pin.evidenceIds));
  for(const pin of pins)for(const id of pin.evidenceIds){
-  const locator=locators.get(id);if(!locator||(await read(id))?.material_id!==pin.materialId)continue;
-  result.push({id,materialId:pin.materialId,required:[...pin.required],fingerprint:pin.fingerprint,originalSha256:locator.sha256});
+  const member=members.get(id);if(!member||member.materialId!==pin.materialId)continue;
+  result.push({id,materialId:pin.materialId,required:[...pin.required],fingerprint:pin.fingerprint,originalSha256:member.locator.sha256});
  }
  return [...new Map(result.map(grant=>[JSON.stringify(grant),grant])).values()];
 }
 /** Resolve the original from the immutable host block, then check its current
  * physical identity. This function never reads or discloses capture text. */
 export async function memoryImageOriginal(store:Store,grant:MemoryImageGrant):Promise<string|undefined> {
- const row=await store.db.get(`SELECT (b.metadata_json->>'locator') AS locator FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'
-  JOIN material_state b ON b.kind='material_block' AND b.item_id=h.item_id AND b.revision=h.revision AND (b.metadata_json->>'anchor_id')=e.content_text WHERE b.item_id=$1 AND e.id='me:'||$2 AND e.kind='material_evidence' AND e.current AND h.current`,[grant.materialId,grant.id]);
- const locator=row&&await memoryImageLocator(store,grant.id);
- if(!locator||locator.sha256!==grant.originalSha256||typeof locator.captureId!=='string'||!await store.isCurrentEvidence(locator.captureId)||!await fileAttachmentAvailable(store,locator.captureId))return;
- const capture=await store.db.get('SELECT asset_hash AS blob_hash FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL',[locator.captureId]),file=await store.db.get("SELECT NULLIF(content_text,'') AS object_hash,metadata_json->>'manifest' AS manifest FROM file_control_state WHERE id='fv:'||$1 AND kind='file_version'",[locator.captureId]);
+ const member=(await imageMembers(store,[grant.id])).get(grant.id);
+ if(!member||member.materialId!==grant.materialId||member.locator.sha256!==grant.originalSha256)return;
+ const {captureId}=member.locator;
+ if(!await store.isCurrentEvidence(captureId)||!await fileAttachmentAvailable(store,captureId))return;
+ const capture=await store.db.get("SELECT asset_hash AS blob_hash FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL",[captureId]),file=await store.db.get("SELECT NULLIF(content_text,'') AS object_hash,metadata_json->>'manifest' AS manifest FROM file_control_state WHERE id='fv:'||$1 AND kind='file_version'",[captureId]);
  const identity=file?.object_hash??(file?JSON.parse(String(file.manifest)).sha256:undefined)??capture?.blob_hash;
  if(identity!==grant.originalSha256)return;
- return locator.captureId;
+ const current=(await imageMembers(store,[grant.id])).get(grant.id);
+ if(current?.materialId===member.materialId&&current.locator.captureId===captureId&&current.locator.sha256===identity)return captureId;
 }
 
 /** Consolidation derives this optional read capability only from its exact
@@ -68,8 +72,9 @@ export async function memoryImageOriginal(store:Store,grant:MemoryImageGrant):Pr
 export async function memoryIntegrationImageInputs(store:Store,materials:MaterialStore,evidence:readonly MemoryEvidence[]):Promise<Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>>{
  const visual=evidence.filter(span=>span.image);if(!visual.length)return {};
  const pins:MaterialInputPin[]=[],fingerprints:Record<string,string>={};
+ const members=await imageMembers(store,visual.map(span=>span.id));
  for(const span of visual){
-  const locator=await memoryImageLocator(store,span.id),row=await store.db.get("SELECT item_id AS material_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'",[span.id]),material=row&&await materials.get(String(row.material_id));
+  const member=members.get(span.id),locator=member?.locator,material=member&&await materials.get(member.materialId);
   if(!locator||!material||locator.sha256!==span.image!.original.sha256)throw new StoreError('Selected Memory original-image proof changed',409);
   const required=await materials.requirementsForEvidence(material.ref,[span.id]),pin=await materials.input(material.ref,required);
   if(!pin?.ready||!pin.evidenceIds.includes(span.id))throw new StoreError('Selected Memory original-image output is unavailable',409);
