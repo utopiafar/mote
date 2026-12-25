@@ -188,7 +188,7 @@ ThreadingHTTPServer(('127.0.0.1',port),Handler).serve_forever()
  return {root,scripts,media,assets,runtimeRoot:runtime,python,repository,prepare,counts:()=>({installs,pip}),supported:allRoles.filter(role=>mediaRoleSupported(role)),make(overrides:Partial<ConstructorParameters<typeof MediaPreparation>[0]>={}){const preparation=new MediaPreparation({...options,...overrides});preparations.push(preparation);return preparation;},async mode(role:string,value:string){await writeFile(join(scripts,role+'.mode'),value);},async waitFile(name:string){for(let i=0;i<300;i++){const value=await readFile(join(scripts,name),'utf8').catch(()=>undefined);if(value!==undefined)return value;await new Promise(resolve=>setTimeout(resolve,10));}throw Error('Generated lifecycle did not reach '+name);}};
 }
 const gone=(pid:number)=>{try{process.kill(pid,0);return false;}catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')return true;throw error;}};
-const settleRole=settled as (preparation:MediaPreparation,role:import('@mote/shared').MediaRole)=>Awaited<ReturnType<typeof settled>>;
+const settleRole=settled as (preparation:MediaPreparation,role:import('@mote/shared').MediaRole)=>ReturnType<typeof settled>;
 
 async function installedAssets(t:import('node:test').TestContext,f:Awaited<ReturnType<typeof lifecycle>>,role:MediaRole){
  const {createHash}=await import('node:crypto');
