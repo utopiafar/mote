@@ -10,7 +10,7 @@ import { createServer } from 'node:net';
 import {prepareBackupRestore,verifiedBackup,publishRestore} from './vault-backup.mjs';
 export {prepareBackupRestore,verifiedBackup};
 import { logRetentionFromDocument, MiB } from '../apps/server/src/log-retention-config.mjs';
-import {dockerImageVariant,parseDockerMediaWorkers,dockerMediaSelection,assertDockerMediaSelection,dockerMediaRoles} from './docker-media.mjs';
+import {dockerImageVariant,parseDockerMediaWorkers,dockerMediaSelection,assertDockerMediaSelection,assertDockerMediaRuntime,dockerMediaRoles} from './docker-media.mjs';
 import {DEPLOYMENT_CONTRACT_VERSION,validateDeploymentContract} from './deployment-contract.mjs';
 
 export const repository = resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -454,6 +454,9 @@ export async function compose(p, args, options = {}) {
     const {imageId}=await assertDeploymentCompatible(p);
     p.runtimeImage=imageId;
     p.configUser = await dockerConfigurationUser(p);
+    // Project startup selects the configured worker profiles. One-off runs
+    // such as offline backup and restore do not launch those profiles.
+    if(operation!=='run')await assertDockerMediaRuntime(p,execute);
   } else if (operation === 'config') {
     // A private YAML can inherit a different group from its directory.
     // Preview the runtime mapping without requiring a running daemon.

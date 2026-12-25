@@ -37,6 +37,10 @@ test('core/media mismatch is rejected and full probes only selected immutable de
   const p={meta:{runtime:'docker',image:'generated-full',imageVariant:'full'},document:{media:{dockerWorkers:['asr']}}},calls=[];
   await assertDockerMediaRuntime(p,async(command,args,options)=>{calls.push({command,args,options});});assert.equal(calls.length,1);
   const call=calls[0];assert.deepEqual(call.args.slice(0,9),['run','--rm','--pull','never','--network','none','--entrypoint','node','generated-full']);
+  const runtimeImage='sha256:'+'d'.repeat(64);
+  const resolved=[];
+  await assertDockerMediaRuntime({...p,runtimeImage},async(_command,args)=>resolved.push(args[8]));
+  assert.deepEqual(resolved,[runtimeImage],'Probe the same resolved image that Compose starts');
   assert.ok(call.args.at(-1).includes('/opt/mote-media/dialogue/bin/python'));assert.ok(!call.args.at(-1).includes('/opt/mote-media/ocr'));
   assert.ok(!call.args.includes('--mount'));assert.ok(!call.args.includes('--volume'));assert.equal(call.options.timeoutMs,15000);
   await assert.rejects(()=>assertDockerMediaRuntime({...p,meta:{...p.meta,imageVariant:'core'}},()=>{throw Error('must not start');}),/require the full/);
