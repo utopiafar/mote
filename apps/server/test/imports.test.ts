@@ -428,21 +428,33 @@ test('missing and non-directory sources return actionable codes before creating 
  assert.equal((await imports.list()).length,0);
 });
 
-for(const phase of ['archiving','expansion'])test('owner cancellation during initial '+phase+' survives a late creator and restart',async t=>{
+for(const phase of ['archiving','expansion','partial archive'])test('owner cancellation during initial '+phase+' survives a late creator and restart',async t=>{
  const {imports,files,store,sources,cleanup}=await fixture(t),requestId=randomUUID(),entered=deferred(),release=deferred();
  const original=files.put.bind(files),get=files.get.bind(files);
- if(phase==='archiving')t.mock.method(files,'put',async input=>{
+ if(phase!=='expansion')t.mock.method(files,'put',async input=>{
    if(input.name==='second.txt'){entered.resolve();await release.promise;}
    return original(input);
  });
  else t.mock.method(files,'get',async id=>{entered.resolve();await release.promise;return get(id);});
- const creating=imports.create({requestId,files:[entry('first.txt','Generated first'),entry('second.txt','Generated second')]});
+ const supplied=[entry('first.txt','Generated first'),entry('second.txt','Generated second')];
+ if(phase==='partial archive')supplied.push(entry('third.txt','Unsubmitted'));
+ const creating=imports.create({requestId,files:supplied});
  await entered.promise;
  try{assert.equal((await imports.cancel(requestId)).status,'cancelled');}finally{release.resolve();}
  assert.equal((await creating).status,'cancelled');
  await imports.stop();
- const resumed=new ImportStore(store,files,sources);cleanup.push(()=>resumed.stop());
+ let calls=0;
+ const resumed=new ImportStore(store,files,sources,{prepare:async()=>{calls++;return {summary:'Generated explicit retry'};}});
+ cleanup.push(()=>resumed.stop());
  assert.equal((await resumed.get(requestId)).status,'cancelled');
  assert.equal((await resumed.prepare(requestId)).status,'cancelled');
- assert.deepEqual(await resumed.queuedIds(),[]);
+ assert.deepEqual(await resumed.queuedIds(),[]);assert.equal(calls,0);
+ if(phase==='partial archive'){
+   await assert.rejects(resumed.retry(requestId),/upload the complete input again/i);
+   assert.equal(calls,0);assert.equal((await resumed.get(requestId)).status,'cancelled');
+   assert.equal((await resumed.delete(requestId)).deleted,true);
+ }else{
+   assert.equal((await resumed.retry(requestId)).status,'unsupported');
+   assert.equal(calls,1);
+ }
 });

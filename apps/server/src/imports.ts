@@ -626,7 +626,9 @@ export class ImportStore {
       const scheduled=await this.isScheduled(id);
       if(job.resourceWait===phase&&scheduled)return;
       if(this.running.has(id)||scheduled)throw new StoreError('Import is already processing',409);
-      if(job.originalsPending)throw new StoreError('Originals are still being archived',409);
+      if(job.originalsPending)throw new StoreError(job.status==='cancelled'
+        ?'Archiving stopped before all originals were saved. Upload the complete input again.'
+        :'Originals are still being archived',409);
       if(phase==='prepare'){
         if(job.progress.processed>0||job.status==='completed')throw new StoreError('Saved records cannot be reanalyzed in the same job',409);
       }else if(job.status!=='awaiting_confirmation'&&!(['failed','cancelled'].includes(job.status)&&job.failurePhase==='import')&&!(job.status==='importing'&&job.resourceWait==='commit')){
