@@ -16,7 +16,7 @@ test('Central serves health throughout 51 recording/note Memory jobs and preserv
   });
   assert.ok(child.stderr&&child.stdout);
   let errors='';child.stderr.on('data',chunk=>{errors=(errors+chunk.toString()).slice(-8000);});child.stdout.resume();
-  const closed=once(child,'close'),messages:{type:string;port?:number;durationMs?:number;jobs?:number;batches?:number;originals?:number;dispatches?:Record<string,number>;followupCalls?:number;error?:string}[]=[];
+  const closed=once(child,'close'),messages:{type:string;port?:number;durationMs?:number;creationMs?:number;selected?:number;jobs?:number;batches?:number;originals?:number;dispatches?:Record<string,number>;followupCalls?:number;error?:string}[]=[];
   child.on('message',message=>messages.push(message as typeof messages[number]));
   t.after(async()=>{
     if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
@@ -29,7 +29,7 @@ test('Central serves health throughout 51 recording/note Memory jobs and preserv
     }
     return messages.find(message=>message.type===type)!;
   };
-  const ready=await next('ready'),url=`http://127.0.0.1:${ready.port}/api/health`;
+  const creating=await next('creating'),url=`http://127.0.0.1:${creating.port}/api/health`;
   const health=async()=>{
     const began=performance.now();
     // The independent parent's deadline still fires while Central is busy in
@@ -38,13 +38,36 @@ test('Central serves health throughout 51 recording/note Memory jobs and preserv
     assert.equal(response.status,200);assert.equal((await response.json() as {ok:boolean}).ok,true);
     return performance.now()-began;
   };
-  await health();child.send('process');await next('processing');
   const latencies:number[]=[];
-  do{
-    latencies.push(await health());await delay(25);
-    const failure=messages.find(message=>message.type==='failed');assert.equal(failure,undefined,failure?.error);
-  }while(!messages.some(message=>message.type==='done'));
+  function stats(values:number[]){
+    const samples=[...values].sort((a,b)=>a-b);
+    const percentile=(p:number)=>Math.round(samples[Math.ceil(p*samples.length)-1]);
+    return {samples:samples.length,p50Ms:percentile(.50),p95Ms:percentile(.95),p99Ms:percentile(.99),maxMs:percentile(1)};
+  }
+  const probe=async(until:string)=>{
+    const reads:number[]=[],offset=latencies.length;
+    const read=async()=>{
+      const start=performance.now();
+      const response=await fetch(new URL('/api/captures?limit=1',url),{headers:{authorization:'Bearer generated-memory-health-owner'},signal:AbortSignal.timeout(1500)});
+      assert.equal(response.status,200);
+      assert.ok(Array.isArray((await response.json() as {items:unknown[]}).items));
+      reads.push(performance.now()-start);
+    };
+    const finished=()=>messages.some(message=>message.type===until);
+    await Promise.all([(async()=>{
+      do{
+        latencies.push(await health());await delay(25);
+        const failure=messages.find(message=>message.type==='failed');assert.equal(failure,undefined,failure?.error);
+      }while(!finished());
+    })(),(async()=>{do{await read();await delay(250);}while(!finished());})()]);
+    t.diagnostic(JSON.stringify({phase:until==='ready'?'creation':'execution',health:stats(latencies.slice(offset)),captures:stats(reads)}));
+  };
+  await health();child.send('create');await probe('ready');
+  t.diagnostic(JSON.stringify(await next('ready')));
+  child.send('process');await next('processing');await probe('done');
   const done=await next('done');
+  t.diagnostic(JSON.stringify(done));
+  assert.equal(done.selected,236,'one plan and checkpoint read per job, one recheck and publication per batch');
   assert.equal(done.jobs,51);assert.equal(done.batches,67);assert.equal(done.originals,2712);assert.deepEqual(done.dispatches,{extract:67,review:67});
   child.send('finish');const [code]=await closed;assert.equal(code,0,errors);
   t.diagnostic(`${latencies.length} HTTP health probes; max ${Math.max(...latencies).toFixed(0)} ms; ${done.durationMs?.toFixed(0)} ms processing; ${done.originals} exact originals; ${done.followupCalls} independent assistant checks`);
