@@ -5,7 +5,7 @@ import {invalidateTaskEvidenceDb} from './task-evidence.js';
 import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
 import { createHash } from 'node:crypto';
 import {readdir,stat} from 'node:fs/promises';
-import {lstatSync} from 'node:fs';
+import {lstatSync,realpathSync} from 'node:fs';
 import { join } from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {isHistoricalContentBackfill} from '@mote/shared';
@@ -37,7 +37,7 @@ import {PgDatabase,type PgTransaction} from './pg-database.js';
 import {broadenedTextSearch,textSearch} from './text-search.js';
 import {dirtyObservationGroups,lockEvidence,PgParams,removeArtifacts,writeChanges} from './pg-evidence.js';
 import {ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.js';
-import {installPgEpoch8Schema} from './pg-schema.js';
+import {installPgEpoch8Schema,verifyVaultIdentity} from './pg-schema.js';
 import {centralOcrState,centralOcrStatusSql} from './plugins/central-ocr-state.js';
 import {privateDirectory} from './private-storage.js';
 import {bumpProjectionRevision,projectionFence,LIBRARY_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
@@ -125,7 +125,7 @@ function searchMetaText(record:Pick<CaptureInput,'appId'|'appName'>){
   return [record.appId,record.appName].filter(Boolean).join('\n');
 }
 
-type StoreOptions=Omit<ManagedPostgresOptions,'dataDir'>&{embeddingEnabled?:boolean;maintenance?:boolean;backfillDays?:number};
+type StoreOptions=Omit<ManagedPostgresOptions,'dataDir'>&{central?:boolean;embeddingEnabled?:boolean;maintenance?:boolean;backfillDays?:number};
 async function captureSettings(tx:PgTransaction){
   const config=await tx.all<{key:string;value:string}>(`SELECT key,value FROM runtime_state WHERE key IN
     ('capture-policy-effective','perception-effective','image-file-policy-effective') FOR SHARE`);
@@ -173,7 +173,7 @@ export class EvidenceStore {
   }
 
   private constructor(readonly directory:string,readonly db:PgDatabase,private readonly options:StoreOptions,
-      private readonly runtime:ManagedPostgresRuntime){
+      private readonly runtime:ManagedPostgresRuntime,private readonly releaseCentral?:()=>Promise<void>){
     this.invalidation=new InvalidationCoordinator(db);
     this.assets=new AssetStore(this);
     this.ledger=new StorageLedger(db);
@@ -204,7 +204,9 @@ export class EvidenceStore {
     // database before verifying its binding under the schema lock.
     if(!runtime.databaseUrl)await runtime.start();
     const db=new PgDatabase(runtime.poolConfig);
+    let releaseCentral;
     try{
+      if(options.central&&runtime.databaseUrl)releaseCentral=await db.claimCentral();
       privateDirectory(directory);
       runtime.hasPgVector=await installPgEpoch8Schema(db,{directory,external:!!runtime.databaseUrl,hasPgVector:runtime.databaseUrl?undefined:runtime.hasPgVector});
       // Reopening interrupted installations must preserve the same observation
@@ -225,12 +227,19 @@ export class EvidenceStore {
       // The host must never remove the owner's external Markdown files.
       await db.run(`DELETE FROM outbound_exports e WHERE e.kind='outbound_export_item'
         AND NOT EXISTS (SELECT 1 FROM material_state m WHERE m.id='mh:'||e.item_id AND m.kind='material_head')`);
-      return new EvidenceStore(directory,db,options,runtime);
+      return new EvidenceStore(directory,db,options,runtime,releaseCentral);
     }catch(error){
-      await db.close();
-      await runtime.stop();
+      try{await db.close();}finally{await releaseCentral?.();await runtime.stop();}
       throw error;
     }
+  }
+  async borrowForCentral(directory:string,databaseUrl?:string){
+    this.assertOpen();
+    if(realpathSync(directory)!==realpathSync(this.directory)||
+        (databaseUrl!==undefined&&new ManagedPostgresRuntime({dataDir:directory,databaseUrl}).databaseUrl!==this.runtime.databaseUrl))
+      throw Object.assign(new StoreError('Borrowed store does not match the configured vault',409),{code:'MOTE_PG_VAULT_MISMATCH'});
+    await verifyVaultIdentity(this.db,directory);
+    return this.runtime.databaseUrl?this.db.claimCentral():undefined;
   }
   get hasPgVector(){return this.runtime.hasPgVector;}
   private closing?:Promise<void>;
@@ -240,7 +249,7 @@ export class EvidenceStore {
   close(){return this.closing??=this.shutdown();}
   private async shutdown(){
     try{await this.layouts.close();await this.ledger.drain();}
-    finally{try{await this.db.close();}finally{await this.runtime.stop();}}
+    finally{try{await this.db.close();}finally{await this.releaseCentral?.();await this.runtime.stop();}}
   }
   private signalInvalidation(ids:readonly string[]|undefined,deleted:boolean|'retired'){
     const publish=async()=>{for(const listener of this.evidenceInvalidationListeners)await listener(ids,deleted);};

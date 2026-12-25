@@ -141,6 +141,27 @@ export class PgDatabase extends PgExecutor {
     this.readers.on('error', error => process.emitWarning(error));
   }
 
+  // Advisory locks are database-local. Keep this session out of both pools,
+  // and fail closed if PostgreSQL drops it while Central is running.
+  async claimCentral(){
+    const client=new Client(this.config);
+    let ended=false;
+    const release=async()=>{
+      if(ended)return;
+      ended=true;
+      await client.end();
+    };
+    const lost=()=>{if(!ended)void this.close().catch(error=>process.emitWarning(error));};
+    client.on('error',lost);
+    client.on('end',lost);
+    try{
+      await client.connect();
+      if(!(await client.query("SELECT pg_try_advisory_lock(hashtext('mote.central'),0) AS held")).rows[0].held)
+        throw Object.assign(new StoreError('Central database already in use',409),{code:'MOTE_DATA_IN_USE'});
+      return release;
+    }catch(error){await release();throw error;}
+  }
+
   async holdReadLock(key: string) {
     const session = await this.readers.connect();
     try {
@@ -300,6 +321,7 @@ export class PgDatabase extends PgExecutor {
         for(const write of frame.flush)await write(this);
         return result;
       });
+      if(this.closing)throw new StoreError('PostgreSQL database is closing',503);
       // No await between the last lease check and submitting COMMIT.
       if (frame.commitChecks) for (const check of frame.commitChecks) check();
       // A caught statement error leaves a failed transaction. PostgreSQL then

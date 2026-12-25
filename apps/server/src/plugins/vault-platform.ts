@@ -46,6 +46,7 @@ export interface VaultExecutionFactories {
 export function createVaultPlatformAssembly(options:VaultPlatformOptions,dependencies:{store?:Store;configService?:ConfigService}={}){
   const config={...options},borrowed=dependencies.store;
   if(!config.dataDir)throw new StoreError('Invalid vault configuration');
+  let releaseBorrowed:(()=>Promise<void>)|undefined;
   let store:Store|undefined,archivedFiles:ArchivedFileStore|undefined,maintenance:MaintenanceWorker|undefined;
   let usage:UsageLedger|undefined,usageOwner:HostScope|undefined;
   let phase:'created'|'prepared'|'closing'|'closed'='created',closing:Promise<void>|undefined,accessorsClosing:Promise<void>|undefined;
@@ -68,14 +69,15 @@ export function createVaultPlatformAssembly(options:VaultPlatformOptions,depende
   const close=()=>closing??=(async()=>{
     phase='closing';const errors:unknown[]=[];
     try{await stopAccessors();}catch(error){errors.push(error);}
-    try{if(!borrowed)await store?.close();}catch(error){errors.push(error);}
+    try{if(!borrowed)await store?.close();else await releaseBorrowed?.();}catch(error){errors.push(error);}
     phase='closed';if(errors.length)throw new AggregateError(errors,'Vault assembly disposal failed');
   })();
   return Object.freeze({
     async prepare(){
       if(phase!=='created')throw new StoreError('Vault assembly is unavailable',503);
       try{
-        store=borrowed??await Store.open(config.dataDir,{databaseUrl:config.databaseUrl,embeddingEnabled:config.embeddingEnabled,maintenance:config.maintenance});
+        if(borrowed)releaseBorrowed=await borrowed.borrowForCentral(config.dataDir,config.databaseUrl);
+        store=borrowed??await Store.open(config.dataDir,{central:true,databaseUrl:config.databaseUrl,embeddingEnabled:config.embeddingEnabled,maintenance:config.maintenance});
         archivedFiles=new ArchivedFileStore(store);
         phase='prepared';
       }catch(error){try{await close();}catch(cleanup){throw new AggregateError([error,cleanup],'Vault assembly preparation and cleanup failed',{cause:error});}throw error;}

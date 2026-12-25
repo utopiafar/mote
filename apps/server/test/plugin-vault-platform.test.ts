@@ -70,3 +70,30 @@ test('storage accounting keeps a stopped domain plugin\'s retained rows and plug
     assert.ok(resumed.plugins.find(group=>group.plugin==='generated-domain')!.tables.some(table=>table.name==='generated_domain_outputs'&&table.bytes>0));
   }finally{await reopened.close();}
 });
+
+import {testDatabaseUrl} from './helpers/pg-test-harness.js';
+import {cpSync,mkdirSync} from 'node:fs';
+
+test('a borrowed store rejects a different configured directory or database',async t=>{
+ const root=mkdtempSync(join(tmpdir(),'borrowed-')),a=join(root,'a'),b=join(root,'b');
+ mkdirSync(a);mkdirSync(b);
+ const store=await openTestStore(a);
+ t.after(async()=>{await store.close();rmSync(root,{recursive:true,force:true});});
+ for(const config of [{dataDir:b},{dataDir:a,databaseUrl:await testDatabaseUrl(b)}]){
+   const vault=createVaultPlatformAssembly(config,{store});
+   try{await assert.rejects(vault.prepare(),{code:'MOTE_PG_VAULT_MISMATCH'});}finally{await vault.close();}
+   assert.ok(await store.db.get('SELECT 1'));
+ }
+});
+
+test('a copied file identity cannot run two Central instances against one external database',async t=>{
+ const root=mkdtempSync(join(tmpdir(),'exclusive-')),a=join(root,'a'),b=join(root,'b');
+ mkdirSync(a);const databaseUrl=await testDatabaseUrl(a);
+ const first=createVaultPlatformAssembly({dataDir:a,databaseUrl}),second=createVaultPlatformAssembly({dataDir:b,databaseUrl});
+ t.after(async()=>{await first.close();await second.close();rmSync(root,{recursive:true,force:true});});
+ await first.prepare();cpSync(join(a,'files'),join(b,'files'),{recursive:true});
+ await assert.rejects(second.prepare(),{code:'MOTE_DATA_IN_USE'});
+ await first.close();
+ const restarted=createVaultPlatformAssembly({dataDir:a,databaseUrl});
+ try{await restarted.prepare();}finally{await restarted.close();}
+});
