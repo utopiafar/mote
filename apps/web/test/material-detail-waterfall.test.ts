@@ -4,7 +4,8 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 import { configureLocale } from '@mote/shared/i18n';
-import type { Api } from '../src/api';
+import { ApiError, type Api } from '../src/api';
+import { invalidateEventResources } from '../src/resource-cache';
 import { MaterialDetail, type Material } from '../src/Materials';
 import { featuresReady } from '../src/features/bootstrap';
 
@@ -60,9 +61,11 @@ test('MaterialDetail skips redundant /read on source-view materials, loads /sour
     retention: { original: 'retained' },
   };
   const paths: string[] = [];
+  let withdrawn = false;
   const api = {
     request: async (path: string) => {
       paths.push(path);
+      if (withdrawn && path.startsWith('/api/materials/')) throw new ApiError('Generated unavailable', 404);
       if (path === '/api/library/descriptor') return { schemaVersion: 1, revision: 1, types: [] };
       if (path === `/api/materials/${id}`) return material;
       if (path.includes('/source-view?')) {
@@ -104,6 +107,11 @@ test('MaterialDetail skips redundant /read on source-view materials, loads /sour
 
   assert.ok(paths.some(p => p.includes('/read?')), 'toggling 查看原始结构 must lazily fetch /read');
   assert.match(d.body.textContent!, /Canonical raw structure payload/);
+  withdrawn = true;
+  await act(async () => invalidateEventResources(api, ['library']));
+  assert.doesNotMatch(d.body.textContent!, /Canonical raw structure payload|Generated report.pdf|Decoded source-view content/);
+  assert.equal(d.querySelector('.reader-details-trigger'), null);
+  assert.ok(d.querySelector('[role=alert]'));
 });
 
 test('settled MaterialDetail does not schedule 5-second background polling while pending MaterialDetail does', async t => {
