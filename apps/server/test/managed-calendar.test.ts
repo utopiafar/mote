@@ -133,3 +133,44 @@ test('native identity or content changes leave cancellation uncertain, while wit
  await assert.rejects(()=>g.client().deliver());assert.equal(g.nativeCalls,2);await g.request('/api/action-capability-grants/'+ggrant.id+'/revoke',command(ggrant.revision));await g.restart();g.onNative(async()=>{});await g.client().deliver();
  assert.equal(g.nativeCalls,2);assert.equal(g.reconciliations,1);assert.equal((await g.node.actions.get(update.id)).status,'succeeded');assert.equal(g.nativeChanges.at(-1).mutationAllowed,false);
 });
+
+test('connection withdrawal during the Actions projection flush denies the native claim',async t=>{
+ const f=await fixture(t),db=f.node.store.db;await f.grant();const action=await f.add();
+ await f.request('/api/managed-calendar-deliveries',undefined,f.paired.token);
+ const entered=Promise.withResolvers<number>(),release=Promise.withResolvers<void>();
+ const blocker=db.transaction(async tx=>{
+   await tx.get("SELECT FROM projection_revisions WHERE name='actions' FOR UPDATE");
+   entered.resolve((await tx.get<{pid:number}>('SELECT pg_backend_pid() pid'))!.pid);await release.promise;
+ });
+ const pid=await entered.promise;
+ const claim=f.request('/api/managed-calendar/'+action.id+'/claim',{},f.paired.token);
+ try{
+   await t.waitFor(async()=>assert.ok(await db.get("SELECT FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid))",[pid])));
+   await f.node.connections.revoke(f.paired.credentialId);
+ }finally{release.resolve();await blocker;}
+ await assert.rejects(claim,{status:401});
+ assert.equal((await f.node.actions.get(action.id)).status,'approved');
+});
+
+test('native polling passes a full page of withdrawn grants and separates receipt recovery from new work',async t=>{
+ const f=await fixture(t),db=f.node.store.db;await f.grant();const action=await f.add();
+ const poll=async()=> (await f.request('/api/managed-calendar-deliveries',undefined,f.paired.token)).items;
+ await poll();const queued=await f.node.actions.get(action.id);
+ const copy=async(patch:object)=>{
+   const id=randomUUID();
+   await db.run('INSERT INTO action_proposals(id,json) VALUES($1,$2)',[id,{...queued,id,operationId:randomUUID(),...patch}]);
+   return id;
+ };
+ await db.run('UPDATE action_proposals SET json=$2 WHERE id=$1',[action.id,{...queued,managed:{...queued.managed,grantRevision:0}}]);
+ for(let i=0;i<50;i++)await copy({managed:{...queued.managed,grantRevision:0}});
+ const next=await copy({}),manual=await copy({managed:undefined});
+ assert.deepEqual((await poll()).map((item:{id:string})=>item.id),[next]);
+ assert.deepEqual((await f.node.actions.deliveries('generated-device')).map(item=>item.id),[manual]);
+ const receipts:string[]=[];
+ for(let i=0;i<51;i++)receipts.push(await copy({status:'uncertain',managed:{...queued.managed,state:'uncertain'}}));
+ const items=await poll();
+ assert.ok(items.some((item:{id:string})=>item.id===next));
+ assert.ok(items.some((item:{id:string})=>receipts.includes(item.id)));
+ const offered=[...items,...await poll(),...await poll()].map(item=>item.id);
+ assert.ok(receipts.every(id=>offered.includes(id)));
+});

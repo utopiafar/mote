@@ -5,13 +5,15 @@ import type {ActionCapabilities} from './action-capabilities.js';
 import type {Connections,ConnectionCredential} from '../connections.js';
 import {StoreError} from '../evidence-store.js';
 
-export function registerActionCapabilityRoutes(app:FastifyInstance,{capabilities,connections,connectionIdentity,managed}:{capabilities:ActionCapabilities;managed:ManagedCalendar;connections:Connections;connectionIdentity:(request:FastifyRequest)=>ConnectionCredential|undefined}){
+export function registerActionCapabilityRoutes(app:FastifyInstance,{capabilities,connections,connectionIdentity,managed,background}:{background:(work:Promise<void>)=>void;capabilities:ActionCapabilities;managed:ManagedCalendar;connections:Connections;connectionIdentity:(request:FastifyRequest)=>ConnectionCredential|undefined}){
  const owner=(request:FastifyRequest)=>{const value=connectionIdentity(request);if(value&&!connections.isOwner(value))throw new StoreError('Only the owner controls action capability drafts',403);};
  const device=(request:FastifyRequest)=>{const value=connectionIdentity(request);if(!value||!['collector','owner'].includes(value.scope)||!value.deviceId)throw new StoreError('A paired device connection is required',403);connections.assertActive(value);return value;};
- app.get('/api/managed-calendar-deliveries',async request=>{const current=device(request);return {items:await managed.deliveries(current),manualReviewAllowed:managed.manualReviewAllowed(current)};});
+ app.get('/api/managed-calendar-deliveries',async request=>{const current=device(request);return {items:await managed.deliveries(current,background),manualReviewAllowed:managed.manualReviewAllowed(current)};});
  app.post('/api/managed-calendar/:id/claim',{bodyLimit:4096},async request=>{
   const current=device(request),body=z.object({deviceId:z.string().optional()}).strict().parse(request.body??{});if(body.deviceId&&body.deviceId!==current.deviceId)throw new StoreError('Device identity mismatch',403);
-  return await managed.claim(z.object({id:z.string().uuid()}).parse(request.params).id,current);
+  const claimed=await managed.claim(z.object({id:z.string().uuid()}).parse(request.params).id,current);
+  connections.assertActive(current);
+  return claimed;
  });
  app.post('/api/managed-calendar/:id/receipt',{bodyLimit:4096},async request=>{
   const current=device(request),body=z.object({deviceId:z.string().optional(),operationId:z.string().uuid(),status:z.enum(['succeeded','uncertain']),externalId:z.string().min(1).max(2000).optional()}).strict().parse(request.body);

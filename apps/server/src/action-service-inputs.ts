@@ -90,7 +90,7 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
         routes(app:FastifyInstance){
           registerActions(app,current,deps.connections,deps.authorization.credential,()=>{void tickManaged().catch(()=>{});},request=>{const identity=deps.authorization.connectionIdentity(request);return !identity||deps.connections.isOwner(identity);});
           registerTodoRoutes(app,todos);
-          registerActionCapabilityRoutes(app,{capabilities:currentCapabilities,managed,connections:deps.connections,connectionIdentity:deps.authorization.connectionIdentity});
+          registerActionCapabilityRoutes(app,{background:track,capabilities:currentCapabilities,managed,connections:deps.connections,connectionIdentity:deps.authorization.connectionIdentity});
           if(calendar){
             const assertOwner=(request:FastifyRequest)=>{
               const identity=deps.authorization.connectionIdentity(request);

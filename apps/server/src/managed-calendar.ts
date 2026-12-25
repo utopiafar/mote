@@ -1,4 +1,4 @@
-import {asyncEvery,asyncSome,asyncFilter,asyncFlatMap} from './async-collections.js';
+import {asyncEvery,asyncSome,asyncFilter} from './async-collections.js';
 import {ActionStorage} from './action-storage.js';
 import {calendarEventSchema,calendarExpired,isCentralConnectorActionTarget,type ActionConnectorChoice,type ActionGrant,type ActionProposal,type ActionProposalTarget,type CentralConnectorActionTarget,type ConnectorActionExecution,type ConnectorActionReceipt} from '@mote/shared';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
@@ -38,7 +38,7 @@ export class ManagedCalendar {
    await asyncEvery(records,async record=>await this.actions.current(record.id)&&await this.capabilities.inputs.allows(grant,record))&&
    await this.capabilities.available(grant));
  }
- async tick(){
+ async tick(background?:(work:Promise<void>)=>void){
   const grants=await asyncFilter((await this.capabilities.grants()),async grant=>await this.capabilities.available(grant));
   if(grants.length){
    const rows=await this.persistence.proposedAfter(this.cursor);
@@ -68,7 +68,7 @@ export class ManagedCalendar {
   }
   // Owner-confirmed Central actions have no device claim step. The host records
   // the operation before dispatch and never retries an already claimed one.
-  await this.dispatchApproved();
+  if(background)background(this.dispatchApproved());else await this.dispatchApproved();
  }
  private async admit(action:ActionProposal,grant:ActionGrant,target:ActionProposalTarget|undefined,state:'waiting_device'|'executing'){
   return await this.persistence.write(async()=>{
@@ -88,10 +88,9 @@ export class ManagedCalendar {
  }
  private async dispatchAutomatic(action:ActionProposal,grant:ActionGrant){
   const target=this.grantTarget(grant);if(!isCentralConnectorActionTarget(target)||!this.connectorAction)return;
-  let confirmed:ActionProposal;
-  try{confirmed=await this.admit(action,grant,target,'executing');}
+  try{await this.admit(action,grant,target,'executing');}
   catch(error){if(!(error instanceof StoreError&&[400,403,404,409].includes(error.statusCode)))throw error;return;}
-  if(confirmed.status==='approved')await this.dispatch(confirmed);
+  // The approved scan below claims this operation exactly once.
  }
  private async dispatchApproved(){
   for await(const id of this.persistence.approvedConnectors())await this.dispatchApprovedAction(id);
@@ -151,23 +150,32 @@ export class ManagedCalendar {
   return records.length>0&&records.length===action.evidence.length&&await asyncEvery(records,async record=>await this.actions.current(record.id)&&await this.capabilities.inputs.allows(grant,record));
  }
  manualReviewAllowed(credential:ConnectionCredential){return this.connections.isOwner(credential);}
- async deliveries(credential:ConnectionCredential){
-  this.connections.assertActive(credential);await this.tick();this.connections.assertActive(credential);
-  const deliveries=await asyncFlatMap(await this.persistence.dispatchable(credential.id),async id=>{
-   const action=await this.own(id,credential);if(action.status==='approved'&&!await this.authorized(action))return [];
-   // In-flight metadata permits a retained receipt to reach Central after grant withdrawal.
-   return [{id:action.id,operationId:action.operationId,state:action.managed!.state}];
+ async deliveries(credential:ConnectionCredential,background?:(work:Promise<void>)=>void){
+  this.connections.assertActive(credential);await this.tick(background);this.connections.assertActive(credential);
+  const deliveries=await this.persistence.nativeDeliveries({connectionId:credential.id},async proposal=>{
+   const action=await this.own(proposal.id,credential);
+   if(!['approved','executing','uncertain'].includes(action.status)||action.status==='approved'&&!await this.authorized(action))return;
+   return {id:action.id,operationId:action.operationId,state:action.managed!.state};
   });
   this.connections.assertActive(credential);
   return deliveries;
  }
- async claim(id:string,credential:ConnectionCredential){return await this.persistence.write(async ()=>{
-  const action=await this.own(id,credential);
-  if(!await this.authorized(action)||action.managed!.state==='cancelled'||action.managed!.state==='cancel_requested')throw new StoreError('Action execution authorization is unavailable; only retained receipts may be sent',403);
-  const claimed=await this.actions.claim(id,credential.deviceId!,true);
-  await this.actions.bindManaged(id,{...action.managed!,state:claimed.status==='succeeded'?'succeeded':'executing'});
-  return {...claimed,managed:{...action.managed!,state:claimed.status==='succeeded'?'succeeded':'executing'},evidence:[],uncertainty:''};
- });}
+ async claim(id:string,credential:ConnectionCredential){
+  const check=()=>this.connections.assertActive(credential);
+  // Capability commands and proposal writes share actions:proposals. The
+  // connection is file-backed, so also check it after the projection flush.
+  const result=await this.persistence.write(async ()=>{
+   const action=await this.own(id,credential);
+   if(!await this.authorized(action)||action.managed!.state==='cancelled'||action.managed!.state==='cancel_requested')throw new StoreError('Action execution authorization is unavailable; only retained receipts may be sent',403);
+   const claimed=await this.actions.claim(id,credential.deviceId!,true);
+   const managed={...action.managed!,state:claimed.status==='succeeded'?'succeeded' as const:'executing' as const};
+   await this.actions.bindManaged(id,managed);
+   return {...claimed,managed,uncertainty:''};
+  },check);
+  if(result.mutationAllowed&&!await this.authorized(result))throw new StoreError('Action execution authorization changed',403);
+  check();
+  return {...result,evidence:[]};
+ }
  async receipt(id:string,credential:ConnectionCredential,raw:unknown){return await this.persistence.write(async ()=>{
   const action=await this.own(id,credential),result=await this.actions.receipt(id,credential.deviceId!,raw,true);
   const state=result.status==='succeeded'?'succeeded':action.managed!.state==='cancel_requested'?'cancel_requested':'uncertain';

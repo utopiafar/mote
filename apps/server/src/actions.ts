@@ -172,7 +172,10 @@ export class Actions {
   }
   async deliveries(deviceId:string){
     return this.persistence.write(async()=>{
-      return (await asyncMap(await this.persistence.proposals({deviceId}),proposal=>this.validate(proposal))).filter(a=>!a.managed&&['approved','executing'].includes(a.status));
+      return this.persistence.nativeDeliveries({deviceId},async proposal=>{
+        const action=await this.validate(proposal);
+        if(!action.managed&&['approved','executing'].includes(action.status))return action;
+      });
     });
   }
   async targets():Promise<ActionTarget[]>{return this.persistence.targets();}
@@ -306,10 +309,14 @@ export class Actions {
       const a=await this.get(id);if(a.status==='dismissed'&&a.version===version+1)return a;if(a.status!=='proposed'||a.version!==version)throw new StoreError(moteText("建议已处理，刷新页面"),409);a.status='dismissed';a.version++;return await this.persistence.save(a);
     });
   }
-  async claim(id:string,deviceId:string,managed=false){
+  async claim(id:string,deviceId:string,managed=false,reviewer?:{assertActive:()=>void;revision:number}){
     return this.persistence.write(async()=>{
+      if(reviewer){
+        const current=await this.persistence.reviewAuthorization();
+        if(current.revision!==reviewer.revision||!current.reviewDeviceIds.includes(deviceId))throw new StoreError('Device review authorization changed',403);
+      }
       const a=await this.get(id);if(Boolean(a.managed)!==managed)throw new StoreError('Use the authorized action execution channel',403);const mutationAllowed=a.status==='approved';if(!a.target||isCentralConnectorActionTarget(a.target)||a.target.deviceId!==deviceId)throw new StoreError(moteText("此操作属于另一台设备"),403);if(!['approved','executing','uncertain','succeeded'].includes(a.status))throw new StoreError(moteText("此建议尚未确认或证据已失效"),409);if(['executing','uncertain'].includes(a.status)&&a.related&&!await this.relationValid(a))throw new StoreError(moteText('原日程版本已改变，核实已有操作'),409);if(a.status==='approved'){if(a.kind!=='calendar.cancel'&&calendarExpired(a.event))throw new StoreError(moteText("日程已过期，重新核对"),409);a.status='executing';await this.persistence.save(a);}return {...a,mutationAllowed,description:calendarDescription(a)};
-    });
+    },reviewer?.assertActive);
   }
   async receipt(id:string,deviceId:string,raw:unknown,managed=false){
     return this.persistence.write(async()=>{
@@ -498,6 +505,13 @@ export function registerActions(app:FastifyInstance,actions:Actions,connections:
   app.post('/api/actions/:id/confirm',{bodyLimit:16384},async req=>{await access(req);const raw=req.body as {target?:{deviceId?:unknown}};if(raw?.target?.deviceId)await own(req,z.string().parse(raw.target.deviceId));const id=z.object({id:z.string().uuid()}).parse(req.params).id;if((await actions.get(id)).kind==='message.send'&&credential(req))throw new StoreError('Only the owner can confirm a message send proposal',403);const result=await actions.confirm(id,req.body);afterConfirm?.();return result;});
   app.post('/api/actions/:id/information',{bodyLimit:16384},async req=>{await access(req);return await actions.information((req.params as {id:string}).id,req.body,async action=>{for(const target of [action.target,action.related?.target])if(target&&!isCentralConnectorActionTarget(target))await own(req,target.deviceId);});});
   app.post('/api/actions/:id/dismiss',async req=>{await access(req);return await actions.dismiss((req.params as {id:string}).id,z.object({version:z.number().int().positive()}).strict().parse(req.body).version);});
-  app.post('/api/actions/:id/claim',async req=>{const v=z.object({deviceId:z.string()}).strict().parse(req.body);return await actions.claim((req.params as {id:string}).id,await own(req,v.deviceId));});
+  app.post('/api/actions/:id/claim',async req=>{
+    const v=z.object({deviceId:z.string()}).strict().parse(req.body),c=credential(req);
+    const review=c?{assertActive:()=>connections.assertActive(c),revision:await actions.authorizationRevision()}:undefined;
+    const claimed=await actions.claim((req.params as {id:string}).id,await own(req,v.deviceId),false,review);
+    if(review&&review.revision!==await actions.authorizationRevision())throw new StoreError('Device review authorization changed',403);
+    review?.assertActive();
+    return claimed;
+  });
   app.post('/api/actions/:id/receipt',async req=>{const v=z.object({deviceId:z.string(),operationId:z.string(),status:z.enum(['succeeded','uncertain']),externalId:z.string().optional()}).strict().parse(req.body);const {deviceId,...receipt}=v;return await actions.receipt((req.params as {id:string}).id,await own(req,deviceId),receipt);});
 }

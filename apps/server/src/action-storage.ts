@@ -27,9 +27,10 @@ type Receipt={proposal:ActionProposal;revision:number};
  * All proposal mutations, including assistant links, use the same lock. */
 export class ActionStorage {
   constructor(private readonly store:EvidenceStore){}
-  write<T>(work:()=>Promise<T>){
+  write<T>(work:()=>Promise<T>,check?:()=>void){
     return this.store.db.transaction(async tx=>{
       await lockEvidence(tx,['actions:proposals']);
+      if(check){check();tx.assertAtCommit(check);}
       return work();
     });
   }
@@ -80,12 +81,10 @@ export class ActionStorage {
     return !!await this.store.db.get(`SELECT 1 FROM action_proposals WHERE json#>>'{related,actionId}'=$1
       AND id IS DISTINCT FROM $2 AND json->>'status' IN ('approved','executing','uncertain') LIMIT 1`,[id,except??null]);
   }
-  async proposals(filter:{deviceId:string}|{evidenceId:string}|{interrupted:true}|{recent:true}={recent:true}){
+  async proposals(filter:{evidenceId:string}|{interrupted:true}|{recent:true}={recent:true}){
     const db=this.store.db;
     type Stored={json:ActionProposal};
-    const rows='deviceId' in filter?await db.all<Stored>(`SELECT json FROM action_proposals WHERE json#>>'{target,deviceId}'=$1
-        AND json->>'status' IN ('approved','executing') ORDER BY proposal_seq LIMIT 20`,[filter.deviceId])
-      :'evidenceId' in filter?await db.all<Stored>(`SELECT p.json FROM action_proposals p
+    const rows='evidenceId' in filter?await db.all<Stored>(`SELECT p.json FROM action_proposals p
         WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(p.json->'evidence') e WHERE e->>'id'=$1
          OR e->>'id' IN (SELECT id FROM item_chunks WHERE item_id=$1 AND artifact_id IS NOT NULL))
         ORDER BY p.proposal_seq DESC LIMIT 21`,[filter.evidenceId])
@@ -287,10 +286,35 @@ export class ActionStorage {
       if(rows.length<20)return;
     }
   }
-  async dispatchable(connectionId:string){
-    const rows=await this.store.db.all<{id:string}>(`SELECT id FROM action_proposals WHERE json#>>'{managed,connectionId}'=$1
-        AND json->>'status' IN ('approved','executing','uncertain') ORDER BY proposal_seq LIMIT 50`,[connectionId]);
-    return rows.map(row=>row.id);
+  // Receipt-only work can remain uncertain indefinitely. Reserve space for
+  // it independently and resume after the last offered receipt on next poll.
+  private readonly receiptCursor=new Map<string,number>();
+  async nativeDeliveries<T>(channel:{connectionId:string}|{deviceId:string},select:(proposal:ActionProposal)=>Promise<T|undefined>){
+    const managed='connectionId' in channel,key=managed?channel.connectionId:channel.deviceId,limit=managed?50:20;
+    const predicate=managed?"json#>>'{managed,connectionId}'=$1":"json#>>'{target,deviceId}'=$1 AND json->'managed' IS NULL";
+    const ready:T[]=[],receipts:T[]=[];
+    for(const recovery of [true,false]){
+      const items=recovery?receipts:ready,capacity=recovery?limit/2:limit-receipts.length;
+      let cursor=recovery?this.receiptCursor.get(key)??0:0;
+      let wrap=cursor>0;
+      const states=recovery?(managed?['executing','uncertain']:['executing']):['approved'];
+      while(items.length<capacity){
+        const rows=await this.store.db.all<ProposalPage>(`SELECT json AS proposal,proposal_seq AS cursor FROM action_proposals
+          WHERE ${predicate} AND proposal_seq>$2 AND json->>'status'=ANY($3::text[]) ORDER BY proposal_seq LIMIT $4`,
+          [key,cursor,states,limit]);
+        if(!rows.length&&wrap&&!items.length){cursor=0;wrap=false;continue;}
+        for(const row of rows){
+          cursor=row.cursor;
+          const value=await select(row.proposal);
+          if(value!==undefined)items.push(value);
+          if(items.length>=capacity)break;
+        }
+        if(rows.length<limit&&cursor===rows.at(-1)?.cursor){cursor=0;break;}
+        if(!rows.length){cursor=0;break;}
+      }
+      if(recovery){if(cursor)this.receiptCursor.set(key,cursor);else this.receiptCursor.delete(key);}
+    }
+    return [...ready,...receipts];
   }
   assertDispatchReady(){
     if(this.store.db.inTransaction)throw new StoreError('Connector execution requires a committed claim',409);
