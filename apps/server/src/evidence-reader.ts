@@ -1030,7 +1030,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const chunks=search&&args.query?await this.files?.searchPage(args):undefined;
     const metadata=search&&args.query?await this.files?.searchMetadataPage(args):undefined;
     const visible=await this.visibleRecords([...base.items,...(chunks?.items??[]),...(metadata?.items??[])]);
-    const items=[...new Map(visible.map(record=>[record.id,record])).values()];
+    // Recall can rank by relevance. The merged context page and its
+    // continuation use the same source-time and ID order across readers.
+    const items=[...new Map(visible.map(record=>[record.id,record])).values()]
+      .sort((a,b)=>sourceContentTime(b).localeCompare(sourceContentTime(a))||b.id.localeCompare(a.id));
     return {items:await this.context(items),more:Boolean(base.nextCursor||chunks?.nextCursor||metadata?.nextCursor),scanned:items.length};
   }
   async search(args:Range&{query?:string}){

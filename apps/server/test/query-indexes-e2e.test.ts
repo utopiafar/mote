@@ -550,12 +550,18 @@ test('timeline pages and expansions compute their cursor and results from one sc
 test('note search resolves file membership and presentation roles in sets without archive accounting',async t=>{
   const {app,store}=await fixture(t);
   const ids=Array.from({length:12},()=>randomUUID());
-  for(const [index,id] of ids.entries()){
+  const others=Array.from({length:12},()=>randomUUID());
+  for(const [offset,id] of [...others,...ids].entries()){
+    const index=offset-others.length;
+    const text=index<0?'Unrelated note '+index:index===0?'星图 星图':'合成记录 星图 Generated note '+index;
     const response=await app.inject({method:'POST',url:'/api/notes',headers:ownerHeaders,payload:{
-      id,deviceId:'generated',deviceName:'Generated',platform:'import',capturedAt:new Date(Date.UTC(2026,0,1,0,0,index)).toISOString(),
-      text:'星图 Generated note '+index}});
+      id,deviceId:'generated',deviceName:'Generated',platform:'import',text,capturedAt:new Date(Date.UTC(2026,0,1,0,0,index)).toISOString()}});
     assert.equal(response.statusCode,201,response.body);
   }
+  // The oldest matching note is the strongest lexical hit. The merged context
+  // page must still use source time, including across different readers.
+  const recall=await store.searchPage({query:'星图',limit:30});
+  assert.equal(recall.items[0]?.id,ids[0]);
   const queries=statements(t,store);
   const response=await app.inject({url:'/api/context/search?'+new URLSearchParams({query:'星图',limit:'30'}),headers:ownerHeaders});
   assert.equal(response.statusCode,200,response.body);
