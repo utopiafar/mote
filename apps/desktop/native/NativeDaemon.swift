@@ -598,3 +598,31 @@ func runNativeDaemon() {
 
     app.run()
 }
+
+// FSEvents can coalesce the first directory change for several seconds.
+// Arm a vnode listener before the initial scan. Only opaque subscription
+// numbers cross stdout. Closing the parent's pipe releases every descriptor.
+func watchSourceRoots() {
+    let queue = DispatchQueue(label: "mote.source-roots")
+    var roots: [Int: DispatchSourceFileSystemObject] = [:]
+    func send(_ event: String, _ id: Int) {
+        FileHandle.standardOutput.write(Data("\(event) \(id)\n".utf8))
+    }
+    while let line = readLine() {
+        guard let data = line.data(using: .utf8),
+              let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let id = request["id"] as? Int else { return }
+        roots.removeValue(forKey: id)?.cancel()
+        guard let path = request["path"] as? String else { continue }
+        let fd = open(path, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { queue.sync { send("error", id) }; continue }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .revoke], queue: queue)
+        source.setRegistrationHandler { send("ready", id) }
+        source.setEventHandler { send("change", id) }
+        source.setCancelHandler { close(fd) }
+        roots[id] = source
+        source.activate()
+    }
+    for source in roots.values { source.cancel() }
+}

@@ -326,6 +326,12 @@ export class LocalSourceManager {
           Object.assign(status, engine.status(), { state: scan.degraded?'error':'idle', message: scan.degraded ? degradedMessage(scan.degraded) : !this.connection.serverUrl || !connectionToken(this.connection) ? moteText("已保存在本机；尚未配置中央同步") : moteText("已检查本地变化，按同步设置等待上传") });
         } else {
           const pending = this.pendingStats();
+          // The scan has not been staged yet. A first realtime change has
+          // no older queue entry to wake it and may be the only native event.
+          if ((this.connection.syncMode ?? 'realtime') === 'realtime' &&
+              (scan.items.length || (scan.complete && adapter.tracksDeletions && source.trackDeletions))) {
+            pending.pendingUpdates++;
+          }
           const policy = decideSync({ ...this.connection, syncMode: this.connection.syncMode ?? 'realtime', syncIntervalMinutes: this.connection.syncIntervalMinutes ?? 15, syncBatchSize: this.connection.syncBatchSize ?? 20 }, pending, Date.now(), force);
           if (!policy.ready) { await engine.stage(scan, adapter.tracksDeletions && source.trackDeletions,undefined,source.initialSync); Object.assign(status, engine.status(), { state: scan.degraded?'error':'idle', message: scan.degraded ? degradedMessage(scan.degraded) : policy.message }); }
           else {

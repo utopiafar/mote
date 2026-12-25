@@ -16,7 +16,7 @@ beforeEach(async () => { directory = await realpath(await mkdtemp(join(tmpdir(),
 afterEach(async () => { for (const manager of managers) await manager.close(); for (const server of servers) await new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }); managers = []; servers = []; await rm(directory, { recursive: true, force: true }); });
 type AckGate = { allowed: boolean; sent: number; dropped: number };
 async function endpoint(dropFirstAck = false, ackGate?: AckGate,openFixture=false) {
-  const items: SourceItem[] = []; const registered: unknown[] = []; let id = ''; let dropNext = dropFirstAck;
+  const uploaded: Buffer[] = []; const items: SourceItem[] = []; const registered: unknown[] = []; let id = ''; let dropNext = dropFirstAck;
   let acknowledgements = 0,sourceEnabled=true;
   const sessions=new Map<string,any>();let recoveries:unknown[]=[];let recoveryUploads=0;
   const server = createServer(async (req, res) => {
@@ -24,7 +24,7 @@ async function endpoint(dropFirstAck = false, ackGate?: AckGate,openFixture=fals
     const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk);
     if(req.method==='GET'){res.setHeader('Content-Type','application/json');if(req.url?.startsWith('/api/file-sync/v1/recovery')){res.end(JSON.stringify({items:recoveries}));recoveries=[];}else if(openFixture&&req.url==='/api/sources')res.end(JSON.stringify({items:registered.map(value=>({...value as object,enabled:sourceEnabled}))}));else if(openFixture&&req.url?.startsWith('/api/file-sync/v1/head')){const externalId=new URL(req.url,'http://127.0.0.1').searchParams.get('externalId');res.end(JSON.stringify({revision:items.findLast(item=>item.externalId===externalId)?.revision??null,forgotten:false}));}else res.end(JSON.stringify({revision:null}));return;}
     res.setHeader('Content-Type','application/json');
-    if(req.url?.includes('/uploads/')&&req.url.includes('/parts/')){const bytes=Buffer.concat(chunks),part=Number(req.url.split('/').at(-1));res.end(JSON.stringify({part,hash:(await import('../src/source-sync')).sourceHash(bytes),bytes:bytes.length}));return;}
+    if(req.url?.includes('/uploads/')&&req.url.includes('/parts/')){const bytes=Buffer.concat(chunks),part=Number(req.url.split('/').at(-1));uploaded.push(bytes);res.end(JSON.stringify({part,hash:(await import('../src/source-sync')).sourceHash(bytes),bytes:bytes.length}));return;}
     const manifest = JSON.parse(Buffer.concat(chunks).toString()); const body = manifest.item ?? manifest;
     if(req.url?.startsWith('/api/file-sync/v1/recovery/')&&req.url.endsWith('/uploads')){recoveryUploads++;const m=[...sessions.values()].at(-1),uploadId='recovery-'+m.item.revision;sessions.set(uploadId,m);res.end(JSON.stringify({uploadId,partBytes:4194304,parts:[]}));return;}
     if(req.url==='/api/file-sync/v1/uploads'){const uploadId=body.revision;sessions.set(uploadId,manifest);res.end(JSON.stringify({uploadId,partBytes:4194304,parts:[]}));return;}
@@ -37,7 +37,7 @@ async function endpoint(dropFirstAck = false, ackGate?: AckGate,openFixture=fals
     else { items.push(body); replyAck(sourceAck(id,body,body.kind==='file'?'file-revision':'source-item',items.length>1)); }
   });
   servers.push(server); await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-  return { url: 'http://127.0.0.1:' + (server.address() as { port: number }).port, items, registered, acknowledgements:()=>acknowledgements, loseNextAck: () => { dropNext = true; },revokeSource:()=>{sourceEnabled=false;},restoreSource:()=>{sourceEnabled=true;},recoverLast:()=>{const m=[...sessions.values()].at(-1);expect(m).toBeDefined();recoveries=[{captureId:'b67c1b84-f2cd-4e59-bf67-215545a882dc',externalId:m.item.externalId,revision:m.item.revision,sha256:m.sha256,sizeBytes:m.sizeBytes,observedAt:m.item.observedAt}];},recoveryUploads:()=>recoveryUploads };
+  return { url: 'http://127.0.0.1:' + (server.address() as { port: number }).port, items, uploaded, registered, acknowledgements:()=>acknowledgements, loseNextAck: () => { dropNext = true; },revokeSource:()=>{sourceEnabled=false;},restoreSource:()=>{sourceEnabled=true;},recoverLast:()=>{const m=[...sessions.values()].at(-1);expect(m).toBeDefined();recoveries=[{captureId:'b67c1b84-f2cd-4e59-bf67-215545a882dc',externalId:m.item.externalId,revision:m.item.revision,sha256:m.sha256,sizeBytes:m.sizeBytes,observedAt:m.item.observedAt}];},recoveryUploads:()=>recoveryUploads };
 }
 async function manager(url: string, token = 'synthetic-source-token', adapters?:SourceAdapterRegistry, controlledWatcher = false) {
   const value = new LocalSourceManager(join(directory, 'private-state'), { serverUrl: url, token, deviceId: 'synthetic-device' }, '/must-not-be-invoked-calendar-helper',false,undefined,adapters);
@@ -130,6 +130,27 @@ it('connects the discovered Kimi Code home and queues its main conversation',asy
   }finally{vi.unstubAllEnvs();}
 });
 describe('native source lifecycle with local HTTP fixtures', () => {
+  it('uploads a single immediate creation after the initial scan and does not replay it on restart',async()=>{
+    const server=await endpoint(false,undefined,true),root=join(directory,'new-folder');
+    await mkdir(root);
+    const app=await manager(server.url),id=await app.addFiles(root,DEFAULT_SOURCE_OPTIONS);
+    await app.sync();
+    expect(app.status().find(row=>row.source.id===id)?.scanComplete).toBe(true);
+    expect(server.items).toHaveLength(0);
+    await writeFile(join(root,'first.md'),'Generated immediate original');
+    await vi.waitFor(()=>expect(server.acknowledgements()).toBe(1),{timeout:5000});
+    await app.sync(false);
+    expect(app.status()[0].pending).toBe(0);
+    expect(server.items).toHaveLength(1);
+    await app.close();
+    const reopened=await manager(server.url);
+    await reopened.sync();
+    expect(reopened.status()[0].source.id).toBe(id);
+    expect(reopened.status()[0].pending).toBe(0);
+    expect(server.items).toHaveLength(1);
+    expect(server.acknowledgements()).toBe(1);
+    expect(server.uploaded).toEqual([Buffer.from('Generated immediate original')]);
+  });
   it('persists an ACK-lost file, restores after restart, and never invokes calendar permission at startup', async () => {
     const gate:AckGate={allowed:false,sent:0,dropped:0},server = await endpoint(true,gate); const file = join(directory, '合成.md'); await writeFile(file, '合成内容 🧑🏽‍💻');
     const calendarPermission=vi.spyOn(await import('../src/source-calendar'),'calendarHelper');
