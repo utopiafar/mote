@@ -61,7 +61,7 @@ test('the reader consumes a real pinned Material response with its exact revisio
     blocks:[{id:'body',kind:'text',format:'plain',text:body,memberIds:[]}],members:[],
     coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'},
   };
-  const first=node.materials.publish(base),second=node.materials.publish({...base,blocks:[{...base.blocks[0]!,text:body+nextBody}]},{expectedRevision:first.revision});
+  const first=await node.materials.publish(base),second=await node.materials.publish({...base,blocks:[{...base.blocks[0]!,text:body+nextBody}]},{expectedRevision:first.revision});
   assert.notEqual(first.revision,second.revision);
 
   const {document:d,until}=await renderReference(t,api,first.ref);

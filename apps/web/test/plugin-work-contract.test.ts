@@ -41,18 +41,18 @@ async function fixture(t:import('node:test').TestContext){
  let node:Awaited<ReturnType<typeof buildApp>>;
  node=await buildApp({path:(join(directory,'data'))+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:join(directory,'data'),maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture-model',baseUrl:'https://synthetic.invalid',apiKey:'generated',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}},{backgroundWorker:false,agent:{configured:true,query:async input=>{
   const id=input.evidenceIds?.[0];
-  if(node.executor.get(input.traceContext?.jobId)?.kind==='context-dag.semantic')return {answer:JSON.stringify({summary:'Generated appointment',evidence:[{id,quote:text}],events:[],memoryCandidates:[],actionCues:[{kind:'calendar.create',event,uncertainty:'',evidence:[{id,quote:text}]}]}),citations:[{id,capturedAt:'2026-11-04T00:00:00Z',appName:'Generated fixture',excerpt:text}],trace:[],runId:randomUUID()};
+  if((await node.executor.get(input.traceContext?.jobId))?.kind==='context-dag.semantic')return {answer:JSON.stringify({summary:'Generated appointment',evidence:[{id,quote:text}],events:[],memoryCandidates:[],actionCues:[{kind:'calendar.create',event,uncertainty:'',evidence:[{id,quote:text}]}]}),citations:[{id,capturedAt:'2026-11-04T00:00:00Z',appName:'Generated fixture',excerpt:text}],trace:[],runId:randomUUID()};
   return {answer:JSON.stringify({actions:[{kind:'calendar.create',event,uncertainty:'',sameAs:null,evidence:[{id,quote:text}]}]}),citations:[{id,capturedAt:'2026-11-04T00:00:00Z',appName:'Generated fixture',excerpt:text}],trace:[],runId:randomUUID()};
  },close:async()=>{}}});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true,maxRetries:10,retryDelay:50});});
  await authorizeFixtureModels(node);
- await node.actions.saveSettings({revision:node.configService.revision,authorizationRevision:node.actions.authorizationRevision(),settings:{enabled:true,timeZone:'Asia/Shanghai',reviewDeviceIds:[]}});
- node.sources.register({id:'generated-work-source',kind:'custom',name:'Generated work source',deviceId:'generated-input-device',platform:'import'});
+ await node.actions.saveSettings({revision:node.configService.revision,authorizationRevision:await node.actions.authorizationRevision(),settings:{enabled:true,timeZone:'Asia/Shanghai',reviewDeviceIds:[]}});
+ await node.sources.register({id:'generated-work-source',kind:'custom',name:'Generated work source',deviceId:'generated-input-device',platform:'import'});
  await node.sources.upsert('generated-work-source',{externalId:'generated-work-1',revision:'1',text,title:'Generated work original',kind:'message',layer:'original',observedAt:'2026-11-04T00:00:00Z'});
  await node.actions.tick();
- const proposal=node.actions.list()[0];
+ const proposal=(await node.actions.list())[0];
  assert.ok(proposal,'the real action host publishes a validated proposal');
- node.actions.registerTarget({deviceId,deviceName:'Generated Mac',calendars:[{id:calendarId,title:calendarTitle}]});
+ await node.actions.registerTarget({deviceId,deviceName:'Generated Mac',calendars:[{id:calendarId,title:calendarTitle}]});
  return {node,token,proposal};
 }
 
@@ -114,7 +114,7 @@ test('a lost approval ACK keeps the original operation identity and is never rep
  await act(async()=>root.render(React.createElement(Actions,{api,onOpen:()=>{}})));
  await until(()=>!!d.querySelector('.calendar-final-detail'));
  await act(async()=>{d.querySelector<HTMLDetailsElement>('.action-final-advanced')!.open=true;button(d,'核对并添加')!.click();});
- await until(()=>!!d.querySelector('.action-dialog'));
+ await until(()=>Array.from(d.querySelectorAll<HTMLOptionElement>('.action-dialog select option')).some(option=>option.value===JSON.stringify({deviceId,calendarId})));
  await selectTarget(d,JSON.stringify({deviceId,calendarId}));
  await act(async()=>button(d,'确认添加到此日历')!.click());
  await until(()=>!!d.querySelector('[role="alert"]'));

@@ -1,3 +1,4 @@
+import {centralRequests} from './fixtures/central-requests.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';
@@ -91,19 +92,20 @@ test('real OCR previews refresh an expanded group and its original detail while 
  const headers={authorization:'Bearer '+token,'x-mote-ingress-version':'2'},sharp=(await import('sharp')).default,image=(await sharp({create:{width:8,height:8,channels:3,background:'#718493'}}).png().toBuffer()).toString('base64');
  for(let index=0;index<2;index++){const at=new Date();at.setHours(10,0,index,0);const response=await node.app.inject({method:'POST',url:'/api/captures',headers,payload:{id:crypto.randomUUID(),deviceId:'generated-ocr',deviceName:'Generated OCR device',platform:'macos',capturedAt:at.toISOString(),durationMs:0,appId:'generated.app',appName:'Generated app',windowTitle:'Generated screenshot',source:'screen',imageMime:'image/png',imageBase64:image,ocrText:'',ocr:{status:'disabled'},privacy:{collection:'content',mode:'none'}}});assert.equal(response.statusCode,201,response.body);}
  const paths:string[]=[],pages:CaptureTimelinePage[]=[],memberPages:CaptureTimelineMembers[]=[];
- const api=Object.assign(apiWith(async path=>{paths.push(path);const response=await node.app.inject({url:path,headers});assert.equal(response.statusCode,200,response.body);const value=response.json();if(path.startsWith('/api/capture-browser/timeline?'))pages.push(value);if(path.startsWith('/api/capture-browser/timeline/members?'))memberPages.push(value);return value;}),{raw:async(path:string)=>{const response=await node.app.inject({url:path,headers});assert.equal(response.statusCode,200,response.body);return new Response(response.rawPayload,{headers:{'content-type':String(response.headers['content-type'])}});}}) as Api;
+ const {track,flush}=centralRequests();
+ const api=Object.assign(apiWith(async path=>{paths.push(path);const response=await track(path,node.app.inject({url:path,headers}));assert.equal(response.statusCode,200,response.body);const value=response.json();if(path.startsWith('/api/capture-browser/timeline?'))pages.push(value);if(path.startsWith('/api/capture-browser/timeline/members?'))memberPages.push(value);return value;}),{raw:async(path:string)=>{const response=await track(path,node.app.inject({url:path,headers}));assert.equal(response.statusCode,200,response.body);return new Response(response.rawPayload,{headers:{'content-type':String(response.headers['content-type'])}});}}) as Api;
  const props={api,devices:[],range:{},activity:{apps:[],devices:[],totalDurationMs:0,captures:0},revision:0,onOpen:()=>{},tab:'records',setTab:()=>{}};
- await act(async()=>root.render(React.createElement(Archive,props)));await open(d,w);
+ await act(async()=>root.render(React.createElement(Archive,props)));await flush();await open(d,w);await flush();
  const expanded=d.querySelector<HTMLDetailsElement>('.library-time-group')!,frame=expanded.querySelector<HTMLButtonElement>('.library-time-frame')!,before=memberPages.at(-1)!,id=before.items[0].record.id;
  assert.equal(before.items[0].record.textPreview,'');assert.equal(before.items[0].record.ocr?.status,'pending');assert.equal(frame.getAttribute('data-reference'),'capture:'+id);
  const memberPath=paths.find(path=>path.startsWith('/api/capture-browser/timeline/members?'))!,pageReads=pages.length,memberReads=memberPages.length;
- node.store.savePerception(id,'ocr',{id:crypto.randomUUID(),fingerprint:'generated-refreshed-ocr',text:'Generated refreshed OCR visible in the original',generatedAt:new Date().toISOString()});
- await act(async()=>root.render(React.createElement(Archive,{...props,revision:1})));
+ await node.store.savePerception(id,'ocr',{id:crypto.randomUUID(),fingerprint:'generated-refreshed-ocr',text:'Generated refreshed OCR visible in the original',generatedAt:new Date().toISOString()});
+ await act(async()=>root.render(React.createElement(Archive,{...props,revision:1})));await flush();
  assert.equal(pages.length,pageReads+1);assert.equal(memberPages.length,memberReads+1,'the numeric view revision rereads expanded members independently of the server digest');
  const fresh=memberPages.at(-1)!;assert.equal(pages.at(-1)!.revision,pages[pageReads-1]!.revision);assert.equal(fresh.revision,before.revision);assert.equal(fresh.group.id,before.group.id);
  assert.equal(fresh.items[0].record.textPreview,'Generated refreshed OCR visible in the original');assert.equal(fresh.items[0].record.ocr?.status,'completed');assert.ok(resources(api).get(memberPath).getSnapshot().data===fresh,'the real producer response reaches the mounted consumer shared resource');
  assert.ok(d.querySelector('.library-time-group')===expanded);assert.equal(expanded.open,true);assert.ok(expanded.querySelector('.library-time-frame')===frame);assert.equal(d.querySelector('[role="alert"]'),null);
- await act(async()=>frame.click());assert.ok(paths.includes('/api/capture-browser/'+id));assert.match(d.querySelector('.library-detail')!.textContent!,/Generated refreshed OCR visible in the original/);
+ await act(async()=>frame.click());await flush();assert.ok(paths.includes('/api/capture-browser/'+id));assert.match(d.querySelector('.library-detail')!.textContent!,/Generated refreshed OCR visible in the original/);
 });
 
 test('real Central grouping reaches the exact original and returning keeps the opened member page',async t=>{
@@ -115,16 +117,17 @@ test('real Central grouping reaches the exact original and returning keeps the o
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const headers={authorization:'Bearer '+token,'x-mote-ingress-version':'2'};
  for(let index=0;index<25;index++){const at=new Date();at.setHours(10,0,index,0);const response=await node.app.inject({method:'POST',url:'/api/captures',headers,payload:{id:crypto.randomUUID(),deviceId:'generated',deviceName:'Generated Mac',platform:'macos',capturedAt:at.toISOString(),durationMs:1000,appId:'generated.app',appName:'Generated exact activity '+index,windowTitle:'',source:'activity',ocrText:'',metadata:{version:1,observedAt:at.toISOString()},privacy:{collection:'activity',mode:'none'}}});assert.equal(response.statusCode,201,response.body);}
- const paths:string[]=[],api=apiWith(async path=>{paths.push(path);const response=await node.app.inject({url:path,headers});assert.equal(response.statusCode,200,response.body);return response.json();});
+ const {track,flush}=centralRequests();
+ const paths:string[]=[],api=apiWith(async path=>{paths.push(path);const response=await track(path,node.app.inject({url:path,headers}));assert.equal(response.statusCode,200,response.body);return response.json();});
  const priorLocation=Object.getOwnPropertyDescriptor(globalThis,'location'),priorStorage=Object.getOwnPropertyDescriptor(globalThis,'localStorage');Object.defineProperty(globalThis,'location',{value:w.location,configurable:true});Object.defineProperty(globalThis,'localStorage',{value:w.localStorage,configurable:true});t.after(()=>{for(const [key,prior]of [['location',priorLocation],['localStorage',priorStorage]] as const)if(prior)Object.defineProperty(globalThis,key,prior);else Reflect.deleteProperty(globalThis,key);});
  const props={api,devices:[],range:{},activity:{apps:[],devices:[],totalDurationMs:0,captures:0},revision:0,onOpen:()=>{},tab:'records',setTab:()=>{}};
- await act(async()=>root.render(React.createElement(Archive,props)));assert.match(d.querySelector('.library-time-count')!.textContent!,/25 条记录/);await open(d,w);assert.equal(d.querySelectorAll('.library-time-observation').length,24);
- await act(async()=>buttons(d,'下一页',d.querySelector('.library-time-member-pagination')!)[0]!.click());assert.equal(d.querySelectorAll('.library-time-observation').length,1);
- const opener=d.querySelector<HTMLButtonElement>('.library-time-observation')!,exact=opener.getAttribute('data-reference')!;opener.focus();await act(async()=>opener.click());assert.ok(paths.includes('/api/capture-browser/'+exact.slice(8)));assert.ok(d.querySelector('.library-master')!.hasAttribute('hidden'));assert.match(d.querySelector('.library-detail')!.textContent!,/Generated exact activity/);
- await act(async()=>buttons(d,'返回资料列表')[0]!.click());assert.equal(d.querySelector('.library-time-group')!.hasAttribute('open'),true);assert.match(d.querySelector('.library-time-member-pagination')!.textContent!,/第 2 页/);assert.equal(d.activeElement,opener);assert.equal(d.querySelector('.library-time-observation')!.getAttribute('data-reference'),exact);
+ await act(async()=>root.render(React.createElement(Archive,props)));await flush();assert.match(d.querySelector('.library-time-count')!.textContent!,/25 条记录/);await open(d,w);await flush();assert.equal(d.querySelectorAll('.library-time-observation').length,24);
+ await act(async()=>buttons(d,'下一页',d.querySelector('.library-time-member-pagination')!)[0]!.click());await flush();assert.equal(d.querySelectorAll('.library-time-observation').length,1);
+ const opener=d.querySelector<HTMLButtonElement>('.library-time-observation')!,exact=opener.getAttribute('data-reference')!;opener.focus();await act(async()=>opener.click());await flush();assert.ok(paths.includes('/api/capture-browser/'+exact.slice(8)));assert.ok(d.querySelector('.library-master')!.hasAttribute('hidden'));assert.match(d.querySelector('.library-detail')!.textContent!,/Generated exact activity/);
+ await act(async()=>buttons(d,'返回资料列表')[0]!.click());await flush();assert.equal(d.querySelector('.library-time-group')!.hasAttribute('open'),true);assert.match(d.querySelector('.library-time-member-pagination')!.textContent!,/第 2 页/);assert.equal(d.activeElement,opener);assert.equal(d.querySelector('.library-time-observation')!.getAttribute('data-reference'),exact);
  const expanded=d.querySelector<HTMLDetailsElement>('.library-time-group')!,oldGroup=expanded.getAttribute('data-group-id');
  const addedAt=new Date();addedAt.setHours(10,0,26,0);const added=await node.app.inject({method:'POST',url:'/api/captures',headers,payload:{id:crypto.randomUUID(),deviceId:'generated',deviceName:'Generated Mac',platform:'macos',capturedAt:addedAt.toISOString(),durationMs:1000,appId:'generated.app',appName:'Generated exact activity 26',windowTitle:'',source:'activity',ocrText:'',metadata:{version:1,observedAt:addedAt.toISOString()},privacy:{collection:'activity',mode:'none'}}});assert.equal(added.statusCode,201,added.body);
- await act(async()=>root.render(React.createElement(Archive,{...props,revision:1})));
+ await act(async()=>root.render(React.createElement(Archive,{...props,revision:1})));await flush();
  assert.ok(d.querySelector('.library-time-group')===expanded,'a real host revision preserves the mounted conceptual group');assert.equal(expanded.open,true);assert.notEqual(expanded.getAttribute('data-group-id'),oldGroup,'the real producer issued a new sealed locator');
  const freshMembers=new URL('http://localhost'+paths.filter(path=>path.includes('/timeline/members?')).at(-1)).searchParams;
  assert.equal(freshMembers.get('group'),expanded.getAttribute('data-group-id'));assert.equal(freshMembers.has('cursor'),false);assert.match(expanded.textContent!,/第 1 页/);assert.equal(d.querySelectorAll('.library-time-observation').length,24);assert.match(d.querySelector('.library-time-count')!.textContent!,/26 条记录/);
@@ -136,27 +139,27 @@ test('real Central grouping reaches the exact original and returning keeps the o
  const addScreen=async(id:string)=>{const response=await node.app.inject({method:'POST',url:'/api/captures',headers,payload:{id,deviceId:'generated-tied-screens',deviceName:'Generated tied screens',platform:'macos',capturedAt:screenAt.toISOString(),durationMs:0,appId:'',appName:'',windowTitle:'Generated tied screenshot',source:'screen',imageMime:'image/png',imageBase64:image,ocrText:'Generated image text',ocr:{status:'completed'},privacy:{collection:'content',mode:'none'}}});assert.equal(response.statusCode,201,response.body);};
  await addScreen(screenIds[0]!);await addScreen(screenIds[1]!);
  const screenProps={...props,devices:[{deviceId:'generated-tied-screens',deviceName:'Generated tied screens',platform:'macos',status:'capturing',queueDepth:0,lastSeenAt:screenAt.toISOString()}]};
- await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:2})));await change(d,w,'筛选设备','generated-tied-screens');
+ await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:2})));await flush();await change(d,w,'筛选设备','generated-tied-screens');await flush();
  const produced=await api.request<CaptureTimelinePage>(paths.filter(path=>path.startsWith('/api/capture-browser/timeline?')).at(-1)!);
  assert.equal(produced.items.length,2);assert.ok(produced.items.every(item=>item.type==='group'&&item.kind==='screen-session'&&item.appId===''&&item.firstAt===screenAt.toISOString()),'actual empty-app segmentation produces two tied public anchors');
- await open(d,w);const removed=d.querySelector('.library-time-frame')!.getAttribute('data-reference')!.slice(8),remaining=screenIds.slice(0,2).find(id=>id!==removed)!;
+ await open(d,w);await flush();const removed=d.querySelector('.library-time-frame')!.getAttribute('data-reference')!.slice(8),remaining=screenIds.slice(0,2).find(id=>id!==removed)!;
  const erased=await node.app.inject({method:'DELETE',url:'/api/captures/'+removed,headers});assert.equal(erased.statusCode,200,erased.body);
- await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:3})));
+ await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:3})));await flush();
  assert.equal(d.querySelectorAll('.library-time-group').length,1);assert.equal((d.querySelector('.library-time-group') as HTMLDetailsElement).open,false,'a real deletion cannot transfer the erased session disclosure to its survivor');
- await open(d,w);assert.equal(d.querySelector('.library-time-frame')!.getAttribute('data-reference'),'capture:'+remaining);
- await addScreen(screenIds[2]!);await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:4})));
+ await open(d,w);await flush();assert.equal(d.querySelector('.library-time-frame')!.getAttribute('data-reference'),'capture:'+remaining);
+ await addScreen(screenIds[2]!);await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:4})));await flush();
  const reordered=[...d.querySelectorAll<HTMLDetailsElement>('.library-time-group')];assert.equal(reordered.length,2);assert.ok(reordered.every(item=>!item.open),'a new tied session moving the existing session down cannot inherit its expanded ownership');
- await act(async()=>{reordered[0]!.open=true;reordered[0]!.dispatchEvent(new w.Event('toggle'));});assert.equal(d.querySelector('.library-time-frame')!.getAttribute('data-reference'),'capture:'+screenIds[2]);
+ await act(async()=>{reordered[0]!.open=true;reordered[0]!.dispatchEvent(new w.Event('toggle'));});await flush();assert.equal(d.querySelector('.library-time-frame')!.getAttribute('data-reference'),'capture:'+screenIds[2]);
  // The tied anchors now straddle the actual host's 24-item boundary. A page
  // occurrence count of one must not claim global session uniqueness.
  for(let index=0;index<23;index++){const at=new Date(screenAt);at.setHours(12,0,index,0);const response=await node.app.inject({method:'POST',url:'/api/captures',headers,payload:{id:crypto.randomUUID(),deviceId:'generated-tied-screens',deviceName:'Generated tied screens',platform:'macos',capturedAt:at.toISOString(),durationMs:0,appId:'',appName:'',windowTitle:'Generated newer screenshot '+index,source:'screen',imageMime:'image/png',imageBase64:image,ocrText:'Generated newer screenshot',ocr:{status:'completed'},privacy:{collection:'content',mode:'none'}}});assert.equal(response.statusCode,201,response.body);}
- await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:5})));
+ await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:5})));await flush();
  const boundary=[...d.querySelectorAll<HTMLDetailsElement>('.library-time-group')];assert.equal(boundary.length,24);assert.equal(buttons(d,'下一页',d.querySelector('.library-pagination')!)[0]!.disabled,false);
- await act(async()=>{boundary[23]!.open=true;boundary[23]!.dispatchEvent(new w.Event('toggle'));});assert.equal(boundary[23]!.querySelector('.library-time-frame')!.getAttribute('data-reference'),'capture:'+screenIds[2]);
+ await act(async()=>{boundary[23]!.open=true;boundary[23]!.dispatchEvent(new w.Event('toggle'));});await flush();assert.equal(boundary[23]!.querySelector('.library-time-frame')!.getAttribute('data-reference'),'capture:'+screenIds[2]);
  const deletedBoundary=await node.app.inject({method:'DELETE',url:'/api/captures/'+screenIds[2],headers});assert.equal(deletedBoundary.statusCode,200,deletedBoundary.body);
- await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:6})));
+ await act(async()=>root.render(React.createElement(Archive,{...screenProps,revision:6})));await flush();
  const survivor=[...d.querySelectorAll<HTMLDetailsElement>('.library-time-group')][23]!;assert.ok(survivor);assert.equal(survivor.open,false,'the real 25th session cannot inherit the removed 24th session expansion');assert.equal(survivor.querySelector('.library-time-frame'),null);
- await act(async()=>{survivor.open=true;survivor.dispatchEvent(new w.Event('toggle'));});assert.equal(survivor.querySelector('.library-time-frame')!.getAttribute('data-reference'),'capture:'+remaining);
+ await act(async()=>{survivor.open=true;survivor.dispatchEvent(new w.Event('toggle'));});await flush();assert.equal(survivor.querySelector('.library-time-frame')!.getAttribute('data-reference'),'capture:'+remaining);
 });
 
 

@@ -436,7 +436,7 @@ test('GO3-04 clicking a goal for a matter beyond the first page opens its saved 
   const evidenceId=randomUUID(),text='Generated promise to book the trip';
   await central.request('/api/notes',{method:'POST',body:JSON.stringify({id:evidenceId,deviceId:'generated-device',
     deviceName:'Generated',platform:'import',capturedAt:at,text})});
-  node.featureServices.assistantCommitments.publish({
+  await node.featureServices.assistantCommitments.publish({
     commitmentId:randomUUID(),eventId:randomUUID(),kind:'commitment',occurredAt:null,summary:text,
     changes:{title:text,matterId:travel.id,status:'confirmed'},
     evidence:[{id:evidenceId,quote:text,offset:0}],evidenceDependencies:{version:1,complete:true,ids:[evidenceId]},
@@ -479,13 +479,13 @@ test('GO3-05 clicking a person row in Memory opens that person’s workbench',as
     id:noteId,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt:at,text:body,
   }});
   assert.equal(note.statusCode,201,note.body);
-  const extracted=node.memories.extract(fixtureMemoryResult(node.memories,{
+  const extracted=(await node.memories.extract(await fixtureMemoryResult(node.memories,{
     answer:JSON.stringify({memories:[{title,statement:body+' ['+noteId+']',uncertainty:'Generated identity',evidenceIds:[noteId]}]}),
     citations:[{id:noteId,capturedAt:at,appName:'Generated',excerpt:body}],trace:[],runId:randomUUID(),
-  }),'generated').items[0];
+  }),'generated')).items[0];
   assert.ok(extracted);
-  const person=node.memories.publish(extracted.id,extracted.version);
-  node.featureServices.assistantCommitments.publish({
+  const person=await node.memories.publish(extracted.id,extracted.version);
+  await node.featureServices.assistantCommitments.publish({
     commitmentId:randomUUID(),eventId:randomUUID(),kind:'commitment',occurredAt:null,summary:body,
     changes:{title:promise,personMemoryId:person.id,status:'confirmed'},
     evidence:[{id:noteId,quote:body,offset:0}],evidenceDependencies:{version:1,complete:true,ids:[noteId]},
@@ -513,6 +513,7 @@ test('GO3-05 clicking a person row in Memory opens that person’s workbench',as
     assert.ok(people);
     people.click();
   });
+  await f.waitFor(()=>f.d.querySelector(row),'filtered person appears in Memory');
   assert.equal(f.element(row).querySelector('strong')?.textContent,title);
   await f.click(row);
   await f.waitFor(()=>readPage(f.w.location.hash)==='assistantWorkbench','person row navigates to the registered workbench');

@@ -1,3 +1,4 @@
+import {centralRequests} from './fixtures/central-requests.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';
@@ -84,7 +85,7 @@ test('real archived image HTTP remains consumable in the existing detail reader 
     const directory=await mkdtemp(join(tmpdir(),'mote-image-progress-consumer-')),token='generated-image-progress-owner',sourceId='generated-progress-images';
     const node=await buildApp({path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1e6},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent',enabled:false}}},{backgroundWorker:false,agent:{configured:false,close:async()=>{},query:async()=>{throw Error('No model belongs in the image detail navigation contract');}}});
     t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
-    node.sources.register({id:sourceId,name:'Generated image progress',kind:'upload',deviceId:'generated-image-device',platform:'import',retention:'archive'});
+    await node.sources.register({id:sourceId,name:'Generated image progress',kind:'upload',deviceId:'generated-image-device',platform:'import',retention:'archive'});
     const bytes=await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="red"/></svg>')).png().toBuffer(),headers={authorization:'Bearer '+token};
     const upload=await node.app.inject({method:'POST',url:'/api/file-sync/v1/uploads',headers,payload:{sourceId,item:{externalId:'generated-progress.png',revision:'1',observedAt:'2026-11-01T00:00:00Z',kind:'file',layer:'original',mimeType:'image/png',title:'Generated progress image',text:''},sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length}});
     assert.equal(upload.statusCode,200,upload.body);
@@ -94,9 +95,10 @@ test('real archived image HTTP remains consumable in the existing detail reader 
         ...['ask','archive','search'].map(id=>({surface:'page' as const,entry:{id,route:id==='archive'?'library':id,featureId:'generated-image-progress-navigation',render:()=>null}})),
         {surface:'collection',entry:{id:'files',label:'Generated files',featureId:'generated-image-progress-navigation',order:0,render:()=>null}},
     ]);t.after(()=>navigation.dispose());
+    const {track,flush}=centralRequests();
     let playbackCookie:string|undefined;
     const api={request:async<T>(path:string,init:RequestInit={})=>{
-        const response=await node.app.inject({url:path,method:(init.method??'GET') as 'GET'|'POST',headers:{...headers,...(init.body?{'content-type':'application/json'}:{})},...(init.body?{payload:String(init.body)}:{})});
+        const response=await track(path,node.app.inject({url:path,method:(init.method??'GET') as 'GET'|'POST',headers:{...headers,...(init.body?{'content-type':'application/json'}:{})},...(init.body?{payload:String(init.body)}:{})}));
         if(path.endsWith('/playback'))playbackCookie=String(response.headers['set-cookie']).split(';')[0];
         const wire=new Response(response.body,{status:response.statusCode,headers:{'content-type':'application/json'}});if(!wire.ok)throw await readApiError(wire);return readApiJson<T>(wire);
     }} as Api;
@@ -107,7 +109,7 @@ test('real archived image HTTP remains consumable in the existing detail reader 
     await act(async()=>processing.querySelector('summary')!.click());assert.equal(processing.open,true);
     assert.equal(f.phase('原件'),'已就绪');assert.ok(processing.querySelector('.image-progress'));
     assert.equal(f.button('查看原图').disabled,false);assert.equal(f.button('问文件').disabled,false);
-    await act(async()=>{f.button('查看原图').click();await new Promise<void>(resolve=>setImmediate(resolve));});
+    await act(async()=>{f.button('查看原图').click();});await flush();
     assert.equal(f.dom.window.document.querySelector('img')?.getAttribute('src'),'/api/files/'+id+'/content');
     const original=await node.app.inject({url:'/api/files/'+id+'/content',headers:{cookie:playbackCookie}});assert.equal(original.statusCode,200,original.body);assert.deepEqual(original.rawPayload,bytes);
     await act(async()=>f.button('问文件').click());assert.equal(new URLSearchParams(f.dom.window.location.hash.split('?')[1]).get('fromCapture'),id);

@@ -119,11 +119,11 @@ test('a real current Material response opens its exact pinned revision in the se
     blocks:[{id:'body',kind:'text',format:'plain',text:'Generated first search body.',memberIds:[]}],members:[],
     coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'},
   };
-  const first=node.materials.publish(base);
-  const second=node.materials.publish({...base,blocks:[{...base.blocks[0]!,text:'Generated current search body with exact reader token.'}]},{expectedRevision:first.revision});
-  node.materials.setSearchable(second.id,true);
+  const first=await node.materials.publish(base);
+  const second=await node.materials.publish({...base,blocks:[{...base.blocks[0]!,text:'Generated current search body with exact reader token.'}]},{expectedRevision:first.revision});
+  await node.materials.setSearchable(second.id,true);
   await node.materialOrganizer.tick(100);
-  assert.equal(node.materials.indexStatus(second.id).state,'indexed');
+  assert.equal((await node.materials.indexStatus(second.id)).state,'indexed');
 
   const {api,calls}=apiFor(node,token);
   const {dom}=runtime('http://localhost/#/search?query='+encodeURIComponent('exact reader token'));

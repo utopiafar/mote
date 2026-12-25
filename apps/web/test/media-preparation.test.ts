@@ -50,8 +50,8 @@ test('local-image Web setup prepares actual runtime receipts and verified assets
  const f=await fixture(t),setup=await generatedLocalImageSetup(t),writes:string[]=[],pendingReads=new Set<Promise<unknown>>();
  const api={request:async(path:string,init?:RequestInit)=>{if(init?.method)writes.push(path);const pending=setup.request(path,init);pendingReads.add(pending);try{return await pending;}finally{pendingReads.delete(pending);}}} as Api;
  const drain=async()=>{do{await Promise.all([...pendingReads]);await new Promise(resolve=>setImmediate(resolve));}while(pendingReads.size);};
- const before=()=>({authorization:setup.node.modelAuthorization.view(),models:setup.node.modelSettings.view(),perception:setup.node.perception.settings(),processing:setup.node.processing.currentSettings()});
- const initial=before(),preparation=React.createElement(MediaPreparation,{api,role:'local-image',title:'Generated local image'});
+ const before=async()=>({authorization:await setup.node.modelAuthorization.view(),models:setup.node.modelSettings.view(),perception:setup.node.perception.settings(),processing:setup.node.processing.currentSettings()});
+ const initial=await before(),preparation=React.createElement(MediaPreparation,{api,role:'local-image',title:'Generated local image'});
  await act(async()=>f.root.render(React.createElement(LocalImageSettings,{api,control:{instanceId:'local-image',selection:{packageId:'mote.local-image-processing',version:'1.0.0',configurationRevision:0},statePath:'/api/local-image-processing'},modelName:'Generated local image',copy:{title:'本地图片解析',scope:'Generated intake selection',preparationNote:'Preparation is separate from enablement.',disabled:'Generated disabled selection',ready:'Generated ready',waiting:'Generated waiting',stopping:'Generated stopping',unavailable:'Generated unavailable',reasons:{}},preparation})));
  const status=()=>setup.node.featureServices.mediaPreparation.status('local-image');
  const paths=['/api/media-preparation','/api/plugin-builds','/api/media-models','/api/local-image-processing','/api/model-authorization'];
@@ -70,25 +70,25 @@ test('local-image Web setup prepares actual runtime receipts and verified assets
  assert.equal(first.id,duplicate.id);assert.equal(setup.counts.prepare,1);assert.equal(setup.counts.pip,1);assert.equal(f.button('安装中…').disabled,true);
  await act(async()=>{f.button('取消').click();await new Promise(resolve=>setImmediate(resolve));held.release();await setup.until(async()=>(await status()).state==='cancelled','setup cancellation completes');await drain();});
  assert.equal((await status()).runtimeReady,false);assert.equal(setup.node.featureServices.mediaAssets.status('local-image').state,'not_installed');
- await assert.rejects(readFile(setup.pidPath),{code:'ENOENT'});assert.deepEqual(before(),initial);
+ await assert.rejects(readFile(setup.pidPath),{code:'ENOENT'});assert.deepEqual(await before(),initial);
  await refresh();await act(async()=>{f.button('重试').click();await setup.until(async()=>(await status()).state==='prepared','setup verifies the generated environment and assets');await drain();});await refresh();
  const prepared=await status();assert.equal(prepared.runtimeReady,false);assert.equal(prepared.model.state,'ready');
  assert.match(f.dom.window.document.body.textContent!,/运行依赖和模型已准备/);assert.doesNotMatch(f.dom.window.document.body.textContent!,/服务尚未就绪|准备未完成/);
  assert.match(f.dom.window.document.body.textContent!,/安装模型不会启用本地识图/);assert.equal(f.dom.window.document.querySelector('[role=switch]')!.getAttribute('aria-checked'),'false');
  assert.deepEqual((await setup.request('/api/local-image-processing')),{enabled:false,state:'stopped'});await assert.rejects(readFile(setup.pidPath),{code:'ENOENT'});
  const marker=JSON.parse(await readFile(join(setup.runtimeDirectory,'current.json'),'utf8'));
- assert.equal(marker.role,'local-image');assert.match(marker.generation,/^environment-/);assert.equal(setup.counts.pip,2);assert.ok(setup.counts.probe>0);assert.deepEqual(before(),initial);
+ assert.equal(marker.role,'local-image');assert.match(marker.generation,/^environment-/);assert.equal(setup.counts.pip,2);assert.ok(setup.counts.probe>0);assert.deepEqual(await before(),initial);
  await writeFile(setup.installed,Buffer.alloc(setup.bytes.length,1));assert.equal(setup.node.featureServices.mediaAssets.ready('local-image'),true,'same-size image corruption remains the strict worker boundary during normal status');
  await act(async()=>{f.button('启用').click();await setup.until(async()=>(await setup.request('/api/local-image-processing')).state==='failed','the production byte verifier rejects changed weights before publishing worker health');await drain();});await refresh();
  assert.equal((await status()).runtimeReady,false);await assert.rejects(readFile(setup.pidPath),{code:'ENOENT'});
  assert.deepEqual(await setup.request('/api/local-image-processing'),{enabled:true,state:'failed',reason:'worker_unavailable'});
  const prepareRetry=[...f.dom.window.document.querySelectorAll<HTMLButtonElement>('.media-preparation button')].find(button=>button.textContent==='重试');assert.ok(prepareRetry);
  await act(async()=>{prepareRetry.click();await setup.until(async()=>(await readFile(setup.installed)).equals(setup.bytes)&&(await status()).state==='prepared','explicit setup repairs verified assets');await drain();});await refresh();
- assert.equal(setup.counts.pip,2,'valid dependency receipts are probed and reused');assert.deepEqual(before(),initial);await assert.rejects(readFile(setup.pidPath),{code:'ENOENT'});
+ assert.equal(setup.counts.pip,2,'valid dependency receipts are probed and reused');assert.deepEqual(await before(),initial);await assert.rejects(readFile(setup.pidPath),{code:'ENOENT'});
  assert.deepEqual(await setup.request('/api/local-image-processing'),{enabled:true,state:'failed',reason:'worker_unavailable'},'setup keeps the existing selected plugin waiting for its explicit retry');
  await act(async()=>{f.button('重试').click();await setup.until(async()=>(await status()).runtimeReady&&(await setup.request('/api/local-image-processing')).state==='ready'&&(await setup.request('/api/plugin-builds')).find((build:{id:string})=>build.id==='local-image')?.observed==='active','the existing explicit plugin retry starts the physical Python worker');await drain();});await refresh();
  const pid=await setup.pid();assert.ok(pid>0);assert.equal(f.dom.window.document.querySelector('[role=switch]')!.getAttribute('aria-checked'),'true');
- assert.deepEqual(await setup.request('/api/local-image-processing'),{enabled:true,state:'ready'});assert.deepEqual(before(),initial,'plugin selection does not grant background processing authority');
+ assert.deepEqual(await setup.request('/api/local-image-processing'),{enabled:true,state:'ready'});assert.deepEqual(await before(),initial,'plugin selection does not grant background processing authority');
  assert.equal((await fetch(new URL('/health',setup.endpoint))).status,401);
  await act(async()=>{f.button('停用').click();await setup.until(async()=>(await setup.request('/api/local-image-processing')).state==='stopped','disable stops the optional worker');await drain();});await refresh();
  assert.equal((await status()).runtimeReady,false);await assert.rejects(fetch(setup.endpoint));assert.throws(()=>process.kill(pid,0),(error:NodeJS.ErrnoException)=>error.code==='ESRCH');
@@ -97,7 +97,7 @@ test('local-image Web setup prepares actual runtime receipts and verified assets
  assert.match(f.dom.window.document.body.textContent!,/模型已安装；运行依赖待验证/);assert.doesNotMatch(f.dom.window.document.body.textContent!,/服务尚未就绪|准备未完成|尚未安装/);
  assert.equal(f.dom.window.document.querySelector('[role=switch]')!.getAttribute('aria-checked'),'false');assert.deepEqual(setup.counts,counts,'status and restart do not install or launch optional inference');
  await act(async()=>{f.button('验证并修复').click();await setup.until(async()=>(await status()).state==='prepared','setup reuses the durable native environment after restart');await drain();});await refresh();
- assert.equal(setup.counts.pip,counts.pip);assert.ok(setup.counts.probe>counts.probe);assert.equal((await status()).runtimeReady,false);assert.deepEqual(before(),initial);
+ assert.equal(setup.counts.pip,counts.pip);assert.ok(setup.counts.probe>counts.probe);assert.equal((await status()).runtimeReady,false);assert.deepEqual(await before(),initial);
  assert.ok(writes.includes('/api/media-preparation/local-image/cancel'));assert.equal(writes.filter(path=>path==='/api/media-models/local-image/install').length,0);
  assert.equal(writes.filter(path=>path==='/api/plugin-builds/local-image').length,3,'only explicit enable, retry and disable commands reach plugin control');
 });
@@ -126,7 +126,7 @@ test('the ready OCR verification button consumes real preparation HTTP and resto
  t.after(async()=>{await node?.app.close();worker.closeAllConnections();await new Promise<void>(resolve=>worker.close(()=>resolve()));MEDIA_CATALOG.ocr=prior;await rm(directory,{recursive:true,force:true});});
  node=await buildApp({path:(join(directory,'archive'))+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:join(directory,'archive'),maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[],runtime:'docker'},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'},media:{modelDirectory,python:'python3',workerToken:'generated-ready-ocr-worker',ocrEndpoint:`http://127.0.0.1:${port}/ocr`,asrEndpoint:`http://127.0.0.1:${port}/transcribe`,ocrPort:port,asrPort:port}}},{backgroundWorker:false});
  const central=node;await central.featureServices.mediaAssets.importBundle('ocr',bundle);
- const before={authorization:central.modelAuthorization.view(),perception:central.perception.settings(),processing:central.processing.currentSettings()},writes:string[]=[];
+ const before={authorization:await central.modelAuthorization.view(),perception:central.perception.settings(),processing:central.processing.currentSettings()},writes:string[]=[];
  const api={request:async(path:string,init?:RequestInit)=>{
   if(init?.method)writes.push(path);
   const response=await central.app.inject({url:path,method:(init?.method??'GET') as 'GET'|'POST',headers:{authorization:'Bearer '+token},...(init?.body?{payload:JSON.parse(String(init.body))}:{})});
@@ -141,5 +141,5 @@ test('the ready OCR verification button consumes real preparation HTTP and resto
  });
  await act(async()=>{resources(api).invalidate(path=>path==='/api/media-preparation');await readResource(api,'/api/media-preparation',new AbortController().signal);});
  assert.deepEqual(writes,['/api/media-preparation/ocr']);assert.deepEqual(await readFile(join(modelDirectory,'ocr/model.bin')),bytes);assert.match(f.dom.window.document.body.textContent!,/可使用/);
- assert.deepEqual({authorization:central.modelAuthorization.view(),perception:central.perception.settings(),processing:central.processing.currentSettings()},before);
+ assert.deepEqual({authorization:await central.modelAuthorization.view(),perception:central.perception.settings(),processing:central.processing.currentSettings()},before);
 });

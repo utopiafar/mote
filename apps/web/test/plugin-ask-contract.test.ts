@@ -88,7 +88,7 @@ test('a real query run enters the Ask plugin with progress, its final answer and
     return {answer:'Generated plugin answer ['+citation+']',citations:[{id:citation,capturedAt:when,appName:'Generated Ask source',excerpt:'Generated Ask citation source.'}],trace:[{tool:'search_context',arguments:{query:'generated'},count:1}],runId:answerRunId,evidenceDependencies:{version:1,complete:true,ids:[citation]}};
   }});
   await node.store.ingest(capture(citation));
-  const {api}=apiFor(node,token),conversationId=node.conversations.main().id;
+  const {api}=apiFor(node,token),conversationId=(await node.conversations.main()).id;
   const accepted=await node.app.inject({method:'POST',url:'/api/conversations/messages',headers:{authorization:'Bearer '+token},
     payload:{clientRequestId:randomUUID(),conversationId,question:'Generated plugin question',scope:{kind:'all',timeZone:'UTC'}}});
   assert.equal(accepted.statusCode,202,accepted.body);
@@ -115,8 +115,8 @@ test('a real query run enters the Ask plugin with progress, its final answer and
 test('a real per-turn save keeps the server note receipt and the exact turn relationship',async t=>{
   const {node,token}=await fixture(t),citation=randomUUID();
   await node.store.ingest(capture(citation));
-  const main=node.conversations.get(node.conversations.main().id);
-  const saved=node.conversations.append(main,{question:'Generated saved question'},{
+  const main=await node.conversations.get((await node.conversations.main()).id);
+  const saved=await node.conversations.append(main,{question:'Generated saved question'},{
     answer:'Generated saved answer ['+citation+']',citations:[{id:citation,capturedAt:when,appName:'Generated Ask source',excerpt:'Generated Ask citation source.'}],
     trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[citation]},
   });

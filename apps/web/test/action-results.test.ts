@@ -1,3 +1,4 @@
+import {centralRequests} from './fixtures/central-requests.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';
@@ -89,39 +90,39 @@ test('a changed evidence ID reads the new exact key and fences the old evidence 
 
 test('the assistant consumes real task drafts, creates one proposal and shows an uncertain receipt on its original result',async t=>{
  const f=await assistantActionFixture(t),taskId=await f.start();await f.grant('message.send');
- const writes:string[]=[];
+ const {track,flush}=centralRequests(),writes:string[]=[];
  const api={request:async(path:string,init?:RequestInit)=>{
   if(init?.method==='POST')writes.push(path);
-  const response=await f.request((init?.method??'GET') as 'GET'|'POST',path,init?.body?JSON.parse(String(init.body)):undefined);
+  const response=await track(path,f.request((init?.method??'GET') as 'GET'|'POST',path,init?.body?JSON.parse(String(init.body)):undefined));
   if(response.statusCode!==200)throw new ApiError('Generated read unavailable',response.statusCode);
   return response.json();
  }} as Api;
  dom.window.history.replaceState(null,'','#/ask?generated=meeting');
  const element=document.createElement('div');document.body.appendChild(element);const root=createRoot(element);
  t.after(async()=>{await act(async()=>root.unmount());element.remove();});
- await act(async()=>root.render(React.createElement(AssistantActionResults,{api,taskId,scope:f.scope})));
+ await act(async()=>root.render(React.createElement(AssistantActionResults,{api,taskId,scope:f.scope})));await flush();
  assert.match(element.textContent!,/Generated preparation Todo/);assert.match(element.textContent!,/当前连接或授权范围不支持这项行动/,'the calendar has no grant');
  assert.match(element.textContent!,/消息仍需逐条确认/);assert.doesNotMatch(element.textContent!,/已完成/);assert.equal(writes.length,0);
  const messageSection=element.querySelector<HTMLElement>('[data-assistant-action="2"]')!,button=messageSection.querySelector<HTMLButtonElement>('button')!;
- await act(async()=>{button.click();button.click();await until(()=>f.node.actions.list().length===1);});
+ await act(async()=>{button.click();button.click();await until(async()=>(await f.node.actions.list()).length===1);});await flush();
  assert.deepEqual(writes,['/api/assistant/action-commands']);assert.equal(f.calls.length,0);
  const link=element.querySelector<HTMLAnchorElement>('[data-assistant-action="2"] a')!;
  assert.ok(link);assert.equal(new URLSearchParams(link.hash.split('?')[1]).get('returnTo'),'#/ask?generated=meeting');
  assert.match(messageSection.textContent!,/待确认/);assert.doesNotMatch(messageSection.textContent!,/已完成/);
- const action=f.node.actions.list()[0];f.setLoseResponse(true);
+ const action=(await f.node.actions.list())[0];f.setLoseResponse(true);
  dom.window.history.replaceState(null,'',link.hash);
- await act(async()=>root.render(React.createElement(Actions,{api,onOpen:()=>{}})));
+ await act(async()=>root.render(React.createElement(Actions,{api,onOpen:()=>{}})));await flush();
  const messageDetail=element.querySelector('.message-action-details')!;
  assert.ok(messageDetail,'the existing Actions deep link must reach a message confirmation, not a calendar form');
  assert.match(messageDetail.textContent!,/Generated private follow-up message/);assert.match(messageDetail.textContent!,/generated-conversation/);
  assert.equal(element.querySelectorAll('.calendar-review-fields').length,0);
- await act(async()=>{messageDetail.querySelector<HTMLButtonElement>('.primary')!.click();await until(()=>f.node.actions.get(action.id).status==='uncertain');});
+ await act(async()=>{messageDetail.querySelector<HTMLButtonElement>('.primary')!.click();await until(async()=>(await f.node.actions.get(action.id)).status==='uncertain');});await flush();
  assert.equal(writes.at(-1),'/api/actions/'+action.id+'/confirm');assert.doesNotMatch(element.textContent!,/已完成/);
  dom.window.history.replaceState(null,'','#/ask?generated=meeting');
- await act(async()=>root.render(React.createElement(AssistantActionResults,{api,taskId,scope:f.scope})));
- await act(async()=>Array.from(element.querySelectorAll('button')).find(button=>button.textContent==='重新读取')!.click());
+ await act(async()=>root.render(React.createElement(AssistantActionResults,{api,taskId,scope:f.scope})));await flush();
+ await act(async()=>Array.from(element.querySelectorAll('button')).find(button=>button.textContent==='重新读取')!.click());await flush();
  assert.match(element.querySelector('[data-assistant-action="2"]')!.textContent!,/保存结果待核实/);assert.doesNotMatch(element.textContent!,/已完成/);assert.equal(f.calls.length,1);
  await f.node.sources.upsert('generated-actions-source',{externalId:'meeting',revision:'2',observedAt:'2026-11-02T00:00:00Z',kind:'message',layer:'original',text:'Generated changed meeting'});
- await act(async()=>Array.from(element.querySelectorAll('button')).find(button=>button.textContent==='重新读取')!.click());
+ await act(async()=>Array.from(element.querySelectorAll('button')).find(button=>button.textContent==='重新读取')!.click());await flush();
  assert.ok(element.querySelector('[role=alert]'));assert.doesNotMatch(element.textContent!,/Generated private follow-up message|Generated preparation Todo/);assert.equal(element.querySelectorAll('a').length,0);
 });

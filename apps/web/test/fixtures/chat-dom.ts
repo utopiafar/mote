@@ -67,7 +67,7 @@ export async function chatDom(t: TestContext, hash = pageHash('chat')) {
   async function waitFor(check: () => unknown, label: string) {
     const end = Date.now() + 8000;
     while (Date.now() < end) {
-      if (check()) return;
+      if (await check()) return;
       await act(async () => {await new Promise(resolve => setTimeout(resolve, 20));});
     }
     assert.fail(label);

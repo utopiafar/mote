@@ -104,6 +104,7 @@ test('multiple sentence selections during playback loading keep the last exact t
  const f=await audioCentral(t),id=await f.upload(),ui=await audioDom(t),reply=deferred<{url:string}>();let playbackCalls=0;
  const api={...f.api,request:<T>(path:string,init?:RequestInit)=>path.endsWith('/playback')?(playbackCalls++,reply.promise as Promise<T>):f.api.request<T>(path,init)} as Api;
  await ui.render(React.createElement(FileDetail,{api,id,onOpen:()=>{}}));await until(()=>ui.d.querySelectorAll('.recording-turn>.recording-time').length===3);
+ await until(()=>ui.d.querySelectorAll('.recording-turn>.recording-time:enabled').length===3);
  const times=ui.d.querySelectorAll<HTMLButtonElement>('.recording-turn>.recording-time');await act(async()=>{times[0].click();times[2].click();});assert.equal(playbackCalls,1);
  await act(async()=>reply.resolve({url:'/api/files/'+id+'/content'}));const audio=ui.d.querySelector('audio')!;await act(async()=>audio.dispatchEvent(new ui.dom.window.Event('loadedmetadata')));assert.equal(audio.currentTime,.101,'the last selected group begins at 101 ms, including its overlapping tail');
 });
@@ -112,7 +113,7 @@ test('Central completion updates an already-open recording without remounting or
  const f=await audioCentral(t),id=await f.upload('failed'),ui=await audioDom(t);
  await ui.render(React.createElement(FileDetail,{api:f.api,id,onOpen:()=>{}}));await until(()=>!!ui.d.querySelector('.recording-turn'));
  assert.equal(ui.d.querySelector('button.recording-speaker'),null);
- await f.upload('dialogue');f.node.processing.retry(id,'diarize');await f.node.processing.tick();
+ await f.upload('dialogue');await f.node.processing.retry(id,'diarize');await f.node.processing.tick();
  await act(async()=>resources(f.api).invalidate(path=>path==='/api/files/'+id));await until(()=>!!ui.d.querySelector('button.recording-speaker'));
  assert.match(ui.d.body.textContent!,/零到二十。/);assert.match(ui.d.body.textContent!,/重叠的尾段。/);
 });
@@ -129,8 +130,8 @@ test('closing processing details keeps an authorized Central stage running and l
  const f=await audioCentral(t),gate=f.holdDiarization(),id=await f.upload('dialogue',false),running=f.node.processing.tick(),ui=await audioDom(t);
  try{
   await gate.started;await ui.render(React.createElement(FileDetail,{api:f.api,id,onOpen:()=>{}}));await until(()=>!!ui.d.querySelector('.recording-turn'));
-  await ui.click('处理详情');await until(()=>!!ui.d.querySelector('.recording-dialog .file-diarization-settings'));assert.equal(f.node.files.detail(id).job!.state,'running');
-  await ui.click('返回');assert.equal(ui.d.querySelector('.recording-dialog'),null);assert.equal(f.node.files.detail(id).job!.state,'running');assert.ok(f.calls.every(call=>!call.path.endsWith('/cancel')));
+  await ui.click('处理详情');await until(()=>!!ui.d.querySelector('.recording-dialog .file-diarization-settings'));assert.equal((await f.node.files.detail(id)).job!.state,'running');
+  await ui.click('返回');assert.equal(ui.d.querySelector('.recording-dialog'),null);assert.equal((await f.node.files.detail(id)).job!.state,'running');assert.ok(f.calls.every(call=>!call.path.endsWith('/cancel')));
  }finally{gate.release();await running;}
- assert.equal(f.node.files.detail(id).job!.state,'succeeded');
+ assert.equal((await f.node.files.detail(id)).job!.state,'succeeded');
 });

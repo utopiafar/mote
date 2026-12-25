@@ -1,3 +1,4 @@
+import {centralRequests} from './fixtures/central-requests.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';
@@ -244,9 +245,11 @@ test('owner browse real note producer reaches the current original reader and ig
  const original=await node.app.inject({url:'/api/library/browse?limit=24',headers});assert.equal(original.statusCode,200);assert.equal(original.json().items[0].ref,'capture:'+id);
  const pending=deferred();let signal:AbortSignal|undefined;
  const oldApi=apiWith((_path,init)=>{signal=init?.signal as AbortSignal;return pending.promise;});
- const opened:string[]=[],currentApi={request:async(path:string)=>{const response=await node.app.inject({url:path,headers});assert.equal(response.statusCode,200,response.body);return response.json();}} as Api;
+ const {track,flush}=centralRequests();
+ const opened:string[]=[],currentApi={request:async(path:string)=>{const response=await track(path,node.app.inject({url:path,headers}));assert.equal(response.statusCode,200,response.body);return response.json();}} as Api;
  await act(async()=>root.render(React.createElement(LibraryMaterials,{api:oldApi,revision:0,onSelect:ref=>opened.push(ref)})));
  await act(async()=>root.render(React.createElement(LibraryMaterials,{api:currentApi,revision:0,onSelect:ref=>opened.push(ref)})));
+ await flush();
  assert.equal(signal?.aborted,true);assert.equal(d.querySelector('.library-record-preview')?.textContent,'Actual generated original note, without invented publication.');
  await act(async()=>d.querySelector<HTMLButtonElement>('.original-note-row')!.click());assert.deepEqual(opened,['capture:'+id]);
  await act(async()=>pending.resolve({...original.json(),items:[{...original.json().items[0],ref:'capture:'+other,capture:{...original.json().items[0].capture,textPreview:'STALE OWNER RESPONSE'}}]}));assert.doesNotMatch(d.body.textContent!,/STALE OWNER RESPONSE/);
