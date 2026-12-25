@@ -369,3 +369,34 @@ test('ProcessingRuntime attributionFingerprint stays stable across OwnerIdentity
   await node.materials.correctContext(mat.id,mat.revision,'owner');
   assert.notEqual((await runtime.attributionFingerprints([cap.id]))[0].fingerprint,before);
 });
+
+test('ambient lookup batches transcript anchors, chunks and direct IDs while retaining capture order',async t=>{
+  const node=await createNode(t),sourceId='generated-calls';
+  await node.sources.register({id:sourceId,name:'Generated',kind:'custom',deviceId:'fixture',platform:'import',retention:'archive'});
+  for(const externalId of ['first','second']){
+    const segments=Array.from({length:24},(_,i)=>({startMs:i*1000,endMs:(i+1)*1000,text:externalId+' generated segment '+i}));
+    await node.files.transcriptRevision(sourceId,{externalId,kind:'file',deleted:false,title:externalId,observedAt:'2026-10-01T00:00:00Z',document:{contentRole:'transcript'}},
+      segments.map(s=>s.text).join('\n'),{durationMs:24000,coverage:'full',engine:'generated',segments},()=>{});
+  }
+  while(await node.materialOrganizer.tick(50)){}
+  const [first,second]=await Promise.all(['first','second'].map(async id=>(await node.materials.input(materialId(sourceId,id),['extracted-text']))!.evidenceIds));
+  assert.equal(first.length,24);assert.equal(second.length,24);
+  const chunks=await node.store.db.all<{id:string;item_id:string}>('SELECT id,item_id FROM item_chunks ORDER BY id');
+  const ids=[first[1],...second,...first,chunks[0].id,chunks[0].item_id,randomUUID()];
+  const {AmbientContextResolver}=await import('../src/ambient-context.js');
+  let revision='first';
+  const resolver=new AmbientContextResolver({store:node.store,voiceprints:{getCallAttributions:async id=>[{
+    speakerLabel:'generated',profileId:id,name:revision+'-'+id,role:'contact',confidence:1,matchBasis:'open_set_voiceprint',
+  }]}});
+  const expected=new Map();
+  for(const id of ids)expected.set(id,await resolver.resolveForEvidence(id));
+  assert.notDeepEqual(expected.get(first[1]),expected.get(second[1]));
+  assert.deepEqual(expected.get(chunks[0].id),expected.get(chunks[0].item_id));
+  const queries=t.mock.method(node.store.db,'query');
+  const result=await resolver.resolveMapForEvidenceIds(ids);
+  assert.deepEqual([...result],[...expected]);
+  const lineage=queries.mock.calls.filter(call=>/material_state|item_chunks|evidence_links/.test(call.arguments[0]));
+  assert.equal(lineage.length,1,'one lineage query for the whole selection');
+  revision='changed';
+  assert.notDeepEqual((await resolver.resolveMapForEvidenceIds(ids)).get(first[0]),expected.get(first[0]));
+});

@@ -33,8 +33,7 @@ function splitMaterialRef(value:string):{id:string;revision?:string} {
 export class AmbientContextResolver {
   constructor(private readonly options:AmbientContextResolverOptions){}
 
-  private async captureIdsForMaterial(materialIdOrRef:string,cache?:Map<string,string[]>):Promise<string[]> {
-    if(cache?.has(materialIdOrRef))return cache.get(materialIdOrRef)!;
+  private async captureIdsForMaterial(materialIdOrRef:string):Promise<string[]> {
     const {id,revision}=splitMaterialRef(materialIdOrRef);
     let rows:{ref:string}[];
     if(revision!==undefined){
@@ -42,33 +41,39 @@ export class AmbientContextResolver {
     }else{
       rows=await this.options.store.db.all("SELECT m.target_id AS ref FROM material_state h JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision WHERE h.id='mh:'||$1 AND h.kind='material_head' AND h.current AND m.target_type='capture' ORDER BY CAST(m.metadata_json->>'idx' AS INTEGER) LIMIT $2",[id,MAX_CAPTURE_IDS]) as {ref:string}[];
     }
-    const mapped=rows.map(row=>row.ref.startsWith('capture:')?row.ref.slice('capture:'.length):row.ref);
-    cache?.set(materialIdOrRef,mapped);
-    return mapped;
+    return rows.map(row=>row.ref.startsWith('capture:')?row.ref.slice('capture:'.length):row.ref);
   }
 
-  private async normalizeToCaptureId(id:string,cache?:Map<string,string>):Promise<string> {
-    if(cache?.has(id))return cache.get(id)!;
-    const row=await this.options.store.db.get('SELECT item_id AS capture_id FROM item_chunks WHERE id=$1',[id]) as {capture_id?:string}|undefined;
-    const mapped=row?.capture_id??id;
-    cache?.set(id,mapped);
-    return mapped;
-  }
-
-  private async captureIdsForEvidence(evidenceId:string,caches?:{materials:Map<string,string[]>;chunks:Map<string,string>}):Promise<string[]> {
-    const db=this.options.store.db;
-    const anchor=await db.get<{material_id:string;revision:string}>(
-      "SELECT item_id AS material_id,revision FROM material_state WHERE id='me:'||$1 AND kind='material_evidence' AND current",[evidenceId]);
-    if(anchor){
-      const ids:string[]=[];
-      const deps=await db.all<{evidence_id:string}>(`SELECT target_id AS evidence_id FROM evidence_links
-        WHERE owner_type='material_anchor' AND owner_id=$1 AND target_type='item' AND role='evidence' ORDER BY target_id`,[evidenceId]);
-      for(const dep of deps)ids.push(await this.normalizeToCaptureId(dep.evidence_id,caches?.chunks));
-      const ref=`${anchor.material_id}@${anchor.revision}`;
-      for(const memberId of await this.captureIdsForMaterial(ref,caches?.materials))ids.push(memberId);
-      return ids;
+  private async captureIdsByEvidence(ids:readonly string[]){
+    // Pinned revision members are shared across transcript segments. Resolve
+    // their order once per revision, after each anchor's own ordered inputs.
+    const rows=await this.options.store.db.all<{id:string;dependencies:string[];members:string[]|null}>(`
+      WITH requested AS MATERIALIZED (
+        SELECT w.id,m.item_id||'@'||m.revision AS pin FROM unnest($1::text[]) w(id)
+        LEFT JOIN material_state m ON m.id='me:'||w.id AND m.kind='material_evidence' AND m.current
+      ), membership AS MATERIALIZED (
+        SELECT pin,ARRAY(SELECT l.target_id FROM evidence_links l
+          WHERE l.owner_type='material_rev' AND l.owner_id=p.pin AND l.target_type='capture'
+          ORDER BY (l.metadata_json->>'idx')::int LIMIT $2) AS members
+        FROM (SELECT DISTINCT pin FROM requested WHERE pin IS NOT NULL) p
+      )
+      SELECT r.id,CASE WHEN r.pin IS NULL THEN ARRAY[coalesce(c.item_id,r.id)] ELSE
+        ARRAY(SELECT coalesce(k.item_id,d.target_id) FROM evidence_links d
+          LEFT JOIN item_chunks k ON k.id=d.target_id
+          WHERE d.owner_type='material_anchor' AND d.owner_id=r.id AND d.target_type='item'
+            AND d.role='evidence' ORDER BY d.target_id) END AS dependencies,m.members
+      FROM requested r LEFT JOIN item_chunks c ON r.pin IS NULL AND c.id=r.id
+      LEFT JOIN membership m ON m.pin=r.pin`,[ids,MAX_CAPTURE_IDS]);
+    const result=new Map<string,string[]>();
+    for(const {id,dependencies,members} of rows){
+      for(const ref of members??[])dependencies.push(ref.startsWith('capture:')?ref.slice('capture:'.length):ref);
+      result.set(id,dependencies);
     }
-    return [await this.normalizeToCaptureId(evidenceId,caches?.chunks)];
+    return result;
+  }
+
+  private async captureIdsForEvidence(id:string){
+    return (await this.captureIdsByEvidence([id])).get(id)!;
   }
 
   private resolveCallContextForTitle(title:string):AmbientContext['callParticipantContext'] {
@@ -209,12 +214,10 @@ export class AmbientContextResolver {
     if(!evidenceIds.length)return result;
     const ownerIdentity=this.options.ownerIdentity?.attributionSnapshot();
     const byCaptureSet=new Map<string,AmbientContext|undefined>();
-    const seen=new Set<string>();
-    const caches={materials:new Map<string,string[]>(),chunks:new Map<string,string>()};
-    for(const evidenceId of evidenceIds){
-      if(seen.has(evidenceId))continue;
-      seen.add(evidenceId);
-      const captureIds=await this.captureIdsForEvidence(evidenceId,caches);
+    const ids=[...new Set(evidenceIds)];
+    const byId=await this.captureIdsByEvidence(ids);
+    for(const evidenceId of ids){
+      const captureIds=byId.get(evidenceId)!;
       const cacheKey=JSON.stringify(captureIds);
       let resolved:AmbientContext|undefined;
       if(byCaptureSet.has(cacheKey)){
