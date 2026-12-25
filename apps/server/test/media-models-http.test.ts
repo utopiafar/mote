@@ -17,7 +17,7 @@ import {mediaModelsFeature} from '../src/features/media.js';
 import {FUNASR_PROTOCOL} from '../src/funasr-contract.js';
 
 /** Only model bytes and worker health are generated. Central startup, asset
- * verification/publication, auth, SQLite, loopback HTTP and schemas are real. */
+ * verification/publication, auth, PostgreSQL, loopback HTTP and schemas are real. */
 test('actual authenticated model HTTP separates downloading, complete files and worker health, and does not create analysis work',async t=>{
  const native=JSON.parse(execFileSync('python3',[fileURLToPath(new URL('../../../workers/test_mote_asr_contract.py',import.meta.url)),'--emit'],{encoding:'utf8',timeout:30_000,maxBuffer:4*1024*1024}));
  const readyHealth={version:1,protocol:FUNASR_PROTOCOL,execution:'local',ocr:true,asr:true,diarization:true,identity:native.request.identity,missingDependencies:[]};

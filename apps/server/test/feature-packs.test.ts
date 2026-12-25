@@ -201,7 +201,7 @@ test('feature close waits for work, retires capabilities last, and attempts ever
 });
 
 const startupConfig=(directory:string):ConfigurationPlatformOptions=>({path:(directory)+'/mote.yaml',privateCredential:{token:'generated-startup-token',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}});
-for(const boundary of ['connections','connector','feature','config-start'] as const)test(`startup reclaims acquired SQLite, plugins, and config after ${boundary} initialization fails`,async t=>{
+for(const boundary of ['connections','connector','feature','config-start'] as const)test(`startup reclaims the PostgreSQL pool, plugins, and config after ${boundary} initialization fails`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-startup-cleanup-')),config=startupConfig(directory),failure=Error('Generated '+boundary+' startup failure');
  t.after(()=>rmSync(directory,{recursive:true,force:true}));
  let closedStore:Store|undefined,closedPipelines=0,closedConfig=0,connectorManifests:ConnectorManifest[]|undefined;
@@ -242,7 +242,7 @@ test('startup preserves its cause and closes other resources after a disposer fa
 });
 
 
-test('server shutdown reports disposer failures after closing SQLite and every remaining resource',async t=>{
+test('server shutdown reports disposer failures after closing the PostgreSQL pool and every remaining resource',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-shutdown-errors-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
  const node=await buildApp(startupConfig(directory));await node.app.ready();
  const close=node.connections.close.bind(node.connections),failure=Error('Generated close failure');
@@ -266,7 +266,7 @@ for(const method of ['dispose','close'] as const)test(`feature host ${method} re
  assert.equal((await app.inject('/failing-scope')).statusCode,503);assert.equal(host.registry.inventory().capabilities.length,0);
 });
 
-test('app close reports an installed feature scope cleanup failure and still releases SQLite and diagnostics',async t=>{
+test('app close reports an installed feature scope cleanup failure and still releases the PostgreSQL pool and diagnostics',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-feature-cleanup-failure-')),failure=Error('Generated installed feature cleanup failure');
  t.after(()=>rmSync(directory,{recursive:true,force:true}));const node=await buildApp(startupConfig(directory));
  await node.featureRoutes.install({id:'fixture.app-close-failure',version:'1',mount:(child,scope)=>{scope.defer(()=>{throw failure;});child.get('/fixture-close',async()=>({ok:true}));}});

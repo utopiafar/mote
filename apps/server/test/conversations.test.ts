@@ -184,7 +184,7 @@ test('accepted messages persist before execution and retries stay idempotent acr
   assert.equal((await conversations.list()).items[0].id,first.conversationId);
 });
 
-test('conversation sequence stays unique across two writers and a SQLite failure rolls back admission',async t=>{
+test('conversation sequence stays unique across two writers and a PostgreSQL failure rolls back admission',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-conversation-seq-'));
   const firstStore=await openTestStore(dir),secondStore=await openTestStore(dir),first=new Conversations(firstStore),second=new Conversations(secondStore);
   t.after(async ()=>{await firstStore.close();await secondStore.close();rmSync(dir,{recursive:true,force:true});});

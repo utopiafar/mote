@@ -154,7 +154,7 @@ test('async failing plugin application cannot expose speculative file, image or 
   assert.equal(f.processing.currentSettings().enabled,false);assert.equal(f.images.settings().allowExternalProcessing,false);assert.equal(f.workflows.settings().extract.enabled,false);
 });
 
-test('workflow file authority ignores SQLite overrides and lowering concurrency preserves in-flight work',async t=>{
+test('workflow file authority ignores runtime_state overrides and lowering concurrency preserves in-flight work',async t=>{
   const f=await fixture(t);assert.equal(f.workflows.settings().extract.enabled,true);assert.equal(f.workflows.settings().extract.concurrency,1);
   await f.workflows.save({revision:f.service.revision,settings:{...f.workflows.settings(),extract:{concurrency:2,enabled:true}}});
   assert.equal(parse(await readFile(f.path,'utf8')).workflows.extract.concurrency,2);

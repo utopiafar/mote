@@ -26,7 +26,7 @@ const sourceId='generated-local-image-contract';
 
 /** Pre-CORE skeleton: only inference and OCR are generated boundaries. The
  * production startup, authorization, HTTP archive ingress, ImageUnderstanding,
- * ImageProcessing, SQLite, organizer and evidence reader remain real. Routing
+ * ImageProcessing, PostgreSQL, organizer and evidence reader remain real. Routing
  * here is a fixture control, not IMG-02's unimplemented product plugin switch.
  * IMG-03 will replace this model-factory boundary with the local domain port. */
 async function fixture(t:import('node:test').TestContext,options:{authorize?:boolean}={}){

@@ -965,7 +965,7 @@ test('concurrent connector closes await the same in-progress transport shutdown'
 });
 
 
-test('calendar adapter receives working source capabilities without owner token, SQLite, or unrelated services',async t=>{
+test('calendar adapter receives working source capabilities without an owner token, database access or unrelated services',async t=>{
  const {ctx,sources}=await fixture(t),projected=googleCalendarContext(ctx);
  assert.equal(Reflect.has(projected,'store'),false);assert.equal(Reflect.has(projected.configuration,'token'),false);assert.equal(Reflect.has(projected.configuration,'mcpReadToken'),false);assert.equal(Reflect.has(projected.sources,'store'),false);assert.equal(Reflect.has(projected.sources,'capabilities'),false);
  await projected.sources.register({id:'generated-calendar-projection',name:'Generated calendar capability',kind:'google-calendar',deviceId:'generated-calendar',platform:'import',retention:'snapshot'});

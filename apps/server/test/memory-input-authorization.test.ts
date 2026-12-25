@@ -55,7 +55,7 @@ test('capture erasure removes the receipt grant and rollback cannot leave a paid
   assert.equal(await grants.available('source',received.id),false);
 });
 
-test('receipt authorization writes roll back on a real SQLite failure',async t=>{
+test('receipt authorization writes roll back on a real PostgreSQL failure',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-memory-grant-quota-')),options={},store=await openTestStore(directory,options);
   t.after(async ()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
   await new SourceStore(store).register({id:'source',name:'Generated',kind:'custom',deviceId:'fixture',platform:'import'});

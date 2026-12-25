@@ -61,9 +61,8 @@ const objectKey=(object:FingerprintedSchemaObject)=>`${object.type}\0${object.na
 const objectLabel=(object:FingerprintedSchemaObject)=>`${object.type}:${object.name}`;
 const objectLabels=(objects:FingerprintedSchemaObject[])=>objects.map(objectLabel).join(', ');
 
-/** Schema SQL is stored exactly as written. Tokenizing first keeps literal
- * whitespace unchanged while removing formatting differences between runs and
- * SQLite's own rewritten CREATE statements. */
+/** Normalize formatting in catalog definitions while preserving whitespace
+ * inside SQL literals. */
 function tokenizeSchemaSql(sql:string):SqlToken[]{
   const tokens:SqlToken[]=[];
   for(let index=0;index<sql.length;){

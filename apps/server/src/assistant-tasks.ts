@@ -65,8 +65,8 @@ export class AssistantTasks implements BatchProductProjection {
     {kind:'manual',identities:[],connections:frozen.instruction?[frozen.instruction.connection]:this.connections()});
   });
   if(steeringAuthority)this.steering=new AssistantTaskSteering(store,conversations,{
-   work:id=>this.readTask(()=>this.steeringWork(id)),forOperation:async id=>await this.taskForOperation(id),
-   result:id=>this.readTask(async()=>{const work=await this.steeringWork(id);if(work.task.state!=='succeeded')return;const result=await this.tasks.result<QueryResult>(id,work.task.revision,this.assertCurrent);return result&&{...result,answer:(await this.parseOutput(result)).answer};}),
+   work:id=>this.withTaskRevisionRetry(()=>this.steeringWork(id)),forOperation:async id=>await this.taskForOperation(id),
+   result:id=>this.withTaskRevisionRetry(async()=>{const work=await this.steeringWork(id);if(work.task.state!=='succeeded')return;const result=await this.tasks.result<QueryResult>(id,work.task.revision,this.assertCurrent);return result&&{...result,answer:(await this.parseOutput(result)).answer};}),
    continue:async (work,message)=>await this.continueSteering(work,message),
   },steeringAuthority);
  }
@@ -298,7 +298,10 @@ export class AssistantTasks implements BatchProductProjection {
  private async retire(task:TaskRecord){
   if(task.state!=='stale'&&task.state!=='cancelled')await retireTaskRecordsByIds(this.store.db,[task.id]);
  }
- async validateDraftVersion({command,draft}:AssistantDraftCommandContext){
+ validateDraftVersion(context:AssistantDraftCommandContext){
+  return this.withTaskRevisionRetry(()=>this.checkDraftVersion(context));
+ }
+ private async checkDraftVersion({command,draft}:AssistantDraftCommandContext){
   const prior=await this.store.db.get('SELECT id FROM task_records WHERE request_id=$1',[command.requestId]);
   if(prior){
    const task=await this.tasks.get(String(prior.id));if(task.kind!=='assistant.task')throw new StoreError('Task request ID was reused with different content',409);
@@ -318,7 +321,10 @@ export class AssistantTasks implements BatchProductProjection {
    }
   }
  }
- async start(context:AssistantDraftCommandContext){return await this.startDraft(context);}
+ // A lost reply can be replayed while the existing task moves to running.
+ // Recheck the command and all grants at the new revision. Acceptance owns
+ // the transaction, so a failed attempt cannot leave a second job behind.
+ start(context:AssistantDraftCommandContext){return this.withTaskRevisionRetry(()=>this.startDraft(context));}
  async acceptCurrentInstruction(messageId:string,model:CurrentInstructionModel){
   if(!this.store.db.inTransaction)throw new StoreError('Current instruction admission requires the query commit transaction',409);
   const message=await this.conversations.message(messageId),draft=message.result?.draft;
@@ -327,7 +333,7 @@ export class AssistantTasks implements BatchProductProjection {
   return await this.startDraft({conversationId:message.conversationId,turnId:message.id,turn:message,draft,command:{conversationId:message.conversationId,turnId:message.id,requestId:draft.requestId,expectedRevision:draft.revision,goal:draft.goal,scope:draft.scope,capability:'assistant.task.start'}},instruction);
  }
  private async startDraft(context:AssistantDraftCommandContext,instruction?:CurrentInstructionOrigin){
-  await this.validateDraftVersion(context);
+  await this.checkDraftVersion(context);
   const {command,turn}=context;
   const request={requestId:command.requestId,goal:command.goal,scope:command.scope};
   const prior=await this.store.db.get('SELECT id FROM task_records WHERE request_id=$1',[request.requestId]);
@@ -517,16 +523,16 @@ export class AssistantTasks implements BatchProductProjection {
   const step=batchId?(await this.batch().progress(batchId)).items[0]:undefined;
   return step?.error??(task.state==='blocked'&&!step?'no_usable_evidence':undefined);
  }
- private async readTask<T>(read:()=>Promise<T>){
+ private async withTaskRevisionRetry<T>(run:()=>Promise<T>){
   for(let attempt=0;;attempt++){
-   try{return await read();}
+   try{return await run();}
    catch(error){if(!(error instanceof TaskRevisionConflict)||attempt===2)throw error;}
   }
  }
  async byTurn(conversationId:string,turnId:string,scope:QueryScope){
   const hash=this.scopeHash(scope);
   const rows=await this.store.db.all("SELECT item_id AS task_id,CAST((metadata_json->>'draft_revision') AS INTEGER) AS draft_revision FROM assistant_control_state WHERE kind='assistant_task_turn' AND (metadata_json->>'conversation_id')=$1 AND (metadata_json->>'turn_id')=$2 AND content_text=$3 ORDER BY draft_revision",[conversationId,turnId,hash]);
-  return {items:await asyncMap(rows,row=>this.readTask(async()=>this.view(await this.tasks.get(String(row.task_id)),Number(row.draft_revision))))};
+  return {items:await asyncMap(rows,row=>this.withTaskRevisionRetry(async()=>this.view(await this.tasks.get(String(row.task_id)),Number(row.draft_revision))))};
  }
  private async isMainConversation(conversationId:string):Promise<boolean>{
   const saved=await this.store.db.get("SELECT value FROM runtime_state WHERE key='main-conversation-id'");
@@ -547,7 +553,7 @@ export class AssistantTasks implements BatchProductProjection {
    :await this.store.db.all(`SELECT link.item_id AS task_id,(link.metadata_json->>'turn_id') AS turn_id,NULL AS card_id FROM assistant_control_state link
     JOIN task_records task ON task.id=link.item_id WHERE link.kind='assistant_task_turn' AND (link.metadata_json->>'conversation_id')=$1
     ORDER BY (task.state IN ('waiting','running','blocked')) DESC,task.updated_at DESC,task.id DESC LIMIT 24`,[conversationId]);
-  return {items:await asyncFlatMap(rows.reverse(),row=>this.readTask(async():Promise<ConversationTaskStatus[]>=>{
+  return {items:await asyncFlatMap(rows.reverse(),row=>this.withTaskRevisionRetry(async():Promise<ConversationTaskStatus[]>=>{
    const task=await this.tasks.get(String(row.task_id));
    const turnId=row.turn_id===null?undefined:String(row.turn_id);
    const cardId=row.card_id===null?undefined:String(row.card_id);
@@ -600,7 +606,7 @@ export class AssistantTasks implements BatchProductProjection {
    return {id:task.id,state:task.state};
   });
  }
- get(id:string,scope:QueryScope){return this.readTask(()=>this.getScoped(id,scope));}
+ get(id:string,scope:QueryScope){return this.withTaskRevisionRetry(()=>this.getScoped(id,scope));}
  private async getScoped(id:string,scope:QueryScope){
   const row=await this.store.db.get("SELECT revision AS scope_hash FROM assistant_control_state WHERE id=$1 AND kind='assistant_task_scope'",['ats:'+id]);
   if(!row)throw new StoreError('Assistant task not found',404);

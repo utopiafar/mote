@@ -191,7 +191,7 @@ test('HTTP binary ingest, authenticated playback cookie, range, unauthenticated 
  assert.equal((await app.inject({method:'POST',url:'/api/file-sync/v1/uploads',headers,payload:m})).statusCode,410,'history deletion rejects old retries without suppressing every future revision');
 });
 
-test('reference manifests are metered and a SQLite write failure does not publish a revision',async t=>{
+test('reference manifests are metered and a PostgreSQL write failure does not publish a revision',async t=>{
  const {store,files,options}=await fixture(t);const m=manifest(Buffer.alloc(0));m.item.layer='reference';delete m.sha256;
  const ack=await files.revision(m,owner),before=await store.logicalBytes();
  const recover=await rejectPgWrites(store,'file_control_state','INSERT','file_version');

@@ -8,6 +8,8 @@ import type {QueryResult} from '@mote/shared';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ModelAgentFactory} from '../src/model-agent.js';
+import {TaskRecords} from '../src/task-records.js';
+import {openTestPeer} from './helpers/pg-test-harness.js';
 
 const owner='generated-assistant-draft-owner',headers={authorization:'Bearer '+owner};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:owner,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://model.example.invalid/v1',apiKey:'generated-key',provider:'custom',protocol:'openai-completions',reasoningEffort:'auto',allowUnauthenticatedLocal:false},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}});
@@ -39,7 +41,7 @@ test('a model draft can be previewed without creating a task and unoffered comma
   assert.deepEqual(draft.scope,{kind:'all'});
   assert.deepEqual(draft.capabilities,['assistant.task.start','assistant.task.preview']);
   assert.match(draft.requestId,/^[0-9a-f-]{36}$/);
-  assert.equal((await f.store.db.get('SELECT count(*) AS count FROM task_records')).count,0);
+  assert.equal((await f.store.db.get('SELECT count(*) AS count FROM task_records'))?.count,0);
 
   const command={conversationId:body.conversationId,turnId:body.turnId,requestId:draft.requestId,expectedRevision:1,
     capability:'assistant.task.preview',goal:draft.goal,scope:draft.scope};
@@ -55,7 +57,7 @@ test('a model draft can be previewed without creating a task and unoffered comma
   assert.equal((await f.post({...command,expectedRevision:3})).statusCode,409,'a stale draft version is rejected');
   assert.equal((await f.post({...command,goal:'Generated changed goal'})).statusCode,409,'an unchanged version cannot silently change its goal');
   assert.equal((await f.post({...command,requestId:randomUUID()})).statusCode,409,'an unchanged draft keeps its request identity');
-  assert.equal((await f.store.db.get('SELECT count(*) AS count FROM task_records')).count,0,'K5 preview has no task side effect');
+  assert.equal((await f.store.db.get('SELECT count(*) AS count FROM task_records'))?.count,0,'K5 preview has no task side effect');
 });
 
 test('a source-only conversation keeps its source reader grant on the offered draft without creating a task',async t=>{
@@ -67,7 +69,7 @@ test('a source-only conversation keeps its source reader grant on the offered dr
   do{message=await f.conversations.message(admitted.json().id);if(['completed','failed'].includes(message.status))break;await new Promise(resolve=>setTimeout(resolve,10));}while(Date.now()<deadline);
   assert.equal(message.status,'completed',JSON.stringify(message));
   assert.deepEqual(message.result.draft.scope,{kind:'selection',sourceIds:['generated-selected-source']});
-  assert.equal((await f.store.db.get('SELECT count(*) AS count FROM task_records')).count,0);
+  assert.equal((await f.store.db.get('SELECT count(*) AS count FROM task_records'))?.count,0);
 });
 
 test('an explicit edit starts a distinct immutable task and retries keep their identity',async t=>{
@@ -98,7 +100,40 @@ test('an explicit edit starts a distinct immutable task and retries keep their i
   const path=`/api/conversations/${body.conversationId}/messages/${body.turnId}/assistant-tasks?`+new URLSearchParams({scope:JSON.stringify(draft.scope)});
   const saved=await f.app.inject({url:path,headers});assert.equal(saved.statusCode,200,saved.body);
   assert.deepEqual(saved.json().items.map((item:any)=>[item.expectedRevision,item.task.goal]),[[1,'Generated follow-up'],[2,'Generated edited goal'],[3,'Generated second edit'],[4,'Generated follow-up']]);
-  assert.equal((await f.store.db.get("SELECT count(*) AS count FROM task_records WHERE kind='assistant.task'")).count,4);
+  assert.equal((await f.store.db.get("SELECT count(*) AS count FROM task_records WHERE kind='assistant.task'"))?.count,4);
+});
+
+test('an exact draft replay follows task progress during validation and acceptance but rejects cancellation',async t=>{
+  const f=await fixture(t);
+  const {conversationId,turnId,draft}=(await f.query({question:'Generated draft replay'})).json();
+  const command={conversationId,turnId,requestId:draft.requestId,expectedRevision:draft.revision,
+    capability:'assistant.task.start',goal:draft.goal,scope:draft.scope};
+  const accepted=await f.post(command);assert.equal(accepted.statusCode,200,accepted.body);
+  const receipt=accepted.json(),peer=await openTestPeer(f.store.directory);
+  try{
+    const writer=new TaskRecords(peer);
+    // Advance the committed revision between reading metadata and validating
+    // the private input, first before and then inside the acceptance transaction.
+    for(const [reader,state] of [
+      [f.assistantTasks['tasks'],'waiting'],
+      [f.assistantTasks['acceptance']['tasks'],'running'],
+      [f.assistantTasks['tasks'],'cancelled'],
+    ] as const){
+      const get=reader.get.bind(reader);
+      const advance=t.mock.method(reader,'get',async (id:string)=>{
+        const task=await get(id);
+        assert.equal(task.id,receipt.taskId);
+        await writer.setState(id,task.revision,state);
+        return task;
+      },{times:1});
+      const replay=await f.post(command);
+      assert.equal(advance.mock.callCount(),1);
+      assert.equal((await writer.get(receipt.taskId)).state,state);
+      assert.equal(replay.statusCode,state==='cancelled'?409:200,replay.body);
+      if(state!=='cancelled')assert.deepEqual(replay.json(),receipt);
+    }
+    assert.equal((await peer.db.get("SELECT count(*) AS n FROM task_records WHERE kind='assistant.task'"))?.n,1);
+  }finally{await peer.close();}
 });
 
 test('selected-evidence drafts keep their exact source scope and fail after evidence deletion',async t=>{
