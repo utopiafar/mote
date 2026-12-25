@@ -29,6 +29,11 @@ test('Central container includes every production workspace dependency before in
     assert.ok(runtime.includes(`COPY --from=build /app/${path}/dist ./${path}/dist`), path);
   }
   assert.ok(runtime.includes('COPY --from=production-deps /app/node_modules ./node_modules'));
+  // Both the core image probe and the offline shell smoke test load this
+  // from /app. A transitive dev dependency cannot supply the runtime.
+  const pty = lock['node_modules/node-pty'];
+  assert.ok(pty && !pty.dev, 'core needs a production node-pty at the image root');
+  assert.equal(required.get('@mote/server').dependencies['node-pty'], pty.version);
   for(const {path} of required.values())if(Object.entries(lock).some(([key,value])=>key.startsWith(path+'/node_modules/')&&!value.dev))assert.ok(runtime.includes(`COPY --from=production-deps /app/${path}/node_modules ./${path}/node_modules`),'Non-hoisted production dependencies: '+path);
   assert.equal(stages.get('runtime').base,'core','unqualified builds retain the lean runtime');
   assert.equal(stages.get('full').base,'core','media inherits the same actual Central runtime');
