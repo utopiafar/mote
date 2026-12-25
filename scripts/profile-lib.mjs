@@ -428,9 +428,13 @@ export function composeOperation(args) {
   }
   return undefined;
 }
-export async function dockerConfigurationUser(p, run = execute) {
+async function dockerConfigurationOwner(p) {
   const file = await lstat(p.configFile);
   if (!file.isFile() || (file.mode & 0o077) !== 0 || (process.getuid && file.uid !== process.getuid())) throw Error('Docker YAML must be an owned private regular file (0600)');
+  return file;
+}
+export async function dockerConfigurationUser(p, run = execute) {
+  const file = await dockerConfigurationOwner(p);
   const endpoint = process.env.DOCKER_CONTEXT
     ? JSON.parse(await run('docker', ['context', 'inspect', process.env.DOCKER_CONTEXT, '--format', '{{json .Endpoints.docker.Host}}'], { capture: true }))
     : process.env.DOCKER_HOST || JSON.parse(await run('docker', ['context', 'inspect', '--format', '{{json .Endpoints.docker.Host}}'], { capture: true }));
@@ -450,6 +454,11 @@ export async function compose(p, args, options = {}) {
     const {imageId}=await assertDeploymentCompatible(p);
     p.runtimeImage=imageId;
     p.configUser = await dockerConfigurationUser(p);
+  } else if (operation === 'config') {
+    // A private YAML can inherit a different group from its directory.
+    // Preview the runtime mapping without requiring a running daemon.
+    const file = await dockerConfigurationOwner(p);
+    p = {...p, configUser: `${file.uid}:${file.gid}`};
   }
   // The mounted YAML remains authoritative. Only referenced secrets cross env_file.
   const lines = Object.entries(configSecretEnvironment(p.savedDocument)).map(([key, value]) => { if (/[\r\n]/.test(value)) throw Error('Docker secret values must be single-line'); return `${key}=${value}`; });
