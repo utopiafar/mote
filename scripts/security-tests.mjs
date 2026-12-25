@@ -21,7 +21,7 @@ async function withVault(dataDir,action,init=false){
   const runtime=await new ManagedPostgresRuntime({dataDir,databaseUrl:''}).start();
   const db=new PgDatabase(runtime.poolConfig);
   try{
-    if(init)await installPgEpoch8Schema(db,{hasPgVector:runtime.hasPgVector});
+    if(init)await installPgEpoch8Schema(db,{directory:dataDir,hasPgVector:runtime.hasPgVector});
     return await action(db);
   }finally{try{await db.close();}finally{await runtime.stop();}}
 }
