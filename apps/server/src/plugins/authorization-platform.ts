@@ -89,7 +89,10 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     running();const found=request&&typeof request==='object'?requestRegistry.get(request):undefined;
     if(!found||!found.active)throw denied('connection_revoked',401);return found;
   };
-  function assertRequest(request:RequestAuthority){
+  function assertRequest(request:RequestAuthority,bind=true){
+    // Source, file and registration policies call this inside their write.
+    // Recheck the same request after any delayed projection flush.
+    if(bind)connections?.assertAtCommit(()=>{assertRequest(request,false);});
     const value=state(request);value.signal.throwIfAborted();
     if(value.credential)connections!.assertActive(value.credential);
     if(value.mcp){

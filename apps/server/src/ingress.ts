@@ -66,17 +66,17 @@ export class IngressService {
     return {...ack,receipt:captureReceipt(ack)};
   }
   async captureSettled(inputs:CaptureInput[],authorize?:(start:number,end:number)=>void|Promise<void>,fence?:CaptureFence){
-    const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription),undefined,fence?.signal,fence?.assertCurrent);
+    const committed=await this.store.ingestSettled(inputs,authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription),item=>this.store.prepare(withoutOwnerDescription(item)),fence?.signal,fence?.assertCurrent);
     return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
   /** Sync batch path: captures whose image bytes are already admitted as
    * content-addressed blobs. Idempotency and fingerprints are identical to the
    * inline path because both hash the same original bytes. */
   async captureSettledBlobs(items:SyncCaptureItem[],authorize:(start:number,end:number)=>Promise<void>,signal:AbortSignal,assertCurrent?:()=>void){
-    const inputs=items.map(({kind,blobSha256,...input})=>withoutOwnerDescription(input));
+    const inputs=items.map(({kind,blobSha256,...input})=>input);
     const committed=await this.store.ingestSettled(inputs,authorize,
       (result,index)=>this.annotations.bindCaptureDescription(result.id,items[index]!.metadata?.ownerDescription),
-      (item,index)=>this.store.prepareSyncCapture(item,items[index]!.blobSha256),signal,assertCurrent);
+      (item,index)=>this.store.prepareSyncCapture(withoutOwnerDescription(item),items[index]!.blobSha256),signal,assertCurrent);
     return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
   async sourceItem(sourceId:string,input:unknown,authorize?:()=>void|Promise<void>){

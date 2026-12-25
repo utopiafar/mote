@@ -145,7 +145,7 @@ export type CaptureFence={signal:AbortSignal;assertCurrent:()=>void};
 
 // PostgreSQL text and jsonb cannot represent NUL or isolated surrogates.
 // Inspect the parsed values, including JSON keys, before admitting any bytes.
-function checkCaptureText(value:unknown):void{
+export function checkCaptureText(value:unknown):void{
   if(typeof value==='string'){
     if(/[\u0000\ud800-\udfff]/u.test(value))throw new StoreError('Capture contains unsupported text',400);
   }else if(value&&typeof value==='object'){

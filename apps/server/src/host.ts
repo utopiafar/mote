@@ -382,7 +382,14 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Device metadata does not narrow a human client's owner permissions.
   const credential=(req:FastifyRequest)=>{const c=connectionIdentity(req);return c&&!connections.isOwner(c)?c:undefined;};
   const assertRequestActive=(req:FastifyRequest)=>{const c=connectionIdentity(req);if(c)connections.assertActive(c);};
-  const sourceOwner=async(req:FastifyRequest,id:string)=>{assertRequestActive(req);const c=credential(req);if(c)await connections.assertOwnSource(c,id);assertRequestActive(req);};
+  const sourceOwner=async(req:FastifyRequest,id:string)=>{
+    const pin=pins.get(req);
+    if(pin)authorizationPlatform.requests.assertCurrent(pin);
+    else store.db.assertAtCommit(()=>assertRequestActive(req));
+    assertRequestActive(req);
+    const c=credential(req);if(c)await connections.assertOwnSource(c,id);
+    assertRequestActive(req);
+  };
   const notesCapture={authority:captureC04,route:{request:(request:FastifyRequest)=>pins.get(request)},intake:captureIntake.ports.captureIntake};
   prepareDevicesDomain({foundation,routes,resources,store,files,reader:evidenceReader,diagnostics,notesCapture});
   const syncIngress=createSyncIngress({diagnostics,serverVersion},{

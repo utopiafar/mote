@@ -867,3 +867,54 @@ test('one PostgreSQL-incompatible capture settles independently and retry is ide
     assert.equal((await node.store.evidence(captures.map(row=>row.id))).length,24);
   }
 });
+
+for(const route of ['source','file','revision'] as const)test('revocation at the library projection lock rolls back '+route,async t=>{
+ const node=await fixture(t),db=node.store.db,{headers,id}=await pairCollector(node);
+ const sourceId=route==='source'?'sync-notes':'sync-files';
+ await node.sources.register({id:sourceId,kind:route==='source'?'custom':'local-files',name:'Generated',deviceId:'sync-device',platform:'android'});
+ const before=await readProjectionRevision(db,LIBRARY_REVISION);
+ const entered=Promise.withResolvers<number>(),release=Promise.withResolvers<void>();
+ const blocker=db.transaction(async tx=>{
+   await tx.get("SELECT FROM projection_revisions WHERE name='library' FOR UPDATE");
+   entered.resolve((await tx.get<{pid:number}>('SELECT pg_backend_pid() pid'))!.pid);await release.promise;
+ });
+ const pid=await entered.promise;
+ let early:string|undefined;
+ const response=(route==='revision'?node.app.inject({method:'PUT',url:'/api/file-sync/v1/revisions',headers:{...headers,'x-mote-ingress-version':'2'},payload:{
+   sourceId,previousRevision:null,sizeBytes:0,item:{externalId:'revoked',revision:'1',kind:'file',layer:'reference',title:'Generated',text:'',observedAt:at,deleted:false}
+ }}):node.batch([route==='source'?{...node.sourceItem('revoked'),source:undefined}:{kind:'file',sourceId,id:'revoked',revision:'1',size:3,modifiedAt:at,inlineBase64:'YWJj'}],headers))
+ .then(value=>{early=value.body;return value;});
+ try{
+   const end=Date.now()+5000;
+   while(!await db.get("SELECT FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid))",[pid])){
+     assert.ok(!early&&Date.now()<end,'request must reach projection lock '+early);
+     await new Promise(resolve=>setTimeout(resolve,5));
+   }
+   // Revocation is durable before its own navigation projection flushes.
+   // That flush may itself wait behind the request's connection revision.
+   const changed=Promise.withResolvers<void>(),off=node.connections.onChange(changed.resolve);
+   const revocation=node.connections.revoke(id);
+   try{await Promise.race([changed.promise,revocation]);assert.equal(node.connections.authenticate(headers.authorization),undefined);}
+   finally{off();release.resolve();await revocation;}
+ }finally{release.resolve();await blocker;}
+ const denied=await response;
+ assert.deepEqual(await db.all("SELECT id FROM items UNION ALL SELECT id FROM files UNION ALL SELECT id FROM changes"),[]);
+ assert.equal(await readProjectionRevision(db,LIBRARY_REVISION),before);
+ if(route==='revision')assert.equal(denied.statusCode,401,denied.body);
+ else{
+   assert.equal(denied.statusCode,200,denied.body);
+   assert.deepEqual(denied.json().acked,[]);
+   assert.deepEqual(denied.json().failed,[{id:'revoked',kind:route==='file'?'file':'source_item',code:401,error:'unauthorized',retryable:false}]);
+ }
+});
+
+test('an invalid private owner description rejects only its own member',async t=>{
+ const node=await fixture(t);
+ const captures=Array.from({length:25},(_,i)=>{const {kind,...row}=node.capture();return {...row,...(i===7?{metadata:{version:1,observedAt:at,ownerDescription:'a\0b'}}:{})};});
+ for(const status of [201,200]){
+   const response=await node.app.inject({method:'POST',url:'/api/captures/batch',headers:auth(),payload:{captures}});
+   assert.equal(response.statusCode,200,response.body);
+   assert.deepEqual(response.json().results.map((item:{status:number})=>item.status),captures.map((_,i)=>i===7?400:status));
+   assert.equal((await node.store.evidence(captures.map(row=>row.id))).length,24);
+ }
+});

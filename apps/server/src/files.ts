@@ -266,6 +266,7 @@ export class FileStore {
       try{
         return await this.store.db.transaction(async tx=>{
           abort.throwIfAborted();
+          tx.assertAtCommit(()=>abort.throwIfAborted());
           const current=await this.session(id,authorize).catch(async error=>{
             // Forget removes the session as well as the original. Its durable
             // revision fence distinguishes withdrawal from ordinary expiry.

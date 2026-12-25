@@ -18,7 +18,7 @@ import {
   type OwnerRelation,
   type ResolvedContextAnnotation,
 } from '@mote/shared';
-import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
+import {checkCaptureText,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
 const materialIdPattern=/^mat_[a-f0-9]{64}$/;
 const uuidPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -35,6 +35,7 @@ type AnnotationRow={
 /** Transport prose is removed before canonical evidence, search or heartbeat storage. */
 export function withoutOwnerDescription(input:CaptureInput):CaptureInput {
   if(input.metadata?.ownerDescription===undefined)return input;
+  checkCaptureText(input.metadata.ownerDescription);
   const {ownerDescription:_dropped,...metadata}=input.metadata;
   return {...input,metadata};
 }

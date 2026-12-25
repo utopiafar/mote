@@ -235,6 +235,15 @@ export class PgDatabase extends PgExecutor {
     frame.flush.add(write);
   }
 
+  /** Bind a synchronous authority check to the current write, including
+   * any enclosing savepoint. Reads outside a transaction have no commit. */
+  assertAtCommit(check:()=>void){
+    const frame=this.context.getStore();
+    if(!frame)return;
+    frame.assertActive();
+    (frame.commitChecks??=new Set()).add(check);
+  }
+
   /** Dispatch only when the surrounding unit of work is durable. */
   afterCommit(hook: () => void): void {
     const frame = this.context.getStore();
