@@ -236,9 +236,14 @@ for(const phase of ['queued','review'] as const)test(`model configuration change
 });
 
 test('an integration that actually received originals may complete with no new relation and no replay',async t=>{
- const f=await fixture(t),{products}=await f.add('diary');f.control.reject=true;await f.queue(products.map(m=>m.id));await f.node.lifecycle.tick();
+ const f=await fixture(t),{products}=await f.add('diary');f.control.reject=true;await f.queue(products.map(m=>m.id));
+ const writes=t.mock.method(f.node.store.db,'run');
+ await f.node.lifecycle.tick();
  const phases=()=>f.calls.map(call=>call.traceContext?.phase);
  assert.deepEqual(phases(),['extract','review']);assert.equal((await f.products()).length,0);assert.equal((await f.view()).active,undefined);await f.node.lifecycle.tick();assert.deepEqual(phases(),['extract','review']);
+ const completed=writes.mock.calls.filter(({arguments:[sql,params]})=>sql.includes('INSERT INTO memory_control_state')&&
+   params?.[0]==='mls:consolidation'&&JSON.parse(String(params[2])).active?.checkpoint==='completed');
+ assert.equal(completed.length,1,'exactly one completion checkpoint across both lifecycle ticks');
 });
 
 test('maximum declared strategy and card inputs fit the Agent question contract for both phases',async t=>{
@@ -272,4 +277,22 @@ test('integration runs one void callback and waits for rejected publication auth
  await f.node.lifecycle.tick();
  assert.ok(checks>0);assert.deepEqual(await f.products(),[]);
  assert.ok((await f.view()).error);
+});
+
+test('losing integration authority asynchronously after review suppresses publication and completion',async t=>{
+ const f=await fixture(t),{products}=await f.add('late-authorization');
+ const queued=await f.queue(products.map(m=>m.id));
+ let denied=0;
+ f.control.duringQuery=input=>{
+  if(input.traceContext?.phase==='review')t.mock.method(f.node.memoryPipeline,'assertIntegrationAuthority',async()=>{
+   await Promise.resolve();denied++;throw Error('late generated revocation');
+  });
+ };
+ await f.node.lifecycle.tick();
+ assert.deepEqual(f.calls.map(call=>call.traceContext?.phase),['extract','review']);
+ assert.ok(denied>0);
+ assert.deepEqual(await f.products(),[]);
+ const view=await f.view();
+ assert.ok(view.error);assert.equal(view.active?.id,queued.id);
+ assert.notEqual(view.active?.checkpoint,'completed');
 });
