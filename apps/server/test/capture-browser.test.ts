@@ -14,10 +14,10 @@ import {materialId,type MaterialDraft} from '../src/materials.js';
 
 const owner='synthetic-owner-token-for-browser-tests';
 const auth=(token=owner)=>({authorization:`Bearer ${token}`,'x-mote-ingress-version':'2'});
-async function fixture(t:TestContext){
+async function fixture(t:TestContext,workers:{backgroundWorker?:boolean}={}){
   const dir=await mkdtemp(join(tmpdir(),'mote-capture-browser-'));
   const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:owner,tokenPath:join(dir,'token')},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:10_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
-  const value=await buildApp(config,{agent:{configured:false,query:async()=>{throw Error('No model calls in fixtures');},close:async()=>{}}});
+  const value=await buildApp(config,{...workers,agent:{configured:false,query:async()=>{throw Error('No model calls in fixtures');},close:async()=>{}}});
   t.after(async()=>{await value.app.close();await rm(dir,{recursive:true,force:true});});
   const image=await sharp({create:{width:960,height:640,channels:3,background:'#4e8060'}}).jpeg().toBuffer();
   const capture=(deviceId='phone')=>({id:randomUUID(),deviceId,deviceName:'Generated device',platform:'android',capturedAt:'2026-09-13T12:00:00.000Z',
@@ -286,6 +286,23 @@ test('session members sharing a timestamp stay separate and pages do not include
   const url='/api/capture-browser/sessions?deviceId=phone&after=2026-09-13T00:00:00Z&before=2026-09-14T00:00:00Z';
   assert.equal((await app.inject({url,headers:auth()})).json().sessionCount,3);
   for(const id of ids){const page=(await app.inject({url:url+'&sessionId='+id,headers:auth()})).json();assert.deepEqual(page.items.map((r:any)=>r.id),[id]);}
+});
+
+test('one device page hydrates 100 distinct changes in two data queries and excludes foreign records',async t=>{
+ const {app,capture,paired,store}=await fixture(t,{backgroundWorker:false}),phone=await paired();
+ const records=Array.from({length:100},(_,i)=>({...capture(i%5?'phone':'other'),capturedAt:new Date(Date.UTC(2026,8,14,0,0,i)).toISOString()}));
+ const results=await store.ingestBatch(records);
+ assert.equal(results.length,100);
+ const queries=t.mock.method(store.db,'query');
+ const response=await app.inject({url:'/api/capture-browser/updates?deviceId=phone&limit=100',headers:auth(phone.token)});
+ assert.equal(response.statusCode,200);
+ const page=response.json();
+ assert.deepEqual(page.items.map((r:{id:string})=>r.id),records.filter(r=>r.deviceId==='phone').map(r=>r.id));
+ assert.equal(page.nextCursor,100);
+ const data=queries.mock.calls.filter(c=>/FROM changes WHERE seq>|FROM items i/.test(c.arguments[0]));
+ assert.equal(data.length,2);
+ assert.equal((data[1].arguments[1]![0] as string[]).length,100);
+ t.diagnostic('100 distinct upserts, '+data.length+' change and evidence queries, '+queries.mock.callCount()+' store queries including authorization');
 });
 
  test('derived update cursor is device scoped and paired clients share perception permissions',async t=>{
