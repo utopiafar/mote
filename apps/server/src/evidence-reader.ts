@@ -72,7 +72,7 @@ async function readFactsModel(store:FactReadStore,args:FactsReadArgs){
   return {...model,domain:args.domain,projection:'deterministic_structured_read_model' as const,note:FACTS_CITATION_NOTE};
 }
 import {fileAttachmentAvailable,fileAttachmentParent,fileAttachmentVersions} from './file-attachments.js';
-import {materialSourcePin,materialSourceCurrent,type MaterialSourcePin} from './material-source-pin.js';
+import {materialSourcePin,materialSourceCurrent,materialSourcesCurrent,type MaterialSelection,type MaterialSourcePin} from './material-source-pin.js';
 import {authoredRecordProjection,SOURCE_ITEM_ORGANIZER_VERSION} from './material-organizers.js';
 import {memorySchema,type Memory} from './memory-schema.js';
 import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
@@ -452,6 +452,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   async materialPlanAllowed(id:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy){
     const material=await this.materials?.get(id);
     return Boolean(material&&await this.materialExposure(material,'memory',policy,undefined,true));
+  }
+  async materialSourcesCurrent(selections:readonly MaterialSelection[]){
+    return this.materials?materialSourcesCurrent(this.store,this.materials,selections,this.sourcePipelines):selections.map(()=>false);
   }
   async materialSourceCurrent(pin:MaterialSourcePin,id:string){
     return Boolean(this.materials&&await materialSourceCurrent(this.store,this.materials,pin,id,this.sourcePipelines));

@@ -1,7 +1,7 @@
 import {asyncEvery,asyncMap} from './async-collections.js';
 import type {MemoryEvidenceLineage,MemoryMaterialRequest} from './evidence-read-ports.js';
 import type {MaterialInputPin,MaterialDependencyStatus} from './material-readiness.js';
-import type {MaterialSourcePin} from './material-source-pin.js';
+import type {MaterialSelection,MaterialSourcePin} from './material-source-pin.js';
 import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
 import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
 import type {AutomaticMemoryGrant} from './memory-input-authorization.js';
@@ -13,6 +13,7 @@ type Selection=(MaterialInputPin&{ready:boolean;dependencies?:MaterialDependency
 export type MemoryAutomaticAuthority={id:string;automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[]};
 export type MemoryInputAdmissionOptions={
   withReadMetadata?:<T>(read:()=>Promise<T>)=>Promise<T>;
+  materialSourcesCurrent?:(selections:readonly MaterialSelection[])=>Promise<boolean[]>;
   materialSourceCurrent?:(pin:MaterialSourcePin,materialId:string)=>boolean|Promise<boolean>;
   materialPlanAllowed?:(materialId:string,profileId?:string)=>boolean|Promise<boolean>;
   deletionEvidenceAllowedForMemory?:(id:string,profileId?:string)=>boolean|Promise<boolean>;
@@ -42,13 +43,21 @@ export interface MemoryInputAdmissionPort {
  * through any model, HTTP or MCP reader; those retain their exposure policy. */
 export class MemoryInputAdmission implements MemoryInputAdmissionPort {
   constructor(private store:Store,private evidence:MemoryEvidenceLineage,private options:MemoryInputAdmissionOptions={},private resolveStrategy:(strategy:MemoryRecipeBinding)=>unknown=()=>{}){}
-  async rawSourceItem(id:string):Promise<boolean> {
-    const record=(await this.evidence.readEvidence([id]))[0],sourceId=record?.provenance?.sourceId,externalId=record?.provenance?.externalId;
-    if(!sourceId||!externalId||record.source==='screen'||record.source==='ui_page')return false;
-    // Published blocks carry the source's provenance as well. Resolve their
-    // host-owned identity before treating a source receipt as a raw input.
-    if(await this.currentMaterialRef(id))return false;
-    return Boolean(await this.store.db.get("SELECT 1 FROM sources WHERE id=$1 AND config_json->>'id' IS NOT NULL",[sourceId]));
+  async rawSourceItems(ids:readonly string[],context:MemoryAdmitContext={}){
+    const unique=[...new Set(ids)],missing=unique.filter(id=>!context.currentEvidence?.has(id));
+    const other=new Map((missing.length?await this.evidence.readEvidence(missing):[]).map(record=>[record.id,record]));
+    const candidates=new Map<string,string>();
+    for(const id of unique){
+      const record=context.currentEvidence?.get(id)??other.get(id),source=record?.provenance?.sourceId;
+      if(source&&record?.provenance?.externalId&&record.source!=='screen'&&record.source!=='ui_page')candidates.set(id,source);
+    }
+    // Formal blocks can carry the same provenance as a raw receipt.
+    if(!candidates.size)return new Set<string>();
+    const refs=context.materialRefs??await this.currentMaterialRefs([...candidates.keys()]);
+    const sources=[...new Set(candidates.values())];
+    const registered=new Set((await this.store.db.all<{id:string}>(
+      "SELECT id FROM sources WHERE id=ANY($1) AND config_json->>'id' IS NOT NULL",[sources])).map(r=>r.id));
+    return new Set([...candidates].filter(([id,source])=>!refs.has(id)&&registered.has(source)).map(([id])=>id));
   }
   async currentMaterialRef(id:string):Promise<string|undefined> {
     return (await this.currentMaterialRefs([id])).get(id);
@@ -62,7 +71,11 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
       JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE h.current`,[JSON.stringify([...new Set(ids)])]) as {evidence_id:string;id:string;revision:string}[];
     return new Map(rows.map(row=>[row.evidence_id,formatMaterialRef(row.id,row.revision)]));
   }
-  async sourceCurrent(pin:MaterialSourcePin,materialId:string){return Boolean(await this.options.materialSourceCurrent?.(pin,materialId));}
+  async sourcesCurrent(selections:readonly MaterialSelection[]){
+    if(this.options.materialSourcesCurrent)return this.options.materialSourcesCurrent(selections);
+    return asyncMap(selections,async s=>Boolean(await this.options.materialSourceCurrent?.(s.sourcePin,s.materialId)));
+  }
+  async sourceCurrent(sourcePin:MaterialSourcePin,materialId:string){return (await this.sourcesCurrent([{sourcePin,materialId}]))[0];}
   async planAllowed(materialId:string,profileId?:string){return Boolean(await this.options.materialPlanAllowed?.(materialId,profileId));}
   async evidenceAllowed(id:string,profileId?:string){return this.options.evidenceAllowedForMemory?await this.options.evidenceAllowedForMemory(id,profileId):true;}
   async automaticAllowed(job:MemoryAutomaticAuthority){return Boolean(await this.options.automaticAllowed?.(job));}
@@ -88,6 +101,8 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
     const byEvidence=new Map<string,MaterialInputPin[]>();
     for(const input of inputs)for(const id of input.evidenceIds){const selected=byEvidence.get(id)??[];selected.push(input);byEvidence.set(id,selected);}
     const materialRefs=context?.materialRefs??await this.currentMaterialRefs(ids);
+    const unbound=ids.filter(id=>!materialRefs.has(id));
+    const raw=unbound.length?await this.rawSourceItems(unbound,{currentEvidence,materialRefs}):undefined;
     const checkEvidenceAllowed=async (id:string)=>{
       if(!context?.evidenceAllowed)return await this.evidenceAllowed(id,profileId);
       const key=`${id}\0${profileId??''}`;
@@ -101,7 +116,7 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
     for(const id of ids){
       if(!await checkEvidenceAllowed(id))throw new StoreError('Memory evidence is not allowed for this model',409);
       const ref=materialRefs.get(id);
-      if(!ref){if(await this.rawSourceItem(id))throw new StoreError('Source item Memory requires a published Material',409);if(pinned?.[id])throw new StoreError('Memory Material changed',409);continue;}
+      if(!ref){if(raw?.has(id))throw new StoreError('Source item Memory requires a published Material',409);if(pinned?.[id])throw new StoreError('Memory Material changed',409);continue;}
       const selected=byEvidence.get(id)??[];
       if(!currentEvidence.has(id)||pinned&&!selected.length&&pinned[id]!==ref)throw changed();
       if(!selected.length)checks.set(JSON.stringify([ref,profileId]),{ref});
@@ -136,7 +151,8 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
   async assert(ids:readonly string[],profileId?:string){await this.admit(ids,undefined,profileId);}
   async assertDeletion(ids:readonly string[],profileId?:string){
     const allowed=this.options.deletionEvidenceAllowedForMemory??this.options.evidenceAllowedForMemory;
-    for(const id of ids)if(!(await this.evidence.readEvidence([id])).length||allowed&&!await allowed(id,profileId))throw new StoreError('Memory deletion evidence is unavailable to the selected model',409);
+    const present=new Set((await this.evidence.readEvidence([...new Set(ids)])).map(r=>r.id));
+    for(const id of ids)if(!present.has(id)||allowed&&!await allowed(id,profileId))throw new StoreError('Memory deletion evidence is unavailable to the selected model',409);
   }
   async withCurrent<T>(ids:readonly string[],run:()=>T|Promise<T>,profileId?:string):Promise<T> {
     return await this.store.db.transaction(async()=>{

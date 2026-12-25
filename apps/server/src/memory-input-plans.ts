@@ -16,6 +16,11 @@ export class MemoryInputPlans {
   const rows=await this.store.db.all<{json:ManualMemoryInputPlan}>('SELECT json FROM memory_input_plans WHERE job_id=$1 ORDER BY plan_seq',[jobId]);
   return rows.map(row=>row.json);
  }
+ async byIds(ids:readonly string[]){
+  if(!ids.length)return new Map<string,ManualMemoryInputPlan>();
+  const rows=await this.store.db.all<{id:string;json:ManualMemoryInputPlan}>('SELECT id,json FROM memory_input_plans WHERE id=ANY($1)',[ids]);
+  return new Map(rows.map(row=>[row.id,row.json]));
+ }
  async get(id:string){
   return (await this.store.db.get<{json:ManualMemoryInputPlan}>('SELECT json FROM memory_input_plans WHERE id=$1',[id]))?.json;
  }

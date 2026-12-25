@@ -5,7 +5,7 @@ import type {Memory} from './memory-schema.js';
 import type {MemoryStore,MemoryPageOptions} from './memory.js';
 import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
 import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
-import type {MaterialSourcePin} from './material-source-pin.js';
+import type {MaterialSelection,MaterialSourcePin} from './material-source-pin.js';
 import type {EvidenceExposurePolicy, EvidenceOperation} from './evidence-exposure.js';
 import type {browseSourceCatalog} from './source-catalog.js';
 
@@ -77,6 +77,7 @@ export type MemoryMaterialRequest={ref:string;required?:readonly string[]};
 
 /** Live checks made by Memory admission before planning or sending originals. */
 export interface MemoryInputAccess extends MemoryInputSelection {
+  materialSourcesCurrent(selections:readonly MaterialSelection[]):Promise<boolean[]>;
   materialSourceCurrent(pin:MaterialSourcePin,id:string):Promise<boolean>;
   materialPlanAllowed(id:string,policy?:EvidenceExposurePolicy):Promise<boolean>;
   materialsAllowedForMemory(requests:readonly MemoryMaterialRequest[],policy?:EvidenceExposurePolicy):Promise<boolean>;

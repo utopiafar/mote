@@ -89,3 +89,15 @@ test('261 frozen ranges validate every fingerprint against one current original 
  assert.equal(originalReads,2,'a later guard must obtain a fresh snapshot');
  await store.delete(receipt.id);await assert.rejects(async ()=>await admission.admit([receipt.id],undefined,undefined,[],expected),/Memory evidence changed/,'deleted originals never reuse a previous guard snapshot');
 });
+
+test('raw input admission shares its current snapshot while deletion resolves all requested IDs afresh',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-raw-guard-')),store=await openTestStore(directory);
+ const memories=new MemoryStore(store),admission=new MemoryInputAdmission(store,memories);
+ t.after(async()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
+ const ids:string[]=[];
+ for(let i=0;i<5;i++)ids.push((await store.ingest({id:randomUUID(),deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:new Date(1760000000000+i).toISOString(),durationMs:0,ocrText:'Generated note '+i})).id);
+ const reads=t.mock.method(memories,'readEvidence');
+ await admission.assert(ids);assert.equal(reads.mock.callCount(),1);
+ await admission.assertDeletion(ids);assert.equal(reads.mock.callCount(),2);
+ await store.delete(ids[2]);await assert.rejects(admission.assertDeletion(ids),/Memory deletion evidence/);
+});

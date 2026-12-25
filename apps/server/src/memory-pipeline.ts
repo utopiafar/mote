@@ -262,7 +262,9 @@ export class MemoryPipeline {
       return ok;
     };
     const automaticChecked=new Map<string,boolean>();
-    const planSourceChecked=new Map<string,boolean>();
+    const plans=await this.inputPlans.byIds([...new Set(prepared.flatMap(item=>item.batch.planIds??[]))]);
+    const planChecks=await this.inputAdmission.sourcesCurrent([...plans.values()]);
+    const planSourceChecked=new Map([...plans.keys()].map((id,i)=>[id,planChecks[i]]));
     const admitContext:MemoryAdmitContext={currentEvidence,materialRefs,materialAllowed:new Map(),evidenceAllowed:new Map(),selections:new Map()};
     const membersByJob=new Map<string,Map<string,MemoryWorkMember>>();
 
@@ -292,16 +294,10 @@ export class MemoryPipeline {
         }
         if(!checkConfiguration(job)||!checkStrategies(batch))continue;
         const scope=this.batchScope(job,batch),inputs=scope.materialInputs.filter(pin=>pin.evidenceIds.includes(member.id));
-        let plansOk=true;
-        for(const id of batch.planIds??[]){
-          const plan=await this.inputPlans.get(id);
-          if(plan?.resolvedInput?.evidenceIds.includes(member.id)){
-            let current=planSourceChecked.get(id);
-            if(current===undefined){current=await this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId);planSourceChecked.set(id,current);}
-            if(!current){plansOk=false;break;}
-          }
-        }
-        if(!plansOk)continue;
+        if(batch.planIds?.some(id=>{
+          const plan=plans.get(id);
+          return plan?.jobId!==job.id||plan.resolvedInput?.evidenceIds.includes(member.id)&&!planSourceChecked.get(id);
+        }))continue;
         await this.inputAdmission.admit([member.id],scope.materialRefs[member.id]?{[member.id]:scope.materialRefs[member.id]}:{},job.modelProfileId,inputs,[],admitContext);
         results[index]=true;
       }catch{}
@@ -533,7 +529,10 @@ export class MemoryPipeline {
       const evidenceIds=artifact.kind==='segment'?artifact.members:
         artifact.kind==='semantic'&&Array.isArray(artifact.metadata.evidenceRanges)?
           artifact.metadata.evidenceRanges.flatMap(range=>range&&typeof range==='object'&&'id' in range&&typeof range.id==='string'?[range.id]:[]):[];
-      return !await asyncSome(evidenceIds,async evidenceId=>await this.inputAdmission.rawSourceItem(evidenceId)||Boolean(await this.store.db.get("SELECT 1 FROM pipeline_work_queue WHERE id=$1 AND kind='image_input'",[`img_in:${evidenceId}`])));
+      if(!evidenceIds.length)return true;
+      if((await this.inputAdmission.rawSourceItems(evidenceIds)).size)return false;
+      return !await this.store.db.get("SELECT 1 FROM pipeline_work_queue WHERE id=ANY($1) AND kind='image_input' LIMIT 1",
+        [evidenceIds.map(evidenceId=>'img_in:'+evidenceId)]);
     });
   }
   private async storedJob(id:string):Promise<MemoryJob> {
@@ -1064,9 +1063,8 @@ export class MemoryPipeline {
   }
   private async assertContextReadScope(job:MemoryJob,batch:StoredBatch,chunks:Chunk[]){
     if(!chunks.length)return;
-    if(!await this.validMany(chunks))throw new StoreError('Memory context evidence changed',409);
     const ids=[...new Set(chunks.map(chunk=>chunk.id))];
-    await this.inputAdmission.admit(ids,Object.fromEntries(Object.entries(job.materialRefs).filter(([id])=>ids.includes(id))),job.modelProfileId,this.contextReadMaterialInputs(job,chunks));
+    await this.inputAdmission.admit(ids,Object.fromEntries(Object.entries(job.materialRefs).filter(([id])=>ids.includes(id))),job.modelProfileId,this.contextReadMaterialInputs(job,chunks),chunks);
   }
   private async preparationContext(job:MemoryJob,batch:StoredBatch,chunks:Chunk[]):Promise<Pick<ConversationPreparation,'memoryWork'|'candidatePolicy'>>{
     const contract=this.workContract(job,batch),members=contract?await this.workMembers(job,batch,chunks):undefined;
@@ -1199,7 +1197,12 @@ export class MemoryPipeline {
     for(const child of children)await this.engine.enqueue('memory:'+job.id,'memory.batch',{jobId:job.id,batchId:child.id,evidenceIds:[...new Set([...child.chunks,...(child.contextChunks??[])].map(chunk=>chunk.id))]},{id:child.id});
   }
   private async admitBatch(job:MemoryJob,batch:StoredBatch){
-    for(const id of batch.planIds??[]){const plan=await this.inputPlans.get(id);if(!plan||!await this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId))throw new StoreError('Memory original selection changed',409);}
+    if(batch.planIds?.length){
+      const plans=await this.inputPlans.byIds(batch.planIds);
+      const current=await this.inputAdmission.sourcesCurrent([...plans.values()]);
+      if(batch.planIds.some(id=>plans.get(id)?.jobId!==job.id)||current.length!==plans.size||!current.every(Boolean))
+        throw new StoreError('Memory original selection changed',409);
+    }
     const scope=this.batchScope(job,batch),chunks=[...batch.chunks,...(batch.contextChunks??[])];await this.inputAdmission.admit([...new Set(chunks.map(c=>c.id))],scope.materialRefs,job.modelProfileId,scope.materialInputs,chunks);
   }
   private async createManual(input:Parameters<MemoryPipeline['create']>[0]):Promise<MemoryJobDetail> {
@@ -1898,6 +1901,7 @@ export class MemoryPipeline {
   }
   /** Reuse validated unified candidates only when every touched candidate fits this exact batch. */
   private async supportText(members:readonly {id:string}[]){
+    if(!members.length)return ()=>undefined;
     const records=await this.options.memories.readEvidence([...new Set(members.map(member=>member.id))]);
     const text=new Map(records.map(record=>[record.id,record.ocrText]));
     return (id:string)=>text.get(id);
@@ -2053,8 +2057,9 @@ export class MemoryPipeline {
             // Quote validation precedes coverage ownership checks: an invented
             // quote produces actionable quote feedback rather than coverage drift.
             await this.options.memories.extract(result,model,{workContract:contract,timeZone:job.timeZone,profile:profile.id,evidenceRanges:memoryReadRanges(result,ranges,readRanges),expectedFingerprints:expectedFingerprints(result),validateOnly:true});
-            if(readRanges)assertMemoryTargetSupport(result,chunks,await this.supportText(chunks));
-            if(workMembers){const accounting=readMemoryWorkCoverage(result,workMembers,await this.supportText(workMembers));if(accounting.missing.length)throw new MemoryOutputValidationError('coverage','Every supplied target requires coverage',{workContract:contract});}
+            const support=await this.supportText([...(readRanges?chunks:[]),...(workMembers??[])]);
+            if(readRanges)assertMemoryTargetSupport(result,chunks,support);
+            if(workMembers){const accounting=readMemoryWorkCoverage(result,workMembers,support);if(accounting.missing.length)throw new MemoryOutputValidationError('coverage','Every supplied target requires coverage',{workContract:contract});}
             validatedResults.add(key);
           };
           const validateOutput:QueryInput['validateOutput']=async result=>{

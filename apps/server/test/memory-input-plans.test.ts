@@ -107,3 +107,19 @@ test('a manual input recheck still honors a failed model batch cooldown',async t
  await assert.rejects(f.pipeline.retry(job.id),error=>error instanceof ProviderFailure&&error.details.code==='provider_unavailable'&&(error.details.retryAfterMs??0)>50000);
  assert.equal(f.calls.length,1);
 });
+
+test('manual selection checks source heads and members in sets and rejects a changed original on the next check',async t=>{
+ const f=await fixture(t),plans:ManualMemoryInputPlanRequest[]=[];
+ for(let i=0;i<6;i++){
+  const source='group-'+i,material=await f.publish(source,await f.add(source),'ready');
+  plans.push(await f.plan(material.id,0));
+ }
+ const {materialSourcesCurrent}=await import('../src/material-source-pin.js');
+ const queries=t.mock.method(f.store.db,'query');
+ assert.deepEqual(await materialSourcesCurrent(f.store,f.materials,plans),plans.map(()=>true));
+ const statements=queries.mock.calls.map(call=>String(call.arguments[0]));
+ assert.equal(statements.filter(sql=>sql.includes("kind='source_head'")&&sql.includes('connector_sync_state')&&!sql.includes('FROM items i')).length,1);
+ assert.equal(statements.filter(sql=>sql.includes('SELECT w.owner_id,page.*')).length,1);
+ await f.sources.upsert('group-2',{externalId:'original',revision:'2',observedAt:'2026-01-02T00:00:00Z',kind:'message',layer:'original',text:'Replacement'});
+ assert.deepEqual(await materialSourcesCurrent(f.store,f.materials,plans),plans.map((_,i)=>i!==2));
+});
