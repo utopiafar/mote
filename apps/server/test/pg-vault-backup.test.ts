@@ -59,6 +59,11 @@ test('external backup restores into an empty database only, without credentials,
    assert.deepEqual(await current.get('cursor'),cursor);
    assert.equal((await sourceAgain.db.get("SELECT json->>'token' AS value FROM connections WHERE id='test'"))?.value,sentinel);
  }finally{await sourceAgain.close();}
+ const release=await empty.db.claimCentral();
+ try{
+   await assert.rejects(restore(url.href),/Stop Central/);
+   assert.deepEqual(await readdir(target),[]);
+ }finally{await release();}
  await restore(url.href);
  assert.deepEqual(await readdir(target),['files']);
  for(let round=0;round<2;round++){
@@ -288,4 +293,44 @@ exec sleep 2
  assert.deepEqual(await readdir(target),[]);
  await restoreBackup(target,out,'',true);
  await (await EvidenceStore.open(target)).close();
+});
+
+for(const mode of ['occupied','unknown','unknown-volume'] as const)test('external publication at the final utility boundary: '+mode,async t=>{
+ const root=await mkdtemp(join(tmpdir(),'generated-publication-')),source=join(root,'source'),out=join(root,'backup'),target=join(root,'target');
+ const empty=await createTestPgDatabase({empty:true});
+ const url=new URL(await testDatabaseUrl(source));url.pathname='/'+empty.databaseName;
+ t.after(async()=>{await empty.close();await rm(root,{recursive:true,force:true});});
+ const store=await openTestStore(source),bytes=Buffer.from('generated exact bytes');
+ const file=await new ArchivedFileStore(store).put({name:'generated.txt',bytes});
+ await store.close();
+ await createBackup(source,out,await testDatabaseUrl(source));
+ const bin=resolvePostgresBinaries().binDir,tools=join(root,'tools');
+ await mkdir(tools);await mkdir(target);
+ for(const name of ['postgres','initdb','pg_ctl','pg_isready','pg_dump'])symlinkSync(join(bin,name),join(tools,name));
+ for(const name of ['pg_restore','psql'])await writeFile(join(tools,name),`#!/bin/sh
+set -e
+case "$2" in
+  postgres:/*|postgresql:/*)
+    ${mode==='occupied'?`"${bin}/psql" -X -d "$2" -c 'CREATE TABLE intervening (v int)'`:`"${bin}/${name}" "$@"; exit 2`}
+  ;;
+esac
+exec "${bin}/${name}" "$@"
+`,{mode:0o700});
+ const before=process.env.MOTE_PG_BIN_DIR;
+ process.env.MOTE_PG_BIN_DIR=tools;
+ try{
+   const restore=restoreBackup(target,out,url.href,mode==='unknown-volume');
+   if(mode==='occupied'){
+     await assert.rejects(restore,/empty external database/);
+     assert.deepEqual(await readdir(target),[]);
+     assert.ok(await empty.db.get("SELECT FROM pg_tables WHERE tablename='intervening'"));
+     assert.equal(await empty.db.get("SELECT FROM pg_tables WHERE tablename='runtime_state'"),undefined);
+   }else{
+     await assert.rejects(restore,{code:'MOTE_RESTORE_OUTCOME_UNKNOWN'});
+     assert.deepEqual(await readdir(target),['files']);
+     const recovered=await EvidenceStore.open(target,{databaseUrl:url.href});
+     try{assert.deepEqual(await new ArchivedFileStore(recovered).read(file.id),bytes);}
+     finally{await recovered.close();}
+   }
+ }finally{if(before===undefined)delete process.env.MOTE_PG_BIN_DIR;else process.env.MOTE_PG_BIN_DIR=before;}
 });

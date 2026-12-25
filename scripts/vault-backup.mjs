@@ -197,6 +197,10 @@ export async function publishRestore(stage,target,external='',signal){
     const {exportExternalStage}=await storage();
     await exportExternalStage(stage,external,signal);
   }catch(error){
+    if(error.code==='MOTE_RESTORE_OUTCOME_UNKNOWN'){
+      await unlink(join(target,'server.pid'));
+      throw error;
+    }
     await rename(target,owned);
     await mkdir(target,{mode:0o700});
     throw error;
@@ -232,6 +236,7 @@ export async function restoreBackup(data,backup,databaseUrl='',volume=false,sign
       }
       if(databaseUrl)await (await storage()).exportExternalStage(stage,databaseUrl,signal);
     }catch(error){
+      if(error.code==='MOTE_RESTORE_OUTCOME_UNKNOWN')throw error;
       for(const name of moved.reverse())await rename(join(target,name),join(stage,name));
       throw error;
     }finally{await rm(stage,{recursive:true,force:true});}

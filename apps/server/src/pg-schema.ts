@@ -768,16 +768,29 @@ export async function storedVectorType(db:PgExecutor){
 
 // A pre-provisioned cluster may already contain extension-owned objects.
 // A user function, application relation or user schema is not an empty target.
-export async function emptyExternalVault(db:PgExecutor){
-  return !await db.get(`SELECT FROM (
+const nonExtensionObjects=`SELECT FROM (
     SELECT 'pg_class'::regclass AS catalog,oid,relnamespace AS namespace FROM pg_class
     UNION ALL SELECT 'pg_proc'::regclass,oid,pronamespace FROM pg_proc
     UNION ALL SELECT 'pg_type'::regclass,oid,typnamespace FROM pg_type WHERE typelem=0
     UNION ALL SELECT 'pg_namespace'::regclass,oid,oid FROM pg_namespace WHERE nspname<>'public'
   ) o JOIN pg_namespace n ON n.oid=o.namespace
     WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
-    AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid=o.catalog AND d.objid=o.oid AND d.deptype='e') LIMIT 1`);
+    AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid=o.catalog AND d.objid=o.oid AND d.deptype='e') LIMIT 1`;
+export async function emptyExternalVault(db:PgExecutor){
+  return !await db.get(nonExtensionObjects);
 }
+
+// This runs in the same psql transaction as the trusted stage's DDL and
+// COPY. Serialize with both Central ownership and first schema installation.
+export const externalRestoreGuard=`DO $$ BEGIN
+  IF NOT pg_try_advisory_xact_lock(hashtext('mote.central'),0) THEN
+    RAISE EXCEPTION 'MOTE_RESTORE_IN_USE';
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtext(current_database()),${PG_EPOCH8_VERSION});
+  IF EXISTS (${nonExtensionObjects}) THEN
+    RAISE EXCEPTION 'MOTE_RESTORE_NOT_EMPTY';
+  END IF;
+END $$;`;
 
 export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?:string; external?:boolean; hasPgVector?: boolean; restoreData?:boolean} = {}) {
   return db.transaction(async tx => {

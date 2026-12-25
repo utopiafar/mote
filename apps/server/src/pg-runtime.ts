@@ -13,6 +13,7 @@ import {promisify} from 'node:util';
 import {Client, escapeIdentifier} from 'pg';
 import {normalizePgError, type PgPoolConfig} from './pg-database.js';
 import {StoreError} from './store-error.js';
+import {externalRestoreGuard} from './pg-schema.js';
 
 const run = promisify(execFile);
 // Wait for the utility to exit before tearing down its cluster or files.
@@ -455,11 +456,31 @@ export class ManagedPostgresRuntime {
         await validateDataScript(sql,required,signal);
         await utility(this.binaries.psql,[...args,'-X','--no-password','--single-transaction','-v','ON_ERROR_STOP=1','-q','-f',sql],env,signal);
       }finally{rmSync(sql,{force:true});}
+    }else if(mode==='empty'){
+      // Only the fresh re-dump of the verified local stage may supply DDL.
+      // The caller owns this private stage and removes it after publication.
+      const sql=join(this.dataDir,randomUUID()+'.sql');
+      writeFileSync(sql,'',{mode:0o600,flag:'wx'});
+      await utility(this.binaries.pgRestore,['--no-owner','--no-privileges','--file',sql,resolve(dumpFile)],localEnv(),signal);
+      signal?.throwIfAborted();
+      try{
+        await utility(this.binaries.psql,[...args,'-X','--no-password','--single-transaction','-v','ON_ERROR_STOP=1','-q',
+          '-c',externalRestoreGuard,'-f',sql],env,signal);
+      }catch(error){
+        const {stderr,code}=error as {stderr?:string;code?:number|string};
+        if(stderr?.includes('MOTE_RESTORE_NOT_EMPTY'))throw Error('Restore requires an empty external database');
+        if(stderr?.includes('MOTE_RESTORE_IN_USE'))throw Error('Stop Central before restoring the external database');
+        // ON_ERROR_STOP script errors abort the transaction. A lost transport,
+        // process or acknowledgement cannot establish whether COMMIT landed.
+        if(code===3||code==='ENOENT'||code==='EACCES')throw Error('External database restore failed');
+        throw Object.assign(Error('External restore outcome unknown. Paired files were retained. Verify the database and files before retrying.'),
+          {code:'MOTE_RESTORE_OUTCOME_UNKNOWN'});
+      }
+      return;
     }else{
       await utility(this.binaries.pgRestore, [
-        ...args, '--no-password', ...(mode==='replace'?['--clean','--if-exists']:[]), '--no-owner', '--no-privileges', '--single-transaction', resolve(dumpFile),
+        ...args, '--no-password', '--clean','--if-exists', '--no-owner', '--no-privileges', '--single-transaction', resolve(dumpFile),
       ],env,signal);
-      if(mode==='empty')return; // Fresh re-dump of an already recovered, verified stage.
     }
     // A restored database has no live owners for the original cluster's
     // execution fences. Expire the claims, leaving retry accounting and
