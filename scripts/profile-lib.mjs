@@ -527,13 +527,18 @@ export async function restoreProfile(p, backup) {
     await compose(p,['run','--rm','--no-deps','-v',directory+':/snapshot:ro','mote','node','ops/backup.ts','--data','/data','--from','/snapshot','--volume'],{capture:true,timeoutMs:null});
     return {restored:true,source:directory};
   }
-  const {stage,checked}=await prepareBackupRestore(backup,dirname(p.dataDir));
+  const controller=new AbortController(),cancel=()=>controller.abort();
+  process.on('SIGINT',cancel);process.on('SIGTERM',cancel);
   try{
-    if((await nativeIdentity(p)).running)throw Error('Stop this profile before restore');
-    await assertVaultStopped(p.dataDir);
-    await publishRestore(stage,p.dataDir,storageEnvironment(p).MOTE_DATABASE_URL||'');
-    return {restored:true,source:checked.directory};
-  }finally{await rm(stage,{recursive:true,force:true});}
+    const database=storageEnvironment(p).MOTE_DATABASE_URL||'';
+    const {stage,checked}=await prepareBackupRestore(backup,dirname(p.dataDir),controller.signal);
+    try{
+      if((await nativeIdentity(p)).running)throw Error('Stop this profile before restore');
+      await assertVaultStopped(p.dataDir);
+      await publishRestore(stage,p.dataDir,database,controller.signal);
+      return {restored:true,source:checked.directory};
+    }finally{await rm(stage,{recursive:true,force:true});}
+  }finally{process.off('SIGINT',cancel);process.off('SIGTERM',cancel);}
 }
 export function launchdXml(p, nodePath = process.execPath, env = process.env) {
   if (typeof nodePath !== 'string' || !isAbsolute(nodePath) || /[\x00-\x1f\x7f:]/.test(nodePath)) throw Error('LaunchAgent Node path must be absolute and contain no colon or control characters');

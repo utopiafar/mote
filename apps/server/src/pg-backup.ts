@@ -93,13 +93,13 @@ export function verifyPackage(root:string,build:NonNullable<BuildInstance['packa
 
 async function loadStage(directory:string,dump:string,vector:boolean,backup?:{source:string;output:string},signal?:AbortSignal){
   signal?.throwIfAborted();
-  const runtime=await new ManagedPostgresRuntime({dataDir:directory,databaseUrl:'',archiveOwner:Boolean(backup)}).start();
+  const runtime=await new ManagedPostgresRuntime({dataDir:directory,databaseUrl:'',archiveOwner:Boolean(backup),installVector:vector}).start();
   const db=new PgDatabase(runtime.poolConfig);
   try{
     if(vector&&!runtime.hasPgVector)throw Error('The backup requires the vector extension');
     await installPgEpoch8Schema(db,{hasPgVector:vector,restoreData:true});
-    try {await runtime.restoreDatabase(dump,'vault-data');}
-    catch {throw Error('Invalid or unsafe backup database. Unsupported backup database epoch or contents');}
+    try {await runtime.restoreDatabase(dump,'vault-data',signal);}
+    catch {signal?.throwIfAborted();throw Error('Invalid or unsafe backup database. Unsupported backup database epoch or contents');}
     await checkEpoch(db);
     // pg_dump opens its own connection. Check the snapshot itself before
     // removing its binding from the portable copy.
@@ -133,13 +133,14 @@ export async function backupDatabase(directory:string,out:string,databaseUrl:str
   }finally{await rm(scratch,{recursive:true,force:true});}
 }
 
-export function restoreDatabaseStage(directory:string,vector:boolean){
-  return loadStage(directory,join(directory,archiveName),vector);
+export function restoreDatabaseStage(directory:string,vector:boolean,signal?:AbortSignal){
+  return loadStage(directory,join(directory,archiveName),vector,undefined,signal);
 }
 
 /** External targets must be explicitly provisioned and empty. Publish the
  * already checked, recovered local schema and data in one native transaction. */
-export async function exportExternalStage(stage:string,databaseUrl:string){
+export async function exportExternalStage(stage:string,databaseUrl:string,signal?:AbortSignal){
+  signal?.throwIfAborted();
   const target=new ManagedPostgresRuntime({dataDir:stage,databaseUrl});
   if(!target.databaseUrl)throw Error('An external database must be selected explicitly');
   const db=new PgDatabase(target.poolConfig);
@@ -149,6 +150,6 @@ export async function exportExternalStage(stage:string,databaseUrl:string){
   }finally{await db.close();}
   const runtime=await new ManagedPostgresRuntime({dataDir:stage,databaseUrl:''}).openForBackup();
   const dump=join(stage,archiveName);
-  try {await runtime.dumpDatabase(dump);}finally{await runtime.stop();}
-  await target.restoreDatabase(dump,'empty');
+  try {await runtime.dumpDatabase(dump,false,signal);}finally{await runtime.stop();}
+  await target.restoreDatabase(dump,'empty',signal);
 }

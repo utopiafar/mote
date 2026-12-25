@@ -39,7 +39,7 @@ async function archivePaths(source){
   }
   return paths;
 }
-async function vaultFiles(root,snapshot,verifyPackage,checksums){
+async function vaultFiles(root,snapshot,verifyPackage,checksums,signal){
   const {FILE_PART_BYTES}=await import('@mote/shared');
   const paths=await packageFiles(root,snapshot.builds,verifyPackage);
   for(const {hash,parts,bytes,partChecksums} of snapshot.assets){
@@ -53,7 +53,7 @@ async function vaultFiles(root,snapshot,verifyPackage,checksums){
       await ordinarySource(path);
       if((await lstat(path)).size!==Math.min(FILE_PART_BYTES,bytes-part*FILE_PART_BYTES))throw Error('Asset part size mismatch');
       const partDigest=createHash('sha256');
-      for await(const chunk of createReadStream(path)){digest.update(chunk);partDigest.update(chunk);total+=chunk.length;}
+      for await(const chunk of createReadStream(path,{signal})){digest.update(chunk);partDigest.update(chunk);total+=chunk.length;}
       if(partChecksums&&partDigest.digest('hex')!==partChecksums[part])throw Error('Asset part checksum mismatch');
       paths.push(name);
     }
@@ -61,8 +61,8 @@ async function vaultFiles(root,snapshot,verifyPackage,checksums){
   }
   return paths;
 }
-async function sha(path) { const hash = createHash('sha256'); for await (const chunk of createReadStream(path)) hash.update(chunk); return hash.digest('hex'); }
-async function verifyManifest(backup) {
+async function sha(path,signal) { const hash = createHash('sha256'); for await (const chunk of createReadStream(path,{signal})) hash.update(chunk); return hash.digest('hex'); }
+async function verifyManifest(backup,signal) {
   const requested=resolve(backup),rootInfo=await lstat(requested);if(!rootInfo.isDirectory()||rootInfo.isSymbolicLink())throw Error('Backup root must be an ordinary directory');
   const directory = await realpath(requested);
   const manifestPath = join(directory, 'backup-manifest.json');
@@ -81,7 +81,7 @@ async function verifyManifest(backup) {
     if (!(name === 'database.dump' || (manifest.storageEpoch===7 && name==='mote.sqlite') || sourceBatch || (part && Number.isSafeInteger(Number(part[1])) && Number.isSafeInteger(Number(part[1])*4*1024*1024)) || safePluginBackupPath(name)) || typeof hash!=='string'|| !/^[a-f0-9]{64}$/.test(hash)) throw Error('Unsafe backup manifest entry');
     const info = await lstat(join(directory, name));
     if (!info.isFile() || info.nlink !== 1 || (await realpath(join(directory, name))) !== join(directory, name)) throw Error('Backup links are not allowed');
-    if (await sha(join(directory, name)) !== hash) throw Error('Backup checksum mismatch; active data was not changed');
+    if (await sha(join(directory, name),signal) !== hash) throw Error('Backup checksum mismatch; active data was not changed');
   }
   if(manifest.storageEpoch!==8)throw Error('Unsupported backup storage epoch');
   if(!Object.hasOwn(manifest.checksums,'database.dump')||typeof manifest.vector!=='boolean')throw Error('Invalid backup manifest');
@@ -133,15 +133,15 @@ export async function createBackup(data,output,databaseUrl='',signal=undefined){
       const {backupDatabase,verifyPackage,archiveName}=await storage();
       const snapshot=await backupDatabase(source,out,databaseUrl,signal);
       signal?.throwIfAborted();
-      const names=[...await archivePaths(source),...await vaultFiles(source,snapshot,verifyPackage)];
-      const checksums={[archiveName]:await sha(join(out,archiveName))};
+      const names=[...await archivePaths(source),...await vaultFiles(source,snapshot,verifyPackage,undefined,signal)];
+      const checksums={[archiveName]:await sha(join(out,archiveName),signal)};
       for(const name of names){
         signal?.throwIfAborted();
         const target=join(out,name);
         await copyPrivate(join(source,name),target);
-        checksums[name]=await sha(target);
+        checksums[name]=await sha(target,signal);
       }
-      await vaultFiles(out,snapshot,verifyPackage,checksums);
+      await vaultFiles(out,snapshot,verifyPackage,checksums,signal);
       const manifest=JSON.stringify({version:1,storageEpoch:snapshot.storageEpoch,vector:snapshot.vector,createdAt:new Date().toISOString(),checksums},null,2);
       if(Buffer.byteLength(manifest)>16*1024*1024)throw Error('Backup manifest exceeds 16 MiB');
       signal?.throwIfAborted();
@@ -150,19 +150,21 @@ export async function createBackup(data,output,databaseUrl='',signal=undefined){
   }catch(error){await rm(out,{recursive:true,force:true});throw error;}
 }
 
-export async function prepareBackupRestore(backup,parent){
-  const checked=await verifyManifest(backup);
+export async function prepareBackupRestore(backup,parent,signal){
+  signal?.throwIfAborted();
+  const checked=await verifyManifest(backup,signal);
   await mkdir(parent,{recursive:true,mode:0o700});
   const stage=await mkdtemp(join(await realpath(parent),'.mote-restore-'));
   try{
     for(const name of checked.names){
+      signal?.throwIfAborted();
       const target=join(stage,name);
       await copyPrivate(join(checked.directory,name),target);
-      if(await sha(target)!==checked.checksums[name])throw Error('Backup changed while copying; active data was not changed');
+      if(await sha(target,signal)!==checked.checksums[name])throw Error('Backup changed while copying; active data was not changed');
     }
     const {restoreDatabaseStage,archiveName,verifyPackage}=await storage();
-    const snapshot=await restoreDatabaseStage(stage,checked.vector);
-    const expected=new Set(await vaultFiles(stage,snapshot,verifyPackage,checked.checksums));
+    const snapshot=await restoreDatabaseStage(stage,checked.vector,signal);
+    const expected=new Set(await vaultFiles(stage,snapshot,verifyPackage,checked.checksums,signal));
     for(const name of checked.names)if(name!==archiveName&&!name.startsWith('source-archive/')&&!expected.has(name))
       throw Error('Backup contains an undeclared asset part or plugin file');
     await unlink(join(stage,archiveName));
@@ -176,9 +178,10 @@ export async function verifiedBackup(backup){
   return checked;
 }
 
-export async function publishRestore(stage,target,external=''){
+export async function publishRestore(stage,target,external='',signal){
   if(await exists(target)&&(!(await lstat(target)).isDirectory()||(await readdir(target)).length))
     throw Error('Restore requires an empty data directory; existing data is never overwritten');
+  signal?.throwIfAborted();
   if(!external){
     await rename(stage,target);
     return;
@@ -192,7 +195,7 @@ export async function publishRestore(stage,target,external=''){
   await rename(owned,target);
   try{
     const {exportExternalStage}=await storage();
-    await exportExternalStage(stage,external);
+    await exportExternalStage(stage,external,signal);
   }catch(error){
     await rename(target,owned);
     await mkdir(target,{mode:0o700});
@@ -204,11 +207,12 @@ export async function publishRestore(stage,target,external=''){
 // A Docker volume root cannot be renamed. Work inside the empty mount and
 // publish the stopped, freshly initialized database last. Roll back only
 // entries that this invocation moved. Never merge with an existing vault.
-export async function restoreBackup(data,backup,databaseUrl='',volume=false){
+export async function restoreBackup(data,backup,databaseUrl='',volume=false,signal){
+  signal?.throwIfAborted();
   const target=resolve(data);
   if(!volume){
-    const {stage}=await prepareBackupRestore(backup,dirname(target));
-    try{await publishRestore(stage,target,databaseUrl);}
+    const {stage}=await prepareBackupRestore(backup,dirname(target),signal);
+    try{await publishRestore(stage,target,databaseUrl,signal);}
     finally{await rm(stage,{recursive:true,force:true});}
     return;
   }
@@ -216,16 +220,17 @@ export async function restoreBackup(data,backup,databaseUrl='',volume=false){
   const lock=join(target,'server.pid');
   await writeFile(lock,String(process.pid),{mode:0o600,flag:'wx'});
   try{
-    const {stage}=await prepareBackupRestore(backup,target);
+    const {stage}=await prepareBackupRestore(backup,target,signal);
     const moved=[];
     try{
       const names=['files','plugins','source-archive',...databaseUrl?[]:['pgdata']];
       for(const name of names){
+        signal?.throwIfAborted();
         if(!await exists(join(stage,name)))continue;
         if(await exists(join(target,name)))throw Error('Restore volume changed during validation');
         await rename(join(stage,name),join(target,name));moved.push(name);
       }
-      if(databaseUrl)await (await storage()).exportExternalStage(stage,databaseUrl);
+      if(databaseUrl)await (await storage()).exportExternalStage(stage,databaseUrl,signal);
     }catch(error){
       for(const name of moved.reverse())await rename(join(target,name),join(stage,name));
       throw error;

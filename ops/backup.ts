@@ -9,17 +9,16 @@ function argument(name: string, fallback?: string) {
   if (index < 0 || !args[index + 1] || args[index + 1].startsWith('--')) throw new Error(usage);
   return args[index + 1];
 }
+const controller=new AbortController(),cancel=()=>controller.abort();
+process.on('SIGINT',cancel);process.on('SIGTERM',cancel);
 try {
   const data=argument('--data','data'),url=process.env.MOTE_DATABASE_URL||'';
   if(args.includes('--from')){
     if(args.includes('--out'))throw Error(usage);
-    await restoreBackup(data,argument('--from'),url,args.includes('--volume'));
+    await restoreBackup(data,argument('--from'),url,args.includes('--volume'),controller.signal);
     console.info('Epoch 8 restore complete. Reconnect credentials before starting synchronization.');
   }else{
-    const controller=new AbortController(),cancel=()=>controller.abort();
-    process.on('SIGINT',cancel);process.on('SIGTERM',cancel);
-    try{await createBackup(data,argument('--out'),url,controller.signal);}
-    finally{process.off('SIGINT',cancel);process.off('SIGTERM',cancel);}
+    await createBackup(data,argument('--out'),url,controller.signal);
     console.info('Epoch 8 backup complete. Store it privately and restore into an empty profile.');
   }
 } catch(error) {
@@ -27,4 +26,4 @@ try {
   console.error(error instanceof Error && !('cmd' in error) && !('severity' in error) &&
     !/postgres(ql)?:|password|fatal:/i.test(error.message) ? error.message : 'Database backup or restore failed');
   process.exitCode=1;
-}
+}finally{process.off('SIGINT',cancel);process.off('SIGTERM',cancel);}

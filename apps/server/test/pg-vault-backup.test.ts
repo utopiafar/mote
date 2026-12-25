@@ -169,6 +169,12 @@ test('lexical vault remains lexical across extension installation, restore and s
  const restored=await EvidenceStore.open(target);
  try{assert.equal((await restored.db.get("SELECT format_type(atttypid,NULL) t FROM pg_attribute WHERE attrelid='items'::regclass AND attname='embedding'"))?.t,'real[]');}
  finally{await restored.close();}
+ const external=await createTestPgDatabase({empty:true});
+ try{
+   const destination=new URL(url);destination.pathname='/'+external.databaseName;
+   await restoreBackup(join(root,'external'),out,destination.href);
+   assert.equal(await external.db.get("SELECT FROM pg_extension WHERE extname='vector'"),undefined,'a lexical dump does not require vector on an empty external target');
+ }finally{await external.close();}
  await createBackup(target,join(root,'again'));
  for(const directory of [out,join(root,'again')])assert.equal(JSON.parse(await readFile(join(directory,'backup-manifest.json'),'utf8')).vector,false);
 });
@@ -242,4 +248,44 @@ for(const damage of ['metadata','import reference'] as const)test('snapshot refu
  await assert.rejects(createBackup(source,out,database),/archived original/i);
  assert.equal(existsSync(out),false);
  assert.deepEqual(await readFile(join(source,'files','objects',file.hash,'0.plain')),bytes);
+});
+
+test('aborting the staging utility removes volume locks and leaves an immediate retry possible',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'generated-restore-')),source=join(root,'source'),out=join(root,'backup'),target=join(root,'target');
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ await (await EvidenceStore.open(source)).close();
+ await createBackup(source,out);
+ const tools=join(root,'tools'),bin=resolvePostgresBinaries().binDir,marker=join(root,'restoring');
+ await mkdir(tools);await mkdir(target);
+ for(const name of ['postgres','initdb','pg_ctl','pg_isready','pg_dump','psql'])symlinkSync(join(bin,name),join(tools,name));
+ await writeFile(join(tools,'pg_restore'),`#!/bin/sh
+touch "${marker}"
+exec sleep 2
+`,{mode:0o700});
+ const before=process.env.MOTE_PG_BIN_DIR;process.env.MOTE_PG_BIN_DIR=tools;
+ try{
+   const controller=new AbortController();
+   const interrupted=assert.rejects(restoreBackup(target,out,'',true,controller.signal),{name:'AbortError'});
+   for(let i=0;i<500&&!existsSync(marker);i++)await delay(20);
+   controller.abort();await interrupted;
+   assert.ok(existsSync(marker),'cancel during pg_restore');
+   assert.deepEqual(await readdir(target),[]);
+ }finally{if(before===undefined)delete process.env.MOTE_PG_BIN_DIR;else process.env.MOTE_PG_BIN_DIR=before;}
+ // Exercise the real native CLI signal path, including cleanup before exit.
+ await rm(marker);
+ const child=spawn(process.execPath,['--input-type=module','-e',`
+   import {restoreProfile,repository} from './scripts/profile-lib.mjs';
+   await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:process.argv[1],processFile:process.argv[3]},process.argv[2]);
+ `,target,out,join(root,'absent')],{cwd:repository,stdio:['ignore','ignore','pipe'],env:{HOME:root,PATH:process.env.PATH,TMPDIR:tmpdir(),MOTE_PG_BIN_DIR:tools}});
+ let errors='';child.stderr.on('data',chunk=>errors+=chunk.toString());
+ const done=once(child,'close');
+ try{
+   for(let i=0;i<500&&!existsSync(marker)&&child.exitCode===null;i++)await delay(20);
+   assert.ok(existsSync(marker),errors);
+ }finally{child.kill('SIGTERM');await done;}
+ assert.equal(child.signalCode,null);assert.notEqual(child.exitCode,0);
+ assert.equal((await readdir(root)).some(name=>name.startsWith('.mote-restore-')),false);
+ assert.deepEqual(await readdir(target),[]);
+ await restoreBackup(target,out,'',true);
+ await (await EvidenceStore.open(target)).close();
 });

@@ -15,6 +15,14 @@ import {normalizePgError, type PgPoolConfig} from './pg-database.js';
 import {StoreError} from './store-error.js';
 
 const run = promisify(execFile);
+// Wait for the utility to exit before tearing down its cluster or files.
+async function utility(path:string,args:string[],env:NodeJS.ProcessEnv,signal?:AbortSignal){
+  signal?.throwIfAborted();
+  const child=run(path,args,{env});
+  const cancel=()=>child.child.kill('SIGTERM');
+  signal?.addEventListener('abort',cancel,{once:true});
+  try{await child;}finally{signal?.removeEventListener('abort',cancel);signal?.throwIfAborted();}
+}
 const port = 5432;
 const serverRoot = fileURLToPath(new URL('../', import.meta.url));
 
@@ -53,6 +61,8 @@ export type ManagedPostgresOptions = {
   fastTestMode?: boolean;
   /** Use a neutral database owner in disposable backup clusters. */
   archiveOwner?: boolean;
+  /** A lexical restore must stay portable even on a vector-capable host. */
+  installVector?: boolean;
   sharedBuffers?: string;
   maxConnections?: number;
 };
@@ -107,8 +117,9 @@ async function createDatabase(config: PgPoolConfig, name: string) {
   });
 }
 
-async function installExtensions(client: Client) {
+async function installExtensions(client: Client,vector=true) {
   await client.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+  if(!vector)return false;
   try {
     await client.query('CREATE EXTENSION IF NOT EXISTS vector');
     return true;
@@ -346,13 +357,13 @@ export class ManagedPostgresRuntime {
     try {
       if (!this.databaseUrl) await this.startLocal();
       try {
-        this.hasPgVector = await withClient(this.poolConfig, installExtensions);
+        this.hasPgVector = await withClient(this.poolConfig,client=>installExtensions(client,this.options.installVector));
       } catch (error) {
         if (!this.databaseUrl || !hasCode(error, '3D000')) throw error;
         const admin = new URL(this.databaseUrl);
         admin.pathname = '/postgres';
         await createDatabase({connectionString: admin.href}, this.databaseName);
-        this.hasPgVector = await withClient(this.poolConfig, installExtensions);
+        this.hasPgVector = await withClient(this.poolConfig,client=>installExtensions(client,this.options.installVector));
       }
     } catch (error) {
       if (this.master) await this.shutdown();
@@ -418,18 +429,16 @@ export class ManagedPostgresRuntime {
     const temp = `${output}.${randomUUID()}.tmp`;
     writeFileSync(temp, '', {flag: 'wx', mode: 0o600});
     try {
-      const dump=run(this.binaries.pgDump, [...args, '--no-password', '-Fc', '--no-owner', '--no-privileges',
-        ...(dataOnly ? ['--data-only','--schema=public','--no-blobs'] : []), '-f', temp], {env});
-      const interrupt=()=>dump.child.kill('SIGTERM');
-      signal?.addEventListener('abort',interrupt,{once:true});
-      try{await dump;}finally{signal?.removeEventListener('abort',interrupt);signal?.throwIfAborted();}
+      await utility(this.binaries.pgDump, [...args, '--no-password', '-Fc', '--no-owner', '--no-privileges',
+        ...(dataOnly ? ['--data-only','--schema=public','--no-blobs'] : []), '-f', temp],env,signal);
       renameSync(temp, output);
     } finally {
       rmSync(temp, {force: true});
     }
   }
 
-  async restoreDatabase(dumpFile: string, mode: 'replace'|'empty'|'vault-data' = 'replace') {
+  async restoreDatabase(dumpFile: string, mode: 'replace'|'empty'|'vault-data' = 'replace',signal?:AbortSignal) {
+    signal?.throwIfAborted();
     const {args, env} = this.connectionArgs();
     if(mode==='vault-data'){
       // Never run DDL, functions or commands supplied by an offline archive.
@@ -440,16 +449,16 @@ export class ManagedPostgresRuntime {
       const sql=join(this.dataDir,randomUUID()+'.sql');
       writeFileSync(sql,'',{mode:0o600,flag:'wx'});
       try {
-        await run(this.binaries.pgRestore,['--data-only','--no-owner','--no-privileges','--file',sql,resolve(dumpFile)],{env:localEnv()});
+        await utility(this.binaries.pgRestore,['--data-only','--no-owner','--no-privileges','--file',sql,resolve(dumpFile)],localEnv(),signal);
         const required=await withClient(this.poolConfig,async client=>(await client.query<{tablename:string}>(
           "SELECT tablename FROM pg_tables WHERE schemaname='public'")).rows.map(row=>row.tablename));
-        await validateDataScript(sql,required);
-        await run(this.binaries.psql,[...args,'-X','--no-password','--single-transaction','-v','ON_ERROR_STOP=1','-q','-f',sql],{env});
+        await validateDataScript(sql,required,signal);
+        await utility(this.binaries.psql,[...args,'-X','--no-password','--single-transaction','-v','ON_ERROR_STOP=1','-q','-f',sql],env,signal);
       }finally{rmSync(sql,{force:true});}
     }else{
-      await run(this.binaries.pgRestore, [
+      await utility(this.binaries.pgRestore, [
         ...args, '--no-password', ...(mode==='replace'?['--clean','--if-exists']:[]), '--no-owner', '--no-privileges', '--single-transaction', resolve(dumpFile),
-      ], {env});
+      ],env,signal);
       if(mode==='empty')return; // Fresh re-dump of an already recovered, verified stage.
     }
     // A restored database has no live owners for the original cluster's
@@ -477,10 +486,10 @@ export function openManagedPostgres(options: ManagedPostgresOptions) {
 
 // pg_restore is a SQL generator. A valid checksum alone is no authority to
 // execute arbitrary SQL (or psql meta-commands). Reject unknown syntax.
-async function validateDataScript(file:string,required:string[]){
+async function validateDataScript(file:string,required:string[],signal?:AbortSignal){
   // Use exactly the same line framing as psql. A bare CR must never split a
   // comment or a COPY terminator differently in validation and execution.
-  for await(const bytes of createReadStream(file))if(bytes.includes(0)||bytes.includes(13))throw Error('Invalid backup record');
+  for await(const bytes of createReadStream(file,{signal}))if(bytes.includes(0)||bytes.includes(13))throw Error('Invalid backup record');
   const session=new Set([
     'SET statement_timeout = 0;', 'SET lock_timeout = 0;', 'SET idle_in_transaction_session_timeout = 0;',
     'SET transaction_timeout = 0;', "SET client_encoding = 'UTF8';", 'SET standard_conforming_strings = on;',
@@ -492,6 +501,7 @@ async function validateDataScript(file:string,required:string[]){
   const stream=createReadStream(file);
   try {
     for await(const line of createInterface({input:stream,crlfDelay:Infinity})){
+      signal?.throwIfAborted();
       if(line.includes('\0'))throw Error('Invalid backup record');
       if(copying){if(line==='\\.')copying=false;continue;}
       if(!line||line.startsWith('--')||session.has(line)||/^\\(?:un)?restrict [A-Za-z0-9]+$/.test(line))continue;
