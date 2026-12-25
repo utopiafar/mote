@@ -13,6 +13,7 @@ const controller=new AbortController(),cancel=()=>controller.abort();
 process.on('SIGINT',cancel);process.on('SIGTERM',cancel);
 try {
   const data=argument('--data','data'),url=process.env.MOTE_DATABASE_URL||'';
+  delete process.env.MOTE_DATABASE_URL;
   if(args.includes('--from')){
     if(args.includes('--out'))throw Error(usage);
     await restoreBackup(data,argument('--from'),url,args.includes('--volume'),controller.signal);
@@ -23,7 +24,9 @@ try {
   }
 } catch(error) {
   // Native utility errors can include connection strings and SQL values.
-  console.error(error instanceof Error && !('cmd' in error) && !('severity' in error) &&
+  if(error instanceof Error&&'code' in error&&error.code==='MOTE_RESTORE_OUTCOME_UNKNOWN')
+    console.error('MOTE_RESTORE_OUTCOME_UNKNOWN');
+  else console.error(error instanceof Error && !('cmd' in error) && !('severity' in error) &&
     !/postgres(ql)?:|password|fatal:/i.test(error.message) ? error.message : 'Database backup or restore failed');
   process.exitCode=1;
 }finally{process.off('SIGINT',cancel);process.off('SIGTERM',cancel);}

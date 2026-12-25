@@ -812,15 +812,33 @@ export async function emptyExternalVault(db:PgExecutor){
 
 // This runs in the same psql transaction as the trusted stage's DDL and
 // COPY. Serialize with both Central ownership and first schema installation.
-export const externalRestoreGuard=`DO $$ BEGIN
+const restoreLocks=`
   IF NOT pg_try_advisory_xact_lock(hashtext('mote.central'),0) THEN
     RAISE EXCEPTION 'MOTE_RESTORE_IN_USE';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtext(current_database()),${PG_EPOCH8_VERSION});
+`;
+export const externalRestoreGuard=`DO $$ BEGIN
+  ${restoreLocks}
   IF EXISTS (${nonExtensionObjects}) THEN
     RAISE EXCEPTION 'MOTE_RESTORE_NOT_EMPTY';
   END IF;
 END $$;`;
+
+// Reacquire the same locks after a lost psql acknowledgement. Only a
+// writable primary with no installed runtime_state proves non-publication.
+export async function externalRestoreOutcome(db:PgDatabase,id:string){
+  return db.transaction(async tx=>{
+    await tx.exec(`SET LOCAL lock_timeout='5s'; DO $$ BEGIN ${restoreLocks} END $$;`);
+    const target=await tx.get<{primary:boolean;installed:boolean}>(`SELECT NOT pg_is_in_recovery()
+      AND current_setting('transaction_read_only')='off' AS primary,
+      to_regclass('public.runtime_state') IS NOT NULL AS installed`);
+    if(!target?.primary)return 'unknown';
+    if(!target.installed)return await emptyExternalVault(tx)?'empty':'occupied';
+    const row=await tx.get("SELECT value FROM public.runtime_state WHERE key='vault-id'");
+    return row?.value===id?'matched':'unknown';
+  },{maxRetries:0});
+}
 
 export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?:string; external?:boolean; hasPgVector?: boolean; restoreData?:boolean} = {}) {
   return db.transaction(async tx => {

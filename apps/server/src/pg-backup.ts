@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {PgDatabase} from './pg-database.js';
 import {ManagedPostgresRuntime} from './pg-runtime.js';
-import {emptyExternalVault,storedVectorType,verifyVaultIdentity,installPgEpoch8Schema,PG_EPOCH8_VERSION} from './pg-schema.js';
+import {externalRestoreGuard,externalRestoreOutcome,storedVectorType,verifyVaultIdentity,installPgEpoch8Schema,PG_EPOCH8_VERSION} from './pg-schema.js';
 import type {BuildInstance} from './plugins/plugin-control-store.js';
 import {GitHubPluginReleases} from './plugin-release.js';
 
@@ -127,11 +127,35 @@ export async function exportExternalStage(stage:string,databaseUrl:string,signal
   if(!target.databaseUrl)throw Error('An external database must be selected explicitly');
   const db=new PgDatabase(target.poolConfig);
   try{
-    if(!await emptyExternalVault(db))
-      throw Error('Restore requires an empty external database');
+    // A refusal before dispatch is definitive. The publication session
+    // repeats the guard to close the gap while dumping the private stage.
+    await db.exec(externalRestoreGuard);
+  }catch(error){
+    if(error instanceof Error&&error.message==='MOTE_RESTORE_IN_USE')throw Error('Stop Central before restoring the external database');
+    if(error instanceof Error&&error.message==='MOTE_RESTORE_NOT_EMPTY')throw Error('Restore requires an empty external database');
+    throw error;
   }finally{await db.close();}
   const runtime=await new ManagedPostgresRuntime({dataDir:stage,databaseUrl:''}).openForBackup();
   const dump=join(stage,archiveName);
-  try {await runtime.dumpDatabase(dump,false,signal);}finally{await runtime.stop();}
-  await target.restoreDatabase(dump,'empty',signal);
+  const local=new PgDatabase(runtime.poolConfig);
+  let id:string;
+  try{
+    const binding=await local.get<{value:string}>("SELECT value FROM runtime_state WHERE key='vault-id'");
+    if(!binding?.value)throw Error('Restore staging vault is unbound');
+    id=binding.value;
+    await runtime.dumpDatabase(dump,false,signal);
+  }finally{try{await local.close();}finally{await runtime.stop();}}
+  try{await target.restoreDatabase(dump,'empty',signal);}
+  catch(error){
+    if((error as {code?:string}).code!=='MOTE_RESTORE_OUTCOME_UNKNOWN')throw error;
+    const check=new PgDatabase({...target.poolConfig,connectionTimeoutMillis:5000,query_timeout:10000});
+    const outcome=await externalRestoreOutcome(check,id).finally(()=>check.close()).catch(()=>'unknown');
+    if(outcome==='empty')throw Error('External database restore failed');
+    if(outcome==='occupied')throw Error('Restore requires an empty external database');
+    // Keep the existing non-success receipt on lost acknowledgement. Matching
+    // files must stay paired even when the caller interrupted the restore.
+    const status=outcome==='matched'?'Restored database identity confirmed after lost acknowledgement.':'External restore outcome unknown.';
+    throw Object.assign(Error(status+' Paired files were retained. Verify the vault before retrying.'),
+      {code:'MOTE_RESTORE_OUTCOME_UNKNOWN',binding:outcome});
+  }
 }

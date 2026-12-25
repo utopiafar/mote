@@ -295,7 +295,7 @@ exec sleep 2
  await (await EvidenceStore.open(target)).close();
 });
 
-for(const mode of ['occupied','unknown','unknown-volume'] as const)test('external publication at the final utility boundary: '+mode,async t=>{
+for(const mode of ['occupied','unknown','unknown-volume','after-three','before-three','after-guard-text'] as const)test('external publication at the final utility boundary: '+mode,async t=>{
  const root=await mkdtemp(join(tmpdir(),'generated-publication-')),source=join(root,'source'),out=join(root,'backup'),target=join(root,'target');
  const empty=await createTestPgDatabase({empty:true});
  const url=new URL(await testDatabaseUrl(source));url.pathname='/'+empty.databaseName;
@@ -311,7 +311,7 @@ for(const mode of ['occupied','unknown','unknown-volume'] as const)test('externa
 set -e
 case "$2" in
   postgres:/*|postgresql:/*)
-    ${mode==='occupied'?`"${bin}/psql" -X -d "$2" -c 'CREATE TABLE intervening (v int)'`:`"${bin}/${name}" "$@"; exit 2`}
+    ${mode==='occupied'?`"${bin}/psql" -X -d "$2" -c 'CREATE TABLE intervening (v int)'`:mode==='before-three'?'exit 3':`"${bin}/${name}" "$@"; ${mode==='after-guard-text'?'echo MOTE_RESTORE_NOT_EMPTY >&2; ':''}exit ${mode==='after-three'?'3':'2'}`}
   ;;
 esac
 exec "${bin}/${name}" "$@"
@@ -320,13 +320,17 @@ exec "${bin}/${name}" "$@"
  process.env.MOTE_PG_BIN_DIR=tools;
  try{
    const restore=restoreBackup(target,out,url.href,mode==='unknown-volume');
-   if(mode==='occupied'){
+   if(mode==='before-three'){
+     await assert.rejects(restore,/External database restore failed/);
+     assert.deepEqual(await readdir(target),[]);
+     assert.equal(await empty.db.get("SELECT FROM pg_tables WHERE tablename='runtime_state'"),undefined);
+   }else if(mode==='occupied'){
      await assert.rejects(restore,/empty external database/);
      assert.deepEqual(await readdir(target),[]);
      assert.ok(await empty.db.get("SELECT FROM pg_tables WHERE tablename='intervening'"));
      assert.equal(await empty.db.get("SELECT FROM pg_tables WHERE tablename='runtime_state'"),undefined);
    }else{
-     await assert.rejects(restore,{code:'MOTE_RESTORE_OUTCOME_UNKNOWN'});
+     await assert.rejects(restore,{code:'MOTE_RESTORE_OUTCOME_UNKNOWN',binding:'matched'});
      assert.deepEqual(await readdir(target),['files']);
      const recovered=await EvidenceStore.open(target,{databaseUrl:url.href});
      try{assert.deepEqual(await new ArchivedFileStore(recovered).read(file.id),bytes);}
@@ -334,6 +338,7 @@ exec "${bin}/${name}" "$@"
    }
  }finally{if(before===undefined)delete process.env.MOTE_PG_BIN_DIR;else process.env.MOTE_PG_BIN_DIR=before;}
 });
+
 test('first binding rejects a leftover source archive even when objects are empty',async t=>{
  const root=await mkdtemp(join(tmpdir(),'archive-unbound-')),empty=await createTestPgDatabase({empty:true});
  t.after(async()=>{await empty.close();await rm(root,{force:true,recursive:true});});

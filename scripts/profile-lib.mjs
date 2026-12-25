@@ -524,7 +524,13 @@ export async function restoreProfile(p, backup) {
     const existing=(await compose(p,['ps','--all','--quiet','mote'],{capture:true})).trim();
     if(existing)await assertDockerStopped(p);
     await compose(p,['run','--rm','--no-deps','storage-init'],{capture:true});
-    await compose(p,['run','--rm','--no-deps','-v',directory+':/snapshot:ro','mote','node','ops/backup.ts','--data','/data','--from','/snapshot','--volume'],{capture:true,timeoutMs:null});
+    await compose(p,['run','--rm','--no-deps','-v',directory+':/snapshot:ro','mote','node','ops/backup.ts','--data','/data','--from','/snapshot','--volume'],{
+      capture:true,timeoutMs:null,
+      failureCode:output=>/^MOTE_RESTORE_OUTCOME_UNKNOWN\r?$/m.test(output)?'MOTE_RESTORE_OUTCOME_UNKNOWN':undefined,
+    }).catch(error=>{
+      if(error.code==='MOTE_RESTORE_OUTCOME_UNKNOWN')error.message='External restore was not acknowledged. Paired files were retained. Verify the vault before retrying.';
+      throw error;
+    });
     return {restored:true,source:directory};
   }
   const controller=new AbortController(),cancel=()=>controller.abort();
