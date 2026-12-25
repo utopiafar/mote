@@ -272,7 +272,13 @@ export class BatchProcessing {
       else if(admission.kind==='manual')await this.control.manualCommand('batch:'+parent.id,admission.identities,admission.connections,enqueue);
       else{
         if(!prior||prior.kind!=='batch.item'||prior.operationId!==request.operationId||!await this.control.stepAuthority(prior.id))throw new StoreError('Batch continuation authority is unavailable',409);
-        await this.control.commitStep(prior,async ()=>{await enqueue();for(const [index] of items.entries())await this.control.inheritStep(prior.id,itemStep(parent.id,index));if(request.reduce!==undefined)await this.control.inheritStep(prior.id,reduceStep(parent.id));});
+        // This continuation is a new admission, separate from the earlier
+        // provider attempt. Its children still inherit the parent's scope.
+        await this.control.runStep(prior,()=>this.control.commitStep(prior,async()=>{
+          await enqueue();
+          for(const [index] of items.entries())await this.control.inheritStep(prior.id,itemStep(parent.id,index));
+          if(request.reduce!==undefined)await this.control.inheritStep(prior.id,reduceStep(parent.id));
+        }),new AbortController().signal);
       }
       return parent;
     });

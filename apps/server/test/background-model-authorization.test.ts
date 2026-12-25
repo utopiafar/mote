@@ -285,6 +285,7 @@ for(const probe of ['lock','restart'] as const)test('automatic step ownership fo
  await f.command('exclude',['source-a']);
  await assert.rejects(f.control.assertStep(child),{statusCode:502});
  await assert.rejects(f.control.commitStep(child,()=>assert.fail('excluded source reached publication')),{statusCode:502});
+ await assert.rejects(f.control.runStep(child,()=>f.control.commitStep(child,()=>assert.fail('excluded source entered continuation')),new AbortController().signal),{statusCode:502});
 });
 
 test('committed dependent steps retain the parent admission while unrelated executor callers cannot supply it',async t=>{
@@ -392,11 +393,11 @@ for(const action of ['exclude','stop','off'] as const)test('automatic step publi
  const step:ExecutionStep={id:'generated-step',operationId:'generated-operation',kind:'generated',pool:'generated',input:{},state:'waiting',attempts:0,availableAt:0};
  await f.control.run('background',async()=>f.control.captureStep(step));
  const written=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
- const publishing=db.transaction(async()=>f.control.commitStep(step,async()=>{
+ const publishing=f.control.runStep(step,()=>db.transaction(async()=>f.control.commitStep(step,async()=>{
    await db.run("INSERT INTO runtime_state(key,value) VALUES('generated-output','yes')");
    await db.transaction(async()=>bumpProjectionRevision(db,IDEAS_BASE_REVISION));
    db.beforeCommit(async()=>{written.resolve();await release.promise;});
- }),{maxRetries:0});
+ }),{maxRetries:0}),new AbortController().signal);
  try{
    await Promise.race([written.promise,publishing.then(()=>assert.fail('publication missed the barrier'))]);
    // Commands lock the switch before publishing this projection. A nested
@@ -484,4 +485,17 @@ for(const reopen of ['before','after'] as const)test('reopening '+reopen+' the d
  }
  await engine.drain(['child']);
  assert.deepEqual(seen,['parent']);assert.equal((await engine.get('child'))?.state,'succeeded');
+});
+
+test('publication cannot mint another admission outside a finished execution or its detached callback',async t=>{
+ const f=await fixture(t),engine=new ExecutionEngine(f.store);engine.bindModelAuthority(f.control);t.after(()=>engine.close());
+ await f.command('on');await f.receive('input');await f.control.automatic('parent',['input']);
+ engine.register({kind:'fixture',pool:'fixture',concurrency:()=>1,validate:()=>true,execute:async()=>{},commit:()=>{}});
+ await f.control.run('parent',async()=>{await engine.enqueue('operation','fixture',{}, {id:'detached'});});
+ const step=(await engine.get('detached'))!,release=Promise.withResolvers<void>();
+ let published=0,detached!:Promise<void>;
+ const publish=()=>f.control.commitStep(step,()=>{published++;});
+ await f.control.runStep(step,async()=>{detached=release.promise.then(publish);},new AbortController().signal);
+ const results=Promise.allSettled([publish(),detached]);release.resolve();
+ assert.deepEqual((await results).map(r=>r.status),['rejected','rejected']);assert.equal(published,0);
 });

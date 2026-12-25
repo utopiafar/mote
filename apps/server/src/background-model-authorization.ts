@@ -52,7 +52,7 @@ function putBounded<K,V>(map:Map<K,V>,key:K,value:V,max=MAX_IN_MEMORY){
  * in-memory active-work fencing. No receipt/lineage/work/step ledger tables. */
 export class BackgroundModelAuthorization {
   private readonly context=new AsyncLocalStorage<Authority|undefined>();
-  private readonly stepContext=new AsyncLocalStorage<{id:string;authority?:Authority}>();
+  private readonly stepContext=new AsyncLocalStorage<{id:string;active:boolean;authority?:Authority}>();
   private readonly active=new Set<Authority>();
   private readonly works=new Map<string,Work>();
   private readonly stepWorks=new Map<string,string>();
@@ -422,6 +422,7 @@ export class BackgroundModelAuthorization {
     const admission=await this.assert(work);
     if(admission&&admission.state!=='on'&&!admitted&&this.context.getStore()?.work.id!==id)throw pending();
     const step=this.stepContext.getStore();
+    if(step&&!step.active)throw pending();
     if(step)this.bindStep(step.id,id);
     // Some deterministic handlers first acquire model work inside execute.
     // Its lifetime then belongs to the entire attempt, including grant.commit.
@@ -591,11 +592,7 @@ export class BackgroundModelAuthorization {
   }
   async commitStep<T>(step:ExecutionStep,task:()=>T|Promise<T>):Promise<T>{
     const attempt=this.stepContext.getStore();
-    if(attempt?.id!==step.id){
-      // A separate batch continuation has its own admission. Never mint
-      // a replacement authority for the publication of a running attempt.
-      return this.runStep(step,async()=>this.commitStep(step,task),new AbortController().signal);
-    }
+    if(!attempt?.active||attempt.id!==step.id)throw pending();
     const authority=attempt.authority;
     if(!authority){
       if(await this.resolveStepWork(step))throw pending();
@@ -611,12 +608,12 @@ export class BackgroundModelAuthorization {
   }
   async runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>{
     const resolved=await this.resolveStepWork(step);
-    const attempt:{id:string;authority?:Authority}={id:step.id};
+    const attempt:{id:string;active:boolean;authority?:Authority}={id:step.id,active:true};
     try{
       return await this.stepContext.run(attempt,async ()=>resolved
         ?await this.runAuthorized(resolved.work.id,task,signal,isBatchStepKind(step.kind),resolved.work)
         :this.context.run(undefined,async ()=>await task(signal)));
-    }finally{if(attempt.authority)this.active.delete(attempt.authority);}
+    }finally{attempt.active=false;if(attempt.authority)this.active.delete(attempt.authority);}
   }
   /** Automatic disclosure forbids currently excluded sources without doing
    * source lookups when no sources are excluded, while recording lazy checks
