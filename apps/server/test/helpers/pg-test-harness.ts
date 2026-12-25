@@ -27,6 +27,14 @@ async function dispose(runtime: ManagedPostgresRuntime) {
   removeStoppedCluster(runtime);
 }
 
+// A timed-out health child cannot close its managed postmaster on SIGKILL.
+// Verify the private socket and PID through the runtime before removing files.
+export async function disposeChildVault(directory:string) {
+  const runtime = new ManagedPostgresRuntime({dataDir:directory, databaseUrl:''});
+  if (existsSync(join(runtime.pgdata, 'postmaster.pid'))) await runtime.start();
+  await dispose(runtime);
+}
+
 // node:test normally uses the async hook. process.exit() cannot await it.
 function cleanupSync() {
   for (const runtime of clusters) {

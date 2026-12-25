@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp} from 'node:fs/promises';
+import {disposeChildVault} from './helpers/pg-test-harness.js';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -11,14 +12,15 @@ import {fileURLToPath} from 'node:url';
 test('Central serves health throughout 51 recording/note Memory jobs and preserves every original',{timeout:120000},async t=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-memory-processing-health-'));
   const child=spawn(process.execPath,['--import','tsx',fileURLToPath(new URL('./fixtures/memory-processing-health.ts',import.meta.url)),directory],{
-    stdio:['ignore','pipe','pipe','ipc'],env:{PATH:process.env.PATH,TMPDIR:tmpdir()},
+    stdio:['ignore','pipe','pipe','ipc'],env:{PATH:process.env.PATH,HOME:directory,TMPDIR:tmpdir()},
   });
+  assert.ok(child.stderr&&child.stdout);
   let errors='';child.stderr.on('data',chunk=>{errors=(errors+chunk.toString()).slice(-8000);});child.stdout.resume();
   const closed=once(child,'close'),messages:{type:string;port?:number;durationMs?:number;jobs?:number;batches?:number;originals?:number;dispatches?:Record<string,number>;followupCalls?:number;error?:string}[]=[];
   child.on('message',message=>messages.push(message as typeof messages[number]));
   t.after(async()=>{
     if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
-    await closed;await rm(directory,{recursive:true,force:true});
+    await closed;await disposeChildVault(directory);
   });
   const next=async(type:string)=>{
     while(!messages.some(message=>message.type===type)){

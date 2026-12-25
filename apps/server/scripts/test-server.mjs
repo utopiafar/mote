@@ -6,7 +6,7 @@ import { readdirSync } from 'node:fs';
 const serial = new Set([
   'assistant-task-journey', 'batch-processing', 'image-processing', 'import-media', 'memory-pipeline',
   'memory-processing-health', 'memory-prompt-slimming', 'persona-memory',
-  'perf-p2-materialized-daily-journey', 'sync-ingress',
+  'perf-p2-materialized-daily-journey', 'processing-recovery-health', 'sync-ingress',
 ].map(name => name + '.test.ts'));
 const batches = new Map([[1, []], [4, []]]);
 for (const file of readdirSync('test').sort()) {

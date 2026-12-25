@@ -121,6 +121,14 @@ child's retained fence with the actual parent row in PostgreSQL. Polling
 must release the parent lease without rewriting the frozen batch, and
 revocation must still invalidate the child's input authority.
 
+[Recovery health](processing-recovery-health.test.ts) starts a separate
+Central process with 64 persisted jobs over 100 originals. An independent
+HTTP client keeps its one-second deadline. A timer observes a partially
+committed backlog outside the writer transaction. The parent checks for a
+surviving postmaster before removing the generated vault if Central exits
+abruptly. [Memory health](memory-processing-health.test.ts) uses the same
+cleanup after its 51 jobs over 2,712 originals.
+
 [Concurrent messages](conversation-queue.test.ts) finish an earlier turn
 between preparation and routing. A refresh rechecks authority, includes
 that answer and excludes a later turn that has already finished.
