@@ -21,7 +21,7 @@ type AutomaticWork={id:string;kind:'automatic';purpose:AutomaticModelPurpose;roo
 type ManualWork={id:string;kind:'manual'|'probe';roots:string[];connections:ModelConnection[]};
 type Work=AutomaticWork|ManualWork;
 type StepIdentity=Pick<ExecutionStep,'id'|'operationId'|'kind'|'input'>;
-type Authority={work:Work;controller:AbortController;disclosures:(readonly ModelDisclosure[]|(()=>readonly ModelDisclosure[]|Promise<readonly ModelDisclosure[]>))[]};
+type Authority={work:Work;admission?:State;controller:AbortController;disclosures:(readonly ModelDisclosure[]|(()=>readonly ModelDisclosure[]|Promise<readonly ModelDisclosure[]>))[]};
 type Receipt={sourceId:string;eligible:boolean};
 export type ReceiveListener=(identity:string,disclosure:ModelDisclosure,eligible:boolean)=>void|Promise<void>;
 
@@ -52,7 +52,7 @@ function putBounded<K,V>(map:Map<K,V>,key:K,value:V,max=MAX_IN_MEMORY){
  * in-memory active-work fencing. No receipt/lineage/work/step ledger tables. */
 export class BackgroundModelAuthorization {
   private readonly context=new AsyncLocalStorage<Authority|undefined>();
-  private readonly stepContext=new AsyncLocalStorage<string>();
+  private readonly stepContext=new AsyncLocalStorage<{id:string;authority?:Authority}>();
   private readonly active=new Set<Authority>();
   private readonly works=new Map<string,Work>();
   private readonly stepWorks=new Map<string,string>();
@@ -407,17 +407,31 @@ export class BackgroundModelAuthorization {
   }
   private async runAuthorized<T>(id:string,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal|undefined,admitted:boolean,fallbackWork?:Work):Promise<T>{
     const work=await this.saved(id)??fallbackWork;if(!work)throw pending();
-    if(work.kind==='automatic'&&(await this.state()).state!=='on'&&!admitted&&this.context.getStore()?.work.id!==id)throw pending();
-    await this.assert(work);
-    const stepId=this.stepContext.getStore();if(stepId)this.bindStep(stepId,id);
-    const authority:Authority={work,controller:new AbortController(),disclosures:[]};this.active.add(authority);
+    const admission=await this.assert(work);
+    if(admission&&admission.state!=='on'&&!admitted&&this.context.getStore()?.work.id!==id)throw pending();
+    const step=this.stepContext.getStore();
+    if(step)this.bindStep(step.id,id);
+    // Some deterministic handlers first acquire model work inside execute.
+    // Its lifetime then belongs to the entire attempt, including grant.commit.
+    const authority:Authority=step?.authority??{work,admission,controller:new AbortController(),disclosures:[]};
+    if(authority.work!==work)throw pending();
+    if(step)step.authority=authority;
+    this.active.add(authority);
     const combined=AbortSignal.any([authority.controller.signal,...(signal?[signal]:[])]);
-    try{return await this.context.run(authority,async()=>{combined.throwIfAborted();const value=await task(combined);combined.throwIfAborted();await this.assert(work);return value;});}
-    finally{this.active.delete(authority);}
+    try{return await this.context.run(authority,async()=>{
+      combined.throwIfAborted();
+      const value=await task(combined);
+      // The executor has already committed under protectPublication. A
+      // subsequent stop must not turn that receipt into a failed attempt.
+      if(!fallbackWork){combined.throwIfAborted();await this.assertConnection(authority);}
+      return value;
+    });}
+    finally{if(!step)this.active.delete(authority);}
   }
   private async assertConnection(authority:Authority,connection?:ModelConnection){
     if(authority.controller.signal.aborted)throw pending();
     const state=await this.assert(authority.work);
+    if(authority.admission&&(state?.lastStopRevision??0)>authority.admission.revision)throw pending();
     if(authority.controller.signal.aborted)throw pending();
     if(authority.work.kind!=='automatic'&&connection&&authority.work.connections.length&&!authority.work.connections.some(c=>same(c,connection)))throw pending();
     return state;
@@ -436,7 +450,7 @@ export class BackgroundModelAuthorization {
     // the publication, otherwise the switch row stays locked through COMMIT.
     db.beforeCommit(async()=>{
       const latest=await this.state('share');
-      if(!admission||(latest.lastStopRevision??0)>admission.revision)throw pending();
+      if(!admission||(latest.lastStopRevision??0)>(authority.admission??admission).revision)throw pending();
       await this.assert(authority.work,latest);
       if(latest.excludedSourceIds.length)await this.assertDisclosures(authority,new Set(latest.excludedSourceIds));
     });
@@ -556,11 +570,17 @@ export class BackgroundModelAuthorization {
     if(resolved)await this.assert(resolved.work);
   }
   async commitStep<T>(step:ExecutionStep,task:()=>T|Promise<T>):Promise<T>{
-    const resolved=await this.resolveStepWork(step);
-    if(!resolved)return this.context.run(undefined,task);
-    const current=this.context.getStore();
-    const authority:Authority=current?.work===resolved.work?current:
-      {work:resolved.work,controller:new AbortController(),disclosures:[]};
+    const attempt=this.stepContext.getStore();
+    if(attempt?.id!==step.id){
+      // A separate batch continuation has its own admission. Never mint
+      // a replacement authority for the publication of a running attempt.
+      return this.runStep(step,async()=>this.commitStep(step,task),new AbortController().signal);
+    }
+    const authority=attempt.authority;
+    if(!authority){
+      if(await this.resolveStepWork(step))throw pending();
+      return this.context.run(undefined,task);
+    }
     return this.context.run(authority,async()=>{
       const admission=await this.assertConnection(authority);
       const result=await task();
@@ -570,11 +590,13 @@ export class BackgroundModelAuthorization {
     });
   }
   async runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>{
-    await this.assertStep(step);
     const resolved=await this.resolveStepWork(step);
-    return this.stepContext.run(step.id,async ()=>resolved
-      ?await this.runAuthorized(resolved.work.id,task,signal,step.kind==='batch.item'||step.kind==='batch.reduce',resolved.work)
-      :this.context.run(undefined,async ()=>await task(signal)));
+    const attempt:{id:string;authority?:Authority}={id:step.id};
+    try{
+      return await this.stepContext.run(attempt,async ()=>resolved
+        ?await this.runAuthorized(resolved.work.id,task,signal,isBatchStepKind(step.kind),resolved.work)
+        :this.context.run(undefined,async ()=>await task(signal)));
+    }finally{if(attempt.authority)this.active.delete(attempt.authority);}
   }
   /** Automatic disclosure forbids currently excluded sources without doing
    * source lookups when no sources are excluded, while recording lazy checks

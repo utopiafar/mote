@@ -920,24 +920,30 @@ export class JobQueue {
      if(remaining)this.executing.set(row.id,remaining);else this.executing.delete(row.id);
     }
    };
-   const result=await withExecutionCancellation(signal,()=>this.currentClaim.run({id:row.id,fence},()=>this.continuation.run(assertContinuation,
-    ()=>this.modelAuthority?this.modelAuthority.runStep(step,execute,signal):execute(signal))));
-   signal.throwIfAborted();
-   await db.transaction(async tx=>{
-    await assertGrant(true);
-    const commit=()=>this.continuation.run(assertContinuation,async()=>{
-     await handler.commit(step,result);
-     signal.throwIfAborted();
-     const at=this.now();
-     if(!(await tx.run(`UPDATE jobs SET state='succeeded',fence=NULL,lease_until=0,error=NULL,updated_at=$1
-       WHERE id=$2 AND fence=$3 AND state='running' AND active AND lease_until>$1`,[at,row.id,fence])).changes)throw revoked();
-     terminalProjection=true;
-     try{await this.project(row.id);}finally{terminalProjection=false;}
-     await publishStepOperationChanges(db,row.id);
-    });
-    if(this.modelAuthority)await this.modelAuthority.commitStep(step,commit);
-    else await commit();
-   },{maxRetries:0});
+   const runAndPublish=async(authorized:AbortSignal)=>{
+    const result=await withExecutionCancellation(signal,()=>this.currentClaim.run({id:row.id,fence},()=>
+     this.continuation.run(assertContinuation,()=>execute(authorized))));
+    signal.throwIfAborted();
+    await db.transaction(async tx=>{
+     await assertGrant(true);
+     const commit=()=>this.continuation.run(assertContinuation,async()=>{
+      await handler.commit(step,result);
+      signal.throwIfAborted();
+      const at=this.now();
+      if(!(await tx.run(`UPDATE jobs SET state='succeeded',fence=NULL,lease_until=0,error=NULL,updated_at=$1
+        WHERE id=$2 AND fence=$3 AND state='running' AND active AND lease_until>$1`,[at,row.id,fence])).changes)throw revoked();
+      terminalProjection=true;
+      try{await this.project(row.id);}finally{terminalProjection=false;}
+      await publishStepOperationChanges(db,row.id);
+     });
+     if(this.modelAuthority)await this.modelAuthority.commitStep(step,commit);
+     else await commit();
+    },{maxRetries:0});
+   };
+   // Keep the same admission, abort signal and deferred disclosures alive
+   // across the handler return and the outermost publication transaction.
+   if(this.modelAuthority)await this.modelAuthority.runStep(step,runAndPublish,signal);
+   else await runAndPublish(signal);
   }catch(error){
    const classified=error instanceof ExecutionFailure?error:error instanceof ProviderFailure?new ExecutionFailure(error.details.category,error.details.code,error.details.retryAfterMs):handler.classify?.(error)??new ExecutionFailure('permanent','processor_failed');
    const admissionWait=error instanceof ProviderFailure&&error.details.admissionWaiting===true;

@@ -409,3 +409,31 @@ for(const action of ['exclude','stop','off'] as const)test('automatic step publi
  assert.equal(Boolean(await db.get("SELECT FROM runtime_state WHERE key='generated-output'")),action==='off');
  assert.equal(await readProjectionRevision(db,IDEAS_BASE_REVISION),before+(action==='off'?2:1));
 });
+
+for(const action of ['stop','stop-on','exclude','off'] as const)test('owner '+action+' between provider return and final publication retains the execution grant',async t=>{
+  const f=await fixture(t),engine=new ExecutionEngine(f.store),db=f.store.db;
+  engine.bindModelAuthority(f.control);t.after(()=>engine.close());
+  await f.receive('input','source-a');await f.control.automatic('background',['input']);
+  const validating=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let returned=false;
+  engine.register({kind:'generated-model',pool:'generated-model',concurrency:()=>1,
+    validate:async()=>{if(returned){validating.resolve();await release.promise;}return true;},
+    execute:async()=>{await f.control.assertDisclosure(()=>[{sourceId:'source-b'}]);returned=true;return 'result';},
+    commit:async()=>{await db.run("INSERT INTO runtime_state(key,value) VALUES('provider-result','yes')");}});
+  await f.control.run('background',async()=>engine.enqueue('operation','generated-model',{},{id:'step'}));
+  const running=engine.drain(['step']);
+  try{
+    await Promise.race([validating.promise,running.then(()=>assert.fail('missed final validation'))]);
+    // A second controller also exercises the durable revision without an in-process notification.
+    const owner=new BackgroundModelAuthorization(f.store,()=>[f.connection]);
+    try{
+      const change=async(action:string)=>owner.command({action,operationId:randomUUID(),revision:(await owner.view()).revision,
+        ...(action==='exclude'?{excludedSourceIds:['source-b']}:{})});
+      await change(action==='stop-on'?'stop':action);
+      if(action==='stop-on')await change('on');
+    }finally{owner.close();}
+  }finally{release.resolve();}
+  await running;
+  assert.equal(Boolean(await db.get("SELECT FROM runtime_state WHERE key='provider-result'")),action==='off');
+  assert.equal((await engine.get('step'))?.state==='succeeded',action==='off');
+});
