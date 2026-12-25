@@ -84,7 +84,7 @@ async function installOfficialPlugins(officialPlugins){
 
 const runtimeProof=`import assert from 'node:assert/strict';
 import {accessSync,constants,existsSync,mkdtempSync,readFileSync,readdirSync,writeFileSync,rmSync} from 'node:fs';
-import {basename,join,relative,resolve} from 'node:path';import {pathToFileURL} from 'node:url';import {tmpdir} from 'node:os';import {createRequire} from 'node:module';import {spawnSync} from 'node:child_process';
+import {basename,join,relative,resolve} from 'node:path';import {pathToFileURL} from 'node:url';import {tmpdir} from 'node:os';import {createRequire} from 'node:module';import {spawnSync,execFileSync} from 'node:child_process';
 import {OFFICIAL_PLUGIN_CATALOG} from './apps/server/dist/official-plugin-catalog.js';
 import {prepareImportInput} from './apps/server/dist/import-runtime.js';
 import {createLarkRunner} from './apps/server/dist/connectors/lark-cli.js';
@@ -128,6 +128,13 @@ if(${variant==='core'}){
 for(const path of ['/usr/bin/python3','/usr/bin/ffmpeg','/opt/mote-media/ocr/bin/python','/opt/mote-media/dialogue/bin/python',managedCliBinary('lark'),managedCliBinary('dingtalk')])assert.throws(()=>accessSync(path,constants.X_OK));
 await assert.rejects(lark({kind:'version'}),error=>error.message==='lark_cli_missing');await assert.rejects(dws({kind:'version'},undefined),error=>error.message==='dingtalk_cli_missing');
 }else{
+    for(const provider of ['lark','dingtalk']) {
+      const binary=managedCliBinary(provider),options={env:{...process.env,HOME:root},encoding:'utf8',timeout:15000};
+      const version=execFileSync(binary,provider==='dingtalk'?['version','--format','json']:['--version'],options);
+      if(provider==='dingtalk')assert.equal(JSON.parse(version).version.replace(/^v/,''),cliReleases[provider].version);
+      else assert.ok(version.includes(cliReleases[provider].version));
+      assert.ok(execFileSync(binary,['--help'],options).length>0);
+    }
 assert.match(await lark({kind:'version'}),new RegExp(cliReleases.lark.version.replaceAll('.','\\\\.')));
 const version=await dws({kind:'version'},undefined);assert.equal(String(version.version??version.data?.version).replace(/^v/,''),cliReleases.dingtalk.version);
 }

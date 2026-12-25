@@ -132,13 +132,13 @@ async function assertDuplicate(base) {
 
 async function assertVendorHome(create = false) {
   // docker exec does not inherit CMD's environment. Read the actual Central
-  // process and use that same HOME for both the write probe and official CLIs.
+  // process and use that same HOME for the private storage probe.
   const script = `
     import assert from 'node:assert/strict';
     import {readFileSync,writeFileSync,mkdirSync,statSync} from 'node:fs';
     import {join} from 'node:path';
-    import {execFileSync} from 'node:child_process';
-    import {managedCliBinary,cliReleases} from './apps/server/src/connectors/cli-runtime.mjs';
+    import {existsSync} from 'node:fs';
+    import {managedCliBinary} from './apps/server/src/connectors/cli-runtime.mjs';
     const environment=Object.fromEntries(readFileSync('/proc/1/environ','utf8').split('\\0').filter(Boolean).map(entry=>{const at=entry.indexOf('=');return [entry.slice(0,at),entry.slice(at+1)];}));
     assert.equal(environment.HOME,'/data');
     assert.equal(process.getuid(),${Number(containerUser.split(':')[0])});
@@ -148,14 +148,10 @@ async function assertVendorHome(create = false) {
       assert.equal(statSync(directory).mode&0o777,0o700);assert.equal(statSync(file).mode&0o777,0o600);
       assert.equal(readFileSync(file,'utf8'),${JSON.stringify(runId)});
     }
-    if(${create}) for(const provider of ['lark','dingtalk']) {
-      const binary=managedCliBinary(provider),options={env:{...process.env,HOME:environment.HOME},encoding:'utf8',timeout:15000};
-      const version=execFileSync(binary,provider==='dingtalk'?['version','--format','json']:['--version'],options);
-      if(provider==='dingtalk')assert.equal(JSON.parse(version).version.replace(/^v/,''),cliReleases[provider].version);
-      else assert.ok(version.includes(cliReleases[provider].version));
-      assert.ok(execFileSync(binary,['--help'],options).length>0);
-    }
-    console.log(JSON.stringify({home:environment.HOME,uid:process.getuid(),privateGeneratedState:true,officialCliContracts:${create}}));
+    // The unqualified build is core. The full image contract exercises both
+    // pinned CLIs with the same unprivileged version and help probes.
+    for(const provider of ['lark','dingtalk'])assert.equal(existsSync(managedCliBinary(provider)),false);
+    console.log(JSON.stringify({home:environment.HOME,uid:process.getuid(),privateGeneratedState:true,variant:'core'}));
   `;
   console.info('[container] Vendor home: '+await docker(['exec',container,'node','--input-type=module','-e',script],{capture:true}));
 }
