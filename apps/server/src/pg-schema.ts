@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
-import {lstatSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
+import {closeSync,fsyncSync,lstatSync,openSync,readFileSync,readdirSync,renameSync,unlinkSync,writeFileSync} from 'node:fs';
 import {privateDirectory} from './private-storage.js';
 import {PgDatabase,PgTransaction,type PgExecutor} from './pg-database.js';
 import {escapeLiteral} from 'pg';
@@ -734,26 +734,56 @@ function auxiliary(embedding: string) {
   `;
 }
 
-// The database and the immutable originals are one vault. A missing half is
-// never permission to adopt an existing database or replace its files.
-export async function verifyVaultIdentity(db:PgExecutor,directory:string,initialize=false){
-  const files=join(directory,'files'),path=join(files,'.vault-id');
+function mismatch():never{
+  throw Object.assign(new StoreError('PostgreSQL vault identity mismatch or missing binding',409),{code:'MOTE_PG_VAULT_MISMATCH'});
+}
+function syncDirectory(directory:string){
+  const fd=openSync(directory,'r');
+  try{fsyncSync(fd);}finally{closeSync(fd);}
+}
+function matchesMarker(path:string,id:string){
   const entry=lstatSync(path,{throwIfNoEntry:false});
+  return entry?.isFile()&&entry.nlink===1&&entry.size===36&&readFileSync(path,'utf8')===id;
+}
+
+// Before COMMIT, fsync the exact binding being installed. Only that pending
+// file and the matching committed UUID can finish an interrupted publication.
+export async function verifyVaultIdentity(db:PgExecutor,directory:string,initialize=false):Promise<void>{
+  if(initialize&&db instanceof PgDatabase)return db.transaction(tx=>verifyVaultIdentity(tx,directory,true));
+  const files=join(directory,'files'),path=join(files,'.vault-id'),pending=path+'.pending';
   const row=await db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='vault-id'");
-  if(!row&&!entry&&initialize){
+  const publish=(id:string)=>{
+    if(!lstatSync(files).isDirectory())mismatch();
+    if(lstatSync(path,{throwIfNoEntry:false})){
+      if(!matchesMarker(path,id)||lstatSync(pending,{throwIfNoEntry:false}))mismatch();
+      return;
+    }
+    if(!matchesMarker(pending,id))mismatch();
+    renameSync(pending,path);
+    syncDirectory(files);
+  };
+  if(!row&&initialize&&db instanceof PgTransaction){
     privateDirectory(files);
+    if(!lstatSync(files).isDirectory()||lstatSync(path,{throwIfNoEntry:false})||lstatSync(pending,{throwIfNoEntry:false}))mismatch();
     const id=randomUUID();
     await db.run("INSERT INTO runtime_state(key,value) VALUES('vault-id',$1)",[id]);
-    // Never leave a file marker for a rolled-back schema transaction. If
-    // publication itself fails, the bound database still refuses adoption.
-    const publish=()=>writeFileSync(path,id,{mode:0o600,flag:'wx'});
-    if(db instanceof PgTransaction||db instanceof PgDatabase)db.afterCommit(publish);
-    else throw Error('Vault binding requires a transaction owner');
+    db.assertAtCommit(()=>{
+      const fd=openSync(pending,'wx',0o600);
+      try{
+        writeFileSync(fd,id);
+        fsyncSync(fd);
+        if(!matchesMarker(pending,id))mismatch();
+        syncDirectory(files);
+        syncDirectory(directory);
+      }catch(error){unlinkSync(pending);throw error;}
+      finally{closeSync(fd);}
+    });
+    db.afterCommit(()=>publish(id));
     return;
   }
-  if(!row||!entry?.isFile()||entry.nlink!==1||!lstatSync(files).isDirectory()||
-     !/^[0-9a-f-]{36}$/.test(row.value)||readFileSync(path,'utf8')!==row.value)
-    throw Object.assign(new StoreError('PostgreSQL vault identity mismatch or missing binding',409),{code:'MOTE_PG_VAULT_MISMATCH'});
+  if(!row||!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.value)||
+    !lstatSync(files,{throwIfNoEntry:false})?.isDirectory())mismatch();
+  publish(row.value);
 }
 
 // Installing pgvector later does not change the type of restored columns.
@@ -801,9 +831,12 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?
     if(options.directory){
       if(!initialize)await verifyVaultIdentity(tx,options.directory);
       else{
-        const files=join(options.directory,'files');
-        if(lstatSync(files,{throwIfNoEntry:false})&&readdirSync(files).some(name=>
-          name!=='objects'||readdirSync(join(files,name)).length>0)||!await emptyExternalVault(tx))
+        const files=join(options.directory,'files'),archive=join(options.directory,'source-archive');
+        const nonempty=(path:string)=>!lstatSync(path).isDirectory()||readdirSync(path).length>0;
+        if((lstatSync(archive,{throwIfNoEntry:false})&&nonempty(archive))||
+           (lstatSync(files,{throwIfNoEntry:false})&&(!lstatSync(files).isDirectory()||
+             readdirSync(files).some(name=>name!=='objects'||nonempty(join(files,name)))))||
+           !await emptyExternalVault(tx))
           throw Object.assign(new StoreError('Database or original files have no vault identity',409),{code:'MOTE_PG_VAULT_MISMATCH'});
       }
     }

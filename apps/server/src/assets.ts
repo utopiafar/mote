@@ -54,6 +54,21 @@ export async function verifyArchivedOriginals(db:PgExecutor){
     LIMIT 1`))throw new StoreError('Missing or inconsistent archived original',409);
 }
 
+export async function verifyDurableOriginals(db:PgExecutor){
+  await verifyArchivedOriginals(db);
+  // Snapshot input can expire. An explicit release removes object_hash.
+  // Every retained file version must agree with both durable readers.
+  if(await db.get(`SELECT FROM files f FULL JOIN (
+      SELECT item_id,nullif(content_text,'') digest,metadata_json meta FROM file_control_state WHERE kind='file_version'
+    ) v ON v.item_id=f.id
+    WHERE f.id IS NULL OR v.item_id IS NULL OR f.asset_hash IS DISTINCT FROM v.digest
+      OR v.meta->>'object_hash' IS DISTINCT FROM v.digest OR f.manifest IS DISTINCT FROM v.meta->'manifest'
+      OR (v.digest IS NOT NULL AND f.manifest->>'sha256' IS DISTINCT FROM v.digest)
+      OR (v.digest IS NULL AND v.meta ? 'object_hash' AND f.manifest#>>'{item,layer}'='original'
+        AND f.manifest#>>'{item,deleted}'='false' AND f.manifest ? 'sha256')
+    LIMIT 1`))throw new StoreError('Missing or inconsistent file original',409);
+}
+
 // Upload pins belong to the live host only.
 export const durableAssetHashes=`
      SELECT h FROM (
@@ -82,7 +97,7 @@ export async function collectUnownedAssets(tx:PgTransaction,hashes:readonly (str
     AND hash NOT IN (${retainedAssets}) RETURNING hash`,[locked.map(row=>row.hash)]);
   // Some durable receipts store only an archive ID. If it no longer
   // resolves, we cannot prove which digest is free. Roll back the deletion.
-  if(removed.length)await verifyArchivedOriginals(tx);
+  if(removed.length)await verifyDurableOriginals(tx);
   return removed.map(row=>row.hash);
 }
 export function assetPartChecksums(asset:Pick<Asset,'parts'|'metadata_json'>):readonly string[]|undefined{
@@ -342,7 +357,7 @@ export class AssetStore {
     const stale=await tx.all<{hash:string}>(`SELECT hash FROM unnest($1::text[]) w(hash)
       WHERE NOT EXISTS(SELECT FROM assets a WHERE a.hash=w.hash) AND hash NOT IN (${retainedAssets})`,[locked.map(row=>row.hash)]);
     if(!stale.length)return;
-    await verifyArchivedOriginals(tx);
+    await verifyDurableOriginals(tx);
     for(const {hash} of stale)await rm(join(this.directory,hash),{recursive:true,force:true});
    });
   }

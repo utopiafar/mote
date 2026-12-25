@@ -95,6 +95,14 @@ test('a live original cannot be turned into a snapshot sentinel by clearing the 
       {durationMs:1000,coverage:'full',engine:'generated',segments:[{text:'original',startMs:0,endMs:1000}]},()=>{});
     await store.db.run("UPDATE file_control_state SET content_text='' WHERE item_id=$1 AND kind='file_version'",[ack.id]);
     await assert.rejects(backup(),/file original/i);
+    const row=await store.db.get<{hash:string}>("SELECT metadata_json->>'object_hash' hash FROM file_control_state WHERE item_id=$1 AND kind='file_version'",[ack.id]);
+    assert.ok(row?.hash);const original=await store.assets.read(row.hash);
+    await store.db.run('UPDATE files SET asset_hash=NULL WHERE id=$1',[ack.id]);
+    await assert.rejects(store.assets.sweep(),/file original/i);
+    assert.deepEqual(await store.assets.read(row.hash),original);
+    await store.db.run('DELETE FROM assets WHERE hash=$1',[row.hash]);
+    await assert.rejects(store.assets.discardUnregistered([row.hash]),/file original/i);
+    assert.deepEqual(await readFile(join(store.assets.directory,row.hash,'0.plain')),original);
   }finally{await files.close();}
 });
 

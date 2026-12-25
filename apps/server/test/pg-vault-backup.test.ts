@@ -334,3 +334,57 @@ exec "${bin}/${name}" "$@"
    }
  }finally{if(before===undefined)delete process.env.MOTE_PG_BIN_DIR;else process.env.MOTE_PG_BIN_DIR=before;}
 });
+test('first binding rejects a leftover source archive even when objects are empty',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'archive-unbound-')),empty=await createTestPgDatabase({empty:true});
+ t.after(async()=>{await empty.close();await rm(root,{force:true,recursive:true});});
+ const batch=join(root,'source-archive',randomUUID());
+ await mkdir(batch,{recursive:true});await writeFile(join(batch,'original'),'generated');
+ await assert.rejects(installPgEpoch8Schema(empty.db,{directory:root}),{code:'MOTE_PG_VAULT_MISMATCH'});
+ assert.equal(await readFile(join(batch,'original'),'utf8'),'generated');
+ assert.equal((await empty.db.get("SELECT to_regclass('runtime_state') AS installed"))?.installed,null);
+});
+
+for(const damage of ['none','truncated','different'] as const)test('interrupted vault publication only recovers matching durable proof: '+damage,async t=>{
+ const root=await mkdtemp(join(tmpdir(),'interrupted-binding-')),empty=await createTestPgDatabase({empty:true});
+ t.after(async()=>{await empty.close();await rm(root,{force:true,recursive:true});});
+ const {PgTransaction}=await import('../src/pg-database.js');
+ // Simulate interruption after SQL COMMIT by dropping the publication callback.
+ const hook=t.mock.method(PgTransaction.prototype,'afterCommit',()=>{});
+ await installPgEpoch8Schema(empty.db,{directory:root});hook.mock.restore();
+ const marker=join(root,'files','.vault-id'),pending=marker+'.pending';
+ const id=String((await empty.db.get("SELECT value FROM runtime_state WHERE key='vault-id'"))!.value);
+ assert.equal(existsSync(marker),false);
+ assert.equal(await readFile(pending,'utf8'),id);
+ if(damage!=='none'){
+   await writeFile(pending,damage==='different'?randomUUID():id.slice(0,8));
+   await assert.rejects(installPgEpoch8Schema(empty.db,{directory:root}),{code:'MOTE_PG_VAULT_MISMATCH'});
+   assert.equal(existsSync(marker),false);
+   await writeFile(pending,id);
+ }
+ await installPgEpoch8Schema(empty.db,{directory:root});
+ assert.equal(await readFile(marker,'utf8'),id);assert.equal(existsSync(pending),false);
+ await rm(marker);
+ await assert.rejects(installPgEpoch8Schema(empty.db,{directory:root}),{code:'MOTE_PG_VAULT_MISMATCH'});
+});
+
+test('a short first marker write fails before SQL commit and permits retry',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'short-binding-')),empty=await createTestPgDatabase({empty:true});
+ t.after(async()=>{await empty.close();await rm(root,{force:true,recursive:true});});
+ const {default:fs}=await import('node:fs'),{syncBuiltinESMExports}=await import('node:module');
+ const write=fs.writeFileSync;
+ let injected=false;
+ const hook=t.mock.method(fs,'writeFileSync',(...args:Parameters<typeof write>)=>{
+   if(typeof args[0]==='number'&&typeof args[1]==='string'&&args[1].length===36){
+     injected=true;args[1]=args[1].slice(0,8);
+   }
+   return write(...args);
+ });
+ syncBuiltinESMExports();
+ try{await assert.rejects(installPgEpoch8Schema(empty.db,{directory:root}),{code:'MOTE_PG_VAULT_MISMATCH'});}
+ finally{hook.mock.restore();syncBuiltinESMExports();}
+ assert.ok(injected);
+ assert.equal((await empty.db.get("SELECT to_regclass('runtime_state') AS installed"))?.installed,null);
+ assert.deepEqual(await readdir(join(root,'files')),[]);
+ await installPgEpoch8Schema(empty.db,{directory:root});
+ await verifyVaultIdentity(empty.db,root);
+});

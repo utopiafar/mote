@@ -1,6 +1,6 @@
 import {discardImportPreview} from './import-recovery.js';
 import type {InternalJob} from './imports.js';
-import {assetPartChecksums,durableAssetHashes,verifyArchivedOriginals,validateChunkMetadata,UnsupportedAssetFormat} from './assets.js';
+import {assetPartChecksums,durableAssetHashes,verifyDurableOriginals,validateChunkMetadata,UnsupportedAssetFormat} from './assets.js';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -23,18 +23,7 @@ async function checkEpoch(db:PgDatabase) {
 async function contents(db:PgDatabase) {
   if(await db.get(`SELECT FROM (${durableAssetHashes}) refs
     WHERE NOT EXISTS(SELECT FROM assets WHERE hash=refs.h) LIMIT 1`))throw Error('Missing asset for a durable original');
-  await verifyArchivedOriginals(db);
-  // Snapshot input can expire. An explicit release removes object_hash.
-  // Every retained file version must agree with both durable readers.
-  if(await db.get(`SELECT FROM files f FULL JOIN (
-      SELECT item_id,nullif(content_text,'') digest,metadata_json meta FROM file_control_state WHERE kind='file_version'
-    ) v ON v.item_id=f.id
-    WHERE f.id IS NULL OR v.item_id IS NULL OR f.asset_hash IS DISTINCT FROM v.digest
-      OR v.meta->>'object_hash' IS DISTINCT FROM v.digest OR f.manifest IS DISTINCT FROM v.meta->'manifest'
-      OR (v.digest IS NOT NULL AND f.manifest->>'sha256' IS DISTINCT FROM v.digest)
-      OR (v.digest IS NULL AND v.meta ? 'object_hash' AND f.manifest#>>'{item,layer}'='original'
-        AND f.manifest#>>'{item,deleted}'='false' AND f.manifest ? 'sha256')
-    LIMIT 1`))throw Error('Missing or inconsistent file original');
+  await verifyDurableOriginals(db);
   const rows=await db.all<{hash:string;parts:number;bytes:number;format:string;metadata_json:string}>(`SELECT hash,parts,bytes,format,metadata_json::text FROM assets
     ORDER BY hash`);
   try{for(const asset of rows)validateChunkMetadata(asset);}
