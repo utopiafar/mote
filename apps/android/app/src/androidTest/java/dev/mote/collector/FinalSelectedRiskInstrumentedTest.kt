@@ -465,6 +465,21 @@ class FinalSelectedRiskInstrumentedTest {
             }}finally{CentralDraftWrites.barrier{};directory.deleteRecursively()}
         }
     }
+    @Test fun remoteNoteReaderWithdrawsAnOpenOriginalAfterDeletion()=fixture{
+        HttpFixture().use { http ->
+            connectGenerated(Settings(context), http, "Generated remote note")
+            val intent = Intent(context, CaptureRecordsActivity::class.java)
+                .putExtra("recordId", http.noteId).putExtra("recordRemote", true)
+                .putExtra("recordOrigin", http.origin).putExtra("directReader", true)
+            ActivityScenario.launch<CaptureRecordsActivity>(intent).use {
+                until("Remote original opened") { has("Generated remote note original") }
+                http.noteDeleted = true
+                until("Open reader withdraws deleted original and actions") {
+                    has("原文暂不可用") && !has("Generated remote note original") && !has("围绕这份资料提问")
+                }
+            }
+        }
+    }
     @Test fun unreadableLocalDraftJournalDoesNotBlockAuthorizedRemoteNote()=fixture{
         HttpFixture().use{http->
             val settings=Settings(context);connectGenerated(settings,http,"Generated remote note")
@@ -545,6 +560,7 @@ class FinalSelectedRiskInstrumentedTest {
         }finally{sources.remove(local.id);draft.edit(old.getString("text"),old.getJSONArray("attachments"),old.getJSONObject("origin"),old.optString("description"),old.optJSONObject("originPresentation"))}
     }}
     private class HttpFixture:AutoCloseable{
+        @Volatile var noteDeleted = false
         val token="generated-only-local-risk-owner-token";val conversation=UUID.randomUUID().toString();val fileId=UUID.randomUUID().toString();val noteId=UUID.randomUUID().toString();val runId=UUID.randomUUID().toString();val redeems=AtomicInteger();val queryPosts=AtomicInteger();val capturePosts=AtomicInteger();val helpReads=AtomicInteger();val olderReads=AtomicInteger();val fileReads=AtomicInteger();val referenceReads=AtomicInteger();val runReads=AtomicInteger();val referenceEntered=java.util.concurrent.CountDownLatch(1);val referenceRelease=java.util.concurrent.CountDownLatch(1);@Volatile var failReads=false;@Volatile var pagedHistory=false;@Volatile var pagedFileReference=false;@Volatile var nativeReference=false;@Volatile var runningFixture=false;@Volatile var runCompleted=false;@Volatile var twoCitations=false;@Volatile var erasedFirstTurn=false;@Volatile var fileAvailable=true;@Volatile var holdReference=false;private val server=ServerSocket(0,10,InetAddress.getByName("127.0.0.1"));val origin="http://127.0.0.1:${server.localPort}";private val threads=Executors.newCachedThreadPool()
         init{threads.submit{while(!server.isClosed)runCatching{server.accept()}.getOrNull()?.let{socket->threads.submit{socket.use{
             val input=it.getInputStream().bufferedReader();val first=input.readLine().orEmpty();val path=first.split(' ').getOrElse(1){""};val headers=mutableListOf<String>();while(true){val h=input.readLine();if(h.isNullOrEmpty())break;headers.add(h)};val size=headers.firstOrNull{h->h.startsWith("Content-Length:",true)}?.substringAfter(':')?.trim()?.toInt()?:0;val body=CharArray(size);var n=0;while(n<size){val x=input.read(body,n,size-n);if(x<0)break;n+=x}
@@ -552,6 +568,7 @@ class FinalSelectedRiskInstrumentedTest {
             if(first.startsWith("POST ")&&path=="/api/captures")capturePosts.incrementAndGet()
             if(path=="/api/connections/redeem"){redeems.incrementAndGet();return@use}
             var status="200 OK";val response=when{
+                noteDeleted && path=="/api/capture-browser/$noteId" -> { status="404 Not Found"; JSONObject().put("error","capture_not_found") }
                 failReads&&first.startsWith("GET ")->{status="503 Service Unavailable";JSONObject().put("error","config_unavailable")}
                 runningFixture&&path=="/api/query-runs/$runId"->{runReads.incrementAndGet();JSONObject().put("id",runId).put("status",if(runCompleted)"completed" else "running").put("conversationId",conversation).put("events",JSONArray())}
                 pagedFileReference&&path=="/api/conversations/$conversation/references/$fileId"->{referenceReads.incrementAndGet();if(holdReference){referenceEntered.countDown();referenceRelease.await(10,java.util.concurrent.TimeUnit.SECONDS)};JSONObject().put("id",fileId).put("available",fileAvailable)}

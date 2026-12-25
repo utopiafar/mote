@@ -547,7 +547,7 @@ class CaptureRecordsActivity : MoteActivity() {
                     else applicationContext.recordDraftStore().record(id)
                 } else null
                 runOnUiThread {
-                    if (isDestroyed || stamp != generation || !reading()) { bitmap?.recycle(); if (reading()) closeReader(); return@runOnUiThread }
+                    if (readerPaused || isDestroyed || stamp != generation || !reading()) { bitmap?.recycle(); if (!readerPaused && reading()) closeReader(); return@runOnUiThread }
                     if (!remote && record.has("localContentRelease") && runCatching { currentLocal() }.isFailure) {
                         bitmap?.recycle(); clearReader(); notice(MoteI18n.text("访问凭据已失效，重新连接")); return@runOnUiThread
                     }
@@ -559,6 +559,36 @@ class CaptureRecordsActivity : MoteActivity() {
                         }
                     }
                     content.removeAllViews(); detailBitmap = bitmap
+                    if (selection != null && readerClient != null) {
+                        // Match the source reader's availability checks. Only recheck
+                        // the pinned record, never download the image again.
+                        var active = true
+                        fun current() = active && !readerPaused && !isDestroyed && reading()
+                        fun sameSession() = CentralAccess.resolve(this).let { it.server == selection.server && it.generation == selection.generation }
+                        val checkAccess = object : Runnable {
+                            override fun run() {
+                                if (!current()) return
+                                detailExecutor.execute {
+                                    val withdrawn = runCatching {
+                                        !sameSession() || readerClient.detail(id).let { fresh ->
+                                            fresh.optString("id") != id || fresh.optString("deviceId") != record.optString("deviceId") ||
+                                                LibraryCaptureProjection.version(fresh) != LibraryCaptureProjection.version(record)
+                                        }
+                                    }.getOrElse { FileViewPresentation.revoked(it) }
+                                    runOnUiThread {
+                                        if (current()) {
+                                            if (withdrawn || !sameSession()) {
+                                                clearReader()
+                                                notice(MoteI18n.text("原文暂不可用"))
+                                            } else content.postDelayed(this, 5000)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        authorizationCleanup = { active = false; content.removeCallbacks(checkAccess) }
+                        content.postDelayed(checkAccess, 5000)
+                    }
                     if (!remote && record.has("localContentRelease")) {
                         val handler = android.os.Handler(android.os.Looper.getMainLooper())
                         fun withdraw() { runOnUiThread { if (reading()) { clearReader(); notice(MoteI18n.text("访问凭据已失效，重新连接")) } } }

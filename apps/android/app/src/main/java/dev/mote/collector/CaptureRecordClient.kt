@@ -40,7 +40,7 @@ internal class CaptureRecordClient(private val config: CollectorConfig, private 
             headers = mapOf("Accept-Language" to MoteI18n.language(), "Authorization" to "Bearer ${config.connectionToken()}"),
             connectTimeoutMs = if (thumbnail) 5_000 else null, readTimeoutMs = if (thumbnail) 8_000 else null,
             maxResponseBytes = limit).execute().use { response ->
-            check(response.code == 200) { centralFailureMessage(response.code, "") }
+            if (response.code != 200) throw CentralFailure(response.code)
             if (image) check(response.header("Content-Type")?.startsWith("image/") == true) { MoteI18n.text("中央未返回图片") }
             SyncHttpClient.readAllBounded(checkNotNull(response.body).byteStream(), limit)
         }
