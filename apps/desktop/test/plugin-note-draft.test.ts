@@ -125,9 +125,15 @@ it('consumes a real Central save receipt and reads the saved note through the de
   }
 });
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return {promise, resolve};
+}
+
 it('drains the accepted quick-note save exactly once while refusing new submissions on quit',async()=>{
   const config={...defaultConfig(),token:'generated-note-token'};
-  const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const started=deferred(),release=deferred();
   const queued:CaptureEvent[]=[];
   const fixture=await pluginFixture(config,{enqueue:async event=>{
     started.resolve();await release.promise;queued.push(event);return true;
