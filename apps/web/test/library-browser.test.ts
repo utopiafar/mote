@@ -121,7 +121,13 @@ test('record pagination and explicit device filters keep their request scope whi
 test('switching collections or authenticated nodes cannot retain an old selected object or a late page',async t=>{
   const {root,d}=await fixture(t),oldPage=deferred();let signal:AbortSignal|undefined;
   const oldApi=apiWith((path,init)=>{signal=init?.signal as AbortSignal;return oldPage.promise;});
-  const newApi=apiWith(path=>path.startsWith('/api/library/browse?')?{items:[],nextCursor:null}:path.startsWith('/api/capture-browser/timeline?')?timeline([row(other)]):capture(other));
+  const newApi=apiWith(path=>{
+    if(path==='/api/devices')return {items:[],disconnectedDeviceIds:[]};
+    if(path==='/api/connections'||path==='/api/sources')return {items:[]};
+    if(path.startsWith('/api/library/browse?'))return {items:[],nextCursor:null};
+    if(path.startsWith('/api/capture-browser/timeline?'))return timeline([row(other)]);
+    return capture(other);
+  });
   await act(async()=>root.render(view(oldApi)));
   await act(async()=>root.render(view(newApi)));
   assert.equal(signal?.aborted,true);
@@ -130,6 +136,7 @@ test('switching collections or authenticated nodes cannot retain an old selected
   assert.match(d.querySelector('.library-master')!.textContent!,/Generated b/);assert.doesNotMatch(d.querySelector('.library-master')!.textContent!,/Generated a/);
   assert.match(d.querySelector('.library-detail')!.textContent!,/Generated b/);
   await act(async()=>root.render(view(newApi,{tab:'materials'})));
+  assert.ok(d.querySelector('.library-source-bar'),'the new owner renders the Material collection without falling back to the error boundary');
   assert.equal(d.querySelector('.library-browser')?.classList.contains('has-selection'),false);
   await act(async()=>root.render(view(newApi)));
   assert.equal(d.querySelector('.library-browser')?.classList.contains('has-selection'),false,'returning to an earlier collection does not resurrect its old choice');
