@@ -7,13 +7,15 @@ import {fileURLToPath} from 'node:url';
 import {existsSync,symlinkSync} from 'node:fs';
 import {once} from 'node:events';
 import {setTimeout as delay} from 'node:timers/promises';
-import {resolvePostgresBinaries} from '../src/pg-runtime.js';
+import {ManagedPostgresRuntime,resolvePostgresBinaries} from '../src/pg-runtime.js';
 import {execFileSync,spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createTestPgDatabase,openTestStore,testDatabaseUrl} from './helpers/pg-test-harness.js';
 import {EvidenceStore,sha256} from '../src/evidence-store.js';
 import {InstanceState} from '../src/plugin-instance-state-storage.js';
 import {testScope} from './fixtures/plugin-scope.js';
+import {FileStore} from '../src/files.js';
+import {SourceStore} from '../src/sources.js';
 import {ArchivedFileStore} from '../src/archived-files.js';
 import {repository,restoreProfile} from '../../../scripts/profile-lib.mjs';
 
@@ -102,7 +104,29 @@ test('offline backup rejects every lost original and incorrect part metadata bef
  await store.db.run("UPDATE assets SET metadata_json=$1 WHERE hash=$2",[{partChecksums:[sha256(Buffer.alloc(bytes.length))]},hash]);
  await reject(/content checksum/i);
  await writeFile(part,bytes);
+ await store.db.run("UPDATE assets SET metadata_json=$1 WHERE hash=$2",[{partChecksums:[hash]},hash]);
+ await backup();
+ const target=join(root,'target'),manifestPath=join(out,'backup-manifest.json');
+ await mkdir(target);
+ const manifest=JSON.parse(await readFile(manifestPath,'utf8'));
+ const name='files/objects/'+hash+'/0.plain';
+ const replace=async(name:string,data:Buffer)=>{
+   await writeFile(join(out,name),data);
+   manifest.checksums[name]=sha256(data);
+   await writeFile(manifestPath,JSON.stringify(manifest));
+ };
+ // Even an internally consistent manifest cannot override original checksums.
+ await replace(name,Buffer.alloc(bytes.length));
+ await assert.rejects(restoreBackup(target,out),/part checksum/i);
+ assert.deepEqual(await readdir(target),[]);
+ await replace(name,bytes);
  await store.db.run('DELETE FROM assets WHERE hash=$1',[hash]);
+ const runtime=new ManagedPostgresRuntime({dataDir:source,databaseUrl:database});
+ await runtime.dumpDatabase(join(root,'missing.dump'),true);
+ await replace('database.dump',await readFile(join(root,'missing.dump')));
+ await assert.rejects(restoreBackup(target,out),/missing asset/i);
+ assert.deepEqual(await readdir(target),[]);
+ await rm(out,{recursive:true});
  await reject(/missing asset/i);
  assert.deepEqual(await readFile(part),bytes);
 });
@@ -117,12 +141,26 @@ test('lexical vault remains lexical across extension installation, restore and s
  t.after(async()=>{await empty.close();await rm(root,{recursive:true,force:true});});
  const url=new URL(await testDatabaseUrl(join(root,'seed')));url.pathname='/'+empty.databaseName;
  await installPgEpoch8Schema(empty.db,{hasPgVector:false});await verifyVaultIdentity(empty.db,source,true);
+ assert.equal(await empty.db.get("SELECT FROM pg_extension WHERE extname='vector'"),undefined);
  await empty.db.exec('CREATE EXTENSION vector');
  const store=await EvidenceStore.open(source,{databaseUrl:url.href,embeddingEnabled:true});
  const indexer=new Indexer(store,{model:'generated',baseUrl:'http://127.0.0.1:1',apiKey:''});
  let calls=0;
  t.mock.method(indexer,'embed',async()=>{calls++;return [1,2];});
  try{
+   const sources=new SourceStore(store),files=new FileStore(store,sources);
+   try{
+     await sources.register({id:'generated',kind:'custom',name:'Generated',deviceId:'generated',platform:'import'});
+     const segments=['first','second','third'].map((text,i)=>({text,startMs:i*1000,endMs:(i+1)*1000}));
+     await files.transcriptRevision('generated',{externalId:'recording',kind:'file',title:'Generated',deleted:false,observedAt:'2026-10-01T00:00:00Z',document:{contentRole:'transcript'}},
+       'first\nsecond\nthird',{durationMs:3000,coverage:'full',engine:'generated',segments},()=>{});
+     const pending=await files.pendingIndex('generated');
+     assert.equal(pending.length,3);
+     assert.equal(await files.indexFailed(pending[0].id),true);
+     assert.equal(await files.skipIndex(pending[1].id),true);
+     assert.equal(await files.indexed(pending[2].id,[1,0],'generated'),true);
+     assert.deepEqual(await files.pendingIndex('generated'),[]);
+   }finally{await files.close();}
    const result=await indexer.search(forOwnerRetrieval({query:'generated'}));
    assert.equal(calls,0);assert.equal(result.retrieval.mode,'lexical');assert.equal(result.retrieval.reason,'vector_unavailable');
  }finally{await indexer.close();await store.close();}
