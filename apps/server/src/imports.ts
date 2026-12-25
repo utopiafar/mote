@@ -132,7 +132,7 @@ export class ImportStore {
       }else if((job.status==='preparing'||job.status==='importing')&&!job.resourceWait){
         job.failurePhase=job.status==='importing'?'import':'prepare';job.status='failed';job.processingStatus='blocked';job.error='The server stopped during processing. Retry to resume.';
       }
-      if(job.originalsPending){job.status='failed';job.processingStatus='blocked';job.blockedArchive=true;job.error='The server stopped before all originals were archived. Retained originals are safe; upload the complete input again.';}
+      if(job.originalsPending&&job.status!=='cancelled'){job.status='failed';job.processingStatus='blocked';job.blockedArchive=true;job.error='The server stopped before all originals were archived. Retained originals are safe; upload the complete input again.';}
       await store.db.transaction(async tx=>{
         await lockEvidence(tx,['import:'+job.id]);
         const live=await tx.get<{value:string}>('SELECT value FROM runtime_state WHERE key=$1 FOR UPDATE',[importJobKey(job.id)]);
@@ -272,25 +272,62 @@ export class ImportStore {
       });
       if(prior)return prior;
     }
-    // Store every original first, even if extraction later fails.
-    if(entries.every(entry=>entry.fileId)){for(const entry of entries)await stage(entry);}
-    else{
-      job.originalsPending=true;job.blockedArchive=true;await this.save(job);this.running.add(id);
-      try{for(const entry of entries){await stage(entry);await this.save(job);await yieldTurn();}delete job.originalsPending;job.blockedArchive=false;}
-      catch(error){job.status=this.closed?'cancelled':'failed';job.processingStatus='blocked';job.error=this.closed?undefined:'Original archiving stopped: '+message(error);await this.save(job);throw error;}
-      finally{this.running.delete(id);}
-    }
-    delete job.originalsPending;job.blockedArchive=false;
-    job.sourceId=`import.${sha256(JSON.stringify(job.files.map(f=>[f.relativePath,f.hash]).sort())).slice(0,32)}`;
-    // An explicit new upload may be reviewed again after deletion; old queued revisions remain tombstoned.
-    if(await this.store.db.get("SELECT 1 FROM connector_sync_state v LEFT JOIN items c ON c.id=v.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE v.kind='source_version' AND v.item_id=$1 AND c.id IS NULL LIMIT 1",[job.sourceId]))job.sourceId+=`.${id.slice(0,8)}`;
-    job.expansion={originalIds:job.files.map(file=>file.id),completedIds:[]};await this.save(job);
-    await this.expand(job,undefined,this.lifetime.signal);this.lifetime.signal.throwIfAborted();await this.restoreOperation(job);return await this.public(await this.load(job.id));
+    if(!createFingerprint){job.originalsPending=true;job.blockedArchive=true;await this.save(job);}
+    this.running.add(id);
+    try{
+      for(const entry of entries){
+        await stage(entry);
+        if(job.files.length<entries.length){await this.saveCreation(job);await yieldTurn();}
+      }
+      delete job.originalsPending;job.blockedArchive=false;
+      job.sourceId=`import.${sha256(JSON.stringify(job.files.map(f=>[f.relativePath,f.hash]).sort())).slice(0,32)}`;
+      // A new upload may be reviewed again after deletion.
+      if(await this.store.db.get("SELECT 1 FROM connector_sync_state v LEFT JOIN items c ON c.id=v.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE v.kind='source_version' AND v.item_id=$1 AND c.id IS NULL LIMIT 1",[job.sourceId]))job.sourceId+=`.${id.slice(0,8)}`;
+      job.expansion={originalIds:job.files.map(file=>file.id),completedIds:[]};
+      await this.saveCreation(job);
+      await this.expand(job,undefined,this.lifetime.signal);
+      this.lifetime.signal.throwIfAborted();
+      await this.store.db.transaction(async tx=>{
+        await lockEvidence(tx,['import:'+id]);
+        const current=await this.load(id);
+        if(current.status!=='cancelled'&&current.preparationRevision===job.preparationRevision)await this.restoreOperation(current);
+      });
+    }catch(error){
+      if(error instanceof ExecutionFailure&&error.category==='stale')return this.get(id);
+      if(job.originalsPending){
+        job.status=this.closed?'cancelled':'failed';job.processingStatus='blocked';
+        job.error=this.closed?undefined:'Original archiving stopped: '+message(error);
+        try{await this.saveCreation(job);}catch(failure){if(failure instanceof ExecutionFailure&&failure.category==='stale')return this.get(id);throw failure;}
+      }
+      throw error;
+    }finally{this.running.delete(id);}
+    return this.get(id);
+  }
+  // Initial archiving and expansion precede the executor lease. Serialize
+  // each publication with cancellation, including from another Central.
+  private async saveCreation(job:InternalJob){
+    const current=await this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['import:'+job.id]);
+      const saved=await this.load(job.id);
+      if(saved.preparationRevision!==job.preparationRevision)return false;
+      if(saved.status==='cancelled'){
+        // Retain the in-flight original for inspection and explicit retry.
+        if(saved.originalsPending){
+          job.status='cancelled';job.processingStatus='blocked';job.error=undefined;
+          await this.save(job);
+        }
+        return false;
+      }
+      if(saved.status!=='queued')return false;
+      await this.save(job);
+      return true;
+    });
+    if(!current)throw new ExecutionFailure('stale','import_creation_cancelled');
   }
   private async expand(job:InternalJob,grant?:ExecutionGrant,signal?:AbortSignal){
     if(!job.expansion)return;this.running.add(job.id);
     signal??=this.lifetime.signal;
-    const save=async ()=>grant?await grant.commit(async ()=>await this.save(job)):await this.save(job);
+    const save=async ()=>grant?await grant.commit(async ()=>await this.save(job)):await this.saveCreation(job);
     try{
       for(const originalId of job.expansion.originalIds){
         signal?.throwIfAborted();await grant?.assert();
@@ -675,7 +712,7 @@ export class ImportStore {
     });
   }
   private async deleteJob(id:string){
-    const job=await this.load(id);if(job.originalsPending&&job.status!=='failed'||this.admitting.has(id)||this.hasActiveWorker(id)||await this.isScheduled(id)||job.status==='preparing'||job.status==='importing')throw new StoreError('Wait for this import to stop before deleting it',409);
+    const job=await this.load(id);if(job.originalsPending&&!['failed','cancelled'].includes(job.status)||this.admitting.has(id)||this.hasActiveWorker(id)||await this.isScheduled(id)||job.status==='preparing'||job.status==='importing')throw new StoreError('Wait for this import to stop before deleting it',409);
     const otherJobs=(await this.store.db.all("SELECT value AS json FROM runtime_state WHERE starts_with(key,'import_job:') AND key!=$1",[importJobKey(id)]) as {json:string}[]).map(row=>JSON.parse(row.json) as InternalJob);
     const retainedSharedSource=otherJobs.some(other=>other.sourceId===job.sourceId);let captures=0;
     if(!retainedSharedSource){
