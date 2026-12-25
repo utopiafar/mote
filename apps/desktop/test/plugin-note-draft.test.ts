@@ -32,7 +32,7 @@ const pageUrl = 'file:///generated/index.html';
 const view = (senderId: number, windowRole: 'main' | 'quick-note', frameUrl = windowRole === 'main' ? pageUrl : pageUrl + '#quick-note'): IpcCallerView =>
   ({senderId, frameIsMain: true, windowRole, frameUrl});
 
-async function pluginFixture(config: Config, queue: {enqueue(event: CaptureEvent): Promise<unknown>}) {
+async function pluginFixture(config: Config, queue: Pick<DurableQueue, 'enqueue'>) {
   const directory = await mkdtemp(join(tmpdir(), 'mote-plugin-note-draft-'));
   const fake = makeRouter();
   const host = new IpcRegistry(fake.router);
@@ -58,7 +58,7 @@ afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(p
 it('owns the draft and submission through the host-restricted note service', async () => {
   const config = {...defaultConfig(), token: 'generated-note-token'};
   const queued: CaptureEvent[] = [];
-  const fixture = await pluginFixture(config, {enqueue: async event => { queued.push(event); }});
+  const fixture = await pluginFixture(config, {enqueue: async event => { queued.push(event); return true; }});
   directories.push(fixture.directory);
   try {
     const initial = await okValue(fixture.invoke(notesChannels.draft, view(8, 'quick-note'))) as {id: string; revision: number};

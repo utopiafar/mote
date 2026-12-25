@@ -48,7 +48,7 @@ afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(p
 
 function generatedStatus(config: Config): Status {
   return {
-    running: false, state: 'stopped', message: 'Generated', queueDepth: 0, queueBytes: 0,
+    running: false, state: 'stopped', message: 'Generated', queueDepth: 0, queueRecords: 0, queueBytes: 0,
     sync: {state: 'manual', mode: 'manual', message: 'Generated', pendingRecords: 0},
     screenPermission: 'granted', platform: 'macos', encryptedTokenStorage: true, config: config as Status['config'],
   };

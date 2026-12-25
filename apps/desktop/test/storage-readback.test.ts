@@ -44,7 +44,7 @@ import {IpcRegistry} from '../src/ipc-registry';
 import type {DesktopApi,Status,Config} from '../src/contracts';
 
 async function reader(f:Awaited<ReturnType<typeof fixture>>,initialQueue:DurableQueue,initialMeetings:MeetingRecordingManager,history?:SyncHistory){
- let config=f.config,generation=0,currentQueue=initialQueue,shutdown=async()=>{},invoke:(channel:string,args:unknown[],role?:'main'|'quick-note')=>Promise<any>,destination=join(f.directory,'owner-saved.wav');
+ let config:Config=f.config,generation=0,currentQueue=initialQueue,shutdown=async()=>{},invoke:(channel:string,args:unknown[],role?:'main'|'quick-note')=>Promise<any>,destination=join(f.directory,'owner-saved.wav');
  const manager=await sources(f,join(f.directory,'sources'),true);
  const install=async(queue:DurableQueue,meetings:MeetingRecordingManager)=>{
   currentQueue=queue;const handlers=new Map<string,Function>(),host=new IpcRegistry({handle:(channel,listener)=>{handlers.set(channel,listener);},removeHandler:channel=>{handlers.delete(channel);}});

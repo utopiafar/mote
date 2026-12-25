@@ -55,8 +55,28 @@ it('real source scope narrowing persists local isolation, frees only exact-ACK t
  const alias=join(f.directory,'selected-alias-parent');await symlink(f.directory,alias);
  let manager=await sources(f,state,true);const id=await manager.addFiles(join(alias,'selected'),DEFAULT_SOURCE_OPTIONS);await manager.sync(true);const original=manager.pendingContent(),keep=original.find(row=>row.item.title==='keep.txt')!.item,withdraw=original.find(row=>row.item.title==='withdraw.md')!.item;expect(original).toHaveLength(2);expect(manager.status()[0].source.retention).toBe('archive');
  await manager.update(id,{...manager.status()[0].source,extensions:['.txt']});await manager.sync(true);expect(manager.status()[0]).toMatchObject({pending:1,blocked:1,failures:[{status:403,localPolicy:true}]});expect(await readFile(join(withdraw.localOriginal!.directory,'0'),'utf8')).toBe('Generated withdraw.md');await manager.close();
- manager=await sources(f,state,false);await manager.sync(true);await manager.flushPending(new AbortController().signal);expect(f.node.sources.getItem(id,keep.externalId)?.revision).toBe(keep.revision);expect(f.node.sources.getItem(id,withdraw.externalId)).toBeUndefined();expect(manager.connectionActivity().pending).toBe(1);expect(manager.status()[0]).toMatchObject({pending:0,blocked:1});await expect(stat(keep.localOriginal!.directory)).rejects.toMatchObject({code:'ENOENT'});expect(await readFile(join(selected,'keep.txt'),'utf8')).toBe('Generated keep.txt');expect(await readFile(join(withdraw.localOriginal!.directory,'0'),'utf8')).toBe('Generated withdraw.md');
- await manager.update(id,{...manager.status()[0].source,extensions:['.txt','.md']});await manager.sync(true);await manager.flushPending(new AbortController().signal);const restored=f.node.sources.getItem(id,withdraw.externalId);expect(restored).toBeDefined();expect(restored!.revision).not.toBe(withdraw.revision);expect(manager.status()[0].blocked).toBe(1);expect(manager.pendingContent().some(row=>row.item.revision===withdraw.revision)).toBe(true);expect(await readFile(join(withdraw.localOriginal!.directory,'0'),'utf8')).toBe('Generated withdraw.md');expect(f.node.sources.getItem(id,keep.externalId)?.revision).toBe(keep.revision);expect(f.models).toBe(0);
+ manager=await sources(f,state,false);
+ await manager.sync(true);
+ await manager.flushPending(new AbortController().signal);
+ expect((await f.node.sources.getItem(id,keep.externalId))?.revision).toBe(keep.revision);
+ expect(await f.node.sources.getItem(id,withdraw.externalId)).toBeUndefined();
+ expect(manager.connectionActivity().pending).toBe(1);
+ expect(manager.status()[0]).toMatchObject({pending:0,blocked:1});
+ await expect(stat(keep.localOriginal!.directory)).rejects.toMatchObject({code:'ENOENT'});
+ expect(await readFile(join(selected,'keep.txt'),'utf8')).toBe('Generated keep.txt');
+ expect(await readFile(join(withdraw.localOriginal!.directory,'0'),'utf8')).toBe('Generated withdraw.md');
+
+ await manager.update(id,{...manager.status()[0].source,extensions:['.txt','.md']});
+ await manager.sync(true);
+ await manager.flushPending(new AbortController().signal);
+ const restored=await f.node.sources.getItem(id,withdraw.externalId);
+ expect(restored).toBeDefined();
+ expect(restored!.revision).not.toBe(withdraw.revision);
+ expect(manager.status()[0].blocked).toBe(1);
+ expect(manager.pendingContent().some(row=>row.item.revision===withdraw.revision)).toBe(true);
+ expect(await readFile(join(withdraw.localOriginal!.directory,'0'),'utf8')).toBe('Generated withdraw.md');
+ expect((await f.node.sources.getItem(id,keep.externalId))?.revision).toBe(keep.revision);
+ expect(f.models).toBe(0);
 });
 
 it('a scope withdrawal during an actual head preflight blocks late dispatch even if the transport ignores cancellation',async()=>{
@@ -99,7 +119,11 @@ it('the production source plugin includes a saved meeting in the real settings c
 it('an unproven saved source scope isolates its old revision and current scanning obtains a fresh admission',async()=>{
  const f=await fixture(),selected=join(f.directory,'selected');await mkdir(selected);await writeFile(join(selected,'old.txt'),'Generated unknown-scope original');const directory=join(f.directory,'sources');let manager=await sources(f,directory,true);const id=await manager.addFiles(selected,DEFAULT_SOURCE_OPTIONS);await manager.sync(true);const old=manager.pendingContent()[0].item,binding=(manager as any).binding;await manager.close();
  const db=new DatabaseSync(join(directory,'nodes',binding,id+'.json.sqlite'));db.prepare("DELETE FROM entries WHERE section='state' AND key='sourceScope'").run();db.close();
- manager=await sources(f,directory,false);await manager.sync(true);await manager.flushPending(new AbortController().signal);expect(manager.status()[0]).toMatchObject({pending:0,blocked:1,failures:[{localPolicy:true}]});expect(manager.pendingContent().some(row=>row.item.revision===old.revision)).toBe(true);expect(await readFile(join(old.localOriginal!.directory,'0'),'utf8')).toBe('Generated unknown-scope original');expect(f.node.sources.getItem(id,old.externalId)?.revision).not.toBe(old.revision);expect(f.models).toBe(0);
+ manager=await sources(f,directory,false);await manager.sync(true);await manager.flushPending(new AbortController().signal);expect(manager.status()[0]).toMatchObject({pending:0,blocked:1,failures:[{localPolicy:true}]});expect(manager.pendingContent().some(row=>row.item.revision===old.revision)).toBe(true);expect(await readFile(join(old.localOriginal!.directory,'0'),'utf8')).toBe('Generated unknown-scope original');
+ const fresh=await f.node.sources.getItem(id,old.externalId);
+ expect(fresh).toBeDefined();
+ expect(fresh!.revision).not.toBe(old.revision);
+ expect(f.models).toBe(0);
 });
 
 

@@ -51,7 +51,7 @@ async function centralFixture() {
   const send = async (path: string,body?: unknown,token = paired.json().token as string) => {
     const response = await fetch(origin + path,{method:body ? 'POST' : 'GET',
       headers:{authorization:'Bearer ' + token,'content-type':'application/json'},body:body ? JSON.stringify(body) : undefined});
-    expect(response.status).toBe(200,path);
+    expect(response.status,path).toBe(200);
     return response.json();
   };
   return {node,owner,origin,request:(path: string,body?: unknown) => send(path,body)};
