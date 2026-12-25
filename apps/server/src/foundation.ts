@@ -13,6 +13,7 @@ export interface ServerFoundationInput {
   readonly configuration:ConfigurationPlatformOptions;
   readonly configService?:ConfigService;
   readonly store?:Store;
+  readonly databaseUrl?:string;
   readonly backgroundWorker?:boolean;
 }
 
@@ -73,7 +74,7 @@ export async function createServerFoundation(input:ServerFoundationInput){
     if(!facts.owner.token)throw Error('Owner authorization token is required');
     const embedding=configService.current(modelsConfigDomain).embedding;
     vault=createVaultPlatformAssembly(
-      {dataDir:facts.dataDir,embeddingEnabled:Boolean(embedding.model),maintenance:Boolean(input.backgroundWorker)},
+      {dataDir:facts.dataDir,databaseUrl:input.databaseUrl,embeddingEnabled:Boolean(embedding.model),maintenance:Boolean(input.backgroundWorker)},
       {...(input.store?{store:input.store}:{}),configService},
     );
     await vault.prepare();

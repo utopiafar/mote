@@ -62,7 +62,7 @@ test('Central keeps HTTP responsive through native-budget source Memory recovery
  const databaseUrl=await testDatabaseUrl(directory);
  const children:Array<ReturnType<typeof launch>>=[];
  function launch(mode:'seed'|'serve'){
-  const child=spawn(process.execPath,['--import','tsx',fixture,mode,directory,String(port)],{stdio:['ignore','pipe','pipe','ipc'],env:{MOTE_DATABASE_URL:databaseUrl,HOME:directory,PATH:process.env.PATH,TMPDIR:tmpdir(),MOTE_CONFIG_FILE:join(directory,'mote.yaml'),...(process.env.MOTE_STARTUP_WEB_ROOT?{MOTE_STARTUP_WEB_ROOT:process.env.MOTE_STARTUP_WEB_ROOT}:{})}});
+  const child=spawn(process.execPath,['--import','tsx',fixture,mode,directory,String(port)],{stdio:['ignore','pipe','pipe','ipc'],env:{MOTE_TEST_BACKLOG_DATABASE:databaseUrl,HOME:directory,PATH:process.env.PATH,TMPDIR:tmpdir(),MOTE_CONFIG_FILE:join(directory,'mote.yaml'),...(process.env.MOTE_STARTUP_WEB_ROOT?{MOTE_STARTUP_WEB_ROOT:process.env.MOTE_STARTUP_WEB_ROOT}:{})}});
   let output='',modelCalls=0;const drains:Drain[]=[];
   for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{output=(output+chunk.toString()).slice(-8000);});
   child.on('message',message=>{const event=message as {type:string};if(event.type==='model')modelCalls++;if(event.type==='drain')drains.push(message as Drain);});

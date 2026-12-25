@@ -181,7 +181,7 @@ async function compressApiBuffer(raw:Buffer,encoding:ApiEncoding):Promise<Buffer
   if(encoding==='br')return brotliCompressAsync(raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:4,[zlibConstants.BROTLI_PARAM_MODE]:zlibConstants.BROTLI_MODE_TEXT}});
   return gzipCompressAsync(raw,{level:6});
 }
-export type HostDependencies={configService?:ConfigService;webRoot?:string;officialCatalog?:readonly OfficialPluginCatalogEntry[];connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;deferBackgroundStart?:boolean;memoryExecutionScope?:'extraction-review';defaultMemoryReviewMode?:'direct'|'independent';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
+export type HostDependencies={databaseUrl?:string;configService?:ConfigService;webRoot?:string;officialCatalog?:readonly OfficialPluginCatalogEntry[];connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;deferBackgroundStart?:boolean;memoryExecutionScope?:'extraction-review';defaultMemoryReviewMode?:'direct'|'independent';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
 export async function buildHost(configuration:ConfigurationPlatformOptions,dependencies?:HostDependencies) {
   const resources=new ServerResources();
   let startupApp:FastifyInstance|undefined;
@@ -209,7 +209,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     await app.register(staticFiles,{root:web,prefix:'/',wildcard:false,preCompressed:true,
       setHeaders:(reply,path)=>{if(relative(web,path).startsWith(`assets${sep}`))reply.header('Cache-Control','public, max-age=31536000, immutable');}});
   }
-  const foundation=await createServerFoundation({configuration,...(dependencies?.configService?{configService:dependencies.configService}:{}),...(dependencies?.store?{store:dependencies.store}:{}),...(dependencies?.backgroundWorker!==undefined?{backgroundWorker:dependencies.backgroundWorker}:{})});
+  const foundation=await createServerFoundation({configuration,databaseUrl:dependencies?.databaseUrl,...(dependencies?.configService?{configService:dependencies.configService}:{}),...(dependencies?.store?{store:dependencies.store}:{}),...(dependencies?.backgroundWorker!==undefined?{backgroundWorker:dependencies.backgroundWorker}:{})});
   resources.defer(()=>foundation.close());
   const routes=new ServerRouteRegistry();
   const configService=foundation.configService,configurationPlatform=foundation.configurationPlatform,store=foundation.store,facts=foundation.configurationBootstrap,invalidation=store.invalidation;

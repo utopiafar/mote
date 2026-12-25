@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {PgDatabase} from './pg-database.js';
 import {ManagedPostgresRuntime} from './pg-runtime.js';
-import {installPgEpoch8Schema,PG_EPOCH8_VERSION} from './pg-schema.js';
+import {verifyVaultIdentity,installPgEpoch8Schema,PG_EPOCH8_VERSION} from './pg-schema.js';
 import type {BuildInstance} from './plugins/plugin-control-store.js';
 import {GitHubPluginReleases} from './plugin-release.js';
 
@@ -43,6 +43,7 @@ const credentialField='(access[-_]?token|refresh[-_]?token|api[-_]?key|password|
 async function prepareOfflineCopy(db:PgDatabase) {
   await db.transaction(async tx=>{
     await tx.exec(`
+      DELETE FROM runtime_state WHERE key='vault-id';
       DELETE FROM file_uploads;
       DELETE FROM asset_pins;
       DELETE FROM assets WHERE hash NOT IN (${durableAssetHashes});
@@ -80,6 +81,7 @@ async function loadStage(directory:string,dump:string,vector:boolean,exportTo?:s
     await checkEpoch(db);
     await prepareOfflineCopy(db);
     if(exportTo)await runtime.dumpDatabase(exportTo,true);
+    else await verifyVaultIdentity(db,directory,true);
     return await contents(db);
   }finally{try{await db.close();}finally{await runtime.stop();}}
 }
@@ -94,6 +96,7 @@ export async function backupDatabase(directory:string,out:string,databaseUrl:str
     let vector:boolean;
     try{
       await checkEpoch(db);
+      await verifyVaultIdentity(db,directory);
       vector=!!await db.get("SELECT FROM pg_extension WHERE extname='vector'");
       await source.dumpDatabase(dump,true);
     }finally{try{await db.close();}finally{await source.stop();}}

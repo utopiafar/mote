@@ -24,6 +24,7 @@ import {createVaultPluginControlStore} from '../plugin-control-storage.js';
 /** Private host configuration, never a Manifest configuration value or a wire DTO. */
 export interface VaultPlatformOptions {
   readonly dataDir:string;
+  readonly databaseUrl?:string;
   readonly embeddingEnabled?:boolean;
   readonly maintenance?:boolean;
 }
@@ -74,7 +75,7 @@ export function createVaultPlatformAssembly(options:VaultPlatformOptions,depende
     async prepare(){
       if(phase!=='created')throw new StoreError('Vault assembly is unavailable',503);
       try{
-        store=borrowed??await Store.open(config.dataDir,{embeddingEnabled:config.embeddingEnabled,maintenance:config.maintenance});
+        store=borrowed??await Store.open(config.dataDir,{databaseUrl:config.databaseUrl,embeddingEnabled:config.embeddingEnabled,maintenance:config.maintenance});
         archivedFiles=new ArchivedFileStore(store);
         phase='prepared';
       }catch(error){try{await close();}catch(cleanup){throw new AggregateError([error,cleanup],'Vault assembly preparation and cleanup failed',{cause:error});}throw error;}

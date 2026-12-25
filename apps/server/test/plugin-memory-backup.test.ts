@@ -20,7 +20,7 @@ import {restoreProfile,verifiedBackup,repository as releaseRepository} from '../
 
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const backupScript=fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url));
-const takeBackup=(source:string,out:string)=>execFileSync(process.execPath,[backupScript,'--data',source,'--out',out],{stdio:'pipe'});
+const takeBackup=(source:string,out:string)=>execFileSync(process.execPath,[backupScript,'--data',source,'--out',out],{stdio:'pipe',env:{...process.env,MOTE_DATABASE_URL:''}});
 
 for(const backup of ['server','CLI'] as const)test('stopped-host '+backup+' backup and fresh restore preserve memories, invalidation state and installed fixed plugin artifacts',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-plugin-backup-')),source=join(directory,'source'),snapshot=join(directory,'snapshot'),target=join(directory,'restored'),store=backup==='server'?await openTestStore(source):await Store.open(source,{databaseUrl:'',maintenance:true}),memories=new MemoryStore(store),executor=new ExecutionEngine(store);

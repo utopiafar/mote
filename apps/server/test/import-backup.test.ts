@@ -18,7 +18,7 @@ import {ImportStore,type ImportPreparation} from '../src/imports.js';
 import {restoreProfile,verifiedBackup,repository} from '../../../scripts/profile-lib.mjs';
 
 const backupScript=fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url));
-const takeBackup=(source:string,snapshot:string)=>execFileSync(process.execPath,[backupScript,'--data',source,'--out',snapshot],{stdio:'pipe'});
+const takeBackup=(source:string,snapshot:string)=>execFileSync(process.execPath,[backupScript,'--data',source,'--out',snapshot],{stdio:'pipe',env:{...process.env,MOTE_DATABASE_URL:''}});
 
 
 test('restored import rebases all paths and replays a partial import without losing new evidence IDs',async t=>{

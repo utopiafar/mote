@@ -1,3 +1,8 @@
+import {randomUUID} from 'node:crypto';
+import {join} from 'node:path';
+import {lstatSync,readFileSync,writeFileSync} from 'node:fs';
+import {privateDirectory} from './private-storage.js';
+import type {PgExecutor} from './pg-database.js';
 import {escapeLiteral} from 'pg';
 import type {PgDatabase} from './pg-database.js';
 import {ALL_SCOPES} from './projection-scopes.js';
@@ -729,10 +734,35 @@ function auxiliary(embedding: string) {
   `;
 }
 
-export async function installPgEpoch8Schema(db: PgDatabase, options: {hasPgVector?: boolean; restoreData?:boolean} = {}) {
-  await db.transaction(async tx => {
+// The database and the immutable originals are one vault. A missing half is
+// never permission to adopt an existing database or replace its files.
+export async function verifyVaultIdentity(db:PgExecutor,directory:string,initialize=false){
+  const files=join(directory,'files'),path=join(files,'.vault-id');
+  const entry=lstatSync(path,{throwIfNoEntry:false});
+  const row=await db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='vault-id'");
+  if(!row&&!entry&&initialize){
+    privateDirectory(files);
+    const id=randomUUID();
+    writeFileSync(path,id,{mode:0o600,flag:'wx'});
+    await db.run("INSERT INTO runtime_state(key,value) VALUES('vault-id',$1)",[id]);
+    return;
+  }
+  if(!row||!entry?.isFile()||entry.nlink!==1||!lstatSync(files).isDirectory()||
+     !/^[0-9a-f-]{36}$/.test(row.value)||readFileSync(path,'utf8')!==row.value)
+    throw new StoreError('PostgreSQL vault identity mismatch or missing binding',409);
+}
+
+export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?:string; external?:boolean; hasPgVector?: boolean; restoreData?:boolean} = {}) {
+  return db.transaction(async tx => {
     // Serialize competing first opens, including extension creation and seeding.
     await tx.query('SELECT pg_advisory_xact_lock(hashtext(current_database()), $1)', [PG_EPOCH8_VERSION]);
+    const initialize=options.external?!await tx.get(`SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema'
+      AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e') LIMIT 1`):true;
+    if(!initialize&&options.directory){
+      if(!await tx.get("SELECT WHERE to_regclass('public.runtime_state') IS NOT NULL"))throw new StoreError('External database has no vault identity',409);
+      await verifyVaultIdentity(tx,options.directory);
+    }
     await tx.exec(vault);
     if (await tx.get("SELECT 1 FROM runtime_state WHERE key='content-key-id'")) {
       throw new StoreError(LEGACY_ENCRYPTION_ERROR, 409);
@@ -743,6 +773,10 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {hasPgVecto
     if (incompatible) throw new StoreError('Incompatible Mote PostgreSQL schema. Epoch 8 requires a clean start.', 409);
 
     await tx.exec('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+    if(options.external){
+      try{await db.transaction(inner=>inner.exec('CREATE EXTENSION IF NOT EXISTS vector'));}
+      catch(error){if(!['0A000','58P01','42501'].includes((error as {code:string}).code))throw error;}
+    }
     if (options.hasPgVector) await tx.exec('CREATE EXTENSION IF NOT EXISTS vector');
     const vector = options.hasPgVector ?? !!await tx.get("SELECT 1 FROM pg_extension WHERE extname = 'vector'");
     // Models may use different dimensions. Rank only within one model.
@@ -770,7 +804,7 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {hasPgVecto
       execution, assistant, actionsAndPlugins, auxiliary(embedding),
     ]) await tx.exec(sql);
 
-    if(options.restoreData)return;
+    if(options.restoreData)return vector;
     await tx.run('INSERT INTO projection_revisions(name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING', [ALL_SCOPES]);
     await tx.run(`INSERT INTO change_sequences(name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING`, [[
       'changes', 'action_chunk_changes', 'assistant_change_log', 'assistant_cards', 'assistant_card_versions',
@@ -778,6 +812,8 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {hasPgVecto
     ]]);
     await tx.run(`INSERT INTO runtime_state(key, value) VALUES ('backend_epoch',$1), ('schema_version',$1)
       ON CONFLICT DO NOTHING`, [version]);
+    if(initialize&&options.directory)await verifyVaultIdentity(tx,options.directory,true);
+    return vector;
   });
 }
 

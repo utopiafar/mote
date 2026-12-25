@@ -1,13 +1,13 @@
 import {cp,mkdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
-import {existsSync, mkdtempSync, rmSync} from 'node:fs';
+import {existsSync, readFileSync, mkdtempSync, rmSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {after} from 'node:test';
 import {escapeIdentifier} from 'pg';
 import {EvidenceStore} from '../../src/evidence-store.js';
 import {PgDatabase} from '../../src/pg-database.js';
 import {ManagedPostgresRuntime} from '../../src/pg-runtime.js';
-import {installPgEpoch8Schema} from '../../src/pg-schema.js';
+import {verifyVaultIdentity,installPgEpoch8Schema} from '../../src/pg-schema.js';
 
 const template = 'mote_epoch8_template';
 const clusters = new Set<ManagedPostgresRuntime>();
@@ -101,9 +101,12 @@ async function cloneDatabase(empty = false) {
 // Each generated directory owns a database for the lifetime of this test file.
 // Reopening the same directory exercises real pool shutdown and schema startup.
 // Tests of postmaster lifecycle or legacy files use managed startup directly.
-async function cloneUrl() {
+async function cloneUrl(directory:string) {
   const {runtime, databaseName} = await cloneDatabase();
-  return socketUrl(runtime,databaseName);
+  const url=socketUrl(runtime,databaseName);
+  const db=new PgDatabase(url);
+  try{await verifyVaultIdentity(db,directory,true);}finally{await db.close();}
+  return url;
 }
 
 function socketUrl(runtime:ManagedPostgresRuntime,databaseName:string){
@@ -123,7 +126,7 @@ export function openTestPeer(directory:string){
 // Process-crash tests leave the postmaster owned by the parent runner.
 export function testDatabaseUrl(directory: string) {
   const path = resolve(directory);
-  const url = databasesByDirectory.get(path) ?? cloneUrl();
+  const url = databasesByDirectory.get(path) ?? cloneUrl(path);
   databasesByDirectory.set(path, url);
   return url;
 }
@@ -149,6 +152,9 @@ export async function restoreTestStore(snapshot:string,directory:string) {
   await mkdir(join(directory,'files'),{recursive:true,mode:0o700});
   await cp(join(snapshot,'objects'),join(directory,'files','objects'),{recursive:true});
   await pg.restoreDatabase(join(snapshot,'database.dump'));
+  const db=new PgDatabase(pg.poolConfig);
+  try{await db.run("UPDATE runtime_state SET value=$1 WHERE key='vault-id'",[readFileSync(join(directory,'files','.vault-id'),'utf8')]);}
+  finally{await db.close();}
   return openTestStore(directory);
 }
 

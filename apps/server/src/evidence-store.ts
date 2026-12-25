@@ -36,7 +36,7 @@ import {MobileLayoutQueue} from './mobile-layout-parsers/queue.js';
 import {PgDatabase,type PgTransaction} from './pg-database.js';
 import {broadenedTextSearch,textSearch} from './text-search.js';
 import {dirtyObservationGroups,lockEvidence,PgParams,removeArtifacts,writeChanges} from './pg-evidence.js';
-import {openManagedPostgres,type ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.js';
+import {ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.js';
 import {installPgEpoch8Schema} from './pg-schema.js';
 import {centralOcrState,centralOcrStatusSql} from './plugins/central-ocr-state.js';
 import {privateDirectory} from './private-storage.js';
@@ -186,11 +186,15 @@ export class EvidenceStore {
       const entry=lstatSync(path,{throwIfNoEntry:false});
       if(entry&&(!entry.isDirectory()||entry.uid!==process.getuid?.()))throw new StoreError('Asset storage requires an owned directory',409);
     }
-    const runtime=await openManagedPostgres({...options,dataDir:directory});
+    const runtime=new ManagedPostgresRuntime({...options,dataDir:directory});
+    runtime.assertCleanStart();
+    // External vaults must be provisioned. Never create or modify an external
+    // database before verifying its binding under the schema lock.
+    if(!runtime.databaseUrl)await runtime.start();
     const db=new PgDatabase(runtime.poolConfig);
     try{
       privateDirectory(directory);
-      await installPgEpoch8Schema(db,{hasPgVector:runtime.hasPgVector});
+      runtime.hasPgVector=await installPgEpoch8Schema(db,{directory,external:!!runtime.databaseUrl,hasPgVector:runtime.databaseUrl?undefined:runtime.hasPgVector});
       // Reopening interrupted installations must preserve the same observation
       // groups as ingest. Lock only the missing keys, in bounded pages.
       for(;;){

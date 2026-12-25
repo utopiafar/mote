@@ -33,7 +33,7 @@ if(mode==='seed'){
   await writeFile(join(webRoot,'build-info.json'),await readFile(new URL('../../package.json',import.meta.url),'utf8'));
   for(let index=0;index<175;index++)await writeFile(join(webRoot,'assets',`generated-${index}.js`),'/* Generated static source startup asset */'.repeat(100));
  }
- const node=await buildApp(configurationFromFile(configFile),{backgroundWorker:false,webRoot,agent});
+ const node=await buildApp(configurationFromFile(configFile),{backgroundWorker:false,webRoot,agent,databaseUrl:process.env.MOTE_TEST_BACKLOG_DATABASE});
  try{
   await node.app.ready();await authorizeFixtureModels(node);
   const {ids,receipts,text,sourceId}=await seedSourceMemoryBacklog(node,540,{review:true});
@@ -83,5 +83,5 @@ if(mode==='seed'){
    process.send?.({type:'drain',drains,rejoins,fullDetailReads,durationMs:performance.now()-began,cpuMs:(used.user+used.system)/1000,resumed:request.error===null&&Number(request.ready_at)<Number.MAX_SAFE_INTEGER});
   }
  };
- await startServer({dependencies:{webRoot,agent}});
+ await startServer({dependencies:{webRoot,agent,databaseUrl:process.env.MOTE_TEST_BACKLOG_DATABASE}});
 }else throw Error('Unknown generated source startup fixture mode');

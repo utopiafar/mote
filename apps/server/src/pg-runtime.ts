@@ -134,7 +134,7 @@ export class ManagedPostgresRuntime {
 
   constructor(private readonly options: ManagedPostgresOptions) {
     this.dataDir = resolve(options.dataDir);
-    this.databaseUrl = (options.databaseUrl ?? process.env.MOTE_DATABASE_URL)?.trim() || undefined;
+    this.databaseUrl = options.databaseUrl?.trim() || undefined;
     this.databaseName = this.databaseUrl
       ? new Client(this.databaseUrl).database!
       : options.databaseName ?? 'mote';

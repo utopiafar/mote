@@ -26,7 +26,7 @@ const processScript=String.raw`
  import {join} from 'node:path';
  const config=JSON.parse(process.env.MOTE_TEST_ROUTINE_CONFIG);
  const dataDir=config.initialDocument.storage.dataDir;
- const node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Unexpected model call in admission-only process');},close:async()=>{}}});let clock=Date.parse('2026-11-01T08:00:00Z');node.assistantRoutines.now=()=>clock;
+ const node=await buildApp(config,{databaseUrl:process.env.MOTE_TEST_ROUTINE_DATABASE,backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Unexpected model call in admission-only process');},close:async()=>{}}});let clock=Date.parse('2026-11-01T08:00:00Z');node.assistantRoutines.now=()=>clock;
  await node.app.ready();process.send({type:'ready'});
  process.on('message',async message=>{try{
   clock=Date.parse('2026-11-01T09:00:00Z');
@@ -37,13 +37,11 @@ const processScript=String.raw`
 async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<QueryResult>=async input=>answer(input),configured=true){
  const dataDir=mkdtempSync(join(tmpdir(),'mote-routine-'));
  // The parent owns the socket cluster even when admission is killed mid-transaction.
- const previous=process.env.MOTE_DATABASE_URL;
- process.env.MOTE_DATABASE_URL=await testDatabaseUrl(dataDir);
- t.after(()=>{if(previous===undefined)delete process.env.MOTE_DATABASE_URL;else process.env.MOTE_DATABASE_URL=previous;});
+ const databaseUrl=await testDatabaseUrl(dataDir);
  const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-routine-owner',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
  let clock=Date.parse('2026-11-01T08:00:00Z');
  const build=async()=>{
-  const node=await buildApp(config,{backgroundWorker:false,agent:{configured,query,close:async()=>{}}});
+  const node=await buildApp(config,{databaseUrl,backgroundWorker:false,agent:{configured,query,close:async()=>{}}});
   (node.assistantRoutines as unknown as {now:()=>number}).now=()=>clock;
   await node.app.ready();return node;
  };
@@ -55,7 +53,7 @@ async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<QueryResu
   assert.equal(response.statusCode,200,response.body);return response.json();
  };
  const command=async (action:'on'|'off'|'stop'|'exclude',excludedSourceIds:string[]=[])=>await node.modelAuthorization.command({action,operationId:randomUUID(),revision:(await node.modelAuthorization.view()).revision,...(action==='exclude'?{excludedSourceIds}:{})});
- return {get node(){return node;},dataDir,config,note,create,command,setClock(value:string){clock=Date.parse(value);},async restart(){await node.app.close();node=await build();}};
+ return {get node(){return node;},dataDir,databaseUrl,config,note,create,command,setClock(value:string){clock=Date.parse(value);},async restart(){await node.app.close();node=await build();}};
 }
 
 test('a due rule creates one real A2 task without a new source change and combines missed periods',async t=>{
@@ -116,7 +114,7 @@ test('two Central processes waking the same due rule commit only one occurrence 
  const f=await fixture(t);await f.note('generated-processes');await f.command('on');const rule=await f.create();
  await f.node.app.close();
  const cwd=fileURLToPath(new URL('..',import.meta.url));
- const children=[0,1].map(()=>spawn(process.execPath,['--import','tsx','--input-type=module','-e',processScript],{cwd,env:{...process.env,MOTE_TEST_ROUTINE_CONFIG:JSON.stringify(f.config)},stdio:['ignore','ignore','pipe','ipc']}));
+ const children=[0,1].map(()=>spawn(process.execPath,['--import','tsx','--input-type=module','-e',processScript],{cwd,env:{...process.env,MOTE_TEST_ROUTINE_DATABASE:f.databaseUrl,MOTE_TEST_ROUTINE_CONFIG:JSON.stringify(f.config)},stdio:['ignore','ignore','pipe','ipc']}));
  t.after(()=>{for(const child of children)if(child.exitCode===null)child.kill();});
  const states=children.map(child=>{
   let stderr='';child.stderr!.on('data',chunk=>{stderr+=String(chunk);});
@@ -141,7 +139,7 @@ test('two Central processes waking the same due rule commit only one occurrence 
 test('a process killed after task enqueue leaves the occurrence due for recovery',async t=>{
  const f=await fixture(t);await f.note('generated-crash');await f.command('on');const rule=await f.create();await f.node.app.close();
  const child=spawn(process.execPath,['--import','tsx','--input-type=module','-e',processScript],{
-  cwd:fileURLToPath(new URL('..',import.meta.url)),env:{...process.env,MOTE_TEST_ROUTINE_CONFIG:JSON.stringify(f.config)},stdio:['ignore','ignore','pipe','ipc']});
+  cwd:fileURLToPath(new URL('..',import.meta.url)),env:{...process.env,MOTE_TEST_ROUTINE_DATABASE:f.databaseUrl,MOTE_TEST_ROUTINE_CONFIG:JSON.stringify(f.config)},stdio:['ignore','ignore','pipe','ipc']});
  t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill();});
  let ready=false,stderr='';child.stderr!.on('data',chunk=>{stderr+=String(chunk);});
  child.on('message',message=>{const value=message as {type:string};if(value.type==='ready')ready=true;});

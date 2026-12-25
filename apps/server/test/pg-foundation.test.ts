@@ -526,7 +526,7 @@ test('managed and URL-based custom-format backups restore into independent datab
   const original = process.env.MOTE_DATABASE_URL;
   try {
     process.env.MOTE_DATABASE_URL = url.href;
-    const fromEnv = await openManagedPostgres({dataDir: unused});
+    const fromEnv = await openManagedPostgres({dataDir: unused, databaseUrl: process.env.MOTE_DATABASE_URL});
     assert.equal(fromEnv.databaseName, 'isolated_restore');
     assert.equal(await fromEnv.isReady(), true);
     await fromEnv.stop();
