@@ -12,6 +12,18 @@ export type PgTransactionOptions = {
 type Row = Record<string, unknown>;
 type Result<T> = {rows: T[]; rowCount: number};
 type Hook = () => void | Promise<void>;
+type CommitCheck = AbortSignal | (() => void);
+
+function checkBeforeCommit(check:CommitCheck){
+  if(typeof check!=='function')return check.throwIfAborted();
+  // TypeScript permits an async callback in a void slot. Never let its
+  // pending result escape the synchronous interval before COMMIT.
+  const result:unknown=check();
+  if(result&&typeof (result as PromiseLike<unknown>).then==='function'){
+    void Promise.resolve(result).catch(()=>{});
+    throw new TypeError('Commit checks must be synchronous. Use beforeCommit for database validation.');
+  }
+}
 
 function code(error: unknown) {
   return error && typeof error === 'object' && 'code' in error ? error.code : undefined;
@@ -73,7 +85,7 @@ export abstract class PgExecutor {
 class Frame {
   readonly hooks: Hook[] = [];
   readonly flush = new Set<(db:PgDatabase)=>Promise<void>>();
-  commitChecks?: Set<() => void>;
+  commitChecks?: Set<CommitCheck>;
   readonly staged = new Map<object,Map<unknown,unknown>>();
   private tail = Promise.resolve();
   private active = true;
@@ -108,7 +120,7 @@ export class PgTransaction extends PgExecutor {
   afterCommit(hook: Hook): void { this.current().hooks.push(hook); }
 
   /** Recheck a synchronous, in-process lease after all staged work. */
-  assertAtCommit(check: () => void): void {
+  assertAtCommit(check: CommitCheck): void {
     (this.current().commitChecks ??= new Set()).add(check);
   }
 }
@@ -237,7 +249,7 @@ export class PgDatabase extends PgExecutor {
 
   /** Bind a synchronous authority check to the current write, including
    * any enclosing savepoint. Reads outside a transaction have no commit. */
-  assertAtCommit(check:()=>void){
+  assertAtCommit(check:CommitCheck){
     const frame=this.context.getStore();
     if(!frame)return;
     frame.assertActive();
@@ -332,7 +344,7 @@ export class PgDatabase extends PgExecutor {
       });
       if(this.closing)throw new StoreError('PostgreSQL database is closing',503);
       // No await between the last lease check and submitting COMMIT.
-      if (frame.commitChecks) for (const check of frame.commitChecks) check();
+      if (frame.commitChecks) for (const check of frame.commitChecks) checkBeforeCommit(check);
       // A caught statement error leaves a failed transaction. PostgreSQL then
       // acknowledges COMMIT with ROLLBACK, which must never publish hooks.
       const result = await client.query('COMMIT');

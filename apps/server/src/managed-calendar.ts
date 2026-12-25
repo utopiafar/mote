@@ -161,7 +161,6 @@ export class ManagedCalendar {
   return deliveries;
  }
  async claim(id:string,credential:ConnectionCredential){
-  const check=()=>this.connections.assertActive(credential);
   // Capability commands and proposal writes share actions:proposals. The
   // connection is file-backed, so also check it after the projection flush.
   const result=await this.persistence.write(async ()=>{
@@ -171,9 +170,9 @@ export class ManagedCalendar {
    const managed={...action.managed!,state:claimed.status==='succeeded'?'succeeded' as const:'executing' as const};
    await this.actions.bindManaged(id,managed);
    return {...claimed,managed,uncertainty:''};
-  },check);
+  });
   if(result.mutationAllowed&&!await this.authorized(result))throw new StoreError('Action execution authorization changed',403);
-  check();
+  this.connections.assertActive(credential);
   return {...result,evidence:[]};
  }
  async receipt(id:string,credential:ConnectionCredential,raw:unknown){return await this.persistence.write(async ()=>{

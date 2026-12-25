@@ -353,3 +353,22 @@ test('live source exclusion aborts in-flight automatic work even after more than
  await rejected;
  assert.equal(aborted,true);
 });
+
+for(const action of ['exclude','stop','off'] as const)test('automatic step publication during '+action+' after staged writes follows the owner policy',async t=>{
+ const f=await fixture(t),db=f.store.db;
+ await f.receive('input');await f.control.automatic('background',['input']);
+ const step:ExecutionStep={id:'generated-step',operationId:'generated-operation',kind:'generated',pool:'generated',input:{},state:'waiting',attempts:0,availableAt:0};
+ await f.control.run('background',async()=>f.control.captureStep(step));
+ const written=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+ const publishing=db.transaction(async()=>f.control.commitStep(step,async()=>{
+   await db.run("INSERT INTO runtime_state(key,value) VALUES('generated-output','yes')");
+   db.beforeCommit(async()=>{written.resolve();await release.promise;});
+ }));
+ try{
+   await Promise.race([written.promise,publishing.then(()=>assert.fail('publication missed the barrier'))]);
+   await f.command(action,['fixture']);
+ }finally{release.resolve();}
+ if(action==='off')await publishing;
+ else await assert.rejects(publishing);
+ assert.equal(Boolean(await db.get("SELECT FROM runtime_state WHERE key='generated-output'")),action==='off');
+});

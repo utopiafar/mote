@@ -184,3 +184,39 @@ test('a foreground admission consumes the wake already scheduled before it start
   await draining;
   assert.equal(calls.mock.callCount(),1);
 });
+
+for(const stage of ['intermediate','terminal'])for(const loss of ['abort','expire']){
+ test(stage+' publication rejects '+loss+' during staged writes',async t=>{
+  const {db,start,advance}=await setup(t);
+  const reached=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>(),settled=Promise.withResolvers<void>();
+  const publish=async()=>{
+    await db.run("INSERT INTO runtime_state(key,value) VALUES ('generated-publication','yes')");
+    db.beforeCommit(async()=>{reached.resolve();await resume.promise;});
+  };
+  const queue=start({
+    execute:async(_step,_signal,grant)=>{
+      if(stage==='intermediate')try{await grant.commit(publish);}finally{settled.resolve();}
+    },
+    commit:async()=>{if(stage==='terminal')await publish();},
+  });
+  const id=await queue.enqueue('op','work',{},{id:'generated-job'});
+  const running=queue.tick();
+  try{
+    await reached.promise;
+    if(loss==='abort')queue.abortLocal(id);
+    else advance(86400000);
+  }finally{resume.resolve();await running;}
+  if(stage==='intermediate')await settled.promise;
+  assert.equal(await db.get("SELECT FROM runtime_state WHERE key='generated-publication'"),undefined);
+  assert.notEqual((await queue.get(id))!.state,'succeeded');
+ });
+}
+
+test('the final synchronous lease hook cannot silently drop an async validation',async t=>{
+ const {db}=await setup(t);
+ await assert.rejects(db.transaction(async tx=>{
+   await tx.run("INSERT INTO runtime_state(key,value) VALUES ('async-check','yes')");
+   tx.assertAtCommit(async()=>{});
+ }),/synchronous/i);
+ assert.equal(await db.get("SELECT FROM runtime_state WHERE key='async-check'"),undefined);
+});

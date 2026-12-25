@@ -880,16 +880,22 @@ export class JobQueue {
     if(!await handler.validate(step))throw new ExecutionFailure('stale','input_changed');
     await this.modelAuthority?.assertStep(step);
    };
+   // Both intermediate publications and terminal projections hold the
+   // leased row. Heartbeats cannot extend it while this transaction owns it.
    const lockGrant=async()=>{
-    if(!await db.get(`SELECT id FROM jobs WHERE id=$1 AND fence=$2 AND state='running' AND active AND lease_until>$3 FOR UPDATE`,
-      [row.id,fence,this.now()]))throw revoked();
+    const locked=await db.get<{lease_until:number}>(`SELECT lease_until FROM jobs
+      WHERE id=$1 AND fence=$2 AND state='running' AND active AND lease_until>$3 FOR UPDATE`,[row.id,fence,this.now()]);
+    if(!locked)throw revoked();
+    db.assertAtCommit(()=>{
+     if(!accepted||signal.aborted||this.now()>=locked.lease_until)throw revoked();
+    });
     await assertGrant();
    };
    const grant:ExecutionGrant=Object.freeze({assert:assertGrant,commit:<T>(write:()=>MaybePromise<T>)=>{
     if(db.inTransaction)throw new Error('Execution grant commit requires its own transaction');
     return db.transaction(async()=>{
      await lockGrant();
-     const value=await write();
+     const value=this.modelAuthority?await this.modelAuthority.commitStep(step,write):await write();
      await assertGrant();
      return value;
     },{maxRetries:0});

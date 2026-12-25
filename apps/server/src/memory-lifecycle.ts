@@ -304,7 +304,7 @@ export class MemoryLifecycle {
               const fence=(await this.store.db.get<{fence:string}>('SELECT fence FROM jobs WHERE id=$1',[id]))?.fence;
               const commit=<T>(write:()=>T|Promise<T>):Promise<T>=>this.write(async()=>{
                 signal.throwIfAborted();
-                this.store.db.assertAtCommit(()=>signal.throwIfAborted());
+                this.store.db.assertAtCommit(signal);
                 await this.store.db.get('SELECT id FROM jobs WHERE id=$1 FOR UPDATE',[id]);
                 const current=await this.state(extension.id);
                 if(!fence||!await executor.isCurrentGrant(id,fence)||current.cancelled||current.active?.id!==window.id)throw new StoreError('Lifecycle execution grant expired',409);

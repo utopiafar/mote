@@ -15,7 +15,7 @@ export type ModelDisclosure={sourceId:string};
 /** The owner switch. `excludedSourceIds` is the only remaining scope: new
  * sources participate by default, and an excluded source can be re-included. */
 export type ModelAuthorityView={revision:number;state:'off'|'on';excludedSourceIds:string[]};
-type State=ModelAuthorityView&{lastOperation?:string;lastCommand?:string;manualMemoryJobIds?:string[];automaticStepIds?:string[]};
+type State=ModelAuthorityView&{lastStopRevision?:number;lastOperation?:string;lastCommand?:string;manualMemoryJobIds?:string[];automaticStepIds?:string[]};
 export type AutomaticModelPurpose=`memory:${string}`|'memory'|'working'|'insight'|'activity'|'actions'|'image'|'file'|'embedding'|'semantic'|'integration'|'assistant';
 type AutomaticWork={id:string;kind:'automatic';purpose:AutomaticModelPurpose;roots:string[];sourceIds:Set<string>};
 type ManualWork={id:string;kind:'manual'|'probe';roots:string[];connections:ModelConnection[]};
@@ -101,7 +101,11 @@ export class BackgroundModelAuthorization {
       if(input.action==='on')state.state='on';
       else if(input.action==='off'||input.action==='stop')state.state='off';
       else state.excludedSourceIds=[...input.excludedSourceIds!];
-      state.revision++;state.lastOperation=input.operationId;state.lastCommand=encoded;
+      state.revision++;
+      // Off drains admitted work. Stop also invalidates publications already
+      // in flight, even across a subsequent on command.
+      if(input.action==='stop')state.lastStopRevision=state.revision;
+      state.lastOperation=input.operationId;state.lastCommand=encoded;
       const json=JSON.stringify(state);
       await this.store.db.run("UPDATE runtime_state SET value=$1,updated_at=now() WHERE key='background-model-authorization'",[json]);
       await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
@@ -306,13 +310,14 @@ export class BackgroundModelAuthorization {
     }
     return undefined;
   }
-  private async assert(work:Work,locked?:State){
+  private async assert(work:Work,locked?:State):Promise<State|undefined>{
     if(this.closed)throw pending();
     if(work.kind==='automatic'){
       const state=locked??await this.state();
       const excluded=new Set(state.excludedSourceIds);
       if([...work.sourceIds].some(sourceId=>excluded.has(sourceId)))throw pending();
       if(await asyncSome(work.roots,async root=>!await this.eligible(root,state)))throw pending();
+      return state;
     }
   }
   private async admit(work:Work){
@@ -406,14 +411,17 @@ export class BackgroundModelAuthorization {
   }
   private async assertConnection(authority:Authority,connection?:ModelConnection){
     if(authority.controller.signal.aborted)throw pending();
-    await this.assert(authority.work);
+    const state=await this.assert(authority.work);
     if(authority.controller.signal.aborted)throw pending();
     if(authority.work.kind!=='automatic'&&connection&&authority.work.connections.length&&!authority.work.connections.some(c=>same(c,connection)))throw pending();
+    return state;
   }
   async assertCurrent(connection?:ModelConnection){const authority=this.context.getStore();if(!authority)throw pending();await this.assertConnection(authority,connection);}
   async assertIntegrationAuthority(){
     const authority=this.context.getStore();if(!authority)throw pending();
-    await this.assertConnection(authority);
+    this.protectPublication(authority,await this.assertConnection(authority));
+  }
+  private protectPublication(authority:Authority,admission:State|undefined){
     const db=this.store.db;
     if(!db.inTransaction)return;
     db.assertAtCommit(()=>{if(this.closed||authority.controller.signal.aborted)throw pending();});
@@ -422,6 +430,7 @@ export class BackgroundModelAuthorization {
     // the publication, otherwise the switch row stays locked through COMMIT.
     db.beforeCommit(async()=>{
       const latest=await this.state('share');
+      if(!admission||(latest.lastStopRevision??0)>admission.revision)throw pending();
       await this.assert(authority.work,latest);
       if(latest.excludedSourceIds.length)await this.assertDisclosures(authority,new Set(latest.excludedSourceIds));
     });
@@ -538,11 +547,18 @@ export class BackgroundModelAuthorization {
     if(resolved)await this.assert(resolved.work);
   }
   async commitStep<T>(step:ExecutionStep,task:()=>T|Promise<T>):Promise<T>{
-    await this.assertStep(step);
     const resolved=await this.resolveStepWork(step);
     if(!resolved)return this.context.run(undefined,task);
-    const authority:Authority={work:resolved.work,controller:new AbortController(),disclosures:[]};
-    return this.context.run(authority,async()=>{await this.assert(resolved.work);const result=await task();await this.assert(resolved.work);return result;});
+    const current=this.context.getStore();
+    const authority:Authority=current?.work===resolved.work?current:
+      {work:resolved.work,controller:new AbortController(),disclosures:[]};
+    return this.context.run(authority,async()=>{
+      const admission=await this.assertConnection(authority);
+      const result=await task();
+      if(this.store.db.inTransaction)this.protectPublication(authority,admission);
+      else await this.assertConnection(authority);
+      return result;
+    });
   }
   async runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>{
     await this.assertStep(step);

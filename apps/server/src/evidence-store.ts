@@ -517,7 +517,7 @@ export class EvidenceStore {
           await lockEvidence(tx,prepared.flatMap(p=>p.status==='fulfilled'?captureLocks(p.value.input):[]));
           signal?.throwIfAborted();
           await authorize?.(offset,end);
-          if(signal)tx.assertAtCommit(()=>signal.throwIfAborted());
+          if(signal)tx.assertAtCommit(signal);
           if(assertCurrent)tx.assertAtCommit(assertCurrent);
           const settings=await captureSettings(tx);
           const batch:Outcome[]=[],occurredAt:string[]=[],devices=new Map<string,boolean>();

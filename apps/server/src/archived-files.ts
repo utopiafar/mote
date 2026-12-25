@@ -105,7 +105,7 @@ export class ArchivedFileStore {
     try{
       // Stage bytes before locking the job. The receipt and archive row are one publication.
       const publish=()=>this.store.db.transaction(async tx=>{
-        if(signal)tx.assertAtCommit(()=>signal.throwIfAborted());
+        if(signal)tx.assertAtCommit(signal);
         await lockEvidence(tx,[hash]);
         await authorize?.();
         const duplicate=await tx.get<ArchiveRow>(`SELECT f.metadata_json AS file,(${consistentArchive}) AS valid FROM items f

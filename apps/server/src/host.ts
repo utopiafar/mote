@@ -385,7 +385,6 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const sourceOwner=async(req:FastifyRequest,id:string)=>{
     const pin=pins.get(req);
     if(pin)authorizationPlatform.requests.assertCurrent(pin);
-    else store.db.assertAtCommit(()=>assertRequestActive(req));
     assertRequestActive(req);
     const c=credential(req);if(c)await connections.assertOwnSource(c,id);
     assertRequestActive(req);
