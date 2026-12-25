@@ -353,6 +353,7 @@ export class MemoryPipeline {
   private inputAdmission:MemoryInputAdmission;
   private inputPlans:MemoryInputPlans;
   private active=new Map<string,Promise<MemoryJobDetail>>();
+  private readonly activations=new Set<Promise<void>>();
   private dirtyJobs=new Set<string>();
   private batchTransitions=new Map<string,Map<string,Set<string>>>();
   readonly engine:ExecutionEngine;
@@ -1321,7 +1322,11 @@ export class MemoryPipeline {
     // an active run. Register it only after the activation commits.
     let resolve!:(job:MemoryJobDetail|PromiseLike<MemoryJobDetail>)=>void,reject!:(error:unknown)=>void;
     const task=new Promise<MemoryJobDetail>((yes,no)=>{resolve=yes;reject=no;});
-    void this.activate(id,{task,resolve,reject}).catch(reject);
+    // Admission owns the transaction even before the job joins active. A
+    // detached start (e.g. HTTP 202) can race shutdown while waiting for a row.
+    const activation=this.activate(id,{task,resolve,reject}).catch(reject);
+    this.activations.add(activation);
+    void activation.then(()=>this.activations.delete(activation));
     return task;
   }
   private async activate(id:string,completion:{
@@ -1362,7 +1367,10 @@ export class MemoryPipeline {
     return job;
     });
     const competing=this.active.get(id);
-    if(competing||blockedEarly)return resolve(competing??this.get(id));
+    if(competing)return resolve(competing);
+    // A committed start can be recovered. Do not enqueue new work or leave
+    // an outstanding detail read behind when disposal has already begun.
+    if(blockedEarly||this.closed)return resolve(await this.get(id));
     this.completions.set(id,{resolve,reject});this.active.set(id,task);this.dirtyJobs.add(id);
     try{await this.prepareJob(id,job);}catch(error){this.completions.delete(id);this.active.delete(id);this.dirtyJobs.delete(id);reject(error);}
     this.wake();
@@ -2292,6 +2300,7 @@ export class MemoryPipeline {
   close(){return this.closing??=this.dispose();}
   private async dispose(){
     this.closed=true;this.quiescing=true;
+    await Promise.all(this.activations);
     if(this.owned)await this.engine.close();else if(!this.engine.closed){for(const id of this.active.keys())for(const step of await this.steps(id))await this.engine.cancel(step);}
     await this.settle();await Promise.allSettled([...this.active.values()]);
     const stopped=await Promise.allSettled(this.unregister.splice(0).map(async stop=>await stop()));
