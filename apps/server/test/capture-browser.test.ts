@@ -289,9 +289,12 @@ test('session members sharing a timestamp stay separate and pages do not include
 });
 
  test('derived update cursor is device scoped and paired clients share perception permissions',async t=>{
- const {app,capture,paired}=await fixture(t),phone=await paired(),own=capture(),other=capture('other');
+ const {app,capture,paired,store}=await fixture(t),phone=await paired(),own=capture(),other=capture('other');
  for(const payload of [own,other])assert.equal((await app.inject({method:'POST',url:'/api/captures',headers:auth(),payload})).statusCode,201);
+ const evidence=t.mock.method(store,'evidence');
  const response=await app.inject({url:'/api/capture-browser/updates?deviceId=phone&limit=20',headers:auth(phone.token)});
+ assert.equal(evidence.mock.callCount(),1);
+ assert.deepEqual(new Set(evidence.mock.calls[0].arguments[0]),new Set([own.id,other.id]));
  assert.equal(response.statusCode,200);const page=response.json();assert.deepEqual(page.items.map((i:any)=>i.id),[own.id]);assert(page.nextCursor>0);assert.equal(JSON.stringify(page).includes('imageBase64'),false);
  assert.equal((await app.inject({url:'/api/capture-browser/updates?deviceId=other',headers:auth(phone.token)})).statusCode,200);
  for(const method of ['GET','PUT'] as const){const a=await app.inject({method,url:'/api/perception',headers:auth(phone.token),...(method==='PUT'?{payload:{}}:{})}),b=await app.inject({method,url:'/api/perception',headers:auth(),...(method==='PUT'?{payload:{}}:{})});assert.equal(a.statusCode,b.statusCode);}

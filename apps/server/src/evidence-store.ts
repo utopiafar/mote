@@ -616,22 +616,31 @@ export class EvidenceStore {
     const retrieval={mode:'lexical' as const,degraded:false};
     if(!range.query?.trim())return {...await this.list(range),retrieval};
     const query=range.query,cursor=this.cursor(range.cursor),limit=Math.max(1,Math.min(200,range.limit??50));
-    const recall=async(broaden:boolean)=>{
-      const p=new PgParams(),{where}=this.captureScope(range,p);
-      const corpus=(await this.db.get<{n:number}>(`SELECT count(*) n FROM items i WHERE ${where}`,p.values))!.n;
-      const {terms,sql:predicate}=(broaden?broadenedTextSearch:textSearch)(query,{text:'i.search_text'},p);
+    const scope=new PgParams(),{where}=this.captureScope(range,scope);
+    const plan=(search:typeof textSearch)=>{
+      const params=new PgParams();
+      params.values.push(...scope.values);
+      return search(query,{text:'i.search_text'},params);
+    };
+    const recall=async({terms,sql:predicate,values}:ReturnType<typeof textSearch>)=>{
       const rows=await this.db.all<{id:string;at:Date;body:string;appId:string;appName:string;total:number}>(`
         SELECT i.id,i.context_at at,left(i.search_text,${LEXICAL_SCORE_TEXT_LIMIT}) body,i.app_id AS "appId",
-          i.payload_json->>'appName' AS "appName",count(*) OVER() total FROM items i WHERE ${where} AND (${predicate})
-        ORDER BY i.context_at DESC,i.id DESC LIMIT 4096`,p.values);
+          i.payload_json->>'appName' AS "appName"${range.includeTotal===false?'':',count(*) OVER() total'} FROM items i WHERE ${where} AND (${predicate})
+        ORDER BY i.context_at DESC,i.id DESC LIMIT 4096`,[...scope.values,...values]);
+      if(!rows.length)return {ranked:[],total:0};
+      const corpus=(await this.db.get<{n:number}>(`SELECT count(*) n FROM items i WHERE ${where}`,scope.values))!.n;
       const documents=rows.map(r=>{
         const meta=searchMetaText(r);
         return {id:r.id,at:r.at.toISOString(),meta,body:meta&&r.body.startsWith(meta)?r.body.slice(meta.length).trimStart():r.body};
       });
-      return {ranked:rankDocuments(documents,terms,corpus),total:rows[0]?.total??0};
+      return {ranked:rankDocuments(documents,terms,corpus),total:rows[0].total??rows.length};
     };
-    let result=await recall(false);
-    if(!result.total)result=await recall(true);
+    const literal=plan(textSearch);
+    let result=await recall(literal);
+    if(!result.total){
+      const fallback=plan(broadenedTextSearch);
+      if(fallback.sql!==literal.sql||fallback.values.some((v,i)=>v!==literal.values[i]))result=await recall(fallback);
+    }
     const start=cursor?result.ranked.findIndex(r=>r.id===cursor.id)+1:0;
     const selected=cursor&&!start?[]:result.ranked.slice(start,start+limit);
     const items=await this.records(selected.map(r=>r.id)),last=items.at(-1);

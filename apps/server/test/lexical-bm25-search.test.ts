@@ -388,3 +388,23 @@ test('reopen rebuilds the missing GIN index once without reviving deleted Coding
     try{assert.deepEqual(await indexIdentity(again.db),installed);}finally{await again.close();}
   }finally{await reopened.close();}
 });
+
+test('short Chinese misses issue one recall and long phrases broaden once without counting unused totals',async t=>{
+  const store=await fixture(t);
+  await note(store,0,'星空观察');
+  const queries=t.mock.method(store.db,'query');
+  for(const [query,expected,match] of [['海',1,false],['海浪',1,false],['蓝鲸游过海面',2,false],['星',1,true],['星空',1,true],['星空观察',1,true]] as const){
+    queries.mock.resetCalls();
+    const result=await store.searchPage({query,includeTotal:false});
+    const statements=queries.mock.calls.map(c=>String(c.arguments[0]));
+    const recall=statements.filter(sql=>sql.includes('ILIKE'));
+    const counts=statements.filter(sql=>sql.includes('count(*) n FROM items'));
+    t.diagnostic(query+' recalls='+recall.length+' corpus='+counts.length);
+    assert.equal(recall.length,expected);
+    assert.ok(counts.length<=1);
+    assert.ok(recall.every(sql=>!sql.includes('count(*) OVER()')));
+    assert.equal(result.items.length,Number(match));
+    assert.equal(result.totalCount,undefined);
+  }
+  assert.equal((await store.searchPage({query:'星空'})).totalCount,1);
+});
