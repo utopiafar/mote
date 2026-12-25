@@ -409,3 +409,36 @@ test('owner HTTP status and explicit sync work while a collector credential cann
   assert.equal((await node.app.inject({method:'PATCH',url:'/api/plugin-instances/'+instance.id,headers:collector,payload:{...command((await node.pluginCenter.instanceView(instance.id)).revision),name:'Collector change',scope:'default',configuration:{targetFolder:target,sourceIds:sourceId}}})).statusCode,403);
   assert.equal((await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/disable',headers:collector,payload:command((await node.pluginCenter.instanceView(instance.id)).revision)})).statusCode,403);
 });
+
+test('Markdown reconciles a lost post-rename receipt only for its exact pending bytes',async t=>{
+  const state=mkdtempSync(join(tmpdir(),'mote-markdown-intent-')),target=mkdtempSync(join(tmpdir(),'mote-markdown-output-'));
+  const store=await openTestStore(state),materials=new MaterialStore(store);
+  const outbound=new OutboundExportHost({materials,repoRoot,dataDir:state,home:homedir()});
+  t.after(async()=>{await outbound.close();await store.close();rmSync(state,{recursive:true,force:true});rmSync(target,{recursive:true,force:true});});
+  const sourceId='generated-publish',sync=()=>outbound.sync('generated-export',{targetFolder:target,sourceIds:sourceId});
+  const publish=(body:string)=>materials.publish(draft(sourceId,'record',body,'Generated title'));
+  const material=await publish('Generated body');
+  await store.db.exec(`CREATE FUNCTION fail_export() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'receipt interrupted'; END $$`);
+  const fail=()=>store.db.exec(`CREATE TRIGGER lost_receipt BEFORE INSERT OR UPDATE ON outbound_exports FOR EACH ROW
+    WHEN (NEW.revision='exported') EXECUTE FUNCTION fail_export()`);
+  const resume=()=>store.db.exec('DROP TRIGGER lost_receipt ON outbound_exports');
+  await fail();
+  await assert.rejects(sync(),/receipt interrupted/);
+  const [path]=files(target);
+  assert.ok(path);
+  assert.match(readFileSync(path,'utf8'),/Generated body/);
+  const inode=statSync(path).ino;
+  await resume();
+  const recovered=await sync();
+  assert.deepEqual(recovered.conflicts,[]);
+  assert.equal(recovered.exported,1);
+  assert.equal(statSync(path).ino,inode);
+  await materials.publish({...draft(sourceId,'record','Revised body','Generated title'),id:material.id,origin:material.origin},{expectedRevision:material.revision});
+  await fail();
+  await assert.rejects(sync(),/receipt interrupted/);
+  assert.match(readFileSync(path,'utf8'),/Revised body/);
+  writeFileSync(path,'Owner edit');
+  await resume();
+  assert.deepEqual((await sync()).conflicts.map(c=>c.materialId),[material.id]);
+  assert.equal(readFileSync(path,'utf8'),'Owner edit');
+});

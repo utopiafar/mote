@@ -2,7 +2,7 @@ import {StoreError} from './evidence-store.js';
 import type {MaterialRecord,MaterialStore} from './materials.js';
 import {lockEvidence} from './pg-evidence.js';
 
-type Receipt={relative_path:string;revision:string;content_hash:string|null;state:'exported'|'conflict';conflict_hash:string|null;conflict_at:string|null};
+type Receipt={relative_path:string;revision:string;content_hash:string|null;state:'exported'|'conflict'|'pending';pending_hash?:string;target_hash?:string;conflict_hash:string|null;conflict_at:string|null};
 type Source={kind:string;enabled:boolean;excluded:boolean;access:number;scope:number;created:string};
 export type ExportSelection={sourceId:string;kind?:string;access?:number;scope?:number;created?:string};
 
@@ -51,7 +51,7 @@ export class OutboundExports {
   async item(instanceId:string,materialId:string){
     const value=(await this.db.get<{metadata_json:Receipt}>(`
       SELECT metadata_json FROM outbound_exports WHERE id=$1 AND kind='outbound_export_item'`,['oei:'+instanceId+':'+materialId]))?.metadata_json;
-    return value&&{relativePath:value.relative_path,revision:value.revision,contentHash:value.content_hash,state:value.state};
+    return value&&{relativePath:value.relative_path,revision:value.revision,contentHash:value.content_hash,state:value.state,pendingHash:value.pending_hash,targetHash:value.target_hash};
   }
 
   private async save(instanceId:string,materialId:string,receipt:Receipt){
@@ -67,20 +67,40 @@ export class OutboundExports {
       content_hash:prior?.contentHash??null,conflict_hash:actualHash,conflict_at:new Date().toISOString()});
   }
 
-  async publish(instanceId:string,selection:ExportSelection,material:MaterialRecord,relativePath:string,hash:string,
-    write:(check:()=>Promise<void>)=>Promise<boolean>){
-    await this.db.transaction(async tx=>{
-      await lockEvidence(tx,['material:'+material.id,'source:'+selection.sourceId,'outbound:'+instanceId+':'+material.id]);
-      const check=async()=>{
-        const live=await this.selection(selection.sourceId);
-        if(!live||material.origin.sourceId!==selection.sourceId||selection.kind!==live.kind||selection.created!==live.created||
-          selection.access!==live.access||selection.scope!==live.scope||(await this.materials.get(material.id))?.revision!==material.revision)
-          throw new StoreError('Outbound authority changed',409);
-        await this.materials.read(material.ref,{offset:0,length:1});
-      };
+  async publish(instanceId:string,selection:ExportSelection,material:MaterialRecord,relativePath:string,
+    targetHash:string,existingHash:string|undefined,hash:string,write:(check:()=>Promise<void>)=>Promise<boolean>){
+    if(this.db.inTransaction)throw new StoreError('Outbound intent must commit before publication',409);
+    const keys=['material:'+material.id,'source:'+selection.sourceId,'outbound:'+instanceId+':'+material.id];
+    const check=async()=>{
+      const live=await this.selection(selection.sourceId);
+      if(!live||material.origin.sourceId!==selection.sourceId||selection.kind!==live.kind||selection.created!==live.created||
+        selection.access!==live.access||selection.scope!==live.scope||(await this.materials.get(material.id))?.revision!==material.revision)
+        throw new StoreError('Outbound authority changed',409);
+      await this.materials.read(material.ref,{offset:0,length:1});
+    };
+    const receipt={relative_path:relativePath,revision:material.revision,target_hash:targetHash,conflict_hash:null,conflict_at:null};
+    // Keep the last verified content as well as the intended bytes. A crash can
+    // leave either version on disk, including on the first export.
+    const ready=await this.db.transaction(async tx=>{
+      await lockEvidence(tx,keys);
       await check();
-      if(await write(check))await this.save(instanceId,material.id,{state:'exported',relative_path:relativePath,revision:material.revision,
-        content_hash:hash,conflict_hash:null,conflict_at:null});
+      const prior=await this.item(instanceId,material.id);
+      const intended=prior?.state==='pending'&&prior.targetHash===targetHash&&prior.relativePath===relativePath&&prior.pendingHash===existingHash;
+      if(existingHash!==undefined&&existingHash!==prior?.contentHash&&!intended){
+        await this.conflict(instanceId,material,relativePath,existingHash);
+        return false;
+      }
+      await this.save(instanceId,material.id,{...receipt,state:'pending',content_hash:existingHash??null,pending_hash:hash});
+      return true;
+    },{maxRetries:0});
+    if(!ready)return;
+    await this.db.transaction(async tx=>{
+      await lockEvidence(tx,keys);
+      const intent=await this.item(instanceId,material.id);
+      if(intent?.state!=='pending'||intent.targetHash!==targetHash||intent.pendingHash!==hash||
+        intent.relativePath!==relativePath||intent.revision!==material.revision)throw new StoreError('Outbound intent changed',409);
+      await check();
+      if(await write(check))await this.save(instanceId,material.id,{...receipt,state:'exported',content_hash:hash});
     },{maxRetries:0});
   }
 }

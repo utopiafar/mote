@@ -192,21 +192,27 @@ export class OutboundExportHost {
     const ledger=this.dependencies.materials.outbound;
     const previous=await ledger.item(instanceId,material.id),relativePath=previous?.relativePath??this.relativePath(descriptor,material);
     const existing=await this.readTarget(root,relativePath),existingHash=existing===undefined?undefined:sha256(existing);
-    if(existingHash!==undefined&&existingHash!==previous?.contentHash){
-      await ledger.conflict(instanceId,material,relativePath,existingHash);
-      return;
-    }
     if(previous?.state==='exported'&&previous.revision===material.revision&&existingHash===previous.contentHash)return;
-    const text=await this.materialText(material),content=this.render(descriptor,material,text);
-    await ledger.publish(instanceId,selection,material,relativePath,sha256(content),async check=>{
-      current();
-      const changed=await this.readTarget(root,relativePath);
-      if(changed!==undefined&&sha256(changed)!==existingHash){
-        await ledger.conflict(instanceId,material,relativePath,sha256(changed));
+    // Rendering includes exported_at. Reconcile the exact intended file before rendering a new timestamp.
+    const targetHash=sha256(root);
+    const reconcile=existingHash!==undefined&&previous?.state==='pending'&&previous.targetHash===targetHash&&
+      previous.revision===material.revision&&previous.pendingHash===existingHash;
+    const content=reconcile?undefined:this.render(descriptor,material,await this.materialText(material));
+    const hash=content===undefined?existingHash!:sha256(content);
+    current();
+    await ledger.publish(instanceId,selection,material,relativePath,targetHash,existingHash,hash,async check=>{
+      const unchanged=async()=>{
+        await check();
+        const changed=await this.readTarget(root,relativePath);
+        current();
+        const actual=changed===undefined?undefined:sha256(changed);
+        if(actual===existingHash)return true;
+        if(actual!==undefined)await ledger.conflict(instanceId,material,relativePath,actual);
         return false;
-      }
-      await this.writeTarget(root,relativePath,content,async()=>{await check();current();});
-      return true;
+      };
+      current();
+      if(content===undefined||existingHash===hash)return unchanged();
+      return this.writeTarget(root,relativePath,content,unchanged);
     });
   }
 
@@ -247,7 +253,7 @@ export class OutboundExportHost {
     return await readFile(target);
   }
 
-  private async writeTarget(root:string,relativePath:string,content:string,check:()=>Promise<void>){
+  private async writeTarget(root:string,relativePath:string,content:string,check:()=>Promise<boolean>){
     const target=await this.targetPath(root,relativePath),parent=dirname(target);
     await mkdir(parent,{recursive:true,mode:0o700});
     let parentReal:string;
@@ -256,8 +262,9 @@ export class OutboundExportHost {
     const temporary=join(parent,`.mote-export-${randomUUID()}.tmp`);
     try{
       await writeFile(temporary,content,{mode:0o600,flag:'wx'});
-      await check();
+      if(!await check())return false;
       await rename(temporary,target);
+      return true;
     }finally{await rm(temporary,{force:true});}
   }
 
