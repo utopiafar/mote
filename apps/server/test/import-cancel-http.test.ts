@@ -120,7 +120,7 @@ for(const changed of [false,true])test(`confirm during settled preview cleanup $
  assert.equal((await node.imports.get(id)).status,'completed');assert.equal((await node.store.list()).items.length,1);
 });
 
-test('retry refuses cancelled partial uploads before HTTP acceptance',async t=>{
+for(const boundary of ['between originals','during second original'])test('retry refuses cancelled partial uploads before HTTP acceptance '+boundary,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-import-cancel-'));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-import-cancel-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,close:async()=>{},query:async()=>{throw Error('unexpected model');}}});
@@ -128,14 +128,20 @@ test('retry refuses cancelled partial uploads before HTTP acceptance',async t=>{
  const headers={authorization:'Bearer '+config.privateCredential!.token},requestId=crypto.randomUUID();
  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
  const put=node.archivedFiles.put.bind(node.archivedFiles);
- t.mock.method(node.archivedFiles,'put',async(...args:Parameters<typeof put>)=>{
-   if(args[0].name==='two.txt'){entered.resolve();await release.promise;}
-   return put(...args);
+ const started=t.mock.method(node.archivedFiles,'put',async(...args:Parameters<typeof put>)=>{
+   if(boundary==='during second original'&&args[0].name==='two.txt'){entered.resolve();await release.promise;}
+   const file=await put(...args);
+   if(boundary==='between originals'&&args[0].name==='one.txt'){entered.resolve();await release.promise;}
+   return file;
  });
  const creating=node.imports.create({requestId,files:['one','two','three'].map(name=>({name:name+'.txt',dataBase64:Buffer.from(name).toString('base64')}))});
  await entered.promise;
  try{await node.imports.cancel(requestId);}finally{release.resolve();}
- assert.equal((await creating).status,'cancelled');
+ const cancelled=await creating;
+ assert.equal(cancelled.status,'cancelled');
+ const expected=boundary==='between originals'?['one.txt']:['one.txt','two.txt'];
+ assert.deepEqual(started.mock.calls.map(call=>call.arguments[0].name),expected);
+ assert.deepEqual(cancelled.files.map(file=>file.name),expected);
  const retry=await node.app.inject({method:'POST',url:'/api/imports/'+requestId+'/retry',headers});
  assert.equal(retry.statusCode,409,retry.body);
  assert.match(retry.json().message,/upload the complete input again/i);

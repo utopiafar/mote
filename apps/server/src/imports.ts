@@ -193,22 +193,24 @@ export class ImportStore {
     if(receipt&&!job)throw new StoreError('This import request was deleted; start a new import',410);
     return job?await this.public(job):undefined;
   }
-  async create(raw:unknown,admitInlineUpload?:()=>void):Promise<ImportJob> {
+  async create(raw:unknown,admitInlineUpload?:()=>void,requestSignal?:AbortSignal):Promise<ImportJob> {
     await this.ready;
     if(this.closed)throw new StoreError('Import feature is closed',503);
     const request=importRequestSchema.parse(raw);
-    if(!request.requestId)return this.trackCreation(this.createRequest(request,undefined,admitInlineUpload));
+    if(!request.requestId)return this.trackCreation(this.createRequest(request,undefined,admitInlineUpload,requestSignal));
     const fingerprint=sha256(JSON.stringify(request)),pending=this.creating.get(request.requestId);
     if(pending){if(pending.fingerprint!==fingerprint)throw new StoreError('Import request ID already belongs to a different request',409);return pending.promise;}
-    const promise=this.trackCreation(this.createOnce(request,request.requestId,fingerprint,admitInlineUpload));this.creating.set(request.requestId,{fingerprint,promise});
+    const promise=this.trackCreation(this.createOnce(request,request.requestId,fingerprint,admitInlineUpload,requestSignal));this.creating.set(request.requestId,{fingerprint,promise});
     try{return await promise;}finally{if(this.creating.get(request.requestId)?.promise===promise)this.creating.delete(request.requestId);}
   }
-  private async createOnce(request:ImportRequest,id:string,fingerprint:string,admitInlineUpload?:()=>void){
+  private async createOnce(request:ImportRequest,id:string,fingerprint:string,admitInlineUpload?:()=>void,requestSignal?:AbortSignal){
     const prior=await this.createdRequest(id,fingerprint);
-    return prior??await this.createRequest(request,fingerprint,admitInlineUpload);
+    return prior??await this.createRequest(request,fingerprint,admitInlineUpload,requestSignal);
   }
   private trackCreation(work:Promise<ImportJob>){this.creationJobs.add(work);void work.finally(()=>this.creationJobs.delete(work)).catch(()=>{});return work;}
-  private async createRequest(request:ImportRequest,createFingerprint?:string,admitInlineUpload?:()=>void):Promise<ImportJob> {
+  private async createRequest(request:ImportRequest,createFingerprint?:string,admitInlineUpload?:()=>void,requestSignal?:AbortSignal):Promise<ImportJob> {
+    const access=requestSignal?AbortSignal.any([this.lifetime.signal,requestSignal]):this.lifetime.signal;
+    access.throwIfAborted();
     const configuredPack=request.sourcePackId?this.runtime.sourcePacks?.get(request.sourcePackId):undefined;
     if(request.sourcePackId&&!configuredPack)throw new StoreError('Requested Python Source Pack is not installed on this node',409);
     const entries:{name:string;mimeType?:string;bytes?:Buffer;fileId?:string;path?:string;sizeBytes?:number;identity?:string}[]=[];let total=0;
@@ -229,8 +231,8 @@ export class ImportStore {
       const source=await realpath(resolve(request.directory!)),vault=await realpath(this.store.directory);
       if(inside(source,vault)||inside(vault,source))throw new StoreError('Choose a directory outside the Mote data directory');
       if(!(await lstat(source)).isDirectory())throw new ImportInputError('import_directory_required',moteText('该路径不是目录。填写中央所在机器上可读取的目录'));
-      const walk=async(directory:string,depth:number):Promise<void>=>{this.lifetime.signal.throwIfAborted();if(depth>30)throw new StoreError('Directory nesting exceeds 30 levels',413);for(const name of (await readdir(directory)).sort()){
-        this.lifetime.signal.throwIfAborted();
+      const walk=async(directory:string,depth:number):Promise<void>=>{access.throwIfAborted();if(depth>30)throw new StoreError('Directory nesting exceeds 30 levels',413);for(const name of (await readdir(directory)).sort()){
+        access.throwIfAborted();
         if(name.startsWith('.'))continue;
         const path=join(directory,name),info=await lstat(path,{bigint:true});if(info.isSymbolicLink())throw new StoreError('Directory imports cannot follow symbolic links');
         if(info.isDirectory())await walk(path,depth+1);else if(info.isFile()){
@@ -245,19 +247,21 @@ export class ImportStore {
         throw error;
       }
     }
-    this.lifetime.signal.throwIfAborted();
+    access.throwIfAborted();
     if(!entries.length)throw new StoreError('No files were supplied');
     if(new Set(entries.map(e=>e.name)).size!==entries.length)throw new StoreError('File paths must be unique within an import');
     // Directory enumeration yields; another host may have accepted this request meanwhile.
     if(request.requestId){const existing=await this.createdRequest(request.requestId,createFingerprint!);if(existing)return existing;}
     const now=new Date().toISOString(),id=request.requestId??randomUUID(),workspace=join(this.directory,id);privateDirectory(workspace);privateDirectory(join(workspace,'inputs'));
     const job:InternalJob={preparationRevision:0,recordsProcessed:0,...(createFingerprint?{createFingerprint}:{}),...(request.sourcePackId?{sourcePackId:request.sourcePackId,sourcePackRevision:configuredPack!.revision}:{}),...(request.processing==='automatic'&&!request.sourcePackId&&!request.instruction.trim()&&entries.every(entry=>/\.(txt|md|markdown|csv|tsv|json|jsonl|ndjson|yaml|yml|log|ics|pdf|docx|xlsx)$/i.test(entry.name))?{parserMode:'plain' as const}:{}),processing:request.processing,...(request.imageProfileId?{imageProfileId:request.imageProfileId}:{}),id,name:request.name??(entries.length===1?basename(entries[0].name):moteText("导入 {0} 个文件", entries.length)),instruction:request.instruction,sourceId:'',status:'queued',processingStatus:'archived',createdAt:now,updatedAt:now,files:[],summary:'',warnings:[],archive:{files:0,bytes:0,expandedFiles:0},progress:{total:0,processed:0,imported:0,duplicates:0},captureIds:[],workspace,inputs:[]};
+    const controller=new AbortController(),signal=AbortSignal.any([access,controller.signal]);
     const stage=async (entry:{name:string;bytes?:Buffer;fileId?:string;mimeType?:string;path?:string;sizeBytes?:number;identity?:string})=>{
-      this.lifetime.signal.throwIfAborted();
+      signal.throwIfAborted();
       if(job.inputs.length>=MAX_FILES)throw new StoreError('Expanded archive exceeds 4000 files',413);
       const path=join(workspace,'inputs',archiveRelativePath(entry.name));if(job.inputs.some(i=>i.path===path))throw new StoreError('Archive contains duplicate file paths');
       const description={name:entry.name,relativePath:entry.name,mimeType:entry.mimeType};
       const register=async(file:ArchivedFile)=>{
+        this.store.db.assertAtCommit(access);
         job.files.push(file);job.inputs.push({path,fileId:file.id});job.archive.files++;job.archive.bytes+=file.sizeBytes;
         if(job.files.length===entries.length){
           delete job.originalsPending;job.blockedArchive=false;
@@ -276,6 +280,7 @@ export class ImportStore {
     if(createFingerprint){
       const prior=await this.store.db.transaction(async tx=>{
         await lockEvidence(tx,['import:'+id]);
+        tx.assertAtCommit(access);
         const existing=await this.createdRequest(id,createFingerprint);
         if(existing)return existing;
         await tx.run('INSERT INTO import_create_requests(request_id,fingerprint,job_id) VALUES($1,$2,$1)',[id,createFingerprint]);
@@ -285,20 +290,21 @@ export class ImportStore {
       });
       if(prior)return prior;
     }
-    if(!createFingerprint){job.originalsPending=true;job.blockedArchive=true;await this.save(job);}
-    this.running.add(id);
+    if(!createFingerprint){
+      job.originalsPending=true;job.blockedArchive=true;
+      await this.store.db.transaction(async tx=>{tx.assertAtCommit(access);await this.save(job);});
+    }
+    this.running.add(id);this.expanding.set(id,controller);
     try{
       for(const entry of entries){
         await stage(entry);
         if(job.status==='cancelled')return this.get(id);
         if(job.originalsPending)await yieldTurn();
       }
-      const controller=new AbortController();
-      this.expanding.set(id,controller);
-      try{await this.expand(job,undefined,AbortSignal.any([this.lifetime.signal,controller.signal]));}
-      finally{this.expanding.delete(id);}
-      this.lifetime.signal.throwIfAborted();
+      await this.expand(job,undefined,signal);
+      access.throwIfAborted();
       await this.store.db.transaction(async tx=>{
+        tx.assertAtCommit(access);
         await lockEvidence(tx,['import:'+id]);
         const current=await this.load(id);
         if(current.status!=='cancelled'&&current.preparationRevision===job.preparationRevision)await this.restoreOperation(current);
@@ -307,7 +313,7 @@ export class ImportStore {
       if(error instanceof ExecutionFailure&&error.category==='stale')return this.get(id);
       // An archive callback may have mutated this copy before rollback.
       const persisted=await this.load(id);
-      if(persisted.status==='cancelled'){this.lifetime.signal.throwIfAborted();return this.get(id);}
+      if(persisted.status==='cancelled'){access.throwIfAborted();return this.get(id);}
       if(persisted.originalsPending){
         const job=persisted;
         job.status=this.closed?'cancelled':'failed';job.processingStatus='blocked';
@@ -315,7 +321,7 @@ export class ImportStore {
         try{await this.saveCreation(job);}catch(failure){if(failure instanceof ExecutionFailure&&failure.category==='stale')return this.get(id);throw failure;}
       }
       throw error;
-    }finally{this.running.delete(id);}
+    }finally{this.expanding.delete(id);this.running.delete(id);}
     return this.get(id);
   }
   // Initial archiving and expansion precede the executor lease. Serialize

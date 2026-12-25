@@ -3,7 +3,7 @@ import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {rm} from 'node:fs/promises';
 import {z} from 'zod';
-import type {FastifyInstance} from 'fastify';
+import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {ArchivedFileStore,archiveRelativePath} from './archived-files.js';
 import {FILE_MAX_BYTES,FILE_PART_RECEIPTS} from '@mote/shared';
@@ -69,7 +69,7 @@ export class ImportUploads {
   await rm(join(this.directory,id),{force:true,recursive:true});return file;
  }
 }
-export function registerImportUploads(app:FastifyInstance,uploads:ImportUploads){
+export function registerImportUploads(app:FastifyInstance,uploads:ImportUploads,requestSignal:(request:FastifyRequest)=>AbortSignal){
  const protection=new UploadHttpProtection();protection.install(app);
  app.addContentTypeParser('application/octet-stream',{parseAs:'buffer',bodyLimit:PART},(_req,body,done)=>done(null,body));
  app.addHook('preClose',async()=>uploads.close());
@@ -78,7 +78,7 @@ export function registerImportUploads(app:FastifyInstance,uploads:ImportUploads)
  app.put('/api/import-uploads/:id/parts/:part',{bodyLimit:PART,onRequest:protection.receive},async req=>{const {id,part}=z.object({id:z.string().uuid(),part:z.coerce.number().int().safe().nonnegative()}).parse(req.params);return uploads.part(id,part,req.body as Buffer);});
  app.post('/api/import-uploads/:id/commit',async(req,reply)=>{
   const controller=new AbortController(),abort=()=>{if(!reply.raw.writableEnded)controller.abort();};req.raw.once('aborted',abort);reply.raw.once('close',abort);
-  try{return await protection.commit(req,()=>uploads.commit(z.object({id:z.string().uuid()}).parse(req.params).id,controller.signal));}finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
+  try{return await protection.commit(req,()=>uploads.commit(z.object({id:z.string().uuid()}).parse(req.params).id,AbortSignal.any([controller.signal,requestSignal(req)])));}finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
  });
  return uploads;
 }

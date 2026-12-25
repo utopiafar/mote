@@ -116,14 +116,15 @@ export class ArchivedFileStore {
     return bytes;
   }
   bytes(id:string){return this.bytesAsync(id);}
-  async *bytesAsync(id:string){
+  async *bytesAsync(id:string,signal?:AbortSignal){
     const file=await this.get(id);
     for await(const part of this.store.assets.bytesAsync(file.hash)){
       if((await this.get(id)).hash!==file.hash)throw new StoreError('Archived file changed',409);
+      signal?.throwIfAborted();
       yield part;
     }
   }
-  stream(id:string){return Readable.from(this.bytesAsync(id));}
+  stream(id:string,signal:AbortSignal){return Readable.from(this.bytesAsync(id,signal),{signal,highWaterMark:0});}
 
   async attach(captureId:string,fileIds:string[]){
     return this.store.db.transaction(async tx=>{

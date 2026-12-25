@@ -87,7 +87,7 @@ test('Fastify import and owner routes share real PostgreSQL vault, authorization
     {prepare:async()=>{throw Error('unexpected parser call');},close:async()=>{}});
   close.push(services.close,()=>app.close());
   await services.prepare();
-  services.routes(app);
+  services.routes(app,()=>new AbortController().signal);
   registerModelAuthorizationRoutes(app,modelAuthorization,()=>undefined);
   await services.start();
   const owner=await app.inject({method:'GET',url:'/api/model-authorization'});

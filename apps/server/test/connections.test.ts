@@ -518,3 +518,53 @@ test('collector revoked during source preparation cannot publish evidence or a r
   await inside;await app.inject({method:'DELETE',url:`/api/connections/${client.credentialId}`,headers:headers()});resume();
   assert.equal((await pending).statusCode,401);assert.equal((await sources.history('owned','one')).length,0);assert.equal((await store.list()).items.length,0);
 });
+
+test('paired owner revocation stops the next archive chunk on an open socket',async t=>{
+  const {app,connections,archivedFiles,store}=await fixture(t),client=await paired(app);
+  const {FILE_PART_BYTES}=await import('@mote/shared');
+  const bytes=Buffer.alloc(FILE_PART_BYTES+1000,1);bytes.fill(2,FILE_PART_BYTES);
+  const file=await archivedFiles.put({name:'generated.bin',bytes});
+  const read=store.assets.bytesAsync.bind(store.assets),release=Promise.withResolvers<void>();
+  t.mock.method(store.assets,'bytesAsync',async function*(...args:Parameters<typeof read>){
+    let first=true;
+    for await(const part of read(...args)){if(!first)await release.promise;first=false;yield part;}
+  });
+  const origin=await app.listen({host:'127.0.0.1',port:0});
+  const response=await fetch(origin+'/api/archived-files/'+file.id+'/content',{headers:headers(client.token)});
+  assert.equal(response.status,200);
+  const reader=response.body!.getReader();
+  let seen=0;
+  try{
+    while(seen<FILE_PART_BYTES){
+      const {done,value}=await reader.read();assert.ok(!done);seen+=value.length;
+    }
+    await connections.revoke(client.credentialId);
+  }finally{release.resolve();}
+  await assert.rejects(async()=>{for(;;){const {done,value}=await reader.read();if(done)return;seen+=value.length;}});
+  assert.equal(seen,FILE_PART_BYTES);
+});
+
+test('paired owner revocation after archive insert rolls back upload and allows an authorized retry',async t=>{
+  const {app,connections,store}=await fixture(t),client=await paired(app),authorization=headers(client.token);
+  const started=await app.inject({method:'POST',url:'/api/import-uploads',headers:authorization,payload:{name:'generated.bin',sizeBytes:3}});
+  assert.equal(started.statusCode,200);
+  const path='/api/import-uploads/'+started.json().id;
+  assert.equal((await app.inject({method:'PUT',url:path+'/parts/0',headers:{...authorization,'content-type':'application/octet-stream'},payload:Buffer.from('abc')})).statusCode,200);
+  const {PgTransaction}=await import('../src/pg-database.js');
+  const run=PgTransaction.prototype.run,entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  t.mock.method(PgTransaction.prototype,'run',async function(this:InstanceType<typeof PgTransaction>,...args:Parameters<typeof run>){
+    const result=await run.apply(this,args);
+    if(args[0].includes("VALUES($1,'archived_file'"))store.db.beforeCommit(async()=>{entered.resolve();await release.promise;});
+    return result;
+  });
+  const commit=(token?:string)=>app.inject({method:'POST',url:path+'/commit',headers:headers(token)});
+  const pending=commit(client.token).then(res=>res);
+  try{
+    await Promise.race([entered.promise,pending.then(res=>assert.fail('missed insert '+res.statusCode))]);
+    await connections.revoke(client.credentialId);
+  }finally{release.resolve();}
+  assert.equal((await pending).statusCode,401);
+  assert.equal(await store.db.get("SELECT id FROM items WHERE kind='archived_file'"),undefined);
+  const retry=await commit();assert.equal(retry.statusCode,200);
+  assert.equal((await commit()).json().id,retry.json().id);
+});

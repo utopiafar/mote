@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {formatEvidenceRef} from '@mote/shared';
 import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
-import type {FastifyInstance} from 'fastify';
+import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import type {AgentImportHost} from '../agent-import-host.js';
 import type {ModelConnection,BackgroundModelAuthorization} from '../background-model-authorization.js';
@@ -39,7 +39,7 @@ export interface ImportServices extends PluginLifecycle {
   readonly importTasks:Map<string,Promise<unknown>>;
   launchImport(id:string,task:()=>Promise<unknown>):void;
   launchOwnerImport(id:string,task:()=>Promise<unknown>):void;
-  routes(app:FastifyInstance):void;
+  routes(app:FastifyInstance,requestSignal:(request:FastifyRequest)=>AbortSignal):void;
   close():Promise<void>;
 }
 
@@ -89,7 +89,7 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
       await imports.ready;
       phase='prepared';
     },
-    routes(app:FastifyInstance){
+    routes(app:FastifyInstance,requestSignal:(request:FastifyRequest)=>AbortSignal){
       if(mounted.has(app))throw new StoreError('Import routes are already installed',409);
       if((phase!=='prepared'&&phase!=='active')||!imports||!uploads)throw unavailable();
       const current=imports,currentUploads=uploads;
@@ -98,7 +98,7 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
         const write=request.method!=='GET'&&request.method!=='HEAD';
         if(phase!=='active'&&(phase!=='quiescing'||write))return reply.code(503).send({error:'feature_unavailable'});
       });
-      registerImportUploads(app,currentUploads);
+      registerImportUploads(app,currentUploads,requestSignal);
       // Inline base64 is also a current upload contract. Bound its larger JSON
       // buffers separately; small directory/archive-reference commands bypass
       // this body gate. Request-ID replay is resolved before new admission.
@@ -107,7 +107,7 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
       app.get('/api/imports',async()=>({items:await current.list()}));
       app.get('/api/import-source-packs',async()=>({items:[]}));
       app.post('/api/imports',{bodyLimit:360*1024*1024,onRequest:inlineUploads.receiveLargeJson},async(req,reply)=>{
-        try{const job=await inlineUploads.produce(req,()=>current.create(req.body,()=>inlineUploads.admit(req)));if(job.status==='queued')launchOwnerImport(job.id,()=>current.prepare(job.id));return reply.code(202).send(await current.get(job.id));}
+        try{const job=await inlineUploads.produce(req,()=>current.create(req.body,()=>inlineUploads.admit(req),requestSignal(req)));if(job.status==='queued')launchOwnerImport(job.id,()=>current.prepare(job.id));return reply.code(202).send(await current.get(job.id));}
         catch(error){if(error instanceof ImportInputError)return reply.code(error.statusCode).send({error:error.code,message:error.message,requestId:req.id});throw error;}
       });
       app.post('/api/imports/:id/cancel',async req=>current.cancel(jobId(req.params)));
@@ -142,7 +142,7 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
         launchOwnerImport(id,()=>current.retry(id));return reply.code(202).send(await current.get(id));
       });
       app.get('/api/archived-files/:id',async req=>archivedFiles.get(jobId(req.params)));
-      app.get('/api/archived-files/:id/content',async(req,reply)=>{const id=jobId(req.params),file=await archivedFiles.get(id);return reply.type('application/octet-stream').header('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(file.name).replace(/'/g,'%27')}`).header('Content-Security-Policy',"default-src 'none'; sandbox").send(archivedFiles.stream(id));});
+      app.get('/api/archived-files/:id/content',async(req,reply)=>{const id=jobId(req.params),file=await archivedFiles.get(id);return reply.type('application/octet-stream').header('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(file.name).replace(/'/g,'%27')}`).header('Content-Security-Policy',"default-src 'none'; sandbox").send(archivedFiles.stream(id,requestSignal(req)));});
       app.get('/api/captures/:id/archived-files',async req=>{const record=(await evidenceReader.evidence([formatEvidenceRef('capture',z.string().uuid().parse((req.params as {id:string}).id))],navigationScopeSchema.parse(req.query)))[0];if(!record)throw new StoreError('Capture not found',404);return {items:await archivedFiles.listForCapture(record.id)};});
     },
     async start(){
