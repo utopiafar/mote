@@ -613,7 +613,12 @@ export class MemoryPipeline {
       stamps.add(batch.transitionStamp!);markers.set(batch.id,stamps);this.batchTransitions.set(jobId,markers);
     }
   }
-  private async checkpoint(chunk:Chunk){return Boolean(await this.store.db.get('SELECT key FROM memory_checkpoints WHERE key=$1',[chunk.key]));}
+  private async unchecked(chunks:readonly Chunk[]){
+    if(!chunks.length)return [];
+    const rows=await this.store.db.all<{key:string}>('SELECT key FROM memory_checkpoints WHERE key=ANY($1::text[])',[chunks.map(chunk=>chunk.key)]);
+    const completed=new Set(rows.map(row=>row.key));
+    return chunks.filter(chunk=>!completed.has(chunk.key));
+  }
   async get(id:string):Promise<MemoryJobDetail> {
     const job=await this.storedJob(id),batches=await this.batches(id),failedBatches=batches.filter(b=>b.status==='failed').length,supersededBatches=batches.filter(b=>b.status==='superseded').length,plans=await this.planView(id);
     const memoryIds=await asyncFilter([...new Set(batches.flatMap(b=>b.memoryIds))],async memoryId=>await this.store.db.get('SELECT id FROM memories WHERE id=$1',[memoryId]));
@@ -685,11 +690,13 @@ export class MemoryPipeline {
     if(!input.evidenceIds.length)throw new StoreError('No evidence in this range',409);
     const selectedRecipes=input.recipes?.map(ref=>{try{return this.strategies.resolve(ref);}catch{throw new StoreError('Memory recipe is unavailable',409);}});
     if(selectedRecipes&&!this.options.phases.review)throw new StoreError('Memory recipes require the host review executor',409);
+    const selectedIds=[...new Set(input.evidenceIds)];
+    const currentRefs=await this.inputAdmission.currentMaterialRefs(selectedIds);
     const plans=await asyncMap((selectedRecipes??[undefined]),async recipe=>{
       const pins=new Map<string,MaterialInputPin>();
       const selections=new Map<string,MaterialInputPin&{ready:boolean}>();
-      const ids=await asyncFilter([...new Set(input.evidenceIds)],async id=>{
-        const ref=await this.inputAdmission.currentMaterialRef(id);let selection=ref?selections.get(ref):undefined;
+      const ids=await asyncFilter(selectedIds,async id=>{
+        const ref=currentRefs.get(id);let selection=ref?selections.get(ref):undefined;
         if(!selection){
           const required=recipe?.binding.requires??(ref&&this.inputAdmission.hasSelection?await this.inputAdmission.requirements(ref)??['material']:undefined);
           if(!required)return true;
@@ -793,6 +800,14 @@ export class MemoryPipeline {
   }
   private async makeBatches(job:MemoryJob,plans:ReadyInputScope[],evidenceRanges?:EvidenceRange[],startIndex=0,contextEvidenceRanges?:EvidenceRange[]){
     const budget=job.batchCharacters,all:Chunk[]=[],authorizedChunks:Chunk[]=[],authorizedKeys=new Set<string>(),refsByEvidence=await this.artifactRefsByEvidence(job,true);let skippedChunks=0;
+    const pending:Chunk[]=[];
+    const flush=async()=>{
+      const remaining=await this.unchecked(pending);
+      skippedChunks+=pending.length-remaining.length;
+      pending.length=0;
+      all.push(...remaining);
+      if(all.length>10000)throw new StoreError('Memory input exceeds 10000 chunks; use smaller jobs',413);
+    };
     const records=new Map((await this.options.memories.readCurrentEvidence(plans.flatMap(plan=>plan.ids))).map(record=>[record.id,record]));
     const imageLocators=await memoryImageLocators(this.store,[...records.keys()]);
     for(const plan of plans)for(const id of plan.ids){
@@ -812,11 +827,12 @@ export class MemoryPipeline {
           const chunk:Chunk={...(materialInputFingerprints.length?{materialInputFingerprints}:{}),...(target?{}:{contextOnly:true as const}),id,profile:profile.id,profileVersion:profile.version,strategy,reviewFingerprint:strategy?undefined:reviewFingerprint,group:JSON.stringify([strategy??null,profile.group]),offset,length:end-offset,fingerprint,key:''};
           chunk.key=this.chunkKey(job,chunk,refsByEvidence,image);
           if(!authorizedKeys.has(chunk.key)){authorizedKeys.add(chunk.key);authorizedChunks.push({...chunk});}
-          if(target){if(await this.checkpoint(chunk))skippedChunks++;else all.push(chunk);}
-          if(all.length>10000)throw new StoreError('Memory input exceeds 10000 chunks; use smaller jobs',413);offset=end;
+          if(target){pending.push(chunk);if(pending.length===1024)await flush();}
+          offset=end;
         }
       }
     }
+    await flush();
     const groups:Chunk[][]=[];let group:Chunk[]=[],characters=0;for(const chunk of all){const selected=(chunk.strategy?chunk.strategy.workContract:job.workContract)==='range-evaluation@1';if(group.length&&(group[0].group!==chunk.group||characters+chunk.length>budget||!selected&&group.length>=20)){groups.push(group);group=[];characters=0;}group.push(chunk);characters+=chunk.length;}if(group.length)groups.push(group);
     const batches:StoredBatch[]=groups.map((chunks,index)=>{
       const ids=new Set(chunks.map(c=>c.id)),selected=plans.filter(plan=>JSON.stringify(plan.strategy)===JSON.stringify(chunks[0].strategy)&&plan.ids.some(id=>ids.has(id)));
@@ -1193,7 +1209,8 @@ export class MemoryPipeline {
     const db=this.store.db;
     await db.transaction(async()=>{
       const states=await asyncMap(plans,async plan=>await this.inputAdmission.evaluatePlan(plan,job.modelProfileId)),ready=states.flatMap((state,index)=>state.state==='ready'?[{...state.scope,planIds:[plans[index].id]}]:[]);
-      const raw=await asyncFilter([...new Set(input.evidenceIds)],async id=>!await this.inputAdmission.currentMaterialRef(id));
+      const refs=await this.inputAdmission.currentMaterialRefs(input.evidenceIds);
+      const raw=[...new Set(input.evidenceIds)].filter(id=>!refs.has(id));
       for(const recipe of input.recipes??[]){const selected=this.strategies.resolve(recipe);if(raw.length&&!selected.binding.requires){const refs=await this.inputAdmission.admit(raw,undefined,job.modelProfileId);ready.push({strategy:selected.binding,ids:raw,inputs:[],refs,planIds:[]});}}
       const grouped=new Map<string,ReadyInputScope[]>();for(const scope of ready){const key=JSON.stringify(scope.strategy),items=grouped.get(key)??[];items.push(scope);grouped.set(key,items);}
       const made=await this.makeBatches(job,[...grouped.values()].flat()),batches=made.batches;job.skippedChunks=made.skippedChunks;job.evidenceIds=[...new Set(ready.flatMap(plan=>plan.ids))];job.totalBatches=batches.length;
@@ -1859,7 +1876,11 @@ export class MemoryPipeline {
       }
       await this.saveBatch(batch);
       if(this.ownerQuestions&&output.coverage)await this.scheduleContextFeedback(job,batch,chunks,output.coverage);
-      for(const chunk of chunks)if(!batch.coverage?.some(member=>member.id===chunk.id&&member.offset===chunk.offset&&member.length===chunk.length&&['needs_owner_input','needs_context'].includes(member.state)))await this.store.db.run('INSERT INTO memory_checkpoints(key,evidence_id,completed_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[chunk.key,chunk.id,new Date().toISOString()]);
+      const completed=chunks.filter(chunk=>!batch.coverage?.some(member=>member.id===chunk.id&&member.offset===chunk.offset&&
+        member.length===chunk.length&&['needs_owner_input','needs_context'].includes(member.state)));
+      if(completed.length)await this.store.db.run(`INSERT INTO memory_checkpoints(key,evidence_id,completed_at)
+        SELECT key,id,$3 FROM unnest($1::text[],$2::text[]) AS done(key,id) ON CONFLICT DO NOTHING`,
+        [completed.map(chunk=>chunk.key),completed.map(chunk=>chunk.id),new Date().toISOString()]);
     }});
   }
   /** The existing declaration continuation belongs to a published Material.
@@ -1921,7 +1942,7 @@ export class MemoryPipeline {
     let chunks:Chunk[]=[];
     if(!await observeCurrent(async ()=>{
       if(batch.chunks.every(c=>!c.strategy&&c.profile!=='coding')&&job.skillVersion!==currentSkill){batch.skillVersion=currentSkill;batch.chunks=batch.chunks.map(c=>({...c,key:sha256(JSON.stringify([c.id,c.fingerprint,c.offset,c.length,currentSkill,c.reviewFingerprint]))}));await this.saveBatch(batch);}
-      chunks=await asyncFilter(batch.chunks,async chunk=>!await this.checkpoint(chunk));const skipped=batch.chunks.length-chunks.length;if(skipped>0){const currentJob=await this.storedJob(id);currentJob.skippedChunks+=skipped;await this.saveJob(currentJob);}
+      chunks=await this.unchecked(batch.chunks);const skipped=batch.chunks.length-chunks.length;if(skipped>0){const currentJob=await this.storedJob(id);currentJob.skippedChunks+=skipped;await this.saveJob(currentJob);}
     }))throw new ExecutionFailure('waiting','interrupted');
     // Only Coding chunks without a recipe depend on this profile version. Reading every
     // personal/recipe segment separately reparses the same recording context

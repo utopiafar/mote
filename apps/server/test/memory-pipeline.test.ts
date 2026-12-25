@@ -1036,3 +1036,29 @@ for (const method of ['validateStep','validateGrant']) test('a post-claim storag
  assert.equal(calls,1);
  assert.equal(await readOriginal(),before);
 });
+
+test('one Memory batch uses set reads and a set write while rechecking checkpoints',async t=>{
+ const {store,sources,pipeline}=await fixtureWithActivity(t,{models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>empty()}});
+ const ids:string[]=[];
+ for(let i=0;i<12;i++)ids.push((await publishMemorySource(sources,'generated',item('set-'+i))).id);
+ const queries=t.mock.method(store.db,'query');
+ const measure=()=>{
+   const sql=queries.mock.calls.map(call=>String(call.arguments[0]));
+   return {all:sql.length,materials:sql.filter(q=>q.includes('SELECT e.content_text evidence_id,h.item_id')).length,
+     reads:sql.filter(q=>q.includes('SELECT key FROM memory_checkpoints')).length,
+     writes:sql.filter(q=>q.includes('INSERT INTO memory_checkpoints')).length};
+ };
+ const job=await pipeline.create({evidenceIds:ids}),creation=measure();
+ const done=await pipeline.run(job.id),execution=measure();
+ t.diagnostic(JSON.stringify({creation,execution,batches:done.batches.length}));
+ assert.equal(done.status,'completed');
+ assert.equal(done.batches.length,1);
+ assert.equal(creation.materials,3,'selection plus two independent admission checks');
+ assert.equal(creation.reads,1);
+ assert.equal(execution.reads,1);
+ assert.equal(execution.writes,1);
+ assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))?.n,ids.length);
+ const repeated=await pipeline.create({evidenceIds:ids});
+ assert.equal(repeated.skippedChunks,ids.length);
+ assert.equal(repeated.totalBatches,0);
+});
