@@ -1,6 +1,6 @@
 import {openTestStore} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
-import {openManagedPostgres} from '../src/pg-runtime.js';
+import {createBackup,restoreBackup} from '../../../scripts/vault-backup.mjs';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,realpathSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -164,10 +164,8 @@ test('a PostgreSQL dump preserves the cold original and its pending layout job',
       return await cold(store,input.id);
     }finally{await store.close();}
   })();
-  const original=await openManagedPostgres({dataDir:source,databaseUrl:''});
-  try{await original.dumpDatabase(snapshot);}finally{await original.stop();}
-  const fresh=await openManagedPostgres({dataDir:target,databaseUrl:''});
-  try{await fresh.restoreDatabase(snapshot);}finally{await fresh.stop();}
+  await createBackup(source,snapshot);
+  await restoreBackup(target,snapshot);
   const restored=await EvidenceStore.open(target,{databaseUrl:''});
   try{
     assert.deepEqual(await cold(restored,input.id),row);

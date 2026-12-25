@@ -7,7 +7,7 @@ import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {openManagedPostgres} from '../src/pg-runtime.js';
+import {createBackup,restoreBackup} from '../../../scripts/vault-backup.mjs';
 import {PluginHost} from '../src/runtime-scope.js';
 import {StateError, stateLimits, type ScopeIdentity, type StateLimits, type StateStore} from '@mote/shared/plugin-contracts';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
@@ -216,10 +216,8 @@ test('restart and the existing whole-database backup retain current-format state
     }finally{await restoredHost.close();await restored.close();}
   };
   await verify(source);
-  const original=await openManagedPostgres({dataDir:source,databaseUrl:''});
-  try{await original.dumpDatabase(dump);}finally{await original.stop();}
-  const target=await openManagedPostgres({dataDir:restoreDirectory,databaseUrl:''});
-  try{await target.restoreDatabase(dump);}finally{await target.stop();}
+  await createBackup(source,dump);
+  await restoreBackup(restoreDirectory,dump);
   await verify(restoreDirectory);
 });
 

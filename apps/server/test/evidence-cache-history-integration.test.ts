@@ -5,7 +5,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {openManagedPostgres} from '../src/pg-runtime.js';
+import {createBackup,restoreBackup} from '../../../scripts/vault-backup.mjs';
 import {syncContextArtifactEdges} from '../src/evidence-links.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
 import {checkInstallRetry,assertNativeSearchIndexes} from './helpers/pg-catalog.js';
@@ -95,10 +95,8 @@ test('real backup and restore retain conversation authority while transactional 
  const childId='c'.repeat(64);await f.node.store.archive.save(childId,'generated-child','1'.repeat(64),{kind:'semantic',text:'Generated child context',metadata:{}},[],'generated','1','generated',[],[{id:f.artifactId,revision:'1'.repeat(64)}]);
  await f.node.working.compact(f.conversationId,{...defaultLifecycleSettings,recentTurns:0},async()=>result([],'Generated retained summary.'));
  const before=await f.node.conversations.get(f.conversationId);await f.node.app.close();
- const source=await openManagedPostgres({dataDir:f.node.store.directory,databaseUrl:''});
- try{await source.dumpDatabase(snapshot);}finally{await source.stop();}
- const copy=await openManagedPostgres({dataDir:target,databaseUrl:''});
- try{await copy.restoreDatabase(snapshot);}finally{await copy.stop();}
+ await createBackup(f.node.store.directory,snapshot);
+ await restoreBackup(target,snapshot);
  const seen:QueryInput[]=[],agent={configured:true,close:async()=>{},query:async(input:QueryInput)=>{seen.push(input);return result([]);}};
  restored=await buildApp(config(target),{backgroundWorker:false,agent});
  const ask=async()=>{const response=await restored!.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:f.conversationId,question:'Discuss the retained generated proposal'}});assert.equal(response.statusCode,200,response.body);};

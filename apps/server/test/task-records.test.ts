@@ -1,3 +1,4 @@
+import {resolvePostgresBinaries} from '../src/pg-runtime.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
 import test from 'node:test';
@@ -7,7 +8,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {openManagedPostgres} from '../src/pg-runtime.js';
+import {createBackup,restoreBackup} from '../../../scripts/vault-backup.mjs';
 import type {EvidenceDependencies} from '@mote/shared';
 import {EvidenceStore as Store,StoreError} from '../src/evidence-store.js';
 import {TaskRecords,type AssertTaskCurrent} from '../src/task-records.js';
@@ -237,16 +238,13 @@ test('private task bodies survive complete backup and never appear in ordinary m
   await store.close();
   // Private PostgreSQL archive and its table of contents replace the
   // SQLite copy and file manifest. Restore to an independent postmaster.
-  const original=await openManagedPostgres({dataDir:source,databaseUrl:''});
-  try{
-    await original.dumpDatabase(snapshot);
-    assert.equal(statSync(snapshot).mode&0o777,0o600);
-    const catalog=execFileSync(original.binaries.pgRestore,['--list',snapshot],{encoding:'utf8'});
-    assert.match(catalog,/TABLE DATA public task_records/);
-    assert.doesNotMatch(catalog,/Generated private/);
-  }finally{await original.stop();}
-  const restored=await openManagedPostgres({dataDir:target,databaseUrl:''});
-  try{await restored.restoreDatabase(snapshot);}finally{await restored.stop();}
+  await createBackup(source,snapshot);
+  const dump=join(snapshot,'database.dump');
+  assert.equal(statSync(dump).mode&0o777,0o600);
+  const catalog=execFileSync(resolvePostgresBinaries().pgRestore,['--list',dump],{encoding:'utf8'});
+  assert.match(catalog,/TABLE DATA public task_records/);
+  assert.doesNotMatch(catalog,/Generated private/);
+  await restoreBackup(target,snapshot);
   store=await Store.open(target,{databaseUrl:''});tasks=new TaskRecords(store);
   assert.deepEqual(await tasks.get(task.id),finished);assert.deepEqual(await tasks.input(task.id,finished.revision,ownerInputOnly),input.input);assert.deepEqual(await tasks.result(task.id,finished.revision,ownerInputOnly),{answer:'Generated private result marker'});
   assert.equal((await store.storageBreakdown()).plugins.find(plugin=>plugin.plugin==='task-records')!.bytes,bytes);

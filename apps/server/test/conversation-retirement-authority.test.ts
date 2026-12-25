@@ -1,5 +1,5 @@
 import {rejectPgWrites} from './fixtures/pg-writer.js';
-import {openManagedPostgres} from '../src/pg-runtime.js';
+import {createBackup,restoreBackup} from '../../../scripts/vault-backup.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -63,10 +63,8 @@ test('ordinary receipts are transactional, exact to turn and run, body-free, and
  const dir=await mkdtemp(join(tmpdir(),'mote-retirement-backup-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const dump=join(dir,'retirement.pgdump'),target=join(dir,'restore');
  await node.app.close();
- const source=await openManagedPostgres({dataDir:node.store.directory,databaseUrl:''});
- try{await source.dumpDatabase(dump);}finally{await source.stop();}
- const cluster=await openManagedPostgres({dataDir:target,databaseUrl:''});
- try{await cluster.restoreDatabase(dump);}finally{await cluster.stop();}
+ await createBackup(node.store.directory,dump);
+ await restoreBackup(target,dump);
  const restored=await Store.open(target,{databaseUrl:''});try{const restoredConversations=new Conversations(restored);assert.deepEqual([...await restoredConversations.assertHistoryContext(snapshot)],[id]);assert.equal((await restoredConversations.referenceAvailability(conversationId,id)).available,false);assert.equal((await restored.evidence([id])).length,0);await restoredConversations.delete(conversationId);assert.equal((await restored.db.get('SELECT count(*) n FROM conversation_retired_roots'))!.n,0);}finally{await restored.close();}
 });
 

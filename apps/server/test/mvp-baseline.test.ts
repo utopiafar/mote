@@ -5,7 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {mkdtempSync,readFileSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {openManagedPostgres} from '../src/pg-runtime.js';
+import {createBackup,restoreBackup} from '../../../scripts/vault-backup.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {buildApp,type QueryAgent} from '../src/app.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
@@ -72,10 +72,8 @@ test('current backup restores a durable query and never repeats its completed an
  await node.app.close();
  // The durable query and its execution lease live in PostgreSQL. Exercise
  // pg_dump and pg_restore against distinct managed data directories.
- const original=await openManagedPostgres({dataDir:source,databaseUrl:''});
- try{await original.dumpDatabase(backup);}finally{await original.stop();}
- const restored=await openManagedPostgres({dataDir:target,databaseUrl:''});
- try{await restored.restoreDatabase(backup);}finally{await restored.stop();}
+ await createBackup(source,backup);
+ await restoreBackup(target,backup);
  const agent:QueryAgent={configured:true,close:async()=>{},query:async()=>{calls++;return result();}};
  node=await buildApp(config(target),{agent,backgroundWorker:false});await node.app.ready();
  await until(async ()=>(await node.conversations.message(turnId)).status==='completed');
