@@ -85,6 +85,7 @@ export abstract class PgExecutor {
 class Frame {
   readonly hooks: Hook[] = [];
   readonly flush = new Set<(db:PgDatabase)=>Promise<void>>();
+  readonly projections = new Set<(db:PgDatabase)=>Promise<void>>();
   commitChecks?: Set<CommitCheck>;
   readonly staged = new Map<object,Map<unknown,unknown>>();
   private tail = Promise.resolve();
@@ -238,13 +239,13 @@ export class PgDatabase extends PgExecutor {
     });
   }
 
-  /** Flush a domain's staged writes once, at the end of the outer transaction.
-   * A rolled-back savepoint contributes neither changes nor a callback. */
-  beforeCommit(write:(db:PgDatabase)=>Promise<void>){
+  /** Both commands and publishers lock domain state before projection rows,
+   * regardless of which savepoint first requested a revision. */
+  beforeCommit(write:(db:PgDatabase)=>Promise<void>,phase:'domain'|'projection'='domain'){
     const frame=this.context.getStore();
     if(!frame)throw Error('No active transaction');
     frame.assertActive();
-    frame.flush.add(write);
+    (phase==='projection'?frame.projections:frame.flush).add(write);
   }
 
   /** Bind a synchronous authority check to the current write, including
@@ -316,6 +317,7 @@ export class PgDatabase extends PgExecutor {
         parent.staged.set(owner,merged);
       }
       for(const write of child.flush)parent.flush.add(write);
+      for(const write of child.projections)parent.projections.add(write);
       if (child.commitChecks) {
         const checks = parent.commitChecks ??= new Set();
         for (const check of child.commitChecks) checks.add(check);
@@ -340,6 +342,7 @@ export class PgDatabase extends PgExecutor {
       const value = await this.invoke(frame, async tx=>{
         const result=await fn(tx);
         for(const write of frame.flush)await write(this);
+        for(const write of frame.projections)await write(this);
         return result;
       });
       if(this.closing)throw new StoreError('PostgreSQL database is closing',503);

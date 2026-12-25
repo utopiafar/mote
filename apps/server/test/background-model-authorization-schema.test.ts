@@ -56,6 +56,8 @@ test('reopen recovers batch authority, manual Memory retries and automatic steps
   assert.equal(await control.stepAuthority('batch:manual-b:item:0'),'batch:manual-b');
   assert.equal(await control.stepAuthority('mem-step-1'),'owner-memory:j1');
   assert.equal(await control.stepAuthority('generic-step-1'),'automatic-step:generic-step-1');
+  assert.deepEqual(await store.db.get("SELECT automatic_model_sources FROM jobs WHERE id='generic-step-1'"),{automatic_model_sources:[]});
+  assert.equal((await store.db.get("SELECT value::jsonb ? 'automaticStepIds' AS legacy FROM runtime_state WHERE key=$1",[key]))?.legacy,false);
  }
 });
 

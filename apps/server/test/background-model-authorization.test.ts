@@ -1,4 +1,5 @@
 import {openTestStore} from './helpers/pg-test-harness.js';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -8,6 +9,7 @@ import {randomUUID} from 'node:crypto';
 import {BackgroundModelAuthorization,modelConnection,type ModelConnection} from '../src/background-model-authorization.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine,type ExecutionStep} from '../src/execution-engine.js';
+import {bumpProjectionRevision,IDEAS_BASE_REVISION,readProjectionRevision} from '../src/projection-revisions.js';
 
 async function fixture(t:import('node:test').TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-model-authority-')),store=await openTestStore(directory);
@@ -256,6 +258,35 @@ test('a shared executor restores only its step authority and prevents stopped la
   assert.equal(receivedAbort,true);assert.equal(published,false);assert.notEqual((await engine.get('step'))!.state,'succeeded');
 });
 
+for(const probe of ['lock','restart'] as const)test('automatic step ownership follows its job across '+probe,async t=>{
+ const f=await fixture(t),db=f.store.db,engine=new ExecutionEngine(f.store);
+ engine.bindModelAuthority(f.control);t.after(()=>engine.close());
+ await f.command('on');await f.receive('input','source-a');await f.control.automatic('parent',['input'],'working');
+ engine.register({kind:'derived',pool:'fixture',concurrency:()=>1,validate:()=>true,execute:async()=>({}),commit:()=>{}});
+ const outside=AsyncLocalStorage.snapshot();
+ await f.control.run('parent',async()=>db.transaction(async()=>{
+  await engine.enqueue('workflow:generated','derived',{},{id:'child'});
+  assert.equal(await f.control.stepAuthority('child'),'parent');
+  if(probe==='lock'){
+   // Publishing another operation takes the tree lock before checking the
+   // switch. Registration cannot take the opposite order, even in a savepoint.
+   await outside(async()=>assert.ok(await db.get("SELECT value FROM runtime_state WHERE key='background-model-authorization' FOR UPDATE NOWAIT")));
+  }
+  await assert.rejects(db.transaction(async()=>{
+   await engine.enqueue('workflow:generated','derived',{},{id:'rolled-back'});
+   throw Error('abort child');
+  }),/abort child/);
+ },{maxRetries:0}));
+ assert.equal(await f.control.stepAuthority('rolled-back'),undefined);
+ const child=(await engine.get('child'))!;
+ f.restart();
+ assert.equal(await f.control.stepAuthority('child'),'automatic-step:child');
+ await f.command('exclude',['unrelated']);await f.control.assertStep(child);
+ await f.command('exclude',['source-a']);
+ await assert.rejects(f.control.assertStep(child),{statusCode:502});
+ await assert.rejects(f.control.commitStep(child,()=>assert.fail('excluded source reached publication')),{statusCode:502});
+});
+
 test('committed dependent steps retain the parent admission while unrelated executor callers cannot supply it',async t=>{
  const f=await fixture(t),engine=new ExecutionEngine(f.store);engine.bindModelAuthority(f.control);t.after(()=>engine.close());
  await f.command('on');await f.receive('input');await f.control.automatic('parent',['input']);f.control.manual('unrelated','manual');
@@ -357,18 +388,24 @@ test('live source exclusion aborts in-flight automatic work even after more than
 for(const action of ['exclude','stop','off'] as const)test('automatic step publication during '+action+' after staged writes follows the owner policy',async t=>{
  const f=await fixture(t),db=f.store.db;
  await f.receive('input');await f.control.automatic('background',['input']);
+ const before=await readProjectionRevision(db,IDEAS_BASE_REVISION);
  const step:ExecutionStep={id:'generated-step',operationId:'generated-operation',kind:'generated',pool:'generated',input:{},state:'waiting',attempts:0,availableAt:0};
  await f.control.run('background',async()=>f.control.captureStep(step));
  const written=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
  const publishing=db.transaction(async()=>f.control.commitStep(step,async()=>{
    await db.run("INSERT INTO runtime_state(key,value) VALUES('generated-output','yes')");
+   await db.transaction(async()=>bumpProjectionRevision(db,IDEAS_BASE_REVISION));
    db.beforeCommit(async()=>{written.resolve();await release.promise;});
- }));
+ }),{maxRetries:0});
  try{
    await Promise.race([written.promise,publishing.then(()=>assert.fail('publication missed the barrier'))]);
+   // Commands lock the switch before publishing this projection. A nested
+   // writer must not already hold the projection while waiting on that switch.
+   assert.ok(await db.get('SELECT name FROM projection_revisions WHERE name=$1 FOR UPDATE NOWAIT',[IDEAS_BASE_REVISION]));
    await f.command(action,['fixture']);
  }finally{release.resolve();}
  if(action==='off')await publishing;
  else await assert.rejects(publishing);
  assert.equal(Boolean(await db.get("SELECT FROM runtime_state WHERE key='generated-output'")),action==='off');
+ assert.equal(await readProjectionRevision(db,IDEAS_BASE_REVISION),before+(action==='off'?2:1));
 });

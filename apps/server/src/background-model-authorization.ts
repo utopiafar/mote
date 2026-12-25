@@ -15,7 +15,7 @@ export type ModelDisclosure={sourceId:string};
 /** The owner switch. `excludedSourceIds` is the only remaining scope: new
  * sources participate by default, and an excluded source can be re-included. */
 export type ModelAuthorityView={revision:number;state:'off'|'on';excludedSourceIds:string[]};
-type State=ModelAuthorityView&{lastStopRevision?:number;lastOperation?:string;lastCommand?:string;manualMemoryJobIds?:string[];automaticStepIds?:string[]};
+type State=ModelAuthorityView&{lastStopRevision?:number;lastOperation?:string;lastCommand?:string;manualMemoryJobIds?:string[]};
 export type AutomaticModelPurpose=`memory:${string}`|'memory'|'working'|'insight'|'activity'|'actions'|'image'|'file'|'embedding'|'semantic'|'integration'|'assistant';
 type AutomaticWork={id:string;kind:'automatic';purpose:AutomaticModelPurpose;roots:string[];sourceIds:Set<string>};
 type ManualWork={id:string;kind:'manual'|'probe';roots:string[];connections:ModelConnection[]};
@@ -77,8 +77,12 @@ export class BackgroundModelAuthorization {
   private async state(lock:boolean|'share'=false):Promise<State>{
     if(this.closed)throw pending();
     const initial:State={revision:0,state:'on',excludedSourceIds:[]};
-    if(lock)await this.store.db.run("INSERT INTO runtime_state(key,value) VALUES ('background-model-authorization',$1) ON CONFLICT DO NOTHING",[JSON.stringify(initial)]);
-    const row=await this.store.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='background-model-authorization'"+(lock==='share'?' FOR SHARE':lock?' FOR UPDATE':''));
+    const read=()=>this.store.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='background-model-authorization'"+(lock==='share'?' FOR SHARE':lock?' FOR UPDATE':''));
+    let row=await read();
+    if(lock&&!row){
+      await this.store.db.run("INSERT INTO runtime_state(key,value) VALUES ('background-model-authorization',$1) ON CONFLICT DO NOTHING",[JSON.stringify(initial)]);
+      row=await read();
+    }
     if(this.closed||lock&&!row)throw pending();
     return row?JSON.parse(row.value):initial;
   }
@@ -269,8 +273,10 @@ export class BackgroundModelAuthorization {
       if(grant)return {id:'owner-step:'+step.operationId,kind:'manual',roots:[step.operationId],connections:this.available()};
       return;
     }
-    if((await this.state()).automaticStepIds?.includes(step.id)){
-      return {id:'automatic-step:'+step.id,kind:'automatic',purpose:'working',roots:[],sourceIds:new Set()};
+    const binding=await this.store.db.get<{automatic_model_sources:string[]|null}>(
+      'SELECT automatic_model_sources FROM jobs WHERE id=$1 AND operation_id=$2 AND kind=$3',[step.id,step.operationId,step.kind]);
+    if(binding?.automatic_model_sources){
+      return {id:'automatic-step:'+step.id,kind:'automatic',purpose:'working',roots:[],sourceIds:new Set(binding.automatic_model_sources)};
     }
     return undefined;
   }
@@ -526,11 +532,14 @@ export class BackgroundModelAuthorization {
     if(!this.store.db.inTransaction)return;
     const work=this.store.db.cached(this.works,id);
     if(work?.kind==='automatic'&&!isBatchStepKind(step.kind)&&!isMemoryStepKind(step.kind)&&!step.operationId.startsWith('query:')&&!step.operationId.startsWith('import:')){
-      const state=await this.state(true),list=state.automaticStepIds??[];
-      if(!list.includes(step.id)){
-        state.automaticStepIds=[...list.slice(-511),step.id];
-        await this.store.db.run("UPDATE runtime_state SET value=$1,updated_at=now() WHERE key='background-model-authorization'",[JSON.stringify(state)]);
-      }
+      // Enqueue owns this row before linking the operation. Updating the
+      // switch here would invert the tree -> switch lock order of publication.
+      // NULL means no generic grant. Even an empty scope is still automatic.
+      const saved=await this.store.db.run(`UPDATE jobs SET automatic_model_sources=$4
+        WHERE id=$1 AND operation_id=$2 AND kind=$3 AND
+          (automatic_model_sources IS NULL OR automatic_model_sources=$4)`,
+        [step.id,step.operationId,step.kind,[...work.sourceIds].sort()]);
+      if(saved.changes!==1)throw pending();
     }
   }
   private async resolveStepWork(step:StepIdentity):Promise<{work:Work;inMemory:boolean}|undefined>{

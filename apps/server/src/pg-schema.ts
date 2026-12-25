@@ -464,6 +464,7 @@ const execution = `
   );
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS queue_seq BIGINT GENERATED ALWAYS AS IDENTITY;
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS resource_keys TEXT[] NOT NULL DEFAULT '{}';
+  ALTER TABLE jobs ADD COLUMN IF NOT EXISTS automatic_model_sources TEXT[];
   CREATE UNIQUE INDEX IF NOT EXISTS jobs_queue_seq ON jobs(queue_seq);
   CREATE INDEX IF NOT EXISTS jobs_batch_id ON jobs ((input->>'batchId')) WHERE input->>'batchId' IS NOT NULL;
   CREATE INDEX IF NOT EXISTS jobs_ready_schedule ON jobs (pool,operation_id,created_at,queue_seq)
@@ -850,6 +851,20 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?
     ]) await tx.exec(sql);
 
     if(options.restoreData)return vector;
+    // Earlier Epoch 8 snapshots only retained the latest 512 automatic step
+    // identities. Preserve their automatic classification on the job itself.
+    // No original source list was recorded for those steps.
+    await tx.exec(`
+      WITH policy AS MATERIALIZED (
+        SELECT key,value::jsonb AS saved FROM runtime_state WHERE key='background-model-authorization'
+      ), legacy AS (
+        UPDATE runtime_state r SET value=(p.saved-'automaticStepIds')::text
+          FROM policy p WHERE r.key=p.key AND p.saved ? 'automaticStepIds'
+          RETURNING p.saved->'automaticStepIds' AS ids
+      )
+      UPDATE jobs SET automatic_model_sources='{}' WHERE automatic_model_sources IS NULL
+        AND id IN (SELECT jsonb_array_elements_text(ids) FROM legacy);
+    `);
     await tx.run('INSERT INTO projection_revisions(name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING', [ALL_SCOPES]);
     await tx.run(`INSERT INTO change_sequences(name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING`, [[
       'changes', 'action_chunk_changes', 'assistant_change_log', 'assistant_cards', 'assistant_card_versions',

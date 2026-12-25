@@ -93,7 +93,7 @@ export async function bumpProjectionRevision(db:PgDatabase,...scopes:readonly Pr
   const affected=projectionScopes(scopes);
   if(!db.inTransaction)return publish(db,affected,affected.map(()=>1));
   for(const scope of affected)db.stage(increments,scope,pendingRevision(db,scope)+1);
-  db.beforeCommit(flushRevisions);
+  db.beforeCommit(flushRevisions,'projection');
 }
 
 export async function readProjectionRevision(db:PgDatabase,scope:ProjectionScope){
