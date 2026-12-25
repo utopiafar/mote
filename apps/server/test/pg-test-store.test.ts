@@ -123,3 +123,31 @@ test('first binding cannot adopt unmarked originals or a nonempty external schem
   assert.equal((await empty.db.get('SELECT generated_marker() n'))?.n,123);
   assert.equal(await empty.db.get("SELECT 1 WHERE to_regclass('public.runtime_state') IS NOT NULL"),undefined);
 });
+
+test('backup rejects a different bound database returned by the dump connection',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'generated-dump-selection-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const source=join(root,'source'),other=join(root,'other');
+  const databaseUrl=await testDatabaseUrl(source);
+  const second=new ManagedPostgresRuntime({dataDir:other,databaseUrl:await testDatabaseUrl(other)});
+  const dump=ManagedPostgresRuntime.prototype.dumpDatabase;
+  t.mock.method(ManagedPostgresRuntime.prototype,'dumpDatabase',(...args:Parameters<typeof dump>)=>dump.apply(second,args),{times:1});
+  await assert.rejects(backupDatabase(source,root,databaseUrl),/vault identity/i);
+  const {access}=await import('node:fs/promises');
+  await assert.rejects(access(join(root,'database.dump')),{code:'ENOENT'});
+});
+
+test('the generated startup child cannot select an inherited database without its parent',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'generated-standalone-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const {spawnSync}=await import('node:child_process');
+  const {fileURLToPath}=await import('node:url');
+  const {readdir}=await import('node:fs/promises');
+  const script=fileURLToPath(new URL('./fixtures/startup-source-memory-backlog.ts',import.meta.url));
+  const child=spawnSync(process.execPath,['--import','tsx',script,'seed',dir,'12345'],{
+    env:{HOME:dir,PATH:process.env.PATH,TMPDIR:tmpdir(),MOTE_TEST_BACKLOG_DATABASE:'deliberately-invalid'},
+    encoding:'utf8',timeout:15000});
+  assert.notEqual(child.status,0);
+  assert.match(child.stderr,/parent.*private database/);
+  assert.deepEqual(await readdir(dir),[]);
+});

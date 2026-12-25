@@ -72,9 +72,9 @@ export function verifyPackage(root:string,build:NonNullable<BuildInstance['packa
   new GitHubPluginReleases(join(root,'plugins','packages')).verifyInstalled(join(root,'plugins','packages',digest),digest,build.manifest,true);
 }
 
-async function loadStage(directory:string,dump:string,vector:boolean,exportTo?:string,signal?:AbortSignal){
+async function loadStage(directory:string,dump:string,vector:boolean,backup?:{source:string;output:string},signal?:AbortSignal){
   signal?.throwIfAborted();
-  const runtime=await new ManagedPostgresRuntime({dataDir:directory,databaseUrl:'',archiveOwner:Boolean(exportTo)}).start();
+  const runtime=await new ManagedPostgresRuntime({dataDir:directory,databaseUrl:'',archiveOwner:Boolean(backup)}).start();
   const db=new PgDatabase(runtime.poolConfig);
   try{
     if(vector&&!runtime.hasPgVector)throw Error('The backup requires the vector extension');
@@ -82,8 +82,11 @@ async function loadStage(directory:string,dump:string,vector:boolean,exportTo?:s
     try {await runtime.restoreDatabase(dump,'vault-data');}
     catch {throw Error('Invalid or unsafe backup database. Unsupported backup database epoch or contents');}
     await checkEpoch(db);
+    // pg_dump opens its own connection. Check the snapshot itself before
+    // removing its binding from the portable copy.
+    if(backup)await verifyVaultIdentity(db,backup.source);
     await prepareOfflineCopy(db);
-    if(exportTo)await runtime.dumpDatabase(exportTo,true,signal);
+    if(backup)await runtime.dumpDatabase(backup.output,true,signal);
     else await verifyVaultIdentity(db,directory,true);
     return await contents(db);
   }finally{try{await db.close();}finally{await runtime.stop();}}
@@ -107,7 +110,7 @@ export async function backupDatabase(directory:string,out:string,databaseUrl:str
     }finally{try{await db.close();}finally{await source.stop();}}
     // Derive all file identities from the actual snapshot, never a second
     // transaction against a moving database.
-    return {...await loadStage(scratch,dump,vector,join(out,archiveName),signal),vector,storageEpoch:PG_EPOCH8_VERSION};
+    return {...await loadStage(scratch,dump,vector,{source:directory,output:join(out,archiveName)},signal),vector,storageEpoch:PG_EPOCH8_VERSION};
   }finally{await rm(scratch,{recursive:true,force:true});}
 }
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {once} from 'node:events';
 import {createHash} from 'node:crypto';
 import {mkdir,readdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -14,6 +15,12 @@ import {authorizeFixtureModels} from './model-authorization.js';
 import {seedSourceMemoryBacklog} from './source-memory-backlog.js';
 
 const [mode,directory,port]=process.argv.slice(2),configFile=join(directory,'mote.yaml');
+if(!process.send)throw Error('The parent must provide a private database');
+const [databaseUrl]=await once(process,'message');
+const database=typeof databaseUrl==='string'?URL.parse(databaseUrl):null;
+if(!database||database.protocol!=='postgresql:'||database.hostname||!/^\/mote_test_[a-f0-9]{32}$/.test(database.pathname)||
+   !/^\/tmp\/mote-pg-[a-f0-9]{16}$/.test(database.searchParams.get('host')??''))
+ throw Error('The parent must provide a private database');
 const webRoot=process.env.MOTE_STARTUP_WEB_ROOT??join(directory,'web');
 const digest=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const agent:QueryAgent={configured:true,close:async()=>{},query:async input=>{
@@ -33,7 +40,7 @@ if(mode==='seed'){
   await writeFile(join(webRoot,'build-info.json'),await readFile(new URL('../../package.json',import.meta.url),'utf8'));
   for(let index=0;index<175;index++)await writeFile(join(webRoot,'assets',`generated-${index}.js`),'/* Generated static source startup asset */'.repeat(100));
  }
- const node=await buildApp(configurationFromFile(configFile),{backgroundWorker:false,webRoot,agent,databaseUrl:process.env.MOTE_TEST_BACKLOG_DATABASE});
+ const node=await buildApp(configurationFromFile(configFile),{backgroundWorker:false,webRoot,agent,databaseUrl});
  try{
   await node.app.ready();await authorizeFixtureModels(node);
   const {ids,receipts,text,sourceId}=await seedSourceMemoryBacklog(node,540,{review:true});
@@ -83,5 +90,5 @@ if(mode==='seed'){
    process.send?.({type:'drain',drains,rejoins,fullDetailReads,durationMs:performance.now()-began,cpuMs:(used.user+used.system)/1000,resumed:request.error===null&&Number(request.ready_at)<Number.MAX_SAFE_INTEGER});
   }
  };
- await startServer({dependencies:{webRoot,agent,databaseUrl:process.env.MOTE_TEST_BACKLOG_DATABASE}});
+ await startServer({dependencies:{webRoot,agent,databaseUrl}});
 }else throw Error('Unknown generated source startup fixture mode');
