@@ -178,7 +178,20 @@ test('navigation references survive reader reconstruction and intersect the orig
  while((await store.archive.stats()).pendingGroups)await store.archive.aggregate(100);
  const expected=(await sources.listItems({...scope,limit:200})).items.length,seen=new Set<string>();let cursor:string|undefined;
  for(let page=0;page<60;page++){
+  const probe=page===0?t.mock.method(store.db,'all'):undefined;
   const result=await restoredReader.segments({...scope,limit:10,cursor});
+  if(probe){
+   probe.mock.restore();
+   const call=probe.mock.calls.find(c=>c.arguments[0].includes('AS preview,length(a.content_text)'));
+   assert.ok(call,'inspect the actual artifact page');
+   const [sql,params]=call.arguments;
+   type Plan={Plans?:Plan[];Alias?:string;'Relation Name'?:string;'Actual Rows':number;'Actual Loops':number};
+   const plan=await store.db.get<{'QUERY PLAN':{Plan:Plan}[]}>('EXPLAIN (ANALYZE, FORMAT JSON) '+sql,params);
+   const visits=(node:Plan):number=>(node['Relation Name']==='items'&&node.Alias==='i'?node['Actual Rows']*node['Actual Loops']:0)
+     +(node.Plans??[]).reduce((sum,child)=>sum+visits(child),0);
+   const origins=visits(plan!['QUERY PLAN'][0].Plan);
+   assert.ok(origins>0&&origins<=400*2,`one page visited ${origins} origin rows for a 400-item archive`);
+  }
   for(const item of result.items){
    assert.equal(seen.has(item.id),false);seen.add(item.id);
    const expanded=(await restored.read([item.ref],0,4000,scope)).items[0];assert.equal(expanded.kind,'artifact');assert.equal(expanded.evidenceRefs!.length,1);

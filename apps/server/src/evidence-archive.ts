@@ -34,10 +34,13 @@ export class EvidenceArchive {
       SELECT a.id UNION SELECT e.target_id FROM lineage l JOIN evidence_links e ON e.owner_id=l.id
         AND e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact'
     ), origins AS (
-      SELECT i.id IS NOT NULL AS valid,i.source_id FROM lineage l
+      -- Join the exact origin first. Evaluating the full visibility graph in
+      -- the join condition can scan all visible items for every artifact.
+      SELECT (i.id IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded
+          AND i.canonical_item_id IS NULL AND ${visibleCaptureSql(this.store.db)}) IS TRUE AS valid,
+        i.source_id FROM lineage l
         JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='item'
-        LEFT JOIN items i ON i.id=e.target_id AND i.deleted_at IS NULL AND NOT i.privacy_excluded
-          AND i.canonical_item_id IS NULL AND ${visibleCaptureSql(this.store.db)}
+        LEFT JOIN items i ON i.id=e.target_id
       UNION ALL SELECT m.id IS NOT NULL,m.content_text FROM lineage l
         JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='material'
         LEFT JOIN material_state m ON m.id='mh:'||e.target_id AND m.current AND e.role='material:'||m.revision
