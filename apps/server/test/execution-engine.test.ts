@@ -9,12 +9,31 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionHandler} from '../src/execution-engine.js';
 import {EXECUTION_POLICIES} from '../src/execution-policy.js';
 import {Operations} from '../src/operations.js';
+import {assertQueryAuthority,withQueryAuthority} from '../src/query-authority.js';
 async function fixture(t:any,options:Parameters<typeof Store.open>[1]={}){
  const dir=mkdtempSync(join(tmpdir(),'mote-execution-engine-')),store=await openTestStore(dir,options);let now=Date.now();
  const engine=new ExecutionEngine(store,()=>now);t.after(async()=>{await engine.close();await store.close();rmSync(dir,{recursive:true,force:true});});
  return {dir,store,engine,advance:(ms:number)=>{now+=ms;}};
 }
 const base:ExecutionHandler={kind:'fixture',pool:'fixture',policy:EXECUTION_POLICIES.localProcessing,concurrency:()=>1,validate:()=>true,execute:async()=>null,commit:()=>{}};
+
+test('a cancelled query waking the queue cannot lend its guard to the next durable job',async t=>{
+ const {engine}=await fixture(t),checked:string[]=[];
+ engine.register({...base,execute:async step=>withQueryAuthority(async()=>{
+  checked.push(step.id);
+  if(step.id==='revoked')throw new ExecutionFailure('stale','input_changed');
+ },()=>assertQueryAuthority())});
+ const ids=['replacement','revoked'];
+ for(const id of ids)await engine.enqueue(id,base.kind,{},{id});
+ const cancel=async()=>{throw new Error('unrelated cancelled message');};
+ await withQueryAuthority(cancel,async()=>{
+  await engine.drain(ids);
+  await assert.rejects(assertQueryAuthority(),/unrelated cancelled message/);
+ });
+ assert.deepEqual(checked,ids);
+ assert.equal((await engine.get(ids[0]!))?.state,'succeeded');
+ assert.equal((await engine.get(ids[1]!))?.state,'superseded');
+});
 
 test('owner selection and failed receipts retain precedence over successful continuations and ordinary work',async t=>{
  const {engine}=await fixture(t),order:string[]=[];

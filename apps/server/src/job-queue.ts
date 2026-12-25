@@ -7,6 +7,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {type JobCandidate,blockedDependents,dependenciesSatisfied,jobCandidates,JOB_PAGE_SIZE} from './job-discovery.js';
 import {DEFAULT_EVENT_LOOP_BUDGET_MS,scheduleNextTick,yieldTurn} from './event-loop-yield.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
+import {withJobQueryScope} from './query-authority.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
 import {failureContext,retainFailureContext,safeFailureContext,type FailureContext} from './execution-failures.js';
 import {EXECUTION_POLICIES,type ExecutionPolicy} from './execution-policy.js';
@@ -773,7 +774,7 @@ export class JobQueue {
        const entry:ActiveExecution={controller,task:Promise.resolve(),pool,kind:row.kind,lane,fence:'',claimed:false,resources:[]};
        selected.add(row.operation_id);
        this.markVaultActive(row.id,entry);
-       const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);this.wakeWaiterSet(this.poolWaiters,pool);if(completed)this.scheduleTick();});
+       const task=withJobQueryScope(()=>this.execute(row,handler,entry)).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);this.wakeWaiterSet(this.poolWaiters,pool);if(completed)this.scheduleTick();});
        entry.task=task;
        void task.catch(()=>{});
        this.active.set(row.id,entry);started.set(row.id,task);
