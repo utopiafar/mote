@@ -43,7 +43,7 @@ import {createConversationMemory} from '../conversation-memory.js';
 import {registerMemoryControlRoutes} from '../features/memory/control.js';
 import {createLocalMemoryOwnerPublication,registerMemoryExtractRoute,registerMemoryOwnerRoutes} from '../features/memory/publication.js';
 import {createEvidenceDeletion,registerEvidenceDeletionForAssembly} from '../plugins/evidence-deletion.js';
-import {MaterialNoteDeletion} from '../material-note-deletion.js';
+import type {EvidenceDeletionAliasPort} from '../plugins/evidence-deletion.js';
 import type {MemoryPipeline,MemoryModelSelection,MemoryPhasePorts} from '../memory-pipeline.js';
 import type {AmbientContextResolver} from '../ambient-context.js';
 import {memoryReadRanges} from '../memory-read-context.js';
@@ -115,6 +115,7 @@ export interface MemoryRuntimeDependencies {
   readonly memories:MemoryStore;
   readonly conversations:Conversations;
   readonly files:FileStore;
+  readonly notesSource:EvidenceDeletionAliasPort;
   readonly materials:MaterialStore;
   readonly materialMemoryWork:MaterialMemoryWork;
   readonly sourcePipelines:SourcePipelineRuntime;
@@ -166,7 +167,7 @@ export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   memoryBindingControl.attach({executor,pipeline:()=>memoryPipeline,lifecycle:()=>lifecycle});
   await memoryBindingControl.prepare();
   const memoryOwnerPublication=createLocalMemoryOwnerPublication(memories);
-  const evidenceDeletion=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteDeletion(store,materials)});
+  const evidenceDeletion=createEvidenceDeletion({captures:store,files,aliases:dependencies.notesSource});
   registerEvidenceDeletionForAssembly(store,()=>evidenceDeletion);
   const nativeRequestCapacity=(settings:ModelSettings,modelOverride?:string):MemoryRequestCapacity|undefined=>{
     const capacity=codexContextCapacity(modelOverride??settings.model,settings.contextWindow);

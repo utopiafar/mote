@@ -5,7 +5,7 @@ import type {CaptureIntakeAuthority,CaptureRouteContext} from '../plugins/captur
 import type {CaptureIntake} from '../plugins/central-contracts.js';
 import {StoreError,type EvidenceStore as Store,type Range} from '../evidence-store.js';
 import type {MaterialStore} from '../materials.js';
-import {MaterialNoteDeletion} from '../material-note-deletion.js';
+import {MaterialNoteIdentity} from '../material-note-identity.js';
 import type {ConnectionCredential,Connections} from '../connections.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {FileStore} from '../files.js';
@@ -16,7 +16,7 @@ export type NotesAttribution=Awaited<ReturnType<MaterialStore['contextForEvidenc
 export type NotePage={items:CaptureRecord[];nextCursor:string|null;totalCount:number|undefined};
 export type NoteListPage=Omit<NotePage,'items'> & {items:(CaptureRecord&{attributionContext:NotesAttribution})[]};
 export type NoteDeleteResult={deleted:number};
-export type MaterialNoteAlias=ReturnType<MaterialNoteDeletion['resolve']>;
+export type MaterialNoteAlias=ReturnType<MaterialNoteIdentity['resolve']>;
 
 export interface NotesSourceAssembly {
   list(args:Range):Promise<NoteListPage>;
@@ -24,8 +24,8 @@ export interface NotesSourceAssembly {
   resolve(id:string):MaterialNoteAlias;
 }
 
-export function createNotesSourceAssembly(store:Store,materials:MaterialStore,options:{noteDeletion?:Pick<MaterialNoteDeletion,'resolve'>;canWrite?:()=>boolean}={}):NotesSourceAssembly {
-  const noteDeletion=options.noteDeletion??new MaterialNoteDeletion(store,materials);
+export function createNotesSourceAssembly(store:Store,materials:MaterialStore,options:{noteIdentity?:Pick<MaterialNoteIdentity,'resolve'>;canWrite?:()=>boolean}={}):NotesSourceAssembly {
+  const noteIdentity=options.noteIdentity??new MaterialNoteIdentity(store,materials);
   const canWrite=options.canWrite??(()=>true);
   return Object.freeze({
     async list(args:Range){
@@ -34,13 +34,13 @@ export function createNotesSourceAssembly(store:Store,materials:MaterialStore,op
     },
     async delete(id:string){
       if(!canWrite())throw new StoreError('Notes source is unavailable',503);
-      if((await noteDeletion.resolve(id)).virtual)return {deleted:0};
+      if((await noteIdentity.resolve(id)).virtual)return {deleted:0};
       const record=(await store.evidence([id]))[0];
       if(record&&record.source!=='note')throw new StoreError('Note not found',404);
       if(!canWrite())throw new StoreError('Notes source is unavailable',503);
       return await store.delete(id);
     },
-    async resolve(id:string){return await noteDeletion.resolve(id);},
+    async resolve(id:string){return await noteIdentity.resolve(id);},
   });
 }
 

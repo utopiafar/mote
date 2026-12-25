@@ -39,6 +39,17 @@ test('one authored note has one search result after organization and keeps its o
  assert.ok(first.nextCursor);
  const second=await f.read({...search,limit:'1',cursor:first.nextCursor});
  assert.equal(second.nextCursor,null);
+ const result=await f.node.app.inject({url:'/api/context/search?'+new URLSearchParams({...search,source:'note'}),headers:f.headers});
+ assert.equal(result.statusCode,200);
+ assert.deepEqual(result.json().items.map((hit:any)=>hit.id).sort(),[note.id,another.id].sort());
+ for(const page of [first,second]){
+  const item=page.items[0],id=item.material.origin.externalId;
+  const raw=await f.node.app.inject({url:'/api/capture-browser/'+id,headers:f.headers});
+  assert.equal(raw.statusCode,200);
+  const {deviceId,libraryVersion}=raw.json();
+  assert.deepEqual(item.noteOriginal,{id,deviceId,libraryVersion});
+  assert.equal(libraryVersion,await storedCaptureLibraryVersion(f.node.store,id));
+ }
  assert.deepEqual([first,second].map(p=>p.items[0].material.origin.externalId).sort(),[note.id,another.id].sort());
 });
 
@@ -50,6 +61,8 @@ test('real note intake appears immediately among existing materials with one com
  const seen:any[]=[];let cursor:string|undefined;do{const page=await f.read({limit:'7',...(cursor?{cursor}:{})});assert.ok(page.items.length<=7);seen.push(...page.items);cursor=page.nextCursor??undefined;}while(cursor);
  assert.equal(seen.length,33);assert.equal(new Set(seen.map(item=>item.ref)).size,33);assert.deepEqual(seen.map(item=>[item.contentAt,item.ref]),[...seen].sort((a,b)=>b.contentAt.localeCompare(a.contentAt)||b.ref.localeCompare(a.ref)).map(item=>[item.contentAt,item.ref]));
  assert.equal(seen.some(item=>item.ref==='capture:'+originals[0].id),false);assert.ok(seen.some(item=>item.ref===pinned.ref));for(const value of [partial,summary,grouped,unpinned])assert.ok(seen.some(item=>item.ref===value.ref));for(const i of [1,2,3,4,5])assert.ok(seen.some(item=>item.ref==='capture:'+originals[i].id));
+ assert.deepEqual(seen.filter(item=>item.noteOriginal).map(item=>item.noteOriginal.id),[originals[0].id]);
+ assert.ok((await f.read({deviceId:'generated-material-device'})).items.every((item:any)=>!item.noteOriginal));
  const original=seen.find(item=>item.ref==='capture:'+originals[28].id);assert.equal(original.entryType,'capture');assert.equal(original.capture.textPreview,originals[28].text);assert.equal(original.revision,await storedCaptureLibraryVersion(f.node.store,originals[28].id));assert.doesNotMatch(JSON.stringify(seen),/PRIVATE DESCRIPTION/);
  const detail=await f.node.app.inject({url:'/api/capture-browser/'+originals[28].id,headers:f.headers});assert.equal(detail.statusCode,200);assert.equal(detail.json().ocrText,originals[28].text);
  assert.deepEqual((await f.read({query:'PRIVATE DESCRIPTION'})).items,[]);assert.equal((await f.read({type:'note',limit:'100'})).items.length,33);assert.deepEqual((await f.read({type:'image'})).items,[]);assert.equal((await f.read({origin:'notes',limit:'100'})).items.length,29);assert.ok((await f.read({sourceId:'generated-source',limit:'100'})).items.every((item:any)=>item.entryType==='material'));assert.ok((await f.read({deviceId:'generated-note-device',limit:'100'})).items.every((item:any)=>item.entryType==='capture'));
@@ -122,6 +135,7 @@ test('version mismatches, duplicate members and query-invisible replacements nev
  await f.material('different-device',invisible);
  const protectedMaterial=await f.material('redacted',hidden);await f.node.materials.redactUntilRebuilt(protectedMaterial.id);
  const all=await f.read({limit:'100'});for(const original of [mismatch,duplicate,hidden])assert.ok(all.items.some((item:any)=>item.ref==='capture:'+original.id));
+ assert.deepEqual(all.items.filter((item:any)=>item.noteOriginal).map((item:any)=>item.noteOriginal.id),[invisible.id]);
  const device=await f.read({deviceId:'generated-note-device',limit:'100'});assert.ok(device.items.some((item:any)=>item.ref==='capture:'+invisible.id));assert.ok(device.items.every((item:any)=>item.entryType==='capture'));
 });
 

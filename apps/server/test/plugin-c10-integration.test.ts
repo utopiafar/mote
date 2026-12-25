@@ -20,7 +20,7 @@ import {FileStore} from '../src/files.js';
 import {SourceStore} from '../src/sources.js';
 import {Connections} from '../src/connections.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
-import {MaterialNoteDeletion} from '../src/material-note-deletion.js';
+import {MaterialNoteIdentity} from '../src/material-note-identity.js';
 import {createEvidenceDeletion} from '../src/plugins/evidence-deletion.js';
 import {registerCaptureBrowser} from '../src/capture-browser.js';
 import {createNotesSourceAssembly,notesFeature} from '../src/features/notes.js';
@@ -57,7 +57,7 @@ async function fixture(t:TestContext){
   const files=new FileStore(store,sources);
   const captureOwner=createCaptureOwner({store,sources,files,materials,memoryInputs:memoryWork.inputs,memoryWork}),capture=createCaptureIntake({},{port:captureOwner.port});await capture.prepare();captureOwner.bindRepositories(authorization);await authorization.start();const captureC04=captureOwner.c04Port(authorization);capture.bindAuthorization(captureC04);capture.start();
   const reader=new EvidenceReader(store,sources,files,undefined,undefined,materials,runtime),diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});await diagnostics.init();
-  const noteDeletion=new MaterialNoteDeletion(store,materials),notes=createNotesSourceAssembly(store,materials,{noteDeletion});
+  const noteIdentity=new MaterialNoteIdentity(store,materials),notes=createNotesSourceAssembly(store,materials,{noteIdentity});
   const sourceControl=sourceOwner.sourceControlForAssembly(),sourceIdentity=sourceOwner.sourceIdentityForAssembly(),c10Authorization=createC10AuthorizationPort(authorization,store);
   let integration:ReturnType<typeof createC10Integration>|undefined;
   const fileCatalog=async (sourceId:string,args:Parameters<typeof reader.fileCatalog>[1])=>await reader.fileCatalog(sourceId,args);
@@ -85,7 +85,7 @@ async function fixture(t:TestContext){
     const route={request:(req:FastifyRequest)=>pins.get(req)};
     capture.routes(child,route);devices.routes(child,route);
     notesFeature({assertRequestActive:req=>authorization.requests.assertCurrent(pins.get(req)!),connections,credential,diagnostics,files,ingress:captureOwner.ingress,notesSource:notes,notesCapture:{authority:captureC04,route,intake:capture.ports.captureIntake}}).mount(child,new FeatureScope());
-    registerCaptureBrowser(child,{store,evidenceReader:reader,connections,credential,deletion:createEvidenceDeletion({captures:store,files,aliases:noteDeletion})});
+    registerCaptureBrowser(child,{store,evidenceReader:reader,connections,credential,deletion:createEvidenceDeletion({captures:store,files,aliases:noteIdentity})});
   });
   await app.listen({host:'127.0.0.1',port:0});const address=app.server.address();assert.ok(address&&typeof address==='object');const url='http://127.0.0.1:'+address.port;
   const http=(path:string,method='GET',body?:unknown,token=ownerToken)=>fetch(url+path,{method,headers:{authorization:'Bearer '+token,...(body===undefined?{}:{'content-type':Buffer.isBuffer(body)?'application/gzip':'application/json'})},...(body===undefined?{}:{body:Buffer.isBuffer(body)?new Uint8Array(body):JSON.stringify(body)})});

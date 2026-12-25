@@ -1,11 +1,26 @@
+import type {CaptureRecord} from '@mote/shared';
 import {createHash} from 'node:crypto';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {materialId,type MaterialStore} from './materials.js';
 
+export type NoteReplacement={id:string;ref:string;revision:string|null;anchor:string|null};
+export type NoteOriginal={id:string;deviceId:string;libraryVersion:string};
+
+/** Both directions of owner browsing must prove the same visible original.
+ * A pinned lossless projection can represent it in search, but only resolve()
+ * can authorize an authored anchor for deletion. */
+export async function noteOriginal(candidate:NoteReplacement,record:CaptureRecord,libraryVersion:string,aliases?:Pick<MaterialNoteIdentity,'resolve'>):Promise<NoteOriginal|undefined>{
+ if(record.source!=='note'||!libraryVersion)return;
+ const {revision,anchor}=candidate;
+ const exact=revision!==null?revision===libraryVersion||revision===record.provenance?.revision:
+   anchor!==null&&(await aliases?.resolve(anchor))?.captureId===record.id;
+ if(exact)return {id:record.id,deviceId:record.deviceId,libraryVersion};
+}
+
 /** Only the host's complete authored-note body is another identity of the
  * existing original. A dependency, excerpt or Material title is not authority
- * to delete a whole record. No target from this resolver is sent to clients. */
-export class MaterialNoteDeletion {
+ * to delete a whole record. The raw resolver result is internal. */
+export class MaterialNoteIdentity {
  constructor(private store:Store,private materials:MaterialStore){}
  async resolve(id:string):Promise<{virtual:boolean;captureId?:string}>{
   const db=this.store.db,anchor=await db.get("SELECT item_id AS material_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'",[id]);

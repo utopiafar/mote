@@ -21,7 +21,6 @@ import {createNotesSourceAssembly,notesFeature,type NotesCapture,type NotesFeatu
 import {filesFeature,type FilesFeatureDependencies} from '../features/files.js';
 import {captureFeature,type CaptureFeatureDependencies} from '../features/capture.js';
 import {sourcesFeature,type SourcesFeatureDependencies} from '../features/sources.js';
-import {MaterialNoteDeletion} from '../material-note-deletion.js';
 
 export interface SourcesAssemblyDependencies {
   readonly foundation:ServerFoundation;
@@ -82,7 +81,7 @@ export async function assembleSources(dependencies:SourcesAssemblyDependencies){
   resources.beforeClose(()=>closeSourcePlatforms({authorization:authorizationPlatform,capture:captureIntake,files:filesPlatform,source:sourceRuntime,execution:executionPlatform}));
   let notesWritable=true;
   resources.beforeClose(()=>{notesWritable=false;});
-  const notesSource=createNotesSourceAssembly(store,materials,{noteDeletion:new MaterialNoteDeletion(store,materials),canWrite:()=>notesWritable});
+  const notesSource=createNotesSourceAssembly(store,materials,{canWrite:()=>notesWritable});
   materialMemoryWork.inputs.onOriginalInput=(input,automatic)=>modelAuthorizationHost.source(input,automatic);
   return Object.freeze({sourceRuntimeStorage,sourcePipelines,sources,sourceControl,sourceIdentity,c10Authorization,captureOwner,capturePort:captureOwner.port,captureC04,filesPlatform,files,fileEvidence,fileRawReader,captureIntake,ingress,notesSource,modelAuthorizationHost,filesPlayback:filesAssembly.playback});
 }

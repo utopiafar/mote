@@ -319,7 +319,7 @@ test('two planners share a single claimed material package and a withdrawn grant
 });
 
 import {createEvidenceDeletion} from '../src/plugins/evidence-deletion.js';
-import {MaterialNoteDeletion} from '../src/material-note-deletion.js';
+import {MaterialNoteIdentity} from '../src/material-note-identity.js';
 import {FileStore} from '../src/files.js';
 
 test('publication deletion denies a virtual excerpt and revalidates alias identity before a destructive write',async t=>{
@@ -332,7 +332,7 @@ test('publication deletion denies a virtual excerpt and revalidates alias identi
   const published=await materials.publish(partial);
   const [anchor]=await materials.evidenceIds(published.ref);
   assert.ok(anchor);
-  const owner=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteDeletion(store,materials)});
+  const owner=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteIdentity(store,materials)});
   assert.deepEqual(await owner.capability(anchor),{available:false,kind:null});
   await assert.rejects(owner.delete(anchor),/cannot directly delete/);
   assert.deepEqual(await owner.capability(id),{available:true,kind:'capture'});
@@ -393,7 +393,7 @@ test('organizer backfill and a new source change converge and preserve the exact
     assert.equal((await runtime.status()).pendingChanges,0);
     const [alias]=await materials.evidenceIds(note.ref);
     assert.ok(alias);
-    const owner=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteDeletion(store,materials)});
+    const owner=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteIdentity(store,materials)});
     assert.deepEqual(await owner.capability(alias),{available:true,kind:'capture'});
     await sources.upsert('feed',{...item,revision:'2',observedAt:'2026-09-25T15:00:00Z',text:'updated source'});
     await runtime.tick();

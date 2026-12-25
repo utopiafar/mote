@@ -225,8 +225,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   private async evidenceById(ids:string[],scope:Range={},batchViews?:EvidenceBatchViews){return await this.readEvidence(ids.map(id=>formatEvidenceRef('capture',z.string().uuid().parse(id))),scope,false,batchViews);}
   /** Owner archive views may inspect retained old quotes; model tools stay current-only. */
-  async archivedEvidence(refs:string[],scope:Range={}){
-    const records=await this.readEvidence(refs,scope,true);
+  async archivedEvidence(refs:string[],scope:Range={},mode:'full'|'metadata'='full'){
+    const records=await this.readEvidence(refs,scope,true,undefined,mode);
     const sources=new Set(records.flatMap(record=>record.provenance?.sourceId?[record.provenance.sourceId]:[]));
     if(!sources.size)return records;
     // Retained proofs may still verify a Memory internally. Delivering the
@@ -274,6 +274,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     });
     const captureRecords=fastOwnerMembership
       ?(ids.length?(await this.store.db.all('SELECT id FROM items WHERE id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb)) AND fingerprint IS NOT NULL AND deleted_at IS NULL',[JSON.stringify(ids)]) as {id:string}[]).map(row=>({id:row.id} as CaptureRecord)):[])
+      :includeHistorical&&mode==='metadata'?await this.store.ownerArchiveEvidence(ids,true)
       :metadataOnly?await scopeRecords(this.store,ids):includeHistorical?await this.store.ownerArchiveEvidence(ids):await this.store.evidence(ids);
     const chunks=parts?parts.files.filter(record=>selectedIds!.has(record.id)):await this.files?.evidence(ids,metadataOnly,includeHistorical)??[];
     const records=[...captureRecords,...materialRecords,...chunks];

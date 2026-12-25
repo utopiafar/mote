@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {buildApp} from '../src/app.js';
 import {materialId,type MaterialDraft,type MaterialRecord} from '../src/materials.js';
-import {MaterialNoteDeletion} from '../src/material-note-deletion.js';
+import {MaterialNoteIdentity} from '../src/material-note-identity.js';
 import {captureLibraryVersion,materialEvidenceLibraryVersion} from '../src/capture-library-version.js';
 import {createEvidenceDeletion} from '../src/plugins/evidence-deletion.js';
 
@@ -81,7 +81,7 @@ test('a deleted original cannot be resurrected through its prior alias',async t=
 });
 
 test('the existing deletion transaction rechecks the alias and rolls back a synchronous guard failure',async t=>{
- const f=await fixture(t),n=await f.note(),resolver=new MaterialNoteDeletion(f.store,f.materials);let checks=0;
+ const f=await fixture(t),n=await f.note(),resolver=new MaterialNoteIdentity(f.store,f.materials);let checks=0;
  const deletion=createEvidenceDeletion({captures:f.store,files:f.files,aliases:{resolve:async id=>{checks++;const actual=await resolver.resolve(id);if(checks===2){assert.equal(f.store.db.inTransaction,true);return {virtual:true,captureId:randomUUID()};}return actual;}}});
  await assert.rejects(async ()=>await deletion.delete(n.anchor),{statusCode:409});assert.equal(f.store.db.inTransaction,false);assert.equal(checks,2);assert.equal((await f.get('/api/capture-browser/'+n.anchor)).json().ocrText,n.text);assert.equal((await f.get('/api/capture-browser/'+n.id)).statusCode,200);
 });
