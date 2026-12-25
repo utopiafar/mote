@@ -4,6 +4,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import test from 'node:test';
 import {openTestStore} from './helpers/pg-test-harness.js';
+import {watchSourceEnables} from './fixtures/plugin-storage.js';
 
 test('generated stores use private databases and reopen committed state only in the same directory', async t => {
   const root = await mkdtemp(join(tmpdir(), 'mote-store-fixture-'));
@@ -40,18 +41,35 @@ import {backupDatabase} from '../src/pg-backup.js';
 test('implicit opens never select even a writable inherited Unix socket',async t=>{
   const root=await mkdtemp(join(tmpdir(),'generated-selection-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
-  const sentinel=await openTestStore(join(root,'sentinel'));
-  t.after(()=>sentinel.close());
-  const previous=process.env.MOTE_DATABASE_URL;
+  const sentinels=await Promise.all(['mote','libpq'].map(name=>openTestStore(join(root,name))));
+  t.after(async()=>{for(const store of sentinels)await store.close();});
+  const snapshot=(store:EvidenceStore)=>store.db.get(`SELECT
+    (SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace) relations,
+    (SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace) routines,
+    (SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal) triggers,
+    (SELECT count(*) FROM items) items,(SELECT count(*) FROM changes) changes,
+    (SELECT jsonb_agg(s ORDER BY key) FROM runtime_state s) runtime`);
+  const before=await Promise.all(sentinels.map(snapshot));
+  const previous={...process.env},other=new URL(await testDatabaseUrl(sentinels[1].directory));
   try{
-    process.env.MOTE_DATABASE_URL=await testDatabaseUrl(sentinel.directory);
+    process.env.MOTE_DATABASE_URL=await testDatabaseUrl(sentinels[0].directory);
+    process.env.PGHOST=other.searchParams.get('host')!;
+    process.env.PGDATABASE=other.pathname.slice(1);
     const dataDir=join(root,'private');
     assert.equal(new ManagedPostgresRuntime({dataDir}).databaseUrl,undefined);
     const store=await EvidenceStore.open(dataDir);
-    try{await store.db.exec("CREATE TABLE generated_probe(x integer)");}
-    finally{await store.close();}
-    assert.equal(await sentinel.db.get("SELECT FROM pg_class WHERE relname='generated_probe'"),undefined);
-  }finally{if(previous===undefined)delete process.env.MOTE_DATABASE_URL;else process.env.MOTE_DATABASE_URL=previous;}
+    try{
+      await watchSourceEnables(store,'generated');
+      await store.db.exec("CREATE TABLE generated_probe(x integer); INSERT INTO runtime_state(key,value) VALUES('generated','private')");
+      assert.equal((await store.db.get("SELECT count(*) n FROM pg_trigger WHERE tgname='generated_mode'"))?.n,1);
+    }finally{await store.close();}
+    assert.deepEqual(await Promise.all(sentinels.map(snapshot)),before);
+    for(const sentinel of sentinels)assert.equal(await sentinel.db.get("SELECT FROM pg_class WHERE relname='generated_probe'"),undefined);
+  }finally{
+    for(const key of ['MOTE_DATABASE_URL','PGHOST','PGDATABASE']){
+      if(previous[key]===undefined)delete process.env[key];else process.env[key]=previous[key];
+    }
+  }
 });
 
 test('a database is bound to one file vault, including offline backup, before any schema repair',async t=>{
@@ -70,4 +88,33 @@ test('a database is bound to one file vault, including offline backup, before an
   await assert.rejects(backupDatabase(two,root,databaseUrl),/vault identity/i);
   await rm(join(one,'files','.vault-id'));
   await assert.rejects(open(one),/vault identity/i);
+});
+
+test('an incomplete external target never falls back to a managed or inherited database',async t=>{
+  const dataDir=await mkdtemp(join(tmpdir(),'generated-url-'));
+  t.after(()=>rm(dataDir,{recursive:true,force:true}));
+  for(const databaseUrl of ['  ','postgresql:///','postgresql:///?host=%2Fdev%2Fnull','invalid']){
+    assert.throws(()=>new ManagedPostgresRuntime({dataDir,databaseUrl}),/Invalid PostgreSQL database/);
+  }
+});
+
+test('first binding cannot adopt unmarked originals or a nonempty external schema',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'generated-foreign-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const empty=await createTestPgDatabase({empty:true});
+  t.after(()=>empty.close());
+  const url=new URL(await testDatabaseUrl(join(root,'fixture')));url.pathname='/'+empty.databaseName;
+  const open=async()=>{const store=await EvidenceStore.open(root,{databaseUrl:url.href});await store.close();};
+  const {mkdir,writeFile,readFile}=await import('node:fs/promises');
+  const originals=join(root,'files','objects');
+  await mkdir(originals,{recursive:true,mode:0o700});
+  await writeFile(join(originals,'generated-original'),'untouched');
+  await assert.rejects(open(),/vault identity/);
+  assert.equal(await readFile(join(originals,'generated-original'),'utf8'),'untouched');
+  assert.equal(await empty.db.get("SELECT 1 WHERE to_regclass('public.runtime_state') IS NOT NULL"),undefined);
+  await rm(originals,{recursive:true});
+  await empty.db.exec("CREATE FUNCTION generated_marker() RETURNS integer LANGUAGE sql AS 'SELECT 123'");
+  await assert.rejects(open(),/vault identity/);
+  assert.equal((await empty.db.get('SELECT generated_marker() n'))?.n,123);
+  assert.equal(await empty.db.get("SELECT 1 WHERE to_regclass('public.runtime_state') IS NOT NULL"),undefined);
 });

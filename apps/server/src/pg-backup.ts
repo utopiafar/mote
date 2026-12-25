@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {PgDatabase} from './pg-database.js';
 import {ManagedPostgresRuntime} from './pg-runtime.js';
-import {storedVectorType,verifyVaultIdentity,installPgEpoch8Schema,PG_EPOCH8_VERSION} from './pg-schema.js';
+import {emptyExternalVault,storedVectorType,verifyVaultIdentity,installPgEpoch8Schema,PG_EPOCH8_VERSION} from './pg-schema.js';
 import type {BuildInstance} from './plugins/plugin-control-store.js';
 import {GitHubPluginReleases} from './plugin-release.js';
 
@@ -122,8 +122,7 @@ export async function exportExternalStage(stage:string,databaseUrl:string){
   if(!target.databaseUrl)throw Error('An external database must be selected explicitly');
   const db=new PgDatabase(target.poolConfig);
   try{
-    if(await db.get(`SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema' LIMIT 1`))
+    if(!await emptyExternalVault(db))
       throw Error('Restore requires an empty external database');
   }finally{await db.close();}
   const runtime=await new ManagedPostgresRuntime({dataDir:stage,databaseUrl:''}).openForBackup();

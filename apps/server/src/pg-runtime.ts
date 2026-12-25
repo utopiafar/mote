@@ -135,6 +135,14 @@ export class ManagedPostgresRuntime {
   constructor(private readonly options: ManagedPostgresOptions) {
     this.dataDir = resolve(options.dataDir);
     this.databaseUrl = options.databaseUrl?.trim() || undefined;
+    if(options.databaseUrl){
+      // A missing database name makes libpq and node-postgres consult defaults.
+      // Both tools must operate on the same explicitly selected database.
+      const url=URL.parse(options.databaseUrl);
+      if(!url||!['postgres:', 'postgresql:'].includes(url.protocol)||!/^\/[^/]+$/.test(url.pathname)||
+        url.searchParams.has('database')||url.searchParams.has('dbname')||url.hash)
+        throw new TypeError('Invalid PostgreSQL database URL');
+    }
     this.databaseName = this.databaseUrl
       ? new Client(this.databaseUrl).database!
       : options.databaseName ?? 'mote';

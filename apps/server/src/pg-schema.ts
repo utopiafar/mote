@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
-import {lstatSync,readFileSync,writeFileSync} from 'node:fs';
+import {lstatSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
 import {privateDirectory} from './private-storage.js';
 import type {PgExecutor} from './pg-database.js';
 import {escapeLiteral} from 'pg';
@@ -762,16 +762,33 @@ export async function storedVectorType(db:PgExecutor){
   return types[0].storage==='vector';
 }
 
+// A pre-provisioned cluster may already contain extension-owned objects.
+// A user function, application relation or user schema is not an empty target.
+export async function emptyExternalVault(db:PgExecutor){
+  return !await db.get(`SELECT FROM (
+    SELECT 'pg_class'::regclass AS catalog,oid,relnamespace AS namespace FROM pg_class
+    UNION ALL SELECT 'pg_proc'::regclass,oid,pronamespace FROM pg_proc
+    UNION ALL SELECT 'pg_type'::regclass,oid,typnamespace FROM pg_type WHERE typelem=0
+    UNION ALL SELECT 'pg_namespace'::regclass,oid,oid FROM pg_namespace WHERE nspname<>'public'
+  ) o JOIN pg_namespace n ON n.oid=o.namespace
+    WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+    AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid=o.catalog AND d.objid=o.oid AND d.deptype='e') LIMIT 1`);
+}
+
 export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?:string; external?:boolean; hasPgVector?: boolean; restoreData?:boolean} = {}) {
   return db.transaction(async tx => {
     // Serialize competing first opens, including extension creation and seeding.
     await tx.query('SELECT pg_advisory_xact_lock(hashtext(current_database()), $1)', [PG_EPOCH8_VERSION]);
-    const initialize=options.external?!await tx.get(`SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema'
-      AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e') LIMIT 1`):true;
-    if(!initialize&&options.directory){
-      if(!await tx.get("SELECT WHERE to_regclass('public.runtime_state') IS NOT NULL"))throw Object.assign(new StoreError('External database has no vault identity',409),{code:'MOTE_PG_VAULT_MISMATCH'});
-      await verifyVaultIdentity(tx,options.directory);
+    const initialize=!options.external||!await tx.get("SELECT WHERE to_regclass('public.runtime_state') IS NOT NULL");
+    if(options.external){
+      if(!options.directory)throw new StoreError('External database requires a file vault',409);
+      if(!initialize)await verifyVaultIdentity(tx,options.directory);
+      else{
+        const files=join(options.directory,'files');
+        if(lstatSync(files,{throwIfNoEntry:false})&&readdirSync(files).some(name=>
+          name!=='objects'||readdirSync(join(files,name)).length>0)||!await emptyExternalVault(tx))
+          throw Object.assign(new StoreError('External database or original files have no vault identity',409),{code:'MOTE_PG_VAULT_MISMATCH'});
+      }
     }
     await tx.exec(vault);
     if (await tx.get("SELECT 1 FROM runtime_state WHERE key='content-key-id'")) {
