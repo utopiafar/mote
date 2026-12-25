@@ -558,7 +558,7 @@ export class ImageProcessing {
   }
  }
  private async executeAuthorized(step:ExecutionStep,signal:AbortSignal,assertCurrent:()=>void|Promise<void>){
-  const fence=String((await this.store.db.get('SELECT fence FROM jobs WHERE id=$1',[step.id]))?.fence??'');
+  const fence=this.engine.executionFence(step.id);
   const row=(await this.row(String(step.input.captureId)))!,original=(await this.original(row))!;
   signal.throwIfAborted();await assertCurrent();const cached=await this.cachedOutput(step,row);if(cached)return cached;
   const plan=this.recipe(row),stage=this.processing.runtime.imageRecipes.get(step.input.stage as {id:string;version:string}),rawRecord=(await this.store.evidence([row.capture_id]))[0];

@@ -276,6 +276,8 @@ function runArchitectureChecks(repoRoot) {
     const rel=relative(repoRoot,file).replaceAll('\\','/');
     if(rel==='apps/server/src/pg-backup.ts'||rel==='apps/server/test/pg-foundation.test.ts')continue;
     const code=stripComments(readFileSync(file,'utf8'));
+    if(file.startsWith(serverSrc)&&rel!=='apps/server/src/job-queue.ts'&&/\bSELECT\s+fence\s+FROM\s+jobs\b/i.test(code))
+      violations.push(`[gate-6:authority] ${rel} use the worker's executionFence instead of reading a replacement lease`);
     if(/\.\s*restoreDatabase\s*\(/.test(code))
       violations.push(`[gate-5:vault] ${rel} use portable recovery instead of restoreDatabase`);
     if(file.startsWith(serverSrc)&&rel!=='apps/server/src/assets.ts'&&/\bDELETE\s+FROM\s+assets\b/i.test(code))
@@ -393,7 +395,7 @@ if (process.argv.includes('--architecture')) {
     for (const v of violations) console.error(`  - ${v}`);
     process.exitCode = 1;
   } else {
-    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2, domain-boundary, vault)');
+    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2, domain-boundary, vault, authority)');
   }
 } else {
   // Check manifests without importing packages: workspace builds have not run yet,

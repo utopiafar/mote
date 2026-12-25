@@ -220,3 +220,19 @@ test('the final synchronous lease hook cannot silently drop an async validation'
  }),/synchronous/i);
  assert.equal(await db.get("SELECT FROM runtime_state WHERE key='async-check'"),undefined);
 });
+
+test('program cancellation during projection prevents a terminal receipt while cancel waits for the leased row',async t=>{
+ const {db,start}=await setup(t),queue=start(),owner=new AbortController();
+ const staged=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+ const task=queue.runStep({id:'generated-program',operationId:'op',kind:'program',pool:'work',input:{},signal:owner.signal,
+   validate:()=>true,execute:async()=>true,read:async()=>true,project:()=>{},
+   commit:async()=>{
+     await db.run("INSERT INTO runtime_state(key,value) VALUES ('program-result','yes')");
+     db.beforeCommit(async()=>{staged.resolve();await resume.promise;});
+   }});
+ const failed=assert.rejects(task,{name:'AbortError'});
+ try{await staged.promise;owner.abort();}finally{resume.resolve();}
+ await failed;
+ assert.equal(await db.get("SELECT FROM runtime_state WHERE key='program-result'"),undefined);
+ assert.notEqual((await queue.get('generated-program'))?.state,'succeeded');
+});

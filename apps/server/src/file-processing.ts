@@ -1098,7 +1098,7 @@ export class FileProcessing {
         // validates again before publishing the new origin's own artifact.
         const cachedOutput=reuseByContent&&name==='extract'?await readFileExtractionCache(this.files,id,fingerprint,processor,version,defaultFileOutput(descriptor!),this.runtime.outputs,Boolean(descriptor?.output)):undefined;
         reused=Boolean(cachedOutput);this.log(reused?'file.cached':'file.step.started',id,{operation:name as Operation,requestId},'debug');if(cachedOutput)return cachedOutput.value;
-        const current=(await this.engine.get(stepId))!,fence=String((await db.get('SELECT fence FROM jobs WHERE id=$1',[stepId]))?.fence??'');
+        const current=(await this.engine.get(stepId))!,fence=this.engine.executionFence(stepId);
         const stage:MediaStage=descriptor?.stage==='diarize'?'diarize':descriptor?.serviceKind==='image'?'ocr':'transcribe';
         const managed=descriptor?.managedModel==='dialogue'||['audio.http','audio.local-dialogue','audio.diarize','image.http'].includes(processor);
         const url=managed?new URL(stage==='ocr'?settings.imageEndpoint||this.media.ocrEndpoint:settings.endpoint||this.media.asrEndpoint):undefined;if(stage==='diarize'&&url)url.pathname=url.pathname.replace(/\/transcribe\/?$/,'/diarize');

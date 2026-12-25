@@ -301,17 +301,14 @@ export class MemoryLifecycle {
             classify:error=>error instanceof AgentTimeoutError?new ExecutionFailure('transient','provider_timeout'):new ExecutionFailure('permanent',error instanceof StoreError?'workflow_'+error.statusCode:'step_failed'),
             validate:async()=>!this.closed&&!this.quiescing&&(await this.state(extension.id)).active?.id===window.id,
             execute:async signal=>{
-              const fence=(await this.store.db.get<{fence:string}>('SELECT fence FROM jobs WHERE id=$1',[id]))?.fence;
+              const fence=executor.executionFence(id);
               const commit=<T>(write:()=>T|Promise<T>):Promise<T>=>this.write(async()=>{
                 signal.throwIfAborted();
                 this.store.db.assertAtCommit(signal);
-                await this.store.db.get('SELECT id FROM jobs WHERE id=$1 FOR UPDATE',[id]);
+                if(!await executor.isCurrentGrant(id,fence,true))throw new StoreError('Lifecycle execution grant expired',409);
                 const current=await this.state(extension.id);
-                if(!fence||!await executor.isCurrentGrant(id,fence)||current.cancelled||current.active?.id!==window.id)throw new StoreError('Lifecycle execution grant expired',409);
-                const result=await write();
-                signal.throwIfAborted();
-                if(!await executor.isCurrentGrant(id,fence))throw new StoreError('Lifecycle execution grant expired',409);
-                return result;
+                if(current.cancelled||current.active?.id!==window.id)throw new StoreError('Lifecycle execution grant expired',409);
+                return await write();
               });
               await extension.run(window,value=>commit(()=>checkpoint(value)),{operationId,jobId:window.id,signal,interrupted:()=>this.closed||this.quiescing||executor.closed,commit,...(recovery?{recovery}:{})});signal.throwIfAborted();return true;
             },commit:()=>{},read:async()=>(await executor.get(id))?.state==='succeeded'?true:undefined,project:()=>{},

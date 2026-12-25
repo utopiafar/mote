@@ -29,6 +29,9 @@ export class ExecutionFailure extends Error {
 
 type MaybePromise<T>=T|Promise<T>;
 export interface ExecutionHandler {
+ /** The originating program or plugin can be cancelled while its SQL cancel
+  * request is waiting for this worker's leased row. */
+ signal?:AbortSignal;
  kind:string;pool:string;concurrency:()=>number;
  policy?:ExecutionPolicy;
  validate:(step:ExecutionStep)=>MaybePromise<boolean>;
@@ -112,7 +115,7 @@ export class JobQueue {
  }
 
  private readonly continuation=new AsyncLocalStorage<()=>Promise<void>>();
- private readonly currentStepId=new AsyncLocalStorage<string>();
+ private readonly currentClaim=new AsyncLocalStorage<{id:string;fence:string}>();
  private readonly poolWaiters=new Map<string,Set<string>>();
  private readonly resourceWaiters=new Map<string,Set<string>>();
  private registerCapacityWaiter(stepId:string,meta:{pool:string;resourceKeys:readonly string[]}){
@@ -563,10 +566,26 @@ export class JobQueue {
  }
 
  abortLocal(id:string){const controller=this.active.get(id)?.controller;if(controller)this.localEffect(()=>controller.abort());}
+ /** Never rediscover a worker's fence by looking up the latest row. A
+  * previous attempt may still be unwinding when a successor owns that ID. */
+ executionFence(id:string){
+  const claim=this.currentClaim.getStore();
+  if(!claim||claim.id!==id)throw new ExecutionFailure('stale','grant_revoked');
+  return claim.fence;
+ }
  async isCurrentGrant(id:string,fence:string,lock=false){
-  const active=this.active.get(id);
-  if(!active||!active.claimed||active.fence!==fence||active.controller.signal.aborted)return false;
-  return Boolean(await this.store.db.get("SELECT 1 FROM jobs WHERE id=$1 AND fence=$2 AND state='running' AND active AND lease_until>$3"+(lock?" FOR UPDATE":""),[id,fence,this.now()]));
+  const active=this.active.get(id),db=this.store.db;
+  const current=()=>active?.claimed&&active.fence===fence&&!active.controller.signal.aborted;
+  if(!current())return false;
+  if(lock&&!db.inTransaction)throw new Error('Locking an execution grant requires a transaction');
+  const row=await db.get<{lease_until:number}>("SELECT lease_until FROM jobs WHERE id=$1 AND fence=$2 AND state='running' AND active AND lease_until>$3"+(lock?" FOR UPDATE":""),[id,fence,this.now()]);
+  if(!row||!current()||this.now()>=row.lease_until)return false;
+  // A heartbeat cannot extend a row held by this transaction. Cover the
+  // projection flush for progress writes as well as completed work.
+  if(lock)db.assertAtCommit(()=>{
+    if(!current()||this.now()>=row.lease_until)throw new ExecutionFailure('stale','grant_revoked');
+  });
+  return true;
  }
  async isCurrentInputGrant(id:string,fence:string){const step=await this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&await this.isCurrentGrant(id,fence)&&await handler.validate(step)&&(await handler.validateGrant?.(step)??true));}
  async isCurrentInputAuthority(id:string){const step=await this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&['running','waiting'].includes(step.state)&&await handler.validate(step)&&(await handler.validateGrant?.(step)??true));}
@@ -869,8 +888,9 @@ export class JobQueue {
   const heartbeat=setInterval(()=>{void renew().catch(error=>controller.abort(error));},LEASE_MS/3);
   heartbeat.unref();
   try{
-   const assertGrant=async()=>{
-    if(!accepted||signal.aborted||!await this.isCurrentGrant(row.id,fence))throw revoked();
+   const assertGrant=async(lock=false)=>{
+    if(!accepted||signal.aborted||!await this.isCurrentGrant(row.id,fence,lock))throw revoked();
+    if(lock)db.assertAtCommit(()=>{if(!accepted||signal.aborted||handler.signal?.aborted)throw revoked();});
     if(!await handler.validate(step)||!((await handler.validateGrant?.(step))??true))throw new ExecutionFailure('stale','input_changed');
     await this.modelAuthority?.assertStep(step);
    };
@@ -880,21 +900,10 @@ export class JobQueue {
     if(!await handler.validate(step))throw new ExecutionFailure('stale','input_changed');
     await this.modelAuthority?.assertStep(step);
    };
-   // Both intermediate publications and terminal projections hold the
-   // leased row. Heartbeats cannot extend it while this transaction owns it.
-   const lockGrant=async()=>{
-    const locked=await db.get<{lease_until:number}>(`SELECT lease_until FROM jobs
-      WHERE id=$1 AND fence=$2 AND state='running' AND active AND lease_until>$3 FOR UPDATE`,[row.id,fence,this.now()]);
-    if(!locked)throw revoked();
-    db.assertAtCommit(()=>{
-     if(!accepted||signal.aborted||this.now()>=locked.lease_until)throw revoked();
-    });
-    await assertGrant();
-   };
-   const grant:ExecutionGrant=Object.freeze({assert:assertGrant,commit:<T>(write:()=>MaybePromise<T>)=>{
+   const grant:ExecutionGrant=Object.freeze({assert:()=>assertGrant(),commit:<T>(write:()=>MaybePromise<T>)=>{
     if(db.inTransaction)throw new Error('Execution grant commit requires its own transaction');
     return db.transaction(async()=>{
-     await lockGrant();
+     await assertGrant(true);
      const value=this.modelAuthority?await this.modelAuthority.commitStep(step,write):await write();
      await assertGrant();
      return value;
@@ -903,17 +912,19 @@ export class JobQueue {
    await assertGrant();
    const execute=async (authorizedSignal:AbortSignal)=>{
     this.executing.set(row.id,(this.executing.get(row.id)??0)+1);
-    try{return await handler.execute(step,authorizedSignal,grant);}
+    // The queue controller owns retry classification (including a
+    // recoverable shutdown). A caller's signal also fences publication.
+    try{return await handler.execute(step,handler.signal?AbortSignal.any([authorizedSignal,handler.signal]):authorizedSignal,grant);}
     finally{
      const remaining=this.executing.get(row.id)!-1;
      if(remaining)this.executing.set(row.id,remaining);else this.executing.delete(row.id);
     }
    };
-   const result=await withExecutionCancellation(signal,()=>this.currentStepId.run(row.id,()=>this.continuation.run(assertContinuation,
+   const result=await withExecutionCancellation(signal,()=>this.currentClaim.run({id:row.id,fence},()=>this.continuation.run(assertContinuation,
     ()=>this.modelAuthority?this.modelAuthority.runStep(step,execute,signal):execute(signal))));
    signal.throwIfAborted();
    await db.transaction(async tx=>{
-    await lockGrant();
+    await assertGrant(true);
     const commit=()=>this.continuation.run(assertContinuation,async()=>{
      await handler.commit(step,result);
      signal.throwIfAborted();
@@ -970,8 +981,8 @@ export class JobQueue {
  private async replayStep<T>(options:ProgramStep<T>):Promise<T>{
   options.signal.throwIfAborted();
   const kind=options.kind+'.'+options.id;let failure:unknown;
-  const unregister=this.register({kind,pool:options.pool,concurrency:()=>1,validate:()=>options.validate(),resourceKeys:()=>options.resourceKeys??[],admit:options.admit,policy:options.policy,timeoutMs:options.timeoutMs,maxAttempts:options.maxAttempts,maxRecoveryWindowMs:options.maxRecoveryWindowMs,
-   execute:async(_step,signal)=>{try{return await options.execute(AbortSignal.any([signal,options.signal]));}catch(error){failure=error;throw error;}},
+  const unregister=this.register({kind,pool:options.pool,signal:options.signal,concurrency:()=>1,validate:()=>options.validate(),resourceKeys:()=>options.resourceKeys??[],admit:options.admit,policy:options.policy,timeoutMs:options.timeoutMs,maxAttempts:options.maxAttempts,maxRecoveryWindowMs:options.maxRecoveryWindowMs,
+   execute:async(_step,signal)=>{try{return await options.execute(signal);}catch(error){failure=error;throw error;}},
    commit:async(_step,result)=>{try{await options.commit(result);}catch(error){failure=error;throw error;}},project:options.project,
    classify:options.classify??(()=>new ExecutionFailure('permanent','step_failed')),
   });
@@ -998,8 +1009,8 @@ export class JobQueue {
    if(step.state==='succeeded'&&options.missingDurableResultCode)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
    if(step.state==='waiting'){
     const remaining=step.availableAt-this.now();
-    const waitError=retainFailureContext(new ExecutionFailure('waiting',step.error??'step_pending',remaining>0?Math.max(1,remaining):this.currentStepId.getStore()?15000:1000),{causeStepId:step.id,causeCode:step.error??'step_pending',causeState:step.state});
-    if(remaining<=0&&this.currentStepId.getStore())waitStepMeta.set(waitError,{pool:options.pool,resourceKeys:options.resourceKeys??[]});
+    const waitError=retainFailureContext(new ExecutionFailure('waiting',step.error??'step_pending',remaining>0?Math.max(1,remaining):this.currentClaim.getStore()?15000:1000),{causeStepId:step.id,causeCode:step.error??'step_pending',causeState:step.state});
+    if(remaining<=0&&this.currentClaim.getStore())waitStepMeta.set(waitError,{pool:options.pool,resourceKeys:options.resourceKeys??[]});
     throw waitError;
    }
    if(step.state==='superseded')throw new ExecutionFailure('stale','input_changed');

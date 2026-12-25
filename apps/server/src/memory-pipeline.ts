@@ -476,7 +476,7 @@ export class MemoryPipeline {
           if(child)return new ExecutionFailure('waiting','semantic_processing_pending',Number(child.available_at)>Date.now()?Math.max(1000,Number(child.available_at)-Date.now()):60000);
         }
       },
-      execute:async(step,signal)=>{const fence=(await this.store.db.get('SELECT fence FROM jobs WHERE id=$1',[step.id]))?.fence,current=async(lock=false)=>typeof fence==='string'&&await this.engine.isCurrentGrant(step.id,fence,lock);
+      execute:async(step,signal)=>{const fence=this.engine.executionFence(step.id),current=(lock=false)=>this.engine.isCurrentGrant(step.id,fence,lock);
         const job=await this.storedJob(String(step.input.jobId)),batch=await this.batch(String(step.input.batchId));
         const output=await this.execute(job.id,batch.id,signal,current);
         if(!output||'transportBatches' in output)return output;
@@ -1979,8 +1979,7 @@ export class MemoryPipeline {
         const generationContract=await this.generationContract(job,batch,chunks);
         const preparationContract=this.workContract(job,batch),preparationMembers=preparationContract||job.workPackage||this.ownerQuestions&&this.options.phases.review?await this.workMembers(job,batch,chunks):undefined;
         if(this.options.phases.understand&&!batch.artifactRefs?.length&&!batch.extractionConfiguration){
-          const fence=(await this.store.db.get('SELECT fence FROM jobs WHERE id=$1',[batch.id]))?.fence;
-          if(typeof fence!=='string')throw new ExecutionFailure('waiting','interrupted');
+          const fence=this.engine.executionFence(batch.id);
           await observeCurrent(async ()=>{batch.generationContract=generationContract;batch.stage='understanding';batch.lastActivityAt=new Date().toISOString();await this.saveBatch(batch);});
           const refs=await withExecutionCancellation(signal,async ()=>await this.options.phases.understand!({generationContract,...await this.preparationContext(job,batch,chunks),job:{...job,contextTime:preparationMembers?.[0]?.contextTime??job.contextTime},ranges,materialRefs:this.batchScope(job,batch).materialRefs,materialInputs:this.batchScope(job,batch).materialInputs,signal,parentGrant:{stepId:batch.id,fence}}));
           await assertGrant();await this.admitBatch(job,batch);

@@ -52,7 +52,7 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
         active();scope.assertCurrent();if(!accepting||disposed)throw unavailable();
         const pinned={...handler,policy:handler.policy?Object.freeze({...handler.policy}):undefined};
         const live=()=>{try{assert();return true;}catch{return false;}};
-        const wrapped:ExecutionHandler={...pinned,
+        const wrapped:ExecutionHandler={...pinned,signal:pinned.signal?AbortSignal.any([pinned.signal,scope.signal]):scope.signal,
           validate:step=>live()&&pinned.validate(step),validateGrant:step=>live()&&(pinned.validateGrant?.(step)??true),
           admit:step=>!accepting?new ExecutionFailure('waiting','handler_quiescing',1000):pinned.admit?.(step),
           execute:(step,signal,grant)=>{
@@ -63,7 +63,7 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
                 return grant.commit(async()=>{assert();const result=await write();assert();return result;});
               },
             });
-            return pinned.execute(step,AbortSignal.any([signal,scope.signal]),guarded);
+            return pinned.execute(step,signal,guarded);
           },
           commit:async(step,result)=>{assert();await pinned.commit(step,result);assert();},
         };
