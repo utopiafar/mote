@@ -283,18 +283,20 @@ export class GoogleCalendarConnector {
     const text=await response.text();if(!text)return;
     try{return JSON.parse(text) as T;}catch{throw new ConnectorError('google_response_invalid',502);}
   }
-  private async readRequest(path:string,query:Record<string,string>,guard?:CalendarWriteGuard):Promise<Response> {
+  private async readRequest(path:string,query:Record<string,string>,guard?:CalendarWriteGuard,validate?:()=>Promise<void>):Promise<Response> {
+    await validate?.();
     if(this.closed)throw new ConnectorError('connector_closed',503);
     guard?.authorize();
     if(!this.saved.tokens.refresh_token&&!this.saved.tokens.access_token)throw new ConnectorError('google_not_connected',401);
     const oauth=this.oauth();oauth.setCredentials(this.saved.tokens);
     let token:string|null|undefined;
-    try{token=(await oauth.getAccessToken()).token;}catch{guard?.authorize();this.state='permission_required';this.code='google_reauthorization_required';throw new ConnectorError(this.code,401);}
+    try{token=(await oauth.getAccessToken()).token;}catch{guard?.authorize();if(!validate){this.state='permission_required';this.code='google_reauthorization_required';}throw new ConnectorError('google_reauthorization_required',401);}
     if(this.closed)throw new ConnectorError('connector_closed',503);
     guard?.authorize();
     if(!token)throw new ConnectorError('google_reauthorization_required',401);
     this.saved.tokens={...this.saved.tokens,...oauth.credentials,refresh_token:oauth.credentials.refresh_token??this.saved.tokens.refresh_token};
     await this.file.write(this.saved);
+    if(validate)await validate();
     guard?.authorize();
     const url=new URL(`https://www.googleapis.com/calendar/v3/${path}`);for(const [key,value]of Object.entries(query))url.searchParams.set(key,value);
     const signals=[this.abort.signal,AbortSignal.timeout(20000)];if(guard)signals.push(guard.signal);
@@ -304,8 +306,10 @@ export class GoogleCalendarConnector {
     if(!response.ok){if(response.status===410)throw new ConnectorError('google_sync_expired',410);if([401,403].includes(response.status)){this.state='permission_required';this.code='google_permission_required';throw new ConnectorError(this.code,response.status);}if([429,503].includes(response.status))throw new ConnectorError('google_rate_limited',503);throw new ConnectorError('google_request_failed',502);}
     return await readJson<T>(response);
   }
-  private async api<T>(path:string,query:Record<string,string>):Promise<T> {
-    return this.readResponse<T>(await this.readRequest(path,query));
+  private async api<T>(path:string,query:Record<string,string>,validate?:()=>Promise<void>):Promise<T> {
+    const response=await this.readRequest(path,query,undefined,validate);
+    if(validate)await validate();
+    return this.readResponse<T>(response);
   }
   calendars(){return this.serialize(async()=>{
     const calendars=await this.refreshCalendarRoles();
@@ -384,7 +388,7 @@ export class GoogleCalendarConnector {
           const events:Event[]=[];let pageToken:string|undefined;
           for(let page=0;page<100;page++){
             const query:Record<string,string>={maxResults:'250',singleEvents:'true',showDeleted:'true',...(syncToken?{syncToken}:{timeMin:min,timeMax:max}),...(pageToken?{pageToken}:{})};
-            const result=await this.api<{items?:Event[];nextPageToken?:string;nextSyncToken?:string}>(`calendars/${encodeURIComponent(calendar.id)}/events`,query);
+            const result=await this.api<{items?:Event[];nextPageToken?:string;nextSyncToken?:string}>(`calendars/${encodeURIComponent(calendar.id)}/events`,query,async()=>validate(await this.ctx.sources.getSource(sourceId)));
             validate(await this.ctx.sources.getSource(sourceId));
             events.push(...(result.items??[]));pageToken=result.nextPageToken;
             if(!pageToken)return {events,next:result.nextSyncToken};
@@ -416,9 +420,14 @@ export class GoogleCalendarConnector {
         active=undefined;calendars++;
       }
       this.state='idle';this.code=undefined;this.lastSyncAt=now();return {imported,duplicates,calendars};
-    }catch(error){this.code=error instanceof ConnectorError?error.code:'google_sync_failed';this.state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';
-      if(active&&!this.closed)await this.ctx.sources.reportStatus(active.id,{state:this.state,code:this.code},active.syncScopeVersion??0,undefined,active.syncAccessVersion??0);
-      throw error instanceof ConnectorError?error:new ConnectorError('google_sync_failed',502);}
+    }catch(error){
+      const code=error instanceof ConnectorError?error.code:'google_sync_failed';
+      const state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';
+      this.state='idle';this.code=undefined;
+      if(active&&!this.closed)await this.ctx.sources.reportStatus(active.id,{state,code},active.syncScopeVersion??0,undefined,active.syncAccessVersion??0);
+      this.code=code;this.state=state;
+      throw error instanceof ConnectorError?error:new ConnectorError(code,502);
+    }
   }
   disconnect(){return this.changeCalendarScope(async()=>{for(const c of this.saved.calendars)await this.ctx.sources.update(this.sourceId(c.id),{enabled:false});this.pending.clear();await this.file.clear();this.saved={version:1,tokens:{},calendars:[],checkpoints:{}};this.state='idle';this.code=undefined;return this.status();});}
   async close(){this.closed=true;this.invalidateCalendarActions();this.timer?.();this.timer=undefined;this.pending.clear();this.abort.abort();await this.sequence;await Promise.allSettled([...this.calendarWrites]);await this.file.flush();}

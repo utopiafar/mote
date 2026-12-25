@@ -271,3 +271,29 @@ test('Gmail scope change on a listing stops subsequent detail requests and prese
  assert.equal((await f.connector.sync()).imported,1);
  assert.equal(paths.at(-1),'generated');
 });
+
+test('Gmail rechecks retention after token refresh before dispatching a detail request',async t=>{
+ const paths:string[]=[];
+ const f=await fixture(t,url=>{
+   const path=url.pathname.split('/').at(-1)!;paths.push(path);
+   if(path==='profile')return Response.json({emailAddress:'generated@example.invalid',historyId:'100'});
+   if(path==='messages')return Response.json({messages:[{id:'one'},{id:'two'}]});
+   return Response.json(message(path));
+ });
+ await f.authorize();
+ let changed=false;
+ f.oauth.getAccessToken=(async()=>{
+   if(paths.at(-1)==='one'&&!changed){
+     changed=true;
+     const [source]=await f.sources.listSources();
+     await f.sources.update(source.id,{retention:'reference'});
+     await f.sources.update(source.id,{retention:source.retention});
+     await f.sources.reportStatus(source.id,{state:'idle',code:'fresh'});
+   }
+   return {token:'generated-access-secret'};
+ }) as typeof f.oauth.getAccessToken;
+ await assert.rejects(f.connector.sync());
+ assert.equal(changed,true);assert.equal(paths.at(-1),'one');
+ assert.equal((await f.sources.listSources())[0].status?.code,'fresh');
+ assert.equal((await f.sources.listItems()).items.length,1);
+});

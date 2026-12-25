@@ -1075,3 +1075,26 @@ test('Google never retries a stale 410 under a changed scope or overwrites fresh
   await connector.sync();
   assert.deepEqual(tokens,[null,'confirmed','confirmed']);
 });
+
+test('Google rejects late pages and empty cursors after retention changes back',async t=>{
+  const {ctx,sources}=await fixture(t);
+  let interrupt=true,empty=false;
+  const tokens:(string|null)[]=[];
+  const {connector,authorize}=googleFixture(ctx,async url=>{
+    if(url.pathname.endsWith('/calendarList'))return Response.json({items:[calendar]});
+    tokens.push(url.searchParams.get('syncToken'));
+    if(interrupt){
+      const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
+      await sources.update(source.id,{retention:'reference'});await sources.update(source.id,{retention:source.retention});
+      await sources.reportStatus(source.id,{state:'idle',code:'fresh'});
+    }
+    return Response.json({items:empty?[]:[googleEvent('generated','Generated')],nextSyncToken:interrupt?'old':'good'});
+  });
+  await connector.init();t.after(()=>connector.close());await authorize();await connector.select({calendarIds:[calendar.id]});
+  await assert.rejects(connector.sync());
+  const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
+  assert.equal(source.status?.code,'fresh');assert.equal(await sources.getItem(source.id,'generated'),undefined);
+  interrupt=false;assert.equal((await connector.sync()).imported,1);
+  empty=true;interrupt=true;await assert.rejects(connector.sync());
+  interrupt=false;await connector.sync();assert.deepEqual(tokens,[null,null,'good','good']);
+});

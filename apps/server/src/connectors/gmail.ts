@@ -103,12 +103,14 @@ export class GmailConnector {
         await this.ctx.sources.update(this.sourceId,{enabled:true});this.state='idle';this.code=undefined;
       }catch(error){this.saved=previous;await this.file.write(previous);throw error;}
     });}
-  private async api<T>(path:string,query:Record<string,string>={}):Promise<T>{
+  private async api<T>(path:string,query:Record<string,string>={},validate?:()=>Promise<void>):Promise<T>{
+    await validate?.();
     this.check();const oauth=this.oauth();oauth.setCredentials(this.saved.tokens);let token:string|null|undefined;
     try{token=(await oauth.getAccessToken()).token;}catch{throw new ConnectorError('gmail_permission_required',401);}
     this.check();if(!token)throw new ConnectorError('gmail_permission_required',401);
     this.saved.tokens={...this.saved.tokens,...oauth.credentials,refresh_token:oauth.credentials.refresh_token??this.saved.tokens.refresh_token};
     const url=new URL(`https://gmail.googleapis.com/gmail/v1/users/me/${path}`);for(const [k,v]of Object.entries(query))url.searchParams.set(k,v);
+    await validate?.();this.check();
     const response=await (this.dependencies.fetch??fetch)(url,{method:'GET',headers:{Authorization:`Bearer ${token}`},redirect:'error',signal:AbortSignal.any([this.abort.signal,AbortSignal.timeout(20000)])});
     this.check();
     if(!response.ok)throw new ConnectorError([401,403].includes(response.status)?'gmail_permission_required':response.status===404?'gmail_not_found':response.status===429?'gmail_rate_limited':'gmail_request_failed',response.status);
@@ -123,9 +125,9 @@ export class GmailConnector {
       this.check();
     });
   }
-  private async collect(id:string,epoch:string,source:SourceConnection){
+  private async collect(id:string,epoch:string,source:SourceConnection,validate:()=>Promise<void>){
     if(!/^[a-zA-Z0-9_-]{1,200}$/.test(id))throw new ConnectorError('gmail_message_invalid',502);
-    let message:Message;try{message=await this.api<Message>(`messages/${encodeURIComponent(id)}`,{format:'full'});}catch(error){if(error instanceof ConnectorError&&error.statusCode===404){await this.removeMessage(id,source);return {imported:0,duplicates:0};}throw error;}
+    let message:Message;try{message=await this.api<Message>(`messages/${encodeURIComponent(id)}`,{format:'full'},validate);}catch(error){if(error instanceof ConnectorError&&error.statusCode===404){await this.removeMessage(id,source);return {imported:0,duplicates:0};}throw error;}
     if(message.id!==id)throw new ConnectorError('gmail_message_identity_mismatch',502);
     return this.ctx.sources.withSyncScope(source,async()=>{
       this.check();
@@ -169,12 +171,12 @@ export class GmailConnector {
     });
     await report({state:'syncing'});
     try{
-      if(!next.historyId&&!next.full){const profile=await this.api<{historyId:string}>('profile');if(!/^\d+$/.test(profile.historyId))throw new ConnectorError('gmail_checkpoint_missing',502);next.full={epoch:randomUUID(),anchor:profile.historyId};await checkpoint();}
+      if(!next.historyId&&!next.full){const profile=await this.api<{historyId:string}>('profile',{},validatePage);if(!/^\d+$/.test(profile.historyId))throw new ConnectorError('gmail_checkpoint_missing',502);next.full={epoch:randomUUID(),anchor:profile.historyId};await checkpoint();}
       if(next.full){
-        const full=next.full,result=await this.api<{messages?:{id:string}[];nextPageToken?:string}>('messages',{maxResults:'100',includeSpamTrash:'true',...(full.pageToken?{pageToken:full.pageToken}:{})});
+        const full=next.full,result=await this.api<{messages?:{id:string}[];nextPageToken?:string}>('messages',{maxResults:'100',includeSpamTrash:'true',...(full.pageToken?{pageToken:full.pageToken}:{})},validatePage);
         if(!Array.isArray(result.messages??[])||(result.messages?.length??0)>100)throw new ConnectorError('gmail_page_invalid',502);
         await validatePage();
-        for(const {id}of result.messages??[]){const counts=await this.collect(id,full.epoch,source);imported+=counts.imported;duplicates+=counts.duplicates;}
+        for(const {id}of result.messages??[]){const counts=await this.collect(id,full.epoch,source,validatePage);imported+=counts.imported;duplicates+=counts.duplicates;}
         if(result.nextPageToken)full.pageToken=result.nextPageToken;
         else{
           const stale=await this.ctx.syncState.staleMembers(this.sourceId,full.epoch);
@@ -183,18 +185,25 @@ export class GmailConnector {
         }
       }else{
         let result:{history?:History[];nextPageToken?:string;historyId?:string};
-        try{result=await this.api('history',{startHistoryId:next.historyId!,maxResults:'100',...(next.deltaPage?{pageToken:next.deltaPage}:{})});}
+        try{result=await this.api('history',{startHistoryId:next.historyId!,maxResults:'100',...(next.deltaPage?{pageToken:next.deltaPage}:{})},validatePage);}
         catch(error){if(error instanceof ConnectorError&&error.statusCode===404){delete next.historyId;delete next.deltaPage;await checkpoint();this.state='idle';await report({state:'idle',code:'gmail_history_expired'});return {imported,duplicates,hasMore:true};}throw error;}
         const ids=new Set<string>();for(const h of result.history??[])for(const id of [...(h.messages??[]).map(m=>m.id),...[...(h.messagesAdded??[]),...(h.messagesDeleted??[]),...(h.labelsAdded??[]),...(h.labelsRemoved??[])].map(m=>m.message.id)])ids.add(id);
         if(ids.size>1000)throw new ConnectorError('gmail_history_limit',413);
         await validatePage();
-        for(const id of ids){const counts=await this.collect(id,'incremental',source);imported+=counts.imported;duplicates+=counts.duplicates;}
+        for(const id of ids){const counts=await this.collect(id,'incremental',source,validatePage);imported+=counts.imported;duplicates+=counts.duplicates;}
         if(result.nextPageToken)next.deltaPage=result.nextPageToken;
         else{if(!result.historyId||!/^\d+$/.test(result.historyId))throw new ConnectorError('gmail_checkpoint_missing',502);next.historyId=result.historyId;delete next.deltaPage;}
       }
       this.check();await checkpoint();this.state='idle';this.lastSyncAt=new Date(this.clock()).toISOString();await report({state:'idle',lastSyncAt:this.lastSyncAt});
       return {imported,duplicates,hasMore:Boolean(next.full||next.deltaPage)};
-    }catch(error){this.code=error instanceof ConnectorError?error.code:'gmail_sync_failed';this.state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';await report({state:this.state,code:this.code});throw error instanceof ConnectorError?error:new ConnectorError(this.code,502);}
+    }catch(error){
+      const code=error instanceof ConnectorError?error.code:'gmail_sync_failed';
+      const state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';
+      this.state='idle';
+      await report({state,code});
+      this.code=code;this.state=state;
+      throw error instanceof ConnectorError?error:new ConnectorError(code,502);
+    }
   }
   async disconnect(){this.abort.abort();return this.serializeDisconnect();}
   private async serializeDisconnect(){await this.sequence.catch(()=>{});this.checkClosed();if(this.saved.account)await this.ctx.sources.update(this.sourceId,{enabled:false});this.pending.clear();await this.file.clear();this.saved={version:1,tokens:{}};this.abort=new AbortController();this.state='idle';this.code=undefined;return this.status();}

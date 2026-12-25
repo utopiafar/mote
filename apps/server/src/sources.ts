@@ -108,7 +108,7 @@ export class SourceStore {
     const existing=await this.sourceForUpdate(id),{createdAt:_,updatedAt:__,status:___,capabilities:____,...fields}=existing,input=sourceConnectionSchema.parse({...fields,...patch,...('ownerRelation' in patch?{ownerRelation:patch.ownerRelation??undefined,ownerRelationVersion:(existing.ownerRelationVersion??0)+(patch.ownerRelation!==(existing.ownerRelation??null)?1:0)||undefined}:{})});
     if(input.enabled&&!this.capabilities.has(input.kind))throw new StoreError('Source adapter is not installed',409);
     const value={...existing,...input,updatedAt:new Date().toISOString()};
-    if(existing.enabled&&!input.enabled)value.syncAccessVersion=(existing.syncAccessVersion??0)+1;
+    if(existing.enabled&&!input.enabled||existing.retention!==input.retention)value.syncAccessVersion=(existing.syncAccessVersion??0)+1;
     // A new owner-selected history policy has no coverage until its producer
     // starts the new range; ordinary pause/resume keeps the current checkpoint.
     if((existing.initialSync??'all')!==(input.initialSync??'all')){value.syncScopeVersion=(existing.syncScopeVersion??0)+1;value.syncPolicyVersion=(existing.syncPolicyVersion??0)+1;if(value.status){const {coverage,...status}=value.status;value.status=status;}}
