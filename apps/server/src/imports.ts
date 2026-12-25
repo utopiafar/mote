@@ -361,7 +361,7 @@ export class ImportStore {
         if(pinned&&(!container||container.id!==pinned.id||container.version!==pinned.version))throw new StoreError('Pinned import container is unavailable or changed',409);
         if(!container)continue;
         (job.expansion.pins??={})[originalId]={id:container.id,version:container.version};await save();
-        const prefix=original.relativePath+'.contents/',source=job.inputs.find(i=>i.fileId===original.id)!;await this.materialize(source);
+        const prefix=original.relativePath+'.contents/',source=job.inputs.find(i=>i.fileId===original.id)!;await this.materialize(source,signal);
         const output=join(job.workspace,'expanded',randomUUID());
         try{
           const other=job.files.filter(file=>!job.expansion!.originalIds.includes(file.id)&&!file.relativePath.startsWith(prefix));
@@ -415,10 +415,10 @@ export class ImportStore {
     if(job.originalsPending||this.admitting.has(id)||this.hasActiveWorker(id)||await this.isScheduled(id)||job.progress.processed>0||job.status==='completed')throw new StoreError('This import can no longer be reanalyzed',409);
     job.preparationRevision=job.preparationRevision+1;job.instruction=instruction;if(instruction.trim())delete job.parserMode;job.status='queued';job.processingStatus='archived';job.failurePhase='prepare';job.preview=undefined;job.dispositions=undefined;job.reviewDecision=undefined;job.reviewGate=undefined;job.manifestHash=undefined;job.progress.total=0;job.error=undefined;await this.save(job);return await this.public(job);
   }
-  private async materialize(input:{path:string;fileId:string}){
+  private async materialize(input:{path:string;fileId:string},signal=this.lifetime.signal){
     privateDirectory(dirname(input.path));privateFile(input.path,true);
     const file=await open(input.path,constants.O_WRONLY|constants.O_TRUNC|constants.O_NOFOLLOW);
-    try{await pipeline(this.files.stream(input.fileId),file.createWriteStream());}finally{await file.close();}
+    try{await pipeline(this.files.stream(input.fileId,signal),file.createWriteStream());}finally{await file.close();}
   }
   private async hostMedia(job:InternalJob):Promise<ImportHostMedia[]>{
     const media=new Map((job.media??[]).map(item=>[item.fileId,item]));
@@ -480,7 +480,7 @@ export class ImportStore {
     try{
       await grant.commit(async ()=>{delete job.resourceWait;job.status='preparing';job.processingStatus='analyzing';job.failurePhase='prepare';job.error=undefined;job.preview=undefined;job.dispositions=undefined;job.reviewDecision=undefined;job.reviewGate=undefined;job.manifestHash=undefined;await this.save(job);});
       attempt=this.attempt(job);
-      for(const input of attempt.inputs)await this.materialize(input);
+      for(const input of attempt.inputs)await this.materialize(input,signal);
       const decoded=await formatWork({kind:'plain',inputs:await asyncMap(attempt.inputs,async input=>({path:input.path,file:await this.files.get(input.fileId)})),createdAt:job.createdAt,manifest:join(attempt.workspace,'prepared.jsonl')},signal);
       signal?.throwIfAborted();await grant.assert();
       const prepared=await this.stagePrepared(job,attempt,join(attempt.workspace,'prepared.jsonl'),signal);
@@ -529,7 +529,7 @@ export class ImportStore {
       attempt=this.attempt(job,true);
       // Media paths identify retained attachments; only parser inputs receive readable copies.
       const analysisInputs=this.analysisInputs(attempt);
-      for(const input of analysisInputs)await this.materialize(input);
+      for(const input of analysisInputs)await this.materialize(input,signal);
       // Fixed packs keep their parser contract. The owner's freeform note is
       // retained separately as capture-scoped context, not a parser override.
       const result=responseSchema.parse(await prepare({operationId:`import:${id}`,signal,workspace:attempt.workspace,inputPaths:analysisInputs.map(i=>i.path),hostMedia:await this.hostMedia(attempt),instruction:pack?'':job.instruction,previous}));
