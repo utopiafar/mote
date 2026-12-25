@@ -270,7 +270,7 @@ export class JobQueue {
   return db.transaction(async tx=>{
    await lockEvidence(tx,['job:'+id]);
    const existing=await tx.get<Row>('SELECT * FROM jobs WHERE id=$1 FOR UPDATE',[id]);
-   if(existing&&(existing.kind!==kind||JSON.stringify(canonical(existing.input))!==json))throw new StoreError('Execution identity conflict',409);
+   if(existing&&(existing.kind!==kind||kind==='actions.extract'&&existing.operation_id!==operationId||JSON.stringify(canonical(existing.input))!==json))throw new StoreError('Execution identity conflict',409);
    const deps=[...new Set([...(existing?.depends_on??[]),...(options.dependencies??[])])];
    if(!existing){
     await tx.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,depends_on,payload_json,subject_item_id,created_at,updated_at)
@@ -282,11 +282,11 @@ export class JobQueue {
      await tx.run('UPDATE jobs SET state=$1,attempts=$2,available_at=$3,error=$4 WHERE id=$5',
        [seed.state==='running'?'waiting':seed.state,seed.attempts,seed.availableAt,seed.state==='running'?'interrupted':seed.error??null,id]);
     }
-    if(kind==='actions.extract')await syncActionJobForStep(db,id);
    }else{
     await tx.run(`UPDATE jobs SET depends_on=$2,payload_json=coalesce($3,payload_json),
       subject_item_id=coalesce(subject_item_id,$4) WHERE id=$1`,[id,JSON.stringify(deps),options.payloadJson??null,subjectItemId]);
    }
+   if(kind==='actions.extract')await syncActionJobForStep(db,id);
    await linkOperation(this.store,operationId,id,options,()=>this.project(id));
    return id;
   });

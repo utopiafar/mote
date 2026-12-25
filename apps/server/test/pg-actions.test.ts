@@ -67,6 +67,12 @@ test('generated action extraction validates original ranges and retires proposal
   assert.equal((await recover()).length,1,'a missing link still needs repair');
   await actions.initialize();
   assert.deepEqual(await recover(),[]);
+  await store.db.run("UPDATE pipeline_work_queue SET revision='running',metadata_json=jsonb_set(metadata_json,'{attempts}','7') WHERE kind='action_job'");
+  assert.equal((await recover()).length,1,'an inconsistent projection needs repair even when ancestry is intact');
+  await actions.initialize();
+  assert.deepEqual(await recover(),[]);
+  assert.deepEqual((await actions.progress()).jobs,[{status:'completed',count:1}]);
+  assert.equal((await store.db.get("SELECT metadata_json->>'attempts' AS attempts FROM pipeline_work_queue WHERE kind='action_job'"))!.attempts,'1');
   const catalog=await actions.catalog({query:'appointment'});
   assert.equal(catalog.items.length,1);
   assert.equal((await actions.byEvidence(id)).items[0].id,catalog.items[0].id);

@@ -27,9 +27,9 @@ async function ancestors(tx:PgTransaction,id:string){
   return rows.map(r=>r.id);
 }
 
+export const actionJobRevisionSql="CASE j.state WHEN 'waiting' THEN 'pending' WHEN 'succeeded' THEN 'completed' ELSE j.state END";
 export async function syncActionJobForStep(db:PgDatabase,stepId:string){
-  await db.run(`UPDATE pipeline_work_queue q SET revision=CASE j.state WHEN 'waiting' THEN 'pending'
-    WHEN 'succeeded' THEN 'completed' ELSE j.state END,metadata_json=q.metadata_json||jsonb_build_object('attempts',j.attempts),
+  await db.run(`UPDATE pipeline_work_queue q SET revision=${actionJobRevisionSql},metadata_json=q.metadata_json||jsonb_build_object('attempts',j.attempts),
     updated_at=now() FROM jobs j WHERE j.id=$1 AND j.kind='actions.extract' AND q.kind='action_job'
     AND q.id='aj:'||(j.input->>'jobKey')`,[stepId]);
 }

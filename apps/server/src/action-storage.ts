@@ -8,6 +8,7 @@ import {ACTIONS_REVISION,bumpProjectionRevision} from './projection-revisions.js
 import {StoreError,type EvidenceStore} from './evidence-store.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,listEvidenceLinkTargets} from './evidence-links.js';
 import {lockEvidence,recordActionChunkChangesForArtifacts} from './pg-evidence.js';
+import {actionJobRevisionSql} from './operation-projection.js';
 import {actionJobId} from './unified-storage.js';
 import type {ExecutionState} from './execution-engine.js';
 
@@ -176,8 +177,7 @@ export class ActionStorage {
     });
   }
 
-  /** The extraction queue is replayable. The same selection is used to
-   * restore all steps at boot and to admit missing steps on later ticks. */
+  /** Seed discovery once. On recovery jobs own execution state and retries. */
   async initialize(){
     await this.store.db.transaction(async tx=>{
       await lockEvidence(tx,['actions:discovery']);
@@ -200,6 +200,8 @@ export class ActionStorage {
           AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.id='actions:'||pipeline_work_queue.content_text
           ${recover?`AND j.kind='actions.extract' AND j.operation_id='workflow:actions:'||pipeline_work_queue.content_text
             AND j.input=jsonb_build_object('jobKey',pipeline_work_queue.content_text) AND j.active
+            AND pipeline_work_queue.revision=${actionJobRevisionSql}
+            AND coalesce((pipeline_work_queue.metadata_json->>'attempts')::integer,0)=j.attempts
             AND EXISTS(SELECT FROM operation_parents p WHERE p.child_id=j.operation_id
               AND p.parent_id=coalesce((SELECT 'file:'||c.item_id FROM item_chunks c WHERE c.id=pipeline_work_queue.item_id),'capture:'||pipeline_work_queue.item_id)
               AND j.ancestors_json @> jsonb_build_array(jsonb_build_object('op',p.parent_id)))`:''})
