@@ -2,9 +2,9 @@ import type {PgDatabase} from './pg-database.js';
 import {lockEvidence} from './pg-evidence.js';
 import {StoreError} from './store-error.js';
 import {createHash,randomUUID} from 'node:crypto';
-import {existsSync,renameSync,rmSync,readdirSync,statSync,openSync,closeSync,fsyncSync,unlinkSync} from 'node:fs';
+import {existsSync,lstatSync,renameSync,rmSync,readdirSync,statSync,openSync,closeSync,fsyncSync,unlinkSync} from 'node:fs';
 import {open,opendir,rm} from 'node:fs/promises';
-import {join} from 'node:path';
+import {basename,join} from 'node:path';
 import {FILE_PART_BYTES,FILE_MAX_BYTES} from '@mote/shared';
 import {contentFileExists,privateDirectory,privateFile,readContentFile,readContentFileAsync,statPrivateFileAsync,writeContentFile,writeContentFileAsync} from './private-storage.js';
 import {prepareAsset} from './asset-work.js';
@@ -138,6 +138,7 @@ export class AssetStore {
   if(!Number.isSafeInteger(expectedBytes)||expectedBytes<0||expectedBytes>FILE_MAX_BYTES||expectedHash!==undefined&&!/^[a-f0-9]{64}$/.test(expectedHash))throw new StoreError('Invalid asset size or hash',413);
   this.directories();signal?.throwIfAborted();
   const initialHash=expectedHash??'0'.repeat(64),staging=join(this.directory,initialHash+'.'+randomUUID()+'.tmp');
+  const owner=await this.store.db.holdReadLock('staging:'+basename(staging));
   try{
    privateDirectory(staging);
    const input=openSync(join(staging,'input-parts'),'wx',0o600);let count=0;
@@ -171,22 +172,26 @@ export class AssetStore {
       VALUES($1,$2,$3,'chunks','application/octet-stream',$4) ON CONFLICT(hash) DO UPDATE SET
       parts=excluded.parts,format='chunks',metadata_json=excluded.metadata_json`,[actualHash,expectedBytes,count,metaJson]);
     }
+    owner.assertHeld();
     unlinkSync(join(staging,'input-parts'));unlinkSync(join(staging,'verified-parts'));
     if(!result.destination){renameSync(staging,destination);syncDirectory(this.directory);}
     const release=await this.hold(actualHash);
     return existing?{...existing,release}:{hash:actualHash,bytes:expectedBytes,parts:count,format:'chunks' as const,release};
    },{maxRetries:0});
-  }finally{await rm(staging,{recursive:true,force:true});}
+  }finally{try{await rm(staging,{recursive:true,force:true});}finally{await owner.release();}}
  }
  async putParts(chunks:Iterable<Buffer>|AsyncIterable<Buffer>,expectedBytes:number,expectedHash?:string,authorize?:()=>void):Promise<Asset & {release:()=>Promise<void>}> {
   if(!Number.isSafeInteger(expectedBytes)||expectedBytes<0||expectedBytes>FILE_MAX_BYTES||expectedHash!==undefined&&!/^[a-f0-9]{64}$/.test(expectedHash))throw new StoreError('Invalid asset size or hash',413);
   await authorize?.();
   this.directories();
-  const staging=join(this.directory,(expectedHash??'0'.repeat(64))+'.'+randomUUID()+'.tmp');privateDirectory(staging);
-  const digest=createHash('sha256');let size=0,part=0,pending=Buffer.alloc(0);const metadataPath=join(staging,'verified-parts');let metadataFd:number|undefined=openSync(metadataPath,'wx',0o600);
-  const singlePart=expectedBytes>0&&expectedBytes<=FILE_PART_BYTES;
-  const write=(bytes:Buffer)=>{if(!singlePart)writeAssetPart(metadataFd!,{part,hash:hashOf(bytes),bytes:bytes.length});writeContentFile(join(staging,String(part++)),bytes);};
+  const staging=join(this.directory,(expectedHash??'0'.repeat(64))+'.'+randomUUID()+'.tmp');
+  const owner=await this.store.db.holdReadLock('staging:'+basename(staging));
+  let metadataFd:number|undefined;
   try{
+   privateDirectory(staging);
+   const digest=createHash('sha256');let size=0,part=0,pending=Buffer.alloc(0);const metadataPath=join(staging,'verified-parts');metadataFd=openSync(metadataPath,'wx',0o600);
+   const singlePart=expectedBytes>0&&expectedBytes<=FILE_PART_BYTES;
+   const write=(bytes:Buffer)=>{if(!singlePart)writeAssetPart(metadataFd!,{part,hash:hashOf(bytes),bytes:bytes.length});writeContentFile(join(staging,String(part++)),bytes);};
    for await(const chunk of chunks){
     if(!Buffer.isBuffer(chunk)||size+chunk.length>expectedBytes)throw new StoreError('Asset exceeds declared size',409);
     size+=chunk.length;digest.update(chunk);let offset=0;
@@ -211,13 +216,17 @@ export class AssetStore {
     await db.run(`INSERT INTO assets(hash,bytes,parts,format,mime,metadata_json)
       VALUES($1,$2,$3,'chunks','application/octet-stream',$4) ON CONFLICT(hash) DO UPDATE SET
       parts=excluded.parts,format='chunks',metadata_json=excluded.metadata_json`,[hash,size,part,metaJson]);
+    owner.assertHeld();
     unlinkSync(metadataPath);
     if(!existsSync(destination)){syncDirectory(staging);renameSync(staging,destination);syncDirectory(this.directory);}
     const release=await this.hold(hash);
     await authorize?.();
     return {hash,bytes:size,parts:part,format:'chunks' as const,release};
    },{maxRetries:0});
-  }finally{if(metadataFd!==undefined)closeSync(metadataFd);rmSync(staging,{recursive:true,force:true});}
+  }finally{
+   try{if(metadataFd!==undefined)closeSync(metadataFd);rmSync(staging,{recursive:true,force:true});}
+   finally{await owner.release();}
+  }
  }
  private part(asset:Asset,index:number,partChecksums?:readonly string[]){
   const parent=join(this.directory,asset.hash);
@@ -277,10 +286,31 @@ export class AssetStore {
    if(!/^[a-f0-9]{64}$/.test(hash))continue;
    await this.store.db.transaction(async tx=>{
     await lockEvidence(tx,[hash]);
+    if(!await tx.get('SELECT 1 WHERE pg_try_advisory_xact_lock(hashtextextended($1,9))',['asset:'+hash]))return;
     if(!await tx.get('SELECT 1 FROM assets WHERE hash=$1',[hash]))
      await rm(join(this.directory,hash),{recursive:true,force:true});
    });
   }
+ }
+ private readonly scheduled=new Map<string,boolean>();
+ scheduleSweep(){
+  const db=this.store.db;
+  if(db.cached(this.scheduled,'sweep'))return;
+  db.stage(this.scheduled,'sweep',true);
+  db.afterCommit(async()=>{await this.sweep();});
+ }
+ private async discardStaging(name:string,now:number){
+  if(!/^[a-f0-9]{64}\.[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.tmp$/.test(name))return;
+  const path=join(this.directory,name);
+  const expired=()=>{
+   const entry=lstatSync(path,{throwIfNoEntry:false});
+   return entry?.isDirectory()&&entry.mtimeMs<now-24*60*60*1000;
+  };
+  if(!expired())return;
+  await this.store.db.transaction(async tx=>{
+   if(await tx.get('SELECT 1 WHERE pg_try_advisory_xact_lock(hashtextextended($1,9))',['staging:'+name])&&expired())
+    await rm(path,{recursive:true,force:true});
+  });
  }
  async hasSweepCandidates(){
   if(await this.store.db.get('SELECT 1 FROM assets LIMIT 1'))return true;
@@ -312,9 +342,11 @@ export class AssetStore {
    // A rollback must leave bytes intact. Serialize the final check and unlink
    // with reinstallation by another pool or process.
    tx.afterCommit(async()=>{
-    await this.discardUnregistered(only?[only]:readdirSync(this.directory));
-    if(only)return;
+    if(only)return this.discardUnregistered([only]);
     const live=new Set((await db.all<{hash:string}>('SELECT hash FROM assets')).map(row=>row.hash));
+    const unknown=readdirSync(this.directory).filter(name=>!live.has(name));
+    await this.discardUnregistered(unknown);
+    for(const name of unknown)await this.discardStaging(name,now);
     const thumbnails=join(this.store.directory,'cache','thumbnails');
     purgeThumbnailCache(thumbnails,'a',live);
     // A file and a captured image can share bytes. Retained file assets

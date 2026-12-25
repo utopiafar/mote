@@ -219,7 +219,7 @@ export class ArchivedFileStore {
       const bytes=(await tx.get<{n:number}>(`SELECT coalesce(sum(bytes),0)::bigint n FROM assets a WHERE hash=ANY($1)
         AND NOT EXISTS(SELECT FROM items i WHERE i.asset_hash=a.hash) AND NOT EXISTS(SELECT FROM files f WHERE f.asset_hash=a.hash)`,
         [removed.map(r=>r.hash)]))!.n;
-      tx.afterCommit(async()=>{await this.sweepOrphans();});
+      this.store.assets.scheduleSweep();
       return {files:removed.length,bytes};
     });
   }

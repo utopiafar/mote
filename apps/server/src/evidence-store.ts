@@ -796,7 +796,7 @@ export class EvidenceStore {
       await lockEvidence(tx,[id]);
       await assertCurrent?.();
       const result=await this.deleteInTransaction(id,true,true);
-      tx.afterCommit(()=>this.collectDeletedEvidence());
+      this.assets.scheduleSweep();
       return result;
     });
   }
@@ -804,14 +804,14 @@ export class EvidenceStore {
   async forget(id:string){
     return this.db.transaction(async tx=>{
       const result=await this.deletion.privacyForget({captureIds:[id]},{gcAssets:false});
-      tx.afterCommit(()=>this.collectDeletedEvidence());
+      this.assets.scheduleSweep();
       return result;
     });
   }
   async releaseOriginal(id:string){
     return this.db.transaction(async tx=>{
       const result=await this.deletion.releaseOriginalAsset({captureIds:[id]},{gcAssets:false});
-      tx.afterCommit(()=>this.collectDeletedEvidence());
+      this.assets.scheduleSweep();
       return result;
     });
   }
@@ -824,7 +824,7 @@ export class EvidenceStore {
       if(rows.length)await this.deletion.hardDeleteItems(rows.map(r=>r.id),{gcAssets:false});
       const expired=await tx.all<{id:string}>('SELECT id FROM conversation_retired_roots WHERE expires_at<$1 ORDER BY id FOR UPDATE',[cutoff]);
       if(expired.length)await this.invalidateConversationAnswers(expired.map(r=>r.id),true);
-      if(rows.length)tx.afterCommit(()=>this.collectDeletedEvidence());
+      if(rows.length)this.assets.scheduleSweep();
       return rows.length;
     });
   }

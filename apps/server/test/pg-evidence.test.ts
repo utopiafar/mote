@@ -565,3 +565,15 @@ test('literal search and CJK fallback keep required terms, escaping and the auth
   await store.forget(wanted.id);
   assert.deepEqual(await ids('qwen3 价格 昨天看过的退票规则帖子'),[]);
 });
+
+test('nested capture deletions collect assets exactly once on the outer commit',async t=>{
+  const {store}=await fixture(t);
+  const originals=[note('one'),note('two'),note('three')];
+  for(const record of originals)await store.ingest(record);
+  const sweep=t.mock.method(store.assets,'sweep');
+  await store.db.transaction(async()=>{
+    for(const record of originals)await store.delete(record.id);
+    assert.equal(sweep.mock.callCount(),0);
+  });
+  assert.equal(sweep.mock.callCount(),1);
+});
