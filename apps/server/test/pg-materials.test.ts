@@ -474,6 +474,49 @@ test('memory questions repin the exact authorized range to the annotated materia
 
 import {AssistantUnderstandingReader} from '../src/assistant-understanding.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
+import {memoryEvidenceFingerprint} from '../src/memory.js';
+
+for(const finish of ['commit','rollback'] as const)test('Memory disclosure waits for a concurrent Material withdrawal to '+finish,async t=>{
+  const {store,materials}=await setup(t),{db}=store,sources=new SourceStore(store);
+  await sources.register({id:'fixture-source',name:'Generated',deviceId:'generated',kind:'upload',platform:'import',retention:'archive',enabled:true});
+  const text='Generated original',origin=await sources.upsert('fixture-source',{externalId:'generated',revision:'1',observedAt:'2026-09-24T01:03:00Z',kind:'message',layer:'original',text});
+  const published=await materials.publish({...draft(text),kind:'mote.note',members:[{id:'member',kind:'capture',ref:'capture:'+origin.id}]});
+  const reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);
+  t.after(()=>reader.dispose());
+  const pin=await materials.input(published.ref,['material']);
+  assert.ok(pin?.ready);
+  const [record]=await reader.memories.readCurrentEvidence(pin.evidenceIds);
+  const check=()=>reader.processingEvidenceAllowed(pin.evidenceIds,{[record.id]:memoryEvidenceFingerprint(record)},[pin]);
+  assert.equal(await check(),true);
+
+  // Pause after retirement accepts the expected revision, before it changes
+  // any visible fields. A plain MVCC snapshot still sees the old grant.
+  const entered=Promise.withResolvers<number>(),release=Promise.withResolvers<void>();
+  const setSearchable=materials.setSearchable.bind(materials);
+  t.mock.method(materials,'setSearchable',async(id:string,enabled:boolean)=>{
+    entered.resolve((await db.get<{pid:number}>('SELECT pg_backend_pid() AS pid'))!.pid);
+    await release.promise;
+    await setSearchable(id,enabled);
+    if(finish==='rollback')throw Error('generated retirement rollback');
+  });
+  const retirement=materials.retire(published.id,{expectedRevision:published.revision});
+  const pid=await Promise.race([entered.promise,retirement.then(()=>assert.fail('retirement did not withdraw search'))]);
+  let early:boolean|undefined;
+  const reading=check().then(allowed=>early=allowed);
+  try{
+    await t.waitFor(async()=>{
+      if(early===undefined)assert.ok(await db.get(`SELECT 1 FROM pg_stat_activity
+        WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))`,[pid]));
+    });
+    assert.equal(early,undefined,'no disclosure decision before the withdrawal settles');
+  }finally{
+    release.resolve();
+    if(finish==='rollback')await assert.rejects(retirement,/generated retirement rollback/);
+    else assert.equal((await retirement).retired,true);
+  }
+  assert.equal(await reading,finish==='rollback');
+  assert.equal(await check(),finish==='rollback');
+});
 
 test('assistant material windows enforce the exact version, membership, original range and disclosure scope',async t=>{
   const {store,materials}=await setup(t);

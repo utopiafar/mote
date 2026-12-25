@@ -71,15 +71,25 @@ test('a selected Memory query keeps its task contract when conversation drafts a
  assert.equal(f.calls.length,2,'both explicit response mode and skill-selected Memory reach the model');
 });
 
-for(const change of ['cancel','delete','material withdrawal'] as const)test(`an admitted Memory query rechecks ${change} after yielding before model disclosure`,async t=>{
+for(const change of ['cancel','cancel during authorization','delete','material withdrawal'] as const)test(`an admitted Memory query rechecks ${change} after yielding before model disclosure`,async t=>{
  const f=await fixture(t),selected=await f.material('yield-boundary',['Generated selected original.']);
  const abort=new AbortController(),gate=f.node.featureServices.llmGate,run=gate.run.bind(gate) as typeof gate.run;
  let entered=0,callsAtSuspension=-1;
+ if(change==='cancel during authorization'){
+  const reader=f.node.featureServices.evidenceReader,check=reader.processingEvidenceAllowed.bind(reader);
+  t.mock.method(reader,'processingEvidenceAllowed',async(...args:Parameters<typeof check>)=>{
+   const allowed=await check(...args);
+   if(entered&&allowed)abort.abort();
+   return allowed;
+  });
+ }
  // Keep actual gate admission and the complete app wrapper. Change the
  // generated grant immediately after the admitted callback first suspends.
  gate.run=<T>(work:()=>Promise<T>,signal?:AbortSignal,key?:string,lane?:import('../src/concurrency.js').ExecutionLane,scope?:string):Promise<T>=>run<T>(async()=>{
   const pending=work();entered++;callsAtSuspension=f.calls.length;
-  if(change==='cancel')abort.abort();else if(change==='delete')await f.node.store.delete(selected.originalId);else await f.node.materials.retire(selected.value.id,{expectedRevision:selected.value.revision});
+  if(change==='cancel')abort.abort();
+  if(change==='delete')await f.node.store.delete(selected.originalId);
+  if(change==='material withdrawal')await f.node.materials.retire(selected.value.id,{expectedRevision:selected.value.revision});
   return pending;
  },signal,key,lane,scope);
  const records=await f.node.featureServices.evidenceReader.memories.readEvidence(selected.ids);
@@ -89,7 +99,7 @@ for(const change of ['cancel','delete','material withdrawal'] as const)test(`an 
  await new Promise<void>(resolve=>setImmediate(resolve));
  assert.equal(entered,1,outcome.error?.stack);assert.equal(callsAtSuspension,0,'the admitted callback must suspend before disclosure');
  assert.equal(outcome.result,undefined);assert.equal(f.calls.length,0,'changed authority never reaches the fake model');
- if(change==='cancel')assert.equal(outcome.error?.name,'AbortError');else assert.equal(outcome.error?.code,'context_evidence_restricted');
+ if(change==='cancel'||change==='cancel during authorization')assert.equal(outcome.error?.name,'AbortError');else assert.equal(outcome.error?.code,'context_evidence_restricted');
  assert.equal(gate.snapshot().active,0,'a denied admitted query releases its execution slot');
  if(change==='cancel'){
   gate.run=run;

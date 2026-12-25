@@ -1366,7 +1366,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(!fingerprints||selected.some(id=>!fingerprints[id]))return false;
     const records=new Map((await this.memories.readCurrentEvidence(selected)).map(record=>[record.id,record]));
     const materialPermissions=new Map<string,boolean>(),materials=new Map<string,MaterialRecord|undefined>(),granted=new Map<string,Set<string>>();
-    const material=async (id:string)=>{if(!materials.has(id))materials.set(id,await this.materials?.get(id));return materials.get(id);};
+    const heads=new Map<string,string>();
+    const material=async (ref:string)=>{
+      if(!materials.has(ref)){
+        const value=await this.materials?.get(ref);
+        if(value?.id===ref)heads.set(ref,value.revision);
+        materials.set(ref,value);
+      }
+      return materials.get(ref);
+    };
     for(const pin of inputs??[]){
       // A future context read grant is not an already-disclosed original.
       // Unused independent originals can change without retiring this seed.
@@ -1385,7 +1393,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         else{if(!materialPermissions.has(current.ref))materialPermissions.set(current.ref,await this.materialExposure(current,'memory',policy));if(!materialPermissions.get(current.ref))return false;}
       }else if(!await this.captureExposure(record,'memory',policy,'capture'))return false;
     }
-    return true;
+    return !heads.size||Boolean(await this.materials?.processingHeadsCurrent(heads));
   }
   /** These are the host member vectors actually serialized in memoryWork,
    * including declaration prose shared by the lossless wire dictionaries. */

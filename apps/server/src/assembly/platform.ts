@@ -79,6 +79,7 @@ export async function assemblePlatform(dependencies:PlatformAssemblyDependencies
       await yieldEventLoop();
       effectiveSignal?.throwIfAborted();
       await assertAuthority?.();providerAdmission.check(settings);await dependencies.assertModelEvidence(input);
+      effectiveSignal?.throwIfAborted();
       input?.onProgress?.({stage:'model',message:moteText('模型处理中')});
       const admittedAt=performance.now(),queueWaitMs=admittedAt-queuedAt;
       input?.onTrace?.({type:'model.admitted',stage:'model',payload:{...llmGate.snapshot(),unit:'harness_session',lane,queueWaitMs}});

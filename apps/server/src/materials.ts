@@ -840,11 +840,22 @@ export class MaterialStore {
     this.readScope?.rebuilding.set(key,result);
     return result;
   }
-  private async head(id:string):Promise<HeadRow|undefined>{
-    if(this.readScope?.heads.has(id))return this.readScope.heads.get(id);
-    const row=await this.store.db.get(`SELECT ${HEAD_COLS} FROM material_state h WHERE h.id=$1 AND h.kind='material_head'`,[materialHeadId(id)]) as HeadRow|undefined;
-    this.readScope?.heads.set(id,row);
+  private async head(id:string,forUpdate=false):Promise<HeadRow|undefined>{
+    const scope=forUpdate?undefined:this.readScope;
+    if(scope?.heads.has(id))return scope.heads.get(id);
+    const row=await this.store.db.get<HeadRow>(`SELECT ${HEAD_COLS} FROM material_state h WHERE h.id=$1 AND h.kind='material_head'${forUpdate?' FOR UPDATE':''}`,[materialHeadId(id)]);
+    scope?.heads.set(id,row);
     return row;
+  }
+  /** A snapshot can still see the old revision while retirement or original
+   * deletion holds its head. Wait for that writer and recheck the exact heads
+   * used for this disclosure. Release the read locks before transport. */
+  async processingHeadsCurrent(expected:ReadonlyMap<string,string>){
+    const rows=await this.store.db.all<{id:string;revision:string}>(`SELECT item_id AS id,revision FROM material_state
+      WHERE id=ANY($1::text[]) AND kind='material_head' AND current
+        AND (metadata_json->>'sequence')::int>=coalesce((metadata_json->>'min_visible_sequence')::int,1)
+      ORDER BY item_id FOR SHARE`,[[...expected.keys()].map(materialHeadId)]);
+    return rows.length===expected.size&&rows.every(row=>expected.get(row.id)===row.revision);
   }
   private async version(id:string,revision:string):Promise<RevisionRow|undefined>{
     const key=`${id}:${revision}`;
@@ -898,7 +909,7 @@ export class MaterialStore {
   async redactUntilRebuilt(id:string,options:{ordinarySourceDeletion?:boolean}={}):Promise<void> {
     await this.store.db.transaction(async tx=>{
     await lockEvidence(tx,['material:'+id]);
-    const head=await this.head(id);if(!head||head.retired)return;
+    const head=await this.head(id,true);if(!head||head.retired)return;
     const evidence=await this.evidenceIds(id);
     await this.setSearchable(id,false);
     await this.store.db.run("UPDATE material_state SET metadata_json=metadata_json || jsonb_build_object('min_visible_sequence',greatest(coalesce((metadata_json->>'min_visible_sequence')::int,1),(metadata_json->>'sequence')::int+1)) WHERE id=$1 AND kind='material_head'",[materialHeadId(id)]);
@@ -1495,7 +1506,7 @@ export class MaterialStore {
     const db=this.store.db;
     return await db.transaction(async tx=>{
       await lockEvidence(tx,['material:'+id]);
-      const head=await this.head(id);if(!head)throw new StoreError('Material not found',404);
+      const head=await this.head(id,true);if(!head)throw new StoreError('Material not found',404);
       if(head.retired){return {id,revision:head.revision,retired:true};}
       if(head.revision!==options.expectedRevision)throw new StoreError('Material revision changed; refresh and retry',409);
       await this.setSearchable(id,false);
@@ -1518,6 +1529,7 @@ export class MaterialStore {
     const db=this.store.db;
     return await db.transaction(async tx=>{
       await lockEvidence(tx,['material:'+id]);
+      await this.head(id,true);
       await forgetRetiredConversationRoots(this.store,{materialId:id});
       await this.store.revokeReleasedMemory({materialId:id});
       await this.setSearchable(id,false);

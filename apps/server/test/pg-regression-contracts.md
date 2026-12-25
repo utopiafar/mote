@@ -71,6 +71,13 @@ their original. Body and permission reads require the same Material,
 revision, block name and anchor. A stale binding with the correct block
 name must yield neither a body nor a disclosure grant.
 
+[Memory disclosure](pg-materials.test.ts) holds a withdrawal open in one
+session. A second session must wait for the Material head before it can
+authorize a model request. Commit denies the request and rollback preserves
+the original grant. [The admission tests](memory-context-grant.test.ts)
+also cancel during the final asynchronous check. The generated agent must
+receive zero calls after cancellation, deletion or withdrawal.
+
 [Agent deadlines](agent-deadline.test.ts) verify the caller's cancellation
 reason before waiting for the generated provider's terminal event and
 the durable usage receipt. [CLI restart](plugin-official-qoder-cli.test.ts)
