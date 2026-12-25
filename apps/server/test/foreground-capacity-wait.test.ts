@@ -9,7 +9,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {ProviderFailure,type QueryResult} from '@mote/shared';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
-import {hostRun} from './fixtures/host-run.js';
+import {committedUsage,hostRun} from './fixtures/host-run.js';
 
 const answer=(insight:boolean):QueryResult=>({answer:insight?JSON.stringify({title:'Generated review',markdown:'Generated review.',html:'<p>Generated review.</p>'}):'Generated answer.',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}});
 const configuration=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-capacity-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'generated-not-live',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}});
@@ -28,7 +28,9 @@ for(const feature of ['query','insight'] as const)for(const mode of ['worker-bus
  const waiting=await until(async ()=>feature==='query'?(await node.queryRuns.list())[0]:(await node.insightRuns.list())[0],run=>Boolean(run?.execution?.status==='retry_wait'));
  assert.ok(waiting);assert.equal(waiting.status,'running');assert.equal(waiting.error,undefined);assert.equal(waiting.execution!.attempts,0);assert.equal(settled,false);
  assert.equal(calls,mode==='worker-busy'?1:0);assert.equal((await node.store.db.get('SELECT count(*) n FROM conversation_turns'))!.n,0);assert.equal((await node.store.db.get('SELECT count(*) n FROM insights'))!.n,0);
- assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,calls,'a host cooldown cannot invent a failed model-call receipt');
+ const waitingUsage=await committedUsage(node);
+ assert.equal(waitingUsage.length,calls,'a host cooldown cannot invent a failed model-call receipt');
+ assert.deepEqual(waitingUsage.map(row=>row.status),mode==='worker-busy'?['failed']:[]);
  const operationId=waiting.operationId!,code=mode==='worker-busy'?'rate_limited':'provider_unavailable';
  const statusPath=feature==='query'?'/api/query-runs/':'/api/insight-runs/';
  const observed=await fetch(new URL(statusPath+waiting.id,node.app.listeningOrigin),{headers});assert.equal(observed.status,200);
@@ -50,7 +52,9 @@ for(const feature of ['query','insight'] as const)for(const mode of ['worker-bus
  const run=feature==='query'?await node.queryRuns.get(waiting.id):await node.insightRuns.get(waiting.id);assert.equal(run.status,'completed');assert.equal(run.error,undefined);assert.equal(run.execution!.attempts,1);
  assert.equal((await node.store.db.get('SELECT count(*) n FROM conversations'))!.n,feature==='query'?1:0);
  assert.equal(calls,mode==='worker-busy'?2:1);assert.equal((await node.store.db.get('SELECT count(*) n FROM conversation_turns'))!.n,feature==='query'?1:0);assert.equal((await node.store.db.get('SELECT count(*) n FROM insights'))!.n,feature==='insight'?1:0);
- assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,calls);assert.equal((await node.store.db.get("SELECT count(*) n FROM model_usage WHERE (json#>>'{status}')='completed'"))!.n,1);
+ const completedUsage=await committedUsage(node);
+ assert.equal(completedUsage.length,calls);
+ assert.deepEqual(completedUsage.map(row=>row.status),mode==='worker-busy'?['failed','completed']:['completed']);
  await node.executor.tick();assert.equal(calls,mode==='worker-busy'?2:1);if(feature==='insight')assert.equal((await node.store.db.get("SELECT count(*) n FROM jobs WHERE operation_id=$1 AND state='succeeded'", [operationId]))!.n,1);
  else assert.equal((await node.store.db.get("SELECT count(*) n FROM query_runs WHERE id=$1 AND json->>'status'='completed'",[waiting.id]))!.n,1);
 });
@@ -64,9 +68,9 @@ test('a cooldown reported while the actual model gate is occupied creates no uni
  const rejection=assert.rejects(pending,(error:unknown)=>error instanceof ProviderFailure&&error.details.admissionWaiting===true);
  await until(()=>llmGate.snapshot().waiting,count=>count===1);
  await assert.rejects(providerAdmission.run(node.modelSettings.select('chat').settings,async()=>{throw new ProviderFailure({category:'transient',code:'provider_unavailable',retryAfterMs:1000});}),ProviderFailure);
- release.resolve();await occupied;await rejection;assert.equal(calls,0);assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,0);
+ release.resolve();await occupied;await rejection;assert.equal(calls,0);assert.deepEqual(await committedUsage(node),[]);
  await delay(Math.max(0,providerAdmission.snapshot().nextEligibleAt!-Date.now())+20);
- await withFixtureOwnerModelWork(node,()=>queryAgent({question:'Generated gate-race question after release'}));assert.equal(calls,1);assert.equal((await node.store.db.get("SELECT count(*) n FROM model_usage WHERE (json#>>'{status}')='completed'"))!.n,1);
+ await withFixtureOwnerModelWork(node,()=>queryAgent({question:'Generated gate-race question after release'}));assert.equal(calls,1);assert.deepEqual((await committedUsage(node)).map(row=>row.status),['completed']);
 });
 
 test('cancelling while the actual model gate is occupied creates no unissued usage receipt',async t=>{
@@ -77,8 +81,8 @@ test('cancelling while the actual model gate is occupied creates no unissued usa
  const occupied=llmGate.run(()=>release.promise),pending=withFixtureOwnerModelWork(node,()=>queryAgent({question:'Generated cancelled model queue',signal:controller.signal}));
  const rejection=assert.rejects(pending,(error:unknown)=>error instanceof DOMException&&error.name==='AbortError');
  await until(()=>llmGate.snapshot().waiting,count=>count===1);controller.abort();await rejection;
- assert.equal(calls,0);assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,0);
- release.resolve();await occupied;await delay(20);assert.equal(calls,0);assert.equal(llmGate.snapshot().waiting,0);assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,0);
+ assert.equal(calls,0);assert.deepEqual(await committedUsage(node),[]);
+ release.resolve();await occupied;await delay(20);assert.equal(calls,0);assert.equal(llmGate.snapshot().waiting,0);assert.deepEqual(await committedUsage(node),[]);
 });
 
 test('admission waiting preserves already reported partial usage, while a file-analysis cooldown invents none',async t=>{
@@ -95,13 +99,9 @@ test('admission waiting preserves already reported partial usage, while a file-a
  }};
  const node=await buildApp(config,{backgroundWorker:false,agent:query,createModelAgent:async()=>query!});t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  await assert.rejects(withFixtureOwnerModelWork(node,()=>node.featureServices.queryAgent({question:'Generated partial model operation'})),ProviderFailure);
- // The Host terminal is emitted synchronously, but a rejected query returns
- // its original failure before the usage ledger necessarily commits.
- const ledger=node.observabilityAssembly.usage;
- await ledger.drain();
- const receipts=await node.store.db.all<{json:import('@mote/shared').UsageReceipt}>('SELECT json FROM model_usage');
+ const receipts=await committedUsage(node);
  assert.equal(receipts.length,1);
- const partialReceipt=receipts[0].json;
+ const partialReceipt=receipts[0];
  assert.equal(partialReceipt.status,'failed');
  assert.equal(partialReceipt.tokens?.totalTokens,22);
  assert.equal(partialReceipt.tokens?.complete,false);
@@ -111,13 +111,12 @@ test('admission waiting preserves already reported partial usage, while a file-a
  await assert.rejects(node.featureServices.providerAdmission.run(node.modelSettings.select('file').settings,async()=>{throw new ProviderFailure({category:'transient',code:'provider_unavailable',retryAfterMs:1000});}),ProviderFailure);
  await assert.rejects(node.featureServices.withMediaOwnerIntent(fileId,()=>node.processing.analyze(fileId,[],'Generated file analysis')),ProviderFailure);
  assert.equal(calls,1);
- await ledger.drain();
- assert.deepEqual(await node.store.db.all('SELECT json FROM model_usage'),receipts);
+ assert.deepEqual(await committedUsage(node),receipts);
  await delay(Math.max(0,node.featureServices.providerAdmission.snapshot().nextEligibleAt!-Date.now())+20);
  await node.featureServices.withMediaOwnerIntent(fileId,()=>node.processing.analyze(fileId,[],'Generated file analysis after release'));
  assert.equal(calls,2);
- await ledger.drain();
- assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,2);
- assert.deepEqual(await node.store.db.get('SELECT json FROM model_usage WHERE id=$1',[partialReceipt.id]),receipts[0]);
- assert.deepEqual(await node.store.db.all("SELECT json->>'status' AS status FROM model_usage WHERE json->>'operation'='file-analysis'"),[{status:'completed'}]);
+ const after=await committedUsage(node);
+ assert.equal(after.length,2);
+ assert.deepEqual(after.find(row=>row.id===partialReceipt.id),partialReceipt);
+ assert.deepEqual(after.filter(row=>row.operation==='file-analysis').map(row=>row.status),['completed']);
 });

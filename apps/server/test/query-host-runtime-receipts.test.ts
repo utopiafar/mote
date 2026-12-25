@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {buildApp} from '../src/app.js';
+import {committedUsage} from './fixtures/host-run.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {writeMessagesResponse} from '../../../scripts/fixtures/messages-provider.js';
 
@@ -32,10 +33,7 @@ async function fixture(t:import('node:test').TestContext,handler:(res:ServerResp
     await new Promise<void>(resolve=>server.close(()=>resolve()));
     rmSync(directory,{recursive:true,force:true});
   });
-  const receipts=async ()=>{
-    await node.observabilityAssembly.usage.drain();
-    return (await node.store.db.all<{json:import('@mote/shared').UsageReceipt}>('SELECT json FROM model_usage ORDER BY created_at,id')).map(row=>row.json);
-  };
+  const receipts=()=>committedUsage(node);
   const post=(url:string,payload:Record<string,unknown>)=>node.app.inject({method:'POST',url,headers,payload});
   const get=(url:string)=>node.app.inject({url,headers});
   return {node,baseUrl,receipts,post,get};
