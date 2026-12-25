@@ -69,6 +69,7 @@ export class ImportStore {
   private closed=false;
   private closing?:Promise<void>;
   private lifetime=new AbortController();
+  private readonly expanding=new Map<string,AbortController>();
   private creationJobs=new Set<Promise<ImportJob>>();
   private unregister:Array<()=>void|Promise<void>>=[];
   private phaseWaiters=new Map<string,Set<()=>void>>();
@@ -255,8 +256,20 @@ export class ImportStore {
       this.lifetime.signal.throwIfAborted();
       if(job.inputs.length>=MAX_FILES)throw new StoreError('Expanded archive exceeds 4000 files',413);
       const path=join(workspace,'inputs',archiveRelativePath(entry.name));if(job.inputs.some(i=>i.path===path))throw new StoreError('Archive contains duplicate file paths');
-      const description={name:entry.name,relativePath:entry.name,mimeType:entry.mimeType};const file=entry.fileId?await this.files.get(entry.fileId):entry.path?await this.files.putParts(description,readParts(entry.path,entry.identity),entry.sizeBytes!):await this.files.put({...description,bytes:entry.bytes!});
-      job.files.push(file);job.inputs.push({path,fileId:file.id});job.archive.files++;job.archive.bytes+=file.sizeBytes;
+      const description={name:entry.name,relativePath:entry.name,mimeType:entry.mimeType};
+      const register=async(file:ArchivedFile)=>{
+        job.files.push(file);job.inputs.push({path,fileId:file.id});job.archive.files++;job.archive.bytes+=file.sizeBytes;
+        if(job.files.length===entries.length){
+          delete job.originalsPending;job.blockedArchive=false;
+          job.sourceId=`import.${sha256(JSON.stringify(job.files.map(f=>[f.relativePath,f.hash]).sort())).slice(0,32)}`;
+          if(await this.store.db.get("SELECT 1 FROM connector_sync_state v LEFT JOIN items c ON c.id=v.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE v.kind='source_version' AND v.item_id=$1 AND c.id IS NULL LIMIT 1",[job.sourceId]))job.sourceId+=`.${id.slice(0,8)}`;
+          job.expansion={originalIds:job.files.map(file=>file.id),completedIds:[]};
+        }
+        await this.saveCreation(job,true);
+      };
+      if(entry.fileId)await register(await this.files.get(entry.fileId));
+      else if(entry.path)await this.files.putParts(description,readParts(entry.path,entry.identity),entry.sizeBytes!,undefined,register);
+      else await this.files.put({...description,bytes:entry.bytes!},register);
     };
     // The receipt and its initial state must become visible together. Recheck
     // after directory traversal because another connection may have won.
@@ -277,15 +290,13 @@ export class ImportStore {
     try{
       for(const entry of entries){
         await stage(entry);
-        if(job.files.length<entries.length){await this.saveCreation(job);await yieldTurn();}
+        if(job.status==='cancelled')return this.get(id);
+        if(job.originalsPending)await yieldTurn();
       }
-      delete job.originalsPending;job.blockedArchive=false;
-      job.sourceId=`import.${sha256(JSON.stringify(job.files.map(f=>[f.relativePath,f.hash]).sort())).slice(0,32)}`;
-      // A new upload may be reviewed again after deletion.
-      if(await this.store.db.get("SELECT 1 FROM connector_sync_state v LEFT JOIN items c ON c.id=v.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE v.kind='source_version' AND v.item_id=$1 AND c.id IS NULL LIMIT 1",[job.sourceId]))job.sourceId+=`.${id.slice(0,8)}`;
-      job.expansion={originalIds:job.files.map(file=>file.id),completedIds:[]};
-      await this.saveCreation(job);
-      await this.expand(job,undefined,this.lifetime.signal);
+      const controller=new AbortController();
+      this.expanding.set(id,controller);
+      try{await this.expand(job,undefined,AbortSignal.any([this.lifetime.signal,controller.signal]));}
+      finally{this.expanding.delete(id);}
       this.lifetime.signal.throwIfAborted();
       await this.store.db.transaction(async tx=>{
         await lockEvidence(tx,['import:'+id]);
@@ -294,7 +305,11 @@ export class ImportStore {
       });
     }catch(error){
       if(error instanceof ExecutionFailure&&error.category==='stale')return this.get(id);
-      if(job.originalsPending){
+      // An archive callback may have mutated this copy before rollback.
+      const persisted=await this.load(id);
+      if(persisted.status==='cancelled'){this.lifetime.signal.throwIfAborted();return this.get(id);}
+      if(persisted.originalsPending){
+        const job=persisted;
         job.status=this.closed?'cancelled':'failed';job.processingStatus='blocked';
         job.error=this.closed?undefined:'Original archiving stopped: '+message(error);
         try{await this.saveCreation(job);}catch(failure){if(failure instanceof ExecutionFailure&&failure.category==='stale')return this.get(id);throw failure;}
@@ -305,16 +320,18 @@ export class ImportStore {
   }
   // Initial archiving and expansion precede the executor lease. Serialize
   // each publication with cancellation, including from another Central.
-  private async saveCreation(job:InternalJob){
+  private async saveCreation(job:InternalJob,upload=false){
     const current=await this.store.db.transaction(async tx=>{
       await lockEvidence(tx,['import:'+job.id]);
       const saved=await this.load(job.id);
       if(saved.preparationRevision!==job.preparationRevision)return false;
       if(saved.status==='cancelled'){
         // Retain the in-flight original for inspection and explicit retry.
-        if(saved.originalsPending){
+        if(upload&&saved.originalsPending){
           job.status='cancelled';job.processingStatus='blocked';job.error=undefined;
+          job.execution=saved.execution;
           await this.save(job);
+          return true;
         }
         return false;
       }
@@ -349,16 +366,20 @@ export class ImportStore {
           void expansion.finally(async()=>{if(signal!.aborted)await rm(output,{recursive:true,force:true});}).catch(()=>{});
           const expanded=await withExecutionCancellation(signal,()=>expansion);signal.throwIfAborted();
           if(expanded.files.length>maxFiles||expanded.files.some(entry=>!Number.isSafeInteger(entry.bytes)||entry.bytes<0||entry.bytes>MAX_FILE_BYTES)||expanded.files.reduce((sum,entry)=>sum+entry.bytes,0)>maxBytes)throw new StoreError('Expanded container exceeds import limits',413);
-          let staged=0;for(const entry of expanded.files){
+          for(const entry of expanded.files){
             const append=async ()=>{
-              signal!.throwIfAborted();await grant?.assert();
+              const check=async()=>{signal!.throwIfAborted();await grant?.assert();};
+              await check();
               const relativePath=archiveRelativePath(prefix+entry.name),prior=job.files.find(file=>file.relativePath===relativePath);
-              const file=await this.files.putParts({name:relativePath,relativePath,...(entry.mimeType?{mimeType:entry.mimeType}:{})},readParts(entry.path),entry.bytes,grant?async ()=>await grant.assert():undefined);
-              if(prior){if(prior.hash!==file.hash||prior.id!==file.id)throw new StoreError('Expanded original changed during recovery',409);}
-              else{job.files.push(file);job.inputs.push({path:join(job.workspace,'inputs',relativePath),fileId:file.id});job.archive.files++;job.archive.bytes+=file.sizeBytes;job.archive.expandedFiles++;}
-              if(grant)await this.save(job);
+              await this.files.putParts({name:relativePath,relativePath,...(entry.mimeType?{mimeType:entry.mimeType}:{})},readParts(entry.path),entry.bytes,check,async file=>{
+                if(prior){if(prior.hash!==file.hash||prior.id!==file.id)throw new StoreError('Expanded original changed during recovery',409);}
+                else{job.files.push(file);job.inputs.push({path:join(job.workspace,'inputs',relativePath),fileId:file.id});job.archive.files++;job.archive.bytes+=file.sizeBytes;job.archive.expandedFiles++;}
+                // Same transaction as insert or dedup. Never leave an unowned
+                // member between a cancelled expansion and job deletion.
+                if(grant)await this.save(job);else await this.saveCreation(job);
+              });
             };
-            if(grant)await grant.commit(append);else{await append();if(++staged%25===0)await save();}
+            if(grant)await grant.commit(append);else await append();
             await yieldTurn();
           }
           job.expansion.completedIds.push(originalId);await save();
@@ -368,9 +389,9 @@ export class ImportStore {
     }catch(error){
       if(grant)await this.store.assets.sweep();
       if(error instanceof ExecutionFailure&&error.category==='stale')return;
+      job=await this.load(job.id);
+      if(job.status==='cancelled')return;
       if(signal.aborted){if(!grant){job.status='cancelled';job.processingStatus='blocked';job.error=undefined;await save();}return;}
-      // A fenced per-file transaction may have rolled back after mutating this copy.
-      if(grant)job=await this.load(job.id);
       job.status='failed';job.processingStatus='blocked';job.failurePhase='prepare';job.blockedArchive=error instanceof StoreError&&error.statusCode===422;job.error=`Original files were saved, but archive expansion failed: ${message(error)}`;job.warnings=[...job.warnings,job.error].slice(-200);
       try{await save();}catch(failure){if(!(failure instanceof ExecutionFailure&&failure.category==='stale'))throw failure;}
     }
@@ -676,7 +697,10 @@ export class ImportStore {
     await this.ready;
     return this.store.db.transaction(async tx=>{
       await lockEvidence(tx,['import:'+id]);
-      return this.cancelJob(id);
+      const cancelled=await this.cancelJob(id);
+      const controller=this.expanding.get(id);
+      if(controller&&cancelled.status==='cancelled')tx.afterCommit(()=>controller.abort());
+      return cancelled;
     });
   }
   private async cancelJob(id:string):Promise<ImportJob> {
@@ -689,6 +713,10 @@ export class ImportStore {
     for(const step of steps)await this.executor.cancel(String(step.id));
     const current=await this.load(id);if(current.status==='completed')return this.public(current);current.status='cancelled';current.processingStatus='blocked';current.error=undefined;await this.save(current);
     return await this.public(current);
+  }
+  async needsReupload(id:string){
+    await this.ready;
+    return Boolean((await this.load(id)).originalsPending);
   }
   retry(id:string){return this.runPhase(id,'retry',true);}
   stop(){

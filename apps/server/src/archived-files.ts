@@ -39,19 +39,19 @@ export class ArchivedFileStore {
     this.directory=join(store.directory,'files');
     privateDirectory(this.directory);
   }
-  async put(input:{name:string;mimeType?:string;bytes:Buffer;relativePath?:string}):Promise<ArchivedFile> {
-    return this.putParts(input,[input.bytes],input.bytes.length);
+  async put(input:{name:string;mimeType?:string;bytes:Buffer;relativePath?:string},register?:(file:ArchivedFile)=>Promise<void>):Promise<ArchivedFile> {
+    return this.putParts(input,[input.bytes],input.bytes.length,undefined,register);
   }
   async putRecordingMedia(input:{name:string;mimeType:string;bytes:Buffer},authorize:()=>void):Promise<ArchivedFile> {
     if(!/^(audio|video)\/[a-z0-9.+-]+$/.test(input.mimeType)||!input.bytes.length||input.bytes.length>FILE_MAX_BYTES)throw new StoreError('Invalid recording media',413);
     await authorize();const relativePath=archiveRelativePath(input.name),asset=await this.store.assets.putParts([input.bytes],input.bytes.length,undefined,authorize);
     return this.savePrepared({relativePath,name:basename(relativePath),mimeType:input.mimeType},input.bytes.length,asset,authorize);
   }
-  async putParts(input:{name:string;mimeType?:string;relativePath?:string},parts:Iterable<Buffer>|AsyncIterable<Buffer>,sizeBytes:number,authorize?:()=>void):Promise<ArchivedFile> {
+  async putParts(input:{name:string;mimeType?:string;relativePath?:string},parts:Iterable<Buffer>|AsyncIterable<Buffer>,sizeBytes:number,authorize?:()=>void,register?:(file:ArchivedFile)=>Promise<void>):Promise<ArchivedFile> {
     const relativePath=archiveRelativePath(input.relativePath??input.name),name=basename(relativePath),mimeType=input.mimeType?.trim()||'application/octet-stream';
     if(mimeType.length>200||/[\r\n\u0000]/.test(mimeType))throw new StoreError('Invalid file MIME type');
     const asset=await this.store.assets.putParts(parts,sizeBytes,undefined,authorize);
-    return this.savePrepared({relativePath,name,mimeType},sizeBytes,asset,authorize);
+    return this.savePrepared({relativePath,name,mimeType},sizeBytes,asset,authorize,register);
   }
   async putUpload(input:{name:string;mimeType?:string},directory:string,parts:Iterable<{part:number;hash:string;bytes:number}>,sizeBytes:number,signal?:AbortSignal,validate?:()=>void):Promise<ArchivedFile>{
     const relativePath=archiveRelativePath(input.name),name=basename(relativePath),mimeType=input.mimeType?.trim()||'application/octet-stream';
@@ -65,7 +65,7 @@ export class ArchivedFileStore {
       [file.id,file.name,file.hash,file.mimeType,file.createdAt,file]);
   }
   private async savePrepared({relativePath,name,mimeType}:{relativePath:string;name:string;mimeType:string},sizeBytes:number,
-    asset:Asset & {release:()=>Promise<void>},authorize?:()=>unknown){
+    asset:Asset & {release:()=>Promise<void>},authorize?:()=>unknown,register?:(file:ArchivedFile)=>Promise<void>){
     const hash=asset.hash;
     let saved=false;
     try{
@@ -74,12 +74,13 @@ export class ArchivedFileStore {
         await authorize?.();
         const duplicate=await tx.get<{file:ArchivedFile}>(`SELECT metadata_json AS file FROM items WHERE kind='archived_file'
           AND asset_hash=$1 AND metadata_json->>'relativePath'=$2 AND mime=$3 AND deleted_at IS NULL FOR SHARE`,[hash,relativePath,mimeType]);
-        if(duplicate)return duplicate.file;
+        if(duplicate){await register?.(duplicate.file);return duplicate.file;}
         const value={id:randomUUID(),hash,name,relativePath,mimeType,sizeBytes,createdAt:new Date().toISOString()};
         await this.insert(tx,value);
+        await register?.(value);
         await authorize?.();
         return value;
-      });
+      },register?{maxRetries:0}:undefined);
       saved=true;
       return file;
     }finally{

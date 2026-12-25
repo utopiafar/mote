@@ -135,7 +135,12 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
         if(current.hasActiveWorker(id))return finishing();
         launchOwnerImport(id,()=>current.confirm(id));return reply.code(202).send(await current.get(id));
       });
-      app.post('/api/imports/:id/retry',async(req,reply)=>{const id=jobId(req.params);await current.get(id);if(importTasks.has(id)||current.hasActiveWorker(id))return reply.code(409).send({error:'import_stopping',message:'Import processing is still stopping. Retry shortly.',requestId:req.id});launchOwnerImport(id,()=>current.retry(id));return reply.code(202).send(await current.get(id));});
+      app.post('/api/imports/:id/retry',async(req,reply)=>{
+        const id=jobId(req.params),incomplete=await current.needsReupload(id);
+        if(importTasks.has(id)||current.hasActiveWorker(id))return reply.code(409).send({error:'import_stopping',message:'Import processing is still stopping. Retry shortly.',requestId:req.id});
+        if(incomplete)return reply.code(409).send({error:'import_incomplete',message:'Archiving stopped before all originals were saved. Upload the complete input again.',requestId:req.id});
+        launchOwnerImport(id,()=>current.retry(id));return reply.code(202).send(await current.get(id));
+      });
       app.get('/api/archived-files/:id',async req=>archivedFiles.get(jobId(req.params)));
       app.get('/api/archived-files/:id/content',async(req,reply)=>{const id=jobId(req.params),file=await archivedFiles.get(id);return reply.type('application/octet-stream').header('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(file.name).replace(/'/g,'%27')}`).header('Content-Security-Policy',"default-src 'none'; sandbox").send(archivedFiles.stream(id));});
       app.get('/api/captures/:id/archived-files',async req=>{const record=(await evidenceReader.evidence([formatEvidenceRef('capture',z.string().uuid().parse((req.params as {id:string}).id))],navigationScopeSchema.parse(req.query)))[0];if(!record)throw new StoreError('Capture not found',404);return {items:await archivedFiles.listForCapture(record.id)};});

@@ -342,9 +342,9 @@ test('ZIP checksum and truncation failures retain only the supplied original',as
 
 test('revoked ZIP expansion worker cannot add a child asset or import progress',async t=>{
  const {imports,files,store}=await fixture(t),original=files.putParts.bind(files);let failInitial=true,revoked=false;
- files.putParts=async (input,parts,size,authorize)=>{
+ files.putParts=async (input,parts,size,authorize,register)=>{
    if(failInitial&&input.relativePath?.includes('.contents/'))throw Error('Generated interrupted expansion');
-   const file=await original(input,parts,size,authorize);
+   const file=await original(input,parts,size,authorize,register);
    if(!revoked&&input.relativePath?.includes('.contents/')){revoked=true;revoke(imports,await runningStep(store,'imports.prepare',job.id));}
    return file;
  };
@@ -362,7 +362,7 @@ test('revoked ZIP expansion worker cannot add a child asset or import progress',
 test('400 generated ZIP files recover an interrupted staging batch with stable original and child identities',async t=>{
  const {imports,files,store,sources,cleanup}=await fixture(t),entries=Object.fromEntries(Array.from({length:400},(_,i)=>['day-'+i+'.txt',Buffer.from(new Date(Date.UTC(2024,0,1+i)).toISOString()+' Synthetic daily source '+i)])),zip=Buffer.from(zipSync(entries));
  const put=files.putParts.bind(files);let staged=0,fail=true;
- files.putParts=async (input,parts,size)=>{if(input.relativePath?.includes('.contents/')&&++staged===28&&fail){fail=false;throw Object.assign(new Error('Generated interrupted staging'),{statusCode:507});}return await put(input,parts,size);};
+ files.putParts=async (input,parts,size,...options)=>{if(input.relativePath?.includes('.contents/')&&++staged===28&&fail){fail=false;throw Object.assign(new Error('Generated interrupted staging'),{statusCode:507});}return await put(input,parts,size,...options);};
  const job=await imports.create({files:[{name:'days.zip',dataBase64:zip.toString('base64')}]});assert.equal(job.status,'failed');assert.equal(job.archive.expandedFiles,27);
  const ids=new Map(job.files.map(file=>[file.relativePath,file.id]));files.putParts=put;
  const resumed=new ImportStore(store,files,sources);cleanup.push(()=>resumed.stop());const done=await resumed.retry(job.id);assert.equal(done.status,'needs_configuration');assert.equal(done.archive.expandedFiles,400);assert.equal(done.files.length,401);
@@ -394,7 +394,7 @@ test('directory imports skip hidden trees and AppleDouble files before archiving
 test('directory staging streams originals and rejects a file changed after enumeration',async t=>{
  const {imports,files}=await fixture(t),directory=mkdtempSync(join(tmpdir(),'mote-directory-fixture-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
  const path=join(directory,'note.txt');writeFileSync(path,'Original fixture');const put=files.putParts.bind(files);let changed=false;
- files.putParts=async (input,parts,size)=>{if(!changed){changed=true;writeFileSync(path,'Replaced fixture');}return await put(input,parts,size);};
+ files.putParts=async (input,parts,size,...options)=>{if(!changed){changed=true;writeFileSync(path,'Replaced fixture');}return await put(input,parts,size,...options);};
  await assert.rejects(imports.create({directory,processing:'automatic'}),{statusCode:409});assert.equal((await imports.list())[0].status,'failed');assert.equal((await imports.list())[0].files.length,0);
  files.putParts=put;const job=await imports.create({directory,processing:'automatic'});assert.equal((await imports.prepare(job.id)).status,'completed');assert.equal((await files.read(job.files[0].id)).toString(),'Replaced fixture');
  symlinkSync(path,join(directory,'linked.txt'));await assert.rejects(imports.create({directory}),/symbolic links/);
@@ -431,9 +431,9 @@ test('missing and non-directory sources return actionable codes before creating 
 for(const phase of ['archiving','expansion','partial archive'])test('owner cancellation during initial '+phase+' survives a late creator and restart',async t=>{
  const {imports,files,store,sources,cleanup}=await fixture(t),requestId=randomUUID(),entered=deferred(),release=deferred();
  const original=files.put.bind(files),get=files.get.bind(files);
- if(phase!=='expansion')t.mock.method(files,'put',async input=>{
+ if(phase!=='expansion')t.mock.method(files,'put',async (input,register)=>{
    if(input.name==='second.txt'){entered.resolve();await release.promise;}
-   return original(input);
+   return original(input,register);
  });
  else t.mock.method(files,'get',async id=>{entered.resolve();await release.promise;return get(id);});
  const supplied=[entry('first.txt','Generated first'),entry('second.txt','Generated second')];
@@ -457,4 +457,25 @@ for(const phase of ['archiving','expansion','partial archive'])test('owner cance
    assert.equal((await resumed.retry(requestId)).status,'unsupported');
    assert.equal(calls,1);
  }
+});
+
+test('cancelling initial ZIP expansion before member publication leaves only the registered upload',async t=>{
+ const {imports,files,store}=await fixture(t),requestId=randomUUID(),entered=deferred(),release=deferred();
+ const zip=Buffer.from(zipSync({'late.txt':Buffer.from('Generated late member')}));
+ const put=files.putParts.bind(files);
+ t.mock.method(files,'putParts',async (...args:Parameters<typeof put>)=>{
+   if(args[0].name.endsWith('late.txt')){entered.resolve();await release.promise;}
+   return put(...args);
+ });
+ const creating=imports.create({requestId,files:[{name:'generated.zip',dataBase64:zip.toString('base64')}]});
+ await entered.promise;
+ try{assert.equal((await imports.cancel(requestId)).status,'cancelled');}finally{release.resolve();}
+ const cancelled=await creating;
+ assert.equal(cancelled.status,'cancelled');
+ assert.equal(cancelled.files.length,1);
+ assert.deepEqual(await files.read(cancelled.files[0].id),zip);
+ assert.deepEqual(await store.db.all("SELECT id FROM items WHERE kind='archived_file'"),[{id:cancelled.files[0].id}]);
+ await imports.delete(requestId);await files.sweepOrphans();
+ assert.deepEqual(await store.db.all("SELECT id FROM items WHERE kind='archived_file'"),[]);
+ assert.deepEqual(await store.db.all('SELECT hash FROM assets'),[]);
 });
