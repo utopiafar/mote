@@ -465,6 +465,7 @@ const execution = `
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS queue_seq BIGINT GENERATED ALWAYS AS IDENTITY;
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS resource_keys TEXT[] NOT NULL DEFAULT '{}';
   ALTER TABLE jobs ADD COLUMN IF NOT EXISTS automatic_model_sources TEXT[];
+  ALTER TABLE jobs ADD COLUMN IF NOT EXISTS automatic_model_scope_pending BOOLEAN;
   CREATE UNIQUE INDEX IF NOT EXISTS jobs_queue_seq ON jobs(queue_seq);
   CREATE INDEX IF NOT EXISTS jobs_batch_id ON jobs ((input->>'batchId')) WHERE input->>'batchId' IS NOT NULL;
   CREATE INDEX IF NOT EXISTS jobs_ready_schedule ON jobs (pool,operation_id,created_at,queue_seq)
@@ -902,19 +903,41 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?
     ]) await tx.exec(sql);
 
     if(options.restoreData)return vector;
-    // Earlier Epoch 8 snapshots only retained the latest 512 automatic step
-    // identities. Preserve their automatic classification on the job itself.
-    // No original source list was recorded for those steps.
+    // Old snapshots retained at most 512 generic automatic IDs. The first
+    // job-column migration also wrote empty sets without a scope verdict.
+    // Include older siblings when that history is saturated. Never infer a
+    // grant from a missing or partially resolvable set of evidence.
     await tx.exec(`
-      WITH policy AS MATERIALIZED (
-        SELECT key,value::jsonb AS saved FROM runtime_state WHERE key='background-model-authorization'
-      ), legacy AS (
-        UPDATE runtime_state r SET value=(p.saved-'automaticStepIds')::text
-          FROM policy p WHERE r.key=p.key AND p.saved ? 'automaticStepIds'
-          RETURNING p.saved->'automaticStepIds' AS ids
+      WITH saved AS MATERIALIZED (
+        SELECT key,value::jsonb AS policy FROM runtime_state WHERE key='background-model-authorization'
+      ), policy AS (
+        UPDATE runtime_state r SET value=(s.policy-'automaticStepIds')::text FROM saved s
+          WHERE r.key=s.key AND s.policy ? 'automaticStepIds'
+        RETURNING s.policy->'automaticStepIds' AS ids
+      ), known AS MATERIALIZED (
+        SELECT id,kind,queue_seq FROM jobs WHERE automatic_model_scope_pending IS NULL
+          AND (automatic_model_sources='{}' OR id IN (SELECT jsonb_array_elements_text(ids) FROM policy))
+      ), candidates AS (
+        SELECT id,input FROM jobs j WHERE automatic_model_scope_pending IS NULL AND (
+          id IN (SELECT id FROM known) OR (automatic_model_sources IS NULL
+            AND input->'automatic' IS DISTINCT FROM 'false'::jsonb
+            AND (SELECT count(*) FROM known)>=512 AND queue_seq<=(SELECT max(queue_seq) FROM known)
+            AND (kind IN (SELECT kind FROM known) OR input->'automatic'='true'::jsonb)))
+      ), roots AS (
+        SELECT id,nullif(input->>'sourceId','') source FROM candidates WHERE input ? 'sourceId'
+        UNION ALL
+        SELECT j.id,coalesce(i.source_id,'device:'||i.device_id)
+          FROM candidates j CROSS JOIN LATERAL jsonb_array_elements_text(
+            (CASE WHEN input ? 'captureId' THEN jsonb_build_array(input->'captureId') ELSE '[]' END) ||
+            (CASE WHEN jsonb_typeof(input->'evidenceIds')='array' THEN input->'evidenceIds' ELSE '[]' END)
+          ) e(ref) LEFT JOIN items i ON i.id=regexp_replace(e.ref,'^capture:','')
+            AND i.fingerprint IS NOT NULL AND i.deleted_at IS NULL
+      ), bindings AS (
+        SELECT c.id,coalesce(array_agg(DISTINCT source ORDER BY source) FILTER(WHERE source IS NOT NULL),'{}') sources,
+          bool_or(source IS NULL) pending FROM candidates c LEFT JOIN roots USING(id) GROUP BY c.id
       )
-      UPDATE jobs SET automatic_model_sources='{}' WHERE automatic_model_sources IS NULL
-        AND id IN (SELECT jsonb_array_elements_text(ids) FROM legacy);
+      UPDATE jobs j SET automatic_model_sources=b.sources,automatic_model_scope_pending=b.pending
+        FROM bindings b WHERE j.id=b.id;
     `);
     await tx.run('INSERT INTO projection_revisions(name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING', [ALL_SCOPES]);
     await tx.run(`INSERT INTO change_sequences(name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING`, [[

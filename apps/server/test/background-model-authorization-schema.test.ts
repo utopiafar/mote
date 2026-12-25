@@ -113,3 +113,44 @@ test('authorization prepare checks durable owner state before publishing control
  assert.deepEqual(await platform.assembly.modelAuthorization.view(),initial);assert.equal(platform.assembly.connections,undefined);
  assert.deepEqual(await schemaSnapshot(store.db),before);
 });
+
+test('513 old automatic jobs keep excluded sources, unknown scope and deterministic work distinct after reopen and portable recovery',async t=>{
+ const {dumpTestStore,restoreTestStore}=await import('./helpers/pg-test-harness.js');
+ const {ExecutionEngine}=await import('../src/execution-engine.js');
+ const root=await mkdtemp(join(tmpdir(),'legacy-grants-')),directory=join(root,'source'),snapshot=join(root,'backup');
+ const source=await openTestStore(directory);
+ t.after(async()=>{await source.close();await rm(root,{force:true,recursive:true});});
+ const ids=Array.from({length:513},(_,i)=>'historic-'+i);
+ await source.db.run("INSERT INTO runtime_state(key,value) VALUES($1,$2)",[key,JSON.stringify({
+   ...initial,excludedSourceIds:['source-a'],automaticStepIds:ids.slice(1),
+ })]);
+ await source.db.exec(`INSERT INTO jobs(id,operation_id,kind,input)
+   SELECT 'historic-'||n,'op-'||n,'generated.model',
+     CASE WHEN n=512 THEN '{}'::jsonb ELSE '{"sourceId":"source-a"}'::jsonb END
+   FROM generate_series(0,512) n;
+   INSERT INTO jobs(id,operation_id,kind,input) VALUES('deterministic','other','generated.local','{}');`);
+ await source.close();
+ await dumpTestStore(directory,snapshot);
+ for(const restored of [false,true]){
+   const store=restored?await restoreTestStore(snapshot,join(root,'restored')):await openTestStore(directory);
+   const control=new BackgroundModelAuthorization(store,()=>[]),queue=new ExecutionEngine(store);
+   queue.bindModelAuthority(control);
+   queue.register({kind:'generated.model',pool:'default',concurrency:()=>1,validate:()=>true,execute:async()=>1,commit:()=>{}});
+   try{
+     const execute=async(id:string)=>control.runStep((await queue.get(id))!,async()=>id,new AbortController().signal);
+     for(const id of [ids[0],ids[1],ids[512]])await assert.rejects(execute(id),{statusCode:502});
+     assert.equal(await execute('deterministic'),'deterministic');
+     assert.equal((await store.db.get("SELECT count(*) n FROM jobs WHERE automatic_model_sources=ARRAY['source-a']"))?.n,512);
+     await control.command({revision:0,operationId:randomUUID(),action:'exclude',excludedSourceIds:[]});
+     assert.equal(await execute(ids[0]),ids[0]);assert.equal(await execute(ids[1]),ids[1]);
+     await assert.rejects(execute(ids[512]),{statusCode:502});
+     await queue.enqueue('op-512','generated.model',{},{id:ids[512]});
+     await assert.rejects(execute(ids[512]),{statusCode:502});
+     await control.automaticCommand('verified',['source:'+JSON.stringify(['source-a','original'])],'working',()=>
+       queue.enqueue('op-512','generated.model',{},{id:ids[512]}));
+     assert.equal(await execute(ids[512]),ids[512]);
+     await control.command({revision:1,operationId:randomUUID(),action:'exclude',excludedSourceIds:['source-a']});
+     await assert.rejects(execute(ids[512]),{statusCode:502});
+   }finally{await queue.close();control.close();await store.close();}
+ }
+});

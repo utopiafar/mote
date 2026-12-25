@@ -73,7 +73,7 @@ export interface ExecutionPort {
 export interface AdmissionPort { check:Admission['check']; run:Admission['run']; snapshot:Admission['snapshot']; }
 export interface OperationsPort { page:Ops['page']; detail:Ops['detail']; changes:Ops['changes']; }
 export interface ExecutionModelAuthority {
-  captureStep(step:ExecutionStep):void|Promise<void>; assertStep(step:ExecutionStep):void|Promise<void>;
+  captureStep(step:ExecutionStep,replay?:boolean):void|Promise<void>; assertStep(step:ExecutionStep):void|Promise<void>;
   commitStep<T>(step:ExecutionStep,task:()=>T|Promise<T>):T|Promise<T>;
   runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>;
 }

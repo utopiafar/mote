@@ -17,7 +17,7 @@ export type ModelDisclosure={sourceId:string};
 export type ModelAuthorityView={revision:number;state:'off'|'on';excludedSourceIds:string[]};
 type State=ModelAuthorityView&{lastStopRevision?:number;lastOperation?:string;lastCommand?:string;manualMemoryJobIds?:string[]};
 export type AutomaticModelPurpose=`memory:${string}`|'memory'|'working'|'insight'|'activity'|'actions'|'image'|'file'|'embedding'|'semantic'|'integration'|'assistant';
-type AutomaticWork={id:string;kind:'automatic';purpose:AutomaticModelPurpose;roots:string[];sourceIds:Set<string>};
+type AutomaticWork={id:string;kind:'automatic';purpose:AutomaticModelPurpose;roots:string[];sourceIds:Set<string>;scopePending?:boolean};
 type ManualWork={id:string;kind:'manual'|'probe';roots:string[];connections:ModelConnection[]};
 type Work=AutomaticWork|ManualWork;
 type StepIdentity=Pick<ExecutionStep,'id'|'operationId'|'kind'|'input'>;
@@ -273,10 +273,10 @@ export class BackgroundModelAuthorization {
       if(grant)return {id:'owner-step:'+step.operationId,kind:'manual',roots:[step.operationId],connections:this.available()};
       return;
     }
-    const binding=await this.store.db.get<{automatic_model_sources:string[]|null}>(
-      'SELECT automatic_model_sources FROM jobs WHERE id=$1 AND operation_id=$2 AND kind=$3',[step.id,step.operationId,step.kind]);
+    const binding=await this.store.db.get<{automatic_model_sources:string[]|null;automatic_model_scope_pending:boolean|null}>(
+      'SELECT automatic_model_sources,automatic_model_scope_pending FROM jobs WHERE id=$1 AND operation_id=$2 AND kind=$3',[step.id,step.operationId,step.kind]);
     if(binding?.automatic_model_sources){
-      return {id:'automatic-step:'+step.id,kind:'automatic',purpose:'working',roots:[],sourceIds:new Set(binding.automatic_model_sources)};
+      return {id:'automatic-step:'+step.id,kind:'automatic',purpose:'working',roots:[],sourceIds:new Set(binding.automatic_model_sources),scopePending:binding.automatic_model_scope_pending===true};
     }
     return undefined;
   }
@@ -319,6 +319,7 @@ export class BackgroundModelAuthorization {
   private async assert(work:Work,locked?:State):Promise<State|undefined>{
     if(this.closed)throw pending();
     if(work.kind==='automatic'){
+      if(work.scopePending)throw pending();
       const state=locked??await this.state();
       const excluded=new Set(state.excludedSourceIds);
       if([...work.sourceIds].some(sourceId=>excluded.has(sourceId)))throw pending();
@@ -538,22 +539,24 @@ export class BackgroundModelAuthorization {
     this.put(this.stepWorks,step.id,current.id);
     if(memory)await this.markMemoryOwnerRetry(step.operationId);
   }
-  async captureStep(step:ExecutionStep){
+  async captureStep(step:ExecutionStep,replay=false){
     const id=this.currentId;
     if(!id)return;
     if((step.kind==='imports.prepare'||step.kind==='imports.commit')&&!this.ownerIntent(step.operationId))return;
-    this.bindStep(step.id,id);
-    if(!this.store.db.inTransaction)return;
     const work=this.store.db.cached(this.works,id);
-    if(work?.kind==='automatic'&&!isBatchStepKind(step.kind)&&!isMemoryStepKind(step.kind)&&!step.operationId.startsWith('query:')&&!step.operationId.startsWith('import:')){
+    const generic=work?.kind==='automatic'&&!isBatchStepKind(step.kind)&&!isMemoryStepKind(step.kind)&&!step.operationId.startsWith('query:')&&!step.operationId.startsWith('import:');
+    if(!replay)this.bindStep(step.id,id);
+    if(this.store.db.inTransaction&&generic){
       // Enqueue owns this row before linking the operation. Updating the
       // switch here would invert the tree -> switch lock order of publication.
       // NULL means no generic grant. Even an empty scope is still automatic.
-      const saved=await this.store.db.run(`UPDATE jobs SET automatic_model_sources=$4
+      const saved=await this.store.db.run(`UPDATE jobs SET automatic_model_sources=$4,automatic_model_scope_pending=false
         WHERE id=$1 AND operation_id=$2 AND kind=$3 AND
-          (automatic_model_sources IS NULL OR automatic_model_sources=$4)`,
+          (automatic_model_sources IS NULL OR (automatic_model_scope_pending IS NOT TRUE AND automatic_model_sources=$4)
+           OR (automatic_model_scope_pending AND cardinality($4::text[])>0 AND automatic_model_sources <@ $4))`,
         [step.id,step.operationId,step.kind,[...work.sourceIds].sort()]);
       if(saved.changes!==1)throw pending();
+      if(replay)this.put(this.stepWorks,step.id,id);
     }
   }
   private async resolveStepWork(step:StepIdentity):Promise<{work:Work;inMemory:boolean}|undefined>{

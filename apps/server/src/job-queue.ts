@@ -90,7 +90,7 @@ type AdmissionResult = {error:unknown} | {started:Map<string,Promise<void>>};
 export class JobQueue {
  /** Stop this program without issuing durable owner cancellation. */
  static interrupt(controller:AbortController){controller.abort(interrupted);}
- private modelAuthority?:{captureStep(step:ExecutionStep):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>MaybePromise<T>):MaybePromise<T>;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
+ private modelAuthority?:{captureStep(step:ExecutionStep,replay?:boolean):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>MaybePromise<T>):MaybePromise<T>;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
  bindModelAuthority(authority:NonNullable<JobQueue['modelAuthority']>){if(this.modelAuthority)throw Error('Model authority is already installed');this.modelAuthority=authority;}
  private programs=new Map<string,Promise<unknown>>();
  private handlers=new Map<string,ExecutionHandler>();
@@ -286,6 +286,7 @@ export class JobQueue {
        [seed.state==='running'?'waiting':seed.state,seed.attempts,seed.availableAt,seed.state==='running'?'interrupted':seed.error??null,id]);
     }
    }else{
+    if(existing.operation_id===operationId)await this.modelAuthority?.captureStep(view(existing),true);
     await tx.run(`UPDATE jobs SET depends_on=$2,payload_json=coalesce($3,payload_json),
       subject_item_id=coalesce(subject_item_id,$4) WHERE id=$1`,[id,JSON.stringify(deps),options.payloadJson??null,subjectItemId]);
    }
