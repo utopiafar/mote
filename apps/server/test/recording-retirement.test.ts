@@ -30,8 +30,13 @@ for(const phase of ['account','discover','metadata','transcript','media'] as con
  const disposeSibling=engine.register({kind:'generated.sibling',pool:'generated.sibling',policy:EXECUTION_POLICIES.localProcessing,concurrency:()=>1,validate:()=>true,execute:async()=>null,commit:()=>{sibling++;}});t.after(disposeSibling);
  await connector.init();await connector.connect();enabled=true;
  await connector.select({enabled:true,start:'2026-09-01T00:00:00Z',end:'2026-10-01T00:00:00Z',autoSync:false,backupAudio:true});await entered.promise;
+ // Draining the sibling alone says nothing about interruption receipts for
+ // other jobs on the shared engine. Include the held job and its peers so
+ // their logical retirement is complete before measuring late provider IO.
+ const retiring=(await connector.steps()).items.filter(step=>step.state==='running');
+ assert.ok(retiring.some(step=>step.phase===(phase==='account'?'discover':phase)));
  const first=connector.close(),second=connector.close();assert.equal(first,second);let closed=false;void first.then(()=>{closed=true;});
- const id=await engine.enqueue('generated-sibling-during-close','generated.sibling',{});await engine.drain([id]);
+ const id=await engine.enqueue('generated-sibling-during-close','generated.sibling',{});await engine.drain([id,...retiring.map(step=>step.id)]);
  assert.equal(sibling,1);assert.equal(retired,0);assert.equal(closed,false);assert.equal((await store.db.get('SELECT 1 AS ok'))?.ok,1);
  await assert.rejects(async ()=>await connector.sync(),/connector_closed/);await assert.rejects(async ()=>await connector.retry(),/connector_closed/);
  // All logical wrappers have retired; only the issued provider call remains.
@@ -47,7 +52,7 @@ test('recording cleanup reports every disposer failure and still closes engine, 
  const directory=await mkdtemp(join(tmpdir(),'mote-recording-cleanup-')),store=await openTestStore(directory),sources=new SourceStore(store);
  const errors=[Error('generated unregister failure'),Error('generated engine failure'),Error('generated provider failure'),Error('generated credential flush failure')];let engineClosed=0,providerClosed=0,flushed=0,unregistered=0;
  const provider:RecordingProvider={id:'generated',version:'fixture@1',account:async()=>({id:'generated-owner'}),discover:async()=>({ids:[]}),metadata:async()=>{throw Error('unused');},transcript:async()=>{throw Error('unused');},media:async()=>{throw Error('unused');},close:async()=>{providerClosed++;throw errors[2];}};
- const connector=new RecordingConnector({store,sources,config:{dataDir:directory,token:'generated-owner-token',allowedOrigins:[],connectors:{directory}}},provider);
+ const connector=new RecordingConnector({store,sources,evidenceReader:connectorReader(store,sources),config:{dataDir:directory,token:'generated-owner-token',allowedOrigins:[],connectors:{directory}}},provider);
  t.after(async()=>{await connector.close().catch(()=>{});await store.close();await rm(directory,{recursive:true,force:true});});
  await connector.init();
  const runtime=connector as unknown as {disposers:Array<()=>Promise<void>>;file:{flush():Promise<void>}};

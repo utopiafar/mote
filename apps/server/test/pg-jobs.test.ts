@@ -169,3 +169,18 @@ test('drain waits for admission and the admitted child before returning',async t
   await draining;
   assert.equal((await queue.get('child'))?.state,'succeeded');
 });
+
+test('a foreground admission consumes the wake already scheduled before it started',async t=>{
+  const {start}=await setup(t);
+  const queue=start();
+  const ready=queue.deferStartupDispatch();
+  await queue.tick();
+  ready();
+  // The explicit drain arrives before the startup callback can run. Yield
+  // during admission, just as a real connection wait does.
+  const calls=t.mock.method(queue,'tick');
+  const draining=queue.drain(['absent']);
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  await draining;
+  assert.equal(calls.mock.callCount(),1);
+});

@@ -663,6 +663,10 @@ export class JobQueue {
   if(this.store.db.inTransaction){this.store.db.afterCommit(()=>this.scheduleTick());return;}
   if(this.startup){this.startup.tickRequested=true;return;}
   if(this.pumping){this.pumpAgain=true;return;}
+  // This pass covers every request issued before its first read. A pending
+  // callback would otherwise interrupt this same scan and queue a second one.
+  // A wake received during the scan still requests another pass above.
+  if(this.scheduled){this.scheduled();this.scheduled=undefined;}
   let finishAdmission!:(result:AdmissionResult)=>void;
   this.pumping=new Promise(resolve=>{finishAdmission=resolve;});
   const started=new Map<string,Promise<void>>();
