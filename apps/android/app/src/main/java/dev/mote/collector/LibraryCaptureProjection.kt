@@ -38,6 +38,17 @@ internal class LibraryCaptureProjection {
         val identity = Identity(scope, item.getString("deviceId"), item.getString("id"))
         rows[identity] = (rows[identity] ?: Row(identity)).copy(central = item, remote = if (rows[identity]?.local?.let { version(it).isBlank() || version(it) != version(item) } == true) Remote.OTHER_VERSION else Remote.READABLE)
     }
+    /** Only Central can attest that an entire material represents one note.
+     * Keep a material-only result openable until that exact row is present. */
+    fun joinNote(scope: String, original: JSONObject): Boolean {
+        val identity = Identity(scope, original.optString("deviceId"), original.optString("id"))
+        val row = rows[identity] ?: return false
+        val item = row.central ?: row.item
+        val pin = version(original)
+        if (item.optString("source") != "note" || pin.isBlank() || pin != version(item)) return false
+        if (row.central == null) availability(scope, identity.deviceId, identity.id, true, observations(item), pin)
+        return true
+    }
     fun availability(scope: String, deviceId: String, id: String, readable: Boolean, observationCount: Int = 0, libraryVersion: String = "") {
         val identity = Identity(scope, deviceId, id)
         rows[identity]?.let {

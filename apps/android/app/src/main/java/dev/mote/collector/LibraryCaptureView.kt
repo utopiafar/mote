@@ -552,31 +552,7 @@ internal class LibraryCaptureView(
             } else group?.addView(MoteComponents.divider(activity))
             val parent = requireNotNull(group)
             if (entry.original != null) { sourceView.renderItem(parent, entry.original); return@forEach }
-            val row = requireNotNull(entry.capture)
-            val label = when {
-                row.local == null -> MoteI18n.text("中央可读")
-                row.remote == LibraryCaptureProjection.Remote.OTHER_VERSION -> MoteI18n.text("本机可读 · 中央另有版本")
-                row.remote == LibraryCaptureProjection.Remote.READABLE -> MoteI18n.text("本机与中央可读")
-                row.remote == LibraryCaptureProjection.Remote.UNAVAILABLE -> MoteI18n.text("本机可读 · 中央暂无此记录")
-                else -> MoteI18n.text("本机可读 · 中央状态未知")
-            }
-            val signature = SourceRules.canonical(row.item) + ":" + row.central?.let(SourceRules::canonical) + ":" + label
-            renderedRows[row.identity]?.takeIf { it.first == signature }?.let { cached -> (cached.second.parent as? android.view.ViewGroup)?.removeView(cached.second); parent.addView(cached.second); return@forEach }
-            capture(parent, row.item, row.remoteOnly, label, row.identity.scope)
-            val card = parent.getChildAt(parent.childCount - 1)
-            renderedRows[row.identity] = signature to card
-            card.transitionName = JSONArray(listOf(row.identity.scope, row.identity.deviceId, row.identity.id)).toString()
-            if (row.remote == LibraryCaptureProjection.Remote.OTHER_VERSION) {
-                // A same-ID older/newer observation is not the local version.
-                val centralVersion = row.central
-                if (centralVersion != null) (card as? LinearLayout)?.addView(Button(activity).apply {
-                    text = MoteI18n.text("查看中央版本")
-                    setOnClickListener { activity.startActivity(android.content.Intent(activity, CaptureRecordsActivity::class.java)
-                        .putExtra("recordId", row.identity.id).putExtra("recordRemote", true).putExtra("recordOrigin", row.identity.scope)
-                        .putExtra("recordDeviceId", row.identity.deviceId).putExtra("recordObservationCount", dev.mote.collector.plugins.NativeLibraryPlugin.observations(centralVersion)).putExtra("recordVersion", dev.mote.collector.plugins.NativeLibraryPlugin.version(centralVersion))
-                        .putExtra("recordSource", centralVersion.optString("source"))) }
-                })
-            }
+            renderCapture(parent, requireNotNull(entry.capture), cache = true)
         }
         val message = readState.status()
         status.text = message; status.visibility = if (message.isBlank()) View.GONE else View.VISIBLE
@@ -620,14 +596,41 @@ internal class LibraryCaptureView(
         addView(inner, LinearLayout.LayoutParams(-1, -2))
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.moteDp(12) }
     }
+    private fun renderCapture(parent: LinearLayout, row: LibraryCaptureProjection.Row, cache: Boolean) {
+        val label = when {
+            row.local == null -> MoteI18n.text("中央可读")
+            row.remote == LibraryCaptureProjection.Remote.OTHER_VERSION -> MoteI18n.text("本机可读 · 中央另有版本")
+            row.remote == LibraryCaptureProjection.Remote.READABLE -> MoteI18n.text("本机与中央可读")
+            row.remote == LibraryCaptureProjection.Remote.UNAVAILABLE -> MoteI18n.text("本机可读 · 中央暂无此记录")
+            else -> MoteI18n.text("本机可读 · 中央状态未知")
+        }
+        val signature = SourceRules.canonical(row.item) + ":" + row.central?.let(SourceRules::canonical) + ":" + label
+        if (cache) renderedRows[row.identity]?.takeIf { it.first == signature }?.let { cached -> (cached.second.parent as? android.view.ViewGroup)?.removeView(cached.second); parent.addView(cached.second); return }
+        capture(parent, row.item, row.remoteOnly, label, row.identity.scope)
+        val card = parent.getChildAt(parent.childCount - 1)
+        if (cache) renderedRows[row.identity] = signature to card
+        card.transitionName = JSONArray(listOf(row.identity.scope, row.identity.deviceId, row.identity.id)).toString()
+        if (row.remote == LibraryCaptureProjection.Remote.OTHER_VERSION) {
+            // A same-ID older/newer observation is not the local version.
+            val centralVersion = row.central
+            if (centralVersion != null) (card as? LinearLayout)?.addView(Button(activity).apply {
+                text = MoteI18n.text("查看中央版本")
+                setOnClickListener { activity.startActivity(android.content.Intent(activity, CaptureRecordsActivity::class.java)
+                    .putExtra("recordId", row.identity.id).putExtra("recordRemote", true).putExtra("recordOrigin", row.identity.scope)
+                    .putExtra("recordDeviceId", row.identity.deviceId).putExtra("recordObservationCount", dev.mote.collector.plugins.NativeLibraryPlugin.observations(centralVersion)).putExtra("recordVersion", dev.mote.collector.plugins.NativeLibraryPlugin.version(centralVersion))
+                    .putExtra("recordSource", centralVersion.optString("source"))) }
+            })
+        }
+    }
     private fun renderSearch() {
         rows.removeAllViews()
         val notice = searchView.notice()
         status.text = notice.orEmpty(); status.visibility = if (notice != null) View.VISIBLE else View.GONE
         retrySearch.visibility = if (notice != null && !searchView.loading) View.VISIBLE else View.GONE
+        val results = searchView.results()
         val empty = !searchView.loading && !searchView.hasMore && notice == null
         if (selectedSource == LibrarySourceFilter.Phone) {
-            val phone = searchView.captures().map { LibraryPhoneFeed.original(it.item, remote = false, saved = true) }
+            val phone = results.captures.map { LibraryPhoneFeed.original(it.item, remote = false, saved = true) }
             phoneFeed.visibility = View.VISIBLE
             phoneFeed.show(phone, showEmpty = empty)
             if (phone.isEmpty() && searchView.loading) showSearchLoading()
@@ -635,9 +638,9 @@ internal class LibraryCaptureView(
             more.isEnabled = !searchView.loading
             return
         }
-        data class Entry(val at: String, val capture: LibrarySearchView.Capture? = null, val original: LibrarySearchView.Original? = null)
-        val entries = (searchView.captures().map { Entry(it.item.getString("capturedAt"), capture = it) } +
-            searchView.originals().map { Entry(it.item.getString("sortAt"), original = it) }).sortedByDescending { Instant.parse(it.at) }
+        data class Entry(val at: String, val capture: LibraryCaptureProjection.Row? = null, val original: LibrarySearchView.Original? = null)
+        val entries = (results.captures.map { Entry(it.item.getString("capturedAt"), capture = it) } +
+            results.originals.map { Entry(it.item.getString("sortAt"), original = it) }).sortedByDescending { Instant.parse(it.at) }
         var lastDay: LocalDate? = null
         var group: LinearLayout? = null
         val sourceKeys = LibrarySourceProjection()
@@ -651,7 +654,7 @@ internal class LibraryCaptureView(
                 lastDay = date
             } else group?.addView(MoteComponents.divider(activity))
             val parent = requireNotNull(group)
-            entry.capture?.let { hit -> capture(parent, hit.item, hit.remote, MoteI18n.text(if (hit.remote) "中央可读" else "本机可读 · 中央状态未知"), hit.scope) }
+            entry.capture?.let { renderCapture(parent, it, cache = false) }
             entry.original?.let { hit ->
                 val key = sourceKeys.key(hit.scope, hit.item)
                 sourceView.renderItem(parent, if (hit.remote) LibrarySourceProjection.Row(key, central = hit.item) else LibrarySourceProjection.Row(key, local = hit.item))
