@@ -79,6 +79,19 @@ function qoderAuthEnv() {
   return env;
 }
 
+// Discovery runs directly, outside the Agent's isolated invocation host.
+function discoveryEnvironment() {
+  const env = {...qoderAuthEnv(), CI: '1'};
+  for (const key of [
+    'PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot',
+    'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'COLORTERM', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
+    'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy',
+  ]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
 function friendlyModelName(id, rawName) {
   const key = id.toLowerCase();
   if (Object.hasOwn(FRIENDLY_TIER_NAMES, key)) {
@@ -338,7 +351,7 @@ export const cliRuntimeDriver = Object.freeze({
     const args = [...configDirArgs(configuration), 'status', '-o', 'json'];
     try {
       const {stdout, stderr} = await execFileAsync(command, args, {
-        env: {...process.env, ...qoderAuthEnv(), CI: '1'},
+        env: discoveryEnvironment(),
         signal,
         maxBuffer: 512 * 1024,
       });
@@ -374,7 +387,7 @@ export const cliRuntimeDriver = Object.freeze({
     const command = resolveExecutable(configuration);
     const args = [...configDirArgs(configuration), '--list-models'];
     const {stdout, stderr} = await execFileAsync(command, args, {
-      env: {...process.env, ...qoderAuthEnv(), CI: '1'},
+      env: discoveryEnvironment(),
       signal,
       maxBuffer: 1024 * 1024,
     });

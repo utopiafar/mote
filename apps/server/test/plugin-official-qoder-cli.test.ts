@@ -26,12 +26,14 @@ const official = {
 function createFakeQoderCli(dir: string, options: {loggedIn: boolean; recordId?: string}) {
   const file = join(dir, 'fake-qodercli.mjs');
   const script = `#!/usr/bin/env node
-import {readFileSync} from 'node:fs';
+import {appendFileSync,readFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 
 const args = process.argv.slice(2);
 const loggedIn = ${JSON.stringify(options.loggedIn)};
+const stage=args.includes('status')?'probe':args.includes('--list-models')?'list':'execute';
+appendFileSync(${JSON.stringify(join(dir,'environment.log'))}, stage + (process.env.MOTE_DATABASE_URL?' exposed':' isolated')+'\\n');
 
 if (args.includes('status')) {
   console.log(JSON.stringify({logged_in: loggedIn, version: '1.1.106-test', allow_byok: 0}));
@@ -312,6 +314,9 @@ test('official catalog exposes qoder-cli under agent-runtimes and validates driv
 test('qoder-cli official plugin installs, probes, lists models, passes connection test, and toggles live availability', async t => {
   const workDir = mkdtempSync(join(tmpdir(), 'mote-qoder-e2e-'));
   const ownerToken = 'mote-test-owner-token-' + randomUUID();
+  const priorUrl=process.env.MOTE_DATABASE_URL;
+  process.env.MOTE_DATABASE_URL='postgresql:///generated-inheritance-test';
+  t.after(()=>{if(priorUrl===undefined)delete process.env.MOTE_DATABASE_URL;else process.env.MOTE_DATABASE_URL=priorUrl;});
   const fakeLoggedInCli = createFakeQoderCli(workDir, {loggedIn: true});
   const loggedOutDir = mkdtempSync(join(tmpdir(), 'mote-qoder-out-'));
   const loggedOutPath = createFakeQoderCli(loggedOutDir, {loggedIn: false});
@@ -483,6 +488,9 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
   assert.equal(probe.status, 200);
   assert.equal(probe.json.ok, true);
   assert.equal(probe.json.code, 'ok');
+
+  const observed=readFileSync(join(workDir,'environment.log'),'utf8').trim().split('\n');
+  assert.deepEqual([...new Set(observed)].sort(),['execute isolated','list isolated','probe isolated']);
 
   // 6. Assign memory module to qoder-eco and verify disabling the plugin immediately reflects configured: false.
   const assigned = await api<ModelSettingsView>('PUT', '/api/model-settings/defaults', {
