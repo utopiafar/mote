@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {ProviderFailure,type QueryResult} from '@mote/shared';
+import {AgentYieldError} from '@mote/agent';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {hostRun} from './fixtures/host-run.js';
@@ -79,6 +80,36 @@ test('cancelling while the actual model gate is occupied creates no unissued usa
  await until(()=>llmGate.snapshot().waiting,count=>count===1);controller.abort();await rejection;
  assert.equal(calls,0);assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,0);
  release.resolve();await occupied;await delay(20);assert.equal(calls,0);assert.equal(llmGate.snapshot().waiting,0);assert.equal((await node.store.db.get('SELECT count(*) n FROM model_usage'))!.n,0);
+});
+
+for(const terminal of ['failed','yielded'] as const)test(`a ${terminal} Host attempt settles its own usage before the caller can resume`,async t=>{
+ const directory=await mkdtemp(join(tmpdir(),'mote-host-settlement-')),entered=deferred(),release=deferred();
+ const cause=terminal==='yielded'?new AgentYieldError():new ProviderFailure({category:'transient',code:'provider_unavailable',admissionWaiting:true,executionStarted:false,retryAfterMs:1000});
+ const operationId=randomUUID();
+ const node=await buildApp(configuration(directory),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async(input,lease)=>{
+  lease?.onFinalizer?.('host');
+  hostRun(input,{terminal,usage:{measurement:'thread_cumulative',complete:false,requests:0,reportedRequests:0,inputTokens:19,outputTokens:3,totalTokens:22}});
+  throw cause;
+ }}});
+ t.after(async()=>{release.resolve();await node.app.close();await rm(directory,{recursive:true,force:true});});
+ const ledger=node.observabilityAssembly.usage,start=ledger.start.bind(ledger);
+ let finalized=0,settled=false;
+ ledger.start=(...args)=>{
+  const meter=start(...args),finish=meter.finish;
+  meter.finish=async status=>{finalized++;entered.resolve();await release.promise;return finish(status);};
+  return meter;
+ };
+ const pending=withFixtureOwnerModelWork(node,()=>node.featureServices.queryAgent({question:'Generated partial attempt',traceContext:{operationId}}));
+ const rejection=assert.rejects(pending,error=>terminal==='yielded'?error===cause:
+  error instanceof ProviderFailure&&error.details.code==='provider_unavailable'&&error.details.admissionWaiting===true&&error.details.executionStarted===false).finally(()=>{settled=true;});
+ try{
+  await Promise.race([entered.promise,rejection.then(()=>assert.fail('missing Host receipt'))]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(settled,false,'the caller must not retry while this attempt is still being recorded');
+ }finally{release.resolve();await rejection;}
+ const {items}=await ledger.operation(operationId);
+ assert.equal(finalized,1);assert.equal(items.length,1);assert.equal(items[0].status,terminal==='yielded'?'completed':'failed');
+ assert.equal(items[0].tokens?.totalTokens,22);assert.equal(items[0].tokens?.complete,false);
 });
 
 test('admission waiting preserves already reported partial usage, while a file-analysis cooldown invents none',async t=>{

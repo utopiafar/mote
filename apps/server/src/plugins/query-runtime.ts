@@ -355,8 +355,13 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       return {...answerResult,originalEvidenceDependencies,...(draft?{draft}:{}),...(currentAction?{currentAction}:{}),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourcePins.length?{sourceContextDependencies:sourcePins}:{}),configuration,...(completedUsage?{usage:completedUsage}:{}),
         ...(input.selectChatMemory&&rememberCurrentMessage===true?{rememberCurrentMessage}:{}),
       };
-    }).catch(error=>{
-      // The Host run session finalizes only through its observer's run terminal.
+    }).catch(async error=>{
+      // A retry or yield can resume immediately. Settle just this attempt's
+      // reported terminal before handing control back. A missing terminal
+      // must never manufacture a receipt or finalize the meter here.
+      if(hostReceipt)try{await hostReceipt;}catch(receiptError){
+        if(receiptError!==error)diagnostics.record('agent.usage_failed',{requestId:traceContext.requestId,category:'internal'},'error');
+      }
       // A latched contradiction replaces the outcome after the Host has settled.
       if(error instanceof AgentYieldError){
         const accounting=runViolation();
