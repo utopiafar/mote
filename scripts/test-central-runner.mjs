@@ -16,6 +16,13 @@ async function fixture(name,diagnostics={}){const folder=join(directory,name);aw
 const launch=(entry,folder)=>[runner,entry,join(folder,'central.log'),`--mote-instance=${randomUUID()}`];
 const wait=async(check,label)=>{const end=Date.now()+10000;while(!await check()){assert.ok(Date.now()<end,label);await new Promise(resolve=>setTimeout(resolve,20));}};
 try{
+ const categories=['archive_sqlite_or_use_new_directory','install_matching_postgres_or_set_mote_pg_bin_dir','verify_database_and_files_pair'];
+ const startup=await fixture('storage-startup'),driver=join(directory,'startup.mjs');
+ await writeFile(driver,`for(const category of ${JSON.stringify([...categories,'generated-private'])})console.error(JSON.stringify({event:'server.start_failed',category,unknown:'generated-private'}));`);
+ assert.equal((await command(process.execPath,launch(driver,startup.folder),{env:startup.env})).code,0);
+ const reports=(await rows(startup.folder)).filter(row=>row.event==='server.start_failed');
+ assert.deepEqual(reports.map(row=>row.category),[...categories,undefined]);
+ assert.ok(!JSON.stringify(reports).includes('generated-private'));
  const noisy=join(directory,'noisy.mjs');await writeFile(noisy,"process.stdout.write('synthetic-private-body\\n'.repeat(60000));process.stderr.write('synthetic-private-token'.repeat(100000));");
  const f=await fixture('noise',{debug:true,maxBytes:Math.floor(.1*MiB),maxTotalBytes:2*MiB,retention:{debug:{days:2,maxBytes:Math.floor(.3*MiB)}}});
  for(let i=0;i<2;i++)assert.equal((await command(process.execPath,launch(noisy,f.folder),{env:f.env})).code,0);

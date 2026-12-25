@@ -198,7 +198,7 @@ export function inheritedProxyEnvironment(env = process.env) {
 // The profile opts into an environment variable by name. A missing secret
 // must not silently select a new managed cluster. Keep it out of child tools,
 // profile metadata, generated service files, workers, and command arguments.
-function storageEnvironment(p) {
+export function storageEnvironment(p) {
   const key=p.meta.databaseUrlEnv;
   if(key===undefined)return p.env?.MOTE_DATABASE_URL?{MOTE_DATABASE_URL:p.env.MOTE_DATABASE_URL}:{};
   if(typeof key!=='string'||!/^MOTE_[A-Z0-9_]+$/.test(key))throw Error('Invalid databaseUrlEnv in profile metadata');
@@ -546,6 +546,11 @@ export function launchdXml(p, nodePath = process.execPath, env = process.env) {
   // Fixed install/system directories support trusted CLIs without snapshotting
   // shell PATH entries, current-directory lookups or unrelated environment data.
   const launchEnvironment = { PATH: [...new Set([dirname(node), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'])].join(':'), ...inheritedProxyEnvironment(env) };
+  if (env.MOTE_PG_BIN_DIR) {
+    const directory=env.MOTE_PG_BIN_DIR;
+    if(!isAbsolute(directory)||/[\x00-\x1f\x7f:]/.test(directory))throw Error('MOTE_PG_BIN_DIR must be absolute and contain no colon or control characters');
+    launchEnvironment.MOTE_PG_BIN_DIR=directory;
+  }
   const environment = `<key>EnvironmentVariables</key><dict>${Object.entries(launchEnvironment).map(([name, value]) => `<key>${escape(name)}</key><string>${escape(value)}</string>`).join('')}</dict>`;
   return { label, contents: `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${strings}</array><key>WorkingDirectory</key><string>${escape(repository)}</string>${environment}<key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Background</string><key>Umask</key><integer>63</integer><key>StandardOutPath</key><string>/dev/null</string><key>StandardErrorPath</key><string>/dev/null</string></dict></plist>\n` };
 }
