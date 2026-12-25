@@ -929,16 +929,20 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?
         SELECT id,input FROM jobs j WHERE automatic_model_scope_pending IS NULL AND (
           id IN (SELECT id FROM known) OR (automatic_model_sources IS NULL
             AND input->'automatic' IS DISTINCT FROM 'false'::jsonb
-            AND (SELECT count(*) FROM known)>=512 AND queue_seq<=(SELECT max(queue_seq) FROM known)
+            AND ((SELECT count(*) FROM known)>=512 OR (SELECT jsonb_array_length(ids) FROM policy)>=512)
+            AND queue_seq<=(SELECT max(queue_seq) FROM known)
             AND (kind IN (SELECT kind FROM known) OR input->'automatic'='true'::jsonb)))
       ), roots AS (
-        SELECT id,nullif(input->>'sourceId','') source FROM candidates WHERE input ? 'sourceId'
+        SELECT id,CASE WHEN jsonb_typeof(input->'sourceId')='string' THEN nullif(input->>'sourceId','') END source
+          FROM candidates WHERE input ? 'sourceId'
         UNION ALL
-        SELECT j.id,coalesce(i.source_id,'device:'||i.device_id)
-          FROM candidates j CROSS JOIN LATERAL jsonb_array_elements_text(
+        SELECT id,NULL FROM candidates WHERE input ? 'evidenceIds' AND jsonb_typeof(input->'evidenceIds')<>'array'
+        UNION ALL
+        SELECT j.id,coalesce(nullif(i.source_id,''),'device:'||nullif(i.device_id,''))
+          FROM candidates j CROSS JOIN LATERAL jsonb_array_elements(
             (CASE WHEN input ? 'captureId' THEN jsonb_build_array(input->'captureId') ELSE '[]' END) ||
             (CASE WHEN jsonb_typeof(input->'evidenceIds')='array' THEN input->'evidenceIds' ELSE '[]' END)
-          ) e(ref) LEFT JOIN items i ON i.id=regexp_replace(e.ref,'^capture:','')
+          ) e(ref) LEFT JOIN items i ON jsonb_typeof(e.ref)='string' AND i.id=regexp_replace(e.ref#>>'{}','^capture:','')
             AND i.fingerprint IS NOT NULL AND i.deleted_at IS NULL
       ), bindings AS (
         SELECT c.id,coalesce(array_agg(DISTINCT source ORDER BY source) FILTER(WHERE source IS NOT NULL),'{}') sources,

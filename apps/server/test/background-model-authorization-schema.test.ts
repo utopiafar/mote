@@ -124,7 +124,11 @@ test('513 old automatic jobs keep excluded sources, unknown scope and determinis
  await source.db.run("INSERT INTO runtime_state(key,value) VALUES($1,$2)",[key,JSON.stringify({
    ...initial,excludedSourceIds:['source-a'],automaticStepIds:ids.slice(1),
  })]);
- await source.db.exec(`INSERT INTO jobs(id,operation_id,kind,input)
+ await source.db.exec(`INSERT INTO jobs(id,operation_id,kind,input) VALUES
+   ('partial','other','older-model','{"automatic":true,"sourceId":"source-b","evidenceIds":42}'),
+   ('invalid-source','other','older-model','{"automatic":true,"sourceId":{"id":"source-a"}}'),
+   ('ordinary','other','generated.local','{"sourceId":"source-b"}');
+   INSERT INTO jobs(id,operation_id,kind,input)
    SELECT 'historic-'||n,'op-'||n,'generated.model',
      CASE WHEN n=512 THEN '{}'::jsonb ELSE '{"sourceId":"source-a"}'::jsonb END
    FROM generate_series(0,512) n;
@@ -140,6 +144,8 @@ test('513 old automatic jobs keep excluded sources, unknown scope and determinis
      const execute=async(id:string)=>control.runStep((await queue.get(id))!,async()=>id,new AbortController().signal);
      for(const id of [ids[0],ids[1],ids[512]])await assert.rejects(execute(id),{statusCode:502});
      assert.equal(await execute('deterministic'),'deterministic');
+     assert.equal(await execute('ordinary'),'ordinary');
+     for(const id of ['partial','invalid-source'])await assert.rejects(execute(id),{statusCode:502});
      assert.equal((await store.db.get("SELECT count(*) n FROM jobs WHERE automatic_model_sources=ARRAY['source-a']"))?.n,512);
      await control.command({revision:0,operationId:randomUUID(),action:'exclude',excludedSourceIds:[]});
      assert.equal(await execute(ids[0]),ids[0]);assert.equal(await execute(ids[1]),ids[1]);
