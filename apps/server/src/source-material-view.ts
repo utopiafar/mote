@@ -144,9 +144,14 @@ export async function sourceMaterialView(materials:MaterialStore,id:string,input
   if(index>material.blockCount||index===material.blockCount&&offset)throw new StoreError('Invalid material view range');
   const items:(Omit<Display,'text'>&{attributionContext:MaterialStoredBlock['attributionContext'];locator?:MaterialStoredBlock['locator'];blockId:string;text:string;offset:number;total:number;continued:boolean})[]=[];
   const readUntil=captureView?Math.min(material.blockCount,index+128):material.blockCount;
+  let blocks:MaterialStoredBlock[]=[],start=index;
   while(index<readUntil&&items.length<32&&remaining>0){
-    const entry=await materials.block(ref,index);if(!entry)break;
-    const body=captureView?captureDisplay(material.kind,material.title,entry.block):material.kind==='mote.file'?fileDisplay(entry.block):display(entry.block);
+    if(index-start>=blocks.length){
+      start=index;
+      blocks=(await materials.blockPage(ref,start,Math.min(readUntil-start,32-items.length))).blocks;
+    }
+    const block=blocks[index-start];
+    const body=captureView?captureDisplay(material.kind,material.title,block):material.kind==='mote.file'?fileDisplay(block):display(block);
     if(!body){
       if(offset)throw new StoreError('Invalid material view offset');
       index++;continue;
@@ -158,7 +163,7 @@ export async function sourceMaterialView(materials:MaterialStore,id:string,input
     if(split(offset))throw new StoreError('Invalid material view character boundary');
     let end=Math.min(body.text.length,offset+remaining);if(split(end))end--;
     if(end===offset&&offset<body.text.length){if(items.length)break;end=Math.min(offset+2,body.text.length);}
-    items.push({...body,attributionContext:entry.block.attributionContext,...(entry.block.locator?{locator:entry.block.locator}:{}),blockId:entry.block.id,text:body.text.slice(offset,end),offset,total:body.text.length,continued:end<body.text.length});
+    items.push({...body,attributionContext:block.attributionContext,...(block.locator?{locator:block.locator}:{}),blockId:block.id,text:body.text.slice(offset,end),offset,total:body.text.length,continued:end<body.text.length});
     remaining-=end-offset;
     if(end<body.text.length){offset=end;break;}
     index++;offset=0;

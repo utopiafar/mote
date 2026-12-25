@@ -175,8 +175,17 @@ test('E2E: GET /api/materials/:id and /source-view batch anchor checks and reuse
   assert.equal(viewRes.statusCode, 200, viewRes.body);
   const viewBody = viewRes.json();
   assert.equal(viewBody.items.length, 32);
-  const headSelects = queries.sql().filter(sql => sql.includes('FROM material_state h WHERE h.id=$1'));
+  // Include both the scalar read and the joined metadata read. A scalar
+  // fallback per block must count against the same one-lookup budget.
+  const headSelects = queries.sql().filter(sql => sql.includes("FROM material_state h WHERE h.id=$1")||
+    sql.includes("JOIN material_state h ON h.id='mh:'||requested.id"));
+  assert.ok(headSelects.some(sql=>sql.includes("h.id='mh:'||requested.id")&&sql.includes("h.kind='material_head'")));
   assert.equal(headSelects.length, 1, `Expected 1 material head lookup via withReadMetadata, got ${headSelects.length}`);
+
+  // The fresh permission checks use v.head. Keep them independent from
+  // metadata reuse and constant per page, including the response boundary.
+  assert.equal(queries.sql().filter(sql=>sql.includes('JOIN material_state h ON h.id=v.head')).length,2);
+  assert.equal(queries.sql().filter(sql=>sql.includes('AS block_id')&&sql.includes('AS payload')).length,1);
 
   // 3. Invalidating a single anchor must immediately drop it from currentEvidenceIds and flip memorySource off ready.
   assert.equal((await store.db.run("UPDATE material_state SET current=false WHERE kind='material_evidence' AND id='me:'||$1", [detailBody.memorySource.evidenceIds[10]])).changes, 1);

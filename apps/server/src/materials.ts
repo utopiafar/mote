@@ -1578,18 +1578,38 @@ export class MaterialStore {
   /** A presentation plugin can decode one bounded, immutable block without
    * assembling the whole material. Never exposed as a model tool. */
   async block(ref:string,index:number):Promise<{material:MaterialRecord;block:MaterialStoredBlock}|undefined> {
+    const {material,blocks}=await this.blockPage(ref,index,1);
+    if(blocks.length)return {material,block:blocks[0]};
+  }
+
+  async blockPage(ref:string,index:number,limit:number):Promise<{material:MaterialRecord;blocks:MaterialStoredBlock[]}> {
     const material=await this.get(ref);if(!material)throw new StoreError('Material not found',404);
     await this.assertDerivedRead(material);
     if(material.coverage.reason==='source_evidence_changed')throw new StoreError('Material source evidence changed; reconstruction is pending',409);
     if(!Number.isSafeInteger(index)||index<0||index>material.blockCount)throw new StoreError('Invalid material block index');
-    if(index===material.blockCount)return;
+    if(!Number.isSafeInteger(limit)||limit<1||limit>32)throw new StoreError('Invalid material page size');
+    const length=Math.min(limit,material.blockCount-index);
+    if(!length)return {material,blocks:[]};
     const columns=`(b.metadata_json->>'block_id') AS block_id,(b.metadata_json->>'kind') AS kind,(b.metadata_json->>'format') AS format,${BLOCK_TEXT} AS payload,(b.metadata_json->>'asset_hash') AS asset_hash,(b.metadata_json->>'mime_type') AS mime_type,(b.metadata_json->>'member_ids') AS member_ids,(b.metadata_json->>'locator') AS locator`;
-    const row=(await this.codingLayout(material.id,material.revision)?await this.store.db.get(`SELECT ${columns} FROM material_state b ${BLOCK_TEXT_JOIN} WHERE b.kind='material_block_version' AND b.item_id=$1 AND CAST((b.metadata_json->>'idx') AS INTEGER)=$2 AND (b.metadata_json->>'from_sequence')::int<=$3 AND ((b.metadata_json->>'until_sequence') IS NULL OR (b.metadata_json->>'until_sequence')::int>$4)`,[material.id,index,material.sequence,material.sequence]):await this.store.db.get(`SELECT ${columns} FROM material_state b ${BLOCK_TEXT_JOIN} WHERE b.id=$1 AND b.kind='material_block'`,[materialBlockId(material.id,material.revision,index)])) as BlockRow|undefined;
-    if(!row)throw new StoreError('Material block is unavailable',404);
-    const memberIds=JSON.parse(row.member_ids) as string[];
-    const attributionContext=await this.rangeContext(material,memberIds);
+    const coding=await this.codingLayout(material.id,material.revision);
+    const rows=await this.store.db.all<BlockRow&{idx:number}>(`SELECT ${columns},(b.metadata_json->>'idx')::int idx
+      FROM material_state b ${BLOCK_TEXT_JOIN}
+      WHERE ${coding?`b.kind='material_block_version' AND b.item_id=$1
+        AND (b.metadata_json->>'idx')::int BETWEEN $2 AND $3
+        AND (b.metadata_json->>'from_sequence')::int<=$4
+        AND ((b.metadata_json->>'until_sequence') IS NULL OR (b.metadata_json->>'until_sequence')::int>$4)`
+        :`b.id=ANY($1::text[]) AND b.kind='material_block'`} ORDER BY idx`,
+      coding?[material.id,index,index+length-1,material.sequence]:
+        [Array.from({length},(_,i)=>materialBlockId(material.id,material.revision,index+i))]);
+    if(rows.length!==length||rows.some((row,i)=>row.idx!==index+i))throw new StoreError('Material block is unavailable',404);
+    const blocks=await asyncMap(rows,async row=>{
+      const memberIds=JSON.parse(row.member_ids) as string[];
+      const attributionContext=await this.rangeContext(material,memberIds);
+      return {attributionContext,id:row.block_id,kind:row.kind,text:row.payload,...(row.format?{format:row.format}:{}),memberIds,
+        ...(row.locator?{locator:JSON.parse(row.locator)}:{}),...(row.asset_hash?{asset:{hash:row.asset_hash,mimeType:row.mime_type!}}:{})};
+    });
     await this.assertDelivery(material);
-    return {material,block:{attributionContext,id:row.block_id,kind:row.kind,text:row.payload,...(row.format?{format:row.format}:{}),memberIds,...(row.locator?{locator:JSON.parse(row.locator)}:{}),...(row.asset_hash?{asset:{hash:row.asset_hash,mimeType:row.mime_type!}}:{})}};
+    return {material,blocks};
   }
 
   async members(ref:string,args:{offset?:number;limit?:number}={}):Promise<MaterialMemberPage> {
