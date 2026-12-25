@@ -6,7 +6,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {lockEvidence,removeArtifacts,PgParams,substringPattern} from './pg-evidence.js';
 import {MaterialCatalog} from './material-catalog.js';
 import {materialBlockId,materialBlockVersionId,materialEvidenceId,materialHeadId,materialPayloadId,materialRevOwnerId,materialRevisionId,MATERIAL_ANCHOR_OWNER,MATERIAL_ANCHOR_ROLE,MATERIAL_REV_OWNER} from './unified-storage.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,documentSchema,attributionContextSchema,ownerRelationSchema,sourceContextPins,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type OwnerRelation,type CaptureRecord,type SourceContextEntry} from '@mote/shared';
+import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,documentSchema,attributionContextSchema,ownerRelationSchema,sourceContextPins,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type ItemAnnotationEntry,type OwnerRelation,type CaptureRecord,type SourceContextEntry} from '@mote/shared';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -110,7 +110,7 @@ export type CodingRequest={id:string;offset:number;quote:string;eventId:string;r
 type HeadRow={id:string;source_id:string;external_id:string;kind:string;revision:string;sequence:number;retired:number;min_visible_sequence:number;created_at:Date;updated_at:Date};
 type RevisionRow={manifest:string;revision:string;sequence:number;version_created_at:Date;text_length:number;block_count:number;member_count:number;asset_count:number;draft_hash:string|null};
 type EvidenceContextInput={anchor_id:string;evidence_id:string;chunk_capture_id:string|null;declaration_seed:number};
-type EvidenceContexts={materials:Map<string,AttributionContext|undefined>;originals:Map<string,AttributionContext>;anchors:Map<string,string>;inputs:Map<string,EvidenceContextInput[]>;chunks:Map<string,string>};
+type EvidenceContexts={annotations:Map<string,ItemAnnotationEntry[]>;materials:Map<string,AttributionContext|undefined>;originals:Map<string,AttributionContext>;anchors:Map<string,string>;inputs:Map<string,EvidenceContextInput[]>;chunks:Map<string,string>};
 type EvidenceAnchorRow={id:string;material_id:string;revision:string;block_id:string};
 type EvidenceBlockRow={id:string;text:string;locator:string|null;evidence_context:string|null};
 type CurrentEvidenceRow={id:string;revision:string;evidence_revision:string};
@@ -254,20 +254,30 @@ export class MaterialStore {
     const allowed=!derivation||Boolean(await this.derivedRead?.(material,derivation));
     return allowed;
   }
-  private async stillReadable(material:MaterialRecord,allowRetired=false,pendingMetadata=false){
+  private async readableRefs(materials:readonly MaterialRecord[],allowRetired=false,pendingMetadata=false){
     return this.scopes.exit(async()=>{
-      // The page snapshot can reuse the full head and revision. Delivery
-      // still checks current visibility, existence and derivation in one
-      // fresh snapshot, including when a peer retires an already-read block.
-      const live=await this.store.db.get(`SELECT h.revision, r.metadata_json#>'{manifest,derivation}' AS derivation
-        FROM material_state h JOIN material_state r ON r.id=$2 AND r.kind='material_revision'
-        WHERE h.id=$1 AND h.kind='material_head'
-          AND ($3::boolean OR (h.current AND coalesce((h.metadata_json->>'min_visible_sequence')::int,1)<=$4))`,
-        [materialHeadId(material.id),materialRevisionId(material.id,material.revision),allowRetired,material.sequence]);
-      if(!live)return false;
-      if(!allowRetired&&!pendingMetadata&&live.revision===material.revision&&await this.needsRebuild(material.id,material.revision,material.sequence))return false;
-      return live.derivation==null||Boolean(await this.derivedRead?.(material,materialDerivationSchema.parse(live.derivation)));
+      // Delivery always rechecks visibility, invalid anchors and derivation
+      // in one fresh statement, even for an already-loaded metadata page.
+      const readable=new Set<string>();
+      if(!materials.length)return readable;
+      const wanted=materials.map(m=>({ref:m.ref,head:materialHeadId(m.id),version:materialRevisionId(m.id,m.revision),revision:m.revision,sequence:m.sequence}));
+      const live=await this.store.db.all<{ref:string;derivation:unknown}>(`SELECT v.ref,r.metadata_json#>'{manifest,derivation}' AS derivation
+        FROM jsonb_to_recordset($1) v(ref text,head text,version text,revision text,sequence int)
+        JOIN material_state h ON h.id=v.head AND h.kind='material_head'
+        JOIN material_state r ON r.id=v.version AND r.kind='material_revision'
+        WHERE $2::boolean OR (h.current AND coalesce((h.metadata_json->>'min_visible_sequence')::int,1)<=v.sequence
+          AND ($3::boolean OR h.revision<>v.revision OR NOT EXISTS(${invalidAnchors})))`,
+        [JSON.stringify(wanted),allowRetired,pendingMetadata]);
+      const byRef=new Map(materials.map(m=>[m.ref,m]));
+      for(const row of live){
+        const material=byRef.get(row.ref)!;
+        if(row.derivation==null||await this.derivedRead?.(material,materialDerivationSchema.parse(row.derivation)))readable.add(row.ref);
+      }
+      return readable;
     });
+  }
+  private async stillReadable(material:MaterialRecord,allowRetired=false,pendingMetadata=false){
+    return (await this.readableRefs([material],allowRetired,pendingMetadata)).has(material.ref);
   }
   async assertMetadataDelivery(material:MaterialRecord){
     // A pending owner manifest can describe the invalidation. A body or
@@ -334,9 +344,13 @@ export class MaterialStore {
    * Each original keeps its own import lineage; the next read starts fresh. */
   async contextsForEvidence(records:readonly CaptureRecord[]):Promise<AttributionContext[]> {
     if(records.length<2)return await asyncMap(records,async record=>await this.contextForEvidenceWithin(record));
+    return this.withReadMetadata(()=>this.readContexts(records));
+  }
+  private async readContexts(records:readonly CaptureRecord[]){
     const ids=[...new Set(records.map(record=>record.id))];
     const db=this.store.db;
     const anchors=new Map((await db.all("SELECT e.content_text AS id,e.item_id AS material_id FROM jsonb_array_elements_text($1::jsonb) wanted JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'",[JSON.stringify(ids)])).map(row=>[String(row.id),String(row.material_id)]));
+    await this.readMetadata([...new Set(anchors.values())].map(id=>({id})));
     const inputs=new Map<string,EvidenceContextInput[]>();
     if(anchors.size){
       const rows=await db.all(`SELECT d.owner_id AS anchor_id,d.target_id AS evidence_id,f.item_id AS chunk_capture_id,
@@ -351,7 +365,13 @@ export class MaterialStore {
     }
     const unresolved=ids.filter(id=>!anchors.has(id));
     const chunks=new Map((await this.contextChunkParents(unresolved)).map(row=>[row.id,row.capture_id]));
-    const contexts:EvidenceContexts={materials:new Map(),originals:new Map(),anchors,inputs,chunks};
+    const annotations=new Map<string,ItemAnnotationEntry[]>();
+    if(anchors.size){
+      const groups=[...anchors].map(([anchor,materialId])=>({anchor,materialId,ids:(inputs.get(anchor)??[]).map(row=>row.evidence_id)}));
+      const entries=await this.annotations.itemEntriesForLineages(groups);
+      groups.forEach(({anchor},i)=>annotations.set(anchor,entries[i]));
+    }
+    const contexts:EvidenceContexts={annotations,materials:new Map(),originals:new Map(),anchors,inputs,chunks};
     return await asyncMap(records,async record=>await this.contextForEvidenceWithin(record,contexts));
   }
   private async contextChunkParents(ids:readonly string[]):Promise<{id:string;capture_id:string}[]> {
@@ -369,9 +389,10 @@ export class MaterialStore {
       // original declarations. Resolve those once in this synchronous read.
       // Keep declaration/link seeds separate from the chunk parents used by
       // capture-channel context; an unusual explicit link still gets its own key.
-      const key=JSON.stringify([id,[...new Set(inputs.filter(row=>row.declaration_seed).map(row=>row.evidence_id))].sort(),[...new Set(inputs.flatMap(row=>row.chunk_capture_id?[row.chunk_capture_id]:[]))].sort()]);
+      const entries=contexts.annotations.get(record.id);
+      const key=JSON.stringify([id,entries?.map(item=>item.fingerprint),[...new Set(inputs.filter(row=>row.declaration_seed).map(row=>row.evidence_id))].sort(),[...new Set(inputs.flatMap(row=>row.chunk_capture_id?[row.chunk_capture_id]:[]))].sort()]);
       const cached=contexts.originals.get(key);if(cached)return cached;
-      const scoped=await this.withAnnotations(context,id,inputs.map(row=>row.evidence_id),true,false);
+      const scoped=await this.withAnnotations(context,id,inputs.map(row=>row.evidence_id),true,false,entries);
       contexts.originals.set(key,scoped);return scoped;
     }
     const capture=contexts?contexts.chunks.get(record.id):(await this.contextChunkParents([record.id]))[0]?.capture_id;
@@ -419,7 +440,7 @@ export class MaterialStore {
       };
     });
   }
-  private async withAnnotations(context:AttributionContext,targetMaterialId:string|undefined,captureIds:string[],open=false,liveCaptureChannels=true):Promise<AttributionContext> {
+  private async withAnnotations(context:AttributionContext,targetMaterialId:string|undefined,captureIds:string[],open=false,liveCaptureChannels=true,entries?:ItemAnnotationEntry[]):Promise<AttributionContext> {
     const {sourceContexts:_sc,itemAnnotations:_ia,...base}=context;
     const existingPins=sourceContextPins(context);
     // A pinned read only consults channel membership for existing channel pins.
@@ -429,7 +450,7 @@ export class MaterialStore {
       ?[...existingPins.filter(pin=>!isCaptureContextSourceId(pin.sourceId)),...await asyncFlatMap([...channelMembers.keys()].sort(),async id=>{const pin=await this.sourceContexts.identity(id);return pin?[pin]:[];})]
       :[...existingPins.filter(pin=>!isCaptureContextSourceId(pin.sourceId)||channelMembers.has(pin.sourceId))];
     const sourceContexts=await this.hydrateSourceContexts(pins,channelMembers,open);
-    const itemAnnotations=await this.annotations.itemEntriesWithLineage(targetMaterialId||undefined,captureIds,open);
+    const itemAnnotations=entries??await this.annotations.itemEntriesWithLineage(targetMaterialId||undefined,captureIds,open);
     return {
       ...base,
       ...(sourceContexts.length?{sourceContexts}:{}),
@@ -547,7 +568,7 @@ export class MaterialStore {
   }
   private async openContext(id:string,context:AttributionContext):Promise<AttributionContext> {
     const members=this.readScope?.members.get(id)??(await this.store.db.all(`SELECT m.target_id AS ref FROM material_state h JOIN evidence_links m ON m.owner_type='${MATERIAL_REV_OWNER}' AND m.owner_id=h.item_id||'@'||h.revision WHERE h.id=$1 AND h.kind='material_head' AND m.target_type='capture'`,[materialHeadId(id)])).map(row=>String(row.ref).slice('capture:'.length));
-    return await this.withAnnotations(context,id,members,true,false);
+    return await this.withAnnotations(context,id,members,true,false,this.readScope?.annotations.get(id));
   }
   /** Semantic dependencies follow original and excerpt lineage without revoking either original. */
   private async invalidateCaptureSemantics(captureIds:string|readonly string[]){
@@ -800,6 +821,9 @@ export class MaterialStore {
    * always use the default visibility and retirement fences. */
   async evidence(ids:string[],includeRetired=false,metadataOnly=false):Promise<CaptureRecord[]>{
     if(!ids.length)return [];
+    return this.withReadMetadata(()=>this.readEvidencePage(ids,includeRetired,metadataOnly));
+  }
+  private async readEvidencePage(ids:string[],includeRetired:boolean,metadataOnly:boolean){
     const db=this.store.db;
     const anchors=await db.all("SELECT e.content_text AS id,e.item_id AS material_id,e.revision,(e.metadata_json->>'block_id') AS block_id FROM unnest($1::text[]) wanted(value) JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'",[[...new Set(ids)]]) as EvidenceAnchorRow[];
     await this.readMetadata(anchors.map(a=>({id:a.material_id,revision:a.revision})));
@@ -829,10 +853,8 @@ export class MaterialStore {
     const snapshots=snapshotIds.length?await load('material_block',snapshotIds):[];
     const codingRows=codingIds.length?await load('material_block_version',codingIds):[];
     const blocks=new Map([...snapshots,...codingRows].map(row=>[row.id,row]));
-    for(const value of materials.values()){
-      if(!value||await this.stillReadable(value.material,includeRetired))continue;
-      for(const [id,entry] of selected)if(entry.material.ref===value.material.ref)selected.delete(id);
-    }
+    const readable=await this.readableRefs([...materials.values()].flatMap(value=>value?[value.material]:[]),includeRetired);
+    for(const [id,entry] of selected)if(!readable.has(entry.material.ref))selected.delete(id);
     return ids.flatMap(id=>{
     const entry=selected.get(id),block=blocks.get(id);if(!entry||!block)return [];
     const {anchor,material}=entry;
@@ -907,12 +929,12 @@ export class MaterialStore {
       createdAt:head.created_at.toISOString(),updatedAt:row.version_created_at.toISOString(),blockCount:row.block_count,memberCount:row.member_count,
       textLength:row.text_length,assetCount:row.asset_count,indexing:await this.indexStatus(head.id)};
   }
-  private scopes=new AsyncLocalStorage<{members:Map<string,string[]>;heads:Map<string,HeadRow|undefined>;versions:Map<string,RevisionRow|undefined>;records:Map<string,MaterialRecord|undefined>;authRecords:Map<string,MaterialRecord|undefined>;rebuilding:Map<string,boolean>;codingLayout:Map<string,boolean>;indexStatus:Map<string,MaterialIndexStatus>;inputs:Map<string,(MaterialInputPin&ReturnType<typeof materialDependencyStatus>)|undefined>}>();
+  private scopes=new AsyncLocalStorage<{annotations:Map<string,ItemAnnotationEntry[]>;members:Map<string,string[]>;heads:Map<string,HeadRow|undefined>;versions:Map<string,RevisionRow|undefined>;records:Map<string,MaterialRecord|undefined>;authRecords:Map<string,MaterialRecord|undefined>;rebuilding:Map<string,boolean>;codingLayout:Map<string,boolean>;indexStatus:Map<string,MaterialIndexStatus>;inputs:Map<string,(MaterialInputPin&ReturnType<typeof materialDependencyStatus>)|undefined>}>();
   private get readScope(){return this.scopes.getStore();}
   /** One metadata snapshot per async invocation. Authorization always runs live. */
-  withReadMetadata<T>(read:()=>T):T {
-    if(this.readScope)return read();
-    return this.scopes.run({members:new Map(),heads:new Map(),versions:new Map(),records:new Map(),authRecords:new Map(),rebuilding:new Map(),codingLayout:new Map(),indexStatus:new Map(),inputs:new Map()},read);
+  withReadMetadata<T>(read:()=>T,fresh=false):T {
+    if(!fresh&&this.readScope)return read();
+    return this.scopes.run({annotations:new Map(),members:new Map(),heads:new Map(),versions:new Map(),records:new Map(),authRecords:new Map(),rebuilding:new Map(),codingLayout:new Map(),indexStatus:new Map(),inputs:new Map()},read);
   }
   // Only populate the existing invocation-local metadata cache. Source grants
   // and delivery checks still read live state after the content has been read.
@@ -942,6 +964,11 @@ export class MaterialStore {
       scope.members.set(head.id,members.map(ref=>ref.slice('capture:'.length)));
       if(version.revision===head.revision)scope.rebuilding.set(key+':'+version.sequence,invalid);
       scope.indexStatus.set(head.id,index_revision==null?{state:'disabled'}:{revision:index_revision,state:index_state,...(index_error?{reason:index_error}:{})});
+    }
+    if(rows.length>1){
+      const groups=rows.map(({id})=>({materialId:id,ids:scope.members.get(id)!}));
+      const entries=await this.annotations.itemEntriesForLineages(groups);
+      groups.forEach(({materialId},i)=>scope.annotations.set(materialId,entries[i]));
     }
   }
   async get(ref:string):Promise<MaterialRecord|undefined> {

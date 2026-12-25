@@ -175,12 +175,25 @@ export class ContextAnnotationStore {
     return rows.map(row=>toItemEntry(rowToAnnotation(row),open));
   }
   async itemEntriesWithLineage(materialId:string|undefined,ids:readonly string[],open=true){
-    const rows=await this.store.db.all<AnnotationRow>(`WITH RECURSIVE originals(id) AS (
-      SELECT unnest($1::text[]) UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id
-      WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence')
-      SELECT * FROM context_annotations WHERE target_type='item'
-        AND target_id IN (SELECT id FROM originals UNION ALL SELECT $2::text) ORDER BY target_id`,[ids,materialId??null]);
-    return rows.map(row=>toItemEntry(rowToAnnotation(row),open));
+    return (await this.itemEntriesForLineages([{materialId,ids}],open))[0];
+  }
+  async itemEntriesForLineages(inputs:readonly {materialId?:string;ids:readonly string[]}[],open=true){
+    const groups=inputs.map(()=>[] as ItemAnnotationEntry[]);
+    if(!inputs.length)return groups;
+    // Recurse separately per requested original. An ancestor of one excerpt
+    // must never grant its annotation to a sibling or to the whole page.
+    const rows=await this.store.db.all<AnnotationRow&{n:number}>(`WITH RECURSIVE requests AS (
+      SELECT * FROM jsonb_to_recordset($1) AS req(n int,material text,ids text[])
+    ), originals(n,id) AS (
+      SELECT n,unnest(ids) FROM requests
+      UNION SELECT o.n,l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id
+      WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence'
+    )
+    SELECT o.n,a.* FROM (SELECT n,id FROM originals UNION SELECT n,material FROM requests) o
+      JOIN context_annotations a ON a.target_id=o.id AND a.target_type='item' ORDER BY o.n,a.target_id`,
+    [JSON.stringify(inputs.map(({materialId,ids},n)=>({n,material:materialId,ids})))]);
+    for(const row of rows)groups[row.n].push(toItemEntry(rowToAnnotation(row),open));
+    return groups;
   }
   async list(targetType?:AnnotationTargetType){
     return (await this.store.db.all<AnnotationRow>('SELECT * FROM context_annotations WHERE $1::text IS NULL OR target_type=$1 ORDER BY target_type,target_id',[targetType])).map(rowToAnnotation);

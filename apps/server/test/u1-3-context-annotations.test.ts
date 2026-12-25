@@ -266,3 +266,15 @@ test('item annotations allow editing any ingested item without 409, enforce item
   assert.equal(declared.attributionContext?.itemAnnotations?.find(a=>a.targetId===m2.id)?.note,'这是我本人说的。');
   assert.equal(await node.store.db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='item_artifacts'"),undefined);
 });
+
+test('batched annotation lineage preserves each excerpt, shared parents and empty selections',async t=>{
+ const node=await createNode(t);
+ const annotations=node.materials.annotations;
+ const [first,second,parent,material,other]=Array.from({length:5},()=>randomUUID());
+ for(const id of [first,parent,material,other])await annotations.set('item',id,{note:id});
+ for(const id of [first,second])await node.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',$1,'item',$2,'file_evidence','{}',now())",[parent,id]);
+ const reads=t.mock.method(node.store.db,'all');
+ const groups=await annotations.itemEntriesForLineages([{ids:[first,first],materialId:material},{ids:[second]},{ids:[]},{ids:[other]}]);
+ assert.equal(reads.mock.calls.filter(c=>String(c.arguments[0]).includes('context_annotations')).length,1);
+ assert.deepEqual(groups.map(items=>items.map(item=>item.targetId)),[[first,parent,material].sort(),[parent],[],[other]]);
+});
