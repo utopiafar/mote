@@ -88,7 +88,8 @@ async function verifyManifest(backup) {
   return {directory,names:Object.keys(manifest.checksums),checksums:manifest.checksums,vector:manifest.vector};
 }
 
-export async function createBackup(data,output,databaseUrl=''){
+export async function createBackup(data,output,databaseUrl='',signal=undefined){
+  signal?.throwIfAborted();
   const root=resolve(data);
   if(!(await lstat(root)).isDirectory())throw Error('Expected an ordinary data directory');
   const source=await realpath(root);
@@ -130,10 +131,12 @@ export async function createBackup(data,output,databaseUrl=''){
     await writeFile(pidFile,String(process.pid),{mode:0o600,flag:'wx'});
     try{
       const {backupDatabase,verifyPackage,archiveName}=await storage();
-      const snapshot=await backupDatabase(source,out,databaseUrl);
+      const snapshot=await backupDatabase(source,out,databaseUrl,signal);
+      signal?.throwIfAborted();
       const names=[...await archivePaths(source),...await vaultFiles(source,snapshot,verifyPackage)];
       const checksums={[archiveName]:await sha(join(out,archiveName))};
       for(const name of names){
+        signal?.throwIfAborted();
         const target=join(out,name);
         await copyPrivate(join(source,name),target);
         checksums[name]=await sha(target);
@@ -141,7 +144,8 @@ export async function createBackup(data,output,databaseUrl=''){
       await vaultFiles(out,snapshot,verifyPackage,checksums);
       const manifest=JSON.stringify({version:1,storageEpoch:snapshot.storageEpoch,vector:snapshot.vector,createdAt:new Date().toISOString(),checksums},null,2);
       if(Buffer.byteLength(manifest)>16*1024*1024)throw Error('Backup manifest exceeds 16 MiB');
-      await writeFile(join(out,'backup-manifest.json'),manifest,{mode:0o600,flag:'wx'});
+      signal?.throwIfAborted();
+      await writeFile(join(out,'backup-manifest.json'),manifest,{mode:0o600,flag:'wx',signal});
     }finally{await unlink(pidFile);}
   }catch(error){await rm(out,{recursive:true,force:true});throw error;}
 }

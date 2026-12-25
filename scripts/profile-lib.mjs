@@ -227,7 +227,13 @@ export function execute(command, args, { env, cwd = repository, capture = false,
     let output = '', outputBytes = 0, timedOut = false, outputExceeded = false;
     let killTimer;
     const terminate = () => { if (killTimer) return; child.kill('SIGTERM'); killTimer = setTimeout(() => child.kill('SIGKILL'), 5000); };
-    const timer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
+    // A backup owns a postmaster until the child finishes its cleanup.
+    const forward=()=>{child.kill('SIGTERM');};
+    const timer = timeoutMs===null ? undefined : setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
+    if(timeoutMs===null){
+      process.on('SIGTERM',forward);process.on('SIGINT',forward);
+      child.once('close',()=>{process.off('SIGTERM',forward);process.off('SIGINT',forward);});
+    }
     if (capture) for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => {
       const remaining = Math.max(0, 4 * 1024 * 1024 - outputBytes), length = Math.min(chunk.length, remaining);
       if (length) { output += chunk.subarray(0, length).toString('utf8'); outputBytes += length; }
@@ -501,11 +507,11 @@ export async function backupProfile(p, out, { instance } = {}) {
     try{
       const mount=await realpath(stage);
       if(mount.includes(':'))throw Error('Invalid backup mount');
-      await compose(p,['run','--rm','--no-deps','-v',mount+':/snapshot','mote','node','ops/backup.ts','--data','/data','--out','/snapshot/vault'],{capture:true});
+      await compose(p,['run','--rm','--no-deps','-v',mount+':/snapshot','mote','node','ops/backup.ts','--data','/data','--out','/snapshot/vault'],{capture:true,timeoutMs:null});
       await rename(join(stage,'vault'),destination);
     }finally{await rm(stage,{recursive:true,force:true});}
   }else{
-    await execute(process.execPath, [join(repository, 'ops/backup.ts'), '--data', p.dataDir, '--out', destination,...(instance?['--mote-backup-instance='+instance]:[])],{env:isolatedEnvironment(p,storageEnvironment(p))});
+    await execute(process.execPath, [join(repository, 'ops/backup.ts'), '--data', p.dataDir, '--out', destination,...(instance?['--mote-backup-instance='+instance]:[])],{env:isolatedEnvironment(p,storageEnvironment(p)),timeoutMs:null});
   }
   return destination;
 }
@@ -518,7 +524,7 @@ export async function restoreProfile(p, backup) {
     const existing=(await compose(p,['ps','--all','--quiet','mote'],{capture:true})).trim();
     if(existing)await assertDockerStopped(p);
     await compose(p,['run','--rm','--no-deps','storage-init'],{capture:true});
-    await compose(p,['run','--rm','--no-deps','-v',directory+':/snapshot:ro','mote','node','ops/backup.ts','--data','/data','--from','/snapshot','--volume'],{capture:true});
+    await compose(p,['run','--rm','--no-deps','-v',directory+':/snapshot:ro','mote','node','ops/backup.ts','--data','/data','--from','/snapshot','--volume'],{capture:true,timeoutMs:null});
     return {restored:true,source:directory};
   }
   const {stage,checked}=await prepareBackupRestore(backup,dirname(p.dataDir));

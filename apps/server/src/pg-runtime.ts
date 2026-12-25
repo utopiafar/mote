@@ -396,7 +396,8 @@ export class ManagedPostgresRuntime {
     return {args: ['-d', url.href], env: {...localEnv(), ...(password && {PGPASSWORD: password})}};
   }
 
-  async dumpDatabase(outFile: string, dataOnly = false) {
+  async dumpDatabase(outFile: string, dataOnly = false, signal?:AbortSignal) {
+    signal?.throwIfAborted();
     const {args, env} = this.connectionArgs();
     // Keep private contents owner-only even in a shared destination directory.
     // A failed dump must also leave the previous backup intact.
@@ -404,8 +405,11 @@ export class ManagedPostgresRuntime {
     const temp = `${output}.${randomUUID()}.tmp`;
     writeFileSync(temp, '', {flag: 'wx', mode: 0o600});
     try {
-      await run(this.binaries.pgDump, [...args, '--no-password', '-Fc', '--no-owner', '--no-privileges',
+      const dump=run(this.binaries.pgDump, [...args, '--no-password', '-Fc', '--no-owner', '--no-privileges',
         ...(dataOnly ? ['--data-only','--schema=public','--no-blobs'] : []), '-f', temp], {env});
+      const interrupt=()=>dump.child.kill('SIGTERM');
+      signal?.addEventListener('abort',interrupt,{once:true});
+      try{await dump;}finally{signal?.removeEventListener('abort',interrupt);signal?.throwIfAborted();}
       renameSync(temp, output);
     } finally {
       rmSync(temp, {force: true});

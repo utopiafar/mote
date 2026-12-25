@@ -4,7 +4,11 @@ import {mkdtemp,mkdir,rm,readdir,readFile,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {execFileSync} from 'node:child_process';
+import {existsSync,symlinkSync} from 'node:fs';
+import {once} from 'node:events';
+import {setTimeout as delay} from 'node:timers/promises';
+import {resolvePostgresBinaries} from '../src/pg-runtime.js';
+import {execFileSync,spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createTestPgDatabase,openTestStore,testDatabaseUrl} from './helpers/pg-test-harness.js';
 import {EvidenceStore,sha256} from '../src/evidence-store.js';
@@ -129,4 +133,32 @@ test('lexical vault remains lexical across extension installation, restore and s
  finally{await restored.close();}
  await createBackup(target,join(root,'again'));
  for(const directory of [out,join(root,'again')])assert.equal(JSON.parse(await readFile(join(directory,'backup-manifest.json'),'utf8')).vector,false);
+});
+
+test('a cancelled backup releases the managed cluster and never publishes a snapshot',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'mote-interrupted-')),source=join(root,'source'),out=join(root,'backup');
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ await (await EvidenceStore.open(source)).close();
+ const controller=new AbortController();
+ controller.abort();
+ await assert.rejects(createBackup(source,out,'',controller.signal),{name:'AbortError'});
+ assert.deepEqual(await readdir(root),['source']);
+ const tools=join(root,'tools'),marker=join(root,'dumping'),bin=resolvePostgresBinaries().binDir;
+ await mkdir(tools);
+ for(const name of ['postgres','initdb','pg_ctl','pg_isready','pg_restore','psql'])symlinkSync(join(bin,name),join(tools,name));
+ await writeFile(join(tools,'pg_dump'),'#!/bin/sh\ntouch "$DUMP_MARKER"\nexec sleep 20\n',{mode:0o700});
+ const child=spawn(process.execPath,['--input-type=module','-e',`
+   import {backupProfile} from './scripts/profile-lib.mjs';
+   await backupProfile({meta:{runtime:'native'},env:{},profile:'test',dataDir:process.argv[1]},process.argv[2]);
+ `,source,out],{cwd:repository,stdio:'ignore',env:{HOME:root,PATH:process.env.PATH,TMPDIR:tmpdir(),MOTE_PG_BIN_DIR:tools,DUMP_MARKER:marker}});
+ const closed=once(child,'close');
+ try{
+   for(let i=0;i<500&&!existsSync(marker)&&child.exitCode===null;i++)await delay(20);
+   assert.ok(existsSync(marker),'managed database reached pg_dump');
+ }finally{child.kill('SIGTERM');await closed;}
+ assert.equal(child.signalCode,null);
+ assert.notEqual(child.exitCode,0);
+ for(const path of [out,join(source,'server.pid'),join(source,'pgdata','postmaster.pid')])assert.equal(existsSync(path),false,path);
+ await createBackup(source,out);
+ assert.ok(existsSync(join(out,'backup-manifest.json')));
 });

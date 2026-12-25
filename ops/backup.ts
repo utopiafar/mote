@@ -16,7 +16,10 @@ try {
     await restoreBackup(data,argument('--from'),url,args.includes('--volume'));
     console.info('Epoch 8 restore complete. Reconnect credentials before starting synchronization.');
   }else{
-    await createBackup(data,argument('--out'),url);
+    const controller=new AbortController(),cancel=()=>controller.abort();
+    process.on('SIGINT',cancel);process.on('SIGTERM',cancel);
+    try{await createBackup(data,argument('--out'),url,controller.signal);}
+    finally{process.off('SIGINT',cancel);process.off('SIGTERM',cancel);}
     console.info('Epoch 8 backup complete. Store it privately and restore into an empty profile.');
   }
 } catch(error) {

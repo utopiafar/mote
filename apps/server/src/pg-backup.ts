@@ -72,7 +72,8 @@ export function verifyPackage(root:string,build:NonNullable<BuildInstance['packa
   new GitHubPluginReleases(join(root,'plugins','packages')).verifyInstalled(join(root,'plugins','packages',digest),digest,build.manifest,true);
 }
 
-async function loadStage(directory:string,dump:string,vector:boolean,exportTo?:string){
+async function loadStage(directory:string,dump:string,vector:boolean,exportTo?:string,signal?:AbortSignal){
+  signal?.throwIfAborted();
   const runtime=await new ManagedPostgresRuntime({dataDir:directory,databaseUrl:'',archiveOwner:Boolean(exportTo)}).start();
   const db=new PgDatabase(runtime.poolConfig);
   try{
@@ -82,13 +83,13 @@ async function loadStage(directory:string,dump:string,vector:boolean,exportTo?:s
     catch {throw Error('Invalid or unsafe backup database. Unsupported backup database epoch or contents');}
     await checkEpoch(db);
     await prepareOfflineCopy(db);
-    if(exportTo)await runtime.dumpDatabase(exportTo,true);
+    if(exportTo)await runtime.dumpDatabase(exportTo,true,signal);
     else await verifyVaultIdentity(db,directory,true);
     return await contents(db);
   }finally{try{await db.close();}finally{await runtime.stop();}}
 }
 
-export async function backupDatabase(directory:string,out:string,databaseUrl:string){
+export async function backupDatabase(directory:string,out:string,databaseUrl:string,signal?:AbortSignal){
   const source=new ManagedPostgresRuntime({dataDir:directory,databaseUrl});
   const scratch=await mkdtemp(join(tmpdir(),'mote-backup-'));
   try{
@@ -102,11 +103,11 @@ export async function backupDatabase(directory:string,out:string,databaseUrl:str
       const storage=await storedVectorType(db);
       if(storage===undefined)throw Error('Missing embedding columns');
       vector=storage;
-      await source.dumpDatabase(dump,true);
+      await source.dumpDatabase(dump,true,signal);
     }finally{try{await db.close();}finally{await source.stop();}}
     // Derive all file identities from the actual snapshot, never a second
     // transaction against a moving database.
-    return {...await loadStage(scratch,dump,vector,join(out,archiveName)),vector,storageEpoch:PG_EPOCH8_VERSION};
+    return {...await loadStage(scratch,dump,vector,join(out,archiveName),signal),vector,storageEpoch:PG_EPOCH8_VERSION};
   }finally{await rm(scratch,{recursive:true,force:true});}
 }
 
