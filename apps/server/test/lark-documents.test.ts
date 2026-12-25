@@ -1,3 +1,5 @@
+import {buffer} from 'node:stream/consumers';
+import {interruptLarkCheckpoint,materialMemoryRequests,storedManifest,storedOriginal} from './fixtures/lark-storage.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
 import {larkContext} from '../src/connectors/lark-context.js';
 import test from 'node:test';
@@ -22,7 +24,7 @@ async function done(c:LarkConnector){for(let n=0;n<500;n++){if(!['running','wait
 async function fixture(t:any){
  const dir=await mkdtemp(join(tmpdir(),'mote-lark-docs-')),store=await openTestStore(join(dir,'vault')),sources=new SourceStore(store),files=new FileStore(store,sources);
  const ctx:ConnectorContext={evidenceReader:connectorReader(store,sources),store,sources,files,config:{dataDir:dir,token:'fixture-owner-token-12345678901234567890',allowedOrigins:[]}},calls:LarkCommand[]=[];
- const state={account:'fixture-user',documentRevision:1,content:new Map([['DocumentDiary123','# Generated diary\nI prepared an outline and felt calmer.'],['DocumentMeeting123','# Generated meeting\nTeam agreed on read-only sync.']]),fail:new Set<string>(),searchPages:[] as Array<{results:Array<any>;has_more:boolean;page_token?:string}>,searchFailureToken:undefined as string|undefined,afterFetch:undefined as (()=>void)|undefined};
+ const state={account:'fixture-user',documentRevision:1,content:new Map([['DocumentDiary123','# Generated diary\nI prepared an outline and felt calmer.'],['DocumentMeeting123','# Generated meeting\nTeam agreed on read-only sync.']]),fail:new Set<string>(),searchPages:[] as Array<{results:Array<any>;has_more:boolean;page_token?:string}>,searchFailureToken:undefined as string|undefined,afterFetch:undefined as (()=>void|Promise<void>)|undefined};
  const runner:LarkRunner=async command=>{
   calls.push(command);
   switch(command.kind){
@@ -33,7 +35,7 @@ async function fixture(t:any){
    case 'calendars':return json({data:{calendar_list:[{calendar_id:'GeneratedCalendar123',role:'owner'}],has_more:false}});
    case 'events':return json({data:{items:[]}});
    case 'documents-search':if(command.pageToken&&state.searchFailureToken===command.pageToken)throw new ConnectorError('lark_command_failed');return json(state.searchPages[command.pageToken?Number(command.pageToken):0]??{results:[],has_more:false});
-   case 'document':{const id=command.document.split('/').at(-1)!;if(state.fail.has(id))throw new ConnectorError('lark_permission_required');state.afterFetch?.();return json({data:{document:{document_id:id,revision_id:state.documentRevision,title:id,content:state.content.get(id)??'Generated fixture body'}}});}
+   case 'document':{const id=command.document.split('/').at(-1)!;if(state.fail.has(id))throw new ConnectorError('lark_permission_required');await state.afterFetch?.();return json({data:{document:{document_id:id,revision_id:state.documentRevision,title:id,content:state.content.get(id)??'Generated fixture body'}}});}
    case 'folder-list':return json({data:{files:[{token:'DocumentDiary123',type:'docx',name:'Generated diary'},{token:'OtherSheet123',type:'sheet',name:'Referenced sheet'}],has_more:false}});
    case 'wiki-node':return json({data:{node:{node_token:'WikiRootFixture123',obj_type:'docx',obj_token:'DocumentDiary123',space_id:'fixture-space',has_child:false}}});
    default:return '{}';
@@ -47,9 +49,9 @@ function matches(...ids:string[]){return {results:ids.map(id=>({title:`Generated
 
 test('a real Lark long-body producer resumes a new revision after Central history deletion with no readable prior file',async t=>{
  const f=await fixture(t);f.state.content.set('DocumentDiary123','Generated original long document. '.repeat(6000));await f.c.select({...selection,documentDiscovery:undefined,documents:[url('DocumentDiary123')]});f.c.startSync();assert.equal((await done(f.c)).job?.state,'completed');
- const source=(await f.sources.listSources())[0],first=(await f.sources.getItem(source.id,'DocumentDiary123'))!;assert.ok(first);const manifest=JSON.parse((await f.files.version(first.captureId)).manifest);assert.equal((await f.files.deleteArchive(first.captureId)).deleted,1);assert.equal(await f.sources.getItem(source.id,'DocumentDiary123'),undefined);assert.deepEqual(await f.files.syncHead(source.id,'DocumentDiary123'),{revision:first.revision,forgotten:false});
+ const source=(await f.sources.listSources())[0],first=(await f.sources.getItem(source.id,'DocumentDiary123'))!;assert.ok(first);const manifest=await storedManifest(f.files,first.captureId);assert.equal((await f.files.deleteArchive(first.captureId)).deleted,1);assert.equal(await f.sources.getItem(source.id,'DocumentDiary123'),undefined);assert.deepEqual(await f.files.syncHead(source.id,'DocumentDiary123'),{revision:first.revision,forgotten:false});
  f.state.documentRevision++;const replacement='Generated next long document. '.repeat(6000);f.state.content.set('DocumentDiary123',replacement);f.c.startSync();assert.equal((await done(f.c)).job?.state,'completed');
- const current=(await f.sources.getItem(source.id,'DocumentDiary123'))!;assert.ok(current);assert.notEqual(current.captureId,first.captureId);assert.equal(JSON.parse((await f.files.version(current.captureId)).manifest).previousRevision,null,'the existing producer has no readable old file and is not rewritten');assert.equal(Buffer.concat(await Array.fromAsync(f.files.bytes(current.captureId))).toString(),replacement);
+ const current=(await f.sources.getItem(source.id,'DocumentDiary123'))!;assert.ok(current);assert.notEqual(current.captureId,first.captureId);assert.equal((await storedManifest(f.files,current.captureId)).previousRevision,null,'the existing producer has no readable old file and is not rewritten');assert.equal((await buffer(f.files.bytes(current.captureId))).toString(),replacement);
  await assert.rejects(async ()=>await f.files.begin(manifest,()=>{}),{statusCode:410});f.c.startSync();assert.equal((await done(f.c)).job?.state,'completed');assert.equal((await f.sources.getItem(source.id,'DocumentDiary123'))?.captureId,current.captureId);assert.equal((await f.sources.history(source.id,'DocumentDiary123')).length,1);
 });
 
@@ -131,7 +133,7 @@ test('settings and reauthorization preserve owner pause; a pause during fetch fe
  const f=await fixture(t);await f.c.select({...selection,documentDiscovery:undefined,documents:[url('DocumentDiary123')]});const source=(await f.sources.listSources())[0];await f.sources.update(source.id,{enabled:false});
  await f.c.select({...selection,documentDiscovery:undefined,documents:[url('DocumentDiary123'),'DocumentMeeting123']});assert.equal((await f.sources.getSource(source.id)).enabled,false);
  f.c.login();await done(f.c);assert.equal((await f.sources.getSource(source.id)).enabled,false);
- await f.sources.update(source.id,{enabled:true});f.state.afterFetch=async ()=>await f.sources.update(source.id,{enabled:false});f.c.startSync();assert.equal((await done(f.c)).job?.state,'failed');assert.equal((await f.sources.listItems()).items.length,0);
+ await f.sources.update(source.id,{enabled:true});f.state.afterFetch=async ()=>{await f.sources.update(source.id,{enabled:false});};f.c.startSync();assert.equal((await done(f.c)).job?.state,'failed');assert.equal((await f.sources.listItems()).items.length,0);
 });
 
 test('account changes while a body is read cannot publish a late snapshot',async t=>{
@@ -145,7 +147,7 @@ test('explicit folder and wiki roots share canonical document identity; exact ex
 
 test('large generated Markdown uses the existing original-file upload lifecycle with its complete bytes',async t=>{
  const f=await fixture(t),body='# Generated long document\n\n'+('cell | value\n'.repeat(12000));f.state.content.set('DocumentDiary123',body);await f.c.select({...selection,documentDiscovery:undefined,documents:[url('DocumentDiary123')]});f.c.startSync();assert.equal((await done(f.c)).job?.state,'completed');
- const source=(await f.sources.listSources())[0],item=(await f.sources.getItem(source.id,'DocumentDiary123'))!;assert.equal(item.layer,'original');assert.equal(item.text,'');const row=await f.files.version(item.captureId);assert.equal(JSON.parse(row.manifest).sizeBytes,Buffer.byteLength(body));assert.equal((await f.store.assets.read(row.object_hash)).toString(),body);
+ const source=(await f.sources.listSources())[0],item=(await f.sources.getItem(source.id,'DocumentDiary123'))!;assert.equal(item.layer,'original');assert.equal(item.text,'');assert.equal((await storedManifest(f.files,item.captureId)).sizeBytes,Buffer.byteLength(body));assert.equal((await storedOriginal(f.store,f.files,item.captureId)).toString(),body);
  f.c.startSync();assert.equal((await done(f.c)).job?.result?.duplicates,1);assert.equal((await f.sources.history(source.id,'DocumentDiary123')).length,1);
 });
 
@@ -185,14 +187,9 @@ test('forgetting a generated long document also blocks later short versions and 
 
 test('replaying an accepted immutable activity repairs the overlap ledger after an interrupted checkpoint',async t=>{
  const f=await fixture(t);f.state.searchPages=[matches('DocumentDiary123')];await f.c.select({...selection,documentDiscovery:{created:false,edited:false,opened:true,firstSyncDays:30}});f.c.startSync();await done(f.c);const activity=(await f.sources.listItems({kind:'event'})).items[0].document!.activity!;
- const key=await f.store.db.get<{namespace:string}>("SELECT namespace FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND key='confirmed'");
- assert.ok(key);
- const deleted=await f.store.db.run("DELETE FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND key LIKE 'signal:%'");
- assert.ok(deleted.changes>0);
- await f.store.db.run(`INSERT INTO plugin_kv(plugin_id,namespace,key,value_json)
-   VALUES('lark-doc-sync',$1,'pending:DocumentDiary123',$2)
-   ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json`,[key.namespace,JSON.stringify({reference:url('DocumentDiary123'),activities:[{action:'opened',start:activity.time.start,end:activity.time.end,observedAt:activity.observedAt}]})]);
- f.c.startSync(url('DocumentDiary123'));await done(f.c);assert.ok(await f.store.db.get("SELECT 1 FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND key LIKE 'signal:%'"));f.c.startSync();await done(f.c);assert.equal((await f.sources.listItems({kind:'event'})).items.length,1);
+ const repaired=await interruptLarkCheckpoint(f.store,url('DocumentDiary123'),activity);
+ f.c.startSync(url('DocumentDiary123'));await done(f.c);assert.ok(await repaired());
+ f.c.startSync();await done(f.c);assert.equal((await f.sources.listItems({kind:'event'})).items.length,1);
 });
 
 test('a generated long Feishu Markdown becomes complete readable Material and eligible automatic personal Memory through real processing',async t=>{
@@ -210,11 +207,13 @@ test('a generated long Feishu Markdown becomes complete readable Material and el
  // Use the same text processor and organizer scheduling as the background worker.
  await node.materialOrganizer.tick(100);await node.processing.tick();
  for(let i=0;i<20;i++){await node.materialOrganizer.tick(100);if(!(await node.materialOrganizer.status()).pendingChanges&&!(await node.materialOrganizer.status()).pendingSteps)break;await new Promise(resolve=>setImmediate(resolve));}
- const id=materialId(source.id,'DocumentDiary123'),material=await request('GET',`/api/materials/${id}`);assert.equal(material.coverage.state,'complete',JSON.stringify(material.coverage));assert.equal(material.memorySource.status,'ready');assert.equal((await node.files.detail(original.captureId)).job.state,'succeeded');
+ const id=materialId(source.id,'DocumentDiary123'),material=await request('GET',`/api/materials/${id}`);assert.equal(material.coverage.state,'complete',JSON.stringify(material.coverage));assert.equal(material.memorySource.status,'ready');assert.equal((await node.files.detail(original.captureId)).job?.state,'succeeded');
  let text='',offset:number|null=0;while(offset!==null){const page=await request('GET',`/api/materials/${id}/read?offset=${offset}&length=12000`);text+=page.text;offset=page.textRange.nextOffset;}
  assert.ok(text.includes('| Intake | Verified |'),'native table Markdown must remain readable');assert.ok(text.includes('Generated paragraph 0:'));assert.ok(text.includes('Generated paragraph 6499:'));assert.ok(text.includes('TAIL_GENERATED_ACCEPTANCE_MARKER: the end is preserved.'));
  const input=(await node.materials.input(material.ref,['extracted-text']))!;assert.equal(input.ready,true);assert.ok(input.evidenceIds.length>1);const evidence=(await node.materials.evidence(input.evidenceIds)).map(item=>item.ocrText).join('\n');assert.ok(evidence.includes('TAIL_GENERATED_ACCEPTANCE_MARKER'));
- const rows=await node.store.db.all("SELECT metadata_json->>'binding_json' AS binding_json,metadata_json->>'required_json' AS required_json,(metadata_json->>'auto_authorized')::int AS auto_authorized,content_text AS input_key FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id=$1", [id]);assert.equal(rows.length,1);assert.equal(JSON.parse(String(rows[0].binding_json)).recipe.id,'mote.personal-memory-direct');assert.deepEqual(JSON.parse(String(rows[0].required_json)),['extracted-text']);assert.equal(rows[0].auto_authorized,1);assert.equal(rows[0].input_key,original.captureId);assert.equal(modelCalls,0);
+ const rows=await materialMemoryRequests(node.store,id);assert.equal(rows.length,1);
+ assert.equal(rows[0].recipeId,'mote.personal-memory-direct');assert.deepEqual(rows[0].required,['extracted-text']);
+ assert.equal(rows[0].authorized,1);assert.equal(rows[0].input,original.captureId);assert.equal(modelCalls,0);
 });
 
 test('explicit calendar authorization bootstraps native calendar discovery without adding scope to document-only login',async t=>{
@@ -245,7 +244,7 @@ for(const large of [false,true])test(`provider revision-only changes preserve La
  assert.equal(status.job?.state,'completed');assert.equal(status.job?.result?.imported,1);
  const changed=(await f.sources.getItem(source.id,id))!;assert.notEqual(changed.captureId,first.captureId);
  assert.equal(changed.document?.originalMetadata?.revisionId,3);assert.equal((await f.sources.history(source.id,id)).length,2);
- if(large){const row=await f.files.version(changed.captureId);assert.equal((await f.store.assets.read(String(row.object_hash))).toString(),body+'\nGenerated correction');}
+ if(large){assert.equal((await storedOriginal(f.store,f.files,changed.captureId)).toString(),body+'\nGenerated correction');}
 });
 
 
@@ -267,4 +266,124 @@ test('Lark runtime projection keeps document archive and forgetting fences witho
  f.c.startSync();assert.equal((await done(f.c)).job?.state,'completed');
  assert.equal((await f.c.status()).documentSync?.documents,0);assert.equal((await f.c.status()).documentSync?.pending,0);
  assert.equal(await f.sources.getItem(source.id,item.externalId),undefined);
+});
+
+test('Lark disconnect stops every selected source and reports an unexpected pause failure',async t=>{
+ const f=await fixture(t);
+ await f.c.select({...selection,calendarIds:['GeneratedCalendar123'],documents:[url('DocumentDiary123')]});
+ await f.c.close();
+ const context=larkContext(f.ctx),pause=context.sources.update,fault=Object.assign(Error('Generated storage error'),{statusCode:404});
+ context.sources.update=async(id,...args)=>{if(id.startsWith('lark-docs-'))throw fault;return pause(id,...args);};
+ const c=new LarkConnector(context,f.runner);await c.init();t.after(()=>c.close());
+ assert.equal((await c.refresh()).connected,true);
+ await assert.rejects(c.disconnect(),error=>error===fault);
+ assert.equal((await c.refresh()).connected,false);
+ assert.equal((await f.sources.listSources()).find(source=>source.kind==='lark-calendar')?.enabled,false);
+ context.sources.update=pause;
+ await c.disconnect();
+ assert.ok((await f.sources.listSources()).every(source=>!source.enabled));
+});
+
+for(const kind of ['document','events','documents-search'] as const)test(`Lark rejects a paused and resumed source during ${kind} and replays only on a new scan`,async t=>{
+ const f=await fixture(t);await f.c.close();
+ const calendar=kind==='events',preview=kind==='documents-search';
+ const id='DocumentDiary123';
+ f.state.searchPages=[matches(id)];
+ let interrupted=false;
+ const runner:LarkRunner=async(command,options)=>{
+  const response=await f.runner(command,options);
+  if(!interrupted&&command.kind===kind){
+   interrupted=true;
+   const [source]=await f.sources.listSources();assert.ok(source);
+   await f.sources.update(source.id,{enabled:false});
+   await f.sources.update(source.id,{enabled:true});
+  }
+  return response;
+ };
+ const c=new LarkConnector(larkContext(f.ctx),runner);await c.init();t.after(()=>c.close());
+ await c.select({...selection,autoSync:false,documentDiscovery:preview?{created:true,edited:false,opened:false,firstSyncDays:30}:undefined,
+   calendarIds:calendar?['GeneratedCalendar123']:[],documents:calendar||preview?[]:[url(id)]});
+ if(preview)c.startPreview();else c.startSync();
+ const blocked=await done(c);assert.ok(interrupted);assert.equal(blocked.job?.state,'failed');
+ assert.equal(blocked.lastSyncAt,undefined);assert.equal((await f.sources.listItems()).items.length,0);
+ if(preview)assert.equal(blocked.documentSync?.previewAt,undefined);
+ if(preview)c.startPreview();else c.startSync();
+ const fresh=await done(c);assert.equal(fresh.job?.state,'completed');
+ if(preview){assert.ok(fresh.documentSync?.previewAt);assert.equal(fresh.documentSync?.previewTotal,1);}
+ else if(calendar)assert.ok(fresh.lastSyncAt);
+ else assert.equal((await f.sources.listItems({kind:'file'})).items.length,1);
+});
+
+test('Lark publishes a failed sync only after its pending source report settles',async t=>{
+ const f=await fixture(t);await f.c.close();
+ const context=larkContext(f.ctx),report=context.sources.reportStatus;
+ let unblock!:()=>void,entered!:()=>void;
+ const pending=new Promise<void>(done=>unblock=done),reporting=new Promise<void>(done=>entered=done);
+ const fault=new ConnectorError('lark_command_failed',502);
+ context.sources.reportStatus=async(id,status,...rest)=>{
+  const saved=await report(id,status,...rest);
+  if(status.state==='syncing')throw fault;
+  if(status.state==='error'){entered();await pending;}
+  return saved;
+ };
+ const c=new LarkConnector(context,f.runner);
+ await c.init();t.after(()=>{unblock();return c.close();});
+ await c.select({...selection,autoSync:false,documentDiscovery:undefined,calendarIds:['GeneratedCalendar123']});
+ c.startSync();
+ try{await reporting;assert.equal((await c.status()).job?.state,'running');}finally{unblock();}
+ assert.equal((await done(c)).job?.state,'failed');
+ await c.disconnect();
+});
+
+test('a delayed Lark status read cannot deliver preview titles after the connected identity changes',async t=>{
+ const f=await fixture(t);
+ f.state.searchPages=[matches('DocumentDiary123')];await f.c.select(selection);
+ f.c.startPreview();assert.equal((await done(f.c)).job?.state,'completed');await f.c.close();
+ const ctx=larkContext(f.ctx),open=ctx.documentState;
+ let entered!:()=>void,release!:()=>void,hold=false;
+ const observed=new Promise<void>(resolve=>entered=resolve),pending=new Promise<void>(resolve=>release=resolve);
+ ctx.documentState=(...args)=>{
+  const state=open(...args);
+  return {...state,async currentKinds(){
+   const counts=await state.currentKinds();
+   if(hold){hold=false;entered();await pending;}
+   return counts;
+  }};
+ };
+ const c=new LarkConnector(ctx,f.runner);await c.init();t.after(()=>{release();return c.close();});
+ const before=await c.refresh();assert.equal(before.connected,true);assert.match(JSON.stringify(before.documentSync),/DocumentDiary123/);
+ hold=true;const reading=c.status();
+ try{
+  await observed;f.state.account='generated-replacement';
+  assert.equal((await c.refresh()).connected,false);
+ }finally{release();}
+ const after=await reading;assert.equal(after.connected,false);assert.equal(after.documentSync,undefined);
+ assert.doesNotMatch(JSON.stringify(after),/DocumentDiary123/);
+});
+
+test('a Lark page accepted before withdrawal cannot advance the saved cursor after resume',async t=>{
+ const f=await fixture(t);await f.c.close();
+ const ctx=larkContext(f.ctx),open=ctx.documentState;
+ let paused=false;
+ ctx.documentState=(...args)=>{
+  const state=open(...args);
+  return {...state,async set(key:string,value:unknown){
+    const progress=value as {window?:{pageToken?:string}};
+    if(!paused&&key==='progress:created'&&progress.window?.pageToken==='1'){
+     paused=true;
+     await f.sources.update(args[1],{enabled:false});
+     await f.sources.update(args[1],{enabled:true});
+    }
+    return state.set(key,value);
+  }};
+ };
+ f.state.searchPages=[{...matches('DocumentDiary123'),has_more:true,page_token:'1'},matches('DocumentMeeting123')];
+ const c=new LarkConnector(ctx,f.runner);await c.init();t.after(()=>c.close());
+ await c.select({...selection,documentDiscovery:{created:true,edited:false,opened:false,firstSyncDays:30}});
+ c.startPreview();assert.equal((await done(c)).job?.state,'failed');assert.ok(paused);
+ c.startPreview();const fresh=await done(c);
+ assert.equal(fresh.job?.state,'completed');assert.equal(fresh.documentSync?.previewTotal,2);
+ const pages=f.calls.filter(command=>command.kind==='documents-search');
+ assert.deepEqual(pages.map(page=>page.pageToken),[undefined,undefined,'1']);
+ assert.equal(pages[0].start,pages[1].start);assert.equal(pages[0].end,pages[1].end);
 });

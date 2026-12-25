@@ -1,5 +1,12 @@
 import type {EvidenceStore as Store} from '../evidence-store.js';
+import type {SourceStore} from '../sources.js';
+import type {SourceConnection} from '@mote/shared';
 import {visibleCaptureSql} from '../file-access.js';
+
+export interface LarkDocumentGrant {
+  current():void;
+  validate(source:SourceConnection):void;
+}
 
 export type LarkSourceReadModel=ReturnType<typeof larkSourceReadModel>;
 export type LarkDocumentState=ReturnType<typeof larkDocumentState>;
@@ -17,8 +24,20 @@ export function larkSourceReadModel({db}:Pick<Store,'db'>){
 
 /** Alias and signal keys belong to the account. Discovery belongs to one scope.
  * Encode the tuple without a NUL separator and use literal prefix comparisons. */
-export function larkDocumentState(store:Pick<Store,'db'>,account:string,sourceId:string,scope:string){
+export function larkDocumentState(store:Pick<Store,'db'>,account:string,sourceId:string,scope:string,
+    guard?:LarkDocumentGrant&{sources:Pick<SourceStore,'sourceForUpdate'>}){
   const {db}=store,read=larkSourceReadModel(store);
+  // A provider response can outlive one or more pauses. Check its original
+  // permission in the same write as the alias, pending item or cursor.
+  const publish=async (write:()=>Promise<unknown>)=>{
+    if(!guard){await write();return;}
+    await db.transaction(async tx=>{
+      guard.validate(await guard.sources.sourceForUpdate(sourceId));
+      guard.current();
+      tx.assertAtCommit(guard.current);
+      await write();
+    });
+  };
   const accountPrefix=JSON.stringify(account)+':';
   const namespace=(key:string)=>accountPrefix+((key.startsWith('alias:')||key.startsWith('signal:'))?'identity':'scope:'+scope);
   return {
@@ -27,11 +46,11 @@ export function larkDocumentState(store:Pick<Store,'db'>,account:string,sourceId
       return row?.value_json;
     },
     async set(key:string,value:unknown){
-      await db.run(`INSERT INTO plugin_kv(plugin_id,namespace,key,value_json) VALUES('lark-doc-sync',$1,$2,$3)
-        ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=now()`,[namespace(key),key,JSON.stringify(value)]);
+      await publish(()=>db.run(`INSERT INTO plugin_kv(plugin_id,namespace,key,value_json) VALUES('lark-doc-sync',$1,$2,$3)
+        ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=now()`,[namespace(key),key,JSON.stringify(value)]));
     },
     async drop(key:string){
-      await db.run("DELETE FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=$1 AND key=$2",[namespace(key),key]);
+      await publish(()=>db.run("DELETE FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=$1 AND key=$2",[namespace(key),key]));
     },
     rows<T>(prefix:string,limit=-1,errorOnly=false){
       return db.all<{key:string;value:T}>(`SELECT key,value_json AS value FROM plugin_kv

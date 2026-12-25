@@ -1,3 +1,4 @@
+import {connectorReader} from './fixtures/connector-reader.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,10 +12,11 @@ import {RecordingConnector,type RecordingBindingGrant,type RecordingProvider} fr
 import {RecordingAuthorization} from '../src/plugins/recording-authorization.js';
 import type {ConnectorContext} from '../src/connectors/types.js';
 function deferred<T=void>(){let resolve!:(value:T)=>void;return {promise:new Promise<T>(done=>resolve=done),resolve};}
-async function fixture(t:import('node:test').TestContext){const directory=await mkdtemp(join(tmpdir(),'mote-binding-lifecycle-')),store=await openTestStore(directory),sources=new SourceStore(store),state={account:'generated-one',held:undefined as Promise<void>|undefined,entered:undefined as (()=>void)|undefined};
+async function fixture(t:import('node:test').TestContext,install?:(sources:SourceStore)=>void){const directory=await mkdtemp(join(tmpdir(),'mote-binding-lifecycle-')),store=await openTestStore(directory),sources=new SourceStore(store),state={account:'generated-one',held:undefined as Promise<void>|undefined,entered:undefined as (()=>void)|undefined};
  sources.capabilities.register('feishu.recordings',{lifecycle:'continuous',discovery:'provider-list',listening:'polling',readOriginal:'explicit-provider-read',synchronization:'revisions',externalWrite:false});
  const provider:RecordingProvider={id:'feishu',version:'generated',account:async()=>{state.entered?.();if(state.held)await state.held;return {id:state.account};},discover:async()=>({ids:[]}),metadata:async()=>{throw Error('unused');},transcript:async()=>{throw Error('unused');},media:async()=>{throw Error('unused');}};
- const context={store,sources,config:{dataDir:directory,token:'generated-owner-token',allowedOrigins:[],connectors:{directory}}},connector=new RecordingConnector(context,provider);await connector.init();t.after(async()=>{await connector.close();await store.close();await rm(directory,{recursive:true,force:true});});return {connector,context,store,sources,state,directory};}
+ install?.(sources);
+ const context:ConnectorContext={store,sources,evidenceReader:connectorReader(store,sources),config:{dataDir:directory,token:'generated-owner-token',allowedOrigins:[],connectors:{directory}}},connector=new RecordingConnector(context,provider);await connector.init();t.after(async()=>{await connector.close();await store.close();await rm(directory,{recursive:true,force:true});});return {connector,context,store,sources,state,directory};}
 for(const window of ['account','written'] as const)for(const action of ['cancel','disconnect','close','configure'] as const)test(`${action} during ${window} prevents late recording binding registration`,async t=>{
  const f=await fixture(t),entered=deferred(),held=deferred(),controller=new AbortController(),grant:RecordingBindingGrant={signal:controller.signal,assertCurrent:()=>controller.signal.throwIfAborted()};
  if(window==='account'){f.state.entered=()=>entered.resolve();f.state.held=held.promise;}else{const file=(f.connector as any).file,write=file.write.bind(file);let first=true;file.write=async(value:unknown)=>{await write(value);if(first){first=false;entered.resolve();await held.promise;}};}
@@ -63,4 +65,16 @@ test('recording runtime projects only used capabilities and retains owned engine
  await f.connector.connect();assert.equal((await f.connector.status()).connected,true);
  await f.connector.close();assert.ok((await f.sources.listSources()).length===1);
  await assert.rejects(f.connector.connect(),/recording_binding_changed/);
+});
+
+test('a failed recording registration exposes a second unexpected pause error while removing the failed binding',async t=>{
+ const registration=Error('Generated account update failed'),pause=Object.assign(Error('Generated unexpected pause failure'),{statusCode:404});
+ const f=await fixture(t,sources=>{
+  t.mock.method(sources,'updateOwnerAccount',async()=>{throw registration;});
+  t.mock.method(sources,'update',async()=>{throw pause;});
+ });
+ await assert.rejects(f.connector.connect(),error=>error instanceof AggregateError&&error.errors.includes(registration)&&error.errors.includes(pause));
+ assert.equal((await f.connector.status()).connected,false);
+ const disk=JSON.parse(await readFile(join(f.directory,'feishu-recordings.json'),'utf8'));
+ assert.equal(disk.account,undefined);assert.equal(disk.selection.enabled,false);
 });
