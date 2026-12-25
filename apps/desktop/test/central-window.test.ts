@@ -293,6 +293,38 @@ describe('MC2-04 offline main window', () => {
 });
 
 describe('MC2-04 repeated offline fallback', () => {
+  it('coalesces Connect and verified recovery, with a fresh one-use ticket and no online reload', async () => {
+    const request=mockTicketRequest();
+    request.mockRejectedValueOnce(Error('generated offline'));
+    const loadURL=vi.fn(async (_url:string)=>{});
+    const loader=new CentralWindowLoader({loadURL,isDestroyed:()=>false},()=>({serverUrl:origin,token:credential}),offlineUrl);
+    await loader.load();
+    expect(loader.offline).toBe(true);
+    await Promise.all([loader.retry(),loader.retry()]);
+    expect(loader.offline).toBe(false);
+    await loader.retry();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(loadURL).toHaveBeenCalledTimes(2);
+    const url=loadURL.mock.calls[1][0],attempt=new URL(url).searchParams.get('desktopLogin');
+    expect(url).not.toContain(ticket);
+    expect(loader.takeLoginTicket({url,origin},attempt)).toBe(ticket);
+    expect(loader.takeLoginTicket({url,origin},attempt)).toBeUndefined();
+  });
+
+  it('leaves Connect available to open settings when signed out or still unreachable', async () => {
+    const request=mockTicketRequest();
+    request.mockRejectedValue(Error('generated offline'));
+    const settings={serverUrl:origin,token:credential,authSignedOut:false};
+    const loadURL=vi.fn(async (_url:string)=>{});
+    const loader=new CentralWindowLoader({loadURL,isDestroyed:()=>false},()=>settings,offlineUrl);
+    await loader.load();await loader.retry();
+    settings.authSignedOut=true;
+    await loader.retry();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(loadURL.mock.calls).toEqual([[offlineUrl],[offlineUrl]]);
+    expect(loader.offline).toBe(true);
+  });
+
   it('restores offline.html again when a retry fails while the window is already offline', async () => {
     const fallback = new CentralWindowFallback();
     const loads: string[] = [];

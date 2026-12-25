@@ -39,6 +39,7 @@ vi.mock('../src/native', () => ({ readVisibleNotifications:mocks.notifications, 
 
 vi.mock('../src/record-metadata', () => ({ collectRecordMetadata: mocks.metadata }));
 
+import { CentralWindowLoader } from '../src/central-browser';
 import { Collector } from '../src/collector';
 import { nativeImage, powerMonitor } from 'electron';
 
@@ -76,6 +77,52 @@ async function makeCollector(extra: object = {}) {
   collector = new Collector(config, queue, '/fixture/no-real-helper', () => true, () => undefined);
   return { collector, queue };
 }
+
+it.each(['receipt','batch','heartbeat'])('recovers the offline Central document on a confirmed %s, never on a failed sync',async signal=>{
+  const {event}=await import('./fixtures');
+  const config={...fixtureConfig(),serverUrl:'http://127.0.0.1:43121',token:'generated-token',syncMode:'manual' as const,packedUpload:signal==='batch'};
+  const queue=new DurableQueue(directory,config);await queue.initialize();
+  const note={...event(),deviceId:config.deviceId,source:'note' as const,imageMime:undefined,durationMs:0,privacy:{excluded:false as const,redacted:false,mode:'none' as const}};
+  if(signal!=='heartbeat')await queue.enqueue(note);
+  const offline='file:///generated/offline.html',loadURL=vi.fn(async (_url:string)=>{});
+  const loader=new CentralWindowLoader({loadURL,isDestroyed:()=>false},()=>config,offline);
+  let recovery:Promise<void>|undefined;
+  const verified=vi.fn(()=>{recovery=loader.retry();});
+  collector=new Collector(config,queue,'/fixture/no-real-helper',()=>true,()=>undefined,undefined,undefined,undefined,undefined,{onConnectionVerified:verified});
+  let reachable=false;
+  vi.mocked(fetch).mockImplementation(async url=>{
+    if(!reachable)return new Response(null,{status:503});
+    if(String(url).endsWith('/api/login/ticket'))return Response.json({code:'x'.repeat(43)});
+    if(String(url).endsWith('/api/devices/heartbeat'))return new Response(null,{status:signal==='heartbeat'?204:401});
+    const ack=captureAck(note.id);
+    return signal==='batch'?Response.json({results:[{...ack,status:201}]}):Response.json(ack,{status:201});
+  });
+  await loader.load();
+  await collector.retry();
+  expect(verified).not.toHaveBeenCalled();
+  expect(loadURL.mock.calls).toEqual([[offline]]);
+  reachable=true;
+  await collector.retry();
+  await recovery;
+  expect(queue.stats().depth).toBe(0);
+  expect(verified).toHaveBeenCalledOnce();
+  expect(loader.offline).toBe(false);
+  expect(loadURL.mock.calls[1][0]).toMatch(/^http:\/\/127\.0\.0\.1:43121\/.*desktopLogin=/);
+});
+
+it('ignores a successful heartbeat from the previous pairing',async()=>{
+  const config={...fixtureConfig(),token:'generated-old',syncMode:'manual' as const};
+  const queue=new DurableQueue(directory,config);await queue.initialize();
+  const entered=Promise.withResolvers<void>(),response=Promise.withResolvers<Response>(),verified=vi.fn();
+  vi.mocked(fetch).mockImplementation(async()=>{entered.resolve();return response.promise;});
+  collector=new Collector(config,queue,'/fixture/no-real-helper',()=>true,()=>undefined,undefined,undefined,undefined,undefined,{onConnectionVerified:verified});
+  const pending=collector.retry();
+  await entered.promise;
+  collector.updateConfig({...config,token:'generated-new'});
+  response.resolve(new Response(null,{status:204}));
+  await pending;
+  expect(verified).not.toHaveBeenCalled();
+});
 
 it('records partial capture results and deduplicates a manual retry through the real collector', async () => {
   const { event } = await import('./fixtures');

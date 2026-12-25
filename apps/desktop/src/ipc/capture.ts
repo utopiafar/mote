@@ -29,6 +29,7 @@ export interface CapturePluginOptions {
   readonly settings: () => Config;
   readonly helperPath: string;
   readonly encryptedStorageAvailable: () => boolean;
+  readonly onConnectionVerified?: () => void;
   readonly onChange: (status: Status) => void;
   /** The shell's full status projection returned by capture services. */
   readonly status: () => Status;
@@ -55,7 +56,7 @@ export function createCapturePlugin(options: CapturePluginOptions): CapturePlugi
   const collector = new Collector(
     options.settings(), options.queue, options.helperPath, options.encryptedStorageAvailable,
     options.onChange, options.diagnostics, options.events, options.sources, options.history,
-    options.daemon ? { daemon: options.daemon } : undefined,
+    { daemon: options.daemon, onConnectionVerified: options.onConnectionVerified },
   );
   const serialize = <T>(operation: () => Promise<T>): Promise<T> =>
     options.serialize ? options.serialize(operation) : operation();

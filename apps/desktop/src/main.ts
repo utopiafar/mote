@@ -438,6 +438,7 @@ else {
     capturePlugin = createCapturePlugin({
       queue, settings: () => settings, helperPath, encryptedStorageAvailable,
       onChange: updateUi, status: clientStatus, diagnostics, events, sources: localSources,
+      onConnectionVerified: () => { retryCentralWindow?.(); },
       history: syncHistory, daemon: nativeDaemon, serialize,
       background: (channel, label, operation) => backgroundJobs.run(channel, label, operation),
       guard: () => { if (recoveryRequired) throw new Error(recoveryRequired); },
@@ -706,7 +707,7 @@ else {
     });
     centralOffline = () => centralLoader.offline;
     loadCentralWindow = () => centralLoader.load();
-    retryCentralWindow = () => { if (centralLoader.offline) void centralLoader.load(); };
+    retryCentralWindow = () => { if (!quitting) void centralLoader.retry(); };
 
     installCentralNavigationGuards(centralContents, allowedCentralOrigin, url => shell.openExternal(url));
     installCentralSessionGuards(centralContents.session, allowedCentralOrigin);
@@ -728,7 +729,10 @@ else {
         senderId: event.sender.id, mainSenderId: centralSenderId,
         frameIsMain: event.senderFrame === event.sender.mainFrame, frameUrl: event.senderFrame?.url,
       }, allowedCentralOrigin(), centralWindowOfflineUrl)) return;
-      showClientPage(event.senderFrame?.url === centralWindowOfflineUrl ? 'connection' : 'capture-sync');
+      if (event.senderFrame?.url !== centralWindowOfflineUrl) return showClientPage('capture-sync');
+      void centralLoader.retry().then(() => {
+        if (!quitting && !centralContents.isDestroyed() && centralLoader.offline) showClientPage('connection');
+      });
     });
 
     await window.loadURL(pageUrl);
