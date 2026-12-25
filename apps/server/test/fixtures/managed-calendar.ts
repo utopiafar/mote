@@ -29,7 +29,7 @@ export async function fixture(t:Pick<TestContext,'after'>,options:{skipDeviceCon
  let origin=await node.app.listen({host:'127.0.0.1',port:0});
  const request=async(path:string,body?:unknown,token=owner,method=body?'POST':'GET')=>{const response=await fetch(origin+path,{method,headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:body?JSON.stringify(body):undefined});const value=await response.json();if(!response.ok)throw Object.assign(Error(JSON.stringify(value)),{status:response.status});return value as any;};
  const archive=zipSync({'device.mjs':strToU8('export function createMemoryProvider(){throw Error("Unexpected worker execution")};')}),base='https://github.com/generated-fixture/calendar/releases/download/v1/';
- const manifest={schemaVersion:1,id:'generated.calendar',name:'Generated calendar',version:'1',runtime:'worker',entry:'device.mjs',archive:{asset:'adapter.zip',sha256:sha256(archive)},capabilities:['calendar.manage'],actionCapabilities:[fixtureCalendarCapability],configuration:[],dependencies:[],access:['Generated fixture calendar']};
+ const manifest={schemaVersion:1,id:'generated.calendar',name:'Generated calendar',version:'1',runtime:'worker',entry:'device.mjs',archive:{asset:'adapter.zip',sha256:sha256(Buffer.from(archive))},capabilities:['calendar.manage'],actionCapabilities:[fixtureCalendarCapability],configuration:[],dependencies:[],access:['Generated fixture calendar']};
  // Only the unavailable GitHub network boundary is substituted. Resolve, hash
  // verification, archive installation, owner routes and feature startup are real.
  const releases=new GitHubPluginReleases(node.pluginCenter.releases.directory,async url=>{

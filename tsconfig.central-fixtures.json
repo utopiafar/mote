@@ -1,0 +1,21 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable", "DOM.AsyncIterable"],
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx",
+    "types": ["node"]
+  },
+  "include": [
+    "apps/server/src/**/*.d.ts",
+    "apps/web/src/**/*.d.ts",
+    "apps/web/test/jsdom.d.ts",
+    "apps/desktop/test/*.mts",
+    "apps/desktop/test/plugin-work-history-workspace.test.ts",
+    "apps/android/test-fixtures/**/*.ts",
+    "apps/ios/test-fixtures/**/*.ts"
+  ]
+}

@@ -14,7 +14,7 @@ import {centralContentPage} from '../src/content-library';
 import {defaultConfig} from '../src/config';
 
 test('real capture search HTTP contract preserves legal generic sources and device-scoped pagination',async()=>{
- const directory=await mkdtemp(join(tmpdir(),'mote-desktop-search-contract-')),store=new Store(join(directory,'vault')),sources=new SourceStore(store),reader=new EvidenceReader(store,sources),app=Fastify();
+ const directory=await mkdtemp(join(tmpdir(),'mote-desktop-search-contract-')),store=await Store.open(join(directory,'vault'),{databaseUrl:''}),sources=new SourceStore(store),reader=new EvidenceReader(store,sources),app=Fastify();
  const config={...defaultConfig(),serverUrl:'https://fixture.invalid',token:'generated-content-contract-owner'};
  const savedFetch=globalThis.fetch;
  try {
@@ -28,5 +28,5 @@ test('real capture search HTTP contract preserves legal generic sources and devi
   const pages=[];let cursor:string|undefined;
   do{const page=await centralContentPage(config,cursor,'ContractNeedle');assert.ok(page.items.length<=30);pages.push(...page.items);cursor=page.nextCursor;}while(cursor);
   assert.equal(pages.length,34);assert.deepEqual(new Set(pages.map(row=>row.key.slice(8))),ids);assert.deepEqual(new Set(pages.map(row=>row.source)),new Set(['event','metric','memory','note']));
- }finally{globalThis.fetch=savedFetch;await app.close();store.close();await rm(directory,{recursive:true,force:true});}
+ }finally{globalThis.fetch=savedFetch;await app.close();await store.close();await rm(directory,{recursive:true,force:true});}
 });

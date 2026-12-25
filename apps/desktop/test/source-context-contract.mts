@@ -1,3 +1,4 @@
+import {originalCaptureRow} from '../../server/test/fixtures/native-central.js';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -33,7 +34,7 @@ async function collectorToken(connections: Awaited<ReturnType<typeof fixture>>['
 
 test('owner source-context route preserves exact text, retry identity, conflicts and private persistence', async t => {
   const { directory, app, sources, connections } = await fixture(t);
-  sources.register(definition);
+  await sources.register(definition);
   const collectorHeaders = { authorization: 'Bearer ' + await collectorToken(connections, definition.deviceId) };
   let denied = false, drop = false;
   const calls: unknown[] = [];
@@ -57,7 +58,7 @@ test('owner source-context route preserves exact text, retry identity, conflicts
   await outbox.stage(id, { expectedVersion: 0, description });
   drop = true;
   await assert.rejects(outbox.flush(id, request, signal), /Generated lost ACK/);
-  assert.equal(sources.contexts.current(id).description, description);
+  assert.equal((await sources.contexts.current(id)).description, description);
   assert.equal(outbox.get(id).pending?.expectedVersion, 0);
 
   outbox = new SourceContextOutbox(path);
@@ -65,7 +66,7 @@ test('owner source-context route preserves exact text, retry identity, conflicts
   assert.equal(outbox.get(id).pending?.description, description);
   await outbox.flush(id, request, signal);
   assert.equal(outbox.pending(id), false);
-  assert.equal(sources.contexts.current(id).version, 1);
+  assert.equal((await sources.contexts.current(id)).version, 1);
 
   await outbox.stage(id, { expectedVersion: 1, description: 'Generated local edit' });
   const edit = await app.inject({
@@ -103,14 +104,14 @@ test('owner source-context route preserves exact text, retry identity, conflicts
   assert.equal(metadata.body.includes('Generated reviewed edit'), false, 'Private description is absent from public source metadata');
   await outbox.stage(id, { expectedVersion: 3, description: '' });
   await outbox.flush(id, request, signal);
-  assert.equal(sources.contexts.current(id).description, '');
+  assert.equal((await sources.contexts.current(id)).description, '');
 });
 
 test('source archive HTTP rows are consumed with exact identities, pagination and source/device boundaries', async t => {
   const { app, sources, connections } = await fixture(t);
   const otherId = id + 'other', otherDeviceId = 'another-device';
-  sources.register(definition);
-  sources.register({ ...definition, id: otherId, deviceId: otherDeviceId });
+  await sources.register(definition);
+  await sources.register({ ...definition, id: otherId, deviceId: otherDeviceId });
   for (let i = 0; i < 31; i++) {
     await sources.upsert(id, { externalId: String(i), revision: 'v1', title: 'Generated ' + i, text: 'Exact text ' + i, observedAt: '2026-10-01T10:00:00.000Z', kind: 'file', layer: 'snapshot' });
   }
@@ -135,7 +136,7 @@ test('source archive HTTP rows are consumed with exact identities, pagination an
 test('processed snapshot metadata rows render in the Mac archive page for both read permissions', async t => {
   const { app, sources } = await fixture(t);
   const source = { ...DEFAULT_SOURCE_OPTIONS, ...definition, name: 'Generated snapshot folder' };
-  sources.register({ ...definition, name: source.name });
+  await sources.register({ ...definition, name: source.name });
   const fileIndex = { version: 1 as const, fileId: 'generated-file', contentVersion: 'f'.repeat(64), mode: 'index' as const, coverage: 'full' as const, parser: 'text.utf8', status: 'ready' as const, totalCharacters: 633, offset: 0, length: 633, maxIndexCharacters: 8000, allowRead: false };
   const item = { externalId: 'file:generated-metadata', revision: 'v1', observedAt: '2026-11-03T00:00:00.000Z', title: 'Generated snapshot', text: '', kind: 'file' as const, layer: 'snapshot' as const, mimeType: 'text/plain', document: { fileId: 'generated-file', contentRole: 'other', timeBasis: 'unknown', fileIndex } };
   await sources.upsert(id, item);
@@ -157,8 +158,8 @@ test('desktop capture-channel outbox consumes actual device context routes witho
     privacy: { excluded: false as const, redacted: false, mode: 'none' as const, collection: 'activity' as const },
   };
   await store.ingest(input);
-  const originalRow = () => JSON.stringify(store.db.prepare('SELECT content_text, metadata_json, revision, updated_at FROM items WHERE id=?').get(input.id));
-  const original = originalRow();
+  const originalRow = () => originalCaptureRow(store,input.id);
+  const original = await originalRow();
   assert.notEqual(original, 'undefined');
   const serverUrl = await app.listen({ host: '127.0.0.1', port: 0 });
   const manager = new LocalSourceManager(join(directory, 'desktop'), {
@@ -180,7 +181,7 @@ test('desktop capture-channel outbox consumes actual device context routes witho
     assert.equal(accepted.snapshot.version, 1);
     assert.equal(accepted.pending, undefined);
     assert.equal((await manager.captureContext('screen')).snapshot.description, '');
-    assert.equal(originalRow(), original);
+    assert.equal(await originalRow(), original);
     await manager.saveCaptureContext('activity', { expectedVersion: 1, description: '' });
     await manager.flushPending(signal);
     assert.equal((await manager.captureContext('activity')).snapshot.description, '');

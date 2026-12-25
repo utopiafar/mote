@@ -35,10 +35,10 @@ async function metadata(){
 }
 async function reset(){
  generation++;modelCalls=0;original=randomUUID();artifactId=createHash('sha256').update('generated-history-'+generation).digest('hex');
- if(conversationId)storedConversations.delete(conversationId);
+ if(conversationId)await storedConversations.delete(conversationId);
  conversationId=(await request('/api/conversations/main')).id;
  await node.store.ingest({id:original,deviceId:'generated-android-history',deviceName:'Generated Android history',platform:'import',source:'note',capturedAt:observedAt,durationMs:0,ocrText:Array.from({length:21},(_,i)=>'GENERATED_HISTORY_CITATION_'+String(i+1).padStart(2,'0')).join('\n')});
- save();
+ await save();
  for(let index=1;index<=21;index++){
   const admitted=await request('/api/conversations/messages',{
    conversationId,clientRequestId:randomUUID(),question:'Generated Android history '+generation+' turn '+String(index).padStart(2,'0'),scope:{kind:'all'},
@@ -56,15 +56,15 @@ async function reset(){
  const runs=(await request('/api/query-runs')).items.filter((run:any)=>run.conversationId===conversationId);assert.ok(runs.length);workId='query:'+runs[0].id;
  const value=await metadata();assert.equal(value.turnCount,21);assert.ok(value.answer&&value.excerpt&&value.olderAnswer&&value.olderExcerpt);assert.ok(value.workArtifacts>0);await writeFile(output,JSON.stringify(value,null,2),{mode:0o600});return value;
 }
-function save(revision='1'.repeat(64)){
- return node.store.archive.save(artifactId,'generated-history-'+generation,revision,{kind:'semantic',text:'Generated historical interpretation '+revision[0],metadata:{}},[{id:original,fingerprint:node.store.archive.fingerprint(original)!}],'generated-history-fixture','1','generated');
+async function save(revision='1'.repeat(64)){
+ return node.store.archive.save(artifactId,'generated-history-'+generation,revision,{kind:'semantic',text:'Generated historical interpretation '+revision[0],metadata:{}},[{id:original,fingerprint:(await node.store.archive.fingerprint(original))!}],'generated-history-fixture','1','generated');
 }
 const control=createServer((req,res)=>{void(async()=>{
  for await(const _ of req){}
  if(req.method!=='POST'){res.writeHead(405).end();return;}
  if(req.url==='/reset'){const value=await reset();res.setHeader('content-type','application/json');res.end(JSON.stringify(value));return;}
- if(req.url==='/stale'){save('2'.repeat(64));const value=await history();assert.ok(value.turns.every((turn:any)=>turn.evidenceStale&&!turn.evidenceDeleted));}
- else if(req.url==='/deleted'){node.store.delete(original);const value=await history();assert.ok(value.turns.every((turn:any)=>turn.evidenceDeleted&&!turn.evidenceStale));assert.doesNotMatch(JSON.stringify(value),/GENERATED_HISTORY_(?:ANSWER|CITATION)/);}
+ if(req.url==='/stale'){await save('2'.repeat(64));const value=await history();assert.ok(value.turns.every((turn:any)=>turn.evidenceStale&&!turn.evidenceDeleted));}
+ else if(req.url==='/deleted'){await node.store.delete(original);const value=await history();assert.ok(value.turns.every((turn:any)=>turn.evidenceDeleted&&!turn.evidenceStale));assert.doesNotMatch(JSON.stringify(value),/GENERATED_HISTORY_(?:ANSWER|CITATION)/);}
  else if(req.url!=='/state'){res.writeHead(404).end();return;}
  res.setHeader('content-type','application/json');res.end(JSON.stringify(await metadata()));
 })().catch(error=>{process.stderr.write(String(error.stack??error)+'\n');res.writeHead(500,{'content-type':'application/json'}).end('{"error":"generated_history_fixture_failed"}');});});

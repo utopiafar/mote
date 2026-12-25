@@ -41,7 +41,7 @@ try {
   }
   central = await buildApp(config, {backgroundWorker:false, agent:{configured:false,
     async query() { throw Error('No model in the sync batch contract'); }, async close() {}}});
-  central.sources.register({id:'generated-sync-files', name:'Generated files', kind:'local-files',
+  await central.sources.register({id:'generated-sync-files', name:'Generated files', kind:'local-files',
     deviceId:'generated-sync-phone', platform:'android'});
   const replies: unknown[] = [];
   const uploads: string[] = [];
@@ -111,18 +111,18 @@ try {
   assert.deepEqual(replay.duplicates, replay.acked);
 
   const {store, files, sources} = central;
-  assert.equal(store.stats().captures, 5);
-  assert.equal(store.evidence([text.id])[0].ocrText, 'Generated text body');
-  const shot = store.evidence([image.id])[0];
+  assert.equal((await store.stats()).captures, 5);
+  assert.equal((await store.evidence([text.id]))[0].ocrText, 'Generated text body');
+  const shot = (await store.evidence([image.id]))[0];
   assert.equal(shot.source, 'screen');
   assert.equal(shot.blobHash, hash(screen));
-  assert.deepEqual(store.assets.read(hash(screen)), screen);
+  assert.deepEqual(await store.assets.read(hash(screen)), screen);
   for (const [ack, original] of [[inline, small], [blob, large]] as const) {
-    assert.equal(files.version(ack.id).object_hash, hash(original));
-    assert.deepEqual(store.assets.read(hash(original)), original);
+    assert.equal((await files.version(ack.id)).object_hash, hash(original));
+    assert.deepEqual(await store.assets.read(hash(original)), original);
   }
-  assert.equal(sources.getSource('generated-sync-notes').name, 'Generated notes');
-  assert.equal(store.evidence([source.id])[0].ocrText, 'Generated source body');
+  assert.equal((await sources.getSource('generated-sync-notes')).name, 'Generated notes');
+  assert.equal((await store.evidence([source.id]))[0].ocrText, 'Generated source body');
   console.log('Real Central ' + first.serverVersion + ' passed 3 gzip NDJSON POSTs, 5 stored and 5 replay duplicates.');
   console.log('Verified text, PNG, inline file, ' + large.length + '-byte file and source item with 1 blob PUT.');
 } finally {
