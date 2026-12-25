@@ -21,6 +21,8 @@ Installation authorizes ordinary setup in the selected environment. Public netwo
 
 Use Node 24 and npm 11. Actually run their version commands; a path alone does not prove its libraries load. macOS native dependency builds need Command Line Tools. [Deployment](deployment.md#native-environment-checks) covers Homebrew PATH/dyld failures and managed media dependencies.
 
+Install a complete PostgreSQL 18 distribution with the matching contrib modules, including `pg_trgm`. Check `postgres`, `initdb`, `pg_ctl`, `pg_isready`, `psql`, `pg_dump` and `pg_restore` in the same bin directory. On macOS use `brew install postgresql@18` and `export MOTE_PG_BIN_DIR="$(brew --prefix postgresql@18)/bin"`. The managed vault runs its own private cluster. For an existing managed vault keep the original PostgreSQL major. An external database owner can enable the required extension with `CREATE EXTENSION IF NOT EXISTS pg_trgm`. The optional `vector` extension enables semantic indexing and is required to restore a vector backup.
+
 Inspect an existing instance's checkout, profile/home, runtime, data location and status before starting another writer. Keep a healthy chosen installation; do not stop an occupied port's process or initialize over a profile. For a new source trial:
 
 ```sh

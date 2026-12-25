@@ -602,3 +602,35 @@ test('managed tools match PG_VERSION before opening a preserved cluster',t=>{
     assert.match(matched.binaries.version,/^17\./);
   }finally{if(previous===undefined)delete process.env.MOTE_PG_BIN_DIR;else process.env.MOTE_PG_BIN_DIR=previous;}
 });
+
+for(const legacy of [false,true])test('managed role survives a different filesystem owner and offline dump: '+(legacy?'old node cluster':'fresh cluster'),async t=>{
+  const dataDir=mkdtempSync('/tmp/mote-pg-role-'),options={dataDir,databaseUrl:''};
+  let runtime=new ManagedPostgresRuntime(options);
+  t.after(async()=>{await runtime.stop();rmSync(dataDir,{force:true,recursive:true});});
+  if(legacy){
+    const {execFileSync}=await import('node:child_process');
+    execFileSync(runtime.binaries.initdb,['-D',runtime.pgdata,'--locale=C','-E','UTF8','-U','node','--auth-local=trust','--auth-host=reject'],{stdio:'pipe'});
+  }
+  await runtime.start();
+  const db=new PgDatabase(runtime.poolConfig);
+  try{
+    assert.equal((await db.get('SELECT current_user AS owner'))?.owner,legacy?'node':'mote');
+    await db.exec("CREATE TABLE generated_role_probe AS SELECT 123 AS value");
+  }finally{await db.close();await runtime.stop();}
+  runtime=await new ManagedPostgresRuntime(options).openForBackup();
+  await runtime.dumpDatabase(join(dataDir,'probe.dump'));
+  const reopened=new PgDatabase(runtime.poolConfig);
+  try{assert.deepEqual(await reopened.get('SELECT * FROM generated_role_probe'),{value:123});}
+  finally{await reopened.close();}
+});
+
+test('a missing required trigram extension produces a safe installation diagnostic',async t=>{
+  const {PgTransaction}=await import('../src/pg-database.js');
+  const {db,close}=await createTestPgDatabase({empty:true});t.after(close);
+  const query=PgTransaction.prototype.query;
+  t.mock.method(PgTransaction.prototype,'query',function(this:InstanceType<typeof PgTransaction>,...args:Parameters<typeof query>){
+    if(args[0].includes('CREATE EXTENSION IF NOT EXISTS pg_trgm'))throw Object.assign(Error('generated private package path'),{code:'0A000'});
+    return query.apply(this,args);
+  });
+  await assert.rejects(installPgEpoch8Schema(db),{code:'MOTE_PG_TRGM_REQUIRED'});
+});

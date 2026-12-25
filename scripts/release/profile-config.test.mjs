@@ -132,7 +132,7 @@ test('Docker uses the same parent-mounted YAML, declared paths and private file 
   }
  }
  assert.equal(await readFile(join(p.directory,'generated/secrets.env'),'utf8'),'\n');
- const clean={...process.env};delete process.env.DOCKER_CONTEXT;delete process.env.DOCKER_HOST;t.after(()=>{if(clean.DOCKER_CONTEXT!==undefined)process.env.DOCKER_CONTEXT=clean.DOCKER_CONTEXT;if(clean.DOCKER_HOST!==undefined)process.env.DOCKER_HOST=clean.DOCKER_HOST;});
+ const clean={...process.env};delete process.env.DOCKER_CONTEXT;delete process.env.DOCKER_HOST;t.after(()=>{if(clean.DOCKER_CONTEXT!==undefined)process.env.DOCKER_CONTEXT=clean.DOCKER_CONTEXT;if(clean.DOCKER_HOST!==undefined)process.env.DOCKER_HOST=clean.DOCKER_HOST;else delete process.env.DOCKER_HOST;});
  const engine=security=>async(_name,args)=>JSON.stringify(args[0]==='context'?'unix:///generated/docker.sock':security);
  const metadata=await stat(p.configFile);assert.equal(await dockerConfigurationUser(p,engine([])),`${metadata.uid}:${metadata.gid}`);await assert.rejects(dockerConfigurationUser(p,engine(['name=rootless'])),/rootless/);await assert.rejects(dockerConfigurationUser(p,engine(['name=userns'])),/userns-remap/);
  process.env.DOCKER_HOST='ssh://generated.invalid';await assert.rejects(dockerConfigurationUser(p,engine([])),/local Unix/);

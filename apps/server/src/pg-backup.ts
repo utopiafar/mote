@@ -75,7 +75,7 @@ export function verifyPackage(root:string,build:NonNullable<BuildInstance['packa
 
 async function loadStage(directory:string,dump:string,vector:boolean,backup?:{source:string;output:string},signal?:AbortSignal){
   signal?.throwIfAborted();
-  const runtime=await new ManagedPostgresRuntime({dataDir:directory,databaseUrl:'',archiveOwner:Boolean(backup),installVector:vector}).start();
+  const runtime=await new ManagedPostgresRuntime({dataDir:directory,databaseUrl:'',installVector:vector}).start();
   const db=new PgDatabase(runtime.poolConfig);
   try{
     if(vector&&!runtime.hasPgVector)throw Error('The backup requires the vector extension');

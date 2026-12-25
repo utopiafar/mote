@@ -13,7 +13,7 @@ import {promisify} from 'node:util';
 import {Client, escapeIdentifier} from 'pg';
 import {normalizePgError, type PgPoolConfig} from './pg-database.js';
 import {StoreError} from './store-error.js';
-import {externalRestoreGuard} from './pg-schema.js';
+import {externalRestoreGuard,installTrigram} from './pg-schema.js';
 
 const run = promisify(execFile);
 // Wait for the utility to exit before tearing down its cluster or files.
@@ -60,8 +60,6 @@ export type ManagedPostgresOptions = {
   databaseUrl?: string;
   binDir?: string;
   fastTestMode?: boolean;
-  /** Use a neutral database owner in disposable backup clusters. */
-  archiveOwner?: boolean;
   /** A lexical restore must stay portable even on a vector-capable host. */
   installVector?: boolean;
   sharedBuffers?: string;
@@ -93,7 +91,7 @@ function removeEmptySocketDir(path: string) {
 function localEnv() {
   // With no inherited locale (LaunchAgents), macOS locale discovery can start
   // threads before the postmaster forks. initdb sets the database CTYPE separately.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('PG')));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('PG') && !key.startsWith('MOTE_')));
   return {...env, LC_ALL: 'C'};
 }
 
@@ -119,7 +117,7 @@ async function createDatabase(config: PgPoolConfig, name: string) {
 }
 
 async function installExtensions(client: Client,vector=true) {
-  await client.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+  await installTrigram(sql=>client.query(sql));
   if(!vector)return false;
   try {
     await client.query('CREATE EXTENSION IF NOT EXISTS vector');
@@ -184,7 +182,7 @@ export class ManagedPostgresRuntime {
     }
     return this.tools=resolvePostgresBinaries(this.options.binDir,major);
   }
-  private get localUser() { return this.options.archiveOwner ? 'mote' : userInfo().username; }
+  private localUser = 'mote';
   get pgdata() { return join(this.dataDir, 'pgdata'); }
 
   get socketDir() {
@@ -325,15 +323,29 @@ export class ManagedPostgresRuntime {
       this.master = this.postmaster();
       if (!this.master || !await this.readyOnSocket()) throw new StoreError('Managed PostgreSQL did not become ready', 503);
     }
+    // The filesystem owner may change during an offline volume migration.
+    // Pre-upgrade clusters used the OS login (node in the original image).
+    // Only accept the bootstrap role on this owned private socket. Keep its
+    // name for pg_dump/psql as well, without altering roles during backup.
     const admin = {...this.poolConfig, database: 'postgres'};
-    await withClient(admin, async client => {
-      const {rows: [config]} = await client.query(`SELECT current_setting('data_directory') AS dir,
-        current_setting('listen_addresses') AS addresses, current_setting('unix_socket_permissions') AS permissions`);
-      if (realpathSync(config.dir) !== realpathSync(this.pgdata) || config.addresses !== '' || config.permissions !== '0700') {
-        throw new StoreError('Managed PostgreSQL must use only its private socket', 409);
+    for(const user of new Set(['mote',userInfo().username,'node'])){
+      try{
+        await withClient({...admin,user}, async client => {
+          const {rows:[config]}=await client.query(`SELECT current_setting('data_directory') AS dir,
+            current_setting('listen_addresses') AS addresses, current_setting('unix_socket_permissions') AS permissions,
+            current_user::regrole::oid=10 AS bootstrap`);
+          if(realpathSync(config.dir)!==realpathSync(this.pgdata)||config.addresses!==''||config.permissions!=='0700')
+            throw new StoreError('Managed PostgreSQL must use only its private socket',409);
+          if(!config.bootstrap)throw new StoreError('Managed PostgreSQL requires its original cluster owner',409);
+        });
+        this.localUser=user;
+        break;
+      }catch(error){
+        if(!hasCode(error,'28000'))throw error;
+        if(user==='node')throw new StoreError('Restart under the original PostgreSQL owner and use portable backup to migrate',409);
       }
-    });
-    if(!existingOnly)await createDatabase(admin, this.databaseName);
+    }
+    if(!existingOnly)await createDatabase({...admin,user:this.localUser}, this.databaseName);
     if (!this.monitor) {
       this.monitor = setInterval(async () => {
         if (!await this.isReady() && this.monitor) process.emitWarning('Managed PostgreSQL health check failed');

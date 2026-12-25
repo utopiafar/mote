@@ -787,6 +787,14 @@ export async function verifyVaultIdentity(db:PgExecutor,directory:string,initial
   publish(row.value);
 }
 
+export async function installTrigram(query:(sql:string)=>Promise<unknown>){
+  try{await query('CREATE EXTENSION IF NOT EXISTS pg_trgm');}
+  catch(error){
+    if(!['0A000','58P01','42501'].includes((error as {code:string}).code))throw error;
+    throw Object.assign(new StoreError('Install pg_trgm for this PostgreSQL version or have the database owner enable it',503),{code:'MOTE_PG_TRGM_REQUIRED'});
+  }
+}
+
 // Installing pgvector later does not change the type of restored columns.
 export async function storedVectorType(db:PgExecutor){
   const types=await db.all<{storage:string}>(`SELECT DISTINCT format_type(atttypid,NULL) storage
@@ -868,7 +876,7 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?
       WHERE key IN ('backend_epoch','schema_version') AND value <> $1`, [version]);
     if (incompatible) throw new StoreError('Incompatible Mote PostgreSQL schema. Epoch 8 requires a clean start.', 409);
 
-    await tx.exec('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+    await installTrigram(sql=>tx.exec(sql));
     if(options.external){
       try{await db.transaction(inner=>inner.exec('CREATE EXTENSION IF NOT EXISTS vector'));}
       catch(error){if(!['0A000','58P01','42501'].includes((error as {code:string}).code))throw error;}

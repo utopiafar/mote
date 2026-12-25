@@ -34,6 +34,17 @@ try {
   assert.equal(config.services.mote.environment.MOTE_CONFIG_FILE, '/config/mote.yaml');
   assert.equal(config.services.mote.ports[0].host_ip, '127.0.0.1');
   assert.notEqual(dev.project, test.project); assert.notEqual(dev.meta.volume, test.meta.volume);
+  // Initialize as the old image would, under a different login from the
+  // host-mapped owner. Exercise both offline migration and legacy role lookup.
+  const legacyUid = process.getuid?.() === 1000 ? 1001 : 1000, legacyUser = `${legacyUid}:${legacyUid}`;
+  const migrateToLegacy = () => run(dev, 'compose', ['--', 'run', '--rm', '--no-deps',
+    'storage-init', 'node', 'scripts/storage-owner-entry.mjs', '--migrate', legacyUser, '/data', dev.modelDirectory]);
+  const asLegacy = (...command) => run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', '--user', legacyUser, 'mote', ...command]);
+  await migrateToLegacy();
+  await asLegacy('/usr/lib/postgresql/18/bin/initdb', '-D', '/data/pgdata', '-E', 'UTF8', '--locale=C.UTF-8',
+    '--auth-local=trust', '--auth-host=reject');
+  await run(dev, 'start', [], {fail:true});
+  await run(dev, 'migrate-storage-owner');
   await run(dev, 'start'); await run(test, 'start');
   const literalContainer = (await run(dev,'compose',['--','ps','--quiet','mote'])).stdout.trim();
   // An invalid generated bundle must reach asset validation as the profile's
@@ -87,10 +98,9 @@ try {
 
   // Exercise the old image's private UID 1000 storage before this host user's explicit migration.
   await run(dev, 'stop');
-  const legacyUid = process.getuid?.() === 1000 ? 1001 : 1000, legacyUser = `${legacyUid}:${legacyUid}`;
-  await run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', '--user', '0:0', '--cap-add', 'CHOWN', '--cap-add', 'DAC_OVERRIDE', 'mote', 'chown', '-R', legacyUser, '/data', dev.modelDirectory]);
+  await migrateToLegacy();
   await run(dev, 'start', [], { fail: true });
-  await run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', '--user', '0:0', '--cap-add', 'DAC_OVERRIDE', 'mote', 'node', '-e', `const fs=require('node:fs'),assert=require('node:assert/strict');assert.equal(fs.statSync('/data/pgdata/PG_VERSION').uid,${legacyUid});`]);
+  await asLegacy('node', '-e', `const fs=require('node:fs'),assert=require('node:assert/strict');assert.equal(fs.statSync('/data/pgdata/PG_VERSION').uid,${legacyUid});`);
   await run(dev, 'migrate-storage-owner');
   await run(dev, 'start');
   assert.equal((await request(dev, `/api/notes/${saved.id}`)).ocrText, saved.text);

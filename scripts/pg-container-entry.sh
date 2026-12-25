@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-if [ "$(id -u)" = 0 ] && [ "${2:-}" != scripts/storage-owner-entry.mjs ]; then
+if [ "$(id -u)" = 0 ] && { [ "${1:-}" != node ] || [ "${2:-}" != scripts/storage-owner-entry.mjs ]; }; then
   echo 'Managed PostgreSQL requires a non-root container user' >&2
   exit 1
 fi

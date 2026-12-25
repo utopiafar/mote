@@ -16,7 +16,7 @@ async function fixture(name,diagnostics={}){const folder=join(directory,name);aw
 const launch=(entry,folder)=>[runner,entry,join(folder,'central.log'),`--mote-instance=${randomUUID()}`];
 const wait=async(check,label)=>{const end=Date.now()+10000;while(!await check()){assert.ok(Date.now()<end,label);await new Promise(resolve=>setTimeout(resolve,20));}};
 try{
- const categories=['archive_sqlite_or_use_new_directory','install_matching_postgres_or_set_mote_pg_bin_dir','verify_database_and_files_pair'];
+ const categories=['archive_sqlite_or_use_new_directory','install_matching_postgres_or_set_mote_pg_bin_dir','install_or_enable_pg_trgm','verify_database_and_files_pair'];
  const startup=await fixture('storage-startup'),driver=join(directory,'startup.mjs');
  await writeFile(driver,`for(const category of ${JSON.stringify([...categories,'generated-private'])})console.error(JSON.stringify({event:'server.start_failed',category,unknown:'generated-private'}));`);
  assert.equal((await command(process.execPath,launch(driver,startup.folder),{env:startup.env})).code,0);

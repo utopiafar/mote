@@ -22,3 +22,18 @@ test('explicit migration checks only the selected known volumes and refuses runn
  assert.deepEqual(calls.filter(args=>args[0]==='ps').map(args=>args[2]),['volume=generated-data','volume=generated-models']);
  let mutated=false;await assert.rejects(migrateStorageOwner(p,{...dependencies,execute:async(_command,args)=>args[0]==='ps'?'generated-running-container':'',compose:async()=>{mutated=true;}}),/Stop every container/);assert.equal(mutated,false);
 });
+
+test('managed entry admits only storage initialization as root and the Compose journey uses that entry',async t=>{
+ const {spawnSync}=await import('node:child_process');
+ const bin=await mkdtemp(join(tmpdir(),'mote-entry-'));t.after(()=>rm(bin,{recursive:true,force:true}));
+ for(const [name,line] of Object.entries({id:'echo 0',getent:'exit 0',node:'echo allowed',other:'echo bypass'}))
+   await writeFile(join(bin,name),'#!/bin/sh\n'+line+'\n',{mode:0o700});
+ const entry=(...args)=>spawnSync('/bin/sh',['scripts/pg-container-entry.sh',...args],
+   {cwd:new URL('../../',import.meta.url),env:{PATH:bin},encoding:'utf8'});
+ const script='scripts/storage-owner-entry.mjs';
+ assert.equal(entry('node',script).stdout.trim(),'allowed');
+ for(const args of [['node','-e',''],['other',script],['chown','-R']])assert.equal(entry(...args).status,1);
+ const journey=await readFile(new URL('../test-profiles-container.mjs',import.meta.url),'utf8');
+ assert.doesNotMatch(journey,/'--user', '0:0'.*'mote'/);
+ assert.match(journey,/'storage-init', 'node', 'scripts\/storage-owner-entry.mjs', '--migrate'/);
+});

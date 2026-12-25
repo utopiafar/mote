@@ -39,6 +39,7 @@ COPY scripts/pg-container-entry.sh /usr/local/bin/mote-entry
 ENTRYPOINT ["sh", "/usr/local/bin/mote-entry"]
 RUN /usr/lib/postgresql/18/bin/postgres --version && /usr/lib/postgresql/18/bin/pg_dump --version && \
     /usr/lib/postgresql/18/bin/pg_restore --version && /usr/lib/postgresql/18/bin/psql --version && \
+    test -f /usr/share/postgresql/18/extension/pg_trgm.control && \
     test -f /usr/share/postgresql/18/extension/vector.control
 WORKDIR /app
 ENV NODE_ENV=production MOTE_CONFIG_FILE=/config/mote.yaml ELECTRON_SKIP_BINARY_DOWNLOAD=1
