@@ -25,8 +25,10 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
   const heartbeatMs=options.heartbeatMs??25_000;
   const maxConnections=options.maxConnections??32;
   const connections=new Set<()=>void>();
+  let closed=false;
 
   app.get('/api/events',async(_request,reply)=>{
+    if(closed)return reply.code(503).send();
     if(connections.size>=maxConnections)return reply.code(429).header('Retry-After','30').send({error:'events_limit'});
     // Subscribe first so a commit during the initial SELECT cannot be lost.
     const sent={...initialRevisions};
@@ -43,7 +45,8 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
     try{Object.assign(sent,await projections.snapshot());}
     catch(error){unsubscribe();throw error;}
     finally{connections.delete(unsubscribe);}
-    if(reply.raw.destroyed){unsubscribe();return reply;}
+    if(reply.raw.destroyed||reply.raw.writableEnded){unsubscribe();return reply;}
+    if(closed){unsubscribe();return reply.code(503).send();}
     reply.hijack();
     const response=reply.raw;
     response.writeHead(200,{
@@ -64,6 +67,7 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
       clearInterval(heartbeat);
       unsubscribe();
       connections.delete(cleanup);
+      if(!response.destroyed&&!response.writableEnded)response.end();
     };
     const flush=()=>{
       debounce=undefined;
@@ -89,8 +93,9 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
 
   const controller:EventsSseController={
     get activeConnections(){return connections.size;},
-    close(){for(const cleanup of [...connections])cleanup();},
+    close(){closed=true;for(const cleanup of [...connections])cleanup();},
   };
-  app.addHook('onClose',async()=>controller.close());
+  // Hijacked responses keep the HTTP server open until the stream ends.
+  app.addHook('preClose',async()=>controller.close());
   return controller;
 }

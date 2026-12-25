@@ -36,6 +36,19 @@ const note=(deviceId='synthetic-phone')=>({id:randomUUID(),deviceId,deviceName:'
 const source=(id:string,deviceId='synthetic-phone')=>({id,deviceId,name:'Synthetic source',kind:'local-files',platform:'import',retention:'snapshot',enabled:true});
 const item=()=>({externalId:'one',revision:randomUUID(),observedAt:new Date().toISOString(),title:'Synthetic file',text:'Synthetic file evidence',kind:'file',layer:'snapshot'});
 
+test('Central shutdown finishes the owner event stream while the browser is still connected',async t=>{
+  const {app}=await fixture(t);
+  const origin=await app.listen({host:'127.0.0.1',port:0});
+  const stream=await fetch(origin+'/api/events',{headers:headers(),signal:AbortSignal.timeout(5000)});
+  assert.equal(stream.status,200);
+  const reader=stream.body!.getReader();
+  assert.match(new TextDecoder().decode((await reader.read()).value),/event: ready/);
+  const closing=app.close();
+  while(!(await reader.read()).done){/* drain events already sent before shutdown */}
+  await closing;
+  assert.equal(app.server.listening,false);
+});
+
 test('root tickets issue independent durable owner sessions and logout disconnects only that event stream',async t=>{
   const {app,directory,restart}=await fixture(t);
   const issue=async(expiresAt?:number)=>{
