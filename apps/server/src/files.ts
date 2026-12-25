@@ -882,7 +882,7 @@ export class FileStore {
       await authorize();return {id:head.captureId,duplicate:true};
     }
     const revision=sha256(JSON.stringify([hash,item.title,item.uri,item.document,head?.revision??null]));
-    const asset=await this.store.assets.put(bytes);
+    const asset=await this.store.assets.putParts([bytes],bytes.length,undefined,authorize);
     try{
       return await this.store.db.transaction(async tx=>this.publish(tx,fileRevisionSchema.parse({sourceId,
         relativePath:`recordings/${sha256(item.externalId)}.json`,previousRevision:head?.revision??null,

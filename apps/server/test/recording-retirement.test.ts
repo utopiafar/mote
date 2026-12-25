@@ -17,7 +17,9 @@ import {EXECUTION_POLICIES} from '../src/execution-policy.js';
 import {feishuTranscript} from '../src/connectors/recording-formats.js';
 
 function deferred(){let resolve!:()=>void;return {promise:new Promise<void>(done=>resolve=done),resolve};}
-for(const phase of ['account','discover','metadata','transcript','media'] as const)test(`recording close waits for an uncooperative ${phase} call before retiring its provider while shared siblings continue`,async t=>{
+for(const scenario of ['account','discover','metadata','transcript','media','media with a staged transcript'] as const)test(`recording close waits for an uncooperative ${scenario} call before retiring its provider while shared siblings continue`,async t=>{
+ const staged=scenario==='media with a staged transcript'?deferred():undefined;
+ const phase=scenario==='media with a staged transcript'?'media':scenario;
  const directory=await mkdtemp(join(tmpdir(),'mote-recording-retirement-')),store=await openTestStore(directory),materials=new MaterialStore(store),engine=new ExecutionEngine(store),pipelines=new SourcePipelineRuntime(store,materials,[],testScope(t),engine);await pipelines.ready;
  const sources=new SourceStore(store,pipelines),files=new FileStore(store,sources),entered=deferred(),held=deferred();let enabled=false,exited=false,retired=0,sibling=0;
  sources.capabilities.register('generated.recordings',{lifecycle:'continuous',discovery:'provider-list',listening:'polling',readOriginal:'explicit-provider-read',synchronization:'revisions',externalWrite:false});
@@ -29,7 +31,18 @@ for(const phase of ['account','discover','metadata','transcript','media'] as con
  t.after(async()=>{restore();held.resolve();await connector.close();await files.close();await pipelines.close();await materials.index?.close();await engine.close();await store.close();await rm(directory,{recursive:true,force:true});});
  const disposeSibling=engine.register({kind:'generated.sibling',pool:'generated.sibling',policy:EXECUTION_POLICIES.localProcessing,concurrency:()=>1,validate:()=>true,execute:async()=>null,commit:()=>{sibling++;}});t.after(disposeSibling);
  await connector.init();await connector.connect();enabled=true;
+ if(staged){
+  // The transcript and media are siblings. Hold the real asset INSERT's
+  // continuation until the media provider is released during shutdown.
+  const run=store.db.run.bind(store.db);
+  t.mock.method(store.db,'run',async(sql:string,params?:readonly unknown[])=>{
+   const result=await run(sql,params);
+   if(sql.trimStart().startsWith('INSERT INTO assets(')){staged.resolve();await held.promise;}
+   return result;
+  });
+ }
  await connector.select({enabled:true,start:'2026-09-01T00:00:00Z',end:'2026-10-01T00:00:00Z',autoSync:false,backupAudio:true});await entered.promise;
+ if(staged)await staged.promise;
  // Draining the sibling alone says nothing about interruption receipts for
  // other jobs on the shared engine. Include the held job and its peers so
  // their logical retirement is complete before measuring late provider IO.
@@ -44,6 +57,7 @@ for(const phase of ['account','discover','metadata','transcript','media'] as con
  const late=t.mock.method(store.db,'query');
  restore=()=>late.mock.restore();
  held.resolve();await first;restore();assert.equal(late.mock.callCount(),0);assert.equal(retired,1);assert.equal(closed,true);
+ if(staged)assert.equal(await store.db.get('SELECT 1 FROM assets LIMIT 1'),undefined);
  assert.equal(connector.close(),first);await first;
  const after=await engine.enqueue('generated-sibling-after-close','generated.sibling',{});await engine.drain([after]);assert.equal(sibling,2);
 });

@@ -277,9 +277,12 @@ export class AssetStore {
     for(const value of readAssetParts(metadataPath))partChecksums[value.part]=value.hash;
     const metaJson=JSON.stringify({partChecksums});
     if(existsSync(destination))this.verify({hash,bytes:size,parts:part,format:'chunks',metadata_json:metaJson});
+    await authorize?.();
     await db.run(`INSERT INTO assets(hash,bytes,parts,format,mime,metadata_json)
       VALUES($1,$2,$3,'chunks','application/octet-stream',$4) ON CONFLICT(hash) DO UPDATE SET
       parts=excluded.parts,format='chunks',metadata_json=excluded.metadata_json`,[hash,size,part,metaJson]);
+    // The write can outlive its grant. Roll back before installing bytes or acquiring a pin.
+    await authorize?.();
     owner.assertHeld();
     unlinkSync(metadataPath);
     if(!existsSync(destination)){syncDirectory(staging);renameSync(staging,destination);syncDirectory(this.directory);}
