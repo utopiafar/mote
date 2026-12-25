@@ -12,6 +12,7 @@ import type {ActionProposal} from '@mote/shared';
 import {buildApp} from '../../server/src/app.js';
 import {authorizeFixtureModels} from '../../server/test/fixtures/model-authorization.js';
 import {ApiError,type Api} from '../src/api.js';
+import {resources} from '../src/resource-cache.js';
 import {Actions} from '../src/plugins/work/Actions.js';
 import {ActionCapabilitySettings} from '../src/plugins/work/ActionCapabilitySettings.js';
 
@@ -61,7 +62,7 @@ async function ui(t:import('node:test').TestContext,hash:string){
  for(const [key,value] of Object.entries({window:dom.window,location:dom.window.location,document:dom.window.document,HTMLElement:dom.window.HTMLElement,localStorage:dom.window.localStorage,IS_REACT_ACT_ENVIRONMENT:true})){before.set(key,Object.getOwnPropertyDescriptor(globalThis,key));Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});}
  dom.window.HTMLElement.prototype.scrollIntoView=()=>{};dom.window.scrollTo=()=>{};const root=createRoot(dom.window.document.getElementById('root')!);
  t.after(async()=>{await act(async()=>root.unmount());for(const [key,value] of before){if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);}dom.window.close();});
- const tick=async()=>{await act(async()=>new Promise(resolve=>setTimeout(resolve,5)));};
+ const tick=async()=>{await act(async()=>new Promise<void>(resolve=>setImmediate(resolve)));};
  const until=async(check:()=>boolean)=>{const deadline=Date.now()+10000;while(!check()){assert.ok(Date.now()<deadline,'UI did not reach expected state');await tick();}};
  return {root,d:dom.window.document,w:dom.window,tick,until};
 }
@@ -75,10 +76,51 @@ test('real action approval preserves the exact proposal, target device and calen
  const approved=await api.request<ActionProposal>('/api/actions/'+proposal.id+'/confirm',{method:'POST',body:JSON.stringify({version:proposal.version,event:proposal.event,target:{deviceId,calendarId}})});
  assert.equal(approved.id,proposal.id);assert.equal(approved.version,proposal.version+1);assert.equal(approved.status,'approved');assert.deepEqual(approved.target,{deviceId,calendarId});assert.match(approved.operationId!,/^[0-9a-f-]{36}$/i);
  const {root,d,until}=await ui(t,'#/actions?action='+proposal.id);
- await act(async()=>root.render(React.createElement(Actions,{api,onOpen:()=>{}})));
+ const list=Promise.withResolvers<void>(),pending=Promise.withResolvers<void>();
+ const view=apiFor(node,token,call=>{
+  if(call.path==='/api/actions?cursor=0'){pending.resolve();return list.promise;}
+ });
+ await act(async()=>root.render(React.createElement(Actions,{api:view.api,onOpen:()=>{}})));
+ await act(async()=>pending.promise);
+ const focused=resources(view.api).get<ActionProposal>('/api/actions/'+proposal.id);
+ await until(()=>focused.getSnapshot().data?.version===approved.version);
+ assert.deepEqual(focused.getSnapshot().data?.target,{deviceId,calendarId});
+ assert.ok(d.querySelector('.actions-final .loading[role=status]'));
+ assert.ok(!d.querySelector('.calendar-final-detail'),'target labels are still loading');
+ assert.doesNotMatch(d.body.textContent!,/目标设备|generated-work-calendar/);
+ await act(async()=>list.resolve());
  await until(()=>!!d.querySelector('.calendar-final-detail'));
+ assert.ok(!d.querySelector('.actions-final .loading'));
  const detail=d.querySelector('.calendar-final-detail')!.textContent!;
  assert.match(detail,/Generated schedule/);assert.match(detail,/已生效 · 待设备同步/);assert.match(detail,/Generated Mac · Generated work calendar/);
+});
+
+test('list-first approval cannot regress when an older focused proposal arrives last',async t=>{
+ const {node,token,proposal}=await fixture(t);
+ const release=Promise.withResolvers<void>(),pending=Promise.withResolvers<void>();
+ const path='/api/actions/'+proposal.id;
+ const {api}=apiFor(node,token,call=>{
+  if(call.path===path){pending.resolve();return release.promise;}
+ });
+ const {root,d,until}=await ui(t,'#/actions?action='+proposal.id);
+ await act(async()=>root.render(React.createElement(Actions,{api,onOpen:()=>{}})));
+ await act(async()=>pending.promise);
+ await until(()=>!!d.querySelector('.calendar-final-detail'));
+ assert.match(d.querySelector('.calendar-final-detail')!.textContent!,/Generated schedule/);
+ const approved=await api.request<ActionProposal>(path+'/confirm',{method:'POST',body:JSON.stringify({version:proposal.version,event:proposal.event,target:{deviceId,calendarId}})});
+ assert.equal(approved.version,proposal.version+1);
+ assert.deepEqual(approved.target,{deviceId,calendarId});
+ await act(async()=>resources(api).get('/api/actions?cursor=0').refresh());
+ const detail=()=>d.querySelector('.calendar-final-detail')!.textContent!;
+ await until(()=>detail().includes('已生效 · 待设备同步'));
+ assert.match(detail(),/Generated Mac · Generated work calendar/);
+ await act(async()=>release.resolve());
+ const old=resources(api).get<ActionProposal>(path);
+ await until(()=>old.getSnapshot().data?.version===proposal.version);
+ assert.equal(old.getSnapshot().data?.status,'proposed');
+ assert.match(detail(),/已生效 · 待设备同步/);
+ assert.match(detail(),/Generated Mac · Generated work calendar/);
+ assert.ok(!button(d,'核对并添加'));
 });
 
 test('the work plugin cannot approve a real device whose calendar capability is unavailable',async t=>{
