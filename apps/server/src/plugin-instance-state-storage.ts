@@ -54,19 +54,24 @@ export class InstanceState implements StateStore {
     });
   }
 
-  compareAndSet(key: string, expectedRevision: number | null, value: StateValue, condition?: StateWriteCondition, ...namespace: never[]): Promise<StateRecord> {
-    return this.admit(async () => {
-      this.rejectNamespace(namespace);
-      if (condition !== undefined) {
-        if (!condition || typeof condition !== 'object' || Array.isArray(condition) || !['sourceId,syncScopeVersion','sourceId,syncAccessVersion,syncScopeVersion'].includes(Object.keys(condition).sort().join(','))) throw new StateError('invalid_namespace');
-        if (!sourceIdSchema.safeParse(condition.sourceId).success || !Number.isSafeInteger(condition.syncScopeVersion) || condition.syncScopeVersion < 0 ||
-            (condition.syncAccessVersion!==undefined&&(!Number.isSafeInteger(condition.syncAccessVersion)||condition.syncAccessVersion<0))) throw new StateError('invalid_condition');
-      }
-      this.key(key);
-      if (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) throw new StateError('invalid_revision');
-      const json = this.serialize(value);
-      return this.write(key, expectedRevision, json, Buffer.byteLength(json), condition);
-    });
+  async compareAndSet(key: string, expectedRevision: number | null, value: StateValue, condition?: StateWriteCondition, ...namespace: never[]): Promise<StateRecord> {
+    this.current();
+    this.rejectNamespace(namespace);
+    // Keep the submitted cursor and source pin together. A plugin may reuse or
+    // mutate either object as soon as this call returns its promise.
+    let pin: StateWriteCondition | undefined;
+    if (condition !== undefined) {
+      if (!condition || typeof condition !== 'object' || Array.isArray(condition) ||
+          !['sourceId,syncScopeVersion','sourceId,syncAccessVersion,syncScopeVersion'].includes(Object.keys(condition).sort().join(','))) throw new StateError('invalid_namespace');
+      const {sourceId,syncScopeVersion,syncAccessVersion}=condition;
+      if (!sourceIdSchema.safeParse(sourceId).success || !Number.isSafeInteger(syncScopeVersion) || syncScopeVersion < 0 ||
+          (syncAccessVersion!==undefined&&(!Number.isSafeInteger(syncAccessVersion)||syncAccessVersion<0))) throw new StateError('invalid_condition');
+      pin={sourceId,syncScopeVersion,syncAccessVersion:syncAccessVersion??0};
+    }
+    this.key(key);
+    if (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) throw new StateError('invalid_revision');
+    const json=this.serialize(value);
+    return this.admit(()=>this.write(key,expectedRevision,json,Buffer.byteLength(json),pin));
   }
 
   checkpoint(...namespace: never[]): Promise<StateCheckpoint> {
@@ -103,6 +108,7 @@ export class InstanceState implements StateStore {
     return db.transaction(async tx=>{
       await lockEvidence(tx,['plugin:state:'+this.nsKey()]);
       this.current();
+      tx.assertAtCommit(()=>this.current());
       if(condition){
         const source=await tx.get<{config_json:SourceConnection}>(`SELECT config_json FROM sources
           WHERE id=$1 AND kind=ANY($2::text[]) AND enabled AND NOT excluded AND config_json->>'id'=id FOR SHARE`,

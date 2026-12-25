@@ -1,6 +1,6 @@
 import {openTestStore} from './helpers/pg-test-harness.js';
 import {rejectCheckpoint,testInstanceState as createInstanceState} from './fixtures/plugin-storage.js';
-import {rejectPgWrites} from './fixtures/pg-writer.js';
+import {pauseNextTransaction,rejectPgWrites} from './fixtures/pg-writer.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync, rmSync} from 'node:fs';
@@ -230,9 +230,9 @@ test('quiesce rejects new admissions, stop rejects the old scope, and state is a
   assert.equal(JSON.stringify(host.snapshot()).includes('private-value'), false);
   assert.equal(JSON.stringify(host.snapshot()).includes('secret'), false);
 
-  const pending = a.state.compareAndSet('late', null, 1);
+  const rejected = assert.rejects(a.state.compareAndSet('late', null, 1), (error: StateError) => error.code === 'quiesced');
   await a.handle.quiesce();
-  await assert.rejects(pending, (error: StateError) => error.code === 'quiesced');
+  await rejected;
   await assert.rejects(a.state.get('secret'), (error: StateError) => error.code === 'quiesced');
   await a.handle.close('disabled');
   await assert.rejects(a.state.get('secret'), (error: StateError) => error.code === 'stale_scope');
@@ -242,10 +242,50 @@ test('source-conditional state commits check the host-bound source kind and scop
  const {store}=await fixture(t),{SourceStore}=await import('../src/sources.js'),sources=new SourceStore(store);
  await sources.register({id:'permitted-source',name:'Generated permitted source',kind:'custom',deviceId:'generated',platform:'import'});await sources.register({id:'other-source',name:'Generated other source',kind:'upload',deviceId:'generated',platform:'import'});
  const bound=new PluginHost(hostIdentity,undefined,undefined,{stateFor:scope=>createInstanceState(store,scope,undefined,['custom'])});t.after(()=>bound.close());const a=await install(bound,'source-condition');
- const pin={sourceId:'permitted-source',syncScopeVersion:0};const pending=a.state.compareAndSet('scan',null,{cursor:'old'},pin);await sources.update(pin.sourceId,{initialSync:'new_only'});await sources.update(pin.sourceId,{initialSync:'all'});
- await assert.rejects(pending,(error:StateError)=>error.code==='condition_failed');assert.equal(await a.state.get('scan'),undefined,'the source may change after CAS admission and before its actual write');
+ const pin={sourceId:'permitted-source',syncScopeVersion:0};
+ const pending=await pauseNextTransaction(t,store,()=>a.state.compareAndSet('scan',null,{cursor:'old'},pin));
+ const rejected=assert.rejects(pending.work,(error:StateError)=>error.code==='condition_failed');
+ try{
+   await sources.update(pin.sourceId,{initialSync:'new_only'});
+   await sources.update(pin.sourceId,{initialSync:'all'});
+ }finally{pending.release();await rejected;}
+ assert.equal(await a.state.get('scan'),undefined,'the source may change after CAS admission and before its actual write');
  for(const sourceId of ['other-source','missing-source'])await assert.rejects(a.state.compareAndSet('foreign',null,{}, {sourceId,syncScopeVersion:0}),(error:StateError)=>error.code==='condition_failed');
  const ordinaryHost=stateHost(store);t.after(()=>ordinaryHost.close());const ordinary=await install(ordinaryHost,'ordinary-condition');await assert.rejects(ordinary.state.compareAndSet('scan',null,{}, {sourceId:pin.sourceId,syncScopeVersion:2}),(error:StateError)=>error.code==='condition_failed');await ordinary.handle.close();
  assert.equal((await a.state.compareAndSet('scan',null,{cursor:'new'},{sourceId:pin.sourceId,syncScopeVersion:2})).revision,1);
  await assert.rejects((a.state as any).compareAndSet('forged',null,{}, {...pin,instanceId:'another-instance'}),(error:StateError)=>error.code==='invalid_namespace');
+});
+
+test('a caller cannot replace an admitted source condition while the state writer awaits storage',async t=>{
+  const {store}=await fixture(t),{SourceStore}=await import('../src/sources.js'),sources=new SourceStore(store);
+  const pin={sourceId:'generated-condition',syncScopeVersion:0,syncAccessVersion:0};
+  await sources.register({id:pin.sourceId,name:'Generated source',kind:'custom',deviceId:'generated',platform:'import'});
+  const bound=new PluginHost(hostIdentity,undefined,undefined,{stateFor:scope=>createInstanceState(store,scope,undefined,['custom'])});
+  t.after(()=>bound.close());
+  const {state}=await install(bound,'generated-mutable-condition');
+  const pending=await pauseNextTransaction(t,store,()=>state.compareAndSet('scan',null,{cursor:'stale'},pin));
+  const rejected=assert.rejects(pending.work,{code:'condition_failed'});
+  try{
+    await sources.update(pin.sourceId,{enabled:false});
+    await sources.update(pin.sourceId,{enabled:true});
+    pin.syncAccessVersion=1;
+  }finally{pending.release();await rejected;}
+  assert.equal(await state.get('scan'),undefined);
+  const sample={cursor:'admitted'};
+  const written=state.compareAndSet('scan',null,sample,pin);
+  sample.cursor='changed';
+  assert.deepEqual((await written).value,{cursor:'admitted'});
+  assert.deepEqual((await state.get('scan'))?.value,{cursor:'admitted'});
+});
+
+test('a joined state write cannot outlive its activation at the outer commit',async t=>{
+  const {store,host}=await fixture(t),a=await install(host,'generated-retired');
+  const old=await a.state.compareAndSet('control',null,{cursor:'prior'});
+  const commit=bindInstanceStateCommit(a.state,'control');
+  await assert.rejects(store.db.transaction(async()=>{
+    assert.equal((await commit(old.revision,{cursor:'late'})).revision,2);
+    await a.handle.close('disabled');
+  }),{code:'stale_scope'});
+  const fresh=await install(host,'generated-retired');
+  assert.deepEqual(await fresh.state.get('control'),old);
 });
