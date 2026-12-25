@@ -68,7 +68,8 @@ class RecordEditorInstrumentedTest {
             waitUntil("Explicit save must enter durable offline queue") { context.queue().depth() == 1 }
             assertEquals(priorDraft, context.recordDraftStore().draft().toString())
         }
-        val event = context.queue().peek()!!
+        val event = retainedSharedNote()
+        assertFalse("Offline save is still waiting for attachment receipts", event.getBoolean("uploaded"))
         assertEquals("My separate generated comment", event.getString("ocrText"))
         assertEquals("Generated third-party original", event.getJSONObject("metadata").getJSONObject("noteOrigin").getString("text"))
         assertEquals("This is a saved third-party quotation, not my own experience", event.getJSONObject("metadata").getString("ownerDescription"))
@@ -79,8 +80,9 @@ class RecordEditorInstrumentedTest {
         context.recordDraftStore().edit("", org.json.JSONArray(), org.json.JSONObject().put("kind", "manual"))
         file.delete()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            waitUntil("Home must be rendered") { var ready = false; scenario.onActivity { ready = views(it.window.decorView).any { view -> view.tag == "home-record-action" } }; ready }
-            scenario.onActivity { screenshot(it, "home"); it.openGeneratedMenu(); views(it.window.decorView).single { view -> view.tag == "menu:资料与记忆" }.performClick() }
+            waitUntil("Home must be rendered") { var ready = false; scenario.onActivity { ready = views(it.window.decorView).any { view -> view.isShown && view.tag == "chat-add" && view.isClickable } }; ready }
+            scenario.onActivity { screenshot(it, "home"); assertTrue(views(it.window.decorView).single { view -> view.isShown && view.tag == "local-tab:library" }.performClick()) }
+            waitUntil("Library shows the saved note offline") { var ready = false; scenario.onActivity { ready = views(it.window.decorView).any { view -> view.isShown && view.tag == "library-record:" + event.getString("id") } }; ready }
             scenario.onActivity { screenshot(it, "library") }
         }
     }
@@ -448,21 +450,34 @@ class RecordEditorInstrumentedTest {
             }
         } finally { store.clear() }
     }
+    // The note is retained but not dispatchable until every attached file has a receipt.
+    private fun retainedSharedNote(): org.json.JSONObject {
+        val queue = context.queue()
+        val rows = queue.capturePage("1970-01-01T00:00:00Z", java.time.Instant.now().plusSeconds(1).toString(), limit = 60, source = "note").getJSONArray("items")
+        return (0 until rows.length()).mapNotNull { queue.capture(rows.getJSONObject(it).getString("id")) }.single {
+            it.optString("ocrText") == "My separate generated comment" && it.optJSONObject("metadata")?.optJSONObject("noteOrigin")?.optString("text") == "Generated third-party original"
+        }
+    }
     @Test fun synchronizeOfflineRecordThroughRealWorkManagerAndVerifyOriginalBytes() {
         val args = InstrumentationRegistry.getArguments()
         org.junit.Assume.assumeTrue(args.getString("recordEditorFixture") == "true" && args.containsKey("uiJourneyServer"))
         require(Build.FINGERPRINT.contains("emu64a") && context.packageName.endsWith(".dev"))
         val settings = Settings(context); val server = args.getString("uiJourneyServer")!!; val token = args.getString("uiJourneyToken")!!
-        val pending = context.queue().peek() ?: run {
-            val rows = context.queue().capturePage("1970-01-01T00:00:00Z", java.time.Instant.now().plusSeconds(1).toString(), limit = 60, source = "note").getJSONArray("items")
-            (0 until rows.length()).mapNotNull { context.queue().capture(rows.getJSONObject(it).getString("id")) }.singleOrNull {
-                it.optString("ocrText") == "My separate generated comment" && it.optJSONObject("metadata")?.optJSONObject("noteOrigin")?.optString("text") == "Generated third-party original"
-            } ?: error("Run the offline save journey first; exactly one retained generated note required")
-        }
-        ConnectionGuard.change(context, server, bindLocal = true) { settings.save(settings.read().copy(server = server, token = token, syncMode = "manual"), confirmCentralEndpoint = true) }
-        UploadWorker.schedule(context, settings.read(), true)
+        val pending = retainedSharedNote()
+        val id = pending.getString("id")
         val deadline = SystemClock.elapsedRealtime() + 120000
-        while (context.queue().pendingSync().count > 0 && SystemClock.elapsedRealtime() < deadline) Thread.sleep(100)
+        require(java.net.URI(server).host in setOf("10.0.2.2", "127.0.0.1", "localhost"))
+        // Serialize the fixture's endpoint change with startup queue readers.
+        check(ConnectionGuard.beginReconfiguration())
+        try {
+            ConnectionGuard.reconfigure(context, server, bindLocal = true) {
+                check(!settings.enabled && !ProjectionService.running)
+                settings.save(settings.read().copy(server = server, token = token, syncMode = "manual"), confirmCentralEndpoint = true)
+            }
+        } finally { ConnectionGuard.endReconfiguration() }
+        UploadWorker.schedule(context, settings.read(), true)
+        while ((!context.queue().capture(id)!!.getBoolean("uploaded") || context.queue().pendingSync().count > 0) && SystemClock.elapsedRealtime() < deadline) Thread.sleep(100)
+        assertTrue("The saved note itself must be acknowledged", context.queue().capture(id)!!.getBoolean("uploaded"))
         assertEquals("Actual upload must ACK the multimodal record", 0, context.queue().pendingSync().count)
         val client = CentralClient(server, token)
         val remote = client.get("/api/captures/" + pending.getString("id"))
