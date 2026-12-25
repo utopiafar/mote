@@ -17,7 +17,7 @@ import {ContextAnnotationStore} from './context-annotations.js';
 import {InvalidationCoordinator} from './invalidation-coordinator.js';
 import {IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {SourceContextStore} from './source-context.js';
-import {captureContextMembers,isCaptureContextSourceId} from './capture-context.js';
+import {captureContextLineages,captureContextMembers,isCaptureContextSourceId} from './capture-context.js';
 import type {LibraryMaterialType} from '@mote/shared';
 import {materialTypePredicate} from './material-type-filter.js';
 import {retireMemoryProducts} from './memory-evidence-revocation.js';
@@ -110,7 +110,9 @@ export type CodingRequest={id:string;offset:number;quote:string;eventId:string;r
 type HeadRow={id:string;source_id:string;external_id:string;kind:string;revision:string;sequence:number;retired:number;min_visible_sequence:number;created_at:Date;updated_at:Date};
 type RevisionRow={manifest:string;revision:string;sequence:number;version_created_at:Date;text_length:number;block_count:number;member_count:number;asset_count:number;draft_hash:string|null};
 type EvidenceContextInput={anchor_id:string;evidence_id:string;chunk_capture_id:string|null;declaration_seed:boolean};
-type EvidenceContexts={annotations:Map<string,ItemAnnotationEntry[]>;materials:Map<string,AttributionContext|undefined>;originals:Map<string,AttributionContext>;anchors:Map<string,string>;inputs:Map<string,EvidenceContextInput[]>;chunks:Map<string,string>};
+type EvidenceParent={capture_id:string;id:string;revision:string;manifest:string;entries?:ItemAnnotationEntry[]};
+type OriginalContext={parents:EvidenceParent[];entries?:ItemAnnotationEntry[];channels?:Map<string,string[]>;imageSource?:string};
+type EvidenceContexts={raw:Map<string,OriginalContext>;annotations:Map<string,ItemAnnotationEntry[]>;materials:Map<string,AttributionContext|undefined>;originals:Map<string,AttributionContext>;anchors:Map<string,string>;inputs:Map<string,EvidenceContextInput[]>;chunks:Map<string,string>};
 type EvidenceAnchorRow={id:string;material_id:string;revision:string;block_id:string};
 type EvidenceBlockRow={id:string;text:string;locator:string|null;evidence_context:string|null};
 type CurrentEvidenceRow={id:string;revision:string;evidence_revision:string};
@@ -375,12 +377,43 @@ export class MaterialStore {
       const entries=await this.annotations.itemEntriesForLineages(groups);
       groups.forEach(({anchor},i)=>annotations.set(anchor,entries[i]));
     }
-    const contexts:EvidenceContexts={annotations,materials:new Map(),originals:new Map(),anchors,inputs,chunks};
+    const raw=await this.originalContexts([...new Set(unresolved.map(id=>chunks.get(id)??id))]);
+    const contexts:EvidenceContexts={raw,annotations,materials:new Map(),originals:new Map(),anchors,inputs,chunks};
     return await asyncMap(records,async record=>await this.contextForEvidenceWithin(record,contexts));
   }
   private async contextChunkParents(ids:readonly string[]):Promise<{id:string;capture_id:string}[]> {
     if(!ids.length)return [];
     return await this.store.db.all('SELECT id,item_id AS capture_id FROM item_chunks WHERE id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb))',[JSON.stringify(ids)]) as {id:string;capture_id:string}[];
+  }
+  private async originalContexts(ids:string[]){
+    const raw=new Map<string,OriginalContext>(ids.map(id=>[id,{parents:[]}]));
+    if(!ids.length)return raw;
+    // Follow file ancestors before selecting their visible material revisions.
+    const parents=await this.store.db.all<EvidenceParent>(`WITH RECURSIVE originals(seed,id) AS (
+      SELECT id,id FROM unnest($1::text[]) w(id) UNION SELECT o.seed,l.owner_id FROM evidence_links l JOIN originals o ON l.owner_type='file' AND l.target_type='item' AND l.target_id=o.id AND l.role='file_evidence')
+      SELECT DISTINCT o.seed AS capture_id,h.item_id AS id,h.revision,(r.metadata_json->>'manifest') AS manifest FROM originals o
+      JOIN evidence_links m ON m.owner_type='${MATERIAL_REV_OWNER}' AND m.target_type='capture' AND m.target_id='capture:'||o.id
+      JOIN material_state h ON h.id='mh:'||(m.metadata_json->>'material_id') AND h.kind='material_head' AND h.revision=(m.metadata_json->>'revision')
+      JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision'
+      WHERE h.current=true AND CAST((h.metadata_json->>'sequence') AS INTEGER)>=CAST(COALESCE(h.metadata_json->>'min_visible_sequence','1') AS INTEGER) ORDER BY o.seed,h.item_id`,[ids]);
+    for(const parent of parents)raw.get(parent.capture_id)!.parents.push(parent);
+    if(parents.length>1)await this.readMetadata(parents.map(({id,revision})=>({id,revision})));
+    const direct=ids.filter(id=>!raw.get(id)!.parents.length);
+    const groups=[...parents.map(parent=>({materialId:parent.id,ids:[parent.capture_id]})),...direct.map(id=>({ids:[id]}))];
+    const annotations=await this.annotations.itemEntriesForLineages(groups);
+    parents.forEach((parent,i)=>parent.entries=annotations[i]);
+    if(direct.length){
+      const channels=await captureContextLineages(this.store,direct.map(id=>[id]));
+      direct.forEach((id,i)=>{
+        const row=raw.get(id)!;
+        row.entries=annotations[parents.length+i];
+        row.channels=channels[i];
+      });
+      const images=await this.store.db.all<{id:string;source_id:string}>(`SELECT w.id,q.revision AS source_id FROM unnest($1::text[]) w(id)
+        JOIN pipeline_work_queue q ON q.id='img_in:'||w.id AND q.kind='image_input'`,[direct]);
+      for(const row of images)raw.get(row.id)!.imageSource=row.source_id;
+    }
+    return raw;
   }
   private async contextForEvidenceWithin(record:CaptureRecord,contexts?:EvidenceContexts):Promise<AttributionContext> {
     const id=contexts?contexts.anchors.get(record.id):(await this.store.db.get("SELECT item_id AS material_id FROM material_state WHERE id=$1 AND kind='material_evidence'",[materialEvidenceId(record.id)]))?.material_id as string|undefined;
@@ -407,19 +440,13 @@ export class MaterialStore {
     const key=JSON.stringify(['original',captureId,record.provenance?.sourceId??null]),cached=contexts?.originals.get(key);
     if(cached)return cached;
     const remember=(value:AttributionContext)=>{contexts?.originals.set(key,value);return value;};
-    // Follow file ancestors before selecting their visible material revisions.
-    const parents=await this.store.db.all(`WITH RECURSIVE originals(id) AS (SELECT $1::text UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.owner_type='file' AND l.target_type='item' AND l.target_id=o.id AND l.role='file_evidence')
-      SELECT DISTINCT h.item_id AS id,h.revision,(r.metadata_json->>'manifest') AS manifest FROM originals o
-      JOIN evidence_links m ON m.owner_type='${MATERIAL_REV_OWNER}' AND m.target_type='capture' AND m.target_id='capture:'||o.id
-      JOIN material_state h ON h.id='mh:'||(m.metadata_json->>'material_id') AND h.kind='material_head' AND h.revision=(m.metadata_json->>'revision')
-      JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision'
-      WHERE h.current=true AND CAST((h.metadata_json->>'sequence') AS INTEGER)>=CAST(COALESCE(h.metadata_json->>'min_visible_sequence','1') AS INTEGER) ORDER BY h.item_id`,[captureId]);
+    const {parents,entries,channels,imageSource}=(contexts?.raw??await this.originalContexts([captureId])).get(captureId)!;
     let first:AttributionContext|undefined,firstJson:string|undefined,conflict=false,total=0;
     const digest=createHash('sha256'),items:NonNullable<AttributionContext['materialDeclarations']>['items']=[];
     const sourceContexts=new Map<string,SourceContextEntry>();
     for(const parent of parents){
       const parentId=String(parent.id);
-      const context=await this.withAnnotations(await this.openContext(parentId,attributionContextSchema.parse(JSON.parse(String(parent.manifest)).attributionContext??unknownAttributionContext())),parentId,[captureId],true,false);
+      const context=await this.withAnnotations(await this.openContext(parentId,attributionContextSchema.parse(JSON.parse(String(parent.manifest)).attributionContext??unknownAttributionContext())),parentId,[captureId],true,false,parent.entries);
       for(const pin of sourceContextPins(context))sourceContexts.set(JSON.stringify([pin.sourceId,pin.version,pin.fingerprint]),pin);
       const contextJson=JSON.stringify(canonicalContext(context));
       if(firstJson===undefined){first=context;firstJson=contextJson;}else if(firstJson!==contextJson)conflict=true;
@@ -427,9 +454,8 @@ export class MaterialStore {
       if(items.length<32)items.push({materialId:parentId,revision:String(parent.revision),ownerRelation:context.ownerRelation});
     }
     if(first)return remember(conflict?await this.withAnnotations({...unknownAttributionContext(),materialDeclarations:{items,total,digest:digest.digest('hex')},...(sourceContexts.size?{sourceContexts:[...sourceContexts.values()]}:{})},undefined,[captureId],true,false):first);
-    const imageSource=await this.store.db.get("SELECT revision AS source_id FROM pipeline_work_queue WHERE id=$1 AND kind='image_input'",[`img_in:${captureId}`]);
-    const sourceId=record.provenance?.sourceId??(imageSource?String(imageSource.source_id):undefined);
-    return remember(await this.withAnnotations(sourceId?await this.resolveContext('',sourceId):unknownAttributionContext(),undefined,[captureId],true,true));
+    const sourceId=record.provenance?.sourceId??imageSource;
+    return remember(await this.withAnnotations(sourceId?await this.resolveContext('',sourceId):unknownAttributionContext(),undefined,[captureId],true,true,entries,channels));
   }
   private async hydrateSourceContexts(pins:readonly SourceContextEntry[],members:Map<string,string[]>,open:boolean):Promise<SourceContextEntry[]>{
     return await asyncMap(pins,async pin=>{
@@ -444,12 +470,12 @@ export class MaterialStore {
       };
     });
   }
-  private async withAnnotations(context:AttributionContext,targetMaterialId:string|undefined,captureIds:string[],open=false,liveCaptureChannels=true,entries?:ItemAnnotationEntry[]):Promise<AttributionContext> {
+  private async withAnnotations(context:AttributionContext,targetMaterialId:string|undefined,captureIds:string[],open=false,liveCaptureChannels=true,entries?:ItemAnnotationEntry[],channels?:Map<string,string[]>):Promise<AttributionContext> {
     const {sourceContexts:_sc,itemAnnotations:_ia,...base}=context;
     const existingPins=sourceContextPins(context);
     // A pinned read only consults channel membership for existing channel pins.
     const channelMembers=liveCaptureChannels||existingPins.some(pin=>isCaptureContextSourceId(pin.sourceId))
-      ?await captureContextMembers(this.store,captureIds):new Map<string,string[]>();
+      ?channels??await captureContextMembers(this.store,captureIds):new Map<string,string[]>();
     const pins=liveCaptureChannels
       ?[...existingPins.filter(pin=>!isCaptureContextSourceId(pin.sourceId)),...await asyncFlatMap([...channelMembers.keys()].sort(),async id=>{const pin=await this.sourceContexts.identity(id);return pin?[pin]:[];})]
       :[...existingPins.filter(pin=>!isCaptureContextSourceId(pin.sourceId)||channelMembers.has(pin.sourceId))];

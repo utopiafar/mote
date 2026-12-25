@@ -54,7 +54,7 @@ test('reading a recording batch resolves each exact original context once while 
  const rawBatch=await reader.memories.readEvidence(chunkIds);rawSpy.mock.restore();
  assert.deepEqual(rawBatch,rawIndividual,'raw transcript lineage preserves the same exact per-original declarations as individual reads');
  const rawContexts=rawSpy.mock.calls.filter(call=>call.arguments[0].includes('FROM originals o')).map(call=>call.arguments[1]?.[0]);
- assert.deepEqual(rawContexts,originals.map(row=>row.id),'raw transcript siblings resolve each exact original once per batch');
+ assert.deepEqual(rawContexts,[originals.map(row=>row.id)],'one lineage query resolves each exact original once for every transcript sibling');
  const fileCurrent=t.mock.method(files,'currentEvidenceIds');
  assert.deepEqual(await reader.memories.readCurrentEvidence(chunkIds),rawIndividual);
  assert.ok(fileCurrent.mock.calls.some(call=>call.arguments[0].length===120),'currentness is verified in bulk across both artifacts');

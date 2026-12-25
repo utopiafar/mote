@@ -948,10 +948,20 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   async context(records:CaptureRecord[]){
     const fileViews=new Map<string,Awaited<ReturnType<FileStore['fileView']>>>();
+    if(!records.length)return [];
     const contexts=await this.materials?.contextsForEvidence(records);
+    const ids=records.map(record=>record.id);
+    // Classify the page once. Formal anchors win over file aliases. A role
+    // never grants access to a body or proves a revision is still current.
+    const roles=new Map((this.materials||this.files?await this.store.db.all<{id:string;formal:boolean;native:boolean}>(`
+      SELECT w.id,EXISTS(SELECT FROM material_state WHERE id='me:'||w.id AND kind='material_evidence') formal,
+        (EXISTS(SELECT FROM file_control_state WHERE id='fv:'||w.id AND kind='file_version')
+          OR EXISTS(SELECT FROM item_chunks WHERE id=w.id)) AS native
+      FROM unnest($1::text[]) w(id)`,[ids]):[]).map(row=>[row.id,row]));
+    const nonFiles=await this.files?.nonFileEvidenceIds(ids);
     return await asyncMap(records,async (record,index)=>{
-    const formal=this.materials&&await this.store.db.get("SELECT 1 FROM material_state WHERE id=$1 AND kind='material_evidence'",[`me:${record.id}`]);
-    const nativeFile=this.files&&await this.store.db.get("SELECT item_id AS capture_id FROM file_control_state WHERE id=$1 AND kind='file_version' UNION SELECT item_id AS capture_id FROM item_chunks WHERE id=$2 LIMIT 1",[`fv:${record.id}`,record.id]);
+    const role=roles.get(record.id);
+    const formal=this.materials&&role?.formal,nativeFile=this.files&&role?.native;
     const chatOriginal=record.source==='message'&&record.provenance?.sourceId===moteConversationSourceId&&record.provenance.externalId===record.id;
     const current=formal?await this.materials!.isCurrentEvidence(record.id):nativeFile?await this.files!.isCurrentEvidence(record.id)||Boolean(await this.store.db.get("SELECT 1 FROM file_control_state WHERE item_id=$1 AND kind='file_head'",[record.id])):chatOriginal?await this.store.isCurrentEvidence(record.id):record.provenance?.externalId&&(await this.sources.getItem(record.provenance.sourceId,record.provenance.externalId))?.captureId===record.id;
     // The built-in organizer declares these JSON wrappers. Neither raw capture
@@ -998,7 +1008,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         }
       }
     }
-    const fileId=await this.files?.readableFile(record.id);
+    const fileId=nonFiles?.has(record.id)?undefined:await this.files?.readableFile(record.id);
     let fileView=fileId?fileViews.get(fileId):undefined;
     if(fileId&&!fileView){
       // Each chunk still proves its current read authority. Related chunks in
@@ -1010,16 +1020,22 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return {...record,...(fileView?{fileView,provenance:{...record.provenance!,originalAvailable:fileView.canOpenOriginal}}:{}),...(contexts?{attributionContext:contexts[index]}:{}),ref:formatEvidenceRef('capture',record.id),sourceType:record.source,...(record.provenance?{revisionState:current?'current':'historical'}:{}),evidencePresentation,...(evidencePresentationSpans?{evidencePresentationSpans}:{})};
     });
   }
+  private async visibleRecords(records:CaptureRecord[]){
+    if(!this.files||!records.length)return records;
+    const nonFiles=await this.files.nonFileEvidenceIds(records.map(record=>record.id));
+    return asyncFilter(records,async record=>nonFiles.has(record.id)||!await this.files!.fileForRead(record.id)||await this.files!.readableFile(record.id));
+  }
   async records(args:Range&{query?:string},search=false){
     const base=search&&args.query?await this.store.searchPage({...args,includeTotal:false}):await this.store.list({...args,includeTotal:false});
     const chunks=search&&args.query?await this.files?.searchPage(args):undefined;
     const metadata=search&&args.query?await this.files?.searchMetadataPage(args):undefined;
-    const items=[...new Map((await asyncFilter([...base.items,...(chunks?.items??[]),...(metadata?.items??[])],async record=>!await this.files?.fileForRead(record.id)||await this.files!.readableFile(record.id))).map(record=>[record.id,record])).values()].sort((a,b)=>sourceContentTime(b).localeCompare(sourceContentTime(a))||b.id.localeCompare(a.id));
+    const visible=await this.visibleRecords([...base.items,...(chunks?.items??[]),...(metadata?.items??[])]);
+    const items=[...new Map(visible.map(record=>[record.id,record])).values()];
     return {items:await this.context(items),more:Boolean(base.nextCursor||chunks?.nextCursor||metadata?.nextCursor),scanned:items.length};
   }
   async search(args:Range&{query?:string}){
     const result=this.indexer?await this.indexer.search(args):Object.assign((await this.records(args,true)).items.slice(0,args.limit??50),{retrieval:{mode:'lexical',degraded:Boolean(args.query),...(args.query?{reason:'embedding_not_configured'}:{})}});
-    const visible=await asyncFilter<CaptureRecord>(result,async record=>!await this.files?.fileForRead(record.id)||await this.files!.readableFile(record.id));
+    const visible=await this.visibleRecords(result);
     return Object.assign(await this.context(visible),{retrieval:result.retrieval});
   }
   async timeline(args:Range){return await this.store.list(args);}

@@ -1,3 +1,4 @@
+import {CaptureTimeline} from '../src/capture-timeline.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -518,4 +519,53 @@ test('E2E: parent grants and JSONB ancestry avoid scanning job history on tick a
     'batch-parent-1',
   );
   assert.match(pendingPrepPlan, /(?:Index Scan using jobs_parent_grant_step on jobs e|Bitmap Heap Scan on jobs e[^]*Bitmap Index Scan on jobs_parent_grant_step)/, `pendingPrepPlan: ${pendingPrepPlan}`);
+});
+
+test('timeline pages and expansions compute their cursor and results from one scoped session query',async t=>{
+  const {store,app}=await fixture(t);
+  const timeline=new CaptureTimeline(store),range={after:'2026-01-01T00:00:00Z',before:'2026-01-02T00:00:00Z',timeZone:'UTC',limit:1};
+  const queries=statements(t,store);
+  const scopes=()=>queries.sql().filter(sql=>sql.includes('scope_records AS')).length;
+  const empty=await timeline.page(range,'generated');
+  assert.deepEqual(empty.items,[]);
+  assert.ok(empty.revision);
+  assert.equal(scopes(),1,'the empty result still carries the digest');
+  const id=randomUUID();
+  const response=await app.inject({method:'POST',url:'/api/captures',headers:ownerHeaders,payload:{
+    id,deviceId:'generated',deviceName:'Generated',platform:'macos',capturedAt:range.after,durationMs:1000,
+    appId:'generated',appName:'Generated',windowTitle:'',source:'activity',ocrText:'',metadata:{version:1,observedAt:range.after},privacy:{collection:'activity',mode:'none'}}});
+  assert.equal(response.statusCode,201,response.body);
+  queries.reset();
+  const page=await timeline.page(range,'generated');
+  assert.notEqual(page.revision,empty.revision);
+  assert.equal(page.items[0]?.type,'group');
+  assert.equal(scopes(),1);
+  queries.reset();
+  const members=await timeline.members(range,'generated',page.items[0]!.id);
+  assert.equal(members.revision,page.revision);
+  assert.deepEqual(members.items.map(m=>m.record.id),[id]);
+  assert.equal(scopes(),1);
+});
+
+test('note search resolves file membership and presentation roles in sets without archive accounting',async t=>{
+  const {app,store}=await fixture(t);
+  const ids=Array.from({length:12},()=>randomUUID());
+  for(const [index,id] of ids.entries()){
+    const response=await app.inject({method:'POST',url:'/api/notes',headers:ownerHeaders,payload:{
+      id,deviceId:'generated',deviceName:'Generated',platform:'import',capturedAt:new Date(Date.UTC(2026,0,1,0,0,index)).toISOString(),
+      text:'星图 Generated note '+index}});
+    assert.equal(response.statusCode,201,response.body);
+  }
+  const queries=statements(t,store);
+  const response=await app.inject({url:'/api/context/search?'+new URLSearchParams({query:'星图',limit:'30'}),headers:ownerHeaders});
+  assert.equal(response.statusCode,200,response.body);
+  assert.deepEqual(response.json().items.map((item:{id:string})=>item.id),ids.slice().reverse());
+  assert.equal(response.json().coverage.originalLatestAt,'2026-01-01T00:00:11.000Z');
+  const sql=queries.sql();
+  assert.equal(sql.filter(q=>q.startsWith('SELECT id FROM files WHERE id=$1 UNION ALL')).length,0);
+  assert.equal(sql.filter(q=>q.startsWith('SELECT 1 FROM material_state WHERE id=$1')).length,0);
+  assert.equal(sql.filter(q=>q.includes('pg_column_size')).length,0);
+  assert.equal(sql.filter(q=>q.includes('WITH RECURSIVE originals(')).length,1,'one revision walk keyed by original');
+  assert.equal(sql.filter(q=>q.includes('WITH RECURSIVE originals_by_channel(')).length,1,'one separate channel walk keyed by request');
+  assert.ok(sql.length<=24,`twelve notes issued ${sql.length} queries`);
 });

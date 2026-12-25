@@ -8,7 +8,7 @@ type ContextQueryReader=Pick<EvidenceReader,'records'|'search'|'evidence'|'archi
 
 /** Composition binds read-only inventory and reader ports without giving
  * ContextQuery a database, Memory writer or provider binding. */
-export function createContextQuery(store:{stats:ContextInventoryRead['archive']['stats']},sources:Pick<SourceStore,'listSources'>,reader:ContextQueryReader){
+export function createContextQuery(store:ContextInventoryRead['archive'],sources:Pick<SourceStore,'listSources'>,reader:ContextQueryReader){
   return new ContextQuery({
     records:reader.records.bind(reader),search:reader.search.bind(reader),
     evidence:async (refs,scope)=>{
@@ -23,7 +23,7 @@ export function createContextQuery(store:{stats:ContextInventoryRead['archive'][
     memory:reader.memory.bind(reader),memoryPage:reader.memoryPage.bind(reader),
     memoryAsync:reader.memoryAsync.bind(reader),memoryPageAsync:reader.memoryPageAsync.bind(reader),
   },{
-    archive:{stats:store.stats.bind(store)},sources:{listSources:sources.listSources.bind(sources)},
+    archive:{stats:store.stats.bind(store),latestCaptureAt:store.latestCaptureAt.bind(store)},sources:{listSources:sources.listSources.bind(sources)},
     latestMemoryCreatedAt:async ()=>{
       const latest=(await reader.memories.page({level:'overview',limit:1,includeStale:true})).items[0] as {createdAt?:string}|undefined;
       return latest?.createdAt??null;

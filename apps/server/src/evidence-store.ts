@@ -159,6 +159,7 @@ type CaptureRow={id:string;search_text:string;payload_json:CaptureInput;created_
   deleted_at:Date|null;observation_key:string;ocr_result?:string;ocr_kind?:string;file_index?:string;central_ocr_status?:NonNullable<CaptureInput['ocr']>['status']};
 
 export class EvidenceStore {
+  private static readonly countedCapture='fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded';
   captureInputReceived?:(input:CaptureInput)=>void|Promise<void>;
   readonly archive:EvidenceArchive;
   readonly assets:AssetStore;
@@ -1079,11 +1080,15 @@ export class EvidenceStore {
   registerStorage(plugin:string,meters:StorageMeters){this.ledger.register(plugin,meters);}
   storageBreakdown(){return this.ledger.breakdown();}
   measureLogicalStorageAsync(){return this.ledger.measureAllAsync();}
+  async latestCaptureAt(){
+    const row=await this.db.get<{latest:Date|null}>(`SELECT max(occurred_at) latest FROM items WHERE ${EvidenceStore.countedCapture}`);
+    return row?.latest?.toISOString()??null;
+  }
   async stats(options?:{maxAgeMs?:number}){
     const counts=await this.db.get<{captures:number;imageCaptures:number;activityEvents:number;mediaEvents:number;first:Date|null;last:Date|null;
       blobs:number;imageBytes:number;fileBytes:number;assetBytes:number;indexing:{status:string;count:number}[]}>(`
       WITH visible_items AS MATERIALIZED (SELECT occurred_at,asset_hash,capture_source,index_status FROM items
-        WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded),
+        WHERE ${EvidenceStore.countedCapture}),
       images AS (SELECT bytes FROM assets WHERE hash IN (SELECT asset_hash FROM visible_items))
       SELECT count(*) captures,count(*) FILTER(WHERE asset_hash IS NOT NULL) "imageCaptures",
         count(*) FILTER(WHERE capture_source='activity') "activityEvents",count(*) FILTER(WHERE capture_source='media') "mediaEvents",

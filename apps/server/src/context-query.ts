@@ -197,7 +197,7 @@ function pageCoverage(records:number,items:number,memories:number,sources:Source
 /** Metadata remains owned by its archive, source and Memory domains. It grants
  * no Memory body access or mutation capability. */
 export interface ContextQueryMetadata {
-  archive:Pick<Store,'stats'>;
+  archive:Pick<Store,'stats'|'latestCaptureAt'>;
   sources:Pick<SourceStore,'listSources'>;
   latestMemoryCreatedAt():Promise<string|null>;
 }
@@ -221,7 +221,7 @@ export class ContextQuery {
     const max=Math.max(1000,Math.min(raw.maxCharacters??MAX_RESPONSE_CHARACTERS,MAX_RESPONSE_CHARACTERS));
     const items:ContextCard[]=[],groups=new Map<string,ContextCard>();let consumed:CaptureRecord|undefined,stopped=false;
     const makeCursor=()=>consumed?encodeCursor({kind:mode,hash:hashQuery(query),inner:position(consumed)}):raw.cursor??null;
-    const result:ContextPage={items,coverage:pageCoverage(records.scanned,0,0,[],await this.metadata.archive.stats() as {lastCaptureAt?:string|null},null,false),nextCursor:null,truncated:false};
+    const result:ContextPage={items,coverage:pageCoverage(records.scanned,0,0,[],{lastCaptureAt:await this.metadata.archive.latestCaptureAt()},null,false),nextCursor:null,truncated:false};
     for(const record of records.items){
       if(!matches(record,args,mode==='browse'&&Boolean(args.query))){consumed=record;continue;}
       const scope=codingScope(record),key=scope?`project:${hashQuery([record.provenance?.sourceId,record.deviceId,scope.provider,scope.projectKey])}`:`source:${record.provenance?.sourceId??record.source}`;
@@ -326,7 +326,7 @@ export class ContextQuery {
     type Position={kind:'context';hash:string;records?:string|null;memories?:string|null};
     let position:Position={kind:'context',hash};
     if(raw.cursor){try{position=JSON.parse(Buffer.from(raw.cursor,'base64url').toString());if(position.kind!=='context'||position.hash!==hash)throw Error();}catch(error){if(error instanceof StoreError)throw error;throw new StoreError('Invalid context cursor');}}
-    const base:ContextBundle={stableMemories:[],recentSessions:[],recentRecords:[],coverage:pageCoverage(0,0,0,[],await this.metadata.archive.stats() as {lastCaptureAt?:string|null},null,false),nextCursor:null,truncated:false};
+    const base:ContextBundle={stableMemories:[],recentSessions:[],recentRecords:[],coverage:pageCoverage(0,0,0,[],{lastCaptureAt:await this.metadata.archive.latestCaptureAt()},null,false),nextCursor:null,truncated:false};
     const next:Position={...position};let total=0,budgetStopped=false;
     // Each item advances only its own channel. No hidden item can be skipped by a presentation trim.
     for(const channel of ['memories','records'] as const){
