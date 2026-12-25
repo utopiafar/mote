@@ -454,7 +454,7 @@ export class MemoryPipeline {
           if(['cancelled','paused'].includes(job.status))return false;
           await this.assertAutomatic(job);
           return true;
-        }catch(error){return this.validationFailure(error);}
+        }catch(error){return this.validationFailure(error,step.state==='running');}
       },admit:async step=>{
         const job=await this.storedJob(String(step.input.jobId));
         const blockJob=async (code:string)=>{
@@ -1537,6 +1537,7 @@ export class MemoryPipeline {
       for(const batch of retries){
         try{await this.admitBatch(job,batch);}catch(error){
           if(quotaOnly||batchId)throw error;
+          this.validationFailure(error); // Only a confirmed stale dependency retires the batch.
           batch.status='superseded';batch.errorCode='evidence_changed';await this.saveBatch(batch);continue;
         }
         if(batch.errorCode==='memory_evaluation_incomplete')await this.phaseOutputs.retryReview(batch.id,ownerAction,await this.generationContract(job,batch,batch.chunks));
@@ -1707,14 +1708,14 @@ export class MemoryPipeline {
     }
     return changed;
   }
-  private validationFailure(error:unknown):false{
+  private validationFailure(error:unknown,running=false):false{
     if(error instanceof ExecutionFailure){
       if(error.code==='memory_authorization_revoked')return false;
       throw error;
     }
     if(error instanceof StoreError&&[403,404,409].includes(error.statusCode))return false;
     // Before claim the transaction must roll back. After claim use the job's bounded retry policy.
-    if(this.store.db.inTransaction)throw error;
+    if(this.store.db.inTransaction&&!running)throw error;
     if(error instanceof StoreError&&error.statusCode===507)throw new ExecutionFailure('blocked','storage_full');
     throw Object.assign(new ExecutionFailure('transient','memory_storage_unavailable'),{cause:error});
   }
@@ -1725,7 +1726,7 @@ export class MemoryPipeline {
       const job=await this.storedJob(String(step.input.jobId));
       await this.admitBatch(job,batch);
       return batch.status!=='superseded'&&await asyncEvery((batch.artifactRefs??[]),async ref=>await this.store.archive.revision(ref.id)===ref.revision);
-    }catch(error){return this.validationFailure(error);}
+    }catch(error){return this.validationFailure(error,step.state==='running');}
   }
   private async projectStep(step:ExecutionStep){
     const id=String(step.input.jobId),batchId=String(step.input.batchId);

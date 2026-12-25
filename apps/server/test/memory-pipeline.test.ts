@@ -1005,7 +1005,7 @@ test('a split surrogate gets scoped repair feedback and only the corrected origi
  assert.equal(span.quote,text);assert.equal(span.offset,0);assert.equal(span.length,text.length);
 });
 
-for (const method of ['validateStep','validateGrant']) test('a post-claim storage fault in '+method+' retries unchanged originals',async t=>{
+for (const method of ['validateStep','validateGrant','final validation']) test('a post-claim storage fault in '+method+' retries unchanged originals',async t=>{
  let calls=0, faults=0;
  const {store,sources,pipeline}=await fixtureWithActivity(t,{models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>{calls++;return empty();}}});
  const a=await publishMemorySource(sources,'generated',item('original-'+method));
@@ -1014,8 +1014,10 @@ for (const method of ['validateStep','validateGrant']) test('a post-claim storag
  const job=await pipeline.create({evidenceIds:[a.id]});
  const get=store.db.get.bind(store.db);
  t.mock.method(store.db,'get',async(sql:string,...args:Parameters<typeof get> extends [unknown,...infer Rest]?Rest:never)=>{
-   if(!faults&&!store.db.inTransaction&&sql.startsWith('SELECT json::text FROM memory_jobs')&&new Error().stack?.includes(method)
-      &&await get("SELECT 1 FROM jobs WHERE kind='memory.batch' AND state='running'")){
+   const final=method==='final validation';
+   if(!faults&&(final?calls>0&&store.db.inTransaction:!store.db.inTransaction)&&sql.startsWith('SELECT json::text FROM memory_jobs')&&new Error().stack?.includes(final?'validateStep':method)
+      &&await get("SELECT 1 FROM jobs WHERE kind='memory.batch' AND state='running'")
+      &&(!final||!await get("SELECT 1 FROM jobs WHERE kind LIKE 'memory.phase.%' AND state='running'"))){
      faults++;throw Object.assign(Error('simulated read interruption'),{code:'08006'});
    }
    return get(sql,...args);
@@ -1062,4 +1064,23 @@ test('one Memory batch uses set reads and a set write while rechecking checkpoin
  const repeated=await pipeline.create({evidenceIds:ids});
  assert.equal(repeated.skippedChunks,ids.length);
  assert.equal(repeated.totalBatches,0);
+});
+
+test('whole-job retry preserves failed work when admission loses storage',async t=>{
+ let calls=0;
+ const {sources,pipeline}=await fixtureWithActivity(t,{models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>{
+  if(!calls++)throw new ProviderFailure({category:'permanent',code:'provider_timeout',retryAfterMs:0});
+  return empty();
+ }}});
+ const a=await publishMemorySource(sources,'generated',item('retry-original'));
+ const job=await pipeline.create({evidenceIds:[a.id]});
+ const failed=await pipeline.run(job.id);
+ assert.equal(failed.failedBatches,1);
+ const fault=Object.assign(Error('generated admission interruption'),{code:'08006'});
+ const admission=t.mock.method(pipeline as any,'admitBatch',async()=>{throw fault;},{times:1});
+ await assert.rejects(pipeline.retry(job.id),e=>e===fault||(e as Error).cause===fault);
+ assert.equal(admission.mock.callCount(),1);
+ assert.equal((await pipeline.get(job.id)).failedBatches,1);
+ assert.equal((await pipeline.retry(job.id)).status,'completed');
+ assert.equal(calls,2);
 });
