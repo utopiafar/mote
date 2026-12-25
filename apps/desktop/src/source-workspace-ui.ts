@@ -137,7 +137,8 @@ export function createSourceWorkspaceUi(api:DesktopApi,actions:{openDetail():boo
  if(detailPage&&document.defaultView)new document.defaultView.MutationObserver(()=>{if(!detailVisible()){archiveStale=true;return;}renderDetail();consumeArchiveStale(true);}).observe(detailPage,{attributes:true,attributeFilter:['hidden']});
  // Remote devices can delete while this window stays in front. Recheck only
  // the loaded archive pages, at most four rechecks per minute; hidden windows do not read.
- document.defaultView?.setInterval(()=>{if(selected&&detailVisible())revalidateArchive();},15000);
+ const archivePoll=document.defaultView?.setInterval(()=>{if(selected&&detailVisible())revalidateArchive();},15000);
+ document.defaultView?.addEventListener('beforeunload',()=>{revision++;document.defaultView?.clearInterval(archivePoll);},{once:true});
  function open(id:string){selected=id;renderedContent='';renderedCard='';renderDetail(true);actions.openDetail();}
  function lockContext(value:boolean){contextBusy=value;for(const id of ['source-context-save','source-context-refresh'])el<HTMLButtonElement>(id).disabled=value;}
  function displayContext(value:SourceContextState,preserveDraft=false){contextState=value;if(!preserveDraft)el<HTMLTextAreaElement>('source-context-description').value=value.pending?.description??value.snapshot.description;el('source-context-message').textContent=value.error?moteText('暂时无法核对中央说明。输入保留在这里，可稍后重试。'):value.conflict?moteText('中央说明已更新。输入已保留，核对后保存。'):value.pending?moteText('说明已保存在本机，按当前发送设置同步。'):moteText('说明独立于原文，用于理解这个来源的资料。');el('source-context-current').hidden=Boolean(value.error)||!value.conflict;el('source-context-current-text').textContent=value.error?'':value.snapshot.description||moteText('尚未填写');el<HTMLButtonElement>('source-context-save').disabled=contextBusy||Boolean(value.error);}

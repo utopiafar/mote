@@ -78,7 +78,14 @@ const captureSyncUi=createCaptureSyncUi(desktopApi,{
   failure:message=>feedback(message),
 });
 const presentation=createDesktopPresentation({root:document.body,sidebar:document.querySelector<HTMLElement>('.sidebar')!,toolbar:document.querySelector<HTMLElement>('.workspace-toolbar')!,main:byId('main-content'),navigate:page=>{showPage(page);}},desktopAppearance);
-window.addEventListener('beforeunload',()=>{workActivityUi.dispose();permissionsUi.dispose();presentation.dispose();},{once:true});
+let unloading = false;
+window.addEventListener('beforeunload',()=>{
+  unloading = true;
+  statusReadEpoch++; sourceReadGeneration++;
+  clearInterval(statusPoll); clearInterval(sourcesPoll); clearInterval(meetingPoll);
+  stopStatus?.(); stopNavigate?.();
+  syncHistoryUi.hide(); workActivityUi.dispose(); permissionsUi.dispose(); presentation.dispose();
+},{once:true});
 let setupReviewed = false;
 try { setupReviewed = localStorage.getItem('mote-desktop-collection-reviewed') === '1'; } catch { /* Collection remains usable without local storage. */ }
 
@@ -220,7 +227,7 @@ document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && currentPage === 'records' && !byId('record-detail').hidden) closeRecordDetail();
   else if (event.key === 'Escape' && navigation.canGoBack) showPage(navigation.backTarget);
 });
-desktopApi.onNavigate?.(page => {
+const stopNavigate = desktopApi.onNavigate?.(page => {
   if(page==='capture-start'){if(showPage('screen',true,true))byId('start').click();}
   else if (page === 'central') openCentral('ask');
   // The host has already revealed the local window for these requests.
@@ -405,6 +412,7 @@ function renderOperations(jobs:NonNullable<import('./contracts').Status['operati
   byId('background-progress').textContent = operations.map(job => job.state === 'running' ? `${job.message}${job.total !== undefined ? ` · ${job.completed ?? 0}/${job.total}` : ''}${moteText(" · 已用 {0} 秒", Math.floor((Date.now() - job.startedAt) / 1000))}` : job.state === 'failed' ? moteText('操作未完成。检查权限和配置后重试。') : moteText('处理结束')).join('；');
 }
 function render(status: import('./contracts').Status): void {
+  if (unloading) return;
   syncHistoryUi.update(status);libraryUi.update(status);workActivityUi.update(status);
   if(currentStatus&&(currentStatus.authorizationGeneration!==status.authorizationGeneration||currentStatus.config.serverUrl!==status.config.serverUrl||currentStatus.config.tokenConfigured!==status.config.tokenConfigured||currentStatus.config.authSignedOut!==status.config.authSignedOut||currentStatus.config.authExpiresAt!==status.config.authExpiresAt)){
     sourceSyncPreview?.close();sourceWorkspace.clear();localSourceRows=[];invalidateSourceEditor();byId<HTMLTextAreaElement>('source-initial-description').value='';byId<HTMLTextAreaElement>('source-initial-description').disabled=true;sourceReadGeneration++;recordsRevision++;closeRecordDetail();byId('records-grid').replaceChildren();byId('record-detail-title').textContent='';byId('record-detail-meta').textContent='';byId('record-detail-text').textContent='';
@@ -614,7 +622,7 @@ byId('import').addEventListener('click',()=>void perform(async()=>{
   try {const outcome=await desktopApi.importQueue(),result=queueImportPresentation(outcome);backupOperationUi.finish(visit,result.phase,result.message,outcome.canceled?undefined:outcome.file,!outcome.canceled&&outcome.state==='incomplete'?outcome.error:undefined);}
   catch(error){backupOperationUi.finish(visit,'error',moteText('导入未完成。查看本机内容后重试。'),undefined,error instanceof Error?error.message:String(error));throw error;}
 }));
-desktopApi.onStatus(render);
+const stopStatus = desktopApi.onStatus(render);
 void desktopApi.status().then(render).catch(() => feedback(moteText("无法连接采集器进程，重新打开 Mote。")));
 
 byId('note-attachments').addEventListener('click',()=>void perform(()=>desktopApi.openCentral('notes')));
@@ -801,7 +809,7 @@ function refreshSourceTextOptions(): void {
 byId('source-retention').addEventListener('change',refreshSourceTextOptions);
 let sourcesReading = false;let sourceReadGeneration=0,sourceConnectGeneration=0;
 async function refreshSources(): Promise<void> {
-  if (sourcesReading) return;
+  if (unloading || sourcesReading) return;
   sourcesReading = true;const generation=sourceReadGeneration;
   try {
   const rows = await desktopApi.sources();if(generation!==sourceReadGeneration)return;localSourceRows = rows;sourceSyncPreview?.revalidate();
@@ -865,7 +873,7 @@ byId('source-save-edit').addEventListener('click', () => void sourceAction(async
   await desktopApi.updateSource(source.id, { ...options, enabled: source.enabled });if(!sourceEditorCurrent(request))return;await refreshSources();if(!sourceEditorCurrent(request))return;sourceWorkspace.open(source.id);invalidateSourceEditor();
 }));
 void refreshSources().catch(() => { byId('source-feedback').textContent = moteText("来源状态暂不可用，重新打开应用"); });
-setInterval(() => { void refreshSources().catch(() => {}); }, 3000);
+const sourcesPoll = setInterval(() => { void refreshSources().catch(() => {}); }, 3000);
 
 let meetingStatus: import('./contracts/sources').MeetingRecordingStatus | undefined;
 let meetingBusy = false;
@@ -914,7 +922,7 @@ function renderMeeting(value: import('./contracts/sources').MeetingRecordingStat
   ].filter(Boolean).join(' · ');
 }
 async function refreshMeeting(): Promise<void> {
-  if (meetingBusy || document.hidden) return;
+  if (unloading || meetingBusy || document.hidden) return;
   try { renderMeeting(await desktopApi.meetingRecordingStatus()); }
   catch (error) { byId('meeting-message').textContent = error instanceof Error ? error.message : moteText('会议录音状态暂不可用。'); }
 }
@@ -956,7 +964,7 @@ byId('meeting-sync').addEventListener('click', () => void (async () => {
   catch (error) { byId('meeting-message').textContent = error instanceof Error ? error.message : moteText('会议录音上传未完成。'); }
 })());
 byId('meeting-permissions').addEventListener('click', () => void perform(() => desktopApi.openPermissions()));
-setInterval(() => { void refreshMeeting(); }, 2500);
+const meetingPoll = setInterval(() => { void refreshMeeting(); }, 2500);
 
 let updateState: import('./updater').UpdateStatus | undefined;
 const updateInstallUi=createUpdateInstallUi(document,{
@@ -1008,7 +1016,7 @@ byId('update-install').addEventListener('click',()=>updateInstallUi.open());
 void desktopApi.updateStatus().then(renderUpdate).catch(() => {});
 // One polling request at a time, even if a slow disk or worker delays a reply.
 let statusReading = false;
-setInterval(() => {
+const statusPoll = setInterval(() => {
   if (statusReading || document.hidden || busy) return;
   statusReading = true; const epoch = statusReadEpoch;
   void Promise.allSettled([desktopApi.status().then(status => { if (epoch === statusReadEpoch && !busy) render(status); }), desktopApi.updateStatus().then(renderUpdate)])

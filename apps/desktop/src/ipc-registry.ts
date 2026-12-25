@@ -1,7 +1,7 @@
 /** Restricted Electron IPC host for Desktop. Every invoke checks sender
  * identity, main-frame origin, host-assigned window role, and exact frame URL
  * before running a handler. Explicit quit fences new IPC, aborts in-flight
- * read/export signals, removes handlers, drains durable work, and runs cleanup. */
+ * read/export signals, drains renderers and durable work, then removes handlers. */
 export type WindowRole = 'main' | 'quick-note' | 'settings';
 
 export interface IpcCallerView {
@@ -109,6 +109,12 @@ export class IpcRegistry {
     this.#closing = true;
     this.#abort.abort();
     const errors: unknown[] = [];
+    const drains = [...this.#drains].map(drain => Promise.resolve().then(drain));
+    this.#drains.clear();
+    const results = await Promise.allSettled(drains);
+    for (const result of results) if (result.status === 'rejected') errors.push(result.reason);
+    // A window can still dispatch its last poll while it unloads. Keep the
+    // closing fence installed until every renderer and durable owner is done.
     for (const channel of [...this.#channels]) {
       try {
         this.#router.removeHandler(channel);
@@ -117,10 +123,6 @@ export class IpcRegistry {
         errors.push(error);
       }
     }
-    const drains = [...this.#drains].map(drain => Promise.resolve().then(drain));
-    this.#drains.clear();
-    const results = await Promise.allSettled(drains);
-    for (const result of results) if (result.status === 'rejected') errors.push(result.reason);
     for (const dispose of [...this.#disposers].reverse()) {
       try { dispose(); } catch (error) { errors.push(error); }
     }
