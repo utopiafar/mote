@@ -150,3 +150,21 @@ it('opens a chosen local item from another page without a feed read',async()=>{
   expect(dialog.open).toBe(true);expect(el('content-detail-title').textContent).toBe(item.title);
   expect(el('content-detail-body').textContent).toBe(localDetail.text);
 });
+
+it('unloading cancels scheduled searches and refreshes and invalidates an outstanding local read',async()=>{
+  vi.useFakeTimers();
+  try {
+    const pending=Promise.withResolvers<{items:ContentItem[];total:number}>();
+    vi.mocked(api.localContent).mockClear().mockImplementationOnce(()=>pending.promise);
+    const read=library.refresh();
+    library.update({...status,queueDepth:1});
+    el('content-search').dispatchEvent(new dom.window.Event('input'));
+    expect(vi.getTimerCount()).toBe(2);
+    dom.window.dispatchEvent(new dom.window.Event('beforeunload'));
+    expect(vi.getTimerCount()).toBe(0);
+    pending.resolve({items:[item],total:1});
+    await read;
+    expect(api.localContent).toHaveBeenCalledTimes(1);
+    expect(el('content-feed').textContent).not.toContain(item.title);
+  }finally{vi.useRealTimers();}
+});
