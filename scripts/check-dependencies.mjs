@@ -187,13 +187,13 @@ function checkDomainConsumers(root,violations){
   const consumers=['action-input-scope','actions','assistant-actions','managed-calendar','owner-calendar-instructions','external-calendar-actions','batch-processing','assistant-followup','usage','plugins/observability-platform','assistant-workbench','source-pipelines','configuration','connection-services','features/connections','library-source-view',
     'owner-library-browse','plugin-center','plugins/archive-export','plugins/vault-storage-routes','model-evidence-authority',
     'plugins/insight-auto-analyzer','plugins/auxiliary-asr','plugins/action-capabilities','plugins/outbound-export-host','plugins/import-services','features/memory/runtime','plugins/query-preparation','plugins/query-runs','plugins/query-runtime',
-    'conversation-queue','conversation-steering',
+    'conversation-queue','conversation-steering','connectors/lark','connectors/lark-documents','connectors/recordings',
     'plugins/plugin-context-service','plugins/plugin-card-context','plugins/climate-map/index','plugins/climate-map/store','plugins/spending-ledger/index',
     'plugins/browsing-footprint/index','plugins/time-allocation/index','connectors/registry','plugins/connector-host-adapter','plugins/service-plugin-loader','plugins/agent-view-routes']
       .map(file=>join(root,'apps/server/src',file+'.ts')).filter(file=>existsSync(file));
   const journeys=['feishu-session-connector','feishu-sync','notion-connector','slack-connector','slack-sync']
     .map(name=>join(root,'apps/server/test','plugin-official-'+name+'.test.ts'));
-  for(const name of ['import-backup','plugin-memory-backup','usage-scope','local-image-materials','conversation-queue','foreground-capacity-wait','agent-run-accounting'])journeys.push(join(root,'apps/server/test',name+'.test.ts'));
+  for(const name of ['import-backup','plugin-memory-backup','usage-scope','local-image-materials','conversation-queue','foreground-capacity-wait','agent-run-accounting','lark-documents','recording-binding-lifecycle'])journeys.push(join(root,'apps/server/test',name+'.test.ts'));
   for(const name of ['official-connector-flow','connections-page','source-catalog-production','vault-roundtrip','experience-journeys',
     'activity-memory-results','assistant-matters-contract','assistant-task-contract','chat-light-entry','discovery-history',
     'local-image-settings','material-processing-settings','operation-feed-contract','recording-export-view','work-progress-host'])

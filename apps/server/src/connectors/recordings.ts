@@ -107,9 +107,21 @@ class RecordingRuntime {
  private async saveBinding(next:Saved,assertCurrent:()=>void){
   const prior=this.saved,revision=this.bindingRevision;assertCurrent();
   try{await this.file.write(next);assertCurrent();const priorSource=this.sourceId();if(priorSource)await this.ctx.sources.update(priorSource,{enabled:false});assertCurrent();this.saved=next;if(next.account)await this.registerSource(next.selection.enabled);assertCurrent();}
-  catch(error){const failedSource=this.sourceId();this.saved=prior;if(failedSource)try{await this.ctx.sources.update(failedSource,{enabled:false});}catch{}const priorSource=this.sourceId();if(priorSource)await this.ctx.sources.update(priorSource,{enabled:false});
-   try{await this.file.write(prior);}catch{this.closed=true;this.bindingController.abort();await this.cancel();await this.file.clear();throw new ConnectorError('recording_binding_write_failed',503);}
-   if(!this.closed&&revision===this.bindingRevision&&priorSource)await this.ctx.sources.update(priorSource,{enabled:prior.selection.enabled});throw error;
+  catch(error){
+   const failedSource=this.sourceId();this.saved=prior;
+   const priorSource=this.sourceId(),errors:unknown[]=[];
+   // Registration can fail before a source exists. A failed pause on a real
+   // source must be reported even if restoring the private binding succeeds.
+   for(const id of new Set([failedSource,priorSource]))if(id){
+    try{await this.ctx.sources.update(id,{enabled:false});}
+    catch(cause){if(!isAbsentSource(cause))errors.push(cause);}
+   }
+   const restored=errors.length?{...prior,selection:{...prior.selection,enabled:false}}:prior;
+   this.saved=restored;
+   try{await this.file.write(restored);}catch{this.closed=true;this.bindingController.abort();await this.cancel();await this.file.clear();throw new ConnectorError('recording_binding_write_failed',503);}
+   if(errors.length)throw new AggregateError([error,...errors],'Recording binding rollback failed');
+   if(!this.closed&&revision===this.bindingRevision&&priorSource)await this.ctx.sources.update(priorSource,{enabled:prior.selection.enabled});
+   throw error;
   }
  }
 
