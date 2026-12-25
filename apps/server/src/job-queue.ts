@@ -4,7 +4,7 @@ import {asyncFlatMap} from './async-collections.js';
 import {ProviderFailure} from '@mote/shared';
 import {randomUUID,createHash} from 'node:crypto';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {blockedDependents,dependenciesSatisfied,jobCandidates,JOB_PAGE_SIZE} from './job-discovery.js';
+import {type JobCandidate,blockedDependents,dependenciesSatisfied,jobCandidates,JOB_PAGE_SIZE} from './job-discovery.js';
 import {DEFAULT_EVENT_LOOP_BUDGET_MS,scheduleNextTick,yieldTurn} from './event-loop-yield.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
@@ -50,12 +50,14 @@ export interface ExecutionHandler {
 }
 
 type ProgramStep<T>=OperationMembership&{id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;signal:AbortSignal;validate:()=>MaybePromise<boolean>;resourceKeys?:string[];admit?:()=>MaybePromise<ExecutionFailure|undefined>;execute:(signal:AbortSignal)=>Promise<unknown>;commit:(result:unknown)=>MaybePromise<void>;read:()=>MaybePromise<T|undefined>;project:(step:ExecutionStep)=>MaybePromise<void>;cached?:boolean;missingDurableResultCode?:string;initialAttempts?:number;policy?:ExecutionPolicy;timeoutMs?:number|null;maxAttempts?:number;maxRecoveryWindowMs?:number|null;classify?:(error:unknown)=>ExecutionFailure};
-type Row={id:string;operation_id:string;kind:string;pool:string;input:Record<string,unknown>;state:ExecutionState;attempts:number;available_at:number;created_at:number;error:string|null;fence:string|null;lease_until:number;recovery_deadline?:number;depends_on?:string[];failure_json?:string|null;payload_json?:string|null;subject_item_id?:string|null;slot?:string;generation?:string;active?:boolean;optional?:boolean;ancestors_json?:string};
+type Row=JobCandidate&{created_at:number;fence:string|null;lease_until:number;recovery_deadline?:number;
+ depends_on?:string[];failure_json?:string|null;payload_json?:string|null;slot?:string;generation?:string;
+ active:boolean;optional?:boolean;ancestors_json:{op:string;opt?:number}[]};
 type ActiveExecution={controller:AbortController;task:Promise<void>;pool:string;kind:string;lane:ExecutionLane;fence:string;claimed:boolean;resources:string[]};
 
 // Leases are renewed independently of the handler timeout (which may be null).
 const LEASE_MS=30000;
-const view=(row:Row):ExecutionStep=>({id:row.id,operationId:row.operation_id,kind:row.kind,pool:row.pool,input:row.input,state:row.state,attempts:row.attempts,availableAt:row.available_at,...(row.subject_item_id?{subjectItemId:row.subject_item_id}:{}),...(row.error?{error:row.error}:{})});
+const view=(row:JobCandidate):ExecutionStep=>({id:row.id,operationId:row.operation_id,kind:row.kind,pool:row.pool,input:row.input,state:row.state,attempts:row.attempts,availableAt:row.available_at,...(row.subject_item_id?{subjectItemId:row.subject_item_id}:{}),...(row.error?{error:row.error}:{})});
 const canonical=(value:unknown):unknown=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,v])=>[key,canonical(v)])):value;
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const interrupted=new Error('Execution interrupted');
@@ -276,10 +278,10 @@ export class JobQueue {
    if(existing&&(existing.kind!==kind||kind==='actions.extract'&&existing.operation_id!==operationId||JSON.stringify(canonical(existing.input))!==json))throw new StoreError('Execution identity conflict',409);
    const deps=[...new Set([...(existing?.depends_on??[]),...(options.dependencies??[])])];
    if(!existing){
-    await tx.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,depends_on,payload_json,subject_item_id,created_at,updated_at)
-      VALUES($1,$2,$3,$4,$5,'waiting',$6,$7,$8,$9,$9)`,
+    const inserted=await tx.get<Row>(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,depends_on,payload_json,subject_item_id,created_at,updated_at)
+      VALUES($1,$2,$3,$4,$5,'waiting',$6,$7,$8,$9,$9) RETURNING *`,
       [id,operationId,kind,handler.pool,json,JSON.stringify(deps),options.payloadJson??null,subjectItemId,now]);
-    await this.modelAuthority?.captureStep((await this.get(id))!);
+    await this.modelAuthority?.captureStep(view(inserted!));
     if(options.initial){
      const seed=options.initial;
      await tx.run('UPDATE jobs SET state=$1,attempts=$2,available_at=$3,error=$4 WHERE id=$5',
@@ -738,7 +740,7 @@ export class JobQueue {
      if(this.activeCount(pool,lane)>=limit)continue;
      const now=this.now(),settlements=await asyncFlatMap(handlers,async handler=>(await handler.readyToSettle?.(now)??[]).map(entry=>({...entry,kind:handler.kind})));
      const query={pool,now,kinds:handlers.map(handler=>handler.kind),fairness:[...this.fairnessLast.get(pool)??[]],settlements,offset:0};
-     const isEligible=async (candidate:Row)=>{
+     const isEligible=async (candidate:JobCandidate)=>{
       const id=String(candidate.id);
       if(this.active.has(id)||this.isVaultActiveStep(id))return undefined;
       const step=view(candidate);
@@ -753,27 +755,31 @@ export class JobQueue {
       }
       return candidate;
      };
-     let row:Row|undefined;
+     // Bound a pass by the slots free at discovery. Give each operation
+     // a turn before revisiting its backlog with updated fairness ranks.
+     const selected=new Set<string>(),slots=Math.min(JOB_PAGE_SIZE,limit-this.activeCount(pool,lane));
      for(;;){
-      const ids=await jobCandidates(db,query);
-      if(this.stopping||this.quiescing)break admission;
-      for(const id of ids){
-       const candidate=await db.get<Row>('SELECT * FROM jobs WHERE id=$1',[id]);
-       if(candidate&&(row=await isEligible(candidate)))break;
+      const page=await jobCandidates(db,query);
+      for(const row of page){
+       if(this.stopping||this.quiescing)break admission;
+       if(selected.size>=slots||this.activeCount(pool,lane)>=this.limit(pool,lane))break;
+       if(selected.has(row.operation_id)||!await isEligible(row)||this.isActiveStep(row.id))continue;
+       if(this.stopping||this.quiescing)break admission;
+       const handler=this.handlers.get(row.kind)!;
+       const controller=new AbortController();let completed=true;
+       const entry:ActiveExecution={controller,task:Promise.resolve(),pool,kind:row.kind,lane,fence:'',claimed:false,resources:[]};
+       selected.add(row.operation_id);
+       this.markVaultActive(row.id,entry);
+       const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);this.wakeWaiterSet(this.poolWaiters,pool);if(completed)this.scheduleTick();});
+       entry.task=task;
+       void task.catch(()=>{});
+       this.active.set(row.id,entry);started.set(row.id,task);
       }
-      if(row||ids.length<JOB_PAGE_SIZE)break;
-      query.offset+=ids.length;
+      // Once claims are in flight the next page offset can shift.
+      if(selected.size||page.length<JOB_PAGE_SIZE||this.activeCount(pool,lane)>=limit)break;
+      query.offset+=page.length;
      }
-     if(!row||this.stopping||this.quiescing||this.isActiveStep(row.id))continue;
-     const handler=this.handlers.get(row.kind)!;
-     const controller=new AbortController();let completed=true;
-     const entry:ActiveExecution={controller,task:Promise.resolve(),pool,kind:row.kind,lane,fence:'',claimed:false,resources:[]};
-     this.markVaultActive(row.id,entry);
-     const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);this.wakeWaiterSet(this.poolWaiters,pool);if(completed)this.scheduleTick();});
-     entry.task=task;
-     void task.catch(()=>{});
-     this.active.set(row.id,entry);started.set(row.id,task);
-     this.scheduleTick();
+     if(selected.size&&this.activeCount(pool,lane)<limit)this.scheduleTick();
     }
    }
   }catch(error){
@@ -787,7 +793,7 @@ export class JobQueue {
   await Promise.all(started.values());
  }
 
- private async execute(row:Row,handler:ExecutionHandler,entry:ActiveExecution){
+ private async execute(row:JobCandidate,handler:ExecutionHandler,entry:ActiveExecution){
   try{await this.executeWithinTurn(row,handler,entry);}
   finally{
    entry.claimed=false;
@@ -796,7 +802,7 @@ export class JobQueue {
   }
  }
 
- private async executeWithinTurn(row:Row,handler:ExecutionHandler,entry:ActiveExecution){
+ private async executeWithinTurn(row:JobCandidate,handler:ExecutionHandler,entry:ActiveExecution){
   const {controller}=entry,signal=controller.signal,db=this.store.db,fence=randomUUID();
   const claim=await db.transaction(async tx=>{
    const current=await tx.get<Row>(`SELECT e.* FROM jobs e WHERE e.id=$1 AND e.pool=$2 AND e.kind=$3
@@ -809,7 +815,7 @@ export class JobQueue {
    // prevent two different jobs from reserving the last slot or the same file.
    await lockEvidence(tx,['pool:'+step.pool+':'+lane,...keys.map(key=>'resource:'+key)]);
    const now=this.now();
-   if(lane!==entry.lane||await tx.get(`SELECT 1 FROM jobs WHERE state='running' AND lease_until>$1
+   if(lane!==entry.lane||keys.length>0&&await tx.get(`SELECT 1 FROM jobs WHERE state='running' AND lease_until>$1
      AND resource_keys && $2::text[] LIMIT 1`,[now,keys]))return;
    const running=await tx.get<{n:number}>(`SELECT count(*) n FROM jobs WHERE pool=$1 AND lane=$2 AND state='running'
      AND lease_until>$3`,[row.pool,lane,now]);
@@ -863,8 +869,9 @@ export class JobQueue {
        lease_until=$3,error=NULL,updated_at=$4,lane=$5,resource_keys=$6 WHERE id=$1 AND active AND state='waiting'
        AND available_at<=$4 AND ${dependenciesSatisfied} RETURNING *`,[row.id,fence,claimedAt+LEASE_MS,claimedAt,lane,keys]);
      if(!claimed)return;
-     await this.project(row.id);
-     await publishStepOperationChanges(db,row.id);
+     await handler.project?.(view(claimed));
+     // A projection hook can itself change membership.
+     await publishStepOperationChanges(db,row.id,handler.project?undefined:claimed);
      return {step:view(claimed),policy,priorRecoveryDeadline,keys};
     });
    }catch(error){
@@ -931,11 +938,12 @@ export class JobQueue {
       await handler.commit(step,result);
       signal.throwIfAborted();
       const at=this.now();
-      if(!(await tx.run(`UPDATE jobs SET state='succeeded',fence=NULL,lease_until=0,error=NULL,updated_at=$1
-        WHERE id=$2 AND fence=$3 AND state='running' AND active AND lease_until>$1`,[at,row.id,fence])).changes)throw revoked();
+      const published=await tx.get<Row>(`UPDATE jobs SET state='succeeded',fence=NULL,lease_until=0,error=NULL,updated_at=$1
+        WHERE id=$2 AND fence=$3 AND state='running' AND active AND lease_until>$1 RETURNING *`,[at,row.id,fence]);
+      if(!published)throw revoked();
       terminalProjection=true;
-      try{await this.project(row.id);}finally{terminalProjection=false;}
-      await publishStepOperationChanges(db,row.id);
+      try{await handler.project?.(view(published));}finally{terminalProjection=false;}
+      await publishStepOperationChanges(db,row.id,handler.project?undefined:published);
      });
      if(this.modelAuthority)await this.modelAuthority.commitStep(step,commit);
      else await commit();

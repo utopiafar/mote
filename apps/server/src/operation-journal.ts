@@ -3,16 +3,15 @@ import {allocateSequence,type PgDatabase} from './pg-database.js';
 import {bumpProjectionRevision,OPERATIONS_REVISION,QUERY_REVISION} from './projection-revisions.js';
 
 const capacity=100_000;
-export async function publishOperations(db:PgDatabase,ids:readonly string[],query=false){
+export async function publishOperations(db:PgDatabase,ids:readonly string[],query=false):Promise<void>{
   const unique=[...new Set(ids)];
   if(!unique.length)return;
-  await db.transaction(async tx=>{
-    const last=await allocateSequence(tx,'operation_changes',unique.length);
-    await tx.run(`INSERT INTO operation_changes(seq,operation_id)
+  if(!db.inTransaction)return db.transaction(()=>publishOperations(db,unique,query));
+  const last=await allocateSequence(db,'operation_changes',unique.length);
+  await db.run(`INSERT INTO operation_changes(seq,operation_id)
       SELECT $1::bigint+n,id FROM unnest($2::text[]) WITH ORDINALITY row(id,n)`,[last-unique.length,unique]);
-    if(last>capacity)await tx.run('DELETE FROM operation_changes WHERE seq<=$1',[last-capacity]);
-    await bumpProjectionRevision(db,query?QUERY_REVISION:OPERATIONS_REVISION);
-  });
+  if(last>capacity)await db.run('DELETE FROM operation_changes WHERE seq<=$1',[last-capacity]);
+  await bumpProjectionRevision(db,query?QUERY_REVISION:OPERATIONS_REVISION);
 }
 
 export async function currentOperationChangeCursor({db}:{db:PgDatabase}){

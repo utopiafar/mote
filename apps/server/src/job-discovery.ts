@@ -1,4 +1,10 @@
+import type {ExecutionState} from './job-queue.js';
 import type {PgExecutor} from './pg-database.js';
+
+export type JobCandidate={
+  id:string;operation_id:string;kind:string;pool:string;input:Record<string,unknown>;
+  state:ExecutionState;attempts:number;available_at:number;error:string|null;subject_item_id?:string|null;
+};
 
 export type CandidateQuery={
   pool:string;
@@ -16,22 +22,21 @@ export const dependenciesSatisfied=`NOT EXISTS(
 
 // Discovery is advisory. The claimant takes a new row lock and checks all
 // admission conditions before publishing a fence.
-export async function jobCandidates(db:PgExecutor,q:CandidateQuery):Promise<string[]>{
-  const rows=await db.all<{id:string}>(`WITH fairness AS (
+export async function jobCandidates(db:PgExecutor,q:CandidateQuery){
+  return db.all<JobCandidate>(`WITH fairness AS (
     SELECT value->>0 AS operation_id,(value->>1)::bigint AS last FROM jsonb_array_elements($5)
   ), settlements AS (
     SELECT value->>'kind' AS kind,value->>'id' AS id,
      min(CASE value->>'childState' WHEN 'failed' THEN 1 ELSE 2 END) AS rank
     FROM jsonb_array_elements($6) GROUP BY 1,2
   )
-  SELECT e.id FROM jobs e LEFT JOIN fairness f ON f.operation_id=e.operation_id
+  SELECT e.id,e.operation_id,e.kind,e.pool,e.input,e.state,e.attempts,e.available_at,e.error,e.subject_item_id
+    FROM jobs e LEFT JOIN fairness f ON f.operation_id=e.operation_id
     LEFT JOIN settlements s ON s.id=e.id AND s.kind=e.kind
     WHERE e.pool=$1 AND e.active AND e.state='waiting' AND e.available_at<=$2 AND e.kind=ANY($3)
       AND ${dependenciesSatisfied}
     ORDER BY e.priority DESC, CASE WHEN f.last=-1 THEN 0 WHEN s.rank IS NOT NULL THEN s.rank WHEN e.available_at=0 THEN 3 ELSE 4 END,
-      COALESCE(f.last,0),e.available_at,e.created_at,e.queue_seq LIMIT ${JOB_PAGE_SIZE} OFFSET $4
-    FOR UPDATE OF e SKIP LOCKED`,[q.pool,q.now,q.kinds,q.offset,JSON.stringify(q.fairness),JSON.stringify(q.settlements)]);
-  return rows.map(row=>row.id);
+      COALESCE(f.last,0),e.available_at,e.created_at,e.queue_seq LIMIT ${JOB_PAGE_SIZE} OFFSET $4`,[q.pool,q.now,q.kinds,q.offset,JSON.stringify(q.fairness),JSON.stringify(q.settlements)]);
 }
 
 /** A periodic probe can inspect the whole superseded history. Return group

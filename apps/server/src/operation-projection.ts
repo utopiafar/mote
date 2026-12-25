@@ -33,17 +33,19 @@ export async function syncActionJobForStep(db:PgDatabase,stepId:string){
     updated_at=now() FROM jobs j WHERE j.id=$1 AND j.kind='actions.extract' AND q.kind='action_job'
     AND q.id='aj:'||(j.input->>'jobKey')`,[stepId]);
 }
-export function publishStepOperationChanges(db:PgDatabase,stepId:string){
-  return db.transaction(async tx=>{
-    const row=await tx.get<{operation_id:string;active:boolean;kind:string;ancestors_json:AncestorEntry[]}>(
-      'SELECT operation_id,active,kind,ancestors_json FROM jobs WHERE id=$1 FOR SHARE',[stepId]);
+type StepMembership={id:string;operation_id:string;active:boolean;kind:string;ancestors_json:AncestorEntry[]};
+// Only UPDATE ... RETURNING callers with an uninterrupted row lock may
+// supply membership. Standalone callers always acquire their own lock.
+export async function publishStepOperationChanges(db:PgDatabase,stepId:string,locked?:StepMembership):Promise<void>{
+    if(!db.inTransaction)return db.transaction(()=>publishStepOperationChanges(db,stepId));
+    const row=locked?.id===stepId?locked:await db.get<StepMembership>(
+      'SELECT id,operation_id,active,kind,ancestors_json FROM jobs WHERE id=$1 FOR SHARE',[stepId]);
     if(row?.kind==='actions.extract')await syncActionJobForStep(db,stepId);
     if(!row?.active)return;
     await publishOperations(db,[row.operation_id,...row.ancestors_json.map(a=>a.op)]);
-    if(/^(assistant-task:|workflow:assistant:|task:)/.test(row.operation_id)||await tx.get(`
+    if(/^(assistant-task:|workflow:assistant:|task:)/.test(row.operation_id)||await db.get(`
       SELECT 1 FROM assistant_cards c JOIN task_records t ON t.id=c.accepted_task_id WHERE t.operation_id=$1 LIMIT 1`,[row.operation_id]))
       await bumpProjectionRevision(db,IDEAS_STARTED_REVISION);
-  });
 }
 
 export const OPERATION_MEMBERSHIP_CTE_SQL=`

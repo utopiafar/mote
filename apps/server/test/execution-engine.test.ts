@@ -454,3 +454,24 @@ test('ownerless query embeddings settle both before claim and after lease expiry
    assert.deepEqual(row,{state:'cancelled',active:false,error:'interrupted'});
  }
 });
+
+test('one advisory scan fills spare slots without per-ID reads or empty resource probes',async t=>{
+ const {engine,store}=await fixture(t);
+ const {PgTransaction}=await import('../src/pg-database.js');
+ const entered=new Set<string>();
+ let release!:()=>void;
+ const held=new Promise<void>(r=>release=r);
+ engine.register({...base,concurrency:()=>3,execute:async step=>{entered.add(step.id);await held;}});
+ for(const id of ['a','b','c'])await engine.enqueue(id,base.kind,{},{id});
+ const reads=t.mock.method(store.db,'query'),writes=t.mock.method(PgTransaction.prototype,'query');
+ const turn=engine.tick();
+ try{
+  await t.waitFor(()=>assert.equal(entered.size,3));
+  const sql=[...reads.mock.calls,...writes.mock.calls].map(c=>String(c.arguments[0]).replace(/\s+/g,' '));
+  const scans=sql.filter(q=>q.includes('WITH fairness AS'));
+  assert.equal(scans.length,1);
+  assert.doesNotMatch(scans[0],/FOR UPDATE/);
+  assert.equal(sql.filter(q=>/^SELECT \* FROM jobs WHERE id=\$1$|resource_keys &&|^SELECT (?:id,)?operation_id,active,kind,ancestors_json FROM jobs/.test(q)).length,0);
+  assert.equal(sql.filter(q=>q.includes('FOR UPDATE OF e SKIP LOCKED')).length,3);
+ }finally{release();await turn;}
+});
