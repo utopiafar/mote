@@ -109,7 +109,7 @@ export type CodingRequest={id:string;offset:number;quote:string;eventId:string;r
 
 type HeadRow={id:string;source_id:string;external_id:string;kind:string;revision:string;sequence:number;retired:number;min_visible_sequence:number;created_at:Date;updated_at:Date};
 type RevisionRow={manifest:string;revision:string;sequence:number;version_created_at:Date;text_length:number;block_count:number;member_count:number;asset_count:number;draft_hash:string|null};
-type EvidenceContextInput={anchor_id:string;evidence_id:string;chunk_capture_id:string|null;declaration_seed:number};
+type EvidenceContextInput={anchor_id:string;evidence_id:string;chunk_capture_id:string|null;declaration_seed:boolean};
 type EvidenceContexts={annotations:Map<string,ItemAnnotationEntry[]>;materials:Map<string,AttributionContext|undefined>;originals:Map<string,AttributionContext>;anchors:Map<string,string>;inputs:Map<string,EvidenceContextInput[]>;chunks:Map<string,string>};
 type EvidenceAnchorRow={id:string;material_id:string;revision:string;block_id:string};
 type EvidenceBlockRow={id:string;text:string;locator:string|null;evidence_context:string|null};
@@ -349,20 +349,24 @@ export class MaterialStore {
   private async readContexts(records:readonly CaptureRecord[]){
     const ids=[...new Set(records.map(record=>record.id))];
     const db=this.store.db;
-    const anchors=new Map((await db.all("SELECT e.content_text AS id,e.item_id AS material_id FROM jsonb_array_elements_text($1::jsonb) wanted JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'",[JSON.stringify(ids)])).map(row=>[String(row.id),String(row.material_id)]));
-    await this.readMetadata([...new Set(anchors.values())].map(id=>({id})));
-    const inputs=new Map<string,EvidenceContextInput[]>();
-    if(anchors.size){
-      const rows=await db.all(`SELECT d.owner_id AS anchor_id,d.target_id AS evidence_id,f.item_id AS chunk_capture_id,
+    // Resolve the anchor and its exact input edges together. An anchor with
+    // no links remains a formal anchor, never a raw capture fallback.
+    const anchors=new Map<string,string>(),inputs=new Map<string,EvidenceContextInput[]>();
+    const rows=await db.all<Omit<EvidenceContextInput,'evidence_id'>&{material_id:string;evidence_id:string|null}>(`
+      SELECT e.content_text AS anchor_id,e.item_id AS material_id,d.target_id AS evidence_id,f.item_id AS chunk_capture_id,
         EXISTS(SELECT 1 FROM items c WHERE c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL) OR
         EXISTS(SELECT 1 FROM evidence_links l WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=d.target_id AND l.role='file_evidence') declaration_seed
-        FROM jsonb_array_elements_text($1::jsonb) wanted JOIN evidence_links d ON d.owner_type='${MATERIAL_ANCHOR_OWNER}' AND d.owner_id=wanted.value AND d.target_type='item' AND d.role='${MATERIAL_ANCHOR_ROLE}'
-        LEFT JOIN item_chunks f ON f.id=d.target_id`,[JSON.stringify([...anchors.keys()])]) as EvidenceContextInput[];
-      for(const row of rows){
-        const prior=inputs.get(row.anchor_id);
-        if(prior)prior.push(row);else inputs.set(row.anchor_id,[row]);
-      }
+        FROM unnest($1::text[]) w(id) JOIN material_state e ON e.id='me:'||w.id AND e.kind='material_evidence'
+        LEFT JOIN evidence_links d ON d.owner_type='${MATERIAL_ANCHOR_OWNER}' AND d.owner_id=e.content_text AND d.target_type='item' AND d.role='${MATERIAL_ANCHOR_ROLE}'
+        LEFT JOIN item_chunks f ON f.id=d.target_id`,[ids]);
+    for(const row of rows){
+      anchors.set(row.anchor_id,row.material_id);
+      if(row.evidence_id===null)continue;
+      const prior=inputs.get(row.anchor_id)??[];
+      prior.push({...row,evidence_id:row.evidence_id});
+      inputs.set(row.anchor_id,prior);
     }
+    await this.readMetadata([...new Set(anchors.values())].map(id=>({id})));
     const unresolved=ids.filter(id=>!anchors.has(id));
     const chunks=new Map((await this.contextChunkParents(unresolved)).map(row=>[row.id,row.capture_id]));
     const annotations=new Map<string,ItemAnnotationEntry[]>();

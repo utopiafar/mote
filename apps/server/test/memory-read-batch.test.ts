@@ -63,7 +63,17 @@ test('reading a recording batch resolves each exact original context once while 
  assert.deepEqual(await files.evidence([chunkIds[1],randomUUID(),chunkIds[0],chunkIds[1]]),[expectedChunks[1],expectedChunks[0],expectedChunks[1]],'a bulk read preserves input order and repeated IDs');
  const spy=t.mock.method(materials.annotations,'itemEntriesWithLineage');
 
- const records=await reader.memories.readEvidence(ids);spy.mock.restore();
+ const payloads=t.mock.method(store.db,'all');
+ const records=await reader.memories.readEvidence(ids);spy.mock.restore();payloads.mock.restore();
+ assert.equal(payloads.mock.calls.filter(call=>call.arguments[0].includes('c.item_id capture_id,c.artifact_id')).length,0,
+   'formal anchor IDs need no file chunk payload or file policy joins');
+ assert.equal(payloads.mock.calls.filter(call=>call.arguments[0].includes('central_ocr_status')).length,0,
+   'a formal-only batch does not open capture payloads');
+ assert.equal(payloads.mock.calls.filter(call=>call.arguments[0].includes('AS chunk_capture_id')).length,1);
+ const mixed=[ids[0],chunkIds[0],originals[0].id,ids[0]];
+ const values=await reader.memories.readEvidence(mixed);
+ assert.deepEqual(values.map(record=>record.id),[originals[0].id,ids[0],ids[0],chunkIds[0]],
+   'each reader preserves its input order and multiplicity in a mixed batch');
  assert.equal(records.length,120);assert.deepEqual(records,individual,'batched reads preserve every segment and exact original declaration');
  for(const [index,original] of originals.entries())for(const record of records.slice(index===0?0:40,index===0?40:120)){
   assert.deepEqual(record.attributionContext?.itemAnnotations?.map(statement=>({id:statement.targetId,text:statement.note})),[{id:original.id,text:'Generated owner description '+index}]);

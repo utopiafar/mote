@@ -87,10 +87,16 @@ for(const change of ['cancel','cancel during authorization','delete','material w
  // generated grant immediately after the admitted callback first suspends.
  gate.run=<T>(work:()=>Promise<T>,signal?:AbortSignal,key?:string,lane?:import('../src/concurrency.js').ExecutionLane,scope?:string):Promise<T>=>run<T>(async()=>{
   const pending=work();entered++;callsAtSuspension=f.calls.length;
-  if(change==='cancel')abort.abort();
-  if(change==='delete')await f.node.store.delete(selected.originalId);
-  if(change==='material withdrawal')await f.node.materials.retire(selected.value.id,{expectedRevision:selected.value.revision});
-  return pending;
+  // Attach a rejection handler in this turn. Disclosure can fail while
+  // deletion is still finishing its post-commit hooks. Await both outcomes.
+  const [query,mutation]=await Promise.allSettled([pending,(async()=>{
+   if(change==='cancel')abort.abort();
+   if(change==='delete')await f.node.store.delete(selected.originalId);
+   if(change==='material withdrawal')await f.node.materials.retire(selected.value.id,{expectedRevision:selected.value.revision});
+  })()]);
+  if(mutation.status==='rejected')throw mutation.reason;
+  if(query.status==='rejected')throw query.reason;
+  return query.value;
  },signal,key,lane,scope);
  const records=await f.node.featureServices.evidenceReader.memories.readEvidence(selected.ids);
  const input:QueryInput={question:'Generated Memory scheduling boundary',responseMode:'memory-extraction',signal:abort.signal,evidenceIds:selected.ids,evidenceRanges:selected.ids.map((id,index)=>({id,offset:0,length:selected.texts[index].length})),processingEvidence:Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)])),processingMaterialInputs:[(await f.node.materials.input(selected.value.ref,['source-body']))!]};

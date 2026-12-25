@@ -635,8 +635,20 @@ export function openEvidenceMemoryRecords(store:Store,materials?:MaterialStore,f
   const currentCapture=async (id:string)=>await files?.readableFile(id)===id||await store.isCurrentEvidence(id);
   return openMemoryRecords(store,async (ids,{metadataOnly=false,historical=false,collect}={})=>{
     const read=async ()=>{
-      const captures=historical?await store.historicalEvidence(ids,metadataOnly):metadataOnly?await store.evidenceMetadata(ids):await store.evidence(ids);
-      const formal=await materials?.evidence(ids,false,metadataOnly)??[],chunks=await files?.evidence(ids,metadataOnly)??[];
+      const formal=await materials?.evidence(ids,false,metadataOnly)??[];
+      let captureIds=ids,chunkIds=ids;
+      if(files&&formal.length){
+        // An anchor can overlap another representation. Probe both primary
+        // keys together, then open bodies and evaluate policy only for hits.
+        const candidates=await store.db.all<{id:string;capture:boolean;chunk:boolean}>(`
+          SELECT w.id,EXISTS(SELECT FROM items i WHERE i.id=w.id) AS capture,
+            EXISTS(SELECT FROM item_chunks c WHERE c.id=w.id) AS chunk FROM unnest($1::text[]) w(id)`,[[...new Set(ids)]]);
+        const captures=new Set(candidates.filter(c=>c.capture).map(c=>c.id)),chunks=new Set(candidates.filter(c=>c.chunk).map(c=>c.id));
+        captureIds=ids.filter(id=>captures.has(id));
+        chunkIds=ids.filter(id=>chunks.has(id));
+      }
+      const captures=historical?await store.historicalEvidence(captureIds,metadataOnly):metadataOnly?await store.evidenceMetadata(captureIds):await store.evidence(captureIds);
+      const chunks=chunkIds.length?await files?.evidence(chunkIds,metadataOnly)??[]:[];
       collect?.({materials:formal,files:chunks});
       const records=[...captures,...formal,...chunks];
       if(metadataOnly)return records;
