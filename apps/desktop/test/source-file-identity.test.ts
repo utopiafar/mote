@@ -319,8 +319,8 @@ it('reopens the same registry identity when Central requests snapshot input reco
     expect(queued.layer).toBe('snapshot');
     await sync.flush(source,request);
     expect(sync.status().pending).toBe(0);
-    const captureId=central.sources.getItem(source.id,queued.externalId)!.captureId!;
-    central.files.releaseSnapshotInput(captureId);
+    const captureId=(await central.sources.getItem(source.id,queued.externalId))!.captureId;
+    await central.files.releaseSnapshotInput(captureId);
     const recoveryPath='/api/file-sync/v1/recovery?sourceId='+source.id;
     const {items}=await request(recoveryPath,undefined,'GET') as {items:SnapshotRecovery[]};
     const {externalId,revision,observedAt}=queued;
@@ -338,8 +338,8 @@ it('reopens the same registry identity when Central requests snapshot input reco
     await sync.flush(source,request);
     expect(paths).toContain('/api/file-sync/v1/recovery/'+captureId+'/uploads');
     expect(sync.status().pending).toBe(0);
-    expect(central.sources.history(source.id,externalId).map(item=>item.captureId)).toEqual([captureId]);
-    expect(Buffer.concat([...central.files.processingBytes(captureId)]).toString()).toBe(bytes);
+    expect((await central.sources.history(source.id,externalId)).map(item=>item.captureId)).toEqual([captureId]);
+    expect(Buffer.concat(await Array.fromAsync(central.files.processingBytes(captureId))).toString()).toBe(bytes);
     expect(await request(recoveryPath,undefined,'GET')).toEqual({items:[]});
   }finally{await central.app.close();}
 });

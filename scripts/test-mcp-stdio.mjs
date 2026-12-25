@@ -11,7 +11,7 @@ const root=await mkdtemp(join(tmpdir(),'mote-stdio-fixture-'));const owner=rando
 const config={path:(join(root,'data'))+'/mote.yaml',privateCredential:{token:owner,tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:join(root,'data'),maxExportBytes:2*1024*1024},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},connectors:{directory:join(root,'secrets'),mcpEnabled:true,mcpReadToken:read,mcpWriteEnabled:true,mcpWriteToken:write,mcpWriteSourceIds:['stdio-fixture']}}};
 const {app,sources,materialOrganizer}=await buildApp(config);const clients=[];
 try{
- sources.register({id:'stdio-fixture',name:'Synthetic stdio',kind:'mcp',deviceId:'fixture',platform:'import'});await app.listen({port:0,host:'127.0.0.1'});
+ await sources.register({id:'stdio-fixture',name:'Synthetic stdio',kind:'mcp',deviceId:'fixture',platform:'import'});await app.listen({port:0,host:'127.0.0.1'});
  const serverUrl='http://127.0.0.1:'+app.server.address().port;
  for(const role of ['read','write']){
   const minted=await app.inject({method:'POST',url:'/api/connections/mcp',headers:{authorization:'Bearer '+owner},
@@ -26,6 +26,6 @@ try{
   }else {assert.ok(tools.some(t=>t.name==='mote_search'));assert.ok(!tools.some(t=>t.name==='mote_put_item'));assert.ok((await client.listResources()).resources.length>0);}
  }
  await materialOrganizer.tick(20);
- const result=await clients[0].callTool({name:'mote_sources',arguments:{view:'items',sourceId:'stdio-fixture'}});assert.ok(JSON.stringify(result).includes('Generated visible result'));assert.equal(sources.listItems().items.length,1);
+ const result=await clients[0].callTool({name:'mote_sources',arguments:{view:'items',sourceId:'stdio-fixture'}});assert.ok(JSON.stringify(result).includes('Generated visible result'));assert.equal((await sources.listItems()).items.length,1);
  console.info('PASS: real Chatbot-side SDK → stdio bridge → HTTP MCP; separate read/write scope; visible external record archived and retrievable.');
 }finally{await Promise.allSettled(clients.map(c=>c.close()));await app.close();await rm(root,{recursive:true,force:true});}
