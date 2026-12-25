@@ -169,7 +169,7 @@ reference 模式只调用 `resources/list` 获取选中资源的元数据，不�
 
 `npm run test:file -w @mote/server -- test/cloud-calendar-writes.test.ts` 还通过生产 manifest、正式连接器 host 与 Actions 目录/授权/派发链，使用临时生成 profile、受控 Google OAuth/API 和飞书 runner 验证云日历写入。覆盖读取与写出分离、目标日历和输入来源、撤权、停用/关闭/重启、账号变化及缺少事件身份时的未知回执。受控 gate 另覆盖写前检查等待期间的停用、目标/写授权撤回后恢复，以及已派发写入在取消后的未知回执；替身故意忽略取消以验证晚返回边界。
 
-`npm run test:file -w @mote/server -- test/connectors.test.ts` 使用临时资料库、真实 MCP SDK 客户端/服务端、本机合成 HTTP 服务，以及可控 Google OAuth/API fixture。覆盖读写凭据隔离、写范围、证据分页、恢复旧内容、reference 不读取正文、SSRF/重定向拒绝、PKCE/state 防重放、分页失败保留游标、410 重建、取消计划时间、跨夏令时全天日程和断开连接竞态。统一查询层的合成回归使用 `node --import tsx --test apps/server/test/context-query.test.ts`；本机 Codex Server 的真实外部 MCP 验收使用 `MOTE_TEST_CODEX_MODEL=... node --import tsx scripts/test-mcp-context-live.ts`。
+`npm run test:file -w @mote/server -- test/connectors.test.ts` 使用临时资料库、真实 MCP SDK 客户端/服务端、本机合成 HTTP 服务，以及可控 Google OAuth/API fixture。覆盖读写凭据隔离、写范围、证据分页、恢复旧内容、reference 不读取正文、SSRF/重定向拒绝、PKCE/state 防重放、分页失败保留游标、410 重建、取消计划时间、跨夏令时全天日程和断开连接竞态。统一查询层的合成回归使用 `npm run test:file -w @mote/server -- test/context-query.test.ts`；本机 Codex Server 的真实外部 MCP 验收使用 `MOTE_TEST_CODEX_MODEL=... node --import tsx scripts/test-mcp-context-live.ts`。
 
 这证明协议与故障路径，不代表真实 Google 账号授权、某个外部聊天产品接入或真实网络同步已验收。真实 Google 测试需要用户的 OAuth 项目与账号授权；只有实际完成之后才应报告相应结果。模型生成的记忆质量另行评估，HTTP 成功不等于内容正确。
 

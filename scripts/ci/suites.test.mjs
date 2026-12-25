@@ -15,15 +15,22 @@ test('tooling-only checks do not require app builds', () => {
   assert.ok(!taskPlan('tooling').some(step => step.command === 'npm'), 'tooling-only checks must not require app builds');
 });
 
-test('both Web test commands isolate PostgreSQL before loading tsx', () => {
+test('both Web test commands isolate PostgreSQL before loading tsx', async () => {
+  const { spawnSync } = await import('node:child_process');
   const {scripts} = JSON.parse(readFileSync('apps/web/package.json', 'utf8'));
+  const preload = ['--import', '../server/scripts/test-environment.mjs'];
   for (const name of ['test', 'test:file']) {
-    assert.match(scripts[name], /^node --import \.\.\/server\/scripts\/test-environment\.mjs --import tsx --test\b/, name);
+    assert.deepEqual(scripts[name].split(' ').slice(0, 6), ['node', ...preload, '--import', 'tsx', '--test'], name);
   }
+  // Run only the preload. This check needs neither app dependencies nor a database.
+  const probe = spawnSync(process.execPath, [...preload, '--eval',
+    'if (process.env.MOTE_DATABASE_URL || process.env.PGHOSTADDR) process.exitCode = 1',
+  ], { cwd: 'apps/web', env: { MOTE_DATABASE_URL: 'postgresql:///%00?host=%2Fdev%2Fnull', PGHOSTADDR: 'invalid' } });
+  assert.equal(probe.status, 0);
 });
 
 test('direct Server and Web test plans isolate PostgreSQL before loading tsx', () => {
-  const plans = ['central-units', 'integration-units', 'server-1', 'server-contract', 'web-contract'].flatMap(task => taskPlan(task));
+  const plans = ['central-units', 'integration-units', 'server-1', 'server-2', 'server-3', 'server-4', 'server-contract', 'web-contract'].flatMap(task => taskPlan(task));
   plans.push(...Object.keys(manualScopes).flatMap(suite => manualPlan(suite)));
   for (const {args} of plans) {
     const file = args.find(arg => /^apps\/(server|web)\/test\//.test(arg));
