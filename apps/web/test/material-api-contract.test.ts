@@ -93,17 +93,19 @@ test('real Material responses drive revision-pinned body continuation and exact 
   assert.equal(f.button('继续展开'), undefined, 'the real null continuation ends pagination');
   await act(async () => f.button('返回第一页').click());
   await settle(() => f.d.body.textContent!.includes('Generated first page.'));
+  const firstRead = f.reads.find(read => read.path.includes('/read?revision=' + f.first.revision + '&offset=0'))!;
+  await settle(() => !resources(api).get(firstRead.path).getSnapshot().loading);
   const current = await f.node.materials.publish(f.draft('Generated replacement revision.'), {expectedRevision: f.first.revision});
-  const body = deferred<void>(), pending = deferred<void>();
+  const body = deferred<void>();
+  let pending = false;
   f.hold((path, response) => {
     if (!path.includes('/read?revision=' + selected.revision + '&offset=0')) return;
     assert.equal(response.status, 200);
-    pending.resolve();
+    pending = true;
     return body.promise.then(() => response);
   });
   await f.render(createApi({token: f.token}), selected);
-  await act(async () => pending.promise);
-  await settle(() => f.d.body.textContent!.includes('这是历史版本'));
+  await settle(() => pending && f.d.body.textContent!.includes('这是历史版本'));
   assert.ok(f.d.querySelector('.material-detail .loading[role=status]'));
   assert.doesNotMatch(f.d.body.textContent!, /Generated (first page|replacement revision)/);
   await act(async () => body.resolve());
@@ -125,12 +127,13 @@ test('real Material responses drive revision-pinned body continuation and exact 
 test('a pinned page may precede current metadata and a late old page cannot replace a new selection', async t => {
   const f = await fixture(t), api = createApi({token: f.token});
   const current = await f.node.materials.publish(f.draft('Generated replacement revision.'), {expectedRevision: f.first.revision});
-  const metadata = deferred<void>(), oldPage = deferred<void>(), pending = deferred<void>();
+  const metadata = deferred<void>(), oldPage = deferred<void>();
+  let pending = false;
   f.hold((path, response) => {
     if (path === '/api/materials/' + current.id) return metadata.promise.then(() => response);
     if (path.includes('/read?revision=' + f.first.revision + '&offset=4000')) {
       assert.equal(response.status, 200);
-      pending.resolve();
+      pending = true;
       return oldPage.promise.then(() => response);
     }
   });
@@ -141,7 +144,7 @@ test('a pinned page may precede current metadata and a late old page cannot repl
   await settle(() => f.d.body.textContent!.includes('这是历史版本'));
   assert.match(f.d.body.textContent!, /Generated first page/);
   await act(async () => f.button('继续展开').click());
-  await act(async () => pending.promise);
+  await settle(() => pending);
   assert.ok(f.d.querySelector('.material-detail .loading[role=status]'));
   assert.doesNotMatch(f.d.body.textContent!, /Generated (first|final) page/);
   await f.render(api, current);
