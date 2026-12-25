@@ -75,6 +75,13 @@ export const activeChunks="a.current AND NOT EXISTS (SELECT 1 FROM item_outputs 
 export function captureRangeSql(db:PgDatabase,range:Range,p:PgParams,byId=false){
     const clauses=['i.fingerprint IS NOT NULL','i.deleted_at IS NULL','NOT i.privacy_excluded','i.canonical_item_id IS NULL',visibleCaptureSql(db,'i',byId)];
     const order=range.capturedOrder?'i.occurred_at':'i.context_at';
+    clauses.push(...captureFilters(range,p));
+    return {where:clauses.join(' AND '),order};
+}
+
+// Apply optional filters after segmenting the full authorized screen sequence.
+export function captureFilters(range:Range,p:PgParams){
+    const clauses:string[]=[],order=range.capturedOrder?'i.occurred_at':'i.context_at';
     if(range.after)clauses.push((range.capturedOrder?order:'i.context_end')+'>='+p.bind(range.after));
     if(range.before)clauses.push(order+'<'+p.bind(range.before));
     for(const [field,value] of [['i.device_id',range.deviceId],['i.provenance_source_id',range.sourceId],['i.capture_source',range.source]] as const)
@@ -90,5 +97,5 @@ export function captureRangeSql(db:PgDatabase,range:Range,p:PgParams,byId=false)
       clauses.push(`(CASE WHEN i.capture_source='media' THEN EXISTS(SELECT FROM jsonb_array_elements(i.payload_json#>'{metadata,media,sessions}') v WHERE v->>'appId'=${app}) ELSE i.app_id=${app} END)`);
     }
     if(range.ocrStatus)clauses.push(`(CASE WHEN i.central_ocr_status='completed' THEN 'completed' WHEN i.ocr_status='disabled' THEN coalesce(${centralOcrStatusSql},i.ocr_status) ELSE i.ocr_status END)=${p.bind(range.ocrStatus)}`);
-    return {where:clauses.join(' AND '),order};
-  }
+    return clauses;
+}

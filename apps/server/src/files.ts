@@ -604,7 +604,7 @@ export class FileStore {
     });
     await this.store.collectDeletedEvidence();
   }
-  async list(args:Range&{query?:string;mimePrefix?:string}={}){
+  private async filePage(args:Range&{query?:string;mimePrefix?:string}){
     const p=new PgParams(),clauses=[this.store.captureScope(args,p).where],signature=fileListSignature(args);
     for(const term of (args.query?.trim().slice(0,1000).split(/\s+/u).filter(Boolean)??[]).slice(0,12)){
       const pattern=p.bind(substringPattern(term));
@@ -621,14 +621,18 @@ export class FileStore {
     const limit=Math.min(200,Math.max(1,args.limit??50));
     const rows=await this.store.db.all<{id:string;at:Date}>(`SELECT i.id,i.context_at at FROM items i JOIN files f ON f.id=i.id
       WHERE ${clauses.join(' AND ')} ORDER BY i.context_at DESC,i.id DESC LIMIT ${p.bind(limit+1)}`,p.values);
-    const page=rows.slice(0,limit),last=page.at(-1),items=[];
+    const page=rows.slice(0,limit),last=page.at(-1);
+    return {page,nextCursor:rows.length>limit&&last?
+      Buffer.from(JSON.stringify({signature,at:last.at,id:last.id})).toString('base64url'):null};
+  }
+  async list(args:Range&{query?:string;mimePrefix?:string}={}){
+    const {page,nextCursor}=await this.filePage(args),items=[];
     for(const row of page){
       try{items.push(await this.detail(row.id,false));}
       catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
     }
     const current=await this.store.currentEvidenceIds(page.map(r=>r.id));
-    return {items:items.filter(i=>current.has(i.captureId)),nextCursor:rows.length>limit&&last?
-      Buffer.from(JSON.stringify({signature,at:last.at,id:last.id})).toString('base64url'):null};
+    return {items:items.filter(i=>current.has(i.captureId)),nextCursor};
   }
   async searchMetadata(args:Range&{query?:string}){return (await this.searchMetadataPage(args)).items;}
   async searchMetadataPage(args:Range&{query?:string}){
@@ -640,9 +644,14 @@ export class FileStore {
         cursor=Buffer.from(JSON.stringify({signature:fileListSignature(args),at:pos.t,id:pos.id})).toString('base64url');
       }catch{throw new StoreError('Invalid file search cursor');}
     }
-    const page=await this.list({...args,cursor});
+    const page=await this.filePage({...args,cursor});
     const position=page.nextCursor?JSON.parse(Buffer.from(page.nextCursor,'base64url').toString()) as {at:string;id:string}:undefined;
-    return {items:await this.store.evidence(page.items.map(item=>item.captureId)),nextCursor:position?Buffer.from(JSON.stringify({t:position.at,id:position.id})).toString('base64url'):null};
+    // Search needs current originals, not per-file management details.
+    const ids=page.page.map(row=>row.id);
+    const versions=ids.length?await this.store.db.all<{id:string}>(`SELECT item_id id FROM file_control_state
+      WHERE kind='file_version' AND item_id=ANY($1) AND id='fv:'||item_id`,[ids]):[];
+    const present=new Set(versions.map(v=>v.id));
+    return {items:await this.store.evidence(ids.filter(id=>present.has(id))),nextCursor:position?Buffer.from(JSON.stringify({t:position.at,id:position.id})).toString('base64url'):null};
   }
   async detail(id:string,includeArtifacts=true){
     const v=await this.version(id),db=this.store.db;

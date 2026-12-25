@@ -408,3 +408,29 @@ test('short Chinese misses issue one recall and long phrases broaden once withou
   }
   assert.equal((await store.searchPage({query:'星空'})).totalCount,1);
 });
+
+test('recall and browse each read their scoped counts with candidates and recheck visibility at delivery',async t=>{
+  const store=await fixture(t);
+  const first=await note(store,1,'星图'),second=await note(store,2,'星图');
+  await note(store,3,'outside',{deviceId:'other-device'});
+  const spy=t.mock.method(store.db,'query');
+  for(const query of ['星图','']){
+    spy.mock.resetCalls();
+    const page=await store.searchPage({query,deviceId:'generated-device',limit:1});
+    assert.equal(page.totalCount,2);
+    assert.equal(page.items[0].id,second);
+    assert.equal(spy.mock.callCount(),2);
+    assert.ok(page.nextCursor);
+    const next=await store.searchPage({query,deviceId:'generated-device',cursor:page.nextCursor!,limit:1});
+    assert.equal(next.totalCount,2);
+    assert.equal(next.items[0].id,first);
+  }
+  spy.mock.restore();
+  const original=store.db.all.bind(store.db);
+  t.mock.method(store.db,'all',async(sql:string,...rest:any[])=>{
+    const rows=await original(sql,...rest);
+    if(sql.includes('ILIKE'))await store.db.run('UPDATE items SET privacy_excluded=true WHERE id=$1',[second]);
+    return rows;
+  });
+  assert.deepEqual((await store.searchPage({query:'星图'})).items.map(i=>i.id),[first]);
+});

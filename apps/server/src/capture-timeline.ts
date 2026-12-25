@@ -3,6 +3,7 @@ import {z} from 'zod';
 import type {CaptureRecord,CapturePreview,CaptureTimelineGroup,CaptureTimelinePage,CaptureTimelineMembers} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,type Range} from './evidence-store.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
+import {captureFilters} from './file-access.js';
 import {PgParams} from './pg-evidence.js';
 import {dayBuckets} from './civil-dates.js';
 
@@ -28,12 +29,16 @@ export class CaptureTimeline {
   const scope=createHash('sha256').update(JSON.stringify(['capture-timeline-v1',ownerIdentity,range,timeZone])).digest('hex');
   const p=new PgParams();
   // Segment every authorized screen before the app/OCR filter so A → B → A stays two sessions.
-  const screens=this.store.captureScope({after:range.after,before:range.before,deviceId:range.deviceId,source:'screen',capturedOrder:true},p);
-  const {where}=this.store.captureBrowseScope(range,p);
-  const base=captureSessionMembersSql(screens.where)+`, scope_records AS (
-    SELECT i.id,i.device_id,i.occurred_at,i.asset_hash,i.capture_source source,i.fingerprint,
-      i.payload_json#>'{stateSeries,samples}' series,m.session_id
-    FROM items i LEFT JOIN members m ON m.id=i.id WHERE ${where}
+  const {after,before,deviceId,...filters}=range;
+  const {where}=this.store.captureBrowseScope({after,before,deviceId},p);
+  const selected=captureFilters(filters,p).join(' AND ')||'true';
+  const authorized=`SELECT i.id,i.device_id,i.occurred_at,i.asset_hash,i.capture_source source,i.fingerprint,
+    i.app_id,i.payload_json->>'appName' app_name,i.payload_json#>'{stateSeries,samples}' series,
+    (${selected}) AS selected FROM items i WHERE ${where}`;
+  const screens=`i.source='screen' AND i.occurred_at>=${p.bind(after)} AND i.occurred_at<${p.bind(before)}`;
+  const base=captureSessionMembersSql(screens,authorized)+`, scope_records AS (
+    SELECT i.id,i.device_id,i.occurred_at,i.asset_hash,i.source,i.fingerprint,i.series,m.session_id
+    FROM scoped i LEFT JOIN members m ON m.id=i.id WHERE i.selected
   )`;
   // Recompute against the same database snapshot as the page. A generation for
   // all writes would also invalidate signed cursors on unrelated imports.

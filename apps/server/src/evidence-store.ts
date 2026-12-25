@@ -610,16 +610,27 @@ export class EvidenceStore {
     return (await this.db.all<{id:string}>('SELECT id FROM items WHERE id=ANY($1) AND fingerprint IS NOT NULL AND deleted_at IS NULL',[ids])).map(r=>r.id);
   }
   async currentEvidenceIds(ids:readonly string[]){
+    if(!ids.length)return new Set<string>();
     return new Set((await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE i.id=ANY($1) AND ${captureRangeSql(this.db,{},new PgParams(),true).where}`,[ids],'current_evidence_ids')).map(r=>r.id));
   }
   async isCurrentEvidence(id:string){return (await this.currentEvidenceIds([id])).has(id);}
   async list(range:Range={}){
     const p=new PgParams(),{where,order}=this.captureScope(range,p),limit=Math.max(1,Math.min(200,range.limit??50));
     const cursor=this.cursor(range.cursor);
-    const totalCount=range.includeTotal===false?undefined:(await this.db.get<{n:number}>(`SELECT count(*) n FROM items i WHERE ${where}`,p.values))!.n;
-    const seek=cursor?`AND (${order},i.id)<(${p.bind(cursor.t)},${p.bind(cursor.id)})`:'';
-    const rows=await this.db.all<{id:string;at:Date}>(`SELECT i.id,${order} at FROM items i WHERE ${where} ${seek}
-      ORDER BY ${order} DESC,i.id DESC LIMIT ${p.bind(limit+1)}`,p.values);
+    const seek=cursor?`<(${p.bind(cursor.t)},${p.bind(cursor.id)})`:'';
+    const bound=p.bind(limit+1);
+    // A cursor past the last visible row must still return the collection
+    // size. Keep the index-ordered fast path when no count was requested.
+    const page=`SELECT i.id,${order} at FROM items i WHERE ${where} ${seek?`AND (${order},i.id)${seek}`:''}
+      ORDER BY ${order} DESC,i.id DESC LIMIT ${bound}`;
+    const result=await this.db.all<{id:string|null;at:Date;total?:number}>(range.includeTotal===false?page:`
+      WITH eligible AS MATERIALIZED (SELECT i.id,${order} at FROM items i WHERE ${where})
+      SELECT totals.total,p.* FROM (SELECT count(*) total FROM eligible) totals LEFT JOIN (
+        SELECT id,at FROM eligible ${seek?'WHERE (at,id)'+seek:''}
+        ORDER BY at DESC,id DESC LIMIT ${bound}
+      ) p ON true ORDER BY p.at DESC,p.id DESC`,p.values);
+    const totalCount=result[0]?.total;
+    const rows=result.filter((r):r is typeof r&{id:string}=>r.id!==null);
     const items=await this.records(rows.slice(0,limit).map(r=>r.id)),last=rows[limit-1];
     return {items,totalCount,nextCursor:rows.length>limit?Buffer.from(JSON.stringify({t:last.at.toISOString(),id:last.id})).toString('base64url'):null};
   }
@@ -634,12 +645,14 @@ export class EvidenceStore {
       return search(query,{text:'i.search_text'},params);
     };
     const recall=async({terms,sql:predicate,values}:ReturnType<typeof textSearch>)=>{
-      const rows=await this.db.all<{id:string;at:Date;body:string;appId:string;appName:string;total:number}>(`
+      const rows=await this.db.all<{id:string;at:Date;body:string;appId:string;appName:string;total:number;corpus:number}>(`
+        WITH eligible AS MATERIALIZED (SELECT i.id FROM items i WHERE ${where})
         SELECT i.id,i.context_at at,left(i.search_text,${LEXICAL_SCORE_TEXT_LIMIT}) body,i.app_id AS "appId",
-          i.payload_json->>'appName' AS "appName"${range.includeTotal===false?'':',count(*) OVER() total'} FROM items i WHERE ${where} AND (${predicate})
+          i.payload_json->>'appName' AS "appName",(SELECT count(*) FROM eligible) corpus${range.includeTotal===false?'':',count(*) OVER() total'}
+        FROM items i JOIN eligible e ON e.id=i.id WHERE (${predicate})
         ORDER BY i.context_at DESC,i.id DESC LIMIT 4096`,[...scope.values,...values]);
       if(!rows.length)return {ranked:[],total:0};
-      const corpus=(await this.db.get<{n:number}>(`SELECT count(*) n FROM items i WHERE ${where}`,scope.values))!.n;
+      const corpus=rows[0].corpus;
       const documents=rows.map(r=>{
         const meta=searchMetaText(r);
         return {id:r.id,at:r.at.toISOString(),meta,body:meta&&r.body.startsWith(meta)?r.body.slice(meta.length).trimStart():r.body};
