@@ -144,6 +144,44 @@ test('file search exposes scoped locations and current availability, and a chunk
  assert.ok(older);
 });
 
+test('pausing a folder withdraws its material, excerpts and pinned reader without deleting either copy',async t=>{
+ const {node,api,upload}=await fixture(t),body='Generated AuroraShelf opaque payload',at='2026-10-02T00:00:00Z';
+ const id=await upload('archive','same','Folder copy.txt',body,at,'original');
+ await upload('private','same','Independent copy.txt',body,at);
+ await node.processing.tick();
+ while(await node.materialOrganizer.tick(100));
+ await node.materials.index!.tick();
+ const get=async(path:string)=>{
+  const result=await api('GET','/api/'+path);
+  assert.equal(result.statusCode,200,result.body);return result.json();
+ };
+ const browse='library/browse?query=AuroraShelf';
+ const before=await get(browse);
+ assert.equal(before.items.length,2);
+ const {material,preview}=before.items.find((entry:any)=>entry.material.origin.sourceId==='archive');
+ assert.match(preview.sourceExcerpt,/AuroraShelf/);
+ const base='materials/'+material.id,revision=material.revision;
+ const chunk=(await node.files.chunks(id))[0];
+ const paths=['capture-browser/'+id,'captures/'+chunk.id,base,base+'/revisions/'+revision,...['members','read','source-view'].map(p=>base+'/'+p+'?revision='+revision)];
+ for(const path of paths)await get(path);
+ assert.equal((await api('PATCH','/api/sources/archive',{enabled:false})).statusCode,200);
+ assert.equal((await api('GET','/api/files/'+id+'/content')).statusCode,404);
+ for(const path of [browse,'library/catalog','materials']){
+  const page=await get(path);
+  assert.deepEqual(page.items.map((item:any)=>(item.material??item).origin.sourceId),['private'],path);
+  assert.doesNotMatch(JSON.stringify(page),/Folder copy|Generated archive/);
+ }
+ for(const path of paths){
+  const denied=await api('GET','/api/'+path);
+  assert.equal(denied.statusCode,404,path);
+  assert.doesNotMatch(denied.body,/AuroraShelf|Folder copy/);
+ }
+ assert.equal((await api('PATCH','/api/sources/archive',{enabled:true})).statusCode,200);
+ assert.equal((await api('GET','/api/files/'+id+'/content')).body,body);
+ assert.match((await get(base+'/read?revision='+revision)).text,/AuroraShelf/);
+ assert.equal((await get(browse)).items.length,2);
+});
+
 test('a device-reported missing original retains its independently authorized snapshot text',async t=>{
  const {node,api,upload}=await fixture(t),body='Generated snapshot retained after origin loss',id=await upload('visible','missing','Generated missing file.txt',body,'2026-10-01T00:00:00Z');
  await node.processing.tick();

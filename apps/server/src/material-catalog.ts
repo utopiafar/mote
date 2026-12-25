@@ -4,6 +4,7 @@ import type {LibraryTypeDescriptor,LibrarySourceFacet,LibraryMaterialType} from 
 import type {Context} from '@deepseek-ai/cordis';
 import {z} from 'zod';
 import type {MaterialStore} from './materials.js';
+import {archiveSourceVisibleSql} from './file-access.js';
 import {StoreError} from './evidence-store.js';
 const anchor=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/).refine(value=>!value.includes('://')&&!value.startsWith('/'),'Presentation anchors cannot be URLs or paths');
 const descriptor=z.object({id:anchor,kind:anchor,schemaVersion:z.number().int().positive(),label:z.string().min(1).max(120),card:anchor.optional(),detail:anchor.optional(),panels:z.array(anchor).max(16).optional(),actions:z.array(anchor).max(16).optional()}).strict();
@@ -83,6 +84,7 @@ export class MaterialCatalog {
     // Metadata-only facets are bounded. Archived plugin labels fall back to stable source IDs.
     const sources=await this.materials.store.db.all(`SELECT h.content_text id,COUNT(*) count,max(s.name) label
       FROM material_state h LEFT JOIN sources s ON s.id=h.content_text WHERE h.kind='material_head' AND h.current
+      AND ${archiveSourceVisibleSql('h.content_text')}
       AND (h.metadata_json->>'sequence')::int>=COALESCE((h.metadata_json->>'min_visible_sequence')::int,1)
       GROUP BY h.content_text ORDER BY h.content_text LIMIT 201`);
     const facets:LibrarySourceFacet[]=sources.slice(0,200).map(s=>({id:String(s.id),label:String(s.label??s.id).slice(0,120),count:Number(s.count)}));

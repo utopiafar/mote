@@ -1,6 +1,6 @@
 import {isAbsentSource} from './sources.js';
 import {projectionFence,LIBRARY_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,IDEAS_BASE_REVISION} from './projection-revisions.js';
-import {historicalCaptureSql} from './file-access.js';
+import {archiveSourceVisibleSql,historicalCaptureSql} from './file-access.js';
 import {sourceCaptureCurrentSql} from './unified-storage.js';
 import {needsMarketTree} from './mobile-layout-parsers/surfaces.js';
 import {asyncEvery,asyncFilter,asyncFlatMap,asyncMap,asyncSome} from './async-collections.js';
@@ -226,7 +226,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private async evidenceById(ids:string[],scope:Range={},batchViews?:EvidenceBatchViews){return await this.readEvidence(ids.map(id=>formatEvidenceRef('capture',z.string().uuid().parse(id))),scope,false,batchViews);}
   /** Owner archive views may inspect retained old quotes; model tools stay current-only. */
   async archivedEvidence(refs:string[],scope:Range={}){
-    return await this.readEvidence(refs,scope,true);
+    const records=await this.readEvidence(refs,scope,true);
+    const sources=new Set(records.flatMap(record=>record.provenance?.sourceId?[record.provenance.sourceId]:[]));
+    if(!sources.size)return records;
+    // Retained proofs may still verify a Memory internally. Delivering the
+    // original, a chunk or a material excerpt requires a live folder grant.
+    const denied=await this.store.db.all<{id:string}>(`SELECT id FROM unnest($1::text[]) s(id)
+      WHERE NOT ${archiveSourceVisibleSql('s.id')}`,[[...sources]]);
+    const hidden=new Set(denied.map(row=>row.id));
+    return records.filter(record=>!hidden.has(record.provenance?.sourceId??''));
   }
   withReadMetadata<T>(read:()=>T):T {
     return this.materials?this.materials.withReadMetadata(read):read();
@@ -765,7 +773,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       return ownerArchive||await this.exposureAllows({sourceKind:source?String(source.kind):release.sourceKind,sourceId,deviceId:release.record.deviceId,representation:representation??release.representation,operation:exposure.operation,phase:release.phase},exposure.policy);
     };
     if(!await this.memoryDeclarationsCurrent(card.evidence,batch?.declarations))return false;
-    if(ownerArchive)return await asyncEvery(ids,async id=>(await this.archivedEvidence([formatEvidenceRef('capture',id)],scope)).length===1||await retained(id));
+    if(ownerArchive)return await asyncEvery(ids,async id=>(await this.readEvidence([formatEvidenceRef('capture',id)],scope,true)).length===1||await retained(id));
     const allowPausedSource=exposure[ownerChatMemory]===true&&(batch?.paused??await this.memorySourceRevokedIds([memoryId])).has(memoryId);
     const readableFile=async (id:string)=>allowPausedSource?await this.files?.retainedMemoryFile(id):await this.files?.readableFile(id);
     const currentEvidence=async (id:string)=>{
@@ -790,7 +798,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     };
     const proofs=batch?.proofs;
     let anchors:Awaited<ReturnType<MemoryStore['readEvidenceIfCurrent']>>;
-    if(allowPausedSource)anchors=await this.archivedEvidence(lineage.evidenceIds.map(id=>formatEvidenceRef('capture',id)),scope);
+    if(allowPausedSource)anchors=await this.readEvidence(lineage.evidenceIds.map(id=>formatEvidenceRef('capture',id)),scope,true);
     else if(proofs&&!lineage.evidenceIds.some(id=>proofs.ambiguous.has(id))){
       // A missing record may have a release receipt. A returned stale record
       // must be rejected, exactly as in readEvidenceIfCurrent.

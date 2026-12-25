@@ -41,6 +41,11 @@ function authorizedSourceSql(alias:string){
       OR EXISTS(SELECT FROM sources live WHERE live.id=${alias}.source_id AND ${sourceRegisteredSql('live')})))`;
 }
 
+/** A folder pause preserves the archive but withdraws its reader grant,
+ * including projections that no longer need to open the file itself. */
+export const archiveSourceVisibleSql=(sourceId:string)=>`NOT EXISTS(SELECT FROM sources grant_source
+  WHERE grant_source.id=${sourceId} AND (grant_source.excluded OR (grant_source.kind='local-files' AND NOT grant_source.enabled)))`;
+
 /** Source history may use older versions, but never an old authorization. */
 export function historicalCaptureSql(db:PgDatabase,ownerArchive=false){
   // The owner's selected message is stored by Conversations, without a

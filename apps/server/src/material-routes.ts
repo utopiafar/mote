@@ -57,6 +57,8 @@ export function registerMaterialRoutes(app:FastifyInstance,materials:MaterialSto
   app.get('/api/materials/:id/revisions/:revision',async req=>{
     const params=req.params as {id:string;revision:string};
     const material=await materials.get(formatMaterialRef(id.parse(params.id),revision.parse(params.revision)));
-    if(!material)throw new StoreError('Material not found',404);return material;
+    if(!material)throw new StoreError('Material not found',404);
+    await materials.assertMetadataDelivery(material);
+    return material;
   });
 }

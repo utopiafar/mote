@@ -5,6 +5,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {lockEvidence,removeArtifacts,PgParams,substringPattern} from './pg-evidence.js';
 import {MaterialCatalog} from './material-catalog.js';
+import {archiveSourceVisibleSql} from './file-access.js';
 import {materialBlockId,materialBlockVersionId,materialEvidenceId,materialHeadId,materialPayloadId,materialRevOwnerId,materialRevisionId,MATERIAL_ANCHOR_OWNER,MATERIAL_ANCHOR_ROLE,MATERIAL_REV_OWNER} from './unified-storage.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,documentSchema,attributionContextSchema,ownerRelationSchema,sourceContextPins,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type ItemAnnotationEntry,type OwnerRelation,type CaptureRecord,type SourceContextEntry} from '@mote/shared';
 import {createHash} from 'node:crypto';
@@ -267,7 +268,8 @@ export class MaterialStore {
         FROM jsonb_to_recordset($1) v(ref text,head text,version text,revision text,sequence int)
         JOIN material_state h ON h.id=v.head AND h.kind='material_head'
         JOIN material_state r ON r.id=v.version AND r.kind='material_revision'
-        WHERE $2::boolean OR (h.current AND coalesce((h.metadata_json->>'min_visible_sequence')::int,1)<=v.sequence
+        WHERE $2::boolean OR (h.current AND ${archiveSourceVisibleSql('h.content_text')}
+          AND coalesce((h.metadata_json->>'min_visible_sequence')::int,1)<=v.sequence
           AND ($3::boolean OR h.revision<>v.revision OR NOT EXISTS(${invalidAnchors})))`,
         [JSON.stringify(wanted),allowRetired,pendingMetadata]);
       const byRef=new Map(materials.map(m=>[m.ref,m]));
@@ -278,17 +280,22 @@ export class MaterialStore {
       return readable;
     });
   }
-  private async stillReadable(material:MaterialRecord,allowRetired=false,pendingMetadata=false){
-    return (await this.readableRefs([material],allowRetired,pendingMetadata)).has(material.ref);
+  private async requireReadable(material:MaterialRecord,pendingMetadata=false){
+    if((await this.readableRefs([material],false,pendingMetadata)).has(material.ref))return;
+    // A paused folder is unavailable, not a pending reconstruction. Readers
+    // discard the pinned response on 404 instead of retrying a stale body.
+    if(!await this.store.db.get(`SELECT 1 WHERE ${archiveSourceVisibleSql('$1')}`,[material.origin.sourceId]))
+      throw new StoreError('Material not found',404);
+    throw new StoreError('Material authority changed during read',409);
   }
   async assertMetadataDelivery(material:MaterialRecord){
     // A pending owner manifest can describe the invalidation. A body or
     // extraction selection must still pass the stricter delivery check.
     const pending=material.coverage.state==='pending'&&material.coverage.reason==='source_evidence_changed';
-    if(!await this.stillReadable(material,false,pending))throw new StoreError('Material authority changed during read',409);
+    await this.requireReadable(material,pending);
   }
   async assertDelivery(material:MaterialRecord){
-    if(!await this.stillReadable(material))throw new StoreError('Material authority changed during read',409);
+    await this.requireReadable(material);
   }
   private async assertDerivedRead(material:MaterialRecord){if(!await this.derivedAllowed(material))throw new StoreError('Derived Material context is no longer available',409);}
 
@@ -1363,7 +1370,7 @@ export class MaterialStore {
   async list(args:{id?:string;sourceIds?:readonly string[];sourceId?:string;kind?:string;type?:LibraryMaterialType;deviceId?:string;after?:string;before?:string;limit?:number;cursor?:string;query?:string;order?:'source'|'library'}={}):Promise<MaterialPage> {
     const limit=args.limit??30;if(!Number.isInteger(limit)||limit<1||limit>100)throw new StoreError('Invalid material page size');
     const params=new PgParams();
-    const clauses=["h.kind='material_head'",'h.current',"(h.metadata_json->>'sequence')::int>=coalesce((h.metadata_json->>'min_visible_sequence')::int,1)"];
+    const clauses=["h.kind='material_head'",'h.current',archiveSourceVisibleSql('h.content_text'),"(h.metadata_json->>'sequence')::int>=coalesce((h.metadata_json->>'min_visible_sequence')::int,1)"];
     if(args.sourceIds!==undefined)clauses.push(`h.content_text=ANY(${params.bind(args.sourceIds)}::text[])`);
     const terms=args.query?.trim().split(/\s+/).filter(Boolean);
     if(terms?.length)clauses.push(`EXISTS(SELECT 1 FROM material_state s WHERE s.item_id=h.item_id AND s.revision=h.revision
@@ -1672,6 +1679,7 @@ export class MaterialStore {
     const material=await this.get(ref);if(!material)throw new StoreError('Material not found',404);
     const offset=args.offset??0,limit=args.limit??100;
     const items=(await this.memberPages([material],offset,limit)).get(material.ref)!;
+    await this.assertMetadataDelivery(material);
     return {items,nextOffset:offset+items.length<material.memberCount?offset+items.length:null,total:material.memberCount};
   }
   /** A bounded member page per immutable revision. The caller still checks
