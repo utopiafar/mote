@@ -21,6 +21,13 @@ internal class LibrarySourceProjection {
         val localReadable get() = local?.optBoolean("localReadable") == true ||
             (local?.optBoolean("localFile") == true && local.optString("layer") != "reference" && local.optJSONObject("pending") != null)
     }
+    data class Results(val captures: List<LibraryCaptureProjection.Row>, val originals: List<Row>)
+    fun project(captures: LibraryCaptureProjection, location: String, matchesCapture: (JSONObject) -> Boolean = { true }, include: (JSONObject) -> Boolean): Results {
+        val records = captures.visible(location).filter { matchesCapture(it.item) && include(it.item) && !containsCapture(it.identity.scope, it.item) }
+        val sources = visible(location).filter { include(it.item) }
+        return Results(records, sources)
+    }
+
     private val rows = linkedMapOf<Key, Row>()
     fun key(origin: String, value: JSONObject): Key = if (value.optString("type") == "material") Key(origin, "material", value.getString("id"), "", "", value.getString("revision"))
         else Key(origin, "original", value.getString("sourceId"), value.getString("externalId"), value.getString("deviceId"), value.getString("revision"), value.optBoolean("provisional"))

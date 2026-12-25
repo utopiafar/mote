@@ -529,9 +529,9 @@ internal class LibraryCaptureView(
         if (phoneRecent()) return
         if (scopedList()) { renderSearch(); return }
         rows.removeAllViews()
-        val visible = projection.visible(location).filter { sourceView.matchesCapture(it.item) }.filterNot { sourceView.containsCapture(it.identity.scope, it.item) }
-            .filter { LibraryBrowseRules.matches(it.item, category) && LibraryBrowseRules.matchesText(it.item, query) }
-        val originals = sourceView.entries(location).filter { LibraryBrowseRules.matches(it.item, category) && LibraryBrowseRules.matchesText(it.item, query) }
+        val (visible, originals) = sourceView.project(projection, location) { item ->
+            LibraryBrowseRules.matches(item, category) && LibraryBrowseRules.matchesText(item, query)
+        }
         renderedRows.keys.retainAll(visible.map { it.identity }.toSet())
         data class Entry(val at: String, val capture: LibraryCaptureProjection.Row? = null, val original: LibrarySourceProjection.Row? = null)
         val entries = (visible.map { Entry(it.sortAt, capture = it) } + originals.map { Entry(it.item.getString("sortAt"), original = it) }).sortedByDescending { Instant.parse(it.at) }

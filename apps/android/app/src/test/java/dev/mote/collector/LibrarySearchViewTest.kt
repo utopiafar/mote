@@ -51,4 +51,69 @@ class LibrarySearchViewTest {
         assertEquals(different, page.originals)
         assertEquals(1, page.captures.size)
     }
+
+    private fun home(sources: LibrarySourceProjection, captures: LibraryCaptureProjection, location: String = "") =
+        sources.project(captures, location) { true }
+    private fun addMaterial(sources: LibrarySourceProjection, original: LibrarySearchView.Original) {
+        val item = original.item.put("type", "material").put("revision", "r1")
+            .put("sortAt", "2026-01-01T00:00:00Z").put("noteOriginal", original.noteOriginal)
+        sources.central(original.scope, item)
+    }
+
+    @Test fun unfilteredPagesAndSearchAgreeWhicheverTwinOrMaterialArrivesFirst() {
+        val sources = LibrarySourceProjection()
+        val captures = LibraryCaptureProjection()
+        val one = hit("one")
+        val two = hit("two")
+        captures.central(one.item, server)
+        addMaterial(sources, material("two"))
+        assertEquals("m-two", home(sources, captures).originals.single().item.getString("id"))
+        assertEquals("one", home(sources, captures).captures.single().identity.id)
+        captures.central(two.item, server)
+        repeat(2) { addMaterial(sources, material("one")) }
+        val all = home(sources, captures)
+        assertTrue(all.originals.isEmpty())
+        assertEquals(listOf("one", "two"), all.captures.map { it.identity.id }.sorted())
+        assertEquals(LibrarySearchView.project(listOf(one, two), listOf(material("one"), material("two"))).captures, all.captures)
+        assertEquals(2, sources.project(captures, "") { false }.originals.size)
+        assertTrue(home(sources, captures, "local").captures.isEmpty())
+        captures.clearCentral(server)
+        assertEquals(2, home(sources, captures).originals.size)
+        sources.clearCentral()
+        assertTrue(home(sources, captures).originals.isEmpty())
+    }
+
+    @Test fun homeProofIsScopedVersionedAndNeverOutlivesItsPageOrOverridesDenial() {
+        val sources = LibrarySourceProjection()
+        val captures = LibraryCaptureProjection()
+        val local = hit("saved", false)
+        captures.local(local.item, server, "phone")
+        val other = "b".repeat(64)
+        for (candidate in listOf(material("saved").copy(noteOriginal = null), material("saved", ""),
+            material("saved", other), material("saved").copy(scope = "other"),
+            material("saved").also { it.noteOriginal!!.put("deviceId", "other") })) {
+            sources.clearCentral()
+            addMaterial(sources, candidate)
+            assertEquals(1, home(sources, captures).originals.size)
+            assertEquals(LibraryCaptureProjection.Remote.UNKNOWN, home(sources, captures).captures.single().remote)
+        }
+        sources.clearCentral()
+        addMaterial(sources, material("saved"))
+        assertTrue(home(sources, captures).originals.isEmpty())
+        assertEquals(LibraryCaptureProjection.Remote.READABLE, home(sources, captures).captures.single().remote)
+        sources.clearCentral()
+        assertEquals(LibraryCaptureProjection.Remote.UNKNOWN, home(sources, captures).captures.single().remote)
+        captures.central(hit("saved", v = other).item, server)
+        addMaterial(sources, material("saved"))
+        assertEquals(1, home(sources, captures).originals.size)
+        addMaterial(sources, material("saved", other))
+        assertTrue(home(sources, captures).originals.isEmpty())
+        val row = home(sources, captures).captures.single()
+        assertEquals(LibraryCaptureProjection.Remote.OTHER_VERSION, row.remote)
+        assertEquals(other, row.central!!.getString("libraryVersion"))
+        assertSame(local.item, row.local)
+        captures.availability(server, "phone", "saved", false)
+        addMaterial(sources, material("saved"))
+        assertEquals(LibraryCaptureProjection.Remote.UNAVAILABLE, home(sources, captures).captures.single().remote)
+    }
 }
