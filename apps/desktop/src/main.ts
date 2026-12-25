@@ -21,7 +21,6 @@ import { createWorkHistoryWorkspacePlugin } from './ipc/work-history-workspace';
 import { createLocalStorageBackupPlugin } from './ipc/local-storage-backup';
 import { createSystemToolsPlugin } from './ipc/system-tools';
 import { createCapabilityPublisherPlugin } from './ipc/capability-publisher';
-import type { IpcMainInvokeEvent } from 'electron';
 import { DiagnosticsRecorder } from './diagnostics';
 import { githubFeedbackUrl } from '@mote/shared/feedback';
 import { readPowerState, recognizeInvitationQr, runHelper, readInstalledApplications } from './native';
@@ -545,9 +544,6 @@ else {
     host.registerWindow(mainSenderId, 'main');
     window.once('closed', () => host.unregisterWindow(mainSenderId));
     window.on('close', event => { if (!quitting) { event.preventDefault(); window?.hide(); } });
-    const trusted = (event: IpcMainInvokeEvent) => {
-      if (!([window,quickNoteWindow].some(owned=>owned && !owned.isDestroyed() && event.sender===owned.webContents && event.senderFrame===owned.webContents.mainFrame && event.senderFrame?.url===(owned===quickNoteWindow?pageUrl+'#quick-note':pageUrl)))) throw new Error(moteText("请求来源不受信任"));
-    };
     for (const mod of [notes, library, deviceSettings, workHistory, sourcesPlugin!, capturePlugin!, localStorageBackup, systemTools, capabilityPublisher]) {
       await mod.register({ host, pageUrl });
     }
@@ -564,7 +560,13 @@ else {
       noteWindow.once('closed',()=>{host.unregisterWindow(noteSenderId);nativeTheme.removeListener('updated',appearance);if(quickNoteWindow===noteWindow)quickNoteWindow=undefined;});
       await noteWindow.loadURL(pageUrl+'#quick-note');
     };
-    ipcMain.on(hostChannels.appearanceInitial ,(event)=>{trusted(event);event.returnValue=appearanceState();});
+    ipcMain.on(hostChannels.appearanceInitial, event => {
+      const frame = event.senderFrame;
+      const trusted = [window, quickNoteWindow].some(owned => owned && !owned.isDestroyed() &&
+        event.sender === owned.webContents && frame === owned.webContents.mainFrame &&
+        frame.url === (owned === quickNoteWindow ? pageUrl + '#quick-note' : pageUrl));
+      event.returnValue = trusted ? appearanceState() : null;
+    });
     // Retain authored keys: a renderer locale change does not restart the main process.
     const operationLabels: Record<string, string> = {
       [hostChannels.installedApplications]: "正在读取应用列表",

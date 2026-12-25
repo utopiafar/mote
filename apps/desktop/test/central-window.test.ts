@@ -13,13 +13,14 @@ import {
 const electron = vi.hoisted(() => ({
   exposed: [] as { name: string; api: Record<string, unknown> }[],
   send: vi.fn(),
+  sendSync: vi.fn(),
   invoke: vi.fn(),
 }));
 vi.mock('electron', () => ({
   contextBridge: {
     exposeInMainWorld: (name: string, api: Record<string, unknown>) => { electron.exposed.push({ name, api }); },
   },
-  ipcRenderer: { send: electron.send, invoke: electron.invoke },
+  ipcRenderer: { send: electron.send, sendSync: electron.sendSync, invoke: electron.invoke },
 }));
 
 const origin = 'https://central.example';
@@ -118,6 +119,29 @@ describe('MC2-01 Central main-window navigation', () => {
     }
     expect(openExternal).not.toHaveBeenCalled();
   });
+});
+
+it('keeps the collector bridge out of the provisional document before Quick Note loads', async () => {
+  const restoreFrame = setMainFrame(true);
+  electron.exposed.length = 0;
+  electron.sendSync.mockReset();
+  try {
+    vi.stubGlobal('location', new URL('about:blank'));
+    vi.resetModules();
+    await import('../src/preload');
+    expect(electron.sendSync).not.toHaveBeenCalled();
+    expect(electron.exposed).toHaveLength(0);
+    vi.stubGlobal('location', new URL('file:///generated/index.html#quick-note'));
+    vi.resetModules();
+    electron.sendSync.mockReturnValueOnce(null);
+    await import('../src/preload');
+    expect(electron.exposed).toHaveLength(0);
+    vi.resetModules();
+    electron.sendSync.mockReturnValueOnce({preference:'auto',scheme:'dark'});
+    await import('../src/preload');
+    expect(electron.exposed.map(entry=>entry.name)).toEqual(['mote']);
+    expect(electron.exposed[0].api.initialAppearance).toEqual({preference:'auto',scheme:'dark'});
+  } finally { restoreFrame(); }
 });
 
 describe('MC2-02 Central main-window preload', () => {
