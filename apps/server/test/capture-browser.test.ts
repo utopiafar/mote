@@ -1,9 +1,10 @@
 import {captureLibraryVersion} from '../src/capture-library-version.js';
+import {withoutOwnerDescription} from '../src/context-annotations.js';
 import {fixtureCaptureRefs} from './fixtures/evidence-refs.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -380,6 +381,16 @@ test('device library distinguishes append-only observation versions for the same
  await send(original);assert.equal((await read()).matches[0].observationCount,2);
 });
 
+
+test('Central and Android share the fixed original version examples',async()=>{
+ const examples=JSON.parse(await readFile(new URL('../../../packages/shared/test-fixtures/capture-library-versions.json',import.meta.url),'utf8'));
+ assert.equal(examples.length,14);
+ for(const {name,input,hash,version} of examples){
+  const before=structuredClone(input);
+  assert.equal(captureLibraryVersion(withoutOwnerDescription(input),hash),version,name);
+  assert.deepEqual(input,before,name);
+ }
+});
 
 test('library original digest agrees with Android golden and changes for metadata-only revisions',()=>{
  const value={id:'11111111-1111-4111-8111-111111111111',deviceId:'phone',deviceName:'Generated',platform:'android',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,source:'note',ocrText:'Generated </ original 🐾\n',metadata:{version:1,observedAt:'2026-10-01T00:00:00Z',state:{batteryPercent:50.5}}};

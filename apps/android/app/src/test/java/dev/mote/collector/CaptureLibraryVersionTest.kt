@@ -1,10 +1,24 @@
 package dev.mote.collector
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureLibraryVersionTest {
+    @Test fun centralAndAndroidShareFixedOriginalVersions() {
+        val examples = JSONArray(requireNotNull(javaClass.getResourceAsStream("/capture-library-versions.json")).bufferedReader().use { it.readText() })
+        assertEquals(14, examples.length())
+        repeat(examples.length()) { index ->
+            val example = examples.getJSONObject(index)
+            val input = example.getJSONObject("input")
+            val before = input.toString()
+            val hash = if (example.isNull("hash")) null else example.getString("hash")
+            assertEquals(example.getString("name"), example.getString("version"), CaptureLibraryVersion.of(input, hash))
+            assertEquals(before, input.toString())
+        }
+    }
+
     @Test fun privateDescriptionIsSeparateFromOriginalAttachmentIdentity() {
         val note = JSONObject("""{"source":"note","capturedAt":"2026-10-01T00:00:00Z","metadata":{"version":1,"attachments":["first","second"]}}""")
         val original = CaptureLibraryVersion.of(note)
