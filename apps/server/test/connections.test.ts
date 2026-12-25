@@ -6,6 +6,8 @@ import {mkdtemp,readFile,writeFile,rm,lstat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
+import {connect} from 'node:net';
+import {once} from 'node:events';
 import {gzipSync} from 'node:zlib';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -47,6 +49,33 @@ test('Central shutdown finishes the owner event stream while the browser is stil
   while(!(await reader.read()).done){/* drain events already sent before shutdown */}
   await closing;
   assert.equal(app.server.listening,false);
+});
+
+test('shutdown releases preconnected and incomplete HTTP clients while an accepted response drains',async t=>{
+  const {app}=await fixture(t);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  app.get('/api/generated-held-response',async()=>{entered.resolve();await release.promise;return {finished:true};});
+  const origin=await app.listen({host:'127.0.0.1',port:0});
+  const port=Number(new URL(origin).port);
+  const pending=[connect(port,'127.0.0.1'),connect(port,'127.0.0.1')];
+  try{
+    await Promise.all(pending.map(socket=>once(socket,'connect')));
+    pending[1].write('GET /api/health HTTP/1.1\r\nHost: localhost\r\n');
+    const response=fetch(origin+'/api/generated-held-response',{headers:headers()});
+    await entered.promise;
+    const signal=AbortSignal.timeout(3000);
+    const removed=Promise.all(pending.map(socket=>once(socket,'close',{signal})));
+    const closing=app.close();
+    await removed;
+    const drained=once(app.server,'close',{signal});
+    release.resolve();
+    assert.deepEqual(await (await response).json(),{finished:true});
+    await drained;
+    await closing;
+  }finally{
+    release.resolve();
+    for(const socket of pending)socket.destroy();
+  }
 });
 
 test('root tickets issue independent durable owner sessions and logout disconnects only that event stream',async t=>{

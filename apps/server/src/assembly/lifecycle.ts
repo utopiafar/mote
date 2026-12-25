@@ -1,4 +1,5 @@
 import type {monitorEventLoopDelay} from 'node:perf_hooks';
+import type {Socket} from 'node:net';
 import type {FastifyInstance} from 'fastify';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {ServerResources} from '../server-resources.js';
@@ -40,8 +41,29 @@ export interface ServerLifecycleHookDependencies {
  * stores are still live, then release every registered resource. */
 export function installServerLifecycleHooks(app:FastifyInstance,dependencies:ServerLifecycleHookDependencies){
   const {lifecycle,configurationPlatform,sourcePipelines,executionPlatform,eventLoop,queryRuns,memoryLifecycleService,memoryPhasePipeline,resources,diagnostics}=dependencies;
+  // Node's idle sweep misses preconnects, partial headers and responses
+  // finishing after server.close(). Count accepted HTTP requests per socket
+  // so even pipelined replies can flush before we retire the transport.
+  const requests=new Map<Socket,number>();
+  app.server.on('connection',socket=>{
+    if(lifecycle.isClosing()){socket.destroy();return;}
+    requests.set(socket,0);
+    socket.once('close',()=>requests.delete(socket));
+  });
+  app.server.prependListener('request',(request,response)=>{
+    const socket=request.socket;
+    if(!requests.has(socket))return;
+    requests.set(socket,requests.get(socket)!+1);
+    response.once('finish',()=>{
+      const active=requests.get(socket);
+      if(active===undefined)return;
+      requests.set(socket,active-1);
+      if(active===1&&lifecycle.isClosing())socket.destroySoon();
+    });
+  });
   app.addHook('preClose',async()=>{
     lifecycle.markClosing();
+    for(const [socket,active] of requests)if(!active)socket.destroySoon();
     // Preserve the active window before shutting down the pipeline it can still call.
     memoryLifecycleService.quiesce('shutdown');
     // Withdraw reply admission before source/model dependencies drain. An
