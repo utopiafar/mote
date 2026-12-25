@@ -102,3 +102,31 @@ test('offline backup rejects every lost original and incorrect part metadata bef
  await reject(/missing asset/i);
  assert.deepEqual(await readFile(part),bytes);
 });
+
+import {installPgEpoch8Schema,verifyVaultIdentity} from '../src/pg-schema.js';
+import {Indexer,forOwnerRetrieval} from '../src/indexer.js';
+import {restoreBackup} from '../../../scripts/vault-backup.mjs';
+
+test('lexical vault remains lexical across extension installation, restore and second backup',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'generated-lexical-')),source=join(root,'source'),out=join(root,'out'),target=join(root,'target');
+ const empty=await createTestPgDatabase({empty:true});
+ t.after(async()=>{await empty.close();await rm(root,{recursive:true,force:true});});
+ const url=new URL(await testDatabaseUrl(join(root,'seed')));url.pathname='/'+empty.databaseName;
+ await installPgEpoch8Schema(empty.db,{hasPgVector:false});await verifyVaultIdentity(empty.db,source,true);
+ await empty.db.exec('CREATE EXTENSION vector');
+ const store=await EvidenceStore.open(source,{databaseUrl:url.href,embeddingEnabled:true});
+ const indexer=new Indexer(store,{model:'generated',baseUrl:'http://127.0.0.1:1',apiKey:''});
+ let calls=0;
+ t.mock.method(indexer,'embed',async()=>{calls++;return [1,2];});
+ try{
+   const result=await indexer.search(forOwnerRetrieval({query:'generated'}));
+   assert.equal(calls,0);assert.equal(result.retrieval.mode,'lexical');assert.equal(result.retrieval.reason,'vector_unavailable');
+ }finally{await indexer.close();await store.close();}
+ await createBackup(source,out,url.href);
+ await restoreBackup(target,out);
+ const restored=await EvidenceStore.open(target);
+ try{assert.equal((await restored.db.get("SELECT format_type(atttypid,NULL) t FROM pg_attribute WHERE attrelid='items'::regclass AND attname='embedding'"))?.t,'real[]');}
+ finally{await restored.close();}
+ await createBackup(target,join(root,'again'));
+ for(const directory of [out,join(root,'again')])assert.equal(JSON.parse(await readFile(join(directory,'backup-manifest.json'),'utf8')).vector,false);
+});

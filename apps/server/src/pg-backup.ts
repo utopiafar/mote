@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {PgDatabase} from './pg-database.js';
 import {ManagedPostgresRuntime} from './pg-runtime.js';
-import {verifyVaultIdentity,installPgEpoch8Schema,PG_EPOCH8_VERSION} from './pg-schema.js';
+import {storedVectorType,verifyVaultIdentity,installPgEpoch8Schema,PG_EPOCH8_VERSION} from './pg-schema.js';
 import type {BuildInstance} from './plugins/plugin-control-store.js';
 import {GitHubPluginReleases} from './plugin-release.js';
 
@@ -99,7 +99,9 @@ export async function backupDatabase(directory:string,out:string,databaseUrl:str
     try{
       await checkEpoch(db);
       await verifyVaultIdentity(db,directory);
-      vector=!!await db.get("SELECT FROM pg_extension WHERE extname='vector'");
+      const storage=await storedVectorType(db);
+      if(storage===undefined)throw Error('Missing embedding columns');
+      vector=storage;
       await source.dumpDatabase(dump,true);
     }finally{try{await db.close();}finally{await source.stop();}}
     // Derive all file identities from the actual snapshot, never a second

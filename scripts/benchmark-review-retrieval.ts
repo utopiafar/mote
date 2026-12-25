@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {createServer} from 'node:http';
 import assert from 'node:assert/strict';
+import {forOwnerRetrieval} from '../apps/server/src/indexer.js';
 import {buildApp} from '../apps/server/src/app.js';
 import type {ConfigurationPlatformOptions} from '../apps/server/src/config.js';
 
@@ -27,10 +28,13 @@ try{
   const vector=Array.from({length:size},(_,i)=>Number(((i%13+1)/14).toFixed(5)));
   for(const row of records)await store.indexed(row.id,vector,'generated');
   let done=false;const latencies:{route:string;ms:number}[]=[],start=performance.now();
-  const search=indexer.search({query:`generated-dimension-${size}`,limit:10}).finally(()=>{done=true;});
+  const search=indexer.search(forOwnerRetrieval({query:`generated-dimension-${size}`,limit:10})).finally(()=>{done=true;});
   const probe=async()=>{do{for(const path of ['/api/health','/api/captures?limit=10']){const begin=performance.now(),response=await fetch(base+path,{headers});assert.equal(response.status,200);await response.arrayBuffer();latencies.push({route:path,ms:performance.now()-begin});}const begin=performance.now(),response=await fetch(base+'/api/captures',{method:'POST',headers,body:JSON.stringify({...record(8999),ocrText:'Generated concurrent upload'})});assert.equal(response.status,201);await response.arrayBuffer();latencies.push({route:'POST /api/captures',ms:performance.now()-begin});await new Promise(r=>setTimeout(r,10));}while(!done);};
   const [matches]=await Promise.all([search,probe()]);const elapsedMs=performance.now()-start;
   const sorted=latencies.map(v=>v.ms).sort((a,b)=>a-b),p95Ms=sorted[Math.ceil(sorted.length*.95)-1],maxMs=sorted.at(-1)!;
+  assert.equal(matches.retrieval.mode,'hybrid');assert.equal(matches.retrieval.degraded,false);
+  const coverage=matches.retrieval.vectorCoverage as {captures:{scanned:number;invalid:number}};
+  assert.equal(coverage.captures.scanned,rows);assert.equal(coverage.captures.invalid,0);
   assert.ok(matches.length>0);assert.ok(p95Ms<500,'local API p95 exceeded 500ms during vector work');assert.ok(elapsedMs<2500,'query did not respect its deadline');
   reports.push({dimensions:size,rows,elapsedMs,retrieval:matches.retrieval,http:{samples:latencies.length,p95Ms,maxMs},latencies});
  }

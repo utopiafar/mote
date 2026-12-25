@@ -104,9 +104,10 @@ export class Indexer {
       return result;
     });
   }
-  get configured() {return Boolean(this.embedding.model&&this.embedding.baseUrl);}
+  get configured() {return Boolean(this.store.hasPgVector&&this.embedding.model&&this.embedding.baseUrl);}
   private queryCache=new Map<string,{at:number;vector:number[]}>();
   embed(text:string,timeoutMs=45000,signal?:AbortSignal,operationId?:string):Promise<number[]> {
+    if(!this.store.hasPgVector)return Promise.reject(new Error('vector_unavailable'));
     if(this.closing)return Promise.reject(new Error('Indexer is closed'));
     const task=this.embedRequest(text,timeoutMs,signal,operationId);this.requests.add(task);
     void task.finally(()=>this.requests.delete(task)).catch(()=>{});return task;
@@ -200,7 +201,7 @@ export class Indexer {
     // A completed vector scan is not full-text semantic coverage. Preserve this
     // distinction in the tool envelope, including empty and degraded results.
     const embeddingInput=this.configured?{maxUtf16CodeUnits:EMBEDDING_INPUT_CODE_UNITS,evidencePolicy:'prefix_per_capture_or_file_chunk',queryTruncated:(args.query?.length??0)>EMBEDDING_INPUT_CODE_UNITS,fullTextFallback:'lexical'}:undefined;
-    let degraded=Boolean(args.query&&!this.configured),vectorCoverage:unknown,reason:string|undefined=degraded?'embedding_not_configured':undefined;
+    let degraded=Boolean(args.query&&!this.configured),vectorCoverage:unknown,reason:string|undefined=degraded?(this.store.hasPgVector?'embedding_not_configured':'vector_unavailable'):undefined;
     let vectors:RankedVectors|undefined;
     const vectorEligible=Boolean(this.configured&&args.query&&args.source!=='activity'&&args.source!=='media'&&args.collection!=='activity');
     if(vectorEligible&&args.query){

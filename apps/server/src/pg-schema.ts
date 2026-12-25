@@ -752,6 +752,16 @@ export async function verifyVaultIdentity(db:PgExecutor,directory:string,initial
     throw new StoreError('PostgreSQL vault identity mismatch or missing binding',409);
 }
 
+// Installing pgvector later does not change the type of restored columns.
+export async function storedVectorType(db:PgExecutor){
+  const types=await db.all<{storage:string}>(`SELECT DISTINCT format_type(atttypid,NULL) storage
+    FROM pg_attribute WHERE attname='embedding' AND NOT attisdropped
+    AND attrelid IN (to_regclass('items'),to_regclass('item_chunks'),to_regclass('memories'),to_regclass('voiceprints'))`);
+  if(!types.length)return undefined;
+  if(types.length!==1||!['vector','real[]'].includes(types[0].storage))throw new StoreError('Inconsistent embedding column types',409);
+  return types[0].storage==='vector';
+}
+
 export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?:string; external?:boolean; hasPgVector?: boolean; restoreData?:boolean} = {}) {
   return db.transaction(async tx => {
     // Serialize competing first opens, including extension creation and seeding.
@@ -778,7 +788,9 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?
       catch(error){if(!['0A000','58P01','42501'].includes((error as {code:string}).code))throw error;}
     }
     if (options.hasPgVector) await tx.exec('CREATE EXTENSION IF NOT EXISTS vector');
-    const vector = options.hasPgVector ?? !!await tx.get("SELECT 1 FROM pg_extension WHERE extname = 'vector'");
+    const available=options.hasPgVector??!!await tx.get("SELECT 1 FROM pg_extension WHERE extname='vector'");
+    const vector=await storedVectorType(tx)??available;
+    if(vector&&!available)throw new StoreError('This vault requires pgvector',409);
     // Models may use different dimensions. Rank only within one model.
     const embedding = vector ? 'vector' : 'real[]';
     // Rebuild a missing sort projection on a populated Epoch 8 installation

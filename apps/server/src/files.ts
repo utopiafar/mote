@@ -537,8 +537,8 @@ export class FileStore {
   private async updateIndex(id:string,patch:object,vector?:number[]){
     return this.store.db.transaction(async tx=>{
       if(!await tx.get(`SELECT c.id ${this.chunkScope({},new PgParams())} AND c.id=$1 FOR SHARE OF i,a FOR UPDATE OF c`,[id]))return false;
-      return !!(await tx.run(`UPDATE item_chunks SET embedding=coalesce($2::vector,embedding),
-        metadata_json=metadata_json||$3::jsonb WHERE id=$1`,[id,vector?JSON.stringify(vector):null,patch])).changes;
+      return !!(await tx.run(`UPDATE item_chunks SET embedding=coalesce($2,embedding),
+        metadata_json=metadata_json||$3::jsonb WHERE id=$1`,[id,vector?(this.store.hasPgVector?JSON.stringify(vector):vector):null,patch])).changes;
     });
   }
   indexed(id:string,vector:number[],model:string){return this.updateIndex(id,{embedding_model:model,index_error:null},vector);}

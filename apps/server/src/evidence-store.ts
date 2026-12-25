@@ -232,6 +232,7 @@ export class EvidenceStore {
       throw error;
     }
   }
+  get hasPgVector(){return this.runtime.hasPgVector;}
   private closing?:Promise<void>;
   assertOpen(){
     if(this.closing)throw new StoreError('Vault storage is unavailable',503);
@@ -368,7 +369,7 @@ export class EvidenceStore {
     if(verifiedBlob&&(p.install||input.imageMime!==verifiedBlob.mime||
       !await tx.get('SELECT hash FROM assets WHERE hash=$1 AND bytes=$2 FOR SHARE',[hash,verifiedBlob.bytes])))
       throw new StoreError('Verified capture asset unavailable',409);
-    const indexable=hasIndexableCaptureText(input),status=this.options.embeddingEnabled&&indexable?'pending':'text_ready';
+    const indexable=hasIndexableCaptureText(input),status=this.hasPgVector&&this.options.embeddingEnabled&&indexable?'pending':'text_ready';
     const at=p.receivedAt??new Date().toISOString(),deviceHash=sha256(JSON.stringify(deviceId));
     const settings=batch?.settings??await captureSettings(tx);
     const policy=capturePolicySchema.parse(settings.get('capture-policy-effective')??defaultCapturePolicy());
@@ -912,7 +913,7 @@ export class EvidenceStore {
       if(changed||row.search_text!==text){
         await tx.run(`UPDATE items SET index_status=$2,embedding=NULL,embedding_model=NULL,content_text=$3,search_text=$3,
           indexable_capture_text=$4,index_error=NULL,attempts=0,central_ocr_status='completed',updated_at=now() WHERE id=$1`,
-          [id,this.options.embeddingEnabled&&indexable?'pending':'text_ready',text,indexable]);
+          [id,this.hasPgVector&&this.options.embeddingEnabled&&indexable?'pending':'text_ready',text,indexable]);
         if(changed)await this.changed(tx,id,[row.observation_key]);
       }else await tx.run("UPDATE items SET central_ocr_status='completed',updated_at=now() WHERE id=$1",[id]);
     });
@@ -933,7 +934,7 @@ export class EvidenceStore {
         body_text=$4,content_text=$5,search_text=$5,index_status=$6,ocr_status=$7,observation_key=$8,indexable_capture_text=$9,
         embedding=NULL,embedding_model=NULL,summary=NULL,index_error=NULL,attempts=0,updated_at=now() WHERE id=$1`,
         [id,hotPayload(next,row.asset_hash).json,fingerprint,update.ocrText,searchText(next),
-          this.options.embeddingEnabled&&indexable?'pending':'text_ready',ocr.status,key,indexable]);
+          this.hasPgVector&&this.options.embeddingEnabled&&indexable?'pending':'text_ready',ocr.status,key,indexable]);
       if(next.metadata?.rawUiTree)await this.layouts.updatePendingFingerprint(id,row.fingerprint,fingerprint);
       await this.changed(tx,id,[row.observation_key,key]);
       return {id,ocr,duplicate:false};

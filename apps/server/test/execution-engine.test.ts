@@ -434,3 +434,15 @@ test('older deferred waiting steps never starve fresh ready work and rotate fair
  assert.equal((await engine.get(target))!.attempts,1);
  assert.equal(new Set(admitChecks.slice(0,20)).size,20,'initial admission pass visits every deferred operation fairly');
 });
+
+test('ownerless query embeddings settle both before claim and after lease expiry',async t=>{
+ const {engine,advance,store}=await fixture(t);
+ for(const state of ['waiting','running']){
+   await store.db.run("INSERT INTO jobs(id,kind,operation_id,state,lease_until) VALUES($1,'embedding.query.'||$1,'generated',$1,$2)",[state,engine.clock()+30000]);
+ }
+ advance(31000);await engine.tick();
+ for(const id of ['waiting','running']){
+   const row=await store.db.get('SELECT state,active,error FROM jobs WHERE id=$1',[id]);
+   assert.deepEqual(row,{state:'cancelled',active:false,error:'interrupted'});
+ }
+});
