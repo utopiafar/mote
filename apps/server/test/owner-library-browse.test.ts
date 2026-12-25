@@ -20,7 +20,14 @@ async function fixture(t:import('node:test').TestContext,organize=false){
  const read=async(query:Record<string,string>={},status=200,auth=headers)=>{const response=await node.app.inject({url:'/api/library/browse?'+new URLSearchParams(query),headers:auth});assert.equal(response.statusCode,status,response.body);return response.json();};
  await node.sources.register({id:'generated-source',name:'Generated source',kind:'custom',deviceId:'generated-material-device',platform:'import'});
  const material=async (id:string,original:{id:string;text:string;at:string},extra:Partial<MaterialDraft>={},options:Parameters<typeof node.materials.publish>[1]={})=>await node.materials.publish({id:materialId('generated-source',id),kind:'mote.note',schemaVersion:1,title:'Generated material '+id,origin:{sourceId:'generated-source',externalId:id,firstAt:original.at,lastAt:original.at,deviceId:'generated-material-device'},members:[{id:original.id,kind:'capture',ref:'capture:'+original.id,revision:await storedCaptureLibraryVersion(node.store,original.id)}],blocks:[{id:'body',kind:'text',format:'plain',text:original.text,memberIds:[original.id]}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},...extra},options);
- return {node,headers,note,read,material};
+ const sourcePage=async(cursor?:string,limit=1,status=200)=>{
+  const response=await node.app.inject({method:'POST',url:'/api/library/source-view',headers,payload:{
+   after:'2026-10-01T00:00:00Z',before:'2026-11-01T00:00:00Z',stream:'materials',limit,cursor,
+  }});
+  assert.equal(response.statusCode,status,response.body);
+  return response.json();
+ };
+ return {node,headers,note,read,material,sourcePage};
 }
 
 test('one authored note has one search result after organization and keeps its original in Notes',async t=>{
@@ -39,6 +46,12 @@ test('one authored note has one search result after organization and keeps its o
  assert.ok(first.nextCursor);
  const second=await f.read({...search,limit:'1',cursor:first.nextCursor});
  assert.equal(second.nextCursor,null);
+ const home=await f.sourcePage();
+ assert.ok(home.nextCursor);
+ const more=await f.sourcePage(home.nextCursor);
+ assert.equal(more.nextCursor,null);
+ const materials=[...home.items,...more.items];
+ assert.equal(materials.length,2);
  const result=await f.node.app.inject({url:'/api/context/search?'+new URLSearchParams({...search,source:'note'}),headers:f.headers});
  assert.equal(result.statusCode,200);
  assert.deepEqual(result.json().items.map((hit:any)=>hit.id).sort(),[note.id,another.id].sort());
@@ -48,9 +61,23 @@ test('one authored note has one search result after organization and keeps its o
   assert.equal(raw.statusCode,200);
   const {deviceId,libraryVersion}=raw.json();
   assert.deepEqual(item.noteOriginal,{id,deviceId,libraryVersion});
+  assert.deepEqual(materials.find(m=>m.ref===item.ref)?.noteOriginal,item.noteOriginal);
   assert.equal(libraryVersion,await storedCaptureLibraryVersion(f.node.store,id));
  }
  assert.deepEqual([first,second].map(p=>p.items[0].material.origin.externalId).sort(),[note.id,another.id].sort());
+});
+
+test('withdrawing one organized twin withdraws only its proof on both owner paths',async t=>{
+ const f=await fixture(t,true),first=await f.note(7),second=await f.note(7);
+ await f.node.materialOrganizer.tick();
+ const before=await f.sourcePage(undefined,20);
+ assert.deepEqual(before.items.map((m:any)=>m.noteOriginal?.id).sort(),[first.id,second.id].sort());
+ const deleted=await f.node.app.inject({method:'DELETE',url:'/api/notes/'+first.id,headers:f.headers});
+ assert.equal(deleted.statusCode,200);
+ for(const page of [await f.sourcePage(undefined,20),await f.read()]){
+  assert.deepEqual(page.items.map((m:any)=>m.noteOriginal?.id),[second.id]);
+  assert.doesNotMatch(JSON.stringify(page),new RegExp(first.id));
+ }
 });
 
 test('real note intake appears immediately among existing materials with one complete chronological cursor',async t=>{
@@ -61,6 +88,9 @@ test('real note intake appears immediately among existing materials with one com
  const seen:any[]=[];let cursor:string|undefined;do{const page=await f.read({limit:'7',...(cursor?{cursor}:{})});assert.ok(page.items.length<=7);seen.push(...page.items);cursor=page.nextCursor??undefined;}while(cursor);
  assert.equal(seen.length,33);assert.equal(new Set(seen.map(item=>item.ref)).size,33);assert.deepEqual(seen.map(item=>[item.contentAt,item.ref]),[...seen].sort((a,b)=>b.contentAt.localeCompare(a.contentAt)||b.ref.localeCompare(a.ref)).map(item=>[item.contentAt,item.ref]));
  assert.equal(seen.some(item=>item.ref==='capture:'+originals[0].id),false);assert.ok(seen.some(item=>item.ref===pinned.ref));for(const value of [partial,summary,grouped,unpinned])assert.ok(seen.some(item=>item.ref===value.ref));for(const i of [1,2,3,4,5])assert.ok(seen.some(item=>item.ref==='capture:'+originals[i].id));
+ const home=await f.sourcePage(undefined,20);
+ assert.equal(home.items.length,5);
+ assert.deepEqual(home.items.filter((m:any)=>m.noteOriginal).map((m:any)=>m.noteOriginal.id),[originals[0].id]);
  assert.deepEqual(seen.filter(item=>item.noteOriginal).map(item=>item.noteOriginal.id),[originals[0].id]);
  assert.ok((await f.read({deviceId:'generated-material-device'})).items.every((item:any)=>!item.noteOriginal));
  const original=seen.find(item=>item.ref==='capture:'+originals[28].id);assert.equal(original.entryType,'capture');assert.equal(original.capture.textPreview,originals[28].text);assert.equal(original.revision,await storedCaptureLibraryVersion(f.node.store,originals[28].id));assert.doesNotMatch(JSON.stringify(seen),/PRIVATE DESCRIPTION/);
@@ -136,6 +166,8 @@ test('version mismatches, duplicate members and query-invisible replacements nev
  const protectedMaterial=await f.material('redacted',hidden);await f.node.materials.redactUntilRebuilt(protectedMaterial.id);
  const all=await f.read({limit:'100'});for(const original of [mismatch,duplicate,hidden])assert.ok(all.items.some((item:any)=>item.ref==='capture:'+original.id));
  assert.deepEqual(all.items.filter((item:any)=>item.noteOriginal).map((item:any)=>item.noteOriginal.id),[invisible.id]);
+ const home=await f.sourcePage(undefined,20);
+ assert.deepEqual(home.items.filter((m:any)=>m.noteOriginal).map((m:any)=>m.noteOriginal.id),[invisible.id]);
  const device=await f.read({deviceId:'generated-note-device',limit:'100'});assert.ok(device.items.some((item:any)=>item.ref==='capture:'+invisible.id));assert.ok(device.items.every((item:any)=>item.entryType==='capture'));
 });
 
