@@ -78,6 +78,21 @@ async function fixture(t:TestContext,transport=fakeLark()){
  };
 }
 
+test('a failed send grant save cannot enable sending or discard the committed archive grant',async t=>{
+ const f=await fixture(t),path='/api/connectors/feishu-session';
+ // The saved authorization document includes this source's existing selection.
+ const undo=await failSourceWrite(f.node.store,'mote.official.feishu-session','feishu-session','selection');
+ try{
+  await f.request(path+'/send/start',{});
+  await f.wait(async()=>(await f.request(path)).job?.state==='failed');
+  const status=await f.request(path);
+  assert.equal(status.sendAuthorized,false);
+  assert.equal(status.archiveAuthorized,true);
+  assert.equal((await savedPluginState(f.node.store,'feishu-session')).sendAuthorized,false);
+  assert.equal(f.transport.state.sent,0);
+ }finally{await undo();}
+});
+
 async function materialBody(f:Awaited<ReturnType<typeof fixture>>,externalId:string){
  const id=(await f.source()).id;
  // The real organizer discovers at most 500 changes per tick. Its admitted

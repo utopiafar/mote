@@ -166,9 +166,12 @@ const connector = {
       return task;
     };
 
-    const persist = async () => {
-      const saved = await ctx.state.compareAndSet(STATE_KEY, docRevision || null, doc);
+    // Status reads do not queue behind commands. Keep new grants private
+    // until storage acknowledges them. Withdrawals still take effect first.
+    const persist = async (candidate = doc) => {
+      const saved = await ctx.state.compareAndSet(STATE_KEY, docRevision || null, candidate);
       docRevision = saved.revision;
+      doc = candidate;
     };
 
     const load = async () => {
@@ -274,11 +277,9 @@ const connector = {
       if (!readScopesOk(next.scopes)) throw new FeishuSessionError('feishu_session_scope_missing', 403);
       if (doc.accountId && next.accountId && doc.accountId !== next.accountId) {
         await disableSelected();
-        doc = {version: 1, selected: [], archiveAuthorized: true, sendAuthorized: false, ...(next.accountId ? {accountId: next.accountId} : {})};
-      } else {
-        doc = {...doc, archiveAuthorized: true, ...(next.accountId ? {accountId: next.accountId} : {})};
+        doc = {version: 1, selected: [], archiveAuthorized: false, sendAuthorized: false, accountId: next.accountId};
       }
-      await persist();
+      await persist({...doc, archiveAuthorized: true, ...(next.accountId ? {accountId: next.accountId} : {})});
       await ensureSources();
       state = 'idle';
       code = undefined;
@@ -612,8 +613,7 @@ const connector = {
         if (!next.connected) throw new FeishuSessionError('feishu_session_not_connected', 401);
         if (!sendScopesOk(next.scopes)) throw new FeishuSessionError('feishu_session_scope_missing', 403);
         if (doc.accountId && next.accountId && doc.accountId !== next.accountId) throw new FeishuSessionError('feishu_session_account_changed', 409);
-        doc = {...doc, sendAuthorized: true};
-        await persist();
+        await persist({...doc, sendAuthorized: true});
       });
       current.authorizationUrl = request.authorizationUrl;
       current.expiresAt = request.expiresAt;

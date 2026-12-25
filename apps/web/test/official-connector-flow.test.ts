@@ -1,4 +1,5 @@
 import {failSourceWrite,watchSourceEnables} from '../../server/test/fixtures/plugin-storage.js';
+import {InstanceState} from '../../server/src/plugin-instance-state-storage.js';
 import {openTestStore} from '../../server/test/helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -130,7 +131,7 @@ async function fixture(t:TestContext,kind:OfficialProvider='notion'){
   },
   async replaceAccount(){if(kind==='feishu-session'){provider.state.account='ou_generated_other';await request('/api/connectors/feishu-session/check',{});}else{if(kind==='notion')provider.notion.state.workspace='generated-workspace-B';else provider.state.team='T_GENERATED_OTHER';const started=await request('/api/connectors/'+kind+'/start',{}),target=new URL(started.authorizationUrl);const response=await nativeFetch(origin+'/oauth/'+kind+'/callback?state='+encodeURIComponent(target.searchParams.get('state')!)+'&code=generated-other-code');assert.equal(response.status,200);}await this.refresh();},
   async refresh(){await act(async()=>resources(api).invalidate(key=>key.startsWith('/api/connectors/')||key==='/api/sources'));},
-  async authorize(){await until(()=>Boolean([...dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='连接账号')));await click('连接账号');await until(()=>Boolean(dom.window.document.querySelector('.connector-authorization')));const target=new URL(dom.window.document.querySelector<HTMLAnchorElement>('.connector-authorization')!.href);assert.equal(target.hostname,kind==='notion'?'api.notion.com':kind==='slack'?'slack.com':'accounts.feishu.cn');assert.equal(target.searchParams.has('access_token'),false);if(kind==='feishu-session'){await until(provider.authorizationWaiting);provider.releaseAuthorization();await until(()=>provider.state.scopes.includes('im:message.group_msg:get_as_user'));}else{const callback=await nativeFetch(origin+'/oauth/'+kind+'/callback?state='+encodeURIComponent(target.searchParams.get('state')!)+'&code=generated-code');assert.equal(callback.status,200);}await this.refresh();await until(()=>Boolean([...dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='加载可选内容')));},
+  async authorize(){await until(()=>Boolean([...dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='连接账号')));await click('连接账号');await until(()=>Boolean(dom.window.document.querySelector('.connector-authorization')));const target=new URL(dom.window.document.querySelector<HTMLAnchorElement>('.connector-authorization')!.href);assert.equal(target.hostname,kind==='notion'?'api.notion.com':kind==='slack'?'slack.com':'accounts.feishu.cn');assert.equal(target.searchParams.has('access_token'),false);if(kind==='feishu-session'){await until(provider.authorizationWaiting);provider.releaseAuthorization();await until(()=>provider.state.scopes.includes('im:message.group_msg:get_as_user'));}else{const callback=await nativeFetch(origin+'/oauth/'+kind+'/callback?state='+encodeURIComponent(target.searchParams.get('state')!)+'&code=generated-code');assert.equal(callback.status,200);}await this.refresh();await until(()=>Boolean([...dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='加载可选内容'&&!value.disabled)));},
   assertPrivate(){const html=dom.window.document.documentElement.outerHTML;for(const secret of [owner,'generated-private-notion-token','generated-private-slack-token','generated-private-client-secret','generated-private-device-code'])assert.equal(html.includes(secret),false);assert.ok(requests.every(value=>!value.path.includes(owner)));assert.ok(provider.commands.every(value=>value!=='im-send'));assert.ok(provider.logins.every(scopes=>!scopes.includes('im:message.send_as_user')));},
  };
 }
@@ -290,6 +291,33 @@ test('confirmed Feishu message-read revocation withdraws its saved form and pers
  f.provider.state.scopes=f.provider.state.scopes.filter(scope=>scope!=='im:message:readonly');await f.request('/api/connectors/feishu-session/check',{});await f.refresh();await f.until(()=>!f.dom.window.document.querySelector('.official-source-connector form'));
  const withdrawn=(await f.node.sources.getSource(source.id));assert.equal(withdrawn.enabled,false);assert.equal(withdrawn.syncScopeVersion,(source.syncScopeVersion??0)+1);assert.equal(withdrawn.syncPolicyVersion,source.syncPolicyVersion);assert.notEqual(withdrawn.status?.coverage?.state,'complete');assert.equal(await f.node.sources.getItem(source.id,f.definition.externalId),undefined);
  assert.match((await f.node.sources.ownerHistory(source.id,f.definition.externalId)).find(item=>item.current)!.text,/Generated actual Feishu body/);f.assertPrivate();
+});
+
+test('Feishu archive access stays closed until the owner grant is durable, including a failed save',async t=>{
+ const save=InstanceState.prototype.compareAndSet,release=Promise.withResolvers<void>();
+ let pending=false;
+ t.mock.method(InstanceState.prototype,'compareAndSet',async function(this:InstanceState,...args:Parameters<typeof save>){
+  const [key,,value]=args;
+  if(key==='feishu-session'&&value&&typeof value==='object'&&'archiveAuthorized' in value&&value.archiveAuthorized===true){
+   pending=true;await release.promise;
+   throw new Error('generated grant write failure');
+  }
+  return save.apply(this,args);
+ });
+ const f=await fixture(t,'feishu-session'),path='/api/connectors/feishu-session';
+ await f.request(path+'/check',{});await f.request(path+'/archive/start',{});
+ await f.until(f.provider.authorizationWaiting);f.provider.releaseAuthorization();
+ try{
+  await f.until(()=>pending);
+  const during=await f.request(path);
+  assert.equal(during.job.state,'waiting');
+  assert.equal(during.archiveAuthorized,false,'a concurrent refresh must not publish an uncommitted grant');
+ }finally{release.resolve();}
+ await f.until(async()=>(await f.request(path)).job.state==='failed');
+ assert.equal((await f.request(path)).archiveAuthorized,false);
+ await assert.rejects(f.request(path+'/candidates',{}));
+ assert.equal(f.provider.commands.includes('im-chats'),false);
+ f.assertPrivate();
 });
 
 test('a pending Feishu read authorization is recoverable from real status after leaving the page and can be cancelled before retry',async t=>{
