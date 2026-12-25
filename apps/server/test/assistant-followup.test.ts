@@ -2195,12 +2195,13 @@ test('single-item recoverable 409 stops auto-retrying after the cap and recovers
   const row=await f.node.store.db.get("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'") as {id:string}|undefined;
   assert.ok(row,`attempt ${attempt+1} must have a waiting follow-up`);
   await f.wait(await f.tasks.get(row.id));
-  pause.mock.restore();
+  // The completion callback must see committed card drift on each attempt.
   await f.node.featureServices.assistantCards.publish({
    id:randomUUID(),kind:'suggestion',matterId:null,version:`cap-drift-${attempt}`,state:'open',
    title:`Drift ${attempt}`,body:'Forces snapshot card drift.',evidence:[{id:unrelated.id,offset:0,quote:unrelated.text}],
    evidenceDependencies:{version:1,complete:true,ids:[unrelated.id]},
   },undefined,all,()=>{});
+  pause.mock.restore();
   await f.service.tick(f.node.assistantChanges);
  }
  assert.equal((await f.node.store.db.get(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=$1`, [note.id]))?.state,'blocked','after 2 automatic retries, the 3rd conflict blocks honestly');

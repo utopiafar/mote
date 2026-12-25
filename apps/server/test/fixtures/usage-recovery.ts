@@ -16,6 +16,10 @@ export function usageStorageCounts(store:EvidenceStore){
     (SELECT count(*) FROM model_prices) AS prices`);
 }
 
+export async function rejectInvalidUsage(store:EvidenceStore){
+  await store.db.exec("ALTER TABLE model_usage ADD CONSTRAINT reject_generated CHECK (json->>'operation' <> 'invalid')");
+}
+
 /** Observe only rows already durable at the boundary being tested.
  * A UsageLedger read drains pending operations and would conceal a race. */
 export async function durableUsage(store:EvidenceStore){

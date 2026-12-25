@@ -10,6 +10,7 @@ export class UsageStorage {
   readonly ready:Promise<void>;
   readonly #store:EvidenceStore;
   readonly #pending=new Set<Promise<unknown>>();
+  readonly #revocations=new WeakSet<Error>();
 
   constructor(store:EvidenceStore,check:()=>void){
     this.#store=store;
@@ -40,9 +41,22 @@ export class UsageStorage {
     return work;
   }
 
+  // Only a meter's own scope check identifies a revocation. Database failures
+  // must reach every reader waiting on that write, even if a view also closed.
+  meterGuard(assertCurrent:()=>void){
+    return ()=>{
+      try{assertCurrent();}
+      catch(error){if(error instanceof Error)this.#revocations.add(error);throw error;}
+    };
+  }
+
   async drain(){
+    const pending=[...this.#pending];
     await this.ready;
-    await Promise.all([...this.#pending]);
+    await Promise.all(pending.map(async write=>{
+      try{await write;}
+      catch(error){if(!(error instanceof Error&&this.#revocations.has(error)))throw error;}
+    }));
   }
 
   async price(check:()=>void,provider:string,model:string){

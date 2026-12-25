@@ -1,6 +1,8 @@
 import {authorizeFixtureModels,withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 import {fixtureFilePolicy} from './fixtures/file-policy.js';
 import test from 'node:test';
+import {createServer} from 'node:http';
+import {once} from 'node:events';
 import assert from 'node:assert/strict';
 import {existsSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -32,7 +34,20 @@ async function fixture(t:import('node:test').TestContext,modules:string[]=[],see
   let node:Awaited<ReturnType<typeof buildApp>>;
   t.after(async()=>{try{await node?.app.close();}finally{rmSync(directory,{recursive:true,force:true});}});
   await seed?.(directory);
-  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-media-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture',baseUrl:'http://127.0.0.1:19300/v1',apiKey:'',allowUnauthenticatedLocal:true,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
+  // File analysis has a separate HTTP path from the generated Memory agent.
+  // Reserve our own loopback port and verify that no model request reaches it.
+  let requests=0;
+  const guard=createServer((req,res)=>{requests++;req.resume();res.writeHead(400).end();});
+  guard.listen(0,'127.0.0.1');await once(guard,'listening');
+  t.after(async()=>{
+    await new Promise<void>((resolve,reject)=>guard.close(error=>error?reject(error):resolve()));
+    assert.equal(requests,0,'media intake must not issue HTTP model requests');
+  });
+  const address=guard.address();assert.ok(address&&typeof address==='object');
+  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-media-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},
+    // Exercise native extraction without requesting optional model analysis.
+    audio:{refinement:{mode:'off'}},perception:{understandingEnabled:false},
+    models:{deployment:{model:'fixture',baseUrl:'http://127.0.0.1:'+address.port+'/v1',apiKey:'',allowUnauthenticatedLocal:true,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
   const processingPlugins=await Promise.all(modules.map(async module=>((await import(pathToFileURL(module).href)).default)));
   const calls:string[]=[],modelCalls:string[]=[],failed=new Set<string>();
   const start=async()=>{

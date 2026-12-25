@@ -224,6 +224,48 @@ test('real FileStore original stays pinned while processing and late attachment 
   assert.equal(corrected.provenance?.document?.recordedAt,at(-86_400));
 });
 
+test('a transcript committed after the build supersedes the snapshot and the next drain publishes only current text',async t=>{
+  const {store,sources,files,materials,organizers}=await fixture(t);
+  await sources.register({id:'fixture-replaced-input',name:'Generated long transcript',kind:'local-files',deviceId:'fixture-device',platform:'import',retention:'archive'});
+  const bytes=Buffer.from('Generated transcript original'),hash=sha256(bytes);
+  const upload=await files.begin({sourceId:'fixture-replaced-input',previousRevision:null,item:{externalId:'long-recording',revision:'v1',observedAt:at(0),title:'Generated long recording',text:'',kind:'file',layer:'original',mimeType:'audio/wav'},relativePath:'generated-long.wav',sizeBytes:bytes.length,sha256:hash},()=>{});
+  await files.part(upload.uploadId,0,bytes,()=>{});const receipt=await files.commit(upload.uploadId,()=>{});
+  const organizer=organizers.registry.get('mote.source-item')!,build=organizer.build.bind(organizer);
+  let built=false;
+  t.mock.method(organizer,'build',async(...args:Parameters<typeof build>)=>{
+    const draft=await build(...args);built=true;return draft;
+  });
+  // Stop after the engine has checked the grant, just before the organizer's
+  // commit guard repeats it. Both checks run against real PostgreSQL rows.
+  const ready=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const boundary=organizers as unknown as {valid(step:unknown):Promise<boolean>},valid=boundary.valid.bind(organizers);
+  t.mock.method(boundary,'valid',async (step:unknown)=>{
+    const current=await valid(step);
+    if(built&&store.db.inTransaction){ready.resolve();await release.promise;}
+    return current;
+  });
+  const running=organizers.tick(20);await ready.promise;
+  try{
+    const artifact=randomUUID();
+    await store.db.transaction(async tx=>{
+      await tx.run(`INSERT INTO item_outputs(id,item_id,kind,revision,created_at,content_text,metadata_json,current)
+        VALUES($1,$2,'file_artifact','transcript',$3,'fixture','{}',true)`,[artifact,receipt.id,at(1)]);
+      await tx.run(`INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,content_text,metadata_json)
+        VALUES($1,$2,0,0,1000,'Current generated transcript',jsonb_build_object('artifact_id',$3::text,'metadata','{}'::jsonb))`,
+        [randomUUID(),receipt.id,artifact]);
+      await fileState(store.db,receipt.id,'succeeded');
+    });
+  }finally{release.resolve();await running;}
+  const id=materialId('fixture-replaced-input','long-recording');
+  assert.equal(await materials.get(id),undefined);
+  assert.deepEqual(await store.db.all("SELECT state,error FROM jobs WHERE kind='material.organizer' AND input->>'materialId'=$1",[id]),
+    [{state:'superseded',error:'input_changed'}]);
+  assert.equal((await organizers.status()).failedSteps,0);
+  await organizers.tick(20);
+  assert.match((await materials.read(id)).text,/Current generated transcript/);
+  assert.equal((await materials.get(id))?.sequence,1);
+});
+
 test('provider transcripts beyond the old segment cap remain complete and losslessly blocked',async t=>{
   const {store,sources,files,materials,organizers}=await fixture(t);
   await sources.register({id:'fixture-long-transcript',name:'Generated long transcript',kind:'local-files',deviceId:'fixture-device',platform:'import',retention:'archive'});

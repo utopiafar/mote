@@ -29,7 +29,7 @@ export class UsageLedger {
     }
   }
   ready(){this.#current();return this.#backend.ready;}
-  drain(){this.#current();return this.#backend.drain();}
+  async drain(){this.#current();await this.#backend.drain();this.#current();}
   async setPrice(body:unknown){
     this.#current();
     const price=priceSchema.parse(body);
@@ -37,7 +37,7 @@ export class UsageLedger {
     this.#current();return result;
   }
   start(provider:string,model:string,operation:string,attribution?:UsageAttribution){
-    const check=this.#current,storage=this.#backend;
+    const storage=this.#backend,check=storage.meterGuard(this.#current);
     check();
     const started=Date.now(),id=randomUUID(),identity=attribution?structuredClone(attribution):undefined;
     // Accessors can synchronously release the calling consumer.

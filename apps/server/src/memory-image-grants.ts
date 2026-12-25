@@ -18,13 +18,23 @@ export type MemoryImageLocator={captureId:string;sha256:string};
  * state; returned identities are a planning snapshot, not an authority grant. */
 export async function memoryImageLocators(store:Store,ids:readonly string[]):Promise<Map<string,MemoryImageLocator>> {
  const result=new Map<string,MemoryImageLocator>();if(!ids.length)return result;
- const read=async (id:string)=>await store.db.get(`SELECT (b.metadata_json->>'locator') AS locator,(b.metadata_json->>'member_ids') AS member_ids,b.item_id AS material_id,b.revision FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'
-  JOIN material_state b ON b.kind='material_block' AND b.item_id=h.item_id AND b.revision=h.revision AND (b.metadata_json->>'anchor_id')=e.content_text WHERE e.id='me:'||$1 AND e.kind='material_evidence' AND e.current AND h.current`,[id]);
- const member=async (row:Record<string,unknown>,captureId:string)=>await store.db.get("SELECT 1 FROM evidence_links WHERE owner_type='material_rev' AND owner_id=$1||'@'||$2 AND role='member:'||$3 AND target_type='capture' AND target_id=$4",[row.material_id,row.revision,captureId,"capture:"+captureId]);
- for(const id of new Set(ids)){
-  const row=await read(id),locator=row?.locator&&JSON.parse(String(row.locator)).memoryImageOriginal;
-  if(!locator||typeof locator.captureId!=='string'||typeof locator.sha256!=='string'||!/^[a-f0-9]{64}$/.test(locator.sha256)||!JSON.parse(String(row!.member_ids)).includes(locator.captureId))continue;
-  if(await member(row!,locator.captureId))result.set(id,{captureId:locator.captureId,sha256:locator.sha256});
+ // Read the locator and membership from one statement snapshot. A separate
+ // member check could authorize a locator from a superseded head.
+ const rows=await store.db.all<{id:string;locator:MemoryImageLocator}>(`SELECT wanted.id,
+   b.metadata_json#>'{locator,memoryImageOriginal}' AS locator
+  FROM unnest($1::text[]) WITH ORDINALITY wanted(id,n)
+  JOIN material_state e ON e.id='me:'||wanted.id AND e.kind='material_evidence' AND e.current
+  JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current
+  JOIN material_state b ON b.kind='material_block' AND b.item_id=h.item_id AND b.revision=h.revision
+   AND b.metadata_json->>'anchor_id'=e.content_text
+  WHERE (b.metadata_json->'member_ids') ? (b.metadata_json#>>'{locator,memoryImageOriginal,captureId}')
+   AND EXISTS(SELECT FROM evidence_links m WHERE m.owner_type='material_rev' AND m.owner_id=b.item_id||'@'||b.revision
+    AND m.role='member:'||(b.metadata_json#>>'{locator,memoryImageOriginal,captureId}')
+    AND m.target_type='capture' AND m.target_id='capture:'||(b.metadata_json#>>'{locator,memoryImageOriginal,captureId}'))
+  ORDER BY wanted.n`,[[...new Set(ids)]]);
+ for(const {id,locator} of rows){
+  if(typeof locator?.captureId!=='string'||typeof locator.sha256!=='string'||!/^[a-f0-9]{64}$/.test(locator.sha256))continue;
+  result.set(id,{captureId:locator.captureId,sha256:locator.sha256});
  }
  return result;
 }

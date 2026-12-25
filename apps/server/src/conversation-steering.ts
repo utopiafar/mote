@@ -47,7 +47,7 @@ export async function acceptedConversationAmendments(dependencies:QueryRunDepend
  * Nothing here holds a model slot while another work item is running. */
 export function createConversationSteering(dependencies:QueryRunDependencies,getRuns:()=>QueryRuns,queryRuntime:QueryRuntime){
   const {conversations,assertModelEvidence}=dependencies;
-  return async(input:QueryInput,execute:(input:QueryInput)=>Promise<QueryResult>,reprepare:()=>Promise<QueryInput>)=>{
+  return async(input:QueryInput,execute:(input:QueryInput)=>Promise<QueryResult>,reprepare:(beforeSeq:number)=>Promise<QueryInput>)=>{
     const perform=async(prepared:QueryInput)=>{
       try{return await execute(prepared);}
       catch(error){if(error instanceof StoreError&&error.statusCode===409&&(error as StoreError&{code?:string}).code==='native_application_busy')throw new ExecutionFailure('waiting','native_application_busy',1000);throw error;}
@@ -80,7 +80,21 @@ export function createConversationSteering(dependencies:QueryRunDependencies,get
     if(!message.disposition){
       const candidates=await asyncFilter((await conversations.pendingHeads({parallel:true})),async candidate=>await compatible(candidate));
       const tasks=await dependencies.taskSteering?.candidates(message,input,runs.payload<{configurationFingerprint?:string}>(work.id).configurationFingerprint)??[];
-      if(!candidates.length&&!tasks.length){await conversations.disposition(message.id,{kind:'independent'});return await perform(input);}
+      if(!candidates.length&&!tasks.length){
+        // A predecessor can finish after preparation but before this scan,
+        // leaving neither a live steering target nor an answer in the input.
+        // Only reopen a gap that has actually gained a completed turn.
+        const before=runs.payload<SavedQuery>(work.id).historyBeforeSeq;
+        let prepared=input;
+        if(before!==undefined&&before<message.seq&&(await conversations.get(message.conversationId,message.seq)).turns.some(
+          turn=>turn.seq>=before&&turn.seq<message.seq&&turn.result&&!turn.evidenceDeleted)){
+          await assertCurrent();
+          prepared=await reprepare(message.seq);
+          await assertCurrent();
+        }
+        await conversations.disposition(message.id,{kind:'independent'});
+        return await perform(prepared);
+      }
       const question=JSON.stringify({task:'mote.conversation-disposition',instruction:'Decide whether this owner message supplements/corrects one listed current work item, or is an independent request. Interpret meaning from the actual message, visible conversation and work. Do not classify by keywords. Return answer as one JSON object: {kind:"independent"}; for a query candidate {kind:"supplement",targetMessageId:exact candidate id,reply:brief acknowledgement}; for an assistant.task candidate {kind:"task-supplement",targetTaskId:exact candidate id,reply:brief acknowledgement}. Keep the acknowledgement neutral and tentative; never claim a queued continuation has already been applied. Choose only a listed identity; no tools, actions or citations.',message:{id:message.id,question:message.question,scope:message.scope},candidates:[...candidates.map(candidate=>({kind:'query',id:candidate.id,runId:candidate.runId,version:candidate.version,question:candidate.question,status:candidate.status})),...tasks.map(({reference:_,...metadata})=>metadata)]});
       const parse=(result:QueryResult)=>decisionSchema.parse(JSON.parse(result.answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,'')));
       const steeringInput:QueryInput={
@@ -154,6 +168,6 @@ export function createConversationSteering(dependencies:QueryRunDependencies,get
     const current=await conversations.message(target.id);
     if(['accepted','queued','running'].includes(current.status))throw new ExecutionFailure('waiting','conversation_continuation',100);
     if(current.status!=='completed')throw new ExecutionFailure('permanent','steering_target_unavailable');
-    await assertCurrent();const prepared=await reprepare();await assertCurrent();return await perform(prepared);
+    await assertCurrent();const prepared=await reprepare(message.seq);await assertCurrent();return await perform(prepared);
   };
 }

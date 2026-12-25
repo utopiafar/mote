@@ -868,11 +868,22 @@ export class MaterialStore {
     this.readScope?.rebuilding.set(key,result);
     return result;
   }
-  private async head(id:string):Promise<HeadRow|undefined>{
-    if(this.readScope?.heads.has(id))return this.readScope.heads.get(id);
-    const row=await this.store.db.get(`SELECT ${HEAD_COLS} FROM material_state h WHERE h.id=$1 AND h.kind='material_head'`,[materialHeadId(id)]) as HeadRow|undefined;
-    this.readScope?.heads.set(id,row);
+  private async head(id:string,forUpdate=false):Promise<HeadRow|undefined>{
+    const scope=forUpdate?undefined:this.readScope;
+    if(scope?.heads.has(id))return scope.heads.get(id);
+    const row=await this.store.db.get<HeadRow>(`SELECT ${HEAD_COLS} FROM material_state h WHERE h.id=$1 AND h.kind='material_head'${forUpdate?' FOR UPDATE':''}`,[materialHeadId(id)]);
+    scope?.heads.set(id,row);
     return row;
+  }
+  /** A snapshot can still see the old revision while retirement or original
+   * deletion holds its head. Wait for that writer and recheck the exact heads
+   * used for this disclosure. Release the read locks before transport. */
+  async processingHeadsCurrent(expected:ReadonlyMap<string,string>){
+    const rows=await this.store.db.all<{id:string;revision:string}>(`SELECT item_id AS id,revision FROM material_state
+      WHERE id=ANY($1::text[]) AND kind='material_head' AND current
+        AND (metadata_json->>'sequence')::int>=coalesce((metadata_json->>'min_visible_sequence')::int,1)
+      ORDER BY item_id FOR SHARE`,[[...expected.keys()].map(materialHeadId)]);
+    return rows.length===expected.size&&rows.every(row=>expected.get(row.id)===row.revision);
   }
   private async version(id:string,revision:string):Promise<RevisionRow|undefined>{
     const key=`${id}:${revision}`;
@@ -926,7 +937,7 @@ export class MaterialStore {
   async redactUntilRebuilt(id:string,options:{ordinarySourceDeletion?:boolean}={}):Promise<void> {
     await this.store.db.transaction(async tx=>{
     await lockEvidence(tx,['material:'+id]);
-    const head=await this.head(id);if(!head||head.retired)return;
+    const head=await this.head(id,true);if(!head||head.retired)return;
     const evidence=await this.evidenceIds(id);
     await this.setSearchable(id,false);
     await this.store.db.run("UPDATE material_state SET metadata_json=metadata_json || jsonb_build_object('min_visible_sequence',greatest(coalesce((metadata_json->>'min_visible_sequence')::int,1),(metadata_json->>'sequence')::int+1)) WHERE id=$1 AND kind='material_head'",[materialHeadId(id)]);
@@ -1080,13 +1091,15 @@ export class MaterialStore {
             ${idempotent?'ON CONFLICT DO NOTHING':''}`,[JSON.stringify(rows),now]);
         };
         for(let start=0;start<draft.blocks.length;start+=500){
-          const page=draft.blocks.slice(start,start+500),chunkIds=new Set<string>();
+          const page=draft.blocks.slice(start,start+500),chunkIds=new Set<string>(),locators=new Set<string>();
           for(const block of page){
-            if(block.kind==='text'&&typeof block.locator?.chunkId==='string')chunkIds.add(block.locator.chunkId);
+            if(block.kind==='text'&&typeof block.locator?.chunkId==='string')locators.add(block.locator.chunkId);
             for(const input of block.evidenceIds??[])if(!captureIds.has(input))chunkIds.add(input);
           }
-          const chunks=new Map((chunkIds.size?await db.all<{id:string;item_id:string;content_text:string}>(
-            'SELECT id,item_id,content_text FROM item_chunks WHERE id=ANY($1)',[[...chunkIds]]):[]).map(row=>[row.id,row]));
+          for(const id of locators)chunkIds.add(id);
+          const chunks=new Map((chunkIds.size?await db.all<{id:string;item_id:string;content_text:string|null}>(`SELECT id,item_id,
+            CASE WHEN id=ANY($2::text[]) THEN content_text END AS content_text FROM item_chunks WHERE id=ANY($1::text[])`,
+            [[...chunkIds],[...locators]]):[]).map(row=>[row.id,row]));
           const payloads=new Map<string,StateRow>(),blocks:StateRow[]=[],evidence:StateRow[]=[];
           const links:{anchor:string;input:string}[]=[];
           for(const [position,block] of page.entries()){
@@ -1132,9 +1145,12 @@ export class MaterialStore {
 
         for(const [index,member] of draft.members.entries())await db.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('${MATERIAL_REV_OWNER}',$1,$2,$3,$4,$5,$6)`,[revOwner,member.kind,member.ref,`member:${member.id}`,JSON.stringify({material_id:id,revision,idx:index,id:member.id,kind:member.kind,ref:member.ref,source_revision:member.revision??null,locator:member.locator??null}),now]);
         await db.run("UPDATE material_state SET metadata_json=metadata_json || jsonb_build_object('text_length',$1::int,'asset_count',$2::int) WHERE id=$3 AND kind='material_revision'",[offset,assetCount,materialRevisionId(id,revision)]);
-        await this.store.retireMaterialEvidenceRevisions((await this.evidenceIds(id)).filter(anchor=>!retained.has(anchor)));
+        // Collect old anchors before moving the head. Reserve its change
+        // sequence before retirement. All projection bumps flush at commit.
+        const superseded=(await this.evidenceIds(id)).filter(anchor=>!retained.has(anchor));
         await db.run("UPDATE material_state SET revision=$1,current=true,metadata_json=metadata_json || jsonb_build_object('sequence',$2::int,'kind',$3::text,'device_id',$4::text,'first_at',$5::text,'last_at',$6::text,'first_epoch',extract(epoch from $5::text::timestamptz),'last_epoch',extract(epoch from $6::text::timestamptz)),updated_at=$7 WHERE id=$8 AND kind='material_head'",[revision,sequence,draft.kind,draft.origin.deviceId??null,draft.origin.firstAt??null,draft.origin.lastAt??null,now,materialHeadId(id)]);
         if(!head||head.revision!==revision||head.retired!==0)await onMaterialHeadUpdated(db,id,draft.origin.sourceId,sequence,revision,0,head?.min_visible_sequence??0);
+        await this.store.retireMaterialEvidenceRevisions(superseded);
         if(coding)await this.replaceCodingRelations(id,draft.codingRelations,head?await this.codingRelations(id,head.revision):undefined);
         await this.setSearchable(id,searchable);
         await this.notifyPublished({id,revision,kind:draft.kind,sourceId:draft.origin.sourceId,...(draft.origin.deviceId?{deviceId:draft.origin.deviceId}:{}),occurredAt:now});
@@ -1531,7 +1547,7 @@ export class MaterialStore {
     const db=this.store.db;
     return await db.transaction(async tx=>{
       await lockEvidence(tx,['material:'+id]);
-      const head=await this.head(id);if(!head)throw new StoreError('Material not found',404);
+      const head=await this.head(id,true);if(!head)throw new StoreError('Material not found',404);
       if(head.retired){return {id,revision:head.revision,retired:true};}
       if(head.revision!==options.expectedRevision)throw new StoreError('Material revision changed; refresh and retry',409);
       await this.setSearchable(id,false);
@@ -1554,6 +1570,7 @@ export class MaterialStore {
     const db=this.store.db;
     return await db.transaction(async tx=>{
       await lockEvidence(tx,['material:'+id]);
+      await this.head(id,true);
       await forgetRetiredConversationRoots(this.store,{materialId:id});
       await this.store.revokeReleasedMemory({materialId:id});
       await this.setSearchable(id,false);

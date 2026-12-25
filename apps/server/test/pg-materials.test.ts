@@ -4,6 +4,7 @@ import test from 'node:test';
 import {randomUUID} from 'node:crypto';
 import {captureSchema} from '@mote/shared';
 import {EvidenceStore} from '../src/evidence-store.js';
+import {memoryImageLocators} from '../src/memory-image-grants.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 
@@ -91,6 +92,114 @@ test('immutable revisions serialize competing publishers and retire every origin
   assert.equal(await materials.get(a.id),undefined);
   assert.equal(await materials.forget(a.id),true);
   assert.equal(await store.db.get("SELECT 1 FROM material_state WHERE kind IN ('material_payload','material_revision','material_evidence','material_head')"),undefined);
+});
+
+test('material publication takes the assistant projection before follow-up, in change-feed order',async t=>{
+  const {materials,store:{db}}=await setup(t);
+  const locked=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const peer=db.transaction(async tx=>{
+    await tx.get("SELECT name FROM projection_revisions WHERE name='assistant' FOR UPDATE");
+    locked.resolve();
+    await release.promise;
+  });
+  await locked.promise;
+  const publication=materials.publish(draft('Generated concurrent change'));
+  try{
+    await t.waitFor(async()=>assert.ok(await db.get(`SELECT 1 FROM pg_stat_activity
+      WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%projection_revisions%'`)));
+    // A competing change-feed write can now finish without a cycle.
+    assert.ok(await db.get("SELECT name FROM projection_revisions WHERE name='assistant-followup' FOR UPDATE NOWAIT"));
+  }finally{
+    release.resolve();
+    await peer;
+    assert.equal((await publication).changed,true);
+  }
+});
+
+test('replacing a pinned Material reserves its change sequence before locking follow-up projections',async t=>{
+  const {materials,store}=await setup(t),{db}=store,id=randomUUID();
+  await store.ingest(captureSchema.parse({id,capturedAt:'2026-09-24T01:03:00Z',platform:'import',source:'note',
+    deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Original'}));
+  const first=draft('First interpretation');
+  first.members=[{id:'member',kind:'capture',ref:'capture:'+id}];
+  const published=await materials.publish(first),[old]=await materials.evidenceIds(published.ref);
+  assert.ok(old);
+  const locked=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const peer=db.transaction(async tx=>{
+    await tx.get("SELECT value FROM change_sequences WHERE name='assistant_change_log' FOR UPDATE");
+    locked.resolve();
+    await release.promise;
+  });
+  await locked.promise;
+  const replacement=materials.publish({...draft('Late interpretation'),members:first.members},{expectedRevision:published.revision});
+  try{
+    await t.waitFor(async()=>assert.ok(await db.get(`SELECT 1 FROM pg_stat_activity
+      WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%change_sequences%'`)));
+    assert.equal((await db.all("SELECT name FROM projection_revisions WHERE name IN ('assistant','assistant-followup') FOR UPDATE NOWAIT")).length,2);
+    assert.equal(await materials.isCurrentEvidence(old),true);
+  }finally{
+    release.resolve();
+    await peer;
+    assert.equal((await replacement).changed,true);
+  }
+  assert.equal(await materials.isCurrentEvidence(old),false);
+  assert.equal((await db.get("SELECT count(*) AS n FROM assistant_change_log WHERE kind='material' AND identity=$1",[first.id]))?.n,2);
+});
+
+test('Memory resolves the current image locator and its exact capture membership in one snapshot',async t=>{
+  const {materials,store}=await setup(t),id=randomUUID(),other=randomUUID();
+  for(const capture of [id,other])await store.ingest(captureSchema.parse({id:capture,capturedAt:'2026-09-24T01:03:00Z',
+    platform:'import',source:'note',deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:capture}));
+  const data=draft('Generated image fixture'),locator={captureId:id,sha256:'a'.repeat(64)};
+  data.members=[id,other].map(capture=>({id:capture,kind:'capture',ref:'capture:'+capture}));
+  data.blocks=[{id:'visual',kind:'text',format:'json',text:'Original',memberIds:[id],locator:{memoryImageOriginal:locator}},
+    {id:'different',kind:'text',format:'json',text:'Different member',memberIds:[other],locator:{memoryImageOriginal:locator}},
+    {id:'text',kind:'text',format:'plain',text:'Text only',memberIds:[id]}];
+  const material=await materials.publish(data),ids=await materials.evidenceIds(material.ref);
+  assert.equal(ids.length,3);
+  const calls=t.mock.method(store.db,'query');
+  const found=await memoryImageLocators(store,[...ids,ids[0],randomUUID()]);
+  const count=calls.mock.callCount();calls.mock.restore();
+  assert.deepEqual([...found],[[ids[0],locator]]);
+  assert.equal((await store.db.run(`DELETE FROM evidence_links WHERE owner_type='material_rev'
+    AND owner_id=$1 AND role=$2 AND target_type='capture'`,[material.id+'@'+material.revision,'member:'+id])).changes,1);
+  assert.equal((await memoryImageLocators(store,ids)).size,0,'a removed member cannot retain image authority');
+  assert.equal(count,1,'a separate membership read can see a later revision');
+});
+
+// Retain the original query bound and also exercise rollback beyond two 500-row pages.
+for(const segments of [257,1001])test(`a transcript publishes under one grant, with stable anchors and exact chunk lineage (${segments} segments)`,async t=>{
+  const {materials,store}=await setup(t),id=randomUUID(),at='2026-09-24T01:03:00.000Z';
+  await store.ingest(captureSchema.parse({id,capturedAt:at,platform:'import',source:'note',deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Original'}));
+  const data=draft('Original');
+  data.members=[{id:'member',kind:'capture',ref:'capture:'+id}];
+  const chunks=Array.from({length:segments},()=>randomUUID());
+  await store.db.run(`INSERT INTO item_chunks(id,item_id,seq,content_text)
+    SELECT chunk,$1,n,'Line '||n FROM unnest($2::text[]) WITH ORDINALITY rows(chunk,n)`,[id,chunks]);
+  data.blocks=chunks.map((chunkId,i)=>({id:'line-'+i,kind:'text',format:'transcript',text:'Line '+(i+1),
+    memberIds:['member'],locator:{chunkId},evidenceIds:[chunkId],
+    evidenceContext:{observedAt:at,document:{contentRole:'transcript',timeBasis:'unknown'}}}));
+  const first=await materials.publish(data),before=await materials.evidenceIds(first.ref);
+  assert.equal(new Set(before).size,chunks.length);
+  const last=data.blocks.at(-1)!;
+  data.blocks[data.blocks.length-1]={...last,evidenceIds:[randomUUID()]};
+  await assert.rejects(materials.publish(data,{expectedRevision:first.revision}),/outside its original members/);
+  assert.equal((await materials.get(data.id))?.revision,first.revision);
+  assert.equal((await store.db.get("SELECT count(*) n FROM material_state WHERE kind='material_block' AND item_id=$1",[data.id]))?.n,chunks.length);
+  assert.equal(last.kind,'text');
+  data.blocks[data.blocks.length-1]={...last,text:'Corrected last line'};
+  const queries=t.mock.method(store.db,'query');
+  const second=await materials.publish(data,{expectedRevision:first.revision});
+  const count=queries.mock.callCount();queries.mock.restore();
+  const after=await materials.evidenceIds(second.ref);
+  assert.deepEqual(after.slice(0,-1),before.slice(0,-1));
+  assert.notEqual(after.at(-1),before.at(-1));
+  assert.equal((await materials.block(second.ref,chunks.length-1))?.block.text,'Corrected last line');
+  const links=await store.db.all(`SELECT l.owner_id AS anchor,l.target_id AS chunk FROM evidence_links l
+    JOIN item_chunks c ON c.id=l.target_id WHERE l.owner_type='material_anchor' AND l.role='evidence'
+    AND l.owner_id=ANY($1::text[]) ORDER BY c.seq`,[after]);
+  assert.deepEqual(links,chunks.map((chunk,i)=>({anchor:after[i],chunk})));
+  assert.ok(count<257,`publishing ${segments} segments exceeded the single-page query bound, got ${count}`);
 });
 
 test('material search only exposes committed, indexed, current revisions and literal terms',async t=>{
@@ -407,6 +516,49 @@ test('memory questions repin the exact authorized range to the annotated materia
 
 import {AssistantUnderstandingReader} from '../src/assistant-understanding.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
+import {memoryEvidenceFingerprint} from '../src/memory.js';
+
+for(const finish of ['commit','rollback'] as const)test('Memory disclosure waits for a concurrent Material withdrawal to '+finish,async t=>{
+  const {store,materials}=await setup(t),{db}=store,sources=new SourceStore(store);
+  await sources.register({id:'fixture-source',name:'Generated',deviceId:'generated',kind:'upload',platform:'import',retention:'archive',enabled:true});
+  const text='Generated original',origin=await sources.upsert('fixture-source',{externalId:'generated',revision:'1',observedAt:'2026-09-24T01:03:00Z',kind:'message',layer:'original',text});
+  const published=await materials.publish({...draft(text),kind:'mote.note',members:[{id:'member',kind:'capture',ref:'capture:'+origin.id}]});
+  const reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);
+  t.after(()=>reader.dispose());
+  const pin=await materials.input(published.ref,['material']);
+  assert.ok(pin?.ready);
+  const [record]=await reader.memories.readCurrentEvidence(pin.evidenceIds);
+  const check=()=>reader.processingEvidenceAllowed(pin.evidenceIds,{[record.id]:memoryEvidenceFingerprint(record)},[pin]);
+  assert.equal(await check(),true);
+
+  // Pause after retirement accepts the expected revision, before it changes
+  // any visible fields. A plain MVCC snapshot still sees the old grant.
+  const entered=Promise.withResolvers<number>(),release=Promise.withResolvers<void>();
+  const setSearchable=materials.setSearchable.bind(materials);
+  t.mock.method(materials,'setSearchable',async(id:string,enabled:boolean)=>{
+    entered.resolve((await db.get<{pid:number}>('SELECT pg_backend_pid() AS pid'))!.pid);
+    await release.promise;
+    await setSearchable(id,enabled);
+    if(finish==='rollback')throw Error('generated retirement rollback');
+  });
+  const retirement=materials.retire(published.id,{expectedRevision:published.revision});
+  const pid=await Promise.race([entered.promise,retirement.then(()=>assert.fail('retirement did not withdraw search'))]);
+  let early:boolean|undefined;
+  const reading=check().then(allowed=>early=allowed);
+  try{
+    await t.waitFor(async()=>{
+      if(early===undefined)assert.ok(await db.get(`SELECT 1 FROM pg_stat_activity
+        WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))`,[pid]));
+    });
+    assert.equal(early,undefined,'no disclosure decision before the withdrawal settles');
+  }finally{
+    release.resolve();
+    if(finish==='rollback')await assert.rejects(retirement,/generated retirement rollback/);
+    else assert.equal((await retirement).retired,true);
+  }
+  assert.equal(await reading,finish==='rollback');
+  assert.equal(await check(),finish==='rollback');
+});
 
 test('assistant material windows enforce the exact version, membership, original range and disclosure scope',async t=>{
   const {store,materials}=await setup(t);

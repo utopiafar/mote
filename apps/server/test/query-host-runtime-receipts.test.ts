@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {buildApp} from '../src/app.js';
+import {durableUsage} from './fixtures/usage-recovery.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {writeMessagesResponse} from '../../../scripts/fixtures/messages-provider.js';
 
@@ -32,8 +33,8 @@ async function fixture(t:import('node:test').TestContext,handler:(res:ServerResp
     await new Promise<void>(resolve=>server.close(()=>resolve()));
     rmSync(directory,{recursive:true,force:true});
   });
-  const receipts=async ()=>(await node.store.db.all('SELECT json::text AS json FROM model_usage ORDER BY created_at,id') as {json:string}[]).map(row=>JSON.parse(row.json) as {id:string;status:string;operation:string});
-  const post=(url:string,payload:unknown)=>node.app.inject({method:'POST',url,headers,payload});
+  const receipts=()=>durableUsage(node.store);
+  const post=(url:string,payload:Record<string,unknown>)=>node.app.inject({method:'POST',url,headers,payload});
   const get=(url:string)=>node.app.inject({url,headers});
   return {node,baseUrl,receipts,post,get};
 }
@@ -75,7 +76,10 @@ test('a failed DSH run writes one failed receipt',async t=>{
   });
   const response=await f.post('/api/query',{question:'Generated DSH failure question'});
   assert.notEqual(response.statusCode,200,response.body);
-  const receipts=await until(async ()=>(await f.receipts()).length?await f.receipts():undefined,'the failed DSH receipt');
+  const receipts=await until(async ()=>{
+    const rows=await f.receipts();
+    return rows.length&&rows.every(row=>row.status!=='running')?rows:undefined;
+  },'the failed DSH receipt');
   assert.equal(receipts.length,1);
   assert.equal(receipts[0].status,'failed');
 });

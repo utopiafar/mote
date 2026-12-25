@@ -1264,8 +1264,9 @@ export class MaterialOrganizerRuntime {
         const failure=this.failures.get(id);
         if(!failure)continue;
         this.failures.delete(id);
-        if(!(failure instanceof ExecutionFailure&&failure.category==='stale'&&failure.code==='input_changed'&&
-            (await this.executor.get(id))?.state==='superseded'))throw failure;
+        if(!(failure instanceof ExecutionFailure&&failure.category==='stale'&&failure.code==='input_changed'))throw failure;
+        const step=await this.executor.get(id);
+        if(step?.state!=='superseded'||step.error!==failure.code)throw failure;
         changed=true;
       }
       if(changed&&this.accepting&&!this.closed&&!await this.hasBacklog()){

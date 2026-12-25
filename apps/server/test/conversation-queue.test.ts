@@ -17,6 +17,12 @@ import type {QueryInput} from '@mote/agent';
 
 const token='generated-conversation-queue-owner',headers={authorization:`Bearer ${token}`};
 const config=(dataDir:string)=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}} satisfies ConfigurationPlatformOptions);
+function providerConfig(dir:string,provider:ReturnType<typeof createServer>){
+  const cfg=config(dir);
+  Object.assign(cfg.initialDocument.models.deployment,{provider:'custom',protocol:'openai-completions',
+    baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512});
+  return cfg;
+}
 const result=(answer:string,ids:string[]=[])=>({answer,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1 as const,complete:true,ids}});
 const signal=()=>{let release!:()=>void;const promise=new Promise<void>(resolve=>{release=resolve;});return {promise,release};};
 async function until<T>(read:()=>T|Promise<T>,description:string):Promise<NonNullable<T>>{
@@ -28,7 +34,7 @@ async function fixture(t:TestContext,query:QueryAgent['query'],window?:number){
   const dir=mkdtempSync(join(tmpdir(),'mote-conversation-queue-'));
   let implementation=query;
   const options=config(dir);
-  if(window)Object.assign(options.initialDocument!.models.deployment,{contextWindow:window,maxTokens:512});
+  if(window)Object.assign(options.initialDocument.models.deployment,{contextWindow:window,maxTokens:512});
   const build=()=>buildApp(options,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:(input,lease)=>{
     if(input.responseMode==='other'){const route=JSON.parse(input.question);if(route.task==='mote.conversation-disposition')return Promise.resolve(result(JSON.stringify({kind:'supplement',targetMessageId:route.candidates[0].id,reply:'Generated related-message acknowledgement.'})));}
     return implementation(input,lease);
@@ -59,7 +65,7 @@ test('the production query adapter sends two queued turns in order to a controll
     send({id:'generated-provider-'+index,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:20,completion_tokens:10,total_tokens:30}});res.end('data: [DONE]\n\n');
   });
   await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
-  const cfg:ConfigurationPlatformOptions=((sourceInput:ConfigurationPlatformOptions)=>({...sourceInput,initialDocument:{...sourceInput.initialDocument!,models:{...((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>),deployment:{...(((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>)["deployment"] as Record<string,unknown>),provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512}}}}))(config(dir));
+  const cfg:ConfigurationPlatformOptions=providerConfig(dir,provider);
   const node=await buildApp(cfg,{backgroundWorker:false});
   t.after(async()=>{release.release();lateRelease.release();await node.app.close();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));rmSync(dir,{recursive:true,force:true});});
   const id=await main(node),invitation=(await node.app.inject({method:'POST',url:'/api/connections/invitations',headers,payload:{serverUrl:'https://generated.invalid',label:'Generated provider phone'}})).json();
@@ -87,7 +93,7 @@ test('a controlled loopback provider resumes the original turn after both admiss
     send({id:'generated-restart-'+index,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:20,completion_tokens:10,total_tokens:30}});res.end('data: [DONE]\n\n');
   });
   await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
-  const cfg:ConfigurationPlatformOptions=((sourceInput:ConfigurationPlatformOptions)=>({...sourceInput,initialDocument:{...sourceInput.initialDocument!,models:{...((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>),deployment:{...(((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>)["deployment"] as Record<string,unknown>),provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512}}}}))(config(dir));
+  const cfg:ConfigurationPlatformOptions=providerConfig(dir,provider);
   let node=await buildApp(cfg,{backgroundWorker:false});
   t.after(async()=>{startGate.release();providerGate.release();await node.app.close();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));rmSync(dir,{recursive:true,force:true});});
   const original=node.modelAuthorization.run.bind(node.modelAuthorization);
@@ -140,6 +146,41 @@ test('a concurrent continuation never invalidates the first turn while the answe
   assert.deepEqual(seen.map(input=>input.question),['Generated first','Generated second']);assert.equal(seen[1].conversation?.turns[0]?.answer,'Answer to Generated first');
   const saved=(await f.node.app.inject({url:`/api/conversations/${id}`,headers})).json();assert.equal(saved.turns.length,2);
   assert.deepEqual(saved.turns.map((turn:any)=>turn.id),[first.message.id,second.message.id]);assert.deepEqual(saved.turns.map((turn:any)=>turn.result.answer),['Answer to Generated first','Answer to Generated second']);
+});
+
+test('a predecessor completing between preparation and routing enters the next authorized answer',async t=>{
+  const started=signal(),finish=signal(),route=signal(),seen:QueryInput[]=[];
+  const f=await fixture(t,async input=>{
+    seen.push(input);
+    if(input.question==='Generated predecessor'){started.release();await finish.promise;}
+    return result('Answer to '+input.question);
+  });
+  const id=await main(f.node),first=await post(f.node,id,'Generated predecessor');
+  await started.promise;
+  const heads=f.node.conversations.pendingHeads.bind(f.node.conversations);
+  let work='',paused=false;
+  t.mock.method(f.node.conversations,'pendingHeads',async(...args:Parameters<typeof heads>)=>{
+    if(work&&f.node.queryRuns.hasPayload(work)&&f.node.queryRuns.payload<{prepared?:QueryInput}>(work).prepared){
+      paused=true;
+      await route.promise;
+    }
+    return heads(...args);
+  });
+  const second=await post(f.node,id,'Generated successor');
+  work='query:'+second.message.id;
+  try{
+    await until(()=>paused,'prepared successor reaching the live routing scan');
+    assert.equal(seen.length,1);
+    assert.equal(f.node.queryRuns.payload<{prepared:QueryInput}>(work).prepared.conversation?.turns.length??0,0);
+    finish.release();
+    assert.equal((await settled(f.node,id,first.message.id)).status,'completed');
+    const chat=f.node.conversations;
+    await chat.append(await chat.get(id),{question:'Generated later input',kind:'all'},result('Generated later answer'));
+    assert.deepEqual((await chat.get(id)).turns.map(turn=>turn.seq),[0,2]);
+  }finally{finish.release();route.release();}
+  assert.equal((await settled(f.node,id,second.message.id)).status,'completed');
+  assert.deepEqual(seen.map(input=>input.question),['Generated predecessor','Generated successor']);
+  assert.deepEqual(seen[1].conversation?.turns.map(turn=>turn.answer),['Answer to Generated predecessor']);
 });
 
 test('cancelled queued and running messages never receive a late answer and the next turn proceeds',async t=>{
@@ -214,7 +255,7 @@ test('a source with 31 originals reaches the production provider without seeding
     res.end('data: '+JSON.stringify({id:'generated-source-provider',choices:[{index:0,delta:{role:'assistant',content:JSON.stringify({answer:'Generated source answer',citationIds:[]})},finish_reason:'stop'}],usage:{prompt_tokens:20,completion_tokens:10,total_tokens:30}})+'\n\ndata: [DONE]\n\n');
   });
   await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
-  const node=await buildApp(((sourceInput:ConfigurationPlatformOptions)=>({...sourceInput,initialDocument:{...sourceInput.initialDocument!,models:{...((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>),deployment:{...(((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>)["deployment"] as Record<string,unknown>),provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512}}}}))(config(dir)),{backgroundWorker:false});
+  const node=await buildApp(providerConfig(dir,provider),{backgroundWorker:false});
   t.after(async()=>{await node.app.close();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));rmSync(dir,{recursive:true,force:true});});
   await node.sources.register({id:'generated-bulk-source',name:'Generated bulk source',kind:'custom',deviceId:'generated-device',platform:'import'});
   // 31 is the smallest source that would fail a mistaken conversion to the

@@ -7,11 +7,12 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {PluginHost,type HostScope} from '../src/runtime-scope.js';
 import type {PluginLifecycle} from '@mote/shared/plugin-contracts';
-import {observeUsageRecovery,usageStorageCounts} from './fixtures/usage-recovery.js';
+import {observeUsageRecovery,usageStorageCounts,rejectInvalidUsage} from './fixtures/usage-recovery.js';
 import {UsageLedger} from '../src/usage.js';
 import {createVaultPlatformAssembly} from '../src/plugins/vault-platform.js';
 import {createObservabilityPlatform,type ObservabilityPlatform} from '../src/plugins/observability-platform.js';
 import {buildApp} from '../src/app.js';
+import type {ConfigurationPlatformOptions} from '../src/config.js';
 
 const tokens={requests:1,reportedRequests:1,inputTokens:1000000,outputTokens:100000,totalTokens:1100000,cacheReadTokens:500000,cacheWriteTokens:100000};
 const price={provider:'generated',model:'generated-model',currency:'USD',input:2,output:8,cacheRead:0.5,cacheWrite:3};
@@ -94,9 +95,12 @@ test('released observability access rejects retained views and meters without st
  };
  const meterA=viewA.start('generated','generated-model','a',attribution('a')),meterB=viewB.start('generated','generated-model','b',attribution('b'));
  const admitted=accessA.admittedUsage('generated','generated-model','admitted-a');admitted.modelStarted();
+ await viewA.drain();
  const before=await snapshot(viewB);
- assert.deepEqual(before.items.map(item=>item.operation).sort(),['a','admitted-a','b']);
+ assert.deepEqual(before.items.map(({operation,status})=>({operation,status})).sort((a,b)=>a.operation.localeCompare(b.operation)),
+  ['a','admitted-a','b'].map(operation=>({operation,status:'running'})));
  accessA.release();
+ await assert.rejects(async()=>viewA.drain(),{statusCode:503});
  for(const write of [()=>viewA.start('generated','generated-model','late'),async ()=>await viewA.setPrice(price),async ()=>await viewA.operation('a'),async ()=>await viewA.summary('2026-11-17','2026-11-17','UTC'),async ()=>await meterA.update(tokens),async ()=>await meterA.finish('failed'),async ()=>await meterA.discard(),()=>admitted.update(tokens),async ()=>await admitted.complete()])await assert.rejects(async()=>write(),{statusCode:503});
  assert.deepEqual(await snapshot(viewB),before);
  await o.handle.quiesce('restart');await meterB.update(tokens);assert.equal((await meterB.finish('completed')).status,'completed');
@@ -107,9 +111,33 @@ test('released observability access rejects retained views and meters without st
  const stillOwned=f.vault.usageForAssembly(f.ownerScope,b.scope);assert.equal((await stillOwned.operation('b')).items.length,1,'stopping observability did not close Vault usage');
 });
 
+test('a pending write rejected by one release cannot fail a sibling operation read',async t=>{
+ const f=await fixture(t),o=await f.observability(),a=await f.consumer('a'),b=await f.consumer('b');
+ const accessA=o.platform.forAssembly(a.scope),viewB=o.platform.forAssembly(b.scope).usage;
+ const visible=await viewB.start('generated','generated-model','b',attribution('shared')).finish('completed');
+ const pending=accessA.usage.start('generated','generated-model','a',attribution('shared')).update(tokens);
+ // Both operations are in flight. Release A before its asynchronous price read returns.
+ const sibling=viewB.operation('shared');
+ accessA.release();
+ const [result]=await Promise.all([sibling,assert.rejects(pending,{statusCode:503})]);
+ assert.deepEqual(result.items,[visible]);
+ assert.deepEqual(await usageStorageCounts(f.store),{receipts:1,prices:0});
+});
+
+test('a database failure still rejects both the usage write and a concurrent sibling read',async t=>{
+ const f=await fixture(t),a=await f.consumer('a'),b=await f.consumer('b');
+ const first=f.vault.usageForAssembly(f.ownerScope,a.scope),second=f.vault.usageForAssembly(f.ownerScope,b.scope);
+ await first.ready();
+ await rejectInvalidUsage(f.store);
+ const pending=first.start('generated','generated-model','invalid',attribution('shared')).finish('completed');
+ await Promise.all([assert.rejects(pending,{code:'23514'}),assert.rejects(second.operation('shared'),{code:'23514'})]);
+ assert.deepEqual((await second.operation('shared')).items,[]);
+});
+
 test('a consumer revoked during DTO copying cannot commit a late meter or price write',async t=>{
  const f=await fixture(t),a=await f.consumer('a'),b=await f.consumer('b');
  const first=f.vault.usageForAssembly(f.ownerScope,a.scope),second=f.vault.usageForAssembly(f.ownerScope,b.scope),meter=first.start('generated','generated-model','a');
+ await first.drain();
  const observer=f.vault.usageForAssembly(f.ownerScope,(await f.consumer('observer')).scope);
  // start() queues a valid receipt. A ledger read waits for it to be durable.
  const before=await snapshot(observer);
@@ -145,7 +173,7 @@ test('consumer release during a queued ledger read prevents the result reaching 
 
 test('bootstrap usage meter feeds actual owner HTTP totals and price snapshots; stopped cached meters cannot write',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-usage-http-')),token='generated-usage-owner-token-0123456789';
- const config={path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,storage:{dataDir:directory}},privateCredential:{token,tokenPath:'generated'}};
+ const config:ConfigurationPlatformOptions={path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,storage:{dataDir:directory}},privateCredential:{token,tokenPath:'generated'}};
  const node=await buildApp(config,{backgroundWorker:false});t.after(async()=>{try{await node.app.close();}finally{rmSync(directory,{recursive:true,force:true});}});
  const url=await node.app.listen({host:'127.0.0.1',port:0}),day=new Date().toISOString().slice(0,10),path='/api/usage?from='+day+'&to='+day+'&timeZone=UTC';
  const headers={authorization:'Bearer '+token,'content-type':'application/json'};

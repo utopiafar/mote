@@ -402,8 +402,10 @@ export class EvidenceStore {
       lastSeenAt:at,metadata:p.payload.deviceMetadata};
     const registration=await tx.run('INSERT INTO devices(id,name,platform,json) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
       [deviceId,input.deviceName,platform,device]);
-    if(registration.changes)await bumpProjectionRevision(this.db,'connections');
     await writeChanges(tx,[id],'upsert');
+    // Stage registration with content invalidation. The outer commit locks
+    // the union once, after the journal and any successful batch members.
+    if(registration.changes)await bumpProjectionRevision(this.db,'connections');
     if(batch)batch.occurredAt=time.effectiveAt;
     else{
       await bumpProjectionRevision(this.db,'ideas-content','library');

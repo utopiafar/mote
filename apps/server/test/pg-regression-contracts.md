@@ -58,6 +58,45 @@ excluded quote disappears from the badge even when a peer changes privacy
 after the cache is warm. Owner archive visibility and model authorization
 are checked independently.
 
+[Material publication](pg-materials.test.ts) checks the lock order against
+a second writer. A replacement reserves its change sequence before
+invalidating follow-up projections. The previous anchor stays current
+until the replacement commits. Revised transcripts of 257 and 1,001 segments
+must keep every unchanged evidence ID and chunk link. An invalid final link must
+roll back earlier pages. Image locators and capture membership come from
+one statement snapshot and a deleted membership revokes the next read.
+
+[Batch admission](batch-processing.test.ts) freezes 14,200 anchors plus
+their original. Body and permission reads require the same Material,
+revision, block name and anchor. A stale binding with the correct block
+name must yield neither a body nor a disclosure grant.
+
+[Memory disclosure](pg-materials.test.ts) holds a withdrawal open in one
+session. A second session must wait for the Material head before it can
+authorize a model request. Commit denies the request and rollback preserves
+the original grant. [The admission tests](memory-context-grant.test.ts)
+also cancel during the final asynchronous check. The generated agent must
+receive zero calls after cancellation, deletion or withdrawal.
+
+[Agent deadlines](agent-deadline.test.ts) verify the caller's cancellation
+reason before waiting for the generated provider's terminal event and
+the durable usage receipt. [CLI restart](plugin-official-qoder-cli.test.ts)
+uses a generated executable and counts Cordis boots. Restoring the active
+selection must preserve the runtime already mounted during early startup.
+
+[Admission waits](foreground-capacity-wait.test.ts) compare the committed
+partial receipt before cooldown and after retry. [Usage scopes](usage-scope.test.ts)
+revoke one consumer while its write and a sibling read are in flight.
+The revoked writer must get a 503 and the sibling sees only committed work.
+A PostgreSQL check violation must reach both callers with SQLSTATE 23514.
+
+[Organizer commits](material-organizers.test.ts) exercise a transcript
+change between the engine grant check and publication. The old generation
+must remain visible as superseded, with no stale text published.
+[Offline persona replay](persona-dataset.test.ts) drains the remaining
+changes and verifies that no pending, failed or blocked steps remain
+before reopening the generated vault.
+
 [Plugin evidence](pg-evidence.test.ts) binds each result to the source
 exclusions used to read it. A temporary permission change forces a fresh
 read. Direct item exclusion invalidates the revision even without a
@@ -68,6 +107,26 @@ and consumes no attempt. It must never send an owner cancellation.
 [Explicit cancellation](lifecycle-execution.test.ts) remains terminal
 until the owner requests a retry.
 
+[Capture admission](pg-evidence.test.ts) takes the assistant projection
+before follow-up and navigation, including registration of a new device.
+A competing session must still be able to lock both later rows while the
+assistant row is held. [Background import](memory-import-background.test.ts)
+reviews a prefix of seven originals before the stream resumes and commits
+the final original only after 999 independent checkpoints. The validated
+input stream pauses before each write transaction so the executor can
+renew the lease. The single commit attempt must finish all 1,000 records.
+
+[Memory preparation](memory-background-state.test.ts) compares the queued
+child's retained fence with the actual parent row in PostgreSQL. Polling
+must release the parent lease without rewriting the frozen batch, and
+revocation must still invalidate the child's input authority.
+
+[Concurrent messages](conversation-queue.test.ts) finish an earlier turn
+between preparation and routing. A refresh rechecks authority, includes
+that answer and excludes a later turn that has already finished.
+[Steering](conversation-steering.test.ts) keeps independent messages
+concurrent and verifies pinned recovery of acknowledged amendments.
+
 [Conversation pages](pg-conversations.test.ts) discard hydrated rows and
 reload once if a turn completes or an original disappears during the read.
 A second change fails with HTTP 409. Frozen history reads reject the first
@@ -77,6 +136,19 @@ change and old receipts cannot authorize a forgotten body.
 request with a durable receipt from an interrupted in-process transform.
 The first waits for explicit confirmation. The second can run again locally.
 Both paths check that the late result never becomes a reusable artifact.
+
+[Media intake](import-media.test.ts) exercises transcription and OCR
+with optional transcript refinement and image understanding turned off.
+A test-owned loopback listener counts requests to the file analysis endpoint
+separately from the generated Memory agent. Every intake case requires
+zero HTTP model requests. [Refinement](transcript-refinement.test.ts)
+and [image processing](image-processing.test.ts) cover the optional stages.
+
+The [agent startup journey](agent-plugin-startup.test.ts) checks the current
+in-process HTTP adapter against a generated provider. The former subprocess
+and private runtime directory checks now require both to stay absent.
+The journey also checks the exact requests, persisted citations,
+configuration receipts and shutdown of the database pool.
 
 ## Running the tests
 

@@ -29,6 +29,35 @@ async function fixture(t:import('node:test').TestContext){
   return {store,stores};
 }
 
+test('capture admission locks assistant before follow-up and navigation, including new device registration',async t=>{
+  const {store}=await fixture(t),{db}=store;
+  for(const batch of [false,true]){
+    const input={...note(),deviceId:'generated-'+batch};
+    const nav=await readProjectionRevision(db,'nav');
+    const locked=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const peer=db.transaction(async tx=>{
+      await tx.get("SELECT name FROM projection_revisions WHERE name='assistant' FOR UPDATE");
+      locked.resolve();
+      await release.promise;
+    });
+    await locked.promise;
+    const writing=batch?store.ingestSettled([input]):store.ingest(input);
+    try{
+      await t.waitFor(async()=>assert.ok(await db.get(`SELECT 1 FROM pg_stat_activity
+        WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%projection_revisions%'`)));
+      const rows=await db.all("SELECT name FROM projection_revisions WHERE name IN ('assistant-followup','nav') FOR UPDATE NOWAIT");
+      assert.equal(rows.length,2);
+    }finally{
+      release.resolve();
+      await peer;
+      await writing;
+    }
+    // Both paths publish registration, library and assistant. Settled batches also refresh lastSeenAt.
+    assert.equal(await readProjectionRevision(db,'nav'),nav+(batch?4:3));
+    assert.deepEqual((await store.evidence([input.id])).map(record=>record.id),[input.id]);
+  }
+});
+
 test('capture replay, per-member rollback, durable callbacks and committed cursors survive restart',async t=>{
   const {store,stores}=await fixture(t);
   const inputs=Array.from({length:10},()=>note());

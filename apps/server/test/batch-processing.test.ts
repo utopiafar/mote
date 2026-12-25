@@ -70,7 +70,7 @@ test('a failed reducer retries without repeating successful items, and one item 
   const one=await f.batch.submit(single,manual(f.node));await until(async ()=>(await f.batch.progress(one.id)).task.state==='succeeded');
   assert.equal((await f.batch.result(one.id))?.answer,'Generated answer: Generated single query');
   assert.equal((await f.batch.progress(one.id)).reduce,undefined);
-  assert.equal((await f.batch.submit(single,manual)).id,one.id);
+  assert.equal((await f.batch.submit(single,manual(f.node))).id,one.id);
   await new Promise(resolve=>setTimeout(resolve,25));assert.equal(calls.filter(q=>q==='Generated single query').length,1);
 });
 
@@ -91,6 +91,26 @@ test('an item authority check revalidates its frozen originals once per check',a
   const batch=await f.batch.submit({operationId:'workflow:'+randomUUID(),requestId:randomUUID(),items:[{question:'Generated query',evidenceIds:[id]}]},manual(f.node));
   await until(async ()=>(await f.batch.progress(batch.id)).task.state==='succeeded');
   assert.deepEqual(checked,[1,2],'each fresh grant validates the current frozen input once');
+});
+
+test('a matching block name cannot authorize or disclose a different Material anchor',async t=>{
+  const f=await fixture(t,async()=>assert.fail('No model work is authorized'),false);
+  const id=await f.note('anchor mismatch');
+  await f.node.materialOrganizer.tick(100);
+  const {materials,store,featureServices:{evidenceReader}}=f.node;
+  const note=(await materials.list({kind:'mote.note',limit:10})).items.find(item=>item.origin.externalId===id);
+  assert.ok(note);
+  const [anchor]=await materials.evidenceIds(note.ref);
+  assert.ok(anchor);
+  assert.deepEqual((await materials.evidence([anchor])).map(record=>record.id),[anchor]);
+  assert.equal(await evidenceReader.contextDependenciesAllowed([anchor]),true);
+  // Simulate a stale binding while the revision and block name still match.
+  const changed=await store.db.run(`UPDATE material_state SET metadata_json=jsonb_set(metadata_json,'{anchor_id}',to_jsonb($1::text))
+    WHERE kind='material_block' AND item_id=$2 AND revision=$3 AND metadata_json->>'anchor_id'=$4`,
+    [randomUUID(),note.id,note.revision,anchor]);
+  assert.equal(changed.changes,1);
+  const bodies=await materials.evidence([anchor]),allowed=await evidenceReader.contextDependenciesAllowed([anchor]);
+  assert.deepEqual({bodies:bodies.map(record=>record.id),allowed},{bodies:[],allowed:false});
 });
 
 test('batch admission retains all original pins for a long Material',async t=>{
@@ -231,7 +251,7 @@ for(const change of ['last-segment','source-disabled'] as const)test(`retrying a
   const transcript={durationMs:32000,coverage:'full' as const,engine:'generated',segments:Array.from({length:32},(_,index)=>({
     startMs:index*1000,endMs:(index+1)*1000,speaker:'Generated speaker',text:'Generated unchanged recording segment '+index,
   }))};
-  const original=await f.node.files.transcriptRevision(sourceId,{externalId:'recording',kind:'file',title:'Generated recording',observedAt:'2026-10-01T00:00:00Z'},'Generated original recording export',transcript,()=>{});
+  const original=await f.node.files.transcriptRevision(sourceId,{externalId:'recording',kind:'file',title:'Generated recording',deleted:false,observedAt:'2026-10-01T00:00:00Z'},'Generated original recording export',transcript,()=>{});
   const chunks=await f.node.files.chunks(original.id,0,200),ids=chunks.map(chunk=>chunk.id);
   assert.equal(ids.length,32);
   const batch=await f.batch.submit({operationId:'workflow:'+randomUUID(),requestId:randomUUID(),items:[{question:'Review every generated recording segment',evidenceIds:ids}]},manual(f.node));
@@ -415,7 +435,7 @@ test('restart recovers interrupted batch and conversation-backed owner query whi
  const ids=[await f.note('one'),await f.note('two'),await f.note('three')],batch=await f.batch.submit(request(ids),manual(f.node));await reached(batchEntered.promise);
  const progress=await f.batch.progress(batch.id),completed=progress.items.slice(0,2).map(step=>({stepId:step.id,taskId:String(step.input.itemId)}));
  assert.equal(progress.completed,2);
- const retained=async ()=>await Promise.all(completed.map(async ({stepId,taskId})=>({stepId,state:(await f.node.executor.get(stepId))?.state,...await f.node.store.db.get('SELECT input_json,result_json FROM task_records WHERE id=$1', [taskId])})));
+ const retained=async ()=>await Promise.all(completed.map(async ({stepId,taskId})=>({stepId,state:(await f.node.executor.get(stepId))?.state,...await f.node.store.db.get<{input_json:unknown;result_json:unknown}>('SELECT input_json,result_json FROM task_records WHERE id=$1', [taskId])})));
  const before=await retained();assert.ok(before.every(row=>row.state==='succeeded'&&Boolean(row.input_json)&&Boolean(row.result_json)));
  const mainId=(await f.node.app.inject({url:'/api/conversations/main',headers})).json().id;
  const accepted=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{conversationId:mainId,clientRequestId:randomUUID(),question:'Generated restart owner query',scope:{kind:'all'}}});
