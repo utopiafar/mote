@@ -447,7 +447,15 @@ export class MemoryPipeline {
     this.unregister.push(this.engine.register({kind:'memory.batch',pool:'memory.batch',concurrency:()=>this.options.concurrency?.()??1,policy:EXECUTION_POLICIES.orchestration,
       readyToSettle:options.phases.understand?async now=>await this.terminalPreparationParents(now):undefined,
       resourceKeys:step=>(step.input.evidenceIds as string[]).map(id=>'memory-evidence:'+id),
-      validate:async step=>await this.validateStep(step),validateGrant:async step=>{try{const job=await this.storedJob(String(step.input.jobId));if(['cancelled','paused'].includes(job.status))return false;await this.assertAutomatic(job);return true;}catch{return false;}},admit:async step=>{
+      validate:step=>this.validateStep(step),
+      validateGrant:async step=>{
+        try{
+          const job=await this.storedJob(String(step.input.jobId));
+          if(['cancelled','paused'].includes(job.status))return false;
+          await this.assertAutomatic(job);
+          return true;
+        }catch(error){return this.validationFailure(error);}
+      },admit:async step=>{
         const job=await this.storedJob(String(step.input.jobId));
         const blockJob=async (code:string)=>{
           const siblings=await this.engine.blockWaitingOperationSteps(step.operationId,'memory.batch',code,step.id);
@@ -1682,12 +1690,25 @@ export class MemoryPipeline {
     }
     return changed;
   }
+  private validationFailure(error:unknown):false{
+    if(error instanceof ExecutionFailure){
+      if(error.code==='memory_authorization_revoked')return false;
+      throw error;
+    }
+    if(error instanceof StoreError&&[403,404,409].includes(error.statusCode))return false;
+    // Before claim the transaction must roll back. After claim use the job's bounded retry policy.
+    if(this.store.db.inTransaction)throw error;
+    if(error instanceof StoreError&&error.statusCode===507)throw new ExecutionFailure('blocked','storage_full');
+    throw Object.assign(new ExecutionFailure('transient','memory_storage_unavailable'),{cause:error});
+  }
   private async validateStep(step:ExecutionStep){
-    const row=await this.store.db.get('SELECT json::text FROM memory_batches WHERE id=$1',[String(step.input.batchId)]);if(!row)return false;
-    const batch=JSON.parse(String(row.json)) as StoredBatch;
-    try{const job=await this.storedJob(String(step.input.jobId));await this.admitBatch(job,batch);}
-    catch{return false;}
-    return batch.status!=='superseded'&&await asyncEvery((batch.artifactRefs??[]),async ref=>await this.store.archive.revision(ref.id)===ref.revision);
+    try{
+      const row=await this.store.db.get('SELECT json::text FROM memory_batches WHERE id=$1',[String(step.input.batchId)]);if(!row)return false;
+      const batch=JSON.parse(String(row.json)) as StoredBatch;
+      const job=await this.storedJob(String(step.input.jobId));
+      await this.admitBatch(job,batch);
+      return batch.status!=='superseded'&&await asyncEvery((batch.artifactRefs??[]),async ref=>await this.store.archive.revision(ref.id)===ref.revision);
+    }catch(error){return this.validationFailure(error);}
   }
   private async projectStep(step:ExecutionStep){
     const id=String(step.input.jobId),batchId=String(step.input.batchId);

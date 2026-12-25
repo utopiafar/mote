@@ -1004,3 +1004,35 @@ test('a split surrogate gets scoped repair feedback and only the corrected origi
  const [span]=(await memories.get(job.memoryIds[0])).evidence!;
  assert.equal(span.quote,text);assert.equal(span.offset,0);assert.equal(span.length,text.length);
 });
+
+for (const method of ['validateStep','validateGrant']) test('a post-claim storage fault in '+method+' retries unchanged originals',async t=>{
+ let calls=0, faults=0;
+ const {store,sources,pipeline}=await fixtureWithActivity(t,{models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>{calls++;return empty();}}});
+ const a=await publishMemorySource(sources,'generated',item('original-'+method));
+ const readOriginal=async()=>memoryEvidenceFingerprint((await memorySource(sources).memories.readEvidence([a.id]))[0]!);
+ const before=await readOriginal();
+ const job=await pipeline.create({evidenceIds:[a.id]});
+ const get=store.db.get.bind(store.db);
+ t.mock.method(store.db,'get',async(sql:string,...args:Parameters<typeof get> extends [unknown,...infer Rest]?Rest:never)=>{
+   if(!faults&&!store.db.inTransaction&&sql.startsWith('SELECT json::text FROM memory_jobs')&&new Error().stack?.includes(method)
+      &&await get("SELECT 1 FROM jobs WHERE kind='memory.batch' AND state='running'")){
+     faults++;throw Object.assign(Error('simulated read interruption'),{code:'08006'});
+   }
+   return get(sql,...args);
+ });
+ const completion=pipeline.run(job.id);
+ const readStep=()=>get("SELECT state,error,attempts,available_at FROM jobs WHERE kind='memory.batch'");
+ let step=await readStep();
+ for(let i=0;i<500&&step?.state!=='superseded'&&!step?.error;i++){await delay(10);step=await readStep();}
+ assert.equal(faults,1);
+ assert.equal(step?.state,'waiting');
+ assert.equal(step.error,'memory_storage_unavailable');
+ assert.equal(step.attempts,1);
+ await delay(Math.max(0,Number(step.available_at)-Date.now()));
+ await pipeline.tickInputs();
+ const done=await completion;
+ assert.equal((await readStep())?.attempts,2);
+ assert.equal(done.status,'completed');
+ assert.equal(calls,1);
+ assert.equal(await readOriginal(),before);
+});
