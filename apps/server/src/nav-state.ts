@@ -40,7 +40,9 @@ export function registerNavIdeas(db:PgDatabase,badge:IdeasBadge){
 
 export async function readNavAggregates(db:PgDatabase){
   const row=await db.get<Record<NavRevisionKey,string>&{connections:boolean}>(`
-    SELECT (SELECT coalesce(max(seq),0)::text FROM changes) AS library,
+    -- A folder grant can change visible originals and materials without a capture change.
+    SELECT ((SELECT coalesce(max(seq),0) FROM changes)
+        +coalesce((SELECT value FROM projection_revisions WHERE name='library'),0))::text AS library,
       (SELECT count(*)||':'||coalesce(sum(revision),0) FROM assistant_cards) AS cards,
       (SELECT count(*)||':'||coalesce(sum(revision),0) FROM assistant_commitments) AS commitments,
       (SELECT count(*)||':'||coalesce(sum(revision),0) FROM assistant_matters) AS matters,

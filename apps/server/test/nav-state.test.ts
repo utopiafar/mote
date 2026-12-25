@@ -111,6 +111,17 @@ test('NV2-06 the connections dot follows existing source health',async t=>{
   assert.equal(settled.badges.connections,false);
 });
 
+test('pausing and resuming a folder invalidates open Library lists without new captures',async t=>{
+  const {app,sources}=await fixture(t);
+  await sources.register({id:'generated-folder',name:'Generated folder',kind:'local-files',deviceId:'generated-device',platform:'macos',retention:'archive',enabled:true});
+  const before=state(await read(app)).revisions.library;
+  await sources.update('generated-folder',{enabled:false});
+  const paused=state(await read(app)).revisions.library;
+  assert.notEqual(paused,before);
+  await sources.update('generated-folder',{enabled:true});
+  assert.notEqual(state(await read(app)).revisions.library,paused);
+});
+
 test('NV2-07 a 100k item library still executes a fixed number of statements',async t=>{
   const {app,store}=await fixture(t);
   await store.db.exec(`INSERT INTO changes(seq,id,operation,changed_at)
