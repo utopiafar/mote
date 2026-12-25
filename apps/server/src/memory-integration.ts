@@ -146,8 +146,12 @@ export async function registerMemoryIntegration({lifecycle,memories,pipeline,set
       }catch(error){failures.push(error);}
     }
     if(failures.length)throw failures[0];
-    await pipeline.assertIntegrationAuthority();
-    await checkpoint('completed');
+    const complete=async()=>{
+      await pipeline.assertIntegrationAuthority();
+      await checkpoint('completed');
+    };
+    if(execution)await execution.commit(complete);
+    else await memories.store.db.transaction(complete);
     });
   }});
   settings.onApplied=async through=>await lifecycle.retirePending('consolidation',through);

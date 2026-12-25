@@ -74,11 +74,11 @@ export class BackgroundModelAuthorization {
   }
   constructor(private readonly store:Store,private readonly available:()=>ModelConnection[]){
   }
-  private async state(lock=false):Promise<State>{
+  private async state(lock:boolean|'share'=false):Promise<State>{
     if(this.closed)throw pending();
     const initial:State={revision:0,state:'on',excludedSourceIds:[]};
     if(lock)await this.store.db.run("INSERT INTO runtime_state(key,value) VALUES ('background-model-authorization',$1) ON CONFLICT DO NOTHING",[JSON.stringify(initial)]);
-    const row=await this.store.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='background-model-authorization'"+(lock?' FOR UPDATE':''));
+    const row=await this.store.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='background-model-authorization'"+(lock==='share'?' FOR SHARE':lock?' FOR UPDATE':''));
     if(this.closed||lock&&!row)throw pending();
     return row?JSON.parse(row.value):initial;
   }
@@ -306,10 +306,10 @@ export class BackgroundModelAuthorization {
     }
     return undefined;
   }
-  private async assert(work:Work){
+  private async assert(work:Work,locked?:State){
     if(this.closed)throw pending();
     if(work.kind==='automatic'){
-      const state=await this.state();
+      const state=locked??await this.state();
       const excluded=new Set(state.excludedSourceIds);
       if([...work.sourceIds].some(sourceId=>excluded.has(sourceId)))throw pending();
       if(await asyncSome(work.roots,async root=>!await this.eligible(root,state)))throw pending();
@@ -411,6 +411,21 @@ export class BackgroundModelAuthorization {
     if(authority.work.kind!=='automatic'&&connection&&authority.work.connections.length&&!authority.work.connections.some(c=>same(c,connection)))throw pending();
   }
   async assertCurrent(connection?:ModelConnection){const authority=this.context.getStore();if(!authority)throw pending();await this.assertConnection(authority,connection);}
+  async assertIntegrationAuthority(){
+    const authority=this.context.getStore();if(!authority)throw pending();
+    await this.assertConnection(authority);
+    const db=this.store.db;
+    if(!db.inTransaction)return;
+    db.assertAtCommit(()=>{if(this.closed||authority.controller.signal.aborted)throw pending();});
+    if(authority.work.kind!=='automatic')return;
+    // Read again after the writes. An exclude that won the race invalidates
+    // the publication, otherwise the switch row stays locked through COMMIT.
+    db.beforeCommit(async()=>{
+      const latest=await this.state('share');
+      await this.assert(authority.work,latest);
+      if(latest.excludedSourceIds.length)await this.assertDisclosures(authority,new Set(latest.excludedSourceIds));
+    });
+  }
   get currentId(){return this.context.getStore()?.work.id;}
   get currentKind(){return this.context.getStore()?.work.kind;}
   ownerIntent(identity:string):string|undefined{const work=this.context.getStore()?.work;return work?.kind==='manual'&&work.roots.includes(identity)?work.id:undefined;}
@@ -560,20 +575,25 @@ export class BackgroundModelAuthorization {
     for(const disclosure of sources)authority.work.sourceIds.add(disclosure.sourceId);
   }
   async allowsDisclosure(disclosure:ModelDisclosure){try{await this.assertDisclosure([disclosure]);return true;}catch{return false;}}
-  async revalidateActive(){
-    const excluded=new Set((await this.state()).excludedSourceIds);
-    for(const authority of this.active)try{
-      await this.assert(authority.work);
-      if(authority.work.kind==='automatic'&&excluded.size){
-        const pendingChecks=authority.disclosures.splice(0);
-        for(const check of pendingChecks){
-          const sources=typeof check==='function'?await check():check;
-          for(const disclosure of sources){
-            authority.work.sourceIds.add(disclosure.sourceId);
-            if(excluded.has(disclosure.sourceId))throw pending();
-          }
-        }
+  private async assertDisclosures(authority:Authority,excluded:Set<string>){
+    if(authority.work.kind!=='automatic'||!excluded.size)return;
+    // Keep deferred reads visible to a concurrent revalidation until they
+    // have been resolved into the work's permanent source set.
+    const checks=authority.disclosures.slice();
+    for(const check of checks){
+      const sources=typeof check==='function'?await check():check;
+      for(const disclosure of sources){
+        authority.work.sourceIds.add(disclosure.sourceId);
+        if(excluded.has(disclosure.sourceId))throw pending();
       }
+    }
+    authority.disclosures=authority.disclosures.filter(check=>!checks.includes(check));
+  }
+  async revalidateActive(){
+    const state=await this.state(),excluded=new Set(state.excludedSourceIds);
+    for(const authority of this.active)try{
+      await this.assert(authority.work,state);
+      await this.assertDisclosures(authority,excluded);
     }catch(error){authority.controller.abort(error);}
   }
   close(){this.closed=true;for(const authority of this.active)authority.controller.abort();this.receiveListeners.clear();this.context.disable();this.stepContext.disable();}

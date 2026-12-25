@@ -296,3 +296,31 @@ test('losing integration authority asynchronously after review suppresses public
  assert.ok(view.error);assert.equal(view.active?.id,queued.id);
  assert.notEqual(view.active?.checkpoint,'completed');
 });
+
+test('exclusion after automatic integration writes but before projection flush rolls back the card and checkpoint',async t=>{
+ const f=await fixture(t);
+ await f.api('PUT','/api/memory-integration-settings',{recipe:ref('base')});
+ const {products}=await f.add('generated-journal');
+ await f.restart();
+ const settings=f.node.lifecycle.settings();settings.consolidation.enabled=true;
+ await f.node.lifecycle.save({revision:f.node.configService.revision,settings});
+ const written=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+ const extract=f.node.memories.extract.bind(f.node.memories);
+ t.mock.method(f.node.memories,'extract',async (...args:Parameters<typeof extract>)=>{
+   const result=await extract(...args);
+   if(args[2]?.validateOnly)return result;
+   assert.ok(f.node.store.db.inTransaction);assert.equal(result.items.length,1);
+   written.resolve();await resume.promise;return result;
+ });
+ const tick=f.node.lifecycle.tick();
+ try{
+   await Promise.race([written.promise,tick.then(()=>assert.fail('integration did not reach publication'))]);
+   const {authorization}= (await f.api('GET','/api/model-authorization')).json();
+   const revoked=await f.api('POST','/api/model-authorization/commands',{revision:authorization.revision,operationId:randomUUID(),action:'exclude',excludedSourceIds:['generated-journal']});
+   assert.equal(revoked.statusCode,200,revoked.body);
+ }finally{resume.resolve();await tick;}
+ assert.deepEqual(await f.products(),[]);
+ assert.notEqual((await f.view()).active?.checkpoint,'completed');
+ assert.deepEqual((await f.node.memories.list()).map(card=>card.id),products.map(card=>card.id));
+ assert.ok((await f.view()).pendingChanges>0);
+});
