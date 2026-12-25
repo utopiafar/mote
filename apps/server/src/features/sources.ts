@@ -1,3 +1,4 @@
+import type {NoteProjection} from '../material-note-identity.js';
 import {registerLibrarySourceView} from '../library-source-view.js';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {ConnectionCredential} from '../connections.js';
@@ -13,6 +14,7 @@ export interface SourcesFeatureDependencies {
   readonly sources:SourceStore;
   readonly store:Store;
   readonly materials:MaterialStore;
+  readonly noteProjection:NoteProjection;
   readonly sourcePipelines:{tick():Promise<unknown>;close():unknown};
 }
 
@@ -21,6 +23,6 @@ export function sourcesFeature(dependencies:SourcesFeatureDependencies):FeatureR
   const {sourcePipelines}=dependencies;
   return Object.freeze({id:'mote.sources',mount(app:FastifyInstance,scope:FeatureScope){
     scope.every(5000,()=>sourcePipelines.tick());scope.defer(()=>sourcePipelines.close());
-    registerLibrarySourceView(app,{store:dependencies.store,sources:dependencies.sources,materials:dependencies.materials,evidenceReader:dependencies.evidenceReader,credential:dependencies.credential});
+    registerLibrarySourceView(app,dependencies);
   }});
 }

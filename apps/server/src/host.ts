@@ -1190,7 +1190,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     routes,
     files:{withMediaOwnerBatch,withMediaOwnerIntent,processing,ingress,sourceOwner,credential,evidenceReader,diagnostics,setPlaybackAuthorization:authorize=>{late.playbackAuthorization=authorize;},filesSource:filesPlatform},
     capture:{store,configService,connections,credential,assertRequestActive,diagnostics,evidenceReader,files,ingress,executor,maintenanceWorker},
-    sources:{credential,evidenceReader,sources,store,materials,sourcePipelines},
+    sources:{credential,evidenceReader,sources,store,materials,sourcePipelines,noteProjection:notesSource.projection},
     notes:{assertRequestActive,connections,credential,diagnostics,files,ingress,notesSource,notesCapture},
   });
   routes.add('mote.sync',(app:FastifyInstance)=>syncIngress.routes(app,{

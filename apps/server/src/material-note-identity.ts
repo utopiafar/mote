@@ -1,20 +1,48 @@
-import type {CaptureRecord} from '@mote/shared';
+import {formatEvidenceRef,type CaptureRecord} from '@mote/shared';
 import {createHash} from 'node:crypto';
-import type {EvidenceStore as Store} from './evidence-store.js';
-import {materialId,type MaterialStore} from './materials.js';
+import type {EvidenceStore as Store,Range} from './evidence-store.js';
+import type {EvidenceReader} from './evidence-reader.js';
+import {storedCaptureLibraryVersion} from './capture-library-version.js';
+import {formatMaterialRef,materialId,type MaterialRecord,type MaterialStore} from './materials.js';
 
-export type NoteReplacement={id:string;ref:string;revision:string|null;anchor:string|null};
+export type NoteReplacement={id:string;material_revision:string;ref:string;revision:string|null;anchor:string|null};
 export type NoteOriginal={id:string;deviceId:string;libraryVersion:string};
 
-/** Both directions of owner browsing must prove the same visible original.
- * A pinned lossless projection can represent it in search, but only resolve()
- * can authorize an authored anchor for deletion. */
-export async function noteOriginal(candidate:NoteReplacement,record:CaptureRecord,libraryVersion:string,aliases?:Pick<MaterialNoteIdentity,'resolve'>):Promise<NoteOriginal|undefined>{
- if(record.source!=='note'||!libraryVersion)return;
- const {revision,anchor}=candidate;
- const exact=revision!==null?revision===libraryVersion||revision===record.provenance?.revision:
-   anchor!==null&&(await aliases?.resolve(anchor))?.captureId===record.id;
- if(exact)return {id:record.id,deviceId:record.deviceId,libraryVersion};
+export class NoteProjection {
+ constructor(private store:Store,private materials:MaterialStore,private aliases?:Pick<MaterialNoteIdentity,'resolve'>){}
+ /** Only a visible, versioned note can represent its capture. Catalog
+  * candidates already require retained, complete singleton coverage.
+  * A pinned projection grants no authority to delete the original. */
+ async project(record:CaptureRecord,candidates:ReadonlyMap<string,NoteReplacement[]>){
+  if(record.source!=='note')return;
+  const libraryVersion=await storedCaptureLibraryVersion(this.store,record.id);
+  if(!libraryVersion)return;
+  const ref=formatEvidenceRef('capture',record.id);
+  const replacements=[];
+  for(const candidate of candidates.get(ref)??[]){
+   const {id,material_revision,revision,anchor}=candidate;
+   if(candidate.ref!==ref)continue;
+   const exact=revision!==null?revision===libraryVersion||revision===record.provenance?.revision:
+    anchor!==null&&(await this.aliases?.resolve(anchor))?.captureId===record.id;
+   if(exact)replacements.push({id,ref:formatMaterialRef(id,material_revision)});
+  }
+  return {original:{id:record.id,deviceId:record.deviceId,libraryVersion},replacements};
+ }
+
+ /** A material may arrive before its capture, on a later page or by itself.
+  * Key by the complete material ref so a new head cannot attest an old row. */
+ async originals(items:readonly MaterialRecord[],reader:Pick<EvidenceReader,'archivedEvidence'>,scope:Range,known=new Map<string,NoteOriginal>()){
+  const missing=items.filter(item=>item.kind==='mote.note'&&!known.has(item.ref));
+  if(!missing.length)return known;
+  const candidates=await this.materials.catalog.noteReplacements([],missing.map(item=>item.id));
+  const records=await reader.archivedEvidence([...candidates.keys()],scope,'metadata');
+  for(const record of records){
+   const proof=await this.project(record,candidates);
+   if(proof)for(const {ref} of proof.replacements)known.set(ref,proof.original);
+  }
+  return known;
+ }
+
 }
 
 /** Only the host's complete authored-note body is another identity of the

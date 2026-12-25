@@ -4,6 +4,7 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
 import type {SourceStore} from './sources.js';
+import type {NoteProjection} from './material-note-identity.js';
 import type {MaterialStore} from './materials.js';
 import type {EvidenceReader} from './evidence-reader.js';
 import {ConnectionError,type ConnectionCredential} from './connections.js';
@@ -13,7 +14,7 @@ const identity=z.object({sourceId:z.string().min(1).max(256),externalId:z.string
 const query=z.object({after:z.string().datetime({offset:true}),before:z.string().datetime({offset:true}),sourceId:z.string().min(1).max(256).optional(),kind:z.string().min(1).max(128).optional(),stream:z.enum(['originals','materials']),limit:z.number().int().min(1).max(20).default(20),cursor:z.string().max(4096).optional(),candidates:z.array(identity).max(20).default([])}).strict().refine(q=>Date.parse(q.after)<Date.parse(q.before)&& (q.stream==='originals'||!q.candidates.length),{message:'Invalid source library query'});
 
 /** Owner-only, bounded metadata projection. No ingestion, ACK or material publication. */
-export function registerLibrarySourceView(app:FastifyInstance,{store,sources,materials,evidenceReader,credential}:{store:Store;sources:SourceStore;materials:MaterialStore;evidenceReader:EvidenceReader;credential:(req:FastifyRequest)=>ConnectionCredential|undefined}){
+export function registerLibrarySourceView(app:FastifyInstance,{store,sources,materials,noteProjection,evidenceReader,credential}:{store:Store;sources:SourceStore;materials:MaterialStore;noteProjection:NoteProjection;evidenceReader:EvidenceReader;credential:(req:FastifyRequest)=>ConnectionCredential|undefined}){
   const session=randomUUID();
   const sourceName=async(id:string)=>(await sources.findSource(id))?.name;
   const original=async (id:string)=>{
@@ -37,7 +38,12 @@ export function registerLibrarySourceView(app:FastifyInstance,{store,sources,mat
       if(q.stream==='originals'){
         const page=await sources.listItems({...q,cursor,collectedOrder:true});items=await asyncFlatMap(page.items,async item=>{const row=await original(item.captureId);return row?[row]:[];});nextCursor=page.nextCursor;
       }else{
-        const page=await materials.list({...q,cursor,order:'library'});items=await asyncMap(page.items,async item=>({...item,type:'material',sourceName:await sourceName(item.origin.sourceId),sortAt:item.origin.lastAt??item.updatedAt}));nextCursor=page.nextCursor;
+        const page=await materials.list({...q,cursor,order:'library'});
+        const originals=await noteProjection.originals(page.items,evidenceReader,{sourceId:q.sourceId,after:q.after,before:q.before});
+        items=await asyncMap(page.items,async item=>({...item,type:'material',noteOriginal:originals.get(item.ref),
+          sourceName:await sourceName(item.origin.sourceId),sortAt:item.origin.lastAt??item.updatedAt}));
+        for(const item of page.items)await materials.assertMetadataDelivery(item);
+        nextCursor=page.nextCursor;
       }
     }catch(error){if(q.cursor&&error instanceof StoreError&&error.statusCode===400)throw new StoreError('Invalid library cursor',409);throw error;}
     const matches=await asyncMap(q.candidates,async candidate=>{

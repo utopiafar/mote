@@ -4,10 +4,8 @@ import {z} from 'zod';
 import {formatEvidenceRef,sourceContentTime,libraryMaterialTypes,type CapturePreview,type LibraryMaterialType} from '@mote/shared';
 import {moteText} from './i18n.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import {storedCaptureLibraryVersion} from './capture-library-version.js';
 import type {EvidenceReader} from './evidence-reader.js';
-import {noteOriginal,type NoteOriginal} from './material-note-identity.js';
-import type {NotesSourceAssembly} from './features/notes.js';
+import {type NoteOriginal,NoteProjection} from './material-note-identity.js';
 import type {MaterialStore,MaterialRecord} from './materials.js';
 import {browseFilePreviewMetadata,type BrowseFilePreview} from './file-evidence.js';
 import type {FileStore} from './files.js';
@@ -27,7 +25,7 @@ const encode=(value:unknown)=>Buffer.from(JSON.stringify(value)).toString('base6
 /** A read projection of existing owner entities. It never publishes notes or
  * changes the Material-only catalog used by native clients and model tools. */
 export class OwnerLibraryBrowse {
- constructor(private materials:MaterialStore,private reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,private files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>,private notesSource?:Pick<NotesSourceAssembly,'resolve'>){}
+ constructor(private materials:MaterialStore,private reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,private files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>,private projection=new NoteProjection(materials.store,materials)){}
  private get store():Store{return this.materials.store;}
  async list(query:Query,ownerIdentity:string){
   const {cursor,...filter}=query,generation=await this.materials.catalog.browseGeneration(),scope=createHash('sha256').update(JSON.stringify(['owner-browse',ownerIdentity,filter,this.materials.catalog.registry.revision])).digest('hex');
@@ -47,15 +45,13 @@ export class OwnerLibraryBrowse {
    for(const candidate of page.items){
     const nextCursor=encode({t:new Date(sourceContentTime(candidate)).toISOString(),id:candidate.id});
     const record=(await this.reader.archivedEvidence([formatEvidenceRef('capture',candidate.id)],scopeFilter))[0];
-    const revision=record&&await storedCaptureLibraryVersion(this.store,record.id);
-    if(!record||!revision){noteCursor=nextCursor;continue;}
-    const replacements=possible.get(formatEvidenceRef('capture',record.id))??[];
-    const represented=await asyncSome(replacements,async replacement=>{
-      const original=await noteOriginal(replacement,record,revision,this.notesSource);
-      if(!original)return false;
-      const {id}=replacement;
-      if(!(await this.materials.list({...query,cursor:undefined,id,type:'note',limit:1,order:'source'})).items.length)return false;
-      originals.set(id,original);
+    const proof=record&&await this.projection.project(record,possible);
+    if(!record||!proof){noteCursor=nextCursor;continue;}
+    const revision=proof.original.libraryVersion;
+    const represented=await asyncSome(proof.replacements,async ({id,ref})=>{
+      const visible=await this.materials.list({...query,cursor:undefined,id,type:'note',limit:1,order:'source'});
+      if(visible.items[0]?.ref!==ref)return false;
+      originals.set(ref,proof.original);
       return true;
     });
     if(!represented)notes.push({entry:{entryType:'capture',ref:formatEvidenceRef('capture',record.id),contentAt:new Date(sourceContentTime(record)).toISOString(),revision,capture:await this.store.preview(record)},cursor:nextCursor});
@@ -67,26 +63,12 @@ export class OwnerLibraryBrowse {
   const items:OwnerBrowseEntry[]=[...materialEntries,...notes.map(value=>value.entry)].sort((a,b)=>b.contentAt.localeCompare(a.contentAt)||b.ref.localeCompare(a.ref)).slice(0,query.limit);
   const usedMaterials=items.filter((value):value is Extract<OwnerBrowseEntry,{entryType:'material'}>=>value.entryType==='material'),usedNotes=items.filter(value=>value.entryType==='capture');
   if(usedMaterials.length){
-   // The two cursors advance independently. A material can arrive long
-   // after its original, or be the only match for the query.
-   const missing=usedMaterials.filter(({material})=>material.kind==='mote.note'&&!originals.has(material.id)).map(({material})=>material.id);
-   if(missing.length){
-    const candidates=await this.materials.catalog.noteReplacements([],missing);
-    const records=await this.reader.archivedEvidence([...candidates.keys()],scopeFilter,'metadata');
-    for(const record of records){
-     const revision=await storedCaptureLibraryVersion(this.store,record.id);
-     if(!revision)continue;
-     for(const candidate of candidates.get(formatEvidenceRef('capture',record.id))??[]){
-      const original=await noteOriginal(candidate,record,revision,this.notesSource);
-      if(original)originals.set(candidate.id,original);
-     }
-    }
-   }
+   await this.projection.originals(usedMaterials.map(entry=>entry.material),this.reader,scopeFilter,originals);
    const previews=await this.materials.browsePreviews(usedMaterials.map(entry=>entry.material),sourceMaterialFileExcerpt);
    const captureIds=[...previews.values()].flatMap(value=>value.captureId?[value.captureId]:[]);
    const fileMeta=this.files&&captureIds.length?await browseFilePreviewMetadata(this.files,this.reader,captureIds):new Map<string,BrowseFilePreview>();
    for(const entry of usedMaterials){
-    const original=originals.get(entry.material.id);
+    const original=originals.get(entry.material.ref);
     if(original)entry.noteOriginal=original;
     const raw=previews.get(entry.material.ref);
     const preview:OwnerBrowseMaterialPreview={
@@ -111,7 +93,7 @@ export class OwnerLibraryBrowse {
  }
 }
 /** Mounted behind the same default-deny owner route hook as Material browsing. */
-export function registerOwnerLibraryBrowse(app:FastifyInstance,materials:MaterialStore,reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,files:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>,notesSource:Pick<NotesSourceAssembly,'resolve'>){
- const browse=new OwnerLibraryBrowse(materials,reader,files,notesSource);
+export function registerOwnerLibraryBrowse(app:FastifyInstance,materials:MaterialStore,reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,files:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>,projection:NoteProjection){
+ const browse=new OwnerLibraryBrowse(materials,reader,files,projection);
  app.get('/api/library/browse',async(req,reply)=>sendConditionalJson(req,reply,await browse.list(querySchema.parse(req.query),String(req.headers.authorization??''))));
 }

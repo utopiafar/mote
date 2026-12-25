@@ -5,7 +5,7 @@ import type {CaptureIntakeAuthority,CaptureRouteContext} from '../plugins/captur
 import type {CaptureIntake} from '../plugins/central-contracts.js';
 import {StoreError,type EvidenceStore as Store,type Range} from '../evidence-store.js';
 import type {MaterialStore} from '../materials.js';
-import {MaterialNoteIdentity} from '../material-note-identity.js';
+import {MaterialNoteIdentity,NoteProjection} from '../material-note-identity.js';
 import type {ConnectionCredential,Connections} from '../connections.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {FileStore} from '../files.js';
@@ -19,6 +19,7 @@ export type NoteDeleteResult={deleted:number};
 export type MaterialNoteAlias=ReturnType<MaterialNoteIdentity['resolve']>;
 
 export interface NotesSourceAssembly {
+  readonly projection:NoteProjection;
   list(args:Range):Promise<NoteListPage>;
   delete(id:string):Promise<NoteDeleteResult>;
   resolve(id:string):MaterialNoteAlias;
@@ -28,6 +29,7 @@ export function createNotesSourceAssembly(store:Store,materials:MaterialStore,op
   const noteIdentity=options.noteIdentity??new MaterialNoteIdentity(store,materials);
   const canWrite=options.canWrite??(()=>true);
   return Object.freeze({
+    projection:new NoteProjection(store,materials,noteIdentity),
     async list(args:Range){
       const result=await store.list({...args,source:'note'});
       return {...result,items:await asyncMap(result.items,async record=>({...record,attributionContext:await materials.contextForEvidence(record)}))};

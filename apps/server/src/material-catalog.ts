@@ -46,7 +46,7 @@ export class MaterialCatalog {
   const result=new Map<string,NoteReplacement[]>();
   if(!ids.length&&!materialIds.length)return result;
   const rows=await this.materials.store.db.all<NoteReplacement>(`
-    SELECT h.item_id AS id,m.target_id AS ref,m.metadata_json->>'source_revision' AS revision,b.metadata_json->>'anchor_id' AS anchor
+    SELECT h.item_id AS id,h.revision AS material_revision,m.target_id AS ref,m.metadata_json->>'source_revision' AS revision,b.metadata_json->>'anchor_id' AS anchor
     FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision'
     JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
     LEFT JOIN material_state b ON m.metadata_json->>'source_revision' IS NULL AND b.kind='material_block'
