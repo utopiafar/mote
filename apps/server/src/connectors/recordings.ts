@@ -36,7 +36,7 @@ const recordingMetadata=z.object({
  createdAt:z.string().optional(),recordedAt:z.string().optional(),uri:z.string().optional(),
 });
 const transcriptReceipt=z.union([
- z.object({id:z.string(),empty:z.literal(true),fileId:z.string(),metadata:recordingMetadata,observedAt:z.string()}),
+ z.object({id:z.string(),empty:z.literal(true)}),
  z.object({id:z.string(),captureId:z.string()}),
 ]);
 
@@ -180,9 +180,11 @@ class RecordingRuntime {
    if(!result.transcript||result.formatError){
     const requireAllowed=async ()=>{await authorize();if(await this.ctx.state.forgotten(sourceId,id))throw new ExecutionFailure('stale','recording_evidence_changed');};
     // Preserve the export without creating full-text evidence or a Memory input.
-    const bytes=Buffer.from(result.rawText),file=await this.ctx.archives.putParts({name:`recording-export-${hash([sourceId,id])}.txt`,mimeType:'text/plain'},[bytes],bytes.length,requireAllowed);
-    if(result.formatError){await grant.commit(async ()=>await this.ctx.state.exportReceipt(sourceId,id,file.id,metadata,new Date().toISOString(),'unsupported'));throw new ExecutionFailure('permanent',result.formatError);}
-    return {id,empty:true,fileId:file.id,metadata,observedAt:new Date().toISOString()};
+    const bytes=Buffer.from(result.rawText);
+    await this.ctx.archives.putParts({name:`recording-export-${hash([sourceId,id])}.txt`,mimeType:'text/plain'},[bytes],bytes.length,requireAllowed,
+      file=>this.ctx.state.exportReceipt(sourceId,id,file.id,metadata,new Date().toISOString(),result.formatError?'unsupported':'empty'),{grant,signal});
+    if(result.formatError)throw new ExecutionFailure('permanent',result.formatError);
+    return {id,empty:true};
    }
    if(!this.ctx.files)throw new ExecutionFailure('blocked','recording_storage_unavailable');
    // The owner's corpus-date policy accepts source creation time as an authored
@@ -208,15 +210,15 @@ class RecordingRuntime {
   const existing=await this.ctx.state.media(sourceId,id);
   if(existing)return {fileId:existing,id};
   const media=await this.provider.media(account,metadata,signal);await authorize();if((await this.provider.account(signal)).id!==account.id)throw new ExecutionFailure('blocked','recording_account_changed');await authorize();
-  const file=await this.ctx.archives.putRecordingMedia({name:`recording-${hash([sourceId,id])}.${({'audio/wav':'wav','audio/mp4':'m4a','audio/mpeg':'mp3','audio/flac':'flac','audio/ogg':'ogg'} as Record<string,string>)[media.mimeType]??'audio'}`,mimeType:media.mimeType,bytes:media.bytes},requireAllowed);
+  const file=await this.ctx.archives.putRecordingMedia({name:`recording-${hash([sourceId,id])}.${({'audio/wav':'wav','audio/mp4':'m4a','audio/mpeg':'mp3','audio/flac':'flac','audio/ogg':'ogg'} as Record<string,string>)[media.mimeType]??'audio'}`,mimeType:media.mimeType,bytes:media.bytes},
+   requireAllowed,{register:file=>this.ctx.state.publishMedia(sourceId,id,file.id),grant});
   this.observe(phase,'completed',step,{bytes:media.bytes.length});return {fileId:file.id,id};
  }
  private async commit(phase:Phase,step:ExecutionStep,result:unknown){
   if(phase==='transcript'){
    const value=transcriptReceipt.parse(result);
    if(await this.ctx.state.forgotten(this.sourceId()!,value.id))throw new ExecutionFailure('stale','recording_evidence_changed');
-   if('empty' in value)await this.ctx.state.exportReceipt(this.sourceId()!,value.id,value.fileId,value.metadata,value.observedAt,'empty');
-   else await this.ctx.state.dropExport(this.sourceId()!,value.id);
+   if(!('empty' in value))await this.ctx.state.dropExport(this.sourceId()!,value.id);
   }else if(phase==='discover'){
    const value=z.object({ids:z.array(z.string()).max(100),next:z.string().optional()}).parse(result);
    const sourceId=this.sourceId()!;
@@ -234,7 +236,7 @@ class RecordingRuntime {
   }else if(phase==='media'){
    const value=z.object({fileId:z.string(),id:z.string()}).parse(result);
    if(await this.ctx.state.forgotten(this.sourceId()!,value.id))throw new ExecutionFailure('stale','recording_evidence_changed');
-   await this.ctx.state.publishMedia(this.sourceId()!,value.id,value.fileId);
+   if(await this.ctx.state.media(this.sourceId()!,value.id)!==value.fileId)throw new ExecutionFailure('stale','recording_evidence_changed');
   }
  }
  async status():Promise<RecordingStatus> {

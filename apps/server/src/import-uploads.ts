@@ -62,8 +62,9 @@ export class ImportUploads {
   if(parts.length!==Math.ceil(manifest.sizeBytes/PART))throw new StoreError('Import upload incomplete',409);
   const directory=this.directory;
   function* buffers(){let index=0;for(const part of parts){if(Number(part.part)!==index)throw new StoreError('Missing import part',409);const bytes=readContentFile(join(directory,id,String(index++)));if(bytes.length!==part.bytes||sha256(bytes)!==part.hash)throw new StoreError('Import checksum mismatch',409);yield bytes;}}
-  const file=manifest.sizeBytes<=PART?await this.files.putParts({name:manifest.name,mimeType:manifest.mimeType},buffers(),manifest.sizeBytes):await this.files.putUpload({name:manifest.name,mimeType:manifest.mimeType},join(directory,id),parts,manifest.sizeBytes,cancellation,()=>{this.load(id);});
-  cancellation.throwIfAborted();this.load(id);
+  const file=manifest.sizeBytes<=PART?await this.files.putParts({name:manifest.name,mimeType:manifest.mimeType},buffers(),manifest.sizeBytes,()=>cancellation.throwIfAborted(),undefined,{signal:cancellation}):await this.files.putUpload({name:manifest.name,mimeType:manifest.mimeType},join(directory,id),parts,manifest.sizeBytes,cancellation,()=>{this.load(id);});
+  // COMMIT won. Persist the idempotent receipt even if the HTTP peer left.
+  this.load(id);
   this.writeSession({...manifest,fileId:file.id,parts:{}});
   await rm(join(this.directory,id),{force:true,recursive:true});return file;
  }

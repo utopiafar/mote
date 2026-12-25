@@ -401,6 +401,7 @@ test('recording media publication rolls back receipt and attachment together; ow
  await f.request('POST','/retry');await f.flush();
  assert.equal((await f.request('GET')).counts.audio,0,'failed publication cannot retain a recording media receipt');
  assert.equal((await f.node.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='capture_file' AND item_id=$1", [head.captureId]))!.n,before,'attachment rolls back with the media receipt');
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM items WHERE kind='archived_file' AND mime LIKE 'audio/%'"))!.n,0,'a failed publication cannot leave an unregistered recording');
  await f.node.store.db.exec('DROP TRIGGER generated_recording_publication_failure ON changes; DROP FUNCTION generated_recording_publication_failure()');
  await f.request('POST','/retry');await f.flush();assert.equal((await f.request('GET')).counts.audio,1);
  await f.node.files.forget(head.captureId);

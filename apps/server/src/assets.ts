@@ -1,4 +1,4 @@
-import type {PgDatabase} from './pg-database.js';
+import type {PgDatabase,PgTransaction} from './pg-database.js';
 import {lockEvidence} from './pg-evidence.js';
 import {StoreError} from './store-error.js';
 import {createHash,randomUUID} from 'node:crypto';
@@ -30,13 +30,31 @@ export function validateChunkMetadata(row:Pick<Asset,'hash'|'bytes'|'parts'>&{fo
 // Upload pins belong to the live host only.
 export const durableAssetHashes=`
      SELECT h FROM (
-      SELECT asset_hash h FROM items UNION SELECT asset_hash FROM files
-      UNION SELECT asset_hash FROM asset_references UNION SELECT metadata_json->>'objectHash' FROM file_control_state WHERE kind='file_asset'
-      UNION SELECT nullif(content_text,'') FROM file_control_state WHERE kind='file_version'
-      UNION SELECT content_text FROM file_control_state WHERE kind='file_snapshot_input'
-      UNION SELECT content_text FROM item_outputs WHERE kind='file_snapshot_text'
-      UNION SELECT metadata_json->>'asset_hash' FROM material_state WHERE kind IN ('material_block','material_block_version')
+      SELECT asset_hash h FROM items UNION ALL SELECT asset_hash FROM files
+      UNION ALL SELECT asset_hash FROM asset_references UNION ALL SELECT coalesce(metadata_json->>'objectHash','') FROM file_control_state WHERE kind='file_asset'
+      UNION ALL SELECT nullif(content_text,'') FROM file_control_state WHERE kind='file_version'
+      UNION ALL SELECT content_text FROM file_control_state WHERE kind='file_snapshot_input'
+      UNION ALL SELECT content_text FROM item_outputs WHERE kind='file_snapshot_text'
+      UNION ALL SELECT metadata_json->>'asset_hash' FROM material_state WHERE kind IN ('material_block','material_block_version')
      ) live WHERE h IS NOT NULL`;
+
+const retainedAssets=`${durableAssetHashes} UNION ALL SELECT asset_hash FROM asset_pins`;
+
+// Publication takes the same digest lock. Wait for prior writers and pins,
+// skip active readers, then use a fresh statement snapshot for the last check.
+export async function collectUnownedAssets(tx:PgTransaction,hashes:readonly (string|null)[]){
+  const candidates=[...new Set(hashes.filter((h):h is string=>!!h))];
+  if(!candidates.length)return [];
+  await lockEvidence(tx,candidates);
+  const locked=await tx.all<{hash:string}>(`SELECT hash FROM assets
+    WHERE hash=ANY($1) AND format='chunks'
+      AND pg_try_advisory_xact_lock(hashtextextended('asset:'||hash,9))
+    ORDER BY hash FOR UPDATE`,[candidates]);
+  if(!locked.length)return [];
+  const removed=await tx.all<{hash:string}>(`DELETE FROM assets WHERE hash=ANY($1)
+    AND hash NOT IN (${retainedAssets}) RETURNING hash`,[locked.map(row=>row.hash)]);
+  return removed.map(row=>row.hash);
+}
 export function assetPartChecksums(asset:Pick<Asset,'parts'|'metadata_json'>):readonly string[]|undefined{
   if(!asset.metadata_json)return;
   const checksums=JSON.parse(asset.metadata_json)?.partChecksums;
@@ -288,7 +306,7 @@ export class AssetStore {
    await this.store.db.transaction(async tx=>{
     await lockEvidence(tx,[hash]);
     if(!await tx.get('SELECT 1 WHERE pg_try_advisory_xact_lock(hashtextextended($1,9))',['asset:'+hash]))return;
-    if(!await tx.get('SELECT 1 FROM assets WHERE hash=$1',[hash]))
+    if(!await tx.get(`SELECT FROM assets WHERE hash=$1 UNION ALL SELECT FROM (${retainedAssets}) live WHERE h=$1 LIMIT 1`,[hash]))
      await rm(join(this.directory,hash),{recursive:true,force:true});
    });
   }
@@ -323,23 +341,9 @@ export class AssetStore {
   const db=this.store.db;
   return db.transaction(async tx=>{
    if(!only)await tx.run('DELETE FROM asset_pins WHERE expires_at<=$1',[new Date(now)]);
-   const candidates=only?[{hash:only}]:await tx.all<{hash:string}>(`SELECT hash FROM assets WHERE hash NOT IN (
-     ${durableAssetHashes} UNION SELECT asset_hash FROM asset_pins) ORDER BY hash`);
-   let removed=0;
-   for(const {hash} of candidates){
-    await lockEvidence(tx,[hash]);
-    if(!await tx.get('SELECT 1 WHERE pg_try_advisory_xact_lock(hashtextextended($1,9))',['asset:'+hash]))continue;
-    if(!await tx.get("SELECT 1 FROM assets WHERE hash=$1 AND format='chunks' FOR UPDATE",[hash]))continue;
-    const result=await tx.run(`DELETE FROM assets WHERE hash=$1
-      AND NOT EXISTS(SELECT FROM items WHERE asset_hash=$1)
-      AND NOT EXISTS(SELECT FROM files WHERE asset_hash=$1)
-      AND NOT EXISTS(SELECT FROM asset_references WHERE asset_hash=$1)
-      AND NOT EXISTS(SELECT FROM asset_pins WHERE asset_hash=$1)
-      AND NOT EXISTS(SELECT FROM file_control_state WHERE content_text=$1 OR metadata_json->>'objectHash'=$1)
-      AND NOT EXISTS(SELECT FROM item_outputs WHERE kind='file_snapshot_text' AND content_text=$1)
-      AND NOT EXISTS(SELECT FROM material_state WHERE metadata_json->>'asset_hash'=$1)`,[hash]);
-    removed+=result.changes;
-   }
+   const candidates=only?[only]:(await tx.all<{hash:string}>(`SELECT hash FROM assets
+     WHERE hash NOT IN (${retainedAssets})`)).map(row=>row.hash);
+   const removed=await collectUnownedAssets(tx,candidates);
    // A rollback must leave bytes intact. Serialize the final check and unlink
    // with reinstallation by another pool or process.
    tx.afterCommit(async()=>{
@@ -356,7 +360,7 @@ export class AssetStore {
       WHERE asset_hash IS NOT NULL AND fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded`);
     purgeThumbnailCache(thumbnails,'b',new Set(blobs.map(row=>row.hash)));
    });
-   return removed;
+   return removed.length;
   });
  }
 }

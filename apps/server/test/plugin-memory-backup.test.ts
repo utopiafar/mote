@@ -4,7 +4,7 @@ import {testPluginControl} from './fixtures/plugin-storage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {cp,mkdtemp,rm,readFile,lstat} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,lstat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -59,10 +59,9 @@ for(const backup of ['server','CLI'] as const)test('stopped-host '+backup+' back
  await plugins.close();await executor.close();await store.close();
  if(backup==='server'){
    await dumpTestStore(source,snapshot);
-   // Transfer only this generated, pinned package. The CLI branch checks
-   // package discovery, manifest checksums and credential exclusions.
-   const relative=join('plugins','packages',preview.source.digest);
-   await cp(join(source,relative),join(target,relative),{recursive:true});
+   const checked=await verifiedBackup(snapshot);
+   assert.ok(checked.names.includes('plugins/packages/'+preview.source.digest+'/mote-install-lock.json'));
+   assert.ok(checked.names.includes('plugins/packages/'+preview.source.digest+'/service.mjs'));
    restored=await restoreTestStore(snapshot,target);
  }else{
    takeBackup(source,snapshot);

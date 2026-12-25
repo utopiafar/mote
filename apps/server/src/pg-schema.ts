@@ -2,9 +2,8 @@ import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {lstatSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
 import {privateDirectory} from './private-storage.js';
-import {PgTransaction,type PgExecutor} from './pg-database.js';
+import {PgDatabase,PgTransaction,type PgExecutor} from './pg-database.js';
 import {escapeLiteral} from 'pg';
-import type {PgDatabase} from './pg-database.js';
 import {ALL_SCOPES} from './projection-scopes.js';
 import {StoreError} from './store-error.js';
 import {LEGACY_ENCRYPTION_ERROR} from './legacy-encryption-check.mjs';
@@ -747,8 +746,8 @@ export async function verifyVaultIdentity(db:PgExecutor,directory:string,initial
     // Never leave a file marker for a rolled-back schema transaction. If
     // publication itself fails, the bound database still refuses adoption.
     const publish=()=>writeFileSync(path,id,{mode:0o600,flag:'wx'});
-    if(db instanceof PgTransaction)db.afterCommit(publish);
-    else publish();
+    if(db instanceof PgTransaction||db instanceof PgDatabase)db.afterCommit(publish);
+    else throw Error('Vault binding requires a transaction owner');
     return;
   }
   if(!row||!entry?.isFile()||entry.nlink!==1||!lstatSync(files).isDirectory()||

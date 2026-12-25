@@ -107,7 +107,12 @@ test('architecture gates reject business triggers, ambient fields in persistence
     await writeFile(join(root,'apps/server/src/plugins/plugin-card-context.ts'),"import type {PgDatabase} from '../pg-database.js';");
     await writeFile(join(root,'apps/server/src/conversation-queue.ts'),"const exists = await store.db.get('SELECT id FROM query_runs');");
     await writeFile(join(root,'apps/server/src/conversation-steering.ts'),"const receipt = 'SELECT request_hash FROM query_runs';");
+    await mkdir(join(root,'apps/server/test'),{recursive:true});
+    await writeFile(join(root,'apps/server/test/unsafe.test.ts'),'await runtime.restoreDatabase(dump);');
+    await writeFile(join(root,'apps/server/src/unsafe.ts'),"await db.run('DELETE FROM assets WHERE hash=$1');");
     const bad = run();
+    assert.match(bad.stderr,/gate-5:vault.*unsafe.test.ts.*restoreDatabase/);
+    assert.match(bad.stderr,/gate-5:vault.*unsafe.ts.*DELETE FROM assets/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*missing.*central-kotlin-contract/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*missing.*tsconfig.central-fixtures/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*plugin-card-context.*storage import or SQL/);

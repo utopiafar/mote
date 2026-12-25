@@ -1,3 +1,4 @@
+import {collectUnownedAssets} from './assets.js';
 import {BROWSING_FOOTPRINT_PLUGIN_ID} from '@mote/shared/browsing-footprint';
 import {detachMaterialChunks,eraseMaterialContent} from './material-retirement.js';
 import {retireCommitmentEvents} from './assistant-commitment-storage.js';
@@ -80,7 +81,7 @@ export interface DeletionServiceOptions {
 
 type Target={itemIds?:readonly string[];captureIds?:readonly string[];materialIds?:readonly string[];sourceIds?:readonly string[]};
 type Id={id:string};
-type Original=Id&{observation_key:string|null;asset_hash:string|null;fingerprint:string|null};
+type Original=Id&{kind:string;observation_key:string|null;asset_hash:string|null;fingerprint:string|null};
 
 // Expiry can remove only part of an owner's rejection. Rebuild identity from
 // the surviving edges and discard every copied quote, including mixed quotes.
@@ -101,6 +102,12 @@ async function pruneRejections(tx:PgTransaction,ids:readonly string[]){
       'lineageKeys',ARRAY(SELECT DISTINCT k FROM remaining r CROSS JOIN LATERAL jsonb_array_elements_text(r.metadata_json->'lineageKeys') k
         WHERE r.owner_id=m.id ORDER BY k),'originalTexts','[]'::jsonb) WHERE m.id=ANY($1)`,[affected]);
   await tx.run(`DELETE FROM memory_deletions WHERE id=ANY($1) AND json->'dependencies'='[]'::jsonb`,[affected]);
+}
+
+// Archive identities can have multiple independent receipts. Only
+// ArchivedFileStore.removeUnreferenced can retire the last owner.
+function assertItemOwnership(rows:Original[]){
+  if(rows.some(row=>row.kind==='archived_file'))throw new StoreError('Release archived files through their owner',409);
 }
 
 export class DeletionService {
@@ -126,7 +133,8 @@ export class DeletionService {
     return this.db.transaction(async tx=>{
       const ids=[...new Set([...(target.itemIds??[]),...(target.captureIds??[])])];
       await lockEvidence(tx,ids);
-      const rows=await tx.all<Original>('SELECT i.id,i.fingerprint,coalesce(i.asset_hash,f.asset_hash) asset_hash FROM items i LEFT JOIN files f ON f.id=i.id WHERE i.id=ANY($1) AND coalesce(i.asset_hash,f.asset_hash) IS NOT NULL AND i.deleted_at IS NULL FOR UPDATE OF i',[ids]);
+      const rows=await tx.all<Original>('SELECT i.id,i.kind,i.fingerprint,coalesce(i.asset_hash,f.asset_hash) asset_hash FROM items i LEFT JOIN files f ON f.id=i.id WHERE i.id=ANY($1) AND coalesce(i.asset_hash,f.asset_hash) IS NOT NULL AND i.deleted_at IS NULL FOR UPDATE OF i',[ids]);
+      assertItemOwnership(rows);
       const released=rows.map(r=>r.id);
       await tx.run('UPDATE items SET asset_hash=NULL,updated_at=now() WHERE id=ANY($1)',[released]);
       await tx.run('UPDATE files SET asset_hash=NULL WHERE id=ANY($1)',[released]);
@@ -141,15 +149,7 @@ export class DeletionService {
   }
 
   private async gc(tx:PgTransaction,rows:Original[]){
-    const freed=await tx.all<{hash:string}>(`DELETE FROM assets a WHERE hash=ANY($1)
-      AND NOT EXISTS(SELECT FROM items WHERE asset_hash=a.hash)
-      AND NOT EXISTS(SELECT FROM file_control_state WHERE content_text=a.hash OR metadata_json->>'objectHash'=a.hash)
-      AND NOT EXISTS(SELECT FROM files WHERE asset_hash=a.hash)
-      AND NOT EXISTS(SELECT FROM asset_pins WHERE asset_hash=a.hash)
-      AND NOT EXISTS(SELECT FROM asset_references WHERE asset_hash=a.hash)
-      AND NOT EXISTS(SELECT FROM item_outputs WHERE content_text=a.hash)
-      AND NOT EXISTS(SELECT FROM material_state WHERE metadata_json->>'asset_hash'=a.hash) RETURNING hash`,[rows.map(r=>r.asset_hash)]);
-    return freed.map(r=>r.hash);
+    return collectUnownedAssets(tx,rows.map(row=>row.asset_hash));
   }
   gcOrphanAssets(){
     return this.db.transaction(async tx=>this.gc(tx,await tx.all<Original>('SELECT hash AS asset_hash FROM assets')));
@@ -161,7 +161,7 @@ export class DeletionService {
       await tx.query('SELECT id FROM sources WHERE id=ANY($1) ORDER BY id FOR UPDATE',[sources]);
       const requested=[...new Set([...(target.itemIds??[]),...(target.captureIds??[])])];
       await lockEvidence(tx,requested);
-      const rows=await tx.all<Original>(`SELECT id,observation_key,asset_hash,fingerprint FROM items
+      const rows=await tx.all<Original>(`SELECT id,kind,observation_key,asset_hash,fingerprint FROM items
         WHERE (id=ANY($1) OR source_id=ANY($2)) ${mode==='hide'?'AND deleted_at IS NULL':''} ORDER BY id FOR UPDATE`,[requested,sources]);
       // Take the parent lock before looking for children. A concurrent publication must
       // hold a parent share lock, so it either precedes this scan or sees the tombstone.
@@ -169,9 +169,10 @@ export class DeletionService {
       const children=await tx.all<Original>(`WITH RECURSIVE descendants(id) AS (
         SELECT unnest($1::text[]) UNION SELECT e.target_id FROM descendants d JOIN evidence_links e
           ON e.owner_type='file' AND e.owner_id=d.id AND e.target_type='item' AND e.role='file_evidence'
-      ) SELECT i.id,i.observation_key,i.asset_hash,i.fingerprint FROM items i JOIN descendants d ON d.id=i.id
+      ) SELECT i.id,i.kind,i.observation_key,i.asset_hash,i.fingerprint FROM items i JOIN descendants d ON d.id=i.id
         WHERE i.id<>ALL($1) ORDER BY i.id FOR UPDATE OF i`,[parents]);
       rows.push(...children);
+      assertItemOwnership(rows);
       const ids=rows.map(r=>r.id);
       const materialIds=(await tx.all<Id>(`SELECT item_id id FROM material_state WHERE kind='material_head' AND
         (item_id=ANY($1) OR content_text=ANY($2) OR item_id IN (SELECT metadata_json->>'material_id' FROM evidence_links

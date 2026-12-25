@@ -96,5 +96,5 @@ test('Epoch 8 pg_dump restores original identities, Memory history and interrupt
  assert.deepEqual(await new ArchivedFileStore(rolledBack).read(legacy.id),bytes);assert.equal((await new SourceStore(rolledBack).history('generated-source','generated-note')).length,2);assert.equal((await memorySource(new SourceStore(rolledBack)).memories.get(prior.id)).supersededBy,undefined);
  assert.notEqual(first.id,current.originalId);
  assert.equal((await rolledBack.assets.get(legacy.hash)).hash,legacy.hash);
- assert.equal(sha256(readFileSync(join(before,'objects',legacy.hash,'0.plain'))),legacy.hash);
+ assert.equal(sha256(readFileSync(join(before,'files','objects',legacy.hash,'0.plain'))),legacy.hash);
 });

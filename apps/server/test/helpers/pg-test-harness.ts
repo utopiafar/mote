@@ -1,6 +1,6 @@
-import {cp,mkdir} from 'node:fs/promises';
+import {createBackup,restoreBackup} from '../../../../scripts/vault-backup.mjs';
 import {randomUUID} from 'node:crypto';
-import {existsSync, readFileSync, mkdtempSync, rmSync} from 'node:fs';
+import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {after} from 'node:test';
 import {escapeIdentifier} from 'pg';
@@ -137,25 +137,17 @@ export async function openTestStore(directory: string, options: Parameters<typeo
   return store;
 }
 
-// A server-level round trip between independent test databases. Only the
-// generated immutable chunks accompany the native dump. CLI manifest and
-// archive validation are separate integration tests.
+// Exercise the production vault boundary for every business round trip.
+// Keep raw database replacement confined to the runtime's own contract test.
 export async function dumpTestStore(directory:string,snapshot:string) {
-  const pg=new ManagedPostgresRuntime({dataDir:directory,databaseUrl:await testDatabaseUrl(directory)});
-  await mkdir(snapshot,{mode:0o700});
-  await pg.dumpDatabase(join(snapshot,'database.dump'));
-  await cp(join(directory,'files','objects'),join(snapshot,'objects'),{recursive:true});
+  await createBackup(directory,snapshot,await testDatabaseUrl(directory));
 }
 
 export async function restoreTestStore(snapshot:string,directory:string) {
-  const pg=new ManagedPostgresRuntime({dataDir:directory,databaseUrl:await testDatabaseUrl(directory)});
-  await mkdir(join(directory,'files'),{recursive:true,mode:0o700});
-  await cp(join(snapshot,'objects'),join(directory,'files','objects'),{recursive:true});
-  await pg.restoreDatabase(join(snapshot,'database.dump'));
-  const db=new PgDatabase(pg.poolConfig);
-  try{await db.run("UPDATE runtime_state SET value=$1 WHERE key='vault-id'",[readFileSync(join(directory,'files','.vault-id'),'utf8')]);}
-  finally{await db.close();}
-  return openTestStore(directory);
+  await restoreBackup(directory,snapshot);
+  const store=await EvidenceStore.open(directory,{databaseUrl:''});
+  stores.add(store);
+  return store;
 }
 
 // Start installer probes from template0. Regular fixtures clone the installed epoch.

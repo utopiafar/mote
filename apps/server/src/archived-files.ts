@@ -1,6 +1,7 @@
+import type {ExecutionGrant} from './execution-engine.js';
 import {historicalCaptureSql} from './file-access.js';
 import {lockEvidence,writeChanges,PgParams} from './pg-evidence.js';
-import type {PgTransaction} from './pg-database.js';
+import type {PgExecutor,PgTransaction} from './pg-database.js';
 import {bumpProjectionRevision} from './projection-revisions.js';
 import {randomUUID} from 'node:crypto';
 import {Readable} from 'node:stream';
@@ -9,7 +10,7 @@ import {z} from 'zod';
 import {FILE_MAX_BYTES,type ArchivedFile} from '@mote/shared';
 import {privateDirectory} from './private-storage.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
-import type {Asset} from './assets.js';
+import {durableAssetHashes,type Asset} from './assets.js';
 import {validBase64} from './base64.js';
 import {moteText} from './i18n.js';
 
@@ -24,12 +25,45 @@ export function archiveRelativePath(raw:string):string {
   return parts.join('/');
 }
 
+// A standalone owner upload is itself durable. These additional owners
+// must survive deletion of an import that reused the same archive ID.
+const archiveOwners=`
+  SELECT content_text id,metadata_json->>'hash' hash,metadata_json->>'fileId' file_id,true checked
+    FROM file_control_state WHERE kind='capture_file'
+  UNION ALL
+  SELECT f->>'id',f->>'hash',f->>'id',true FROM
+    (SELECT value FROM runtime_state WHERE starts_with(key,'import_job:')) jobs,
+    LATERAL jsonb_array_elements(jobs.value::jsonb->'files') f
+  UNION ALL
+  SELECT CASE kind WHEN 'recording_media' THEN content_text ELSE metadata_json->>'file_id' END,NULL,NULL,false
+    FROM connector_sync_state WHERE kind IN ('recording_media','recording_export')`;
+
+// Only a validated archive can supply a digest to a reader, deduplication
+// callback or portable export. The relational columns bind the JSON receipt.
+const consistentArchive=`f.metadata_json->>'id'=f.id AND f.metadata_json->>'hash'=f.asset_hash
+  AND EXISTS(SELECT FROM assets a WHERE a.hash=f.asset_hash AND f.metadata_json->'sizeBytes'=to_jsonb(a.bytes))`;
+
+export async function verifyArchivedOriginals(db:PgExecutor){
+  if(await db.get(`SELECT FROM items f WHERE f.kind='archived_file' AND (${consistentArchive}) IS NOT TRUE
+    UNION ALL
+    SELECT FROM (${archiveOwners}) r LEFT JOIN items f ON f.kind='archived_file' AND f.id=r.id
+      WHERE f.id IS NULL OR f.deleted_at IS NOT NULL OR f.privacy_excluded
+        OR (r.checked AND (r.file_id IS DISTINCT FROM f.id OR r.hash IS DISTINCT FROM f.asset_hash))
+    LIMIT 1`))throw new StoreError('Missing or inconsistent archived original',409);
+}
+
+type ArchiveRow={file:ArchivedFile;valid:boolean};
+function checkedArchive(row:ArchiveRow){
+  if(!row.valid)throw new StoreError('Inconsistent archived original',409);
+  return row.file;
+}
+
 export async function listArchivedFilesForCapture(store:Store,captureId:string){
-  const rows=await store.db.all<{file:ArchivedFile}>(`SELECT f.metadata_json AS file FROM items f
+  const rows=await store.db.all<ArchiveRow>(`SELECT f.metadata_json AS file,(${consistentArchive}) AS valid FROM items f
     JOIN file_control_state a ON a.content_text=f.id AND a.kind='capture_file'
-    JOIN items i ON i.id=a.item_id WHERE f.kind='archived_file' AND f.asset_hash IS NOT NULL
+    JOIN items i ON i.id=a.item_id WHERE f.kind='archived_file' AND f.deleted_at IS NULL AND NOT f.privacy_excluded
     AND i.id=$1 AND ${historicalCaptureSql(store.db)} ORDER BY f.id`,[captureId]);
-  return rows.map(row=>row.file);
+  return rows.map(checkedArchive);
 }
 
 /** Archived binary files backed by unified `items` (kind='archived_file') + `file_control_state` (kind='capture_file') + `assets`. */
@@ -42,22 +76,22 @@ export class ArchivedFileStore {
   async put(input:{name:string;mimeType?:string;bytes:Buffer;relativePath?:string},register?:(file:ArchivedFile)=>Promise<void>):Promise<ArchivedFile> {
     return this.putParts(input,[input.bytes],input.bytes.length,undefined,register);
   }
-  async putRecordingMedia(input:{name:string;mimeType:string;bytes:Buffer},authorize:()=>void):Promise<ArchivedFile> {
+  async putRecordingMedia(input:{name:string;mimeType:string;bytes:Buffer},authorize:()=>void,owner?:{register:(file:ArchivedFile)=>Promise<void>;grant:ExecutionGrant}):Promise<ArchivedFile> {
     if(!/^(audio|video)\/[a-z0-9.+-]+$/.test(input.mimeType)||!input.bytes.length||input.bytes.length>FILE_MAX_BYTES)throw new StoreError('Invalid recording media',413);
     await authorize();const relativePath=archiveRelativePath(input.name),asset=await this.store.assets.putParts([input.bytes],input.bytes.length,undefined,authorize);
-    return this.savePrepared({relativePath,name:basename(relativePath),mimeType:input.mimeType},input.bytes.length,asset,authorize);
+    return this.savePrepared({relativePath,name:basename(relativePath),mimeType:input.mimeType},input.bytes.length,asset,authorize,owner?.register,owner);
   }
-  async putParts(input:{name:string;mimeType?:string;relativePath?:string},parts:Iterable<Buffer>|AsyncIterable<Buffer>,sizeBytes:number,authorize?:()=>void,register?:(file:ArchivedFile)=>Promise<void>):Promise<ArchivedFile> {
+  async putParts(input:{name:string;mimeType?:string;relativePath?:string},parts:Iterable<Buffer>|AsyncIterable<Buffer>,sizeBytes:number,authorize?:()=>void,register?:(file:ArchivedFile)=>Promise<void>,options?:{grant?:ExecutionGrant;signal?:AbortSignal}):Promise<ArchivedFile> {
     const relativePath=archiveRelativePath(input.relativePath??input.name),name=basename(relativePath),mimeType=input.mimeType?.trim()||'application/octet-stream';
     if(mimeType.length>200||/[\r\n\u0000]/.test(mimeType))throw new StoreError('Invalid file MIME type');
     const asset=await this.store.assets.putParts(parts,sizeBytes,undefined,authorize);
-    return this.savePrepared({relativePath,name,mimeType},sizeBytes,asset,authorize,register);
+    return this.savePrepared({relativePath,name,mimeType},sizeBytes,asset,authorize,register,options);
   }
   async putUpload(input:{name:string;mimeType?:string},directory:string,parts:Iterable<{part:number;hash:string;bytes:number}>,sizeBytes:number,signal?:AbortSignal,validate?:()=>void):Promise<ArchivedFile>{
     const relativePath=archiveRelativePath(input.name),name=basename(relativePath),mimeType=input.mimeType?.trim()||'application/octet-stream';
     if(mimeType.length>200||/[\r\n\u0000]/.test(mimeType))throw new StoreError('Invalid file MIME type');
     const asset=await this.store.assets.putUpload(directory,parts,sizeBytes,undefined,signal);
-    return this.savePrepared({relativePath,name,mimeType},sizeBytes,asset,async()=>{signal?.throwIfAborted();await validate?.();});
+    return this.savePrepared({relativePath,name,mimeType},sizeBytes,asset,async()=>{signal?.throwIfAborted();await validate?.();},undefined,{signal});
   }
   private async insert(tx:PgTransaction,file:ArchivedFile){
     await tx.run(`INSERT INTO items(id,kind,modality,title,asset_hash,mime,occurred_at,metadata_json,index_status,created_at,updated_at)
@@ -65,22 +99,25 @@ export class ArchivedFileStore {
       [file.id,file.name,file.hash,file.mimeType,file.createdAt,file]);
   }
   private async savePrepared({relativePath,name,mimeType}:{relativePath:string;name:string;mimeType:string},sizeBytes:number,
-    asset:Asset & {release:()=>Promise<void>},authorize?:()=>unknown,register?:(file:ArchivedFile)=>Promise<void>){
-    const hash=asset.hash;
+    asset:Asset & {release:()=>Promise<void>},authorize?:()=>unknown,register?:(file:ArchivedFile)=>Promise<void>,options?:{grant?:ExecutionGrant;signal?:AbortSignal}){
+    const {signal,grant}=options??{},hash=asset.hash;
     let saved=false;
     try{
-      const file=await this.store.db.transaction(async tx=>{
+      // Stage bytes before locking the job. The receipt and archive row are one publication.
+      const publish=()=>this.store.db.transaction(async tx=>{
+        if(signal)tx.assertAtCommit(()=>signal.throwIfAborted());
         await lockEvidence(tx,[hash]);
         await authorize?.();
-        const duplicate=await tx.get<{file:ArchivedFile}>(`SELECT metadata_json AS file FROM items WHERE kind='archived_file'
-          AND asset_hash=$1 AND metadata_json->>'relativePath'=$2 AND mime=$3 AND deleted_at IS NULL FOR SHARE`,[hash,relativePath,mimeType]);
-        if(duplicate){await register?.(duplicate.file);return duplicate.file;}
-        const value={id:randomUUID(),hash,name,relativePath,mimeType,sizeBytes,createdAt:new Date().toISOString()};
-        await this.insert(tx,value);
+        const duplicate=await tx.get<ArchiveRow>(`SELECT f.metadata_json AS file,(${consistentArchive}) AS valid FROM items f
+          WHERE kind='archived_file' AND asset_hash=$1 AND metadata_json->>'relativePath'=$2 AND mime=$3
+            AND deleted_at IS NULL AND NOT privacy_excluded FOR SHARE`,[hash,relativePath,mimeType]);
+        const value=duplicate?checkedArchive(duplicate):{id:randomUUID(),hash,name,relativePath,mimeType,sizeBytes,createdAt:new Date().toISOString()};
+        if(!duplicate)await this.insert(tx,value);
         await register?.(value);
         await authorize?.();
         return value;
       },register?{maxRetries:0}:undefined);
+      const file=await (grant?grant.commit(publish):publish());
       saved=true;
       return file;
     }finally{
@@ -88,11 +125,17 @@ export class ArchivedFileStore {
       if(!saved&&!this.store.db.inTransaction)await this.store.assets.sweep(Date.now(),hash);
     }
   }
-  async get(id:string){
-    const row=await this.store.db.get<{file:ArchivedFile}>(`SELECT metadata_json AS file FROM items WHERE id=$1
-      AND kind='archived_file' AND asset_hash IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded`,[id]);
+  private async lookup(id:string,lock:boolean){
+    const row=await this.store.db.get<ArchiveRow>(`SELECT f.metadata_json AS file,(${consistentArchive}) AS valid
+      FROM items f WHERE f.id=$1 AND f.kind='archived_file' AND f.deleted_at IS NULL AND NOT f.privacy_excluded
+      ${lock?'FOR SHARE':''}`,[id]);
     if(!row)throw new StoreError('Archived file not found',404);
-    return row.file;
+    return checkedArchive(row);
+  }
+  get(id:string){return this.lookup(id,false);}
+  // Acquire the same row lock as archive dedup before publishing a new owner.
+  registerExisting(id:string,register:(file:ArchivedFile)=>Promise<void>){
+    return this.store.db.transaction(async()=>register(await this.lookup(id,true)),{maxRetries:0});
   }
   async read(id:string){
     const file=await this.get(id),bytes=await this.store.assets.read(file.hash);
@@ -115,8 +158,7 @@ export class ArchivedFileStore {
         throw new StoreError('Attachment evidence is missing',409);
       let changed=false;
       for(const id of [...new Set(fileIds)].sort()){
-        if(!await tx.get("SELECT FROM items WHERE id=$1 AND kind='archived_file' FOR SHARE",[id]))throw new StoreError('Archived file not found',404);
-        const file=await this.get(id);
+        const file=await this.lookup(id,true);
         const inserted=await tx.run(`INSERT INTO file_control_state(id,item_id,kind,content_text,metadata_json)
           VALUES($1,$2,'capture_file',$3,$4) ON CONFLICT DO NOTHING`,['capture-file:'+captureId+':'+id,captureId,id,
             {fileId:id,hash:file.hash,mimeType:file.mimeType}]);
@@ -143,6 +185,7 @@ export class ArchivedFileStore {
   /** Read links and current authorization together. A lost link must not turn a
    * revoked attachment into an apparently independent file during export. */
   private async portableSnapshot(){
+    await verifyArchivedOriginals(this.store.db);
     const result=await this.store.db.get<{
       images:boolean;versions:boolean;pipelines:boolean;denied:boolean;
       files:{file:ArchivedFile;version:string}[];links:[string,string,string][];
@@ -199,7 +242,7 @@ export class ArchivedFileStore {
     await this.store.db.transaction(async tx=>{
       await lockEvidence(tx,prepared.flatMap(({file})=>[file.id,file.hash]));
       for(const {file,bytes} of prepared){
-        const prior=await tx.get<{matches:boolean}>("SELECT kind='archived_file' AND metadata_json=$2::jsonb AND deleted_at IS NULL AS matches FROM items WHERE id=$1 FOR SHARE",[file.id,file]);
+        const prior=await tx.get<{matches:boolean}>(`SELECT kind='archived_file' AND metadata_json=$2::jsonb AND deleted_at IS NULL AND NOT privacy_excluded AND (${consistentArchive}) AS matches FROM items f WHERE id=$1 FOR SHARE`,[file.id,file]);
         if(prior&&!prior.matches)throw new StoreError('Portable file ID already has different metadata',409);
         if(prior)continue;
         const asset=await this.store.assets.putParts([bytes],file.sizeBytes,file.hash);
@@ -210,15 +253,15 @@ export class ArchivedFileStore {
     });
   }
   sweepOrphans(){return this.store.assets.sweep();}
-  async removeUnreferenced(fileIds:string[],retained:Set<string>){
+  async removeUnreferenced(fileIds:string[],retained?:ReadonlySet<string>){
     return this.store.db.transaction(async tx=>{
-      const ids=fileIds.filter(id=>!retained.has(id));
+      const ids=fileIds.filter(id=>!retained?.has(id));
       await tx.query("SELECT id FROM items WHERE kind='archived_file' AND id=ANY($1) ORDER BY id FOR UPDATE",[ids]);
       const removed=await tx.all<{hash:string}>(`DELETE FROM items i WHERE kind='archived_file' AND id=ANY($1)
-        AND NOT EXISTS(SELECT FROM file_control_state WHERE kind='capture_file' AND content_text=i.id)
+        AND NOT EXISTS(SELECT FROM (${archiveOwners}) r WHERE r.id=i.id)
         RETURNING asset_hash AS hash`,[ids]);
       const bytes=(await tx.get<{n:number}>(`SELECT coalesce(sum(bytes),0)::bigint n FROM assets a WHERE hash=ANY($1)
-        AND NOT EXISTS(SELECT FROM items i WHERE i.asset_hash=a.hash) AND NOT EXISTS(SELECT FROM files f WHERE f.asset_hash=a.hash)`,
+        AND hash NOT IN (${durableAssetHashes})`,
         [removed.map(r=>r.hash)]))!.n;
       this.store.assets.scheduleSweep();
       return {files:removed.length,bytes};

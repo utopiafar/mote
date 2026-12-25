@@ -205,7 +205,7 @@ function checkDomainConsumers(root,violations){
   if(existsSync(join(root,'package.json'))) {
     if(!existsSync(join(root,'tsconfig.central-fixtures.json')))violations.push('[gate-4:domain-boundary] missing tsconfig.central-fixtures.json');
     consumers.push(...['apps/ios/test-fixtures/central-swift-contract.ts','apps/android/test-fixtures/central-kotlin-contract.ts',
-      'apps/desktop/test/plugin-work-history-workspace.test.ts','apps/desktop/test/content-search-contract.mts',
+      'apps/desktop/test/plugin-work-history-workspace.test.ts','apps/desktop/test/source-file-identity.test.ts','apps/desktop/test/content-search-contract.mts',
       'apps/desktop/test/source-context-contract.mts'].map(file=>join(root,file)));
     for(const file of consumers)if(!existsSync(file))violations.push('[gate-4:domain-boundary] missing '+relative(root,file));
   }
@@ -269,6 +269,18 @@ function runArchitectureChecks(repoRoot) {
   }
   const files = walkSourceFiles(serverSrc);
   checkDomainConsumers(repoRoot,violations);
+
+  // Portable business recovery has one owner. Only the runtime contract
+  // test can exercise native database replacement directly.
+  for(const file of [...files,...walkSourceFiles(join(repoRoot,'apps/server/test'))]){
+    const rel=relative(repoRoot,file).replaceAll('\\','/');
+    if(rel==='apps/server/src/pg-backup.ts'||rel==='apps/server/test/pg-foundation.test.ts')continue;
+    const code=stripComments(readFileSync(file,'utf8'));
+    if(/\.\s*restoreDatabase\s*\(/.test(code))
+      violations.push(`[gate-5:vault] ${rel} use portable recovery instead of restoreDatabase`);
+    if(file.startsWith(serverSrc)&&rel!=='apps/server/src/assets.ts'&&/\bDELETE\s+FROM\s+assets\b/i.test(code))
+      violations.push(`[gate-5:vault] ${rel} DELETE FROM assets bypasses shared GC`);
+  }
 
   // Gate 1: Zero business triggers (only explicit allowlisted pure FTS5 sync triggers).
   const triggerRe = /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z_]\w*\.)?["'`[]?([A-Za-z_]\w*)["'`\]]?/gi;
@@ -381,7 +393,7 @@ if (process.argv.includes('--architecture')) {
     for (const v of violations) console.error(`  - ${v}`);
     process.exitCode = 1;
   } else {
-    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2, domain-boundary)');
+    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2, domain-boundary, vault)');
   }
 } else {
   // Check manifests without importing packages: workspace builds have not run yet,

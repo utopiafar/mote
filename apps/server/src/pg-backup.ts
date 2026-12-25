@@ -1,3 +1,4 @@
+import {verifyArchivedOriginals} from './archived-files.js';
 import {discardImportPreview} from './import-recovery.js';
 import type {InternalJob} from './imports.js';
 import {assetPartChecksums,durableAssetHashes,validateChunkMetadata,UnsupportedAssetFormat} from './assets.js';
@@ -23,25 +24,18 @@ async function checkEpoch(db:PgDatabase) {
 async function contents(db:PgDatabase) {
   if(await db.get(`SELECT FROM (${durableAssetHashes}) refs
     WHERE NOT EXISTS(SELECT FROM assets WHERE hash=refs.h) LIMIT 1`))throw Error('Missing asset for a durable original');
-  // Readers resolve attachment and import IDs via ArchivedFileStore.get
-  // and use the returned JSON digest. Check both identities in the dump,
-  // including references whose item (and thus asset_hash) disappeared.
-  if(await db.get(`WITH originals AS (
-      SELECT id,asset_hash,metadata_json,deleted_at,privacy_excluded FROM items WHERE kind='archived_file'
-    ), refs AS (
-      SELECT content_text id,metadata_json->>'hash' hash FROM file_control_state WHERE kind='capture_file'
-      UNION ALL
-      SELECT f->>'id',f->>'hash' FROM
-        (SELECT value FROM runtime_state WHERE starts_with(key,'import_job:')) jobs,
-        LATERAL jsonb_array_elements(jobs.value::jsonb->'files') f
-    )
-    SELECT FROM originals o JOIN assets a ON a.hash=o.asset_hash
-      WHERE o.metadata_json->>'id' IS DISTINCT FROM o.id OR o.metadata_json->>'hash' IS DISTINCT FROM a.hash
-        OR o.metadata_json->'sizeBytes' IS DISTINCT FROM to_jsonb(a.bytes)
-    UNION ALL
-    SELECT FROM refs r LEFT JOIN originals o ON r.id=o.id
-      WHERE o.asset_hash IS NULL OR o.deleted_at IS NOT NULL OR o.privacy_excluded OR r.hash IS DISTINCT FROM o.asset_hash
-    LIMIT 1`))throw Error('Missing or inconsistent archived original');
+  await verifyArchivedOriginals(db);
+  // Snapshot input can expire. An explicit release removes object_hash.
+  // Every retained file version must agree with both durable readers.
+  if(await db.get(`SELECT FROM files f FULL JOIN (
+      SELECT item_id,nullif(content_text,'') digest,metadata_json meta FROM file_control_state WHERE kind='file_version'
+    ) v ON v.item_id=f.id
+    WHERE f.id IS NULL OR v.item_id IS NULL OR f.asset_hash IS DISTINCT FROM v.digest
+      OR v.meta->>'object_hash' IS DISTINCT FROM v.digest OR f.manifest IS DISTINCT FROM v.meta->'manifest'
+      OR (v.digest IS NOT NULL AND f.manifest->>'sha256' IS DISTINCT FROM v.digest)
+      OR (v.digest IS NULL AND v.meta ? 'object_hash' AND f.manifest#>>'{item,layer}'='original'
+        AND f.manifest#>>'{item,deleted}'='false' AND f.manifest ? 'sha256')
+    LIMIT 1`))throw Error('Missing or inconsistent file original');
   const rows=await db.all<{hash:string;parts:number;bytes:number;format:string;metadata_json:string}>(`SELECT hash,parts,bytes,format,metadata_json::text FROM assets
     ORDER BY hash`);
   try{for(const asset of rows)validateChunkMetadata(asset);}

@@ -267,7 +267,7 @@ export class ImportStore {
         }
         await this.saveCreation(job,true);
       };
-      if(entry.fileId)await register(await this.files.get(entry.fileId));
+      if(entry.fileId)await this.files.registerExisting(entry.fileId,register);
       else if(entry.path)await this.files.putParts(description,readParts(entry.path,entry.identity),entry.sizeBytes!,undefined,register);
       else await this.files.put({...description,bytes:entry.bytes!},register);
     };
@@ -377,7 +377,7 @@ export class ImportStore {
                 // Same transaction as insert or dedup. Never leave an unowned
                 // member between a cancelled expansion and job deletion.
                 if(grant)await this.save(job);else await this.saveCreation(job);
-              });
+              },{signal});
             };
             if(grant)await grant.commit(append);else await append();
             await yieldTurn();
@@ -743,8 +743,9 @@ export class ImportStore {
   }
   private async deleteJob(id:string){
     const job=await this.load(id);if(job.originalsPending&&!['failed','cancelled'].includes(job.status)||this.admitting.has(id)||this.hasActiveWorker(id)||await this.isScheduled(id)||job.status==='preparing'||job.status==='importing')throw new StoreError('Wait for this import to stop before deleting it',409);
-    const otherJobs=(await this.store.db.all("SELECT value AS json FROM runtime_state WHERE starts_with(key,'import_job:') AND key!=$1",[importJobKey(id)]) as {json:string}[]).map(row=>JSON.parse(row.json) as InternalJob);
-    const retainedSharedSource=otherJobs.some(other=>other.sourceId===job.sourceId);let captures=0;
+    const retainedSharedSource=Boolean(await this.store.db.get(`SELECT FROM runtime_state
+      WHERE starts_with(key,'import_job:') AND key!=$1 AND value::jsonb->>'sourceId'=$2 LIMIT 1`,[importJobKey(id),job.sourceId]));
+    let captures=0;
     if(!retainedSharedSource){
       const records=await this.store.db.all("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=$1",[job.sourceId]) as {capture_id:string}[];
       for(const record of records)captures+=(await this.store.delete(record.capture_id)).deleted;
@@ -757,7 +758,7 @@ export class ImportStore {
     }
     await removeOperationMembership(this.store,`import:${id}`);
     await this.store.db.run('DELETE FROM runtime_state WHERE key=$1',[importJobKey(id)]);this.store.db.afterCommit(()=>rm(job.workspace,{recursive:true,force:true}));
-    const retained=new Set(otherJobs.flatMap(other=>other.files.map(file=>file.id))),removed=await this.files.removeUnreferenced(job.files.map(file=>file.id),retained);
+    const removed=await this.files.removeUnreferenced(job.files.map(file=>file.id));
     return {deleted:true,captures,files:removed.files,bytes:removed.bytes,retainedSharedSource};
   }
 }

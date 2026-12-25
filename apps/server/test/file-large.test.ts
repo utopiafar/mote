@@ -1,11 +1,11 @@
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
-import {mkdtemp,realpath,open,cp,readFile,writeFile,stat,readdir,rm} from 'node:fs/promises';
+import {mkdtemp,realpath,open,readFile,writeFile,stat,readdir,rm} from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {openManagedPostgres} from '../src/pg-runtime.js';
+import {createBackup,restoreBackup} from '../../../scripts/vault-backup.mjs';
 import React from 'react';
 import {FILE_PART_BYTES,FILE_PART_RECEIPTS,filePartReceipts,type FilePartPage,type FileRevision} from '@mote/shared';
 import {serializeConfigDocument} from '@mote/shared/config-file';
@@ -104,16 +104,12 @@ test('one real original above 512 MiB survives Desktop resume, both archive entr
  const data=f.data,backup=join(f.directory,'backup'),restored=join(f.directory,'restored');await f.stop();
  // Exercise the native server backup boundary and verify the complete
  // chunk set without relying on any file in the original vault.
- const source=await openManagedPostgres({dataDir:data,databaseUrl:''});
- try{await source.dumpDatabase(backup);}finally{await source.stop();}
- assert.equal((await stat(backup)).mode&0o777,0o600);
- const dump=await digest(createReadStream(backup));
- const target=await openManagedPostgres({dataDir:restored,databaseUrl:''});
- try{
-  await cp(join(data,'files'),join(restored,'files'),{recursive:true});
-  await target.restoreDatabase(backup);
- }finally{await target.stop();}
- assert.deepEqual(await digest(createReadStream(backup)),dump);
+ await createBackup(data,backup);
+ const dumpPath=join(backup,'database.dump');
+ assert.equal((await stat(dumpPath)).mode&0o777,0o600);
+ const dump=await digest(createReadStream(dumpPath));
+ await restoreBackup(restored,backup);
+ assert.deepEqual(await digest(createReadStream(dumpPath)),dump);
  await rm(data,{recursive:true});
  await f.restart(restored);
  const response=await f.raw('/api/files/'+archived.captureId+'/content');assert.equal(response.status,200);assert.deepEqual(await digest(response.body!),expected);assert.equal(f.modelCalls,0);
