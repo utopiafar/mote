@@ -37,7 +37,7 @@ const gate=()=>{let release!:()=>void;const promise=new Promise<void>(done=>{rel
 type Context={materials:{ref:string;title:string;origin:{sourceId:string}}[];originals:{id:string;offset:number;quote:string}[];cards:{id:string}[];memories:{statement:string}[]};
 const empty=(input:QueryInput,answer:string):QueryResult=>({answer,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[...(input.contextEvidenceDependencies?.ids??input.evidenceIds??[])]}});
 
-/** Real SQLite, owner HTTP command, Memory executor, batch and card store.
+/** Real PostgreSQL, owner HTTP command, Memory executor, batch and card store.
  * Only the two model boundaries are controlled. No real profile is opened. */
 async function fixture(t:TestContext,options:{noSuggestions?:boolean;observations?:boolean;feed?:boolean;unreviewedMemory?:boolean}={}){
  t.mock.timers.enable({apis:['Date'],now:new Date(now)});

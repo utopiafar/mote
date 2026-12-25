@@ -71,7 +71,7 @@ test('an independent owner message answers while another task remains in flight 
   const response=await f.node.app.inject({method:'POST',url:'/api/conversations/'+f.id+'/messages/'+first.message.id+'/cancel',headers:f.headers});assert.equal(response.statusCode,200,response.body);
 });
 
-test('actual SQLite accepted-receipt failure after native ACK persists unknown delivery, rejects the old output and never resends on restart',{timeout:30000},async t=>{
+test('a PostgreSQL failure saving an acceptance receipt after native ACK persists unknown delivery, rejects the old output and never resends on restart',{timeout:30000},async t=>{
   const f=await fixture(t),first=await f.post('GENERATED-LONG-WORK');await f.started(first.message.id);
   await f.node.store.db.exec(`CREATE FUNCTION generated_steering_ack_failure() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN RAISE EXCEPTION 'generated accepted receipt write failure'; END $$;

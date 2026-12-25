@@ -145,7 +145,7 @@ test('module close waits for a held async processor before plugin retirement whi
  const plugin=(ctx:Context)=>{
    ctx.effect(()=>ctx.moteContextProcessors.register({id:'fixture.held-close',version:'1',lane:'extract',async process(input){
      observedSignal=input.signal;entered();await held;assert.equal(retired,0,'plugin stays installed through processor exit');
-     assert.equal((await store.db.get('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL'))!.n,1,'owned SQLite remains usable through processor exit');
+     assert.equal((await store.db.get('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL'))!.n,1,'the PostgreSQL pool remains usable through processor exit');
      return [{kind:'generated',text:'Generated late processor output',metadata:{}}];
    }}));
    ctx.effect(()=>()=>{retired++;});

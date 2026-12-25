@@ -130,7 +130,7 @@ for(const cause of ['credential-revocation','request-release','platform-stop'] a
   if(cause==='credential-revocation'){await f.restart();assert.equal(f.connections().authenticate('Bearer '+paired.token),undefined);}
 });
 
-test('serialized Memory pins are consumed by their exact real SQLite claim and source withdrawal is not revived',async t=>{
+test('serialized Memory pins are consumed by their exact PostgreSQL claim and source withdrawal is not revived',async t=>{
   const f=await fixture(t),p=f.platform,control=p.trusted().modelAuthorization;
   await control.command({action:'on',revision:0,operationId:randomUUID()});
   const request=p.bindRequest({authorization:'Bearer '+ownerToken,method:'PUT',route:'/api/sources/:id/items',params:{id:'generated-source-a'}}),raw=item();

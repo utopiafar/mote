@@ -197,7 +197,7 @@ test('startup recovery immediately reclaims orphaned running steps without a 30s
  const {dir,store,engine}=await fixture(t);let calls=0;
  engine.register({...base,execute:async()=>{calls++;return null;}});
  const a=await engine.enqueue('a','fixture',{});
- // Simulate a crashed previous process leaving a running step in SQLite.
+ // Simulate a crashed previous process leaving a running step in PostgreSQL.
  await store.db.run("UPDATE jobs SET state='running',attempts=1,fence='crashed-process-fence' WHERE id=$1", [a]);
  const other=await openTestStore(dir),restarted=new ExecutionEngine(other);
  t.after(async()=>{await restarted.close();await other.close();});

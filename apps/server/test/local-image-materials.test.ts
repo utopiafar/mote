@@ -28,7 +28,7 @@ const sourceIds={import:'generated-image-import',sync:'generated-image-sync',par
 /** Only OCR/model inference is generated. IMG-03 owns the production local
  * adapter; this existing ModelAgentFactory seam does not pretend to install it.
  * Requests retain each entrance's actual context (including screen/attachment).
- * Archive ingress, authorization, ImageProcessing serialization, SQLite,
+ * Archive ingress, authorization, ImageProcessing serialization, PostgreSQL,
  * organizers, named outputs, Material HTTP and original-image reads stay real. */
 async function fixture(t:TestContext){
  const directory=await mkdtemp(join(tmpdir(),'mote-local-image-materials-')),images=await generatedLocalImages();

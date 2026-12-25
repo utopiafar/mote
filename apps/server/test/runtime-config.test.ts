@@ -123,7 +123,7 @@ test('YAML diagnostics validate the trace deadline before applying execution lim
  assert.equal(node.diagnostics.snapshot().agentTrace.enabled,false);
 });
 
-test('legacy SQLite execution and diagnostics rows never override YAML and remain preserved',async t=>{
+test('legacy execution and diagnostics rows in runtime_state never override YAML and remain preserved',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-runtime-legacy-'));let node=await buildApp(config(directory),{agent:inactive,backgroundWorker:false});
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  const rows={execution:JSON.stringify({interactiveConcurrency:8,agentConcurrency:63,llmConcurrency:62,memoryConcurrency:15}),diagnostics:JSON.stringify({enabled:false,debug:true,traceEnabled:true,level:'silent'})};

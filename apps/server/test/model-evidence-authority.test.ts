@@ -96,7 +96,7 @@ test('original-only model preparation yields before reading a withdrawn exact se
  let transactionDuring:boolean|undefined;
  const withdrawn=new Promise<void>(resolve=>setImmediate(async ()=>{transactionDuring=node.store.db.inTransaction;await node.store.delete(id);resolve();}));
  await assert.rejects(authority.assertAsync(input),{code:'context_evidence_restricted'}).finally(()=>withdrawn);
- assert.equal(transactionDuring,false,'preparation must yield outside a SQLite transaction');
+ assert.equal(transactionDuring,false,'preparation must yield outside a PostgreSQL transaction');
 });
 
 test('a source-list model grant rejects another source and rechecks withdrawal before the next disclosure',async t=>{

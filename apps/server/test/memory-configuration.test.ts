@@ -14,7 +14,7 @@ import { memoryConfigDomain, parseConfigDocument, readConfigDocument, registerBu
 import { MemoryLifecycle, projectMemoryLifecycleSettings, storedMemoryLifecycleSettings, type LifecycleWindow } from '../src/memory-lifecycle.js';
 import { EvidenceStore as Store } from '../src/evidence-store.js';
 
-test('Memory settings save to the single YAML, ignore the old SQLite key and use revision conflicts', async t => {
+test('Memory settings save to the single YAML, ignore the old memory_lifecycle_settings row and use revision conflicts', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-memory-config-')), file = join(directory, 'mote.yaml'), store = await openTestStore(join(directory, 'vault'));
   const service = new ConfigService({ path: file, initialDocument: parseConfigDocument('version: 1\nrevision: 0\nmemory:\n  batchCharacters: 1000\n') });
   registerBuiltinDomains(service); await service.initialize();

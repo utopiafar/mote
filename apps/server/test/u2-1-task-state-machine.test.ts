@@ -74,7 +74,7 @@ test('source revision and item annotation persist superseded directly, reject re
   const anchorId=(await node.materials.evidenceIds(mat.ref))[0];
   const job=await node.memoryPipeline.create({evidenceIds:[anchorId]});
 
-  // Formal source context correction supersedes the queued job directly in SQLite.
+  // Formal source context correction supersedes the queued job directly in PostgreSQL.
   await node.materials.correctContext(mat.id,mat.revision,'owner');
   const rawJob=JSON.parse(String((await node.store.db.get('SELECT json::text AS json FROM memory_jobs WHERE id=$1', [job.id]))!.json));
   assert.equal(rawJob.status,'superseded');

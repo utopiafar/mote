@@ -22,7 +22,7 @@ import {fixtureFilePolicy} from './fixtures/file-policy.js';
 
 // Model boundaries only: the actual Python producer serializes both stages.
 // The same bytes feed the output registry, durable FileProcessing publication,
-// real SQLite/chunks, FileReviews and export. No handwritten TS success envelope.
+// real PostgreSQL storage and chunks, FileReviews and export. No handwritten TS success envelope.
 const producer=spawnSync('python3',['-c',`
 import base64,copy,json
 import mote_asr_contract as c

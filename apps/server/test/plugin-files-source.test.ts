@@ -52,7 +52,7 @@ function routes(fixture:{store:Store;sources:SourceStore;source:ReturnType<typeo
   return {app,verify};
 }
 
-test('real SQLite/blob loopback upload replays a lost part and lost final ACK to one revision, ID and byte set',async t=>{
+test('a loopback upload with PostgreSQL and real blobs replays a lost part and lost final ACK to one revision, ID and byte set',async t=>{
   const f=await fixture(t);await f.source.prepare();f.source.start();
   const {app}=routes(f);t.after(()=>app.close());
   const bytes=Buffer.alloc(FILE_PART_BYTES+4321,7),input=manifest(bytes);

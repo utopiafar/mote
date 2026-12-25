@@ -100,7 +100,7 @@ async function start(directory:string,query?:QueryAgent['query'],deferBackground
    for(const domain of expected)assert.ok(data.domains.includes(domain),domain+' missing from '+data.domains);
    for(const domain of data.domains){
     assert.ok(data.revisions[domain]>last[domain],domain+' must advance');
-    assert.equal(data.revisions[domain],current[domain],domain+' must match SQLite');
+    assert.equal(data.revisions[domain],current[domain],domain+' must match the committed PostgreSQL revision');
    }
    await Object.assign(last,data.revisions);
    return data.revisions;
