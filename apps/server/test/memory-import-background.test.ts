@@ -6,7 +6,6 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout} from 'node:timers/promises';
 import {buildApp} from '../src/app.js';
-import {SourceStore} from '../src/sources.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
 import {generatedMemoryOutput} from './fixtures/memory-planning.js';
@@ -17,12 +16,7 @@ test('HTTP import of a thousand generated originals rolls through bounded backgr
  const directory=mkdtempSync(join(tmpdir(),'mote-background-import-'));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-background-import-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  let extracts=0,reviews=0,planning=0,importId='',reviewBeforeImportComplete=false,releasePrefix!:()=>void,releaseTail!:()=>void;
- const prefixReviewed=new Promise<void>(resolve=>releasePrefix=resolve),priorCommitted=new Promise<void>(resolve=>releaseTail=resolve),upsert=SourceStore.prototype.upsert;
- // Pause the incoming stream after seven real receipts. The ordinary 5-second
- // workers must review this incomplete transport batch before input resumes.
- // Make the last receipt arrive after every earlier receipt has committed, so
- // its one-member tail is deterministic even when workers see varying prefixes.
- t.mock.method(SourceStore.prototype,'upsert',async function(this:SourceStore,...args:Parameters<SourceStore['upsert']>){if(args[1].externalId==='generated-7')await prefixReviewed;if(args[1].externalId==='generated-999')await priorCommitted;return upsert.apply(this,args);});
+ const prefixReviewed=new Promise<void>(resolve=>releasePrefix=resolve),priorCommitted=new Promise<void>(resolve=>releaseTail=resolve);
  const node=await buildApp(config,{backgroundWorker:true,prepareImport:async input=>{
   writeFileSync(join(input.workspace,'records.jsonl'),Array.from({length:1000},(_,index)=>JSON.stringify({item:{externalId:'generated-'+index,revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',title:'Generated reference '+index,text:'Generated reference '+index+' has no durable candidate.'},evidencePaths:input.inputPaths})).join('\n')+'\n');
   return {summary:'A thousand generated independent originals'};
@@ -40,6 +34,21 @@ test('HTTP import of a thousand generated originals rolls through bounded backgr
  const id=created.json().id;importId=id;
  for(let attempt=0;attempt<100;attempt++){if((await node.imports.get(id)).status==='awaiting_confirmation')break;await setTimeout(20);}
  assert.equal((await node.imports.get(id)).status,'awaiting_confirmation');
+ // Pause the validated input stream before grant.commit locks the job.
+ // The ordinary workers must review the seven-record prefix while the
+ // lease is renewable, then finish all earlier checkpoints before the tail.
+ const pauses:string[]=[],records=node.imports['validatedRecords'].bind(node.imports);
+ node.imports['validatedRecords']=async function*(...args){
+  for await(const record of records(...args)){
+   const {externalId}=record.item;
+   if(externalId==='generated-7'||externalId==='generated-999'){
+    assert.equal(node.store.db.inTransaction,false,'the transport pause must leave the import lease free to renew');
+    pauses.push(externalId);
+    await (externalId==='generated-7'?prefixReviewed:priorCommitted);
+   }
+   yield record;
+  }
+ };
  const confirmed=await node.app.inject({method:'POST',url:`/api/imports/${id}/confirm`,headers});assert.equal(confirmed.statusCode,202,confirmed.body);
  // Each phase waits for ordinary background scheduling. The tail cannot
  // consume a deadline that nearly expired while its receipt was still gated.
@@ -68,6 +77,8 @@ test('HTTP import of a thousand generated originals rolls through bounded backgr
  await waitForPhase('released tail imported and committed',120000,(imported,checkpoints)=>imported.status==='completed'&&checkpoints===1000);
  t.diagnostic(JSON.stringify({prefixMs:tailStarted-prefixStarted,tailMs:Date.now()-tailStarted}));
  assert.equal((await node.imports.get(id)).progress.imported,1000);
+ assert.deepEqual(pauses,['generated-7','generated-999']);
+ assert.deepEqual(await node.store.db.all("SELECT state,attempts FROM jobs WHERE kind='imports.commit' AND input->>'jobId'=$1",[id]),[{state:'succeeded',attempts:1}]);
  const receipts=await node.store.db.all('SELECT input_key,scope,job_id FROM memory_input_authorizations WHERE authorized=true');assert.equal(receipts.length,1000);assert.ok(receipts.every(receipt=>receipt.job_id),JSON.stringify({claimed:receipts.filter(receipt=>receipt.job_id).length,materials:await node.store.db.get("SELECT count(*) n FROM material_state WHERE kind='material_head' AND current"),requests:await node.store.db.all("SELECT (metadata_json->>'auto_authorized')::int AS auto_authorized,metadata_json->>'error' AS error,count(*) n FROM pipeline_work_queue WHERE kind='material_memory_request' GROUP BY 1,2"),jobs:await node.store.db.all("SELECT status,count(*) n FROM memory_jobs GROUP BY status"),checkpoints:await node.store.db.get('SELECT count(*) n FROM memory_checkpoints'),extracts,reviews}));
  const rows=await node.store.db.all('SELECT id FROM memory_jobs'),jobs=await Promise.all(rows.map(async row=>await node.memoryPipeline.get(String(row.id))));
  assert.equal(reviewBeforeImportComplete,true,'ready prefix is reviewed while the input stream is still importing');assert.ok(jobs.some(job=>job.workPackage?.inputs?.length===7)&&jobs.some(job=>job.workPackage?.inputs?.length===1),'partial prefix and trailing member finish without waiting for a full batch');assert.ok(jobs.some(job=>job.workPackage?.inputs?.length===8)&&jobs.length<1000,'ready arrivals are also packed into bulk work');assert.ok(jobs.every(job=>job.status==='completed'),JSON.stringify(jobs.filter(job=>job.status!=='completed').map(job=>({status:job.status,error:job.errorCode}))));
