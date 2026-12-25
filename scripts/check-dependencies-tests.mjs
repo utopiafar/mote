@@ -102,7 +102,14 @@ test('architecture gates reject business triggers, ambient fields in persistence
     await writeFile(join(root,'apps/server/src/assistant-followup.ts'),"const obsolete = store['db'];");
     await writeFile(join(root,'apps/server/src/managed-calendar.ts'),"const raw = 'SELECT id FROM action_proposals';");
     await writeFile(join(root,'apps/server/src/usage.ts'),"const raw = 'SELECT json FROM model_usage';");
+    await mkdir(join(root,'apps/server/src/plugins'),{recursive:true});
+    await writeFile(join(root,'apps/server/src/plugins/plugin-card-context.ts'),"import type {PgDatabase} from '../pg-database.js';");
+    await writeFile(join(root,'apps/server/src/conversation-queue.ts'),"const exists = await store.db.get('SELECT id FROM query_runs');");
+    await writeFile(join(root,'apps/server/src/conversation-steering.ts'),"const receipt = 'SELECT request_hash FROM query_runs';");
     const bad = run();
+    assert.match(bad.stderr,/gate-4:domain-boundary.*plugin-card-context.*storage import or SQL/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*conversation-queue.*raw storage access/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*conversation-steering.*storage import or SQL/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*usage\.ts.*storage import or SQL/);
     for(const call of ['getSource','update','compareAndSet','current'])assert.ok(bad.stderr.includes('await or return ')&&bad.stderr.includes('.'+call),bad.stderr);
     for(const access of ['reads.getItem','load',"ctx.sources['resetCoverage']",'get','links.update',"ctx['sources'].getSource"])assert.ok(bad.stderr.includes('await or return '+access),bad.stderr);

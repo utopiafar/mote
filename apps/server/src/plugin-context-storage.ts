@@ -14,11 +14,12 @@ import {
   type FactWindow,
   type NormalizedFact,
 } from './fact-stream.js';
-import { captureRangeSql } from './file-access.js';
+import { activeChunks, captureRangeSql, visibleCaptureSql } from './file-access.js';
+import { sourceRegisteredSql } from './unified-storage.js';
 import { hydrateDerivedCaptureText } from './ingest-adapters.js';
 import { projectionFence, LIBRARY_REVISION, ASSISTANT_REVISION, MEMORY_RESULTS_REVISION, CONNECTIONS_REVISION } from './projection-revisions.js';
 import { readDailyEvidenceStats, type DailyEvidenceCountRow } from './daily-evidence-stats.js';
-import { hiddenDependencies, readAssistantCards, touchesExcluded } from './plugins/plugin-card-context.js';
+import { type AssistantCardSummary, type EvidenceBody, touchesExcluded, visibleCardText } from './plugins/plugin-card-context.js';
 import { localDateKey, localDayUtcBounds, normalizeTimeZone } from './plugins/insight-dates.js';
 
 import type {MoteContextPort,VisibleCaptureSummary} from './plugins/plugin-context-service.js';
@@ -99,8 +100,95 @@ export class PluginContextStorage implements MoteContextPort {
   }
 
   queryAssistantCards(args:{after:string;before:string}){
-    return this.read(denied=>readAssistantCards(this.db,args,denied));
+    return this.read(denied=>this.cards(args,denied));
   }
+  /** Resolve dependencies on items and memories in one statement, then verify source pins in bulk.
+   * Card links are versioned. Retired versions must neither disclose nor veto a new one. */
+  private async hiddenDependencies(
+    owners:Array<{id:string;version?:string;body:EvidenceBody}>,
+    excluded:ReadonlySet<string>,
+    lineage?:Map<string,Set<string>>,
+  ){
+    const hidden=new Set<string>();
+    if(!owners.length)return hidden;
+    const roots=owners.map(({id,version,body})=>({
+      id,version,refs:[...(body.evidenceIds??[]),...(body.evidence??[]).flatMap(e=>e.id?[e.id]:[])],
+      sources:body.sourceContextDependencies?.map(pin=>pin.sourceId)??[],
+    }));
+    // One recursive term walks explicit links, nested memory receipts and
+    // material anchors. UNION eliminates cycles even for malformed graphs.
+    const rows=await this.db.all<{owner:string;target:string;type:string;visible:boolean;memory:EvidenceBody|null}>(`
+      WITH RECURSIVE roots AS (
+        SELECT * FROM jsonb_to_recordset($1::jsonb) r(id text,version text,refs jsonb,sources jsonb)
+      ), deps(owner,type,target) AS (
+        SELECT r.id,'item',jsonb_array_elements_text(r.refs) FROM roots r
+        UNION SELECT r.id,'source',jsonb_array_elements_text(r.sources) FROM roots r
+        UNION SELECT r.id,e.target_type,e.target_id FROM roots r JOIN evidence_links e ON e.owner_id=r.id
+          AND e.owner_type=CASE WHEN r.version IS NULL THEN 'memory' ELSE 'assistant_card' END
+          AND (r.version IS NULL OR e.role IN ('evidence:'||r.version,'context:'||r.version,'evidence','context'))
+        UNION SELECT d.owner,child.kind,child.id FROM deps d
+          LEFT JOIN memories m ON m.id=d.target
+          JOIN LATERAL (
+            SELECT e.target_type kind,e.target_id id FROM evidence_links e WHERE e.owner_type='memory' AND e.owner_id=d.target
+            UNION ALL SELECT 'item',jsonb_array_elements_text(m.json->'evidenceIds')
+            UNION ALL SELECT 'item',j->>'id' FROM jsonb_array_elements(m.json->'evidence') j
+            UNION ALL SELECT 'memory',jsonb_array_elements_text(m.json->'relatedMemoryIds')
+            UNION ALL SELECT 'source',j->>'sourceId' FROM jsonb_array_elements(m.json->'sourceContextDependencies') j
+            UNION ALL SELECT 'item',e.target_id FROM evidence_links e
+              WHERE e.owner_type='material_anchor' AND e.owner_id=d.target AND e.role='evidence' AND e.target_type='item'
+          ) child ON child.id IS NOT NULL WHERE d.type IN ('item','capture','memory')
+      )
+      SELECT d.owner,d.target,d.type,m.json memory,
+        CASE WHEN d.type='source' THEN EXISTS(SELECT FROM sources s WHERE s.id=d.target AND s.enabled AND NOT s.excluded
+          AND ${sourceRegisteredSql('s')} AND s.config_json->>'enabled' IS DISTINCT FROM 'false' AND s.id<>ALL($2))
+        WHEN m.id IS NOT NULL THEN m.status='published' AND m.superseded_by IS NULL
+          AND (m.valid_until IS NULL OR m.valid_until>now())
+        WHEN anchor.id IS NOT NULL THEN anchor.current AND EXISTS(SELECT FROM evidence_links l
+          WHERE l.owner_type='material_anchor' AND l.owner_id=d.target AND l.target_type='item' AND l.role='evidence')
+        ELSE i.id IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.canonical_item_id IS NULL
+          AND coalesce(i.source_id,'')<>ALL($2) AND coalesce(i.provenance_source_id,'')<>ALL($2)
+          AND ('device:'||coalesce(i.device_id,''))<>ALL($2) AND ${visibleCaptureSql(this.db)}
+          AND (c.id IS NULL OR a.id IS NOT NULL AND ${activeChunks}) END visible
+      FROM deps d LEFT JOIN memories m ON m.id=d.target AND d.type IN ('item','memory')
+      LEFT JOIN material_state anchor ON d.type='item' AND anchor.id='me:'||d.target AND anchor.kind='material_evidence'
+      LEFT JOIN item_chunks c ON d.type='item' AND c.id=d.target
+      LEFT JOIN item_outputs a ON a.id=c.artifact_id AND a.item_id=c.item_id AND a.kind='file_artifact'
+      LEFT JOIN items i ON i.id=coalesce(c.item_id,d.target) AND d.type IN ('item','capture')`,
+      [JSON.stringify(roots),[...excluded]]);
+    for(const row of rows){
+      if(lineage&&row.type!=='source'){
+        const ids=lineage.get(row.owner)??new Set<string>();
+        ids.add(row.target);
+        lineage.set(row.owner,ids);
+      }
+      if(!row.visible||row.memory&&touchesExcluded(row.memory,excluded))hidden.add(row.owner);
+    }
+    return hidden;
+  }
+
+  private async cards({after,before}:{after:string;before:string},excluded:ReadonlySet<string>){
+    type Row=Pick<AssistantCardSummary,'id'|'kind'|'state'>&{
+      version:string;created:Date;resolved:Date|null;body:EvidenceBody&{title?:string;gist?:string;body?:string}};
+    const rows=await this.db.all<Row>(`WITH current AS (
+      SELECT c.id,c.kind,c.state,c.created_at AS created,c.current_version AS version,
+        CASE WHEN c.state='resolved' THEN CASE WHEN v.state='resolved' THEN v.created_at ELSE c.updated_at END END AS resolved,
+        v.private_json AS body
+      FROM assistant_cards c JOIN assistant_card_versions v ON v.card_id=c.id AND v.version=c.current_version
+      WHERE c.state IN ('open','resolved') AND v.private_json IS NOT NULL AND NOT v.stale
+    ) SELECT * FROM current WHERE (created>=$1 AND created<$2) OR (resolved>=$1 AND resolved<$2)
+      ORDER BY created,id`,[after,before]);
+    const candidates=rows.flatMap(row=>{
+      const preview=visibleCardText(row.body,excluded);
+      return preview?[{...row,preview}]:[];
+    });
+    const lineage=new Map<string,Set<string>>();
+    const hidden=await this.hiddenDependencies(candidates,excluded,lineage);
+    return candidates.flatMap(({id,kind,state,created,resolved,preview})=>hidden.has(id)?[]:[{
+      id,kind,state,createdAt:created.toISOString(),resolvedAt:resolved?.toISOString()??null,
+      ...preview,evidenceIds:[...(lineage.get(id)??[])],
+    }]);
+  }
+
   queryDailyEvidence(args:Parameters<MoteContextPort['queryDailyEvidence']>[0]){
     return this.read(async denied=>{
       const zone=normalizeTimeZone(args.timeZone);
@@ -180,7 +268,7 @@ export class PluginContextStorage implements MoteContextPort {
     return this.read(denied=>this.memories(args,limit,denied));
   }
   private async memories(args:Parameters<MoteContextPort['queryHistoricalMemories']>[0],limit:number|null,denied:ReadonlySet<string>){
-    type Row={id:string;created_at:Date;at:Date;tier:string;event_time_basis:string;body:Parameters<typeof touchesExcluded>[0]&
+    type Row={id:string;created_at:Date;at:Date;tier:string;event_time_basis:string;body:EvidenceBody&
       {title?:string;statement?:string;status?:string;supersededBy?:string}};
     const rows=await this.db.all<Row>(`SELECT id,created_at,tier,event_time_basis,json body,
       coalesce(event_start,valid_from,CASE WHEN sort_at>0 THEN to_timestamp(sort_at/1000.0) END,created_at) at
@@ -191,7 +279,7 @@ export class PluginContextStorage implements MoteContextPort {
       ORDER BY sort_at,created_at,id LIMIT $7`,[args.after,args.before,args.consolidations!=='only',
         Date.parse(args.after),Date.parse(args.before),!!args.consolidations,limit]);
     const candidates=rows.filter(({body})=>body.status==='published'&&!body.supersededBy&&!touchesExcluded(body,denied));
-    const hidden=await hiddenDependencies(this.db,candidates,denied);
+    const hidden=await this.hiddenDependencies(candidates,denied);
     return candidates.flatMap(({id,body,at,tier,created_at,event_time_basis})=>hidden.has(id)?[]:[{
       id,eventIso:at.toISOString(),...(tier==='consolidated'?{consolidatedAt:created_at.toISOString()}:{}),
       eventTimeBasis:normalizeBasis(event_time_basis),title:typeof body.title==='string'?body.title:'',

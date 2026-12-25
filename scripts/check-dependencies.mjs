@@ -188,7 +188,7 @@ function checkDomainConsumers(root,violations){
     'owner-library-browse','plugin-center','plugins/archive-export','plugins/vault-storage-routes','model-evidence-authority',
     'plugins/insight-auto-analyzer','plugins/auxiliary-asr','plugins/action-capabilities','plugins/outbound-export-host','plugins/import-services','features/memory/runtime','plugins/query-preparation','plugins/query-runs','plugins/query-runtime',
     'conversation-queue','conversation-steering',
-    'plugins/plugin-context-service','plugins/climate-map/index','plugins/climate-map/store','plugins/spending-ledger/index',
+    'plugins/plugin-context-service','plugins/plugin-card-context','plugins/climate-map/index','plugins/climate-map/store','plugins/spending-ledger/index',
     'plugins/browsing-footprint/index','plugins/time-allocation/index','connectors/registry','plugins/connector-host-adapter','plugins/service-plugin-loader','plugins/agent-view-routes']
       .map(file=>join(root,'apps/server/src',file+'.ts')).filter(file=>existsSync(file));
   const journeys=['feishu-session-connector','feishu-sync','notion-connector','slack-connector','slack-sync']
