@@ -1,6 +1,6 @@
 import {discardImportPreview} from './import-recovery.js';
 import type {InternalJob} from './imports.js';
-import {durableAssetHashes,validateChunkMetadata,UnsupportedAssetFormat} from './assets.js';
+import {assetPartChecksums,durableAssetHashes,validateChunkMetadata,UnsupportedAssetFormat} from './assets.js';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -21,16 +21,18 @@ async function checkEpoch(db:PgDatabase) {
 }
 
 async function contents(db:PgDatabase) {
-  const assets=await db.all<{hash:string;parts:number;bytes:number;format:string}>(`SELECT hash,parts,bytes,format FROM assets
+  if(await db.get(`SELECT FROM (${durableAssetHashes}) refs
+    WHERE NOT EXISTS(SELECT FROM assets WHERE hash=refs.h) LIMIT 1`))throw Error('Missing asset for a durable original');
+  const rows=await db.all<{hash:string;parts:number;bytes:number;format:string;metadata_json:string}>(`SELECT hash,parts,bytes,format,metadata_json::text FROM assets
     ORDER BY hash`);
-  try{for(const asset of assets)validateChunkMetadata(asset);}
+  try{for(const asset of rows)validateChunkMetadata(asset);}
   catch(error){
     if(error instanceof UnsupportedAssetFormat)throw Error('Invalid asset format',{cause:error});
     throw error;
   }
   const builds=(await db.all<{metadata_json:BuildInstance}>(
     "SELECT metadata_json FROM plugin_control_state WHERE kind='plugin_build_instance' ORDER BY control_seq")).map(row=>row.metadata_json);
-  return {assets,builds};
+  return {assets:rows.map(asset=>({...asset,partChecksums:assetPartChecksums(asset)})),builds};
 }
 
 // The state contract reserves credentials for private configuration. Also

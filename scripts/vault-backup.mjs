@@ -42,7 +42,7 @@ async function archivePaths(source){
 async function vaultFiles(root,snapshot,verifyPackage,checksums){
   const {FILE_PART_BYTES}=await import('@mote/shared');
   const paths=await packageFiles(root,snapshot.builds,verifyPackage);
-  for(const {hash,parts,bytes} of snapshot.assets){
+  for(const {hash,parts,bytes,partChecksums} of snapshot.assets){
     const digest=createHash('sha256');
     let total=0;
     for(let part=0;part<parts;part++){
@@ -52,7 +52,9 @@ async function vaultFiles(root,snapshot,verifyPackage,checksums){
       if(!await exists(path))throw Error('ENOENT: referenced content is missing');
       await ordinarySource(path);
       if((await lstat(path)).size!==Math.min(FILE_PART_BYTES,bytes-part*FILE_PART_BYTES))throw Error('Asset part size mismatch');
-      for await(const chunk of createReadStream(path)){digest.update(chunk);total+=chunk.length;}
+      const partDigest=createHash('sha256');
+      for await(const chunk of createReadStream(path)){digest.update(chunk);partDigest.update(chunk);total+=chunk.length;}
+      if(partChecksums&&partDigest.digest('hex')!==partChecksums[part])throw Error('Asset part checksum mismatch');
       paths.push(name);
     }
     if(total!==bytes||digest.digest('hex')!==hash)throw Error('Asset content checksum mismatch');

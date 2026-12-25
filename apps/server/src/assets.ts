@@ -36,6 +36,15 @@ export const durableAssetHashes=`
       UNION SELECT content_text FROM item_outputs WHERE kind='file_snapshot_text'
       UNION SELECT metadata_json->>'asset_hash' FROM material_state WHERE kind IN ('material_block','material_block_version')
      ) live WHERE h IS NOT NULL`;
+export function assetPartChecksums(asset:Pick<Asset,'parts'|'metadata_json'>):readonly string[]|undefined{
+  if(!asset.metadata_json)return;
+  const checksums=JSON.parse(asset.metadata_json)?.partChecksums;
+  if(checksums===undefined)return;
+  if(!Array.isArray(checksums)||checksums.length!==asset.parts||checksums.some(value=>typeof value!=='string'||!/^[a-f0-9]{64}$/.test(value)))
+    throw new StoreError('Invalid asset part checksums',500);
+  return checksums;
+}
+
 export class AssetStore {
  readonly directory:string;
  private uploads=new Map<string,Promise<unknown>>();
@@ -92,7 +101,7 @@ export class AssetStore {
    if(old){
     validateChunkMetadata(old);
     if(old.bytes!==size||old.parts!==parts)throw new StoreError('Asset metadata conflict',409);
-    const checksums=this.parsePartChecksums(old);
+    const checksums=assetPartChecksums(old);
     if(!Array.isArray(checksums)||checksums.length!==parts||parts&&checksums[0]!==hash)throw new StoreError('Asset checksum mismatch',500);
    }
    if(parts&&contentFileExists(path)){
@@ -215,8 +224,7 @@ export class AssetStore {
   const path=join(parent,String(index)),plain=path+'.plain';
   if(existsSync(plain)){privateFile(plain);if(statSync(plain).size>FILE_PART_BYTES)throw new StoreError('Asset part exceeds request resources',500);}
   const bytes=readContentFile(path);
-  let expected=partChecksums?.[index];
-  if(expected===undefined&&!partChecksums&&asset.metadata_json){try{const parsed=JSON.parse(asset.metadata_json) as {partChecksums?:string[]};expected=parsed.partChecksums?.[index];}catch{}}
+  const expected=(partChecksums??assetPartChecksums(asset))?.[index];
   if(expected&&hashOf(bytes)!==expected)throw new StoreError('Asset checksum mismatch',500);
   return bytes;
  }
@@ -226,24 +234,19 @@ export class AssetStore {
   const info=await statPrivateFileAsync(plain);
   if(info&&info.size>FILE_PART_BYTES)throw new StoreError('Asset part exceeds request resources',500);
   const bytes=await readContentFileAsync(path);
-  let expected=partChecksums?.[index];
-  if(expected===undefined&&!partChecksums&&asset.metadata_json){try{const parsed=JSON.parse(asset.metadata_json) as {partChecksums?:string[]};expected=parsed.partChecksums?.[index];}catch{}}
+  const expected=(partChecksums??assetPartChecksums(asset))?.[index];
   if(expected&&hashOf(bytes)!==expected)throw new StoreError('Asset checksum mismatch',500);
   return bytes;
  }
- private parsePartChecksums(asset:Asset):readonly string[]|undefined{
-  if(!asset.metadata_json)return undefined;
-  try{return (JSON.parse(asset.metadata_json) as {partChecksums?:string[]}).partChecksums;}catch{return undefined;}
- }
  verify(asset:Asset){const digest=createHash('sha256');let total=0;for(const bytes of this.parts(asset)){total+=bytes.length;digest.update(bytes);}if(total!==asset.bytes||digest.digest('hex')!==asset.hash)throw new StoreError('Asset checksum mismatch',500);}
- private *parts(asset:Asset){const checksums=this.parsePartChecksums(asset);for(let index=0;index<asset.parts;index++){const bytes=this.part(asset,index,checksums);if(bytes.length!==Math.min(FILE_PART_BYTES,asset.bytes-index*FILE_PART_BYTES))throw new StoreError('Asset part size mismatch',500);yield bytes;}}
+ private *parts(asset:Asset){const checksums=assetPartChecksums(asset);for(let index=0;index<asset.parts;index++){const bytes=this.part(asset,index,checksums);if(bytes.length!==Math.min(FILE_PART_BYTES,asset.bytes-index*FILE_PART_BYTES))throw new StoreError('Asset part size mismatch',500);yield bytes;}}
  bytes(hash:string,start=0,end?:number){return this.bytesAsync(hash,start,end);}
  async *bytesAsync(hash:string,start=0,end?:number):AsyncGenerator<Buffer>{
   const pin=await this.store.db.holdReadLock('asset:'+hash);
   try{
    const asset=await this.get(hash);end??=asset.bytes-1;
    if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end>=asset.bytes||start>end){if(asset.bytes===0&&start===0)return;throw new StoreError('Invalid asset range',416);}
-   const checksums=this.parsePartChecksums(asset);
+   const checksums=assetPartChecksums(asset);
    for(let part=Math.floor(start/FILE_PART_BYTES);part<=Math.floor(end/FILE_PART_BYTES);part++){
     const bytes=await this.partAsync(asset,part,checksums);
     pin.assertHeld();
@@ -255,7 +258,7 @@ export class AssetStore {
   const asset=await this.get(hash);
   if(asset.bytes>ASSET_BUFFER_MAX_BYTES)throw new StoreError('Asset exceeds the in-memory read budget; use the original stream',413);
   if(asset.parts===1){
-   const checksum=this.parsePartChecksums(asset)?.[0];
+   const checksum=assetPartChecksums(asset)?.[0];
    if(checksum!==undefined&&checksum!==hash)throw new StoreError('Asset checksum mismatch',500);
    const bytes=this.part(asset,0,[hash]);
    if(bytes.length!==asset.bytes)throw new StoreError('Asset part size mismatch',500);

@@ -75,3 +75,30 @@ test('external backup restores into an empty database only, without credentials,
  assert.deepEqual(await readdir(target),['files']);
  assert.equal((await readdir(root)).some(name=>name.startsWith('.mote-restore-')),false);
 });
+
+import {createBackup} from '../../../scripts/vault-backup.mjs';
+
+test('offline backup rejects every lost original and incorrect part metadata before publishing',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'generated-originals-')),source=join(root,'source'),out=join(root,'out');
+ const store=await openTestStore(source),database=await testDatabaseUrl(source);
+ t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true});});
+ const bytes=Buffer.from('generated immutable bytes'),{hash}=await new ArchivedFileStore(store).put({name:'original.txt',bytes});
+ const part=join(source,'files','objects',hash,'0.plain');
+ const backup=()=>createBackup(source,out,database);
+ const reject=async(pattern:RegExp)=>{
+   await assert.rejects(backup(),pattern);
+   await assert.rejects(readdir(out),{code:'ENOENT'});
+   assert.ok(await store.db.get('SELECT FROM items WHERE asset_hash=$1',[hash]));
+ };
+ await store.db.run("UPDATE assets SET metadata_json=$1 WHERE hash=$2",[{partChecksums:['0'.repeat(64)]},hash]);
+ await reject(/part checksum/i);
+ await store.db.run("UPDATE assets SET metadata_json=$1 WHERE hash=$2",[{partChecksums:[hash]},hash]);
+ await rm(part);await reject(/missing/);
+ await writeFile(part,Buffer.alloc(bytes.length));
+ await store.db.run("UPDATE assets SET metadata_json=$1 WHERE hash=$2",[{partChecksums:[sha256(Buffer.alloc(bytes.length))]},hash]);
+ await reject(/content checksum/i);
+ await writeFile(part,bytes);
+ await store.db.run('DELETE FROM assets WHERE hash=$1',[hash]);
+ await reject(/missing asset/i);
+ assert.deepEqual(await readFile(part),bytes);
+});
