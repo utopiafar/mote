@@ -200,7 +200,10 @@ function checkDomainConsumers(root,violations){
     journeys.push(join(root,'apps/web/test/'+name+'.test.ts'));
   journeys.push(join(root,'apps/web/test/experience-fixtures.tsx'));
   consumers.push(...journeys);
-  if(existsSync(join(root,'tsconfig.central-fixtures.json'))) {
+  // The small synthetic gate fixtures need no manifest. A repository check
+  // must still reject missing consumers even if their typecheck was removed.
+  if(existsSync(join(root,'package.json'))) {
+    if(!existsSync(join(root,'tsconfig.central-fixtures.json')))violations.push('[gate-4:domain-boundary] missing tsconfig.central-fixtures.json');
     consumers.push(...['apps/ios/test-fixtures/central-swift-contract.ts','apps/android/test-fixtures/central-kotlin-contract.ts',
       'apps/desktop/test/plugin-work-history-workspace.test.ts','apps/desktop/test/content-search-contract.mts',
       'apps/desktop/test/source-context-contract.mts'].map(file=>join(root,file)));

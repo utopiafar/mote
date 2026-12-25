@@ -10,6 +10,7 @@
     "types": ["node"]
   },
   "include": [
+    "scripts/benchmark-review-retrieval.ts",
     "apps/server/src/**/*.d.ts",
     "apps/web/src/**/*.d.ts",
     "apps/web/test/jsdom.d.ts",

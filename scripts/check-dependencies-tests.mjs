@@ -82,7 +82,7 @@ test('architecture gates reject business triggers, ambient fields in persistence
       export interface InputStampInput { contentHash: string; }
       export function computeInputStamp(input: InputStampInput) { return input.contentHash; }
     `);
-    await writeFile(join(root,'tsconfig.central-fixtures.json'),'{}');
+    await writeFile(join(root,'package.json'),'{}');
     await mkdir(join(root,'official-plugins/example'),{recursive:true});
     await writeFile(join(root,'official-plugins/example/plugin.mjs'),`
       async function scan(ctx,pin){
@@ -109,6 +109,7 @@ test('architecture gates reject business triggers, ambient fields in persistence
     await writeFile(join(root,'apps/server/src/conversation-steering.ts'),"const receipt = 'SELECT request_hash FROM query_runs';");
     const bad = run();
     assert.match(bad.stderr,/gate-4:domain-boundary.*missing.*central-kotlin-contract/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*missing.*tsconfig.central-fixtures/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*plugin-card-context.*storage import or SQL/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*conversation-queue.*raw storage access/);
     assert.match(bad.stderr,/gate-4:domain-boundary.*conversation-steering.*storage import or SQL/);
