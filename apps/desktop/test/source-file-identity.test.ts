@@ -189,7 +189,7 @@ it('withholds absences until a returned unverified root completes verification a
   const missing=await scanSourceFiles(selected,DEFAULT_SOURCE_OPTIONS,undefined,undefined,checkpoint(first));
   await rm(join(offline,'b.md'));await rename(offline,selected);
   const next=DirectoryCatalog.prototype.next;let cut=false;
-  const spy=vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(limit,excluded){
+  const spy=vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(this:DirectoryCatalog,limit,excluded){
     const batch=await next.call(this,limit,excluded);
     if(!cut && batch.candidates.length){cut=true;return {...batch,faulted:true};}
     return batch;
@@ -219,7 +219,7 @@ it('records only a metadata version in reference mode and never calls it a full 
 it.each(['replace','modify'] as const)('rejects a %s between enumeration and the first fstat',async change=>{
   const path=join(root,'a.md');await writeFile(path,'Generated original');
   const next=DirectoryCatalog.prototype.next;
-  vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(limit,excluded){
+  vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(this:DirectoryCatalog,limit,excluded){
     const batch=await next.call(this,limit,excluded);
     if(batch.candidates.length){if(change==='replace')await rename(path,join(root,'.old'));await writeFile(path,'Generated changed body');}
     return batch;
@@ -249,7 +249,7 @@ it('does not attach a failed replacement to the previous ID when the next scan r
   const first=await scanSourceFiles(root,DEFAULT_SOURCE_OPTIONS),old=first.items[0].externalId;
   await rename(path,join(root,'.old'));await writeFile(path,'Generated replacement');
   const next=DirectoryCatalog.prototype.next;
-  const spy=vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(limit,excluded){
+  const spy=vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(this:DirectoryCatalog,limit,excluded){
     const batch=await next.call(this,limit,excluded);
     if(batch.candidates.length){await rename(path,join(root,'.replacement'));await writeFile(path,'Generated final');}
     return batch;
