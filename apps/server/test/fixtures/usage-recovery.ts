@@ -15,3 +15,22 @@ export function usageStorageCounts(store:EvidenceStore){
     (SELECT count(*) FROM model_usage) AS receipts,
     (SELECT count(*) FROM model_prices) AS prices`);
 }
+
+/** Observe only rows already durable at the boundary being tested.
+ * A UsageLedger read drains pending operations and would conceal a race. */
+export async function durableUsage(store:EvidenceStore){
+  return (await store.db.all<{json:import('@mote/shared').UsageReceipt}>(
+    'SELECT json FROM model_usage ORDER BY created_at,id'
+  )).map(row=>row.json);
+}
+
+export async function foregroundPublications(store:EvidenceStore){
+  return (await store.db.get<{conversations:number;turns:number;insights:number}>(`SELECT
+    (SELECT count(*) FROM conversations) AS conversations,
+    (SELECT count(*) FROM conversation_turns) AS turns,
+    (SELECT count(*) FROM insights) AS insights`))!;
+}
+
+export async function succeededJobs(store:EvidenceStore,operationId:string){
+  return (await store.db.get<{n:number}>("SELECT count(*) n FROM jobs WHERE operation_id=$1 AND state='succeeded'",[operationId]))!.n;
+}

@@ -134,7 +134,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
     prepare:async(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress'])=>{
       const runs=getRuns();
       const message=await assertMessage(work.id.slice('query:'.length),body);if(message)await conversations.assertSteeringSettled(message.id);
-      const amendments=message?await acceptedConversationAmendments(dependencies,message):[],keys=amendments.map(value=>value.key),saved=runs.payload<SavedQuery>(work.id);
+      const amendments=message?await acceptedConversationAmendments(dependencies,runs,message):[],keys=amendments.map(value=>value.key),saved=runs.payload<SavedQuery>(work.id);
       const recover=keys.length&&!saved.prepared,original=amendments[0]?.preparation;
       if(recover&&(!original||amendments.some(item=>item.preparation?.fingerprint!==original.fingerprint)))throw new ExecutionFailure('blocked','steering_input_unavailable');
       const prepared=await prepareQuery.prepare(body,work,signal,onProgress,recover?original?.historyBeforeSeq:undefined);
@@ -153,7 +153,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
       const active=await assertMessage(operation.slice(6),saved.hostRequest);
       if(!active)throw new StoreError('Conversation steering owner is no longer available',409);
       await conversations.assertSteeringSettled(active.id);
-      await acceptedConversationAmendments(dependencies,active);
+      await acceptedConversationAmendments(dependencies,getRuns(),active);
     },async ()=>await steerConversation(input,async value=>{
       const operation=value.traceContext?.operationId;
       const message=conversationMemory&&!value.skill&&(!value.responseMode||value.responseMode==='answer')&&operation?.startsWith('query:')
@@ -184,7 +184,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
       if(message){
         await conversations.assertSteeringSettled(message.id);
         const preparedKeys=new Set(saved.steeringPreparedFor??[]);
-        if((await acceptedConversationAmendments(dependencies,message)).some(amendment=>amendment.hostRunId!==result.runId&&!preparedKeys.has(amendment.key)))throw new StoreError('A late result did not consume the accepted owner amendment',409);
+        if((await acceptedConversationAmendments(dependencies,runs,message)).some(amendment=>amendment.hostRunId!==result.runId&&!preparedKeys.has(amendment.key)))throw new StoreError('A late result did not consume the accepted owner amendment',409);
         if(evidenceIds?.length===0&&(result.citations.length||(result.evidenceDependencies?.ids.length??0)>0||result.evidenceDependencies?.complete===false||(result.sourceContextDependencies?.length??0)>0))throw new StoreError('Query result is outside the empty selection',409);
         // Preparation suppresses archive tools for an empty selection by
         // omitting the array from the agent input. Restore the owner's actual

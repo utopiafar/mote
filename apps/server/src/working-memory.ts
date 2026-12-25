@@ -1,5 +1,5 @@
 import {asyncFilter} from './async-collections.js';
-import {lockEvidence} from './pg-evidence.js';
+import {writeConversation} from './conversations.js';
 import {estimateSerializedTokens,type ContextBudgetResult,type QueryInput} from '@mote/agent';
 import type {EvidenceDependencies,QueryResult} from '@mote/shared';
 import type {Conversation,ConversationTurn} from './conversations.js';
@@ -37,8 +37,7 @@ export class WorkingMemory {
   }
   /** Start a new working context without changing the stable conversation or its history. */
   async reset(id:string):Promise<ContextState> {
-    return await this.store.db.transaction(async tx=>{
-      await lockEvidence(tx,['conversation:writer']);
+    return await writeConversation(this.store,async tx=>{
       const state=await this.state(id);
       const row=await tx.get(`SELECT greatest(coalesce((json->>'nextSeq')::int,0),
         coalesce((SELECT max(idx)+1 FROM conversation_turns WHERE conversation_id=$1),0)) next_seq
@@ -197,8 +196,7 @@ export class WorkingMemory {
       summaryText=result.answer;
       sourceContextDependencies=combineSourceContextDependencies([sourceContextDependencies,result.sourceContextDependencies]);
     }
-    const commit=async ()=>await this.store.db.transaction(async db=>{
-        await lockEvidence(db,['conversation:writer']);
+    const commit=async ()=>await writeConversation(this.store,async db=>{
         await assertSourceContextDependencies(this.sourceContexts,sourceContextDependencies);
         const row=await db.get('SELECT value AS json FROM runtime_state WHERE key=$1',['wm:'+conversation.id]),actual=row?String(row.json):undefined;
         if(!await db.get('SELECT 1 FROM conversations WHERE id=$1 FOR UPDATE',[conversation.id])||JSON.stringify(previous)!==actual||(await this.state(conversation.id)).version!==state.version||this.commitFingerprint(await this.conversations.get(conversation.id),state.startSeq,coveredThroughSeq)!==commitFingerprint)throw new StoreError('Conversation changed while compacting',409);

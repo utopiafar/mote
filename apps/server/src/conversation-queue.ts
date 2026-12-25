@@ -73,9 +73,6 @@ export class ConversationQueue {
       void this.run(message).finally(()=>{this.active.delete(message.id);this.wake();});
     }
   }
-  private async transaction<T>(write:()=>Promise<T>){
-    return await this.dependencies.store.db.transaction(async()=>await write());
-  }
   async admit(input:ConversationMessageInput){
     const {store,files,conversations,modelAuthorizationHost,modelSettings,evidenceReader}=this.dependencies;
     const prior=await conversations.messageByClientRequestId(input.clientRequestId);
@@ -101,17 +98,17 @@ export class ConversationQueue {
       return {id,name:'',mimeType:''};
     });
     const profile=modelSettings.select('chat',input.modelProfileId),connections=[...this.dependencies.availableModelConnections(),agentModelConnection({kind:'profile',id:profile.id},{...profile.settings,model:input.modelOverride??profile.settings.model})];
-    const message=await this.transaction(async()=>{
+    const message=await conversations.changeTurns(async()=>{
       const supplementTask=input.supplementTaskId&&await this.dependencies.taskSteering?.explicitReference(input.supplementTaskId,input.conversationId,input.scope);
       if(input.supplementTaskId&&!supplementTask)throw new StoreError('Task cannot receive a supplement',409);
       let saved=await conversations.receive({conversationId:input.conversationId,clientRequestId:input.clientRequestId,question:input.question,...scope,...(input.modelProfileId?{modelProfileId:input.modelProfileId}:{}),...(input.modelOverride?{modelOverride:input.modelOverride}:{}),...(attachments.length?{attachments}:{}),...(supplementTask?{supplementTask}:{})});
       // This owner command and its manual model authority commit together. A
       // restart can resume it without inventing automatic permission.
       modelAuthorizationHost.control.manual('owner-query:'+saved.id,'manual',[],connections);
-      if(saved.status==='accepted'&&await store.db.get("SELECT 1 FROM conversation_turns WHERE conversation_id=$1 AND idx<$2 AND json->>'status' IN ('accepted','queued','running') LIMIT 1",[saved.conversationId,saved.seq]))saved=await conversations.queue(saved.id,{expectedVersion:saved.version});
+      if(saved.status==='accepted'&&await conversations.hasEarlierPending(saved))saved=await conversations.queue(saved.id,{expectedVersion:saved.version});
       return saved;
-    });
-    this.suspended.clear();this.wake();return await this.view(message);
+    },()=>{this.suspended.clear();this.wake();});
+    return await this.view(message);
   }
 
   async view(message:ConversationMessage){
@@ -128,33 +125,33 @@ export class ConversationQueue {
   }
   async get(conversationId:string,id:string){const message=await this.dependencies.conversations.message(id);if(message.conversationId!==conversationId)throw new StoreError('Conversation message not found',404);return await this.view(message);}
   async cancel(conversationId:string,id:string){
-    return await this.transaction(async()=>{
+    return await this.dependencies.conversations.changeTurns(async()=>{
       const message=await this.dependencies.conversations.message(id);if(message.conversationId!==conversationId)throw new StoreError('Conversation message not found',404);
       const cancelled=message.taskSteering&&this.dependencies.taskSteering?await this.dependencies.taskSteering.cancel(message):await this.dependencies.conversations.cancel(id);
-      if(cancelled.runId&&await this.dependencies.store.db.get('SELECT 1 FROM query_runs WHERE id=$1',[cancelled.runId])&&(await this.runs.get(cancelled.runId)).status==='running')await this.runs.cancel(cancelled.runId);
+      if(cancelled.runId&&await this.runs.status(cancelled.runId)==='running')await this.runs.cancel(cancelled.runId);
       if(message.steering&&['pending','accepted','unknown'].includes(message.steering.state)){
         // Already delivered words cannot be recalled. Withdraw the affected
         // current task/result rather than pretending the provider forgot them.
         const target=await this.dependencies.conversations.message(message.steering.targetMessageId);
         if(target.conversationId===conversationId&&target.runId===message.steering.targetRunId&&['accepted','queued','running'].includes(target.status)){
           await this.dependencies.conversations.cancel(target.id);
-          if(target.runId&&await this.dependencies.store.db.get('SELECT 1 FROM query_runs WHERE id=$1',[target.runId])&&(await this.runs.get(target.runId)).status==='running')await this.runs.cancel(target.runId);
+          if(target.runId&&await this.runs.status(target.runId)==='running')await this.runs.cancel(target.runId);
         }
       }
-      this.dependencies.store.db.afterCommit(()=>{this.suspended.clear();this.wake();});
       return await this.view(cancelled);
-    });
+    },()=>{this.suspended.clear();this.wake();});
   }
 
   private async run(initial:ConversationMessage){
-    const {conversations,store,modelAuthorizationHost}=this.dependencies;
+    const {conversations,modelAuthorizationHost}=this.dependencies;
     try{
       let message=await conversations.message(initial.id);
       if(!['accepted','queued','running'].includes(message.status))return;
       if(!message.runId)message=await conversations.attachRun(message.id,message.id,{expectedVersion:message.version});
       if(message.status==='queued')message=await conversations.running(message.id,{expectedVersion:message.version});
       const id=message.runId!;
-      if(!await store.db.get('SELECT 1 FROM query_runs WHERE id=$1',[id])||!this.runs.isActive(id)&&(await this.runs.get(id)).status==='running'){
+      const status=await this.runs.status(id);
+      if(status===undefined||status==='running'&&!this.runs.isActive(id)){
         const input=await conversationQueryInput(this.dependencies,message);
         await modelAuthorizationHost.control.run('owner-query:'+id,async()=>{if(this.closed)return;await this.runs.start(id,input);});
         if(this.closed)return;

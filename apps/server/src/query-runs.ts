@@ -1,3 +1,4 @@
+import {writeConversation} from './conversations.js';
 import {lockEvidence} from './pg-evidence.js';
 import {asyncMap} from './async-collections.js';
 import {createHash,randomUUID} from 'node:crypto';
@@ -213,6 +214,12 @@ export class QueryRuns {
       ...(run.error?.code?{error:run.error.code}:{}),
       scope:{},
     };
+  }
+
+  /** The queue needs only durable admission and settlement, without progress
+   * projections or a wait for unrelated usage callbacks. */
+  async status(id:string){
+    return (await this.store.db.get<{status:QueryRun['status']}>("SELECT json->>'status' AS status FROM query_runs WHERE id=$1",[id]))?.status;
   }
 
   async messageReceipt(workId:string){
@@ -526,7 +533,7 @@ export class QueryRuns {
 
   private commitSuccess(live:LiveRun,answer:QueryResult,signal:AbortSignal){
     const {id}=live;
-    return this.store.db.transaction(async tx=>{
+    return writeConversation(this.store,async tx=>{
       if(live.cancelled||live.invalidatedError||!await this.exists(id))throw new StoreError('Query run is no longer active',409);
       await this.callbacks.assertModelWork?.(live.work);
       const run=await this.raw(id,true);
@@ -557,7 +564,7 @@ export class QueryRuns {
 
   private commitFailure(live:LiveRun,error:unknown,timedOut:boolean){
     const {id}=live,failure=safeError(error);
-    return this.store.db.transaction(async tx=>{
+    return writeConversation(this.store,async tx=>{
       if(!await this.exists(id))return;
       const run=await this.raw(id,true);
       if(run.status!=='running')return;

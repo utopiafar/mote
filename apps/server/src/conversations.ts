@@ -1,6 +1,7 @@
 import {asyncFlatMap,asyncMap} from './async-collections.js';
 import {isDeepStrictEqual} from 'node:util';
 import {lockEvidence} from './pg-evidence.js';
+import type {PgTransaction,PgTransactionOptions} from './pg-database.js';
 import {inheritRetiredConversationRoots,unavailableHistoryEvidence} from './conversation-retention.js';
 import {createHash,randomUUID} from 'node:crypto';
 import type {QueryInput} from '@mote/agent';
@@ -45,6 +46,16 @@ const scopeOf=(input:ConversationScope):ConversationScope=>{
   }
   return scope;
 };
+
+// Request identities, sequence numbers and steering span multiple turns.
+// Every joint mutation takes the writer before locking a run or a turn.
+// Otherwise settlement and a continuation can each wait for the other.
+export function writeConversation<T>(store:Store,write:(tx:PgTransaction)=>Promise<T>,options?:PgTransactionOptions){
+  return store.db.transaction(async tx=>{
+    await lockEvidence(tx,['conversation:writer']);
+    return write(tx);
+  },options);
+}
 
 /** Owner-only conversations share the vault's private PostgreSQL storage. */
 export class Conversations {
@@ -102,7 +113,7 @@ export class Conversations {
   async get(id:string):Promise<Conversation> {return await this.read(id);}
   /** Storage-level helper for generated fixtures; no HTTP admission creates a
    * side conversation any more. */
-  async create():Promise<{id:string}> {return await this.transaction(async()=>await this.createEmpty());}
+  async create():Promise<{id:string}> {return await this.changeTurns(async()=>await this.createEmpty());}
   private async createEmpty():Promise<{id:string}> {
     const id=randomUUID(),now=new Date().toISOString();
     await this.store.db.run('INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES($1,$2,$3,$4,$5)',[id,'',now,now,JSON.stringify({scope:{},turnCount:0,status:'completed',bytes:0,revision:0,nextSeq:0})]);
@@ -111,7 +122,7 @@ export class Conversations {
   }
   /** A stable, owner-local identity; deleting the conversation starts a new one. */
   async main():Promise<{id:string}> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const saved=await this.store.db.get("SELECT value FROM runtime_state WHERE key='main-conversation-id'");
       const id=saved&&String(saved.value);
       if(id&&await this.store.db.get('SELECT 1 FROM conversations WHERE id=$1',[id]))return {id};
@@ -217,7 +228,7 @@ export class Conversations {
     if(typeof question!=='string'||!question.trim())throw new StoreError('Conversation message requires a question',400);
     if(input.clientRequestId!==undefined&&(typeof input.clientRequestId!=='string'||!input.clientRequestId||input.clientRequestId.length>200))throw new StoreError('Invalid client request id',400);
     const now=new Date().toISOString();
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       if(input.clientRequestId){
         const existing=await this.store.db.get("SELECT conversation_id,json::text FROM conversation_turns WHERE client_request_id=$1 LIMIT 1",[input.clientRequestId]) as {conversation_id:string;json:string}|undefined;
         if(existing){
@@ -248,6 +259,11 @@ export class Conversations {
     return rows.map(row=>({conversationId:String(row.conversation_id),...JSON.parse(String(row.json)) as ConversationTurn}));
   }
 
+  async hasEarlierPending(message:ConversationMessage){
+    return Boolean(await this.store.db.get(`SELECT 1 FROM conversation_turns WHERE conversation_id=$1
+      AND idx<$2 AND ${pendingStatus()} LIMIT 1`,[message.conversationId,message.seq]));
+  }
+
   /** The earliest unfinished message in each conversation, independent of wall-clock order. */
   async pendingHeads({parallel=false}:{parallel?:boolean}={}):Promise<ConversationMessage[]> {
     const rows=await this.store.db.all(`SELECT t.conversation_id,t.json::text FROM conversation_turns t WHERE ${pendingStatus('t.')}
@@ -256,7 +272,7 @@ export class Conversations {
   }
 
   async disposition(id:string,value:ConversationDisposition):Promise<ConversationMessage> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const row=await this.messageRow(id),message=JSON.parse(row.json) as ConversationTurn;
       if(message.status!=='running'||message.disposition)throw new StoreError('Conversation disposition is no longer current',409);
       if(value.kind==='supplement'){
@@ -267,7 +283,7 @@ export class Conversations {
     });
   }
   async recordSteering(id:string,value:ConversationSteering):Promise<ConversationMessage> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const row=await this.messageRow(id),message=JSON.parse(row.json) as ConversationTurn,decision=message.disposition;
       if(message.status!=='running'||decision?.kind!=='supplement'||decision.targetMessageId!==value.targetMessageId||decision.targetRunId!==value.targetRunId)throw new StoreError('Conversation steering input changed',409);
       const previous=message.steering?.state;
@@ -289,7 +305,7 @@ export class Conversations {
   /** The Task owner checks scope/revision/fence in the surrounding write;
    * this record binds its receipt to the exact accepted owner message. */
   async recordTaskSteering(id:string,value:ConversationTaskSteering):Promise<ConversationMessage> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const row=await this.messageRow(id),message=JSON.parse(row.json) as ConversationTurn,decision=message.disposition;
       if(message.status!=='running'||decision?.kind!=='task-supplement'||decision.targetTaskId!==value.targetTaskId||decision.targetOperationId!==value.targetOperationId||decision.targetBatchId!==value.targetBatchId||decision.taskInputHash!==value.taskInputHash)throw new StoreError('Assistant task steering input changed',409);
       const previous=message.taskSteering?.state;
@@ -299,7 +315,7 @@ export class Conversations {
   }
 
   async queue(id:string,{expectedVersion}:{expectedVersion:number}):Promise<ConversationMessage> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const row=await this.messageRow(id),message=JSON.parse(row.json) as ConversationTurn;
       if(message.status==='queued'&&message.version===expectedVersion)return {conversationId:row.conversation_id,...message};
       if(message.status!=='accepted')throw new StoreError('Conversation message is not awaiting queueing',409);
@@ -310,7 +326,7 @@ export class Conversations {
   }
 
   async attachRun(id:string,runId:string,{expectedVersion}:{expectedVersion:number}):Promise<ConversationMessage> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const row=await this.messageRow(id),message=JSON.parse(row.json) as ConversationTurn;
       if(message.runId===runId)return {conversationId:row.conversation_id,...message};
       if(message.status!=='accepted'&&message.status!=='queued')throw new StoreError('Conversation message is not awaiting a run',409);
@@ -321,7 +337,7 @@ export class Conversations {
   }
 
   async running(id:string,{expectedVersion}:{expectedVersion:number}):Promise<ConversationMessage> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const row=await this.messageRow(id),message=JSON.parse(row.json) as ConversationTurn;
       if(message.status==='running'&&message.version===expectedVersion)return {conversationId:row.conversation_id,...message};
       if(message.status!=='queued'||!message.runId||message.version!==expectedVersion)throw new StoreError('Conversation message changed; reload and retry',409);
@@ -330,7 +346,7 @@ export class Conversations {
   }
 
   async cancel(id:string):Promise<ConversationMessage> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const row=await this.messageRow(id),message=JSON.parse(row.json) as ConversationTurn;
       if(message.status==='cancelled')return {conversationId:row.conversation_id,...message};
       const applied=message.status==='completed'&&(message.taskSteering?.state==='accepted'||message.steering?.state==='accepted'&&['accepted','queued','running'].includes((await this.message(message.steering.targetMessageId)).status))||message.status==='failed'&&['pending','unknown'].includes(message.taskSteering?.state??'');
@@ -374,7 +390,7 @@ export class Conversations {
   }
 
   async complete(id:string,result:QueryResult,{expectedVersion}:{expectedVersion:number}):Promise<ConversationMessage> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       await assertSourceContextDependencies(this.sourceContexts,result.sourceContextDependencies);
       const row=await this.messageRow(id),message=JSON.parse(row.json) as ConversationTurn;
       if(message.status==='completed'){
@@ -392,7 +408,7 @@ export class Conversations {
   }
 
   async fail(id:string,error:Failure,{expectedVersion}:{expectedVersion:number}):Promise<ConversationMessage> {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const row=await this.messageRow(id),message=JSON.parse(row.json) as ConversationTurn;
       if(message.status==='failed'){
         if(message.error?.code===error.code&&message.error.message===error.message)return {conversationId:row.conversation_id,...message};
@@ -407,7 +423,7 @@ export class Conversations {
   }
 
   async append(previous:Conversation|undefined,input:ConversationScope&{question:string;attachments?:Attachment[]},result:QueryResult) {
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       await assertSourceContextDependencies(this.sourceContexts,result.sourceContextDependencies);
       const {question,attachments,...scope}=input,now=new Date().toISOString();
       const evidenceDependencies=await this.messageDependencies(result.evidenceDependencies,scope,attachments);
@@ -455,12 +471,13 @@ export class Conversations {
       AND json->>'supplementTask' IS NULL ORDER BY idx DESC LIMIT 1`,[conversationId]);
     return typeof row?.scope==='string'?row.scope:undefined;
   }
-  // Request IDs, main identity and steering references span multiple turns.
-  // Serialize these short mutations across all writers in the owner profile.
-  private async transaction<T>(write:()=>Promise<T>):Promise<T>{
-    return await this.store.db.transaction(async tx=>{
-      await lockEvidence(tx,['conversation:writer']);
-      return await write();
+  /** A command can update related turns and their model authority together.
+   * Notify the queue only after the outer command has become durable. */
+  changeTurns<T>(change:()=>Promise<T>,published?:()=>void):Promise<T>{
+    return writeConversation(this.store,async tx=>{
+      const value=await change();
+      if(published)tx.afterCommit(published);
+      return value;
     });
   }
 
@@ -468,7 +485,7 @@ export class Conversations {
     const now=turn.createdAt;
     const question=turn.question;
     const id=previous?.id??randomUUID(),title=previous?.title||Array.from(question).slice(0,80).join('');
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       const existing=await this.store.db.get('SELECT json::text,updated_at FROM conversations WHERE id=$1 FOR UPDATE',[id]) as {json:string;updated_at:Date}|undefined;
       const meta=existing?JSON.parse(String(existing.json)) as {turnCount?:number;bytes?:number;revision?:number;workingContextStartSeq?:number;workingContextVersion?:number}:undefined;
       if(previous&&(!meta||meta.turnCount!==previous.turnCount||meta.revision!==previous.revision||existing!.updated_at.toISOString()!==previous.updatedAt))throw new StoreError('Conversation changed during this answer; reload and retry',409);
@@ -494,7 +511,7 @@ export class Conversations {
 
   async delete(id:string) {
     const db=this.store.db;
-    return await this.transaction(async()=>{
+    return await this.changeTurns(async()=>{
       await this.deleteOwnerMessageOriginals(id);
       await db.run("DELETE FROM query_runs WHERE json->>'conversationId'=$1",[id]);
       const turns=await db.all<{id:string;conversation_id:string}>('SELECT id,conversation_id FROM conversation_turns WHERE conversation_id=$1',[id]);

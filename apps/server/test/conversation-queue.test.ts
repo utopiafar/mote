@@ -1,3 +1,4 @@
+import {corruptAcceptedQuestion,overlapContinuation,seedWorkingSummary,storedTurn} from './fixtures/conversation-storage.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -15,7 +16,7 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {QueryInput} from '@mote/agent';
 
 const token='generated-conversation-queue-owner',headers={authorization:`Bearer ${token}`};
-const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}});
+const config=(dataDir:string)=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}} satisfies ConfigurationPlatformOptions);
 const result=(answer:string,ids:string[]=[])=>({answer,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1 as const,complete:true,ids}});
 const signal=()=>{let release!:()=>void;const promise=new Promise<void>(resolve=>{release=resolve;});return {promise,release};};
 async function until<T>(read:()=>T|Promise<T>,description:string):Promise<NonNullable<T>>{
@@ -92,7 +93,7 @@ test('a controlled loopback provider resumes the original turn after both admiss
   const original=node.modelAuthorization.run.bind(node.modelAuthorization);
   t.mock.method(node.modelAuthorization,'run',async(id:string,task:any,abort?:AbortSignal)=>{if(id.startsWith('owner-query:'))await startGate.promise;return original(id,task,abort);});
   const id=await main(node),turn=await post(node,id,'Generated provider restart');
-  await until(async ()=>{const current=await node.conversations.message(turn.message.id);return current.runId&&!await node.store.db.get('SELECT 1 FROM query_runs WHERE id=$1', [current.runId])?current:undefined;},'saved message before provider admission');
+  await until(async ()=>{const current=await node.conversations.message(turn.message.id);return current.runId&&await node.queryRuns.status(current.runId)===undefined?current:undefined;},'saved message before provider admission');
   await node.app.close();startGate.release();await new Promise(resolve=>setImmediate(resolve));assert.equal(calls,0);
   node=await buildApp(cfg,{backgroundWorker:false});await entered.promise;assert.equal(calls,1);
   await node.app.close();providerGate.release();node=await buildApp(cfg,{backgroundWorker:false});
@@ -125,6 +126,22 @@ test('two clients keep accepted messages in sequence and the real query complete
   assert.equal((await tasks.get(task.id)).state,'waiting');
 });
 
+test('a concurrent continuation never invalidates the first turn while the answer is being committed',async t=>{
+  const entered=signal(),release=signal(),seen:QueryInput[]=[];
+  const f=await fixture(t,async input=>{seen.push(input);if(input.question==='Generated first'){entered.release();await release.promise;}return result('Answer to '+input.question);});t.after(()=>release.release());
+  const id=await main(f.node),invitation=(await f.node.app.inject({method:'POST',url:'/api/connections/invitations',headers,payload:{serverUrl:'https://generated.invalid',label:'Generated second client'}})).json();
+  const redeemed=(await f.node.app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.invitation.code,deviceId:'generated-phone',deviceName:'Generated phone',platform:'android'}})).json();
+  const first=await post(f.node,id,'  Generated first  ');await entered.promise;
+  const posting=overlapContinuation(t,f.node.conversations,first.message.id);
+  const second=await post(f.node,id,'Generated second',{authorization:`Bearer ${redeemed.token}`});
+  assert.deepEqual([first.message.seq,second.message.seq],[0,1]);assert.equal(second.message.status,'queued');assert.equal(seen.length,1);
+  await posting;
+  release.release();assert.equal((await settled(f.node,id,first.message.id)).status,'completed');assert.equal((await settled(f.node,id,second.message.id)).status,'completed');
+  assert.deepEqual(seen.map(input=>input.question),['Generated first','Generated second']);assert.equal(seen[1].conversation?.turns[0]?.answer,'Answer to Generated first');
+  const saved=(await f.node.app.inject({url:`/api/conversations/${id}`,headers})).json();assert.equal(saved.turns.length,2);
+  assert.deepEqual(saved.turns.map((turn:any)=>turn.id),[first.message.id,second.message.id]);assert.deepEqual(saved.turns.map((turn:any)=>turn.result.answer),['Answer to Generated first','Answer to Generated second']);
+});
+
 test('cancelled queued and running messages never receive a late answer and the next turn proceeds',async t=>{
   const firstStarted=signal(),firstRelease=signal(),lateStarted=signal(),lateRelease=signal(),seen:string[]=[];
   const f=await fixture(t,async input=>{seen.push(input.question);if(input.question==='Held first'){firstStarted.release();await firstRelease.promise;}if(input.question==='Held late'){lateStarted.release();await lateRelease.promise;}return result('Generated answer '+input.question);});
@@ -152,7 +169,7 @@ test('restart after admission and while a result is in flight recovers exactly t
   const originalRun=f.node.modelAuthorization.run.bind(f.node.modelAuthorization);
   t.mock.method(f.node.modelAuthorization,'run',async(id:string,task:any,abort?:AbortSignal)=>{if(id.startsWith('owner-query:'))await blocked.promise;return originalRun(id,task,abort);});
   const id=await main(f.node),received=await post(f.node,id,'Generated restart');
-  await until(async ()=>{const current=await f.node.conversations.message(received.message.id);return current.runId&&!await f.node.store.db.get('SELECT 1 FROM query_runs WHERE id=$1', [current.runId])?current:undefined;},'admitted turn before query start');
+  await until(async ()=>{const current=await f.node.conversations.message(received.message.id);return current.runId&&await f.node.queryRuns.status(current.runId)===undefined?current:undefined;},'admitted turn before query start');
   await f.node.app.close();blocked.release();await new Promise(resolve=>setImmediate(resolve));
   await f.restart();assert.equal(await main(f.node),id);await started.promise;assert.equal(calls,1);
   f.setQuery(async()=>{calls++;return result('Recovered answer');});await f.restart();
@@ -235,7 +252,7 @@ test('source-only history excludes the wider main summary and exposes only compa
   await f.node.conversations.append(await f.node.conversations.get(id),{question:'GENERATED_HIDDEN_QUESTION',kind:'selection',sourceIds:['generated-hidden']},result('GENERATED_HIDDEN_ANSWER',[ids[1]]));
   await f.node.conversations.append(await f.node.conversations.get(id),{question:'GENERATED_HIDDEN_TAINTED_HISTORY',kind:'selection',sourceIds:['generated-visible']},result('GENERATED_HIDDEN_TAINTED_ANSWER',[ids[0]]));
   const conversation=await f.node.conversations.get(id),summary={text:'GENERATED_WIDE_SUMMARY',coveredThroughSeq:3,contextVersion:0,generatedAt:'2026-10-03T00:00:00Z',fingerprint:createHash('sha256').update(JSON.stringify([0,3,conversation.turns])).digest('hex'),evidenceDependencies:{version:1,complete:true,ids}};
-  await f.node.store.db.run('INSERT INTO runtime_state(key,value,updated_at) VALUES($1,$2,$3)', ['wm:'+id,JSON.stringify(summary),summary.generatedAt]);
+  await seedWorkingSummary(f.node.store,id,summary);
   const turn=await post(f.node,id,'Generated source follow-up',headers,{kind:'selection',sourceIds:['generated-visible']});
   const finished=await settled(f.node,id,turn.message.id);if(failure)throw failure;assert.equal(finished.status,'completed',JSON.stringify(await f.node.conversations.message(turn.message.id)));
 });
@@ -301,7 +318,7 @@ test('a changed accepted input cannot publish the previous in-flight answer',asy
   const id=await main(f.node),turn=await post(f.node,id,'Generated revision race');await entered.promise;
   // A metadata/ACK revision is legitimate. A changed owner input is not; no
   // public edit command exists, so inject that actual content race explicitly.
-  await f.node.store.db.run("UPDATE conversation_turns SET json=jsonb_set(jsonb_set(json,'{version}',to_jsonb((json#>>'{version}')::bigint+1)),'{question}',to_jsonb('Generated changed owner input'::text)) WHERE id=$1", [turn.message.id]);
+  await corruptAcceptedQuestion(f.node.store,turn.message.id);
   release.release();assert.equal((await settled(f.node,id,turn.message.id)).status,'failed');
   const history=await f.node.app.inject({url:`/api/conversations/${id}`,headers});assert.doesNotMatch(history.body,/Generated stale revision answer/);
 });
@@ -311,7 +328,7 @@ test('a separate query-run request cannot replace a queued message scope',async 
   const run=f.node.modelAuthorization.run.bind(f.node.modelAuthorization);
   t.mock.method(f.node.modelAuthorization,'run',async(id:string,task:any,abort?:AbortSignal)=>{if(id.startsWith('owner-query:'))await gate.promise;return run(id,task,abort);});
   const id=await main(f.node),turn=await post(f.node,id,'Generated protected question',headers,{kind:'selection',evidenceIds:[]});
-  await until(async ()=>{const current=await f.node.conversations.message(turn.message.id);return current.runId&&!await f.node.store.db.get('SELECT 1 FROM query_runs WHERE id=$1', [current.runId])?current:undefined;},'message before query run');
+  await until(async ()=>{const current=await f.node.conversations.message(turn.message.id);return current.runId&&await f.node.queryRuns.status(current.runId)===undefined?current:undefined;},'message before query run');
   const forged=await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id:turn.message.id,input:{conversationId:id,question:'Generated protected question'}}});assert.equal(forged.statusCode,409,forged.body);assert.equal(seen.length,0);
   gate.release();assert.equal((await settled(f.node,id,turn.message.id)).status,'completed');assert.deepEqual(seen[0].hostToolSelection,[]);
 });
@@ -325,7 +342,7 @@ test('a withdrawn image loses its title and a late response cannot publish',asyn
   const payload={conversationId:id,clientRequestId:randomUUID(),question:'Generated image question',scope:{kind:'all'},attachmentIds:[imageId]};
   const response=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload});assert.equal(response.statusCode,202,response.body);const turn=response.json();await entered.promise;
   const before=await f.node.app.inject({url:`/api/conversations/${id}`,headers});assert.match(before.body,/GENERATED_PRIVATE_ATTACHMENT_NAME/);
-  assert.doesNotMatch(String((await f.node.store.db.get('SELECT json::text AS json FROM conversation_turns WHERE id=$1', [turn.id]))!.json),/GENERATED_PRIVATE_ATTACHMENT_NAME/,'the immutable input does not retain a derived filename');
+  assert.doesNotMatch(await storedTurn(f.node.store,turn.id),/GENERATED_PRIVATE_ATTACHMENT_NAME/,'the immutable input does not retain a derived filename');
   const deleted=await f.node.app.inject({method:'DELETE',url:`/api/captures/${imageId}`,headers});assert.equal(deleted.statusCode,200,deleted.body);
   const pending=await f.node.app.inject({url:`/api/conversations/${id}`,headers});assert.doesNotMatch(pending.body,/GENERATED_PRIVATE_ATTACHMENT_NAME/);assert.equal((await message(f.node,id,turn.id)).attachmentIds,undefined);
   const retry=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload});assert.equal(retry.statusCode,202,retry.body);assert.equal(retry.json().id,turn.id);assert.equal(retry.json().attachmentIds,undefined);

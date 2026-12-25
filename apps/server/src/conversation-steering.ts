@@ -32,12 +32,12 @@ export function steeringPreparation(saved:SavedQuery){
   return {historyBeforeSeq:saved.historyBeforeSeq,fingerprint:sha256(JSON.stringify([saved.configurationFingerprint,saved.historyBeforeSeq,saved.prepared]))};
 }
 
-export async function acceptedConversationAmendments(dependencies:QueryRunDependencies,message:ConversationMessage){
+export async function acceptedConversationAmendments(dependencies:QueryRunDependencies,runs:Pick<QueryRuns,'messageReceipt'>,message:ConversationMessage){
   const amendments=(await asyncMap((message.amendedBy??[]),async id=>await dependencies.conversations.message(id))).sort((a,b)=>a.seq-b.seq);
   return await asyncMap(amendments,async amendment=>{
     const steering=amendment.steering,decision=amendment.disposition,inputHash=sha256(JSON.stringify(conversationInputIdentity(amendment)));
-    const row=amendment.runId?await dependencies.store.db.get('SELECT request_hash FROM query_runs WHERE id=$1',[amendment.runId]):undefined;
-    if(amendment.conversationId!==message.conversationId||amendment.seq<=message.seq||!['running','completed'].includes(amendment.status)||steering?.state!=='accepted'||steering.targetMessageId!==message.id||steering.targetRunId!==message.runId||decision?.kind!=='supplement'||decision.targetRunId!==message.runId||decision.targetVersion>=message.version||!steering.receipt||!isDeepStrictEqual(steering.target,steering.receipt)||row?.request_hash!==inputHash||!visibleScope(message,amendment)||await dependencies.modelAuthorizationHost.control.workState('owner-query:'+amendment.runId)!=='current')throw new StoreError('Accepted conversation steering is no longer current',409);
+    const receipt=amendment.runId?await runs.messageReceipt(amendment.runId):undefined;
+    if(amendment.conversationId!==message.conversationId||amendment.seq<=message.seq||!['running','completed'].includes(amendment.status)||steering?.state!=='accepted'||steering.targetMessageId!==message.id||steering.targetRunId!==message.runId||decision?.kind!=='supplement'||decision.targetRunId!==message.runId||decision.targetVersion>=message.version||!steering.receipt||!isDeepStrictEqual(steering.target,steering.receipt)||receipt?.turnId!==amendment.id||receipt.requestHash!==inputHash||!visibleScope(message,amendment)||await dependencies.modelAuthorizationHost.control.workState('owner-query:'+amendment.runId)!=='current')throw new StoreError('Accepted conversation steering is no longer current',409);
     return {id:amendment.id,question:amendment.question,preparation:steering.preparation,hostRunId:steering.receipt.identity.runId,key:sha256(JSON.stringify([amendment.id,inputHash,decision.targetVersion,steering.receipt]))};
   });
 }
@@ -138,7 +138,7 @@ export function createConversationSteering(dependencies:QueryRunDependencies,get
           await assertCurrent();await control.steer(native,message.question,async receipt=>{
             await assertCurrent();if(queryRuntime.controls.get('query:'+target.runId)!==control)throw new StoreError('Conversation runtime was replaced',409);
             const current=await conversations.message(target.id);if(current.status!=='running'||current.runId!==base.targetRunId)throw new StoreError('Conversation target settled before steering',409);
-            const preparation=(await acceptedConversationAmendments(dependencies,current))[0]?.preparation??steeringPreparation(runs.payload<SavedQuery>('query:'+target.runId));
+            const preparation=(await acceptedConversationAmendments(dependencies,runs,current))[0]?.preparation??steeringPreparation(runs.payload<SavedQuery>('query:'+target.runId));
             await conversations.recordSteering(message.id,{...pending,state:'accepted',receipt,preparation});
           });
           await assertCurrent();return decision.acknowledgement;
