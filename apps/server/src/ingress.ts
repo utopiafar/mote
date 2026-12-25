@@ -1,5 +1,5 @@
 import type {CaptureInput,SyncCaptureItem} from '@mote/shared';
-import type {EvidenceStore as Store} from './evidence-store.js';
+import type {CaptureFence,EvidenceStore as Store} from './evidence-store.js';
 import type {SourceStore} from './sources.js';
 import type {FileStore} from './files.js';
 import {ContextAnnotationStore,withoutOwnerDescription} from './context-annotations.js';
@@ -57,26 +57,26 @@ export class IngressService {
    * the exact constructor references and never exposes them, authorizes a write or
    * becomes an ordinary service. */
   usesRepositories(store:Store,sources:SourceStore,files:FileStore){return this.store===store&&this.sources===sources&&this.files===files;}
-  async capture(input:CaptureInput,authorize?:()=>void|Promise<void>){
+  async capture(input:CaptureInput,authorize?:()=>void|Promise<void>,fence?:CaptureFence){
     const ack=await this.store.ingest(withoutOwnerDescription(input),async result=>{
       await authorize?.();
       await this.annotations.bindCaptureDescription(result.id,input.metadata?.ownerDescription);
       await this.store.captureReceived(input.deviceId);
-    });
+    },fence);
     return {...ack,receipt:captureReceipt(ack)};
   }
-  async captureSettled(inputs:CaptureInput[],authorize?:(start:number,end:number)=>void|Promise<void>){
-    const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription));
+  async captureSettled(inputs:CaptureInput[],authorize?:(start:number,end:number)=>void|Promise<void>,fence?:CaptureFence){
+    const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription),undefined,fence?.signal,fence?.assertCurrent);
     return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
   /** Sync batch path: captures whose image bytes are already admitted as
    * content-addressed blobs. Idempotency and fingerprints are identical to the
    * inline path because both hash the same original bytes. */
-  async captureSettledBlobs(items:SyncCaptureItem[],authorize:(start:number,end:number)=>void,signal:AbortSignal){
+  async captureSettledBlobs(items:SyncCaptureItem[],authorize:(start:number,end:number)=>Promise<void>,signal:AbortSignal,assertCurrent?:()=>void){
     const inputs=items.map(({kind,blobSha256,...input})=>withoutOwnerDescription(input));
     const committed=await this.store.ingestSettled(inputs,authorize,
       (result,index)=>this.annotations.bindCaptureDescription(result.id,items[index]!.metadata?.ownerDescription),
-      (item,index)=>this.store.prepareSyncCapture(item,items[index]!.blobSha256),signal);
+      (item,index)=>this.store.prepareSyncCapture(item,items[index]!.blobSha256),signal,assertCurrent);
     return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
   async sourceItem(sourceId:string,input:unknown,authorize?:()=>void|Promise<void>){

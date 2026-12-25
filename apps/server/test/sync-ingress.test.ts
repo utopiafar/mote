@@ -823,3 +823,47 @@ test('maintenance performs one startup sweep before the five-minute cadence',asy
     assert.equal(sweep.mock.callCount(),1);
   }finally{await worker.close();await store.close();await rm(dir,{recursive:true,force:true});}
 });
+
+import {lockEvidence} from '../src/pg-evidence.js';
+
+test('revocation during the capture identity lock leaves no receipt, queue or projection',async t=>{
+  const node=await fixture(t),db=node.store.db;
+  for(const route of ['captures/batch','captures/bundle','sync/batch','captures']){
+    const {headers,id}=await pairCollector(node);
+    const {kind,...capture}=node.capture();capture.source='note';
+    const payload=route==='captures/bundle'?await gzipAsync(JSON.stringify(capture)+'\n'):
+      route==='sync/batch'?{items:[{kind,...capture}]}:route==='captures'?capture:{captures:[capture]};
+    const before=await readProjectionRevision(db,LIBRARY_REVISION);
+    const entered=Promise.withResolvers<number>(),release=Promise.withResolvers<void>();
+    const blocker=db.transaction(async tx=>{
+      await lockEvidence(tx,[capture.id]);entered.resolve((await tx.get<{pid:number}>('SELECT pg_backend_pid() pid'))!.pid);await release.promise;
+    });
+    const pid=await entered.promise;
+    let early:string|undefined;
+    const response=node.app.inject({method:'POST',url:'/api/'+route,headers:{...headers,'x-mote-ingress-version':'2',...(Buffer.isBuffer(payload)?{'content-type':'application/gzip'}:{})},payload}).then(value=>{early=value.body;return value;});
+    try{
+      const end=Date.now()+5000;
+      while(!await db.get("SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND $1=ANY(pg_blocking_pids(pid))",[pid])){
+        assert.ok(!early&&Date.now()<end,'request must reach lock '+route+' '+early);
+        await new Promise(resolve=>setTimeout(resolve,5));
+      }
+      await node.connections.revoke(id);
+    }finally{release.resolve();await blocker;}
+    const denied=await response;
+    assert.deepEqual(await db.all('SELECT id FROM items WHERE id=$1 UNION ALL SELECT id FROM changes WHERE id=$1 UNION ALL SELECT item_id FROM pipeline_work_queue WHERE item_id=$1',[capture.id]),[],route);
+    assert.equal(await readProjectionRevision(db,LIBRARY_REVISION),before);
+    assert.equal(denied.statusCode,401,denied.body);
+  }
+});
+
+test('one PostgreSQL-incompatible capture settles independently and retry is idempotent',async t=>{
+  const node=await fixture(t);
+  const captures=Array.from({length:25},()=>{const {kind,...row}=node.capture();return row;});
+  captures[7].ocrText='generated\0text';
+  for(const success of [201,200]){
+    const response=await node.app.inject({method:'POST',url:'/api/captures/batch',headers:auth(),payload:{captures}});
+    assert.equal(response.statusCode,200,response.body);
+    assert.deepEqual(response.json().results.map((item:{status:number})=>item.status),captures.map((_,i)=>i===7?400:success));
+    assert.equal((await node.store.evidence(captures.map(row=>row.id))).length,24);
+  }
+});

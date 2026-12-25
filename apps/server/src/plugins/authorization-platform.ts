@@ -173,14 +173,22 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     });
   }
   const ingressRequired=()=>{if(!ingress)throw denied('authorization_unavailable',503);return ingress;};
+  function captureFence(authority:CommitAuthority){
+    const accepted=commitRegistry.get(authority);
+    if(!accepted?.active)throw denied('commit_authority_invalid');
+    return {signal:assertRequest(accepted.request).signal,assertCurrent:()=>{
+      if(!accepted.active)throw denied('commit_authority_invalid');
+      assertRequest(accepted.request);
+    }};
+  }
   const captures={
     async capture(input:CaptureInput,authority:CommitAuthority){
       const actual=captureSchema.parse(input);await admission(authority,{kind:'capture',input:actual});
-      return track(ingressRequired().capture(actual,()=>admission(authority,{kind:'capture',input:actual})));
+      return track(ingressRequired().capture(actual,()=>admission(authority,{kind:'capture',input:actual}),captureFence(authority)));
     },
     async captureSettled(inputs:CaptureInput[],authority:CommitAuthority){
       const actual=inputs.map(input=>captureSchema.parse(input));await admission(authority,{kind:'captures',input:actual});
-      return track(ingressRequired().captureSettled(actual,(start,end)=>admission(authority,{kind:'captures',input:actual.slice(start,end)})));
+      return track(ingressRequired().captureSettled(actual,(start,end)=>admission(authority,{kind:'captures',input:actual.slice(start,end)}),captureFence(authority)));
     },
   } satisfies CaptureIntake;
   /** Only the trusted sync transport can supply schema-checked, visible
@@ -191,7 +199,7 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
       return ingressRequired().captureSettledBlobs(input,async(start,end)=>{
         await admission(authority);
         for(let i=start;i<end;i++)await requestChecks.assertCapture(request,input[i]!);
-      },AbortSignal.any([assertRequest(request).signal,signal]));
+      },AbortSignal.any([assertRequest(request).signal,signal]),captureFence(authority).assertCurrent);
     });
   }
   /** One-round-trip file revision admission. The sync transport admits the

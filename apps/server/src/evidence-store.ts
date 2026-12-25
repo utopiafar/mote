@@ -141,6 +141,18 @@ function captureLocks(input:CaptureInput){
   return key?[input.id,JSON.stringify([input.deviceId,key])]:[input.id];
 }
 
+export type CaptureFence={signal:AbortSignal;assertCurrent:()=>void};
+
+// PostgreSQL text and jsonb cannot represent NUL or isolated surrogates.
+// Inspect the parsed values, including JSON keys, before admitting any bytes.
+function checkCaptureText(value:unknown):void{
+  if(typeof value==='string'){
+    if(/[\u0000\ud800-\udfff]/u.test(value))throw new StoreError('Capture contains unsupported text',400);
+  }else if(value&&typeof value==='object'){
+    for(const [key,item] of Object.entries(value)){checkCaptureText(key);checkCaptureText(item);}
+  }
+}
+
 type Ack={id:string;duplicate:boolean;blobHash:string|null;indexingStatus:string};
 type CaptureRow={id:string;search_text:string;payload_json:CaptureInput;created_at:Date;asset_hash:string|null;mime:CaptureRecord['imageMime'];
   index_status:CaptureRecord['indexingStatus'];summary:string|null;fingerprint:string;original_fingerprint:string|null;
@@ -266,6 +278,8 @@ export class EvidenceStore {
    * image-presence rules ran on the wire item, including blobSha256. */
   async prepareSyncCapture(parsed:CaptureInput,blobSha256?:string):Promise<Prepared> {
     const input=this.normalizeCapture(parsed);
+    const {imageBase64,...fields}=input;
+    checkCaptureText(fields);
     const limit=8*1024*1024;
     if(blobSha256){
       if((await this.assets.get(blobSha256)).bytes>limit)throw new StoreError('Image exceeds 8 MiB',413);
@@ -433,14 +447,14 @@ export class EvidenceStore {
     });
   }
 
-  async ingest(raw:unknown,transaction?:(result:Ack)=>unknown){
-    return (await this.ingestBatch([raw],transaction))[0]!;
+  async ingest(raw:unknown,transaction?:(result:Ack)=>unknown,fence?:CaptureFence){
+    return (await this.ingestBatch([raw],transaction,undefined,fence))[0]!;
   }
   private checkBatch(raw:unknown[]){
     if(!Array.isArray(raw)||!raw.length)throw new StoreError('Expected at least one observation',413);
     if(Buffer.byteLength(JSON.stringify(raw))>CAPTURE_BATCH_MAX_BYTES)throw new StoreError('Observation batch exceeds 32 MiB',413);
   }
-  async ingestBatch(raw:unknown[],transaction?:(result:Ack,index:number)=>unknown,before?:()=>unknown){
+  async ingestBatch(raw:unknown[],transaction?:(result:Ack,index:number)=>unknown,before?:()=>unknown,fence?:CaptureFence){
     this.checkBatch(raw);
     const prepared:Prepared[]=[];
     for(let i=0;i<raw.length;i+=4){
@@ -452,8 +466,9 @@ export class EvidenceStore {
     for(let offset=0;offset<raw.length;offset+=25){
       const chunk=prepared.slice(offset,offset+25),releases:Array<()=>Promise<void>>=[];
       try{
-        for(const item of chunk)await this.installOriginal(item,releases);
+        for(const item of chunk)await this.installOriginal(item,releases,fence?.signal);
         const committed=await this.db.transaction(async tx=>{
+          if(fence)tx.assertAtCommit(fence.assertCurrent);
           if(!offset)await before?.();
           const batch:Ack[]=[];
           for(const item of chunk){
@@ -469,7 +484,7 @@ export class EvidenceStore {
     return results;
   }
   async ingestSettled(raw:CaptureInput[],authorize?:(start:number,end:number)=>unknown,transaction?:(result:Ack,index:number)=>unknown,
-      prepareItem:(item:CaptureInput,index:number)=>Promise<Prepared>=item=>this.prepare(item),signal?:AbortSignal){
+      prepareItem:(item:CaptureInput,index:number)=>Promise<Prepared>=item=>this.prepare(item),signal?:AbortSignal,assertCurrent?:()=>void){
     this.checkBatch(raw);
     type Outcome={id:string;result?:Ack;error?:unknown};
     const results:Outcome[]=[];
@@ -487,10 +502,13 @@ export class EvidenceStore {
         }
         const committed=await this.db.transaction(async tx=>{
           signal?.throwIfAborted();
-          await authorize?.(offset,end);
           // Acquire the same identities in one stable order. Configuration
           // stays share-locked until this chunk commits or rolls back.
           await lockEvidence(tx,prepared.flatMap(p=>p.status==='fulfilled'?captureLocks(p.value.input):[]));
+          signal?.throwIfAborted();
+          await authorize?.(offset,end);
+          if(signal)tx.assertAtCommit(()=>signal.throwIfAborted());
+          if(assertCurrent)tx.assertAtCommit(assertCurrent);
           const settings=await captureSettings(tx);
           const batch:Outcome[]=[],occurredAt:string[]=[],devices=new Set<string>();
           for(const [j,p] of prepared.entries()){
