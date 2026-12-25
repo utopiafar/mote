@@ -437,3 +437,51 @@ for(const action of ['stop','stop-on','exclude','off'] as const)test('owner '+ac
   assert.equal(Boolean(await db.get("SELECT FROM runtime_state WHERE key='provider-result'")),action==='off');
   assert.equal((await engine.get('step'))?.state==='succeeded',action==='off');
 });
+
+test('one source lookup per trigger set, including mixed raw and capture IDs, and a fresh check after exclusion',async t=>{
+  const f=await fixture(t),roots:string[]=[];
+  for(let n=0;n<12;n++){
+    const id=randomUUID();
+    await f.store.ingest({id,deviceId:'device-'+n%2,deviceName:'Fixture',platform:'import',source:'note',
+      capturedAt:new Date(1760000000000+n).toISOString(),durationMs:0,ocrText:'generated '+n});
+    roots.push(n%2?'capture:'+id:id);
+  }
+  await f.command('on');await f.command('exclude',['device:device-0']);
+  const reads=t.mock.method(f.store.db,'query');
+  assert.deepEqual(await f.control.freshTriggers(roots,'working'),roots.filter((_,i)=>i%2===1).sort());
+  assert.equal(reads.mock.calls.filter(c=>String(c.arguments[0]).includes("'device:'||device_id")).length,1);
+  await f.command('exclude',['device:device-1']);
+  assert.deepEqual(await f.control.freshTriggers(roots,'working'),roots.filter((_,i)=>i%2===0).sort());
+  await assert.rejects(f.control.automatic('unavailable',roots,'working'));
+});
+
+for(const reopen of ['before','after'] as const)test('reopening '+reopen+' the deferred admission is persisted wakes the inherited grant exactly once',async t=>{
+ const f=await fixture(t),engine=new ExecutionEngine(f.store);
+ engine.bindModelAuthority(f.control);t.after(()=>engine.close());
+ await f.command('on');await f.receive('input');await f.control.automatic('parent',['input']);
+ const seen:string[]=[];
+ engine.register({kind:'child',pool:'fixture',concurrency:()=>1,validate:()=>true,
+  execute:async()=>{seen.push(f.control.currentId!);},commit:()=>{}});
+ await f.control.run('parent',async()=>{await engine.enqueue('operation','child',{}, {id:'child'});});
+ await f.command('off');
+ const run=f.control.runStep.bind(f.control);
+ let rejected=false;
+ t.mock.method(f.control,'runStep',async(...args:Parameters<typeof run>)=>{
+   try{return await run(...args);}
+   catch(error){
+    rejected=true;
+    if(reopen==='before')await f.command('on');
+    throw error;
+   }
+ });
+ await engine.drain(['child']);
+ assert.ok(rejected);
+ if(reopen==='after'){
+   assert.deepEqual(seen,[]);
+   const waiting=await engine.get('child');
+   assert.equal(waiting?.state,'waiting');assert.equal(waiting?.attempts,0);
+   await f.command('on');
+ }
+ await engine.drain(['child']);
+ assert.deepEqual(seen,['parent']);assert.equal((await engine.get('child'))?.state,'succeeded');
+});

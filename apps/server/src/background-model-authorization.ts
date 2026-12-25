@@ -102,6 +102,7 @@ export class BackgroundModelAuthorization {
       const state=await this.state(true);
       if(state.lastOperation===input.operationId){if(state.lastCommand!==encoded)throw new StoreError('Authorization operation was already used for a different request',409);return state;}
       if(state.revision!==input.revision)throw new StoreError('Model authorization changed; reload before continuing',409);
+      const reopening=input.action==='on'&&state.state!=='on';
       if(input.action==='on')state.state='on';
       else if(input.action==='off'||input.action==='stop')state.state='off';
       else state.excludedSourceIds=[...input.excludedSourceIds!];
@@ -115,6 +116,10 @@ export class BackgroundModelAuthorization {
       await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
       if(input.action==='stop')await this.stopBatches?.();
       tx.afterCommit(async()=>{
+        // Wake deferred admissions after releasing the policy lock. The
+        // executor rechecks source eligibility before any dispatch.
+        if(reopening)await this.store.db.run(`UPDATE jobs SET available_at=0 WHERE active AND state='waiting'
+          AND error='background_model_authorization_required' AND available_at>0`);
         if(input.action==='stop')for(const authority of this.active)if(authority.work.kind==='automatic')authority.controller.abort(pending());
         if(input.action==='exclude')await this.revalidateActive();
       });
@@ -160,45 +165,47 @@ export class BackgroundModelAuthorization {
     if(derived?.length)return [...derived];
     return identity?[identity]:[];
   }
-  private async sourceIdForRoot(root:string):Promise<string|undefined>{
-    const receipt=this.store.db.cached(this.receipts,root);
-    if(receipt)return receipt.sourceId;
-    if(root.startsWith('source:')){
-      try{const parsed=JSON.parse(root.slice(7));if(Array.isArray(parsed)&&typeof parsed[0]==='string')return parsed[0];}catch{}
-      return undefined;
-    }
-    if(root.startsWith('conversation-turn:'))return moteConversationSourceId;
-    if(root.startsWith('routine:'))return 'mote.routines';
-    const captureId=root.startsWith('capture:')?root.slice(8):UUID_RE.test(root)?root:undefined;
-    if(captureId){
-      const row=await this.store.db.get("SELECT coalesce(source_id,'device:'||device_id) AS source_id FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL",[captureId]);
-      if(row?.source_id)return String(row.source_id);
-    }
-    return undefined;
-  }
-  private async resolveSourceIds(roots:readonly string[]):Promise<Set<string>>{
-    const sources=new Set<string>();
+  /** Resolve just this decision's unreceipted captures in one snapshot.
+   * A subsequent admission or publication always consults the live policy. */
+  private async inspectRoots(roots:readonly string[],state?:State,collect=false){
+    const sources=new Set<string>(),denied=new Set<string>(),excluded=new Set(state?.excludedSourceIds);
+    const captures=new Map<string,string[]>(),routines:string[]=[];
+    const bind=(root:string,sourceId?:string)=>{
+      if(!sourceId)return;
+      sources.add(sourceId);
+      if(excluded.has(sourceId))denied.add(root);
+    };
     for(const root of roots){
-      const sourceId=await this.sourceIdForRoot(root);
-      if(sourceId)sources.add(sourceId);
+      const receipt=this.store.db.cached(this.receipts,root);
+      if(receipt&&!receipt.eligible)denied.add(root);
+      if(root.startsWith('routine:')&&state)routines.push(root);
+      if(!collect&&!excluded.size)continue;
+      if(receipt){bind(root,receipt.sourceId);continue;}
+      if(root.startsWith('source:')){
+        try{const parsed=JSON.parse(root.slice(7));if(Array.isArray(parsed)&&typeof parsed[0]==='string')bind(root,parsed[0]);}catch{}
+      }else if(root.startsWith('conversation-turn:'))bind(root,moteConversationSourceId);
+      else if(root.startsWith('routine:'))bind(root,'mote.routines');
+      else{
+        const id=root.startsWith('capture:')?root.slice(8):UUID_RE.test(root)?root:undefined;
+        if(id){const list=captures.get(id)??[];list.push(root);captures.set(id,list);}
+      }
     }
-    return sources;
-  }
-  private async eligible(identity:string,state:State):Promise<boolean>{
-    const receipt=this.store.db.cached(this.receipts,identity);
-    if(receipt&&!receipt.eligible)return false;
-    if(identity.startsWith('routine:')){
-
-      return Boolean(await this.store.db.get(`SELECT 1 FROM assistant_routine_occurrences o
-        JOIN assistant_routines r ON r.id=o.rule_id AND r.revision=o.revision AND r.enabled WHERE o.receipt=$1`,[identity]));
+    if(captures.size){
+      const rows=await this.store.db.all<{id:string;source_id:string}>(`SELECT id,coalesce(source_id,'device:'||device_id) AS source_id
+        FROM items WHERE id=ANY($1) AND fingerprint IS NOT NULL AND deleted_at IS NULL`,[[...captures.keys()]]);
+      for(const row of rows)for(const root of captures.get(row.id)!)bind(root,row.source_id);
     }
-    const sourceId=await this.sourceIdForRoot(identity);
-    if(sourceId&&state.excludedSourceIds.includes(sourceId))return false;
-    return true;
+    if(routines.length){
+      const rows=await this.store.db.all<{receipt:string}>(`SELECT o.receipt FROM assistant_routine_occurrences o
+        JOIN assistant_routines r ON r.id=o.rule_id AND r.revision=o.revision AND r.enabled WHERE o.receipt=ANY($1)`,[routines]);
+      const live=new Set(rows.map(row=>row.receipt));
+      for(const root of routines)if(!live.has(root))denied.add(root);
+    }
+    return {sources,denied};
   }
   async deniedOriginal(identity:string):Promise<boolean>{
     const state=await this.state(),roots=this.roots(identity);
-    return state.state!=='on'||!roots.length||await asyncSome(roots,async root=>!await this.eligible(root,state));
+    return state.state!=='on'||!roots.length||(await this.inspectRoots(roots,state)).denied.size>0;
   }
   private async claimAlive(workId:string):Promise<boolean>{
     if(workId.startsWith('batch:')){
@@ -219,7 +226,9 @@ export class BackgroundModelAuthorization {
   }
   async freshTriggers(identities:readonly string[],purpose:AutomaticModelPurpose):Promise<string[]>{
     const state=await this.state();if(state.state!=='on')return [];
-    return (await asyncFilter([...new Set(identities.flatMap(identity=>this.roots(identity)))],async root=>await this.eligible(root,state)&&!await this.hasActiveClaim(purpose,root))).sort();
+    const roots=[...new Set(identities.flatMap(identity=>this.roots(identity)))];
+    const {denied}=await this.inspectRoots(roots,state);
+    return (await asyncFilter(roots,async root=>!denied.has(root)&&!await this.hasActiveClaim(purpose,root))).sort();
   }
   automaticTriggers(id:string,purpose:AutomaticModelPurpose):readonly string[]|undefined{
     const work=this.store.db.cached(this.works,id);if(!work)return;
@@ -255,7 +264,7 @@ export class BackgroundModelAuthorization {
         if(grants.length||job.automatic===true||job.importJobId?.startsWith('lifecycle:')){
           const sourceIds=new Set<string>(grants.map(grant=>grant.sourceId));
           if(job.originKey?.startsWith('mote-chat:'))sourceIds.add(moteConversationSourceId);
-          for(const sourceId of await this.resolveSourceIds(job.evidenceIds??[]))sourceIds.add(sourceId);
+          for(const sourceId of (await this.inspectRoots(job.evidenceIds??[],undefined,true)).sources)sourceIds.add(sourceId);
           return {id:'automatic-memory:'+jobId,kind:'automatic',purpose:'memory',roots:[],sourceIds};
         }
         return {id:'owner-memory:'+jobId,kind:'manual',roots:[step.operationId],connections:this.available()};
@@ -323,13 +332,14 @@ export class BackgroundModelAuthorization {
       const state=locked??await this.state();
       const excluded=new Set(state.excludedSourceIds);
       if([...work.sourceIds].some(sourceId=>excluded.has(sourceId)))throw pending();
-      if(await asyncSome(work.roots,async root=>!await this.eligible(root,state)))throw pending();
+      if((await this.inspectRoots(work.roots,state)).denied.size)throw pending();
       return state;
     }
   }
   private async admit(work:Work){
-    if(work.kind==='automatic'&&(await this.state()).state!=='on')throw pending();
-    await this.assert(work);
+    const state=work.kind==='automatic'?await this.state():undefined;
+    if(state&&state.state!=='on')throw pending();
+    await this.assert(work,state);
   }
   async automatic(id:string,identities:readonly string[],purpose:AutomaticModelPurpose='memory'){
     return await this.store.db.transaction(async tx=>{
@@ -348,9 +358,10 @@ export class BackgroundModelAuthorization {
       await this.admit(prior);return id;
     }
     const state=await this.state();if(state.state!=='on')throw pending();
-    if(await asyncSome(roots,async root=>!await this.eligible(root,state)))throw pending();
+    const {sources,denied}=await this.inspectRoots(roots,state,true);
+    if(denied.size)throw pending();
     if(await asyncSome(roots,async root=>await this.hasActiveClaim(purpose,root)))throw pending();
-    const work:AutomaticWork={id,kind:'automatic',purpose,roots,sourceIds:await this.resolveSourceIds(roots)};
+    const work:AutomaticWork={id,kind:'automatic',purpose,roots,sourceIds:sources};
     await this.assert(work);
     this.save(work);
     for(const root of roots)this.put(this.claims,purpose+'\0'+root,id);
@@ -567,6 +578,12 @@ export class BackgroundModelAuthorization {
     const saved=this.store.db.cached(this.works,persisted.id)??this.save(persisted);
     this.put(this.stepWorks,step.id,saved.id);
     return {work:saved,inMemory:false};
+  }
+  async readyAfterDeferral(step:ExecutionStep){
+    const resolved=await this.resolveStepWork(step);
+    if(resolved?.work.kind!=='automatic')return false;
+    try{await this.admit(resolved.work);return true;}
+    catch(error){if(error instanceof ProviderFailure)return false;throw error;}
   }
   async assertStep(step:ExecutionStep){
     const resolved=await this.resolveStepWork(step);

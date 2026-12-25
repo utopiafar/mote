@@ -92,7 +92,7 @@ type AdmissionResult = {error:unknown} | {started:Map<string,Promise<void>>};
 export class JobQueue {
  /** Stop this program without issuing durable owner cancellation. */
  static interrupt(controller:AbortController){controller.abort(interrupted);}
- private modelAuthority?:{captureStep(step:ExecutionStep,replay?:boolean):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>MaybePromise<T>):MaybePromise<T>;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
+ private modelAuthority?:{readyAfterDeferral?(step:ExecutionStep):Promise<boolean>;captureStep(step:ExecutionStep,replay?:boolean):MaybePromise<void>;assertStep(step:ExecutionStep):MaybePromise<void>;commitStep<T>(step:ExecutionStep,task:()=>MaybePromise<T>):MaybePromise<T>;runStep<T>(step:ExecutionStep,task:(signal:AbortSignal)=>Promise<T>,signal:AbortSignal):Promise<T>};
  bindModelAuthority(authority:NonNullable<JobQueue['modelAuthority']>){if(this.modelAuthority)throw Error('Model authority is already installed');this.modelAuthority=authority;}
  private programs=new Map<string,Promise<unknown>>();
  private handlers=new Map<string,ExecutionHandler>();
@@ -763,6 +763,9 @@ export class JobQueue {
       for(const row of page){
        if(this.stopping||this.quiescing)break admission;
        if(selected.size>=slots||this.activeCount(pool,lane)>=this.limit(pool,lane))break;
+       // A retry can be deferred again by its admission hook. Revisit
+       // freshness after that decision before occupying another slot.
+       if(row.available_at>0&&(selected.size||[...this.active.values()].some(entry=>entry.pool===pool&&entry.lane===lane&&!entry.claimed)))break;
        if(selected.has(row.operation_id)||!await isEligible(row)||this.isActiveStep(row.id))continue;
        if(this.stopping||this.quiescing)break admission;
        const handler=this.handlers.get(row.kind)!;
@@ -779,7 +782,6 @@ export class JobQueue {
       if(selected.size||page.length<JOB_PAGE_SIZE||this.activeCount(pool,lane)>=limit)break;
       query.offset+=page.length;
      }
-     if(selected.size&&this.activeCount(pool,lane)<limit)this.scheduleTick();
     }
    }
   }catch(error){
@@ -884,8 +886,9 @@ export class JobQueue {
   entry.fence=fence;entry.claimed=true;
   this.acquireResources(row.id,entry,keys);
   this.recordFairnessStart(row.pool,row.operation_id);
+  if(this.activeCount(row.pool,entry.lane)<this.limit(row.pool,entry.lane))this.scheduleTick();
   const deadline=timeout===null?undefined:setTimeout(()=>controller.abort(new DOMException('The operation was aborted due to timeout','TimeoutError')),timeout);deadline?.unref();
-  let accepted=true,terminalProjection=false;
+  let accepted=true,terminalProjection=false,dispatched=false;
   const revoked=()=>new ExecutionFailure('stale','grant_revoked');
   const renew=async()=>{
    const now=this.now();
@@ -919,6 +922,7 @@ export class JobQueue {
    }});
    await assertGrant();
    const execute=async (authorizedSignal:AbortSignal)=>{
+    dispatched=true;
     this.executing.set(row.id,(this.executing.get(row.id)??0)+1);
     // The queue controller owns retry classification (including a
     // recoverable shutdown). A caller's signal also fences publication.
@@ -978,6 +982,10 @@ export class JobQueue {
    });
    entry.claimed=false;
    this.releaseResources(row.id,entry);
+   // Reopening may have committed while this job was still running.
+   // Only recheck an unstarted admission, never replay a dispatched call.
+   if(changed&&admissionWait&&!dispatched&&state==='waiting'&&await this.modelAuthority?.readyAfterDeferral?.(step))
+    await this.wakeWaitingStep(row.id,[code]);
    const waitMeta=changed&&state==='waiting'&&error&&typeof error==='object'?waitStepMeta.get(error):undefined;
    if(waitMeta){
     if(this.hasPoolCapacityNow(waitMeta.pool,waitMeta.resourceKeys))await this.wakeWaitingStep(row.id);
