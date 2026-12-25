@@ -209,7 +209,9 @@ function storageEnvironment(p) {
 export function isolatedEnvironment(p, extra = {}) {
   const env = { ...process.env }, secretEnv = configSecretEnvironment(p.savedDocument ?? {}, env);
   for (const key of Object.keys(env)) if (key.startsWith('MOTE_') || key.startsWith('COMPOSE_') || key.startsWith('TUNNEL_') || key.startsWith('CLOUDFLARED_') || key === 'NO_AUTOUPDATE') delete env[key];
-  const result = { ...env, ...secretEnv, NODE_USE_ENV_PROXY: '1', NODE_ENV: p.profile === 'prod' ? 'production' : p.profile === 'test' ? 'test' : 'development',
+  const result = { ...env, ...secretEnv,
+    ...(p.meta?.runtime!=='docker' && process.env.MOTE_PG_BIN_DIR && {MOTE_PG_BIN_DIR:process.env.MOTE_PG_BIN_DIR}),
+    NODE_USE_ENV_PROXY: '1', NODE_ENV: p.profile === 'prod' ? 'production' : p.profile === 'test' ? 'test' : 'development',
     MOTE_CONFIG_FILE: p.configFile, MOTE_PROFILE: p.profile, MOTE_URL: p.url, MOTE_TOKEN: p.env.MOTE_TOKEN, ...extra };
   for (const name of proxyEnvironmentNames) {
     const lower = name.toLowerCase(), value = result[lower] || result[name];
@@ -429,9 +431,10 @@ export async function dockerConfigurationUser(p, run = execute) {
   if (typeof endpoint !== 'string' || !endpoint.startsWith('unix://')) throw Error('YAML bind mounts require a local Unix Docker engine; run this CLI on the Docker host');
   const security = JSON.parse(await run('docker', ['info', '--format', '{{json .SecurityOptions}}'], { capture: true }));
   if (!Array.isArray(security) || security.some(value => typeof value !== 'string')) throw Error('Cannot determine Docker YAML ownership');
-  const rootless = security.includes('name=rootless');
-  if (!rootless && security.some(value => value === 'name=userns' || value.startsWith('name=userns,'))) throw Error('Docker userns-remap YAML mounts are unsupported; use a local engine with verified private file permissions');
-  return rootless ? '0:0' : `${file.uid}:${file.gid}`;
+  if (security.some(value=>value.split(',').includes('name=rootless'))) throw Error('Docker rootless cannot run managed PostgreSQL as the mapped configuration owner. Use native deployment or a local non-rootless engine.');
+  if (file.uid===0) throw Error('Managed PostgreSQL requires a non-root configuration owner');
+  if (security.some(value => value === 'name=userns' || value.startsWith('name=userns,'))) throw Error('Docker userns-remap YAML mounts are unsupported; use a local engine with verified private file permissions');
+  return `${file.uid}:${file.gid}`;
 }
 export async function compose(p, args, options = {}) {
   const operation = composeOperation(args);

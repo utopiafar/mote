@@ -749,7 +749,7 @@ export async function verifyVaultIdentity(db:PgExecutor,directory:string,initial
   }
   if(!row||!entry?.isFile()||entry.nlink!==1||!lstatSync(files).isDirectory()||
      !/^[0-9a-f-]{36}$/.test(row.value)||readFileSync(path,'utf8')!==row.value)
-    throw new StoreError('PostgreSQL vault identity mismatch or missing binding',409);
+    throw Object.assign(new StoreError('PostgreSQL vault identity mismatch or missing binding',409),{code:'MOTE_PG_VAULT_MISMATCH'});
 }
 
 // Installing pgvector later does not change the type of restored columns.
@@ -770,7 +770,7 @@ export async function installPgEpoch8Schema(db: PgDatabase, options: {directory?
       WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema'
       AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e') LIMIT 1`):true;
     if(!initialize&&options.directory){
-      if(!await tx.get("SELECT WHERE to_regclass('public.runtime_state') IS NOT NULL"))throw new StoreError('External database has no vault identity',409);
+      if(!await tx.get("SELECT WHERE to_regclass('public.runtime_state') IS NOT NULL"))throw Object.assign(new StoreError('External database has no vault identity',409),{code:'MOTE_PG_VAULT_MISMATCH'});
       await verifyVaultIdentity(tx,options.directory);
     }
     await tx.exec(vault);

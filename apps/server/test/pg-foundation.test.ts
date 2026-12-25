@@ -2,9 +2,10 @@
 import {expectedTables} from './helpers/pg-catalog.js';
 import assert from 'node:assert/strict';
 import {
-  existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import {join} from 'node:path';
+import {tmpdir} from 'node:os';
 import {test, type TestContext} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {
@@ -576,4 +577,28 @@ test('managed and URL-based custom-format backups restore into independent datab
   } finally {
     await fallback.close();
   }
+});
+
+test('managed tools match PG_VERSION before opening a preserved cluster',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'mote-tool-version-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const runtime=new ManagedPostgresRuntime({dataDir:dir});
+  mkdirSync(runtime.pgdata);
+  const version=join(runtime.pgdata,'PG_VERSION');
+  writeFileSync(version,'99');
+  assert.throws(()=>runtime.binaries,{code:'MOTE_PG_TOOLS_REQUIRED'});
+  assert.deepEqual(readdirSync(runtime.pgdata),['PG_VERSION']);
+  assert.equal(readFileSync(version,'utf8'),'99');
+  writeFileSync(version,'17');
+  const tools=resolvePostgresBinaries();
+  const generated=join(dir,'tools17');
+  mkdirSync(generated);
+  for(const tool of ['initdb','pg_ctl','pg_isready','pg_dump','pg_restore','psql'])symlinkSync(join(tools.binDir,tool),join(generated,tool));
+  writeFileSync(join(generated,'postgres'),"#!/bin/sh\necho 'postgres (PostgreSQL) 17.5'\n",{mode:0o700});
+  const previous=process.env.MOTE_PG_BIN_DIR;
+  try {
+    process.env.MOTE_PG_BIN_DIR=generated;
+    const matched=new ManagedPostgresRuntime({dataDir:dir,binDir:tools.binDir});
+    assert.match(matched.binaries.version,/^17\./);
+  }finally{if(previous===undefined)delete process.env.MOTE_PG_BIN_DIR;else process.env.MOTE_PG_BIN_DIR=previous;}
 });

@@ -18,7 +18,7 @@ const run = promisify(execFile);
 const port = 5432;
 const serverRoot = fileURLToPath(new URL('../', import.meta.url));
 
-export function resolvePostgresBinaries(explicitBinDir?: string) {
+export function resolvePostgresBinaries(explicitBinDir?: string, requiredMajor?: string) {
   const dirs = [
     explicitBinDir, process.env.MOTE_PG_BIN_DIR,
     resolve(serverRoot, '../../vendor/postgres/bin'), join(serverRoot, 'vendor/postgres/bin'),
@@ -39,10 +39,10 @@ export function resolvePostgresBinaries(explicitBinDir?: string) {
       for (const path of Object.values(tools)) accessSync(path, constants.X_OK);
       const output = execFileSync(tools.postgres, ['--version'], {encoding: 'utf8', timeout: 5000});
       const version = output.match(/PostgreSQL\)\s+(\d+(?:\.\d+)*)/)?.[1];
-      if (version && parseInt(version, 10) >= 17) return {binDir, ...tools, version};
+      if (version && parseInt(version, 10) >= 17 && (requiredMajor===undefined || version.split('.')[0]===requiredMajor)) return {binDir, ...tools, version};
     } catch { /* Try the next complete distribution. */ }
   }
-  throw new StoreError('PostgreSQL binaries unavailable. Install PostgreSQL 18 or set MOTE_PG_BIN_DIR.', 503);
+  throw Object.assign(new StoreError('PostgreSQL binaries unavailable. Install PostgreSQL '+(requiredMajor??'18')+' or set MOTE_PG_BIN_DIR.', 503), {code:'MOTE_PG_TOOLS_REQUIRED'});
 }
 
 export type ManagedPostgresOptions = {
@@ -145,7 +145,20 @@ export class ManagedPostgresRuntime {
     }
   }
 
-  get binaries() { return this.tools ??= resolvePostgresBinaries(this.options.binDir); }
+  get binaries() {
+    if (this.tools) return this.tools;
+    const path=join(this.pgdata,'PG_VERSION');
+    let major:string|undefined;
+    if (!this.databaseUrl && lstatSync(this.pgdata,{throwIfNoEntry:false})?.isDirectory()) {
+      const version=lstatSync(path,{throwIfNoEntry:false});
+      if (version) {
+        if (!version.isFile() || version.size>16) throw new StoreError('Invalid PostgreSQL version file',409);
+        major=readFileSync(path,'utf8').trim();
+        if (!/^\d+$/.test(major)) throw new StoreError('Invalid PostgreSQL major version',409);
+      }
+    }
+    return this.tools=resolvePostgresBinaries(this.options.binDir,major);
+  }
   private get localUser() { return this.options.archiveOwner ? 'mote' : userInfo().username; }
   get pgdata() { return join(this.dataDir, 'pgdata'); }
 

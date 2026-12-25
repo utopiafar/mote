@@ -134,7 +134,7 @@ test('Docker uses the same parent-mounted YAML, declared paths and private file 
  assert.equal(await readFile(join(p.directory,'generated/secrets.env'),'utf8'),'\n');
  const clean={...process.env};delete process.env.DOCKER_CONTEXT;delete process.env.DOCKER_HOST;t.after(()=>{if(clean.DOCKER_CONTEXT!==undefined)process.env.DOCKER_CONTEXT=clean.DOCKER_CONTEXT;if(clean.DOCKER_HOST!==undefined)process.env.DOCKER_HOST=clean.DOCKER_HOST;});
  const engine=security=>async(_name,args)=>JSON.stringify(args[0]==='context'?'unix:///generated/docker.sock':security);
- const metadata=await stat(p.configFile);assert.equal(await dockerConfigurationUser(p,engine([])),`${metadata.uid}:${metadata.gid}`);assert.equal(await dockerConfigurationUser(p,engine(['name=rootless'])),'0:0');await assert.rejects(dockerConfigurationUser(p,engine(['name=userns'])),/userns-remap/);
+ const metadata=await stat(p.configFile);assert.equal(await dockerConfigurationUser(p,engine([])),`${metadata.uid}:${metadata.gid}`);await assert.rejects(dockerConfigurationUser(p,engine(['name=rootless'])),/rootless/);await assert.rejects(dockerConfigurationUser(p,engine(['name=userns'])),/userns-remap/);
  process.env.DOCKER_HOST='ssh://generated.invalid';await assert.rejects(dockerConfigurationUser(p,engine([])),/local Unix/);
  assert.equal(composeEnvironment(p).MOTE_CONFIG_DIRECTORY,p.directory);
 });
@@ -160,4 +160,20 @@ test('Docker model paths share the YAML mount target and reject collisions with 
  for (const service of ['mote','ocr-worker','asr-worker','storage-init']) {const volume=config.services[service].volumes.find(volume=>volume.source==='mote-models');assert.equal(volume.target,raw.media.modelDirectory);assert.equal(volume.volume.nocopy,true);}
  assert.equal(config.services['storage-init'].command.at(-1),raw.media.modelDirectory);
  for (const path of ['/','/config','/config/models','/data','/data/models','/app','/app/models','relative-models']) {raw.media.modelDirectory=path;await writeFile(paths.configFile,serializeConfigDocument(raw));await assert.rejects(loadProfile(paths),/media.modelDirectory/);}
+});
+
+test('native profile passes the PostgreSQL tool directory without selecting an inherited database', t=>{
+ const saved={...process.env};
+ t.after(()=>{process.env=saved;});
+ process.env.MOTE_PG_BIN_DIR='/generated/custom-tools';
+ process.env.MOTE_DATABASE_URL='postgres:///never-inherit';
+ const env=isolatedEnvironment({profile:'test',env:{}});
+ assert.equal(env.MOTE_DATABASE_URL,undefined);
+ assert.equal(env.MOTE_PG_BIN_DIR,process.env.MOTE_PG_BIN_DIR);
+});
+test('Docker preflight rejects rootless mapping before starting PostgreSQL', async t=>{
+ const configFile=join(await fixture(t),'mote.yaml');
+ await writeFile(configFile,'',{mode:0o600});
+ const engine=async(_name,args)=>JSON.stringify(args[0]==='context'?'unix:///generated/docker.sock':['name=rootless']);
+ await assert.rejects(dockerConfigurationUser({configFile},engine),/rootless/);
 });

@@ -24,9 +24,9 @@ CLI 清除继承的普通 `MOTE_*`、`COMPOSE_*` 参数，只用 `MOTE_CONFIG_FI
 
 ## Mac mini / 原生 Node.js
 
-安装 PostgreSQL 18 完整工具链（最低 17），含 `postgres`、`initdb`、`pg_ctl`、`pg_isready`、`pg_dump`、`pg_restore`、`psql` 以及 `pg_trgm`，使用向量扩展的库还需要 pgvector。将同一版本的工具放在 PATH 上，使用普通用户。托管实例在 profile 内初始化，使用私有 Unix 套接字，无需启动系统服务。保留已有托管集群时，二进制主版本须与集群一致。
+安装 PostgreSQL 18 完整工具链（最低 17），含 `postgres`、`initdb`、`pg_ctl`、`pg_isready`、`pg_dump`、`pg_restore`、`psql` 以及 `pg_trgm`，使用向量扩展的库还需要 pgvector。将同一版本的工具放在 PATH 上或设置 `MOTE_PG_BIN_DIR` 指向其 bin 目录，使用普通用户。托管实例在 profile 内初始化，使用私有 Unix 套接字，无需启动系统服务。保留已有托管集群时，二进制主版本须与集群一致。
 
-需要外部 PostgreSQL 时，在停止的 profile 的 `profile.json` 中设置 `"databaseUrlEnv": "MOTE_CENTRAL_DATABASE_URL"`。通过私有运行环境提供该变量，指向独立的当前库或为新环境预建的空库。启动、备份和恢复时都要提供。不要把连接串写进 YAML、命令参数或仓库。未配置此字段的 profile 默认使用托管实例。外部部署的离线校验仍需本地完整工具链和暂存空间，工具版本须能读取源库。远程连接须使用经验证的 TLS。
+需要外部 PostgreSQL 时，在停止的 profile 的 `profile.json` 中设置 `"databaseUrlEnv": "MOTE_CENTRAL_DATABASE_URL"`。通过私有运行环境提供该变量，指向已绑定的当前库或为新环境预建的独立空库。首次启动时将库与原件目录的 `files/.vault-id` 配对。已有内容但没有绑定、标识缺失或不匹配时拒绝打开。请核对原始目录和连接配置，勿手工复制或重建标识。启动、备份和恢复时都要提供。不要把连接串写进 YAML、命令参数或仓库。未配置此字段的 profile 默认使用托管实例。外部部署的离线校验仍需本地完整工具链和暂存空间，工具版本须能读取源库。远程连接须使用经验证的 TLS。
 
 ### 本机环境检查
 
@@ -163,7 +163,7 @@ node scripts/mote.mjs start --profile prod --home /srv/mote/profiles
 
 部署媒体资源、准备模型、启用插件和授予处理权限是独立步骤。full 的 worker 即使 listener 和容器 health 正常，空模型卷仍报告模型未就绪；权重继续由现有媒体准备或离线导入流程管理。Linux 镜像不提供只适用于 Native macOS Apple Silicon 的 MLX 本地识图环境。core 保留第三方连接器代码和部署安装器，但调用缺少的 Lark/DingTalk CLI 会报告现有的依赖未就绪状态；普通启动不会自动下载 CLI 或进行账号登录。
 
-如果系统用户不能写 `/srv/mote`，先由管理员创建并交给部署用户，不要用宽泛的全盘权限修改。中央与媒体容器使用配置文件所属用户的 UID/GID 运行，保留 YAML 的 0600 权限；一个无网络的初始化服务只初始化空卷根目录的所有权。已有非空卷的 UID/GID 不匹配时明确拒绝，不自动递归修改旧资料。支持本地 Unix Docker Engine；远程 Engine 与 userns-remap 会明确拒绝，rootless Engine 使用映射后的 0:0。数据与结构化日志分别在 `/data`、`/data/logs`，来自该环境独立命名卷。服务端口只发布到宿主机 loopback。`start` 使用现成镜像；升级前必须显式构建或拉取指定镜像。
+如果系统用户不能写 `/srv/mote`，先由管理员创建并交给部署用户，不要用宽泛的全盘权限修改。中央与媒体容器使用配置文件所属用户的 UID/GID 运行，保留 YAML 的 0600 权限；一个无网络的初始化服务只初始化空卷根目录的所有权。已有非空卷的 UID/GID 不匹配时明确拒绝，不自动递归修改旧资料。支持本地 Unix Docker Engine；远程 Engine、userns-remap、rootless Engine 或 UID 为 0 的配置文件所有者均不受支持。托管 PostgreSQL 需要普通用户，rootless 映射为容器内的 0:0 时请改用原生部署。数据与结构化日志分别在 `/data`、`/data/logs`，来自该环境独立命名卷。服务端口只发布到宿主机 loopback。`start` 使用现成镜像；升级前必须显式构建或拉取指定镜像。
 
 CLI 将 profile 的父目录挂到中央容器 `/config`，主文件是 `/config/mote.yaml`。目录挂载使设置页的原子保存和外部替换持续可见；不会生成另一份运行配置。媒体 sidecar 只读同一个目录。YAML 的 `server.port` 同时决定容器监听与 loopback 发布端口；数据与日志路径是 `/data`、`/data/logs`；模型卷的挂载目标由 YAML 的 `media.modelDirectory` 决定，初始化默认 `/models`，CLI 导入与媒体 worker 使用同一路径。该绝对容器路径不能遮蔽根目录、`/config`、`/data` 或 `/app`；更改模型路径需重启。健康检查读取同目录的私有运行 locator（只记录当前 PID、监听地址、端口和实例身份），因此保存待重启的 `server.port` 不会误判当前容器为不健康；进程退出仅清理自己的 locator。该文件是瞬时进程状态，不是第二份配置来源。每次生成的私有 `generated/secrets.env` 仅传递 YAML 中声明的环境密钥引用，普通参数不通过环境注入。根 `.env` 不参与 Compose 插值。不要公开 `compose config`、`docker inspect` 的完整输出，其中可含声明的环境密钥。Docker stdout 日志另设每份 10 MiB、最多 3 份。
 

@@ -41,7 +41,11 @@ The [Agent installation guide](docs/agent-install.md) connects deployment to the
 
 ### 1. Start your archive
 
-Install **Node.js 24** and npm, then run:
+Install **Node.js 24**, npm and **PostgreSQL 18** (minimum 17) with its server and client tools and `pg_trgm`. Install pgvector before creating the vault for vector search. Without it, new vaults use lexical search. Run as a regular user. Set `MOTE_PG_BIN_DIR` to a custom installation's bin directory if needed. Mote starts its own private cluster.
+
+Epoch 8 requires a fresh directory when upgrading from SQLite. Keep the old archive intact. For an existing managed PostgreSQL cluster, keep its matching major version installed. [Deployment](docs/deployment.md) covers external databases and Docker.
+
+Start a new archive with these commands.
 
 ```sh
 git clone https://github.com/utopiafar/mote.git
