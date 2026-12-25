@@ -10,7 +10,6 @@ import java.time.ZoneId
 internal class LibrarySearchView(private val activity: MoteActivity, private val changed: () -> Unit) {
     data class Capture(val item: JSONObject, val scope: String, val remote: Boolean)
     data class Original(val item: JSONObject, val scope: String, val remote: Boolean, val noteOriginal: JSONObject? = null)
-    data class Results(val captures: List<LibraryCaptureProjection.Row>, val originals: List<Original>)
     private data class Criteria(val query: String, val category: String, val after: String, val before: String, val identity: Pair<String, Long>, val source: LibrarySourceFilter)
     private data class Cursor(var value: String? = null, var more: Boolean = true)
     private data class LocalPage(val captures: List<Capture>, val originals: List<Original>, val captureNext: String?, val sourceNext: Pair<String, String>?)
@@ -64,7 +63,7 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
     fun more() { loadLocal(); loadRemote() }
     fun notice(): String? = remoteNotice ?: if (localFailed) MoteI18n.text("读取失败") else null
     companion object {
-        fun project(captures: List<Capture>, originals: List<Original>): Results {
+        fun project(captures: List<Capture>, originals: List<Original>): LibraryCaptureProjection.Results<Original> {
             // Reconcile all pages, including an original and a material that
             // arrived on different cursors or on opposite sides of a refresh.
             val projection = LibraryCaptureProjection()
@@ -72,10 +71,9 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
                 if (hit.remote) projection.central(hit.item, hit.scope)
                 else projection.local(hit.item, hit.scope, hit.item.getString("deviceId"))
             }
-            val separate = originals.filterNot { hit ->
-                hit.remote && hit.noteOriginal?.let { projection.joinNote(hit.scope, it) } == true
+            return projection.projectNotes(originals) { hit ->
+                if (hit.remote) hit.noteOriginal?.let { hit.scope to it } else null
             }
-            return Results(projection.visible(""), separate)
         }
     }
     fun results() = project(localCaptures + remoteCaptures, localOriginals + remoteOriginals)

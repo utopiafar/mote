@@ -21,11 +21,16 @@ internal class LibrarySourceProjection {
         val localReadable get() = local?.optBoolean("localReadable") == true ||
             (local?.optBoolean("localFile") == true && local.optString("layer") != "reference" && local.optJSONObject("pending") != null)
     }
-    data class Results(val captures: List<LibraryCaptureProjection.Row>, val originals: List<Row>)
-    fun project(captures: LibraryCaptureProjection, location: String, matchesCapture: (JSONObject) -> Boolean = { true }, include: (JSONObject) -> Boolean): Results {
-        val records = captures.visible(location).filter { matchesCapture(it.item) && include(it.item) && !containsCapture(it.identity.scope, it.item) }
+    fun project(
+        captures: LibraryCaptureProjection, location: String,
+        matchesCapture: (JSONObject) -> Boolean = { true }, include: (JSONObject) -> Boolean,
+    ): LibraryCaptureProjection.Results<Row> {
         val sources = visible(location).filter { include(it.item) }
-        return Results(records, sources)
+        return captures.projectNotes(sources, location, { row ->
+            matchesCapture(row.item) && include(row.item) && !containsCapture(row.identity.scope, row.item, sources)
+        }) { row ->
+            if (row.key.type == "material") row.central?.optJSONObject("noteOriginal")?.let { row.key.origin to it } else null
+        }
     }
 
     private val rows = linkedMapOf<Key, Row>()
@@ -36,5 +41,10 @@ internal class LibrarySourceProjection {
     fun central(origin: String, value: JSONObject) { val key = key(origin, value); rows[key] = (rows[key] ?: Row(key)).copy(central = value) }
     fun clearCentral() { rows.keys.toList().forEach { key -> rows[key]?.let { if (it.local == null) rows.remove(key) else rows[key] = it.copy(central = null) } } }
     fun visible(location: String) = rows.values.filter { when(location) { "local" -> it.local != null; "central" -> it.central != null; else -> true } }.sortedWith(compareByDescending<Row> { java.time.Instant.parse(it.item.getString("sortAt")) }.thenBy { it.key.toString() })
-    fun containsCapture(origin: String, item: JSONObject) = rows.values.any { row -> row.key.origin == origin && row.central?.let { it.optString("captureId") == item.optString("id") && it.optString("deviceId") == item.optString("deviceId") && it.optString("libraryVersion").isNotBlank() && it.optString("libraryVersion") == item.optString("libraryVersion") } == true }
+    fun containsCapture(origin: String, item: JSONObject, sources: Collection<Row> = rows.values) = sources.any { row ->
+        row.key.origin == origin && row.key.type == "original" && row.central?.let {
+            it.optString("captureId") == item.optString("id") && it.optString("deviceId") == item.optString("deviceId") &&
+                LibraryCaptureProjection.version(it).isNotBlank() && LibraryCaptureProjection.version(it) == LibraryCaptureProjection.version(item)
+        } == true
+    }
 }

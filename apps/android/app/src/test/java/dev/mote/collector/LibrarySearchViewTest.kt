@@ -75,7 +75,10 @@ class LibrarySearchViewTest {
         assertTrue(all.originals.isEmpty())
         assertEquals(listOf("one", "two"), all.captures.map { it.identity.id }.sorted())
         assertEquals(LibrarySearchView.project(listOf(one, two), listOf(material("one"), material("two"))).captures, all.captures)
-        assertEquals(2, sources.project(captures, "") { false }.originals.size)
+        val materialsOnly = sources.project(captures, "", matchesCapture = { false }) { true }
+        assertEquals(2, materialsOnly.originals.size)
+        assertTrue(materialsOnly.captures.isEmpty())
+        assertTrue(sources.project(captures, "") { false }.originals.isEmpty())
         assertTrue(home(sources, captures, "local").captures.isEmpty())
         captures.clearCentral(server)
         assertEquals(2, home(sources, captures).originals.size)
