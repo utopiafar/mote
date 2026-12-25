@@ -390,7 +390,7 @@ export class GoogleCalendarConnector {
             if(!pageToken)return {events,next:result.nextSyncToken};
           }throw new ConnectorError('google_event_limit',413);
         };
-        try{const result=await read();fetched=result.events;next=result.next;}catch(error){if(!(error instanceof ConnectorError)||error.statusCode!==410)throw error;syncToken=undefined;full=true;const result=await read();fetched=result.events;next=result.next;}
+        try{const result=await read();fetched=result.events;next=result.next;}catch(error){if(!(error instanceof ConnectorError)||error.statusCode!==410)throw error;validate(await this.ctx.sources.getSource(sourceId));syncToken=undefined;full=true;const result=await read();fetched=result.events;next=result.next;}
         if(!next)throw new ConnectorError('google_checkpoint_missing',502);
         const seen=new Set<string>();
         for(const event of fetched){

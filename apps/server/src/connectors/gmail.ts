@@ -1,3 +1,4 @@
+import {matchesSyncScope} from '../sources.js';
 import {scheduler} from '../scheduler.js';
 import {isDeepStrictEqual} from 'node:util';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
@@ -127,16 +128,16 @@ export class GmailConnector {
     let message:Message;try{message=await this.api<Message>(`messages/${encodeURIComponent(id)}`,{format:'full'});}catch(error){if(error instanceof ConnectorError&&error.statusCode===404){await this.removeMessage(id,source);return {imported:0,duplicates:0};}throw error;}
     if(message.id!==id)throw new ConnectorError('gmail_message_identity_mismatch',502);
     return this.ctx.sources.withSyncScope(source,async()=>{
-    this.check();
-    const items=gmailItems(message,new Date(this.clock()).toISOString(),source.retention==='reference');
-    const priorFileId=(await this.ctx.sources.getItem(this.sourceId,`${id}:0`))?.document?.fileId;
-    // Equal evidence retains the complete immutable original, including its old
-    // counter. Substituting a new file ID would change both source hashes and
-    // Material assets even when all extracted text and effective context agree.
-    const original=source.retention==='reference'?undefined:priorFileId&&isDeepStrictEqual(messageEvidence(JSON.parse((await this.archives.read(priorFileId)).toString('utf8'))),messageEvidence(message))
-      ?await this.archives.get(priorFileId):await this.archives.put({name:`gmail-${id}.json`,mimeType:'application/json',bytes:Buffer.from(JSON.stringify(message))});
-    if(original)for(const item of items)item.document={...item.document,fileId:original.id};
-    for(const item of items){const prior=await this.ctx.sources.getItem(this.sourceId,item.externalId);const semantic=(v:SourceItem)=>({title:v.title,text:v.text,layer:v.layer,deleted:v.deleted,document:v.document,uri:v.uri});item.revision=prior&&isDeepStrictEqual(semantic(prior),semantic(item))?prior.revision:hash(`${item.revision}:${prior?.revision??''}`);}
+      this.check();
+      const items=gmailItems(message,new Date(this.clock()).toISOString(),source.retention==='reference');
+      const priorFileId=(await this.ctx.sources.getItem(this.sourceId,`${id}:0`))?.document?.fileId;
+      // Equal evidence retains the complete immutable original, including its old
+      // counter. Substituting a new file ID would change both source hashes and
+      // Material assets even when all extracted text and effective context agree.
+      const original=source.retention==='reference'?undefined:priorFileId&&isDeepStrictEqual(messageEvidence(JSON.parse((await this.archives.read(priorFileId)).toString('utf8'))),messageEvidence(message))
+        ?await this.archives.get(priorFileId):await this.archives.put({name:`gmail-${id}.json`,mimeType:'application/json',bytes:Buffer.from(JSON.stringify(message))});
+      if(original)for(const item of items)item.document={...item.document,fileId:original.id};
+      for(const item of items){const prior=await this.ctx.sources.getItem(this.sourceId,item.externalId);const semantic=(v:SourceItem)=>({title:v.title,text:v.text,layer:v.layer,deleted:v.deleted,document:v.document,uri:v.uri});item.revision=prior&&isDeepStrictEqual(semantic(prior),semantic(item))?prior.revision:hash(`${item.revision}:${prior?.revision??''}`);}
       const result=await this.ctx.sources.upsertBatch(this.sourceId,items,async ()=>{this.check();if(!(await this.ctx.sources.getSource(this.sourceId)).enabled)throw new ConnectorError('gmail_source_paused',409);},async receipt=>{if(original)await this.archives.attach(receipt.id,[original.id]);});
       // Remove obsolete tail chunks when a provider revision becomes shorter.
       for(const partId of await this.ctx.syncState.partIds(this.sourceId,id)){if(!items.some(i=>i.externalId===partId)){const prior=(await this.ctx.sources.getItem(this.sourceId,partId))!;const {captureId,sourceId,receivedAt,current,...item}=prior;await this.ctx.sources.upsert(this.sourceId,{...item,text:'',deleted:true,revision:hash(`deleted:${prior.revision}`)});}}
@@ -153,6 +154,12 @@ export class GmailConnector {
     this.state='syncing';this.code=undefined;let imported=0,duplicates=0;
     const report=(status:NonNullable<SourceConnection['status']>)=>this.ctx.sources.reportStatus(
       source.id,status,source.syncScopeVersion??0,()=>this.check(),source.syncAccessVersion??0);
+    const validatePage=async()=>{
+      const live=await this.ctx.sources.getSource(source.id);
+      this.check();
+      if(!matchesSyncScope(live,source.syncScopeVersion??0,source.syncAccessVersion??0)||live.retention!==source.retention)
+        throw new ConnectorError('gmail_source_changed',409);
+    };
     const next=structuredClone(this.saved);
     const checkpoint=()=>this.ctx.sources.withSyncScope(source,async()=>{
       this.check();
@@ -166,6 +173,7 @@ export class GmailConnector {
       if(next.full){
         const full=next.full,result=await this.api<{messages?:{id:string}[];nextPageToken?:string}>('messages',{maxResults:'100',includeSpamTrash:'true',...(full.pageToken?{pageToken:full.pageToken}:{})});
         if(!Array.isArray(result.messages??[])||(result.messages?.length??0)>100)throw new ConnectorError('gmail_page_invalid',502);
+        await validatePage();
         for(const {id}of result.messages??[]){const counts=await this.collect(id,full.epoch,source);imported+=counts.imported;duplicates+=counts.duplicates;}
         if(result.nextPageToken)full.pageToken=result.nextPageToken;
         else{
@@ -179,6 +187,7 @@ export class GmailConnector {
         catch(error){if(error instanceof ConnectorError&&error.statusCode===404){delete next.historyId;delete next.deltaPage;await checkpoint();this.state='idle';await report({state:'idle',code:'gmail_history_expired'});return {imported,duplicates,hasMore:true};}throw error;}
         const ids=new Set<string>();for(const h of result.history??[])for(const id of [...(h.messages??[]).map(m=>m.id),...[...(h.messagesAdded??[]),...(h.messagesDeleted??[]),...(h.labelsAdded??[]),...(h.labelsRemoved??[])].map(m=>m.message.id)])ids.add(id);
         if(ids.size>1000)throw new ConnectorError('gmail_history_limit',413);
+        await validatePage();
         for(const id of ids){const counts=await this.collect(id,'incremental',source);imported+=counts.imported;duplicates+=counts.duplicates;}
         if(result.nextPageToken)next.deltaPage=result.nextPageToken;
         else{if(!result.historyId||!/^\d+$/.test(result.historyId))throw new ConnectorError('gmail_checkpoint_missing',502);next.historyId=result.historyId;delete next.deltaPage;}

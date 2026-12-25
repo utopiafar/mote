@@ -242,3 +242,32 @@ test('Gmail rejects withdrawn pages, attachments and empty history checkpoints',
  interrupt=true;await assert.rejects(f.connector.sync());await f.restart();
  interrupt=false;await f.connector.sync();assert.deepEqual(history,['100','100']);
 });
+
+test('Gmail scope change on a listing stops subsequent detail requests and preserves the scan position',async t=>{
+ const paths:string[]=[];
+ let reset=true;
+ const f=await fixture(t,async url=>{
+   const path=url.pathname.split('/').at(-1)!;
+   paths.push(path);
+   if(path==='profile')return Response.json({emailAddress:'generated@example.invalid',historyId:'100'});
+   if(path==='messages'){
+     if(reset){
+       reset=false;
+       const [source]=await f.sources.listSources();
+       await f.sources.resetCoverage(source.id);
+       await f.sources.reportStatus(source.id,{state:'idle',code:'new_scope'});
+     }
+     return Response.json({messages:[{id:'generated'}]});
+   }
+   return Response.json(message('generated'));
+ });
+ await f.authorize();
+ const prior=paths.length;
+ await assert.rejects(f.connector.sync());
+ assert.deepEqual(paths.slice(prior),['profile','messages']);
+ assert.equal((await f.sources.listSources())[0].status?.code,'new_scope');
+ assert.equal((await f.sources.listItems()).items.length,0);
+ await f.restart();
+ assert.equal((await f.connector.sync()).imported,1);
+ assert.equal(paths.at(-1),'generated');
+});
