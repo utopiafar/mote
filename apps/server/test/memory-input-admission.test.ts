@@ -5,7 +5,6 @@ import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {MemoryStore,memoryEvidenceFingerprint} from '../src/memory.js';
 import {MemoryInputAdmission} from '../src/memory-input-admission.js';
 
@@ -36,8 +35,9 @@ test('input admission preserves the original PostgreSQL failure when a transacti
     }
   }),error=>{
     assert.ok(original instanceof Error);
-    assert.equal((original as {code:string}).code,'23505');
-    assert.equal((original as {constraint:string}).constraint,'runtime_state_pkey');
+    assert.ok('code' in original && 'constraint' in original);
+    assert.equal(original.code,'23505');
+    assert.equal(original.constraint,'runtime_state_pkey');
     assert.equal(error,original,'a redundant ROLLBACK must not replace the real database failure');
     return true;
   });
@@ -82,7 +82,7 @@ test('261 frozen ranges validate every fingerprint against one current original 
  const receipt=await store.ingest({id:randomUUID(),deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-11-01T00:00:00Z',durationMs:0,ocrText:'Generated original snapshot. '.repeat(1000)});
  const fingerprint=memoryEvidenceFingerprint((await memories.readCurrentEvidence([receipt.id]))[0]),expected=Array.from({length:261},()=>({id:receipt.id,fingerprint}));
  const read=memories.readCurrentEvidence.bind(memories);let originalReads=0;
- t.mock.method(memories,'readCurrentEvidence',async ids=>(await read(ids)).map(record=>{const text=record.ocrText;Object.defineProperty(record,'ocrText',{get:()=>{originalReads++;return text;}});return record;}));
+ t.mock.method(memories,'readCurrentEvidence',async (ids:readonly string[])=>(await read(ids)).map(record=>{const text=record.ocrText;Object.defineProperty(record,'ocrText',{get:()=>{originalReads++;return text;}});return record;}));
  assert.deepEqual(await admission.admit([receipt.id],undefined,undefined,[],expected),{});
  assert.equal(originalReads,1,'a guard must hash a current original once rather than once per frozen range');
  await assert.rejects(async ()=>await admission.admit([receipt.id],undefined,undefined,[],[...expected,{id:receipt.id,fingerprint:'0'.repeat(64)}]),/Memory evidence changed/,'a conflicting later pin must still be checked');

@@ -5,6 +5,7 @@ import {SourceStore} from '../../src/sources.js';
 import {MaterialStore,materialId} from '../../src/materials.js';
 import {ProcessingRuntime} from '../../src/processing-runtime.js';
 import {buildApp} from '../../src/app.js';
+import type {ConfigurationPlatformOptions} from '../../src/config.js';
 
 // Only the parent-created temporary profile is used. No models or devices.
 const directory=process.argv[2],sourceId='generated-recovery',total=64;
@@ -27,9 +28,15 @@ try{
   await store.db.run("UPDATE jobs SET available_at=$1 WHERE kind='context-dag.semantic'", [Date.now()+60000]);
 }finally{await runtime.close();await owner.close();await store.close();}
 
-const config={path:(directory)+'/mote.yaml',privateCredential:{token:'synthetic-recovery-owner-token-only',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1e6},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',provider:'custom',protocol:'openai-completions' as const,apiKey:'',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
+const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'synthetic-recovery-owner-token-only',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1e6},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',provider:'custom',protocol:'openai-completions' as const,apiKey:'',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
 const node=await buildApp(config,{backgroundWorker:false});
-const rows=async ()=>await Promise.all(jobs.map(async id=>({...(await node.executor.get(id))!,...(await node.store.db.get('SELECT fence,lease_until AS "leaseUntil",created_at AS "createdAt",recovery_deadline AS "recoveryDeadline" FROM jobs WHERE id=$1', [id]))!})));
+const rows=()=>Promise.all(jobs.map(async id=>{
+  const step=await node.executor.get(id);
+  const lease=await node.store.db.get<{fence:string|null;leaseUntil:number;createdAt:number;recoveryDeadline:number}>(
+    'SELECT fence,lease_until AS "leaseUntil",created_at AS "createdAt",recovery_deadline AS "recoveryDeadline" FROM jobs WHERE id=$1',[id]);
+  assert.ok(step);assert.ok(lease);
+  return {...step,...lease};
+}));
 const evidence=async ()=>await node.store.evidence(ids);
 const materialSnapshot=async ()=>{
   const value=(await node.materials.get(material))!;

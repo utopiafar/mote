@@ -105,7 +105,14 @@ before follow-up and navigation, including registration of a new device.
 A competing session must still be able to lock both later rows while the
 assistant row is held. [Background import](memory-import-background.test.ts)
 reviews a prefix of seven originals before the stream resumes and commits
-the final original only after 999 independent checkpoints.
+the final original only after 999 independent checkpoints. The validated
+input stream pauses before each write transaction so the executor can
+renew the lease. The single commit attempt must finish all 1,000 records.
+
+[Memory preparation](memory-background-state.test.ts) compares the queued
+child's retained fence with the actual parent row in PostgreSQL. Polling
+must release the parent lease without rewriting the frozen batch, and
+revocation must still invalidate the child's input authority.
 
 [Concurrent messages](conversation-queue.test.ts) finish an earlier turn
 between preparation and routing. A refresh rechecks authority, includes

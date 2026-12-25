@@ -70,9 +70,11 @@ test('Memory waiting for its existing semantic preparation keeps frozen batches 
  assert.equal(Number((await node.store.db.get("SELECT count(*) n FROM jobs WHERE payload_json IS NOT NULL"))!.n),12,'polling never creates replacement preparation');
  // The queued child's execution fence is intentionally from an older parent
  // attempt: durable input authority, rather than that lease, permits the wait.
- const batchId=ids[0],parent=(await node.store.db.get('SELECT job_id FROM memory_batches WHERE id=$1', [batchId]))!;
+ const batchId=ids[0],parent=await node.store.db.get(
+  'SELECT b.job_id,j.state,j.fence,j.lease_until FROM memory_batches b JOIN jobs j ON j.id=b.id WHERE b.id=$1',[batchId]);
+ assert.ok(parent);assert.equal(parent.state,'waiting');assert.equal(parent.fence,null);assert.equal(parent.lease_until,0);
  const child=(await node.store.db.get("SELECT id,(payload_json#>>'{parentGrant,fence}') fence FROM jobs WHERE (payload_json#>>'{parentGrant,stepId}')=$1", [batchId]))!;
- assert.ok(child.fence);assert.notEqual(child.fence,(await node.executor.get(batchId))?.fence);
+ assert.ok(child.fence);assert.notEqual(child.fence,parent.fence);
  // A different input generation sharing the same parent ID must take the real
  // preparation/rejoin path instead of waiting forever behind an old child.
  await node.store.db.run("UPDATE jobs SET payload_json=jsonb_set(payload_json,'{config,generationContract}',to_jsonb($1::text)) WHERE id=$2", ['0'.repeat(64),child.id]);
