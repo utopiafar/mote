@@ -134,14 +134,19 @@ export class ManagedPostgresRuntime {
 
   constructor(private readonly options: ManagedPostgresOptions) {
     this.dataDir = resolve(options.dataDir);
-    this.databaseUrl = options.databaseUrl?.trim() || undefined;
     if(options.databaseUrl){
-      // A missing database name makes libpq and node-postgres consult defaults.
-      // Both tools must operate on the same explicitly selected database.
+      // Bind node-postgres and offline libpq tools to the same explicit endpoint.
       const url=URL.parse(options.databaseUrl);
-      if(!url||!['postgres:', 'postgresql:'].includes(url.protocol)||!/^\/[^/]+$/.test(url.pathname)||
-        url.searchParams.has('database')||url.searchParams.has('dbname')||url.hash)
+      if(!url||!['postgres:', 'postgresql:'].includes(url.protocol)||!/^\/[^/]+$/.test(url.pathname)||url.hash||
+        ['database','dbname','hostaddr','service'].some(key=>url.searchParams.has(key))||
+        !(url.hostname||url.searchParams.get('host')?.trim())||
+        url.searchParams.getAll('host').length+Number(!!url.hostname)!==1||
+        url.searchParams.getAll('port').length+Number(!!url.port)>1)
         throw new TypeError('Invalid PostgreSQL database URL');
+      const port=url.searchParams.get('port')??(url.port||'5432');
+      if(!/^\d+$/.test(port)||Number(port)<1||Number(port)>65535)throw new TypeError('Invalid PostgreSQL database port');
+      if(!url.port&&!url.searchParams.has('port'))url.searchParams.set('port',port);
+      this.databaseUrl=url.href;
     }
     this.databaseName = this.databaseUrl
       ? new Client(this.databaseUrl).database!

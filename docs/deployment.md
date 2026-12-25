@@ -26,7 +26,7 @@ CLI 清除继承的普通 `MOTE_*`、`COMPOSE_*` 参数，只用 `MOTE_CONFIG_FI
 
 安装 PostgreSQL 18 完整工具链（最低 17），含 `postgres`、`initdb`、`pg_ctl`、`pg_isready`、`pg_dump`、`pg_restore`、`psql` 以及 `pg_trgm`，使用向量扩展的库还需要 pgvector。将同一版本的工具放在 PATH 上或设置 `MOTE_PG_BIN_DIR` 指向其 bin 目录，使用普通用户。托管实例在 profile 内初始化，使用私有 Unix 套接字，无需启动系统服务。保留已有托管集群时，二进制主版本须与集群一致。
 
-需要外部 PostgreSQL 时，在停止的 profile 的 `profile.json` 中设置 `"databaseUrlEnv": "MOTE_CENTRAL_DATABASE_URL"`。通过私有运行环境提供该变量，指向已绑定的当前库或为新环境预建的独立空库。首次启动时将库与原件目录的 `files/.vault-id` 配对。已有内容但没有绑定、标识缺失或不匹配时拒绝打开。请核对原始目录和连接配置，勿手工复制或重建标识。启动、备份和恢复时都要提供。不要把连接串写进 YAML、命令参数或仓库。未配置此字段的 profile 默认使用托管实例。外部部署的离线校验仍需本地完整工具链和暂存空间，工具版本须能读取源库。远程连接须使用经验证的 TLS。
+需要外部 PostgreSQL 时，在停止的 profile 的 `profile.json` 中设置 `"databaseUrlEnv": "MOTE_CENTRAL_DATABASE_URL"`。通过私有运行环境提供该变量，指向已绑定的当前库或为新环境预建的独立空库。连接串须明确指定数据库名及唯一主机（本地可用 Unix 套接字目录），默认端口为 5432，不读取环境中的主机或端口。首次启动时将库与原件目录的 `files/.vault-id` 配对。已有内容但没有绑定、标识缺失或不匹配时拒绝打开。请核对原始目录和连接配置，勿手工复制或重建标识。启动、备份和恢复时都要提供。不要把连接串写进 YAML、命令参数或仓库。未配置此字段的 profile 默认使用托管实例。外部部署的离线校验仍需本地完整工具链和暂存空间，工具版本须能读取源库。远程连接须使用经验证的 TLS。
 
 ### 本机环境检查
 

@@ -93,9 +93,14 @@ test('a database is bound to one file vault, including offline backup, before an
 test('an incomplete external target never falls back to a managed or inherited database',async t=>{
   const dataDir=await mkdtemp(join(tmpdir(),'generated-url-'));
   t.after(()=>rm(dataDir,{recursive:true,force:true}));
-  for(const databaseUrl of ['  ','postgresql:///','postgresql:///?host=%2Fdev%2Fnull','invalid']){
+  for(const databaseUrl of ['  ','postgresql:///','postgresql:///?host=%2Fdev%2Fnull','invalid',
+    'postgresql:///unbound','postgresql:///unbound?host=','postgresql://generated.invalid/test?hostaddr=127.0.0.1',
+    'postgresql://generated.invalid/test?service=unexpected','postgresql:///test?host=a&host=b',
+    'postgresql://generated.invalid/test?port=','postgresql://generated.invalid/test?port=99999']){
     assert.throws(()=>new ManagedPostgresRuntime({dataDir,databaseUrl}),/Invalid PostgreSQL database/);
   }
+  const endpoint=new ManagedPostgresRuntime({dataDir,databaseUrl:'postgresql:///generated?host=%2Fdev%2Fnull'});
+  assert.equal(new URL(endpoint.databaseUrl!).searchParams.get('port'),'5432');
 });
 
 test('first binding cannot adopt unmarked originals or a nonempty external schema',async t=>{
