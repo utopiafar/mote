@@ -55,6 +55,10 @@ function reviewGate(job:InternalJob,decision:ImportReviewDecision|undefined):Imp
 /** Deterministic formats decode locally; models map unfamiliar structures into reviewed records. */
 export class ImportStore {
   private running=new Set<string>();
+  // Before the job lock is acquired, a later caller on this owner can get a
+  // connection first. Reserve only that admission interval. Durable steps and
+  // running workers continue to protect the workspace after handoff.
+  private readonly admitting=new Map<string,Promise<unknown>>();
   readonly intake:ImportIntakeRegistry;
   /** Cancellation settles the execution lease before an uncooperative worker exits. */
   hasActiveWorker(id:string):boolean{return this.running.has(id);}
@@ -344,7 +348,7 @@ export class ImportStore {
   }
   private async editJob(id:string,instruction:string):Promise<ImportJob> {
     z.string().max(12000).parse(instruction);const job=await this.load(id);
-    if(job.originalsPending||this.running.has(id)||await this.isScheduled(id)||job.progress.processed>0||job.status==='completed')throw new StoreError('This import can no longer be reanalyzed',409);
+    if(job.originalsPending||this.admitting.has(id)||this.hasActiveWorker(id)||await this.isScheduled(id)||job.progress.processed>0||job.status==='completed')throw new StoreError('This import can no longer be reanalyzed',409);
     job.preparationRevision=job.preparationRevision+1;job.instruction=instruction;if(instruction.trim())delete job.parserMode;job.status='queued';job.processingStatus='archived';job.failurePhase='prepare';job.preview=undefined;job.dispositions=undefined;job.reviewDecision=undefined;job.reviewGate=undefined;job.manifestHash=undefined;job.progress.total=0;job.error=undefined;await this.save(job);return await this.public(job);
   }
   private async materialize(input:{path:string;fileId:string}){
@@ -571,13 +575,26 @@ export class ImportStore {
     await this.save(job);
     this.notifySettled(step);
   }
-  private async runPhase(id:string,phase:'prepare'|'commit',ownerRetry=false){
+  private async runPhase(id:string,request:'prepare'|'commit'|'retry',ownerRetry=false):Promise<ImportJob>{
     if(this.closed)throw new StoreError('Import feature is closed',503);
-    const admitted=await this.store.db.transaction(async tx=>{
+    if(this.admitting.has(id))throw new StoreError('Import is already processing',409);
+    const admission=this.ready.then(()=>this.store.db.transaction(async tx=>{
       await lockEvidence(tx,['import:'+id]);
-      if(this.running.has(id)||await this.isScheduled(id))throw new StoreError('Import is already processing',409);
+      const assertOpen=()=>{if(this.closed)throw new StoreError('Import feature is closed',503);};
+      assertOpen();
+      tx.assertAtCommit(assertOpen);
       const job=await this.load(id);
+      const phase:'prepare'|'commit'=request==='retry'?(job.failurePhase==='import'?'commit':'prepare'):request;
+      if(job.status==='cancelled'&&!ownerRetry||phase==='commit'&&job.status==='completed')return;
+      const scheduled=await this.isScheduled(id);
+      if(job.resourceWait===phase&&scheduled)return;
+      if(this.running.has(id)||scheduled)throw new StoreError('Import is already processing',409);
       if(job.originalsPending)throw new StoreError('Originals are still being archived',409);
+      if(phase==='prepare'){
+        if(job.progress.processed>0||job.status==='completed')throw new StoreError('Saved records cannot be reanalyzed in the same job',409);
+      }else if(job.status!=='awaiting_confirmation'&&!(['failed','cancelled'].includes(job.status)&&job.failurePhase==='import')&&!(job.status==='importing'&&job.resourceWait==='commit')){
+        throw new StoreError('Analyze and review a preview before confirming the import',409);
+      }
       const stepId=await this.admitPhase(job,phase),step=(await this.executor.get(stepId))!;
       if(step.state==='succeeded')return;
       // Creation/restoration can establish a blocked step before the owner starts
@@ -591,10 +608,17 @@ export class ImportStore {
         }
       }
       if(step.state!=='running')await this.executor.retry(stepId,ownerRetry);
-      return stepId;
-    });
-    if(!admitted)return this.get(id);
-    const stepId=admitted;
+      return {stepId,phase};
+    }));
+    this.admitting.set(id,admission);
+    let admitted:Awaited<typeof admission>;
+    try{admitted=await admission;}
+    finally{this.admitting.delete(id);}
+    const result=admitted?await this.awaitPhase(id,admitted.stepId):await this.get(id);
+    if((admitted?.phase??request)!=='commit'&&result.status==='awaiting_confirmation'&&result.reviewGate?.decision==='automatic')return this.confirm(id);
+    return result;
+  }
+  private async awaitPhase(id:string,stepId:string){
     let resolveDone!:()=>void;
     const done=new Promise<void>(resolve=>{resolveDone=resolve;let waiters=this.phaseWaiters.get(stepId);if(!waiters){waiters=new Set();this.phaseWaiters.set(stepId,waiters);}waiters.add(resolve);});
     try{
@@ -607,19 +631,8 @@ export class ImportStore {
       await Promise.race([done,scheduled]);await this.executor.drain([stepId]);return await this.public(await this.load(id));
     }finally{const waiters=this.phaseWaiters.get(stepId);waiters?.delete(resolveDone);if(!waiters?.size)this.phaseWaiters.delete(stepId);}
   }
-  async prepare(id:string,resumeCancelled=false):Promise<ImportJob>{
-    if(this.closed)throw new StoreError('Import feature is closed',503);
-    await this.ready;
-    const job=await this.load(id);if(job.resourceWait==='prepare'&&await this.isScheduled(id))return await this.public(job);if(job.status==='cancelled'&&!resumeCancelled)return await this.public(job);if(job.progress.processed>0||job.status==='completed')throw new StoreError('Saved records cannot be reanalyzed in the same job',409);
-    const result=await this.runPhase(id,'prepare',resumeCancelled);return result.status==='awaiting_confirmation'&&result.reviewGate?.decision==='automatic'?await this.confirm(id):result;
-  }
-  async confirm(id:string,resumeCancelled=false):Promise<ImportJob>{
-    if(this.closed)throw new StoreError('Import feature is closed',503);
-    await this.ready;
-    const job=await this.load(id);if(job.resourceWait==='commit'&&await this.isScheduled(id))return await this.public(job);if(job.status==='cancelled'&&!resumeCancelled)return await this.public(job);if(job.status==='completed')return await this.public(job);
-    if(job.status!=='awaiting_confirmation'&&!(['failed','cancelled'].includes(job.status)&&job.failurePhase==='import')&&!(job.status==='importing'&&job.resourceWait==='commit'))throw new StoreError('Analyze and review a preview before confirming the import',409);
-    return await this.runPhase(id,'commit',resumeCancelled);
-  }
+  prepare(id:string,resumeCancelled=false){return this.runPhase(id,'prepare',resumeCancelled);}
+  confirm(id:string,resumeCancelled=false){return this.runPhase(id,'commit',resumeCancelled);}
   async cancel(id:string):Promise<ImportJob> {
     await this.ready;
     return this.store.db.transaction(async tx=>{
@@ -638,13 +651,16 @@ export class ImportStore {
     const current=await this.load(id);if(current.status==='completed')return this.public(current);current.status='cancelled';current.processingStatus='blocked';current.error=undefined;await this.save(current);
     return await this.public(current);
   }
-  async retry(id:string):Promise<ImportJob>{await this.ready;const job=await this.load(id);return job.failurePhase==='import'?await this.confirm(id,true):await this.prepare(id,true);}
+  retry(id:string){return this.runPhase(id,'retry',true);}
   stop(){
     if(this.closing)return this.closing;this.closed=true;this.lifetime.abort();
     this.closing=this.finishStop();return this.closing;
   }
   private async finishStop(){
     await this.ready;
+    // Admission can be in the middle of COMMIT when the owner stops. Discover
+    // durable work only after every submission has committed or rolled back.
+    await Promise.allSettled(this.admitting.values());
     // A blocked preview awaits the owner. Shutting down its worker is not an
     // owner cancellation, and must not change the durable import decision.
     const ids=(await this.store.db.all("SELECT e.id FROM jobs e JOIN runtime_state j ON j.key='import_job:'||(e.input->>'jobId') WHERE e.kind IN ('imports.prepare','imports.commit') AND e.state IN ('waiting','running')")).map(row=>String(row.id));
@@ -659,7 +675,7 @@ export class ImportStore {
     });
   }
   private async deleteJob(id:string){
-    const job=await this.load(id);if(job.originalsPending&&job.status!=='failed'||this.running.has(id)||await this.isScheduled(id)||job.status==='preparing'||job.status==='importing')throw new StoreError('Wait for this import to stop before deleting it',409);
+    const job=await this.load(id);if(job.originalsPending&&job.status!=='failed'||this.admitting.has(id)||this.hasActiveWorker(id)||await this.isScheduled(id)||job.status==='preparing'||job.status==='importing')throw new StoreError('Wait for this import to stop before deleting it',409);
     const otherJobs=(await this.store.db.all("SELECT value AS json FROM runtime_state WHERE starts_with(key,'import_job:') AND key!=$1",[importJobKey(id)]) as {json:string}[]).map(row=>JSON.parse(row.json) as InternalJob);
     const retainedSharedSource=otherJobs.some(other=>other.sourceId===job.sourceId);let captures=0;
     if(!retainedSharedSource){

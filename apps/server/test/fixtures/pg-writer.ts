@@ -29,3 +29,19 @@ export async function observeRowWrites(store:Pick<EvidenceStore,'db'>){
     END LOOP; END $$`);
   return async()=>(await store.db.get<{is_called:boolean}>('SELECT is_called FROM generated_reads'))!.is_called;
 }
+
+// Pause before the next transaction can take any locks. No sleep or
+// assumptions about which pool connection obtains a lock first.
+export async function pauseNextTransaction<T>(t:import('node:test').TestContext,store:EvidenceStore,start:()=>Promise<T>){
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const transaction=store.db.transaction.bind(store.db);
+  const gate=t.mock.method(store.db,'transaction',async (...args:Parameters<typeof transaction>)=>{
+    gate.mock.restore();
+    entered.resolve();
+    await release.promise;
+    return transaction(...args);
+  });
+  const work=start();
+  await Promise.race([entered.promise,work.then(()=>{throw Error('Work completed before the expected transaction');})]);
+  return {work,release:release.resolve};
+}

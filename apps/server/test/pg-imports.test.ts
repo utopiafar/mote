@@ -1,3 +1,4 @@
+import {pauseNextTransaction} from './fixtures/pg-writer.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -91,6 +92,80 @@ test('a failed original link rolls back the item and import progress before retr
   assert.equal(retried.status,'completed',retried.error);
   assert.equal(retried.progress.imported,1);
   assert.equal(retried.captureIds.length,1);
+});
+
+test('a prepare request owns its original before the first database round trip, without blocking another import',async t=>{
+  const {imports,store,files}=await fixture(t);
+  const job=await imports.create({files:[file('generated.custom','Retained while admitting')]});
+  const other=await imports.create({files:[file('other.custom','Independent fixture')]});
+  const pending=await pauseNextTransaction(t,store,()=>imports.prepare(job.id));
+  try{
+    await assert.rejects(imports.delete(job.id),{statusCode:409});
+    await assert.rejects(imports.updateInstruction(job.id,'replacement'),{statusCode:409});
+    await assert.rejects(imports.prepare(job.id),{statusCode:409});
+    assert.equal((await imports.delete(other.id)).deleted,true);
+    assert.equal((await files.read(job.files[0].id)).toString(),'Retained while admitting');
+  }finally{
+    pending.release();
+    await Promise.allSettled([pending.work]);
+  }
+  assert.equal((await pending.work).status,'needs_configuration');
+  assert.equal((await imports.delete(job.id)).deleted,true);
+});
+
+test('cancellation before admission cannot restart a parser without an explicit retry',async t=>{
+  let calls=0;
+  const {imports,store}=await fixture(t,{prepare:async()=>{calls++;return {summary:'Generated owner retry'};}});
+  const job=await imports.create({files:[file('generated.custom','Generated source')]});
+  const pending=await pauseNextTransaction(t,store,()=>imports.prepare(job.id));
+  try{
+    assert.equal((await imports.cancel(job.id)).status,'cancelled');
+  }finally{pending.release();}
+  assert.equal((await pending.work).status,'cancelled');
+  assert.equal(calls,0);
+  const retry=await pauseNextTransaction(t,store,()=>imports.retry(job.id));
+  try{
+    await assert.rejects(imports.delete(job.id),{statusCode:409});
+  }finally{retry.release();await Promise.allSettled([retry.work]);}
+  assert.equal((await retry.work).status,'unsupported');
+  assert.equal(calls,1);
+  assert.equal((await imports.delete(job.id)).deleted,true);
+});
+
+test('a suspended confirmation keeps the reviewed file until its commit settles',async t=>{
+  const {writeFile}=await import('node:fs/promises');
+  const {join}=await import('node:path');
+  const {imports,store}=await fixture(t,{prepare:async({workspace,inputPaths})=>{
+    const item={externalId:'generated',revision:'1',observedAt:'2026-10-10T00:00:00Z',kind:'file',layer:'original',title:'Generated preview',text:'Owner reviewed this source.'};
+    await writeFile(join(workspace,'records.jsonl'),JSON.stringify({item,evidencePaths:inputPaths})+'\n');
+    return {summary:'One original for review'};
+  }});
+  const job=await imports.create({files:[file('generated.txt','Owner reviewed this source.')]});
+  assert.equal((await imports.prepare(job.id)).status,'awaiting_confirmation');
+  const pending=await pauseNextTransaction(t,store,()=>imports.confirm(job.id));
+  try{
+    await assert.rejects(imports.delete(job.id),{statusCode:409});
+    await assert.rejects(imports.updateInstruction(job.id,'replace preview'),{statusCode:409});
+  }finally{pending.release();await Promise.allSettled([pending.work]);}
+  assert.equal((await pending.work).progress.imported,1);
+  assert.equal((await imports.delete(job.id)).captures,1);
+});
+
+test('stopping during admission cannot leave a waiting import after the final queue scan',async t=>{
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const {imports,files,open,store}=await fixture(t,{bindPhaseAuthority:async()=>{entered.resolve();await release.promise;}});
+  const job=await imports.create({files:[file('generated.custom','Retained through shutdown')]});
+  const pending=imports.prepare(job.id);
+  await Promise.race([entered.promise,pending.then(()=>assert.fail('parser skipped admission'))]);
+  const closing=imports.stop();
+  const rejected=assert.rejects(pending,{statusCode:503});
+  release.resolve();
+  await Promise.all([closing,rejected]);
+  assert.equal(await store.db.get("SELECT 1 FROM jobs WHERE operation_id=$1 AND state IN ('waiting','running')",['import:'+job.id]),undefined);
+  const reopened=await open();
+  assert.equal((await reopened.get(job.id)).status,'queued');
+  assert.equal((await files.read(job.files[0].id)).toString(),'Retained through shutdown');
+  assert.equal((await reopened.prepare(job.id)).status,'needs_configuration');
 });
 
 test('cancelling a parser fences its late preview and retains the original',async t=>{
