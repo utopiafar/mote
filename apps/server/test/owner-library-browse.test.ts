@@ -8,12 +8,12 @@ import {buildApp} from '../src/app.js';
 import {materialId,type MaterialDraft} from '../src/materials.js';
 import {storedCaptureLibraryVersion} from '../src/capture-library-version.js';
 
-async function fixture(t:import('node:test').TestContext){
+async function fixture(t:import('node:test').TestContext,organize=false){
  const dir=mkdtempSync(join(tmpdir(),'mote-owner-browse-')),token='generated-owner-browse-token-123456789';
  const node=await buildApp({path:(dir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}},{backgroundWorker:false});
  // This fixture publishes its own replacement materials. Disable the unselected
  // periodic organizer before any intake, independent of machine/test speed.
- await node.materialOrganizer.close();
+ if(!organize)await node.materialOrganizer.close();
  t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
  const headers={authorization:'Bearer '+token,'x-mote-ingress-version':'2'};
  const note=async(index:number,at='2026-10-21T01:00:00.000Z')=>{const id=randomUUID(),text='Generated note '+index+' literal searchable body';const response=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-note-device',deviceName:'Generated note device',platform:'import',capturedAt:at,text,metadata:{version:1,observedAt:at,ownerDescription:'PRIVATE DESCRIPTION must never become a browse preview'}}});assert.equal(response.statusCode,201,response.body);return {id,text,at};};
@@ -22,6 +22,25 @@ async function fixture(t:import('node:test').TestContext){
  const material=async (id:string,original:{id:string;text:string;at:string},extra:Partial<MaterialDraft>={},options:Parameters<typeof node.materials.publish>[1]={})=>await node.materials.publish({id:materialId('generated-source',id),kind:'mote.note',schemaVersion:1,title:'Generated material '+id,origin:{sourceId:'generated-source',externalId:id,firstAt:original.at,lastAt:original.at,deviceId:'generated-material-device'},members:[{id:original.id,kind:'capture',ref:'capture:'+original.id,revision:await storedCaptureLibraryVersion(node.store,original.id)}],blocks:[{id:'body',kind:'text',format:'plain',text:original.text,memberIds:[original.id]}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},...extra},options);
  return {node,headers,note,read,material};
 }
+
+test('one authored note has one search result after organization and keeps its original in Notes',async t=>{
+ const f=await fixture(t,true),note=await f.note(42);
+ await f.node.materialOrganizer.tick();
+ await f.node.materials.index!.tick();
+ const search={query:note.text};
+ const page=await f.read(search);
+ assert.deepEqual(page.items.map((item:any)=>item.entryType),['material']);
+ assert.equal(page.items[0].material.origin.externalId,note.id);
+ assert.deepEqual((await f.read({...search,origin:'notes'})).items.map((item:any)=>item.ref),['capture:'+note.id]);
+ const another=await f.note(42);
+ await f.node.materialOrganizer.tick();
+ await f.node.materials.index!.tick();
+ const first=await f.read({...search,limit:'1'});
+ assert.ok(first.nextCursor);
+ const second=await f.read({...search,limit:'1',cursor:first.nextCursor});
+ assert.equal(second.nextCursor,null);
+ assert.deepEqual([first,second].map(p=>p.items[0].material.origin.externalId).sort(),[note.id,another.id].sort());
+});
 
 test('real note intake appears immediately among existing materials with one complete chronological cursor',async t=>{
  const f=await fixture(t),originals=[];for(let i=0;i<29;i++)originals.push(await f.note(i,new Date(Date.parse('2026-10-21T01:00:00Z')+Math.floor(i/3)*60000).toISOString()));

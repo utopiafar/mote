@@ -6,6 +6,7 @@ import {moteText} from './i18n.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {storedCaptureLibraryVersion} from './capture-library-version.js';
 import type {EvidenceReader} from './evidence-reader.js';
+import type {NotesSourceAssembly} from './features/notes.js';
 import type {MaterialStore,MaterialRecord} from './materials.js';
 import {browseFilePreviewMetadata,type BrowseFilePreview} from './file-evidence.js';
 import type {FileStore} from './files.js';
@@ -25,7 +26,7 @@ const encode=(value:unknown)=>Buffer.from(JSON.stringify(value)).toString('base6
 /** A read projection of existing owner entities. It never publishes notes or
  * changes the Material-only catalog used by native clients and model tools. */
 export class OwnerLibraryBrowse {
- constructor(private materials:MaterialStore,private reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,private files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>){}
+ constructor(private materials:MaterialStore,private reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,private files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>,private notesSource?:Pick<NotesSourceAssembly,'resolve'>){}
  private get store():Store{return this.materials.store;}
  async list(query:Query,ownerIdentity:string){
   const {cursor,...filter}=query,generation=await this.materials.catalog.browseGeneration(),scope=createHash('sha256').update(JSON.stringify(['owner-browse',ownerIdentity,filter,this.materials.catalog.registry.revision])).digest('hex');
@@ -46,8 +47,13 @@ export class OwnerLibraryBrowse {
     const revision=record&&await storedCaptureLibraryVersion(this.store,record.id);
     if(!record||!revision){noteCursor=nextCursor;continue;}
     const replacements=possible.get(formatEvidenceRef('capture',record.id))??[];
-    const represented=await asyncSome(replacements,async ({id,revision:pin})=>(pin===revision||pin===record.provenance?.revision)&&
-      (await this.materials.list({...query,cursor:undefined,id,type:'note',limit:1,order:'source'})).items.length>0);
+    const represented=await asyncSome(replacements,async ({id,revision:pin,anchor})=>{
+      // Authored notes have no provider revision. Only Notes can prove that
+      // the complete record block is another identity of this exact capture.
+      const exact=pin!==null?pin===revision||pin===record.provenance?.revision:
+        anchor!==null&&(await this.notesSource?.resolve(anchor))?.captureId===record.id;
+      return exact&&(await this.materials.list({...query,cursor:undefined,id,type:'note',limit:1,order:'source'})).items.length>0;
+    });
     if(!represented)notes.push({entry:{entryType:'capture',ref:formatEvidenceRef('capture',record.id),contentAt:new Date(sourceContentTime(record)).toISOString(),revision,capture:await this.store.preview(record)},cursor:nextCursor});
     noteCursor=nextCursor;if(notes.length===count)break;
    }
@@ -84,4 +90,7 @@ export class OwnerLibraryBrowse {
  }
 }
 /** Mounted behind the same default-deny owner route hook as Material browsing. */
-export function registerOwnerLibraryBrowse(app:FastifyInstance,materials:MaterialStore,reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>){const browse=new OwnerLibraryBrowse(materials,reader,files);app.get('/api/library/browse',async(req,reply)=>sendConditionalJson(req,reply,await browse.list(querySchema.parse(req.query),String(req.headers.authorization??''))));}
+export function registerOwnerLibraryBrowse(app:FastifyInstance,materials:MaterialStore,reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,files:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>,notesSource:Pick<NotesSourceAssembly,'resolve'>){
+ const browse=new OwnerLibraryBrowse(materials,reader,files,notesSource);
+ app.get('/api/library/browse',async(req,reply)=>sendConditionalJson(req,reply,await browse.list(querySchema.parse(req.query),String(req.headers.authorization??''))));
+}

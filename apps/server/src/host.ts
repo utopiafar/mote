@@ -312,7 +312,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     };
   };
   const memories=openRecords(materials,files);
-  const {indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,setMaterialConsumerTick}=await assembleMaterials({backgroundWorker:dependencies?.backgroundWorker,routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
+  const {indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,setMaterialConsumerTick}=await assembleMaterials({backgroundWorker:dependencies?.backgroundWorker,routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,notesSource,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
   const allEvidence=(ids:string[])=>evidenceReader.evidence(ids.map(id=>formatEvidenceRef('capture',id)));
   const {conversations}=await prepareConversations({store,routes,modelAuthorizationHost});
   const usageStatistics=await prepareUsageStatistics(store);

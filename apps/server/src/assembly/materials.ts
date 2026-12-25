@@ -34,6 +34,7 @@ import {registerContextRoutes} from '../context-routes.js';
 import {registerEvidenceRoutes} from '../evidence-routes.js';
 import {registerMaterialRoutes} from '../material-routes.js';
 import {registerOwnerLibraryBrowse} from '../owner-library-browse.js';
+import type {NotesSourceAssembly} from '../features/notes.js';
 import {registerSourceMaterialView} from '../source-material-view.js';
 import {createContextQuery} from '../plugins/query-context.js';
 
@@ -70,6 +71,7 @@ export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceRea
   readonly backendContext:Context;
   readonly resources:ServerResources;
   readonly sources:SourceStore;
+  readonly notesSource:Pick<NotesSourceAssembly,'resolve'>;
   readonly sourcePipelines:SourcePipelineRuntime;
   readonly files:FileStore;
   readonly fileEvidence:FileEvidence;
@@ -140,7 +142,7 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
         if(materialsClosed||(materialsQuiescing&&request.method!=='GET'&&request.method!=='HEAD'))return reply.code(503).send({error:'feature_unavailable'});
       });
       registerMaterialRoutes(child,materials,materialOrganizer);
-      registerOwnerLibraryBrowse(child,materials,evidenceReader,files);
+      registerOwnerLibraryBrowse(child,materials,evidenceReader,files,dependencies.notesSource);
       registerSourceMaterialView(child,materials);
     });
   });

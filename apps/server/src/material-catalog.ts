@@ -42,17 +42,22 @@ export class MaterialCatalog {
  }
  // Only an exact, visible singleton note replacement can suppress its original.
  async noteReplacements(ids:string[],notesOnly:boolean){
-  const result=new Map<string,{id:string;revision:string}[]>();
+  type Candidate={id:string;ref:string;revision:string|null;anchor:string|null};
+  const result=new Map<string,Candidate[]>();
   if(notesOnly||!ids.length)return result;
-  const rows=await this.materials.store.db.all<{id:string;ref:string;revision:string}>(`
-    SELECT h.item_id AS id,m.target_id AS ref,m.metadata_json->>'source_revision' AS revision
+  const rows=await this.materials.store.db.all<Candidate>(`
+    SELECT h.item_id AS id,m.target_id AS ref,m.metadata_json->>'source_revision' AS revision,b.metadata_json->>'anchor_id' AS anchor
     FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision'
     JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
+    LEFT JOIN material_state b ON m.metadata_json->>'source_revision' IS NULL AND b.kind='material_block'
+      AND b.item_id=h.item_id AND b.revision=h.revision AND b.metadata_json->>'block_id'='record'
     WHERE h.kind='material_head' AND h.metadata_json->>'kind'='mote.note' AND h.current
       AND (h.metadata_json->>'sequence')::bigint>=coalesce((h.metadata_json->>'min_visible_sequence')::bigint,1)
       AND (r.metadata_json->>'member_count')::int=1
-      AND m.target_type='capture' AND m.target_id=ANY($1::text[]) AND m.metadata_json->>'source_revision' IS NOT NULL
-      AND r.metadata_json#>>'{manifest,coverage,state}'='complete' AND r.metadata_json#>>'{manifest,fidelity,state}'='lossless'
+      AND m.target_type='capture' AND m.target_id=ANY($1::text[])
+      AND r.metadata_json#>>'{manifest,coverage,state}'='complete'
+      AND ((m.metadata_json->>'source_revision' IS NOT NULL AND r.metadata_json#>>'{manifest,fidelity,state}'='lossless')
+        OR (b.metadata_json->>'anchor_id' IS NOT NULL AND r.metadata_json#>>'{manifest,fidelity,state}'='derived'))
       AND r.metadata_json#>>'{manifest,retention,original}'='retained'`,[ids.map(id=>formatEvidenceRef('capture',id))]);
   for(const row of rows){
     const values=result.get(row.ref)??[];values.push(row);result.set(row.ref,values);
