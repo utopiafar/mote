@@ -1028,3 +1028,26 @@ test('mote_sources budgets the complete directory page and resumes by source ID 
   assert.equal((await call({limit:1})).error,'source_entry_too_large');
   visible=[];assert.deepEqual(await call({cursor:page.nextCursor}),{items:[],nextCursor:null});
 });
+
+test('Google rejects late pages and empty cursors after pause and resume',async t=>{
+  const {ctx,sources}=await fixture(t);
+  let interrupt=true,empty=false;
+  const tokens:(string|null)[]=[];
+  const {connector,authorize}=googleFixture(ctx,async url=>{
+    if(url.pathname.endsWith('/calendarList'))return Response.json({items:[calendar]});
+    tokens.push(url.searchParams.get('syncToken'));
+    if(interrupt){
+      const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
+      await sources.update(source.id,{enabled:false});await sources.update(source.id,{enabled:true});
+      await sources.reportStatus(source.id,{state:'idle',code:'fresh'});
+    }
+    return Response.json({items:empty?[]:[googleEvent('generated','Generated')],nextSyncToken:interrupt?'old':'good'});
+  });
+  await connector.init();t.after(()=>connector.close());await authorize();await connector.select({calendarIds:[calendar.id]});
+  await assert.rejects(connector.sync());
+  const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
+  assert.equal(source.status?.code,'fresh');assert.equal(await sources.getItem(source.id,'generated'),undefined);
+  interrupt=false;assert.equal((await connector.sync()).imported,1);
+  empty=true;interrupt=true;await assert.rejects(connector.sync());
+  interrupt=false;await connector.sync();assert.deepEqual(tokens,[null,null,'good','good']);
+});

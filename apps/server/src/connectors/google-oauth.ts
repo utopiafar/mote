@@ -13,14 +13,14 @@ export type GoogleOAuthConfiguration = Pick<ConnectorConfig,'googleClientId'|'go
 export interface GoogleCalendarContext {
   directory:string;
   configuration:GoogleOAuthConfiguration;
-  sources:Pick<SourceStore,'register'|'update'|'getSource'|'getItem'|'upsert'|'listItems'|'reportStatus'>;
+  sources:Pick<SourceStore,'register'|'update'|'getSource'|'withSyncScope'|'getItem'|'upsert'|'listItems'|'reportStatus'>;
 }
 
 /** Project runtime objects as well as types; Gmail never receives the global Store or credentials. */
 export interface GmailContext {
   directory:string;
   configuration:GoogleOAuthConfiguration;
-  sources:Pick<SourceStore,'register'|'update'|'getSource'|'getItem'|'upsert'|'upsertBatch'|'reportStatus'>;
+  sources:Pick<SourceStore,'register'|'update'|'getSource'|'withSyncScope'|'getItem'|'upsert'|'upsertBatch'|'reportStatus'>;
   archives:Pick<ArchivedFileStore,'read'|'get'|'put'|'attach'>;
   syncState:GmailSyncState;
 }
@@ -83,6 +83,7 @@ export function googleCalendarContext(context:Pick<ConnectorContext,'sources'|'c
       register:sources.register.bind(sources),
       update:sources.update.bind(sources),
       getSource:sources.getSource.bind(sources),
+      withSyncScope:sources.withSyncScope.bind(sources),
       getItem:sources.getItem.bind(sources),
       upsert:sources.upsert.bind(sources),
       listItems:sources.listItems.bind(sources),
@@ -100,6 +101,7 @@ export function gmailContext(context:Pick<ConnectorContext,'store'|'sources'|'co
       register:sources.register.bind(sources),
       update:sources.update.bind(sources),
       getSource:sources.getSource.bind(sources),
+      withSyncScope:sources.withSyncScope.bind(sources),
       getItem:sources.getItem.bind(sources),
       upsert:sources.upsert.bind(sources),
       upsertBatch:sources.upsertBatch.bind(sources),

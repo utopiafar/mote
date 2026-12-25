@@ -197,6 +197,15 @@ export class SourceStore {
   async assertSyncScope(id:string,expectedVersion:number,expectedAccess?:number){
     return this.checkScope(await this.getSource(id),expectedVersion,expectedAccess);
   }
+  /** Serialize private cursor publication with withdrawal. Never retry a
+   * callback that may already have replaced a connector's private file. */
+  withSyncScope<T>(pin:SourceConnection,write:()=>Promise<T>){
+    return this.store.db.transaction(async()=>{
+      const live=this.checkScope(await this.sourceForUpdate(pin.id),pin.syncScopeVersion??0,pin.syncAccessVersion??0);
+      if(live.retention!==pin.retention)throw new StoreError('Source retention changed',409);
+      return write();
+    },{maxRetries:0});
+  }
   reportStatus(id:string,status:NonNullable<SourceConnection['status']>,expectedScopeVersion?:number,authorize?:(source:SourceConnection)=>void|Promise<void>,expectedAccess?:number){
     return this.control(async()=>{
       const value=await this.sourceForUpdate(id);

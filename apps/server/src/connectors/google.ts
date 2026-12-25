@@ -1,3 +1,5 @@
+import {matchesSyncScope} from '../sources.js';
+import type {SourceConnection} from '@mote/shared';
 import {scheduler} from '../scheduler.js';
 import { moteText } from '../i18n.js';
 import {createHash,randomBytes} from 'node:crypto';
@@ -359,6 +361,7 @@ export class GoogleCalendarConnector {
   }
   private async performSync(){
     this.state='syncing';this.code=undefined;let imported=0,duplicates=0,calendars=0;
+    let active:SourceConnection|undefined;
     try{
       if(!this.status().connected)throw new ConnectorError('google_not_connected',401);
       // CalendarList metadata can recover an older selection with no role.
@@ -366,7 +369,13 @@ export class GoogleCalendarConnector {
       if(this.writeAuthorized()&&this.saved.calendars.length)await this.refreshCalendarRoles().catch(()=>{});
       for(const calendar of this.saved.calendars){
         const sourceId=this.sourceId(calendar.id),source=await this.ctx.sources.getSource(sourceId);if(!source.enabled)continue;
-        await this.ctx.sources.reportStatus(sourceId,{state:'syncing'});
+        active=source;
+        const scope=source.syncScopeVersion??0,access=source.syncAccessVersion??0;
+        const validate=(live:SourceConnection)=>{
+          if(this.closed)throw new ConnectorError('connector_closed',503);
+          if(!matchesSyncScope(live,scope,access)||live.retention!==source.retention)throw new ConnectorError('google_source_changed',409);
+        };
+        await this.ctx.sources.reportStatus(sourceId,{state:'syncing'},scope,validate,access);
         const day=new Date(this.clock()).toISOString().slice(0,10),checkpoint=this.saved.checkpoints[calendar.id]??{};
         const min=new Date(this.clock()-90*86400000).toISOString(),max=new Date(this.clock()+365*86400000).toISOString();
         let syncToken=checkpoint.day===day?checkpoint.syncToken:undefined,full=!syncToken;
@@ -376,6 +385,7 @@ export class GoogleCalendarConnector {
           for(let page=0;page<100;page++){
             const query:Record<string,string>={maxResults:'250',singleEvents:'true',showDeleted:'true',...(syncToken?{syncToken}:{timeMin:min,timeMax:max}),...(pageToken?{pageToken}:{})};
             const result=await this.api<{items?:Event[];nextPageToken?:string;nextSyncToken?:string}>(`calendars/${encodeURIComponent(calendar.id)}/events`,query);
+            validate(await this.ctx.sources.getSource(sourceId));
             events.push(...(result.items??[]));pageToken=result.nextPageToken;
             if(!pageToken)return {events,next:result.nextSyncToken};
           }throw new ConnectorError('google_event_limit',413);
@@ -390,18 +400,25 @@ export class GoogleCalendarConnector {
           // Incremental feeds can include changes outside the selected rolling window. Keep revisions
           // of already collected items, while bounding collection of previously unseen instances.
           if(!prior&&!item.deleted&&item.calendar&&(Date.parse(item.calendar.end)<Date.parse(min)||Date.parse(item.calendar.start)>=Date.parse(max)))continue;
-          const result=await this.ctx.sources.upsert(sourceId,item);result.duplicate?duplicates++:imported++;
+          const result=await this.ctx.sources.upsert(sourceId,item,validate);result.duplicate?duplicates++:imported++;
         }
         if(full){
           let cursor:string|undefined;const missing:SourceItemRecord[]=[];
           do{const page=await this.ctx.sources.listItems({sourceId,after:min,before:max,limit:200,cursor});missing.push(...page.items.filter(item=>!seen.has(item.externalId)));cursor=page.nextCursor??undefined;}while(cursor);
-          for(const prior of missing){const item=googleItem({id:prior.externalId,status:'cancelled'},calendar,prior,source.retention==='reference');const result=await this.ctx.sources.upsert(sourceId,item);result.duplicate?duplicates++:imported++;}
+          for(const prior of missing){const item=googleItem({id:prior.externalId,status:'cancelled'},calendar,prior,source.retention==='reference');const result=await this.ctx.sources.upsert(sourceId,item,validate);result.duplicate?duplicates++:imported++;}
         }
-        this.saved.checkpoints[calendar.id]={syncToken:next,day};await this.file.write(this.saved);
-        await this.ctx.sources.reportStatus(sourceId,{state:'idle',lastSyncAt:now()});calendars++;
+        await this.ctx.sources.withSyncScope(source,async()=>{
+          validate(source);
+          const saved={...this.saved,checkpoints:{...this.saved.checkpoints,[calendar.id]:{syncToken:next,day}}};
+          await this.file.write(saved);this.saved=saved;
+        });
+        await this.ctx.sources.reportStatus(sourceId,{state:'idle',lastSyncAt:now()},scope,validate,access);
+        active=undefined;calendars++;
       }
       this.state='idle';this.code=undefined;this.lastSyncAt=now();return {imported,duplicates,calendars};
-    }catch(error){this.code=error instanceof ConnectorError?error.code:'google_sync_failed';this.state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';for(const c of this.saved.calendars)if((await this.ctx.sources.getSource(this.sourceId(c.id))).enabled)await this.ctx.sources.reportStatus(this.sourceId(c.id),{state:this.state,code:this.code});throw error instanceof ConnectorError?error:new ConnectorError('google_sync_failed',502);}
+    }catch(error){this.code=error instanceof ConnectorError?error.code:'google_sync_failed';this.state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';
+      if(active&&!this.closed)await this.ctx.sources.reportStatus(active.id,{state:this.state,code:this.code},active.syncScopeVersion??0,undefined,active.syncAccessVersion??0);
+      throw error instanceof ConnectorError?error:new ConnectorError('google_sync_failed',502);}
   }
   disconnect(){return this.changeCalendarScope(async()=>{for(const c of this.saved.calendars)await this.ctx.sources.update(this.sourceId(c.id),{enabled:false});this.pending.clear();await this.file.clear();this.saved={version:1,tokens:{},calendars:[],checkpoints:{}};this.state='idle';this.code=undefined;return this.status();});}
   async close(){this.closed=true;this.invalidateCalendarActions();this.timer?.();this.timer=undefined;this.pending.clear();this.abort.abort();await this.sequence;await Promise.allSettled([...this.calendarWrites]);await this.file.flush();}

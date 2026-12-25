@@ -203,7 +203,7 @@ test('Gmail projected capabilities preserve message parts and full-sync membersh
   for(const object of [context,context.sources,context.archives,context.syncState,context.configuration]){
     assert.equal('store' in object,false);assert.equal('token' in object,false);assert.equal('mcpTokens' in object,false);assert.equal('capabilities' in object,false);
   }
-  assert.deepEqual(Object.keys(context.sources).sort(),['getItem','getSource','register','reportStatus','update','upsert','upsertBatch']);
+  assert.deepEqual(Object.keys(context.sources).sort(),['getItem','getSource','register','reportStatus','update','upsert','upsertBatch','withSyncScope']);
   await f.authorize();assert.equal((await f.connector.sync()).imported,2);
   const sourceId=(await f.sources.listSources())[0].id;
   assert.deepEqual(await context.syncState.partIds(sourceId,'projection'),['projection:0','projection:1']);
@@ -217,4 +217,28 @@ test('Gmail projected capabilities preserve message parts and full-sync membersh
   assert.deepEqual(await f.context.syncState.staleMembers(sourceId,'new-epoch'),[]);
   await f.context.syncState.forgetMember(sourceId,'projection');
   assert.deepEqual(await f.context.syncState.staleMembers(sourceId,'another-epoch'),[]);
+});
+
+test('Gmail rejects withdrawn pages, attachments and empty history checkpoints',async t=>{
+ let interrupt=true;
+ const history:string[]=[];
+ const f=await fixture(t,async url=>{
+   const path=url.pathname.split('/').at(-1);
+   if(path==='profile')return Response.json({emailAddress:'generated@example.invalid',historyId:'100'});
+   if(path==='messages')return Response.json({messages:[{id:'generated'}]});
+   if(interrupt){
+     const [source]=await f.sources.listSources();
+     await f.sources.update(source.id,{enabled:false});await f.sources.update(source.id,{enabled:true});
+     await f.sources.reportStatus(source.id,{state:'idle',code:'fresh'});
+   }
+   if(path==='history'){history.push(url.searchParams.get('startHistoryId')!);return Response.json({history:[],historyId:'200'});}
+   return Response.json(message('generated'));
+ });
+ await f.authorize();await assert.rejects(f.connector.sync());
+ assert.equal((await f.sources.listSources())[0].status?.code,'fresh');
+ assert.equal(await f.store.db.get("SELECT FROM items WHERE kind='archived_file'"),undefined);
+ assert.equal((await f.sources.listItems()).items.length,0);
+ interrupt=false;assert.equal((await f.connector.sync()).imported,1);
+ interrupt=true;await assert.rejects(f.connector.sync());await f.restart();
+ interrupt=false;await f.connector.sync();assert.deepEqual(history,['100','100']);
 });
