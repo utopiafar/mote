@@ -316,3 +316,16 @@ test('source ownerRelation change preserves completed raw semantic products whil
  await runtime.tick();assert.equal((await store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact'"))!.n,countBefore,'source update does not authorize automatic regeneration');
  assert.equal((await reader.context([(await store.evidence([receipt.id]))[0]]))[0].attributionContext?.ownerRelation,'third_party');
 });
+
+test('Material selection reads one metadata snapshot, then fresh annotations and ordered anchors',async t=>{
+  const {store,materials,draft}=await fixture(t),original=await materials.publish(draft);
+  const queries=t.mock.method(store.db,'query');
+  const pin=await materials.input(original.ref,['body']);
+  assert.ok(pin?.ready);
+  assert.equal(pin.evidenceIds.length,1);
+  t.diagnostic('one pin SQL calls='+queries.mock.callCount());
+  assert.equal(queries.mock.callCount(),3);
+  const corrected=await materials.correctContext(original.id,original.revision,'third_party');
+  assert.equal(await materials.input(original.ref,['body']),undefined);
+  assert.notEqual((await materials.input(corrected.ref,['body']))?.fingerprint,pin.fingerprint);
+});

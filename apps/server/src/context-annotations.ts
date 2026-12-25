@@ -174,10 +174,12 @@ export class ContextAnnotationStore {
     return rows.map(row=>toItemEntry(rowToAnnotation(row),open));
   }
   async itemEntriesWithLineage(materialId:string|undefined,ids:readonly string[],open=true){
-    const rows=await this.store.db.all<{id:string}>(`WITH RECURSIVE originals(id) AS (
+    const rows=await this.store.db.all<AnnotationRow>(`WITH RECURSIVE originals(id) AS (
       SELECT unnest($1::text[]) UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id
-      WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence') SELECT id FROM originals`,[ids]);
-    return this.itemEntries([...rows.map(r=>r.id),...(materialId?[materialId]:[])],open);
+      WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence')
+      SELECT * FROM context_annotations WHERE target_type='item'
+        AND target_id IN (SELECT id FROM originals UNION ALL SELECT $2::text) ORDER BY target_id`,[ids,materialId??null]);
+    return rows.map(row=>toItemEntry(rowToAnnotation(row),open));
   }
   async list(targetType?:AnnotationTargetType){
     return (await this.store.db.all<AnnotationRow>('SELECT * FROM context_annotations WHERE $1::text IS NULL OR target_type=$1 ORDER BY target_type,target_id',[targetType])).map(rowToAnnotation);

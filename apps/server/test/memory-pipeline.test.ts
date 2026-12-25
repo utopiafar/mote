@@ -1044,6 +1044,7 @@ test('one Memory batch uses set reads and a set write while rechecking checkpoin
  const queries=t.mock.method(store.db,'query');
  const measure=()=>{
    const sql=queries.mock.calls.map(call=>String(call.arguments[0]));
+   queries.mock.resetCalls();
    return {all:sql.length,materials:sql.filter(q=>q.includes('SELECT e.content_text evidence_id,h.item_id')).length,
      reads:sql.filter(q=>q.includes('SELECT key FROM memory_checkpoints')).length,
      writes:sql.filter(q=>q.includes('INSERT INTO memory_checkpoints')).length};

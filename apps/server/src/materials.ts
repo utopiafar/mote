@@ -116,6 +116,13 @@ type EvidenceBlockRow={id:string;text:string;locator:string|null;evidence_contex
 type CurrentEvidenceRow={id:string;revision:string;evidence_revision:string};
 const HEAD_COLS="h.item_id AS id,h.content_text AS source_id,(h.metadata_json->>'external_id') AS external_id,(h.metadata_json->>'kind') AS kind,h.revision,CAST((h.metadata_json->>'sequence') AS INTEGER) AS sequence,CASE WHEN h.current=false THEN 1 ELSE 0 END AS retired,CAST(COALESCE(h.metadata_json->>'min_visible_sequence','1') AS INTEGER) AS min_visible_sequence,h.created_at,h.updated_at";
 const REV_COLS="r.revision,CAST((r.metadata_json->>'sequence') AS INTEGER) AS sequence,(r.metadata_json->>'manifest') AS manifest,r.created_at AS version_created_at,CAST((r.metadata_json->>'text_length') AS INTEGER) AS text_length,CAST((r.metadata_json->>'block_count') AS INTEGER) AS block_count,CAST((r.metadata_json->>'member_count') AS INTEGER) AS member_count,CAST((r.metadata_json->>'asset_count') AS INTEGER) AS asset_count,NULLIF(r.content_text,'') AS draft_hash";
+const invalidAnchors=`SELECT e.content_text FROM material_state e
+      WHERE e.kind='material_evidence' AND e.current=false AND e.item_id=h.item_id
+      INTERSECT
+      SELECT b.metadata_json->>'anchor_id' FROM material_state b WHERE b.item_id=h.item_id AND
+       ((b.kind='material_block' AND b.revision=v.revision) OR
+        (b.kind='material_block_version' AND (b.metadata_json->>'from_sequence')::int<=v.sequence
+         AND ((b.metadata_json->>'until_sequence') IS NULL OR (b.metadata_json->>'until_sequence')::int>v.sequence)))`;
 const BLOCK_TEXT_JOIN="LEFT JOIN item_chunks sc ON sc.id=(b.metadata_json->>'source_chunk_id') LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload'";
 const BLOCK_TEXT="COALESCE(sc.content_text,p.content_text,'')";
 // Read the requested blocks once, even before a freshly published revision
@@ -539,7 +546,7 @@ export class MaterialStore {
     return rows.map(row=>String(row.id));
   }
   private async openContext(id:string,context:AttributionContext):Promise<AttributionContext> {
-    const members=(await this.store.db.all(`SELECT m.target_id AS ref FROM material_state h JOIN evidence_links m ON m.owner_type='${MATERIAL_REV_OWNER}' AND m.owner_id=h.item_id||'@'||h.revision WHERE h.id=$1 AND h.kind='material_head' AND m.target_type='capture'`,[materialHeadId(id)])).map(row=>String(row.ref).slice('capture:'.length));
+    const members=this.readScope?.members.get(id)??(await this.store.db.all(`SELECT m.target_id AS ref FROM material_state h JOIN evidence_links m ON m.owner_type='${MATERIAL_REV_OWNER}' AND m.owner_id=h.item_id||'@'||h.revision WHERE h.id=$1 AND h.kind='material_head' AND m.target_type='capture'`,[materialHeadId(id)])).map(row=>String(row.ref).slice('capture:'.length));
     return await this.withAnnotations(context,id,members,true,false);
   }
   /** Semantic dependencies follow original and excerpt lineage without revoking either original. */
@@ -795,6 +802,7 @@ export class MaterialStore {
     if(!ids.length)return [];
     const db=this.store.db;
     const anchors=await db.all("SELECT e.content_text AS id,e.item_id AS material_id,e.revision,(e.metadata_json->>'block_id') AS block_id FROM unnest($1::text[]) wanted(value) JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'",[[...new Set(ids)]]) as EvidenceAnchorRow[];
+    await this.readMetadata(anchors.map(a=>({id:a.material_id,revision:a.revision})));
     const materials=new Map<string,{material:MaterialRecord;coding:boolean}|undefined>();
     const selected=new Map<string,{anchor:EvidenceAnchorRow;material:MaterialRecord}>(),snapshotIds:string[]=[],codingIds:string[]=[];
     for(const anchor of anchors){
@@ -857,14 +865,8 @@ export class MaterialStore {
     if(this.readScope?.rebuilding.has(key))return this.readScope.rebuilding.get(key)!;
     // Intersect the two sets once. A correlated lookup for every retired
     // anchor can rescan all current blocks after a large revision.
-    const result=Boolean(await this.store.db.get(`SELECT e.content_text FROM material_state e
-      WHERE e.kind='material_evidence' AND e.current=false AND e.item_id=$1
-      INTERSECT
-      SELECT b.metadata_json->>'anchor_id' FROM material_state b WHERE b.item_id=$1 AND
-       ((b.kind='material_block' AND b.revision=$2) OR
-        (b.kind='material_block_version' AND (b.metadata_json->>'from_sequence')::int<=$3
-         AND ((b.metadata_json->>'until_sequence') IS NULL OR (b.metadata_json->>'until_sequence')::int>$3)))
-      LIMIT 1`,[id,revision,sequence]));
+    const result=Boolean(await this.store.db.get(`SELECT 1 FROM (SELECT $1::text item_id) h,
+      (SELECT $2::text revision,$3::int sequence) v WHERE EXISTS(${invalidAnchors})`,[id,revision,sequence]));
     this.readScope?.rebuilding.set(key,result);
     return result;
   }
@@ -905,15 +907,46 @@ export class MaterialStore {
       createdAt:head.created_at.toISOString(),updatedAt:row.version_created_at.toISOString(),blockCount:row.block_count,memberCount:row.member_count,
       textLength:row.text_length,assetCount:row.asset_count,indexing:await this.indexStatus(head.id)};
   }
-  private scopes=new AsyncLocalStorage<{heads:Map<string,HeadRow|undefined>;versions:Map<string,RevisionRow|undefined>;records:Map<string,MaterialRecord|undefined>;authRecords:Map<string,MaterialRecord|undefined>;rebuilding:Map<string,boolean>;codingLayout:Map<string,boolean>;indexStatus:Map<string,MaterialIndexStatus>;inputs:Map<string,(MaterialInputPin&ReturnType<typeof materialDependencyStatus>)|undefined>}>();
+  private scopes=new AsyncLocalStorage<{members:Map<string,string[]>;heads:Map<string,HeadRow|undefined>;versions:Map<string,RevisionRow|undefined>;records:Map<string,MaterialRecord|undefined>;authRecords:Map<string,MaterialRecord|undefined>;rebuilding:Map<string,boolean>;codingLayout:Map<string,boolean>;indexStatus:Map<string,MaterialIndexStatus>;inputs:Map<string,(MaterialInputPin&ReturnType<typeof materialDependencyStatus>)|undefined>}>();
   private get readScope(){return this.scopes.getStore();}
   /** One metadata snapshot per async invocation. Authorization always runs live. */
   withReadMetadata<T>(read:()=>T):T {
     if(this.readScope)return read();
-    return this.scopes.run({heads:new Map(),versions:new Map(),records:new Map(),authRecords:new Map(),rebuilding:new Map(),codingLayout:new Map(),indexStatus:new Map(),inputs:new Map()},read);
+    return this.scopes.run({members:new Map(),heads:new Map(),versions:new Map(),records:new Map(),authRecords:new Map(),rebuilding:new Map(),codingLayout:new Map(),indexStatus:new Map(),inputs:new Map()},read);
+  }
+  // Only populate the existing invocation-local metadata cache. Source grants
+  // and delivery checks still read live state after the content has been read.
+  private async readMetadata(requests:readonly {id:string;revision?:string}[]){
+    const scope=this.readScope;
+    if(!scope)return;
+    const wanted=new Map(requests.filter(r=>!scope.heads.has(r.id)).map(r=>[r.id+':'+(r.revision??''),r]));
+    if(!wanted.size)return;
+    const rows=await this.store.db.all<HeadRow&{version:RevisionRow;members:string[];coding:boolean;invalid:boolean;
+      index_revision:string|null;index_state:MaterialIndexStatus['state'];index_error:string|null}>(`
+      SELECT ${HEAD_COLS},row_to_json(v) AS version,
+        ARRAY(SELECT m.target_id FROM evidence_links m WHERE m.owner_type='${MATERIAL_REV_OWNER}'
+          AND m.owner_id=h.item_id||'@'||h.revision AND m.target_type='capture') members,
+        EXISTS(SELECT FROM material_state s WHERE s.id='mat_cs:'||h.item_id||':'||v.revision AND s.kind='material_coding_snapshot') coding,
+        h.revision=v.revision AND EXISTS(${invalidAnchors}) invalid,
+        q.revision index_revision,q.content_text index_state,q.metadata_json->>'error' index_error
+      FROM jsonb_to_recordset($1) requested(id text,revision text)
+      JOIN material_state h ON h.id='mh:'||requested.id AND h.kind='material_head' AND h.current
+      JOIN material_state r ON r.id='mr:'||requested.id||'@'||coalesce(requested.revision,h.revision) AND r.kind='material_revision'
+      CROSS JOIN LATERAL (SELECT ${REV_COLS}) v
+      LEFT JOIN pipeline_work_queue q ON q.id='mat_idx:'||h.item_id AND q.kind='material_index_request'`,[JSON.stringify([...wanted.values()])]);
+    for(const {version,members,coding,invalid,index_revision,index_state,index_error,...head} of rows){
+      const key=head.id+':'+version.revision;
+      scope.heads.set(head.id,head);
+      scope.versions.set(key,{...version,version_created_at:new Date(version.version_created_at)});
+      scope.codingLayout.set(key,coding);
+      scope.members.set(head.id,members.map(ref=>ref.slice('capture:'.length)));
+      if(version.revision===head.revision)scope.rebuilding.set(key+':'+version.sequence,invalid);
+      scope.indexStatus.set(head.id,index_revision==null?{state:'disabled'}:{revision:index_revision,state:index_state,...(index_error?{reason:index_error}:{})});
+    }
   }
   async get(ref:string):Promise<MaterialRecord|undefined> {
     if(this.readScope?.records.has(ref))return this.readScope.records.get(ref);
+    await this.readMetadata([parseMaterialRef(ref)]);
     const {id,revision}=parseMaterialRef(ref),head=await this.head(id);
     const row=head&&!head.retired?await this.version(id,revision??head.revision):undefined;
     const result=head&&row&&row.sequence>=head.min_visible_sequence?await this.record(head,row):undefined;
