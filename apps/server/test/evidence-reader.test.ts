@@ -15,6 +15,7 @@ import type {ContextReader} from '@mote/agent';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {parseEvidenceRef} from '../src/evidence-reader.js';
+import type {EvidenceStore} from '../src/evidence-store.js';
 const token='generated-context-owner-token-123456789',readToken='generated-context-mcp-token-123456789';
 const headers={authorization:`Bearer ${token}`};
 
@@ -35,7 +36,7 @@ async function fixture(t:any,embedding={model:'',baseUrl:'',apiKey:''}){
 
 
 /** Complete generated storage fixture; the reader still enforces its original-evidence policy. */
-async function seedMemory(store:Store,id:string,evidenceIds:string[],createdAt:string,details:{title:string;statement:string;uncertainty:string}){
+async function seedMemory(store:EvidenceStore,id:string,evidenceIds:string[],createdAt:string,details:{title:string;statement:string;uncertainty:string}){
  const records=await store.evidence(evidenceIds);assert.equal(records.length,evidenceIds.length);
  const value=memorySchema.parse({version:1,id,domain:'personal',tier:'episode',kind:'episodic',...details,
   status:'published',createdAt,evidenceIds,model:'generated-fixture',runId:randomUUID(),skillVersion:'generated-fixture@1',
@@ -135,7 +136,7 @@ test('source catalog route pages current file entries through the catalog-only r
  assert.equal(directories.json().directories[0].files,3);
  const parent=directories.json().directories[0].parent,seen:Array<{id:string;evidenceId:string}>=[];let cursor:string|null=null;
  do{
-  const response=await app.inject({url:url+'?'+new URLSearchParams({parent,limit:'1',...(cursor?{cursor}:{})}),headers});
+  const response:import('fastify').LightMyRequestResponse=await app.inject({url:url+'?'+new URLSearchParams({parent,limit:'1',...(cursor?{cursor}:{})}),headers});
   assert.equal(response.statusCode,200,response.body);const page=response.json();seen.push(...page.items);cursor=page.nextCursor;
  }while(cursor);
  assert.deepEqual(seen.map(item=>item.id),items.map(item=>item.externalId));
@@ -255,10 +256,15 @@ test('typed Memory refs cannot select a capture with the same UUID; adapters rec
  assert.equal(web.items[0].kind,'memory');assert.equal(web.items[0].ref,`memory:${id}`);assert.match(web.items[0].text,/Supported fixture/);
  assert.deepEqual(await call('mote_read',{refs:[ref]}),web);
  assert.equal((await call('mote_memories',{id:ref}) as any).items[0].id,id);
- assert.equal(((await ownerRead(()=>agentReader.memories!({id}))).items[0] as any).id,id);
- const listed=await ownerRead(()=>agentReader.memories!({sourceId:'typed'}));assert.equal(listed.items[0].id,id);
- const detail=await ownerRead(()=>agentReader.memories!({id:listed.items[0].id,includeEvidence:true,sourceId:'typed'}));
- assert.equal(detail.items[0].id,id);assert.equal(detail.sourceSpans!.length,1);
+ const memoryId=(item:unknown)=>{
+  assert.ok(item&&typeof item==='object'&&'id' in item);
+  assert.equal(item.id,id);
+  return item.id;
+ };
+ memoryId((await ownerRead(()=>agentReader.memories!({id}))).items[0]);
+ const listed=await ownerRead(()=>agentReader.memories!({sourceId:'typed'})),listedId=memoryId(listed.items[0]);
+ const detail=await ownerRead(()=>agentReader.memories!({id:listedId,includeEvidence:true,sourceId:'typed'}));
+ memoryId(detail.items[0]);assert.equal(detail.sourceSpans!.length,1);
  assert.equal(detail.sourceSpans![0].record.id,evidence);assert.equal(detail.sourceSpans![0].record.ocrText,record.ocrText);
  assert.deepEqual(detail.sourceCoverage,{references:1,delivered:1,partial:false});
  for(const suffix of ['', '/text','/evidence']){
