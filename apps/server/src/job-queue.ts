@@ -614,16 +614,6 @@ export class JobQueue {
  private async recover(){
   const db=this.store.db,now=this.now();
   await db.transaction(async tx=>{
-   // Query text lives only in the submitting process. Give another live
-   // scheduler a lease interval to claim its freshly queued request.
-   const orphaned=await tx.all<{id:string}>(`SELECT id FROM jobs WHERE active AND state='waiting'
-     AND kind LIKE 'embedding.query.%' AND created_at<=$1 AND NOT (kind=ANY($2::text[]))
-     ORDER BY created_at,id LIMIT 128 FOR UPDATE SKIP LOCKED`,[now-LEASE_MS,[...this.handlers.keys()].filter(k=>k.startsWith('embedding.query.'))]);
-   if(orphaned.length===128)this.pumpAgain=true;
-   for(const {id} of orphaned){
-     await publishStepOperationChanges(db,id);
-     await tx.run("UPDATE jobs SET state='cancelled',active=false,error='interrupted',updated_at=$1,recovery_deadline=0 WHERE id=$2",[now,id]);
-   }
    const stale=await tx.all<Row>(`SELECT * FROM jobs WHERE state='running' AND lease_until<=$1
      ORDER BY lease_until,id LIMIT 128 FOR UPDATE SKIP LOCKED`,[now]);
    if(stale.length===128)this.pumpAgain=true;
@@ -640,10 +630,12 @@ export class JobQueue {
      }
     });
    }
-  const registeredKinds=[...this.handlers.keys()];
-  const expiredRows=(registeredKinds.length
-   ?await db.all("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=$1 AND (active=false OR kind LIKE 'embedding.query.%' OR kind IN (SELECT value FROM jsonb_array_elements_text($2::jsonb))) LIMIT 128 FOR UPDATE SKIP LOCKED",[now,JSON.stringify(registeredKinds)])
-   :await db.all("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=$1 AND (active=false OR kind LIKE 'embedding.query.%') LIMIT 128 FOR UPDATE SKIP LOCKED",[now])) as Row[];
+  // Query text lives only in the submitting process. Give a live owner one
+  // lease interval to claim it, then use the existing waiting recovery pass.
+  const expiredRows=await tx.all<Row>(`SELECT * FROM jobs WHERE state='waiting' AND (
+    (recovery_deadline>0 AND recovery_deadline<=$1 AND (NOT active OR kind LIKE 'embedding.query.%' OR kind=ANY($2::text[])))
+    OR (active AND kind LIKE 'embedding.query.%' AND created_at<=$3 AND NOT (kind=ANY($2::text[]))))
+    LIMIT 128 FOR UPDATE SKIP LOCKED`,[now,[...this.handlers.keys()],now-LEASE_MS]);
   if(expiredRows.length===128)this.pumpAgain=true;
   for(const row of expiredRows){
    if(row.kind.startsWith('embedding.query.')){

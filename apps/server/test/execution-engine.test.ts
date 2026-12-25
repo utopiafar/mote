@@ -438,9 +438,17 @@ test('older deferred waiting steps never starve fresh ready work and rotate fair
 test('ownerless query embeddings settle both before claim and after lease expiry',async t=>{
  const {engine,advance,store}=await fixture(t);
  for(const state of ['waiting','running']){
-   await store.db.run("INSERT INTO jobs(id,kind,operation_id,state,lease_until) VALUES($1,'embedding.query.'||$1,'generated',$1,$2)",[state,engine.clock()+30000]);
+   await store.db.run("INSERT INTO jobs(id,kind,operation_id,state,created_at,lease_until) VALUES($1,'embedding.query.'||$1,'generated',$1,$2,$3)",[state,engine.clock(),engine.clock()+30000]);
  }
+ await engine.tick();
+ assert.equal((await store.db.get("SELECT count(*) n FROM jobs WHERE active AND state IN ('waiting','running')"))?.n,2,
+   'a second scheduler must give the submitting owner time to claim its own request');
+ const {Client}=await import('pg');
+ const queries=t.mock.method(Client.prototype,'query');
  advance(31000);await engine.tick();
+ const scans=queries.mock.calls.filter(c=>String(c.arguments[0]).includes("kind LIKE 'embedding.query.%'"));
+ assert.equal(scans.length,1,'waiting recovery needs only one scan for orphaned and expired work');
+ queries.mock.restore();
  for(const id of ['waiting','running']){
    const row=await store.db.get('SELECT state,active,error FROM jobs WHERE id=$1',[id]);
    assert.deepEqual(row,{state:'cancelled',active:false,error:'interrupted'});
