@@ -267,7 +267,9 @@ test('E2E: GET /api/nav-state caches ideas.count() across unchanged polls and in
     'unchanged nav-state poll must hit ideas.count() cache without scanning assistant_card_versions',
   );
 
-  // Snooze the card for 150ms -> DB write immediately invalidates cache (ideas drops to 0)
+  // Keep the application clock fixed across the real PostgreSQL commit.
+  // A busy worker can spend the entire snooze interval inside feedback().
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const untilIso = new Date(Date.now() + 150).toISOString();
   await featureServices.assistantCards.feedback(
     card.id,
@@ -277,11 +279,16 @@ test('E2E: GET /api/nav-state caches ideas.count() across unchanged polls and in
   const snoozed = await app.inject({ url: '/api/nav-state', headers: ownerHeaders });
   assert.equal(snoozed.statusCode, 200);
   assert.equal(snoozed.json().badges.ideas, 0, 'DB feedback write must invalidate ideas badge immediately');
+  assert.equal(snoozed.json().nextRefreshAt, Date.parse(untilIso));
 
-  // After snooze expires with ZERO DB writes, ideas.count() must wake up and return 1
-  await new Promise(resolve => setTimeout(resolve, 180));
-  const woke = await app.inject({ url: '/api/nav-state', headers: ownerHeaders });
+  const conditional = { ...ownerHeaders, 'if-none-match': String(snoozed.headers.etag) };
+  t.mock.timers.tick(149);
+  const stillSnoozed = await app.inject({ url: '/api/nav-state', headers: conditional });
+  assert.equal(stillSnoozed.statusCode, 304);
+  t.mock.timers.tick(1);
+  const woke = await app.inject({ url: '/api/nav-state', headers: conditional });
   assert.equal(woke.statusCode, 200);
+  assert.deepEqual(woke.json().revisions, snoozed.json().revisions);
   assert.equal(woke.json().badges.ideas, 1, 'snooze expiry must invalidate ideas badge without any DB write');
 });
 
