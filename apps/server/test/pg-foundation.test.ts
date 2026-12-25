@@ -119,6 +119,30 @@ test('private PostgreSQL 18 survives long Unicode paths, adoption, stale PID rec
   assert.equal(existsSync(socket), false);
 });
 
+test('stale cluster restart verifies the new private socket even when pg_ctl returns before readiness',async t=>{
+  const dataDir=mkdtempSync(join(tmpdir(),'mote-pg-early-start-'));
+  const runtime=new ManagedPostgresRuntime({dataDir,databaseUrl:''});
+  const original=runtime.binaries.pgCtl;
+  t.after(async()=>{
+    runtime.binaries.pgCtl=original;
+    await runtime.stop();
+    rmSync(dataDir,{recursive:true,force:true});
+  });
+  await runtime.start();
+  await runtime.stop();
+  const pidFile=join(runtime.pgdata,'postmaster.pid');
+  writeFileSync(pidFile,`2147483646\n${runtime.pgdata}\n${Math.floor(Date.now()/1000)}\n5432\n${runtime.socketDir}\n\n\nready   \n`);
+  // Emulate an early pg_ctl success after PID reuse, still starting real PG.
+  const early=join(dataDir,'early-pg-ctl');
+  writeFileSync(early,'#!/bin/sh\nexec "' + original + '" "$@" -W\n',{mode:0o700});
+  runtime.binaries.pgCtl=early;
+  await runtime.start();
+  runtime.binaries.pgCtl=original;
+  assert.equal(await runtime.isReady(),true);
+  await runtime.stop();
+  assert.equal(existsSync(pidFile),false);
+});
+
 test('Epoch 8 rejects SQLite directories without touching the original or sidecars', async t => {
   const dataDir = mkdtempSync('/tmp/mote-pg-archive-');
   t.after(() => rmSync(dataDir, {recursive: true, force: true}));

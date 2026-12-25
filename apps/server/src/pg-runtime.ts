@@ -10,6 +10,7 @@ import {userInfo} from 'node:os';
 import {delimiter, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
+import {setTimeout as delay} from 'node:timers/promises';
 import {Client, escapeIdentifier} from 'pg';
 import {normalizePgError, type PgPoolConfig} from './pg-database.js';
 import {StoreError} from './store-error.js';
@@ -239,11 +240,11 @@ export class ManagedPostgresRuntime {
     return {pid, started};
   }
 
-  private async readyOnSocket() {
+  private async readyOnSocket(timeout=5000) {
     try {
       await run(this.binaries.pgIsReady, [
         '-h', this.socketDir, '-p', String(port), '-U', this.localUser, '-d', 'postgres', '-t', '3',
-      ], {env: localEnv(), timeout: 5000});
+      ], {env: localEnv(), timeout});
       return true;
     } catch { return false; }
   }
@@ -317,11 +318,24 @@ export class ManagedPostgresRuntime {
       const temp = `${config}.${randomUUID()}`;
       writeFileSync(temp, settings, {flag: 'wx', mode: 0o600});
       renameSync(temp, config);
+      const stale=existsSync(join(this.pgdata,'postmaster.pid'));
+      const deadline=performance.now()+30_000;
       await run(pgCtl, [
         '-D', this.pgdata, '-l', join(this.pgdata, 'postgres.log'), '-w', '-t', '30', 'start',
       ], {env: localEnv()});
+      // A replacement container can reuse the previous PID within seconds.
+      // pg_ctl -w may then accept the old ready marker before postgres has
+      // replaced it. Leave the socket directory intact for crash recovery.
+      if(stale){
+        for(;;){
+          const remaining=Math.floor(deadline-performance.now());
+          if(remaining<=0)throw new StoreError('Managed PostgreSQL did not become ready',503);
+          if(await this.readyOnSocket(Math.min(remaining,5000)))break;
+          await delay(Math.min(50,remaining));
+        }
+      }
       this.master = this.postmaster();
-      if (!this.master || !await this.readyOnSocket()) throw new StoreError('Managed PostgreSQL did not become ready', 503);
+      if (!this.master || (!stale&&!await this.readyOnSocket())) throw new StoreError('Managed PostgreSQL did not become ready', 503);
     }
     // The filesystem owner may change during an offline volume migration.
     // Pre-upgrade clusters used the OS login (node in the original image).
