@@ -1056,6 +1056,8 @@ test('one Memory batch uses set reads and a set write while rechecking checkpoin
  t.diagnostic(JSON.stringify({creation,execution,batches:done.batches.length}));
  assert.equal(done.status,'completed');
  assert.equal(done.batches.length,1);
+ assert.ok(creation.all<=500,'12-input creation exceeded the measured query budget: '+creation.all);
+ assert.ok(execution.all<=3200,'12-input execution exceeded the measured query budget: '+execution.all);
  assert.equal(creation.materials,3,'selection plus two independent admission checks');
  assert.equal(creation.reads,1);
  assert.equal(execution.reads,1);

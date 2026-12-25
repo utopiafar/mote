@@ -12,6 +12,7 @@ import {memoryEvidenceFingerprint} from './memory.js';
 type Selection=(MaterialInputPin&{ready:boolean;dependencies?:MaterialDependencyStatus[]})|undefined;
 export type MemoryAutomaticAuthority={id:string;automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[]};
 export type MemoryInputAdmissionOptions={
+  withReadMetadata?:<T>(read:()=>Promise<T>)=>Promise<T>;
   materialSourceCurrent?:(pin:MaterialSourcePin,materialId:string)=>boolean|Promise<boolean>;
   materialPlanAllowed?:(materialId:string,profileId?:string)=>boolean|Promise<boolean>;
   deletionEvidenceAllowedForMemory?:(id:string,profileId?:string)=>boolean|Promise<boolean>;
@@ -67,6 +68,12 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
   async selection(ref:string,required:readonly string[]){return await this.options.materialInput?.(ref,required);}
   async requirements(ref:string){return await this.options.materialRequirements?.(ref);}
   async admit(ids:readonly string[],pinned?:Readonly<Record<string,string>>,profileId?:string,inputs:readonly MaterialInputPin[]=[],expected:readonly {id:string;fingerprint:string}[]=[],context?:MemoryAdmitContext):Promise<Record<string,string>> {
+    // Scope metadata to this validation only. Later grants, model dispatch
+    // and publication must each resolve fresh heads and current evidence.
+    const read=()=>this.check(ids,pinned,profileId,inputs,expected,context);
+    return this.options.withReadMetadata?this.options.withReadMetadata(read):read();
+  }
+  private async check(ids:readonly string[],pinned?:Readonly<Record<string,string>>,profileId?:string,inputs:readonly MaterialInputPin[]=[],expected:readonly {id:string;fingerprint:string}[]=[],context?:MemoryAdmitContext):Promise<Record<string,string>> {
     const refs:Record<string,string>={},currentEvidence=context?.currentEvidence??new Map((await this.evidence.readCurrentEvidence(ids)).map(record=>[record.id,record])),fingerprints=new Map<string,string>();
     for(const pin of expected){
       const record=currentEvidence.get(pin.id);if(!record)throw new StoreError('Memory evidence changed',409);

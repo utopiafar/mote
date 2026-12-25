@@ -447,7 +447,7 @@ export class MemoryPipeline {
     this.unregister.push(this.engine.register({kind:'memory.batch',pool:'memory.batch',concurrency:()=>this.options.concurrency?.()??1,policy:EXECUTION_POLICIES.orchestration,
       readyToSettle:options.phases.understand?async now=>await this.terminalPreparationParents(now):undefined,
       resourceKeys:step=>(step.input.evidenceIds as string[]).map(id=>'memory-evidence:'+id),
-      validate:step=>this.validateStep(step),
+      validate:async step=>Boolean(await this.validateStep(step)),
       validateGrant:async step=>{
         try{
           const job=await this.storedJob(String(step.input.jobId));
@@ -482,9 +482,11 @@ export class MemoryPipeline {
         if(!output||'transportBatches' in output)return output;
         await yieldTurn();
         signal.throwIfAborted();
-        if(!await current()||!await this.validateStep(step))throw new ExecutionFailure('stale','memory_publication_revoked');
-        const liveJob=await this.storedJob(String(step.input.jobId)),liveBatch=await this.batch(String(step.input.batchId));
-        await this.assertAutomatic(liveJob);this.assertConfiguration(liveJob);this.assertStrategies(liveBatch);await this.admitBatch(liveJob,liveBatch);await this.assertImageDisclosure(output.chunks);await this.assertContextReadScope(liveJob,liveBatch,output.contextReadChunks??[]);
+        const live=await current()&&await this.validateStep(step);
+        if(!live)throw new ExecutionFailure('stale','memory_publication_revoked');
+        const {job:liveJob,batch:liveBatch}=live;
+        await this.assertAutomatic(liveJob);this.assertConfiguration(liveJob);this.assertStrategies(liveBatch);
+        await this.assertImageDisclosure(output.chunks);await this.assertContextReadScope(liveJob,liveBatch,output.contextReadChunks??[]);
         if(output.feedbackPlan)return output;
         await this.assertOwnerQuestionMaterials(liveJob,liveBatch,output);
         return output;
@@ -1725,7 +1727,8 @@ export class MemoryPipeline {
       const batch=JSON.parse(String(row.json)) as StoredBatch;
       const job=await this.storedJob(String(step.input.jobId));
       await this.admitBatch(job,batch);
-      return batch.status!=='superseded'&&await asyncEvery((batch.artifactRefs??[]),async ref=>await this.store.archive.revision(ref.id)===ref.revision);
+      if(batch.status==='superseded'||!await asyncEvery((batch.artifactRefs??[]),async ref=>await this.store.archive.revision(ref.id)===ref.revision))return false;
+      return {job,batch};
     }catch(error){return this.validationFailure(error,step.state==='running');}
   }
   private async projectStep(step:ExecutionStep){

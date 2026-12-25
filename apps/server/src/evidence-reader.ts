@@ -32,7 +32,7 @@ import {SourceContextStore} from './source-context.js';
 import {browseSourceCatalog} from './source-catalog.js';
 import {defaultEvidenceExposurePolicy,type EvidenceExposurePolicy,type EvidenceExposureContext,type EvidenceOperation,type EvidencePhase,type EvidenceRepresentation,type RecipeExposureRoute} from './evidence-exposure.js';
 import {CODING_EXPOSURE_ROUTES} from './coding-conversation.js';
-import type {SourcePipelineRuntime} from './source-pipelines.js';
+import type {SourcePipeline,SourcePipelineRuntime} from './source-pipelines.js';
 import type {SourceItemRecipeCatalog} from './source-item-recipe.js';
 import {createHash} from 'node:crypto';
 import {ArchivedFileStore} from './archived-files.js';
@@ -1201,11 +1201,16 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     try{source=await this.sources.getSource(sourceId);}catch(error){if(!isAbsentSource(error))throw error;return runtime?.registry.declared(sourceKind)?[]:undefined;}
     try{
       const pipeline=await runtime?.selectionForRead(source);
-      if(pipeline?.storage==='conversation'&&source.kind==='coding-agent')return CODING_EXPOSURE_ROUTES;
-      if(pipeline?.storage==='conversation')return [];
-      if(this.sourceItemRecipes)return await this.sourceItemRecipes.routesForSourceId(sourceId);
-      return runtime?.registry.declared(sourceKind)?[]:undefined;
-    }catch{return [];}
+      return await this.selectedRoutes(sourceId,source.kind,pipeline,sourceKind);
+    }catch(error){
+      if(error instanceof StoreError?error.statusCode>=500:error instanceof Error&&'code' in error)throw error;
+      return [];
+    }
+  }
+  private async selectedRoutes(sourceId:string,kind:string,pipeline?:SourcePipeline,fallbackKind=kind):Promise<readonly RecipeExposureRoute[]|undefined>{
+    if(pipeline?.storage==='conversation')return kind==='coding-agent'?CODING_EXPOSURE_ROUTES:[];
+    if(this.sourceItemRecipes)return this.sourceItemRecipes.routesForSourceId(sourceId);
+    return this.sourcePipelines?.registry.declared(fallbackKind)?[]:undefined;
   }
   private async exposureAllows(context:EvidenceExposureContext,policy:EvidenceExposurePolicy){
     return policy.allows(context,await this.recipeRoutes(context.sourceKind,context.sourceId));
@@ -1523,6 +1528,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     batch?.membersAllowed?.set(material.ref,available);
     if(!available)return false;
     if(!planning&&required&&!(selectionReady??(await this.materials?.input(material.ref,required))?.ready))return false;
+    let selected:{kind:string;routes:readonly RecipeExposureRoute[]|undefined}|undefined;
     if(operation==='memory'&&this.sourceItemRecipes){
       const original=await this.authoredMaterialOriginal(material,metadataOnly);
       if(original){
@@ -1530,11 +1536,18 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       }else{
         try{
           const source=await this.sources.getSource(material.origin.sourceId),pipeline=await this.sourcePipelines?.selectionForRead(source);
-          if(!planning&&!required){
+          if(planning||required){
+            // The named input is already checked. Resolve this source and
+            // pipeline once for the decision, with a fresh recipe identity.
+            selected={kind:source.kind,routes:await this.selectedRoutes(material.origin.sourceId,source.kind,pipeline)};
+          }else{
             if(pipeline&&!materialDependencyStatus(material,(await this.sourcePipelines!.options(source.id)).memoryDependencies??pipeline.memoryDependencies??['material']).ready)return false;
             if(pipeline?.storage!=='conversation'&&!await this.materialMemoryReady?.(material.ref))return false;
           }
-        }catch{return false;}
+        }catch(error){
+          if(error instanceof StoreError?error.statusCode>=500:error instanceof Error&&'code' in error)throw error;
+          return false;
+        }
       }
     }
     // A ready field body is the entire authorized visible-window input, while
@@ -1544,7 +1557,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       material.coverage.state==='partial'&&material.coverage.reason==='visible_window'&&
       required?.length===1&&['source-body','daily-events'].includes(required[0]);
     const phase=planning||readyPageBody?'complete':required&&material.coverage.state==='pending'?'partial':material.coverage.state;
-    return await this.exposureAllows({sourceKind:await this.materialKind(material),sourceId:material.origin.sourceId,representation:'material',operation,phase},policy);
+    const context:EvidenceExposureContext={sourceKind:selected?.kind??await this.materialKind(material),sourceId:material.origin.sourceId,representation:'material',operation,phase};
+    return selected?await policy.allows(context,selected.routes):await this.exposureAllows(context,policy);
   }
   private async agentSegments(input:Parameters<Store['archive']['page']>[0],policy:EvidenceExposurePolicy,operation:EvidenceOperation='discover'){
     const args=input??{};
