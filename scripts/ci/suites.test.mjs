@@ -15,6 +15,22 @@ test('tooling-only checks do not require app builds', () => {
   assert.ok(!taskPlan('tooling').some(step => step.command === 'npm'), 'tooling-only checks must not require app builds');
 });
 
+test('both Web test commands isolate PostgreSQL before loading tsx', () => {
+  const {scripts} = JSON.parse(readFileSync('apps/web/package.json', 'utf8'));
+  for (const name of ['test', 'test:file']) {
+    assert.match(scripts[name], /^node --import \.\.\/server\/scripts\/test-environment\.mjs --import tsx --test\b/, name);
+  }
+});
+
+test('direct Server and Web test plans isolate PostgreSQL before loading tsx', () => {
+  const plans = ['central-units', 'integration-units', 'server-1', 'server-contract', 'web-contract'].flatMap(task => taskPlan(task));
+  plans.push(...Object.keys(manualScopes).flatMap(suite => manualPlan(suite)));
+  for (const {args} of plans) {
+    const file = args.find(arg => /^apps\/(server|web)\/test\//.test(arg));
+    if (file) assert.deepEqual(args.slice(0, 5), ['--import', './apps/server/scripts/test-environment.mjs', '--import', 'tsx', '--test'], file);
+  }
+});
+
 test('the parallel Central release runs the whole Central plan and each automatic Server file once', () => {
   const stages = ['central-workspaces', 'central-server-1', 'central-server-2', 'central-server-3', 'central-server-4', 'central-server-timing', 'central-release-tools'];
   assert.deepEqual(stages.flatMap(stage => taskPlan(stage)), taskPlan('central-units'));

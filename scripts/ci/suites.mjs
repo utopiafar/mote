@@ -18,13 +18,14 @@ export function listTests(directory, suffix, root = '.') {
   }
   catch (error) { if (directory === 'scripts/ci' && error.code === 'ENOENT') return []; throw error; }
 }
+const testImports = ['--import', './apps/server/scripts/test-environment.mjs', '--import', 'tsx'];
 const server = (files, ...options) => {
   if (!files.length) throw Error('An empty server partition cannot run as a successful check');
   const timeout = options.find(option => option.startsWith('--test-timeout=')) ?? '--test-timeout=120000';
   // Keep the original case deadlines and scales. Four simultaneous archive
   // fixtures can starve a bounded 30-second coordinator case on CI workers.
   const concurrency = options.find(option => option.startsWith('--test-concurrency=')) ?? '--test-concurrency=2';
-  return node('--import', 'tsx', '--test', concurrency, timeout, ...options.filter(option => !/^--test-(timeout|concurrency)=/.test(option)), ...files);
+  return node(...testImports, '--test', concurrency, timeout, ...options.filter(option => !/^--test-(timeout|concurrency)=/.test(option)), ...files);
 };
 const sharedBuild = () => npm('build', '-w', '@mote/shared');
 const agentBuild = () => npm('build', '-w', '@mote/agent');
@@ -63,7 +64,7 @@ export function taskPlan(task, root = '.', selectedServer = ['all']) {
   if (task === 'i18n') return [sharedBuild(), npm('check:i18n'), node('--test', 'packages/shared/test/i18n.test.mjs')];
   if (task === 'shared') return [sharedBuild(), npm('test', '-w', '@mote/shared')];
   if (task === 'web') return [...libs(), npm('build', '-w', '@mote/web'), npm('test', '-w', '@mote/web')];
-  if (task === 'web-contract') return [sharedBuild(), node('--import', 'tsx', '--test', 'apps/web/test/api.test.ts')];
+  if (task === 'web-contract') return [sharedBuild(), node(...testImports, '--test', 'apps/web/test/api.test.ts')];
   if (task === 'agent' || task === 'agent-contract') return [...libs(), node('--test', ...(task === 'agent' ? listTests('packages/agent/test', '.test.mjs', root) : ['packages/agent/test/task-context.test.mjs', 'packages/agent/test/tool-contributions.test.mjs']))];
   if (task === 'server-build') return [...serverLibs(), npm('build', '-w', '@mote/server')];
   if (/^server-[1-4]$/.test(task)) return [...serverLibs(), server(serverFiles(Number(task.at(-1)), root, selectedServer), '--test-skip-pattern', automaticSkipPattern)];

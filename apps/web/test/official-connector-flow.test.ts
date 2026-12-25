@@ -1,4 +1,5 @@
 import {failSourceWrite,watchSourceEnables} from '../../server/test/fixtures/plugin-storage.js';
+import {openTestStore} from '../../server/test/helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act,useEffect,useState} from 'react';
@@ -88,7 +89,7 @@ async function fixture(t:TestContext,kind:OfficialProvider='notion'){
    diagnostics:{level:'silent'},connectors:{directory:join(profileDir,'connectors'),mcpEnabled:false,mcpReadToken:'',mcpWriteEnabled:false,mcpWriteToken:'',mcpWriteSourceIds:[]},
   },
  });
- const node=await buildApp(profileConfig(directory,owner),{backgroundWorker:false,connectorTesting:{fetch:provider.transport,lark:provider.runner},agent:{configured:false,async query(){throw Error('No model in the official connector flow');},async close(){}}});
+ const node=await buildApp(profileConfig(directory,owner),{store:await openTestStore(directory),backgroundWorker:false,connectorTesting:{fetch:provider.transport,lark:provider.runner},agent:{configured:false,async query(){throw Error('No model in the official connector flow');},async close(){}}});
  const origin=await node.app.listen({host:'127.0.0.1',port:0}),nativeFetch=globalThis.fetch,prior=new Map<string,PropertyDescriptor|undefined>(),locale=getLocale();configureLocale(()=> 'zh-CN');
  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:origin+'/#/connections/add',pretendToBeVisual:true});
  const requests:{path:string;method:string}[]=[],origins=new Map([['Bearer '+owner,origin]]),otherNodes:typeof node[]=[];
@@ -101,10 +102,11 @@ async function fixture(t:TestContext,kind:OfficialProvider='notion'){
  const api=createApi({token:owner}),root=createRoot(dom.window.document.getElementById('root')!);
  const local=await webFeatures.install({id:'generated.official-flow',version:'1',components:[]},[...sourcePages,...connectionsPages].map(entry=>({surface:'page' as const,entry})));
  t.after(async()=>{for(const hold of delayed)hold.release();provider.releaseAuthorization();await act(async()=>root.unmount());await local.dispose();for(const[key,value]of prior){if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);}configureLocale(()=>locale);dom.window.close();
-  for(const {app} of [...otherNodes,node]){
+  for(const {app,store} of [...otherNodes,node]){
    const closing=app.close();
    app.server.closeAllConnections();
    await closing;
+   await store.close();
   }
   delete process.env[secret];await rm(directory,{recursive:true,force:true});
  });
@@ -120,8 +122,8 @@ async function fixture(t:TestContext,kind:OfficialProvider='notion'){
  return {node,dom,api,provider,requests,request,until,button,click,render,instance,definition,
   holdNext(path:string){let release!:()=>void;const wait=new Promise<void>(resolve=>{release=resolve;}),hold={path,entered:false,released:false,release:()=>{hold.released=true;release();},wait};delayed.push(hold);return hold;},
   async otherCentral(){
-   const token='generated-other-'+randomUUID();
-   const other=await buildApp(profileConfig(join(directory,'other-central'),token),{backgroundWorker:false,agent:{configured:false,async query(){throw Error('No model in the replacement Central');},async close(){}}});
+   const token='generated-other-'+randomUUID(),otherDirectory=join(directory,'other-central');
+   const other=await buildApp(profileConfig(otherDirectory,token),{store:await openTestStore(otherDirectory),backgroundWorker:false,agent:{configured:false,async query(){throw Error('No model in the replacement Central');},async close(){}}});
    otherNodes.push(other);
    origins.set('Bearer '+token,await other.app.listen({host:'127.0.0.1',port:0}));
    return {api:createApi({token}),node:other};
@@ -272,7 +274,14 @@ test('restarting and uninstalling the installed package withdraws its former for
 });
 
 test('changing the authenticated Central discards the previous node form and its delayed candidate response',async t=>{
+ // Exercise both vaults even if a target is set after the test runner preload.
+ // The NUL database name is rejected before connecting, and the host cannot be a socket directory.
+ const previous=process.env.MOTE_DATABASE_URL;
+ process.env.MOTE_DATABASE_URL='postgresql:///%00?host=%2Fdev%2Fnull';
+ t.after(()=>{if(previous===undefined)delete process.env.MOTE_DATABASE_URL;else process.env.MOTE_DATABASE_URL=previous;});
  const f=await fixture(t);await open(f);const hold=f.holdNext('/api/connectors/notion/candidates');await f.click('加载可选内容');await f.until(()=>hold.entered);const next=await f.otherCentral();await f.render(next.api);await f.until(()=>f.dom.window.document.body.textContent!.includes('尚未安装'));
+ assert.equal((await next.node.pluginCenter.view()).packages.length,0,'the replacement vault has no installed connector');
+ assert.equal((await f.node.pluginCenter.view()).packages.length,1,'the first vault retains its connector');
  await act(async()=>hold.release());await act(async()=>new Promise(resolve=>setTimeout(resolve,20)));assert.equal(f.dom.window.document.querySelector('.official-source-connector'),null);assert.equal((await next.node.sources.listSources()).length,0);assert.equal((await f.node.sources.listSources()).length,0);f.assertPrivate();
 });
 

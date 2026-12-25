@@ -9,8 +9,8 @@
     "build:embedded": "tsc -b --stopBuildOnErrors && MOTE_WEB_EMBEDDED=1 vite build",
     "typecheck": "tsc -b tsconfig.json --stopBuildOnErrors",
     "pretest": "tsc -b ../../packages/agent --stopBuildOnErrors",
-    "test": "tsx --test test/*.test.ts",
-    "test:file": "tsx --test"
+    "test": "node --import ../server/scripts/test-environment.mjs --import tsx --test test/*.test.ts",
+    "test:file": "node --import ../server/scripts/test-environment.mjs --import tsx --test"
   },
   "dependencies": {
     "@mote/shared": "0.1.0",
