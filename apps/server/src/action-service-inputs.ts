@@ -69,7 +69,7 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
       }):undefined;
       externalCalendar=calendar;
       await current.initialize();
-      await current.recoverCurrentCalendar();
+      await current.recoverClaimedConnectors();
       assemblyActions=current;
       return Object.freeze({
         ...(calendar?{externalCalendar:{

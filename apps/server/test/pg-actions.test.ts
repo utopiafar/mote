@@ -6,6 +6,7 @@ import {captureSchema} from '@mote/shared';
 import {EvidenceStore} from '../src/evidence-store.js';
 import {FileStore} from '../src/files.js';
 import {SourceStore} from '../src/sources.js';
+import {ActionStorage} from '../src/action-storage.js';
 import {Actions} from '../src/actions.js';
 import {contextFailure} from '../src/model-evidence-authority.js';
 
@@ -59,6 +60,13 @@ test('generated action extraction validates original ranges and retires proposal
   await store.ingest(captureSchema.parse({id,capturedAt,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',durationMs:0,ocrText}));
   await actions.tick();
   assert.deepEqual((await actions.progress()).jobs,[{status:'completed',count:1}]);
+  const storage=new ActionStorage(store);
+  const recover=async()=>{const rows=[];for await(const entry of storage.admissions(true))rows.push(entry);return rows;};
+  assert.deepEqual(await recover(),[],'completed actions with intact links require no cold-start writes');
+  await store.db.run('DELETE FROM operation_parents WHERE parent_id=$1',['capture:'+id]);
+  assert.equal((await recover()).length,1,'a missing link still needs repair');
+  await actions.initialize();
+  assert.deepEqual(await recover(),[]);
   const catalog=await actions.catalog({query:'appointment'});
   assert.equal(catalog.items.length,1);
   assert.equal((await actions.byEvidence(id)).items[0].id,catalog.items[0].id);
@@ -122,7 +130,15 @@ test('command receipts pin the connector build and owner scope, with revocation 
   await Promise.all([managed.dispatchApprovedAction(id),managed.dispatchApprovedAction(id)]);
   assert.equal(executed,1);
   assert.equal((await actions.get(id)).status,'succeeded');
-  const later=await propose(1);
+  // The first page is missing its connector. The next approved effect is executable.
+  await store.db.run(`INSERT INTO action_proposals(id,json)
+    SELECT generated,jsonb_set(json||jsonb_build_object('id',generated,'status','approved'),'{target,instanceId}','"missing"')
+    FROM action_proposals CROSS JOIN (SELECT gen_random_uuid()::text generated FROM generate_series(1,20)) u WHERE id=$1`,[id]);
+  const next=await propose(1);
+  await managed.tick();
+  assert.equal((await actions.get(next)).status,'succeeded');
+  assert.equal(executed,2);
+  const later=await propose(2);
   revision=2;
   assert.equal(await capabilities.messageSendGranted(target),false);
   assert.equal((await capabilities.inventory()).executionEnabled,false);
@@ -140,7 +156,7 @@ test('command receipts pin the connector build and owner scope, with revocation 
   assert.equal(await capabilities.messageSendGranted(target),false);
   assert.equal((await capabilities.grant(grant.id))?.state,'revoked');
   await managed.dispatchApprovedAction(later);
-  assert.equal(executed,1);
+  assert.equal(executed,2);
   assert.equal((await actions.get(later)).status,'approved');
 });
 
@@ -215,4 +231,31 @@ test('generated external calendar receipts replay once and publish a wake only a
   assert.deepEqual(a,b);assert.deepEqual(wakes,[a.actionId]);
   assert.deepEqual(await external.receipt(credential.id,input.requestId),a);
   await assert.rejects(external.create(credential.id,{...input,instruction:'changed'},new AbortController().signal));
+});
+
+test('a lost Central message receipt recovers as uncertain without a second send',async t=>{
+  const {actions}=await setup(t);
+  const {proposal}=await actions.proposeMessage({operationId:randomUUID(),expectedRevision:0,target,message});
+  const approved=await actions.confirm(proposal.id,{version:1,message,target});
+  const claim=()=>actions.connectorClaim(proposal.id,approved.operationId!);
+  assert.equal((await claim()).mutationAllowed,true);
+  await actions.recoverClaimedConnectors();
+  assert.equal((await actions.get(proposal.id)).status,'uncertain');
+  assert.equal((await claim()).mutationAllowed,false);
+});
+
+test('cold recovery scans intact action history once without generating writes',async t=>{
+  const {store}=await setup(t),storage=new ActionStorage(store),db=store.db;
+  await db.exec(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    SELECT 'aj:history-'||i,'original-'||i,'action_job','completed','history-'||i,'{"attempts":1}',true,now(),now() FROM generate_series(1,512) i;
+    INSERT INTO jobs(id,operation_id,kind,input,state,attempts,ancestors_json)
+    SELECT 'actions:'||content_text,'workflow:actions:'||content_text,'actions.extract',jsonb_build_object('jobKey',content_text),'succeeded',1,
+      jsonb_build_array(jsonb_build_object('op','capture:'||item_id)) FROM pipeline_work_queue WHERE kind='action_job';
+    INSERT INTO operation_parents SELECT 'workflow:actions:'||content_text,'capture:'||item_id FROM pipeline_work_queue WHERE kind='action_job'`);
+  const start=(await db.get('SELECT pg_current_wal_insert_lsn() lsn'))!.lsn;
+  const queries=t.mock.method(db,'query');
+  for await(const _ of storage.admissions(true))assert.fail('intact history must not be re-enqueued');
+  assert.equal(queries.mock.callCount(),1);
+  const wal=(await db.get('SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$1)::int bytes',[start]))!.bytes;
+  t.diagnostic('512 intact action jobs, one admission SELECT, WAL delta '+wal+' bytes on a private cluster');
 });

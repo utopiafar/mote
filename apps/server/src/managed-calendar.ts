@@ -94,7 +94,7 @@ export class ManagedCalendar {
   if(confirmed.status==='approved')await this.dispatch(confirmed);
  }
  private async dispatchApproved(){
-  for(const id of await this.persistence.dispatchable())await this.dispatchApprovedAction(id);
+  for await(const id of this.persistence.approvedConnectors())await this.dispatchApprovedAction(id);
  }
  async dispatchApprovedAction(id:string){
   const action=await this.actions.get(id);

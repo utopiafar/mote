@@ -89,7 +89,7 @@ export class ActionStorage {
          OR e->>'id' IN (SELECT id FROM item_chunks WHERE item_id=$1 AND artifact_id IS NOT NULL))
         ORDER BY p.proposal_seq DESC LIMIT 21`,[filter.evidenceId])
       :'interrupted' in filter?await db.all<Stored>(`SELECT json FROM action_proposals WHERE json->>'status'='executing'
-        AND (jsonb_typeof(json->'ownerInstruction')='object' OR jsonb_typeof(json->'externalCalendar')='object')`)
+        AND json#>>'{target,executionLocation}'='central-connector'`)
       :await db.all<Stored>('SELECT json FROM action_proposals ORDER BY proposal_seq DESC LIMIT 200');
     return rows.map(row=>row.json);
   }
@@ -197,8 +197,13 @@ export class ActionStorage {
       const rows=await this.store.db.all<{work_seq:number;key:string;status:string;attempts:number}>(`SELECT work_seq,content_text AS key,
         revision AS status,coalesce((metadata_json->>'attempts')::integer,0) AS attempts FROM pipeline_work_queue
         WHERE kind='action_job' AND work_seq>$1
-        `+(recover?'':" AND NOT EXISTS(SELECT 1 FROM jobs WHERE id='actions:'||pipeline_work_queue.content_text)")+
-        ' ORDER BY work_seq LIMIT $2',[cursor,size]);
+          AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.id='actions:'||pipeline_work_queue.content_text
+          ${recover?`AND j.kind='actions.extract' AND j.operation_id='workflow:actions:'||pipeline_work_queue.content_text
+            AND j.input=jsonb_build_object('jobKey',pipeline_work_queue.content_text) AND j.active
+            AND EXISTS(SELECT FROM operation_parents p WHERE p.child_id=j.operation_id
+              AND p.parent_id=coalesce((SELECT 'file:'||c.item_id FROM item_chunks c WHERE c.id=pipeline_work_queue.item_id),'capture:'||pipeline_work_queue.item_id)
+              AND j.ancestors_json @> jsonb_build_array(jsonb_build_object('op',p.parent_id)))`:''})
+        ORDER BY work_seq LIMIT $2`,[cursor,size]);
       for(const row of rows){
         yield {key:row.key,initial:{state:states[row.status]??'waiting',attempts:Number(row.attempts),availableAt:0}};
         cursor=Number(row.work_seq);
@@ -270,11 +275,18 @@ export class ActionStorage {
     return this.store.db.all<{cursor:number;id:string}>(`SELECT proposal_seq AS cursor,id FROM action_proposals
       WHERE proposal_seq>$1 AND json->>'status'='proposed' ORDER BY proposal_seq LIMIT 50`,[cursor]);
   }
-  async dispatchable(connectionId?:string){
-    const rows=connectionId===undefined?
-      await this.store.db.all<{id:string}>(`SELECT id FROM action_proposals WHERE json->>'status'='approved'
-        AND json#>>'{target,executionLocation}'='central-connector' ORDER BY proposal_seq LIMIT 20`):
-      await this.store.db.all<{id:string}>(`SELECT id FROM action_proposals WHERE json#>>'{managed,connectionId}'=$1
+  async *approvedConnectors(){
+    let cursor=0;
+    for(;;){
+      const rows=await this.store.db.all<{id:string;proposal_seq:number}>(`SELECT id,proposal_seq FROM action_proposals
+        WHERE proposal_seq>$1 AND json->>'status'='approved'
+        AND json#>>'{target,executionLocation}'='central-connector' ORDER BY proposal_seq LIMIT 20`,[cursor]);
+      for(const row of rows){cursor=row.proposal_seq;yield row.id;}
+      if(rows.length<20)return;
+    }
+  }
+  async dispatchable(connectionId:string){
+    const rows=await this.store.db.all<{id:string}>(`SELECT id FROM action_proposals WHERE json#>>'{managed,connectionId}'=$1
         AND json->>'status' IN ('approved','executing','uncertain') ORDER BY proposal_seq LIMIT 50`,[connectionId]);
     return rows.map(row=>row.id);
   }

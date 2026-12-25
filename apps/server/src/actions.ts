@@ -191,11 +191,13 @@ export class Actions {
     const at=new Date().toISOString(),action:ActionProposal={...input,event:calendarEventSchema.parse(input.event),evidence:[],uncertainty:'',status:'proposed',version:1,createdAt:at,updatedAt:at};
     return this.persistence.acceptCurrent(action,()=>this.valid(action));
   }
-  /** A process that lost a claimed calendar effect can only report uncertainty. */
-  async recoverCurrentCalendar(){
+  /** A process that lost a claimed Central connector effect can only report uncertainty. */
+  async recoverClaimedConnectors(){
     return this.persistence.write(async()=>{
       for(const action of await this.persistence.proposals({interrupted:true})){
-        if(action.operationId)await this.connectorReceipt(action.id,action.operationId,{operationId:action.operationId,status:'uncertain'});
+        if(!action.operationId)continue;
+        const saved=await this.connectorReceipt(action.id,action.operationId,{operationId:action.operationId,status:'uncertain'});
+        if(saved.managed)await this.bindManaged(action.id,{...saved.managed,state:'uncertain'});
       }
     });
   }

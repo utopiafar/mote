@@ -223,7 +223,7 @@ test('a prepare that fails inside a caller transaction leaves the borrowed vault
 
 test('failure after handler registration releases the partial domain without closing its borrowed vault or executor',async t=>{
   const f=await fixture(t),s=f.state,failure=Error('Generated capability preparation failure');
-  const intercepted=t.mock.method(Actions.prototype,'recoverCurrentCalendar',()=>{throw failure;});
+  const intercepted=t.mock.method(Actions.prototype,'recoverClaimedConnectors',()=>{throw failure;});
   const broken=platform(s);
   await assert.rejects(install(s.host,broken),error=>error===failure);
   assert.equal(s.executor.closed,false);assert.equal((await s.store.stats()).captures,0);
