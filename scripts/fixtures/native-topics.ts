@@ -1,3 +1,4 @@
+import '../../apps/server/scripts/test-environment.mjs';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';

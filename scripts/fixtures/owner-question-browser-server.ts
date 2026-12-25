@@ -1,4 +1,5 @@
 /** Generated source -> real Memory review -> owner control-plane browser fixture. */
+import '../../apps/server/scripts/test-environment.mjs';
 import assert from 'node:assert/strict';
 import {buildApp} from '../../apps/server/src/app.js';
 import type {ConfigurationPlatformOptions} from '../../apps/server/src/config.js';

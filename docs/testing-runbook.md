@@ -135,6 +135,8 @@ Use the affected app's focused command: [server](../apps/server/AGENTS.md), [web
 
 Never build shared inputs concurrently with another agent or session. Keep `MOTE_DATABASE_URL` unset and run tests as an unprivileged user.
 
+The Server and Web workspace test commands and CI plans preload [the test environment](../apps/server/scripts/test-environment.mjs) to clear inherited PostgreSQL targets. For a direct Node invocation from the repository root, put `--import ./apps/server/scripts/test-environment.mjs` before `--import tsx`. When adding a standalone fixture that starts Central, import the same module before the app. URL-mode tests construct their own URL from the disposable cluster's Unix socket after startup.
+
 ## Evidence reporting
 
 Report evidence by kind: **fixture** (generated profiles, loopback services, generated model transports, generated artifacts), **real model** (an actual provider with a declared model), **emulator**, **physical device**, or **third-party account**. A fixture journey cannot stand in for provider semantic quality, native permissions/OS effects, physical-device behavior or a third-party account. A successful artifact build or clean-run is stage/build evidence, not a signed release, deployment or full release qualification. If physical-device or third-party-account journeys are missing, record them as `未验证` and do not claim complete release eligibility.
@@ -194,7 +196,7 @@ The [generated corpus](../apps/server/test/fixtures/lark-document-journeys.ts) c
 Ordinary transport tests use generated CLI replies. The separate real-model journey uses the normal owner API and only generated text:
 
 ```sh
-node --import tsx --test apps/server/test/lark*.test.ts
+npm run test:file -w @mote/server -- 'test/lark*.test.ts'
 node --import tsx scripts/test-lark-document-journey-live.ts
 ```
 

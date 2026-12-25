@@ -1,4 +1,5 @@
 /** Generated 45-day archive; real loopback HTTP remains active during exact vector scans. */
+import '../apps/server/scripts/test-environment.mjs';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';

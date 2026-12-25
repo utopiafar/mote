@@ -1,4 +1,5 @@
 /** Isolated real Central originals for the report pointer fixture; no model. */
+import '../../../server/scripts/test-environment.mjs';
 import {join} from 'node:path';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {buildApp} from '../../../server/src/app.js';

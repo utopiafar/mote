@@ -1,3 +1,4 @@
+import '../apps/server/scripts/test-environment.mjs';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';

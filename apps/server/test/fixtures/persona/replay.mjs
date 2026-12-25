@@ -1,3 +1,4 @@
+import '../../../scripts/test-environment.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdir, writeFile, readFile, mkdtemp } from 'node:fs/promises';

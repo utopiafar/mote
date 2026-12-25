@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import {join} from 'node:path';
 import {writeFileSync} from 'node:fs';
 import {buildApp} from '../../server/src/app.js';

@@ -5,8 +5,8 @@ const {LocalSourceManager}=require('../apps/desktop/dist/source-manager');const 
 (async()=>{
  const root=await realpath(await mkdtemp(join(tmpdir(),'mote-fair-upload-')));let node,manager;
  try{
+  await import('../apps/server/scripts/test-environment.mjs');
   const {buildApp}=await import('../apps/server/dist/app.js');
-  process.env.MOTE_DATABASE_URL='';
   node=await buildApp({path:join(root,'mote.yaml'),privateCredential:{token:'generated-fair-upload-token-000000000',tokenPath:join(root,'token')},
     initialDocument:{version:1,revision:0,server:{profile:'test',host:'127.0.0.1',port:0,allowedOrigins:[]},
       storage:{dataDir:join(root,'central'),maxExportBytes:30*1024*1024},execution:{insightIntervalHours:0}}});

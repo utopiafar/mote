@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';

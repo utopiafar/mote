@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';

@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {link,lstat,mkdir,mkdtemp,readFile,realpath,rename,rm,symlink,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';

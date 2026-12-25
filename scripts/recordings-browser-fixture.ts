@@ -1,4 +1,5 @@
 /** Generated-only production UI fixture; never reads a native vendor account. */
+import '../apps/server/scripts/test-environment.mjs';
 import {join} from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {buildApp} from '../apps/server/src/app.js';

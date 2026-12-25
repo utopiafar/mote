@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import {materialId} from '../../server/src/materials.js';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';

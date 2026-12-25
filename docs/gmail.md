@@ -12,6 +12,6 @@
 
 断开账户会中止在途读取、删除本机 OAuth 凭据并暂停来源，已经归档的历史邮件保留。需要删除 Mote 中的历史资料时使用资料删除功能。Gmail 返回 401/403 时显示需要重新授权。
 
-验证：`node --import tsx --test apps/server/test/gmail.test.ts` 使用 480 封跨 480 天的生成邮件，覆盖分页、重启、限流、增量重放、版本回退、删除、history 过期、原件备份恢复及在途撤销。`scripts/test-web-tasks-imports.cjs` 覆盖浏览器授权链接、继续同步和断开流程，Google 响应使用测试替身。尚未执行真实 Gmail OAuth/账户测试；没有读取任何个人邮件。
+验证：`npm run test:file -w @mote/server -- test/gmail.test.ts` 使用 480 封跨 480 天的生成邮件，覆盖分页、重启、限流、增量重放、版本回退、删除、history 过期、原件备份恢复及在途撤销。`scripts/test-web-tasks-imports.cjs` 覆盖浏览器授权链接、继续同步和断开流程，Google 响应使用测试替身。尚未执行真实 Gmail OAuth/账户测试；没有读取任何个人邮件。
 
 协议依据：[Google 同步指南](https://developers.google.com/workspace/gmail/api/guides/sync)、[messages.list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list)、[Gmail 权限](https://developers.google.com/workspace/gmail/api/auth/scopes)。

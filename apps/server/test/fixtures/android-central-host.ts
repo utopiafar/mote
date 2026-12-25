@@ -1,3 +1,4 @@
+import '../../scripts/test-environment.mjs';
 import {asyncFind} from '../../src/async-collections.js';
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
