@@ -62,7 +62,6 @@ export class AssistantChangeFeed {
   private readonly assertCurrent:AssertTaskCurrent,private readonly now=Date.now,private readonly settleMs=15000,private readonly maximumWaitMs=60000){
   if(!Number.isSafeInteger(settleMs)||settleMs<0||!Number.isSafeInteger(maximumWaitMs)||maximumWaitMs<settleMs)throw Error('Invalid assistant change settling interval');
   this.tasks=new TaskRecords(store);
-  const db=store.db;
   }
  async initialize(){
   const {db}=this.store,control=this.control;
@@ -79,13 +78,13 @@ export class AssistantChangeFeed {
    if(eligible&&(identity.startsWith('capture:')||isSource)){
     const objectId=isSource&&checkpoint?(await db.get("SELECT external_id AS group_hash FROM items WHERE external_id LIKE 'coding-session:%' AND source_id=$1 AND revision=$2 LIMIT 1",[disclosure.sourceId,checkpoint]))?.group_hash??null:null;
     const previousRevision=isSource&&checkpoint?(await db.get("SELECT h.revision FROM material_state h JOIN items g ON g.external_id LIKE 'coding-session:%' AND g.source_id=h.content_text AND (g.metadata_json#>>'{codingSession,group}')=(h.metadata_json#>>'{external_id}') WHERE h.kind='material_head' AND g.source_id=$1 AND g.revision=$2 LIMIT 1",[disclosure.sourceId,checkpoint]))?.revision??null:null;
-    await db.transaction(async tx=>{
-     const seq=await allocateSequence(tx,'assistant_change_log');
-     await tx.run(`INSERT INTO assistant_change_log(seq,kind,identity,source_id,object_id,previous_revision,at)
-      SELECT $1,'original',$2,$3,$4,$5,clock_timestamp()
-      WHERE NOT EXISTS (SELECT 1 FROM assistant_change_log WHERE kind='original' AND identity=$2)`,
-      [seq,identity,disclosure.sourceId,objectId,previousRevision]);
-    });
+    // Receive runs inside the original member's transaction. The change and
+    // its sequence must roll back with that member, including in a sync batch.
+    const seq=await allocateSequence(db,'assistant_change_log');
+    await db.run(`INSERT INTO assistant_change_log(seq,kind,identity,source_id,object_id,previous_revision,at)
+     SELECT $1,'original',$2,$3,$4,$5,clock_timestamp()
+     WHERE NOT EXISTS (SELECT 1 FROM assistant_change_log WHERE kind='original' AND identity=$2)`,
+     [seq,identity,disclosure.sourceId,objectId,previousRevision]);
    }
    if(isSource&&checkpoint){
     const materialIds=(await db.all("SELECT h.item_id AS id FROM material_state h JOIN items g ON g.external_id LIKE 'coding-session:%' AND g.source_id=h.content_text AND (g.metadata_json#>>'{codingSession,group}')=(h.metadata_json#>>'{external_id}') WHERE h.kind='material_head' AND g.source_id=$1 AND g.revision=$2",[disclosure.sourceId,checkpoint])).map(r=>String(r.id));

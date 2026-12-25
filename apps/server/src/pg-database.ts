@@ -410,7 +410,8 @@ export class PgDatabase extends PgExecutor {
 
 /** Returns the inclusive high end of the allocated range. Unlike nextval(),
  * the row lock orders commits and a rollback returns the whole range. */
-export async function allocateSequence(tx: PgTransaction, stream: string, count = 1): Promise<number> {
+export async function allocateSequence(tx: PgTransaction | PgDatabase, stream: string, count = 1): Promise<number> {
+  if (tx instanceof PgDatabase && !tx.inTransaction) throw new Error('Sequence allocation requires an active transaction');
   if (!Number.isSafeInteger(count) || count < 1) throw new RangeError('Invalid sequence count');
   const increment = () => tx.get<{value: number}>(
     'UPDATE change_sequences SET value = value + $2 WHERE name = $1 RETURNING value', [stream, count],

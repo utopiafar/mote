@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
+import {captureSchema} from '@mote/shared';
+import {allocateSequence,PgTransaction} from '../src/pg-database.js';
 import {mkdtemp,rm} from 'node:fs/promises';
 import test from 'node:test';
 import {EvidenceStore} from '../src/evidence-store.js';
@@ -195,4 +197,33 @@ test('follow-up history reads correction identities in one pass without returnin
   const cycle=await storage.correctionLinks([ids[0]]);
   assert.equal(cycle.size,3);
   assert.equal(cycle.get(ids[2])?.supersededBy,ids[0]);
+});
+
+test('original intake writes its change in the member savepoint and rolls back device admission with the member',async t=>{
+  const store=await setup(t),db=store.db;
+  const auth=new BackgroundModelAuthorization(store,()=>[]),materials=new MaterialStore(store);
+  t.after(async()=>{auth.close();await materials.index?.close();});
+  const feed=new AssistantChangeFeed(store,materials,auth,async()=>{});
+  await feed.initialize();
+  await assert.rejects(allocateSequence(db,'assistant_change_log'),/requires an active transaction/);
+  const transactions=t.mock.method(db,'transaction');
+  const writes=t.mock.method(PgTransaction.prototype,'run');
+  let nested=0;
+  store.captureInputReceived=async input=>{
+    const start=transactions.mock.callCount();
+    await auth.receive('capture:'+input.id,{sourceId:input.deviceId});
+    nested+=transactions.mock.callCount()-start;
+  };
+  const items=['denied','accepted','another','other'].map((deviceName,i)=>captureSchema.parse({
+    id:randomUUID(),deviceId:i===3?'second':'first',deviceName,platform:'android',source:'memory',
+    capturedAt:'2026-09-20T20:00:00Z',durationMs:0,ocrText:'Generated change admission',
+  }));
+  const outcomes=await store.ingestSettled(items,undefined,(_,i)=>{if(i===0)throw Error('denied');});
+  assert.deepEqual(outcomes.map(item=>!!item.result),[false,true,true,true]);
+  assert.deepEqual((await store.devices()).map(device=>device.deviceName),['accepted','other']);
+  assert.deepEqual(await db.all("SELECT seq,identity FROM assistant_change_log WHERE kind='original' ORDER BY seq"),
+    items.slice(1).map((item,i)=>({seq:i+1,identity:'capture:'+item.id})));
+  assert.equal(await store.changeCursor(),3);
+  assert.deepEqual({nested,attempts:writes.mock.calls.filter(call=>call.arguments[0].startsWith('INSERT INTO devices')).length},
+    {nested:0,attempts:3},'each device needs only its first successful registration per chunk');
 });

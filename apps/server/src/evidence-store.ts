@@ -131,7 +131,7 @@ async function captureSettings(tx:PgTransaction){
     ('capture-policy-effective','perception-effective','image-file-policy-effective') FOR SHARE`);
   return new Map(config.map(r=>[r.key,JSON.parse(r.value)]));
 }
-type CaptureBatchMember={settings:Awaited<ReturnType<typeof captureSettings>>;occurredAt?:string};
+type CaptureBatchMember={registered:boolean;settings:Awaited<ReturnType<typeof captureSettings>>;occurredAt?:string};
 function notificationIdentity(input:CaptureInput){
   return input.platform==='ios'&&input.source==='notification'&&input.metadata?.notification?.action==='posted'
     ?input.metadata.notification.notificationKey:undefined;
@@ -426,14 +426,14 @@ export class EvidenceStore {
         policy_json:imagePolicy?JSON.stringify(imagePolicy):null}]);
     }
     if(automatic)await this.captureInputReceived?.(input);
-    const device={deviceId,deviceName:input.deviceName,platform,status:'offline',queueDepth:0,lastCaptureAt:input.capturedAt,
-      lastSeenAt:at,metadata:p.payload.deviceMetadata};
-    const registration=await tx.run('INSERT INTO devices(id,name,platform,json) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
-      [deviceId,input.deviceName,platform,device]);
+    if(!batch?.registered){
+      const device={deviceId,deviceName:input.deviceName,platform,status:'offline',queueDepth:0,lastCaptureAt:input.capturedAt,
+        lastSeenAt:at,metadata:p.payload.deviceMetadata};
+      const registration=await tx.run('INSERT INTO devices(id,name,platform,json) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
+        [deviceId,input.deviceName,platform,device]);
+      if(registration.changes)await bumpProjectionRevision(this.db,'connections');
+    }
     await writeChanges(tx,[id],'upsert');
-    // Stage registration with content invalidation. The outer commit locks
-    // the union once, after the journal and any successful batch members.
-    if(registration.changes)await bumpProjectionRevision(this.db,'connections');
     if(batch)batch.occurredAt=time.effectiveAt;
     else{
       await bumpProjectionRevision(this.db,'ideas-content','library');
@@ -520,18 +520,19 @@ export class EvidenceStore {
           if(signal)tx.assertAtCommit(()=>signal.throwIfAborted());
           if(assertCurrent)tx.assertAtCommit(assertCurrent);
           const settings=await captureSettings(tx);
-          const batch:Outcome[]=[],occurredAt:string[]=[],devices=new Set<string>();
+          const batch:Outcome[]=[],occurredAt:string[]=[],devices=new Map<string,boolean>();
           for(const [j,p] of prepared.entries()){
             const {id,deviceId}=raw[offset+j];
             if(p.status==='rejected'){batch.push({id,error:p.reason});continue;}
             try{
-              const member:CaptureBatchMember={settings};
+              const member:CaptureBatchMember={settings,registered:devices.get(deviceId)??false};
               const result=await this.db.transaction(async savepoint=>{
                 const ack=await this.insert(savepoint,p.value,true,member);
                 await transaction?.(ack,offset+j);
                 return ack;
               });
-              devices.add(deviceId);
+              // Count registration only after a new member releases its savepoint.
+              devices.set(deviceId,member.registered||Boolean(member.occurredAt));
               if(member.occurredAt)occurredAt.push(member.occurredAt);
               batch.push({id,result});
             }catch(error){
@@ -542,7 +543,7 @@ export class EvidenceStore {
               batch.push({id,error});
             }
           }
-          for(const id of devices)await this.captureReceived(id);
+          for(const id of devices.keys())await this.captureReceived(id);
           if(occurredAt.length){
             await bumpProjectionRevision(this.db,'ideas-content','library');
             await this.invalidation.onContentChanged({occurredAt});
