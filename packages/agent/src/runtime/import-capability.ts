@@ -15,7 +15,6 @@ export interface ImportCapability {
 export type ImportAgentInput={language?:import('@mote/shared/i18n').Locale;workspace:string;inputPaths:string[];hostMedia?:ImportHostMedia[];instruction:string;helperPath:string;manifestSchema:unknown;schemaPath?:string;previous?:{summary:string;error?:string};modelSessionId?:string;onOpenCodeUsage?:(usage:OpenCodeRequestUsage,runId:string)=>void};
 export type ImportAgentResult={summary:string;recordsPath?:string;warnings?:string[];reviewDecision?:ImportReviewDecision};
 export type ImportAgentObserver=(notification:HarnessNotification)=>void;
-export type ImportAgentLaunch=(input:{workspace:string;runtimeRoot:string})=>Promise<{dshBin:string}>;
 
 export const IMPORT_CAPABILITY_API_VERSION='1' as const;
 const idPattern=/^[a-z][a-z0-9-]{0,63}$/,versionPattern=/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/,protocolPattern=/^[a-z][a-z0-9-]{0,63}$/;
@@ -41,7 +40,7 @@ export interface ImportCapabilityDescriptor {
   readonly id:string;
   readonly version:string;
   readonly protocols:readonly string[];
-  readonly create:(options:Omit<AgentOptions,'reader'>,prepareLaunch?:ImportAgentLaunch)=>ImportCapability;
+  readonly create:(options:Omit<AgentOptions,'reader'>)=>ImportCapability;
   readonly dispose?:()=>void|Promise<void>;
 }
 
@@ -91,8 +90,8 @@ export class ImportCapabilityRegistry {
     return descriptor;
   }
 
-  create(options:Omit<AgentOptions,'reader'>,prepareLaunch?:ImportAgentLaunch):ImportCapability {
-    return this.descriptor(options.protocol??'deepseek').create(options,prepareLaunch);
+  create(options:Omit<AgentOptions,'reader'>):ImportCapability {
+    return this.descriptor(options.protocol??'deepseek').create(options);
   }
 }
 

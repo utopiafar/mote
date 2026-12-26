@@ -10,6 +10,7 @@ import type { ConfigurationPlatformOptions } from '../src/config.js';
 import type { ModelAgentFactory } from '../src/model-agent.js';
 import { testModelConnection } from '../src/model-agent.js';
 import {appCleanup} from './fixtures/app-cleanup.js';
+import {admitQueryRun,askQuery,readQueryTurn,waitQueryRun} from './helpers/query-run.js';
 
 const owner = 'synthetic-model-settings-owner-token';
 const headers = { authorization: `Bearer ${owner}` };
@@ -39,14 +40,15 @@ test('owner model saves apply to new queries while an existing query retains its
   const first = await app.inject({ url: '/api/model-settings', headers }), view = first.json<ModelSettingsView>();
   assert.equal(first.headers['cache-control'], 'no-store');
   assert.equal(view.source, 'file'); assert.ok(view.profiles.every(profile => profile.source === 'file'), 'model profiles are backed by the shared configuration file');
-  const pending = app.inject({ method: 'POST', url: '/api/query', headers, payload: { question: 'hold fixture' } });
+  const pending = await admitQueryRun(app, headers, { question: 'hold fixture' });
+  assert.equal(pending.response.statusCode, 202, pending.response.body);
   await began;
   const saved = await app.inject({ method: 'PUT', url: '/api/model-settings', headers, payload: {
     revision: view.revision, settings: { ...input(view), model: 'next-fixture', maxTokens: 65536, modelRequestTimeoutMs: 300000, agentTimeoutMs: 600000,
       apiKey: 'synthetic-new-key', headers: { 'x-fixture-secret': 'synthetic-header-key' }, extraBody: { vendor_options: { token: 'synthetic-body-key' } } },
   } });
   assert.equal(saved.statusCode, 200, saved.body); assert.deepEqual(closed, []);
-  assert.equal((await app.inject({ method: 'POST', url: '/api/query', headers, payload: { question: 'next fixture' } })).json().answer, 'next-fixture');
+  assert.equal((await askQuery(app, headers, { question: 'next fixture' })).answer, 'next-fixture');
   const status = (await app.inject({ url: '/api/status', headers })).json();
   assert.equal(status.agent.model, 'next-fixture'); assert.equal(status.agent.protocol, 'openai-completions'); assert.equal(status.agent.maxTokens, 65536);
   const current = (await app.inject({ url: '/api/configuration', headers })).json();
@@ -57,7 +59,8 @@ test('owner model saves apply to new queries while an existing query retains its
   assert.equal(modelDomain.fields.find((field:any)=>field.path==='deployment').effect,'next-request');
   assert.equal(Object.hasOwn(current,'groups'),false);
   assert.equal(cfg.initialDocument!.models.deployment.model, 'original-fixture', 'Hot settings must not mutate the caller configuration snapshot');
-  finish(); const completed=(await pending).json();assert.equal(completed.answer, 'original-fixture');assert.equal(completed.configuration.model,'original-fixture');assert.ok(completed.configuration.fingerprint);assert.equal(completed.configuration.owner,'models');
+  finish(); const completed = await readQueryTurn(app, headers, await waitQueryRun(app, headers, pending.id));
+  assert.equal(completed.answer, 'original-fixture'); assert.equal(completed.configuration!.model, 'original-fixture'); assert.ok(completed.configuration!.fingerprint); assert.equal(completed.configuration!.owner, 'models');
   await new Promise(resolve => setImmediate(resolve)); assert.deepEqual(closed, ['original-fixture']);
   for (const route of ['/api/model-settings', '/api/configuration', '/api/status', '/api/support-bundle', '/api/export']) {
     const response = await app.inject({ url: route, headers }); assert.equal(response.statusCode, 200);
@@ -180,16 +183,16 @@ test('explicit configuration reload hot-swaps models while old requests keep the
  const restricted=await readAgentCredential(node.connections);
  assert.equal((await node.app.inject({method:'POST',url:'/api/configuration/reload'})).statusCode,401);
  assert.equal((await node.app.inject({method:'POST',url:'/api/configuration/reload',headers:{authorization:`Bearer ${restricted.token}`}})).statusCode,403);
- const pending=node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'hold file generation'}});await began;
+ const pending=await admitQueryRun(node.app,headers,{question:'hold file generation'});assert.equal(pending.response.statusCode,202,pending.response.body);await began;
  const path=join(node.directory,'mote.yaml'),doc=parse(await readFile(path,'utf8'));doc.models.deployment.model='file-hot-model';await writeFile(path,stringify(doc));
  const reloaded=await node.app.inject({method:'POST',url:'/api/configuration/reload',headers});
  assert.equal(reloaded.statusCode,200,reloaded.body);assert.equal(node.modelSettings.current().model,'file-hot-model');
- assert.equal((await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'new file generation'}})).json().answer,'file-hot-model');assert.equal(closed.includes('original-fixture'),false);
+ assert.equal((await askQuery(node.app,headers,{question:'new file generation'})).answer,'file-hot-model');assert.equal(closed.includes('original-fixture'),false);
  const committed=await readFile(path,'utf8');await writeFile(path,committed);
  assert.equal((await node.app.inject({method:'POST',url:'/api/configuration/reload',headers})).statusCode,200);
  assert.equal(node.modelSettings.view().revision,1,'identical self and external writes do not rebuild resources or advance revision');
  await writeFile(path,'version: 1\nrevision: 1\nmodels: [invalid]\n');
  const invalid=await node.app.inject({method:'POST',url:'/api/configuration/reload',headers});
  assert.equal(invalid.statusCode,400);assert.equal(node.configService.view().lastError?.code,'config_invalid');assert.equal(node.modelSettings.current().model,'file-hot-model');
- release();assert.equal((await pending).json().answer,'original-fixture');await new Promise(resolve=>setImmediate(resolve));assert.equal(closed.includes('original-fixture'),true);
+ release();assert.equal((await readQueryTurn(node.app,headers,await waitQueryRun(node.app,headers,pending.id))).answer,'original-fixture');await new Promise(resolve=>setImmediate(resolve));assert.equal(closed.includes('original-fixture'),true);
 });

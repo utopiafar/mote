@@ -156,7 +156,7 @@ export class ConfigService {
   private failedDomains = new Set<string>();
   private listeners = new Set<() => void | Promise<void>>();
   private validateDocument?: (resolvedDocument: ConfigDocument) => void;
-  private normalizeDocument?: (rawDocument: unknown, previous?: Readonly<ConfigDocument>) => unknown;
+  private normalizeDocument?: (rawDocument: unknown, previous?: Readonly<ConfigDocument>, context?: Readonly<{ fromDisk: boolean }>) => unknown;
   constructor(private readonly options: ConfigServiceOptions) {
     this.path = resolve(options.path);
     this.io = { open: fs.open, mkdir: fs.mkdir, rename: fs.rename, unlink: fs.unlink, ...options.fileSystem };
@@ -230,7 +230,7 @@ export class ConfigService {
   document(): ConfigDocument { return clone(this.state()); }
   setValidator(validate: (resolvedDocument: ConfigDocument) => void): void { this.validateDocument = validate; }
   /** Startup has no previous document; updates receive a detached saved snapshot. */
-  setNormalizer(normalize: (rawDocument: unknown, previous?: Readonly<ConfigDocument>) => unknown): void { this.normalizeDocument = normalize; }
+  setNormalizer(normalize: (rawDocument: unknown, previous?: Readonly<ConfigDocument>, context?: Readonly<{ fromDisk: boolean }>) => unknown): void { this.normalizeDocument = normalize; }
   private async notify(): Promise<void> {
     // Publish to every observer in this turn. A failed observer cannot undo a
     // committed configuration, but its pending work must finish before reload.
@@ -291,11 +291,11 @@ export class ConfigService {
   private parseDomain(domain:ConfigDomainRegistration,raw:unknown,document?:ConfigDocument):unknown {
     return this.parseDomainInput(domain,this.resolveDomainInput(domain,raw,document));
   }
-  private parse(raw: unknown): { raw: ConfigDocument; inputs:Map<string,unknown>; values: Map<string, unknown> } {
+  private parse(raw: unknown, fromDisk = false): { raw: ConfigDocument; inputs:Map<string,unknown>; values: Map<string, unknown> } {
     // A reload must fence every declared raw namespace before another domain's
     // normalizer/resolver/schema can observe a rejected input transaction.
     if(object(raw))for(const domain of this.domains.values())this.validateInputPaths(domain,this.domainRaw(raw as ConfigDocument,domain)??domain.defaultValue);
-    if (this.normalizeDocument) { try { raw = this.normalizeDocument(raw, this.raw ? clone(this.raw) : undefined); } catch { throw new ConfigServiceError('config_invalid'); } }
+    if (this.normalizeDocument) { try { raw = this.normalizeDocument(raw, this.raw ? clone(this.raw) : undefined, { fromDisk }); } catch { throw new ConfigServiceError('config_invalid'); } }
     if (!object(raw) || raw.version !== 1 || !Number.isSafeInteger(raw.revision) || Number(raw.revision) < 0 || Object.keys(raw).some(key => !['version', 'revision'].includes(key) && !this.domains.has(key))) throw new ConfigServiceError('config_invalid');
     const next = clone(raw) as ConfigDocument, values = new Map<string, unknown>(),inputs=new Map<string,unknown>();
     for (const domain of this.domains.values()) {
@@ -332,7 +332,7 @@ export class ConfigService {
       await this.io.mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
       const disk = await this.read();
       if (!disk && !this.options.initialDocument) throw new ConfigServiceError('config_invalid');
-      const parsed = this.parse(disk?.document ?? this.options.initialDocument);
+      const parsed = this.parse(disk?.document ?? this.options.initialDocument, Boolean(disk));
       const prepared: PreparedConfigChange[] = [];
       try {
         for (const domain of this.domains.values()) if (domain.prepare) prepared.push(await domain.prepare(clone(parsed.values.get(domain.id)), clone(parsed.values.get(domain.id))));
@@ -513,7 +513,7 @@ export class ConfigService {
   private async reloadInternal(disk: Awaited<ReturnType<ConfigService['read']>>): Promise<ConfigServiceView> {
     if (!disk) throw new ConfigServiceError('config_invalid');
     if (disk.text === this.diskText) { if (this.lastError?.code !== 'config_apply_failed') { this.lastError = null; await this.notify(); } return this.view(); }
-    const parsed = this.parse(disk.document);
+    const parsed = this.parse(disk.document, true);
     const revision = this.state().revision;
     if (parsed.raw.revision !== revision && parsed.raw.revision !== revision + 1) throw new ConfigServiceError('config_conflict');
     return this.commit(parsed, disk);

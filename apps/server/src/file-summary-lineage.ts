@@ -24,16 +24,6 @@ export async function fileSummaryInputFingerprint(files:FileStore,id:string){
   return await summaryHash(files,id,context);
 }
 
-/** Legacy summaries saved before transcriptFingerprint was stored remain valid
- * when only the source description version advanced while transcript chunks did not. */
-export async function fileSummaryInputFingerprintCurrent(files:FileStore,id:string,storedFingerprint:unknown):Promise<boolean> {
-  if(typeof storedFingerprint!=='string'||!storedFingerprint)return false;
-  if(storedFingerprint===await fileSummaryInputFingerprint(files,id)||storedFingerprint===await fileSummaryTranscriptFingerprint(files,id))return true;
-  const sourceId=(await files.version(id)).source_id;
-  const current=await files.sources.contexts.identity(sourceId);
-  return Boolean(current&&storedFingerprint===await summaryHash(files,id,current));
-}
-
 /** Called in the same transaction as a transcript/attribution mutation. The
  * engine separately checks the pinned fingerprint before accepting late work. */
 export async function invalidateFileSummary(store:Store,id:string){

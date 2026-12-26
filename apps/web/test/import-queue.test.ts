@@ -6,7 +6,7 @@ import {ApiError,type Api} from '../src/api.js';
 import {ImportQueue,type ImportDraft} from '../src/plugins/intake/import-queue.js';
 configureLocale(()=> 'zh-CN');
 
-function draft(name:string):ImportDraft{return {name,instruction:'',sourcePackId:'',source:{kind:'files',files:[new File(['Generated '+name],name+'.txt')]}};}
+function draft(name:string):ImportDraft{return {name,instruction:'',source:{kind:'files',files:[new File(['Generated '+name],name+'.txt')]}};}
 function gate(){let resolve!:(value:any)=>void;return {promise:new Promise<any>(done=>resolve=done),resolve:(value:any)=>resolve(value)};}
 async function until(check:()=>boolean){for(let i=0;i<100;i++){if(check())return;await new Promise(resolve=>setTimeout(resolve,5));}assert.ok(check(),'Generated queue did not settle');}
 function fixture(t:any,concurrency=2){
@@ -58,11 +58,11 @@ test('lost create response retries the identical request and creates one receipt
   f.queue.enqueue(draft('second'));await until(()=>f.writes.length===3);assert.notEqual(f.writes[1].requestId,f.writes[2].requestId);
 });
 
-test('a pinned Source Pack preserves scoped guidance in the frozen automatic request and its retry',async t=>{
-  const f=fixture(t),guidance='  Generated fixture: my entries include third-party quotes.\nInterpret those quotes in their original roles.  ',input={...draft('pack'),sourcePackId:'fixture.pack',instruction:guidance};
-  f.loseCreate();const id=f.queue.enqueue(input);input.instruction='Different next-draft guidance';input.sourcePackId='different.pack';
+test('guided imports preserve scoped guidance in the frozen preview request and its retry',async t=>{
+  const f=fixture(t),guidance='  Generated fixture: my entries include third-party quotes.\nInterpret those quotes in their original roles.  ',input={...draft('guided'),instruction:guidance};
+  f.loseCreate();const id=f.queue.enqueue(input);input.instruction='Different next-draft guidance';
   await until(()=>f.queue.getSnapshot().entries[0].state==='failed');
-  assert.equal(f.queue.draft(id)!.instruction,guidance);assert.equal(f.writes[0].instruction,guidance);assert.equal(f.writes[0].sourcePackId,'fixture.pack');assert.equal(f.writes[0].processing,'automatic');
+  assert.equal(f.queue.draft(id)!.instruction,guidance);assert.equal(f.writes[0].instruction,guidance);assert.equal('sourcePackId' in f.writes[0],false);assert.equal(f.writes[0].processing,'preview');
   f.queue.retry(id);await until(()=>f.queue.getSnapshot().entries[0].state==='submitted');assert.deepEqual(f.writes[1],f.writes[0]);assert.equal(f.receipts.size,1);
 });
 

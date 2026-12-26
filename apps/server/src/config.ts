@@ -18,6 +18,7 @@ import { notificationSettingsSchema } from './notification-configuration.js';
 import { assistantSettingsSchema } from './assistant-configuration.js';
 import type { ConfigDomainReference, ConfigDomainRegistration, ConfigService } from './config-service.js';
 import { defaultLogMaxBytes, logRetentionFromDocument, LogRetentionError, MAX_LOG_FILE_BYTES, DEFAULT_LOG_RETENTION, type LogRetention, MiB } from './log-retention-config.mjs';
+import { LEGACY_ENCRYPTION_ERROR } from './legacy-encryption-check.mjs';
 
 export const repositoryRoot = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 export type {ConfigurationPlatformOptions} from './plugins/configuration-platform.js';
@@ -48,7 +49,6 @@ export const serverConfigSchema = z.object({
   profile: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/).default('default'),
   runtime: z.enum(['native', 'docker', 'unknown']).default('unknown'),
   publicUrl: endpoint(true).default(''), allowedOrigins: z.array(origin).max(100).default(['http://localhost:5173', 'http://127.0.0.1:5173']),
-  legacySynchronousQuery: z.boolean().default(true),
   token: line(8192).default(''), hostConfigFile: line().default(''),
   tunnelEnabled: z.boolean().default(false), tunnelProvider: line().default(''), tunnelProtocol: z.enum(['auto', 'http2', 'quic']).default('auto'),
   tls: z.object({ enabled: z.boolean().default(false), domain: line(255).default(''), httpPort: port.default(80), httpsPort: port.default(443) }).strict().default({}),
@@ -181,7 +181,7 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
     };
   };
   return [
-    definition(serverConfigDomain.id, serverConfigDomain.schema, true, [{ path: 'token', sensitive: true }, { path: 'hostConfigFile', effect: 'restart' }, { path: 'legacySynchronousQuery', effect: 'restart' }]),
+    definition(serverConfigDomain.id, serverConfigDomain.schema, true, [{ path: 'token', sensitive: true }, { path: 'hostConfigFile', effect: 'restart' }]),
     definition(storageConfigDomain.id, storageConfigDomain.schema, true, [{ path: 'dataDir', effect: 'migration' }]),
     definition(executionConfigDomain.id, executionConfigDomain.schema, false, [
       { path: 'interactiveConcurrency', effect: 'next-admission' }, { path: 'llmConcurrency', effect: 'next-admission' }, { path: 'memoryConcurrency', effect: 'next-admission' }, { path: 'insightIntervalHours', effect: 'restart' },
@@ -241,8 +241,8 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
 }
 export function registerBuiltinDomains(service: ConfigService, privateOwnerToken?: string): void {
   for (const domain of configDocumentDomains()) service.register(domain);
-  service.setNormalizer((raw, previous) => {
-    const document = parseConfigDocument(serializeConfigDocument(raw as ConfigDocument));
+  service.setNormalizer((raw, previous, context) => {
+    const document = parseConfigDocumentWithOptions(serializeConfigDocument(raw as ConfigDocument), process.env, { stripRetiredDiskKeys: context?.fromDisk === true });
     const diagnostics = document.diagnostics as z.infer<typeof diagnosticsConfigSchema>;
     const before = previous?.diagnostics as z.infer<typeof diagnosticsConfigSchema> | undefined;
     // A live YAML activation needs the same persisted deadline as an API save.
@@ -267,16 +267,7 @@ export function validateResolvedConfigDocument(document: ConfigDocument, private
   if (connectors.mcpWriteToken && ownerTokens.includes(connectors.mcpWriteToken)) throw new ConfigError('connectors.mcpWriteToken');
 }
 
-function normalizedDocument(saved: Record<string, unknown>, resolved: Record<string, unknown>): ConfigDocument {
-  // Strip retired top-level domains so existing mote.yaml files upgrade cleanly.
-  if (Object.hasOwn(saved, 'activity')) {
-    const { activity: _savedActivity, ...cleanSaved } = saved;
-    saved = cleanSaved;
-  }
-  if (Object.hasOwn(resolved, 'activity')) {
-    const { activity: _resolvedActivity, ...cleanResolved } = resolved;
-    resolved = cleanResolved;
-  }
+function normalizedDocument(saved: Record<string, unknown>, resolved: Record<string, unknown>, options?: { stripRetiredDiskKeys?: boolean }): ConfigDocument {
   const root = z.object({ version: z.literal(1), revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).passthrough().safeParse(saved);
   if (!root.success) throw new ConfigError(root.error.issues[0]?.path.join('.') || 'configuration');
   const result: ConfigDocument = { ...root.data };
@@ -287,11 +278,21 @@ function normalizedDocument(saved: Record<string, unknown>, resolved: Record<str
   if (resolved.storage && typeof resolved.storage === 'object' && !Array.isArray(resolved.storage)) {
     const rawStorage = resolved.storage as Record<string, unknown>;
     if (rawStorage.contentEncryptionEnabled === true) {
-      throw new ConfigError('storage.contentEncryptionEnabled', 'Application-layer content encryption has been removed. Run node ops/decrypt-legacy-vault.mjs --data <dataDir>, then remove contentEncryptionEnabled and dataKey from mote.yaml');
+      throw new ConfigError('storage.contentEncryptionEnabled', LEGACY_ENCRYPTION_ERROR);
     }
-    if ('contentEncryptionEnabled' in rawStorage || 'dataKey' in rawStorage) {
-      const { contentEncryptionEnabled: _enc, dataKey: _key, ...cleanStorage } = rawStorage;
-      resolved = { ...resolved, storage: cleanStorage };
+  }
+  // Previous Epoch 8 releases persisted server.legacySynchronousQuery (default true)
+  // on any settings save. Strip only that released boolean field when reading from disk;
+  // never re-enable the retired route/option or accept non-boolean/unknown values.
+  if (options?.stripRetiredDiskKeys && resolved.server && typeof resolved.server === 'object' && !Array.isArray(resolved.server)) {
+    const rawServer = resolved.server as Record<string, unknown>;
+    if (typeof rawServer.legacySynchronousQuery === 'boolean') {
+      const { legacySynchronousQuery: _retired, ...cleanResolvedServer } = rawServer;
+      resolved = { ...resolved, server: cleanResolvedServer };
+      if (saved.server && typeof saved.server === 'object' && !Array.isArray(saved.server)) {
+        const { legacySynchronousQuery: _savedRetired, ...cleanSavedServer } = saved.server as Record<string, unknown>;
+        saved = { ...saved, server: cleanSavedServer };
+      }
     }
   }
   for (const domain of domains) {
@@ -315,13 +316,16 @@ function normalizedDocument(saved: Record<string, unknown>, resolved: Record<str
   if (!saved.capturePolicy || (typeof saved.capturePolicy === 'object' && !Array.isArray(saved.capturePolicy) && !Object.keys(saved.capturePolicy).length)) result.capturePolicy = {};
   return result;
 }
-export function parseConfigDocument(raw: string, env: NodeJS.ProcessEnv = process.env): ConfigDocument {
+function parseConfigDocumentWithOptions(raw: string, env: NodeJS.ProcessEnv = process.env, options?: { stripRetiredDiskKeys?: boolean }): ConfigDocument {
   let pair: ReturnType<typeof parseYaml>;
   try { pair = parseYaml(raw, env); } catch { throw new ConfigError('configuration'); }
-  return normalizedDocument(pair.savedDocument, pair.document);
+  return normalizedDocument(pair.savedDocument, pair.document, options);
+}
+export function parseConfigDocument(raw: string, env: NodeJS.ProcessEnv = process.env): ConfigDocument {
+  return parseConfigDocumentWithOptions(raw, env);
 }
 export function readConfigDocument(file: string, env: NodeJS.ProcessEnv = process.env): ConfigDocument {
-  try { const pair = readYaml(file, env); return normalizedDocument(pair.savedDocument, pair.document); }
+  try { const pair = readYaml(file, env); return normalizedDocument(pair.savedDocument, pair.document, { stripRetiredDiskKeys: true }); }
   catch (error) { if (error instanceof ConfigError) throw error; throw new ConfigError('MOTE_CONFIG_FILE'); }
 }
 export function resolveConfigDocument(document: ConfigDocument, env: NodeJS.ProcessEnv = process.env): ConfigDocument {

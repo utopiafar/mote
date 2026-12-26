@@ -49,7 +49,7 @@ test('local audio models share one poll, pause while hidden, and never abort slo
  t.mock.method(globalThis,'clearTimeout',((id:number)=>timers.delete(id)) as typeof clearTimeout);
  const advance=async()=>act(async()=>{const pending=Array.from(timers.values());timers.clear();pending.forEach(callback=>callback());});
  let ready=false;const mediaReads:AbortSignal[]=[];
- const media=()=>({dialogue:{state:ready?'ready':'starting',runtimeReady:ready,model:{state:'ready',bytes:1,totalBytes:1}},'speaker-wespeaker':{state:ready?'ready':'models',runtimeReady:ready,model:{state:ready?'ready':'downloading',bytes:1,totalBytes:2}}});
+ const media=()=>({dialogue:{state:ready?'ready':'starting',runtimeReady:ready,model:{state:'ready',bytes:1,totalBytes:1}},ocr:{state:ready?'ready':'models',runtimeReady:ready,model:{state:ready?'ready':'downloading',bytes:1,totalBytes:2}}});
  const api=apiWith((path,init)=>{if(path==='/api/sources')return {items:[]};if(path==='/api/file-processing')return pendingSettings.promise;assert.equal(path,'/api/media-preparation');mediaReads.push(init!.signal as AbortSignal);return mediaReads.length===2?refresh.promise:media();});
  await act(async()=>root.render(React.createElement(FileProcessingSettings,{api})));
  assert.equal(timers.size,1,'two updating model states must not create independent timers');

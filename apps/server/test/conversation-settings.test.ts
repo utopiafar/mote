@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import {askQuery} from './helpers/query-run.js';
 
 const token='generated-conversation-settings-owner';
 const headers={authorization:`Bearer ${token}`};
@@ -70,12 +71,11 @@ test('a legacy YAML conversation window without a source loads but cannot overri
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
   const configuration=(await node.app.inject({url:'/api/configuration',headers})).json();
   assert.deepEqual(configuration.domains.find((domain:any)=>domain.id==='conversations').effective.context,{...context,contextWindowSource:'configured'});
-  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated question'}});
-  assert.equal(response.statusCode,200,response.body);
+  await askQuery(node.app,headers,{question:'Generated question'});
   assert.deepEqual(seen,[98304]);
 });
 
-test('default Ask selects the main conversation while unnamed legacy and run queries stay independent',async t=>{
+test('default Ask selects the main conversation while unnamed query runs stay independent',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-conversation-default-'));
   const seen:any[]=[];
   const agent={configured:true,close:async()=>{},query:async(input:any)=>{seen.push(input);return {answer:'Generated answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1 as const,complete:true,ids:input.evidenceIds??[]}};}};
@@ -114,14 +114,10 @@ test('default Ask selects the main conversation while unnamed legacy and run que
   assert.equal(seen.at(-1).evidenceIds,undefined);
   const unnamedDetail=await get(`/api/conversations/${unnamedRun.conversationId}`);assert.equal(unnamedDetail.json().scope.evidenceIds,undefined);
 
-  // The legacy synchronous entrypoint keeps its original independent contract.
-  const legacy=await post('/api/query',{question:'Generated legacy ordinary query'});assert.equal(legacy.statusCode,200,legacy.body);
-  assert.notEqual(legacy.json().conversationId,main);assert.notEqual(legacy.json().conversationId,side);assert.equal(seen.at(-1).evidenceIds,undefined);
-
   // An explicitly selected conversation does inherit its current selection,
   // and an explicit null clears it without affecting other conversations.
-  const follow=await post('/api/query',{conversationId:main,question:'Generated explicit main follow-up'});assert.equal(follow.statusCode,200,follow.body);assert.deepEqual(seen.at(-1).evidenceIds,[selected]);
-  const cleared=await post('/api/query',{conversationId:main,question:'Generated explicit clear',evidenceIds:null});assert.equal(cleared.statusCode,200,cleared.body);assert.equal(seen.at(-1).evidenceIds,undefined);
+  await askQuery(node.app,headers,{conversationId:main,question:'Generated explicit main follow-up'});assert.deepEqual(seen.at(-1).evidenceIds,[selected]);
+  await askQuery(node.app,headers,{conversationId:main,question:'Generated explicit clear',evidenceIds:null});assert.equal(seen.at(-1).evidenceIds,undefined);
   assert.equal((await get(`/api/conversations/${main}`)).json().scope.evidenceIds,undefined);
   assert.equal((await get(`/api/conversations/${main}`)).json().turns.length,3);
 });

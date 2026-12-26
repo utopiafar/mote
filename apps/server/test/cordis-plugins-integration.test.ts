@@ -10,8 +10,12 @@ import {
   agentCordisPluginFromModule,
   cliDriverFromModule,
   connectorFromModule,
+  mountScopedCordisService,
   outboundExportFromModule,
+  probeScopedCordisService,
 } from '../src/plugins/service-plugin-loader.js';
+import {pluginManifestSchema} from '../src/plugin-release.js';
+import {StoreError} from '../src/evidence-store.js';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 
@@ -34,11 +38,37 @@ test('all 5 official plugins export standard Cordis plugins and resolve through 
     assert.equal(resolved.id, item.expectedId);
   }
 
-  // Legacy named exports remain 100% backward-compatible for existing installed plugins.
-  const legacyOutbound = outboundExportFromModule({
+  // Legacy named-export-only modules without Cordis apply(ctx) are rejected.
+  const legacyOutboundModule = {
     outboundExport: {apiVersion: 1, id: 'legacy.export', format: {extension: 'md', frontmatter: 'yaml', folder: 'Legacy'}},
+  };
+  assert.throws(() => outboundExportFromModule(legacyOutboundModule), error => error instanceof StoreError && error.statusCode === 422);
+  assert.throws(() => connectorFromModule({connector: {apiVersion: 1, id: 'legacy-conn', sourceKinds: [], create() { return {}; }}}), error => error instanceof StoreError && error.statusCode === 422);
+  assert.throws(() => cliDriverFromModule({cliRuntimeDriver: {apiVersion: '1', id: 'legacy.cli'}}), error => error instanceof StoreError && error.statusCode === 422);
+  const manifest = pluginManifestSchema.parse({
+    schemaVersion: 1,
+    id: 'legacy.export',
+    name: 'Legacy Export',
+    version: '1.0.0',
+    runtime: 'service',
+    entry: 'plugin.mjs',
+    capabilities: ['outbound.export'],
+    contributions: [{id: 'legacy.export.out', version: '1', surface: 'processing', runtime: 'service', capabilities: ['outbound.export']}],
+    configuration: [],
+    dependencies: [],
+    archive: {asset: 'plugin.zip', sha256: 'a'.repeat(64)},
+    access: ['test'],
   });
-  assert.equal(legacyOutbound.id, 'legacy.export');
+  await assert.rejects(() => probeScopedCordisService(legacyOutboundModule, {manifest}), error => error instanceof StoreError && error.statusCode === 422);
+  const root = new Context();
+  try {
+    await assert.rejects(
+      () => mountScopedCordisService(root, legacyOutboundModule, {instanceId: 'inst-legacy', packageId: manifest.id, instanceName: 'Legacy', manifest, configuration: {}}),
+      error => error instanceof StoreError && error.statusCode === 422,
+    );
+  } finally {
+    await root.fiber.dispose();
+  }
 });
 
 test('standard Cordis agent tool plugins plug straight into backendContext.moteAgent and hot-unload via fiber.dispose()', async t => {

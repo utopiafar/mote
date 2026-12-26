@@ -4,22 +4,14 @@ import { join } from 'node:path';
 import { LOG_CHANNELS, logRetentionFromDocument, MAX_LOG_FILE_BYTES } from './log-retention-config.mjs';
 
 const dailyPattern = /^(central|supervisor)\.(error|warn|info|debug|trace)\.(\d{4}-\d{2}-\d{2})\.(\d{3,})\.ndjson$/;
-const legacyPattern = /^(central|supervisor)\.(error|warn|info|debug|trace)\.(\d{13})\.(\d{13})\.([a-f0-9-]{36})\.ndjson$/;
 const priority = ['trace', 'debug', 'info', 'warn', 'error'];
 
 function parseLogName(name) {
-  let m = dailyPattern.exec(name);
+  const m = dailyPattern.exec(name);
   if (m) {
     return {
       name, family: m[1], channel: m[2], day: m[3], seq: Number(m[4]),
-      firstAt: `${m[3]}T00:00:00.000Z`, lastAt: `${m[3]}T23:59:59.999Z`, legacy: false,
-    };
-  }
-  m = legacyPattern.exec(name);
-  if (m) {
-    return {
-      name, family: m[1], channel: m[2], day: new Date(Number(m[4])).toISOString().slice(0, 10), seq: 0,
-      firstAt: new Date(Number(m[3])).toISOString(), lastAt: new Date(Number(m[4])).toISOString(), legacy: true,
+      firstAt: `${m[3]}T00:00:00.000Z`, lastAt: `${m[3]}T23:59:59.999Z`,
     };
   }
   return null;
@@ -96,22 +88,20 @@ export class DiagnosticLogStore {
             const prev = previous.get(name);
             let firstAt = parsed.firstAt;
             let lastAt = parsed.lastAt;
-            if (!parsed.legacy) {
-              if (prev && prev.bytes === s.size && prev.modifiedAt === s.mtimeMs) {
-                firstAt = prev.firstAt;
-                lastAt = prev.lastAt;
-              } else {
-                const dayStart = Date.parse(`${parsed.day}T00:00:00.000Z`);
-                const dayEnd = Date.parse(`${parsed.day}T23:59:59.999Z`);
-                const ceiling = Math.max(dayStart, Math.min(dayEnd, nowMs));
-                const clamped = Math.min(ceiling, Math.max(dayStart, Math.floor(s.mtimeMs)));
-                lastAt = new Date(clamped).toISOString();
-              }
+            if (prev && prev.bytes === s.size && prev.modifiedAt === s.mtimeMs) {
+              firstAt = prev.firstAt;
+              lastAt = prev.lastAt;
+            } else {
+              const dayStart = Date.parse(`${parsed.day}T00:00:00.000Z`);
+              const dayEnd = Date.parse(`${parsed.day}T23:59:59.999Z`);
+              const ceiling = Math.max(dayStart, Math.min(dayEnd, nowMs));
+              const clamped = Math.min(ceiling, Math.max(dayStart, Math.floor(s.mtimeMs)));
+              lastAt = new Date(clamped).toISOString();
             }
             files.push({
               name, family: parsed.family, channel: parsed.channel,
               firstAt, lastAt,
-              bytes: s.size, modifiedAt: s.mtimeMs, day: parsed.day, seq: parsed.seq, legacy: parsed.legacy,
+              bytes: s.size, modifiedAt: s.mtimeMs, day: parsed.day, seq: parsed.seq,
             });
           }
         } finally { await f.close(); }
@@ -160,10 +150,6 @@ export class DiagnosticLogStore {
 
   async init() {
     await this.enqueue(async () => {
-      // Remove legacy lock files left by older releases so restarts never stall.
-      for (const stale of ['retention.lock', 'retention-mutex.sqlite']) {
-        await unlink(join(this.directory, stale)).catch(() => {});
-      }
       const deletedBefore = this.deletedFiles;
       await this.inventory();
       this.lastCleanup = await this.readState();
@@ -223,7 +209,7 @@ export class DiagnosticLogStore {
   nextSegmentName(channel, day) {
     let maxSeq = 0;
     for (const f of this.files) {
-      if (f.family === this.family && f.channel === channel && f.day === day && !f.legacy && (f.seq ?? 0) > maxSeq) {
+      if (f.family === this.family && f.channel === channel && f.day === day && (f.seq ?? 0) > maxSeq) {
         maxSeq = f.seq;
       }
     }
@@ -268,7 +254,7 @@ export class DiagnosticLogStore {
           throw error;
         }
         const next = {
-          name: job.target.name, family: this.family, channel: job.channel, day: job.day, seq: job.target.seq, legacy: false,
+          name: job.target.name, family: this.family, channel: job.channel, day: job.day, seq: job.target.seq,
           firstAt: job.firstAt, lastAt: job.lastAt, bytes: job.baseBytes + job.bytes, modifiedAt,
         };
         this.files = this.files.filter(f => f.name !== job.target.name);
@@ -314,7 +300,7 @@ export class DiagnosticLogStore {
         await flushPending();
         let current = this.current.get(channel);
         if (!current) {
-          current = this.files.find(f => f.family === this.family && f.channel === channel && !f.legacy && f.day === day);
+          current = this.files.find(f => f.family === this.family && f.channel === channel && f.day === day);
           // On cold pickup of an existing segment, start a new segment if the file does not end with a newline.
           if (current && current.bytes > 0) {
             const tail = await open(join(this.directory, current.name), constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -325,7 +311,7 @@ export class DiagnosticLogStore {
             } finally { await tail.close(); }
           }
         }
-        if (current && (!this.files.some(f => f.name === current.name) || current.legacy || current.day !== day || current.bytes + bytes > limit)) {
+        if (current && (!this.files.some(f => f.name === current.name) || current.day !== day || current.bytes + bytes > limit)) {
           current = undefined;
         }
         const target = current
@@ -363,7 +349,7 @@ export class DiagnosticLogStore {
       totalBytes: this.files.reduce((n, f) => n + f.bytes, 0) + this.otherBytes,
       unmanagedBytes: this.otherBytes,
       maxTotalBytes: this.policy.maxTotalBytes,
-      files: this.files.map(({ day: _d, seq: _s, legacy: _l, ...f }, index) => ({ ...f, index })),
+      files: this.files.map(({ day: _d, seq: _s, ...f }, index) => ({ ...f, index })),
       channels: LOG_CHANNELS.map(channel => {
         const files = this.files.filter(f => f.channel === channel);
         return {
@@ -387,7 +373,7 @@ export class DiagnosticLogStore {
       await this.inventory();
       const files = this.files
         .filter(f => kind === 'all' || f.channel === 'trace')
-        .map(({ day: _d, seq: _s, legacy: _l, ...f }) => ({ ...f }));
+        .map(({ day: _d, seq: _s, ...f }) => ({ ...f }));
       return {
         kind, files,
         bytes: files.reduce((n, f) => n + f.bytes, 0),
@@ -436,13 +422,13 @@ export class DiagnosticLogStore {
   async read(index, read, missing) {
     const opened = await this.enqueue(async () => {
       await this.inventory();
-      const isValidName = typeof index === 'string' && (Boolean(parseLogName(index)) || /^[a-f0-9-]{36}$/.test(index));
+      const isValidName = typeof index === 'string' && Boolean(parseLogName(index));
       if (typeof index === 'number' ? !Number.isSafeInteger(index) || index < 0 : !isValidName) {
         throw Object.assign(new Error('Invalid log file'), { statusCode: 400 });
       }
       const info = typeof index === 'number'
         ? this.files[index]
-        : this.files.find(f => f.name === index || (f.legacy && f.name.split('.')[4] === index));
+        : this.files.find(f => f.name === index);
       if (!info) return null;
       const file = await open(join(this.directory, info.name), constants.O_RDONLY | constants.O_NOFOLLOW);
       try {

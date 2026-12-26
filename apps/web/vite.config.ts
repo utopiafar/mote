@@ -58,7 +58,7 @@ const BOOT_RE = /(?:\/(?:apps\/web\/src\/boot\.ts|packages\/shared\/(?:dist|src)
 const SHELL_RE = new RegExp(
   [
     String.raw`\/node_modules\/lucide-react\/`,
-    String.raw`\/apps\/web\/src\/(?:main|api|logger|login-handoff|session|resource-cache|offline-cache|native-bridge|PluginPageFrame|useResource|use-nav-state|navigation|route-query|workspace-route|device-route|deep-link|WorkspaceSidebar|WorkspaceNavigation|presentation|shell-primitives|Loading|quick-note-context|unsaved|import-navigation|failure-message|appearance|dialog-focus|assistant-entrypoints)\.tsx?$`,
+    String.raw`\/apps\/web\/src\/(?:main|api|logger|login-handoff|session|resource-cache|offline-cache|native-bridge|PluginPageFrame|useResource|use-nav-state|navigation|route-query|workspace-route|deep-link|WorkspaceSidebar|WorkspaceNavigation|presentation|shell-primitives|Loading|quick-note-context|unsaved|import-navigation|failure-message|appearance|dialog-focus|assistant-entrypoints)\.tsx?$`,
     String.raw`\/apps\/web\/src\/features\/(?:runtime|bootstrap|registry|host|types)\.tsx?$`,
     String.raw`\/apps\/web\/src\/plugin-host\/`,
     String.raw`\/apps\/web\/src\/plugins\/default-inventory\.ts$`,

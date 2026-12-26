@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { buildApp } from '../src/app.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
+import { admitQueryRun, askQuery } from './helpers/query-run.js';
 
 export const testConfig=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:'fixture-token-never-use-in-production',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:47832,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
 test('authenticated ingestion, source history, export/import and unavailable AI are honest',async t=>{
@@ -27,8 +28,10 @@ test('authenticated ingestion, source history, export/import and unavailable AI 
   assert.equal((await app.inject({url:'/api/captures',headers})).json().items.length,1);
   assert.equal((await app.inject({url:'/api/captures?after=oops',headers})).statusCode,400);
   assert.equal((await app.inject({url:'/api/captures?cursor=bad',headers})).statusCode,400);
-  const legacy=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'有待办吗'}});
-  assert.equal(legacy.statusCode,503);assert.match(String(legacy.headers.link),/query-runs/);assert.match(String(legacy.headers.deprecation),/^@[0-9]+$/);
+  const unavailable=await admitQueryRun(app,headers,{question:'有待办吗'});
+  assert.equal(unavailable.response.statusCode,503,unavailable.response.body);
+  assert.equal(unavailable.response.json().error,'model_not_configured');
+  assert.equal((await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'有待办吗'}})).statusCode,404);
   const archive=(await app.inject({url:'/api/export',headers})).json();
   assert.equal((await app.inject({method:'POST',url:'/api/import',headers,payload:archive})).json().duplicates,1);
   assert.equal((await app.inject({method:'DELETE',url:`/api/captures/${f.id}`,headers})).json().deleted,1);
@@ -38,7 +41,7 @@ test('arbitrary user questions pass unmodified to the agent, no keyword routing'
   const {app}=await buildApp(config,{agent:{configured:true,query:async args=>{questions.push(args.question);return {answer:'synthetic agent fixture',citations:[],trace:[],runId:randomUUID()};},close:async()=>{}}});
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
   const headers={authorization:`Bearer ${config.privateCredential!.token}`};
-  for(const question of ['检索待办','What changed about my plan?','昨天我在想什么，依据在哪'])assert.equal((await app.inject({method:'POST',url:'/api/query',headers,payload:{question}})).statusCode,200);
+  for(const question of ['检索待办','What changed about my plan?','昨天我在想什么，依据在哪'])await askQuery(app,headers,{question});
   assert.deepEqual(questions,['检索待办','What changed about my plan?','昨天我在想什么，依据在哪']);
 });
 test('deleting evidence during an insight run cannot recreate a saved private insight',async t=>{
@@ -62,25 +65,30 @@ test('queries and insights validate and preserve device and display time zone sc
   const {app}=await buildApp(config,{agent:{configured:true,query:async args=>{seen.push(args);return {answer:args.skill==='personal-insight'?JSON.stringify({title:'Generated scope report',markdown:'synthetic scope',html:'<p>synthetic scope</p>'}):'synthetic scope',citations:[],trace:[],runId:randomUUID()};},close:async()=>{}}});
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
   const headers={authorization:`Bearer ${config.privateCredential!.token}`};
-  for(const url of ['/api/query','/api/insights']){
-    const payload={...(url==='/api/query'?{question:'arbitrary input'}:{}),deviceId:'synthetic-device',timeZone:'Asia/Shanghai',after:'2026-06-01T00:00:00+08:00',before:'2026-06-12T00:00:00+08:00'};
-    assert.equal((await app.inject({method:'POST',url,headers,payload})).statusCode,200);
-    assert.equal(seen.at(-1).deviceId,payload.deviceId);assert.equal(seen.at(-1).timeZone,payload.timeZone);
-    assert.equal((await app.inject({method:'POST',url,headers,payload:{...payload,timeZone:'Invalid/Zone'}})).statusCode,400);
-    assert.equal((await app.inject({method:'POST',url,headers,payload:{...payload,before:payload.after}})).statusCode,400);
-  }
+  const scope={deviceId:'synthetic-device',timeZone:'Asia/Shanghai',after:'2026-06-01T00:00:00+08:00',before:'2026-06-12T00:00:00+08:00'};
+  await askQuery(app,headers,{question:'arbitrary input',...scope});
+  assert.equal(seen.at(-1).deviceId,scope.deviceId);assert.equal(seen.at(-1).timeZone,scope.timeZone);
+  assert.equal((await admitQueryRun(app,headers,{question:'arbitrary input',...scope,timeZone:'Invalid/Zone'})).response.statusCode,400);
+  assert.equal((await admitQueryRun(app,headers,{question:'arbitrary input',...scope,before:scope.after})).response.statusCode,400);
+  assert.equal((await app.inject({method:'POST',url:'/api/insights',headers,payload:scope})).statusCode,200);
+  assert.equal(seen.at(-1).deviceId,scope.deviceId);assert.equal(seen.at(-1).timeZone,scope.timeZone);
+  assert.equal((await app.inject({method:'POST',url:'/api/insights',headers,payload:{...scope,timeZone:'Invalid/Zone'}})).statusCode,400);
+  assert.equal((await app.inject({method:'POST',url:'/api/insights',headers,payload:{...scope,before:scope.after}})).statusCode,400);
   assert.equal(seen.length,2);
 });
 
-test('the legacy Ask route can be retired without affecting durable queries or conversations',async t=>{
+test('the retired synchronous POST /api/query route is removed while durable queries and conversations work',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-retired-query-')),config=testConfig(dir);
-  config.initialDocument!.server={...config.initialDocument!.server,legacySynchronousQuery:false};
   let calls=0;
   const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,query:async()=>{calls++;return {answer:'Generated durable reply',citations:[],trace:[],runId:randomUUID()};},close:async()=>{}}});
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
   const headers={authorization:'Bearer '+config.privateCredential!.token};
-  const legacy=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated retired query'}});
-  assert.equal(legacy.statusCode,410,legacy.body);assert.equal(legacy.json().error,'legacy_query_retired');assert.equal(calls,0);
+  assert.equal((await node.app.inject({method:'POST',url:'/api/query',payload:{question:'Generated unauthed retired query'}})).statusCode,401);
+  const retired=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated retired query'}});
+  assert.equal(retired.statusCode,404,retired.body);
+  assert.equal(retired.headers.deprecation,undefined);
+  assert.equal(retired.headers.link,undefined);
+  assert.equal(calls,0);
   const id=randomUUID(),durable=await node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated independent question'}}});
   assert.equal(durable.statusCode,202,durable.body);assert.equal((await node.queryRuns.waitForSettlement(id)).status,'completed');
   const main=(await node.app.inject({url:'/api/conversations/main',headers})).json().id;

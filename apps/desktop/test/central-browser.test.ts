@@ -84,7 +84,7 @@ it('hands off an expiring login code while preserving the requested evidence and
  expect(params.get('loginTicket')).toBe(ticket);expect(params.get('evidence')).toBe('capture:11111111-2222-4333-8444-555555555555');expect(url.search).toBe('');expect(params.has('token')).toBe(false);
 });
 it.each([
-  ['overview', pageHash('chat')], ['guide', pageHash('chat')], ['ask',pageHash('chat')],
+  ['ask',pageHash('chat')],
   ['about', '#/about'], ['activity', pageHash('activity')], ['plugins', pageHash('skills')],
 ])('keeps the %s entry valid through both login handoffs', async (page,route) => {
   for (const handoff of ['ticket', 'request']) {
@@ -100,11 +100,16 @@ it.each([
 
 it.each([['sources','#/connections'],['actions','#/actions'],['models','#/system/models']])('keeps the existing %s destination through a real login handoff',async(page,route)=>{const chrome=vi.fn();await openCentralBrowser('http://127.0.0.1:47832',page,'darwin',chrome,vi.fn(),undefined,'generated-ticket');const url=new URL(chrome.mock.calls[0][0]);expect(url.hash.split('?')[0]).toBe(route);expect(new URLSearchParams(url.hash.split('?')[1]).get('loginTicket')).toBe('generated-ticket');expect(url.search).toBe('');});
 
-it('opens every central entry at its shared page route',async()=>{
+it('opens every central entry at its shared page route and drops retired overview/guide aliases',async()=>{
   expect(centralPageRoutes).toEqual({
     library:'library',models:'models',plugins:'skills',sources:'connections',lark:'lark',
-    actions:'actions',ask:'chat',activity:'activity',overview:'chat',guide:'chat',
+    actions:'actions',ask:'chat',activity:'activity',
   });
+  for(const retired of ['overview','guide']){
+    expect(Object.hasOwn(centralPageRoutes,retired)).toBe(false);
+    const chrome=vi.fn();await openCentralBrowser('https://central.example',retired,'darwin',chrome,vi.fn());
+    expect(chrome).toHaveBeenCalledWith('https://central.example/');
+  }
   for(const [page,key] of Object.entries(centralPageRoutes)){
     const chrome=vi.fn();await openCentralBrowser('https://central.example',page,'darwin',chrome,vi.fn());
     expect(chrome).toHaveBeenCalledWith('https://central.example/'+pageHash(key));

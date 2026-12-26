@@ -17,6 +17,7 @@ import {readCurrentMemoryPage} from '../src/current-memory.js';
 import {authorizeFixtureModels,fixtureTopicResult} from './fixtures/model-authorization.js';
 import {fixtureMemoryWorkResult} from './fixtures/memory-planning.js';
 import {RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
+import {askQuery} from './helpers/query-run.js';
 
 const headers={authorization:'Bearer generated-current-memory-owner'};
 async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<any>=async()=>({answer:'Generated answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}}),options:{modelMaxTokens?:number;contextWindow?:number;warnings?:boolean}={}){
@@ -80,7 +81,7 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
  await produce('newer-ordinary',Array.from({length:12},(_,index)=>({text:`Generated newer ordinary preference ${index}; no standing selection was made.`,standing:false})));
  assert.equal(extracts,2);assert.equal(reviews,recipe.id===SINGLE_PASS_PERSONAL_RECIPE.id?0:2);
  const pages=t.mock.method(f.node.featureServices.evidenceReader,'ownerChatMemoryPage');
- const chat=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Give generated project advice from the available context.'}});assert.equal(chat.statusCode,200,chat.body);assert.equal(chats,1);assert.deepEqual(chat.json().citations,[]);
+ const chat=await askQuery(f.node.app,headers,{question:'Give generated project advice from the available context.'});assert.equal(chats,1);assert.deepEqual(chat.citations,[]);
  const input=seen[0],selected=input.openingMemories!.filter(value=>value.contextPriority==='standing');
  const index=input.openingStandingIndex!;
  assert.deepEqual([index.total,index.inlineCount,index.entries.length,index.omittedCount],[103,20,83,0]);
@@ -239,8 +240,8 @@ for(const mixed of [false,true])test('a 241-card standing archive stays browsabl
   contextPriority:'standing',statement:'Generated qualification '+i+' '+(mixed&&i<240?'Generated qualification. '.repeat(i<215?33:1):'完整的模拟约束及其例外情况。'.repeat(310))+' ['+original+']',
   admission:{layer:'memory',scope:mixed?'Across conversations':'仅适用于模拟档案中的指定场景，须先确认对应的主体、日期、限制条件和例外情况。',attribution:'user',reason:'Generated selection'},
  })).published);
- const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated request'}});
- assert.equal(response.statusCode,200,response.body);assert.equal(seen.length,1);
+ await askQuery(node.app,headers,{question:'Generated request'});
+ assert.equal(seen.length,1);
  const input=seen[0],index=input.openingStandingIndex!;
  const oldRequest={...input,openingMemories:cards.map(card=>openingMemoryLead(card)!),openingStandingIndex:undefined};
  const before=estimateSerializedTokens(assembleHostContext(oldRequest,[],4096).prompt).tokens;
@@ -276,16 +277,16 @@ for(const mixed of [false,true])test('a 241-card standing archive stays browsabl
 
 test('an oversized standing card is indexed and an over-window estimate emits only numeric diagnostics while chat dispatches',async t=>{
  const seen:QueryInput[]=[];const f=await fixture(t,async input=>{seen.push(input);return {answer:'Generated budget answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};},{modelMaxTokens:512,contextWindow:40000,warnings:true});
- const chat=(question='Generated small request')=>f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question}});
+ const chat=(question='Generated small request')=>askQuery(f.node.app,headers,{question});
  const original=await f.add('Generated standing-budget original.'),statement='Generated complete scoped constraint. '.repeat(13000)+`TAIL MUST REMAIN [${original}]`;
  const memory=(await f.memory(original,'Generated large standing context',{statement,contextPriority:'standing'})).published;
- const small=await chat();assert.equal(small.statusCode,200,small.body);
+ await chat();
  assert.deepEqual(seen[0].openingMemories,[]);
  assert.deepEqual(seen[0].openingStandingIndex,{total:1,inlineCount:0,entries:[openingMemoryStandingIndexEntry(memory)],omittedCount:0});
  assert.ok(seen[0].contextEvidenceDependencies?.ids.includes(original));
  assert.ok(seen[0].contextEvidenceDependencies?.ids.includes(memory.id));
  const question='机密问题'.repeat(1990);
- const response=await chat(question);assert.equal(response.statusCode,200,response.body);
+ await chat(question);
  assert.equal(seen.length,2);assert.equal(seen[1].question,question);
  assert.equal(seen[1].modelBudget?.contextWindow,40000);
  assert.ok(!(await f.node.queryRuns.list()).some(run=>run.status==='failed'));
@@ -315,7 +316,7 @@ test('standing is an explicit fingerprinted choice and owner correction preserve
   assert.equal(response.statusCode,200,response.body);return response.json();
  };
  const current=await correct(standing.id,standing.version);assert.equal(current.contextPriority,'standing');
- const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated revised advice'}});assert.equal(response.statusCode,200,response.body);
+ await askQuery(f.node.app,headers,{question:'Generated revised advice'});
  assert.ok(seen.at(-1)!.openingMemories?.some(item=>item.id===current.id&&item.contextPriority==='standing'&&item.statement===current.statement));assert.ok(!seen.at(-1)!.openingMemories?.some(item=>item.id===standing.id));
  const cleared=await correct(current.id,current.version,null);assert.equal(cleared.contextPriority,undefined);
  assert.equal((await readCurrentMemoryPage(f.node.featureServices.evidenceReader,{kind:'all'},{contextPriority:'standing'})).items.length,0,'clearing is explicit and does not infer another standing item from its wording or kind');
@@ -365,7 +366,7 @@ test('the correction API invalidates dependent frozen work and the next real cha
  const calls:QueryInput[]=[];
  const f=await fixture(t,async input=>{calls.push(input);return {answer:'Generated answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};});
  const id=await f.add('The generated appointment is on Monday.'),old=(await f.memory(id,'Generated Monday appointment')).published;
- const chat=async()=>{const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'What is the generated appointment?'}});assert.equal(response.statusCode,200,response.body);return response.json();};
+ const chat=()=>askQuery(f.node.app,headers,{question:'What is the generated appointment?'});
  const before=await chat();assert.ok(calls.at(-1)!.openingMemories?.some(item=>item.id===old.id));
  const priorOperation=(await f.node.store.db.get('SELECT coalesce(max(seq),0) n FROM operation_changes'))!.n;
  const previousChange=Number((await f.node.store.db.get('SELECT coalesce(max(seq),0) n FROM changes'))!.n);
@@ -420,7 +421,7 @@ test('the shared current reader paginates and intersects source and evidence sel
   const page=await readCurrentMemoryPage(reader,scope,{level:'detail',limit:10});assert.deepEqual(page.items.map(item=>item.id),[workMemory.id]);assert.doesNotMatch(JSON.stringify(page),/private life|private title|mixed private/i);
  }
  for(const scope of [{kind:'selection' as const,sourceIds:[]},{kind:'selection' as const,evidenceIds:[]},{kind:'selection' as const,sourceIds:['generated-work-source'],evidenceIds:[life]}])assert.deepEqual((await readCurrentMemoryPage(reader,scope)).items,[]);
- const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated work only',evidenceIds:[work]}});assert.equal(response.statusCode,200,response.body);
+ await askQuery(f.node.app,headers,{question:'Generated work only',evidenceIds:[work]});
  assert.deepEqual(seen.at(-1)!.openingMemories?.map(item=>item.id),[workMemory.id]);assert.doesNotMatch(JSON.stringify(seen.at(-1)!.openingMemories),/private|mixed/i);
  assert.ok(!seen.at(-1)!.contextEvidenceDependencies?.ids.includes(lifeMemory.id));
 });

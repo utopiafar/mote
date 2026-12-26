@@ -22,7 +22,7 @@ export interface MediaPreparationAssets {
 }
 type Prepared={python:string};
 type Options={runtime:'native'|'docker'|'unknown';media:MediaConfiguration;assets:MediaPreparationAssets;runtimeRoot:string;repository?:string;prepare?:(options:MediaRuntimeOptions&{signal:AbortSignal})=>Promise<Prepared>;fetch?:typeof fetch;startupTimeoutMs?:number};
-const roles=['ocr','dialogue','speaker-wespeaker','local-image'] as const;
+const roles=['ocr','dialogue','local-image'] as const;
 const active=(state:State)=>['queued','dependencies','verifying_dependencies','models','starting'].includes(state);
 const workerPortProbeTimeout='media.runtime.worker_port_probe_timeout';
 const assertWorkerPortAvailable=(port:number)=>new Promise<void>((resolve,reject)=>{
@@ -60,7 +60,6 @@ export class MediaPreparation {
     if(this.changed)return 'configuration_changed';
     if(runtime==='unknown')return 'runtime_unknown';
     if(!media.workerToken)return 'worker_auth_missing';
-    if(role==='speaker-wespeaker')return 'worker_unsupported';
     if(!mediaRoleSupported(role))return 'platform_unsupported';
     if(role==='local-image'&&runtime!=='native')return 'platform_unsupported';
     if(this.model(role).version==='unavailable')return 'model_role_unavailable';

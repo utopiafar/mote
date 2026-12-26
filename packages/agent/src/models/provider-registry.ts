@@ -19,7 +19,6 @@ const forbiddenBody = new Set([
   'maxtokens', 'maxcompletiontokens', 'maxoutputtokens', 'n', 'candidatecount',
   'store', 'background', 'previousresponseid', 'conversation', 'include', 'serviceaccount',
   'apikey', 'baseurl', 'url', 'headers', 'httpoptions', 'fetch',
-  'dshsessionlog', 'dshpluginpackages',
 ]);
 const normalizedKey = (key: string) => key.toLowerCase().replace(/[_-]/g, '');
 type ConnectionOptions = Pick<AgentOptions, 'protocol' | 'provider' | 'model' | 'baseUrl' | 'reasoningEffort' | 'serviceTier' | 'pluginInstanceId' | 'maxTokens' | 'contextWindow' | 'headers' | 'extraBody' | 'requestTimeoutMs'>;

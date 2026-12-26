@@ -8,7 +8,6 @@ export function memoryAdmissionLabel(admission:MemoryBindingView['admission']){
  const count=admission.queued+admission.running+admission.checkpointed;
  if(admission.state==='draining')return moteText('停用中：仍有 {0} 个已授权任务',count);
  if(admission.state==='stopping')return moteText('正在立即停止');
- if(admission.state==='blocked')return moteText('需要处理');
  return admission.state==='enabled'?moteText('自动记忆已启用'):moteText('自动记忆已暂停');
 }
 export function moduleLabel(stage:MemoryModuleBinding['stage']){

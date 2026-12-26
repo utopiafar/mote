@@ -802,10 +802,6 @@
 .final-search:has(.library-browser.has-selection) .search-surface>.page-heading,.final-search:has(.library-browser.has-selection) .workspace-search,.final-search:has(.library-browser.has-selection) .search-options,.final-search:has(.library-browser.has-selection) .search-filters{display:none}
 
 /* === imports-final.css === */
-@container import-parser (max-width:520px) {
- .import-parser-selection { display:block; white-space:normal; overflow-wrap:anywhere; }
-}
-
 :where(.final-imports) .file-row>span:not(.archived-download) { flex:1; min-width:0; overflow-wrap:anywhere; }
 :where(.final-imports) .file-row>svg { flex-shrink:0; color:var(--mote-muted); }
 :where(.final-imports) .workflow-line>svg { color:var(--mote-accent); flex-shrink:0; margin-top:3px; }
@@ -970,8 +966,6 @@
 .file-drop.dragging,.file-drop:focus-within { background:var(--mote-tint); border-color:var(--mote-accent); }
 .file-drop:focus-within { outline:3px solid var(--mote-accent); outline-offset:3px; }
 .import-detail progress,.import-upload-progress progress { accent-color:var(--mote-accent); }
-.import-parser-field { container-type:inline-size; container-name:import-parser; }
-.import-parser-selection { display:none; }
 
 .final-imports>.page-heading .eyebrow,.final-imports>.page-heading p { display:none; }
 .final-imports>.page-heading h1 { font-size:26px; }

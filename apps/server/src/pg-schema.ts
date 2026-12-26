@@ -601,14 +601,6 @@ const assistant = `
     work_id TEXT GENERATED ALWAYS AS (json->>'workId') STORED,
     material_id TEXT GENERATED ALWAYS AS (json->>'materialId') STORED
   );
-  -- Canonicalize earlier question payloads in the PostgreSQL vault on open.
-  -- Reads remain projection-only, including after an installation changes.
-  UPDATE owner_questions SET json=CASE
-    WHEN state='obsolete' THEN (json-ARRAY['private','continuationId','ignoredAt'])||'{"state":"superseded"}'::jsonb
-    WHEN state IN ('open','deferred') AND json->>'ignoredAt' IS NOT NULL
-      THEN (json-'ignoredAt')||'{"state":"ignored"}'::jsonb
-    ELSE json-'ignoredAt' END
-  WHERE state='obsolete' OR json ? 'ignoredAt';
   CREATE INDEX IF NOT EXISTS questions_recent ON owner_questions (updated_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS questions_state ON owner_questions (state, updated_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS questions_operation ON owner_questions (operation_id, updated_at DESC) WHERE operation_id IS NOT NULL;

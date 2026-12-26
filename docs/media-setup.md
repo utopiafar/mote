@@ -1,6 +1,6 @@
 # Local media services
 
-Central has separate installation roles for `ocr`, `dialogue`, `speaker-wespeaker` and `local-image`. Installing files, preparing dependencies, worker health, enabling a plugin and completing real inference are separate facts. Inspect `/api/media-models` and `/api/media-preparation`; local image plugin state is available at `/api/local-image-processing`.
+Central has separate installation roles for `ocr`, `dialogue` and `local-image`. Installing files, preparing dependencies, worker health, enabling a plugin and completing real inference are separate facts. Inspect `/api/media-models` and `/api/media-preparation`; local image plugin state is available at `/api/local-image-processing`.
 
 ## Models and platforms
 
@@ -8,7 +8,6 @@ Central has separate installation roles for `ocr`, `dialogue`, `speaker-wespeake
 | --- | --- |
 | OCR | Managed OCR worker and pinned asset catalog. |
 | Dialogue | Native Apple Silicon uses Qwen3-ASR 1.7B 8 bit and Qwen3-ForcedAligner 0.6B 8 bit with FSMN VAD and CAM++. Linux and Intel Mac use Fun-ASR-Nano-2512 with FSMN VAD, CAM++ and CT-Punc. |
-| Speaker WeSpeaker | Retained asset role for explicit bundles; no current built-in processing consumer or managed preparation entry. FunASR uses CAM++ from the dialogue installation. |
 | Local image | InternVL3-14B-4bit, first targeting Native macOS Apple Silicon with MLX; optional plugin, default off. |
 
 Exact required files, revisions, sizes, hashes and licenses live in [media-assets.ts](../apps/server/src/media-assets.ts), [funasr-models.json](../workers/funasr-models.json) and [qwen-asr-models.json](../workers/qwen-asr-models.json). Installation validates the complete catalog before atomically publishing a receipt. Old markers, mixed weights or a directory's existence do not establish readiness. On Apple Silicon, prepare **Recording transcription and speakers** in Settings after upgrading to install the selected dialogue assets and dependencies. Installation never grants background processing, starts historical scans or enables the image plugin.
@@ -17,7 +16,7 @@ Local image processing does not silently fall back to cloud. Memory, review and 
 
 ## Native preparation and offline import
 
-On Native macOS Apple Silicon, the local image settings page prepares its isolated Python/MLX dependencies and pinned model assets together. This uses the same managed preparation lifecycle as OCR/audio, with one cancellable job per role. A completed image setup reports `prepared`; it does not start a worker, select the optional plugin or grant background processing authority. Use the existing plugin enable or retry control to start inference. Default audio settings prepare the complete FunASR/CAM++ dialogue installation and do not offer the unused WeSpeaker installer.
+On Native macOS Apple Silicon, the local image settings page prepares its isolated Python/MLX dependencies and pinned model assets together. This uses the same managed preparation lifecycle as OCR/audio, with one cancellable job per role. A completed image setup reports `prepared`; it does not start a worker, select the optional plugin or grant background processing authority. Use the existing plugin enable or retry control to start inference. Default audio settings prepare the complete FunASR/CAM++ dialogue installation.
 
 `POST /api/media-preparation/local-image` prepares or verifies and repairs dependencies and assets; its `/cancel` endpoint cancels that job. `/api/media-models` continues to describe installed assets and actual worker health independently. `prepared`, `runtimeReady: true` and a selected plugin are separate facts. After Central restarts, installed assets remain visible; dependency validation is unconfirmed until the existing environment is probed again. A stopped, unselected image worker is normal. Unsupported platforms report their limitation before attempting installation.
 

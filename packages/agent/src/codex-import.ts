@@ -1,6 +1,6 @@
 import type {TokenUsage} from '@mote/shared';
 import {CodexSession} from './codex-session.js';
-import {IMPORT_ANSWER_SCHEMA,IMPORT_CAPABILITY_API_VERSION,defineImportCapabilityDescriptor,importRepairPrompt,importRequestPayload,parseImportPreview,type ImportAgentInput,type ImportAgentLaunch,type ImportAgentObserver,type ImportAgentResult,type ImportCapability} from './runtime/import-capability.js';
+import {IMPORT_ANSWER_SCHEMA,IMPORT_CAPABILITY_API_VERSION,defineImportCapabilityDescriptor,importRepairPrompt,importRequestPayload,parseImportPreview,type ImportAgentInput,type ImportAgentObserver,type ImportAgentResult,type ImportCapability} from './runtime/import-capability.js';
 import {importSkillDescriptor} from './tasks/import.js';
 import {AgentNotConfiguredError,AgentProviderError,AgentResponseError,MAX_OUTPUT_REPAIRS,type AgentOptions} from './types.js';
 
@@ -32,5 +32,5 @@ export const codexImportCapabilityDescriptor=defineImportCapabilityDescriptor({
   id:'codex-import',
   version:'1.0.0',
   protocols:['codex-app-server'],
-  create:(options:Omit<AgentOptions,'reader'>,_prepareLaunch?:ImportAgentLaunch)=>createCodexImportAgent(options),
+  create:(options:Omit<AgentOptions,'reader'>)=>createCodexImportAgent(options),
 });

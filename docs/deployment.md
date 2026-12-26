@@ -89,7 +89,7 @@ node scripts/mote.mjs stop --profile prod --home "$HOME/Library/Application Supp
 
 ### 日志分段与保留
 
-中央（`central.<level>.YYYY-MM-DD.<seq>.ndjson`）与监督进程（`supervisor.<level>.YYYY-MM-DD.<seq>.ndjson`）分别追加各自的按日分段 NDJSON 文件，不再创建 `retention-mutex.sqlite` 或 `retention.lock` 锁文件，也不对已有日志文件逐行重命名。启动时会自动清理旧版本遗留的 `retention.lock` 与 `retention-mutex.sqlite` 文件，并继续兼容读取与按保留期清理旧格式日志。
+中央（`central.<level>.YYYY-MM-DD.<seq>.ndjson`）与监督进程（`supervisor.<level>.YYYY-MM-DD.<seq>.ndjson`）分别追加各自的按日分段 NDJSON 文件，不再创建 `retention-mutex.sqlite` 或 `retention.lock` 锁文件，也不对已有日志文件逐行重命名；仅识别、读取与按保留期清理上述按日分段格式，不自动读删旧格式或其他未知文件。
 
 <a id="dev-log-retention"></a>
 

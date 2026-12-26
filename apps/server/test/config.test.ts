@@ -185,7 +185,7 @@ for (const setting of [undefined, 2 * 1024 * 1024, 100 * 1024 * 1024]) {
 
 test('selected YAML ignores ordinary ambient environment variables and old environment files', t => {
   const { file, write, root } = fixture(t);
-  write({ server: { port: 48123 }, execution: { llmConcurrency: 6, agentConcurrency: 8 }, models: { deployment: { model: 'file-model' } } });
+  write({ server: { port: 48123 }, execution: { llmConcurrency: 6 }, models: { deployment: { model: 'file-model' } } });
   const old = join(root, 'mote.env'); writeFileSync(old, 'MOTE_PORT=49999\nMOTE_MODEL=old-file-model\n');
   const result = readConfig({ MOTE_CONFIG_FILE: file, MOTE_ENV_FILE: old, MOTE_PORT: '49998', MOTE_MODEL: 'ambient-model', MOTE_AGENT_CONCURRENCY: '64', MOTE_MODEL_API_KEY: 'synthetic-ambient-secret' });
   assert.equal(result.status, 0, result.stderr);
@@ -244,6 +244,7 @@ test('version, revision, strict fields, types and bounded values validate before
   for (const patch of [
     { version: 2 }, { revision: -1 }, { revision: Number.MAX_SAFE_INTEGER + 1 },
     { server: { port: 65536 } }, { server: { profile: '../prod' } }, { server: { privateTypo: 'synthetic-private' } },
+    { server: { legacySynchronousQuery: 'synthetic-private' } }, { server: { legacySynchronousQuery: 1 } }, { server: { legacySynchronousQuery: null } }, { server: { legacySynchronousQuery: true, privateTypo: 'synthetic-private' } },
     { diagnostics: { debug: 'synthetic-private' } }, { diagnostics: { level: 'verbose' } }, { diagnostics: { maxFiles: 1.5 } },
     { execution: { llmConcurrency: 65 } }, { execution: { interactiveConcurrency: 0 } }, { storage: { maxExportBytes: 0 } },
   ]) {
@@ -437,14 +438,86 @@ test('partial processing settings inherit managed media defaults from the same Y
   assert.equal(parsed.settings.localEndpoint, processing.settings.localEndpoint); assert.equal(parsed.settings.timeoutMs, 6000);
 });
 
-test('legacy contentEncryptionEnabled:true fails closed while legacy unencrypted storage fields upgrade cleanly', t => {
+test('legacy contentEncryptionEnabled:true fails closed and retired configuration keys are strictly rejected', t => {
   const { file, write, vault } = fixture(t, 'legacy-encryption-config');
   write({ storage: { dataDir: './vault', contentEncryptionEnabled: true, dataKey: 'synthetic-legacy-key' } });
-  assert.throws(() => readEffective(file), (error: ConfigError) => error.field === 'storage.contentEncryptionEnabled' && error.message.includes('decrypt-legacy-vault.mjs') && !error.message.includes('synthetic-legacy-key'));
+  assert.throws(
+    () => readEffective(file),
+    (error: ConfigError) =>
+      error.field === 'storage.contentEncryptionEnabled'
+      && error.message.includes('decrypt-legacy-vault.mjs')
+      && error.message.includes('unsupported')
+      && !error.message.includes('Run node ops/decrypt-legacy-vault.mjs')
+      && !error.message.includes('synthetic-legacy-key'),
+  );
   assert.equal(existsSync(vault), false);
-  write({ storage: { dataDir: './vault', contentEncryptionEnabled: false, dataKey: '${ABSENT_LEGACY_DATA_KEY}' } });
-  const loaded = readEffective(file);
-  assert.equal(loaded.storage.dataDir, './vault');
-  assert.equal('contentEncryptionEnabled' in loaded.storage, false);
-  assert.equal('dataKey' in loaded.storage, false);
+  for (const [patch, expectedField] of [
+    [{ server: { legacySynchronousQuery: 'yes' } }, 'server'],
+    [{ server: { legacySynchronousQuery: 1 } }, 'server'],
+    [{ server: { legacySynchronousQuery: null } }, 'server'],
+    [{ server: { legacySynchronousQuery: {} } }, 'server'],
+    [{ server: { legacySynchronousQuery: true, unknownKey: true } }, 'server'],
+    [{ storage: { dataDir: './vault', contentEncryptionEnabled: false } }, 'storage'],
+    [{ storage: { dataDir: './vault', dataKey: 'synthetic-legacy-key' } }, 'storage'],
+    [{ activity: {} }, 'configuration'],
+    [{ execution: { agentConcurrency: 8 } }, 'execution'],
+    [{ models: { memoryBudgetProfileId: 'env:deployment' } }, 'models'],
+    [{ models: { codex: { memoryReviewContextWindow: 200000 } } }, 'models.codex'],
+  ] as const) {
+    write(patch);
+    assert.throws(() => readEffective(file), (error: ConfigError) => error instanceof ConfigError && error.field === expectedField, JSON.stringify(patch));
+    assert.equal(existsSync(vault), false);
+  }
+});
+
+test('Epoch 8 saved mote.yaml strips boolean server.legacySynchronousQuery only on disk read, drops it on save, and rejects API or non-boolean uses', async t => {
+  for (const flag of [true, false]) {
+    const { file, vault } = fixture(t, `epoch8-legacy-sync-${flag}`);
+    const yaml = `# Epoch 8 saved configuration comment\nversion: 1\nrevision: 3\nserver:\n  host: 127.0.0.1\n  port: 47832\n  legacySynchronousQuery: ${flag}\nstorage:\n  dataDir: ./vault\n`;
+    writeFileSync(file, yaml, { mode: 0o600 });
+
+    // Disk readers strip the previously released boolean key without re-exposing it in schema or metadata.
+    const doc = readConfigDocument(file);
+    assert.equal(Object.hasOwn(doc.server as object, 'legacySynchronousQuery'), false);
+    assert.equal(Object.hasOwn(readEffective(file).server as object, 'legacySynchronousQuery'), false);
+    assert.deepEqual(configurationFromFile(file), { path: file });
+    const subprocess = readConfig({ MOTE_CONFIG_FILE: file });
+    assert.equal(subprocess.status, 0, subprocess.stderr);
+    const loaded = JSON.parse(subprocess.stdout);
+    assert.equal(Object.hasOwn(loaded.domains.server, 'legacySynchronousQuery'), false);
+    assert.equal(existsSync(vault), true);
+
+    // Schema, domain metadata, and strict in-memory YAML parsing still reject the retired option.
+    assert.equal(serverConfigSchema.safeParse({ legacySynchronousQuery: flag }).success, false);
+    assert.equal(configDocumentDomains().find(domain => domain.id === 'server')!.fields?.some(field => field.path === 'legacySynchronousQuery'), false);
+    assert.throws(() => parseConfigDocument(yaml), (error: unknown) => error instanceof ConfigError && error.field === 'server');
+
+    // ConfigService accepts the Epoch 8 file on disk, rejects live updates setting the key, and omits it on normal save.
+    const service = new ConfigService({ path: file });
+    registerBuiltinDomains(service);
+    t.after(() => service.close());
+    await service.initialize();
+    assert.equal(Object.hasOwn(service.current(serverConfigDomain) as object, 'legacySynchronousQuery'), false);
+    assert.equal(Object.hasOwn(service.document().server as object, 'legacySynchronousQuery'), false);
+    assert.equal(JSON.stringify(service.view()).includes('legacySynchronousQuery'), false);
+    await assert.rejects(service.update('server', { legacySynchronousQuery: flag }, service.revision), { code: 'config_invalid' });
+    await assert.rejects(service.replace('server', { ...service.saved<Record<string, unknown>>('server'), legacySynchronousQuery: !flag }, service.revision), { code: 'config_invalid' });
+
+    // External disk reload carrying the boolean retired key still loads cleanly, while non-boolean fails closed.
+    writeFileSync(file, yaml.replace('port: 47832', 'port: 47835'), { mode: 0o600 });
+    await service.reload();
+    assert.equal(service.saved<{ port: number }>('server').port, 47835);
+    assert.equal(Object.hasOwn(service.document().server as object, 'legacySynchronousQuery'), false);
+
+    // Normal save does not write legacySynchronousQuery back to disk and preserves comments.
+    await service.update('execution', { llmConcurrency: 7 }, service.revision);
+    const savedText = readFileSync(file, 'utf8');
+    assert.match(savedText, /Epoch 8 saved configuration comment/);
+    assert.equal(savedText.includes('legacySynchronousQuery'), false);
+    assert.equal(readEffective(file).execution.llmConcurrency, 7);
+
+    // Non-boolean values or unknown keys remain rejected on reload too.
+    writeFileSync(file, savedText.replace('port: 47835', 'port: 47835\n  legacySynchronousQuery: "yes"'), { mode: 0o600 });
+    await assert.rejects(service.reload(), { code: 'config_invalid' });
+  }
 });

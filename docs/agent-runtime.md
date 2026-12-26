@@ -6,7 +6,7 @@ Mote keeps formal context, conversation, and task state independently of any mod
 
 The shared Agent package (`packages/agent`) adapts three runtime families under one authorization contract:
 
-- **HTTP Direct** (`mote.runtime.http` in [provider.ts](../packages/agent/src/runtime/http/provider.ts), retaining read-compat mapping from legacy `mote.runtime.dsh`).
+- **HTTP Direct** (`mote.runtime.http` in [provider.ts](../packages/agent/src/runtime/http/provider.ts)).
 - **Codex** (`codex-app-server`, using a dedicated per-request subprocess and temporary home).
 - **External CLI plugins** (installed via `PluginCenter` with `surface: "agent"`, e.g., `official-plugins/qoder-cli`, including `cliImportCapabilityDescriptor` in [import-agent.ts](../packages/agent/src/import-agent.ts)).
 

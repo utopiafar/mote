@@ -33,7 +33,7 @@ export async function retireOwnerQuestionsForMaterials(db:PgDatabase,ids:readonl
 export async function retireOwnerQuestionsForAssistantTaskOperations(db:PgDatabase,operationIds:readonly string[]){
  if(!operationIds.length)return [];
  const retired=await db.all<{id:string}>(`UPDATE owner_questions SET
-   json=(json-'private'-'continuationId'-'ignoredAt')||jsonb_build_object('state','superseded','revision',(json->>'revision')::bigint+1),
+   json=(json-'private'-'continuationId')||jsonb_build_object('state','superseded','revision',(json->>'revision')::bigint+1),
    updated_at=date_trunc('milliseconds',clock_timestamp())
    WHERE json#>>'{provider,id}'='mote.assistant-task-question' AND operation_id=ANY($1) AND state!='superseded'
    RETURNING id`,[operationIds]);

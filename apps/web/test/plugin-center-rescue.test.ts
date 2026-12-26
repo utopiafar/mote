@@ -13,9 +13,9 @@ const dom=new JSDOM('<html><body></body></html>',{url:'http://localhost/'});
 Object.assign(globalThis,{window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true});
 const {createRoot}=await import('react-dom/client');
 
-test('the plugin-center route stays reachable through the host rescue entry without its contribution',async t=>{
+test('the plugin-center route stays reachable through the host rescue entry without its contribution and rejects retired system/extensions',async t=>{
  assert.equal(readPage('#/system/plugins'),'extensions');
- assert.equal(readPage('#/system/extensions'),'extensions');
+ assert.equal(readPage('#/system/extensions'),'unavailable');
  const destination:string[]=[],element=document.createElement('div');document.body.appendChild(element);const root=createRoot(element);
  t.after(async()=>{await act(async()=>root.unmount());element.remove();});
  const props={api:{} as Api,onPage:(page:string)=>destination.push(page)} as unknown as PageProps;

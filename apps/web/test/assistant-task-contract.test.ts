@@ -24,6 +24,7 @@ import {OwnerQuestionConversation} from '../src/plugins/memory/OwnerQuestions';
 import {featuresReady} from '../src/features/bootstrap';
 import {ownerQuestionRoute} from '../src/owner-question-route';
 import {currentInstructionFixture} from '../../server/test/fixtures/current-owner-instruction';
+import {askQuery} from '../../server/test/helpers/query-run';
 
 configureLocale(()=> 'zh-CN');
 const token='generated-task-web-contract',headers={authorization:'Bearer '+token};
@@ -42,7 +43,7 @@ test('the actual server task response is rendered by the conversation result com
  (node.batchProcessing as unknown as {modelAdmission:()=>undefined}).modelAdmission=()=>undefined;
  await node.app.ready();t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const created=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id:evidenceId,deviceId:'generated-device',deviceName:'Generated',platform:'android',capturedAt:'2026-10-01T00:00:00Z',text:'Generated original content'}});assert.equal(created.statusCode,201,created.body);
- const initial=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated question'}});assert.equal(initial.statusCode,200,initial.body);const turn=initial.json();assert.ok(turn.draft.capabilities.includes('assistant.task.start'));
+ const turn=await askQuery(node.app,headers,{question:'Generated question'});assert.ok(turn.draft?.capabilities.includes('assistant.task.start'));
  const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost/#/ask'}),prior=new Map<string,PropertyDescriptor|undefined>();
  for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true})){
   prior.set(key,Object.getOwnPropertyDescriptor(globalThis,key));Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});

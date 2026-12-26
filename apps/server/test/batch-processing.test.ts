@@ -16,6 +16,7 @@ import {agentModelConnection} from '../src/model-authorization-host.js';
 import {hostRun} from './fixtures/host-run.js';
 import type {QueryRunLease} from '../src/query-agent.js';
 import {SourceContextStore} from '../src/source-context.js';
+import {askQuery} from './helpers/query-run.js';
 
 const headers={authorization:'Bearer generated-batch-owner-token'};
 const answer=(input:QueryInput):QueryResult=>({answer:`Generated answer: ${input.question}`,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[...(input.contextEvidenceDependencies?.ids??[])]}});
@@ -229,8 +230,7 @@ test('a waiting background batch leaves the interactive query lane available',as
   const f=await fixture(t,async input=>{calls.push(input.question);if(input.question==='Generated item 1'){entered.release();await release.promise;}return answer(input);});
   const ids=[await f.note('one'),await f.note('two'),await f.note('three')];
   const batch=await f.batch.submit(request(ids),manual(f.node));await reached(entered.promise);
-  const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated interactive question'}});
-  assert.equal(response.statusCode,200,response.body);assert.ok(calls.includes('Generated interactive question'));
+  await askQuery(f.node.app,headers,{question:'Generated interactive question'});assert.ok(calls.includes('Generated interactive question'));
   assert.equal((await f.batch.progress(batch.id)).completed,0);release.release();
   await until(async ()=>(await f.batch.progress(batch.id)).task.state==='succeeded');
 });

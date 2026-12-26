@@ -22,7 +22,7 @@ export type ImportHostMedia={path:string;relativePath:string;mimeType:string;con
 export type ImportMemoryProgress={total:number;receipts:number;completed:number;pending:number;running:number;failed:number;waitingForModel:number;paused:number;cancelled:number;disabled:number;unavailable:number;superseded:number;jobIds:string[]};
 export type ImportJob={
   imageProfileId?:string;
-  id:string;operationId?:string;execution?:import('./execution.js').ExecutionEnvelope;name:string;instruction:string;sourceId:string;sourcePackId?:string;status:ImportStatus;
+  id:string;operationId?:string;execution?:import('./execution.js').ExecutionEnvelope;name:string;instruction:string;sourceId:string;status:ImportStatus;
   processingStatus:'archived'|'analyzing'|'preview_ready'|'saving'|'saved'|'blocked';
   createdAt:string;updatedAt:string;files:ArchivedFile[];summary:string;warnings:string[];
   archive:{files:number;bytes:number;expandedFiles:number};
@@ -36,7 +36,6 @@ export const importRequestSchema=z.object({
   requestId:z.string().uuid().optional(),
   name:z.string().trim().min(1).max(200).optional(),
   processing:z.enum(['automatic','preview']).default('preview'),
-  sourcePackId:z.string().regex(/^[a-z][a-z0-9.-]{2,127}$/).optional(),
   instruction:z.string().max(12000).default(''),
   files:z.array(z.object({name:z.string().min(1).max(1000),mimeType:z.string().max(200).optional(),dataBase64:z.string().max(90_000_000)}).strict()).min(1).max(4000).optional(),
   archivedFileIds:z.array(z.string().uuid()).min(1).max(4000).optional(),

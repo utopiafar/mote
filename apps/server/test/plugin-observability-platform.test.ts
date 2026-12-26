@@ -114,6 +114,8 @@ test('real PostgreSQL execution writes one admitted receipt and keeps diagnostic
   const observed=eventPage.json().items.find((event:{event?:string;taskKey?:string})=>event.event==='agent.harness_timing');
   assert.ok(observed,'the real diagnostic event is consumed by diagnostics');assert.equal(observed.taskKey,id);assert.equal(observed.attempt,1);assert.notEqual(observed.taskKey,domainJobId,'diagnostic execution identity and domain job id stay distinct');
   assert.equal((await app.inject('/api/diagnostics/logs?file=100001')).statusCode,400,'diagnostic HTTP errors keep their validation mapping');
+  assert.equal((await app.inject('/api/diagnostics/logs?file=11111111-1111-4111-8111-111111111111')).statusCode,400,'retired UUID log file selector is rejected');
+  assert.equal((await app.inject('/api/diagnostics/logs?file=central.info.1700000000000.1700000001000.11111111-1111-4111-8111-111111111111.ndjson')).statusCode,400,'retired 13-digit log filename is rejected');
   await diagnostics.flush();const persisted=readdirSync(f.logs).filter(name=>name.endsWith('.ndjson')).map(name=>readFileSync(join(f.logs,name),'utf8')).join('');
   assert.ok(persisted.includes('agent.harness_timing'));assert.ok(!persisted.includes(secret));
   await app.close();

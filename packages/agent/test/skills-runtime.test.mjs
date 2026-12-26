@@ -21,7 +21,6 @@ async function provider(handler,protocol){
       const response=await handler(request,requests.length-1),tool=response.tool;
       if(protocol==='deepseek'){
         assert.equal(req.url,'/v1/messages');assert.equal(req.headers['x-api-key'],'generated-only');
-        assert.equal(request.dsh_session_log,undefined);assert.equal(request.dsh_plugin_packages,undefined);
         writeMessagesResponse(res,{stage:requests.length-1,tool,text:JSON.stringify(response.answer),reasoning:true});return;
       }
       const delta=tool?{role:'assistant',tool_calls:[{index:0,id:'generated-call-'+requests.length,type:'function',function:{name:tool.name,arguments:JSON.stringify(tool.args)}}]}:{role:'assistant',content:JSON.stringify(response.answer)};

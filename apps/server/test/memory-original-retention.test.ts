@@ -19,6 +19,7 @@ import type {ContextReader,QueryInput} from '@mote/agent';
 import {parseAnswer} from '@mote/agent';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 import {createContextQuery} from '../src/plugins/query-context.js';
+import {askQuery,runQuery} from './helpers/query-run.js';
 
 async function fixture(t:TestContext,query?: (input:QueryInput,reader?:ContextReader)=>Promise<any>,useHostReader=false){
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-original-release-')),token='generated-owner-'+randomUUID();
@@ -30,12 +31,14 @@ async function fixture(t:TestContext,query?: (input:QueryInput,reader?:ContextRe
  }:{agent:{configured:Boolean(query),query:input=>invoke(input),async close(){}}})});let node=await boot();
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const headers={authorization:'Bearer '+token},request=async(url:string,method='GET',payload?:unknown)=>node.app.inject({url,method:method as 'GET',headers,...(payload===undefined?{}:{payload})});
+ const ask=(input:Record<string,unknown>)=>askQuery(node.app,headers,input);
+ const queryRun=(input:Record<string,unknown>)=>runQuery(node.app,headers,input);
  const id=randomUUID(),text='The generated owner prefers quiet mornings for careful work.';
  const capture={id,deviceId:'generated-device',deviceName:'Generated device',platform:'import',source:'note',capturedAt:'2026-10-01T09:00:00Z',durationMs:0,appId:'generated.notes',appName:'Generated notes',ocrText:text};
  assert.equal((await request('/api/captures','POST',capture)).statusCode,201);
  async function publish(originalId:string){const memories=node.featureServices.evidenceReader.memories,original=(await memories.readEvidence([originalId]))[0]!;assert.ok(original);const result=await fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated preference',statement:'The owner prefers quiet mornings ['+originalId+']',uncertainty:'A generated preference, revisable by its owner.',evidenceIds:[originalId]}]}),citations:[{id:originalId,capturedAt:original.capturedAt,appName:original.appName,excerpt:original.ocrText}],trace:[],runId:randomUUID()}),draft=(await memories.extract(result,'generated')).items[0]!;const published=await request('/api/memories/'+draft.id+'/publish','POST',{version:draft.version});assert.equal(published.statusCode,200,published.body);return {memory:published.json(),result};}
  const first=await publish(id);
- return {get node(){return node;},config,modelErrors,request,id,capture,...first,publish,async restart(){await node.app.close();node=await boot();}};
+ return {get node(){return node;},config,modelErrors,request,ask,queryRun,id,capture,...first,publish,async restart(){await node.app.close();node=await boot();}};
 }
 
 async function checkPortableAfterForget(store:Store){const directory=mkdtempSync(join(tmpdir(),'mote-release-forget-portable-')),copy=await openTestStore(directory);try{await copy.importArchive(await store.exportArchive(2_000_000));}finally{await copy.close();rmSync(directory,{recursive:true,force:true});}}
@@ -158,9 +161,8 @@ for(const change of ['pause','reference'] as const)test(`PF2F owner chat recalls
  assert.equal(message.status,'completed',JSON.stringify(message)+' '+f.modelErrors.join('\n'));
  assert.equal((await f.node.conversations.message(admitted.json().id)).result?.answer,memory.statement);
  assert.equal(calls,1);
- const followup=await f.request('/api/query','POST',{conversationId,question:'Follow up on the generated preference.'});
- assert.equal(followup.statusCode,200,followup.body+' '+f.modelErrors.join('\n'));
- assert.equal(followup.json().answer,memory.statement);
+ const followup=await f.ask({conversationId,question:'Follow up on the generated preference.'});
+ assert.equal(followup.answer,memory.statement);
  assert.equal(calls,2);
 
  const removed=await f.request('/api/files/'+file.id,'DELETE');
@@ -170,9 +172,8 @@ for(const change of ['pause','reference'] as const)test(`PF2F owner chat recalls
  assert.ok(!gone.body.includes(memory.statement));
  assert.ok(!gone.body.includes(originalText));
  visible=false;
- const later=await f.request('/api/query','POST',{question:'Use available generated Memories.'});
- assert.equal(later.statusCode,200,later.body+' '+f.modelErrors.join('\n'));
- assert.ok(!later.body.includes(memory.statement));
+ const later=await f.ask({question:'Use available generated Memories.'});
+ assert.ok(!later.answer.includes(memory.statement));
  assert.equal(calls,3);
  assert.equal((await f.request('/api/memories/'+memory.id,'DELETE')).statusCode,200);
  const forgotten=await f.request('/api/memories/'+memory.id);
@@ -239,7 +240,7 @@ test('the owner query and Agent bridge cannot obtain a withdrawn Memory or its o
   const {startBridge}=await import('../../../packages/agent/dist/bridge.js');const bridge=await startBridge(f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}),input,6);
   try{const response=await fetch(bridge.url+'/memories',{method:'POST',headers:{authorization:'Bearer '+bridge.token,'content-type':'application/json'},body:JSON.stringify({id:f.memory.id,includeEvidence:true})});assert.equal(response.status,200);const packet=await response.json();assert.deepEqual(packet.data.items,[]);assert.deepEqual(packet.data.sourceEvidence,[]);assert.throws(()=>parseAnswer(JSON.stringify({answer:'A fabricated exact original quotation ['+f.id+']',citationIds:[f.id]}),bridge.records));return {...parseAnswer(JSON.stringify({answer:'Generated advice using current context.',citationIds:[]}),bridge.records),trace:[],runId:randomUUID(),evidenceDependencies:bridge.evidenceDependencies};}finally{await bridge.close();}
  });
- await authorizeFixtureModels(f.node);assert.equal((await f.request('/api/captures/'+f.id,'DELETE')).statusCode,200);const answer=await f.request('/api/query','POST',{question:'Give generated advice from available Memory.'});assert.equal(answer.statusCode,200,answer.body);assert.equal(calls,1);assert.deepEqual(answer.json().citations,[]);
+ await authorizeFixtureModels(f.node);assert.equal((await f.request('/api/captures/'+f.id,'DELETE')).statusCode,200);const answer=await f.ask({question:'Give generated advice from available Memory.'});assert.equal(calls,1);assert.deepEqual(answer.citations,[]);
  const reader=f.node.featureServices.evidenceReader;assert.equal(await reader.contextDependenciesAllowed([f.id]),false,'a released original alone is not a new context grant');assert.equal(await reader.contextDependenciesAllowed([f.memory.id,f.id]),true);assert.equal(await reader.contextDependenciesAllowed([f.memory.id,f.id],new EvidenceExposurePolicy([{sourceKind:'note',allow:false}])),false);
  await f.request('/api/memories/'+f.memory.id,'DELETE');assert.equal(await reader.contextDependenciesAllowed([f.memory.id,f.id]),false);
 });
@@ -296,10 +297,11 @@ for(const raw of [false,true])test(`an in-flight owner query with ${raw?'a prepa
  });
  await authorizeFixtureModels(f.node);
  const conversationId=(await f.request('/api/conversations/main')).json().id;
- const response=await f.request('/api/query','POST',{question:'Use the generated available Memory and evidence as needed.',conversationId});
- assert.equal(response.statusCode,409,response.body+' '+f.modelErrors.join('\n'));
- if(!raw){assert.equal(response.json().error,'context_evidence_restricted');assert.equal(response.json().reason,'ask_evidence_changed');}
- assert.ok(!response.body.includes(lateAnswer));assert.equal(calls,1);assert.equal(delivered,raw);
+ const settled=await f.queryRun({question:'Use the generated available Memory and evidence as needed.',conversationId});
+ assert.equal(settled.admitted.statusCode,202,settled.admitted.body);
+ assert.equal(settled.run?.status,'failed',JSON.stringify(settled.run)+' '+f.modelErrors.join('\n'));
+ if(!raw){assert.equal(settled.run?.error?.reason,'ask_evidence_changed');assert.ok(['context_evidence_restricted','ask_evidence_changed'].includes(settled.run?.error?.code??''),JSON.stringify(settled.run?.error));}
+ assert.ok(!JSON.stringify(settled.run).includes(lateAnswer));assert.equal(calls,1);assert.equal(delivered,raw);
  assert.equal((await f.request('/api/captures/'+f.id)).statusCode,404);
  assert.ok(!(await readCurrentMemoryPage(f.node.featureServices.evidenceReader,{kind:'all'},{level:'detail'})).items.some(value=>value.id===f.memory.id));
  await f.restart();
@@ -319,21 +321,21 @@ test('an actual attached image read is recorded only after pixel acknowledgement
  });
  const bytes=await sharp({create:{width:2,height:2,channels:3,background:'#224466'}}).png().toBuffer(),sourceId='generated-image-source';await f.node.sources.register({id:sourceId,name:'Generated image source',kind:'upload',deviceId:'generated-image-device',platform:'import',retention:'archive'});const begun=await f.node.files.begin({sourceId,item:{externalId:'image',revision:'1',observedAt:'2026-10-01T10:00:00Z',kind:'file',layer:'original',text:'',mimeType:'image/png'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});await f.node.files.part(begun.uploadId,0,bytes,()=>{});const file=await f.node.files.commit(begun.uploadId,()=>{}),artifact=randomUUID(),chunk=randomUUID();
  await f.node.store.db.run("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'file_artifact',$3,$4,$5,true,$6,$7)", [artifact,file.id,'text','generated',JSON.stringify({complete:true}),'2026-10-01T10:00:00Z','2026-10-01T10:00:00Z']);await f.node.store.db.run('INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,content_text,embedding,metadata_json,created_at) VALUES($1,$2,0,NULL,NULL,$3,NULL,$4,$5)', [chunk,file.id,'Generated image-associated scoped owner preference.',JSON.stringify({artifact_id:artifact,embedding_model:null,index_error:null,metadata:{}}),'2026-10-01T10:00:00Z']);const published=await f.publish(chunk);target={id:file.id,memoryId:published.memory.id};await authorizeFixtureModels(f.node);await f.node.perception.save({revision:f.node.configService.revision,settings:{...f.node.perception.settings(),allowQueryImages:true}});
- const answer=await f.request('/api/query','POST',{question:'Use generated Memory and inspect the attached image.',attachmentIds:[file.id]});assert.equal(answer.statusCode,409,answer.body+' '+JSON.stringify(f.modelErrors));assert.equal(pixels,true);assert.equal((await f.request('/api/memories/'+target.memoryId)).statusCode,410);
+ const settled=await f.queryRun({question:'Use generated Memory and inspect the attached image.',attachmentIds:[file.id]});assert.equal(settled.admitted.statusCode,202,settled.admitted.body);assert.equal(settled.run?.status,'failed',JSON.stringify(settled.run)+' '+JSON.stringify(f.modelErrors));assert.equal(pixels,true);assert.equal((await f.request('/api/memories/'+target.memoryId)).statusCode,410);
 });
 
 for(const raw of [false,true])test(`explicit Memory forgetting rejects an in-flight ${raw?'Memory and original':'Memory-only'} answer even when the Agent claims an empty original receipt`,async t=>{
  const f=await fixture(t,async input=>{
   const {startBridge}=await import('../../../packages/agent/dist/bridge.js');const bridge=await startBridge(f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}),input,6);
   try{const tool=async(name:string,args:unknown)=>{const response=await fetch(bridge.url+'/'+name,{method:'POST',headers:{authorization:'Bearer '+bridge.token,'content-type':'application/json'},body:JSON.stringify(args)});assert.equal(response.status,200);return response.json();};await tool('memories',{id:f.memory.id});if(raw)await tool('evidence',{ids:[f.id]});assert.equal((await f.request('/api/memories/'+f.memory.id,'DELETE')).statusCode,200);return {answer:'Generated late answer must not use a forgotten conclusion.',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:bridge.evidenceDependencies,originalEvidenceDependencies:{version:1,complete:true,ids:[]}};}finally{await bridge.close();}
- });await authorizeFixtureModels(f.node);assert.notEqual((await f.request('/api/query','POST',{question:'Use generated Memory.'})).statusCode,200);
+ });await authorizeFixtureModels(f.node);const settled=await f.queryRun({question:'Use generated Memory.'});assert.equal(settled.admitted.statusCode,202,settled.admitted.body);assert.equal(settled.run?.status,'failed',JSON.stringify(settled.run));
 });
 
 test('the host overwrites a forged empty Agent original receipt with actual delivered original identities',async t=>{
  const f=await fixture(t,async input=>{
   const {startBridge}=await import('../../../packages/agent/dist/bridge.js');const bridge=await startBridge(f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}),input,6);
   try{for(const [name,args]of [['memories',{id:f.memory.id}],['evidence',{ids:[f.id]}]] as const){const response=await fetch(bridge.url+'/'+name,{method:'POST',headers:{authorization:'Bearer '+bridge.token,'content-type':'application/json'},body:JSON.stringify(args)});assert.equal(response.status,200);await response.json();}return {answer:'Generated plain answer with no citation.',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:bridge.evidenceDependencies,originalEvidenceDependencies:{version:1,complete:true,ids:[]}};}finally{await bridge.close();}
- });await authorizeFixtureModels(f.node);const result=await f.request('/api/query','POST',{question:'Read generated Memory and the original.'});assert.equal(result.statusCode,200,result.body);assert.deepEqual(result.json().originalEvidenceDependencies,{version:1,complete:true,ids:[f.id]});const snapshot=f.node.conversations.historyContext(await f.node.conversations.get(result.json().conversationId));assert.deepEqual((await f.node.conversations.historyOriginalDependencies(snapshot)).ids,[f.id]);
+ });await authorizeFixtureModels(f.node);const result=await f.ask({question:'Read generated Memory and the original.'});assert.deepEqual(result.originalEvidenceDependencies,{version:1,complete:true,ids:[f.id]});const snapshot=f.node.conversations.historyContext(await f.node.conversations.get(result.conversationId));assert.deepEqual((await f.node.conversations.historyOriginalDependencies(snapshot)).ids,[f.id]);
 });
 
 
@@ -366,11 +368,11 @@ for(const release of ['archive','capture-then-archive'] as const)test(`completed
  await f.node.store.db.run("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'file_artifact',$3,$4,$5,true,$6,$7)", [artifact,fileId,'text','generated',JSON.stringify({complete:true}),'2026-10-01T10:00:00Z','2026-10-01T10:00:00Z']);await f.node.store.db.run('INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,content_text,embedding,metadata_json,created_at) VALUES($1,$2,0,NULL,NULL,$3,NULL,$4,$5)', [chunkId,fileId,'Generated complete file owner prefers scoped work periods.',JSON.stringify({artifact_id:artifact,embedding_model:null,index_error:null,metadata:{}}),'2026-10-01T10:00:00Z']);fileMemory=(await f.publish(chunkId)).memory;
  await authorizeFixtureModels(f.node);await f.node.perception.save({revision:f.node.configService.revision,settings:{...f.node.perception.settings(),allowQueryImages:true}});
  const conversations=new Map<string,string>();
- for(const selected of ['memory','raw','image','unknown'] as const){mode=selected;const response=await f.request('/api/query','POST',{question:'Generated completed '+selected+' context.',...(selected==='image'?{attachmentIds:[fileId]}:{})});assert.equal(response.statusCode,200,response.body+' '+f.modelErrors.join('\n'));const result=response.json(),conversationId=result.conversationId;conversations.set(selected,conversationId);
+ for(const selected of ['memory','raw','image','unknown'] as const){mode=selected;const result=await f.ask({question:'Generated completed '+selected+' context.',...(selected==='image'?{attachmentIds:[fileId]}:{})});const conversationId=result.conversationId;conversations.set(selected,conversationId);
   if(selected==='memory'){assert.deepEqual(result.originalEvidenceDependencies,{version:1,complete:true,ids:[]});assert.deepEqual(new Set((await f.node.conversations.get(conversationId)).turns[0].historyEvidenceDependencies!.ids),new Set([f.memory.id,fileMemory.id]));}
-  else if(selected==='raw'){assert.equal(result.originalEvidenceDependencies.complete,true);assert.ok(result.originalEvidenceDependencies.ids.includes(chunkId));assert.ok(result.originalEvidenceDependencies.ids.includes(fileId));}
-  else if(selected==='image'){assert.ok(acknowledged);assert.ok(result.originalEvidenceDependencies.ids.includes(fileId));assert.equal(result.imageReadReceipts.length,1);}
-  else assert.equal(result.originalEvidenceDependencies.complete,false,'an Agent-supplied empty set cannot upgrade an unobserved delivery receipt');
+  else if(selected==='raw'){assert.equal(result.originalEvidenceDependencies!.complete,true);assert.ok(result.originalEvidenceDependencies!.ids.includes(chunkId));assert.ok(result.originalEvidenceDependencies!.ids.includes(fileId));}
+  else if(selected==='image'){assert.ok(acknowledged);assert.ok(result.originalEvidenceDependencies!.ids.includes(fileId));assert.equal(result.imageReadReceipts!.length,1);}
+  else assert.equal(result.originalEvidenceDependencies!.complete,false,'an Agent-supplied empty set cannot upgrade an unobserved delivery receipt');
  }
  assert.equal(new Set(conversations.values()).size,4);
  assert.equal((await f.request('/api/captures/'+f.id,'DELETE')).statusCode,200);
@@ -386,7 +388,7 @@ for(const release of ['archive','capture-then-archive'] as const)test(`completed
  for(const card of [f.memory,fileMemory]){const detail=await f.request('/api/memories/'+card.id);assert.equal(detail.statusCode,410,detail.body);assert.ok(!detail.body.includes(card.statement));}
  const preserved=await f.node.conversations.get(conversations.get('memory')!);assert.ok(!preserved.turns[0].evidenceDeleted,'positive Memory-only history survives ordinary ancestor release');assert.equal(preserved.turns[0].result!.answer,markers.memory);assert.deepEqual(new Set(preserved.turns[0].historyEvidenceDependencies!.ids),new Set([f.memory.id,fileMemory.id]));
  for(const role of ['raw','image','unknown']){const history=await f.node.conversations.get(conversations.get(role)!);assert.equal(history.turns[0].evidenceDeleted,true,role+' history retains its strict archive-deletion policy');assert.doesNotMatch(JSON.stringify(history),new RegExp(markers[role as keyof typeof markers]));assert.equal(f.node.conversations.historyContext(history).turns.length,0);}
- await f.restart();mode='memory';assert.equal((await f.request('/api/captures/'+f.id)).statusCode,404);assert.equal((await f.request('/api/files/'+fileId+'/content')).statusCode,404);const continued=await f.request('/api/query','POST',{question:'Continue the preserved generated Memory-only answer.',conversationId:conversations.get('memory')});assert.equal(continued.statusCode,200,continued.body+' '+f.modelErrors.join('\n'));assert.deepEqual(continued.json().originalEvidenceDependencies,{version:1,complete:true,ids:[]});
+ await f.restart();mode='memory';assert.equal((await f.request('/api/captures/'+f.id)).statusCode,404);assert.equal((await f.request('/api/files/'+fileId+'/content')).statusCode,404);const continued=await f.ask({question:'Continue the preserved generated Memory-only answer.',conversationId:conversations.get('memory')});assert.deepEqual(continued.originalEvidenceDependencies,{version:1,complete:true,ids:[]});
  for(const role of ['raw','image','unknown'])assert.equal(f.node.conversations.historyContext(await f.node.conversations.get(conversations.get(role)!)).turns.length,0);
  await f.node.files.forget(fileId);assert.equal((await f.request('/api/memories/'+fileMemory.id)).statusCode,404);assert.equal((await f.request('/api/memories/'+f.memory.id)).statusCode,410);assert.ok((await f.node.conversations.get(conversations.get('memory')!)).turns.every(turn=>!turn.result||turn.evidenceDeleted),'explicit file forgetting still withdraws every answer using that Memory');await f.restart();assert.equal(f.node.conversations.historyContext(await f.node.conversations.get(conversations.get('memory')!)).turns.length,0);
 });

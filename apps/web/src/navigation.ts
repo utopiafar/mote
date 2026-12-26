@@ -21,7 +21,7 @@ function live<T extends object>(read:()=>T):T {return new Proxy({} as T,{get:(_t
 export const routes:Record<string,string>=live(()=>Object.fromEntries(webFeatures.pages().map(page=>[page.id,page.route??page.id])));
 export const pageLabels:Record<string,string>=live(()=>Object.fromEntries(webFeatures.pages().map(page=>[page.id,page.label??page.id])));
 export const sections=live(()=>Object.fromEntries(['library','connections','system'].map(section=>[section,webFeatures.pages().filter(page=>page.section===section).sort((a,b)=>(a.order??0)-(b.order??0)).map(page=>page.id)])) as Record<'library'|'connections'|'system',string[]>);
-const rescueRoutes:Record<string,Page>={[pageRoutes.skills]:'extensions','system/extensions':'extensions'};
+const rescueRoutes:Record<string,Page>={[pageRoutes.skills]:'extensions'};
 const retiredRoutes=new Set(['today','overview','ask','guide','featureGuide']);
 export function readPage(hash:string):Page{
   const route=hash.replace(/^#\/?/,'').split('?')[0]||pageRoutes.chat;

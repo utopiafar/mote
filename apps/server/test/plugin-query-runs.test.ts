@@ -10,13 +10,12 @@ import type {QueryResult} from '@mote/shared';
 import {buildApp,type QueryAgent} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ModelAgentFactory} from '../src/model-agent.js';
-import {withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {createQueryRunsPlatform,type QueryRunDependencies} from '../src/plugins/query-runs.js';
 
 const token='generated-query-runs-owner',headers={authorization:`Bearer ${token}`};
-const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,agentConcurrency:1,llmConcurrency:1},models:{deployment:{model:'generated-fixture',apiKey:'',allowUnauthenticatedLocal:false,agentTimeoutMs:30000,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
+const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,llmConcurrency:1},models:{deployment:{model:'generated-fixture',apiKey:'',allowUnauthenticatedLocal:false,agentTimeoutMs:30000,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
 const modelConfig=(dataDir:string):ConfigurationPlatformOptions=>(((sourceInput:ConfigurationPlatformOptions)=>({...sourceInput,initialDocument:{...sourceInput.initialDocument!,models:{...((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>),deployment:{...(((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>)["deployment"] as Record<string,unknown>),model:'original-fixture',baseUrl:'https://model.example.invalid/v1',apiKey:'synthetic-original-key',provider:'custom',protocol:'openai-completions',reasoningEffort:'auto'}}}}))(config(dataDir)));
 const plain=(model='Generated answer'):QueryResult=>({answer:model,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}});
 const original={id:'00000000-0000-4000-8000-000000000201',deviceId:'generated-query-run-device',deviceName:'Generated fixture',platform:'import',source:'note' as const,capturedAt:'2026-09-20T01:00:00Z',durationMs:0,ocrText:'Generated original: the sample project selected a durable receipt.'};
@@ -68,7 +67,7 @@ test('a prepare failure releases the delegation timer and leaves no transaction 
   globalThis.setInterval=((handler:TimerHandler,timeout?:number,...args:unknown[])=>{const handle=originalSetInterval(handler,timeout,...args);timers.add(handle);created++;return handle;}) as typeof setInterval;
   globalThis.clearInterval=((handle:ReturnType<typeof setInterval>)=>{if(timers.delete(handle))cleared++;return originalClearInterval(handle);}) as typeof clearInterval;
   const dependencies={
-    store,executor:engine,runtimeSettings:{execution:()=>({agentConcurrency:1,interactiveConcurrency:1})},
+    store,executor:engine,runtimeSettings:{execution:()=>({interactiveConcurrency:1,llmConcurrency:1,memoryConcurrency:1})},
     evidenceReader:{},sourceContexts:{},assertModelEvidence(){},files:{},conversations:{},working:{},lifecycleSettings:()=>({}),archiveReader:{},agent:{configured:true},
     modelEvidenceAuthority:{},modelSettings:{select(){throw Error('unused');},view(){throw Error('unused');}},queryRuntime:()=>({}) as never,usageLedger:{operation(){return {items:[],modelDurationMs:0} as never;}},
   } as unknown as QueryRunDependencies;
@@ -136,15 +135,17 @@ for(const trigger of ['delete','revoke'] as const)test(`a ${trigger} during a qu
   node=await buildApp(config(directory),{backgroundWorker:false,agent});
   t.after(async()=>{release();await node.app.close();rmSync(directory,{recursive:true,force:true});});
   await node.store.ingest(original);
-  const id=randomUUID(),pending=withFixtureOwnerModelWork(node,()=>node.queryRuns.perform(id,{question:'Generated fenced question'}));
+  const conversationId=(await node.app.inject({url:'/api/conversations/main',headers})).json().id as string;
+  const admitted=await node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{conversationId,clientRequestId:randomUUID(),question:'Generated fenced question',scope:{kind:'all'}}});
+  assert.equal(admitted.statusCode,202,admitted.body);
+  const id=admitted.json().id as string;
   await started;
   if(trigger==='delete')await node.store.delete(original.id);else await node.store.invalidateConversationAnswers([original.id]);
   release();
-  await assert.rejects(pending);
-  const failed=await node.queryRuns.get(id);
+  const failed=await node.queryRuns.waitForSettlement(id);
   assert.equal(failed.status,'failed');
   assert.ok(failed.error?.code,'the failed run keeps a visible error receipt');
-  assert.ok(failed.conversationId,'the visible failure receipt keeps the foreground question');
+  assert.equal(failed.conversationId,conversationId,'the visible failure receipt keeps the foreground question');
   const conversation=(await node.app.inject({url:'/api/conversations/'+failed.conversationId,headers})).json() as {turns:{status:string;error?:{code:string};question:string}[]};
   assert.equal(conversation.turns.length,1);
   assert.equal(conversation.turns[0]!.status,'failed');

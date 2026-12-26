@@ -79,15 +79,7 @@ export const deploymentModelSettingsSchema=z.preprocess(raw=>{
     modelRequestTimeoutMs:localCli?null:DEFAULT_MODEL_REQUEST_TIMEOUT_MS,agentTimeoutMs:localCli?null:DEFAULT_AGENT_TIMEOUT_MS,
     ...(protocol==='codex-app-server'?{serviceTier:'default'}:{}),allowUnauthenticatedLocal:preset?.allowUnauthenticatedLocal??false,...value,provider,protocol};
 },settingsSchema);
-export const modelDomainSchema = z.preprocess(raw=>{
-  if(!raw||typeof raw!=='object'||Array.isArray(raw))return raw;
-  const {memoryBudgetProfileId:_retiredBudget,...rest}=raw as Record<string,unknown>;
-  if(rest.codex&&typeof rest.codex==='object'&&!Array.isArray(rest.codex)){
-    const {memoryReviewContextWindow:_retiredReviewWindow,...codex}=rest.codex as Record<string,unknown>;
-    return {...rest,codex};
-  }
-  return rest;
-},z.object({
+export const modelDomainSchema = z.object({
   deployment:deploymentModelSettingsSchema.default({}),profiles:z.array(profileSchema).max(30).default([]),defaults:defaultsSchema.default(defaultModelAssignments),defaultModels:defaultModelsSchema.default({}),
   embedding:z.object({model:line(512).default(''),baseUrl:line(4096).default(''),apiKey:apiKey.default('')}).strict().default({}),
   codex:z.object({
@@ -100,7 +92,7 @@ export const modelDomainSchema = z.preprocess(raw=>{
   const embedding=state.embedding;
   if(embedding.model&&!embedding.baseUrl)ctx.addIssue({code:'custom',path:['embedding','baseUrl'],message:'Embedding endpoint is required'});
   if(embedding.baseUrl)try{const u=new URL(embedding.baseUrl);if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.search||u.hash)throw Error();}catch{ctx.addIssue({code:'custom',path:['embedding','baseUrl'],message:'Invalid embedding endpoint'});}
-}));
+});
 export type ModelDomain=z.infer<typeof modelDomainSchema>;
 export const modelsConfigDomain=Object.freeze({id:'models',schema:modelDomainSchema}) satisfies ConfigDomainReference<typeof modelDomainSchema>;
 export const defaultModelDomain=():ModelDomain=>modelDomainSchema.parse({});
@@ -291,8 +283,7 @@ export class ModelSettingsStore {
   private async commit(registry: Pick<ModelDomain,'profiles'|'defaults'|'defaultModels'>): Promise<ModelSettingsView> {
     this.requireState();
     const revision=this.options.configService.revision,saved=this.options.configService.saved<ModelDomain>('models');
-    const {memoryBudgetProfileId:_retired,...cleanSaved}=saved as ModelDomain&{memoryBudgetProfileId?:unknown};
-    const next={...cleanSaved,profiles:registry.profiles,defaults:registry.defaults,defaultModels:registry.defaultModels};
+    const next={...saved,profiles:registry.profiles,defaults:registry.defaults,defaultModels:registry.defaultModels};
     if(!modelDomainSchema.safeParse(next).success)throw new ModelSettingsError('model_settings_invalid');
     try{await this.options.configService.replace('models',next,revision);}
     catch(error){throw this.configurationError(error);}
@@ -389,8 +380,7 @@ export class ModelSettingsStore {
   }
   updateDefaults(body:unknown):Promise<ModelSettingsView> {
     return this.serialize(()=>{
-      const normalized=body&&typeof body==='object'&&!Array.isArray(body)?(()=>{const {memoryBudgetProfileId:_retired,...rest}=body as Record<string,unknown>;return rest;})():body;
-      const parsed=z.object({revision:revisionSchema,defaults:defaultsSchema,defaultModels:defaultModelsSchema.default({})}).strict().safeParse(normalized);
+      const parsed=z.object({revision:revisionSchema,defaults:defaultsSchema,defaultModels:defaultModelsSchema.default({})}).strict().safeParse(body);
       if(!parsed.success)throw new ModelSettingsError('model_settings_invalid');
       this.expectedRevision(parsed.data.revision);
       for(const feature of MODEL_FEATURES)this.select(feature,parsed.data.defaults[feature]);

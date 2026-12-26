@@ -16,6 +16,7 @@ import { DiagnosticLogStore } from '../src/diagnostic-log-store.mjs';
 import { buildApp,type QueryAgent } from '../src/app.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
 import type { DiagnosticsSettingsValue } from '../src/execution-settings.js';
+import { admitQueryRun, askQuery, runQuery } from './helpers/query-run.js';
 
 const marker='SYNTHETIC_PRIVATE_BODY_TOKEN_URL_QUERY';
 const config=(dataDir:string,diagnostics:Partial<DiagnosticsSettingsValue>={}):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:'synthetic-observability-token-only',tokenPath:join(dataDir,'synthetic-token-file')},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:47832,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'synthetic-provider-credential',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{debug:true,...diagnostics}}});
@@ -485,7 +486,8 @@ test('authenticated support API correlates stages while excluding all fixture bo
   const f={id:randomUUID(),deviceId:marker,deviceName:marker,platform:'import',capturedAt:'2020-01-02T12:00:00Z',text:marker,mood:marker};
   const saved=await app.inject({method:'POST',url:`/api/notes?raw=${marker}`,headers,payload:f});assert.equal(saved.statusCode,201);const id=saved.headers['x-request-id'];assert.match(String(id),/^[0-9a-f-]{36}$/);assert.notEqual(id,marker);
   const list=await app.inject({url:'/api/notes',headers});assert.equal(list.statusCode,200);
-  const invalid=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:marker,[marker]:marker}});assert.equal(invalid.statusCode,503);assert.equal(invalid.json().requestId,invalid.headers['x-request-id']);assert.ok(!invalid.body.includes(marker));
+  const invalid=(await admitQueryRun(app,headers,{question:marker,[marker]:marker})).response;assert.equal(invalid.statusCode,400);assert.equal(invalid.json().requestId,invalid.headers['x-request-id']);assert.ok(!invalid.body.includes(marker));
+  const unconfigured=(await admitQueryRun(app,headers,{question:marker})).response;assert.equal(unconfigured.statusCode,503);assert.equal(unconfigured.json().requestId,unconfigured.headers['x-request-id']);assert.ok(!unconfigured.body.includes(marker));
   const bundle=await app.inject({url:'/api/support-bundle',headers});assert.equal(bundle.statusCode,200);assert.match(String(bundle.headers['content-disposition']),/attachment/);assert.match(String(bundle.headers['cache-control']),/no-store/);const body=bundle.json();
   assert.equal(body.snapshot.storage.captures,1);assert.equal(body.snapshot.queue.index.textReady,1);assert.ok(body.events.some((e:any)=>e.event==='ingest.completed'&&e.requestId===id&&e.operation==='note'));assert.ok(body.events.some((e:any)=>e.event==='source.completed'&&e.requestId===list.headers['x-request-id']));
   for(const secret of [marker,cfg.privateCredential!.token,cfg.initialDocument!.models.deployment.apiKey,directory,'2020-01-02'])assert.ok(!bundle.body.includes(secret));
@@ -513,8 +515,8 @@ test('concurrent requests keep independent request IDs, and SDK failures cannot 
   const directory=await mkdtemp(join(tmpdir(),'mote-diagnostics-agent-'));const cfg=config(directory);
   const agent:QueryAgent={configured:true,close:async()=>{},query:async args=>{await delay(args.question==='fixture slow'?15:1);if(args.question===marker)throw Object.assign(new Error(marker+' https://provider.invalid/?key='+marker),{name:marker,code:marker,statusCode:502});return {answer:args.question,citations:[],trace:[],runId:randomUUID()};}};
   const {app,diagnostics}=await buildApp(cfg,{agent});t.after(async()=>{await app.close();await rm(directory,{recursive:true,force:true});});const headers={authorization:`Bearer ${cfg.privateCredential!.token}`};
-  const responses=await Promise.all(['fixture slow','fixture fast'].map(question=>app.inject({method:'POST',url:'/api/query',headers,payload:{question}})));const ids=responses.map(r=>r.headers['x-request-id']);assert.notEqual(ids[0],ids[1]);for(const id of ids)assert.equal(diagnostics.events().items.filter(e=>e.requestId===id&&e.event==='agent.completed').length,1);
-  const failed=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:marker}});assert.equal(failed.statusCode,502);assert.ok(!failed.body.includes(marker));assert.equal(failed.json().requestId,failed.headers['x-request-id']);
+  const responses=await Promise.all(['fixture slow','fixture fast'].map(question=>askQuery(app,headers,{question})));const ids=responses.map(r=>r.admitted.headers['x-request-id']);assert.notEqual(ids[0],ids[1]);for(const id of ids)assert.equal(diagnostics.events().items.filter(e=>e.requestId===id&&e.event==='agent.completed').length,1);
+  const failed=await runQuery(app,headers,{question:marker});assert.equal(failed.admitted.statusCode,202,failed.admitted.body);assert.equal(failed.run?.status,'failed',JSON.stringify(failed.run));assert.ok(!JSON.stringify(failed.run).includes(marker));
   for(const url of [`/api/${marker}?token=${marker}`,`/api/%zz?token=${marker}`]){const result=await app.inject({url,headers});assert.ok(result.statusCode>=400);assert.ok(!result.body.includes(marker));}
   const bundle=await app.inject({url:'/api/support-bundle',headers});assert.ok(!bundle.body.includes(marker));assert.ok(bundle.json().events.some((e:any)=>e.requestId===failed.headers['x-request-id']&&e.event==='agent.failed'));
 });
@@ -524,11 +526,11 @@ test('enabled Agent trace is correlated with the request and is visible in ordin
   const cfg=config(directory,{traceEnabled:true,traceExpiresAt:Date.now()+60*60*1000});
   const agent:QueryAgent={configured:true,close:async()=>{},query:async args=>{args.onTrace?.({type:'fixture.model.completed',stage:'model',status:'succeeded',payload:{prompt:marker,context:'synthetic fixture'}});return {answer:'fixture',citations:[],trace:[],runId:randomUUID()};}};
   const {app,diagnostics}=await buildApp(cfg,{agent});t.after(async()=>{await app.close();await rm(directory,{recursive:true,force:true});});const headers={authorization:`Bearer ${cfg.privateCredential!.token}`};
-  const response=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'synthetic trace request'}});assert.equal(response.statusCode,200);await diagnostics.flush();
+  const response=await askQuery(app,headers,{question:'synthetic trace request'});await diagnostics.flush();
   const ownerEvents=await app.inject({url:'/api/diagnostics/events',headers});
   assert.equal(ownerEvents.statusCode,200,ownerEvents.body);
   const {items}=ownerEvents.json<ReturnType<typeof diagnostics.events>>();
-  const trace=items.find(event=>event.event==='agent.trace'&&event.requestId===response.headers['x-request-id']&&event.trace?.type==='fixture.model.completed');
+  const trace=items.find(event=>event.event==='agent.trace'&&event.requestId===response.admitted.headers['x-request-id']&&event.trace?.type==='fixture.model.completed');
   assert.ok(trace?.trace);
   assert.equal((trace.trace.payload as Record<string,unknown>).prompt,marker);
   assert.equal(diagnostics.snapshot().agentTrace.enabled,true);
@@ -560,7 +562,7 @@ test('disabled central diagnostics keeps the authenticated numeric status availa
 test('request bursts keep model configuration errors correlated and safe',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-diagnostics-rate-'));const cfg=config(directory);const {app}=await buildApp(cfg,{agent:inactive});t.after(async()=>{await app.close();await rm(directory,{recursive:true,force:true});});
   const headers={authorization:`Bearer ${cfg.privateCredential!.token}`};let last;
-  for(let i=0;i<11;i++)last=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:marker}});
+  for(let i=0;i<11;i++)last=(await admitQueryRun(app,headers,{question:marker})).response;
   assert.equal(last!.statusCode,503);assert.equal(last!.json().error,'model_not_configured');assert.equal(last!.json().requestId,last!.headers['x-request-id']);assert.ok(!last!.body.includes(marker));
 });
 
@@ -574,8 +576,8 @@ test('request correlation survives the per-query local HTTP tool bridge boundary
     return {answer:'fixture',citations:[],trace:[],runId:randomUUID()};
   }};
   const built=await buildApp(cfg,{agent});diagnostics=built.diagnostics;t.after(async()=>{await built.app.close();await rm(directory,{recursive:true,force:true});});
-  const responses=await Promise.all([1,2].map(()=>built.app.inject({method:'POST',url:'/api/query',headers:{authorization:`Bearer ${cfg.privateCredential!.token}`},payload:{question:'synthetic bridge request'}})));
-  for(const response of responses){assert.equal(response.statusCode,200);assert.equal(diagnostics.events().items.filter(e=>e.event==='source.completed'&&e.requestId===response.headers['x-request-id']).length,1);}
+  const responses=await Promise.all([1,2].map(()=>askQuery(built.app,{authorization:`Bearer ${cfg.privateCredential!.token}`},{question:'synthetic bridge request'})));
+  for(const response of responses){assert.equal(diagnostics.events().items.filter(e=>e.event==='source.completed'&&e.requestId===response.admitted.headers['x-request-id']).length,1);}
   assert.ok(!JSON.stringify(diagnostics.events()).includes(marker));
 });
 
@@ -595,14 +597,22 @@ test('explicit agent timeout returns correlated 504 diagnostics while invalid an
   const agent:QueryAgent={configured:true,close:async()=>{},query:async()=>{modelCalls++;throw failure;}};
   const {app,diagnostics}=await buildApp(cfg,{agent});t.after(async()=>{await app.close();await rm(directory,{recursive:true,force:true});});
   const headers={authorization:`Bearer ${cfg.privateCredential!.token}`};
-  const timed=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:marker}});
+  const timed=await app.inject({method:'POST',url:'/api/insights',headers,payload:{prompt:marker}});
   assert.equal(timed.statusCode,504);assert.equal(timed.json().error,'timeout');assert.equal(timed.json().requestId,timed.headers['x-request-id']);assert.ok(timed.json().message);
   const events=diagnostics.events(0,500).items.filter(e=>e.requestId===timed.headers['x-request-id']);
   assert.ok(events.some(e=>e.event==='agent.failed'&&e.category==='timeout'));
   assert.ok(events.some(e=>e.event==='request.failed'&&e.category==='timeout'&&e.statusCode===504));
-  failure=new AgentResponseError(marker);const invalid=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:marker}});
+  const timedQuery=await runQuery(app,headers,{question:marker});
+  assert.equal(timedQuery.admitted.statusCode,202,timedQuery.admitted.body);assert.equal(timedQuery.run?.status,'failed');assert.equal(timedQuery.run?.error?.code,'timeout');assert.ok(timedQuery.run?.error?.message);
+  assert.ok(diagnostics.events(0,500).items.some(e=>e.requestId===timedQuery.headers['x-request-id']&&e.event==='agent.failed'&&e.category==='timeout'));
+  failure=new AgentResponseError(marker);
+  const invalid=await app.inject({method:'POST',url:'/api/insights',headers,payload:{prompt:marker}});
   assert.equal(invalid.statusCode,502);assert.equal(invalid.json().error,'agent_response');
-  failure=new AgentProviderError({category:'blocked',code:'provider_authentication'});failure.message=marker;const auth=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:marker}});assert.equal(auth.statusCode,502);assert.equal(auth.json().recovery,'needs_action');assert.equal(auth.json().reason,'provider_authentication');assert.ok(!auth.body.includes(marker));
+  const invalidQuery=await runQuery(app,headers,{question:marker});
+  assert.equal(invalidQuery.run?.status,'failed');assert.equal(invalidQuery.run?.error?.code,'invalid_response');assert.ok(!JSON.stringify(invalidQuery.run).includes(marker));
+  failure=new AgentProviderError({category:'blocked',code:'provider_authentication'});failure.message=marker;
+  const auth=await app.inject({method:'POST',url:'/api/insights',headers,payload:{prompt:marker}});assert.equal(auth.statusCode,502);assert.equal(auth.json().recovery,'needs_action');assert.equal(auth.json().reason,'provider_authentication');assert.ok(!auth.body.includes(marker));
+  const authQuery=await runQuery(app,headers,{question:marker});assert.equal(authQuery.run?.status,'failed');assert.equal(authQuery.run?.error?.code,'provider_authentication');assert.equal(authQuery.run?.error?.reason,'provider_authentication');assert.ok(!JSON.stringify(authQuery.run).includes(marker));
   failure=new AgentProviderError({category:'transient',code:'rate_limited',retryAfterMs:12000});failure.message=marker;
   const before=modelCalls,waitingIds=[randomUUID(),randomUUID()];
   // Synchronous release/publication is covered by foreground-capacity-wait.

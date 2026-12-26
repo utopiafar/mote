@@ -832,7 +832,6 @@
   "检查连接、权限与处理状态，或提交问题反馈。": "Review connections, permissions and processing, or report a problem.",
   "离开并丢弃修改？": "Leave and discard changes?",
   "丢弃修改": "Discard changes",
-  "Agent 并发": "Agent concurrency",
   "无法核实原日程": "Unable to verify the original event",
   "不修改包含参与人的日程": "Events with attendees cannot be modified",
   "无法核实日程参与人": "Unable to verify event attendees",

@@ -90,8 +90,7 @@ export class QueueStorage {
     if (configured || await exists(this.journalPath)) {
       await this.checkDirectory(join(selected, 'blobs'));
       const hasSqlite = await lstat(join(selected, 'queue.sqlite')).then(info => info.isFile() && !info.isSymbolicLink(), () => false);
-      const hasLegacyEvents = await lstat(join(selected, 'events')).then(info => info.isDirectory() && !info.isSymbolicLink(), () => false);
-      if (!hasSqlite && !hasLegacyEvents) throw new Error(moteText("截图存储目录不完整，连接原磁盘后重试"));
+      if (!hasSqlite) throw new Error(moteText("截图存储目录不完整，连接原磁盘后重试"));
       const binding = await lstat(join(selected, 'connection-binding.json'));
       if (!binding.isFile() || binding.isSymbolicLink()) throw new Error(moteText("节点绑定不完整，副本保留。检查原磁盘。"));
       await filesIn(selected); // Reject links before the queue reads any body.

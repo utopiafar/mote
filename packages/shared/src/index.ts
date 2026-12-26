@@ -129,7 +129,7 @@ export type {
   AmbientContextSlice,
   SelfProfileInput,
 } from './fingerprints.js';
-export type {PluginAction,CapabilityState,PluginCapability,PluginSource,PluginConfigurationField,PluginCatalogGroup,PluginCatalogEntry,PluginSourceContribution,PluginPackageView,PluginInstanceView,PluginReleasePreview,PluginCenterView,PluginBuildSelection,PluginBuildObserved,PluginBuildView,MemoryControlAction,MemoryModuleBinding,MemoryPlanView,MemoryPreparationView,MemoryBindingView,PluginCommand} from './plugin-center.js';
+export type {PluginAction,CapabilityState,PluginCapability,PluginSource,PluginConfigurationField,PluginCatalogGroup,PluginCatalogEntry,PluginSourceContribution,PluginPackageView,PluginInstanceView,PluginReleasePreview,PluginCenterView,PluginBuildSelection,PluginBuildObserved,PluginBuildView,MemoryControlAction,MemoryModuleBinding,MemoryPlanView,MemoryBindingView,PluginCommand} from './plugin-center.js';
 export {pluginInstanceActionSchema,pluginInstanceCommandSchema} from './plugin-center.js';
 export type {PluginPresentationInventory,PluginPresentationInstance} from './plugin-center.js';
 export type {PluginInstanceAction} from './plugin-center.js';

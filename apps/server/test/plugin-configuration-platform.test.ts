@@ -35,7 +35,8 @@ test('real ExecutionSettings consumes detached domain values, saves once and res
   const {platform,path}=await fixture(t),events:unknown[]=[];
   platform.execution.subscribe(value=>events.push(JSON.parse(JSON.stringify(value))));
   const settings=new ExecutionSettings({execution:platform.execution,diagnostics:platform.diagnostics});
-  const saved=await settings.saveExecution({revision:0,interactiveConcurrency:1,agentConcurrency:5,llmConcurrency:5,memoryConcurrency:2});
+  await assert.rejects(settings.saveExecution({revision:0,interactiveConcurrency:1,agentConcurrency:5,llmConcurrency:5,memoryConcurrency:2}),/Unrecognized key/i);
+  const saved=await settings.saveExecution({revision:0,interactiveConcurrency:1,llmConcurrency:5,memoryConcurrency:2});
   assert.equal(saved.llmConcurrency,5);assert.equal('agentConcurrency' in saved,false);assert.equal(saved.revision,1);assert.equal(events.length,1);
   assert.deepEqual(events[0],{revision:1,value:settings.execution()});
   const copy=platform.execution.snapshot();copy.value.llmConcurrency=64;

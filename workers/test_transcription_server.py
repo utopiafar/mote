@@ -531,7 +531,7 @@ assert.throws(()=>parseFunasrResponse(data.dialogue,{...diarize,checkpoint:{...d
         # cancellation, artifact commit and chunk consumers are production code.
         script = r"""
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile,unlink} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,unlink,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -546,7 +546,7 @@ import {requestLocalJson} from './apps/server/src/local-http.ts';
 import {parseFunasrResponse,parseFunasrArchive,projectFunasrTranscript} from './apps/server/src/funasr-contract.ts';
 const input=JSON.parse(await new Promise(resolve=>{let s='';process.stdin.on('data',b=>s+=b);process.stdin.on('end',()=>resolve(s));}));
 const directory=await mkdtemp(join(tmpdir(),'mote-asr02-late-central-'));
-const store=new Store(directory);
+const store=await Store.open(directory,{databaseUrl:'',fastTestMode:true});
 const sources=new SourceStore(store),files=new FileStore(store,sources);
 let received,issued=0;
 const provider={async transcribe(call){
@@ -556,8 +556,8 @@ const provider={async transcribe(call){
  const body=Buffer.concat([Buffer.from('--'+boundary+'\r\nContent-Disposition: form-data; name="request"\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify(request)+'\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="audio"\r\nContent-Type: application/octet-stream\r\n\r\n'),audio,Buffer.from('\r\n--'+boundary+'--\r\n')]);
  let raw;try{raw=await requestLocalJson(input.url,{method:'POST',headers:{Authorization:'Bearer '+input.token,'Content-Type':'multipart/form-data; boundary='+boundary,'Content-Length':String(body.length),'X-Mote-Request-Id':call.request.requestId,'X-Mote-Request-Scope':call.request.requestScope},
  body:(async function*(){yield body;})(),signal:call.signal,requireOfflineExecution:true,
- onRequest:()=>{call.authorizeModel?.();call.request.onRequest();issued++;},
- onResponseHeaders:headers=>call.request.onExecutionFacts?.(headers['x-mote-receipt-id']===call.request.requestId)});
+ onRequest:async()=>{await call.authorizeModel?.();await call.request.onRequest();issued++;},
+ onResponseHeaders:async headers=>{await call.request.onExecutionFacts?.(headers['x-mote-receipt-id']===call.request.requestId);}});
  }catch(error){
   // ASR-03 must retain this existing admission fact. The generic legacy
   // transport's 503 classification alone would charge a genuine failure.
@@ -570,41 +570,46 @@ const provider={async transcribe(call){
 }};
 const owner=createTestScope();
 const processing=new FileProcessing(owner.scope,files,provider,undefined,{media:{asrEndpoint:input.url,workerToken:input.token}});
-const until=async(check,label)=>{const deadline=Date.now()+10000;while(!await check()){assert.ok(Date.now()<deadline,label+' '+JSON.stringify(store.db.prepare('SELECT kind,state,error FROM jobs').all()));await delay(10);}};
+const until=async(check,label)=>{const deadline=Date.now()+10000;while(!await check()){assert.ok(Date.now()<deadline,label+' '+JSON.stringify(await store.db.all("SELECT id,kind,revision,content_text,metadata_json FROM pipeline_work_queue")));await delay(10);}};
 try{
  await processing.runtime.ready;
  // Select the supplied generated transport adapter explicitly. The default
  // native FunASR processor owns its client and never invokes this provider.
  const settings={...processing.view().settings,enabled:true,summarize:false,audioProcessor:'audio.http',endpoint:input.url,apiKey:input.token,localEndpoint:input.url,localWorkerApiKey:input.token,timeoutMs:10000};
- processing.update({revision:processing.view().revision,settings,policy:fixtureFilePolicy(settings,processing.runtime.registry)});
- sources.register({id:'generated-asr02',name:'Generated ASR-02',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
+ await processing.update({revision:processing.view().revision,settings,policy:fixtureFilePolicy(settings,processing.runtime.registry)});
+ await sources.register({id:'generated-asr02',name:'Generated ASR-02',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
  const bytes=Buffer.from(input.audio,'base64');
  const manifest={sourceId:'generated-asr02',sizeBytes:bytes.length,sha256:sha256(bytes),item:{externalId:'generated.wav',revision:'1',observedAt:'2026-11-01T00:00:00Z',title:'Generated recording',kind:'file',layer:'original',mimeType:'audio/wav',text:'',deleted:false}};
- const upload=files.begin(manifest,()=>{});files.part(upload.uploadId,0,bytes,()=>{});const {id}=await files.commit(upload.uploadId,()=>{});
+ const upload=await files.begin(manifest,()=>{});await files.part(upload.uploadId,0,bytes,()=>{});const {id}=await files.commit(upload.uploadId,()=>{});
  if(input.rejection){
+  if(input.rejection==='busy'){
+   await writeFile(join(input.workerRoot,'central-ready'),'1');
+   await until(()=>readFile(join(input.workerRoot,'worker-occupied')).then(()=>true,()=>false),'worker occupied before busy call');
+  }
   await processing.tick();
-  const step=store.db.prepare("SELECT content_text AS state,CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts FROM item_artifacts WHERE kind='file_step' AND id=?").get(`fstp:${id}:extract`);
+  const step=await store.db.get("SELECT content_text AS state,COALESCE((metadata_json->>'attempts')::int,0) AS attempts FROM pipeline_work_queue WHERE kind='file_step' AND id=$1",[`fstp:${id}:extract`]);
   assert.equal(issued,1);assert.equal(step.attempts,0,'an explicit unstarted worker response refunds recognition failure budget');
-  assert.notEqual(step.state,'failed');assert.equal(files.detail(id).artifacts.length,0);
-  assert.equal(store.db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='media_execution_call'").get().n,0,'no ambiguous issued call remains after explicit unstarted rejection');
+  assert.notEqual(step.state,'failed');assert.equal((await files.detail(id)).artifacts.length,0);
+  assert.equal(Number((await store.db.get("SELECT count(*) AS n FROM file_control_state WHERE kind='media_execution_call'")).n),0,'no ambiguous issued call remains after explicit unstarted rejection');
  }else{
- const original=JSON.stringify(files.version(id)),running=processing.tick();
+ const original=JSON.stringify(await files.version(id)),running=processing.tick();
  await until(()=>readFile(join(input.workerRoot,'entered')).then(()=>true,()=>false),'real worker entered inference');
- assert.equal(processing.cancel(id).state,'cancelled');await running;
- assert.equal(processing.cancellation(id).wait,'running');assert.equal(files.detail(id).artifacts.length,0);
- assert.throws(()=>processing.retry(id),{statusCode:409});
+ assert.equal((await processing.cancel(id)).state,'cancelled');await running;
+ assert.equal((await processing.cancellation(id)).wait,'running');assert.equal((await files.detail(id)).artifacts.length,0);
+ await assert.rejects(()=>processing.retry(id),{statusCode:409});
  await unlink(join(input.workerRoot,'hold-run'));
- await until(async()=>{await processing.tick();return received&&processing.cancellation(id).wait===null;},'late HTTP success settled');
+ await until(async()=>{await processing.tick();return received&&(await processing.cancellation(id)).wait===null;},'late HTTP success settled');
  assert.equal(received.status,'succeeded');assert.equal(issued,1);
- assert.equal(files.detail(id).job.state,'cancelled');assert.equal(files.detail(id).artifacts.length,0);
- assert.equal(files.chunks(id).length,0);assert.equal(JSON.stringify(files.version(id)),original);
- await processing.tick();assert.equal(issued,1);assert.equal(files.detail(id).artifacts.length,0);
+ assert.equal((await files.detail(id)).job.state,'cancelled');assert.equal((await files.detail(id)).artifacts.length,0);
+ assert.equal((await files.chunks(id)).length,0);assert.equal(JSON.stringify(await files.version(id)),original);
+ await processing.tick();assert.equal(issued,1);assert.equal((await files.detail(id)).artifacts.length,0);
  }
 }finally{
- await unlink(join(input.workerRoot,'hold-run')).catch(()=>{});await processing.close();await owner.close();store.close();await rm(directory,{recursive:true,force:true});
+ await unlink(join(input.workerRoot,'hold-run')).catch(()=>{});await processing.close();await owner.close();await store.close();await rm(directory,{recursive:true,force:true});
 }
 """
-        result = subprocess.run(['node', '--import', 'tsx', '--input-type=module', '-e', script], cwd=ROOT,
+        node_env = {**os.environ, 'MOTE_DATABASE_URL': ''}
+        result = subprocess.run(['node', '--import', 'tsx', '--input-type=module', '-e', script], cwd=ROOT, env=node_env,
             input=json.dumps({'url': 'http://127.0.0.1:'+str(f.port)+'/transcribe', 'token': TOKEN,
                               'identity': identity, 'workerRoot': str(f.root),
                               'audio': base64.b64encode(generated_audio()).decode()}),
@@ -616,19 +621,35 @@ try{
                 rejected = self.fixture(timeout=10)
                 request, audio = rejected.request()
                 stream = None
+                payload = json.dumps({'url': 'http://127.0.0.1:'+str(rejected.port)+'/transcribe', 'token': TOKEN,
+                                      'identity': request['identity'], 'workerRoot': str(rejected.root),
+                                      'audio': base64.b64encode(audio).decode(), 'rejection': rejection})
                 if rejection == 'busy':
-                    (rejected.root/'hold-run').touch()
-                    stream = rejected.raw(request, audio, str(uuid.uuid4()))
-                    self.addCleanup(stream.close)
-                    until(lambda: (rejected.root/'entered').exists(), 'occupied worker before Central call')
+                    # Occupy the worker only after Central's PostgreSQL store is
+                    # initialized so the 10s worker timeout cannot expire during initdb.
+                    proc = subprocess.Popen(['node', '--import', 'tsx', '--input-type=module', '-e', script], cwd=ROOT, env=node_env,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    try:
+                        proc.stdin.write(payload)
+                        proc.stdin.close()
+                        until(lambda: (rejected.root/'central-ready').exists() or proc.poll() is not None, 'Central ready before busy call', timeout=25)
+                        if proc.poll() is None:
+                            (rejected.root/'hold-run').touch()
+                            stream = rejected.raw(request, audio, str(uuid.uuid4()))
+                            self.addCleanup(stream.close)
+                            until(lambda: (rejected.root/'entered').exists() or proc.poll() is not None, 'occupied worker before Central call')
+                            (rejected.root/'worker-occupied').touch()
+                        _, stderr = proc.communicate(timeout=30)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.communicate()
+                    self.assertEqual(proc.returncode, 0, stderr)
                 else:
                     (rejected.models/'punctuation/model.bin').unlink()
-                result = subprocess.run(['node', '--import', 'tsx', '--input-type=module', '-e', script], cwd=ROOT,
-                    input=json.dumps({'url': 'http://127.0.0.1:'+str(rejected.port)+'/transcribe', 'token': TOKEN,
-                                      'identity': request['identity'], 'workerRoot': str(rejected.root),
-                                      'audio': base64.b64encode(audio).decode(), 'rejection': True}),
-                    capture_output=True, text=True, timeout=30)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                    result = subprocess.run(['node', '--import', 'tsx', '--input-type=module', '-e', script], cwd=ROOT, env=node_env,
+                        input=payload, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len(rejected.runs()), 1 if rejection == 'busy' else 0)
                 if stream is not None:
                     stream.close()
@@ -659,7 +680,7 @@ try{
         request, audio = f.request()
         self.assertTrue(f.health()['dependencies']['ffmpeg'])
         self.assertTrue(f.health()['diarization'])
-        self.assertFalse(f.health()['wespeaker'])
+        self.assertNotIn('wespeaker', f.health())
         recognition = self.response(f.post(request, audio), request)
         diarize = {**request, 'operation': 'diarize', 'checkpoint': recognition['checkpoint'],
                    'speakers': {'mode': 'range', 'min': 1, 'max': 3}}

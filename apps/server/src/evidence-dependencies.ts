@@ -42,7 +42,7 @@ export async function retireAnchors(store:EvidenceStore,inputs:readonly string[]
     await tx.run(`UPDATE material_state SET current=false,updated_at=now()
       WHERE kind='material_evidence' AND current AND content_text=ANY($1)`,[ids]);
     const result=await tx.run(`UPDATE owner_questions SET
-      json=(json-ARRAY['private','continuationId','ignoredAt'])||
+      json=(json-ARRAY['private','continuationId'])||
         jsonb_build_object('state','superseded','revision',coalesce((json->>'revision')::int,0)+1),updated_at=now()
       WHERE state IN ('open','deferred') AND id IN (SELECT owner_id FROM evidence_links WHERE owner_type='owner_question'
         AND target_type='item' AND role='evidence' AND target_id=ANY($1))`,[ids]);

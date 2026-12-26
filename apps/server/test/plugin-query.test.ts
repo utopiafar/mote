@@ -11,6 +11,7 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {SourceContextStore} from '../src/source-context.js';
 import {withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
+import {admitQueryRun,askQuery} from './helpers/query-run.js';
 
 const token='generated-query-plugin-owner',headers={authorization:`Bearer ${token}`};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-fixture',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
@@ -36,8 +37,8 @@ test('HTTP preparation feeds context, attachments and source pins through the Ag
   const upload=await node.files.begin({sourceId:'generated-query-plugin-upload',item:{externalId:'generated-image',revision:'1',observedAt:'2026-09-24T01:00:00Z',title:'Generated image',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length},()=>{});
   await node.files.part(upload.uploadId,0,bytes,()=>{});const attachmentId=(await node.files.commit(upload.uploadId,()=>{})).captureId;
 
-  const first=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Inspect the generated original and image',evidenceIds:[original.id],attachmentIds:[attachmentId]}});
-  assert.equal(first.statusCode,200,first.body);const conversationId=first.json().conversationId as string;
+  const first=await askQuery(node.app,headers,{question:'Inspect the generated original and image',evidenceIds:[original.id],attachmentIds:[attachmentId]});
+  const conversationId=first.conversationId;
   assert.equal(seen.length,1);
   assert.deepEqual(seen[0].evidenceIds,[original.id]);
   assert.deepEqual(seen[0].directImages?.map(image=>image.id),[attachmentId]);
@@ -51,14 +52,13 @@ test('HTTP preparation feeds context, attachments and source pins through the Ag
   assert.ok(page.turns[0]!.result.evidenceDependencies!.ids.includes(original.id));
   assert.equal((await node.app.inject({url:`/api/conversations/${conversationId}/references/${original.id}`,headers})).statusCode,200);
 
-  const followup=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Continue with the generated context',conversationId,attachmentIds:[attachmentId]}});
-  assert.equal(followup.statusCode,200,followup.body);
+  await askQuery(node.app,headers,{question:'Continue with the generated context',conversationId,attachmentIds:[attachmentId]});
   assert.equal(seen.length,2);
   assert.equal(seen[1]!.conversation?.turns[0]?.answer,'Generated answer grounded in the original [00000000-0000-4000-8000-000000000301]');
   assert.deepEqual(seen[1]!.contextSourceContextDependencies,[pin]);
   assert.deepEqual(seen[1]!.directImages?.map(image=>image.id),[attachmentId]);
 
-  const malformed=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated malformed attachment',attachmentIds:['not-a-uuid']}});
+  const {response:malformed}=await admitQueryRun(node.app,headers,{question:'Generated malformed attachment',attachmentIds:['not-a-uuid']});
   assert.equal(malformed.statusCode,400,malformed.body);
 });
 

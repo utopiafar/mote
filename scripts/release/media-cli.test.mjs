@@ -48,6 +48,7 @@ test('the real CLI requires a runtime role and passes only that role to preparat
  await atomicJson(paths.metaFile,{...profile.meta,release});
  const missing=run(['media-runtime']);assert.equal(missing.status,1);assert.match(missing.stderr,/requires --role/);
  const invalid=run(['media-runtime','--role','speaker-wespeaker']);assert.equal(invalid.status,1);assert.match(invalid.stderr,/requires --role/);
+ const invalidImport=run(['media-import','--role','speaker-wespeaker','--from',home]);assert.equal(invalidImport.status,1);assert.match(invalidImport.stderr,/requires --role/);
  for(const role of ['ocr','dialogue','local-image']){
   const result=run(['media-runtime','--role',role,'--python','generated-python']);assert.equal(result.status,0,result.stderr);
   assert.deepEqual(JSON.parse(result.stdout),{profile:paths.profile,role,installed:true,changed:true,python:'generated-python',runtimeReady:false});

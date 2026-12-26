@@ -8,6 +8,7 @@ import {startBridge} from '../../../packages/agent/dist/bridge.js';
 import {buildApp} from '../src/app.js';
 import {Conversations} from '../src/conversations.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import {runQuery} from './helpers/query-run.js';
 
 for(const transition of ['heartbeat','delete-before-followup','delete-during-query'] as const)test(`formal Ask aggregate lineage survives ${transition} with precise original and device scope`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-aggregate-query-')),token='generated-aggregate-owner',headers={authorization:'Bearer '+token},id=randomUUID();let node!:Awaited<ReturnType<typeof buildApp>>,calls=0,fixtureFailure:unknown;
@@ -26,9 +27,9 @@ for(const transition of ['heartbeat','delete-before-followup','delete-during-que
  }}});t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  await node.store.heartbeat({deviceId:'generated-selected',deviceName:'Generated selected',platform:'android',status:'online',queueDepth:0,metadata:{version:1,observedAt:'2026-10-01T00:00:00Z'}});await node.store.heartbeat({deviceId:'generated-hidden',deviceName:'Generated outside device',platform:'android',status:'online',queueDepth:0});
  await node.store.ingest({id,deviceId:'generated-selected',deviceName:'Generated selected',platform:'android',source:'activity',capturedAt:'2026-10-01T01:00:00Z',durationMs:30000,ocrText:'',appId:'generated.app',appName:'Generated app',privacy:{excluded:false,redacted:false,mode:'none',collection:'activity'}});
- const first=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated aggregate question',deviceId:'generated-selected'}});
+ const first=await runQuery(node.app,headers,{question:'Generated aggregate question',deviceId:'generated-selected'});
  if(fixtureFailure)throw fixtureFailure;
- if(transition==='delete-during-query'){assert.equal(first.statusCode,409,first.body);assert.ok((await new Conversations(node.store).list()).items.every(item=>item.status==='failed'));return;}
- assert.equal(first.statusCode,200,first.body);assert.equal(first.json().evidenceDependencies.complete,true);if(transition==='delete-before-followup')await node.store.delete(id);
- const second=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated aggregate follow-up',conversationId:first.json().conversationId,deviceId:'generated-selected'}});if(fixtureFailure)throw fixtureFailure;assert.equal(second.statusCode,200,second.body);assert.equal(second.json().evidenceDependencies.complete,true);assert.equal(calls,2);
+ if(transition==='delete-during-query'){assert.equal(first.admitted.statusCode,202,first.admitted.body);assert.equal(first.run?.status,'failed',JSON.stringify(first.run));assert.ok((await new Conversations(node.store).list()).items.every(item=>item.status==='failed'));return;}
+ assert.equal(first.run?.status,'completed',JSON.stringify(first.run));assert.equal(first.result!.evidenceDependencies!.complete,true);if(transition==='delete-before-followup')await node.store.delete(id);
+ const second=await runQuery(node.app,headers,{question:'Generated aggregate follow-up',conversationId:first.result!.conversationId,deviceId:'generated-selected'});if(fixtureFailure)throw fixtureFailure;assert.equal(second.run?.status,'completed',JSON.stringify(second.run));assert.equal(second.result!.evidenceDependencies!.complete,true);assert.equal(calls,2);
 });

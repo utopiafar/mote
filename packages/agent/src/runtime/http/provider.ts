@@ -13,11 +13,6 @@ import {AgentYieldError} from '../../host-controls.js';
 import {ContextToolError} from '../../tool-errors.js';
 
 export const HTTP_RUNTIME_ID = 'mote.runtime.http';
-export const LEGACY_DSH_RUNTIME_ID = 'mote.runtime.dsh';
-
-export function isHttpRuntimeId(id: string): boolean {
-  return id === HTTP_RUNTIME_ID || id === LEGACY_DSH_RUNTIME_ID;
-}
 
 export class HttpProfileError extends Error {
   constructor(readonly code: 'http_profile_invalid') {
@@ -42,7 +37,7 @@ export function prepareHttpRun(
   dependencies: Omit<HostRunDependencies, 'profile' | 'identity'> & {readonly runId: string},
   assembly: HostSessionAssembly,
 ) {
-  if (!isHttpRuntimeId(selection.runtime.runtimeId) || !isDeepStrictEqual(selection.modelSelection, dependencies.model.selection)) {
+  if (selection.runtime.runtimeId !== HTTP_RUNTIME_ID || !isDeepStrictEqual(selection.modelSelection, dependencies.model.selection)) {
     throw new HttpProfileError('http_profile_invalid');
   }
   const {runId, ...ports} = dependencies;

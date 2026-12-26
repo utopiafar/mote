@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {actionSourceIdentitySchema,captureSchema,platformSchema,recordMetadataSchema,sourceConnectionSchema,uiPageText} from '../dist/index.js';
 
 const at='2026-11-06T01:00:00.000Z';
@@ -28,4 +29,10 @@ test('iOS Shortcuts notifications are posted observations and require observer p
   for(const action of ['updated','removed'])assert.equal(captureSchema.safeParse({...base,metadata:{...base.metadata,notification:{...notification,action}}}).success,false);
   assert.equal(captureSchema.safeParse({...base,metadata:{...base.metadata,collector:{method:'notification_listener'}}}).success,true,'the existing listener provenance remains valid');
   assert.equal(captureSchema.safeParse({...base,platform:'android'}).success,false,'Shortcuts is not observer provenance on Android');
+});
+
+test('retired unused @mote/shared/plugin-native package export is removed',()=>{
+  const pkg=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
+  assert.equal(Object.hasOwn(pkg.exports,'./plugin-native'),false);
+  assert.equal(Object.hasOwn(pkg.typesVersions['*'],'plugin-native'),false);
 });

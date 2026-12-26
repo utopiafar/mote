@@ -167,7 +167,6 @@ for (const protocol of ['deepseek','openai-completions','openai-responses','anth
         assert.equal(headers['x-generated-header'],'fixture-header-secret');
         assert.deepEqual(body.thinking,protocol==='deepseek'?{type:'enabled'}:undefined);
         assert.equal(body.output_config?.effort,protocol==='deepseek'?'high':undefined);
-        assert.equal(body.dsh_session_log,undefined);assert.equal(body.dsh_plugin_packages,undefined);
         assert.equal(body.reasoning_effort,undefined);assert.equal(body.reasoning,undefined);
         const names = protocol === 'google-generative-ai' ? body.tools.flatMap(item=>item.functionDeclarations.map(tool=>tool.name)) : body.tools.map(tool=>tool.function?.name ?? tool.name);
         const pinned=pinContextTools({question:'Generated'},reader),expected=[...taskTools(pinned),"skill"].sort();releaseContextTools(pinned);
@@ -232,7 +231,7 @@ test('MiniMax separates reasoning by default and honors an explicit owner output
 });
 
 test('advanced options cannot replace agent boundaries, transport or token caps and errors do not quote values',()=>{
-  for (const extraBody of [{tools:[]},{messages:[]},{input:'secret-marker'}, {system_instruction:'secret-marker'}, {generationConfig:{maxOutputTokens:999999}}, {store:true},{dsh_session_log:'secret-marker'},{dsh_plugin_packages:['secret-marker']},{background:true},{previous_response_id:'secret-marker'},JSON.parse('{"__proto__":{"bad":true}}')]) {
+  for (const extraBody of [{tools:[]},{messages:[]},{input:'secret-marker'}, {system_instruction:'secret-marker'}, {generationConfig:{maxOutputTokens:999999}}, {store:true},{background:true},{previous_response_id:'secret-marker'},JSON.parse('{"__proto__":{"bad":true}}')]) {
     assert.throws(()=>validateModelOptions({extraBody}),error=>error instanceof AgentConfigurationError&&!String(error).includes('secret-marker'));
   }
   for (const headers of [{Host:'secret-marker'},{'content-length':'12'},{'x-invalid':'secret-marker\nforwarded'}]) assert.throws(()=>validateModelOptions({headers}),AgentConfigurationError);

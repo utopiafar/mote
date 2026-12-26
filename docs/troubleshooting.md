@@ -34,7 +34,7 @@ HTTP Provider单次期限是`modelRequestTimeoutMs`，Agent实际执行预算是
 | `retention.error/warn/info/debug/trace` | 30天128 MiB／14天64 MiB／7天256 MiB／2天128 MiB／1天1 GiB |
 | `traceExpiresAt` | 0；通过偏好开启时设置最多24小时的期限，重启不延长 |
 
-Central 当前按日分段文件名为 `central.<level>.YYYY-MM-DD.<seq>.ndjson`，监督进程用 `supervisor` 前缀（例如 `001`），同时兼容读取与按保留期清理历史旧格式 `<firstMillis>.<lastMillis>.<id>.ndjson`。跨 UTC 日期或写满时只追加新分段，不再使用 `retention-mutex.sqlite` 或 `retention.lock`；过期与预算清理删除整段。总预算含监督日志，低级别新事件不挤掉高级别已有记录，实际覆盖时间可能缩短。调小配置不截断旧文件；未知历史格式不自动读删。
+Central 当前按日分段文件名为 `central.<level>.YYYY-MM-DD.<seq>.ndjson`，监督进程用 `supervisor` 前缀（例如 `001`）。跨 UTC 日期或写满时只追加新分段，不再使用 `retention-mutex.sqlite` 或 `retention.lock`；过期与预算清理删除整段。总预算含监督日志，低级别新事件不挤掉高级别已有记录，实际覆盖时间可能缩短。调小配置不截断旧文件；旧格式与未知历史文件不自动读删。
 
 普通事件最多20 KiB，详细trace单条最多8 MiB且受分段预算约束。待写队列1024条，另有最多64条在写；磁盘故障或突发丢弃通过`droppedEvents/writeFailures`报告，不绕过业务校验。关闭记录不删除历史；删除/到期会清理对应缓存。
 
@@ -59,7 +59,7 @@ Central 当前按日分段文件名为 `central.<level>.YYYY-MM-DD.<seq>.ndjson`
 | `GET /api/status`、`GET /api/diagnostics` | profile、配置状态、数值快照、容量与丢弃计数 |
 | `GET /api/configuration` | 私有配置视图，含路径与凭据状态，不是可分享诊断包 |
 | `GET /api/diagnostics/events?afterSeq=0&limit=200` | 最多500条，返回items、nextSeq、oldestSeq；按nextSeq继续，过期游标需重置 |
-| `GET /api/diagnostics/logs?file=0` | 用快照中的索引或UUID读取分段原文；原始下载最多100 MiB |
+| `GET /api/diagnostics/logs?file=0` | 用快照中的索引或分段文件名读取分段原文；原始下载最多100 MiB |
 | `GET /api/diagnostics/log-pages` | file、page、pageSize及stage分页筛选；pageSize最多500 |
 | `POST /api/diagnostics/cleanup-preview` | kind为trace或all，返回具体文件与覆盖时间 |
 | `POST /api/diagnostics/cleanup` | 提交完整预览；文件改变返回409，核对新范围处理 |

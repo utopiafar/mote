@@ -166,3 +166,25 @@ test('T5-2-02 mote config get/set/validate preserves comments, rejects invalid v
   });
   assert.equal(JSON.parse(out.trim()), 'off');
 });
+
+test('T5-2-03 mote config CLI reads Epoch 8 server.legacySynchronousQuery cleanly, drops it on normal set, and rejects setting it', t => {
+  const dir = makeDir(t);
+  const yamlPath = join(dir, 'mote.yaml');
+  const legacyYaml = SAMPLE_YAML.replace('  port: 47832\n', '  port: 47832\n  legacySynchronousQuery: true\n');
+  writeFileSync(yamlPath, legacyYaml, { mode: 0o600 });
+
+  assert.equal(configValidate(yamlPath).valid, true);
+  assert.equal(configGet(yamlPath, 'server.legacySynchronousQuery'), undefined);
+  assert.equal(configGet(yamlPath, 'server.port'), 47832);
+
+  assert.throws(() => configSet(yamlPath, 'server.legacySynchronousQuery', 'true'));
+  assert.throws(() => configSet(yamlPath, 'server.legacySynchronousQuery', 'false'));
+  assert.equal(readFileSync(yamlPath, 'utf8'), legacyYaml);
+
+  const updated = configSet(yamlPath, 'audio.refinement.mode', '"off"');
+  assert.equal(updated.value, 'off');
+  const saved = readFileSync(yamlPath, 'utf8');
+  assert.match(saved, /Top-level header comment preserved across saves/);
+  assert.equal(saved.includes('legacySynchronousQuery'), false);
+  assert.equal(configValidate(yamlPath).valid, true);
+});

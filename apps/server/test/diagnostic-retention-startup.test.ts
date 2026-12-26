@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {serializeConfigDocument} from '@mote/shared/config-file';
 
-test('the real supervisor cleans legacy lock files and starts/restarts Central with daily NDJSON logs', {timeout:90000},async t=>{
+test('the real supervisor starts and restarts Central with daily NDJSON logs without creating lock files', {timeout:90000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'mote-retention-startup-')),logs=join(root,'logs'),config=join(root,'mote.yaml');
   const repository=fileURLToPath(new URL('../../../',import.meta.url));
   const children:ReturnType<typeof launch>[]=[];
@@ -43,8 +43,6 @@ test('the real supervisor cleans legacy lock files and starts/restarts Central w
       assert.ok(Date.now()<deadline,'Central must become ready through the real supervisor: '+run.output);await new Promise(resolve=>setTimeout(resolve,20));
     }
   }
-  // Legacy empty retention.lock / retention-mutex.sqlite left by older versions no longer block startup.
-  await writeFile(join(logs,'retention.lock'),'',{mode:0o600});
   const evidence='Generated historical diagnostic evidence\n';await writeFile(join(logs,'original.log'),evidence,{mode:0o600});
   for(let index=0;index<2;index++){
     const run=launch();await ready(run);

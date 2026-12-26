@@ -96,7 +96,6 @@ test('LB2-02 the import action opens the existing intake panel and an imported P
   if(path==='/api/features')return {schemaVersion:1,revision:1,features:[],capabilities:[{id:'http:GET:/api/library/browse',featureId:'mote.materials',version:'1',surface:'data',state:'active'}]};
   if(path==='/api/imports'||path.startsWith('/api/imports?'))return {items:[],nextCursor:null};
   if(path==='/api/file-processing')return {policy:{profiles:[]},processors:[]};
-  if(path==='/api/import-source-packs')return {items:[]};
   throw Error('Unexpected generated request '+path);
  });
  const view=()=>React.createElement(Archive,{api,devices:[],range:{},activity:{apps:[],devices:[],totalDurationMs:0,captures:0},revision,onOpen:()=>{},onPage:()=>{},tab:'materials',setTab:()=>{}});
@@ -195,7 +194,6 @@ test('a completed import on the standalone page opens the registered Memory page
  const api=apiWith(path=>{
   if(path==='/api/imports')return {items:[job]};
   if(path==='/api/file-processing')return {policy:{profiles:[]},processors:[]};
-  if(path==='/api/import-source-packs')return {items:[]};
   throw Error('Unexpected generated request '+path);
  });
  t.after(()=>importQueue(api).close());

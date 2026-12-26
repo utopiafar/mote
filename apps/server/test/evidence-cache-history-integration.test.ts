@@ -13,6 +13,7 @@ import type {QueryInput} from '@mote/agent';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {defaultLifecycleSettings} from '../src/memory-lifecycle.js';
+import {askQuery} from './helpers/query-run.js';
 
 const token='generated-cache-history-owner',headers={authorization:`Bearer ${token}`,'content-type':'application/json'};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
@@ -23,11 +24,21 @@ async function fixture(t:any){
  let node=await buildApp(config(directory),{backgroundWorker:false,agent}),base=await node.app.listen({host:'127.0.0.1',port:0});
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  const request=async(path:string,payload?:unknown)=>{const response=await fetch(base+path,{headers,...(payload?{method:'POST',body:JSON.stringify(payload)}:{})});return {status:response.status,body:await response.json() as any};};
+ const runQueryHttp=async(input:Record<string,unknown>)=>{
+  const id=randomUUID(),admitted=await request('/api/query-runs',{id,input});
+  assert.equal(admitted.status,202,JSON.stringify(admitted.body));
+  for(let attempt=0;attempt<500;attempt++){
+   const run=(await request('/api/query-runs/'+id)).body;
+   if(run.status!=='running')return run;
+   await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  throw Error('Generated query run did not settle');
+ };
  const original=randomUUID();await node.store.ingest({id:original,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated original evidence.'});
  const artifactId='a'.repeat(64),inputs=[{id:original,fingerprint:(await node.store.archive.fingerprint(original))!}],save=(revision='1'.repeat(64),text='Generated first interpretation.')=>node.store.archive.save(artifactId,'generated-group',revision,{kind:'semantic',text,metadata:{}},inputs,'generated','1','generated');
  await save();ids=[artifactId];
- const saved=await request('/api/query',{question:'Generated initial question'});assert.equal(saved.status,200,JSON.stringify(saved.body));
- return {get node(){return node;},original,artifactId,save,request,conversationId:saved.body.conversationId as string,seen,calls:()=>calls,setIds:(value:string[])=>{ids=value;},setHook:(value?:()=>Promise<unknown>)=>{hook=value;},async restart(){await node.app.close();node=await buildApp(config(directory),{backgroundWorker:false,agent});base=await node.app.listen({host:'127.0.0.1',port:0});}};
+ const saved=await runQueryHttp({question:'Generated initial question'});assert.equal(saved.status,'completed',JSON.stringify(saved));
+ return {get node(){return node;},original,artifactId,save,request,runQueryHttp,conversationId:saved.conversationId as string,seen,calls:()=>calls,setIds:(value:string[])=>{ids=value;},setHook:(value?:()=>Promise<unknown>)=>{hook=value;},async restart(){await node.app.close();node=await buildApp(config(directory),{backgroundWorker:false,agent});base=await node.app.listen({host:'127.0.0.1',port:0});}};
 }
 
 for(const operation of ['replacement','eviction','parent-cascade'] as const)test(`context ${operation} preserves historical HTTP answers and committed working summaries, revokes snapshots, and retains submitted dialogue on ordinary original deletion`,async t=>{
@@ -46,7 +57,7 @@ for(const operation of ['replacement','eviction','parent-cascade'] as const)test
  const after=await history();assert.deepEqual(after.turns[0].result,before.turns[0].result);assert.equal(after.turns[0].evidenceDeleted,undefined);assert.equal(after.turns[0].evidenceStale,true);assert.ok(after.revision>before.revision);
  assert.equal((await f.node.working.get(await f.node.conversations.get(f.conversationId)))?.text,'Generated historical summary.','non-destructive context updates keep committed working summaries');
  const calls=f.calls();await assert.rejects(withFixtureOwnerModelWork(f.node,()=>f.node.featureServices.queryAgent({question:'Generated frozen replay',conversation:frozen})),/Conversation changed/);assert.equal(f.calls(),calls,'expired snapshots never enter the provider');
- f.setIds([]);await f.restart();const followup=await f.request('/api/query',{conversationId:f.conversationId,question:'Discuss the earlier proposal'});assert.equal(followup.status,200,JSON.stringify(followup.body));assert.equal(f.seen.at(-1)!.conversation!.workingMemory?.text,'Generated historical summary.');
+ f.setIds([]);await f.restart();const followup=await f.runQueryHttp({conversationId:f.conversationId,question:'Discuss the earlier proposal'});assert.equal(followup.status,'completed',JSON.stringify(followup));assert.equal(f.seen.at(-1)!.conversation!.workingMemory?.text,'Generated historical summary.');
  await f.node.store.delete(f.original);const retained=await history();assert.ok(retained.turns.every((turn:any)=>turn.evidenceUnavailable&&!turn.evidenceDeleted));assert.ok(retained.turns.every((turn:any)=>turn.result.answer==='Generated answer based on the first interpretation.'));assert.deepEqual(await f.node.store.evidence([f.original]),[]);assert.equal((await f.node.working.get(await f.node.conversations.get(f.conversationId)))?.text,'Generated historical summary.','ordinary single-record delete preserves committed working summary');
  // Explicit privacy invalidation remains distinct from the approved ordinary-delete policy.
  await f.node.store.invalidateConversationAnswers([f.original],true);const erased=await history();assert.ok(erased.turns.every((turn:any)=>turn.evidenceDeleted));assert.doesNotMatch(JSON.stringify(erased),/Generated answer based/);assert.equal((await f.node.working.get(await f.node.conversations.get(f.conversationId))),undefined);
@@ -55,7 +66,7 @@ for(const operation of ['replacement','eviction','parent-cascade'] as const)test
 for(const stage of ['model-result','summary'] as const)test(`changed context rejects a late ${stage} against the frozen conversation`,async t=>{
  const f=await fixture(t),change=()=>f.save('2'.repeat(64),'Generated corrected interpretation.');f.setIds([]);
  if(stage==='model-result'){
-  f.setHook(change);const response=await f.request('/api/query',{conversationId:f.conversationId,question:'Generated in-flight follow-up'});assert.equal(response.status,409,JSON.stringify(response.body));f.setHook();
+  f.setHook(change);const run=await f.runQueryHttp({conversationId:f.conversationId,question:'Generated in-flight follow-up'});assert.equal(run.status,'failed',JSON.stringify(run));f.setHook();
  }else await assert.rejects(f.node.working.compact(f.conversationId,{...defaultLifecycleSettings,recentTurns:0},async()=>{await change();return result([],'Generated late summary.');}),/Conversation changed/);
  const conversation=await f.node.conversations.get(f.conversationId);assert.equal(conversation.turns.filter(turn=>turn.result).length,1);assert.equal(conversation.turns[0].evidenceStale,true);assert.equal(await f.node.working.get(conversation),undefined);
 });
@@ -99,7 +110,7 @@ test('real backup and restore retain conversation authority while transactional 
  await restoreBackup(target,snapshot);
  const seen:QueryInput[]=[],agent={configured:true,close:async()=>{},query:async(input:QueryInput)=>{seen.push(input);return result([]);}};
  restored=await buildApp(config(target),{backgroundWorker:false,agent});
- const ask=async()=>{const response=await restored!.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:f.conversationId,question:'Discuss the retained generated proposal'}});assert.equal(response.statusCode,200,response.body);};
+ const ask=async()=>{await askQuery(restored!.app,headers,{conversationId:f.conversationId,question:'Discuss the retained generated proposal'});};
  assert.deepEqual(await restored.conversations.get(f.conversationId),before);await ask();assert.match(seen.at(-1)!.conversation!.workingMemory!.text,/retained summary/);
  const {db,archive}=restored.store;
  await assertNativeSearchIndexes(db);

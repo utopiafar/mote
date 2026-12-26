@@ -9,6 +9,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {buildApp} from '../src/app.js';
 import {materialId} from '../src/materials.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import {runQuery} from './helpers/query-run.js';
 
 for(const mutation of ['lease-renewal','delete-during-validation','delete-during-provider'] as const)test(`a large existing conversation completes actual HTTP continuation with ${mutation} and exact private dependencies`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-large-query-lineage-')),token='generated-large-query-owner',headers={authorization:'Bearer '+token};
@@ -49,12 +50,13 @@ for(const mutation of ['lease-renewal','delete-during-validation','delete-during
   if(mutation==='delete-during-validation'&&ids.includes(victim)&&!deleted){deleted=true;setImmediate(async ()=>await node.store.delete(victim));}
   return allowed;
  };
- const started=performance.now(),response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated follow-up',conversationId:saved.conversationId}});
- if(mutation!=='lease-renewal'){assert.equal(response.statusCode,409,response.body);assert.equal(deleted,true);assert.equal(providerStarts,mutation==='delete-during-validation'?0:1);return;}
- assert.equal(response.statusCode,200,response.body);assert.equal(providerStarts,1,'lease renewal never repeats a submitted provider call');
+ const started=performance.now(),settled=await runQuery(node.app,headers,{question:'Generated follow-up',conversationId:saved.conversationId},{timeoutMs:60_000});
+ assert.equal(settled.admitted.statusCode,202,settled.admitted.body);
+ if(mutation!=='lease-renewal'){assert.equal(settled.run?.status,'failed',JSON.stringify(settled.run));assert.equal(deleted,true);assert.equal(providerStarts,mutation==='delete-during-validation'?0:1);return;}
+ assert.equal(settled.run?.status,'completed',JSON.stringify(settled.run));assert.equal(providerStarts,1,'lease renewal never repeats a submitted provider call');
  assert.ok(performance.now()-started>=31_000);assert.ok(yieldedBeforeDispatch,'validation yields before network dispatch');
  assert.ok(dependencies.every(id=>checkedBefore.has(id)&&checkedAfter.has(id)),'all private dependencies are validated before dispatch and again before publication');
- assert.equal(response.json().evidenceDependencies.complete,true);assert.deepEqual(new Set(response.json().evidenceDependencies.ids),new Set(dependencies));
+ assert.equal(settled.result!.evidenceDependencies!.complete,true);assert.deepEqual(new Set(settled.result!.evidenceDependencies!.ids),new Set(dependencies));
  const runs=(await node.queryRuns.list()).filter(run=>run.conversationId===saved.conversationId);
  assert.equal(runs.length,1);
  assert.equal(runs[0].execution?.status,'succeeded');assert.equal(runs[0].execution?.attempts,1);

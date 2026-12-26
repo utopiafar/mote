@@ -12,6 +12,7 @@ import {buildApp} from '../src/app.js';
 import {configurationFromFile} from '../src/config.js';
 import {serializeConfigDocument} from '@mote/shared/config-file';
 import {FILE_THUMBNAIL_MAX_CONCURRENT} from '../src/file-thumbnails.js';
+import {isManagedThumbnailFilename,purgeThumbnailCache} from '../src/thumbnail-cache-purge.js';
 
 function manifest(bytes:Buffer,mimeType:string,title:string,externalId:string,revision='v1',previousRevision:string|null=null):FileRevision{
   return {sourceId:'phone',previousRevision,item:{externalId,revision,observedAt:new Date().toISOString(),title,kind:'file',layer:'original',text:'',mimeType,deleted:false},relativePath:'generated/'+title,sizeBytes:bytes.length,sha256:sha256(bytes)};
@@ -403,4 +404,18 @@ test('file thumbnails negotiate WebP, support ETag 304 with live access checks, 
   }finally{
     await secondRun.app.close();
   }
+});
+
+test('thumbnail cache purge manages only self-describing filenames and ignores retired opaque hashes',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'mote-thumb-purge-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const liveHash='a'.repeat(64),staleHash='b'.repeat(64),legacyHash='c'.repeat(64);
+  const liveName=`a-${liveHash}-webp.plain`,staleName=`a-${staleHash}-jpeg.plain`,legacyPlain=`${legacyHash}.plain`,legacyAes=`${legacyHash}.aes`;
+  assert.equal(isManagedThumbnailFilename(liveName),true);
+  assert.equal(isManagedThumbnailFilename(staleName),true);
+  assert.equal(isManagedThumbnailFilename(legacyPlain),false);
+  assert.equal(isManagedThumbnailFilename(legacyAes),false);
+  for(const name of [liveName,staleName,legacyPlain,legacyAes])writeFileSync(join(dir,name),'x');
+  assert.equal(purgeThumbnailCache(dir,'a',new Set([liveHash])),1);
+  assert.deepEqual(readdirSync(dir).sort(),[liveName,legacyAes,legacyPlain].sort());
 });

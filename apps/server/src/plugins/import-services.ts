@@ -105,7 +105,6 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
       const inlineUploads=new UploadHttpProtection(Date.now,{perIdentity:1,total:2});inlineUploads.install(app);
       app.get('/api/import-capabilities',async()=>current.intake.list());
       app.get('/api/imports',async()=>({items:await current.list()}));
-      app.get('/api/import-source-packs',async()=>({items:[]}));
       app.post('/api/imports',{bodyLimit:360*1024*1024,onRequest:inlineUploads.receiveLargeJson},async(req,reply)=>{
         try{const job=await inlineUploads.produce(req,()=>current.create(req.body,()=>inlineUploads.admit(req),requestSignal(req)));if(job.status==='queued')launchOwnerImport(job.id,()=>current.prepare(job.id));return reply.code(202).send(await current.get(job.id));}
         catch(error){if(error instanceof ImportInputError)return reply.code(error.statusCode).send({error:error.code,message:error.message,requestId:req.id});throw error;}

@@ -243,7 +243,7 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
       child.get('/api/observability/event-loop',async()=>({eventLoop:snapshotEventLoop(eventLoop!)}));
       registerUpdateRoutes(child,softwareUpdate!);
       child.get('/api/diagnostics',async()=>{await diagnostics!.retention();return diagnosticSnapshot();});
-      const diagnosticFileParam=z.union([z.string().uuid(),z.string().regex(/^(central|supervisor)\.(error|warn|info|debug|trace)\.(?:\d{4}-\d{2}-\d{2}\.\d{3,}|\d{13}\.\d{13}\.[a-f0-9-]{36})\.ndjson$/),z.coerce.number().int().min(0).max(100000)]);
+      const diagnosticFileParam=z.union([z.string().regex(/^(central|supervisor)\.(error|warn|info|debug|trace)\.\d{4}-\d{2}-\d{2}\.\d{3,}\.ndjson$/),z.coerce.number().int().min(0).max(100000)]);
       child.get('/api/diagnostics/logs',async(request,reply)=>{
         const {file}=z.object({file:diagnosticFileParam.default(0)}).strict().parse(request.query);
         return reply.type('text/plain; charset=utf-8').send(await diagnostics!.readRaw(file));

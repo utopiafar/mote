@@ -8,12 +8,13 @@ import type {QueryInput} from '@mote/agent';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {materialId} from '../src/materials.js';
+import {testDatabaseUrl} from './helpers/pg-test-harness.js';
 
 const token='generated-material-reference-owner',headers={authorization:'Bearer '+token};
 async function fixture(t:TestContext,afterRead?:()=>Promise<void>,onClose?:()=>void){
  const directory=mkdtempSync(join(tmpdir(),'mote-material-reference-')),seen:QueryInput[]=[],readRefs:string[]=[];
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:2_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
- const build=()=>buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{onClose?.();},query:async input=>{
+ const build=async()=>buildApp(config,{backgroundWorker:false,databaseUrl:await testDatabaseUrl(directory),createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{onClose?.();},query:async input=>{
   seen.push(input);let original:{id:string;capturedAt:string;appName?:string;ocrText:string}|undefined;
   if(input.anchorMaterialRef){
    assert.equal(input.evidenceIds,undefined);assert.equal(input.anchorEvidenceIds,undefined);
@@ -25,7 +26,11 @@ async function fixture(t:TestContext,afterRead?:()=>Promise<void>,onClose?:()=>v
   await afterRead?.();
   return {answer:'Generated controlled reference answer',runId:randomUUID(),trace:[],citations:original?[{id:original.id,capturedAt:original.capturedAt,appName:original.appName??'Generated original',excerpt:original.ocrText.slice(0,40)}]:[],evidenceDependencies:{version:1 as const,complete:true,ids:original?[original.id]:[]}};
  }})});
- let node=await build();t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+ let node:Awaited<ReturnType<typeof build>>|undefined;
+ t.after(async()=>{try{await node?.app.close();}finally{rmSync(directory,{recursive:true,force:true});}});
+ const created=await build();
+ if(t.signal.aborted){await created.app.close();throw t.signal.reason;}
+ node=created;
  await node.sources.register({id:'generated-material-reference',name:'Generated reference source',kind:'custom',deviceId:'generated-device',platform:'import'});
  async function publish(parts=31,state:'complete'|'partial'='complete',label='Original'){
   const id=randomUUID(),text=Array.from({length:parts},(_,index)=>label+' generated paragraph '+index).join('\n\n');
@@ -35,7 +40,7 @@ async function fixture(t:TestContext,afterRead?:()=>Promise<void>,onClose?:()=>v
  }
  const request=(input:object,id=randomUUID())=>node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input}});
  async function finish(id:string){const until=Date.now()+10000;while(Date.now()<until){const response=await node.app.inject({url:'/api/query-runs/'+id,headers});assert.equal(response.statusCode,200,response.body);const run=response.json();if(run.status!=='running')return run;await new Promise(resolve=>setTimeout(resolve,5));}throw Error('Generated reference query did not settle');}
- return {get node(){return node;},seen,readRefs,publish,request,finish,restart:async()=>{await node.app.close();node=await build();}};
+ return {get node(){return node!;},seen,readRefs,publish,request,finish,restart:async()=>{await node!.app.close();node=undefined;const next=await build();if(t.signal.aborted){await next.app.close();throw t.signal.reason;}node=next;}};
 }
 
 test('one exact Material locator admits 31 blocks through real query preparation and original reader, persists and inherits across restart',async t=>{
@@ -66,11 +71,20 @@ test('a readable partial Material preserves its existing coverage instead of imp
 test('a revision change after an admitted read fences publication and retains a failed question instead of returning the new body',{timeout:15000},async t=>{
  let entered!:()=>void,release!:()=>void;const reading=new Promise<void>(resolve=>entered=resolve),gate=new Promise<void>(resolve=>release=resolve);
  const f=await fixture(t,async()=>{entered();await gate;},release);t.after(()=>release());const selected=await f.publish();
- // A foreground request retains its failed question even when evidence is revoked.
- const response=f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated revision race',anchorMaterialRef:selected.material.ref}}).then(result=>result);
+ // A conversation message retains its failed question even when evidence is revoked.
+ const main=(await f.node.app.inject({url:'/api/conversations/main',headers})).json().id as string;
+ const admitted=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{conversationId:main,clientRequestId:randomUUID(),question:'Generated revision race',scope:{kind:'all'},anchorMaterialRef:selected.material.ref}});
+ assert.equal(admitted.statusCode,202,admitted.body);
+ const messageId=admitted.json().id as string;
  await reading;
  const next=await f.publish(31,'complete','Changed while running');assert.notEqual(next.material.ref,selected.material.ref);release();
- const rejected=await response;assert.equal(rejected.statusCode,409,rejected.body);
+ let settledMessage:any;
+ for(const until=Date.now()+10000;Date.now()<until;){
+  settledMessage=(await f.node.app.inject({url:`/api/conversations/${main}/messages/${messageId}`,headers})).json();
+  if(!['accepted','queued','running'].includes(settledMessage.status))break;
+  await new Promise(resolve=>setTimeout(resolve,5));
+ }
+ assert.equal(settledMessage.status,'failed',JSON.stringify(settledMessage));
  const run=(await f.node.app.inject({url:'/api/query-runs',headers})).json().items[0];assert.equal(run.status,'failed',JSON.stringify(run));assert.deepEqual(f.readRefs,[selected.material.ref]);assert.equal(f.seen.length,1);
  const conversation=await f.node.conversations.get(run.conversationId);assert.equal(conversation.turns[0].question,'Generated revision race');assert.equal(conversation.turns[0].scope.anchorMaterialRef,selected.material.ref);assert.equal(conversation.turns[0].result,undefined);
 });

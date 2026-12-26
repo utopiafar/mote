@@ -61,18 +61,17 @@ export function mediaModelsFeature(dependencies:MediaModelsFeatureDependencies):
       const probedRoles=new Set<MediaRole>();
       const [ocr,dialogue]=dependencies.runtimeStatus?[null,null]:await Promise.all([
         status.ocr.state==='ready'?(probedRoles.add('ocr'),probe(ocrHealth.toString())):null,
-        status.dialogue.state==='ready'?(probedRoles.add('dialogue'),probedRoles.add('speaker-wespeaker'),probe(asrHealth.toString())):null,
+        status.dialogue.state==='ready'?(probedRoles.add('dialogue'),probe(asrHealth.toString())):null,
       ]);
       // A still-running old Whisper worker cannot describe this FunASR
       // installation. Keep it unavailable instead of advertising its old
       // faster_whisper/sherpa dependencies as requirements of the new model.
-      const parsed=z.object({protocol:z.literal(FUNASR_PROTOCOL),asr:z.boolean(),diarization:z.boolean(),wespeaker:z.boolean().optional(),missingDependencies:mediaModelStatusSchema.shape.missingDependencies}).passthrough().safeParse(dialogue);
+      const parsed=z.object({protocol:z.literal(FUNASR_PROTOCOL),asr:z.boolean(),diarization:z.boolean(),missingDependencies:mediaModelStatusSchema.shape.missingDependencies}).passthrough().safeParse(dialogue);
       const asr=parsed.success?parsed.data:undefined;
       const dialogueReady=asr?.asr===true&&asr.diarization===true&&!(asr.missingDependencies?.length);
       const runtime:Record<MediaRole,Pick<MediaModelStatus,'runtimeReady'|'missingDependencies'>>={
         ocr:{runtimeReady:(ocr as {ocr?:unknown}|null)?.ocr===true},
         dialogue:{runtimeReady:dialogueReady,missingDependencies:asr?.missingDependencies??[]},
-        'speaker-wespeaker':{runtimeReady:dialogueReady&&asr?.wespeaker===true},
         'local-image':{runtimeReady:false},
       };
       if(dependencies.runtimeStatus)await Promise.all(mediaRoleSchema.options.map(async role=>{

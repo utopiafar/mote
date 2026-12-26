@@ -18,7 +18,6 @@ import {
   importRequestPayload,
   parseImportPreview,
   type ImportAgentInput,
-  type ImportAgentLaunch,
   type ImportAgentObserver,
   type ImportAgentResult,
   type ImportCapability,
@@ -29,7 +28,7 @@ import {validateModelOptions} from './models/provider-registry.js';
 import {AgentNotConfiguredError, AgentProviderError, AgentResponseError, AgentTimeoutError, MAX_OUTPUT_REPAIRS, type AgentOptions} from './types.js';
 import type {RuntimeToolDefinition} from './runtime/contracts.js';
 
-export type {ImportAgentInput, ImportAgentLaunch, ImportAgentObserver, ImportAgentResult, ImportCapability} from './runtime/import-capability.js';
+export type {ImportAgentInput, ImportAgentObserver, ImportAgentResult, ImportCapability} from './runtime/import-capability.js';
 
 const MAX_READ_BYTES = 512 * 1024;
 const execFileAsync = promisify(execFile);
@@ -235,8 +234,8 @@ async function runWorkspaceTool(workspace: string, name: string, args: Record<st
   throw new Error(`Unknown import workspace tool: ${name}`);
 }
 
-/** Direct in-process HTTP import capability (no DSH child process or loopback server). */
-function createHttpImportAgent(options: Omit<AgentOptions, 'reader'>, _prepareLaunch?: ImportAgentLaunch): ImportCapability {
+/** Direct in-process HTTP import capability. */
+function createHttpImportAgent(options: Omit<AgentOptions, 'reader'>): ImportCapability {
   options = {...options, headers: options.headers && {...options.headers}, extraBody: options.extraBody && structuredClone(options.extraBody)};
   const controllers = new Set<AbortController>();
   const pending = new Set<Promise<ImportAgentResult>>();
@@ -318,7 +317,7 @@ export const httpImportCapabilityDescriptor = defineImportCapabilityDescriptor({
   id: 'http-import',
   version: '1.0.0',
   protocols: ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'],
-  create: (options: Omit<AgentOptions, 'reader'>, prepareLaunch?: ImportAgentLaunch) => createHttpImportAgent(options, prepareLaunch),
+  create: (options: Omit<AgentOptions, 'reader'>) => createHttpImportAgent(options),
 });
 
 export const cliImportCapabilityDescriptor = defineImportCapabilityDescriptor({
@@ -339,7 +338,7 @@ defaultImportCapabilities.register(cliImportCapabilityDescriptor);
 
 /** Fixed-settings facade. Host transport configuration selects the registered
  * implementation; captured content and model output never choose a capability. */
-export function createImportAgent(options: Omit<AgentOptions, 'reader'>, prepareLaunch?: ImportAgentLaunch): ImportCapability {
+export function createImportAgent(options: Omit<AgentOptions, 'reader'>): ImportCapability {
   validateModelOptions(options);
-  return defaultImportCapabilities.create(options, prepareLaunch);
+  return defaultImportCapabilities.create(options);
 }

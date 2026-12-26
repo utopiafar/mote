@@ -119,16 +119,14 @@ test('owner clarification counts as needs input in cards and branches, and legac
  assert.equal(await engine.get(legacyStep),undefined);
  await store.db.run("UPDATE memory_batches SET json=jsonb_set(json,'{coverage,0,state}',to_jsonb('no_candidates'::text)) WHERE id=$1", [batch.id]);assert.equal((await reopened.page({state:'completed'})).items.find(item=>item.id==='memory:'+job.id)?.progress.mode,'determinate');assert.equal((await reopened.page({state:'attention'})).items.some(item=>item.id==='memory:'+job.id),false);
 });
-test('legacy mote.yaml files containing the retired activity domain still load cleanly',async t=>{
- const parsed=parseConfigDocument('version: 1\nrevision: 3\nactivity:\n  enabled: true\n  modelProfileId: default\n');
- assert.equal('activity' in parsed,false,'retired activity domain is stripped on load');
+test('mote.yaml files containing the retired activity domain are rejected',async t=>{
+ assert.throws(()=>parseConfigDocument('version: 1\nrevision: 3\nactivity:\n  enabled: true\n  modelProfileId: default\n'));
  assert.throws(()=>parseConfigDocument('version: 1\nrevision: 3\nunknownLegacyDomain:\n  enabled: true\n'),'genuinely unknown domains are still rejected');
  const directory=mkdtempSync(join(tmpdir(),'mote-legacy-activity-config-'));
  const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,activity:{enabled:true,modelProfileId:null}}});
  t.after(async()=>{await service.close();rmSync(directory,{recursive:true,force:true});});
  registerBuiltinDomains(service);
- const view=await service.initialize();
- assert.equal(view.domains.some(domain=>domain.id==='activity'),false);
+ await assert.rejects(()=>service.initialize());
 });
 test('formal material receipts count one record across synthetic evidence, partial ranges, scopes and replanning',async t=>{
  const {store,activity}=await fixture(t),materials=new MaterialStore(store),work=new MaterialMemoryWork(store,materials);
@@ -233,7 +231,7 @@ test('work-activity returns 4-state counts, separates running from waiting, filt
  assert.deepEqual(res.json().counts,{running:0,waiting:1,attention:0,completed:0});
 });
 
-test('multi-source work IDs are stable and both routes still accept exact legacy components around 512 characters',async t=>{
+test('multi-source work IDs are stable and both routes reject legacy base64url components',async t=>{
  const {store,activity}=await fixture(t);
  const groups=await Promise.all(['a','b'].map(async (prefix,index)=>{
   const members=[90,90,90,89+index].map((length,n)=>(prefix+n).padEnd(length,'x'));
@@ -252,13 +250,15 @@ test('multi-source work IDs are stable and both routes still accept exact legacy
  for(const {members,legacy,prefix,automaticGrants} of groups){
   const work=(await activity.page({sourceId:members[0]})).items[0];
   assert.ok(listed.some(item=>item.id===work.id));
-  for(const id of [work.id,legacy]){
-   const url='/api/work-activity/'+encodeURIComponent(id);
-   const detail=await app.inject({url});assert.equal(detail.statusCode,200,detail.body);
-   assert.deepEqual(detail.json().technical.operationIds,['memory:'+prefix]);
-   assert.deepEqual((await app.inject({url:url+'/memory-results'})).json(),{ids:[],total:0,nextCursor:null});
-   for(const suffix of ['','/memory-results'])assert.equal((await app.inject({url:url+suffix,headers:{authorization:'Bearer collector'}})).statusCode,403);
-  }
+  const url='/api/work-activity/'+encodeURIComponent(work.id);
+  const detail=await app.inject({url});assert.equal(detail.statusCode,200,detail.body);
+  assert.deepEqual(detail.json().technical.operationIds,['memory:'+prefix]);
+  assert.deepEqual((await app.inject({url:url+'/memory-results'})).json(),{ids:[],total:0,nextCursor:null});
+  for(const suffix of ['','/memory-results'])assert.equal((await app.inject({url:url+suffix,headers:{authorization:'Bearer collector'}})).statusCode,403);
+  const legacyUrl='/api/work-activity/'+encodeURIComponent(legacy);
+  const expectedLegacyStatus=legacy.length>512?400:404;
+  assert.equal((await app.inject({url:legacyUrl})).statusCode,expectedLegacyStatus);
+  assert.equal((await app.inject({url:legacyUrl+'/memory-results'})).statusCode,expectedLegacyStatus);
   await store.db.run("UPDATE memory_jobs SET json=jsonb_set(json,'{automaticGrants}',$1::jsonb) WHERE id=$2", [JSON.stringify(automaticGrants.reverse()),prefix]);
   const reopened=new ActivityProjection(store,new Operations(store));
   assert.equal((await reopened.page({sourceId:members[0]})).items[0].id,work.id);

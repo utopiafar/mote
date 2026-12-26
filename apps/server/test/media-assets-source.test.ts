@@ -184,7 +184,7 @@ test('the real worker rejects published content changes while the host rejects s
 });
 
 test('correct assets survive URL, upstream, timestamp, permissions, link and inode changes without reinstalling',async t=>{
- for(const role of ['ocr','speaker-wespeaker','dialogue','local-image'] as const)await t.test(role,async child=>{
+ for(const role of ['ocr','dialogue','local-image'] as const)await t.test(role,async child=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-asset-content-')),bundle=join(directory,'bundle'),prior=MEDIA_CATALOG[role],data=Buffer.from('Generated immutable model bytes.');
   const file={name:'model.bin',size:data.length,sha256:createHash('sha256').update(data).digest('hex'),official:'https://official.fixture.invalid/model'};
   MEDIA_CATALOG[role]={version:'generated-content-'+role,files:[file],...(role==='local-image'?{models:{image:{id:'InternVL3-14B-4bit',revision:'generated-revision',license:'generated-license',directory:'.',repository:'original-repository',upstream:'https://upstream.fixture.invalid/original'}}}:{})};
@@ -214,7 +214,7 @@ test('correct assets survive URL, upstream, timestamp, permissions, link and ino
 });
 
 test('small-role metadata changes rehash content once while later status polls reuse that verified signature',async t=>{
- for(const role of ['ocr','speaker-wespeaker'] as const)await t.test(role,async child=>{
+ for(const role of ['ocr'] as const)await t.test(role,async child=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-small-rehash-')),bundle=join(directory,'bundle'),prior=MEDIA_CATALOG[role],data=Buffer.alloc(64*1024,41);
   MEDIA_CATALOG[role]={version:'generated-small-'+role,files:[{name:'model.bin',size:data.length,sha256:createHash('sha256').update(data).digest('hex'),official:'https://fixture.invalid/model'}]};
   await mkdir(bundle);await writeFile(join(bundle,'model.bin'),data);const assets=new MediaAssets(join(directory,'models'));await assets.importBundle(role,bundle);

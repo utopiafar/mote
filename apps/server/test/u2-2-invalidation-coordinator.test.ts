@@ -127,13 +127,13 @@ test('PostgreSQL projection revisions need no dynamic triggers or DDL on initial
   assert.deepEqual(sub2,[mat.id]);
 });
 
-test('OwnerQuestions migrates legacy obsolete/ignoredAt rows and drops ignoredAt field',async t=>{
+test('OwnerQuestions strictly rejects retired obsolete/ignoredAt payloads and accepts canonical states',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-u2-2-oq-mig-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const store=await openTestStore(dir);
   t.after(async ()=>await store.close());
   const now=new Date().toISOString();
-  const idObs=randomUUID(),idIgn=randomUUID();
+  const idObs=randomUUID(),idIgn=randomUUID(),idCanon=randomUUID();
   const makeRow=(id:string,extra:Record<string,unknown>)=>JSON.stringify({
     id,provider:{id:'fixture.p',version:'1'},operationId:'memory:j',workId:'memory:j',
     title:'T',prompt:'P',evidence:[],choices:[],revision:1,createdAt:now,updatedAt:now,
@@ -141,20 +141,15 @@ test('OwnerQuestions migrates legacy obsolete/ignoredAt rows and drops ignoredAt
   });
   await store.db.run('INSERT INTO owner_questions VALUES($1,$2,$3,$4,$5)', [idObs,'id-obs',now,now,makeRow(idObs,{state:'obsolete'})]);
   await store.db.run('INSERT INTO owner_questions VALUES($1,$2,$3,$4,$5)', [idIgn,'id-ign',now,now,makeRow(idIgn,{state:'open',ignoredAt:now})]);
+  await store.db.run('INSERT INTO owner_questions VALUES($1,$2,$3,$4,$5)', [idCanon,'id-canon',now,now,makeRow(idCanon,{state:'ignored'})]);
   await installPgEpoch8Schema(store.db);
-  const canonical=await store.db.all('SELECT id,json,xmin FROM owner_questions ORDER BY id');
-  await installPgEpoch8Schema(store.db);
-  assert.deepEqual(await store.db.all('SELECT id,json,xmin FROM owner_questions ORDER BY id'),canonical);
 
   const reopened=new OwnerQuestions(store);
-  const obs=await reopened.get(idObs);
-  const ign=await reopened.get(idIgn);
-  assert.equal(obs.state,'superseded');
-  assert.equal(ign.state,'ignored');
-  assert.equal('ignoredAt' in ign,false);
-  const rawIgn=JSON.parse(String((await store.db.get('SELECT json::text AS json FROM owner_questions WHERE id=$1', [idIgn]))!.json));
-  assert.equal(rawIgn.state,'ignored');
-  assert.equal('ignoredAt' in rawIgn,false);
+  await assert.rejects(reopened.get(idObs),/Invalid enum value|obsolete/i);
+  await assert.rejects(reopened.get(idIgn),/Unrecognized key|ignoredAt/i);
+  const canon=await reopened.get(idCanon);
+  assert.equal(canon.state,'ignored');
+  assert.equal('ignoredAt' in canon,false);
 });
 
 test('ignore, OwnerIdentity auto-resolve, answer, and supersede synchronously wake waiting(owner_question) jobs',async t=>{

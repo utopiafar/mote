@@ -8,6 +8,7 @@ import {randomUUID} from 'node:crypto';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {assertSourceContextDependencies} from '../src/source-context-lineage.js';
+import {runQuery} from './helpers/query-run.js';
 
 for(const mutation of ['progress','rename','disable','retention','delete'] as const)test(`actual HTTP provider source metadata receipts preserve continuation and ${mutation} authority`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-source-query-lineage-')),token='generated-source-query-owner',headers={authorization:'Bearer '+token},sourceId='generated-recordings',text='Generated narrator repeatedly worked on the telescope project.';
@@ -28,9 +29,10 @@ for(const mutation of ['progress','rename','disable','retention','delete'] as co
  assert.equal((await api('POST','/api/sources',{id:sourceId,name:'Generated recordings',kind:'custom',deviceId:'generated',platform:'import',retention:'archive'})).statusCode,200);
  assert.equal((await api('PUT','/api/sources/'+sourceId+'/items',{externalId:'generated-diary',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text})).statusCode,200);await node.materialOrganizer.tick();
  ref=(await node.materials.list({sourceId})).items[0].ref;id=(await node.materials.evidenceIds(ref))[0];
- const first=await api('POST','/api/query',{question:'Generated recent personal project question',timeZone:'Asia/Shanghai'});
- if(!['progress','rename'].includes(mutation)){assert.equal(first.statusCode,409,first.body);assert.equal(first.json().error,'source_context_changed');assert.equal((await node.queryRuns.list())[0]?.error?.code,'source_context_changed');return;}
- assert.equal(first.statusCode,200,first.body);const answer=first.json();assert.equal(answer.evidenceDependencies.complete,true);assert.ok(answer.evidenceDependencies.ids.includes(id));assert.equal(answer.sourceContextDependencies.filter((pin:any)=>pin.kind==='metadata').length,1);assert.equal(answer.citations[0].id,id);
+ const first=await runQuery(node.app,headers,{question:'Generated recent personal project question',timeZone:'Asia/Shanghai'});
+ assert.equal(first.admitted.statusCode,202,first.admitted.body);
+ if(!['progress','rename'].includes(mutation)){assert.equal(first.run?.status,'failed',JSON.stringify(first.run));assert.equal(first.run?.error?.code,'source_context_changed');assert.equal((await node.queryRuns.list())[0]?.error?.code,'source_context_changed');return;}
+ assert.equal(first.run?.status,'completed',JSON.stringify(first.run));const answer=first.result!;assert.equal(answer.evidenceDependencies!.complete,true);assert.ok(answer.evidenceDependencies!.ids.includes(id));assert.equal(answer.sourceContextDependencies!.filter((pin:any)=>pin.kind==='metadata').length,1);assert.equal(answer.citations[0].id,id);
  await assertSourceContextDependencies(node.sources.contexts,answer.sourceContextDependencies);
  const runId=randomUUID(),second=await api('POST','/api/query-runs',{id:runId,input:{question:'Generated second month-by-month question',conversationId:answer.conversationId}});assert.equal(second.statusCode,202,second.body);
  let run:any;for(let i=0;i<500;i++){run=(await api('GET','/api/query-runs/'+runId)).json();if(run.status!=='running')break;await new Promise(resolve=>setTimeout(resolve,5));}

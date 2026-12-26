@@ -15,7 +15,7 @@ test('builtin processor metadata follows each request locale without changing re
  })));
  const english=views[0],chinese=views[1];
  assert.deepEqual(english,views[2]);
- const expectedNames:Record<string,string>={'audio.http':'Transcription endpoint','audio.local-dialogue':'Local multi-speaker audio','text.utf8':'UTF-8 text extraction','document.generic':'Document text extraction','image.http':'Image text extraction endpoint','audio.diarize':'Local speaker separation','audio.diarize-wespeaker':'Local speaker separation · WeSpeaker Chinese'};
+ const expectedNames:Record<string,string>={'audio.http':'Transcription endpoint','audio.local-dialogue':'Local multi-speaker audio','text.utf8':'UTF-8 text extraction','document.generic':'Document text extraction','image.http':'Image text extraction endpoint','audio.diarize':'Local speaker separation'};
  for(const processor of english){
   assert.equal(processor.name,expectedNames[processor.id]);
   assert.deepEqual(processorContract(processor),processorContract(chinese.find(p=>p.id===processor.id)!));

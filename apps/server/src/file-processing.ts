@@ -2,7 +2,7 @@ import {asyncMap,asyncFind,asyncSome,asyncFilter,asyncFlatMap} from './async-col
 import {modelPrompt} from './model-prompt.js';
 import {fileDiarizationOptionsSchema,queryScopeSchema,type FileDiarizationOptions,type FileRevision,type QueryScope} from '@mote/shared';
 import {invalidateRetiredFileEvidence} from './evidence-dependencies.js';
-import {fileSummaryInputFingerprint,fileSummaryInputFingerprintCurrent,fileSummaryTranscriptFingerprint,invalidateFileSummary} from './file-summary-lineage.js';
+import {fileSummaryInputFingerprint,fileSummaryTranscriptFingerprint,invalidateFileSummary} from './file-summary-lineage.js';
 import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import type {ModelSettings} from '@mote/shared/models';
@@ -312,9 +312,8 @@ export class FileProcessing {
     const applied=JSON.parse(String(job.policy_json)) as AppliedFilePolicy;
     if(applied.profile.processorId!=='audio.local-dialogue')return false;
     const row=job.config_revision?await db.get("SELECT metadata_json::text AS receipt FROM file_control_state WHERE id=$1 AND kind='file_config_snapshot'",[`fcs:${id}:${String(job.config_revision)}`]):undefined,receipt=row?JSON.parse(String(row.receipt)):undefined;
-    const retired=(ref:{id:string;version:string})=>ref.id===FUNASR_PINS.extract.id&&ref.version!==FUNASR_PINS.extract.version||ref.id===FUNASR_PINS.diarize.id&&ref.version!==FUNASR_PINS.diarize.version||ref.id==='audio.diarize-wespeaker';
-    return applied.profile.diarizationProcessor==='audio.diarize-wespeaker'||
-      Boolean(receipt?.processors?.some(retired))||
+    const retired=(ref:{id:string;version:string})=>ref.id===FUNASR_PINS.extract.id&&ref.version!==FUNASR_PINS.extract.version||ref.id===FUNASR_PINS.diarize.id&&ref.version!==FUNASR_PINS.diarize.version;
+    return Boolean(receipt?.processors?.some(retired))||
       Boolean(receipt?.recipe?.id===FUNASR_PINS.recipe.id&&receipt.recipe.version!==FUNASR_PINS.recipe.version)||
       (await db.all("SELECT (metadata_json#>>'{processor}') AS id,(metadata_json#>>'{version}') AS version FROM pipeline_work_queue WHERE kind='file_step' AND item_id=$1",[id])).some(row=>retired({id:String(row.id),version:String(row.version)}));
   }
@@ -943,9 +942,7 @@ export class FileProcessing {
     if(driftWatermark!==this.summaryDriftWatermark){
       for(const row of await this.files.store.db.all("SELECT item_id AS capture_id,metadata_json::text AS json FROM item_outputs WHERE kind='file_artifact' AND revision='summary' AND current=true")){
         const id=String(row.capture_id),parsed=JSON.parse(String(row.json)) as {inputFingerprint?:unknown;transcriptFingerprint?:unknown};
-        const transcriptChanged=typeof parsed.inputFingerprint!=='string'||(typeof parsed.transcriptFingerprint==='string'
-          ?parsed.transcriptFingerprint!==await fileSummaryTranscriptFingerprint(this.files,id)
-          :!await fileSummaryInputFingerprintCurrent(this.files,id,parsed.inputFingerprint));
+        const transcriptChanged=typeof parsed.inputFingerprint!=='string'||typeof parsed.transcriptFingerprint!=='string'||parsed.transcriptFingerprint!==await fileSummaryTranscriptFingerprint(this.files,id);
         if(transcriptChanged){
           if(await this.files.store.db.get("SELECT 1 FROM file_control_state WHERE id=$1 AND kind='file_semantic_withdrawal'",[`fsw:${id}`])){if((await this.files.store.db.run("UPDATE item_outputs SET current=false WHERE item_id=$1 AND kind='file_artifact' AND revision='summary' AND current=true",[id])).changes)await recordUpsertChange(this.files.store.db,id);}
           else await invalidateFileSummary(this.files.store,id);

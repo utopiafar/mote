@@ -8,6 +8,7 @@ import {buildApp} from '../src/app.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {UsageLedger} from '../src/usage.js';
 import {hostRun} from './fixtures/host-run.js';
+import {askQuery} from './helpers/query-run.js';
 
 test('current application omits budget endpoints while queries and actual cost accounting continue',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-continuity-api-')),headers={authorization:'Bearer generated-owner'};
@@ -25,7 +26,7 @@ test('current application omits budget endpoints while queries and actual cost a
   const processing=(await node.app.inject({url:'/api/processing',headers})).json();assert.equal(processing.usage,undefined);
   for(const policy of Object.values(processing.settings))assert.deepEqual(Object.keys(policy as object).sort(),['concurrency','enabled']);
   const oldPolicy=await node.app.inject({method:'PUT',url:'/api/processing/settings',headers,payload:{...processing.settings,semantic:{...processing.settings.semantic,dailyCalls:1}}});assert.equal(oldPolicy.statusCode,400);
-  const query=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated continuity question'}});assert.equal(query.statusCode,200,query.body);assert.equal(calls,1);
+  await askQuery(node.app,headers,{question:'Generated continuity question'});assert.equal(calls,1);
   const receipt=JSON.parse(String((await node.store.db.get("SELECT json::text AS json FROM model_usage WHERE (json#>>'{operation}')='query'"))!.json));
   assert.equal(receipt.tokens.totalTokens,250000);assert.equal(receipt.estimatedCost,0.3);assert.equal(receipt.status,'completed');
   assert.equal((await node.store.db.get("SELECT count(*) n FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND (relname LIKE 'model_budget_%' OR relname='processing_usage')"))!.n,0);

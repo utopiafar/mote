@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHttpRuntimeProvider, HTTP_RUNTIME_ID, LEGACY_DSH_RUNTIME_ID, prepareHttpRun} from '@mote/agent/runtime/http';
+import * as httpRuntime from '@mote/agent/runtime/http';
+const {createHttpRuntimeProvider, HTTP_RUNTIME_ID, prepareHttpRun} = httpRuntime;
 import {contextToolPayload} from '../dist/models/http-runner.js';
 import {runtimeService} from '../dist/runtime/contracts.js';
 import {createDirectBinding, createDirectLease, createDirectScope} from '../dist/runtime/direct-scope.js';
@@ -176,17 +177,27 @@ test('public admission and outbound authorization retain exact provider recovery
   }
 });
 
-test('legacy mote.runtime.dsh profile ID resolves cleanly to mote.runtime.http', async t => {
+test('retired mote.runtime.dsh profile ID is rejected and no legacy alias exports remain', async t => {
+  assert.equal('LEGACY_DSH_RUNTIME_ID' in httpRuntime, false);
+  assert.equal('isHttpRuntimeId' in httpRuntime, false);
   const hostIdentity = {kind: 'central', id: randomUUID()}, runtimeIdentity = {...scope, host: hostIdentity, activationId: randomUUID()};
   const provider = createHttpRuntimeProvider(); t.after(() => provider.close());
   const runtimeBinding = createDirectBinding(runtimeService, runtimeIdentity);
-  const selection = resolveRunSelection({
+  assert.throws(() => resolveRunSelection({
     revision: 1,
-    profile: {id: 'legacy-profile', name: 'Legacy DSH', revision: 1, runtimeProviderId: LEGACY_DSH_RUNTIME_ID, providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools']},
+    profile: {id: 'retired-profile', name: 'Retired DSH', revision: 1, runtimeProviderId: 'mote.runtime.dsh', providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools']},
     providers: [{id: HTTP_RUNTIME_ID, binding: runtimeBinding, capabilities: provider.capabilities, availability: {state: 'active'}}],
     installedModules: [],
     model: {profile: {id: 'generated-model', name: 'Generated model', settings: {model: 'generated', protocol: 'deepseek', apiKey: 'generated-key', baseUrl: 'http://127.0.0.1:9', maxTokens: 1024, provider: 'custom', reasoningEffort: 'off', headers: {}, extraBody: {}, allowUnauthenticatedLocal: true, agentTimeoutMs: null, modelRequestTimeoutMs: 10000}}, profileRevision: 1, modelRevision: 1, connectionFingerprint: 'd'.repeat(64), capabilities: {tools: true, images: false}},
     requirements: {taskKind: 'query', capabilities: ['tools']},
+  }), error => error?.code === 'runtime_provider_missing');
+  const dshSelection = resolveRunSelection({
+    revision: 1,
+    profile: {id: 'retired-profile', name: 'Retired DSH', revision: 1, runtimeProviderId: 'mote.runtime.dsh', providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools']},
+    providers: [{id: 'mote.runtime.dsh', binding: runtimeBinding, capabilities: provider.capabilities, availability: {state: 'active'}}],
+    installedModules: [],
+    model: {profile: {id: 'generated-model', name: 'Generated model', settings: {model: 'generated', protocol: 'deepseek', apiKey: 'generated-key', baseUrl: 'http://127.0.0.1:9', maxTokens: 1024, provider: 'custom', reasoningEffort: 'off', headers: {}, extraBody: {}, allowUnauthenticatedLocal: true, agentTimeoutMs: null, modelRequestTimeoutMs: 10000}}, profileRevision: 1, modelRevision: 1, connectionFingerprint: 'd'.repeat(64), capabilities: {tools: true, images: false}},
+    requirements: {taskKind: 'query', capabilities: ['tools']},
   });
-  assert.equal(selection.runtime.runtimeId, HTTP_RUNTIME_ID);
+  assert.throws(() => prepareHttpRun(dshSelection, {runId: randomUUID(), model: {selection: dshSelection.modelSelection}}, {}), error => error?.code === 'http_profile_invalid');
 });

@@ -63,8 +63,10 @@ test('import-services consumes HTTP media into FileProcessing intake across acti
   assert.equal((await node.materials.contextForEvidence((await node.store.evidence([mediaCapture]))[0])).itemAnnotations?.[0].targetId,mediaCapture);
 
   const before=(await node.imports.list()).length;
+  const retiredRoute=await request('GET','/api/import-source-packs');
+  assert.equal(retiredRoute.statusCode,404,retiredRoute.body);
   const missing=await request('POST','/api/imports',{sourcePackId:'fixture.missing-pack',files:[{name:'generated.txt',dataBase64:Buffer.from('Generated input').toString('base64')}]});
-  assert.equal(missing.statusCode,409,missing.body);
+  assert.equal(missing.statusCode,400,missing.body);
   assert.equal((await node.imports.list()).length,before);
 
   node.importServices.quiesce('disabled');

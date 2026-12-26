@@ -140,12 +140,12 @@ test('a persist failure after activation keeps the new runtime and releases only
 
 test('a rollback restores the previous composition and releases the candidate once',async t=>{
   const f=await fixture(t);
-  const executionDomain={id:'execution',schema:z.object({agentConcurrency:z.number().int()}).strict()};
-  f.service.register({...executionDomain,defaultValue:{agentConcurrency:1}});
+  const executionDomain={id:'execution',schema:z.object({llmConcurrency:z.number().int()}).strict()};
+  f.service.register({...executionDomain,defaultValue:{llmConcurrency:1}});
   await f.store.initialize();
   const before=f.created.length,base=f.created[0]!;
   f.service.setHandler(executionDomain,()=>({applyOrder:2000,apply(){},publish(){throw new Error('Synthetic private publish failure '+secret);},rollback(){}}));
-  const revision=f.service.revision,error=await f.service.updateMany({models:{deployment:{model:'synthetic-rolled-back-model'}},execution:{agentConcurrency:2}},revision).then(()=>undefined,reason=>reason);
+  const revision=f.service.revision,error=await f.service.updateMany({models:{deployment:{model:'synthetic-rolled-back-model'}},execution:{llmConcurrency:2}},revision).then(()=>undefined,reason=>reason);
   assert.equal(error.code,'config_apply_failed');assert.ok(!receipt(error).includes(secret));
   await flush();
   const candidate=f.created.slice(before);

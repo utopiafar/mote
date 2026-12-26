@@ -82,8 +82,8 @@ test('the package exports a declarative outbound contract and no inbound or Memo
   assert.equal('connector' in module,false);
   assert.equal('backendPlugin' in module,false);
   assert.equal('createMemoryProvider' in module,false);
-  assert.throws(()=>outboundExportFromModule({outboundExport:{apiVersion:1,id:official.packageId,format:{extension:'js',frontmatter:'yaml',folder:'Mote'}}}),/host contract/);
-  assert.throws(()=>outboundExportFromModule({outboundExport:{apiVersion:1,id:official.packageId,format:{extension:'md',frontmatter:'yaml',folder:'../escape'}}}),/host contract/);
+  assert.throws(()=>outboundExportFromModule({name:'bad.ext',inject:['moteOutboundExport'],apply(ctx:{moteOutboundExport:{register:(v:unknown)=>void}}){ctx.moteOutboundExport.register({apiVersion:1,id:official.packageId,format:{extension:'js',frontmatter:'yaml',folder:'Mote'}});}}),/host contract/);
+  assert.throws(()=>outboundExportFromModule({name:'bad.folder',inject:['moteOutboundExport'],apply(ctx:{moteOutboundExport:{register:(v:unknown)=>void}}){ctx.moteOutboundExport.register({apiVersion:1,id:official.packageId,format:{extension:'md',frontmatter:'yaml',folder:'../escape'}});}}),/host contract/);
 });
 
 test('in-repository Markdown export resolves without GitHub, rejects wrong tags, installs without exporting, then follows its cursor',async t=>{
@@ -390,9 +390,13 @@ test('owner HTTP status and explicit sync work while a collector credential cann
   await waitFor(async ()=>(await node.pluginCenter.instanceView(instance.id)).observed==='ready','HTTP Markdown export check');
   const checked=await node.pluginCenter.instanceView(instance.id);
   assert.equal((await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/enable',headers,payload:command(checked.revision)})).statusCode,200);
-  await waitFor(()=>files(target).length===1,'HTTP Markdown export enable');
+  let status!:Awaited<ReturnType<typeof node.app.inject>>;
+  await waitFor(async ()=>{
+    if(files(target).length!==1)return false;
+    status=await node.app.inject({url:'/api/plugin-instances/'+instance.id+'/outbound-export',headers});
+    return status.statusCode===200&&(status.json() as {exported:number}).exported===1;
+  },'HTTP Markdown export enable');
   assert.equal(files(target).length,1);
-  const status=await node.app.inject({url:'/api/plugin-instances/'+instance.id+'/outbound-export',headers});
   assert.equal(status.statusCode,200,status.body);
   assert.equal((status.json() as {exported:number}).exported,1);
   const sync=await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/outbound-export/sync',headers,payload:command((await node.pluginCenter.instanceView(instance.id)).revision)});
