@@ -1,5 +1,4 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {ConfigService} from '../config-service.js';
 import type {ServerRouteRegistry} from '../foundation.js';
 import {Conversations} from '../conversations.js';
 import {registerConversationRoutes} from '../features/ask/conversations.js';
@@ -13,7 +12,6 @@ import type {AssistantRoutines} from '../assistant-routines.js';
 import type {ModelConnection} from '../background-model-authorization.js';
 import type {ModelAuthorizationHost} from '../model-authorization-host.js';
 import type {ServerResources} from '../server-resources.js';
-import {serverConfigDomain} from '../config.js';
 
 export interface ConversationInputDependencies {
   readonly store:ConstructorParameters<typeof Conversations>[0];
@@ -42,7 +40,6 @@ export async function prepareQueryRuntime(dependencies:QueryRuntimeAssemblyDepen
 }
 
 export interface QueryRunsAssemblyDependencies extends QueryRunDependencies {
-  readonly configService:ConfigService;
   readonly routes:ServerRouteRegistry;
   readonly resources:ServerResources;
   readonly availableModelConnections:()=>ModelConnection[];
@@ -61,7 +58,6 @@ export async function prepareQueryRuns(dependencies:QueryRunsAssemblyDependencie
     queryRuns:()=>platform.port,modelAuthorizationHost:dependencies.modelAuthorizationHost,
     availableModelConnections:dependencies.availableModelConnections,modelSettings:dependencies.modelSettings,agent:dependencies.agent,
     conversations:dependencies.conversations,conversationQueue:()=>platform.conversationQueue,
-    legacySynchronousQuery:dependencies.configService.current(serverConfigDomain).legacySynchronousQuery,
   }));
   dependencies.routes.add('mote.ask',(app:FastifyInstance)=>registerAssistantCommandRoutes(app,dependencies.assistantDrafts,dependencies.assistantTasks,dependencies.assistantOwner,dependencies.assistantRoutines));
   return Object.freeze({queryRuns:platform.queryRuns,queryRunServices:platform});

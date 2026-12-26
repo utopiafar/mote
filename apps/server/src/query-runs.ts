@@ -95,9 +95,6 @@ const MAX_STREAM_TEXT_CHARS=1_000_000;
 export class QueryRuns {
   private active=new Map<string,LiveRun>();
   private payloads=new Map<string,SavedInput>();
-  private results=new Map<string,QueryResult&Receipt>();
-  private errors=new Map<string,unknown>();
-  private foreground=new Set<string>();
   private waiters=new Map<string,Set<()=>void>>();
   private subscribers=new Map<string,Set<(event:QueryRunStreamEvent)=>void>>();
   private runningSlots=0;
@@ -439,7 +436,7 @@ export class QueryRuns {
       this.active.set(id,live);
       this.savePayload(live.workId,saved);
       live.task=this.executeRun(live);
-      void live.task.catch(error=>{if(this.foreground.has(id))this.errors.set(id,error);this.wake(id);});
+      void live.task.catch(()=>{this.wake(id);});
     });
     return this.get(id);
   }
@@ -557,7 +554,6 @@ export class QueryRuns {
       signal.throwIfAborted();
       tx.afterCommit(()=>{
         live.work.status='succeeded';live.work.updatedAt=now;
-        if(this.foreground.has(id))this.results.set(id,{...result,...receipt,...(operationUsage?{operationUsage}:{})});
       });
     },{maxRetries:0});
   }
@@ -572,7 +568,7 @@ export class QueryRuns {
       const diagnostic=sanitizeFailureDiagnostics({...failure.diagnostic,lastTool:[...run.events].reverse().find(e=>e.stage==='tool'&&e.phase==='completed')?.tool});
       let conversation:Receipt|undefined;
       const evidenceInvalidated=Boolean(live.invalidatedError)||failure.reason==='ask_evidence_changed'||(error&&typeof error==='object'&&['context_evidence_restricted','source_context_changed'].includes(String((error as {code?:unknown}).code)));
-      const shouldRecordTurnFailure=!timedOut&&(!evidenceInvalidated||this.foreground.has(id)||Boolean(run.turnId));
+      const shouldRecordTurnFailure=!timedOut&&(!evidenceInvalidated||Boolean(run.turnId));
       if(shouldRecordTurnFailure){try{conversation=await this.store.db.transaction(async()=>this.callbacks.failure?.(live.payload.hostRequest,error,live.work));}catch{/* Conversation message may have been deleted or altered externally. */}}
       if(evidenceInvalidated)this.payloads.delete(live.workId);
       const code=timedOut?'timeout':live.invalidatedError==='evidence_deleted'?(failure.category):error&&typeof error==='object'&&(error as {code?:unknown}).code==='source_context_changed'?'source_context_changed':failure.reason??failure.category;
@@ -587,8 +583,6 @@ export class QueryRuns {
       await this.save(finished);
       tx.afterCommit(()=>{
         live.work.status=live.invalidatedError?'stale':'failed';live.work.error=code;live.work.updatedAt=now;
-        if(conversation&&error&&typeof error==='object')Object.assign(error,{conversation});
-        if(this.foreground.has(id))this.errors.set(id,error);
       });
     });
   }
@@ -648,7 +642,6 @@ export class QueryRuns {
     listeners.add(resolve);
     try{
       if(!this.interrupted&&(await this.get(id)).status==='running'){
-        if(this.errors.has(id))throw this.errors.get(id);
         await promise;
       }
     }finally{
@@ -663,34 +656,6 @@ export class QueryRuns {
       const run=await this.get(id);
       if(run.status!=='running')return run;
       await this.waitForTurn(id);
-    }
-  }
-
-  async perform<T extends Receipt>(id:string,input:unknown,deadline:RunDeadline={}):Promise<T>{
-    this.foreground.add(id);
-    try{
-      await this.start(id,input,deadline);
-      for(;;){
-        if(!await this.exists(id))throw new StoreError('Query was deleted while running',409);
-        const current=await this.get(id);
-        if(current.status!=='running')break;
-        if(this.interrupted)throw new StoreError('Central node is shutting down; the saved work will resume',503);
-        await this.waitForTurn(id);
-      }
-      const run=await this.get(id),result=this.results.get(id);
-      this.results.delete(id);
-      if(run.status==='completed'&&result)return {...result,...(run.operationUsage?{operationUsage:run.operationUsage}:{})} as unknown as T;
-      if(run.error?.code==='timeout')throw new AgentTimeoutError();
-      const failed=this.errors.get(id);this.errors.delete(id);
-      if(failed!==undefined)throw failed;
-      const error=new StoreError(run.error?.message??'Query did not complete',409),code=run.error?.code;
-      if(code==='source_context_changed'||code==='context_evidence_restricted')Object.assign(error,{code,reason:run.error?.reason});
-      if(run.conversationId&&run.turnId)Object.assign(error,{conversation:{conversationId:run.conversationId,turnId:run.turnId}});
-      throw error;
-    }finally{
-      this.foreground.delete(id);
-      this.results.delete(id);
-      this.errors.delete(id);
     }
   }
 

@@ -40,7 +40,7 @@ import type {ConversationMemory} from '../conversation-memory.js';
 
 /** The query-runs owner keeps the direct in-process Ask runner and receipts
  * that the admitted query runtime prepares and commits. */
-export type QueryRunsPort=Pick<QueryRuns,'list'|'get'|'start'|'cancel'|'perform'|'subscribe'> & {quiesce():void;interrupt():void};
+export type QueryRunsPort=Pick<QueryRuns,'list'|'get'|'start'|'cancel'|'subscribe'> & {quiesce():void;interrupt():void};
 
 export interface QueryRunDependencies {
   readonly store:Store;
@@ -258,7 +258,6 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
     subscribe:(id:string,listener:Parameters<QueryRuns['subscribe']>[1])=>read().subscribe(id,listener),
     start:(id:string,input:unknown,deadline:RunDeadline={})=>write().start(id,input,deadline),
     cancel:(id:string)=>read().cancel(id),
-    perform:((id:string,input:unknown,deadline:RunDeadline={})=>write().perform(id,input,deadline)) as QueryRunsPort['perform'],
     quiesce:()=>{current?.runs.quiesce();},
     interrupt:()=>{current?.runs.interrupt();},
   });
