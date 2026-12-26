@@ -1,5 +1,5 @@
 import {writeChanges} from '../src/pg-evidence.js';
-import {openTestStore} from './helpers/pg-test-harness.js';
+import {openTestStore,testDatabaseUrl} from './helpers/pg-test-harness.js';
 import {authorizeFixtureModels,withFixtureOwnerModelWork,fixtureTopicResult} from './fixtures/model-authorization.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import {fixtureMemoryWorkResult} from './fixtures/memory-planning.js';
@@ -17,7 +17,6 @@ import {MemoryLifecycle,freezeSemanticContextTime,type LifecycleWindow} from '..
 import {requestMemoryIntegration} from '../src/memory-integration.js';
 import {defaultMemoryIntegrationRecipe} from '../src/memory-integration-policy.js';
 import {reviewMemory,memoryReviewReceipt} from '../src/memory-review.js';
-import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ConfigService} from '../src/config-service.js';
 import {lifecycleSettingsSchema,defaultLifecycleSettings} from '../src/memory-configuration.js';
 import {hostRun} from './fixtures/host-run.js';
@@ -36,7 +35,9 @@ const realTime=(value:string|undefined,start:number)=>{assert.ok(value);assert.o
 async function disabled(node:Node){const s=node.lifecycle.settings();await node.lifecycle.save({revision:node.configService.revision,settings:{...s,consolidation:{...s.consolidation,enabled:false},insights:{...s.insights,enabled:false},working:{...s.working,enabled:false}}});}
 async function appFixture(t:TestContext,query:(input:QueryInput,reader:ContextReader)=>Promise<QueryResult>,clock?:()=>string){
   const directory=mkdtempSync(join(tmpdir(),'mote-semantic-clock-'));
-  const node=await buildApp(config(directory),{backgroundWorker:false,semanticContextTime:clock,createModelAgent:async(_settings,reader,host)=>({configured:true,close:async()=>{},query:async(input,lease)=>{
+  let node:Node|undefined;
+  t.after(async()=>{try{await node?.app.close();}finally{rmSync(directory,{recursive:true,force:true});}});
+  const created=await buildApp(config(directory),{backgroundWorker:false,databaseUrl:await testDatabaseUrl(directory),semanticContextTime:clock,createModelAgent:async(_settings,reader,host)=>({configured:true,close:async()=>{},query:async(input,lease)=>{
     lease?.onFinalizer?.('host');
     return host!.runModel!(async()=>{
       try{
@@ -47,7 +48,8 @@ async function appFixture(t:TestContext,query:(input:QueryInput,reader:ContextRe
       }catch(error){hostRun(input,{terminal:'failed'});throw error;}
     },input.signal);
   }})});
-  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+  if(t.signal.aborted){await created.app.close();throw t.signal.reason;}
+  node=created;
   await disabled(node);await node.app.ready();await authorizeFixtureModels(node);return {node,directory};
 }
 async function queueIntegration(node:Node,input:Parameters<typeof requestMemoryIntegration>[0]){
@@ -110,7 +112,7 @@ test('five stub calls share frozen generation/review/Ask times and preserve real
   semantic=later;await askQuery(node.app,headers,{question:'Generated clock check'});
   assert.equal(samples,2);assert.deepEqual(calls.map(input=>input.contextTime),[early,early,later,later,later]);
   await node.app.close();
-  const reopened=await Store.open(f.directory,{databaseUrl:''}),{db}=reopened;
+  const reopened=await openTestStore(f.directory),{db}=reopened;
   try{const usage=(await db.all('SELECT json::text AS json FROM model_usage')).map(row=>JSON.parse(String(row.json)));const topics=usage.filter(row=>row.attribution?.moduleId==='memories'&&row.attribution?.skillId===null);assert.equal(usage.length-topics.length,5,'generation, review, integration and Ask retain their five real receipts');assert.equal(topics.length,1,'the admitted Memory publication also records its independent topic classifier');assert.ok(usage.every(row=>row.status==='completed'));for(const row of usage)realTime(row.createdAt,start);}finally{await reopened.close();}
 });
 
