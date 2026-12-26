@@ -70,7 +70,7 @@ test('a small archived original remains readable and visible when the controlled
  const f=await fixture(t),browser=await advancedBrowser(f.origin+'/#/intake'),file=new File([Buffer.alloc(PART+17,23)],'generated-small.bin',{type:'application/octet-stream'}),api=createApi({token:f.token});let submissions=0;
  const controlled={...api,request:async<T>(path:string,init?:RequestInit):Promise<T>=>{if(path==='/api/imports'){submissions++;throw new ApiError('Generated processing capacity exceeded',413);}return api.request<T>(path,init);}},queue=new ImportQueue(controlled,1);
  try{
-  queue.enqueue({source:{kind:'files',files:[file]},name:'Generated retained archive',instruction:'Generated preview',sourcePackId:''});let entry=queue.getSnapshot().entries[0];
+  queue.enqueue({source:{kind:'files',files:[file]},name:'Generated retained archive',instruction:'Generated preview'});let entry=queue.getSnapshot().entries[0];
   const wait=async()=>{const deadline=Date.now()+15000;while(entry.state!=='failed'){assert.ok(Date.now()<deadline,'small archive admission');await new Promise(resolve=>setTimeout(resolve,5));entry=queue.getSnapshot().entries[0];}};await wait();
   assert.equal(entry.archivedFileIds?.length,1);assert.equal(entry.job,undefined);assert.equal(entry.uploadedBytes,file.size);assert.match(entry.failure!.message,/capacity/);
   await browser.render(React.createElement(ImportQueueDetail,{api,entry,queue,onEdit(){}}));assert.match(browser.d.querySelector('[role="status"]')!.textContent!,/原件已保留/);assert.equal(browser.d.querySelectorAll('.archived-download').length,1);
@@ -94,7 +94,7 @@ test('one real original above 512 MiB survives Desktop resume, both archive entr
  try{
   const file=new File([],'generated-large.bin',{type:'application/octet-stream'});Object.defineProperty(file,'size',{value:size});Object.defineProperty(file,'arrayBuffer',{value:()=>assert.fail('a large original must never be read as one ArrayBuffer')});
   Object.defineProperty(file,'slice',{value:(start=0,end=size)=>({async arrayBuffer(){end=Math.min(size,end);assert.ok(end-start<=PART);const bytes=new Uint8Array(end-start),input=await open(sourcePath,'r');try{let read=0;while(read<bytes.length){const result=await input.read(bytes,read,bytes.length-read,start+read);assert.ok(result.bytesRead>0);read+=result.bytesRead;}}finally{await input.close();}return bytes.buffer;}})});
-  const api=createApi({token:f.token});queue=new ImportQueue(api,1);queue.enqueue({source:{kind:'files',files:[file]},name:'Generated large archive',instruction:'Generated preview',sourcePackId:''});
+  const api=createApi({token:f.token});queue=new ImportQueue(api,1);queue.enqueue({source:{kind:'files',files:[file]},name:'Generated large archive',instruction:'Generated preview'});
   let entry=queue.getSnapshot().entries[0];const deadline=Date.now()+60000;while(entry.state!=='failed'){assert.ok(Date.now()<deadline,'large owner admission must settle inside the existing test budget');await new Promise(resolve=>setTimeout(resolve,5));entry=queue.getSnapshot().entries[0];}
   assert.equal(entry.archivedFileIds?.length,1);assert.equal(entry.job,undefined);assert.match(entry.failure!.message,/大小|size/i);assert.equal(entry.uploadedBytes,size);
   await browser.render(React.createElement(ImportQueueDetail,{api,entry,queue,onEdit(){}}));assert.match(browser.d.querySelector('[role="status"]')!.textContent!,/原件已保留/);assert.ok(browser.d.querySelector('.error-banner'));assert.equal(browser.d.querySelectorAll('.archived-download').length,1);

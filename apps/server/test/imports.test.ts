@@ -119,38 +119,33 @@ test('a valid empty manifest keeps original accounting and cannot confirm a zero
  assert.equal((await files.read(job.files[0].id)).toString(),'Generated excluded bytes');assert.deepEqual(result.captureIds,[]);assert.equal((await store.list()).items.length,0);
  await assert.rejects(imports.confirm(job.id),{statusCode:409});assert.equal((await imports.get(job.id)).status,'unsupported');
 });
-test('imports select only a configured pinned Python pack and do not fall back to model analysis',async t=>{
- let packCalls=0,modelCalls=0;
- const sourcePacks=new Map([['fixture.pack',{revision:'pinned-v1',prepare:async({workspace,inputPaths,instruction}:import('../src/imports.js').ImportPreparation)=>{
-   assert.equal(instruction,'','Owner context does not override a fixed pack parser');
-   packCalls++;writeFileSync(join(workspace,'records.jsonl'),JSON.stringify({item:item(),evidencePaths:[inputPaths[0]],attachments:[]})+'\n');
-   writeFileSync(join(workspace,'dispositions.json'),JSON.stringify({items:[{path:inputPaths[0],status:'parsed',reason:'Generated fixed parser'}]}));
-   return {summary:'Generated fixed pack',reviewDecision:{confidence:'high' as const,ambiguous:false,requiresConfirmation:false,reason:'One exact mapping'}};
- }}]]);
- const {imports,store}=await fixture(t,{sourcePacks,prepare:async()=>{modelCalls++;throw Error('Model must not receive pack input');}});
- await assert.rejects(imports.create({sourcePackId:'missing.pack',files:[entry('input.custom','Generated')]}),{statusCode:409});
+test('imports reject retired sourcePackId and preserve owner context annotations on automatic imports',async t=>{
+ let modelCalls=0;
+ const {imports,store}=await fixture(t,{prepare:async({workspace,inputPaths})=>{
+   modelCalls++;writeFileSync(join(workspace,'records.jsonl'),JSON.stringify({item:item(),evidencePaths:[inputPaths[0]],attachments:[]})+'\n');
+   writeFileSync(join(workspace,'dispositions.json'),JSON.stringify({items:[{path:inputPaths[0],status:'parsed',reason:'Generated parser'}]}));
+   return {summary:'Generated automatic import',reviewDecision:{confidence:'high' as const,ambiguous:false,requiresConfirmation:false,reason:'One exact mapping'}};
+ }});
+ await assert.rejects(imports.create({sourcePackId:'retired.pack',files:[entry('input.custom','Generated')]}),/Unrecognized key/i);
  assert.equal((await imports.list()).length,0);
  const instruction='  Generated owner context\nPreserve quotes as third-party speech.  ';
- const job=await imports.create({sourcePackId:'fixture.pack',instruction:'Initial generated context',processing:'automatic',files:[entry('input.custom','Generated')]});
+ const job=await imports.create({instruction:'Initial generated context',processing:'automatic',files:[entry('input.custom','Generated')]});
  await imports.updateInstruction(job.id,instruction);
- const done=await imports.prepare(job.id);assert.equal(done.status,'completed');assert.equal(done.sourcePackId,'fixture.pack');assert.equal(packCalls,1);assert.equal(modelCalls,0);assert.equal((await store.list()).items.length,1);
+ const done=await imports.prepare(job.id);assert.equal(done.status,'completed');assert.equal(modelCalls,1);assert.equal((await store.list()).items.length,1);
  const {MaterialStore}=await import('../src/materials.js');
  const context=await new MaterialStore(store).contextForEvidence((await store.evidence(done.captureIds))[0]);
  assert.equal(context.itemAnnotations?.[0].note,instruction);assert.equal(context.itemAnnotations?.[0].revision,1);
  assert.equal(context.itemAnnotations?.[0].targetId,done.captureIds[0]);assert.equal(context.ownerRelation,'unknown');
- const pending=await imports.create({sourcePackId:'fixture.pack',files:[entry('other.custom','Generated other')]});
- sourcePacks.set('fixture.pack',{revision:'changed-v2',prepare:sourcePacks.get('fixture.pack')!.prepare});
- const blocked=await imports.prepare(pending.id);assert.equal(blocked.status,'needs_configuration');assert.match(blocked.error??'',/pinned Python Source Pack/);assert.equal(packCalls,1);assert.equal(modelCalls,0);
 });
-test('removing a source pack preserves completed imports and reviewed previews across restart',async t=>{
- const sourcePacks=new Map([['fixture.pack',{revision:'fixture-v1',prepare:async({workspace,inputPaths}:import('../src/imports.js').ImportPreparation)=>{
+test('restarting without a configured parser preserves completed imports and reviewed previews while blocking queued jobs',async t=>{
+ const prepare=async({workspace,inputPaths}:import('../src/imports.js').ImportPreparation)=>{
   writeFileSync(join(workspace,'records.jsonl'),JSON.stringify({item:item(),evidencePaths:[inputPaths[0]],attachments:[inputPaths[1]]})+'\n');
   return {summary:'Generated reviewed import'};
- }}]]);
+ };
  const directory=mkdtempSync(join(tmpdir(),'mote-import-restart-')),store=await openTestStore(directory),files=new ArchivedFileStore(store),sources=new SourceStore(store),executor=new ExecutionEngine(store);
- const imports=new ImportStore(store,files,sources,{sourcePacks,executor}),instruction='Generated owner description';let restarted:ImportStore|undefined;
+ const imports=new ImportStore(store,files,sources,{prepare,executor}),instruction='Generated owner description';let restarted:ImportStore|undefined;
  t.after(async()=>{await restarted?.stop();await imports.stop();await executor.close();await store.close();rmSync(directory,{recursive:true,force:true});});
- const create=(name:string)=>imports.create({sourcePackId:'fixture.pack',processing:'preview',instruction,files:[entry(name+'.txt','Generated original'),entry(name+'.png','Generated image')]});
+ const create=(name:string)=>imports.create({processing:'preview',instruction,files:[entry(name+'.txt','Generated original'),entry(name+'.png','Generated image')]});
  const first=await create('completed'),firstPreview=await imports.prepare(first.id);assert.equal(firstPreview.status,'awaiting_confirmation');
  const complete=await imports.confirm(first.id);assert.equal(complete.status,'completed');
  const pending=await create('reviewed'),preview=await imports.prepare(pending.id);assert.equal(preview.status,'awaiting_confirmation');
@@ -164,7 +159,7 @@ test('removing a source pack preserves completed imports and reviewed previews a
  const row=(await store.evidence(saved.captureIds))[0];assert.equal(row.ocrText,item().text);assert.equal(row.provenance?.document?.recordedAt,item().document.recordedAt);
  assert.equal((await files.listForCapture(row.id)).length,2);assert.equal((await files.read(saved.files[1].id)).toString(),'Generated image');
  const {MaterialStore}=await import('../src/materials.js');assert.equal((await new MaterialStore(store).contextForEvidence(row)).itemAnnotations?.[0].note,instruction);
- const blocked=await restarted.prepare(queued.id);assert.equal(blocked.status,'needs_configuration');assert.match(blocked.error??'',/pinned Python Source Pack/);
+ const blocked=await restarted.prepare(queued.id);assert.equal(blocked.status,'needs_configuration');assert.match(blocked.error??'',/Configure a model/);
  assert.equal((await files.read(blocked.files[0].id)).toString(),'Generated original');assert.deepEqual(blocked.captureIds,[]);
 });
 test('ZIP expands generic files and rejects traversal while retaining supplied original',async t=>{

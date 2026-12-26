@@ -44,7 +44,7 @@ test('reselecting a failed upload asks before replacing another draft and preser
  await act(async()=>root.render(view(api)));await act(async()=>d.querySelector<HTMLButtonElement>('.import-job-row')!.click());const jobArea=d.querySelector<HTMLTextAreaElement>('[aria-label="格式、作者与归属说明"]')!;
  await act(async()=>{Object.getOwnPropertyDescriptor(d.defaultView!.HTMLTextAreaElement.prototype,'value')!.set!.call(jobArea,'Independent unsaved job instruction');jobArea.dispatchEvent(new d.defaultView!.Event('input',{bubbles:true}));});await act(async()=>button(d,'返回导入列表').click());
  const missing=new File(['generated failure'],'failed-A.txt');Object.defineProperty(missing,'slice',{value:()=>({arrayBuffer:async()=>{throw new DOMException('Generated unreadable file','NotReadableError');}})});let failedId='';
- await act(async()=>{failedId=importQueue(api).enqueue({source:{kind:'files',files:[missing]},name:'Failed draft A',instruction:'Failed A instruction',sourcePackId:''});});await until(()=>importQueue(api).getSnapshot().entries.some(entry=>entry.id===failedId&&entry.failure?.recovery==='files'));
+ await act(async()=>{failedId=importQueue(api).enqueue({source:{kind:'files',files:[missing]},name:'Failed draft A',instruction:'Failed A instruction'});});await until(()=>importQueue(api).getSnapshot().entries.some(entry=>entry.id===failedId&&entry.failure?.recovery==='files'));
  await select(d,[new File(['generated B'],'draft-B.txt')]);const name=d.querySelector<HTMLInputElement>('.import-form>.field-label input')!,area=d.querySelector<HTMLTextAreaElement>('.import-form textarea')!;
  await act(async()=>{Object.getOwnPropertyDescriptor(d.defaultView!.HTMLInputElement.prototype,'value')!.set!.call(name,'Independent draft B');name.dispatchEvent(new d.defaultView!.Event('input',{bubbles:true}));Object.getOwnPropertyDescriptor(d.defaultView!.HTMLTextAreaElement.prototype,'value')!.set!.call(area,'Independent B instruction');area.dispatchEvent(new d.defaultView!.Event('input',{bubbles:true}));});await act(async()=>button(d,'返回导入列表').click());
  await act(async()=>button(d,'重新选择文件').click());assert.equal(prompts,1);assert.ok(importQueue(api).getSnapshot().entries.some(entry=>entry.id===failedId&&entry.state==='failed'));await act(async()=>button(d,'添加资料').click());assert.equal(d.querySelector<HTMLInputElement>('.import-form>.field-label input')!.value,'Independent draft B');assert.equal(d.querySelector<HTMLTextAreaElement>('.import-form textarea')!.value,'Independent B instruction');assert.match(d.querySelector('.selected-files')!.textContent!,/draft-B.txt/);
@@ -83,7 +83,7 @@ function mediaImport(id='generated-media-import',captureId='cccccccc-cccc-4ccc-8
 test('imported media cancellation waits for the physical call, then exposes a confirmed unknown retry through the shared file controls',async t=>{
  const {root,d}=await fixture(t);t.mock.timers.enable({apis:['setTimeout']});let wait:'running'|'unknown'|null='running',state='running',reads=0;const writes:{path:string;body:unknown}[]=[],job=mediaImport();
  const api=apiWith((path,init)=>{
-  if(path==='/api/imports')return {items:[job]};if(path==='/api/import-source-packs')return {items:[]};
+  if(path==='/api/imports')return {items:[job]};
   if(init?.method==='POST'){writes.push({path,body:JSON.parse(String(init.body))});if(path.endsWith('/cancel'))state='cancelled';return {};}
   if(path==='/api/files/'+job.media![0].captureId){reads++;return {job:{state,summary_state:'cancelled'},cancellation:{canCancel:state==='running',wait}};}
   throw Error('Unexpected generated path '+path);
@@ -101,7 +101,7 @@ test('imported media cancellation waits for the physical call, then exposes a co
 test('import media retry confirmation belongs to its selected file and cannot approve a second import',async t=>{
  const {root,d}=await fixture(t),jobs=[mediaImport('first'),mediaImport('second','dddddddd-dddd-4ddd-8ddd-dddddddddddd')],writes:string[]=[];
  const api=apiWith((path,init)=>{
-  if(path==='/api/imports')return {items:jobs};if(path==='/api/import-source-packs')return {items:[]};
+  if(path==='/api/imports')return {items:jobs};
   if(init?.method==='POST'){writes.push(path);return {};}
   return {job:{state:'failed',summary_state:'cancelled'},cancellation:{canCancel:false,wait:'unknown'}};
  });
@@ -113,7 +113,7 @@ test('import media retry confirmation belongs to its selected file and cannot ap
 test('revoked file controls in an import remove retry approval and require a fresh resource read',async t=>{
  const {root,d}=await fixture(t),job=mediaImport();let revoked=false,writes=0;
  const api=apiWith((path,init)=>{
-  if(path==='/api/imports')return {items:[job]};if(path==='/api/import-source-packs')return {items:[]};if(init?.method==='POST'){writes++;return {};}
+  if(path==='/api/imports')return {items:[job]};if(init?.method==='POST'){writes++;return {};}
   if(revoked)throw new ApiError('Generated media permission revoked',403);return {job:{state:'failed',summary_state:'cancelled'},cancellation:{canCancel:false,wait:'unknown'}};
  });
  await act(async()=>root.render(view(api)));await act(async()=>d.querySelector<HTMLButtonElement>('.workspace-select')!.click());await act(async()=>button(d,'重试处理').click());assert.ok(d.querySelector('[role=alertdialog]'));
@@ -147,7 +147,7 @@ test('upload submission opens its exact queued batch while another draft remains
 
 test('page navigation keeps uploads alive and returning shows the same batch',async t=>{
  const {root,d}=await fixture(t);let resolve!:(value:unknown)=>void,upload:any,signal:AbortSignal|undefined;
- const api=apiWith((path,init)=>{if(path==='/api/imports')return {items:[]};if(path==='/api/import-source-packs')return {items:[]};upload=JSON.parse(String(init?.body));signal=init?.signal??undefined;return new Promise(r=>resolve=r);});
+ const api=apiWith((path,init)=>{if(path==='/api/imports')return {items:[]};upload=JSON.parse(String(init?.body));signal=init?.signal??undefined;return new Promise(r=>resolve=r);});
  await act(async()=>root.render(view(api)));await select(d,[new File(['generated'],'original.txt')]);await submit(d);await act(async()=>root.render(null));assert.equal(signal!.aborted,false);
  await act(async()=>root.render(view(api)));assert.equal(d.querySelectorAll('.import-queue-item').length,1);assert.match(d.body.textContent!,/original.txt/);
  await act(async()=>importQueue(api).close());assert.equal(signal!.aborted,true);await act(async()=>resolve({id:upload.id,partBytes:4,parts:[]}));assert.equal(importQueue(api).getSnapshot().entries.length,0);
@@ -158,7 +158,7 @@ test('lost import-create response retries its frozen request while another batch
  const guidance='  Generated fixture: these are my notes; quoted AI replies retain their speakers.\nKeep original dates.  ';
  const api=apiWith((path,init)=>{
   if(path==='/api/imports'&&init?.method==='POST'){writes.push(JSON.parse(String(init.body)));throw Error('Generated lost response');}
-  if(path==='/api/imports'||path==='/api/import-source-packs')return {items:[]};
+  if(path==='/api/imports')return {items:[]};
   if(path==='/api/import-uploads'){const data=JSON.parse(String(init?.body));return {id:data.id,fileId:'archive:'+data.id,partBytes:4,parts:[]};}
   if(path.endsWith('/commit'))return {id:'archive:'+path.split('/')[3]};
   throw Error('Unexpected '+path);
@@ -180,24 +180,21 @@ test('import guidance is optional and completed detail preserves the exact text 
  assert.equal(details.querySelector('.file-text')!.textContent,guidance);assert.equal(details.querySelector('img'),null);assert.equal(details.querySelector('textarea'),null);assert.match(details.textContent!,/第三方和 AI 引用保持原角色/);
 });
 
-test('choosing a Source Pack keeps the single editable guidance field and submits automatic parsing',async t=>{
- const {root,d}=await fixture(t),writes:any[]=[],guidance='Generated fixture: these are my notes, with AI quotations kept in their original roles.';
+test('retired Source Pack endpoint is never queried and guided imports submit preview without sourcePackId',async t=>{
+ const {root,d}=await fixture(t),writes:any[]=[],paths:string[]=[],guidance='Generated fixture: these are my notes, with AI quotations kept in their original roles.';
  const api=apiWith((path,init)=>{
-  if(path==='/api/import-source-packs')return {items:[{id:'fixture.pack',version:'1',description:'Generated fixed parser'}]};
+  paths.push(path);
   if(path==='/api/imports'&&init?.method==='POST'){const input=JSON.parse(String(init.body));writes.push(input);return importJob({instruction:input.instruction});}
   if(path==='/api/imports')return {items:[]};
-  if(path==='/api/import-uploads'){const input=JSON.parse(String(init?.body));return {id:input.id,fileId:'generated-pack-original',partBytes:4,parts:[]};}
-  if(path.endsWith('/commit'))return {id:'generated-pack-original'};
+  if(path==='/api/import-uploads'){const input=JSON.parse(String(init?.body));return {id:input.id,fileId:'generated-guided-original',partBytes:4,parts:[]};}
+  if(path.endsWith('/commit'))return {id:'generated-guided-original'};
   throw Error('Unexpected generated path '+path);
  });
  await act(async()=>root.render(view(api)));await instruction(d,guidance);
- const parsing=Array.from(d.querySelectorAll('label')).find(label=>label.textContent?.startsWith('解析方式'))!.querySelector('select')!;
- await act(async()=>{parsing.value='fixture.pack';parsing.dispatchEvent(new window.Event('change',{bubbles:true}));});
- assert.equal(d.querySelectorAll('textarea').length,1);assert.equal(d.querySelector('textarea')!.disabled,false);assert.equal(d.querySelector('textarea')!.value,guidance);assert.match(d.querySelector('.import-form')!.textContent!,/格式按所选 Source Pack 解析/);
- await act(async()=>{parsing.value='';parsing.dispatchEvent(new window.Event('change',{bubbles:true}));});assert.equal(d.querySelector('textarea')!.value,guidance);
- await act(async()=>{parsing.value='fixture.pack';parsing.dispatchEvent(new window.Event('change',{bubbles:true}));});
- await select(d,[new File(['Generated fixed-parser original'],'generated-pack.custom')]);await submit(d);await until(()=>writes.length===1);
- assert.equal(writes[0].sourcePackId,'fixture.pack');assert.equal(writes[0].instruction,guidance);assert.equal(writes[0].processing,'automatic');assert.equal(d.querySelector('.import-form'),null);await form(d);assert.equal(d.querySelector('textarea')!.value,'');
+ assert.equal(d.querySelector('.import-parser-field'),null);assert.equal(paths.includes('/api/import-source-packs'),false);
+ assert.equal(d.querySelectorAll('textarea').length,1);assert.equal(d.querySelector('textarea')!.disabled,false);assert.equal(d.querySelector('textarea')!.value,guidance);
+ await select(d,[new File(['Generated guided original'],'generated-guided.custom')]);await submit(d);await until(()=>writes.length===1);
+ assert.equal('sourcePackId' in writes[0],false);assert.equal(writes[0].instruction,guidance);assert.equal(writes[0].processing,'preview');assert.equal(d.querySelector('.import-form'),null);await form(d);assert.equal(d.querySelector('textarea')!.value,'');
 });
 
 test('import detail exposes memory pause, resume and cancel and keeps original evidence navigation',async t=>{
@@ -302,7 +299,7 @@ test('retired directory intake has no form or edit entry while existing jobs rem
  const api=apiWith((path,init)=>{if(init?.method==='POST')throw new ApiError('Generated path missing',422,undefined,'import_directory_missing');return {items:[]};});
  await act(async()=>root.render(view(api)));
  await act(async()=>button(d,'添加资料').click());assert.equal(button(d,'服务器目录'),undefined);assert.equal(d.querySelector('input[placeholder="/data/imports/my-notes"]'),null);assert.doesNotMatch(d.querySelector('form')!.textContent!,/服务器目录/);
- await act(async()=>{importQueue(api).enqueue({source:{kind:'directory',path:'/generated/missing'},name:'Existing directory job',instruction:'',sourcePackId:''});});
+ await act(async()=>{importQueue(api).enqueue({source:{kind:'directory',path:'/generated/missing'},name:'Existing directory job',instruction:''});});
  await until(()=>Boolean(button(d,'重试提交')));
  assert.equal(d.querySelector('.imports-page > [role=alert]'),null);assert.equal(d.querySelector<HTMLInputElement>('input[type=file]')!.disabled,false);assert.match(d.querySelector('.import-queue-item')!.textContent!,/目录不存在/);assert.equal(button(d,'修改目录'),undefined);
  await act(async()=>d.querySelector<HTMLButtonElement>('.import-queue-item .workspace-select')!.click());assert.match(d.querySelector('.import-detail')!.textContent!,/\/generated\/missing/);assert.equal(button(d,'修改目录'),undefined);

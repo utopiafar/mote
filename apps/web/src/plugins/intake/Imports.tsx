@@ -45,9 +45,8 @@ export function Imports({api,onOpen,onMemories,onSettings,onChanged,refreshVersi
   const rememberList=()=>{if(!creating&&!selected)listPosition.current={scroll:window.scrollY,opener:document.activeElement as HTMLElement|null};};
   useLayoutEffect(()=>{if(panel)return;if(creating||selected){if(window.scrollY)window.scrollTo({top:0});return;}const position=listPosition.current;if(position){listPosition.current=undefined;position.opener?.isConnected&&position.opener.focus({preventScroll:true});if(window.scrollY!==position.scroll)window.scrollTo({top:position.scroll});}},[creating,selected,panel]);
   const [files,setFiles]=useState<File[]>([]),[name,setName]=useState(''),[instruction,setInstruction]=useState('');
-  const [sourcePackId,setSourcePackId]=useState(''),[imageProfileId,setImageProfileId]=useState('');
+  const [imageProfileId,setImageProfileId]=useState('');
   const imagePlans=useResource<{policy:{profiles:import('@mote/shared').ProcessingProfile[]};processors:{id:string;stage:string;mediaTypes:string[]}[]}>(api,'/api/file-processing');
-  const sourcePacks=useResource<{items:{id:string;version:string;description?:string}[]}>(api,'/api/import-source-packs');
   const [pending,setPending]=useState<Set<string>>(new Set()),[error,setError]=useState(''),[loading,setLoading]=useState(true),[dragging,setDragging]=useState(false);
   const [readingFiles,setReadingFiles]=useState(false);
   const fileRead=useRef<AbortController|null>(null);
@@ -64,7 +63,7 @@ export function Imports({api,onOpen,onMemories,onSettings,onChanged,refreshVersi
   const hostDiagnostics=active?importHostDiagnostics(active):[];
   const instructionsDirty=Boolean(active&&instructionValue!==active.instruction);
   const anyInstructionDirty=instructionDrafts.owner===api&&Object.entries(instructionDrafts.values).some(([id,value])=>{const job=ownedItems.find(item=>item.id===id);return job?value!==job.instruction:true;});
-  useUnsavedChanges(Boolean(readingFiles||files.length||name||instruction||sourcePackId||imageProfileId||anyInstructionDirty));
+  useUnsavedChanges(Boolean(readingFiles||files.length||name||instruction||imageProfileId||anyInstructionDirty));
   function editInstruction(id:string,value:string){const next={owner:api,values:{...(instructionDraftRef.current.owner===api?instructionDraftRef.current.values:{}),[id]:value}};instructionDraftRef.current=next;setInstructionDrafts(next);confirmGeneration.current++;setConfirmError(null);}
   function confirmImport(){if(!active||busy)return;const drafts=instructionDraftRef.current;if(drafts.owner===api&&Object.hasOwn(drafts.values,active.id)&&drafts.values[active.id]!==active.instruction)return;action('/api/imports/'+encodeURIComponent(active.id)+'/confirm',undefined,active.id);}
   const [actionErrors,setActionErrors]=useState<Record<string,string>>({});
@@ -77,7 +76,7 @@ export function Imports({api,onOpen,onMemories,onSettings,onChanged,refreshVersi
   const shownResultCount=active&&visibleResults.jobId===active.id?visibleResults.count:30;
   useEffect(()=>{const controller=new AbortController();scope.current=controller;return()=>controller.abort();},[api]);
   useEffect(()=>{confirmGeneration.current++;setConfirmError(null);},[api,selected]);
-  useEffect(()=>{fileRead.current?.abort();fileRead.current=null;loadedApi.current=null;setReadingFiles(false);setOriginal(null);originalReturn.current=null;const drafts={owner:api,values:{}};instructionDraftRef.current=drafts;setInstructionDrafts(drafts);setItems([]);setSelected('');setCreating(false);setListFilter('all');listPosition.current=undefined;setLoadError('');setError('');setPending(new Set());setActionErrors({});setFiles([]);setName('');setInstruction('');setSourcePackId('');setImageProfileId('');pendingJobs.current=new Set();queueVersion.current=0;},[api]);
+  useEffect(()=>{fileRead.current?.abort();fileRead.current=null;loadedApi.current=null;setReadingFiles(false);setOriginal(null);originalReturn.current=null;const drafts={owner:api,values:{}};instructionDraftRef.current=drafts;setInstructionDrafts(drafts);setItems([]);setSelected('');setCreating(false);setListFilter('all');listPosition.current=undefined;setLoadError('');setError('');setPending(new Set());setActionErrors({});setFiles([]);setName('');setInstruction('');setImageProfileId('');pendingJobs.current=new Set();queueVersion.current=0;},[api]);
   useEffect(()=>{if(initialJobId){setSelected(initialJobId);setCreating(false);}},[api,initialJobId]);
   useEffect(()=>{
     if(queueVersion.current===queueState.completedVersion)return;
@@ -117,14 +116,14 @@ export function Imports({api,onOpen,onMemories,onSettings,onChanged,refreshVersi
   function update(job:ImportJob){setItems(current=>[job,...current.filter(item=>item.id!==job.id)]);setRevision(v=>v+1);}
   function create(){
     if(readingFiles||!files.length)return;
-    try{const id=queue.enqueue({source:{kind:'files',files},name,instruction,sourcePackId,imageProfileId});setFiles([]);setName('');setInstruction('');setSourcePackId('');setImageProfileId('');setError('');setSelected(id);setCreating(false);}
+    try{const id=queue.enqueue({source:{kind:'files',files},name,instruction,imageProfileId});setFiles([]);setName('');setInstruction('');setImageProfileId('');setError('');setSelected(id);setCreating(false);}
     catch(error){setError(importFailure(error));}
   }
   function editEntry(entry:ImportQueueEntry){
     const draft=queue.draft(entry.id);if(!draft||draft.source.kind!=='files')return;
-    if((readingFiles||files.length||name||instruction||sourcePackId||imageProfileId)&&!confirmNavigation())return;
+    if((readingFiles||files.length||name||instruction||imageProfileId)&&!confirmNavigation())return;
     fileRead.current?.abort();fileRead.current=null;setReadingFiles(false);
-    queue.discard(entry.id);setFiles([]);setName(draft.name);setInstruction(draft.instruction);setSourcePackId(draft.sourcePackId);setImageProfileId(draft.imageProfileId??'');setCreating(true);setSelected('');setError('');
+    queue.discard(entry.id);setFiles([]);setName(draft.name);setInstruction(draft.instruction);setImageProfileId(draft.imageProfileId??'');setCreating(true);setSelected('');setError('');
   }
   async function mutate(id:string,work:(signal:AbortSignal)=>Promise<ImportJob|void>,confirmJobId?:string,success?:()=>void){
     const jobs=pendingJobs.current;if(jobs.has(id))return;
@@ -172,8 +171,7 @@ export function Imports({api,onOpen,onMemories,onSettings,onChanged,refreshVersi
         {readingFiles&&<Loading label={moteText('正在读取所选文件…')}/>}{files.length>0&&<div className="selected-files"><div className="source-toolbar"><strong>{files.length}{' '}{moteText('个文件')}</strong><span className="muted">{bytes(files.reduce((sum,file)=>sum+file.size,0))}</span><button type="button" className="text-button" disabled={readingFiles} onClick={()=>setFiles([])}>{moteText('清空')}</button></div>{files.map((file,index)=><div key={index} className="file-row"><FileText size={15}/><span>{file.webkitRelativePath||file.name}</span><small>{bytes(file.size)}</small><button type="button" className="icon-button" disabled={readingFiles} aria-label={moteText('移除 ')+(file.webkitRelativePath||file.name)} onClick={()=>setFiles(value=>value.filter((_,i)=>i!==index))}><X size={14}/></button></div>)}</div>}
         <label className="field-label"><span className="import-field-label">{moteText('资料名称')}<small>{moteText('（选填）')}</small></span><input value={name} onChange={e=>setName(e.target.value)} placeholder={moteText('默认使用文件或文件夹名称')} maxLength={200}/></label>
         <label className="field-label"><span className="import-field-label">{moteText('资料说明')}<small>{moteText('（选填）')}</small></span><textarea value={instruction} onChange={e=>setInstruction(e.target.value)} rows={3} maxLength={12000} placeholder={moteText('可说明作者、时间、资料格式，以及哪些内容属于你。')}/></label>
-        <details className="import-create-advanced"><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('更多选项')}</summary><div className="import-create-options"><label>{moteText('本次图片处理')}<select value={imageProfileId} onChange={e=>setImageProfileId(e.target.value)}><option value="">{moteText('跟随默认设置')}</option><option value="archive">{moteText('仅保存原件')}</option>{imagePlans.data?.policy?.profiles.filter(p=>p.processorId!=='archive'&&(p.imageRecipe||imagePlans.data?.processors?.some(x=>x.id===p.processorId&&x.stage==='extract'&&x.mediaTypes.some(t=>t==='image/'||t==='image/*'||t.startsWith('image/'))))).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
-        {Boolean(sourcePacks.data?.items?.length)&&<label className="import-parser-field">{moteText('解析方式')}<select value={sourcePackId} onChange={event=>setSourcePackId(event.target.value)}><option value="">{moteText('默认格式处理或模型解析')}</option>{sourcePacks.data!.items.map(pack=><option key={pack.id} value={pack.id}>{pack.description||pack.id} · {pack.version}</option>)}</select><small className="import-parser-selection">{sourcePackId?(()=>{const pack=sourcePacks.data!.items.find(pack=>pack.id===sourcePackId);return pack?`${pack.description||pack.id} · ${pack.version}`:sourcePackId;})():moteText('默认格式处理或模型解析')}</small><small>{moteText('格式按所选 Source Pack 解析；说明用于资料背景和归属范围。')}</small></label>}</div><p>{moteText('图片默认使用中央图片方案，原件保存后自动处理。')}</p><p>{moteText('可说明格式、时间、作者和归属。引用保留原角色。')}</p><p>{moteText('未填写时仍保留原件和已提取正文。')}</p><p>{moteText('可安全推进的解析会自动保存；关键缺口需要确认。')}</p><p>{moteText('队列可跨页面继续。保持当前浏览器会话。')}</p></details>
+        <details className="import-create-advanced"><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('更多选项')}</summary><div className="import-create-options"><label>{moteText('本次图片处理')}<select value={imageProfileId} onChange={e=>setImageProfileId(e.target.value)}><option value="">{moteText('跟随默认设置')}</option><option value="archive">{moteText('仅保存原件')}</option>{imagePlans.data?.policy?.profiles.filter(p=>p.processorId!=='archive'&&(p.imageRecipe||imagePlans.data?.processors?.some(x=>x.id===p.processorId&&x.stage==='extract'&&x.mediaTypes.some(t=>t==='image/'||t==='image/*'||t.startsWith('image/'))))).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label></div><p>{moteText('图片默认使用中央图片方案，原件保存后自动处理。')}</p><p>{moteText('可说明格式、时间、作者和归属。引用保留原角色。')}</p><p>{moteText('未填写时仍保留原件和已提取正文。')}</p><p>{moteText('可安全推进的解析会自动保存；关键缺口需要确认。')}</p><p>{moteText('队列可跨页面继续。保持当前浏览器会话。')}</p></details>
         {error&&<div className="error-banner" role="alert">{error}</div>}
         <div className="form-footer"><span className="muted">{moteText('保持浏览器开启，直至上传完成。')}</span><button className="button primary" disabled={readingFiles||!files.length}>{moteText('加入导入队列')}</button></div>
       </form>:active?<article className="panel import-detail">

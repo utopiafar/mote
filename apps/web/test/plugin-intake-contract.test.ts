@@ -12,7 +12,7 @@ const until=async(check:()=>boolean,label:string)=>{
   while(Date.now()<end){if(check())return;await new Promise(resolve=>setTimeout(resolve,10));}
   throw Error('Generated intake did not settle: '+label);
 };
-const draft=(file:File)=>({source:{kind:'files' as const,files:[file]},name:'Generated intake batch',instruction:'',sourcePackId:''});
+const draft=(file:File)=>({source:{kind:'files' as const,files:[file]},name:'Generated intake batch',instruction:''});
 
 test('deactivating intake pauses the upload queue and reactivating resumes the same operation',async t=>{
   const begins:{id:string;name:string}[]=[],creates:Record<string,unknown>[]=[];

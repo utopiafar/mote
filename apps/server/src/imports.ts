@@ -37,8 +37,8 @@ export class ImportInputError extends StoreError {
 }
 export type ImportPreparation={operationId?:string;signal?:AbortSignal;workspace:string;inputPaths:string[];hostMedia?:ImportHostMedia[];instruction:string;previous?:{summary:string;error?:string}};
 export type ImportPreparationResult={summary:string;recordsPath?:string;warnings?:string[];reviewDecision?:ImportReviewDecision};
-export type ImportRuntime={executor?:ExecutionEngine;intake?:ImportIntakeRegistry;fileStore?:FileStore;bindPhaseAuthority?:(step:ExecutionStep,ownerRetry:boolean)=>void|Promise<void>;prepare?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;sourcePacks?:ReadonlyMap<string,{revision:string;prepare:(input:ImportPreparation)=>Promise<ImportPreparationResult>}>;onImported?:(captureIds:string[],importJobId:string)=>Promise<{memoryJobId?:string}>};
-export type InternalJob=ImportJob&{resourceWait?:'prepare'|'commit';excludedFiles?:{fileId:string;reason:string}[];containerIds?:string[];recordsProcessed:number;processing:'automatic'|'preview';sourcePackRevision?:string;archiveWarnings?:string[];createFingerprint?:string;preparationRevision:number;originalsPending?:boolean;expansion?:{originalIds:string[];completedIds:string[];pins?:Record<string,{id:string;version:string}>};parserMode?:'plain';workspace:string;inputs:{path:string;fileId:string}[];manifestHash?:string;failurePhase?:'prepare'|'import';memoryNotified?:boolean;blockedArchive?:boolean};
+export type ImportRuntime={executor?:ExecutionEngine;intake?:ImportIntakeRegistry;fileStore?:FileStore;bindPhaseAuthority?:(step:ExecutionStep,ownerRetry:boolean)=>void|Promise<void>;prepare?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;onImported?:(captureIds:string[],importJobId:string)=>Promise<{memoryJobId?:string}>};
+export type InternalJob=ImportJob&{resourceWait?:'prepare'|'commit';excludedFiles?:{fileId:string;reason:string}[];containerIds?:string[];recordsProcessed:number;processing:'automatic'|'preview';archiveWarnings?:string[];createFingerprint?:string;preparationRevision:number;originalsPending?:boolean;expansion?:{originalIds:string[];completedIds:string[];pins?:Record<string,{id:string;version:string}>};parserMode?:'plain';workspace:string;inputs:{path:string;fileId:string}[];manifestHash?:string;failurePhase?:'prepare'|'import';memoryNotified?:boolean;blockedArchive?:boolean};
 const responseSchema=z.object({summary:z.string().max(20000),recordsPath:z.string().max(4000).optional(),warnings:z.array(z.string().max(2000)).max(200).optional(),reviewDecision:importReviewDecisionSchema.optional()}).strict();
 const message=(error:unknown)=>error instanceof Error?error.message.slice(0,2000):'Import failed';
 const inside=(root:string,path:string)=>{const rel=relative(root,path);return rel===''||(!rel.startsWith(`..${sep}`)&&rel!=='..'&&!isAbsolute(rel));};
@@ -147,7 +147,7 @@ export class ImportStore {
     }
   }
   private async load(id:string):Promise<InternalJob>{const row=await this.store.db.get('SELECT value AS json FROM runtime_state WHERE key=$1',[importJobKey(id)]) as {json:string}|undefined;if(!row)throw new StoreError('Import job not found',404);return JSON.parse(row.json);}
-  private async public(job:InternalJob):Promise<ImportJob>{job.operationId=`import:${job.id}`;const operation=await readOperationProgress(this.store,job.operationId);if(operation&&!job.resourceWait)job.execution=executionEnvelope({status:operation.state==='waiting'?'queued':operation.state,attempts:job.execution?.attempts??0,errorCode:job.status==='awaiting_confirmation'?'awaiting_confirmation':job.execution?.failure?.code});const {resourceWait,excludedFiles,containerIds,recordsProcessed,processing,sourcePackRevision,archiveWarnings,createFingerprint,preparationRevision,originalsPending,expansion,parserMode,workspace,inputs,manifestHash,failurePhase,memoryNotified,blockedArchive,...value}=job;if(value.media)value.media=await asyncMap(value.media,async item=>await this.mediaProgress(job,item));value.memoryProgress=await importMemoryProgress(this.store,value.captureIds);return value;}
+  private async public(job:InternalJob):Promise<ImportJob>{job.operationId=`import:${job.id}`;const operation=await readOperationProgress(this.store,job.operationId);if(operation&&!job.resourceWait)job.execution=executionEnvelope({status:operation.state==='waiting'?'queued':operation.state,attempts:job.execution?.attempts??0,errorCode:job.status==='awaiting_confirmation'?'awaiting_confirmation':job.execution?.failure?.code});const {resourceWait,excludedFiles,containerIds,recordsProcessed,processing,archiveWarnings,createFingerprint,preparationRevision,originalsPending,expansion,parserMode,workspace,inputs,manifestHash,failurePhase,memoryNotified,blockedArchive,...value}=job;if(value.media)value.media=await asyncMap(value.media,async item=>await this.mediaProgress(job,item));value.memoryProgress=await importMemoryProgress(this.store,value.captureIds);return value;}
   private async save(job:InternalJob){
     job.updatedAt=new Date().toISOString();
     await this.store.db.run('INSERT INTO runtime_state(key,value,updated_at) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at',[importJobKey(job.id),JSON.stringify(job),job.updatedAt]);
@@ -211,8 +211,6 @@ export class ImportStore {
   private async createRequest(request:ImportRequest,createFingerprint?:string,admitInlineUpload?:()=>void,requestSignal?:AbortSignal):Promise<ImportJob> {
     const access=requestSignal?AbortSignal.any([this.lifetime.signal,requestSignal]):this.lifetime.signal;
     access.throwIfAborted();
-    const configuredPack=request.sourcePackId?this.runtime.sourcePacks?.get(request.sourcePackId):undefined;
-    if(request.sourcePackId&&!configuredPack)throw new StoreError('Requested Python Source Pack is not installed on this node',409);
     const entries:{name:string;mimeType?:string;bytes?:Buffer;fileId?:string;path?:string;sizeBytes?:number;identity?:string}[]=[];let total=0;
     const add=(name:string,bytes:Buffer,mimeType?:string)=>{archiveRelativePath(name);total+=bytes.length;if(bytes.length>MAX_FILE_BYTES||total>MAX_INPUT_BYTES||entries.length>=MAX_FILES)throw new StoreError('Import exceeds file count or size limits (64 MiB per file, 256 MiB total)',413);entries.push({name,bytes,mimeType});};
     if(request.archivedFileIds){
@@ -253,7 +251,7 @@ export class ImportStore {
     // Directory enumeration yields; another host may have accepted this request meanwhile.
     if(request.requestId){const existing=await this.createdRequest(request.requestId,createFingerprint!);if(existing)return existing;}
     const now=new Date().toISOString(),id=request.requestId??randomUUID(),workspace=join(this.directory,id);privateDirectory(workspace);privateDirectory(join(workspace,'inputs'));
-    const job:InternalJob={preparationRevision:0,recordsProcessed:0,...(createFingerprint?{createFingerprint}:{}),...(request.sourcePackId?{sourcePackId:request.sourcePackId,sourcePackRevision:configuredPack!.revision}:{}),...(request.processing==='automatic'&&!request.sourcePackId&&!request.instruction.trim()&&entries.every(entry=>/\.(txt|md|markdown|csv|tsv|json|jsonl|ndjson|yaml|yml|log|ics|pdf|docx|xlsx)$/i.test(entry.name))?{parserMode:'plain' as const}:{}),processing:request.processing,...(request.imageProfileId?{imageProfileId:request.imageProfileId}:{}),id,name:request.name??(entries.length===1?basename(entries[0].name):moteText("导入 {0} 个文件", entries.length)),instruction:request.instruction,sourceId:'',status:'queued',processingStatus:'archived',createdAt:now,updatedAt:now,files:[],summary:'',warnings:[],archive:{files:0,bytes:0,expandedFiles:0},progress:{total:0,processed:0,imported:0,duplicates:0},captureIds:[],workspace,inputs:[]};
+    const job:InternalJob={preparationRevision:0,recordsProcessed:0,...(createFingerprint?{createFingerprint}:{}),...(request.processing==='automatic'&&!request.instruction.trim()&&entries.every(entry=>/\.(txt|md|markdown|csv|tsv|json|jsonl|ndjson|yaml|yml|log|ics|pdf|docx|xlsx)$/i.test(entry.name))?{parserMode:'plain' as const}:{}),processing:request.processing,...(request.imageProfileId?{imageProfileId:request.imageProfileId}:{}),id,name:request.name??(entries.length===1?basename(entries[0].name):moteText("导入 {0} 个文件", entries.length)),instruction:request.instruction,sourceId:'',status:'queued',processingStatus:'archived',createdAt:now,updatedAt:now,files:[],summary:'',warnings:[],archive:{files:0,bytes:0,expandedFiles:0},progress:{total:0,processed:0,imported:0,duplicates:0},captureIds:[],workspace,inputs:[]};
     const controller=new AbortController(),signal=AbortSignal.any([access,controller.signal]);
     const stage=async (entry:{name:string;bytes?:Buffer;fileId?:string;mimeType?:string;path?:string;sizeBytes?:number;identity?:string})=>{
       signal.throwIfAborted();
@@ -508,16 +506,14 @@ export class ImportStore {
     if(job.expansion&&!job.blockedArchive){await grant.assert();await this.expand(job,grant,signal);job=await this.load(id);if(job.expansion)return await this.public(job);}
     if(job.blockedArchive)return await this.public(job);
     if(job.progress.processed>0||job.status==='completed')throw new StoreError('Saved records cannot be reanalyzed in the same job',409);
-    if(this.runtime.fileStore&&!job.sourcePackId){
+    if(this.runtime.fileStore){
       await grant.commit(async ()=>{job.media=[];job.containerIds=[];job.excludedFiles=[];for(const file of job.files){const input={file,prefix:await this.prefix(file.id)};if(this.intake.container(input))job.containerIds.push(file.id);else{const format=this.intake.format(input);if(format?.excluded)job.excludedFiles.push({fileId:file.id,reason:format.reason});else if(format)job.media.push({fileId:file.id,format});}}await this.save(job);});
       const inputs=this.analysisInputs(job);
       if((!inputs.length&&(job.media?.length||job.excludedFiles?.length))||(job.processing==='automatic'&&!job.instruction.trim()&&await asyncEvery(inputs,async input=>/\.(txt|md|markdown|csv|tsv|json|jsonl|ndjson|yaml|yml|log|ics|pdf|docx|xlsx)$/i.test((await this.files.get(input.fileId)).name))))job.parserMode='plain';
     }
     if(job.parserMode==='plain')return await this.preparePlain(job,grant,signal);
-    const pack=job.sourcePackId?this.runtime.sourcePacks?.get(job.sourcePackId):undefined;
-    if(job.sourcePackId&&(!pack||pack.revision!==job.sourcePackRevision))return await grant.commit(async ()=>{job.status='needs_configuration';job.processingStatus='blocked';job.error='The pinned Python Source Pack is unavailable or has changed. Start a new import with the installed pack.';await this.save(job);return await this.public(job);});
-    const prepare=pack?.prepare??this.runtime.prepare;
-    if(!prepare)return await grant.commit(async ()=>{job.status='needs_configuration';job.processingStatus='blocked';job.error='Configure a model or trusted Python Source Pack to analyze the archived files.';await this.save(job);return await this.public(job);});
+    const prepare=this.runtime.prepare;
+    if(!prepare)return await grant.commit(async ()=>{job.status='needs_configuration';job.processingStatus='blocked';job.error='Configure a model to analyze the archived files.';await this.save(job);return await this.public(job);});
     this.running.add(id);const previous=job.summary||job.error?{summary:job.summary,error:job.error}:undefined;
     let attempt:InternalJob|undefined;
     try{
@@ -530,9 +526,7 @@ export class ImportStore {
       // Media paths identify retained attachments; only parser inputs receive readable copies.
       const analysisInputs=this.analysisInputs(attempt);
       for(const input of analysisInputs)await this.materialize(input,signal);
-      // Fixed packs keep their parser contract. The owner's freeform note is
-      // retained separately as capture-scoped context, not a parser override.
-      const result=responseSchema.parse(await prepare({operationId:`import:${id}`,signal,workspace:attempt.workspace,inputPaths:analysisInputs.map(i=>i.path),hostMedia:await this.hostMedia(attempt),instruction:pack?'':job.instruction,previous}));
+      const result=responseSchema.parse(await prepare({operationId:`import:${id}`,signal,workspace:attempt.workspace,inputPaths:analysisInputs.map(i=>i.path),hostMedia:await this.hostMedia(attempt),instruction:job.instruction,previous}));
       signal?.throwIfAborted();await grant.assert();job.summary=result.summary;job.warnings=[...job.warnings,...(result.warnings??[])].slice(-200);
       const path=result.recordsPath??join(attempt.workspace,'records.jsonl');
       if(!existsSync(resolve(attempt.workspace,path)))return await grant.commit(async ()=>{job.status='unsupported';job.processingStatus='blocked';job.error='Original files are archived. No validated records were produced; revise the instructions or retry with a suitable parser.';await this.save(job);return await this.public(job);});
@@ -602,7 +596,7 @@ export class ImportStore {
     // preparation revision stay fixed; a new reviewed preview always changes the commit ID.
     // Decoder selection is derived during preparation and cannot change the
     // generation of its own active lease. User edits increment preparationRevision.
-    return sha256(JSON.stringify([`import:${job.id}`,phase,phase==='prepare'?[job.preparationRevision,job.sourceId,job.instruction,job.sourcePackId,job.sourcePackRevision]:[job.preparationRevision,job.manifestHash]]));
+    return sha256(JSON.stringify([`import:${job.id}`,phase,phase==='prepare'?[job.preparationRevision,job.sourceId,job.instruction]:[job.preparationRevision,job.manifestHash]]));
   }
   private async admitPhase(job:InternalJob,phase:'prepare'|'commit',state:ExecutionStep['state']='waiting',error?:string){
     const id=this.phaseId(job,phase);return await this.executor.enqueue(`import:${job.id}`,`imports.${phase}`,{jobId:job.id,phase},{id,generation:{slot:phase,version:id},initial:{state,attempts:['running','succeeded','failed'].includes(state)?1:0,availableAt:0,error},...(phase==='commit'?{dependencies:[this.phaseId(job,'prepare')]}:{})});
