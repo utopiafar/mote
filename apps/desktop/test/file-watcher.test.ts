@@ -74,15 +74,21 @@ describe('native file watcher', () => {
     const events: FileWatchEvent[] = [];
     let resolveEvent!: (event: FileWatchEvent) => void;
     const event = new Promise<FileWatchEvent>(resolve => { resolveEvent = resolve; });
-    const watcher = new FileWatcher(value => { events.push(value); if (value.kind !== 'error') resolveEvent(value); });
+    let writing = false;
+    const watcher = new FileWatcher(value => {
+      events.push(value);
+      if (writing && value.kind !== 'error') resolveEvent(value);
+    });
     watchers.push(watcher);
     await watcher.setTargets([{ sourceId: 'local-synthetic-source', path: root }]);
+    writing = true;
     await writeFile(join(root, 'generated.txt'), 'synthetic fixture');
     const received = await Promise.race([
       event,
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('native watcher did not emit')), 5000)),
     ]);
     expect(received.sourceId).toBe('local-synthetic-source');
+    expect(received.root).toBe(root);
     expect(received.backend).toBe(fileWatchBackend());
     expect(events.some(value => value.kind === 'error')).toBe(false);
   });
