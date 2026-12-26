@@ -12,6 +12,7 @@ import {materialId} from '../src/materials.js';
 import {defaultLifecycleSettings} from '../src/memory-lifecycle.js';
 import {dingtalkTranscript} from '../src/connectors/dingtalk-recordings.js';
 import {Conversations} from '../src/conversations.js';
+import {askQuery,runQuery} from './helpers/query-run.js';
 
 const token='generated-history-boundary-owner',headers={authorization:`Bearer ${token}`};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
@@ -24,13 +25,13 @@ for(const erase of ['retire','forget'] as const)test(`Material revision preserve
  const original={id:randomUUID()};await node.store.ingest({id:original.id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated original text.'});
  const draft=(text:string)=>({id:materialId(sourceId,'body'),kind:'mote.message',schemaVersion:1,title:'Generated material',origin:{sourceId,externalId:'body',deviceId:'generated'},members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],blocks:[{id:'body',kind:'text' as const,format:'plain',text,memberIds:[original.id]}],coverage:{state:'complete' as const},fidelity:{state:'derived' as const},retention:{original:'retained' as const,policy:'keep' as const}});
  const old=await node.materials.publish(draft('Generated original text.'));ids=await node.materials.evidenceIds(old.ref);
- const initial=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Discuss generated alternatives'}});assert.equal(initial.statusCode,200,initial.body);const conversationId=initial.json().conversationId;
+ const initial=await askQuery(node.app,headers,{question:'Discuss generated alternatives'});const conversationId=initial.conversationId;
  const saved=(await node.app.inject({url:`/api/conversations/${conversationId}`,headers})).json().turns[0].result;
  const current=await node.materials.publish(draft('Generated revised text.'),{expectedRevision:old.revision});
  const history=(await node.app.inject({url:`/api/conversations/${conversationId}`,headers})).json();assert.equal(history.turns[0].evidenceDeleted,undefined);assert.equal(history.turns[0].evidenceStale,true);assert.deepEqual(history.turns[0].result,saved);
  assert.equal(await node.materials.isCurrentEvidence(ids[0]),false);assert.deepEqual(await node.featureServices.evidenceReader.agent({diagnostics:node.diagnostics}).evidence({ids}),[],'history never grants a fresh original read');
  ids=[];await node.app.close();node=await buildApp(config(dir),{backgroundWorker:false,agent});
- for(let i=0;i<2;i++){const follow=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Explain the earlier proposal '+i}});assert.equal(follow.statusCode,200,follow.body);assert.match(seen.at(-1)!.conversation!.turns[0].answer,/paper-glider/);assert.equal(seen.at(-1)!.conversation!.turns[0].evidenceStale,true);}
+ for(let i=0;i<2;i++){await askQuery(node.app,headers,{conversationId,question:'Explain the earlier proposal '+i});assert.match(seen.at(-1)!.conversation!.turns[0].answer,/paper-glider/);assert.equal(seen.at(-1)!.conversation!.turns[0].evidenceStale,true);}
  if(erase==='retire')await node.materials.retire(current.id,{expectedRevision:current.revision});else await node.materials.forget(current.id);
  const erased=(await node.app.inject({url:`/api/conversations/${conversationId}`,headers})).json();assert.equal(erased.turns.length,3);assert.ok(erased.turns.every((turn:any)=>turn.evidenceDeleted));assert.doesNotMatch(JSON.stringify(erased),/paper-glider/);
 });
@@ -41,7 +42,7 @@ for(const mutation of ['revise','delete'] as const)test(`late compaction cannot 
  const node=await buildApp(config(dir),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async()=>reply('Generated preserved initial proposal.')}});
  t.after(async()=>{await node.app.close();await rm(dir,{recursive:true,force:true});});
  const id=randomUUID();await node.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated evidence.'});ids=[id];
- const first=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated initial request'}});assert.equal(first.statusCode,200,first.body);const conversationId=first.json().conversationId;
+ const first=await askQuery(node.app,headers,{question:'Generated initial request'});const conversationId=first.conversationId;
  const pending=node.working.compact(conversationId,{...defaultLifecycleSettings,recentTurns:0},async()=>{
   if(mutation==='delete')await node.store.delete(id);else await node.store.invalidateMemoryEvidence(id);
   return reply('Generated late summary which must never commit.');
@@ -58,10 +59,10 @@ test('historical permission receipts never exempt newly disclosed restricted res
  t.after(async()=>{await node.app.close();await rm(dir,{recursive:true,force:true});});
  const original=randomUUID(),restricted=randomUUID();
  for(const id of [original,restricted])await node.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated independent evidence.'});
- ids=[original];const first=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated initial request'}});assert.equal(first.statusCode,200,first.body);
+ ids=[original];const first=await askQuery(node.app,headers,{question:'Generated initial request'});
  await node.store.invalidateMemoryEvidence(original);await node.store.delete(restricted);ids=[restricted];
- const next=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:first.json().conversationId,question:'Generated follow-up'}});assert.equal(next.statusCode,409,next.body);assert.equal(calls,2,'the new result is rejected after model execution');
- const history=await node.conversations.get(first.json().conversationId);assert.ok(history.turns.filter(turn=>turn.result).every(turn=>turn.result!.runId===first.json().runId),'restricted new prose never publishes');
+ const next=await runQuery(node.app,headers,{conversationId:first.conversationId,question:'Generated follow-up'});assert.equal(next.admitted.statusCode,202,next.admitted.body);assert.equal(next.run?.status,'failed',JSON.stringify(next.run));assert.equal(calls,2,'the new result is rejected after model execution');
+ const history=await node.conversations.get(first.conversationId);assert.ok(history.turns.filter(turn=>turn.result).every(turn=>turn.result!.runId===first.runId),'restricted new prose never publishes');
 });
 
 test('pagination-only recording reimports preserve old answer and original version dependencies',async t=>{
@@ -73,7 +74,7 @@ test('pagination-only recording reimports preserve old answer and original versi
  const transcript=(pages:number)=>dingtalkTranscript({taskUuid:'generated-recording',complete:true,pages,paragraphList:[{paragraph:'Generated complete recording words.'}]},5000);
  const firstExport=transcript(4),nextExport=transcript(2);assert.deepEqual(nextExport.transcript,firstExport.transcript);
  const first=await node.files.transcriptRevision(sourceId,metadata,firstExport.rawText,firstExport.transcript!,()=>{});ids=[first.id,...(await node.files.chunks(first.id)).map(chunk=>chunk.id)];
- const saved=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated recording question'}});assert.equal(saved.statusCode,200,saved.body);const conversationId=saved.json().conversationId;
+ const saved=await askQuery(node.app,headers,{question:'Generated recording question'});const conversationId=saved.conversationId;
  const before=(await node.conversations.get(conversationId)).turns[0];
  await node.files.transcriptRevision(sourceId,{...metadata,observedAt:'2026-10-02T00:00:00Z'},nextExport.rawText,nextExport.transcript!,()=>{});
  const after=(await node.conversations.get(conversationId)).turns[0];assert.equal(after.evidenceDeleted,undefined);assert.deepEqual(after.result,before.result);assert.ok(after.result!.evidenceDependencies!.ids.includes(first.id),'old locators are not retargeted by a transport-only import');

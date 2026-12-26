@@ -11,6 +11,7 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {Conversations} from '../src/conversations.js';
 import {WorkingMemory} from '../src/working-memory.js';
 import {defaultLifecycleSettings} from '../src/memory-lifecycle.js';
+import {askQuery} from './helpers/query-run.js';
 const token='generated-history-retention-owner',headers={authorization:`Bearer ${token}`};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
 const result=(answer:string,ids:string[]=[])=>({answer,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1 as const,complete:true,ids}});
@@ -24,7 +25,7 @@ for(const removal of ['tombstone','capture-delete'] as const)test(`ordinary revi
  const original=await node.sources.upsert('generated-history',item('1','Generated original evidence.'));await node.materialOrganizer.tick();
  const artifactId='b'.repeat(64);await node.store.archive.save(artifactId,'generated-group','generated',{kind:'generated',text:'Generated derived context',metadata:{}},[{id:original.id,fingerprint:(await node.store.archive.fingerprint(original.id))!}],'generated','1','generated');
  evidenceIds=[original.id,artifactId];
- const first=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Propose two generated alternatives'}});assert.equal(first.statusCode,200);const conversationId=first.json().conversationId;
+ const first=await askQuery(node.app,headers,{question:'Propose two generated alternatives'});const conversationId=first.conversationId;
  const before=(await node.app.inject({url:`/api/conversations/${conversationId}`,headers})).json();
  await node.store.db.run("UPDATE conversation_turns SET json=(json #- '{historyEvidenceDependencies}') WHERE conversation_id=$1", [conversationId]);
  const turnBytes=async ()=>(await node.store.db.all('SELECT json FROM conversation_turns WHERE conversation_id=$1',[conversationId]))
@@ -41,9 +42,9 @@ for(const removal of ['tombstone','capture-delete'] as const)test(`ordinary revi
  await node.app.close();node=await buildApp(config(dir),{backgroundWorker:false,agent});
  const receipt=(await new Conversations(node.store).get(conversationId)).turns[0].historyEvidenceDependencies!;
  assert.equal(await node.featureServices.evidenceReader.contextDependenciesAllowed(receipt.ids,undefined,true),true,JSON.stringify(receipt));
- const followup=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Why did you reject the second proposal?'}});
- assert.equal(followup.statusCode,200,followup.body);assert.match(seen.at(-1)!.conversation!.turns[0].answer,/second proposal/);assert.equal(seen.at(-1)!.conversation!.turns[0].evidenceStale,true);
- assert.ok(followup.json().evidenceDependencies.ids.includes(original.id),'historical prose keeps its privacy dependency');
+ const followup=await askQuery(node.app,headers,{conversationId,question:'Why did you reject the second proposal?'});
+ assert.match(seen.at(-1)!.conversation!.turns[0].answer,/second proposal/);assert.equal(seen.at(-1)!.conversation!.turns[0].evidenceStale,true);
+ assert.ok(followup.evidenceDependencies!.ids.includes(original.id),'historical prose keeps its privacy dependency');
  const conversations=new Conversations(node.store),working=new WorkingMemory(node.store,conversations);let summaryInput:QueryInput|undefined;
  await working.compact(conversationId,{...defaultLifecycleSettings,recentTurns:0},async input=>{summaryInput=input;return result('Historical second proposal was discussed; reverify current evidence.');});
  assert.match(JSON.stringify(summaryInput!.taskContext),/second proposal/);assert.match(JSON.stringify(summaryInput!.taskContext),/evidenceStale/);
@@ -57,10 +58,10 @@ for(const removal of ['tombstone','capture-delete'] as const)test(`ordinary revi
  assert.equal((await node.app.inject({url:`/api/captures/${original.id}`,headers})).statusCode,removal==='tombstone'?200:404,'independent immutable owner archive semantics stay explicit');
  assert.deepEqual(await node.featureServices.evidenceReader.agent({diagnostics:node.diagnostics}).evidence({ids:[original.id]}),[],'retained dialogue grants no fresh model original read');
  assert.equal((await working.get(await conversations.get(conversationId)))?.text,'Historical second proposal was discussed; reverify current evidence.','ordinary tombstone/delete preserves committed working summary until privacy erasure');
- const after=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Continue with remaining evidence'}});assert.equal(after.statusCode,200,after.body);
+ await askQuery(node.app,headers,{conversationId,question:'Continue with remaining evidence'});
  assert.match(JSON.stringify(seen.at(-1)!.conversation),/Historical second proposal/);
  await node.app.close();node=await buildApp(config(dir),{backgroundWorker:false,agent});
- const again=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Continue after the original was deleted and Central restarted'}});assert.equal(again.statusCode,200,again.body);
+ await askQuery(node.app,headers,{conversationId,question:'Continue after the original was deleted and Central restarted'});
  await withFixtureOwnerModelWork(node,()=>node.working.compact(conversationId,{...defaultLifecycleSettings,recentTurns:0},input=>node.featureServices.queryAgent(input)));
  assert.ok(await node.working.get(await node.conversations.get(conversationId)));
  await node.store.invalidateConversationAnswers([original.id],true);
@@ -68,6 +69,6 @@ for(const removal of ['tombstone','capture-delete'] as const)test(`ordinary revi
  assert.equal(await node.working.get(privateErasure),undefined);
  assert.doesNotMatch(JSON.stringify(privateErasure),/paper glider|earlier second proposal/);
  assert.equal((await node.store.db.get('SELECT count(*) n FROM conversation_retired_roots WHERE id=$1', [original.id]))!.n,0);
- const cleared=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Continue after privacy erasure'}});assert.equal(cleared.statusCode,200,cleared.body);
+ await askQuery(node.app,headers,{conversationId,question:'Continue after privacy erasure'});
  assert.doesNotMatch(JSON.stringify(seen.at(-1)!.conversation),/paper glider|earlier second proposal/);
 });

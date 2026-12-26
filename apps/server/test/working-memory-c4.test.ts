@@ -10,6 +10,7 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {Conversations} from '../src/conversations.js';
 import {WorkingMemory} from '../src/working-memory.js';
 import {defaultLifecycleSettings} from '../src/memory-lifecycle.js';
+import {askQuery} from './helpers/query-run.js';
 
 const result=(answer:string,ids:string[]=[])=>({answer,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1 as const,complete:true,ids}});
 const settings={...defaultLifecycleSettings,contextCharacters:4000,summaryCharacters:1000,recentTurns:1};
@@ -141,7 +142,7 @@ test('explicit references and unread attachments remain dependencies through com
    return node.featureServices.queryAgent(input);
  }));
  const summary=(await node.working.get(await node.conversations.get(id)))!;assert.ok(summary.evidenceDependencies.ids.includes(original));assert.ok(summary.evidenceDependencies.ids.includes(attachment));
- const follow=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Read the earlier dialogue'}});assert.equal(follow.statusCode,200,follow.body);assert.equal(observed,true);
+ await askQuery(node.app,headers,{conversationId:id,question:'Read the earlier dialogue'});assert.equal(observed,true);
  const before=await node.conversations.get(id),downstream=before.turns.at(-1)!;
  assert.ok(downstream.result!.evidenceDependencies!.ids.includes(original));assert.ok(downstream.result!.evidenceDependencies!.ids.includes(attachment));
  await node.store.invalidateConversationAnswers([original],true);

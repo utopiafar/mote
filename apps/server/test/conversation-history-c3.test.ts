@@ -11,6 +11,7 @@ import {Conversations} from '../src/conversations.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {QueryInput} from '@mote/agent';
+import {askQuery,runQuery} from './helpers/query-run.js';
 
 const token='generated-c3-owner',headers={authorization:'Bearer '+token};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
@@ -52,13 +53,13 @@ test('a scoped model history cursor continues after the same private profile res
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
   const id=(await node.conversations.main()).id;
   for(let i=0;i<2;i++)await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_CURSOR_SEED '+i,after},answer('Generated saved answer'));
-  const query=()=>node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Generated cursor query',after}});
-  const first=await query();if(failure)throw failure;assert.equal(first.statusCode,200,first.body);
+  const query=()=>runQuery(node.app,headers,{conversationId:id,question:'Generated cursor query',after});
+  const first=await query();if(failure)throw failure;assert.equal(first.run?.status,'completed',JSON.stringify(first.run));
   await node.app.close();node=await buildApp(config(dir),{backgroundWorker:false,agent});
-  const second=await query();if(failure)throw failure;assert.equal(second.statusCode,200,second.body);assert.equal(resumed,true);
+  const second=await query();if(failure)throw failure;assert.equal(second.run?.status,'completed',JSON.stringify(second.run));assert.equal(resumed,true);
 });
 
-test('a synchronous query cannot read a later turn with the same millisecond timestamp',async t=>{
+test('a standalone query run cannot read a later turn with the same millisecond timestamp',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-c3-boundary-')),after='2026-09-01T00:00:00Z';
   let node!:Awaited<ReturnType<typeof buildApp>>,conversationId='',failure:unknown;
   node=await buildApp(config(dir),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async(input:QueryInput)=>{
@@ -76,8 +77,8 @@ test('a synchronous query cannot read a later turn with the same millisecond tim
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
   conversationId=(await node.conversations.main()).id;
   await node.conversations.append(await node.conversations.get(conversationId),{question:'Generated earlier turn',after},answer('Generated earlier answer'));
-  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Generated bounded query',after}});
-  if(failure)throw failure;assert.equal(response.statusCode,200,response.body);
+  const response=await runQuery(node.app,headers,{conversationId,question:'Generated bounded query',after});
+  if(failure)throw failure;assert.equal(response.run?.status,'completed',JSON.stringify(response.run));
 });
 
 test('history tools enforce the current selection and erase answer previews and attachment names',async t=>{
@@ -122,20 +123,20 @@ test('history tools enforce the current selection and erase answer previews and 
   await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_NEEDLE hidden',evidenceIds:[ids[0]]},answer('GENERATED_HIDDEN answer',ids.slice(0,1)));
   for(let i=0;i<2;i++)await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_NEEDLE visible '+i,evidenceIds:[selected]},answer('GENERATED_VISIBLE answer',[selected]));
   await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_NEEDLE visible',evidenceIds:[selected]},answer(longAnswer,[selected]));
-  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Recall selected history',evidenceIds:[selected]}});
-  if(failure)throw failure;assert.equal(response.statusCode,200,response.body);
+  const response=await runQuery(node.app,headers,{conversationId:id,question:'Recall selected history',evidenceIds:[selected]});
+  if(failure)throw failure;assert.equal(response.run?.status,'completed',JSON.stringify(response.run));
   const bytes=await sharp({create:{width:2,height:2,channels:3,background:'#224466'}}).png().toBuffer(),hash=createHash('sha256').update(bytes).digest('hex');
   const upload=await node.files.begin({sourceId:'generated-c3-source',item:{externalId:'image',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'GENERATED_PRIVATE_ATTACHMENT_NAME',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length},()=>{});
   await node.files.part(upload.uploadId,0,bytes,()=>{});const attachment=(await node.files.commit(upload.uploadId,()=>{})).captureId;
   await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_NEEDLE_ERASED',attachments:[{id:attachment,name:'GENERATED_PRIVATE_ATTACHMENT_NAME',mimeType:'image/png'}]},answer('GENERATED_SECRET_ANSWER',[attachment]));
   const before=await node.app.inject({url:`/api/conversations/${id}?limit=20`,headers});assert.match(before.body,/GENERATED_SECRET_ANSWER/);assert.match(before.body,/GENERATED_PRIVATE_ATTACHMENT_NAME/);
   await node.store.invalidateConversationAnswers([attachment],true);await node.store.delete(attachment);mode='erased';
-  const after=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Recall the erased history',evidenceIds:[attachment]}});
+  const after=await runQuery(node.app,headers,{conversationId:id,question:'Recall the erased history',evidenceIds:[attachment]});
   // A deleted selection itself must be rejected; use an unrestricted follow-up
   // to inspect the erased projection and its search through the actual bridge.
-  assert.notEqual(after.statusCode,200);
-  const follow=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Recall the erased history',evidenceIds:null}});
-  if(failure)throw failure;assert.equal(follow.statusCode,200,follow.body);
+  assert.ok(after.admitted.statusCode!==202||after.run?.status==='failed',JSON.stringify(after.run));
+  const follow=await runQuery(node.app,headers,{conversationId:id,question:'Recall the erased history',evidenceIds:null});
+  if(failure)throw failure;assert.equal(follow.run?.status,'completed',JSON.stringify(follow.run));
   const page=await node.app.inject({url:`/api/conversations/${id}?limit=20`,headers});assert.doesNotMatch(page.body,/GENERATED_SECRET_ANSWER|GENERATED_PRIVATE_ATTACHMENT_NAME/);
   const reference=await node.app.inject({url:`/api/conversations/${id}/references/${attachment}`,headers});assert.equal(reference.json().available,false);
 });
@@ -214,7 +215,6 @@ test('the extended query authority check keeps delivered Memory pins current',as
   await node.store.db.run('INSERT INTO memories(id,created_at,json) VALUES($1,$2,$3)', [memoryId,capturedAt,JSON.stringify(memory)]);
   await node.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',$1,'item',$2,'evidence','{}',now())", [memoryId,evidenceId]);
   const id=(await node.conversations.main()).id;
-  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Generated memory authority',after:'2026-09-01T00:00:00.000Z'}});
-  assert.equal(response.statusCode,200,response.body);
+  await askQuery(node.app,headers,{conversationId:id,question:'Generated memory authority',after:'2026-09-01T00:00:00.000Z'});
   assert.equal(detected,true,'the extended history assertion still validates delivered Memory pins');
 });

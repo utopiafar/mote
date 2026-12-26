@@ -23,6 +23,7 @@ import {createLocalImageProcessing,LOCAL_IMAGE_PROCESSING_INSTANCE,localImagePro
 import {LOCAL_IMAGE_ERRORS,LOCAL_IMAGE_PROTOCOL,localImageRequestSchema,parseLocalImageResponse} from '../src/local-image-contract.js';
 import {requestLocalJson} from '../src/local-http.js';
 import {generatedLocalImages,startLocalImageFixtureWorker,type LocalImageFixture,type LocalImageWorkerFault} from './fixtures/local-image.js';
+import {runQuery} from './helpers/query-run.js';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 
 type Body={model:string;messages:any[];tools:{function:{name:string}}[]};
@@ -125,8 +126,8 @@ async function fixture(t:TestContext){
  const settle=async()=>{await central.perception.tick();for(let i=0;i<30;i++)if(await central.materialOrganizer.tick(100)===0)return;assert.fail('Material organizer did not settle');};
  const query=async(question:string,next:Plan,extra:Record<string,unknown>={})=>{
   assert.deepEqual(errors,[]);plan=next;requests=[];
-  const response=await central.app.inject({method:'POST',url:'/api/query',headers,payload:{question,...extra}});
-  assert.deepEqual(errors,[]);return {response,requests:[...requests]};
+  const settled=await runQuery(central.app,headers,{question,...extra});
+  assert.deepEqual(errors,[]);return {settled,requests:[...requests]};
  };
  return {node:central,headers,images,local,counts,
   setFault(value?:LocalImageWorkerFault){fault=value;worker?.setFault(value);},
@@ -145,8 +146,9 @@ async function fixture(t:TestContext){
    await settle();return String(ack.id);
   },settle,
   async ask(question:string,next:Plan,extra:Record<string,unknown>={}){
-   const {response,requests}=await query(question,next,extra);assert.equal(response.statusCode,200,response.body);
-   return {result:response.json() as QueryResult&{conversationId:string},requests};
+   const {settled,requests}=await query(question,next,extra);assert.equal(settled.admitted.statusCode,202,settled.admitted.body);
+   assert.equal(settled.run?.status,'completed',JSON.stringify(settled.run));
+   return {result:settled.result! as QueryResult&{conversationId:string},requests};
   },
  };
 }

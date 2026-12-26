@@ -10,6 +10,7 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ModelAgentFactory} from '../src/model-agent.js';
 import {TaskRecords} from '../src/task-records.js';
 import {openTestPeer} from './helpers/pg-test-harness.js';
+import {askQuery} from './helpers/query-run.js';
 
 const owner='generated-assistant-draft-owner',headers={authorization:'Bearer '+owner};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:owner,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://model.example.invalid/v1',apiKey:'generated-key',provider:'custom',protocol:'openai-completions',reasoningEffort:'auto',allowUnauthenticatedLocal:false},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}});
@@ -29,14 +30,14 @@ async function fixture(t:TestContext,options:{draft?:boolean;readIds?:string[]}=
   const node=await buildApp(config(directory),{createModelAgent:factory,backgroundWorker:false});
   t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
   const post=(payload:unknown)=>node.app.inject({method:'POST',url:'/api/assistant/commands',headers,payload:payload as object});
-  const query=(payload:unknown)=>node.app.inject({method:'POST',url:'/api/query',headers,payload:payload as object});
+  const query=(payload:Record<string,unknown>)=>askQuery(node.app,headers,payload);
   return {...node,seen,post,query};
 }
 
 test('a model draft can be previewed without creating a task and unoffered commands remain forbidden',async t=>{
-  const f=await fixture(t),response=await f.query({question:'Generated question'});
-  assert.equal(response.statusCode,200,response.body);assert.equal(f.seen[0]?.assistantDraft,true);
-  const body=response.json(),draft=body.draft;
+  const f=await fixture(t),body=await f.query({question:'Generated question'});
+  assert.equal(f.seen[0]?.assistantDraft,true);
+  const draft=body.draft!;
   assert.equal(draft.revision,1);assert.equal(draft.goal,'Generated follow-up');
   assert.deepEqual(draft.scope,{kind:'all'});
   assert.deepEqual(draft.capabilities,['assistant.task.start','assistant.task.preview']);
@@ -74,7 +75,7 @@ test('a source-only conversation keeps its source reader grant on the offered dr
 
 test('an explicit edit starts a distinct immutable task and retries keep their identity',async t=>{
   const f=await fixture(t);
-  const response=await f.query({question:'Generated question'}),body=response.json(),draft=body.draft;
+  const body=await f.query({question:'Generated question'}),draft=body.draft!;
   assert.deepEqual(draft.capabilities,['assistant.task.start','assistant.task.preview']);
   const command={conversationId:body.conversationId,turnId:body.turnId,requestId:draft.requestId,expectedRevision:draft.revision,
     capability:'assistant.task.start',goal:draft.goal,scope:draft.scope};
@@ -105,9 +106,9 @@ test('an explicit edit starts a distinct immutable task and retries keep their i
 
 test('an exact draft replay follows task progress during validation and acceptance but rejects cancellation',async t=>{
   const f=await fixture(t);
-  const {conversationId,turnId,draft}=(await f.query({question:'Generated draft replay'})).json();
-  const command={conversationId,turnId,requestId:draft.requestId,expectedRevision:draft.revision,
-    capability:'assistant.task.start',goal:draft.goal,scope:draft.scope};
+  const {conversationId,turnId,draft}=await f.query({question:'Generated draft replay'});
+  const command={conversationId,turnId,requestId:draft!.requestId,expectedRevision:draft!.revision,
+    capability:'assistant.task.start',goal:draft!.goal,scope:draft!.scope};
   const accepted=await f.post(command);assert.equal(accepted.statusCode,200,accepted.body);
   const receipt=accepted.json(),peer=await openTestPeer(f.store.directory);
   try{
@@ -140,17 +141,15 @@ test('selected-evidence drafts keep their exact source scope and fail after evid
   const f=await fixture(t),id=randomUUID();
   await f.store.ingest({id,deviceId:'generated-device',deviceName:'Generated device',platform:'import',source:'note',
     capturedAt:'2026-11-01T00:00:00Z',durationMs:0,ocrText:'Generated evidence'});
-  const response=await f.query({question:'Generated selected question',evidenceIds:[id]});
-  assert.equal(response.statusCode,200,response.body);
-  const body=response.json(),draft=body.draft;
+  const body=await f.query({question:'Generated selected question',evidenceIds:[id]});
+  const draft=body.draft!;
   assert.deepEqual(draft.scope,{kind:'selection',evidenceIds:[id]});
   const command={conversationId:body.conversationId,turnId:body.turnId,requestId:draft.requestId,expectedRevision:1,
     capability:'assistant.task.preview',goal:draft.goal,scope:draft.scope};
   assert.equal((await f.post(command)).statusCode,200);
   assert.equal((await f.post({...command,scope:{kind:'selection',evidenceIds:[]}})).statusCode,409,'an empty selection is not the stored scope');
   const anchored=await f.query({question:'Generated anchored question',anchorEvidenceIds:[id]});
-  assert.equal(anchored.statusCode,200,anchored.body);
-  assert.equal(anchored.json().draft,undefined,'an anchored query has no representable free-standing task scope');
+  assert.equal(anchored.draft,undefined,'an anchored query has no representable free-standing task scope');
   assert.equal(f.seen.at(-1)?.assistantDraft,undefined);
   const deleted=await f.app.inject({method:'DELETE',url:'/api/captures/'+id,headers});assert.equal(deleted.statusCode,200,deleted.body);
   const after=(await f.post(command)).statusCode;assert.ok([404,409].includes(after),'deleted evidence invalidates the draft');

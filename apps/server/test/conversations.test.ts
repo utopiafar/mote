@@ -12,6 +12,7 @@ import {Conversations} from '../src/conversations.js';
 import {EvidenceStore as Store,StoreError} from '../src/evidence-store.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {QueryInput} from '@mote/agent';
+import {admitQueryRun,askQuery,runQuery,waitQueryRun} from './helpers/query-run.js';
 
 const token='generated-conversation-owner-token',headers={authorization:`Bearer ${token}`};
 const answer=(text='Generated assistant reply')=>({answer:text,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1 as const,complete:true,ids:[] as string[]}});
@@ -23,8 +24,7 @@ test('server conversations survive restart, preserve follow-up dialogue and allo
   let running=await buildApp(config(dir),{agent:agent(async input=>{seen.push(input);return answer('Synthetic first answer');})});
   t.after(async()=>{await running.app.close();rmSync(dir,{recursive:true,force:true});});
   const scope={after:'2026-09-01T00:00:00Z',before:'2026-09-02T00:00:00Z',deviceId:'generated-phone',timeZone:'Asia/Shanghai'};
-  const first=await running.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'关于我那份合成观测笔记',...scope}});
-  assert.equal(first.statusCode,200);const {conversationId,turnId}=first.json();
+  const {conversationId,turnId}=await askQuery(running.app,headers,{question:'关于我那份合成观测笔记',...scope});
   assert.ok(conversationId&&turnId);assert.equal(seen[0].conversation,undefined);
   await running.app.close();
   running=await buildApp(config(dir),{agent:agent(async input=>{seen.push(input);return answer('Synthetic continued answer');})});
@@ -35,8 +35,8 @@ test('server conversations survive restart, preserve follow-up dialogue and allo
   assert.equal((await running.app.inject({method:'DELETE',url:`/api/conversations/${conversationId}`,headers})).statusCode,404);
   const stored=(await new Conversations(running.store).list()).items;assert.equal(stored[0].id,conversationId);assert.equal(stored[0].title,'关于我那份合成观测笔记');
   assert.equal((await running.app.inject({url:'/api/conversations/main',headers})).statusCode,200);
-  const next=await running.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'继续解释它'}});
-  assert.equal(next.statusCode,200);assert.equal(next.json().conversationId,conversationId);assert.notEqual(next.json().turnId,turnId);
+  const next=await askQuery(running.app,headers,{conversationId,question:'继续解释它'});
+  assert.equal(next.conversationId,conversationId);assert.notEqual(next.turnId,turnId);
   assert.equal(seen[1].deviceId,undefined);assert.equal(seen[1].after,undefined);assert.equal(seen[1].before,undefined);assert.equal(seen[1].timeZone,scope.timeZone);
   assert.equal(seen[1].conversation!.historyContext?.conversationId,conversationId);
   const {historyContext:_authority,...visibleContext}=seen[1].conversation!;
@@ -46,10 +46,10 @@ test('server conversations survive restart, preserve follow-up dialogue and allo
   assert.equal(detail.turns[0].result.answer,'Synthetic first answer');
   const reference=await running.app.inject({url:`/api/conversations/${conversationId}/references/${randomUUID()}`,headers});
   assert.equal(reference.statusCode,200);assert.equal(reference.json().available,false);
-  const all=await running.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'使用全部资料继续',after:null,before:null,deviceId:null,timeZone:'UTC'}});
-  assert.equal(all.statusCode,200);assert.equal(seen[2].after,undefined);assert.equal(seen[2].deviceId,undefined);assert.equal(seen[2].timeZone,'UTC');
-  assert.equal((await running.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'invalid',conversation:{turns:[]}}})).statusCode,400);
-  assert.equal((await running.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'invalid',before:'2026-09-01T00:00:00Z',after:'2026-09-02T00:00:00Z'}})).statusCode,400);
+  await askQuery(running.app,headers,{conversationId,question:'使用全部资料继续',after:null,before:null,deviceId:null,timeZone:'UTC'});
+  assert.equal(seen[2].after,undefined);assert.equal(seen[2].deviceId,undefined);assert.equal(seen[2].timeZone,'UTC');
+  assert.equal((await admitQueryRun(running.app,headers,{conversationId,question:'invalid',conversation:{turns:[]}})).response.statusCode,400);
+  assert.equal((await admitQueryRun(running.app,headers,{conversationId,question:'invalid',before:'2026-09-01T00:00:00Z',after:'2026-09-02T00:00:00Z'})).response.statusCode,400);
 });
 
 test('new answers receive bounded visible memory leads and respect explicit archive scope',async t=>{
@@ -67,16 +67,16 @@ test('new answers receive bounded visible memory leads and respect explicit arch
   const proposed=await card('proposed','Generated proposed project choice');
   assert.equal(proposed.memory.status,'proposed');
   await memories.publish(published.memory.id);
-  assert.equal((await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Tell me about this generated project'}})).statusCode,200);
+  await askQuery(app,headers,{question:'Tell me about this generated project'});
   assert.deepEqual(seen[0].openingMemories?.map(item=>[item.id,item.status]),[[published.memory.id,'published']],'a proposed draft is not current memory');
   assert.ok(seen[0].openingMemories!.every(item=>!('evidence' in item)));
   assert.deepEqual(seen[0].openingMemories?.map(item=>item.admission),[{scope:'Generated project',attribution:'user'}]);
   assert.equal(seen[0].openingMemories![0].validFrom,validity.validFrom);assert.equal(seen[0].openingMemories![0].validUntil,validity.validUntil);
   assert.ok(seen[0].openingMemories!.every(item=>!('evidenceIds' in item)&&!('attributionContext' in item)&&!('itemAnnotations' in item)));
-  assert.equal((await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Only later records',after:'2026-09-19T00:00:00Z'}})).statusCode,200);
+  await askQuery(app,headers,{question:'Only later records',after:'2026-09-19T00:00:00Z'});
   assert.deepEqual(seen[1].openingMemories,[]);
   await store.delete(published.original.id);
-  assert.equal((await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Again'}})).statusCode,200);
+  await askQuery(app,headers,{question:'Again'});
   assert.deepEqual(seen[2].openingMemories,[],'ordinary original release withdraws the claim from new answers and cannot fall back to a proposed draft');
   assert.equal((await memories.get(published.memory.id)).status,'published','the existing publication stays available to private lineage checks');
   assert.deepEqual(await store.evidence([published.original.id]),[],'the retained claim grants no original read');
@@ -86,7 +86,7 @@ test('full client login can read and continue saved conversations without listin
   const dir=mkdtempSync(join(tmpdir(),'mote-conversation-auth-'));
   const {app}=await buildApp(config(dir),{agent:agent(async()=>answer())});
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
-  const first=(await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated private dialogue'}})).json();
+  const first=await askQuery(app,headers,{question:'Generated private dialogue'});
   const invitation=(await app.inject({method:'POST',url:'/api/connections/invitations',headers,payload:{serverUrl:'https://synthetic.invalid',label:'Generated phone'}})).json();
   const redeemed=(await app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.invitation.code,deviceId:'fixture-phone',deviceName:'Fixture phone',platform:'android'}})).json();
   const route=`/api/conversations/${first.conversationId}`;
@@ -95,7 +95,7 @@ test('full client login can read and continue saved conversations without listin
   assert.equal((await app.inject({url:'/api/conversations',headers:{authorization:`Bearer ${redeemed.token}`}})).statusCode,404);
   assert.equal((await app.inject({method:'POST',url:'/api/conversations',headers:{authorization:`Bearer ${redeemed.token}`},payload:{}})).statusCode,404);
   assert.equal((await app.inject({method:'DELETE',url:route,headers:{authorization:`Bearer ${redeemed.token}`}})).statusCode,404);
-  assert.equal((await app.inject({method:'POST',url:'/api/query',headers:{authorization:`Bearer ${redeemed.token}`},payload:{question:'continue',conversationId:first.conversationId}})).statusCode,200);
+  await askQuery(app,{authorization:`Bearer ${redeemed.token}`},{question:'continue',conversationId:first.conversationId});
   assert.equal((await app.inject({url:route,headers})).json().turns.length,2);
 });
 
@@ -110,17 +110,18 @@ test('failed answers remain visible and concurrent or deleted conversations cann
     return answer();
   })});
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
-  fail=true;assert.equal((await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated failing question'}})).statusCode,500);
+  fail=true;const failedRun=await runQuery(app,headers,{question:'Generated failing question'});assert.equal(failedRun.admitted.statusCode,202,failedRun.admitted.body);assert.equal(failedRun.run?.status,'failed',JSON.stringify(failedRun.run));assert.equal(failedRun.run?.error?.code,'internal');
   const failedList=await new Conversations(store).list();assert.equal(failedList.items.length,1);assert.equal(failedList.items[0].status,'failed');
   const failed=(await app.inject({url:`/api/conversations/${failedList.items[0].id}`,headers})).json();assert.equal(failed.turns[0].status,'failed');assert.equal(failed.turns[0].question,'Generated failing question');assert.equal(failed.turns[0].error.code,'internal');
-  fail=false;const first=(await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated success'}})).json();
+  fail=false;const first=await askQuery(app,headers,{question:'Generated success'});
   hold=true;
-  const pending=app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:first.conversationId,question:'Held followup'}}).then(value=>value);
+  const pending=await admitQueryRun(app,headers,{conversationId:first.conversationId,question:'Held followup'});
+  assert.equal(pending.response.statusCode,202,pending.response.body);
   await began;
-  assert.equal((await app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:first.conversationId,question:'Concurrent followup'}})).statusCode,409);
+  assert.equal((await admitQueryRun(app,headers,{conversationId:first.conversationId,question:'Concurrent followup'})).response.statusCode,409);
   await new Conversations(store).delete(first.conversationId);
   complete(answer('Must not resurrect deleted conversation'));
-  assert.equal((await pending).statusCode,409);
+  assert.equal((await waitQueryRun(app,headers,pending.id)).status,'failed');
   assert.equal((await new Conversations(store).list()).items.length,1);
 });
 
@@ -132,13 +133,13 @@ test('ordinary capture deletion preserves submitted history but fences in-flight
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
   const record={id:randomUUID(),deviceId:'fixture',deviceName:'Fixture',platform:'import',capturedAt:'2026-09-01T00:00:00Z',source:'note',ocrText:'Generated evidence',durationMs:0};
   await store.ingest(record);
-  const first=(await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated question'}})).json();
-  hold=true;const pending=app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:first.conversationId,question:'Held followup'}}).then(value=>value);await began;
+  const first=await askQuery(app,headers,{question:'Generated question'});
+  hold=true;const pending=await admitQueryRun(app,headers,{conversationId:first.conversationId,question:'Held followup'});assert.equal(pending.response.statusCode,202,pending.response.body);await began;
   await app.inject({method:'DELETE',url:`/api/captures/${record.id}`,headers});deleted=true;complete(answer('Generated late answer must not commit'));
-  assert.equal((await pending).statusCode,409);
+  assert.equal((await waitQueryRun(app,headers,pending.id)).status,'failed');
   const detail=await app.inject({url:`/api/conversations/${first.conversationId}`,headers});
   assert.ok(detail.body.includes('Generated derived sensitive sentinel'));assert.equal(detail.json().turns[0].evidenceUnavailable,true);assert.equal(detail.json().turns[0].evidenceDeleted,undefined);assert.equal(detail.json().turns[0].question,'Generated question');assert.ok(!detail.body.includes('Generated late answer must not commit'));
-  hold=false;const continued=await app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:first.conversationId,question:'Continue with remaining evidence'}});assert.equal(continued.statusCode,200,continued.body);
+  hold=false;await askQuery(app,headers,{conversationId:first.conversationId,question:'Continue with remaining evidence'});
   assert.equal(seen.at(-1)!.conversation!.turns[0].evidenceUnavailable,true);assert.ok(JSON.stringify(seen.at(-1)!.conversation).includes('Generated derived sensitive sentinel'));
   await store.invalidateConversationAnswers([record.id],true);
   const erased=(await app.inject({url:`/api/conversations/${first.conversationId}`,headers})).json();assert.ok(erased.turns.filter((turn:any)=>turn.result).every((turn:any)=>turn.evidenceDeleted));assert.ok(!JSON.stringify(erased).includes('Generated derived sensitive sentinel'));
@@ -149,10 +150,12 @@ test('closing interrupts and drains an interactive query without committing a du
   const began=new Promise<void>(resolve=>{started=resolve;});
   let running=await buildApp(config(dir),{agent:agent(async input=>{calls++;started();await new Promise<void>(resolve=>input.signal!.addEventListener('abort',resolve,{once:true}));return answer('Generated interrupted reply must not persist');})});
   t.after(async()=>{await running.app.close();rmSync(dir,{recursive:true,force:true});});
-  const pending=running.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated in-flight interactive question'}});
-  await began;const closing=running.app.close(),response=await pending;await closing;
-  assert.notEqual(response.statusCode,200);assert.equal(calls,1);
+  const pending=await admitQueryRun(running.app,headers,{question:'Generated in-flight interactive question'});
+  assert.equal(pending.response.statusCode,202,pending.response.body);
+  await began;await running.app.close();
+  assert.equal(calls,1);
   running=await buildApp(config(dir),{agent:agent(async()=>answer())});
+  assert.notEqual((await running.queryRuns.get(pending.id)).status,'completed');
   const history=await new Conversations(running.store).list();
   assert.deepEqual(history.items,[]);assert.equal(calls,1);
 });
