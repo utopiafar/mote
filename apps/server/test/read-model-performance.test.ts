@@ -15,6 +15,7 @@ import {MemoryPipeline} from '../src/memory-pipeline.js';
 import {Conversations} from '../src/conversations.js';
 import {ProcessingRuntime} from '../src/processing-runtime.js';
 import {Indexer} from '../src/indexer.js';
+import {askQuery} from './helpers/query-run.js';
 const note=(text='Generated explicit decision: use local backups.')=>({id:randomUUID(),deviceId:'fixture-device',deviceName:'Fixture',platform:'import',source:'note',capturedAt:'2026-09-21T01:00:00Z',durationMs:0,ocrText:text});
 async function fixture(t:any){const dir=mkdtempSync(join(tmpdir(),'mote-read-models-')),store=await openTestStore(dir);t.after(async ()=>{await store.close();rmSync(dir,{recursive:true,force:true});});return store;}
 
@@ -94,8 +95,8 @@ test('interactive admission stays available while the background agent lane is s
  t.after(async()=>{release();await node.app.close();rmSync(dir,{recursive:true,force:true});});
  const {app,agent}=node;
  const background=withFixtureOwnerModelWork(node,()=>agent.query({question:'Generated background work'}));await new Promise(r=>setImmediate(r));
- const response=await Promise.race([app.inject({method:'POST',url:'/api/query',headers:{authorization:'Bearer synthetic-interactive-token'},payload:{question:'Generated foreground question'}}),new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(Error('Foreground starved by background lane')),1500);timer.unref();})]);
- assert.equal(response.statusCode,200,response.body);release();await background;
+ const response=await Promise.race([askQuery(app,{authorization:'Bearer synthetic-interactive-token'},{question:'Generated foreground question'}),new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(Error('Foreground starved by background lane')),1500);timer.unref();})]);
+ assert.equal(response.answer,'Generated answer');release();await background;
 });
 test('conversation revision prevents stale append after same-millisecond evidence revocation',async t=>{
  const store=await fixture(t),conversations=new Conversations(store),result={answer:'Generated',citations:[],trace:[],runId:randomUUID()};

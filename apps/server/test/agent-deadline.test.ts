@@ -14,6 +14,7 @@ import {buildApp} from '../src/app.js';
 import {agentDeadline} from '../src/plugins/query-runtime.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {hostRun} from './fixtures/host-run.js';
+import {runQuery} from './helpers/query-run.js';
 
 async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<QueryResult>){
   const directory=mkdtempSync(join(tmpdir(),'mote-host-deadline-'));
@@ -86,14 +87,16 @@ test('ordinary query host rejects a late successful result with its typed timeou
   assert.equal(calls,1);const receipts=await f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'failed');assert.equal(receipts[0].estimatedCost,null);
 });
 
-test('HTTP execution timeout still returns 504 and cannot commit a late answer or duplicate a receipt',async t=>{
+test('HTTP execution timeout fails the query run without committing a late answer or duplicating a receipt',async t=>{
   let calls=0,settled!:()=>void;const finished=new Promise<void>(resolve=>settled=resolve);
   const f=await fixture(t,async input=>{
     calls++;await untilAborted(input.signal!);
     await new Promise<void>(resolve=>setImmediate(resolve));settled();return answer();
   });
-  const response=await f.app.inject({method:'POST',url:'/api/query',headers:f.headers,payload:{question:'Generated HTTP deadline question'}});
-  assert.equal(response.statusCode,504);assert.equal(response.json().error,'timeout');
+  const outcome=await runQuery(f.app,f.headers,{question:'Generated HTTP deadline question'});
+  assert.equal(outcome.admitted.statusCode,202,outcome.admitted.body);
+  assert.equal(outcome.run?.status,'failed',JSON.stringify(outcome.run));
+  assert.equal(outcome.run?.error?.code,'timeout');
   await finished;await f.firstTerminal;
   assert.equal(calls,1);const receipts=await f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'failed');
   assert.equal((await f.store.db.get('SELECT count(*) n FROM conversation_turns'))!.n,0);

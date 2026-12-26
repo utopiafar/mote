@@ -18,8 +18,27 @@ for(const code of ['provider_timeout','provider_network','provider_unavailable']
  }}});
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  await node.app.listen({host:'127.0.0.1',port:0});
- const request=(question:string)=>fetch(new URL('/api/query',node.app.listeningOrigin),{method:'POST',headers:{authorization:'Bearer '+config.privateCredential!.token,'content-type':'application/json'},body:JSON.stringify({question})});
- const failed=await request('Generated failing question');assert.equal(failed.status,502);assert.equal((await failed.json()).reason,code);assert.equal(calls,1);
+ const authHeaders={authorization:'Bearer '+config.privateCredential!.token,'content-type':'application/json'};
+ const request=async(question:string)=>{
+  const id=randomUUID();
+  const admitted=await fetch(new URL('/api/query-runs',node.app.listeningOrigin),{method:'POST',headers:authHeaders,body:JSON.stringify({id,input:{question}})});
+  assert.equal(admitted.status,202,await admitted.text());
+  for(let attempt=0;attempt<500;attempt++){
+   const read=await fetch(new URL(`/api/query-runs/${id}`,node.app.listeningOrigin),{headers:authHeaders});
+   assert.equal(read.status,200);
+   const run=await read.json() as any;
+   if(run.status!=='running'){
+    if(run.status!=='completed')return {run};
+    const page=await fetch(new URL(`/api/conversations/${run.conversationId}?anchor=${run.turnId}`,node.app.listeningOrigin),{headers:authHeaders});
+    assert.equal(page.status,200);
+    const turn=(await page.json() as any).turns.find((item:any)=>item.id===run.turnId);
+    return {run,result:turn.result};
+   }
+   await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  throw Error('Generated query run did not settle');
+ };
+ const failed=await request('Generated failing question');assert.equal(failed.run.status,'failed');assert.equal(failed.run.error.reason,code);assert.equal(calls,1);
  assert.equal(node.featureServices.providerAdmission.snapshot().coolingDown,0);
- const next=await request('Generated independent question');assert.equal(next.status,200);assert.equal((await next.json()).answer,'Generated independent answer.');assert.equal(calls,2);
+ const next=await request('Generated independent question');assert.equal(next.run.status,'completed');assert.equal(next.result.answer,'Generated independent answer.');assert.equal(calls,2);
 });

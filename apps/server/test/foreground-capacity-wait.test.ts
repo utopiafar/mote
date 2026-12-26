@@ -18,17 +18,20 @@ const configuration=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataD
 const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(done=>resolve=done);return {promise,resolve};};
 async function until<T>(read:()=>T|Promise<T>,ready:(value:T)=>boolean){const deadline=Date.now()+4000;for(;;){const value=await read();if(ready(value))return value;if(Date.now()>=deadline)assert.fail('Generated capacity fixture did not reach its expected state');await delay(10);}}
 
-for(const feature of ['query','insight'] as const)for(const mode of ['worker-busy','host-cooldown'] as const)test(`synchronous HTTP ${feature} keeps one request alive through ${mode} and publishes once after release`,{timeout:15000},async t=>{
+for(const feature of ['query','insight'] as const)for(const mode of ['worker-busy','host-cooldown'] as const)test(`foreground HTTP ${feature} waits through ${mode} and publishes once after release`,{timeout:15000},async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-foreground-capacity-')),config=configuration(directory);
  let calls=0;
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async(input,lease)=>{lease?.onFinalizer?.('host');calls++;if(mode==='worker-busy'&&calls===1){hostRun(input,{terminal:'failed'});throw new ProviderFailure({category:'transient',code:'rate_limited',retryAfterMs:1000,executionStarted:false});}hostRun(input);return answer(feature==='insight');}}});
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  if(mode==='host-cooldown')await assert.rejects(node.featureServices.providerAdmission.run(node.modelSettings.select(feature==='query'?'chat':'insight').settings,async()=>{throw new ProviderFailure({category:'transient',code:'provider_unavailable',retryAfterMs:1000,executionStarted:false});}),ProviderFailure);
  await node.app.listen({host:'127.0.0.1',port:0});
- const headers={connection:'close',authorization:'Bearer '+config.privateCredential!.token,'content-type':'application/json'},path=feature==='query'?'/api/query':'/api/insights';let settled=false;
- const response=fetch(new URL(path,node.app.listeningOrigin),{method:'POST',headers,body:JSON.stringify(feature==='query'?{question:'Generated capacity question'}:{}),signal:AbortSignal.timeout(12000)}).then(value=>{settled=true;return value;});
+ const headers={connection:'close',authorization:'Bearer '+config.privateCredential!.token,'content-type':'application/json'},queryRunId=randomUUID();let settled=false;
+ const response=feature==='query'
+  ?fetch(new URL('/api/query-runs',node.app.listeningOrigin),{method:'POST',headers,body:JSON.stringify({id:queryRunId,input:{question:'Generated capacity question'}}),signal:AbortSignal.timeout(12000)})
+  :fetch(new URL('/api/insights',node.app.listeningOrigin),{method:'POST',headers,body:JSON.stringify({}),signal:AbortSignal.timeout(12000)}).then(value=>{settled=true;return value;});
+ if(feature==='query'){const accepted=await response;assert.equal(accepted.status,202,await accepted.text());}
  const waiting=await until(async ()=>feature==='query'?(await node.queryRuns.list())[0]:(await node.insightRuns.list())[0],run=>Boolean(run?.execution?.status==='retry_wait'));
- assert.ok(waiting);assert.equal(waiting.status,'running');assert.equal(waiting.error,undefined);assert.equal(waiting.execution!.attempts,0);assert.equal(settled,false);
+ assert.ok(waiting);assert.equal(waiting.status,'running');assert.equal(waiting.error,undefined);assert.equal(waiting.execution!.attempts,0);if(feature==='insight')assert.equal(settled,false);
  const before=await foregroundPublications(node.store);
  assert.equal(calls,mode==='worker-busy'?1:0);assert.equal(before.turns,0);assert.equal(before.insights,0);
  const waitingUsage=await durableUsage(node.store);
@@ -42,6 +45,8 @@ for(const feature of ['query','insight'] as const)for(const mode of ['worker-bus
   const step=(await node.executor.list({operationId})).items.find(step=>step.state==='waiting')!;
   assert.ok(step);assert.equal(step.error,code);assert.equal((await node.executor.failure(step.id))!.availableAt,step.availableAt);
   await delay(Math.max(0,step.availableAt-Date.now())+20);await node.executor.tick();
+  const completed=await response;assert.equal(completed.status,200,await completed.clone().text());
+  const result=await completed.json();assert.equal(result.artifact.title,'Generated review');
  }else{
   // Interactive queries wait in the live runner. The durable row remains
   // running while the HTTP projection reports the provider countdown.
@@ -49,9 +54,13 @@ for(const feature of ['query','insight'] as const)for(const mode of ['worker-bus
   assert.ok(live.execution.failure.retryAfterMs>0&&live.execution.failure.retryAfterMs<=waiting.execution!.failure!.retryAfterMs!);
   assert.equal(await node.queryRuns.status(waiting.id),'running');
   assert.deepEqual((await node.executor.list({operationId})).items,[]);
+  const finished=await until(async()=>{const poll=await fetch(new URL(statusPath+waiting.id,node.app.listeningOrigin),{headers});assert.equal(poll.status,200);return poll.json();},value=>value.status!=='running');
+  assert.equal(finished.status,'completed',JSON.stringify(finished));
+  const conversation=await fetch(new URL(`/api/conversations/${finished.conversationId}?anchor=${finished.turnId}`,node.app.listeningOrigin),{headers});
+  assert.equal(conversation.status,200);
+  const turn=(await conversation.json()).turns.find((item:any)=>item.id===finished.turnId);
+  assert.equal(turn.result.answer,'Generated answer.');
  }
- const completed=await response;assert.equal(completed.status,200,await completed.clone().text());
- const result=await completed.json();assert.equal(feature==='query'?result.answer:result.artifact.title,feature==='query'?'Generated answer.':'Generated review');
  const run=feature==='query'?await node.queryRuns.get(waiting.id):await node.insightRuns.get(waiting.id);assert.equal(run.status,'completed');assert.equal(run.error,undefined);assert.equal(run.execution!.attempts,1);
  const published=await foregroundPublications(node.store);
  assert.equal(published.conversations,feature==='query'?1:0);
