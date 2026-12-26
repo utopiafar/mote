@@ -659,7 +659,7 @@ try{
         request, audio = f.request()
         self.assertTrue(f.health()['dependencies']['ffmpeg'])
         self.assertTrue(f.health()['diarization'])
-        self.assertFalse(f.health()['wespeaker'])
+        self.assertNotIn('wespeaker', f.health())
         recognition = self.response(f.post(request, audio), request)
         diarize = {**request, 'operation': 'diarize', 'checkpoint': recognition['checkpoint'],
                    'speakers': {'mode': 'range', 'min': 1, 'max': 3}}

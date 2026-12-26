@@ -312,9 +312,8 @@ export class FileProcessing {
     const applied=JSON.parse(String(job.policy_json)) as AppliedFilePolicy;
     if(applied.profile.processorId!=='audio.local-dialogue')return false;
     const row=job.config_revision?await db.get("SELECT metadata_json::text AS receipt FROM file_control_state WHERE id=$1 AND kind='file_config_snapshot'",[`fcs:${id}:${String(job.config_revision)}`]):undefined,receipt=row?JSON.parse(String(row.receipt)):undefined;
-    const retired=(ref:{id:string;version:string})=>ref.id===FUNASR_PINS.extract.id&&ref.version!==FUNASR_PINS.extract.version||ref.id===FUNASR_PINS.diarize.id&&ref.version!==FUNASR_PINS.diarize.version||ref.id==='audio.diarize-wespeaker';
-    return applied.profile.diarizationProcessor==='audio.diarize-wespeaker'||
-      Boolean(receipt?.processors?.some(retired))||
+    const retired=(ref:{id:string;version:string})=>ref.id===FUNASR_PINS.extract.id&&ref.version!==FUNASR_PINS.extract.version||ref.id===FUNASR_PINS.diarize.id&&ref.version!==FUNASR_PINS.diarize.version;
+    return Boolean(receipt?.processors?.some(retired))||
       Boolean(receipt?.recipe?.id===FUNASR_PINS.recipe.id&&receipt.recipe.version!==FUNASR_PINS.recipe.version)||
       (await db.all("SELECT (metadata_json#>>'{processor}') AS id,(metadata_json#>>'{version}') AS version FROM pipeline_work_queue WHERE kind='file_step' AND item_id=$1",[id])).some(row=>retired({id:String(row.id),version:String(row.version)}));
   }

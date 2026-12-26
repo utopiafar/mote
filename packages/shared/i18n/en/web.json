@@ -2213,7 +2213,6 @@
   "应用并重新分人": "Apply and reprocess speaker separation",
   "声明范围：{0}–{1}；模型输出 {2} 个匿名标签，需试听确认。": "Declared range: {0}–{1}; the model produced {2} anonymous labels. Listen to confirm.",
   "声学候选与版本": "Acoustic candidates and versions",
-  "候选评分是轮廓系数，不是概率或身份置信度。": "Candidate scores are silhouette coefficients, not probabilities or identity confidence.",
   "含不确定片段": "Contains uncertain segments",
   "展开 {0} 个原始片段": "Expand {0} original segments",
   "归档与处理说明": "Archival and processing",

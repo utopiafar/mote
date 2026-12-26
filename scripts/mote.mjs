@@ -17,7 +17,7 @@ const help = `Mote central profiles (Node 24+, default: dev; prod requires --pro
   launchd [--profile NAME] [--home PATH] [--node ABSOLUTE_NODE]
   migrate-storage-owner [--profile NAME] [--home PATH] (Docker only, stopped; preserve a backup first)
   media-runtime --role ocr|dialogue|local-image [--profile NAME] [--home PATH] [--python PYTHON_BINARY] (Native profile, stopped)
-  media-import --role ocr|dialogue|speaker-wespeaker|local-image --from DIRECTORY [--profile NAME] [--home PATH] (verified offline model bundle)
+  media-import --role ocr|dialogue|local-image --from DIRECTORY [--profile NAME] [--home PATH] (verified offline model bundle)
   tls --enable|--disable [--profile NAME] [--home PATH]
   plugin-pack --manifest FILE --payload DIR --out DIR
   plugin-validate --manifest FILE --zip FILE [--host central] [--host-dependencies JSON]
@@ -84,7 +84,7 @@ async function main() {
     });print(result);return;
   }
   if (command === 'media-import') {
-    if(!['ocr','dialogue','speaker-wespeaker','local-image'].includes(values.role)||!values.from)throw Error('media-import requires --role ocr|dialogue|speaker-wespeaker|local-image and --from DIRECTORY');
+    if(!['ocr','dialogue','local-image'].includes(values.role)||!values.from)throw Error('media-import requires --role ocr|dialogue|local-image and --from DIRECTORY');
     const source=resolve(values.from),info=await stat(source);if(!info.isDirectory())throw Error('Model source must be a directory');
     await withProfileLock(p,async()=>{
       if(p.meta.runtime==='native'){

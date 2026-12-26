@@ -462,7 +462,7 @@ class AudioWorker:
             ready = bool(ffmpeg and self.identity and not self.stopping.is_set())
             dependencies = {'ffmpeg': ffmpeg, 'funasr': missing != 'component_missing' and self.error != 'component_missing'}
             result = {'version': 1, 'protocol': contract.PROTOCOL, 'execution': 'local',
-                      'asr': ready, 'diarization': ready, 'wespeaker': False,
+                      'asr': ready, 'diarization': ready,
                       'busy': self.busy, 'loading': self.loading, 'keepWarm': bool(self.settings.get('keep_warm', False)),
                       'dependencies': dependencies,
                       'missingDependencies': [name for name, available in dependencies.items() if not available]}

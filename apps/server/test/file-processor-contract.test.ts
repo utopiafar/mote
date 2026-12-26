@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
-import {fileProcessingSchema} from '@mote/shared';
+import {diarizationSchema,fileDiarizationOptionsSchema,fileProcessingSchema,mediaRoleSchema} from '@mote/shared';
 import {HttpTranscriptionProvider,ProcessorRegistry,FileProcessorRuntime,installFileProcessorContributions,type FileProcessor} from '../src/file-processors.js';
 import {FUNASR_PINS,funasrTranscriptOutput,funasrDialogueOutput} from '../src/funasr-contract.js';
 import {defaultFileRecipe,defaultFileOutput} from '../src/file-recipes.js';
@@ -72,6 +72,10 @@ test('the default local recording capability installs the current recipe and nat
   assert.equal(runtime.outputs.get(funasrDialogueOutput).kind,'dialogue');assert.equal(audio.parameters!.find(p=>p.key==='deduplicate')!.default,true);
   assert.ok(diarize.dependencies!.settings.includes('speakerMin'));assert.ok(diarize.dependencies!.settings.includes('speakerMax'));
   assert.throws(()=>runtime.registry.get('audio.diarize-wespeaker'),/unavailable/);
+  assert.equal(mediaRoleSchema.safeParse('speaker-wespeaker').success,false);
+  assert.equal(fileDiarizationOptionsSchema.safeParse({processor:'audio.diarize-wespeaker',speakerCount:2,range:null}).success,false);
+  assert.equal(diarizationSchema.safeParse({durationMs:1000,engine:'test',expectedSpeakers:2,observedSpeakers:2,overlapDetection:'unknown',segments:[],estimate:{method:'bounded-silhouette-v1',selectedClusters:2,needsReview:true,scoreGap:0.1,candidates:[{clusters:2,observedSpeakers:2,score:0.5,segments:[]}]}}).success,false);
+  assert.equal(diarizationSchema.safeParse({durationMs:1000,engine:'test',expectedSpeakers:2,observedSpeakers:2,overlapDetection:'unknown',segments:[],modelProvenance:{embedding:'wespeaker-zh',embeddingSha256:'a'.repeat(64),segmentationSha256:'b'.repeat(64),runtime:'onnx',threshold:0.5,minDurationOn:0.1,minDurationOff:0.3,threads:1}}).success,false);
   const plan=runtime.recipes.resolve(FUNASR_PINS.recipe,{semanticTurns:true});assert.deepEqual(plan.steps.map(s=>s.name),['extract','diarize','align','cleanup','turns']);assert.deepEqual(plan.steps.find(s=>s.name==='align')!.stage,FUNASR_PINS.align);
   assert.equal(runtime.recipes.resolve(FUNASR_PINS.recipe,{semanticTurns:false,deduplicate:false}).steps.find(s=>s.name==='cleanup')!.active,false);
  }finally{await runtime.close();}

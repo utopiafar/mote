@@ -83,7 +83,7 @@ export interface FileProcessor {
   /** Compose the selected diarizer, exact alignment and optional semantic grouping. */
   dialogue?:boolean;
   /** Opt into the host-managed dialogue worker's model availability/version. */
-  managedModel?:'dialogue'|'speaker-wespeaker';
+  managedModel?:'dialogue';
   /** Omitted dependencies conservatively include all settings and parameters. */
   dependencies?:{settings:(keyof FileProcessingSettings)[];parameters?:string[]};
   /** Output depends only on original bytes, MIME and the pinned processor inputs,
@@ -105,7 +105,7 @@ export class ProcessorRegistry {
     if(!/^[a-z][a-z0-9.-]{0,99}$/.test(processor.id)||typeof processor.version!=='string'||!processor.version||typeof processor.name!=='string'||!['extract','diarize'].includes(processor.stage)||!Array.isArray(processor.mediaTypes)||processor.mediaTypes.some(type=>typeof type!=='string')||typeof processor.process!=='function'||this.entries.has(processor.id))throw new Error('Invalid or duplicate file processor');
     if(processor.awaitResponseOnCancel!==undefined&&typeof processor.awaitResponseOnCancel!=='boolean')throw new Error('Invalid processor cancellation capability');
     if(processor.dialogue&&(processor.stage!=='extract'||!processor.mediaTypes.length||!processor.mediaTypes.every(type=>type.startsWith('audio/'))))throw new Error('Dialogue composition requires an audio extraction processor');
-    if(processor.managedModel!==undefined&&!['dialogue','speaker-wespeaker'].includes(processor.managedModel))throw new Error('Unknown managed processing model');
+    if(processor.managedModel!==undefined&&processor.managedModel!=='dialogue')throw new Error('Unknown managed processing model');
     if(processor.reuseByContent!==undefined&&(typeof processor.reuseByContent!=='boolean'||processor.stage!=='extract'))throw new Error('Invalid content reuse capability');
     if(processor.dialogue!==undefined&&typeof processor.dialogue!=='boolean'||processor.localOnly!==undefined&&typeof processor.localOnly!=='boolean'||processor.allowSummary!==undefined&&typeof processor.allowSummary!=='boolean')throw new Error('Invalid processing capability');
     if(processor.optionalService!==undefined&&(typeof processor.optionalService!=='boolean'||!processor.serviceKind))throw new Error('Invalid optional processing service');

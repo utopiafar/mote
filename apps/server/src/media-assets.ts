@@ -13,7 +13,6 @@ type Item=Content&{name:string;official:string;mirror?:string;extract?:{entry:st
 type ModelSource={id:string;repository:string;revision:string;license:string;directory:string;upstream?:string};
 type Catalog={version:string;files:Item[];models?:Record<string,ModelSource>};
 const paddle='https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0';
-const sherpa='https://github.com/k2-fsa/sherpa-onnx/releases/download';
 // Immutable repository revisions, upstream sizes/LFS digests, and SHA-256 of
 // the exact non-LFS config/tokenizer/code bytes. Never resolve main/master at
 // install time. The conversion card has inconsistent base-model metadata; its
@@ -39,7 +38,6 @@ export function dialogueCatalog(qwen:boolean):Catalog {
   return {version,models,files};
 }
 export const MEDIA_CATALOG:Record<MediaRole,Catalog>={
-  'speaker-wespeaker':{version:'wespeaker-zh-cnceleb-resnet34-f86cd6c5',files:[{name:'speaker.onnx',size:26534363,sha256:'f86cd6c509f331f0e20b07bd48d1b2eb7de54202643401c4e84695ac861a0e5a',official:`${sherpa}/speaker-recongition-models/wespeaker_zh_cnceleb_resnet34.onnx`}]},
   ocr:{version:'pp-ocrv5-mobile-onnx-1',files:[
     {name:'det.tar',size:4843520,sha256:'781056046c9ed77a15c94681605db6a0f62317c2e9cce6931c71da2478d4bc30',official:`${paddle}/PP-OCRv5_mobile_det_onnx_infer.tar`,extract:{kind:'tar',entry:'PP-OCRv5_mobile_det_onnx_infer/inference.onnx',destination:'det/inference.onnx',output:{size:4826518,sha256:'a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d'},config:{size:903,sha256:'98069072e1b6b37d727fd9d9f11725faa46d6ea0de012f2ed26caea011c37699'}}},
     {name:'rec.tar',size:16701440,sha256:'f7e792bc836f36e7ef895ad47c426d75b0b75b1650caa6d63fe9418441ffba8c',official:`${paddle}/PP-OCRv5_mobile_rec_onnx_infer.tar`,extract:{kind:'tar',entry:'PP-OCRv5_mobile_rec_onnx_infer/inference.onnx',destination:'rec/inference.onnx',output:{size:16534782,sha256:'da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092'},config:{size:148345,sha256:'5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e'}}},
@@ -131,7 +129,7 @@ export function mediaModelIdentities(role:MediaRole){
 type Signature=Pick<Stats,'size'|'mtimeMs'|'ctimeMs'|'ino'>;
 const signature=(stat:Stats):Signature=>({size:stat.size,mtimeMs:stat.mtimeMs,ctimeMs:stat.ctimeMs,ino:stat.ino});
 const sameSignature=(a:Signature,b:Signature)=>Object.entries(a).every(([key,value])=>b[key as keyof Signature]===value);
-// Only the small OCR/speaker files use synchronous content checks on metadata
+// Only the small OCR files use synchronous content checks on metadata
 // changes. Keep reads bounded and never certify a file replaced during hashing.
 const sha256FileSync=(path:string,expected:Stats)=>{
   const fd=openSync(path,constants.O_RDONLY);
