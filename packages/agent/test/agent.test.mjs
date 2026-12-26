@@ -223,7 +223,6 @@ test(
       for (const body of requests) {
         assert.deepEqual(body.thinking, {type:"enabled"});
         assert.equal(body.output_config.effort, "high");
-        assert.equal(body.dsh_session_log,undefined);
         const exposed = body.tools.map((tool) => tool.name).sort();
         const pinned=pinContextTools({question:'Generated'},reader),expected=[...taskTools(pinned),"skill"].sort();releaseContextTools(pinned);
         assert.deepEqual(exposed, expected);

@@ -23,7 +23,7 @@ import {CODEX_RUNTIME_ID, createCodexRuntimeProvider, prepareCodexRun, type Code
 import {runtimeService, type RuntimeCapabilities, type RuntimeProvider, type RuntimeToolCall, type RuntimeToolDefinition} from './runtime/contracts.js';
 import {createDirectBinding, createDirectLease, createDirectScope, type DirectScope} from './runtime/direct-scope.js';
 import {HTTP_RUNTIME_ID, createHttpRuntimeProvider, httpModelConfigured, prepareHttpRun, type HttpModelAdapter} from './runtime/http/provider.js';
-import {ImportCapabilityRegistry, type ImportAgentLaunch, type ImportCapability, type ImportCapabilityDescriptor} from './runtime/import-capability.js';
+import {ImportCapabilityRegistry, type ImportCapability, type ImportCapabilityDescriptor} from './runtime/import-capability.js';
 import {resolveRunSelection, type ResolvedRunSelection, type TrustedRuntimeLaunch} from './runtime/profile.js';
 import {bundledSkills, SKILL_VERSION} from './skills.js';
 import {taskTools} from './task-context.js';
@@ -1016,7 +1016,7 @@ export class MoteAgentService extends Service {
   }
 
   /** Create an import capability resolved through registered Cordis import runtimes. */
-  createImportAgent(options: Omit<AgentOptions, 'reader'>, prepareLaunch?: ImportAgentLaunch): ImportCapability {
+  createImportAgent(options: Omit<AgentOptions, 'reader'>): ImportCapability {
     validateModelOptions(options);
     if (options.protocol === 'cli-plugin') {
       const binding = options.cliRuntime ?? (options.pluginInstanceId ? this.cliBindings.get(options.pluginInstanceId) : undefined);
@@ -1025,7 +1025,7 @@ export class MoteAgentService extends Service {
     }
     const registry = new ImportCapabilityRegistry();
     for (const descriptor of this.importCapabilities.values()) registry.register(descriptor);
-    return registry.create(options, prepareLaunch);
+    return registry.create(options);
   }
 }
 
@@ -1089,11 +1089,11 @@ export function createAgent(options: AgentOptions): AgentHandle {
 }
 
 /** Public Import Agent facade resolved through Cordis-registered import runtimes. */
-export function createImportAgent(options: Omit<AgentOptions, 'reader'>, prepareLaunch?: ImportAgentLaunch): ImportCapability {
+export function createImportAgent(options: Omit<AgentOptions, 'reader'>): ImportCapability {
   const existing = options.ctx?.get('moteAgent');
-  if (existing) return existing.createImportAgent(options, prepareLaunch);
+  if (existing) return existing.createImportAgent(options);
   const owned = createDefaultAgentContext();
-  const capability = owned.moteAgent.createImportAgent(options, prepareLaunch);
+  const capability = owned.moteAgent.createImportAgent(options);
   return {
     prepare: capability.prepare,
     async close() {

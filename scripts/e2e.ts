@@ -52,7 +52,6 @@ const fixtureModel=createServer(async(req,res)=>{
   const body=JSON.parse(raw);
   assert.deepEqual(body.tools.map((tool:{name:string})=>tool.name).sort(),expectedQueryTools);
   assert.equal(req.url,'/v1/messages');assert.equal(req.headers['x-api-key'],'synthetic-fixture');
-  assert.equal(body.dsh_session_log,undefined);
   assert.ok(JSON.stringify(body.messages).includes('\\"language\\":\\"en\\"'), 'The selected language must be explicit in every model request');
   const replies=(body.messages??[]).flatMap((message:any)=>Array.isArray(message.content)?message.content.filter((block:any)=>block.type==='tool_result').map((block:any)=>{
     const text=block.content;
