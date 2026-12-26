@@ -104,6 +104,10 @@ internal class LibraryReadState {
         const val SIGNED_OUT = "先登录中央，各页面会共用这次登录"
         const val OFFLINE = "中央暂不可用 · 保留本机状态，恢复连接后重试"
 
+        /** A withdrawal invalidates both remote bodies and proofs attached to local rows. */
+        fun withdrawn(error: Throwable?) = error is CentralFailure &&
+            (error.status in setOf(401, 403, 404, 409, 410) || error.code == "connection_revoked")
+
         /** Translate one Central read failure into the single page-level state. */
         fun centralFailure(error: Throwable, signedOut: Boolean): Failure {
             val failure = error as? CentralFailure

@@ -1,12 +1,22 @@
 package dev.mote.collector
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The two independent Library readers must publish one truthful page state. */
 class LibraryReadStateTest {
+    @Test fun onlyWithdrawalInvalidatesRetainedCentralRows() {
+        for (status in listOf(401, 403, 404, 409, 410)) {
+            assertTrue("HTTP $status", LibraryReadState.withdrawn(CentralFailure(status)))
+        }
+        assertTrue(LibraryReadState.withdrawn(CentralFailure(503, "connection_revoked")))
+        assertFalse(LibraryReadState.withdrawn(CentralFailure(503)))
+        assertFalse(LibraryReadState.withdrawn(java.io.IOException("offline")))
+    }
+
     private fun LibraryReadState.localEmpty() {
         localSettled(epoch, LibraryReadState.Stream.CAPTURES)
         localSettled(epoch, LibraryReadState.Stream.SOURCES)

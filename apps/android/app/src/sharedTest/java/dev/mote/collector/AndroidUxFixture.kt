@@ -27,6 +27,7 @@ internal class AndroidUxFixture : AutoCloseable {
     val requests = CopyOnWriteArrayList<String>()
     val versions = ConcurrentHashMap<String, Int>()
     val failures = ConcurrentHashMap<String, Int>()
+    @Volatile var libraryBrowseItems = JSONArray()
     @Volatile var revision = "first"
     @Volatile var hold: Hold? = null
     @Volatile var onEvents: ((Socket) -> Unit)? = null
@@ -117,6 +118,7 @@ internal class AndroidUxFixture : AutoCloseable {
             LIBRARY -> page(JSONArray().put(capture())).put("matches", JSONArray())
             "/api/context/search" -> page(JSONArray().put(JSONObject().put("id", ID)))
             "/api/capture-browser/$ID" -> capture()
+            "/api/library/browse" -> page(libraryBrowseItems)
             "/api/library/source-view" -> page().put("matches", JSONArray())
             "/api/connections/self" -> JSONObject().put("credential", JSONObject().put("scope", "owner"))
             "/api/ui/plugin-pages" -> JSONObject().put("schemaVersion", 1).put("revision", version).put("pages", JSONArray())

@@ -6,7 +6,9 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
 import dev.mote.collector.plugins.AssistantPlugin
+import dev.mote.collector.plugins.LibrarySourceFilter
 import dev.mote.collector.plugins.SyncPlugin
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -313,11 +315,14 @@ class AndroidUxRetentionTest {
         pull.triggerRefresh()
         await("failed search refresh") { !pull.isRefreshing }
         assertNotNull(activity.uxText("Library 1"))
+        assertNotNull(activity.uxText(MoteI18n.text("读取失败")))
         fixture.failures.remove(capture)
         fixture.versions[capture] = 2
         pull.triggerRefresh()
         assertNotNull(activity.uxText("Library 1"))
         await("new search results") { !pull.isRefreshing && activity.uxText("Library 2") != null }
+        assertNull(activity.uxText("Library 1"))
+        assertNull(activity.uxText(MoteI18n.text("读取失败")))
         search.setText("")
         fun record(title: String) {
             app.queue().enqueue(JSONObject().put("id", java.util.UUID.randomUUID().toString())
@@ -332,6 +337,113 @@ class AndroidUxRetentionTest {
         pull.triggerRefresh()
         assertNotNull(activity.uxText("Phone one"))
         await("phone read complete") { !pull.isRefreshing && activity.uxText("Phone two") != null }
+    }
+
+    @Test fun scopedRefreshKeepsTheLastCompletePageButWithdrawalRemovesRemoteRowsAndNoteProofs() {
+        val capture = "/api/capture-browser/${AndroidUxFixture.ID}"
+        val browse = "/api/library/browse"
+        val local = JSONObject().put("id", java.util.UUID.randomUUID().toString())
+            .put("deviceId", Settings(app).deviceId).put("source", "note")
+            .put("capturedAt", java.time.Instant.now().toString()).put("ocrText", "Library local")
+            .put("privacy", JSONObject().put("excluded", false))
+        app.queue().enqueue(local, null)
+        val proof = JSONObject().put("id", local.getString("id")).put("deviceId", local.getString("deviceId"))
+            .put("libraryVersion", app.captureLibraryVersion(local, null))
+        fun material(id: String) = JSONObject().put("entryType", "material").put("contentAt", AndroidUxFixture.TIME)
+            .put("material", JSONObject().put("id", id).put("title", "Library $id").put("revision", "r1"))
+        fixture.libraryBrowseItems = JSONArray().put(material("twin").put("noteOriginal", proof)).put(material("separate"))
+        val search = LibrarySearchView(activity) {}
+        fun refresh() {
+            search.reset("Library", "all", "", "", LibrarySourceFilter.All, preserveVisible = true)
+            await("scoped reads settled") { !search.loading }
+        }
+        try {
+            refresh()
+            val first = search.results()
+            val remote = first.captures.single { it.remoteOnly }
+            assertEquals("Library 1", remote.item.getString("windowTitle"))
+            assertEquals(LibraryCaptureProjection.Remote.READABLE, first.captures.single { it.local != null }.remote)
+            assertEquals("separate", first.originals.single().item.getString("id"))
+
+            // The capture detail succeeds, then the material read fails. Don't mix pages.
+            fixture.versions[capture] = 2
+            fixture.failures[browse] = 503
+            refresh()
+            assertEquals(MoteI18n.text("读取失败"), search.notice())
+            val retained = search.results()
+            assertSame(remote.item, retained.captures.single { it.remoteOnly }.item)
+            assertSame(first.originals.single(), retained.originals.single())
+
+            fixture.failures[browse] = 403
+            refresh()
+            assertEquals(MoteI18n.text("已失效"), search.notice())
+            assertFalse(search.hasMore)
+            assertFalse(search.hasRemoteResults)
+            val remaining = search.results()
+            assertTrue(remaining.originals.isEmpty())
+            assertEquals(local.getString("id"), remaining.captures.single().identity.id)
+            assertEquals(LibraryCaptureProjection.Remote.UNKNOWN, remaining.captures.single().remote)
+            fixture.failures[browse] = 503
+            refresh()
+            assertFalse("an outage must not restore withdrawn rows", search.hasRemoteResults)
+            assertEquals(LibraryCaptureProjection.Remote.UNKNOWN, search.results().captures.single().remote)
+
+            fixture.failures.remove(browse)
+            refresh()
+            assertEquals("Library 2", search.results().captures.single { it.remoteOnly }.item.getString("windowTitle"))
+            fixture.failures[capture] = 503
+            search.reset("different", "all", "", "", LibrarySourceFilter.All, preserveVisible = true)
+            assertFalse("a different query starts empty", search.hasRemoteResults)
+            await("changed query failed") { !search.loading }
+            assertTrue(search.results().captures.isEmpty())
+            assertTrue(search.results().originals.isEmpty())
+        } finally { search.close() }
+    }
+
+    @Test fun scopedWithdrawalStillClearsRetainedRowsWhenAnotherRefreshIsQueued() {
+        tab("Library")
+        val pull = activity.uxPull()
+        val capture = "/api/capture-browser/${AndroidUxFixture.ID}"
+        pull.findViewWithTag<EditText>("library-search").setText("Library")
+        await("scoped query") { capture in fixture.requests && activity.uxText("Library 1") != null }
+        val reads = fixture.requests.count { it == capture }
+        fixture.failures[capture] = 410
+        AndroidUxFixture.Hold(capture).use { hold ->
+            fixture.hold = hold
+            pull.triggerRefresh()
+            await("withdrawal held") { hold.started.count == 0L }
+            tab("Feed")
+            activity.uxTab("Library")
+            fixture.failures[capture] = 503
+            pull.triggerRefresh()
+            assertTrue(pull.isRefreshing)
+            assertNotNull(activity.uxText("Library 1"))
+        }
+        await("queued refresh failed") { fixture.requests.count { it == capture } >= reads + 2 && !pull.isRefreshing }
+        assertNull(activity.uxText("Library 1"))
+        tab("Feed")
+        activity.uxTab("Library")
+        assertNull("returning must not hydrate withdrawn results", activity.uxText("Library 1"))
+    }
+
+    @Test fun signOutDropsScopedResultsWhileTheLibraryTabIsHidden() {
+        tab("Library")
+        val pull = activity.uxPull()
+        val capture = "/api/capture-browser/${AndroidUxFixture.ID}"
+        val tag = "library-record:${AndroidUxFixture.ID}"
+        pull.findViewWithTag<EditText>("library-search").setText("Library")
+        await("scoped query") { capture in fixture.requests && activity.uxText("Library 1") != null }
+        fixture.failures[capture] = 503
+        pull.triggerRefresh()
+        await("retained after outage") { !pull.isRefreshing }
+        tab("Feed")
+        assertNotNull(pull.findViewWithTag<View>(tag))
+        controller.pause()
+        Settings(app).signOut()
+        controller.resume()
+        assertNull("hidden row discarded before tab return", pull.findViewWithTag<View>(tag))
+        activity.uxTab("Library")
+        assertNull(activity.uxText("Library 1"))
     }
 
     @Test fun withdrawnDataIsDiscardedAndCannotHydrateOnBack() {
