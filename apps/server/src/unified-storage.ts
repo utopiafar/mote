@@ -66,6 +66,8 @@ export const OUTBOUND_EXPORTS_KINDS=[
 
 export const MEMORY_CONTROL_STATE_KINDS=[
   'memory_recipe_setting',
+  // Frozen in Epoch 8 `memory_control_state` CHECK constraint; unused by runtime.
+  'mem_auto_fence',
   'mem_ctrl_cmd',
   'mem_int_delivery',
   'mem_lifecycle_state',

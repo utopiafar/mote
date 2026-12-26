@@ -98,7 +98,7 @@ test('built-in memory binding control wires pause/resume/stop hooks, survives st
   await current.close();
 });
 
-test('retired external-memory cutover barrier APIs and mem_auto_fence kind are removed',async t=>{
+test('retired external-memory cutover barrier APIs are removed while Epoch 8 CHECK constraint stays stable',async t=>{
   const path=directory(t);
   const store=await openTestStore(path),automation=new MemoryAutomation(store);
   t.after(async()=>{await store.close();});
@@ -106,7 +106,8 @@ test('retired external-memory cutover barrier APIs and mem_auto_fence kind are r
   assert.equal('freeze' in automation,false);
   assert.equal('release' in automation,false);
   assert.equal('retireLegacyBarrier' in automation,false);
-  assert.equal((MEMORY_CONTROL_STATE_KINDS as readonly string[]).includes('mem_auto_fence'),false);
+  assert.equal((MEMORY_CONTROL_STATE_KINDS as readonly string[]).includes('mem_auto_fence'),true,'retained solely for Epoch 8 memory_control_state CHECK constraint fingerprint');
+  assert.equal((await store.db.get("SELECT COUNT(*) AS n FROM memory_control_state WHERE kind='mem_auto_fence'"))?.n,0);
   const view=await automation.view();
   assert.equal(view.state,'enabled');
   assert.equal('blockedReason' in view,false);
