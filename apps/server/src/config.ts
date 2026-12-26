@@ -18,6 +18,7 @@ import { notificationSettingsSchema } from './notification-configuration.js';
 import { assistantSettingsSchema } from './assistant-configuration.js';
 import type { ConfigDomainReference, ConfigDomainRegistration, ConfigService } from './config-service.js';
 import { defaultLogMaxBytes, logRetentionFromDocument, LogRetentionError, MAX_LOG_FILE_BYTES, DEFAULT_LOG_RETENTION, type LogRetention, MiB } from './log-retention-config.mjs';
+import { LEGACY_ENCRYPTION_ERROR } from './legacy-encryption-check.mjs';
 
 export const repositoryRoot = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 export type {ConfigurationPlatformOptions} from './plugins/configuration-platform.js';
@@ -268,15 +269,6 @@ export function validateResolvedConfigDocument(document: ConfigDocument, private
 }
 
 function normalizedDocument(saved: Record<string, unknown>, resolved: Record<string, unknown>): ConfigDocument {
-  // Strip retired top-level domains so existing mote.yaml files upgrade cleanly.
-  if (Object.hasOwn(saved, 'activity')) {
-    const { activity: _savedActivity, ...cleanSaved } = saved;
-    saved = cleanSaved;
-  }
-  if (Object.hasOwn(resolved, 'activity')) {
-    const { activity: _resolvedActivity, ...cleanResolved } = resolved;
-    resolved = cleanResolved;
-  }
   const root = z.object({ version: z.literal(1), revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).passthrough().safeParse(saved);
   if (!root.success) throw new ConfigError(root.error.issues[0]?.path.join('.') || 'configuration');
   const result: ConfigDocument = { ...root.data };
@@ -287,11 +279,7 @@ function normalizedDocument(saved: Record<string, unknown>, resolved: Record<str
   if (resolved.storage && typeof resolved.storage === 'object' && !Array.isArray(resolved.storage)) {
     const rawStorage = resolved.storage as Record<string, unknown>;
     if (rawStorage.contentEncryptionEnabled === true) {
-      throw new ConfigError('storage.contentEncryptionEnabled', 'Application-layer content encryption has been removed. Run node ops/decrypt-legacy-vault.mjs --data <dataDir>, then remove contentEncryptionEnabled and dataKey from mote.yaml');
-    }
-    if ('contentEncryptionEnabled' in rawStorage || 'dataKey' in rawStorage) {
-      const { contentEncryptionEnabled: _enc, dataKey: _key, ...cleanStorage } = rawStorage;
-      resolved = { ...resolved, storage: cleanStorage };
+      throw new ConfigError('storage.contentEncryptionEnabled', LEGACY_ENCRYPTION_ERROR);
     }
   }
   for (const domain of domains) {

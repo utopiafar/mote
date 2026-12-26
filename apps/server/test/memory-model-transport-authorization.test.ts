@@ -176,10 +176,12 @@ test('the Memory budget preset changes the actual HTTP allowance on the existing
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const headers={authorization:'Bearer '+token};
  const view=(await node.app.inject({url:'/api/model-settings',headers})).json<ModelSettingsView>();
- const budget=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:view.revision,defaults:{...view.defaults,memory:'generated-long'},memoryBudgetProfileId:'generated-long'}});
+ const rejected=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:view.revision,defaults:{...view.defaults,memory:'generated-long'},memoryBudgetProfileId:'generated-long'}});
+ assert.equal(rejected.statusCode,400,rejected.body);
+ const budget=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:view.revision,defaults:{...view.defaults,memory:'generated-long'}}});
  assert.equal(budget.statusCode,200,budget.body);
  assert.equal(budget.json<ModelSettingsView>().defaults.memory,'generated-long');
- assert.equal('memoryBudgetProfileId' in (await node.app.inject({url:'/api/model-settings',headers})).json<Record<string,unknown>>(),false,'retired memoryBudgetProfileId is silently ignored and omitted on read');
+ assert.equal('memoryBudgetProfileId' in (await node.app.inject({url:'/api/model-settings',headers})).json<Record<string,unknown>>(),false,'retired memoryBudgetProfileId is rejected and never exposed on read');
  await authorizeFixtureModels(node);
  const sourceId='generated-request-budget';
  await node.sources.register({id:sourceId,name:'Generated budget source',kind:'custom',deviceId:'generated',platform:'import'});

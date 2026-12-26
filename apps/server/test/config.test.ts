@@ -185,7 +185,7 @@ for (const setting of [undefined, 2 * 1024 * 1024, 100 * 1024 * 1024]) {
 
 test('selected YAML ignores ordinary ambient environment variables and old environment files', t => {
   const { file, write, root } = fixture(t);
-  write({ server: { port: 48123 }, execution: { llmConcurrency: 6, agentConcurrency: 8 }, models: { deployment: { model: 'file-model' } } });
+  write({ server: { port: 48123 }, execution: { llmConcurrency: 6 }, models: { deployment: { model: 'file-model' } } });
   const old = join(root, 'mote.env'); writeFileSync(old, 'MOTE_PORT=49999\nMOTE_MODEL=old-file-model\n');
   const result = readConfig({ MOTE_CONFIG_FILE: file, MOTE_ENV_FILE: old, MOTE_PORT: '49998', MOTE_MODEL: 'ambient-model', MOTE_AGENT_CONCURRENCY: '64', MOTE_MODEL_API_KEY: 'synthetic-ambient-secret' });
   assert.equal(result.status, 0, result.stderr);
@@ -437,14 +437,29 @@ test('partial processing settings inherit managed media defaults from the same Y
   assert.equal(parsed.settings.localEndpoint, processing.settings.localEndpoint); assert.equal(parsed.settings.timeoutMs, 6000);
 });
 
-test('legacy contentEncryptionEnabled:true fails closed while legacy unencrypted storage fields upgrade cleanly', t => {
+test('legacy contentEncryptionEnabled:true fails closed and retired configuration keys are strictly rejected', t => {
   const { file, write, vault } = fixture(t, 'legacy-encryption-config');
   write({ storage: { dataDir: './vault', contentEncryptionEnabled: true, dataKey: 'synthetic-legacy-key' } });
-  assert.throws(() => readEffective(file), (error: ConfigError) => error.field === 'storage.contentEncryptionEnabled' && error.message.includes('decrypt-legacy-vault.mjs') && !error.message.includes('synthetic-legacy-key'));
+  assert.throws(
+    () => readEffective(file),
+    (error: ConfigError) =>
+      error.field === 'storage.contentEncryptionEnabled'
+      && error.message.includes('decrypt-legacy-vault.mjs')
+      && error.message.includes('unsupported')
+      && !error.message.includes('Run node ops/decrypt-legacy-vault.mjs')
+      && !error.message.includes('synthetic-legacy-key'),
+  );
   assert.equal(existsSync(vault), false);
-  write({ storage: { dataDir: './vault', contentEncryptionEnabled: false, dataKey: '${ABSENT_LEGACY_DATA_KEY}' } });
-  const loaded = readEffective(file);
-  assert.equal(loaded.storage.dataDir, './vault');
-  assert.equal('contentEncryptionEnabled' in loaded.storage, false);
-  assert.equal('dataKey' in loaded.storage, false);
+  for (const [patch, expectedField] of [
+    [{ storage: { dataDir: './vault', contentEncryptionEnabled: false } }, 'storage'],
+    [{ storage: { dataDir: './vault', dataKey: 'synthetic-legacy-key' } }, 'storage'],
+    [{ activity: {} }, 'configuration'],
+    [{ execution: { agentConcurrency: 8 } }, 'execution'],
+    [{ models: { memoryBudgetProfileId: 'env:deployment' } }, 'models'],
+    [{ models: { codex: { memoryReviewContextWindow: 200000 } } }, 'models.codex'],
+  ] as const) {
+    write(patch);
+    assert.throws(() => readEffective(file), (error: ConfigError) => error instanceof ConfigError && error.field === expectedField, JSON.stringify(patch));
+    assert.equal(existsSync(vault), false);
+  }
 });

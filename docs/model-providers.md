@@ -33,8 +33,6 @@ HTTP 的 `modelRequestTimeoutMs` 为 5000–600000 毫秒，`agentTimeoutMs` 为
 
 HTTP 单次输出预算 `maxTokens` 默认从 65,536 起，按所选供应商、线路和模型的能力核对。需要完整输出的长 Memory 批次可以使用专用预设的 128,000 档，前提是该线路支持这个输出上限，并且总上下文窗口能同时容纳输入、工具往返和输出预留。已核实的总窗口可以通过预设的 `contextWindow` 配置。
 
-所有者可用模型默认设置接口的 `memoryBudgetProfileId` 字段指定 Memory 请求预算预设。Central 仅对连接和模型设置一致的 HTTP 请求采用该预设的输出上限和上下文窗口，原有绑定继续用于授权和检查点。复核沿用已保存的提取结果与原文范围。字段可用 `null` 清除。
-
 遇到输出截断时，先核对失败请求的单次输出预算和模型结束原因。调整预算后，用原失败批次和原文范围验证，核对目标覆盖、独立复核和原文引文。采用例外档位时，以供应商能力和原批次的实际结果为依据。输入超出上下文窗口时，按原文范围的容量约束处理。输出超限与上下文溢出恢复见 [Agent 说明](agent-runtime.md#context-windows-and-overflow)。
 
 启用普通诊断的 Central 会为 OpenCode Go 的实际 HTTP 请求记录 `agent.opencode_request_usage`。每条记录包含请求标识、可用的上游请求标识，以及相关运行、尝试和 Memory 阶段。按同一个请求标识关联 `started` 和 `finished` 两条记录。请求中断时可用开始记录统计一次请求，计量字段按未知处理。标准 API token 计数与 OpenCode 报告的未缓存输入、缓存读写、输出和推理计数分开记录。Go 套餐扣量以 `allowanceUsd` 记录，取自供应商回执。缺失字段为 `null`。记录沿用本机日志保留规则，不含密钥、请求正文或模型回答。参考 [OpenCode 计量说明](https://opencode.ai/docs/console/api/inference/#cost)。
@@ -44,8 +42,6 @@ OpenCode Go 的 Memory 提取和独立复核使用各自的会话标识。同一
 Codex 需要运行 Central 的系统用户有可访问的 `codex` CLI 与文件登录，见[原生部署](deployment.md#安装与启动)。`models.codex.executable/home`只由宿主配置提供，修改需重启。每次请求使用独立进程和临时home，不继承私人MCP、插件、hooks或历史会话。查询只开放Mote上下文工具，导入使用独立可写临时工作区。
 
 Codex单次模型请求期限由上游管理，Mote的Agent总预算仍可为空；HTTP输出token设置不传给Codex。推理档位和Standard/Fast按当前目录选择，不静默替换；Fast返回档位不匹配会失败。Host未配置窗口时使用272000 token保守预算，并受目录实际窗口和输出预留约束；真正超限保留失败，不裁剪原始目标。能力取决于所用CLI和模型，连接测试仅证明本次调用。
-
-Codex Memory 独立复核可用部署配置 `models.codex.memoryReviewContextWindow` 指定单次请求的总上下文窗口。首次复核仅在提取已读取的原文页仍获授权、且附带这些页的完整请求适合该窗口时采用此配置。复核续跑也可使用此窗口。依据同一 App Server 线路的窗口回执选择配置，启动后生效。原生发送受模型目录实际窗口约束，并保留完整输出预算。该配置独立于模型预设和提取检查点。
 
 ## 所有者接口
 
