@@ -22,9 +22,8 @@ function deferred<T>() {
 }
 
 async function settle(check: () => boolean) {
-  for (let attempt = 0; attempt < 80 && !check(); attempt++) {
-    await act(async () => new Promise(resolve => setTimeout(resolve, 10)));
-  }
+  const deadline = Date.now() + 800;
+  while (!check() && Date.now() < deadline) await act(async () => new Promise<void>(resolve => setImmediate(resolve)));
   assert.ok(check(), 'the generated Material route did not settle in the real detail view');
 }
 
@@ -52,10 +51,10 @@ async function fixture(t: TestContext) {
   node = await buildApp(config, {backgroundWorker: false, agent: {configured: false, query: async () => { throw Error('No model work belongs in this generated Material contract'); }, close: async () => {}}});
   node.materialOrganizer.tick = async () => 0;
   const sourceId = 'generated-material-source';
-  node.sources.register({id: sourceId, name: 'Generated source name', kind: 'custom', deviceId: 'generated-phone', platform: 'android', retention: 'snapshot'});
+  await node.sources.register({id: sourceId, name: 'Generated source name', kind: 'custom', deviceId: 'generated-phone', platform: 'android', retention: 'snapshot'});
   const original = await node.sources.upsert(sourceId, {externalId: 'generated-original', revision: 'source-v1', observedAt: '2026-10-01T10:00:00.000Z', title: 'Generated original title', kind: 'message', layer: 'snapshot', text: 'Generated original evidence', deleted: false});
   const draft = (text: string): MaterialDraft => ({id: materialId(sourceId, 'generated-document'), kind: 'mote.generated-document', schemaVersion: 1, title: 'Generated Material title', origin: {sourceId, externalId: 'generated-document', deviceId: 'generated-phone'}, members: [{id: 'original', kind: 'capture', ref: 'capture:' + original.id}], blocks: [{id: 'body', kind: 'text', format: 'plain', text, memberIds: ['original']}], coverage: {state: 'complete'}, fidelity: {state: 'derived'}, retention: {original: 'retained', policy: 'keep'}});
-  const first = node.materials.publish(draft('Generated first page. ' + 'a'.repeat(4100) + ' Generated final page.'));
+  const first = await node.materials.publish(draft('Generated first page. ' + 'a'.repeat(4100) + ' Generated final page.'));
   const reads: {path: string; status: number; signal?: AbortSignal | null}[] = [];
   let hold: ((path: string, response: Response) => Promise<Response> | undefined) | undefined;
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit = {}) => {
@@ -94,9 +93,25 @@ test('real Material responses drive revision-pinned body continuation and exact 
   assert.equal(f.button('继续展开'), undefined, 'the real null continuation ends pagination');
   await act(async () => f.button('返回第一页').click());
   await settle(() => f.d.body.textContent!.includes('Generated first page.'));
-  const current = f.node.materials.publish(f.draft('Generated replacement revision.'), {expectedRevision: f.first.revision});
+  const firstRead = f.reads.find(read => read.path.includes('/read?revision=' + f.first.revision + '&offset=0'))!;
+  await settle(() => !resources(api).get(firstRead.path).getSnapshot().loading);
+  const current = await f.node.materials.publish(f.draft('Generated replacement revision.'), {expectedRevision: f.first.revision});
+  const body = deferred<void>();
+  let pending = false;
+  f.hold((path, response) => {
+    if (!path.includes('/read?revision=' + selected.revision + '&offset=0')) return;
+    assert.equal(response.status, 200);
+    pending = true;
+    return body.promise.then(() => response);
+  });
   await f.render(createApi({token: f.token}), selected);
-  await settle(() => f.d.body.textContent!.includes('这是历史版本'));
+  await settle(() => pending && f.d.body.textContent!.includes('这是历史版本'));
+  assert.ok(f.d.querySelector('.material-detail .loading[role=status]'));
+  assert.doesNotMatch(f.d.body.textContent!, /Generated (first page|replacement revision)/);
+  await act(async () => body.resolve());
+  await settle(() => f.d.body.textContent!.includes('Generated first page.'));
+  assert.equal(f.d.querySelector('.material-detail .loading'), null);
+  assert.match(f.d.body.textContent!, /这是历史版本/);
   assert.ok(f.d.body.textContent!.includes('Generated first page.'));
   assert.equal(f.d.body.textContent!.includes('Generated replacement revision.'), false);
   await act(async () => f.button('查看当前版本').click());
@@ -107,6 +122,37 @@ test('real Material responses drive revision-pinned body continuation and exact 
   await act(async () => f.button('查看原始记录').click());
   assert.deepEqual(f.opened, [current.ref, 'capture:' + f.original.id]);
   assert.ok(f.reads.some(read => read.path.includes('/members?revision=' + f.first.revision) && read.status === 200));
+});
+
+test('a pinned page may precede current metadata and a late old page cannot replace a new selection', async t => {
+  const f = await fixture(t), api = createApi({token: f.token});
+  const current = await f.node.materials.publish(f.draft('Generated replacement revision.'), {expectedRevision: f.first.revision});
+  const metadata = deferred<void>(), oldPage = deferred<void>();
+  let pending = false;
+  f.hold((path, response) => {
+    if (path === '/api/materials/' + current.id) return metadata.promise.then(() => response);
+    if (path.includes('/read?revision=' + f.first.revision + '&offset=4000')) {
+      assert.equal(response.status, 200);
+      pending = true;
+      return oldPage.promise.then(() => response);
+    }
+  });
+  await f.render(api);
+  await settle(() => f.d.body.textContent!.includes('Generated first page.'));
+  assert.doesNotMatch(f.d.body.textContent!, /这是历史版本|Generated replacement revision/);
+  await act(async () => metadata.resolve());
+  await settle(() => f.d.body.textContent!.includes('这是历史版本'));
+  assert.match(f.d.body.textContent!, /Generated first page/);
+  await act(async () => f.button('继续展开').click());
+  await settle(() => pending);
+  assert.ok(f.d.querySelector('.material-detail .loading[role=status]'));
+  assert.doesNotMatch(f.d.body.textContent!, /Generated (first|final) page/);
+  await f.render(api, current);
+  await settle(() => f.d.body.textContent!.includes('Generated replacement revision.'));
+  await act(async () => oldPage.resolve());
+  assert.match(f.d.body.textContent!, /Generated replacement revision/);
+  assert.doesNotMatch(f.d.body.textContent!, /这是历史版本|Generated (first|final) page/);
+  assert.equal(f.reads.find(read => read.path.includes('offset=4000'))?.signal?.aborted, true);
 });
 
 test('real owner denial withdraws Material text, fences a late successful read, and permits a verified retry', async t => {

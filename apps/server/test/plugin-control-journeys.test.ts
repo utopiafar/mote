@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testPluginControl} from './fixtures/plugin-storage.js';
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -47,170 +48,170 @@ function generatedRelease(options: {configuration?: PluginManifest['configuratio
   return {repository, tag, commit, manifest, transport, downloads: () => downloads, failNextDownload() {downloadFailures++;}, mutateArchive() {archive = strToU8('Generated changed release bytes');}};
 }
 
-async function waitFor(check: () => boolean, description: string) {
+async function waitFor(check: () => boolean|Promise<boolean>, description: string) {
   const until = Date.now() + 5000;
-  while (!check()) {assert.ok(Date.now() < until, description); await delay(5);}
+  while (!await check()) {assert.ok(Date.now() < until, description); await delay(5);}
 }
 
-function fixture(t: TestContext, release = generatedRelease()) {
+async function fixture(t: TestContext, release = generatedRelease()) {
   const directory = mkdtempSync(join(tmpdir(), 'mote-plugin-control-generated-'));
   let clock = Date.now(), store: Store, executor: ExecutionEngine, plugins: PluginCenter, automation: MemoryAutomation;
-  function open() {
-    store = new Store(directory); executor = new ExecutionEngine(store, () => clock);
-    plugins = new PluginCenter(store, executor, new GitHubPluginReleases(join(directory, 'packages'), release.transport), testPluginControl(store));
+  async function open() {
+    store = await openTestStore(directory); executor = new ExecutionEngine(store, () => clock);
+    plugins = new PluginCenter(executor, new GitHubPluginReleases(join(directory, 'packages'), release.transport), testPluginControl(store));
     plugins.connectorHost = {install: async () => {}, restart: async () => {}, uninstall: async () => {}, inventory: () => []};
-    automation = new MemoryAutomation(store, () => clock);
+    automation = new MemoryAutomation(store, () => clock);await automation.initialize();
   }
-  async function close() {await executor.close(); await plugins.close(); store.close();}
-  open(); t.after(async () => {await close(); rmSync(directory, {recursive: true, force: true});});
+  async function close() {await executor.close(); await plugins.close(); await store.close();}
+  await open(); t.after(async () => {await close(); rmSync(directory, {recursive: true, force: true});});
   return {
     directory, release, get store() {return store;}, get executor() {return executor;}, get plugins() {return plugins;}, get automation() {return automation;},
-    async advance() {clock += 1001; await executor.tick();}, async restart() {await close(); open();},
+    async advance() {clock += 1001; await executor.tick();}, async restart() {await close(); await open();},
     configuration(label = 'one') {return {label};},
   };
 }
-type Fixture = ReturnType<typeof fixture>;
-const pluginCommand = (f: Fixture) => ({operationId: randomUUID(), expectedRevision: f.plugins.revision()});
-const instanceCommand = (f: Fixture, id: string) => ({operationId: randomUUID(), expectedRevision: f.plugins.instanceView(id).revision});
-const automationCommand = (f: Fixture) => ({operationId: randomUUID(), expectedRevision: f.automation.view().revision});
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const pluginCommand = async (f: Fixture) => ({operationId: randomUUID(), expectedRevision: await f.plugins.revision()});
+const instanceCommand = async (f: Fixture, id: string) => ({operationId: randomUUID(), expectedRevision: (await f.plugins.instanceView(id)).revision});
+const automationCommand = async (f: Fixture) => ({operationId: randomUUID(), expectedRevision: (await f.automation.view()).revision});
 
 async function install(f: Fixture) {
   const preview = await f.plugins.resolve({repository: f.release.repository, tag: f.release.tag});
-  const command = {...pluginCommand(f), previewId: preview.id};
-  f.plugins.install(command);
-  await waitFor(() => f.plugins.view().packages[0]?.state !== 'installing', 'generated release installation settles');
-  assert.equal(f.plugins.view().packages[0]?.state, 'installed');
-  return {preview, command, packageId: f.plugins.view().packages[0]!.id};
+  const command = {...await pluginCommand(f), previewId: preview.id};
+  await f.plugins.install(command);
+  await waitFor(async () => (await f.plugins.view()).packages[0]?.state !== 'installing', 'generated release installation settles');
+  assert.equal((await f.plugins.view()).packages[0]?.state, 'installed');
+  return {preview, command, packageId: (await f.plugins.view()).packages[0]!.id};
 }
 
 test('releases without supported ingress/processing service contributions or calendar.manage are rejected before install', async t => {
   const invalidService = generatedRelease({contributions: [], capabilities: ['repository']});
-  const f1 = fixture(t, invalidService);
+  const f1 = await fixture(t, invalidService);
   await assert.rejects(f1.plugins.resolve({repository: invalidService.repository, tag: invalidService.tag}), /runtime that this host does not provide/);
 
   const retiredWorker = generatedRelease({runtime: 'worker', contributions: [], capabilities: ['repository', 'retrieval']});
-  const f2 = fixture(t, retiredWorker);
+  const f2 = await fixture(t, retiredWorker);
   await assert.rejects(f2.plugins.resolve({repository: retiredWorker.repository, tag: retiredWorker.tag}), /runtime that this host does not provide/);
 });
 
 test('a generated service plugin installs and follows the same enable, disable, draining and uninstall states as a native build', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   const preview = await f.plugins.resolve({repository: f.release.repository, tag: f.release.tag});
   assert.equal(preview.runtime, 'service');
-  f.plugins.install({...pluginCommand(f), previewId: preview.id});
-  await waitFor(() => f.plugins.view().packages[0]?.state === 'installed', 'generated service install settles');
-  const pkg = f.plugins.view().packages[0]!;
+  await f.plugins.install({...await pluginCommand(f), previewId: preview.id});
+  await waitFor(async () => (await f.plugins.view()).packages[0]?.state === 'installed', 'generated service install settles');
+  const pkg = (await f.plugins.view()).packages[0]!;
   assert.equal(pkg.runtime, 'service');
-  assert.equal(f.plugins.buildView(pkg.id).package, true, 'the installed release is the build source');
-  assert.equal(f.plugins.store.db.prepare("SELECT count(*) AS count FROM sqlite_master WHERE name IN ('plugin_packages','plugin_instances','plugin_retired_instances')").get()!.count, 0, 'service packages use the build/instance table');
+  assert.equal((await f.plugins.buildView(pkg.id)).package, true, 'the installed release is the build source');
+  assert.equal((await f.store.db.get("SELECT count(*) AS count FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname IN ('plugin_packages','plugin_instances','plugin_retired_instances')"))!.count, 0, 'service packages use the build/instance table');
 
-  const instance = f.plugins.configure(undefined, {...pluginCommand(f), packageId: pkg.id, name: 'Generated service plugin', scope: 'default', configuration: f.configuration()});
-  let build = f.plugins.buildView(instance.id);
+  const instance = await f.plugins.configure(undefined, {...await pluginCommand(f), packageId: pkg.id, name: 'Generated service plugin', scope: 'default', configuration: f.configuration()});
+  let build = await f.plugins.buildView(instance.id);
   assert.equal(build.runtime, 'service');
   assert.equal(build.version, '1.0.0');
   assert.equal(build.observed, 'stopped');
   assert.equal(build.desired, null);
 
-  f.plugins.action(instance.id, 'check', instanceCommand(f, instance.id));
-  await waitFor(() => f.plugins.instanceView(instance.id).observed !== 'checking', 'generated service capability check settles');
-  assert.equal(f.plugins.instanceView(instance.id).observed, 'ready');
-  build = f.plugins.buildView(instance.id);
+  await f.plugins.action(instance.id, 'check', await instanceCommand(f, instance.id));
+  await waitFor(async () => (await f.plugins.instanceView(instance.id)).observed !== 'checking', 'generated service capability check settles');
+  assert.equal((await f.plugins.instanceView(instance.id)).observed, 'ready');
+  build = await f.plugins.buildView(instance.id);
   assert.equal(build.observed, 'stopped', 'a checked build is not active before enable');
-  f.plugins.action(instance.id, 'enable', instanceCommand(f, instance.id));
-  await waitFor(() => f.plugins.buildView(instance.id).observed === 'active', 'generated service plugin becomes active');
-  build = f.plugins.buildView(instance.id);
+  await f.plugins.action(instance.id, 'enable', await instanceCommand(f, instance.id));
+  await waitFor(async () => (await f.plugins.buildView(instance.id)).observed === 'active', 'generated service plugin becomes active');
+  build = await f.plugins.buildView(instance.id);
   assert.equal(build.observed, 'active');
   assert.equal(build.desired?.version, '1.0.0');
   assert.ok(build.active);
 
-  f.plugins.action(instance.id, 'disable', instanceCommand(f, instance.id));
-  build = f.plugins.buildView(instance.id);
+  await f.plugins.action(instance.id, 'disable', await instanceCommand(f, instance.id));
+  build = await f.plugins.buildView(instance.id);
   assert.equal(build.observed, 'stopped');
   assert.equal(build.desired, null);
 
-  f.plugins.action(instance.id, 'enable', instanceCommand(f, instance.id));
-  await waitFor(() => f.plugins.buildView(instance.id).observed === 'active', 'generated service plugin re-activates');
+  await f.plugins.action(instance.id, 'enable', await instanceCommand(f, instance.id));
+  await waitFor(async () => (await f.plugins.buildView(instance.id)).observed === 'active', 'generated service plugin re-activates');
   f.plugins.references = id => id === instance.id ? ['Active sync retains this instance'] : [];
-  f.plugins.action(instance.id, 'disable', instanceCommand(f, instance.id));
-  build = f.plugins.buildView(instance.id);
+  await f.plugins.action(instance.id, 'disable', await instanceCommand(f, instance.id));
+  build = await f.plugins.buildView(instance.id);
   assert.equal(build.observed, 'draining');
   assert.ok(build.active, 'a retained reference keeps the activation visible while draining');
-  assert.throws(() => f.plugins.uninstall(pkg.id, pluginCommand(f)), /Disable and migrate/);
-  await assert.rejects(f.plugins.retireBuild(instance.id, pluginCommand(f)), /Disable and release references/);
-  assert.equal(f.plugins.buildView(instance.id).retired, false);
+  await assert.rejects(async () => await f.plugins.uninstall(pkg.id, await pluginCommand(f)), /Disable and migrate/);
+  await assert.rejects(f.plugins.retireBuild(instance.id, await pluginCommand(f)), /Disable and release references/);
+  assert.equal((await f.plugins.buildView(instance.id)).retired, false);
   f.plugins.references = () => [];
-  f.plugins.action(instance.id, 'enable', instanceCommand(f, instance.id));
-  await waitFor(() => f.plugins.buildView(instance.id).observed === 'active', 'generated service plugin re-enables before retire');
-  f.plugins.action(instance.id, 'disable', instanceCommand(f, instance.id));
-  await f.plugins.retireBuild(instance.id, pluginCommand(f));
-  assert.equal(f.plugins.buildView(instance.id).retired, true);
-  f.plugins.uninstall(pkg.id, pluginCommand(f));
-  assert.equal(f.plugins.view().packages.length, 0);
-  assert.equal(f.plugins.buildView(pkg.id).retired, true);
+  await f.plugins.action(instance.id, 'enable', await instanceCommand(f, instance.id));
+  await waitFor(async () => (await f.plugins.buildView(instance.id)).observed === 'active', 'generated service plugin re-enables before retire');
+  await f.plugins.action(instance.id, 'disable', await instanceCommand(f, instance.id));
+  await f.plugins.retireBuild(instance.id, await pluginCommand(f));
+  assert.equal((await f.plugins.buildView(instance.id)).retired, true);
+  await f.plugins.uninstall(pkg.id, await pluginCommand(f));
+  assert.equal((await f.plugins.view()).packages.length, 0);
+  assert.equal((await f.plugins.buildView(pkg.id)).retired, true);
 });
 
 test('fixed GitHub preview, install and lost-response replay remain durable across restart', async t => {
-  const f = fixture(t), {preview, command, packageId} = await install(f);
+  const f = await fixture(t), {preview, command, packageId} = await install(f);
   assert.deepEqual(preview.source, {repository: f.release.repository, tag: f.release.tag, commit: f.release.commit, digest: f.release.manifest.archive.sha256});
   assert.ok(preview.capabilities.every(capability => capability.state === 'unknown'));
-  const downloads = f.release.downloads(), revision = f.plugins.revision();
-  f.plugins.install(command); assert.equal(f.plugins.revision(), revision); assert.equal(f.release.downloads(), downloads);
-  await f.restart(); f.plugins.install(command); assert.equal(f.plugins.view().packages[0]!.id, packageId); assert.equal(f.release.downloads(), downloads);
-  const create = {...pluginCommand(f), packageId, name: 'Generated instance', scope: 'default', configuration: f.configuration()};
-  const instance = f.plugins.configure(undefined, create);
-  assert.deepEqual(f.plugins.configure(undefined, create), instance); assert.equal(f.plugins.view().instances.length, 1);
+  const downloads = f.release.downloads(), revision = await f.plugins.revision();
+  await f.plugins.install(command); assert.equal(await f.plugins.revision(), revision); assert.equal(f.release.downloads(), downloads);
+  await f.restart(); await f.plugins.install(command); assert.equal((await f.plugins.view()).packages[0]!.id, packageId); assert.equal(f.release.downloads(), downloads);
+  const create = {...await pluginCommand(f), packageId, name: 'Generated instance', scope: 'default', configuration: f.configuration()};
+  const instance = await f.plugins.configure(undefined, create);
+  assert.deepEqual(await f.plugins.configure(undefined, create), instance); assert.equal((await f.plugins.view()).instances.length, 1);
   assert.equal(instance.desired, false); assert.ok(instance.capabilities.every(value => value.state === 'unknown'));
-  assert.throws(() => f.plugins.action(instance.id, 'enable', instanceCommand(f, instance.id)), /unavailable/);
-  const check = instanceCommand(f, instance.id); f.plugins.action(instance.id, 'check', check);
-  await waitFor(() => f.plugins.instanceView(instance.id).observed !== 'checking', 'generated service check completes');
-  f.plugins.action(instance.id, 'check', check);
-  const enable = instanceCommand(f, instance.id); f.plugins.action(instance.id, 'enable', enable); f.plugins.action(instance.id, 'enable', enable);
-  await waitFor(() => f.plugins.instanceView(instance.id).observed === 'ready', 'generated service enable settles');
-  assert.equal(f.plugins.instanceView(instance.id).desired, true);
-  await f.restart(); assert.equal(f.plugins.instanceView(instance.id).desired, true);
+  await assert.rejects(async () => await f.plugins.action(instance.id, 'enable', await instanceCommand(f, instance.id)), /unavailable/);
+  const check = await instanceCommand(f, instance.id); await f.plugins.action(instance.id, 'check', check);
+  await waitFor(async () => (await f.plugins.instanceView(instance.id)).observed !== 'checking', 'generated service check completes');
+  await f.plugins.action(instance.id, 'check', check);
+  const enable = await instanceCommand(f, instance.id); await f.plugins.action(instance.id, 'enable', enable); await f.plugins.action(instance.id, 'enable', enable);
+  await waitFor(async () => (await f.plugins.instanceView(instance.id)).observed === 'ready', 'generated service enable settles');
+  assert.equal((await f.plugins.instanceView(instance.id)).desired, true);
+  await f.restart(); assert.equal((await f.plugins.instanceView(instance.id)).desired, true);
 });
 
 test('scope, undeclared credentials, missing model references, revisions and reused intents cannot bypass control', async t => {
   const release = generatedRelease({configuration: [
     {id: 'model', label: 'Model profile', type: 'model-profile', required: true},
     {id: 'secret', label: 'Opaque credential reference', type: 'secret-reference'},
-  ]}), f = fixture(t, release), {packageId} = await install(f);
+  ]}), f = await fixture(t, release), {packageId} = await install(f);
   f.plugins.configurationAllowed = (field, value) => field.id === 'model' ? value === 'generated-existing-profile' : value === 'model:generated-existing-profile';
-  const create = () => ({...pluginCommand(f), packageId, name: 'Generated references', scope: 'default', configuration: {model: 'generated-existing-profile', secret: 'model:generated-existing-profile'}});
-  assert.throws(() => f.plugins.configure(undefined, {...create(), scope: 'another-owner'}));
-  assert.throws(() => f.plugins.configure(undefined, {...create(), configuration: {model: 'missing-profile'}}), /unavailable/);
-  assert.throws(() => f.plugins.configure(undefined, {...create(), configuration: {model: 'generated-existing-profile', secret: 'plaintext-generated-not-a-secret'}}), /unavailable/);
-  assert.throws(() => f.plugins.configure(undefined, {...create(), configuration: {...create().configuration, apiKey: 'undeclared'}}), /Unknown/);
-  assert.equal(f.plugins.view().instances.length, 0);
-  const intent = create(), instance = f.plugins.configure(undefined, intent), current = f.plugins.revision();
-  assert.throws(() => f.plugins.configure(undefined, {...intent, name: 'Changed payload'}), /identity conflict/);
-  assert.throws(() => f.plugins.configure(instance.id, {...create(), expectedRevision: instance.revision + 20}), /changed/);
-  assert.equal(f.plugins.revision(), current); assert.equal(f.plugins.instanceView(instance.id).secretStatus.secret, true);
-  assert.ok(!JSON.stringify(f.plugins.view()).includes('plaintext-generated-not-a-secret'));
+  const create = async () => ({...await pluginCommand(f), packageId, name: 'Generated references', scope: 'default', configuration: {model: 'generated-existing-profile', secret: 'model:generated-existing-profile'}});
+  await assert.rejects(async () => await f.plugins.configure(undefined, {...await create(), scope: 'another-owner'}));
+  await assert.rejects(async () => await f.plugins.configure(undefined, {...await create(), configuration: {model: 'missing-profile'}}), /unavailable/);
+  await assert.rejects(async () => await f.plugins.configure(undefined, {...await create(), configuration: {model: 'generated-existing-profile', secret: 'plaintext-generated-not-a-secret'}}), /unavailable/);
+  await assert.rejects(async () => await f.plugins.configure(undefined, {...await create(), configuration: {...(await create()).configuration, apiKey: 'undeclared'}}), /Unknown/);
+  assert.equal((await f.plugins.view()).instances.length, 0);
+  const intent = await create(), instance = await f.plugins.configure(undefined, intent), current = await f.plugins.revision();
+  await assert.rejects(async () => await f.plugins.configure(undefined, {...intent, name: 'Changed payload'}), /identity conflict/);
+  await assert.rejects(async () => await f.plugins.configure(instance.id, {...await create(), expectedRevision: instance.revision + 20}), /changed/);
+  assert.equal(await f.plugins.revision(), current); assert.equal((await f.plugins.instanceView(instance.id)).secretStatus.secret, true);
+  assert.ok(!JSON.stringify(await f.plugins.view()).includes('plaintext-generated-not-a-secret'));
 });
 
 test('pause drains existing source authority, resume never authorizes the gap, and immediate stop revokes the old work', async t => {
-  const f = fixture(t), grants = new MemoryInputAuthorization(f.store, () => f.automation.accepting()), sources = new SourceStore(f.store, undefined, grants);
-  sources.register({id: 'generated', name: 'Generated admission', kind: 'custom', deviceId: 'generated', platform: 'import'});
+  const f = await fixture(t), grants = new MemoryInputAuthorization(f.store, async () => await f.automation.accepting()), sources = new SourceStore(f.store, undefined, grants);
+  await sources.register({id: 'generated', name: 'Generated admission', kind: 'custom', deviceId: 'generated', platform: 'import'});
   const receive = (externalId: string) => sources.upsert('generated', {externalId, revision: '1', observedAt: '2026-10-12T00:00:00Z', text: 'Generated ' + externalId, kind: 'message', layer: 'original'});
   const old = await receive('before-pause'); let running = 1;
   f.automation.counts = () => ({queued: 0, running, checkpointed: 0, resultUnknown: 0});
-  const pause = automationCommand(f); assert.equal(f.automation.command('pause', pause).state, 'draining');
-  f.automation.command('pause', pause); assert.equal(grants.available('generated', old.id), true);
-  const gap = await receive('paused-gap'); assert.equal(grants.available('generated', gap.id), false);
-  running = 0; assert.equal(f.automation.view().state, 'paused');
-  const generation = f.automation.state().generation;
-  f.automation.command('resume', automationCommand(f)); assert.equal(f.automation.state().generation, generation + 1);
-  assert.equal(grants.available('generated', old.id), true); assert.equal(grants.available('generated', gap.id), false);
-  assert.equal((await receive('paused-gap')).id, gap.id); assert.equal(grants.available('generated', gap.id), false);
-  const next = await receive('after-resume'); assert.equal(grants.available('generated', next.id), true);
-  f.automation.onStop = () => {f.store.db.prepare('UPDATE memory_input_authorizations SET revoked_at=1 WHERE authorized=1 AND revoked_at IS NULL').run();};
-  f.automation.command('stop', automationCommand(f)); assert.equal(grants.available('generated', old.id), false); assert.equal(grants.available('generated', next.id), false);
-  await f.restart(); assert.equal(f.automation.view().state, 'paused'); assert.equal(f.automation.state().desired, false);
+  const pause = await automationCommand(f); assert.equal((await f.automation.command('pause', pause)).state, 'draining');
+  await f.automation.command('pause', pause); assert.equal(await grants.available('generated', old.id), true);
+  const gap = await receive('paused-gap'); assert.equal(await grants.available('generated', gap.id), false);
+  running = 0; assert.equal((await f.automation.view()).state, 'paused');
+  const generation = (await f.automation.state()).generation;
+  await f.automation.command('resume', await automationCommand(f)); assert.equal((await f.automation.state()).generation, generation + 1);
+  assert.equal(await grants.available('generated', old.id), true); assert.equal(await grants.available('generated', gap.id), false);
+  assert.equal((await receive('paused-gap')).id, gap.id); assert.equal(await grants.available('generated', gap.id), false);
+  const next = await receive('after-resume'); assert.equal(await grants.available('generated', next.id), true);
+  f.automation.onStop = async () => {await f.store.db.run('UPDATE memory_input_authorizations SET revoked_at=now() WHERE authorized=true AND revoked_at IS NULL');};
+  await f.automation.command('stop', await automationCommand(f)); assert.equal(await grants.available('generated', old.id), false); assert.equal(await grants.available('generated', next.id), false);
+  await f.restart(); assert.equal((await f.automation.view()).state, 'paused'); assert.equal((await f.automation.state()).desired, false);
 });
 
 test('reviewed archives reject substituted bytes, traversal paths and assets outside the selected release', async t => {
-  const f = fixture(t), release = await f.plugins.releases.resolve({repository: f.release.repository, tag: f.release.tag});
+  const f = await fixture(t), release = await f.plugins.releases.resolve({repository: f.release.repository, tag: f.release.tag});
   f.release.mutateArchive(); await assert.rejects(f.plugins.releases.install(release), /changed after review/);
   const traversal = generatedRelease({entries: {'plugin.mjs': strToU8(generatedService), '../escape.mjs': strToU8('generated')}});
   await assert.rejects(new GitHubPluginReleases(join(f.directory, 'traversal'), traversal.transport).resolve({repository: traversal.repository, tag: traversal.tag}), /Invalid package path|archive is invalid/);
@@ -219,7 +220,7 @@ test('reviewed archives reject substituted bytes, traversal paths and assets out
 });
 
 test('reusing a pinned cached archive verifies executable file bytes, not merely its digest lock', async t => {
-  const f = fixture(t), release = await f.plugins.releases.resolve({repository: f.release.repository, tag: f.release.tag});
+  const f = await fixture(t), release = await f.plugins.releases.resolve({repository: f.release.repository, tag: f.release.tag});
   const directory = await f.plugins.releases.install(release), entry = join(directory, 'plugin.mjs');
   writeFileSync(entry, '// Generated tampering regression\n');
   await assert.rejects(f.plugins.releases.install(release), /integrity|changed|tamper/i);
@@ -227,14 +228,14 @@ test('reusing a pinned cached archive verifies executable file bytes, not merely
 });
 
 test('an explicitly retried failed install of the same reviewed artifact schedules fresh execution', async t => {
-  const f = fixture(t), preview = await f.plugins.resolve({repository: f.release.repository, tag: f.release.tag});
-  f.release.failNextDownload(); const failedIntent = {...pluginCommand(f), previewId: preview.id}; f.plugins.install(failedIntent);
-  await waitFor(() => f.plugins.view().packages[0]?.state === 'failed', 'generated download failure settles');
-  f.plugins.install(failedIntent); assert.equal(f.plugins.view().packages[0]!.state, 'failed', 'lost-response replay must not invent a new retry intent');
-  const retried = f.plugins.install({...pluginCommand(f), previewId: preview.id});
+  const f = await fixture(t), preview = await f.plugins.resolve({repository: f.release.repository, tag: f.release.tag});
+  f.release.failNextDownload(); const failedIntent = {...await pluginCommand(f), previewId: preview.id}; await f.plugins.install(failedIntent);
+  await waitFor(async () => (await f.plugins.view()).packages[0]?.state === 'failed', 'generated download failure settles');
+  await f.plugins.install(failedIntent); assert.equal((await f.plugins.view()).packages[0]!.state, 'failed', 'lost-response replay must not invent a new retry intent');
+  const retried = await f.plugins.install({...await pluginCommand(f), previewId: preview.id});
   assert.equal(retried.packages[0]!.state, 'installing', 'explicit retry must not return the permanently failed package unchanged');
-  await waitFor(() => f.plugins.view().packages[0]?.state !== 'installing', 'explicit installation retry settles');
-  assert.equal(f.plugins.view().packages[0]!.state, 'installed');
+  await waitFor(async () => (await f.plugins.view()).packages[0]?.state !== 'installing', 'explicit installation retry settles');
+  assert.equal((await f.plugins.view()).packages[0]!.state, 'installed');
 });
 
 test('actual HTTP plugin controls authorize owner sessions, reject MCP credentials, and enforce revision before mutation', async t => {
@@ -274,7 +275,7 @@ test('actual HTTP plugin controls authorize owner sessions, reject MCP credentia
     assert.equal(binding.statusCode, 200);
     assert.equal(binding.json().activePlan.id, 'mote.builtin');
   }
-  assert.equal(node.pluginCenter.view().packages.length,0,'host ABI discovery does not require an installed package');
+  assert.equal((await node.pluginCenter.view()).packages.length,0,'host ABI discovery does not require an installed package');
   const invitation=await node.app.inject({method:'POST',url:'/api/connections/collector-invitations',headers:headers(owner),payload:{serverUrl:'http://127.0.0.1:47832',label:'Generated restricted collector'}});
   assert.equal(invitation.statusCode,200);
   const collector=await node.app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.json().invitation.code,deviceId:'generated-collector',deviceName:'Generated collector',platform:'android'}});
@@ -283,12 +284,12 @@ test('actual HTTP plugin controls authorize owner sessions, reject MCP credentia
     assert.equal((await node.app.inject({method,url:'/api/plugins/host-capabilities',headers:headers(collector.json().token)})).statusCode,403);
     assert.equal((await node.app.inject({method,url:'/api/plugins/host-capabilities',headers:headers(readToken)})).statusCode,403);
   }
-  const initial = node.memoryBindingControl.port.view(), pause = {operationId: randomUUID(), expectedRevision: initial.revision};
+  const initial = await node.memoryBindingControl.port.view(), pause = {operationId: randomUUID(), expectedRevision: initial.revision};
   const request = (action: string, payload: unknown) => node.app.inject({method: 'POST', url: '/api/memory-spaces/default/binding/' + action, headers: headers(session.token), payload});
   assert.equal((await request('pause', pause)).statusCode, 200);
-  assert.equal((await request('pause', pause)).json().revision, node.memoryBindingControl.port.view().revision);
+  assert.equal((await request('pause', pause)).json().revision, (await node.memoryBindingControl.port.view()).revision);
   assert.equal((await request('resume', {operationId: randomUUID(), expectedRevision: initial.revision})).statusCode, 409);
-  const revision = node.memoryBindingControl.port.view().revision;
+  const revision = (await node.memoryBindingControl.port.view()).revision;
   const resumed = await request('resume', {operationId: randomUUID(), expectedRevision: revision}); assert.equal(resumed.statusCode, 200);
   assert.equal(resumed.json().admission.generation, initial.admission.generation + 1);
   const invalidBase = 'https://github.com/generated-invalid/manifest/releases/download/v1/';
@@ -309,9 +310,9 @@ test('actual HTTP plugin controls authorize owner sessions, reject MCP credentia
 test('archive entry budget is checked before expanding an oversized generated bundle', async t => {
   const entries: Record<string, Uint8Array> = {'plugin.mjs': strToU8(generatedService)};
   for (let index = 0; index < 20_000; index++) entries['generated-' + index] = new Uint8Array();
-  const release = generatedRelease({entries}), f = fixture(t, release);
+  const release = generatedRelease({entries}), f = await fixture(t, release);
   await assert.rejects(f.plugins.releases.resolve({repository: release.repository, tag: release.tag}), /resource budget/);
-  assert.equal(f.plugins.view().packages.length, 0, 'oversized metadata never reaches installation');
+  assert.equal((await f.plugins.view()).packages.length, 0, 'oversized metadata never reaches installation');
 });
 
 test('the former fixed repository and tag now install through the same third-party manifest and checksum path', async t => {
@@ -321,17 +322,17 @@ test('the former fixed repository and tag now install through the same third-par
     {repository: ['mem', '0ai/', 'mem', '0'].join(''), tag: ['ts-v', '3.3.1'].join('')},
     {repository: ['vectorize-io/', 'hind', 'sight'].join(''), tag: ['v', '0.10.2'].join('')},
   ];
-  const f = fixture(t, generatedRelease({repository: legacy[0]!.repository, tag: legacy[0]!.tag}));
+  const f = await fixture(t, generatedRelease({repository: legacy[0]!.repository, tag: legacy[0]!.tag}));
   const releases = await f.plugins.releases.resolve({repository: legacy[0]!.repository, tag: legacy[0]!.tag});
   assert.equal(releases.manifest.trust, 'external');
   assert.equal(releases.preview.source.digest, f.release.manifest.archive.sha256);
   assert.equal(Object.hasOwn(releases, 'hostAdapter'), false, 'the resolved release carries no fixed host adapter');
   const preview = await f.plugins.resolve({repository: legacy[0]!.repository, tag: legacy[0]!.tag});
-  f.plugins.install({...pluginCommand(f), previewId: preview.id});
-  await waitFor(() => f.plugins.view().packages[0]?.state === 'installed', 'legacy-coordinate release installs as an ordinary package');
-  const record = JSON.parse(String(f.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_build_instance' AND json_extract(metadata_json,'$.kind')='package'").get()!.json));
+  await f.plugins.install({...await pluginCommand(f), previewId: preview.id});
+  await waitFor(async () => (await f.plugins.view()).packages[0]?.state === 'installed', 'legacy-coordinate release installs as an ordinary package');
+  const record = JSON.parse(String((await f.store.db.get("SELECT metadata_json::text AS json FROM plugin_control_state WHERE kind='plugin_build_instance' AND (metadata_json#>>'{kind}')='package'"))!.json));
   assert.equal(Object.hasOwn(record.package, 'hostAdapter'), false, 'the durable package record has no fixed host adapter');
-  assert.deepEqual(f.plugins.view().packages[0]!.source, releases.preview.source);
+  assert.deepEqual((await f.plugins.view()).packages[0]!.source, releases.preview.source);
   const secondRelease = generatedRelease({repository: legacy[1]!.repository, tag: legacy[1]!.tag});
   const second = await new GitHubPluginReleases(join(f.directory, 'legacy-second'), secondRelease.transport).resolve({repository: legacy[1]!.repository, tag: legacy[1]!.tag});
   assert.equal(second.manifest.trust, 'external');
@@ -372,7 +373,7 @@ test('upgrading to a new digest auto-retires disabled unreferenced siblings whil
     }
     throw new Error('Unexpected fixture URL: ' + url);
   };
-  const f = fixture(t, {...v1, transport: combinedTransport});
+  const f = await fixture(t, {...v1, transport: combinedTransport});
   const stoppedConnectors: string[] = [];
   const retiredIds: string[] = [];
   const installedConnectors = new Set<string>();
@@ -388,16 +389,16 @@ test('upgrading to a new digest auto-retires disabled unreferenced siblings whil
   const installTag = async (repository: string, tag: string) => {
     const preview = await f.plugins.resolve({repository, tag});
     const pkgId = `generated.fixed-release@${preview.source.digest}`;
-    f.plugins.install({...pluginCommand(f), previewId: preview.id});
-    await waitFor(() => f.plugins.view().packages.some(p => p.id === pkgId && p.state === 'installed'), `install ${repository}@${tag} settles`);
+    await f.plugins.install({...await pluginCommand(f), previewId: preview.id});
+    await waitFor(async () => (await f.plugins.view()).packages.some(p => p.id === pkgId && p.state === 'installed'), `install ${repository}@${tag} settles`);
     return pkgId;
   };
   const configureAndEnable = async (packageId: string, name: string) => {
-    const inst = f.plugins.configure(undefined, {...pluginCommand(f), packageId, name, scope: 'default', configuration: f.configuration()});
-    f.plugins.action(inst.id, 'check', instanceCommand(f, inst.id));
-    await waitFor(() => f.plugins.instanceView(inst.id).observed === 'ready', `check ${name} completes`);
-    f.plugins.action(inst.id, 'enable', instanceCommand(f, inst.id));
-    await waitFor(() => f.plugins.buildView(inst.id).observed === 'active', `enable ${name} settles`);
+    const inst = await f.plugins.configure(undefined, {...await pluginCommand(f), packageId, name, scope: 'default', configuration: f.configuration()});
+    await f.plugins.action(inst.id, 'check', await instanceCommand(f, inst.id));
+    await waitFor(async () => (await f.plugins.instanceView(inst.id)).observed === 'ready', `check ${name} completes`);
+    await f.plugins.action(inst.id, 'enable', await instanceCommand(f, inst.id));
+    await waitFor(async () => (await f.plugins.buildView(inst.id)).observed === 'active', `enable ${name} settles`);
     return inst.id;
   };
 
@@ -405,54 +406,54 @@ test('upgrading to a new digest auto-retires disabled unreferenced siblings whil
   const otherPkgId = await installTag(otherRepo.repository, otherRepo.tag);
   const v1PkgId = await installTag(v1.repository, v1.tag);
   const v1InstId = await configureAndEnable(v1PkgId, 'Generated v1');
-  assert.equal(f.plugins.view().packages.some(p => p.id === otherPkgId), true, 'other repository package stays untouched');
+  assert.equal((await f.plugins.view()).packages.some(p => p.id === otherPkgId), true, 'other repository package stays untouched');
 
   // 2. Blue-green upgrade: installing v2 keeps active v1 alive.
   const v2PkgId = await installTag(v2.repository, v2.tag);
-  assert.deepEqual(f.plugins.view().packages.map(p => p.id).sort(), [otherPkgId, v1PkgId, v2PkgId].sort());
+  assert.deepEqual((await f.plugins.view()).packages.map(p => p.id).sort(), [otherPkgId, v1PkgId, v2PkgId].sort());
 
   // Enable v2 while v1 is still enabled -> v1 stays alive until disabled.
   const v2InstId = await configureAndEnable(v2PkgId, 'Generated v2');
-  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'active v1 is not retired before owner disables it');
+  assert.equal((await f.plugins.buildView(v1PkgId)).retired, false, 'active v1 is not retired before owner disables it');
 
   // Retaining a reference on v1 prevents retirement while draining.
   f.plugins.references = id => id === v1InstId ? ['Retained reference'] : [];
-  f.plugins.action(v1InstId, 'disable', instanceCommand(f, v1InstId));
-  assert.equal(f.plugins.buildView(v1InstId).observed, 'draining');
-  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'draining v1 is not auto-retired while referenced');
+  await f.plugins.action(v1InstId, 'disable', await instanceCommand(f, v1InstId));
+  assert.equal((await f.plugins.buildView(v1InstId)).observed, 'draining');
+  assert.equal((await f.plugins.buildView(v1PkgId)).retired, false, 'draining v1 is not auto-retired while referenced');
 
   // Re-enable, release references, then disable v1 while v2 is active -> v1 auto-retires without stopping v2's live connector.
   f.plugins.references = () => [];
-  f.plugins.action(v1InstId, 'enable', instanceCommand(f, v1InstId));
-  await waitFor(() => f.plugins.buildView(v1InstId).observed === 'active', 'v1 re-activates');
+  await f.plugins.action(v1InstId, 'enable', await instanceCommand(f, v1InstId));
+  await waitFor(async () => (await f.plugins.buildView(v1InstId)).observed === 'active', 'v1 re-activates');
   stoppedConnectors.length = 0;
-  f.plugins.action(v1InstId, 'disable', instanceCommand(f, v1InstId));
+  await f.plugins.action(v1InstId, 'disable', await instanceCommand(f, v1InstId));
   await waitFor(() => retiredIds.includes(v1InstId), 'v1 retired callback fires');
-  assert.equal(f.plugins.buildView(v1PkgId).retired, true, 'superseded v1 package is auto-retired on disable');
-  assert.equal(f.plugins.buildView(v1InstId).retired, true, 'superseded v1 instance is auto-retired on disable');
+  assert.equal((await f.plugins.buildView(v1PkgId)).retired, true, 'superseded v1 package is auto-retired on disable');
+  assert.equal((await f.plugins.buildView(v1InstId)).retired, true, 'superseded v1 instance is auto-retired on disable');
   assert.deepEqual(stoppedConnectors, [], 'disabling superseded v1 does not stop the shared live connector owned by v2');
-  assert.deepEqual(f.plugins.view().packages.map(p => p.id).sort(), [otherPkgId, v2PkgId].sort());
+  assert.deepEqual((await f.plugins.view()).packages.map(p => p.id).sort(), [otherPkgId, v2PkgId].sort());
 
   // 3. Stop-first upgrade preserves rollback until v3 actually becomes ready.
   const v3PkgId = await installTag(v3.repository, v3.tag);
-  f.plugins.action(v2InstId, 'disable', instanceCommand(f, v2InstId));
-  assert.equal(f.plugins.buildView(v2PkgId).retired, false, 'v2 stays unretired for rollback until v3 has an active instance');
-  assert.equal(f.plugins.buildView(v2InstId).retired, false);
+  await f.plugins.action(v2InstId, 'disable', await instanceCommand(f, v2InstId));
+  assert.equal((await f.plugins.buildView(v2PkgId)).retired, false, 'v2 stays unretired for rollback until v3 has an active instance');
+  assert.equal((await f.plugins.buildView(v2InstId)).retired, false);
   const v3InstId = await configureAndEnable(v3PkgId, 'Generated v3');
-  assert.equal(f.plugins.buildView(v2PkgId).retired, true, 'v2 auto-retires once v3 becomes ready');
-  assert.equal(f.plugins.buildView(v2InstId).retired, true);
+  assert.equal((await f.plugins.buildView(v2PkgId)).retired, true, 'v2 auto-retires once v3 becomes ready');
+  assert.equal((await f.plugins.buildView(v2InstId)).retired, true);
   assert.ok(retiredIds.includes(v2InstId));
-  assert.deepEqual(f.plugins.view().packages.map(p => p.id).sort(), [otherPkgId, v3PkgId].sort());
+  assert.deepEqual((await f.plugins.view()).packages.map(p => p.id).sort(), [otherPkgId, v3PkgId].sort());
 
   // 4. Disabling the sole remaining digest of a package does not auto-retire it; reinstalling an older digest when v3 is disabled retires v3 on install.
-  f.plugins.action(v3InstId, 'disable', instanceCommand(f, v3InstId));
-  assert.equal(f.plugins.buildView(v3PkgId).retired, false, 'sole installed package is not retired when disabled');
+  await f.plugins.action(v3InstId, 'disable', await instanceCommand(f, v3InstId));
+  assert.equal((await f.plugins.buildView(v3PkgId)).retired, false, 'sole installed package is not retired when disabled');
   const reinstalledV1PkgId = await installTag(v1.repository, v1.tag);
   assert.equal(reinstalledV1PkgId, v1PkgId);
   await waitFor(() => retiredIds.includes(v3InstId), 'v3 retired callback fires after new install commits');
-  assert.equal(f.plugins.buildView(v3PkgId).retired, true, 'disabled v3 auto-retires when a new digest finishes installing');
-  assert.equal(f.plugins.buildView(v3InstId).retired, true);
-  assert.deepEqual(f.plugins.view().packages.map(p => p.id).sort(), [otherPkgId, v1PkgId].sort());
+  assert.equal((await f.plugins.buildView(v3PkgId)).retired, true, 'disabled v3 auto-retires when a new digest finishes installing');
+  assert.equal((await f.plugins.buildView(v3InstId)).retired, true);
+  assert.deepEqual((await f.plugins.view()).packages.map(p => p.id).sort(), [otherPkgId, v1PkgId].sort());
 });
 
 test('upgrade activation fault isolation: failed activation keeps predecessor connector, commit failure rolls back retirements, throwing observer keeps replacement active, and selectBuild replay is idempotent', async t => {
@@ -475,7 +476,7 @@ test('upgrade activation fault isolation: failed activation keeps predecessor co
     }
     throw new Error('Unexpected fixture URL: ' + url);
   };
-  const f = fixture(t, {...v1, transport: combinedTransport});
+  const f = await fixture(t, {...v1, transport: combinedTransport});
   const stoppedConnectors: string[] = [];
   const installedConnectors = new Set<string>();
   let failNextRestart = false;
@@ -493,83 +494,83 @@ test('upgrade activation fault isolation: failed activation keeps predecessor co
   const installTag = async (tag: string) => {
     const preview = await f.plugins.resolve({repository: v1.repository, tag});
     const pkgId = `generated.fixed-release@${preview.source.digest}`;
-    f.plugins.install({...pluginCommand(f), previewId: preview.id});
-    await waitFor(() => f.plugins.view().packages.some(p => p.id === pkgId && p.state === 'installed'), `install ${tag} settles`);
+    await f.plugins.install({...await pluginCommand(f), previewId: preview.id});
+    await waitFor(async () => (await f.plugins.view()).packages.some(p => p.id === pkgId && p.state === 'installed'), `install ${tag} settles`);
     return pkgId;
   };
   const configureAndCheck = async (packageId: string, name: string) => {
-    const inst = f.plugins.configure(undefined, {...pluginCommand(f), packageId, name, scope: 'default', configuration: f.configuration()});
-    f.plugins.action(inst.id, 'check', instanceCommand(f, inst.id));
-    await waitFor(() => f.plugins.instanceView(inst.id).observed === 'ready', `check ${name} completes`);
+    const inst = await f.plugins.configure(undefined, {...await pluginCommand(f), packageId, name, scope: 'default', configuration: f.configuration()});
+    await f.plugins.action(inst.id, 'check', await instanceCommand(f, inst.id));
+    await waitFor(async () => (await f.plugins.instanceView(inst.id)).observed === 'ready', `check ${name} completes`);
     return inst.id;
   };
 
   // 1. Failed activation of v2 must NOT stop the live connector owned by active v1.
   const v1PkgId = await installTag(v1.tag);
   const v1InstId = await configureAndCheck(v1PkgId, 'Fault v1');
-  f.plugins.action(v1InstId, 'enable', instanceCommand(f, v1InstId));
-  await waitFor(() => f.plugins.buildView(v1InstId).observed === 'active', 'v1 becomes active');
+  await f.plugins.action(v1InstId, 'enable', await instanceCommand(f, v1InstId));
+  await waitFor(async () => (await f.plugins.buildView(v1InstId)).observed === 'active', 'v1 becomes active');
 
   const v2PkgId = await installTag(v2.tag);
   const v2InstId = await configureAndCheck(v2PkgId, 'Fault v2');
   stoppedConnectors.length = 0;
   failNextRestart = true;
-  f.plugins.action(v2InstId, 'enable', instanceCommand(f, v2InstId));
-  await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'blocked', 'failed v2 settles to blocked');
+  await f.plugins.action(v2InstId, 'enable', await instanceCommand(f, v2InstId));
+  await waitFor(async () => (await f.plugins.instanceView(v2InstId)).observed === 'blocked', 'failed v2 settles to blocked');
   assert.deepEqual(stoppedConnectors, [], 'failed replacement activation must not stop the connector still owned by v1');
-  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'v1 stays unretired after v2 activation failure');
-  assert.equal(f.plugins.buildView(v1InstId).observed, 'active');
+  assert.equal((await f.plugins.buildView(v1PkgId)).retired, false, 'v1 stays unretired after v2 activation failure');
+  assert.equal((await f.plugins.buildView(v1InstId)).observed, 'active');
 
   // 2. Persistence failure during readiness+retirement commit rolls back v1 retirement atomically.
-  f.plugins.action(v1InstId, 'disable', instanceCommand(f, v1InstId));
-  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'v1 stays available for rollback before v2 succeeds');
+  await f.plugins.action(v1InstId, 'disable', await instanceCommand(f, v1InstId));
+  assert.equal((await f.plugins.buildView(v1PkgId)).retired, false, 'v1 stays available for rollback before v2 succeeds');
   // Re-verify v2 so enable is allowed after prior blocked state.
-  f.plugins.action(v2InstId, 'check', instanceCommand(f, v2InstId));
-  await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'ready', 'v2 re-check completes');
+  await f.plugins.action(v2InstId, 'check', await instanceCommand(f, v2InstId));
+  await waitFor(async () => (await f.plugins.instanceView(v2InstId)).observed === 'ready', 'v2 re-check completes');
   // Trigger aborts bump() ONLY after retireSupersededPackages has marked v1 retired inside the transaction.
   // Because ROLLBACK un-retires v1, the catch block's subsequent blocked-state bump succeeds cleanly.
-  f.store.db.exec(`CREATE TEMP TRIGGER fail_plugin_bump BEFORE UPDATE ON runtime_state WHEN NEW.key='plugin-center-revision' AND EXISTS (SELECT 1 FROM plugin_control_state WHERE id='pbi:${v1PkgId}' AND kind='plugin_build_instance' AND json_extract(metadata_json,'$.retired')=1) BEGIN SELECT RAISE(ABORT, 'injected_commit_failure'); END;`);
-  f.plugins.action(v2InstId, 'enable', instanceCommand(f, v2InstId));
-  await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'blocked' && f.plugins.instanceView(v2InstId).issues.includes('injected_commit_failure'), 'v2 rolls back commit failure to blocked');
-  f.store.db.exec(`DROP TRIGGER fail_plugin_bump;`);
-  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'atomic transaction rollback leaves v1 unretired when readiness commit fails');
-  assert.equal(f.plugins.buildView(v1InstId).retired, false);
+  await f.store.db.exec(`CREATE FUNCTION fail_plugin_bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.key='plugin-center-revision' AND EXISTS (SELECT 1 FROM plugin_control_state WHERE id='pbi:${v1PkgId}' AND kind='plugin_build_instance' AND (metadata_json->>'retired')::boolean) THEN RAISE EXCEPTION 'injected_commit_failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_plugin_bump BEFORE UPDATE ON runtime_state FOR EACH ROW EXECUTE FUNCTION fail_plugin_bump();`);
+  await f.plugins.action(v2InstId, 'enable', await instanceCommand(f, v2InstId));
+  await waitFor(async () => (await f.plugins.instanceView(v2InstId)).observed === 'blocked' && (await f.plugins.instanceView(v2InstId)).issues.includes('injected_commit_failure'), 'v2 rolls back commit failure to blocked');
+  await f.store.db.exec(`DROP TRIGGER fail_plugin_bump ON runtime_state; DROP FUNCTION fail_plugin_bump();`);
+  assert.equal((await f.plugins.buildView(v1PkgId)).retired, false, 'atomic transaction rollback leaves v1 unretired when readiness commit fails');
+  assert.equal((await f.plugins.buildView(v1InstId)).retired, false);
 
   // 3. Throwing retired observer runs post-commit outside activation cleanup so v2 stays active.
   let observerCalls = 0;
   f.plugins.retired = () => { observerCalls++; throw new Error('injected_observer_failure'); };
-  f.plugins.action(v2InstId, 'check', instanceCommand(f, v2InstId));
-  await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'ready', 'v2 check completes before observer test');
+  await f.plugins.action(v2InstId, 'check', await instanceCommand(f, v2InstId));
+  await waitFor(async () => (await f.plugins.instanceView(v2InstId)).observed === 'ready', 'v2 check completes before observer test');
   stoppedConnectors.length = 0;
-  f.plugins.action(v2InstId, 'enable', instanceCommand(f, v2InstId));
-  await waitFor(() => f.plugins.buildView(v2InstId).observed === 'active', 'v2 stays active despite throwing retired observer');
+  await f.plugins.action(v2InstId, 'enable', await instanceCommand(f, v2InstId));
+  await waitFor(async () => (await f.plugins.buildView(v2InstId)).observed === 'active', 'v2 stays active despite throwing retired observer');
   assert.equal(observerCalls, 1, 'post-commit retired observer was invoked once');
-  assert.equal(f.plugins.buildView(v1PkgId).retired, true, 'v1 retired atomically with v2 readiness');
-  assert.equal(f.plugins.instanceView(v2InstId).desired, true, 'observer error never rolls back or disables v2');
+  assert.equal((await f.plugins.buildView(v1PkgId)).retired, true, 'v1 retired atomically with v2 readiness');
+  assert.equal((await f.plugins.instanceView(v2InstId)).desired, true, 'observer error never rolls back or disables v2');
   assert.deepEqual(stoppedConnectors, [], 'observer error never triggers connector stop on active v2');
 
   // 4. selectBuild disable retires superseded sibling and idempotent replay returns the same retired view.
   f.plugins.retired = undefined;
   const v3PkgId = await installTag(v3.tag);
   const v3InstId = await configureAndCheck(v3PkgId, 'Fault v3');
-  f.plugins.action(v3InstId, 'enable', instanceCommand(f, v3InstId));
-  await waitFor(() => f.plugins.buildView(v3InstId).observed === 'active', 'v3 becomes active');
-  const selectDisable = {operationId: randomUUID(), expectedRevision: f.plugins.buildView(v2InstId).revision, selection: null};
+  await f.plugins.action(v3InstId, 'enable', await instanceCommand(f, v3InstId));
+  await waitFor(async () => (await f.plugins.buildView(v3InstId)).observed === 'active', 'v3 becomes active');
+  const selectDisable = {operationId: randomUUID(), expectedRevision: (await f.plugins.buildView(v2InstId)).revision, selection: null};
   const disabled = await f.plugins.selectBuild(v2InstId, selectDisable);
   assert.equal(disabled.retired, true, 'selectBuild disable auto-retires superseded v2');
-  assert.equal(f.plugins.buildView(v2PkgId).retired, true);
+  assert.equal((await f.plugins.buildView(v2PkgId)).retired, true);
   const replayed = await f.plugins.selectBuild(v2InstId, selectDisable);
   assert.deepEqual(replayed, disabled, 'replaying selectBuild disable is idempotent');
-  assert.deepEqual(f.plugins.view().packages.map(p => p.id), [v3PkgId]);
+  assert.deepEqual((await f.plugins.view()).packages.map(p => p.id), [v3PkgId]);
 
   // 5. Idempotent replay of action('disable') after auto-retire returns the same view without error.
   const v1AgainPkgId = await installTag(v1.tag);
   const v1AgainInstId = await configureAndCheck(v1AgainPkgId, 'Fault v1 replay');
-  f.plugins.action(v1AgainInstId, 'enable', instanceCommand(f, v1AgainInstId));
-  await waitFor(() => f.plugins.buildView(v1AgainInstId).observed === 'active', 'reinstalled v1 becomes active');
-  const actionDisable = instanceCommand(f, v3InstId);
-  const firstDisabledView = f.plugins.action(v3InstId, 'disable', actionDisable);
-  assert.equal(f.plugins.buildView(v3PkgId).retired, true, 'v3 auto-retired on action disable');
-  const replayedActionView = f.plugins.action(v3InstId, 'disable', actionDisable);
+  await f.plugins.action(v1AgainInstId, 'enable', await instanceCommand(f, v1AgainInstId));
+  await waitFor(async () => (await f.plugins.buildView(v1AgainInstId)).observed === 'active', 'reinstalled v1 becomes active');
+  const actionDisable = await instanceCommand(f, v3InstId);
+  const firstDisabledView = await f.plugins.action(v3InstId, 'disable', actionDisable);
+  assert.equal((await f.plugins.buildView(v3PkgId)).retired, true, 'v3 auto-retired on action disable');
+  const replayedActionView = await f.plugins.action(v3InstId, 'disable', actionDisable);
   assert.deepEqual(replayedActionView, firstDisabledView, 'replaying action disable after auto-retire is idempotent');
 });

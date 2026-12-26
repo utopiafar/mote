@@ -27,6 +27,6 @@ export async function assertDockerMediaRuntime(p,run){
   const {workers}=assertDockerMediaSelection(p);if(!workers.length)return;
   const binaries=workers.map(role=>`/opt/mote-media/${role==='asr'?'dialogue':role}/bin/python`);
   const probe=`import {accessSync,constants} from 'node:fs';for(const path of ${JSON.stringify([...binaries,'/usr/bin/ffmpeg'])})accessSync(path,constants.X_OK);`;
-  try{await run('docker',['run','--rm','--pull','never','--network','none','--entrypoint','node',p.meta.image,'--input-type=module','-e',probe],{capture:true,timeoutMs:15000});}
+  try{await run('docker',['run','--rm','--pull','never','--network','none','--entrypoint','node',p.runtimeImage??p.meta.image,'--input-type=module','-e',probe],{capture:true,timeoutMs:15000});}
   catch{throw Error('The selected image lacks the requested Docker media runtime; build/select the full image before starting workers');}
 }

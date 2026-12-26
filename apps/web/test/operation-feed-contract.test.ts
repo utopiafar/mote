@@ -1,3 +1,4 @@
+import {openTestStore} from '../../server/test/helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -7,13 +8,12 @@ import {randomUUID} from 'node:crypto';
 import type {Api} from '../src/api.js';
 import {OperationFeed,affectedResource} from '../src/plugins/work/operation-feed.js';
 import {resources} from '../src/resource-cache.js';
-import {EvidenceStore as Store} from '../../server/src/evidence-store.js';
 import {ExecutionEngine} from '../../server/src/execution-engine.js';
 import {Operations} from '../../server/src/operations.js';
 import {publishOperationChange} from '../../server/src/operation-projection.js';
 
 const turn=()=>new Promise<void>(resolve=>setImmediate(resolve));
-async function until(ready:()=>boolean){for(let attempt=0;attempt<100;attempt++){if(ready())return;await new Promise(resolve=>setTimeout(resolve,10));}assert.ok(ready(),'the real feed publishes the current receipt');}
+async function until(ready:()=>boolean|Promise<boolean>){for(let attempt=0;attempt<100;attempt++){if(await ready())return;await new Promise(resolve=>setTimeout(resolve,10));}assert.ok(await ready(),'the real feed publishes the current receipt');}
 const paths=[
  '/api/library/browse?limit=3','/api/insight-runs','/api/conversations?limit=3','/api/devices/first-data','/api/insights?limit=3',
  '/api/materials?limit=24','/api/sources','/api/files?limit=30','/api/capture-browser/timeline?after=generated','/api/capture-browser/timeline/members?group=generated',
@@ -22,24 +22,25 @@ const paths=[
 ];
 
 test('ten minutes of generated capture hints retain evidence withdrawal reads without refreshing fixed insight receipts',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-feed-replay-')),store=new Store(directory),engine=new ExecutionEngine(store);
- await engine.close();t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+ const directory=mkdtempSync(join(tmpdir(),'mote-feed-replay-')),store=await openTestStore(directory),engine=new ExecutionEngine(store);
+ await engine.close();t.after(async()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
  const operations=new Operations(store);
  t.mock.timers.enable({apis:['setTimeout']});
  for(const stages of [2,3]){
   const reads=new Map<string,number>(),invalidations=new Map<string,number>();let polls=0,nonempty=0,returnedIds=0,resets=0;
+  let pending:ReturnType<Operations['changes']>|undefined;
   const api={request:async(path:string)=>{
-   if(path.startsWith('/api/operations/changes?')){polls++;const change=operations.changes(Number(new URL('http://fixture'+path).searchParams.get('since')));if(change.reset)resets++;if(change.ids.length)nonempty++;returnedIds+=change.ids.length;return change;}
+   if(path.startsWith('/api/operations/changes?')){polls++;pending=operations.changes(Number(new URL('http://fixture'+path).searchParams.get('since')));const change=await pending;if(change.reset)resets++;if(change.ids.length)nonempty++;returnedIds+=change.ids.length;return change;}
    reads.set(path,(reads.get(path)??0)+1);return {generated:true};
   }} as Api;
   const offs=paths.map(path=>{const resource=resources(api).get(path),invalidate=resource.invalidate.bind(resource);resource.invalidate=()=>{invalidations.set(path,(invalidations.get(path)??0)+1);invalidate();};return resource.subscribe(()=>{});});
-  await turn();const feed=new OperationFeed(api),stop=feed.subscribe(()=>{});await turn();
+  await turn();const feed=new OperationFeed(api),stop=feed.subscribe(()=>{});await pending;await turn();
   assert.equal(polls,1);assert.equal(resets,1,'initial cursor reset is measured separately');
   reads.clear();invalidations.clear();polls=0;nonempty=0;returnedIds=0;resets=0;
   let rawChanges=0;
   for(let clock=500;clock<=600_000;clock+=500){
-   for(let capture=0;capture<120;capture++)for(let stage=0;stage<stages;stage++)if(clock===1000+capture*5000+stage*1000){publishOperationChange(store,'capture:generated-'+capture);rawChanges++;}
-   t.mock.timers.tick(500);await turn();
+   for(let capture=0;capture<120;capture++)for(let stage=0;stage<stages;stage++)if(clock===1000+capture*5000+stage*1000){await publishOperationChange(store,'capture:generated-'+capture);rawChanges++;}
+   t.mock.timers.tick(500);await pending;await turn();
   }
   stop();offs.forEach(off=>off());
   const result={durationMs:600_000,captureCount:120,stages,rawChanges,feedPolls:polls,nonemptyBatches:nonempty,returnedIds,resets,resources:paths.map(path=>({path,invalidations:invalidations.get(path)??0,reads:reads.get(path)??0}))};
@@ -71,7 +72,7 @@ test('real owner review lifecycle publishes insight hints while deleting an orig
  assert.equal((await read('/api/insight-runs')).items.find((item:any)=>item.id===id).status,'running');
  await until(()=>receipt.getSnapshot().data?.items.some(item=>item.id===id&&item.status==='running')??false);
  const captureId=randomUUID();const captured=await node.app.inject({method:'POST',url:'/api/captures',headers,payload:{id:captureId,deviceId:'generated',deviceName:'Generated Mac',platform:'macos',capturedAt:new Date().toISOString(),durationMs:1000,appId:'generated.app',appName:'Generated original',source:'activity',ocrText:'',privacy:{collection:'activity',mode:'none'}}});assert.equal(captured.statusCode,201,captured.body);
- release();await until(()=>node.insightRuns.get(id).status==='completed');
+ release();await until(async()=>(await node.insightRuns.get(id)).status==='completed');
  const completed=await changes(cursor);assert.ok(completed.ids.includes('insight:'+id));assert.equal(affectedResource('/api/insight-runs',new Set(completed.ids),completed.reset),true);
  const detail=await read('/api/insight-runs/'+id),before=await read('/api/insight-runs');assert.equal(detail.status,'completed');assert.equal(detail.result.artifact.title,'Generated report');
  await until(()=>receipt.getSnapshot().data?.items.some(item=>item.id===id&&item.status==='completed')??false);

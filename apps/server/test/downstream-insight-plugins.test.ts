@@ -59,14 +59,13 @@ function fixtureConfig(directory: string, withModel = false): ConfigurationPlatf
 
 test('all 4 downstream insight plugins toggle independently via PluginCenter, persist state across restart, and enforce owner auth', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-downstream-toggle-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
 
   const config = fixtureConfig(directory, false);
   const ownerHeaders = { authorization: `Bearer ${config.privateCredential!.token}`, 'x-mote-ingress-version': '2' };
 
   const node = await buildApp(config, { backgroundWorker: false });
   let closed = false;
-  t.after(async () => { if (!closed) await node.app.close(); });
+  t.after(async () => { if (!closed) { await node.app.close(); rmSync(directory, { recursive: true, force: true }); } });
 
   const buildsRes = await node.app.inject({ url: '/api/plugin-builds', headers: ownerHeaders });
   assert.equal(buildsRes.statusCode, 200);
@@ -122,7 +121,7 @@ test('all 4 downstream insight plugins toggle independently via PluginCenter, pe
   closed = true;
 
   const restarted = await buildApp(config, { backgroundWorker: false });
-  t.after(async () => { await restarted.app.close(); });
+  t.after(async () => { await restarted.app.close(); rmSync(directory, { recursive: true, force: true }); });
 
   assert.equal((await restarted.app.inject({ url: '/api/plugins/spending-ledger/summary', headers: ownerHeaders })).statusCode, 503);
   assert.equal((await restarted.app.inject({ url: '/api/plugins/browsing-footprint/summary', headers: ownerHeaders })).statusCode, 200);
@@ -149,7 +148,6 @@ test('all 4 downstream insight plugins toggle independently via PluginCenter, pe
 
 test('downstream insight plugins consume unified Android+macOS FactStream end-to-end with evidence grounding and owner overrides', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-downstream-e2e-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
 
   const config = fixtureConfig(directory, true);
   const ownerHeaders = { authorization: `Bearer ${config.privateCredential!.token}`, 'x-mote-ingress-version': '2' };
@@ -221,7 +219,7 @@ test('downstream insight plugins consume unified Android+macOS FactStream end-to
       },
     }),
   });
-  t.after(async () => { await node.app.close(); });
+  t.after(async () => { await node.app.close(); rmSync(directory, { recursive: true, force: true }); });
   await node.app.ready();
   await authorizeFixtureModels(node);
 
@@ -469,10 +467,10 @@ test('browsing forget purges the item and whole-day digest across restart and re
   const analyzed = await node.app.inject({ method: 'POST', url: root + '/analyze', headers, payload: { date, timeZone:'UTC' } });
   assert.equal(analyzed.json().itemsSaved, 2, analyzed.body);
   assert.equal((await read('summary')).digests.length, 1);
-  const old = node.store.db.prepare('SELECT * FROM plugin_kv WHERE plugin_id=?').all(BROWSING_FOOTPRINT_PLUGIN_ID);
+  const old = await node.store.db.all('SELECT * FROM plugin_kv WHERE plugin_id=$1', [BROWSING_FOOTPRINT_PLUGIN_ID]);
   assert.ok(JSON.stringify(old).includes(a));
-  node.store.forget(a);
-  assert.ok(!JSON.stringify(node.store.db.prepare('SELECT * FROM plugin_kv WHERE plugin_id=?').all(BROWSING_FOOTPRINT_PLUGIN_ID)).includes(a));
+  await node.store.forget(a);
+  assert.ok(!JSON.stringify(await node.store.db.all('SELECT * FROM plugin_kv WHERE plugin_id=$1', [BROWSING_FOOTPRINT_PLUGIN_ID])).includes(a));
   const storage = new PluginStorageEngine(node.store.db).scope(BROWSING_FOOTPRINT_PLUGIN_ID);
   const footprints = new BrowsingFootprintStore(storage, createMoteContextPort({db:node.store.db,facts:new FactStreamReader(node.store)}));
   // An uncited input can still appear in the narrative produced by a late model.
@@ -487,8 +485,7 @@ test('browsing forget purges the item and whole-day digest across restart and re
   };
   await check();
   // Simulate a pre-fix backup containing old plugin rows with no live original.
-  for (const row of old) node.store.db.prepare('INSERT OR REPLACE INTO plugin_kv(plugin_id,namespace,key,value_json,updated_at) VALUES(?,?,?,?,?)')
-    .run(row.plugin_id,row.namespace,row.key,row.value_json,row.updated_at);
+  for (const row of old) await node.store.db.run('INSERT INTO plugin_kv(plugin_id,namespace,key,value_json,updated_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at', [row.plugin_id,row.namespace,row.key,JSON.stringify(row.value_json),row.updated_at]);
   await node.app.close();
   node = await buildApp(config, { backgroundWorker: false });
   await check();

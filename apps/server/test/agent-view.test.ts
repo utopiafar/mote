@@ -7,20 +7,20 @@ import {contextIndex} from '../src/context-index.js';
 import type {EvidenceStore as Store} from '../src/evidence-store.js';
 import type {SourceStore} from '../src/sources.js';
 
-test('root catalog avoids corpus scans; source and layer cursors allow complete bounded browsing',()=>{
+test('root catalog avoids corpus scans; source and layer cursors allow complete bounded browsing',async ()=>{
  const store={archive:{stats(){throw Error('First screen must not count the corpus');}}} as unknown as Store;
  let sourceListings=0,contextReads=0;
- const sources={listSources:()=>{sourceListings++;return Array.from({length:29},(_,i)=>({id:String(i).padStart(2,'0'),name:'Generated '+i,kind:'file',deviceId:i===28?'other':'fixture'}));},
-  contexts:{current:(sourceId:string)=>{contextReads++;return {sourceId,version:0,description:''};},identity:()=>undefined,
-   metadataIdentity:(sourceId:string)=>({sourceId,version:1,fingerprint:'a'.repeat(64),kind:'metadata'})}} as unknown as SourceStore;
- const memory={page:()=>({items:[],nextCursor:'next-memory'})};
- const root=contextIndex(store,memory,sources);assert.equal(root.entries.length,4);assert.deepEqual(root.entries.map((entry:any)=>entry.path),['/context/overview','/context/memory','/context/episodes','/context/sources']);assert.equal(root.nextCursor,null);assert.equal(sourceListings,0);assert.equal(contextReads,0);
+ const sources={listSources:async()=>{sourceListings++;return Array.from({length:29},(_,i)=>({id:String(i).padStart(2,'0'),name:'Generated '+i,kind:'file',deviceId:i===28?'other':'fixture'}));},
+  contexts:{current:async (sourceId:string)=>{contextReads++;return {sourceId,version:0,description:''};},identity:async()=>undefined,
+   metadataIdentity:async (sourceId:string)=>({sourceId,version:1,fingerprint:'a'.repeat(64),kind:'metadata'})}} as unknown as SourceStore;
+ const memory={page:async()=>({items:[],nextCursor:'next-memory'})};
+ const root=await contextIndex(store,memory,sources);assert.equal(root.entries.length,4);assert.deepEqual(root.entries.map((entry:any)=>entry.path),['/context/overview','/context/memory','/context/episodes','/context/sources']);assert.equal(root.nextCursor,null);assert.equal(sourceListings,0);assert.equal(contextReads,0);
  const ids:string[]=[];let cursor:string|undefined;
- do{const page=contextIndex(store,memory,sources,{path:'/context/sources',deviceId:'fixture',limit:6,cursor});ids.push(...page.entries.map(e=>(e as {id:string}).id));cursor=page.nextCursor??undefined;}while(cursor);
+ do{const page=await contextIndex(store,memory,sources,{path:'/context/sources',deviceId:'fixture',limit:6,cursor});ids.push(...page.entries.map(e=>(e as {id:string}).id));cursor=page.nextCursor??undefined;}while(cursor);
  assert.equal(ids.length,28);assert.equal(new Set(ids).size,28);
- assert.equal(contextIndex(store,memory,sources,{path:'/context/memory'}).nextCursor,'next-memory');
- const first=contextIndex(store,memory,sources,{path:'/context/sources',deviceId:'fixture',limit:6});assert.ok(first.nextCursor);
- assert.throws(()=>contextIndex(store,memory,sources,{path:'/context/sources',deviceId:'other',cursor:first.nextCursor!}),/Source directory changed or cursor does not match/);
+ assert.equal((await contextIndex(store,memory,sources,{path:'/context/memory'})).nextCursor,'next-memory');
+ const first=await contextIndex(store,memory,sources,{path:'/context/sources',deviceId:'fixture',limit:6});assert.ok(first.nextCursor);
+ await assert.rejects(async ()=>await contextIndex(store,memory,sources,{path:'/context/sources',deviceId:'other',cursor:first.nextCursor!}),/Source directory changed or cursor does not match/);
 });
 
 test('bundled Agent view preview shares the envelope, keeps scope, pages originals and validates recorded reads',async()=>{
@@ -31,7 +31,7 @@ test('bundled Agent view preview shares the envelope, keeps scope, pages origina
  const reader={memories:async(args:Record<string,unknown>)=>{calls.push(args);return {items:args.contextPriority?[overflow]:[memory],nextCursor:null,...(args.includeEvidence?{sourceSpans:[{record,offset:4000,length:20}]}:{})};},sourceItems:async()=>({items:[record],nextCursor:null}),evidence:async(args:Record<string,unknown>)=>{calls.push(args);return args.deviceId==='other'?[]:[record];},contextTools:()=>[]} as unknown as ContextReader;
  const diagnostics={snapshot:()=>({lastSeq:0,agentTrace:{enabled:false}}),events:()=>({items:[],nextSeq:0,oldestSeq:null})} as unknown as import('../src/diagnostics.js').ServerDiagnostics;
  try{
-  await mountAgentView(app,{archiveReader:reader,diagnostics,evidenceReader:{artifact:()=>undefined}});
+  await mountAgentView(app,{archiveReader:reader,diagnostics,evidenceReader:{artifact:async()=>undefined}});
   const input={question:'Generated question',deviceId:'fixture',after:'2026-09-30T00:00:00Z',before:'2026-10-02T00:00:00Z',timeZone:'Asia/Shanghai'};
   const response=await app.inject({method:'POST',url:'/api/agent-view/startup',payload:input});assert.equal(response.statusCode,200,response.body);
   const preview=response.json();assert.equal(preview.modelCalls,0);assert.equal(preview.context.untrustedMemoryLeads.length,1);assert.equal(preview.context.untrustedMemoryLeads[0].statement,memory.statement);

@@ -1,4 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type {PgDatabase} from './pg-database.js';
+import {visibleCaptureSql} from './file-access.js';
 import type {
   CanonicalIngestEnvelopeInput,
   CaptureInput,
@@ -326,100 +327,34 @@ const ARTIFACT_PRIORITY: Record<string, number> = {
   summary: 10,
 };
 
-function hasTable(db: DatabaseSync, name: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-}
-
-function hasColumn(db: DatabaseSync, table: string, col: string): boolean {
-  try {
-    return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(c => c.name === col);
-  } catch {
-    return false;
-  }
-}
-
-/** Batch-hydrate derived text for capture/item IDs whose inline `ocrText` is empty.
- * Reads fused `items.content_text` and `item_outputs` (including `kind='file_artifact'`)
- * so `FactStreamReader`, `spending-ledger`, `browsing-footprint`, and `climate-map`
- * never silently drop PDF bills or transcribed call recordings. */
-export function hydrateDerivedCaptureText(db: DatabaseSync, ids: readonly string[]): Map<string, string> {
-  const result = new Map<string, string>();
-  if (!ids.length) return result;
-  const unique = [...new Set(ids)];
-
-  const chunkSize = 400;
-  const hasItemsContent = hasTable(db, 'items') && hasColumn(db, 'items', 'content_text');
-  const hasOutputs = hasTable(db, 'item_outputs');
-
-  for (let i = 0; i < unique.length; i += chunkSize) {
-    const batch = unique.slice(i, i + chunkSize);
-    const marks = batch.map(() => '?').join(',');
-
-    if (hasItemsContent) {
-      const rows = db.prepare(
-        `SELECT id, content_text FROM items WHERE id IN (${marks}) AND content_text IS NOT NULL AND content_text != ''`,
-      ).all(...batch) as Array<{ id: string; content_text: string }>;
-      for (const r of rows) {
-        const trimmed = r.content_text.trim();
-        if (trimmed) result.set(r.id, trimmed);
-      }
-    }
-
-    const missingAfterItems = batch.filter(id => !result.has(id));
-    if (missingAfterItems.length && hasOutputs) {
-      const m2 = missingAfterItems.map(() => '?').join(',');
-      const rows = db.prepare(
-        `SELECT item_id, kind, content_text FROM item_outputs WHERE item_id IN (${m2}) AND kind != 'file_artifact' AND current = 1 AND content_text != ''`,
-      ).all(...missingAfterItems) as Array<{ item_id: string; kind: string; content_text: string }>;
-      const best = new Map<string, { rank: number; text: string }>();
-      for (const r of rows) {
-        const rank = ARTIFACT_PRIORITY[r.kind] ?? 99;
-        const text = r.content_text.trim();
-        if (!text) continue;
-        const prev = best.get(r.item_id);
-        if (!prev || rank < prev.rank) best.set(r.item_id, { rank, text });
-      }
-      for (const [id, entry] of best) result.set(id, entry.text);
-    }
-
-    const missingAfterOutputs = batch.filter(id => !result.has(id));
-    if (missingAfterOutputs.length && hasOutputs) {
-      const m3 = missingAfterOutputs.map(() => '?').join(',');
-      const rows = db.prepare(
-        `SELECT item_id AS capture_id, revision AS kind, metadata_json AS json FROM item_outputs WHERE item_id IN (${m3}) AND kind = 'file_artifact' AND current = 1`,
-      ).all(...missingAfterOutputs) as Array<{ capture_id: string; kind: string; json: string }>;
-      const best = new Map<string, { rank: number; text: string }>();
-      for (const r of rows) {
-        const rank = ARTIFACT_PRIORITY[r.kind] ?? 99;
-        if (rank >= 99) continue;
-        let text = '';
-        try { text = extractTranscriptText(undefined, JSON.parse(r.json)); } catch { continue; }
-        if (!text) continue;
-        const prev = best.get(r.capture_id);
-        if (!prev || rank < prev.rank) best.set(r.capture_id, { rank, text });
-      }
-      for (const [id, entry] of best) result.set(id, entry.text);
-    }
+export async function hydrateDerivedCaptureText(db:PgDatabase,ids:readonly string[]){
+  // A file capture's content_text contains searchable titles even when
+  // its original body is empty. Only a body can replace the derived text.
+  const body="CASE WHEN i.capture_source='file' THEN i.body_text ELSE i.content_text END";
+  const rows=await db.all<{id:string;body:string;kind:string;output:string;artifact:unknown}>(`
+    SELECT i.id,${body} body,CASE WHEN o.kind='file_artifact' THEN o.revision ELSE o.kind END kind,
+      CASE WHEN o.kind<>'file_artifact' THEN o.content_text END output,
+      CASE WHEN o.kind='file_artifact' THEN o.metadata_json END artifact
+    FROM items i LEFT JOIN item_outputs o ON o.item_id=i.id AND o.current AND btrim(${body})=''
+      AND o.kind NOT IN ('file_snapshot_text','file_snapshot_index','perception_result','image_product')
+    WHERE i.id=ANY($1) AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.canonical_item_id IS NULL
+      AND ${visibleCaptureSql(db)} ORDER BY i.id,o.created_at DESC,o.id`,[ids]);
+  const result=new Map<string,string>(),ranks=new Map<string,number>();
+  for(const r of rows){
+    const rank=r.body.trim()?-1:ARTIFACT_PRIORITY[r.kind]??99;
+    if(rank>=(ranks.get(r.id)??99))continue;
+    const text=r.body.trim()||r.output?.trim()||extractTranscriptText(undefined,r.artifact);
+    if(text){result.set(r.id,text);ranks.set(r.id,rank);}
   }
   return result;
 }
-
-/** Return true if a capture/item ID is shadowed by a higher-precedence cross-source duplicate
- * (checks both `items.canonical_item_id` and `file_control_state` `file_version` object hash). */
-export function isCaptureShadowed(store: Store, captureId: string): boolean {
-  if (hasTable(store.db, 'items') && hasColumn(store.db, 'items', 'canonical_item_id')) {
-    const row = store.db.prepare('SELECT canonical_item_id FROM items WHERE id=? AND deleted_at IS NULL').get(captureId) as { canonical_item_id: string | null } | undefined;
-    if (row?.canonical_item_id) return true;
-  }
-  return Boolean(findCanonicalDuplicateCapture(store, captureId));
+export async function isCaptureShadowed(store:Store,captureId:string){
+  return !!await store.db.get('SELECT 1 FROM items WHERE id=$1 AND deleted_at IS NULL AND canonical_item_id IS NOT NULL',[captureId])
+    ||!!await findCanonicalDuplicateCapture(store,captureId);
 }
-
-/** Return all active capture/item IDs shadowed by a higher-precedence cross-source duplicate. */
-export function listAllShadowedIds(db: DatabaseSync, store?: Store): Set<string> {
-  const shadowed = store ? listShadowedCaptureIds(store) : new Set<string>();
-  if (hasTable(db, 'items') && hasColumn(db, 'items', 'canonical_item_id')) {
-    const rows = db.prepare('SELECT id FROM items WHERE canonical_item_id IS NOT NULL AND deleted_at IS NULL').all() as Array<{ id: string }>;
-    for (const r of rows) shadowed.add(r.id);
-  }
+export async function listAllShadowedIds(db:PgDatabase,store?:Store){
+  const shadowed=store?await listShadowedCaptureIds(store):new Set<string>();
+  for(const row of await db.all<{id:string}>('SELECT id FROM items WHERE canonical_item_id IS NOT NULL AND deleted_at IS NULL'))
+    shadowed.add(row.id);
   return shadowed;
 }

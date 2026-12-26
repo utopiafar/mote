@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {resetMvpVault} from './reset-mvp-vault.mjs';
 
-test('MVP vault reset removes evidence storage only with an explicit flag',t=>{
+test('Epoch 8 refuses to erase legacy vaults even with explicit legacy flags',t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-vault-reset-'));
   t.after(()=>rmSync(directory,{recursive:true,force:true}));
   writeFileSync(join(directory,'mote.sqlite'),'generated old data');
@@ -18,11 +18,10 @@ test('MVP vault reset removes evidence storage only with an explicit flag',t=>{
   writeFileSync(join(directory,'connectors','client-connections.json'),'generated old client');
   writeFileSync(join(directory,'connectors','remote-account.json'),'generated remote account');
   assert.throws(()=>resetMvpVault(directory),/confirm-clear/);
-  const result=resetMvpVault(directory,{confirm:true});
-  assert.ok(result.removed.includes('mote.sqlite'));
-  assert.ok(result.removed.includes('source-archive'));
-  assert.equal(result.storageEpoch,7);
-  for(const name of ['model-settings.json','file-processing.json']){assert.ok(result.removed.includes(name));assert.equal(existsSync(join(directory,name)),false);}
+  assert.throws(()=>resetMvpVault(directory,{confirm:true}),/never resets/);
+  assert.equal(readFileSync(join(directory,'mote.sqlite'),'utf8'),'generated old data');
+  assert.equal(readFileSync(join(directory,'source-archive','original'),'utf8'),'generated original');
+  for(const name of ['model-settings.json','file-processing.json'])assert.equal(readFileSync(join(directory,name),'utf8'),'generated incompatible settings');
   assert.equal(readFileSync(join(directory,'connectors','client-connections.json'),'utf8'),'generated old client');
   assert.equal(readFileSync(join(directory,'content-key'),'utf8'),'generated encryption key');
   assert.equal(readFileSync(join(directory,'access-token'),'utf8'),'generated token');
@@ -43,6 +42,7 @@ test('reset rejects a linked data directory and preserves model caches and conne
  writeFileSync(join(actual,'mote.sqlite'),'generated evidence');assert.throws(()=>resetMvpVault(link,{confirm:true}),/non-symlink/);
  assert.equal(readFileSync(join(actual,'mote.sqlite'),'utf8'),'generated evidence');
  for(const folder of ['media-models','logs','connectors']){mkdirSync(join(actual,folder));writeFileSync(join(actual,folder,'generated'),'generated private/cache content');}
- resetMvpVault(actual,{confirm:true});
+ assert.throws(()=>resetMvpVault(actual,{confirm:true}),/never resets/);
+ assert.equal(readFileSync(join(actual,'mote.sqlite'),'utf8'),'generated evidence');
  for(const folder of ['media-models','logs','connectors'])assert.equal(readFileSync(join(actual,folder,'generated'),'utf8'),'generated private/cache content');
 });

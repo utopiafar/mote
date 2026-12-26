@@ -43,9 +43,9 @@ function eventReader(body:ReadableStream<Uint8Array>){
  };
 }
 
-async function waitFor(check:()=>boolean):Promise<void>{
+async function waitFor(check:()=>boolean|Promise<boolean>):Promise<void>{
  const deadline=Date.now()+2_000;
- while(!check()){
+ while(!await check()){
   if(Date.now()>deadline)throw new Error('Timed out waiting for SSE cleanup');
   await new Promise(resolve=>setTimeout(resolve,10));
  }
@@ -69,7 +69,7 @@ async function start(directory:string,query?:QueryAgent['query'],deferBackground
  },{backgroundWorker:false,deferBackgroundStart,agent:{configured:Boolean(query),query:query??(async()=>{throw Error('Unexpected model call');}),close:async()=>{}}});
  const origin=await node.app.listen({host:'127.0.0.1',port:0});
  const controller=new AbortController();
- const persisted=():Revisions=>Object.fromEntries(node.store.db.prepare('SELECT name,value FROM projection_revisions').all().map(row=>[String(row.name),Number(row.value)]));
+ const persisted=async ():Promise<Revisions>=>Object.fromEntries((await node.store.db.all('SELECT name,value FROM projection_revisions')).map(row=>[String(row.name),Number(row.value)]));
  async function request(method:string,path:string,body?:unknown,status=200){
   const response=await fetch(origin+path,{method,headers:{...headers,...(body?{'content-type':'application/json'}:{})},body:JSON.stringify(body)});
   const text=await response.text();
@@ -88,7 +88,7 @@ async function start(directory:string,query?:QueryAgent['query'],deferBackground
   const ready=await next();
   assert.equal(ready.event,'ready');
   assert.deepEqual(Object.keys(ready.data.revisions).sort(),[...ALL_SCOPES].sort());
-  assert.deepEqual(ready.data.revisions,persisted());
+  assert.deepEqual(ready.data.revisions,await persisted());
   assert.equal(projectionRevisionSubscriberCount(),before+1);
   const last={...ready.data.revisions};
   async function revision(...expected:string[]){
@@ -96,13 +96,13 @@ async function start(directory:string,query?:QueryAgent['query'],deferBackground
    assert.equal(event,'revision');
    assert.equal(typeof data.ts,'number');
    assert.deepEqual(data.domains,Object.keys(data.revisions).sort());
-   const current=persisted();
+   const current=await persisted();
    for(const domain of expected)assert.ok(data.domains.includes(domain),domain+' missing from '+data.domains);
    for(const domain of data.domains){
     assert.ok(data.revisions[domain]>last[domain],domain+' must advance');
-    assert.equal(data.revisions[domain],current[domain],domain+' must match SQLite');
+    assert.equal(data.revisions[domain],current[domain],domain+' must match the committed PostgreSQL revision');
    }
-   Object.assign(last,data.revisions);
+   await Object.assign(last,data.revisions);
    return data.revisions;
   }
   return {ready:ready.data.revisions,revision,disconnect:()=>controller.abort()};
@@ -113,11 +113,12 @@ async function start(directory:string,query?:QueryAgent['query'],deferBackground
 
 test('other chat clients see both admission and settlement through the query cursor and SSE',async t=>{
  let release=Promise.withResolvers<void>();
- const server=await start(profile(t),async()=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-sse-query-'));
+ const server=await start(directory,async()=>{
   await release.promise;
   return {answer:'Generated reply',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};
  });
- t.after(async()=>{release.resolve();await server.close();});
+ t.after(async()=>{release.resolve();await server.close();rmSync(directory,{recursive:true,force:true});});
  const {request}=server,main=await request('GET','/api/conversations/main');
  const stream=await server.connect();
  let {cursor}=await request('GET','/api/operations/changes');
@@ -128,11 +129,10 @@ test('other chat clients see both admission and settlement through the query cur
   cursor=changes.cursor;
  }
  const db=server.node.store.db,conversations=server.node.conversations;
- db.exec('BEGIN IMMEDIATE');
- try{
-  conversations.receive({question:'Rolled back message',conversationId:main.id,kind:'all'});
- }finally{db.exec('ROLLBACK');}
- assert.equal(server.persisted().query,stream.ready.query);
+ await assert.rejects(db.transaction(async()=>{
+  await conversations.receive({question:'Rolled back message',conversationId:main.id,kind:'all'});
+ throw Error('generated outer rollback');}),/generated outer rollback/);
+ assert.equal((await server.persisted()).query,stream.ready.query);
  assert.deepEqual((await request('GET','/api/operations/changes?since='+cursor)).ids,[]);
  for(const path of ['/api/conversations/messages','/api/query-runs']){
   release=Promise.withResolvers<void>();
@@ -152,12 +152,12 @@ test('other chat clients see both admission and settlement through the query cur
   assert.deepEqual((await request('GET','/api/operations/changes?since='+cursor)).ids.filter((id:string)=>id.startsWith('query:')),[]);
  }
  for(const terminal of ['failed','cancelled']){
-  const message=conversations.receive({conversationId:main.id,question:'Generated '+terminal,kind:'all'});
+  const message=await conversations.receive({conversationId:main.id,question:'Generated '+terminal,kind:'all'});
   await changed(message.id);
-  if(terminal==='failed')conversations.fail(message.id,{code:'generated',message:'Generated failure'},{expectedVersion:message.version});
-  else conversations.cancel(message.id);
+  if(terminal==='failed')await conversations.fail(message.id,{code:'generated',message:'Generated failure'},{expectedVersion:message.version});
+  else await conversations.cancel(message.id);
   await changed(message.id);
-  assert.equal(conversations.message(message.id).status,terminal);
+  assert.equal((await conversations.message(message.id)).status,terminal);
  }
 });
 
@@ -170,9 +170,9 @@ test('foreground device, action and operation updates wake readers without chang
   await stream.revision('connections','nav');
   await request('POST','/api/actions/targets',{...device,calendars:[]});
   await stream.revision('actions');
-  publishOperationChange(node.store,'file:generated');
+  await publishOperationChange(node.store,'file:generated');
   await stream.revision('operations');
-  assert.equal(server.persisted()['plugin-builds'],stream.ready['plugin-builds']);
+  assert.equal((await server.persisted())['plugin-builds'],stream.ready['plugin-builds']);
  }finally{await server.close();}
 });
 
@@ -196,18 +196,21 @@ test('owner SSE coalesces real HTTP writes and releases its listener on disconne
  try{
   assert.equal((await fetch(server.origin+'/api/events')).status,401);
   const questions=node.featureServices.ownerQuestions,provider={id:'generated.sse',version:'1'};
-  const beforeProvider=server.persisted()['owner-questions'];
-  questions.register({...provider,installationEpoch:'fixture',validate:()=>true,answer:()=>({kind:'closed',outcome:'Generated'})});
-  const question=questions.create(provider,{key:'fixture',operationId:'generated-operation',workId:'generated-work',
+  const beforeProvider=(await server.persisted())['owner-questions'];
+  await questions.register({...provider,installationEpoch:'fixture',validate:()=>true,answer:()=>({kind:'closed',outcome:'Generated'})});
+  const question=await questions.create(provider,{key:'fixture',operationId:'generated-operation',workId:'generated-work',
    title:'Generated question',prompt:'Confirm this fixture?',choices:[],evidence:[],dependencyIds:[],context:{}});
   const {ready,revision,disconnect}=await server.connect();
   assert.equal(ready['climate-map'],0);
   assert.equal(ready['owner-questions'],beforeProvider+2,'provider registration and question creation both advance the ledger');
 
   // A rolled-back write must not advance the stream's baseline or leak into the next burst.
-  node.store.db.exec('BEGIN');
-  try{questions.supersede(question.id);}finally{node.store.db.exec('ROLLBACK');}
-  assert.equal(questions.get(question.id).state,'open');
+  await assert.rejects(node.store.db.transaction(async()=>{
+   await questions.supersede(question.id);
+   assert.equal((await questions.get(question.id)).state,'superseded');
+   throw Error('generated question rollback');
+  }),/generated question rollback/);
+  assert.equal((await questions.get(question.id)).state,'open');
   const started=Date.now();
   await request('PUT',dayPath,{weather:'bright',ownerNote:'Generated first note'});
   await request('PUT',dayPath,{weather:'blank',ownerNote:'Generated reset'});
@@ -224,7 +227,7 @@ test('owner SSE coalesces real HTTP writes and releases its listener on disconne
   assert.equal((await request('PATCH',path,command)).observed,'stopped');
   const disabled=await revision('plugin-builds','nav');
   await request('PATCH',path,command);
-  assert.equal(server.persisted()['plugin-builds'],disabled['plugin-builds'],'replaying a command is a no-op');
+  assert.equal((await server.persisted())['plugin-builds'],disabled['plugin-builds'],'replaying a command is a no-op');
 
   const ignored=await request('POST','/api/owner-questions/'+question.id+'/ignore',{expectedRevision:question.revision});
   assert.equal(ignored.state,'ignored');
@@ -233,7 +236,7 @@ test('owner SSE coalesces real HTTP writes and releases its listener on disconne
   const id=randomUUID(),capturedAt='2026-12-19T12:00:00Z',text='Generated afternoon meetings only';
   await request('POST','/api/notes',{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt,text},201);
   await revision('ideas-content','library','assistant','nav','assistant-followup');
-  const card=node.featureServices.assistantCards.publish({
+  const card=await node.featureServices.assistantCards.publish({
    id:randomUUID(),kind:'suggestion',matterId:null,version:'v1',state:'open',title:'Generated suggestion',body:'Check the generated schedule',
    evidence:[{id,quote:text,offset:0}],evidenceDependencies:{version:1,complete:true,ids:[id]},
   },undefined,{kind:'all'},()=>{});
@@ -242,20 +245,20 @@ test('owner SSE coalesces real HTTP writes and releases its listener on disconne
   assert.ok(task.taskId);
   await revision('ideas-started','assistant');
 
-  const proposed=node.memories.extract(fixtureMemoryResult(node.memories,{
+  const proposed=(await node.memories.extract(await fixtureMemoryResult(node.memories,{
    answer:JSON.stringify({memories:[{title:'Generated schedule',statement:text+' ['+id+']',uncertainty:'Fixture only',evidenceIds:[id]}]}),
    citations:[{id,capturedAt,appName:'Generated',excerpt:text}],trace:[],runId:randomUUID(),
-  }),'generated').items[0];
+  }),'generated')).items[0];
   await revision('memory-results');
   const published=await request('POST','/api/memories/'+proposed.id+'/publish',{version:proposed.version});
   assert.equal(published.status,'published');
   await revision('memory-results','assistant');
-  const linked=questions.create(provider,{key:'linked',operationId:'generated-operation',workId:'generated-work',
+  const linked=await questions.create(provider,{key:'linked',operationId:'generated-operation',workId:'generated-work',
    title:'Generated follow-up',prompt:'Confirm this note?',choices:[],evidence:[],dependencyIds:[id],context:{}});
   await revision('owner-questions');
   await request('DELETE','/api/notes/'+id);
   await revision('library','memory-results','owner-questions');
-  assert.equal(questions.get(linked.id).state,'superseded');
+  assert.equal((await questions.get(linked.id)).state,'superseded');
   const withdrawn=await request('GET','/api/memories/'+proposed.id,undefined,410);
   assert.equal(withdrawn.error,'deleted');
   assert.equal((await request('DELETE','/api/memories/'+proposed.id)).deleted,1);
@@ -275,7 +278,7 @@ test('SSE resumes persisted revisions after restart and isolates separate live v
   await stream.revision('climate-map');
   await first.request('POST','/api/notes',{id:randomUUID(),deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt:'2026-12-19T12:00:00Z',text:'Generated before restart'},201);
   await stream.revision('library','assistant');
-  saved=first.persisted();
+  saved=await first.persisted();
  }finally{await first.close();}
 
  // Keep the isolation probe independent of when the asynchronous

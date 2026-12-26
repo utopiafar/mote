@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -6,7 +7,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { EvidenceStore as Store } from '../src/evidence-store.js';
+import {ProviderFailure} from '@mote/shared';
+import {seedFileChunk} from './fixtures/file-chunk.js';
+import {SourceStore} from '../src/sources.js';
+import {FileStore} from '../src/files.js';
+import { EvidenceStore as Store, sha256 } from '../src/evidence-store.js';
 import { forOwnerRetrieval, Indexer } from '../src/indexer.js';
 import { decodeVector } from '../src/vector-codec.js';
 
@@ -45,7 +50,7 @@ async function fixture(
     provider.listen(0, '127.0.0.1', () => { provider.off('error', reject); resolve(); });
   });
   const directory = mkdtempSync(join(tmpdir(), 'mote-indexer-fixture-'));
-  const store = new Store(directory, { embeddingEnabled: true });
+  const store = await openTestStore(directory, { embeddingEnabled: true });
   const config = {
     model: 'generated-embedding-fixture',
     baseUrl: `http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,
@@ -53,10 +58,10 @@ async function fixture(
   };
   const indexer = new Indexer(store, config);
   let storeClosed = false;
-  const closeStore = () => { if (!storeClosed) { store.close(); storeClosed = true; } };
+  const closeStore = async () => { if (!storeClosed) { await store.close(); storeClosed = true; } };
   t.after(async () => {
     await indexer.close();
-    closeStore();
+    await closeStore();
     provider.closeAllConnections();
     await new Promise<void>((resolve, reject) => provider.close(error => error ? reject(error) : resolve()));
     rmSync(directory, { recursive: true, force: true });
@@ -76,19 +81,19 @@ test('local synthetic embedding provider moves pending observations to indexed a
   const { store, indexer, calls, config } = await fixture(t, () => ({ body: { data: [{ embedding: [0.25, 0.5, 0.75] }] } }));
   const event = capture('Generated OCR evidence for an indexing fixture.');
   await store.ingest(event);
-  assert.equal(store.evidence([event.id])[0].indexingStatus, 'pending');
+  assert.equal((await store.evidence([event.id]))[0].indexingStatus, 'pending');
   assert.equal(indexer.configured, true);
   await indexer.tick();
-  const saved = store.evidence([event.id])[0];
+  const saved = (await store.evidence([event.id]))[0];
   assert.equal(saved.indexingStatus, 'indexed');
   assert.equal(saved.ocrText, event.ocrText);
-  assert.equal(store.pending().length, 0);
+  assert.equal((await store.pending()).length, 0);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].path, '/v1/embeddings');
   assert.equal(calls[0].method, 'POST');
   assert.equal(calls[0].authorization, `Bearer ${config.apiKey}`);
   assert.deepEqual(calls[0].body, { model: config.model, input: `Generated Application\n\n${event.ocrText}` });
-  const row = store.db.prepare('SELECT embedding,embedding_model FROM items WHERE id=?').get(event.id) as { embedding: Uint8Array; embedding_model: string };
+  const row = await store.db.get('SELECT embedding,embedding_model FROM items WHERE id=$1', [event.id]) as { embedding: Uint8Array; embedding_model: string };
   assert.deepEqual([...decodeVector(row.embedding)!], [0.25, 0.5, 0.75]);
   assert.equal(row.embedding_model, config.model);
 });
@@ -108,14 +113,45 @@ test('hybrid search embeds the query and invokes both vector and lexical retriev
   const lexicalCalls: Parameters<Store['search']>[] = [];
   const originalVector = store.vectorQuery.bind(store), originalSearch = store.search.bind(store);
   t.mock.method(store, 'vectorQuery', (...args: Parameters<Store['vectorQuery']>) => { vectorCalls.push(args); return originalVector(...args); });
-  t.mock.method(store, 'search', (...args: Parameters<Store['search']>) => { lexicalCalls.push(args); return originalSearch(...args); });
+  t.mock.method(store, 'search', async (...args: Parameters<Store['search']>) => { lexicalCalls.push(args); return await originalSearch(...args); });
   const scope = { query: 'needle', after: '2026-09-12T00:00:00Z', before: '2026-09-13T00:00:00Z', deviceId: semantic.deviceId, limit: 2 };
+  const queries=t.mock.method(store.db,'all');
   const matches = await indexer.search(scope);
   assert.deepEqual(matches.map(record => record.id), [lexical.id, semantic.id]);
   assert.deepEqual(vectorCalls, [[config.model, scope]]);
-  assert.deepEqual(lexicalCalls, [[scope],[scope]]);
+  // One lexical read inside REPEATABLE READ. Revalidate the exact row
+  // versions after hydration rather than re-running the whole search.
+  assert.deepEqual(lexicalCalls, [[scope]]);
+  const receipts=queries.mock.calls.filter(({arguments:[sql]})=>sql.includes('i.xmin::text AS version'));
+  assert.equal(receipts.length,2);
+  for(const call of receipts)assert.deepEqual(call.arguments[1]?.at(-1),[lexical.id,semantic.id]);
   assert.equal(calls.at(-1)?.body.input, 'needle');
   assert.equal(new Set(matches.map(record => record.id)).size, matches.length);
+});
+
+test('async model grants fence embedding transport, completion and cached vectors',async t=>{
+  const {store,config,calls}=await fixture(t,()=>({body:{data:[{embedding:[1,0]}]}}));
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let allow=true,checks=0;
+  const guarded=new Indexer(store,config,undefined,undefined,undefined,{assertModel:async()=>{
+    checks++;entered.resolve();
+    await release.promise;
+    if(!allow)throw new ProviderFailure({category:'blocked',code:'background_model_authorization_required'});
+  }});
+  t.after(async()=>{release.resolve();await guarded.close();});
+  const pending=guarded.search({query:'generated permission'});
+  await entered.promise;
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,0,'pending authority cannot issue a request');
+  release.resolve();
+  assert.equal((await pending).retrieval.mode,'hybrid');
+  assert.equal(checks,2,'recheck after the response');
+  allow=false;
+  const cached=await guarded.search({query:'generated permission'});
+  assert.equal(cached.retrieval.mode,'lexical');
+  assert.equal(cached.retrieval.reason,'background_model_authorization_required');
+  assert.equal((await guarded.search({query:'generated separate'})).retrieval.reason,'background_model_authorization_required');
+  assert.equal(calls.length,1);
 });
 
 test('owner query vectors are not reused across embedding model changes',async t=>{
@@ -131,7 +167,7 @@ test('owner query vectors are not reused across embedding model changes',async t
 
 test('a lexical match deleted during the asynchronous query embedding is not returned',async t=>{
  const entered=deferred(),release=deferred();const {store,indexer}=await fixture(t,async()=>{entered.resolve();await release.promise;return {body:{data:[{embedding:[1,0]}]}};});
- const event=capture('needle');await store.ingest(event);const task=indexer.search({query:'needle'});await entered.promise;store.delete(event.id);release.resolve();
+ const event=capture('needle');await store.ingest(event);const task=indexer.search({query:'needle'});await entered.promise;await store.delete(event.id);release.resolve();
  assert.equal((await task).length,0);
 });
 
@@ -140,7 +176,7 @@ test('prefix embeddings disclose their coverage and leave text beyond the prefix
  const event=capture('generated '.repeat(2500)+'tailonlyneedle');await store.ingest(event);await indexer.tick();
  assert.equal(calls[0].body.input.length,20000);assert.ok(!calls[0].body.input.includes('tailonlyneedle'));
  const found=await indexer.search({query:'tailonlyneedle'});assert.equal(found[0].id,event.id);
- assert.equal(store.evidence([event.id])[0].ocrText,event.ocrText);
+ assert.equal((await store.evidence([event.id]))[0].ocrText,event.ocrText);
  assert.deepEqual(found.retrieval.embeddingInput,{maxUtf16CodeUnits:20000,evidencePolicy:'prefix_per_capture_or_file_chunk',queryTruncated:false,fullTextFallback:'lexical'});
  const longQuery='z'.repeat(20001),empty=await indexer.search({query:longQuery,after:'2027-01-01T00:00:00Z'});
  assert.equal(empty.length,0);assert.equal(empty.retrieval.embeddingInput?.queryTruncated,true);assert.equal(calls.at(-1)!.body.input.length,20000);
@@ -153,23 +189,23 @@ test('provider failure marks evidence failed; explicit retry returns it to pendi
     : { body: { data: [{ embedding: [1, 0, 0] }] } });
   const event = capture('Generated retry evidence.'); await store.ingest(event);
   await indexer.tick();
-  assert.equal(store.evidence([event.id])[0].indexingStatus, 'failed');
-  const failed = store.db.prepare('SELECT attempts,index_error FROM items WHERE id=?').get(event.id) as { attempts: number; index_error: string };
+  assert.equal((await store.evidence([event.id]))[0].indexingStatus, 'failed');
+  const failed = await store.db.get('SELECT attempts,index_error FROM items WHERE id=$1', [event.id]) as { attempts: number; index_error: string };
   assert.equal(failed.attempts, 1); assert.match(failed.index_error, /provider_unavailable/);
   await indexer.tick(); assert.equal(calls.length, 1, 'failed rows wait for explicit retry');
-  assert.deepEqual(indexer.retry(), { queued: 1 });
-  assert.equal(store.evidence([event.id])[0].indexingStatus, 'pending');
+  assert.deepEqual(await indexer.retry(), { queued: 1 });
+  assert.equal((await store.evidence([event.id]))[0].indexingStatus, 'pending');
   failing = false; await indexer.tick();
-  assert.equal(store.evidence([event.id])[0].indexingStatus, 'indexed');
-  assert.equal(store.evidence([event.id])[0].ocrText, event.ocrText);
+  assert.equal((await store.evidence([event.id]))[0].indexingStatus, 'indexed');
+  assert.equal((await store.evidence([event.id]))[0].ocrText, event.ocrText);
   assert.deepEqual(calls[1].body, calls[0].body);
-  assert.equal((store.db.prepare('SELECT index_error FROM items WHERE id=?').get(event.id) as { index_error: null }).index_error, null);
+  assert.equal((await store.db.get('SELECT index_error FROM items WHERE id=$1', [event.id]) as { index_error: null }).index_error, null);
 });
 
 test('malformed provider vectors fail closed instead of storing unusable embeddings', async t => {
   const { store, indexer } = await fixture(t, () => ({ body: { data: [{ embedding: [1, 'not-a-number'] }] } }));
   const event = capture('Generated malformed-vector evidence.'); await store.ingest(event); await indexer.tick();
-  const row = store.db.prepare('SELECT index_status,embedding,index_error FROM items WHERE id=?').get(event.id) as { index_status: string; embedding: null; index_error: string };
+  const row = await store.db.get('SELECT index_status,embedding,index_error FROM items WHERE id=$1', [event.id]) as { index_status: string; embedding: null; index_error: string };
   assert.equal(row.index_status, 'failed'); assert.equal(row.embedding, null); assert.match(row.index_error, /embedding_invalid/);
 });
 
@@ -177,10 +213,10 @@ test('oversized provider JSON is bounded even when its embedding is valid, and r
   let oversized=true;
   const {store,indexer,calls}=await fixture(t,()=>({body:{data:[{embedding:[1,0]}],...(oversized?{padding:'x'.repeat(2*1024*1024)}:{})}}));
   const event=capture('Generated bounded-provider-response test');await store.ingest(event);await indexer.tick();
-  assert.equal(store.evidence([event.id])[0].indexingStatus,'failed');assert.equal(calls.length,1);
-  const row=store.db.prepare('SELECT embedding,index_error FROM items WHERE id=?').get(event.id) as {embedding:null;index_error:string};
+  assert.equal((await store.evidence([event.id]))[0].indexingStatus,'failed');assert.equal(calls.length,1);
+  const row=await store.db.get('SELECT embedding,index_error FROM items WHERE id=$1', [event.id]) as {embedding:null;index_error:string};
   assert.equal(row.embedding,null);assert.match(row.index_error,/embedding_invalid/);
-  oversized=false;indexer.retry();await indexer.tick();assert.equal(store.evidence([event.id])[0].indexingStatus,'indexed');
+  oversized=false;await indexer.retry();await indexer.tick();assert.equal((await store.evidence([event.id]))[0].indexingStatus,'indexed');
 });
 
 test('close aborts an in-flight embedding, waits for the worker, and allows the database to close without later writes', { timeout: 5000 }, async t => {
@@ -194,16 +230,16 @@ test('close aborts an in-flight embedding, waits for the worker, and allows the 
   const event = capture('Generated slow-provider evidence.'); await store.ingest(event);
   const writes: string[] = [];
   const originalIndexed = store.indexed.bind(store), originalFailed = store.indexFailed.bind(store);
-  t.mock.method(store, 'indexed', (...args: Parameters<Store['indexed']>) => { writes.push('indexed'); return originalIndexed(...args); });
-  t.mock.method(store, 'indexFailed', (...args: Parameters<Store['indexFailed']>) => { writes.push('failed'); return originalFailed(...args); });
+  t.mock.method(store, 'indexed', async (...args: Parameters<Store['indexed']>) => { writes.push('indexed'); return await originalIndexed(...args); });
+  t.mock.method(store, 'indexFailed', async (...args: Parameters<Store['indexFailed']>) => { writes.push('failed'); return await originalFailed(...args); });
   const running = indexer.tick();
   assert.equal(indexer.tick(), running, 'concurrent timer ticks share the tracked worker');
   await started.promise;
   await indexer.close();
   await running;
-  assert.equal(store.evidence([event.id])[0].indexingStatus, 'pending', 'shutdown does not turn an interrupted job into permanent failure');
+  assert.equal((await store.evidence([event.id]))[0].indexingStatus, 'pending', 'shutdown does not turn an interrupted job into permanent failure');
   assert.deepEqual(writes, []);
-  closeStore();
+  await closeStore();
   release.resolve(); await disconnected.promise;
   await indexer.tick();
   assert.equal(calls.length, 1, 'a closed indexer never starts another provider request');
@@ -231,8 +267,20 @@ test('embedding outage returns scoped lexical evidence and explicit degradation'
 test('rank fusion admits ordinary records alongside abundant file matches',async t=>{
  const {store,config}=await fixture(t,()=>({body:{data:[{embedding:[1,0]}]}}));
  const note=capture('fusion needle',{id:'11111111-1111-4111-8111-111111111111'});await store.ingest(note);
- const fileRecords=Array.from({length:20},(_,i)=>({...store.evidence([note.id])[0],id:`file-${i}`}));
- const indexer=new Indexer(store,{...config,model:''},undefined,{search:()=>fileRecords} as any);t.after(()=>indexer.close());
+ const sources=new SourceStore(store),files=new FileStore(store,sources);
+ t.after(()=>files.close());
+ await sources.register({id:'generated-files',name:'Generated files',kind:'local-files',deviceId:'fixture-device',platform:'import',retention:'archive'});
+ const chunks=new Set<string>();
+ for(let i=0;i<20;i++){
+   const bytes=Buffer.from('Generated original '+i),key='file-'+i;
+   const upload=await files.begin({sourceId:'generated-files',item:{externalId:key,revision:'v1',observedAt:'2026-09-20T00:00:00Z',title:key,kind:'file',layer:'original',text:'',mimeType:'text/plain'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+   await files.part(upload.uploadId,0,bytes,()=>{});
+   const parent=await files.commit(upload.uploadId,()=>{}),chunk=randomUUID();
+   await seedFileChunk(store.db,parent.id,randomUUID(),chunk,'fusion needle '+i,'text');
+   chunks.add(chunk);
+ }
+ assert.equal((await files.search({query:'needle',limit:30})).length,20);
+ const indexer=new Indexer(store,{...config,model:''},undefined,files);t.after(()=>indexer.close());
  const result=await indexer.search({query:'needle',limit:3});
- assert.ok(result.some(r=>r.id===note.id));assert.ok(result.some(r=>r.id.startsWith('file-')));assert.equal(new Set(result.map(r=>r.id)).size,3);
+ assert.ok(result.some(r=>r.id===note.id));assert.ok(result.some(r=>chunks.has(r.id)));assert.equal(new Set(result.map(r=>r.id)).size,3);
 });

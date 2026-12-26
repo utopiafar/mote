@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import {materialId} from '../../server/src/materials.js';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -11,7 +12,7 @@ const readyPath=process.argv[2];
 if(!readyPath)throw Error('Provide a private readiness JSON path');
 const dataDir=await mkdtemp(join(tmpdir(),'mote-library-native-'));
 const token='generated-library-recovery-owner-123456';
-const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:join(dataDir,'token')},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:10_000_000},server:{host:'127.0.0.1',port:process.argv[3]?z.coerce.number().int().min(1024).max(65535).parse(process.argv[3]):0,profile:'test',allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
+const config={path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:join(dataDir,'token')},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:10_000_000},server:{host:'127.0.0.1',port:process.argv[3]?z.coerce.number().int().min(1024).max(65535).parse(process.argv[3]):0,profile:'test',allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}} satisfies ConfigurationPlatformOptions;
 const value=await buildApp(config,{agent:{configured:false,query:async()=>{throw Error('No model calls in library fixture');},close:async()=>{}}});
 // Hold automatic organization so the explicit generated Material revision stays pinned.
 value.materialOrganizer.tick=async()=>0;
@@ -59,9 +60,9 @@ value.app.get('/api/fixture/library-member-delay',async()=>({requests:memberRequ
 // Test-only explicit organizer stand-in: generated text, actual Material store and readers.
 value.app.post('/api/fixture/library-material',async req=>{
   const q=z.object({sourceId:z.string().startsWith('generated-b1-'),externalId:z.string(),captureId:z.string().uuid(),text:z.string().max(10000)}).strict().parse(req.body);
-  const capture=value.featureServices.evidenceReader.archivedEvidence(['capture:'+q.captureId])[0];
+  const capture=(await value.featureServices.evidenceReader.archivedEvidence(['capture:'+q.captureId]))[0];
   if(capture?.provenance?.sourceId!==q.sourceId||capture.provenance.externalId!==q.externalId)throw Error('Generated source mismatch');
-  return value.materials.publish({id:materialId(q.sourceId,q.externalId),kind:'mote.document',schemaVersion:1,title:'Generated B1 organized material',origin:{sourceId:q.sourceId,externalId:q.externalId,deviceId:capture.deviceId,lastAt:capture.capturedAt},members:[{id:'original',kind:'capture',ref:'capture:'+capture.id}],blocks:[{id:'body',kind:'text',format:'plain',text:q.text,memberIds:['original']}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}},{expectedRevision:value.materials.get(materialId(q.sourceId,q.externalId))?.revision});
+  return value.materials.publish({id:materialId(q.sourceId,q.externalId),kind:'mote.document',schemaVersion:1,title:'Generated B1 organized material',origin:{sourceId:q.sourceId,externalId:q.externalId,deviceId:capture.deviceId,lastAt:capture.capturedAt},members:[{id:'original',kind:'capture',ref:'capture:'+capture.id}],blocks:[{id:'body',kind:'text',format:'plain',text:q.text,memberIds:['original']}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}},{expectedRevision:(await value.materials.get(materialId(q.sourceId,q.externalId)))?.revision});
 });
 await value.app.listen({host:config.initialDocument!.server.host,port:config.initialDocument!.server.port});
 const address=value.app.server.address();if(!address||typeof address==='string')throw Error('Missing listener');

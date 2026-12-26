@@ -1,3 +1,5 @@
+import {rejectPgWrites} from './fixtures/pg-writer.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -25,14 +27,14 @@ function config(directory:string,mcp=false):ConfigurationPlatformOptions{
   return source;
 }
 async function fixture(t:TestContext,options:{mcp?:boolean}={}){
-  const directory=await mkdtemp(join(tmpdir(),'mote-developer-access-')),cfg=config(directory,options.mcp),store=new Store(directory,{}),sources=new SourceStore(store);
+  const directory=await mkdtemp(join(tmpdir(),'mote-developer-access-')),cfg=config(directory,options.mcp),store=await openTestStore(directory,{}),sources=new SourceStore(store);
   const connections=new Connections(store,sources);
     const value=await buildApp(cfg,{store,agent:inactive,connections});
-    t.after(async()=>{await value.app.close();store.close();await rm(directory,{recursive:true,force:true});});
+    t.after(async()=>{await value.app.close();await store.close();await rm(directory,{recursive:true,force:true});});
   return {...value,directory,cfg,connections};
 }
-function registerSource(sources:SourceStore,id:string,kind='local-files'){
-  sources.register({id,name:`Synthetic ${id}`,kind,deviceId:'synthetic-device',platform:'import',retention:'snapshot',enabled:true});
+async function registerSource(sources:SourceStore,id:string,kind='local-files'){
+  await sources.register({id,name:`Synthetic ${id}`,kind,deviceId:'synthetic-device',platform:'import',retention:'snapshot',enabled:true});
 }
 function draft(sourceId:string,externalId:string,text:string,kind='mote.note'):MaterialDraft{
   return {id:materialId(sourceId,externalId),kind,schemaVersion:1,title:'Synthetic archived material',
@@ -70,7 +72,7 @@ const inventory=async(app:Awaited<ReturnType<typeof buildApp>>['app'])=> (await 
 };
 
 test('owner creates independent developer credentials and webhooks whose complete secrets appear only once',async t=>{
-    const {app,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+    const {app,materials,sources,developerAccess}=await fixture(t);await registerSource(sources,'allowed');
     const hook=await mockWebhook(t);
     const developer=await createDeveloper(app);
     assert.match(developer.token,tokenPattern);assert.equal(developer.credential.eventSourceIds[0],'allowed');assert.deepEqual(developer.credential.eventKinds,['material.archived']);
@@ -84,7 +86,7 @@ test('owner creates independent developer credentials and webhooks whose complet
   assert.equal(visible.includes('"hash"'),false);
   assert.equal(visible.includes('"secret"'),false);
 
-  const published=materials.publish(draft('allowed','one','Synthetic archived body that must not leave the host'));
+  const published=await materials.publish(draft('allowed','one','Synthetic archived body that must not leave the host'));
   await developerAccess.flush(true);
   assert.equal(hook.requests.length,1,'one declared archived material creates one delivery');
   const request=hook.requests[0]!,deliveryId=String(request.headers['x-mote-delivery-id']);
@@ -104,7 +106,7 @@ test('owner creates independent developer credentials and webhooks whose complet
 });
 
 test('an actual source archive publication reaches the same webhook pipeline',async t=>{
-  const {app,sources,materialOrganizer,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+  const {app,sources,materialOrganizer,developerAccess}=await fixture(t);await registerSource(sources,'allowed');
   const hook=await mockWebhook(t);
   await createDeveloper(app,['allowed']);
   await createWebhook(app,hook.url,['allowed'],{label:'Archive hook'});
@@ -157,14 +159,14 @@ test('empty targets, empty scopes and wildcards are rejected instead of deliveri
 
 test('disabled, out-of-scope, screen and coding sources never produce deliveries',async t=>{
   const {app,materials,sources,developerAccess}=await fixture(t);
-  for(const [id,kind] of [['allowed','local-files'],['other','local-files'],['screen','local-files'],['coding','coding-agent']] as const)registerSource(sources,id,kind);
+  for(const [id,kind] of [['allowed','local-files'],['other','local-files'],['screen','local-files'],['coding','coding-agent']] as const)await registerSource(sources,id,kind);
   const hook=await mockWebhook(t);
   await createWebhook(app,hook.url,['allowed'],{label:'Disabled hook',enabled:false});
   await createWebhook(app,hook.url,['allowed'],{label:'Enabled hook'});
-  materials.publish(draft('allowed','one','Synthetic allowed body'));
-  materials.publish(draft('other','two','Synthetic out-of-scope body'));
-  materials.publish(draft('screen','three','Synthetic screenshot body','mote.screen-segment'));
-  materials.publish(draft('coding','four','Synthetic coding body','mote.note'));
+  await materials.publish(draft('allowed','one','Synthetic allowed body'));
+  await materials.publish(draft('other','two','Synthetic out-of-scope body'));
+  await materials.publish(draft('screen','three','Synthetic screenshot body','mote.screen-segment'));
+  await materials.publish(draft('coding','four','Synthetic coding body','mote.note'));
   await developerAccess.flush(true);
   assert.equal(hook.requests.length,1,'only the enabled, in-scope non-sensitive event is delivered');
   const event=JSON.parse(hook.requests[0]!.body);assert.equal(event.sourceId,'allowed');
@@ -172,10 +174,10 @@ test('disabled, out-of-scope, screen and coding sources never produce deliveries
 });
 
 test('Developer API reads the same journal inside its frozen scope, with independent rate limits',async t=>{
-  const {app,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');registerSource(sources,'other');
+  const {app,materials,sources,developerAccess}=await fixture(t);await registerSource(sources,'allowed');await registerSource(sources,'other');
   const developer=await createDeveloper(app,['allowed'],2);
-  materials.publish(draft('allowed','one','Synthetic allowed body'));
-  materials.publish(draft('other','two','Synthetic out-of-scope body'));
+  await materials.publish(draft('allowed','one','Synthetic allowed body'));
+  await materials.publish(draft('other','two','Synthetic out-of-scope body'));
   await developerAccess.flush(true);
   const first=await app.inject({url:'/api/developer/v1/events?after=0&limit=50',headers:headers(developer.token)});
   assert.equal(first.statusCode,200,first.body);const page=first.json();
@@ -209,7 +211,7 @@ test('collector and minted MCP credentials cannot configure or read developer co
 });
 
 test('credential revocation and endpoint disable stop new access and deliveries immediately',async t=>{
-  const {app,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+  const {app,materials,sources,developerAccess}=await fixture(t);await registerSource(sources,'allowed');
   const hook=await mockWebhook(t);
   const developer=await createDeveloper(app);const webhook=await createWebhook(app,hook.url);
   assert.equal((await app.inject({url:'/api/developer/v1/events',headers:headers(developer.token)})).statusCode,200);
@@ -217,31 +219,31 @@ test('credential revocation and endpoint disable stop new access and deliveries 
   assert.equal(revoked.statusCode,200,revoked.body);
   assert.equal((await app.inject({url:'/api/developer/v1/events',headers:headers(developer.token)})).statusCode,401,'a revoked developer credential is immediately invalid');
 
-  materials.publish(draft('allowed','one','Synthetic first body'));await developerAccess.flush(true);assert.equal(hook.requests.length,1);
+  await materials.publish(draft('allowed','one','Synthetic first body'));await developerAccess.flush(true);assert.equal(hook.requests.length,1);
   assert.equal((await app.inject({method:'DELETE',url:`/api/developer/webhooks/${webhook.endpoint.id}`,headers:headers()})).statusCode,200);
-  materials.publish(draft('allowed','two','Synthetic second body'));await developerAccess.flush(true);
+  await materials.publish(draft('allowed','two','Synthetic second body'));await developerAccess.flush(true);
   assert.equal(hook.requests.length,1,'a disabled endpoint creates no new delivery');
   const status=await inventory(app);assert.equal(status.endpoints[0]!.enabled,false);assert.equal(status.deliveries.length,1);
 });
 
 test('a failed attempt retries within its declared budget and can recover',async t=>{
-  const {app,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+  const {app,materials,sources,developerAccess}=await fixture(t);await registerSource(sources,'allowed');
   const hook=await mockWebhook(t,(count,res)=>{res.statusCode=count===1?500:204;res.end();});
   const webhook=await createWebhook(app,hook.url,['allowed'],{label:'Recovering hook',maxAttempts:2});
-  materials.publish(draft('allowed','one','Synthetic retry recovery body'));await developerAccess.flush(true);
+  await materials.publish(draft('allowed','one','Synthetic retry recovery body'));await developerAccess.flush(true);
   assert.equal(hook.requests.length,2,'the first failure consumes one retry and the second attempt succeeds');
   const status=await inventory(app);const delivery=status.deliveries.find(value=>value.endpointId===webhook.endpoint.id)!;
   assert.equal(delivery.status,'success');assert.equal(delivery.attempts,2);assert.equal(delivery.httpStatus,204);
 });
 
 test('failed deliveries spend a finite retry budget and redirects are never followed',async t=>{
-  const {app,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'retry');registerSource(sources,'redirect');
+  const {app,materials,sources,developerAccess}=await fixture(t);await registerSource(sources,'retry');await registerSource(sources,'redirect');
   const failing=await mockWebhook(t,(_count,res)=>{res.statusCode=500;res.end('synthetic failure');});
   const redirect=await mockWebhook(t,(_count,res)=>{res.statusCode=302;res.setHeader('location','http://169.254.169.254/latest/meta-data');res.end();});
   const retry=await createWebhook(app,failing.url,['retry'],{label:'Retry hook',maxAttempts:1});
   const redirected=await createWebhook(app,redirect.url,['redirect'],{label:'Redirect hook',maxAttempts:1});
-  materials.publish(draft('retry','one','Synthetic retry body'));await developerAccess.flush(true);
-  materials.publish(draft('redirect','two','Synthetic redirect body'));await developerAccess.flush(true);
+  await materials.publish(draft('retry','one','Synthetic retry body'));await developerAccess.flush(true);
+  await materials.publish(draft('redirect','two','Synthetic redirect body'));await developerAccess.flush(true);
   assert.equal(failing.requests.length,1,'maxAttempts=1 makes exactly one attempt');
   assert.equal(redirect.requests.length,1,'the redirect target is never requested');
   const status=await inventory(app);
@@ -260,11 +262,11 @@ test('webhook is a host surface, not an installable official package',()=>{
 });
 
 test('webhook delivery holds zero timers when idle and retries on its exact backoff timer',async t=>{
-  const {app,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+  const {app,materials,sources,developerAccess}=await fixture(t);await registerSource(sources,'allowed');
   const hook=await mockWebhook(t,(count,res)=>{res.statusCode=count===1?500:204;res.end();});
   await createWebhook(app,hook.url,['allowed'],{label:'Event-driven hook',maxAttempts:2});
   assert.equal((developerAccess as unknown as {timer?:unknown}).timer,undefined,'idle enabled webhook holds no background interval');
-  materials.publish(draft('allowed','one','Synthetic event-driven retry body'));
+  await materials.publish(draft('allowed','one','Synthetic event-driven retry body'));
   const deadline=Date.now()+5000;
   while(hook.requests.length<2&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,40));
   assert.equal(hook.requests.length,2,'first failure schedules and wakes retry without polling');
@@ -274,41 +276,41 @@ test('webhook delivery holds zero timers when idle and retries on its exact back
   assert.equal((developerAccess as unknown as {timer?:unknown}).timer,undefined,'timer clears once all pending deliveries settle');
 });
 
-test('SQLite write failure during webhook update backs off instead of triggering a zero-delay retry storm',async t=>{
-  const {app,store,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+test('PostgreSQL write failure during webhook update backs off instead of triggering a zero-delay retry storm',async t=>{
+  const {app,store,materials,sources,developerAccess}=await fixture(t);await registerSource(sources,'allowed');
   const hook=await mockWebhook(t);
   await createWebhook(app,hook.url,['allowed'],{label:'Storage fault hook',maxAttempts:5});
-  store.db.exec("CREATE TRIGGER fail_delivery_update BEFORE UPDATE ON plugin_control_state WHEN new.kind='developer_delivery' BEGIN SELECT RAISE(ABORT, 'synthetic_sqlite_full'); END");
-  materials.publish(draft('allowed','one','Synthetic storage fault body'));
+  const recover=await rejectPgWrites(store,'plugin_control_state','UPDATE','developer_delivery');
+  await materials.publish(draft('allowed','one','Synthetic storage fault body'));
   await new Promise(resolve=>setTimeout(resolve,180));
   assert.equal(hook.requests.length,1,'storage update failure backs off instead of tight-looping outbound requests');
   assert.ok((developerAccess as unknown as {timer?:unknown}).timer,'backoff timer remains scheduled for recovery');
-  store.db.exec('DROP TRIGGER fail_delivery_update');
+  await recover();
   const deadline=Date.now()+4000;
   while((await inventory(app)).deliveries[0]?.status!=='success'&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,40));
-  assert.equal((await inventory(app)).deliveries[0]?.status,'success','delivery recovers cleanly once SQLite writes succeed');
+  assert.equal((await inventory(app)).deliveries[0]?.status,'success','delivery recovers cleanly once PostgreSQL writes succeed');
   assert.equal((developerAccess as unknown as {timer?:unknown}).timer,undefined);
 });
 
-test('SQLite read failures during webhook scheduling or fetch back off and recover without stranding or spinning',async t=>{
-  const {app,store,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+test('PostgreSQL read failures during webhook scheduling or fetch back off and recover without stranding or spinning',async t=>{
+  const {app,store,materials,sources,developerAccess}=await fixture(t);await registerSource(sources,'allowed');
   const hook=await mockWebhook(t);
   await createWebhook(app,hook.url,['allowed'],{label:'Read fault hook',maxAttempts:3});
-  const prepare=store.db.prepare.bind(store.db);
+  const query=store.db.query.bind(store.db);
   let failDeliverySelect=true,deliverySelectErrors=0,failNextDueOnce=false;
-  t.mock.method(store.db,'prepare',function(sql:string){
+  t.mock.method(store.db,'query',function(sql:string,params?:readonly unknown[]){
     if(failDeliverySelect&&sql.includes("WHERE d.kind='developer_delivery' AND d.revision='pending'")){
       deliverySelectErrors++;
-      throw new Error('synthetic_sqlite_read_busy');
+      return query('SELECT 1/0');
     }
-    if(failNextDueOnce&&sql.includes("SELECT MIN(CAST(json_extract(metadata_json,'$.next_attempt_at') AS INTEGER))")){
+    if(failNextDueOnce&&sql.includes("SELECT min((metadata_json->>'next_attempt_at')::bigint)")){
       failNextDueOnce=false;
-      throw new Error('synthetic_sqlite_min_busy');
+      return query('SELECT 1/0');
     }
-    return prepare(sql);
+    return query(sql,params);
   });
   // Case 1: delivery SELECT fails while MIN(next_attempt_at) succeeds -> backs off instead of tight-looping.
-  materials.publish(draft('allowed','one','Synthetic delivery select fault'));
+  await materials.publish(draft('allowed','one','Synthetic delivery select fault'));
   await new Promise(resolve=>setTimeout(resolve,180));
   assert.equal(deliverySelectErrors,1,'delivery SELECT failure backs off instead of zero-delay looping');
   assert.equal(hook.requests.length,0);
@@ -320,9 +322,10 @@ test('SQLite read failures during webhook scheduling or fetch back off and recov
   // Case 2: transient MIN(next_attempt_at) read failure during scheduling arms backoff instead of stranding.
   failNextDueOnce=true;
   failDeliverySelect=true;
-  materials.publish(draft('allowed','two','Synthetic min select fault'));
+  await materials.publish(draft('allowed','two','Synthetic min select fault'));
   await new Promise(resolve=>setTimeout(resolve,80));
   failDeliverySelect=false;
+  assert.equal(failNextDueOnce,false,'the pending schedule query was reached');
   assert.ok((developerAccess as unknown as {timer?:unknown}).timer,'transient MIN query failure still arms retry timer');
   const secondDeadline=Date.now()+4000;
   while(hook.requests.length<2&&Date.now()<secondDeadline)await new Promise(resolve=>setTimeout(resolve,40));

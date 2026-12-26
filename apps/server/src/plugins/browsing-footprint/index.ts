@@ -41,7 +41,7 @@ import {
 import { BrowsingFootprintStore } from './store.js';
 
 export interface BrowsingFootprintPluginDeps {
-  readonly store: Pick<EvidenceStore, 'db'>;
+  readonly store: EvidenceStore;
   readonly facts: FactStreamReader;
   readonly owner: (request: FastifyRequest) => void;
   readonly isModelConfigured: () => boolean;
@@ -281,7 +281,7 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
               const saved = await dataStore.replaceDayAnalysis(date, timeZone, output.items, output.digest, dayFacts.map(f => f.id));
               itemsSaved += saved.length;
               analyzedDates.push(date);
-              autoReg.markAnalyzed(
+              await autoReg.markAnalyzed(
                 date,
                 hashInsightInputs([includeMedia, excludedApps, dayFacts.map(f => [f.id, f.capturedAt, f.url ?? '', f.text.slice(0, 120)])]),
               );

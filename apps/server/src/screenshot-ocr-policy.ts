@@ -1,4 +1,5 @@
-import type {DatabaseSync} from 'node:sqlite';
+import type {PgDatabase} from './pg-database.js';
+import {visibleCaptureSql} from './file-access.js';
 import type {RawUiTreeNode} from '@mote/shared';
 import {larkChatRows} from './mobile-layout-parsers/lark-chat-rows.js';
 import {larkWebState,larkWebView} from './mobile-layout-parsers/lark-web.js';
@@ -105,22 +106,20 @@ export interface ScreenshotTextCompanion{readonly companionId:string;readonly te
 
 /** Read the densest accessibility page text captured on the same device and app
  * within the companion window around a screenshot. Read-only; never writes. */
-export function findScreenshotTextCompanion(db:DatabaseSync,input:{deviceId:string;appId:string;capturedAt:string;excludeId?:string;windowMs?:number}):ScreenshotTextCompanion|null{
+export async function findScreenshotTextCompanion(db:PgDatabase,input:{deviceId:string;appId:string;capturedAt:string;excludeId?:string;windowMs?:number}):Promise<ScreenshotTextCompanion|null>{
   const capturedMs=Date.parse(input.capturedAt);
   if(!Number.isFinite(capturedMs))return null;
   const windowMs=input.windowMs??COMPANION_WINDOW_MS;
-  const rows=db.prepare(`SELECT id, occurred_at AS capturedAt, length(COALESCE(json_extract(payload_json,'$.ocrText'),'')) AS textLength
-    FROM items
-    WHERE device_id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL
-      AND json_extract(payload_json,'$.source')='ui_page'
-      AND (?='' OR json_extract(payload_json,'$.appId')=?)
-      AND (?='' OR id<>?)
-      AND occurred_at>=? AND occurred_at<=?
-    ORDER BY textLength DESC, occurred_at ASC LIMIT 16`)
-    .all(input.deviceId,input.appId,input.appId,input.excludeId??'',input.excludeId??'',new Date(capturedMs-windowMs).toISOString(),new Date(capturedMs+windowMs).toISOString()) as {id:string;capturedAt:string;textLength:number}[];
+  const rows=await db.all<{id:string;capturedAt:Date;textLength:number}>(`SELECT id,occurred_at "capturedAt",
+    length(COALESCE(payload_json->>'ocrText','')) "textLength" FROM items i
+    WHERE device_id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded
+      AND ${visibleCaptureSql(db)} AND payload_json->>'source'='ui_page'
+      AND ($2='' OR payload_json->>'appId'=$2) AND id<>$3
+      AND occurred_at BETWEEN $4 AND $5 ORDER BY "textLength" DESC,occurred_at,id LIMIT 16`,
+    [input.deviceId,input.appId,input.excludeId??'',new Date(capturedMs-windowMs),new Date(capturedMs+windowMs)]);
   let best:ScreenshotTextCompanion|null=null;
   for(const row of rows){
-    const at=Date.parse(row.capturedAt);
+    const at=row.capturedAt.getTime();
     if(!Number.isFinite(at))continue;
     const deltaMs=at-capturedMs;
     if(best&&row.textLength<=best.textLength)continue;

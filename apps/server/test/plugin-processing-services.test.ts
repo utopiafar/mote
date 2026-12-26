@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testScope} from './fixtures/plugin-scope.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -42,7 +43,7 @@ test('processing disables without admitting writes, drains accepted work and re-
   assert.equal(node.processingServices.port.phase,'quiescing');
   const rejected=await node.app.inject({method:'POST',url:'/api/processing/workflows',headers,payload:{steps:[{name:'two',processor:'generated.prc01-lifecycle',inputs:[source.id]}]}});
   assert.equal(rejected.statusCode,503,rejected.body);
-  assert.throws(()=>node.workflows.enqueue([{name:'two',processor:'generated.prc01-lifecycle',inputs:[source.id]}]),{statusCode:503});
+  await assert.rejects(async ()=>await node.workflows.enqueue([{name:'two',processor:'generated.prc01-lifecycle',inputs:[source.id]}]),{statusCode:503});
   assert.equal((await node.app.inject({url:'/api/processing',headers})).statusCode,200,'accepted receipts stay readable while quiescing');
   // Re-enabling must not install a second handler or poll: the stopped
   // activation reuses the same runtime, registry and durable job rows.
@@ -53,7 +54,7 @@ test('processing disables without admitting writes, drains accepted work and re-
   assert.equal(settled,false,'stop drains the accepted poll before answering');
   release();await Promise.all([running,stopping]);
   assert.deepEqual(calls,[{id:'accepted'}]);
-  assert.equal(node.workflows.engine.get(id)?.state,'succeeded','accepted work commits during drain');
+  assert.equal((await node.workflows.engine.get(id))?.state,'succeeded','accepted work commits during drain');
   assert.equal(node.processingServices.port.phase,'stopped');
   assert.equal((await node.app.inject({url:'/api/processing',headers})).statusCode,503);
   assert.deepEqual(node.processing.runtime.registry.list(),[],'stopping withdraws the file processor contributions');
@@ -61,7 +62,7 @@ test('processing disables without admitting writes, drains accepted work and re-
   assert.throws(()=>node.processing.runtime.outputs.get({id:'mote.cleaned-dialogue',version:'1'}),{statusCode:409},'stopping withdraws the cleanup output');
   assert.equal(node.processing.runtime.imageRecipes.list().recipes.length,1,'image recipes belong to the still-active image plugin');
   assert.equal(node.processing.runtime.imageRecipes.list().stages.length,2,'stopping processing does not withdraw image stages');
-  node.processingServices.start();
+  await node.processingServices.start();
   assert.equal(registrations,0,'re-enable reuses the one activation handler set');
   assert.equal(node.processingServices.port.phase,'active');
   assert.deepEqual(node.processing.runtime.registry.list().map(processor=>processor.id),['audio.http','audio.local-dialogue','text.utf8','document.generic','image.http','audio.diarize'],'re-enable installs exactly one current processor set');
@@ -70,7 +71,7 @@ test('processing disables without admitting writes, drains accepted work and re-
   assert.equal(node.processing.runtime.outputs.get({id:'mote.cleaned-dialogue',version:'1'}).kind,'dialogue','re-enable restores the cleanup output');
   assert.equal(node.processing.runtime.imageRecipes.list().recipes.length,1,'re-enable still has exactly one image recipe');
   assert.equal(node.processing.runtime.imageRecipes.list().stages.length,2,'re-enable still has exactly one copy of each image stage');
-  node.processingServices.start();
+  await node.processingServices.start();
   assert.deepEqual(node.processing.runtime.recipes.list().recipes.map(({id,version})=>({id,version})),fileRecipes,'an active start is idempotent');
   const reopened=await node.app.inject({url:'/api/processing',headers});
   assert.equal(reopened.statusCode,200,reopened.body);
@@ -103,19 +104,19 @@ test('a component epoch change during processing blocks the old output and a new
   revoke();
   node.workflows.registry.register({id:'generated.prc01-epoch',version:'1',lane:'extract',async process(){outputs.push('v2');return [{kind:'text',text:'Generated replacement output',metadata:{}}];}});
   release();await running;
-  const blocked=node.workflows.engine.get(id)!;
+  const blocked=(await node.workflows.engine.get(id))!;
   assert.equal(blocked.state,'blocked',blocked.error);
-  const row=node.store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(id)!;
+  const row=(await node.store.db.get('SELECT payload_json::text AS json FROM jobs WHERE id=$1', [id]))!;
   assert.deepEqual(JSON.parse(String(row.json)).outputs,[],'the retired component cannot commit');
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM context_artifacts').get()!.n,0);
-  node.workflows.retry(id);await node.processingServices.tick();
-  assert.equal(node.workflows.engine.get(id)?.state,'succeeded');
+  assert.equal((await node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact'"))!.n,0);
+  await node.workflows.retry(id);await node.processingServices.tick();
+  assert.equal((await node.workflows.engine.get(id))?.state,'succeeded');
   assert.deepEqual(outputs,['v2']);
-  assert.equal(node.store.db.prepare("SELECT count(*) n FROM context_artifacts WHERE json_extract(json,'$.processor')='generated.prc01-epoch'").get()!.n,1);
+  assert.equal((await node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact' AND metadata_json->>'processor'='generated.prc01-epoch'"))!.n,1);
 });
 
 test('a mid-prepare failure releases the borrowed engine handlers, vault transaction and timers',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-prc01-prepare-')),store=new Store(directory),sources=new SourceStore(store),files=new FileStore(store,sources),engine=new ExecutionEngine(store),materials=new MaterialStore(store);
+  const directory=mkdtempSync(join(tmpdir(),'mote-prc01-prepare-')),store=await openTestStore(directory),sources=new SourceStore(store),files=new FileStore(store,sources),engine=new ExecutionEngine(store),materials=new MaterialStore(store);
   const originalSetInterval=globalThis.setInterval,originalClearInterval=globalThis.clearInterval;
   let created=0,cleared=0;const timers=new Set<ReturnType<typeof setInterval>>();
   globalThis.setInterval=((handler:TimerHandler,timeout?:number,...args:unknown[])=>{const handle=originalSetInterval(handler,timeout,...args);timers.add(handle);created++;return handle;}) as typeof setInterval;
@@ -127,27 +128,31 @@ test('a mid-prepare failure releases the borrowed engine handlers, vault transac
     analysisSnapshot:()=>({settings:fileProcessingSchema.parse({}),identity:{kind:'profile',id:'generated'}}),analysisRevision:()=>0,
     semanticFingerprint:()=>'generated',
   } as unknown as ProcessingServicesDependencies;
-  const platform=createProcessingServices(dependencies),exec=store.db.exec.bind(store.db);
-  const failure=new Error('Generated file processing DDL failure');
-  store.db.exec=((sql:string)=>{if(String(sql).includes('CREATE TABLE IF NOT EXISTS file_diarization_overrides'))throw failure;return exec(sql);}) as typeof store.db.exec;
+  const platform=createProcessingServices(dependencies);
+  // The schema is installed by the store. Fail the real prepare-time policy
+  // publication to exercise cleanup after workflow registration.
+  await store.db.exec(`CREATE FUNCTION fail_policy() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'Generated policy publication failure'; END $$;
+    CREATE TRIGGER fail_prepare BEFORE INSERT ON runtime_state FOR EACH ROW
+      WHEN (NEW.key='image-file-policy-effective') EXECUTE FUNCTION fail_policy()`);
   try{
-    await assert.rejects(platform.prepare(testScope(t)),failure);
-    assert.equal(store.db.isTransaction,false,'a failed prepare leaves no open transaction');
+    await assert.rejects(platform.prepare(testScope(t)),/Generated policy publication failure/);
+    assert.equal(store.db.inTransaction,false,'a failed prepare leaves no open transaction');
     assert.throws(()=>platform.workflows,{statusCode:503});
     assert.throws(()=>platform.processing,{statusCode:503});
     assert.equal(created,cleared,'no timer is left behind');
-    store.db.exec=exec;
+    await store.db.exec('DROP TRIGGER fail_prepare ON runtime_state; DROP FUNCTION fail_policy()');
     const reopened=new ProcessingRuntime(store,[],{},Date.now,engine,materials,testScope(t));
     await reopened.ready;
     await reopened.close();
   }finally{
-    store.db.exec=exec;globalThis.setInterval=originalSetInterval;globalThis.clearInterval=originalClearInterval;
-    await platform.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});
+    globalThis.setInterval=originalSetInterval;globalThis.clearInterval=originalClearInterval;
+    await platform.close();await engine.close();await store.close();rmSync(directory,{recursive:true,force:true});
   }
 });
 
 test('a duplicate processor contribution fails prepare and leaves no partial capability behind',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-prc02-duplicate-')),store=new Store(directory),sources=new SourceStore(store),files=new FileStore(store,sources),engine=new ExecutionEngine(store),materials=new MaterialStore(store);
+  const directory=mkdtempSync(join(tmpdir(),'mote-prc02-duplicate-')),store=await openTestStore(directory),sources=new SourceStore(store),files=new FileStore(store,sources),engine=new ExecutionEngine(store),materials=new MaterialStore(store);
   const duplicate={id:'text.utf8',version:'99',name:'Generated duplicate',stage:'extract' as const,mediaTypes:['text/'],process:async()=>({durationMs:0,segments:[]})};
   const dependencies={
     store,files,configService:undefined,diagnostics:undefined,executor:engine,backendContext:undefined,materials,
@@ -167,7 +172,7 @@ test('a duplicate processor contribution fails prepare and leaves no partial cap
     assert.deepEqual(clean.processing.runtime.recipes.list().recipes.map(({id,version})=>({id,version})),fileRecipes,'the failed contribution left no recipe behind');
     await clean.close();
   }finally{
-    await failed.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});
+    await failed.close();await engine.close();await store.close();rmSync(directory,{recursive:true,force:true});
   }
 });
 
@@ -175,26 +180,26 @@ test('a real file recipe output and processor declaration bind one product name,
   const directory=mkdtempSync(join(tmpdir(),'mote-prc01-contract-'));
   const node=await buildApp(config(directory),{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('No model in generated fixture');},close:async()=>{}}});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
-  node.sources.register({id:'generated-prc01-source',name:'Generated source',kind:'local-files',deviceId:'generated-prc01-device',platform:'android',retention:'archive'});
+  await node.sources.register({id:'generated-prc01-source',name:'Generated source',kind:'local-files',deviceId:'generated-prc01-device',platform:'android',retention:'archive'});
   const bytes=Buffer.from('Generated recipe text with a real transcript.'),manifest={sourceId:'generated-prc01-source',item:{externalId:'generated-recipe.txt',revision:'1',observedAt:'2026-11-01T00:00:00Z',title:'Generated recipe.txt',kind:'file' as const,layer:'original' as const,text:'',mimeType:'text/plain',deleted:false},relativePath:'generated-recipe.txt',sizeBytes:bytes.length,sha256:sha256(bytes)};
-  const session=node.files.begin(manifest,()=>{});node.files.part(session.uploadId,0,bytes,()=>{});const ack=await node.files.commit(session.uploadId,()=>{});
-  let detail=node.files.detail(ack.id);
-  for(let attempt=0;attempt<20&&detail.job?.state!=='succeeded';attempt++){await node.processingServices.tick();detail=node.files.detail(ack.id);}
+  const session=await node.files.begin(manifest,()=>{});await node.files.part(session.uploadId,0,bytes,()=>{});const ack=await node.files.commit(session.uploadId,()=>{});
+  let detail=await node.files.detail(ack.id);
+  for(let attempt=0;attempt<20&&detail.job?.state!=='succeeded';attempt++){await node.processingServices.tick();detail=await node.files.detail(ack.id);}
   assert.equal(detail.job?.state,'succeeded',JSON.stringify(detail.job));
   const transcript=detail.artifacts.find(artifact=>artifact.kind==='text');
   assert.ok(transcript);
   const recipe=node.processing.runtime.recipes.resolve({id:'mote.file-extraction',version:'1'},{semanticTurns:false});
   assert.equal(recipe.recipe.output,'extract');
-  const decoded=node.processing.runtime.outputs.decode({id:'mote.transcript',version:'2'},node.processing.artifact(transcript!.id).transcript);
+  const decoded=node.processing.runtime.outputs.decode({id:'mote.transcript',version:'2'},(await node.processing.artifact(transcript!.id)).transcript);
   assert.equal(decoded.kind,'text');
   assert.deepEqual(decoded.type,{id:'mote.transcript',version:'2'});
   assert.match(decoded.transcript.segments.map(segment=>segment.text).join(''),/Generated recipe text/);
   const note=record('Generated archived segment from the real recipe source'),noteId=note.id;
   await node.store.ingest(note);
   await node.store.archive.aggregate(32);
-  const segment=node.store.db.prepare("SELECT id FROM context_artifacts WHERE kind='segment' AND json_extract(json,'$.metadata.entries[0].ids[0]')=?").get(noteId) as {id:string}|undefined;
+  const segment=await node.store.db.get("SELECT id FROM item_outputs WHERE kind='ctx_artifact' AND metadata_json->>'kind'='segment' AND metadata_json#>>'{metadata,entries,0,ids,0}'=$1", [noteId]) as {id:string}|undefined;
   assert.ok(segment,'the archived evidence became a real segment');
-  const revision=node.store.archive.revision(segment!.id)!;
+  const revision=(await node.store.archive.revision(segment!.id))!;
   node.workflows.registry.register({id:'generated.prc01-contract',version:'1',lane:'aggregate',produces:[{key:'generated.product',kind:'text'}],async process(input){
     assert.equal(input.artifacts[0]?.outputs[0]?.id,segment!.id,'the declared recipe output is the exact input revision');
     return [{kind:'text',text:'Generated consumer output',metadata:{productKey:'generated.product',schemaVersion:1}}];
@@ -204,14 +209,15 @@ test('a real file recipe output and processor declaration bind one product name,
   assert.equal(accepted.statusCode,202,accepted.body);
   const id=(accepted.json() as {one:string}).one;
   await node.processingServices.tick();
-  const view=node.workflows.view().jobs.find(job=>job.id===id)!;
+  await node.workflows.engine.drain([id]);
+  const view=(await node.workflows.view()).jobs.find(job=>job.id===id)!;
   assert.equal(view.state,'succeeded');
   assert.equal(view.outputs.length,1);
   const outputId=view.outputs[0]!;
-  const artifact=node.store.archive.get(outputId)!;
+  const artifact=(await node.store.archive.get(outputId))!;
   assert.equal(artifact.kind,'text');
   assert.equal(artifact.metadata.productKey,'generated.product');
-  assert.equal(artifact.revision,node.store.archive.revision(outputId));
+  assert.equal(artifact.revision,await node.store.archive.revision(outputId));
   assert.equal(artifact.configFingerprint,fixtureFingerprint(canonical(configValue)));
   assert.equal(view.products?.['generated.product'],outputId,'the declared product name maps to the committed revision');
 
@@ -220,7 +226,8 @@ test('a real file recipe output and processor declaration bind one product name,
   assert.equal(mismatched.statusCode,202,mismatched.body);
   const badId=(mismatched.json() as {bad:string}).bad;
   await node.processingServices.tick();
-  const failed=node.workflows.engine.get(badId)!;
+  await node.workflows.engine.drain([badId]);
+  const failed=(await node.workflows.engine.get(badId))!;
   assert.equal(failed.state,'failed');assert.equal(failed.error,'product_contract_mismatch');
-  assert.equal(node.store.db.prepare("SELECT count(*) n FROM context_artifacts WHERE json_extract(json,'$.processor')='generated.prc01-mismatch'").get()!.n,0);
+  assert.equal((await node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact' AND metadata_json->>'processor'='generated.prc01-mismatch'"))!.n,0);
 });

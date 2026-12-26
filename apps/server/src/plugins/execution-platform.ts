@@ -52,14 +52,20 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
         active();scope.assertCurrent();if(!accepting||disposed)throw unavailable();
         const pinned={...handler,policy:handler.policy?Object.freeze({...handler.policy}):undefined};
         const live=()=>{try{assert();return true;}catch{return false;}};
-        const wrapped:ExecutionHandler={...pinned,
+        const wrapped:ExecutionHandler={...pinned,signal:pinned.signal?AbortSignal.any([pinned.signal,scope.signal]):scope.signal,
           validate:step=>live()&&pinned.validate(step),validateGrant:step=>live()&&(pinned.validateGrant?.(step)??true),
           admit:step=>!accepting?new ExecutionFailure('waiting','handler_quiescing',1000):pinned.admit?.(step),
           execute:(step,signal,grant)=>{
-            assert();const guarded:ExecutionGrant=Object.freeze({assert(){assert();grant.assert();},commit<T>(write:()=>T){return grant.commit(()=>{assert();return write();});}});
-            return pinned.execute(step,AbortSignal.any([signal,scope.signal]),guarded);
+            assert();
+            const guarded:ExecutionGrant=Object.freeze({
+              async assert(){assert();await grant.assert();assert();},
+              commit<T>(write:()=>T|Promise<T>){
+                return grant.commit(async()=>{assert();const result=await write();assert();return result;});
+              },
+            });
+            return pinned.execute(step,signal,guarded);
           },
-          commit:(step,result)=>{assert();pinned.commit(step,result);},
+          commit:async(step,result)=>{assert();await pinned.commit(step,result);assert();},
         };
         const unregister=executor!.register(wrapped);let pending:Promise<void>|undefined;
         const owner={accepting:()=>accepting&&!disposed&&!scope.signal.aborted&&phase==='active',dispose:()=>{
@@ -115,7 +121,12 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
     tick(){current();return executor!.tick();},
     cancel(...args:Parameters<ExecutionEngine['cancel']>){active();return executor!.cancel(...args);},
     retry(...args:Parameters<ExecutionEngine['retry']>){active();return executor!.retry(...args);},
-    receipt(id:string){current();return {step:executor!.get(id),failure:executor!.failure(id)};},
+    async receipt(id:string){
+      current();
+      const [step,failure]=await Promise.all([executor!.get(id),executor!.failure(id)]);
+      current();
+      return {step,failure};
+    },
     /** Public plugin/port consumers receive frozen closure facades, never the
      * engine, Store, gates or mutable controls. */
     get assembly(){ready();if(!executorPortValue||!admissionPortValue||!operationsPortValue||!llmGate)throw unavailable();return Object.freeze({executor:executorPortValue,providerAdmission:admissionPortValue,operations:operationsPortValue,llmGate});},

@@ -8,7 +8,8 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AgentTimeoutError,type QueryInput} from '@mote/agent';
-import type {QueryResult,UsageReceipt} from '@mote/shared';
+import type {QueryResult} from '@mote/shared';
+import {durableUsage} from './fixtures/usage-recovery.js';
 import {buildApp} from '../src/app.js';
 import {agentDeadline} from '../src/plugins/query-runtime.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
@@ -16,22 +17,27 @@ import {hostRun} from './fixtures/host-run.js';
 
 async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<QueryResult>){
   const directory=mkdtempSync(join(tmpdir(),'mote-host-deadline-'));
-  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-host-deadline-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-fixture',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'',allowUnauthenticatedLocal:true,agentTimeoutMs:5000,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
+  const agentTimeoutMs=5000;
+  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-host-deadline-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-fixture',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'',allowUnauthenticatedLocal:true,agentTimeoutMs,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
   // The generated Agent owns its actual execution budget after host admission.
   // The real host propagates its typed failure and owns the usage receipt.
+  const firstTerminal=Promise.withResolvers<void>();
   const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async(input,lease)=>{
     lease?.onFinalizer?.('host');
-    const call=agentDeadline(input.signal,config.initialDocument!.models.deployment.agentTimeoutMs!);
+    const call=agentDeadline(input.signal,agentTimeoutMs);
     try{
       const result=await query({...input,signal:call.signal});
       call.signal?.throwIfAborted();hostRun(input);return result;
     }catch(error){
       hostRun(input,{terminal:call.signal?.aborted?'cancelled':'failed'});
       throw error;
-    }finally{call.dispose();}
+    }finally{call.dispose();firstTerminal.resolve();}
   }}});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
-  return {...node,headers:{authorization:'Bearer '+config.privateCredential!.token},receipts:()=>node.store.db.prepare('SELECT json FROM model_usage').all().map(row=>JSON.parse(String(row.json)) as UsageReceipt)};
+  return {...node,headers:{authorization:'Bearer '+config.privateCredential!.token},firstTerminal:firstTerminal.promise,receipts:async()=>{
+    await node.observabilityAssembly.usage.drain();
+    return durableUsage(node.store);
+  }};
 }
 
 function untilAborted(signal:AbortSignal){
@@ -56,12 +62,12 @@ test('host review deadline reaches the Memory pipeline as provider_timeout witho
   const id=randomUUID();await f.store.ingest({id,deviceId:'generated-device',deviceName:'Generated device',platform:'import',capturedAt:'2026-01-01T00:00:00Z',source:'note',ocrText:'Generated activity proposed.',durationMs:0});
   // This deadline regression keeps its original pinned extraction contract;
   // selection and target accounting are covered by the public Memory journeys.
-  const failed=await withFixtureOwnerModelWork(f,async()=>{const job=f.memoryPipeline.create({evidenceIds:[id],recipes:[{id:'mote.personal-memory',version:'5'}]});return f.memoryPipeline.run(job.id);});
+  const failed=await withFixtureOwnerModelWork(f,async()=>{const job=await f.memoryPipeline.create({evidenceIds:[id],recipes:[{id:'mote.personal-memory',version:'5'}]});return f.memoryPipeline.run(job.id);});
   assert.equal(calls,2);assert.equal(failed.status,'failed');assert.equal(failed.batches[0].phase,'review');
   assert.equal(failed.batches[0].errorCode,'provider_timeout');assert.ok(reviewReason instanceof AgentTimeoutError);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM memories').get()!.n,0);
-  const receipts=f.receipts();assert.equal(receipts.length,2);assert.deepEqual(receipts.map(row=>row.status),['completed','failed']);
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,0);
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM memories'))!.n,0);
+  const receipts=await f.receipts();assert.equal(receipts.length,2);assert.deepEqual(receipts.map(row=>row.status),['completed','failed']);
   assert.equal(receipts[1].tokens,undefined);assert.equal(receipts[1].estimatedCost,null);
 });
 
@@ -73,7 +79,11 @@ test('ordinary query host rejects a late successful result with its typed timeou
   });
   await assert.rejects(withFixtureOwnerModelWork(f,()=>f.featureServices.queryAgent({question:'Generated deadline question'})),AgentTimeoutError);
   assert.ok(hostReason instanceof AgentTimeoutError);
-  assert.equal(calls,1);const receipts=f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'failed');assert.equal(receipts[0].estimatedCost,null);
+  // The timeout reaches the caller before the late provider settles. Wait
+  // for the durable failure receipt, then check its exact cardinality.
+  const deadline=Date.now()+5000;
+  while(!(await f.receipts()).length&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(calls,1);const receipts=await f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'failed');assert.equal(receipts[0].estimatedCost,null);
 });
 
 test('HTTP execution timeout still returns 504 and cannot commit a late answer or duplicate a receipt',async t=>{
@@ -84,10 +94,10 @@ test('HTTP execution timeout still returns 504 and cannot commit a late answer o
   });
   const response=await f.app.inject({method:'POST',url:'/api/query',headers:f.headers,payload:{question:'Generated HTTP deadline question'}});
   assert.equal(response.statusCode,504);assert.equal(response.json().error,'timeout');
-  await finished;await new Promise<void>(resolve=>setImmediate(resolve));
-  assert.equal(calls,1);const receipts=f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'failed');
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM conversation_turns').get()!.n,0);
-  assert.equal(f.queryRuns.list()[0].status,'failed');assert.equal(f.queryRuns.list()[0].error?.code,'timeout');
+  await finished;await f.firstTerminal;
+  assert.equal(calls,1);const receipts=await f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'failed');
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM conversation_turns'))!.n,0);
+  assert.equal((await f.queryRuns.list())[0].status,'failed');assert.equal((await f.queryRuns.list())[0].error?.code,'timeout');
 });
 
 test('an earlier caller cancellation keeps its exact reason through the real host',async t=>{
@@ -101,7 +111,9 @@ test('an earlier caller cancellation keeps its exact reason through the real hos
   await assert.rejects(withFixtureOwnerModelWork(f,()=>f.featureServices.queryAgent({question:'Generated cancellation question',signal:parent.signal})),error=>error===reason);
   assert.equal(observed!.reason,reason);assert.equal(calls,1);
   assert.equal(getEventListeners(parent.signal,'abort').length,0);
-  const receipts=f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'failed');
+  // Caller cancellation may win before the generated agent reports its terminal.
+  await f.firstTerminal;
+  const receipts=await f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'failed');
 });
 
 test('completed host queries detach their caller listener without aborting a successful signal',async t=>{
@@ -110,7 +122,7 @@ test('completed host queries detach their caller listener without aborting a suc
   await withFixtureOwnerModelWork(f,()=>f.featureServices.queryAgent({question:'Generated success question',signal:parent.signal}));
   assert.equal(getEventListeners(parent.signal,'abort').length,0);assert.equal(observed!.aborted,false);
   parent.abort(new Error('Generated later cancellation'));assert.equal(observed!.aborted,false);
-  const receipts=f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'completed');
+  const receipts=await f.receipts();assert.equal(receipts.length,1);assert.equal(receipts[0].status,'completed');
 });
 
 test('host deadline disposal clears timers and listeners on completion or either first abort',t=>{

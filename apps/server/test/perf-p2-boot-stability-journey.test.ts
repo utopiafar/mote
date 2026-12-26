@@ -1,3 +1,5 @@
+import {InsightSchedule} from '../src/insight-runs.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -83,15 +85,14 @@ test('boot stability: InsightAutoAnalyzer defers notifyEnabled during startup gr
   const dir = await mkdtemp(join(tmpdir(), 'mote-boot-auto-'));
   t.after(async () => { await rm(dir, { recursive: true, force: true }); });
 
-  const store = new EvidenceStore(dir);
-  t.after(() => store.close());
+  const store = await openTestStore(dir);
+  t.after(async () => await store.close());
   const executor = new ExecutionEngine(store);
   t.after(async () => { await executor.close(); });
 
   let planCalls = 0;
   const analyzer = new InsightAutoAnalyzer({
-    db: store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     isModelConfigured: () => true,
     isBackgroundAuthorized: () => true,
     enabled: true,
@@ -121,7 +122,7 @@ test('boot stability: InsightAutoAnalyzer defers notifyEnabled during startup gr
   assert.equal(planCalls, 1, 'startupTimer should execute initial scan after grace window');
 
   // Post-startup runtime toggle (startupTimer === null) runs scanPlugin immediately when forced/due.
-  store.db.prepare('DELETE FROM plugin_insight_auto_runs WHERE plugin_id = ?').run('mote.boot-test');
+  await store.db.run('DELETE FROM plugin_insight_auto_runs WHERE plugin_id = $1', ['mote.boot-test']);
   reg.notifyEnabled();
   await new Promise(resolve => setTimeout(resolve, 40));
   assert.equal(planCalls, 2, 'post-startup notifyEnabled() should scan immediately');

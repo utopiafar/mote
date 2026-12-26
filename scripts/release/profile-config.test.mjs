@@ -118,7 +118,10 @@ test('legacy profile refusal leaves the selected old configuration and data unto
 test('Docker uses the same parent-mounted YAML, declared paths and private file owner without ordinary env injection',{skip: !composeAvailable ? 'Docker Compose CLI is unavailable' : false},async t=>{
  const home=await fixture(t),paths=profilePaths('test',home);await initialize(paths,{runtime:'docker',port:47954,'image-variant':'full','media-workers':'ocr,asr'});const p=await loadProfile(paths);
  assert.equal(p.document.server.port,47954);assert.equal(p.document.server.host,'0.0.0.0');assert.equal(p.document.storage.dataDir,'/data');assert.equal(p.document.diagnostics.directory,'/data/logs');
- const config=JSON.parse(await compose(p,['config','--format','json'],{capture:true}));assert.deepEqual(config.services.mote.environment,{MOTE_CONFIG_FILE:'/config/mote.yaml'});
+ const config=JSON.parse(await compose(p,['config','--format','json'],{capture:true}));assert.deepEqual(config.services.mote.environment,{MOTE_CONFIG_FILE:'/config/mote.yaml',MOTE_DATABASE_URL:''});
+ const owner=await stat(p.configFile);
+ for(const service of ['mote','ocr-worker','asr-worker'])assert.equal(config.services[service].user,`${owner.uid}:${owner.gid}`);
+ for(const worker of ['ocr-worker','asr-worker'])assert.equal('MOTE_DATABASE_URL' in config.services[worker].environment,false);
  assert.equal(config.services.mote.healthcheck,undefined,'Central retains the image healthcheck with its local PID check');
  for(const [name,role] of [['ocr-worker','ocr'],['asr-worker','asr']])assert.deepEqual(config.services[name].healthcheck.test,['CMD','node','scripts/media-worker-health.mjs',role],'each media worker reports its own idle or listening health instead of probing the Central listener');
  assert.equal(config.services.mote.ports[0].target,47954);assert.equal(config.services.mote.volumes.find(value=>value.target==='/config').source,p.directory);assert.equal(config.services.mote.volumes.find(value=>value.target==='/config').read_only,undefined);
@@ -131,9 +134,9 @@ test('Docker uses the same parent-mounted YAML, declared paths and private file 
   }
  }
  assert.equal(await readFile(join(p.directory,'generated/secrets.env'),'utf8'),'\n');
- const clean={...process.env};delete process.env.DOCKER_CONTEXT;delete process.env.DOCKER_HOST;t.after(()=>{if(clean.DOCKER_CONTEXT!==undefined)process.env.DOCKER_CONTEXT=clean.DOCKER_CONTEXT;if(clean.DOCKER_HOST!==undefined)process.env.DOCKER_HOST=clean.DOCKER_HOST;});
+ const clean={...process.env};delete process.env.DOCKER_CONTEXT;delete process.env.DOCKER_HOST;t.after(()=>{if(clean.DOCKER_CONTEXT!==undefined)process.env.DOCKER_CONTEXT=clean.DOCKER_CONTEXT;if(clean.DOCKER_HOST!==undefined)process.env.DOCKER_HOST=clean.DOCKER_HOST;else delete process.env.DOCKER_HOST;});
  const engine=security=>async(_name,args)=>JSON.stringify(args[0]==='context'?'unix:///generated/docker.sock':security);
- const metadata=await stat(p.configFile);assert.equal(await dockerConfigurationUser(p,engine([])),`${metadata.uid}:${metadata.gid}`);assert.equal(await dockerConfigurationUser(p,engine(['name=rootless'])),'0:0');await assert.rejects(dockerConfigurationUser(p,engine(['name=userns'])),/userns-remap/);
+ const metadata=await stat(p.configFile);assert.equal(await dockerConfigurationUser(p,engine([])),`${metadata.uid}:${metadata.gid}`);await assert.rejects(dockerConfigurationUser(p,engine(['name=rootless'])),/rootless/);await assert.rejects(dockerConfigurationUser(p,engine(['name=userns'])),/userns-remap/);
  process.env.DOCKER_HOST='ssh://generated.invalid';await assert.rejects(dockerConfigurationUser(p,engine([])),/local Unix/);
  assert.equal(composeEnvironment(p).MOTE_CONFIG_DIRECTORY,p.directory);
 });
@@ -159,4 +162,20 @@ test('Docker model paths share the YAML mount target and reject collisions with 
  for (const service of ['mote','ocr-worker','asr-worker','storage-init']) {const volume=config.services[service].volumes.find(volume=>volume.source==='mote-models');assert.equal(volume.target,raw.media.modelDirectory);assert.equal(volume.volume.nocopy,true);}
  assert.equal(config.services['storage-init'].command.at(-1),raw.media.modelDirectory);
  for (const path of ['/','/config','/config/models','/data','/data/models','/app','/app/models','relative-models']) {raw.media.modelDirectory=path;await writeFile(paths.configFile,serializeConfigDocument(raw));await assert.rejects(loadProfile(paths),/media.modelDirectory/);}
+});
+
+test('native profile passes the PostgreSQL tool directory without selecting an inherited database', t=>{
+ const saved={...process.env};
+ t.after(()=>{process.env=saved;});
+ process.env.MOTE_PG_BIN_DIR='/generated/custom-tools';
+ process.env.MOTE_DATABASE_URL='postgres:///never-inherit';
+ const env=isolatedEnvironment({profile:'test',env:{}});
+ assert.equal(env.MOTE_DATABASE_URL,undefined);
+ assert.equal(env.MOTE_PG_BIN_DIR,process.env.MOTE_PG_BIN_DIR);
+});
+test('Docker preflight rejects rootless mapping before starting PostgreSQL', async t=>{
+ const configFile=join(await fixture(t),'mote.yaml');
+ await writeFile(configFile,'',{mode:0o600});
+ const engine=async(_name,args)=>JSON.stringify(args[0]==='context'?'unix:///generated/docker.sock':['name=rootless']);
+ await assert.rejects(dockerConfigurationUser({configFile},engine),/rootless/);
 });

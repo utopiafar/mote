@@ -29,11 +29,11 @@ test('Android workflow keeps focused producer contracts and combines consumer un
   const auto = workflow('component-checks'), android = auto.jobs.android;
   assert.equal(auto.jobs.affected.outputs.android_contract, '${{ steps.affected.outputs.android_contract }}');
   assert.equal(android.if, "needs.affected.outputs.android == 'true' || needs.affected.outputs.android_contract == 'true'");
-  const setup = android.steps.filter(step => step.uses?.startsWith('actions/setup-node') || /npm ci|npm rebuild|npm run build/.test(step.run ?? ''));
+  const setup = android.steps.filter(step => step.uses?.startsWith('actions/setup-node') || /npm ci|install-postgres|npm run build/.test(step.run ?? ''));
   assert.equal(setup.length, 4);
   assert.ok(setup.every(step => step.if === "needs.affected.outputs.android_contract == 'true'"));
   assert.ok(setup.some(step => step.run === 'npm ci --ignore-scripts'));
-  assert.ok(setup.some(step => step.run === 'npm rebuild better-sqlite3'));
+  assert.ok(setup.some(step => step.run === 'bash scripts/ci/install-postgres.sh'));
   assert.ok(setup.some(step => step.run?.includes('@mote/shared') && step.run.includes('@mote/agent')));
   assert.ok(setup.some(step => step.run === 'npm run build -w @mote/shared && npm run build -w @mote/agent'));
   const execution = android.steps.filter(step => /central-kotlin-contract|gradlew/.test(step.run ?? ''));

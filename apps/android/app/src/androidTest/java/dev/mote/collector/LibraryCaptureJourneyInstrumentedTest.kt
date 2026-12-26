@@ -45,23 +45,33 @@ class LibraryCaptureJourneyInstrumentedTest {
         assertEquals("Fixture must use the active Central", server, CentralAccess.resolve(context).server)
         assertEquals("owner", CentralAccess.requireClient(context).get("/api/connections/self").getJSONObject("credential").getString("scope"))
         assertEquals("captures", CentralAccess.requireClient(context).post("/api/library/device-view", JSONObject().put("after", "1970-01-01T00:00:00Z").put("before", Instant.now().plusSeconds(1).toString())).getString("coverage"))
-        val page = context.queue().capturePage("1970-01-01T00:00:00Z", Instant.now().plusSeconds(1).toString(), source = "note")
+        val page = context.queue().capturePage("1970-01-01T00:00:00Z", Instant.now().plusSeconds(1).toString(), source = "note",
+            libraryBindings = true, libraryVersion = context::captureLibraryVersion)
         val local = (0 until page.getJSONArray("items").length()).map { page.getJSONArray("items").getJSONObject(it) }.single { it.optString("textPreview") == "My separate generated comment" }
         val id = local.getString("id")
         assertTrue(context.queue().capture(id)!!.getBoolean("uploaded"))
-        assertEquals("Generated third-party original", api.get("/api/capture-browser/$id").getJSONObject("metadata").getJSONObject("noteOrigin").getString("text"))
+        val detail = api.get("/api/capture-browser/$id")
+        assertEquals("Generated third-party original", detail.getJSONObject("metadata").getJSONObject("noteOrigin").getString("text"))
+        assertEquals("ACKed image note has identical original facts", page.getJSONObject("versions").getString(id), detail.getString("libraryVersion"))
         val remoteId = UUID.randomUUID().toString()
         api.post("/api/captures", JSONObject().put("id", remoteId).put("deviceId", "generated-other-device").put("deviceName", "Generated other device").put("platform", "android")
             .put("source", "note").put("capturedAt", Instant.now().toString()).put("durationMs", 0).put("ocrText", "Generated remote-only original"))
         ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java).putExtra("page", "LIBRARY")).awaitMainUi().use { scenario ->
-            fun shown(text: String): Boolean { var found = false; scenario.onActivity { activity -> found = views(activity.window.decorView).filterIsInstance<TextView>().any { it.isShown && it.text.contains(text) } }; return found }
+            fun availability(label: String): Boolean {
+                var found = false
+                scenario.onActivity { activity ->
+                    val card = views(activity.window.decorView).singleOrNull { it.isShown && it.tag == "library-record:$id" }
+                    found = card?.contentDescription?.endsWith(label) == true
+                }
+                return found
+            }
             fun rows(id: String): Int { var count = 0; scenario.onActivity { activity -> count = views(activity.window.decorView).count { it.isShown && it.tag == "library-record:$id" } }; return count }
             fun location(position: Int) { scenario.chooseLibraryLocation(listOf("", "local", "central")[position]) }
-            waitFor("one exact joined record") { shown("本机与中央可读") && rows(id) == 1 && rows(remoteId) == 1 }
+            waitFor("one exact joined record") { availability("本机与中央可读") && rows(id) == 1 && rows(remoteId) == 1 }
             assertEquals(0, context.queue().pendingSync().count)
             location(1); waitFor("local location filter") { rows(id) == 1 && rows(remoteId) == 0 }
             location(2); waitFor("Central location filter") { rows(id) == 1 && rows(remoteId) == 1 }
-            scenario.recreate(); waitFor("location and actual data restored after Activity recreation") { rows(id) == 1 && rows(remoteId) == 1 && shown("本机与中央可读") }
+            scenario.recreate(); waitFor("location and actual data restored after Activity recreation") { rows(id) == 1 && rows(remoteId) == 1 && availability("本机与中央可读") }
             scenario.onActivity { activity ->
                 val row = views(activity.window.decorView).single { it.isShown && it.tag == "library-record:$id" }
                 assertTrue(views(row).filterIsInstance<TextView>().any { it.text.contains("My separate generated comment") })
@@ -80,12 +90,12 @@ class LibraryCaptureJourneyInstrumentedTest {
             } finally { instrumentation.removeMonitor(monitor) }
             // Log out while the page is alive: remote bodies must disappear, local originals survive.
             location(0); settings.signOut()
-            scenario.recreate(); waitFor("logout clears Central projection") { shown("中央状态未知") && rows(remoteId) == 0 }
+            scenario.recreate(); waitFor("logout clears Central projection") { availability("本机可读 · 中央状态未知") && rows(remoteId) == 0 }
             location(0); waitFor("local readable after logout") { rows(id) == 1 && rows(remoteId) == 0 }
             settings.signIn(server, token, 86400000); scenario.recreate()
-            waitFor("owner reconnect reloads same exact records") { rows(id) == 1 && rows(remoteId) == 1 && shown("本机与中央可读") }
+            waitFor("owner reconnect reloads same exact records") { rows(id) == 1 && rows(remoteId) == 1 && availability("本机与中央可读") }
             repeat(3) { scenario.refreshLibrary() }
-            waitFor("duplicate refresh cannot duplicate cards") { rows(id) == 1 && rows(remoteId) == 1 && shown("本机与中央可读") }
+            waitFor("duplicate refresh cannot duplicate cards") { rows(id) == 1 && rows(remoteId) == 1 && availability("本机与中央可读") }
         }
         assertEquals(0, context.queue().pendingSync().count)
         assertEquals("Generated third-party original", context.queue().capture(id)!!.getJSONObject("metadata").getJSONObject("noteOrigin").getString("text"))

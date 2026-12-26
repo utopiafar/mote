@@ -76,6 +76,10 @@ try{await starting;}catch(error){
 /** Stable, secret-free startup failure report shared by the entry and trusted hosts. */
 export function reportStartFailure(error:unknown){
   const code=(error as {code?:unknown})?.code;
-  const category=code==='MOTE_DATA_IN_USE'?'data_directory_in_use':code==='EADDRINUSE'?'port_in_use':code==='EACCES'||code==='EPERM'?'permission':'startup';
+  const category=code==='MOTE_EPOCH8_SQLITE_ARCHIVE_REQUIRED'?'archive_sqlite_or_use_new_directory':
+    code==='MOTE_PG_TOOLS_REQUIRED'?'install_matching_postgres_or_set_mote_pg_bin_dir':
+    code==='MOTE_PG_TRGM_REQUIRED'?'install_or_enable_pg_trgm':
+    code==='MOTE_PG_VAULT_MISMATCH'?'verify_database_and_files_pair':
+    code==='MOTE_DATA_IN_USE'?'data_directory_in_use':code==='EADDRINUSE'?'port_in_use':code==='EACCES'||code==='EPERM'?'permission':'startup';
   console.error(JSON.stringify({event:'server.start_failed',category:error instanceof ConfigError?'configuration':category,...(error instanceof ConfigError?{field:error.field}:{})}));process.exitCode=1;
 }

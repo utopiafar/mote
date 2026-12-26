@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -10,8 +11,8 @@ import {createVoiceprintIdentityPlugin} from '../src/plugins/voiceprint-identity
 
 async function tempStore(t:test.TestContext){
   const dir=await mkdtemp(join(tmpdir(),'mote-voiceprints-'));
-  const store=new EvidenceStore(dir);
-  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
+  const store=await openTestStore(dir);
+  t.after(async()=>{await store.close();await rm(dir,{recursive:true,force:true});});
   return store;
 }
 
@@ -44,7 +45,7 @@ test('Unsupervised owner discovery, 3s confirmation, calibrated open-set matchin
 
   // Ingest 3 named calls across distinct phone numbers (owner appears in all 3!)
   const call1={captureId:randomUUID(),artifactId:randomUUID()};
-  vp.ingestDiarization({
+  await vp.ingestDiarization({
     ...call1,title:'ContactAlpha(13800001001)_20260401100000.mp3',
     embeddings:[
       {speaker:0,durationMs:6000,windowCount:8,vector:ownerVec},
@@ -52,7 +53,7 @@ test('Unsupervised owner discovery, 3s confirmation, calibrated open-set matchin
     ],
   });
   const call2={captureId:randomUUID(),artifactId:randomUUID()};
-  vp.ingestDiarization({
+  await vp.ingestDiarization({
     ...call2,title:'ContactBeta(13800001002)_20260402110000.mp3',
     embeddings:[
       {speaker:0,durationMs:4500,windowCount:6,vector:syntheticVoice(0,0.03)},
@@ -61,14 +62,14 @@ test('Unsupervised owner discovery, 3s confirmation, calibrated open-set matchin
   });
 
   // 1. Unsupervised discovery surfaces owner candidate for one-time 3s confirmation
-  const status=vp.ownerAnchorStatus();
+  const status=await vp.ownerAnchorStatus();
   assert.equal(status.state,'pending_confirmation');
   assert.ok(status.candidate);
   assert.equal(status.candidate.distinctPhones,2);
   assert.equal(status.candidate.speakerLabel,'SPEAKER_0');
 
   // 2. Owner confirms the 3s clip once -> establishes global owner anchor
-  const confirmed=vp.confirmOwnerAnchor({
+  const confirmed=await vp.confirmOwnerAnchor({
     captureId:status.candidate.captureId,
     artifactId:status.candidate.artifactId,
     speakerLabel:status.candidate.speakerLabel,
@@ -77,11 +78,11 @@ test('Unsupervised owner discovery, 3s confirmation, calibrated open-set matchin
   assert.equal(confirmed.ownerProfile.role,'owner');
   assert.equal(confirmed.ownerProfile.confirmed,true);
   assert.equal(confirmed.attributedCalls,2);
-  assert.equal(vp.ownerAnchorStatus().state,'confirmed');
+  assert.equal((await vp.ownerAnchorStatus()).state,'confirmed');
 
   // Re-ingest a fresh call with ContactAlpha so ContactAlpha's prototype enrolls cleanly after owner anchor is set
   const call3={captureId:randomUUID(),artifactId:randomUUID()};
-  const attrs3=vp.ingestDiarization({
+  const attrs3=await vp.ingestDiarization({
     ...call3,title:'ContactAlpha(13800001001)_20260403120000.mp3',
     embeddings:[
       {speaker:0,durationMs:5000,windowCount:6,vector:ownerVec},
@@ -93,7 +94,7 @@ test('Unsupervised owner discovery, 3s confirmation, calibrated open-set matchin
 
   // 3. Unknown number where ContactAlpha actually speaks -> open-set match (>=0.72 + margin >=0.10) succeeds!
   const unknownCall={captureId:randomUUID(),artifactId:randomUUID()};
-  const unknownAttrs=vp.ingestDiarization({
+  const unknownAttrs=await vp.ingestDiarization({
     ...unknownCall,title:'13900009999_20260404130000.mp3',
     embeddings:[
       {speaker:0,durationMs:4000,windowCount:5,vector:ownerVec},
@@ -104,7 +105,7 @@ test('Unsupervised owner discovery, 3s confirmation, calibrated open-set matchin
 
   // 4. Unknown number with true stranger -> MUST NOT false-positive!
   const strangerCall={captureId:randomUUID(),artifactId:randomUUID()};
-  const strangerAttrs=vp.ingestDiarization({
+  const strangerAttrs=await vp.ingestDiarization({
     ...strangerCall,title:'13900008888_20260404140000.mp3',
     embeddings:[
       {speaker:0,durationMs:4000,windowCount:5,vector:ownerVec},
@@ -115,11 +116,11 @@ test('Unsupervised owner discovery, 3s confirmation, calibrated open-set matchin
   assert.equal(strangerAttrs.some(a=>a.speakerLabel==='SPEAKER_1'),false);
 
   // 5. One-click privacy wipe removes all profiles and samples
-  const wiped=vp.wipeAll();
+  const wiped=await vp.wipeAll();
   assert.ok(wiped.deletedProfiles>=2);
   assert.ok(wiped.deletedSamples>=8);
-  assert.equal(vp.listProfiles().length,0);
-  assert.equal(vp.ownerAnchorStatus().state,'insufficient_data');
+  assert.equal((await vp.listProfiles()).length,0);
+  assert.equal((await vp.ownerAnchorStatus()).state,'insufficient_data');
 });
 
 test('Owner-dominant named call before owner confirmation never enrolls owner as contact, then backfills cleanly on confirm',async t=>{
@@ -129,7 +130,7 @@ test('Owner-dominant named call before owner confirmation never enrolls owner as
   const contactVec=syntheticVoice(12,0.01);
 
   // First two named calls where owner spoke MUCH longer than the contact, BEFORE owner anchor is confirmed!
-  vp.ingestDiarization({
+  await vp.ingestDiarization({
     captureId:randomUUID(),artifactId:randomUUID(),
     title:'ContactGamma(13800002001)_20260401100000.mp3',
     embeddings:[
@@ -137,7 +138,7 @@ test('Owner-dominant named call before owner confirmation never enrolls owner as
       {speaker:1,durationMs:4000,windowCount:5,vector:contactVec},
     ],
   });
-  vp.ingestDiarization({
+  await vp.ingestDiarization({
     captureId:randomUUID(),artifactId:randomUUID(),
     title:'ContactDelta(13800002002)_20260402100000.mp3',
     embeddings:[
@@ -147,25 +148,25 @@ test('Owner-dominant named call before owner confirmation never enrolls owner as
   });
 
   // Zero contacts may be enrolled before owner confirmation (preventing owner->contact poisoning)
-  assert.equal(vp.listProfiles().length,0);
+  assert.equal((await vp.listProfiles()).length,0);
 
   // Confirm owner anchor -> backfills ContactGamma & ContactDelta strictly with non-owner vectors
-  const status=vp.ownerAnchorStatus();
+  const status=await vp.ownerAnchorStatus();
   assert.equal(status.state,'pending_confirmation');
   assert.ok(status.candidate);
-  vp.confirmOwnerAnchor({
+  await vp.confirmOwnerAnchor({
     captureId:status.candidate.captureId,
     artifactId:status.candidate.artifactId,
     speakerLabel:status.candidate.speakerLabel,
     name:'Owner',
   });
 
-  const profiles=vp.listProfiles();
+  const profiles=await vp.listProfiles();
   assert.ok(profiles.some(p=>p.role==='owner'&&p.confirmed));
   assert.ok(profiles.some(p=>p.role==='contact'&&p.name==='ContactGamma'));
 
   // Verify on a fresh unknown call: owner voice is Owner, contact voice is ContactGamma (never reversed!)
-  const attrs=vp.ingestDiarization({
+  const attrs=await vp.ingestDiarization({
     captureId:randomUUID(),artifactId:randomUUID(),
     title:'13900007777_20260405100000.mp3',
     embeddings:[
@@ -179,11 +180,11 @@ test('Owner-dominant named call before owner confirmation never enrolls owner as
   // Verify unified Cordis MotePluginRegistration lifecycle toggles port state cleanly
   const {Context}=await import('@deepseek-ai/cordis');
   const plugin=createVoiceprintIdentityPlugin(vp);
-  assert.equal(plugin.port.state().enabled,true);
+  assert.equal((await plugin.port.state()).enabled,true);
   const ctx=new Context();
   const fiber=ctx.plugin(plugin.cordisPlugin as any,{configuration:{},onReconfigure:()=>{}});
   await fiber;
-  assert.equal(plugin.port.state().enabled,true);
+  assert.equal((await plugin.port.state()).enabled,true);
   await fiber.dispose();
-  assert.equal(plugin.port.state().enabled,false);
+  assert.equal((await plugin.port.state()).enabled,false);
 });

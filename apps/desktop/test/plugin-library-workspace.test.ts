@@ -66,7 +66,7 @@ it('projects real Central content responses through the restricted desktop servi
   await plugin.register({host, pageUrl});
   try {
     const id = randomUUID();
-    const capture = {
+    const capture: ReturnType<typeof event> = {
       ...event(id), deviceId: config.deviceId, deviceName: 'Generated library Mac', platform: 'macos' as const,
       capturedAt: new Date().toISOString(), source: 'note' as const, imageMime: undefined, durationMs: 0,
       appName: 'Generated Library App', windowTitle: 'Generated library title', ocrText: 'Generated library body',

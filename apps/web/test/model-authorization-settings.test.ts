@@ -24,8 +24,8 @@ async function fixture(t:import('node:test').TestContext){
  let node:Awaited<ReturnType<typeof buildApp>>|undefined,restoreFetch=()=>{},release:(()=>void)|undefined;
  t.after(async()=>{release?.();await act(async()=>root.unmount());restoreFetch();try{await node?.app.close();}finally{rmSync(directory,{recursive:true,force:true});local.window.close();for(const [key,value] of prior){if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);}}});
  node=await buildApp({path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}},{backgroundWorker:false});
- node.sources.register({id:'generated-source',name:'Generated source',kind:'custom',deviceId:'generated-import',platform:'import'});
- node.sources.register({id:'generated-other',name:'Generated other source',kind:'custom',deviceId:'generated-import',platform:'import'});
+ await node.sources.register({id:'generated-source',name:'Generated source',kind:'custom',deviceId:'generated-import',platform:'import'});
+ await node.sources.register({id:'generated-other',name:'Generated other source',kind:'custom',deviceId:'generated-import',platform:'import'});
  const direct=async(url:string,init:RequestInit={})=>{const response=await node!.app.inject({url,method:(init.method??'GET') as 'GET'|'POST',headers:{authorization:'Bearer '+token,...(init.body?{'content-type':'application/json'}:{})},...(init.body?{payload:String(init.body)}:{})});assert.ok(response.statusCode<400,'generated remote request '+url+' '+response.body);return response.json();};
  await node.app.ready();
  const reads:Wire[]=[],writes:Wire[]=[];let hold=false;
@@ -49,12 +49,12 @@ async function fixture(t:import('node:test').TestContext){
 }
 
 test('A2-01 opening the switch sends one on command with the current revision and reads it back',async t=>{
- const f=await fixture(t);const closed=f.node.modelAuthorization.command({revision:0,operationId:randomUUID(),action:'off'});await f.render();
+ const f=await fixture(t);const closed=await f.node.modelAuthorization.command({revision:0,operationId:randomUUID(),action:'off'});await f.render();
  assert.equal(f.container.querySelectorAll('[role=switch]').length,1);assert.equal(switchOf(f.container)!.getAttribute('aria-checked'),'false');assert.match(f.container.textContent!,/已关闭/);assert.equal(f.writes.length,0);
  assert.ok(f.container.querySelector('.automatic-source-options'));assert.equal(f.container.querySelector('[role=dialog]'),null);assert.doesNotMatch(f.container.textContent!,/授权范围|内容类型|新设置|费用/);assert.equal(f.reads.some(read=>read.path==='/api/model-settings'),false,'model settings no longer gate the one switch');
  await f.clickSwitch();await f.settle(()=>f.writes.length===1&&switchOf(f.container)!.getAttribute('aria-checked')==='true','on receipt');
  const body=f.writes[0].body;assert.deepEqual(Object.keys(body).sort(),['action','operationId','revision']);assert.equal(body.action,'on');assert.equal(body.revision,closed.revision);assert.match(body.operationId,/^[0-9a-f-]{36}$/);
- assert.equal(f.node.modelAuthorization.view().state,'on');assert.equal((await f.direct(path)).authorization.state,'on');
+ assert.equal((await f.node.modelAuthorization.view()).state,'on');assert.equal((await f.direct(path)).authorization.state,'on');
  assert.ok(f.reads.some(read=>read.path===path&&read.method==='GET'&&read.status===200),'the component re-reads the confirmed state');
 });
 
@@ -62,7 +62,7 @@ test('A2-02 closing the switch sends one off command and shows off',async t=>{
  const f=await fixture(t);await f.render();
  assert.equal(switchOf(f.container)!.getAttribute('aria-checked'),'true');
  await f.clickSwitch();await f.settle(()=>f.writes.length===1&&switchOf(f.container)!.getAttribute('aria-checked')==='false','off receipt');
- assert.deepEqual(Object.keys(f.writes[0].body).sort(),['action','operationId','revision']);assert.equal(f.writes[0].body.action,'off');assert.equal(f.node.modelAuthorization.view().state,'off');
+ assert.deepEqual(Object.keys(f.writes[0].body).sort(),['action','operationId','revision']);assert.equal(f.writes[0].body.action,'off');assert.equal((await f.node.modelAuthorization.view()).state,'off');
 });
 
 test('A2-03 a held command cannot be sent twice by a second switch click',async t=>{
@@ -74,9 +74,9 @@ test('A2-03 a held command cannot be sent twice by a second switch click',async 
 });
 
 test('A2-04 a stale revision is rejected once, re-read from Central and never automatically resent',async t=>{
- const f=await fixture(t);await f.render();f.node.modelAuthorization.command({revision:0,operationId:randomUUID(),action:'off'});
+ const f=await fixture(t);await f.render();await f.node.modelAuthorization.command({revision:0,operationId:randomUUID(),action:'off'});
  await f.clickSwitch();await f.settle(()=>f.writes.length===1&&f.writes[0].status===409&&switchOf(f.container)!.getAttribute('aria-checked')==='false','stale revision recovery');
- assert.equal(f.node.modelAuthorization.view().state,'off');assert.match(f.container.querySelector('[role=alert]')!.textContent!,/操作未完成.*重试/);assert.match(f.container.textContent!,/资料状态已变化.*刷新后重试/);
+ assert.equal((await f.node.modelAuthorization.view()).state,'off');assert.match(f.container.querySelector('[role=alert]')!.textContent!,/操作未完成.*重试/);assert.match(f.container.textContent!,/资料状态已变化.*刷新后重试/);
  assert.equal(f.writes.length,1,'a conflict is not retried automatically');
 });
 
@@ -86,10 +86,10 @@ test('A2-05 excluding a source sends the exact exclusion list and re-including s
  await act(async()=>source.click());await f.advance();
  await f.settle(()=>f.writes.length===1&&sourceInput(f.container,'Generated source')!.checked,'source excluded');
  assert.equal(f.writes[0].body.action,'exclude');assert.deepEqual(f.writes[0].body.excludedSourceIds,['generated-source']);assert.deepEqual(Object.keys(f.writes[0].body).sort(),['action','excludedSourceIds','operationId','revision']);
- assert.deepEqual(f.node.modelAuthorization.view().excludedSourceIds,['generated-source']);
+ assert.deepEqual((await f.node.modelAuthorization.view()).excludedSourceIds,['generated-source']);
  await act(async()=>sourceInput(f.container,'Generated source')!.click());await f.advance();
  await f.settle(()=>f.writes.length===2&&!sourceInput(f.container,'Generated source')!.checked,'source re-included');
- assert.equal(f.writes[1].body.action,'exclude');assert.deepEqual(f.writes[1].body.excludedSourceIds,[]);assert.deepEqual(f.node.modelAuthorization.view().excludedSourceIds,[]);
+ assert.equal(f.writes[1].body.action,'exclude');assert.deepEqual(f.writes[1].body.excludedSourceIds,[]);assert.deepEqual((await f.node.modelAuthorization.view()).excludedSourceIds,[]);
 });
 
 test('A2-06 immediate stop is behind More, asks nothing and sends one stop command',async t=>{
@@ -98,5 +98,5 @@ test('A2-06 immediate stop is behind More, asks nothing and sends one stop comma
  await act(async()=>f.container.querySelector<HTMLElement>('.automatic-control-more summary')!.click());await f.advance();
  assert.equal(f.container.querySelector('[role=dialog]'),null);
  await f.click('立即停止全部自动任务');await f.settle(()=>f.writes.at(-1)?.body.action==='stop'&&switchOf(f.container)!.getAttribute('aria-checked')==='false','stop receipt');
- assert.equal(f.writes.at(-1)!.body.action,'stop');assert.deepEqual(Object.keys(f.writes.at(-1)!.body).sort(),['action','operationId','revision']);assert.equal(f.node.modelAuthorization.view().state,'off');assert.equal(f.container.querySelector('[role=dialog]'),null);
+ assert.equal(f.writes.at(-1)!.body.action,'stop');assert.deepEqual(Object.keys(f.writes.at(-1)!.body).sort(),['action','operationId','revision']);assert.equal((await f.node.modelAuthorization.view()).state,'off');assert.equal(f.container.querySelector('[role=dialog]'),null);
 });

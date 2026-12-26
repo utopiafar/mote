@@ -53,8 +53,10 @@ function responseFor(envelopeValue:any,probeStage:number){
   if(envelopeValue.responseMode==='personal-insight')return {json:{answer:JSON.stringify({title:'Generated insight',markdown:'Generated insight',html:'<p>Generated insight</p>'}),citationIds:[]},usage:true};
   if(question.includes('FINAL UNIFIED RESPONSE CONTRACT')){
     assert.ok(first,'semantic extraction needs a supplied original');
-    const text=String(first.ocrText);
-    return {json:{answer:JSON.stringify({summary:'Generated summary',evidence:[{id:first.id,quote:text}],events:[],memoryCandidates:[],actionCues:text.includes('Generated calendar review')?[{kind:'calendar.create',event:{title:'Generated official review',start:'2099-09-18T15:00:00+08:00',end:'2099-09-18T16:00:00+08:00',allDay:false,timeZone:'Asia/Shanghai',location:'',description:'Generated fixture event'},uncertainty:'Generated fixture only.',evidence:[{id:first.id,quote:text}]}]:[]}),citationIds:[first.id]},usage:true};
+    const text=String(first.anchoredText),match=/^\[(S\d+)\] /.exec(text);
+    assert.ok(match,'semantic inputs supply anchored original text');
+    const evidence=[{anchor:match[1]}];
+    return {json:{summary:'Generated summary',evidence,events:[],memoryCandidates:[],actionCues:text.includes('Generated calendar review')?[{kind:'calendar.create',event:{title:'Generated official review',start:'2099-09-18T15:00:00+08:00',end:'2099-09-18T16:00:00+08:00',allDay:false,timeZone:'Asia/Shanghai',location:'',description:'Generated fixture event'},uncertainty:'Generated fixture only.',evidence}]:[]},usage:true};
   }
   if(envelopeValue.responseMode==='calendar-extraction'){
     assert.ok(first,'calendar extraction needs a supplied original');
@@ -127,12 +129,12 @@ test('the official Agent composition feeds Query, Memory, Insight, Actions, Prob
   assert.equal(insight.json().artifact?.title,'Generated insight');
   assert.ok(modeCount('personal-insight')>=1);
 
-  await node.actions.saveSettings({revision:node.configService.revision,authorizationRevision:node.actions.authorizationRevision(),settings:{enabled:true,timeZone:'Asia/Shanghai',reviewDeviceIds:[]}});
-  node.sources.register({id:'generated-official-source',name:'Generated official source',kind:'custom',deviceId:'generated-official-device',platform:'import'});
+  await node.actions.saveSettings({revision:node.configService.revision,authorizationRevision:await node.actions.authorizationRevision(),settings:{enabled:true,timeZone:'Asia/Shanghai',reviewDeviceIds:[]}});
+  await node.sources.register({id:'generated-official-source',name:'Generated official source',kind:'custom',deviceId:'generated-official-device',platform:'import'});
   await node.sources.upsert('generated-official-source',{externalId:'generated-calendar',revision:'1',kind:'file',layer:'original',
     title:'Generated calendar note',text:'Generated calendar review is due on 2099-09-18.',observedAt:'2026-09-16T01:00:00Z'});
   await node.actions.tick();
-  assert.equal(node.actions.list().length,1,JSON.stringify({progress:node.actions.progress(),requests:fixture.requests.length}));
+  assert.equal((await node.actions.list()).length,1,JSON.stringify({progress:await node.actions.progress(),requests:fixture.requests.length}));
   assert.ok(modeCount('calendar-extraction')>=1);
 
   const probe=await testModelConnection(settingsFor(fixture.baseUrl));

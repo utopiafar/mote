@@ -82,7 +82,51 @@ test('architecture gates reject business triggers, ambient fields in persistence
       export interface InputStampInput { contentHash: string; }
       export function computeInputStamp(input: InputStampInput) { return input.contentHash; }
     `);
+    await writeFile(join(root,'package.json'),'{}');
+    await mkdir(join(root,'official-plugins/example'),{recursive:true});
+    await writeFile(join(root,'official-plugins/example/plugin.mjs'),`
+      async function scan(ctx,pin){
+        if(ctx.sources.getSource('example').enabled)ctx.sources.update('example',{enabled:false});
+        ctx.state.compareAndSet('scan',null,{});
+        pin.current();
+        const reads=ctx.sources,{get:load}=ctx.state;
+        if(reads.getItem('example','id'))load('scan');
+        ctx.sources['resetCoverage']('example');
+        const get=ctx.sources.getSource,{sources:links}=ctx;
+        if(get('id'))links.update('id',{});
+        ctx['sources'].getSource('id');
+        const {db:driver}=ctx;
+        driver['db'];
+        return ctx.sources.getItem('example','ok');
+      }`);
+    await writeFile(join(root,'apps/server/src/connection-services.ts'),"import {Client} from 'pg'; store.db.get('SELECT id FROM sources');");
+    await writeFile(join(root,'apps/server/src/assistant-followup.ts'),"const obsolete = store['db'];");
+    await writeFile(join(root,'apps/server/src/managed-calendar.ts'),"const raw = 'SELECT id FROM action_proposals';");
+    await writeFile(join(root,'apps/server/src/usage.ts'),"const raw = 'SELECT json FROM model_usage';");
+    await mkdir(join(root,'apps/server/src/plugins'),{recursive:true});
+    await writeFile(join(root,'apps/server/src/plugins/plugin-card-context.ts'),"import type {PgDatabase} from '../pg-database.js';");
+    await writeFile(join(root,'apps/server/src/conversation-queue.ts'),"const exists = await store.db.get('SELECT id FROM query_runs');");
+    await writeFile(join(root,'apps/server/src/conversation-steering.ts'),"const receipt = 'SELECT request_hash FROM query_runs';");
+    await mkdir(join(root,'apps/server/test'),{recursive:true});
+    await writeFile(join(root,'apps/server/test/unsafe.test.ts'),'await runtime.restoreDatabase(dump);');
+    await writeFile(join(root,'apps/server/src/unsafe.ts'),"await db.run('DELETE FROM assets WHERE hash=$1');await db.get('SELECT fence FROM jobs WHERE id=$1');");
     const bad = run();
+    assert.match(bad.stderr,/gate-5:vault.*unsafe.test.ts.*restoreDatabase/);
+    assert.match(bad.stderr,/gate-5:vault.*unsafe.ts.*DELETE FROM assets/);
+    assert.match(bad.stderr,/gate-6:authority.*unsafe.ts.*executionFence/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*missing.*central-kotlin-contract/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*missing.*tsconfig.central-fixtures/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*plugin-card-context.*storage import or SQL/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*conversation-queue.*raw storage access/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*conversation-steering.*storage import or SQL/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*usage\.ts.*storage import or SQL/);
+    for(const call of ['getSource','update','compareAndSet','current'])assert.ok(bad.stderr.includes('await or return ')&&bad.stderr.includes('.'+call),bad.stderr);
+    for(const access of ['reads.getItem','load',"ctx.sources['resetCoverage']",'get','links.update',"ctx['sources'].getSource"])assert.ok(bad.stderr.includes('await or return '+access),bad.stderr);
+    assert.doesNotMatch(bad.stderr,/await or return ctx.sources.getItem/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*connection-services.*storage import/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*raw storage access/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*assistant-followup.*raw storage access/);
+    assert.match(bad.stderr,/gate-4:domain-boundary.*managed-calendar.*storage import or SQL/);
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /gate-1:zero-business-triggers.*biz_cascade/);
     assert.match(bad.stderr, /gate-2:ambient-isolation.*voiceprintSpeakers/);

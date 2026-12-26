@@ -179,6 +179,87 @@ function extractBlock(text, anchorRegex, openChar = '{', closeChar = '}') {
   return null;
 }
 
+// Domain consumers never receive a driver or the storage-specific host root.
+// Check package JavaScript too. TypeScript alone cannot see unhandled calls
+// made after a dynamically loaded connector crosses the Cordis boundary.
+function checkDomainConsumers(root,violations){
+  const ts=createRequire(import.meta.url)('typescript');
+  const consumers=['action-input-scope','actions','assistant-actions','managed-calendar','owner-calendar-instructions','external-calendar-actions','batch-processing','assistant-followup','usage','plugins/observability-platform','assistant-workbench','source-pipelines','configuration','connection-services','features/connections','library-source-view',
+    'owner-library-browse','plugin-center','plugins/archive-export','plugins/vault-storage-routes','model-evidence-authority',
+    'plugins/insight-auto-analyzer','plugins/auxiliary-asr','plugins/action-capabilities','plugins/outbound-export-host','plugins/import-services','features/memory/runtime','plugins/query-preparation','plugins/query-runs','plugins/query-runtime',
+    'conversation-queue','conversation-steering','connectors/google','connectors/gmail','connectors/lark','connectors/lark-documents','connectors/recordings',
+    'plugins/plugin-context-service','plugins/plugin-card-context','plugins/climate-map/index','plugins/climate-map/store','plugins/spending-ledger/index',
+    'plugins/browsing-footprint/index','plugins/time-allocation/index','connectors/registry','plugins/connector-host-adapter','plugins/service-plugin-loader','plugins/agent-view-routes']
+      .map(file=>join(root,'apps/server/src',file+'.ts'));
+  const journeys=['feishu-session-connector','feishu-sync','notion-connector','slack-connector','slack-sync']
+    .map(name=>join(root,'apps/server/test','plugin-official-'+name+'.test.ts'));
+  for(const name of ['import-backup','plugin-memory-backup','usage-scope','local-image-materials','conversation-queue','foreground-capacity-wait','agent-run-accounting','lark-documents','recording-binding-lifecycle'])journeys.push(join(root,'apps/server/test',name+'.test.ts'));
+  for(const name of ['official-connector-flow','connections-page','source-catalog-production','vault-roundtrip','experience-journeys',
+    'activity-memory-results','assistant-matters-contract','assistant-task-contract','chat-light-entry','discovery-history',
+    'local-image-settings','material-processing-settings','operation-feed-contract','recording-export-view','work-progress-host'])
+    journeys.push(join(root,'apps/web/test/'+name+'.test.ts'));
+  journeys.push(join(root,'apps/web/test/experience-fixtures.tsx'));
+  consumers.push(...journeys);
+  // The small synthetic gate fixtures need no manifest. A repository check
+  // must still reject missing consumers even if their typecheck was removed.
+  if(existsSync(join(root,'package.json'))) {
+    if(!existsSync(join(root,'tsconfig.central-fixtures.json')))violations.push('[gate-4:domain-boundary] missing tsconfig.central-fixtures.json');
+    consumers.push(...['apps/ios/test-fixtures/central-swift-contract.ts','apps/android/test-fixtures/central-kotlin-contract.ts',
+      'apps/desktop/test/plugin-work-history-workspace.test.ts','apps/desktop/test/source-file-identity.test.ts','apps/desktop/test/content-search-contract.mts',
+      'apps/desktop/test/source-context-contract.mts'].map(file=>join(root,file)));
+    for(const file of consumers)if(!existsSync(file))violations.push('[gate-4:domain-boundary] missing '+relative(root,file));
+  }
+  const official=walkSourceFiles(join(root,'official-plugins'));
+  for(const file of [...consumers.filter(file=>existsSync(file)),...official]){
+    const rel=relative(root,file),raw=readFileSync(file,'utf8');
+    const tree=ts.createSourceFile(file,raw,ts.ScriptTarget.Latest,true);
+    const reject=(node,reason)=>violations.push('[gate-4:domain-boundary] '+rel+':'+(tree.getLineAndCharacterOfPosition(node.getStart()).line+1)+' '+reason);
+    const rawAccess=new Set(['db','sqlitePath','pgdata','poolConfig']);
+    const asyncPorts=new Set(['sources','state']);
+    const asyncMethods=new Set();
+    const memberName=node=>ts.isPropertyAccessExpression(node)?node.name.text:
+      ts.isElementAccessExpression(node)&&ts.isStringLiteral(node.argumentExpression)?node.argumentExpression.text:undefined;
+    const isPort=node=>ts.isIdentifier(node)?asyncPorts.has(node.text):
+      node.expression?.getText(tree)==='ctx'&&['sources','state'].includes(memberName(node));
+    function visit(node){
+      if(ts.isVariableDeclaration(node)&&node.initializer){
+        const value=node.initializer;
+        if(ts.isIdentifier(node.name)){
+          if(isPort(value))asyncPorts.add(node.name.text);
+          if(memberName(value)&&isPort(value.expression))asyncMethods.add(node.name.text);
+        }
+        if(ts.isObjectBindingPattern(node.name))for(const part of node.name.elements){
+          if(isPort(value))asyncMethods.add(part.name.getText(tree));
+          if(value.getText(tree)==='ctx'&&['sources','state'].includes((part.propertyName??part.name).text))
+            asyncPorts.add(part.name.getText(tree));
+        }
+      }
+      if(ts.isPropertyAccessExpression(node)&&rawAccess.has(node.name.text)||
+         ts.isElementAccessExpression(node)&&ts.isStringLiteral(node.argumentExpression)&&rawAccess.has(node.argumentExpression.text)||
+         ts.isBindingElement(node)&&rawAccess.has((node.propertyName??node.name).getText(tree)))
+        reject(node,'raw storage access');
+      if(ts.isStringLiteralLike(node)||ts.isTemplateHead(node)||ts.isTemplateMiddle(node)||ts.isTemplateTail(node)){
+        if(/^(?:pg|pg-native|node:sqlite|better-sqlite3)$|(?:^|\/)pg-(?:database|runtime|schema|evidence)\b|\b(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b/is.test(node.text))
+          reject(node,'storage import or SQL');
+      }
+      if(official.includes(file)&&ts.isCallExpression(node)){
+        const call=node.expression;
+        const member=ts.isPropertyAccessExpression(call)||ts.isElementAccessExpression(call);
+        const receiver=member?call.expression.getText(tree):'',method=ts.isPropertyAccessExpression(call)?call.name.text:call.argumentExpression?.text;
+        if((member&&isPort(call.expression))||asyncMethods.has(call.getText(tree))||
+          (receiver==='binding'&&!['captureRead','onReadInvalidated'].includes(method))||
+          (/(?:^|\.)pin$/.test(receiver)&&method==='current')){
+          const parent=node.parent;
+          if(!ts.isAwaitExpression(parent)&&!ts.isReturnStatement(parent)&&!(ts.isArrowFunction(parent)&&parent.body===node))
+            reject(node,'await or return '+call.getText(tree));
+        }
+      }
+      ts.forEachChild(node,visit);
+    }
+    visit(tree);
+  }
+}
+
 function runArchitectureChecks(repoRoot) {
   const violations = [];
   const serverSrc = join(repoRoot, 'apps', 'server', 'src');
@@ -187,6 +268,21 @@ function runArchitectureChecks(repoRoot) {
     return violations;
   }
   const files = walkSourceFiles(serverSrc);
+  checkDomainConsumers(repoRoot,violations);
+
+  // Portable business recovery has one owner. Only the runtime contract
+  // test can exercise native database replacement directly.
+  for(const file of [...files,...walkSourceFiles(join(repoRoot,'apps/server/test'))]){
+    const rel=relative(repoRoot,file).replaceAll('\\','/');
+    if(rel==='apps/server/src/pg-backup.ts'||rel==='apps/server/test/pg-foundation.test.ts')continue;
+    const code=stripComments(readFileSync(file,'utf8'));
+    if(file.startsWith(serverSrc)&&rel!=='apps/server/src/job-queue.ts'&&/\bSELECT\s+fence\s+FROM\s+jobs\b/i.test(code))
+      violations.push(`[gate-6:authority] ${rel} use the worker's executionFence instead of reading a replacement lease`);
+    if(/\.\s*restoreDatabase\s*\(/.test(code))
+      violations.push(`[gate-5:vault] ${rel} use portable recovery instead of restoreDatabase`);
+    if(file.startsWith(serverSrc)&&rel!=='apps/server/src/assets.ts'&&/\bDELETE\s+FROM\s+assets\b/i.test(code))
+      violations.push(`[gate-5:vault] ${rel} DELETE FROM assets bypasses shared GC`);
+  }
 
   // Gate 1: Zero business triggers (only explicit allowlisted pure FTS5 sync triggers).
   const triggerRe = /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z_]\w*\.)?["'`[]?([A-Za-z_]\w*)["'`\]]?/gi;
@@ -299,7 +395,7 @@ if (process.argv.includes('--architecture')) {
     for (const v of violations) console.error(`  - ${v}`);
     process.exitCode = 1;
   } else {
-    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2)');
+    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2, domain-boundary, vault, authority)');
   }
 } else {
   // Check manifests without importing packages: workspace builds have not run yet,

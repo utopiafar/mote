@@ -76,12 +76,12 @@ export type WorkDomainDependencies=Parameters<typeof insightServiceInputs>[0]&{
 
 export async function prepareWorkDomains(dependencies:WorkDomainDependencies){
   const {routes,resources,actions:actionInputs,activity:activityInputs,...inputs}=dependencies;
-  const {activityServices}=prepareActivityDomains(routes,resources,activityInputs);
+  const {activityServices}=await prepareActivityDomains(routes,resources,activityInputs);
   const insights=createInsightServices(insightServiceInputs(inputs));
   resources.beforeClose(()=>insights.quiesce('shutdown'));
   resources.defer(()=>insights.close());
-  insights.prepare();
-  insights.start();
+  await insights.prepare();
+  await insights.start();
   routes.add('mote.insights',insightFeature(insights));
 
   const actionsInput=createActionsServiceInputs({

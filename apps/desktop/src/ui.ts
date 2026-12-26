@@ -1,3 +1,4 @@
+import {mountNoteComposer} from './note-composer-ui';
 import {desktopIcon} from './desktop-icon';
 import {createUpdateInstallUi} from './update-install-ui';
 import {renderStorageLocation} from './storage-location-ui';
@@ -44,8 +45,6 @@ byId('device-name').addEventListener('input', () => markSettingsDirty());
 const pageNames = desktopPages;
 type Page = DesktopPage;
 const navigation = new DesktopNavigation();
-const quickNote = location.hash === '#quick-note';
-if (quickNote) document.body.classList.add('quick-note-window');
 const lastPageKey = 'mote-desktop-last-page';
 let currentPage: Page = navigation.page;
 let settingsDirty = false;
@@ -79,14 +78,20 @@ const captureSyncUi=createCaptureSyncUi(desktopApi,{
   failure:message=>feedback(message),
 });
 const presentation=createDesktopPresentation({root:document.body,sidebar:document.querySelector<HTMLElement>('.sidebar')!,toolbar:document.querySelector<HTMLElement>('.workspace-toolbar')!,main:byId('main-content'),navigate:page=>{showPage(page);}},desktopAppearance);
-window.addEventListener('beforeunload',()=>{workActivityUi.dispose();permissionsUi.dispose();presentation.dispose();},{once:true});
+let unloading = false;
+window.addEventListener('beforeunload',()=>{
+  unloading = true;
+  statusReadEpoch++; sourceReadGeneration++;
+  clearInterval(statusPoll); clearInterval(sourcesPoll); clearInterval(meetingPoll);
+  stopStatus?.(); stopNavigate?.();
+  syncHistoryUi.hide(); workActivityUi.dispose(); permissionsUi.dispose(); presentation.dispose();
+},{once:true});
 let setupReviewed = false;
 try { setupReviewed = localStorage.getItem('mote-desktop-collection-reviewed') === '1'; } catch { /* Collection remains usable without local storage. */ }
 
 function showPage(page: Page, focus = true, preserveSettingsDraft = false, preserveContentPosition = false): boolean {
   if(page==='compression'&&currentPage==='capture')preserveSettingsDraft=true;
-  if (page === 'notes' && !quickNote && desktopApi.openQuickNote) { void desktopApi.openQuickNote(); return false; }
-  if (quickNote && page !== 'notes') return false;
+  if (page === 'notes' && desktopApi.openQuickNote) { void desktopApi.openQuickNote(); return false; }
   if(page!==currentPage&&currentPage==='preferences'&&document.querySelector<HTMLElement>('[data-page=preferences]')?.dataset.dirty==='true'){if(!window.confirm(moteText('有未保存的修改。离开并丢弃修改？')))return false;byId('preferences-reset').click();}
   if (!navigation.navigate(page, () => preserveSettingsDraft || !settingsDirty || !settingsPages.has(currentPage) || window.confirm(moteText("有未保存的修改。离开并丢弃修改？")))) return false;
   if (settingsPages.has(currentPage)) pageScroll.delete(currentPage);
@@ -114,7 +119,7 @@ function showPage(page: Page, focus = true, preserveSettingsDraft = false, prese
   if (page === 'uploads') syncHistoryUi.show();
   if (page === 'work') {workActivityUi.show();workPendingUi.show();}
   const selected = navigation.section;
-  if (!quickNote && page === selected) {
+  if (page === selected) {
     try { localStorage.setItem(lastPageKey, page); } catch { /* Navigation still works without local storage. */ }
   }
   presentation.update({section:selected});
@@ -155,7 +160,7 @@ byId('workspace-back').addEventListener('click', () => showPage(navigation.backT
 function updateNoteAction(): void {
   const action = byId('note-action');
   action.classList.add('secondary');
-  action.hidden = quickNote;
+  action.hidden = false;
 }
 const addDialog=byId<HTMLDialogElement>('add-dialog');
 let addOrigin:HTMLElement|undefined;
@@ -215,14 +220,14 @@ function revealField(element: HTMLElement): void {
   element.focus(); element.scrollIntoView({ block: 'center', behavior: 'instant' });
 }
 document.addEventListener('keydown', event => {
-  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'&&!quickNote&&!document.querySelector('dialog[open]')){event.preventDefault();if(showPage('records'))byId('content-search').focus();}
+  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'&&!document.querySelector('dialog[open]')){event.preventDefault();if(showPage('records'))byId('content-search').focus();}
   if ((event.metaKey || event.ctrlKey) && event.key === ',') { event.preventDefault(); showPage('settings'); }
   if(event.key==='Escape'&&currentPage==='content-reader'){event.preventDefault();libraryUi.close();return;}
   if (event.key === 'Escape' && document.querySelector('dialog[open]')) return;
   if (event.key === 'Escape' && currentPage === 'records' && !byId('record-detail').hidden) closeRecordDetail();
   else if (event.key === 'Escape' && navigation.canGoBack) showPage(navigation.backTarget);
 });
-desktopApi.onNavigate?.(page => {
+const stopNavigate = desktopApi.onNavigate?.(page => {
   if(page==='capture-start'){if(showPage('screen',true,true))byId('start').click();}
   else if (page === 'central') openCentral('ask');
   // The host has already revealed the local window for these requests.
@@ -407,6 +412,7 @@ function renderOperations(jobs:NonNullable<import('./contracts').Status['operati
   byId('background-progress').textContent = operations.map(job => job.state === 'running' ? `${job.message}${job.total !== undefined ? ` · ${job.completed ?? 0}/${job.total}` : ''}${moteText(" · 已用 {0} 秒", Math.floor((Date.now() - job.startedAt) / 1000))}` : job.state === 'failed' ? moteText('操作未完成。检查权限和配置后重试。') : moteText('处理结束')).join('；');
 }
 function render(status: import('./contracts').Status): void {
+  if (unloading) return;
   syncHistoryUi.update(status);libraryUi.update(status);workActivityUi.update(status);
   if(currentStatus&&(currentStatus.authorizationGeneration!==status.authorizationGeneration||currentStatus.config.serverUrl!==status.config.serverUrl||currentStatus.config.tokenConfigured!==status.config.tokenConfigured||currentStatus.config.authSignedOut!==status.config.authSignedOut||currentStatus.config.authExpiresAt!==status.config.authExpiresAt)){
     sourceSyncPreview?.close();sourceWorkspace.clear();localSourceRows=[];invalidateSourceEditor();byId<HTMLTextAreaElement>('source-initial-description').value='';byId<HTMLTextAreaElement>('source-initial-description').disabled=true;sourceReadGeneration++;recordsRevision++;closeRecordDetail();byId('records-grid').replaceChildren();byId('record-detail-title').textContent='';byId('record-detail-meta').textContent='';byId('record-detail-text').textContent='';
@@ -616,7 +622,7 @@ byId('import').addEventListener('click',()=>void perform(async()=>{
   try {const outcome=await desktopApi.importQueue(),result=queueImportPresentation(outcome);backupOperationUi.finish(visit,result.phase,result.message,outcome.canceled?undefined:outcome.file,!outcome.canceled&&outcome.state==='incomplete'?outcome.error:undefined);}
   catch(error){backupOperationUi.finish(visit,'error',moteText('导入未完成。查看本机内容后重试。'),undefined,error instanceof Error?error.message:String(error));throw error;}
 }));
-desktopApi.onStatus(render);
+const stopStatus = desktopApi.onStatus(render);
 void desktopApi.status().then(render).catch(() => feedback(moteText("无法连接采集器进程，重新打开 Mote。")));
 
 byId('note-attachments').addEventListener('click',()=>void perform(()=>desktopApi.openCentral('notes')));
@@ -625,56 +631,13 @@ function openCentral(page: string): void {
   void perform(() => desktopApi.openCentral(page));
 }
 byId('home-feature-guide').addEventListener('click', () => openCentral('guide'));
-let draft: import('./note-draft').NoteDraft | undefined;
-let noteSaving = false;
-let noteComposing = false;
-const noteFields = ['note-text', 'note-description', 'save-note'];
-byId<HTMLDetailsElement>('note-description-panel').addEventListener('toggle', () => {
-  if (quickNote) void desktopApi.resizeQuickNote?.(byId<HTMLDetailsElement>('note-description-panel').open);
-});
-let noteLocked=true;
-function noteControls():void {byId<HTMLButtonElement>('save-note').disabled=noteLocked||!readInput('note-text').trim();}
-function lockNote(locked: boolean): void {noteLocked=locked;for (const id of noteFields) (byId(id) as HTMLInputElement).disabled = locked;noteControls();}
-lockNote(true);
-function renderDraft(value: import('./note-draft').NoteDraft): void {
-  draft = value; byId<HTMLTextAreaElement>('note-text').value = value.text;byId<HTMLTextAreaElement>('note-description').value=value.description;byId<HTMLDetailsElement>('note-description-panel').open=Boolean(value.description);
-  for(const id of ['note-text','note-description'])byId<HTMLTextAreaElement>(id).readOnly=Boolean(value.prepared);
-}
-void desktopApi.noteDraft().then(value => { renderDraft(value); lockNote(false); if (value.prepared) {byId('note-feedback').classList.remove('visually-hidden');byId('note-feedback').textContent = moteText("发现上次未完成的保存，点击保存可用原 ID 重试。");} }).catch(() => feedback(moteText("无法恢复记录草稿，重启应用。")));
-for (const id of ['note-text','note-description']) {
-  byId(id).addEventListener('compositionstart', () => { noteComposing = true; });
-  byId(id).addEventListener('compositionend', () => { noteComposing = false; });
-}
-for (const id of ['note-text','note-description']) byId(id).addEventListener('input', () => {
-  noteControls();
-  if (!draft || noteSaving) return;
-  draft = { ...draft, text: readInput('note-text'), description:readInput('note-description'), mood: draft?.mood??'', revision: draft.revision + 1 };
-  const changed = draft;
-  void desktopApi.updateNoteDraft(changed).then(() => { if (draft?.id === changed.id && draft.revision === changed.revision) {byId('note-feedback').classList.add('visually-hidden');byId('note-feedback').textContent = moteText("草稿已保存到本机。");} }).catch(() => { byId('note-feedback').classList.remove('visually-hidden');byId('note-feedback').textContent = moteText("草稿未保存。保留正文，重开窗口恢复上次保存。"); });
-});
-for(const id of ['note-dismiss','note-collapse'])byId(id).addEventListener('click',()=>{if(quickNote)window.close();else showPage(navigation.backTarget);});
-byId('note-form').addEventListener('submit', event => {
-  event.preventDefault(); if (!draft || noteSaving || noteComposing || busy) return;
-  const input = { ...draft, text: readInput('note-text'), description:readInput('note-description'), mood: draft?.mood??'', revision: draft.revision + 1 };
-  noteSaving = true; lockNote(true);
-  document.body.classList.remove('note-save-failed');
-  byId('note-feedback').replaceChildren();byId('note-feedback').classList.add('visually-hidden');
-  void perform(async () => {
-    try {
-      const result = await desktopApi.saveNote(input); renderDraft(result.draft);void refreshContent();
-      if (quickNote) window.close();
-      byId('note-feedback').textContent = currentStatus.sync.state === 'unconfigured' ? moteText("已保存到本机。连接节点并确认后，再按你的策略同步。") : moteText("已保存到本机 · {0}上传。中央确认后清理待传记录。", syncModeLabels[currentStatus.config.syncMode]);
-    } catch (error) {
-      const message = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : moteText("保存未完成，重试");
-      renderReadableFailure(byId('note-feedback'),moteText('保存未完成，重试'),message);
-      document.body.classList.add('note-save-failed');
-      const persisted = await desktopApi.noteDraft();
-      if (persisted.prepared || persisted.id !== input.id) renderDraft(persisted);
-      else draft = { ...input, revision: Math.max(input.revision, persisted.revision) }; // Keep unsaved text visible if disk persistence failed.
-      throw error;
-    }
-    finally { noteSaving = false; lockNote(false); }
-  },true);
+const noteComposer=mountNoteComposer({
+  busy:()=>busy,perform,
+  dismiss:()=>showPage(navigation.backTarget),
+  saved(){
+    void refreshContent();
+    byId('note-feedback').textContent = currentStatus.sync.state === 'unconfigured' ? moteText("已保存到本机。连接节点并确认后，再按你的策略同步。") : moteText("已保存到本机 · {0}上传。中央确认后清理待传记录。", syncModeLabels[currentStatus.config.syncMode]);
+  },
 });
 
 byId('open-feedback').addEventListener('click', () => void perform(() => desktopApi.openFeedback()));
@@ -846,7 +809,7 @@ function refreshSourceTextOptions(): void {
 byId('source-retention').addEventListener('change',refreshSourceTextOptions);
 let sourcesReading = false;let sourceReadGeneration=0,sourceConnectGeneration=0;
 async function refreshSources(): Promise<void> {
-  if (sourcesReading) return;
+  if (unloading || sourcesReading) return;
   sourcesReading = true;const generation=sourceReadGeneration;
   try {
   const rows = await desktopApi.sources();if(generation!==sourceReadGeneration)return;localSourceRows = rows;sourceSyncPreview?.revalidate();
@@ -910,7 +873,7 @@ byId('source-save-edit').addEventListener('click', () => void sourceAction(async
   await desktopApi.updateSource(source.id, { ...options, enabled: source.enabled });if(!sourceEditorCurrent(request))return;await refreshSources();if(!sourceEditorCurrent(request))return;sourceWorkspace.open(source.id);invalidateSourceEditor();
 }));
 void refreshSources().catch(() => { byId('source-feedback').textContent = moteText("来源状态暂不可用，重新打开应用"); });
-setInterval(() => { void refreshSources().catch(() => {}); }, 3000);
+const sourcesPoll = setInterval(() => { void refreshSources().catch(() => {}); }, 3000);
 
 let meetingStatus: import('./contracts/sources').MeetingRecordingStatus | undefined;
 let meetingBusy = false;
@@ -959,7 +922,7 @@ function renderMeeting(value: import('./contracts/sources').MeetingRecordingStat
   ].filter(Boolean).join(' · ');
 }
 async function refreshMeeting(): Promise<void> {
-  if (meetingBusy || document.hidden) return;
+  if (unloading || meetingBusy || document.hidden) return;
   try { renderMeeting(await desktopApi.meetingRecordingStatus()); }
   catch (error) { byId('meeting-message').textContent = error instanceof Error ? error.message : moteText('会议录音状态暂不可用。'); }
 }
@@ -1001,22 +964,22 @@ byId('meeting-sync').addEventListener('click', () => void (async () => {
   catch (error) { byId('meeting-message').textContent = error instanceof Error ? error.message : moteText('会议录音上传未完成。'); }
 })());
 byId('meeting-permissions').addEventListener('click', () => void perform(() => desktopApi.openPermissions()));
-setInterval(() => { void refreshMeeting(); }, 2500);
+const meetingPoll = setInterval(() => { void refreshMeeting(); }, 2500);
 
 let updateState: import('./updater').UpdateStatus | undefined;
 const updateInstallUi=createUpdateInstallUi(document,{
   status:()=>desktopApi.updateStatus(),
   allowed(){
     if(settingsDirty){feedback(moteText('先保存或还原设置修改，再安装更新。'));return false;}
-    if(noteSaving||noteComposing){feedback(moteText('先完成当前记录输入，再安装更新。'));return false;}
+    if(noteComposer.busy){feedback(moteText('先完成当前记录输入，再安装更新。'));return false;}
     return true;
   },
   async install(){await perform(async()=>{
-    lockNote(true);byId('local-sources').inert=true;
+    noteComposer.lock(true);byId('local-sources').inert=true;
     try{
-      if(draft&&!draft.prepared)draft=await desktopApi.updateNoteDraft({...draft,text:readInput('note-text'),description:readInput('note-description'),mood:draft.mood??'',revision:draft.revision+1});
+      await noteComposer.flush();
       await desktopApi.installUpdate();
-    }finally{lockNote(false);byId('local-sources').inert=false;}
+    }finally{noteComposer.lock(false);byId('local-sources').inert=false;}
   });},
   failed(){feedback(moteText('更新未完成，原 App 与资料保留。核对网络和磁盘。'));},
 });
@@ -1053,7 +1016,7 @@ byId('update-install').addEventListener('click',()=>updateInstallUi.open());
 void desktopApi.updateStatus().then(renderUpdate).catch(() => {});
 // One polling request at a time, even if a slow disk or worker delays a reply.
 let statusReading = false;
-setInterval(() => {
+const statusPoll = setInterval(() => {
   if (statusReading || document.hidden || busy) return;
   statusReading = true; const epoch = statusReadEpoch;
   void Promise.allSettled([desktopApi.status().then(status => { if (epoch === statusReadEpoch && !busy) render(status); }), desktopApi.updateStatus().then(renderUpdate)])
@@ -1356,7 +1319,6 @@ byId('review-refresh').addEventListener('click', async()=>{
  if(!items.length)root.textContent=moteText("没有待复核记录");
 });
 function initialDesktopPage(): Page {
-  if (quickNote) return 'notes';
   try { return restoreDesktopSection(localStorage.getItem(lastPageKey)); }
   catch { return restoreDesktopSection(null); }
 }

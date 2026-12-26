@@ -38,7 +38,7 @@ async function createNode(t:import('node:test').TestContext){
 test('extractRecallTerms expands known-person aliases from call recording filenames and skips stopwords',async t=>{
   const node=await createNode(t);
   const {ownerIdentity}=node.featureServices;
-  ownerIdentity.update({
+  await ownerIdentity.update({
     canonicalName:'林舟',
     knownPeople:[{id:'kp-1',name:'陈明',aliases:['陈铭'],phoneNumbers:['13800001111']}],
     confirmed:true,
@@ -60,7 +60,7 @@ test('ContextRecallService Stage-1 recalls BOTH memory and observation layer mem
   const node=await createNode(t);
   const {store,memories,featureServices}=node;
   const {ownerIdentity,contextRecall,assistantCards}=featureServices;
-  ownerIdentity.update({
+  await ownerIdentity.update({
     canonicalName:'林舟',
     knownPeople:[{id:'kp-1',name:'陈明',aliases:['陈铭'],phoneNumbers:['13800001111']}],
     confirmed:true,
@@ -74,7 +74,7 @@ test('ContextRecallService Stage-1 recalls BOTH memory and observation layer mem
   await store.ingest({id:capMemId,deviceId:'dev-1',deviceName:'Dev',platform:'import',source:'note',capturedAt:'2026-12-11T01:00:00Z',durationMs:0,ocrText:memText});
 
   // Publish one 'observation' layer memory (with alias 陈铭) and one 'memory' layer memory.
-  const obsDraft=memories.extract(fixtureMemoryResult(memories,{
+  const obsDraft=(await memories.extract(await fixtureMemoryResult(memories,{
     answer:JSON.stringify({memories:[{
       title:'陈铭确认星云引擎上线',
       statement:`${obsText} [${capObsId}]`,
@@ -84,11 +84,11 @@ test('ContextRecallService Stage-1 recalls BOTH memory and observation layer mem
     }]}),
     citations:[{id:capObsId,capturedAt:'2026-12-12T01:00:00Z',appName:'Generated',excerpt:obsText}],
     trace:[],runId:randomUUID(),
-  }),'generated').items[0]!;
-  const obsPublished=memories.publish(obsDraft.id,obsDraft.version);
+  }),'generated')).items[0]!;
+  const obsPublished=await memories.publish(obsDraft.id,obsDraft.version);
   assert.equal(obsPublished.admission.layer,'observation');
 
-  const memDraft=memories.extract(fixtureMemoryResult(memories,{
+  const memDraft=(await memories.extract(await fixtureMemoryResult(memories,{
     answer:JSON.stringify({memories:[{
       title:'陈明负责星云引擎发布',
       statement:`${memText} [${capMemId}]`,
@@ -97,10 +97,10 @@ test('ContextRecallService Stage-1 recalls BOTH memory and observation layer mem
     }]}),
     citations:[{id:capMemId,capturedAt:'2026-12-11T01:00:00Z',appName:'Generated',excerpt:memText}],
     trace:[],runId:randomUUID(),
-  }),'generated').items[0]!;
-  const memPublished=memories.publish(memDraft.id,memDraft.version);
+  }),'generated')).items[0]!;
+  const memPublished=await memories.publish(memDraft.id,memDraft.version);
 
-  const openCard=assistantCards.publish({
+  const openCard=await assistantCards.publish({
     id:randomUUID(),kind:'suggestion',matterId:null,version:'v1',state:'open',
     title:'我来整理星云引擎发布清单',body:'协助确认陈明负责的发布事项。',
     evidence:[{id:capMemId,offset:0,quote:memText}],

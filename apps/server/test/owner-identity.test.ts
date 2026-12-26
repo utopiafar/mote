@@ -39,7 +39,7 @@ test('OwnerIdentityService infers accounts & frequent call contacts, confirms, r
   const service=featureServices.ownerIdentity;
 
   // Register a source with ownerAccount name and ingest two recurring call recordings.
-  node.sources.register({
+  await node.sources.register({
     id:'src-feishu-test',
     name:'Feishu Recordings',
     kind:'feishu.recordings',
@@ -47,7 +47,7 @@ test('OwnerIdentityService infers accounts & frequent call contacts, confirms, r
     platform:'import',
     retention:'archive',
   });
-  node.sources.updateOwnerAccount('src-feishu-test',{provider:'feishu',name:'林舟'});
+  await node.sources.updateOwnerAccount('src-feishu-test',{provider:'feishu',name:'林舟'});
   for(const ts of ['20261210100000','20261211110000']){
     await store.ingest({
       id:randomUUID(),deviceId:'dev-phone',deviceName:'Phone',platform:'import',source:'note',
@@ -57,7 +57,7 @@ test('OwnerIdentityService infers accounts & frequent call contacts, confirms, r
     });
   }
 
-  const initial=service.view();
+  const initial=await service.view();
   assert.equal(initial.profile.confirmed,false);
   assert.equal(initial.inference.canonicalName,'林舟');
   assert.ok(initial.inference.knownPeople.some(person=>person.name==='陈明'));
@@ -101,6 +101,7 @@ test('OwnerIdentityService infers accounts & frequent call contacts, confirms, r
   assert.equal(service.resolveCallContext('陈明(13900139000)_20261212100000.mp3')?.ownerAlwaysPresent,false);
   // Persists across fresh instance construction.
   const reloaded=new OwnerIdentityService(store);
+  await reloaded.initialize();
   assert.equal(reloaded.get().canonicalName,'林舟');
   assert.equal(reloaded.get().confirmed,false);
 });
@@ -108,7 +109,7 @@ test('OwnerIdentityService infers accounts & frequent call contacts, confirms, r
 test('OwnerIdentityService keeps attributionVersion and attributionSnapshot stable when only non-semantic profile fields change',async t=>{
   const node=await createNode(t);
   const service=node.featureServices.ownerIdentity;
-  service.update({canonicalName:'林舟',aliases:['阿舟'],confirmed:true});
+  await service.update({canonicalName:'林舟',aliases:['阿舟'],confirmed:true});
   const firstProfile=service.get();
   const firstSnapshot=service.attributionSnapshot()!;
   assert.ok(firstSnapshot);
@@ -118,7 +119,7 @@ test('OwnerIdentityService keeps attributionVersion and attributionSnapshot stab
   // Adding knownPeople, phoneNumbers, or call/voiceprint rules bumps profile.version/fingerprint/epoch,
   // but must NOT churn attributionVersion or attributionSnapshot().
   const firstEpoch=service.epoch();
-  service.update({
+  await service.update({
     phoneNumbers:['13800138000'],
     knownPeople:[{id:'p-1',name:'陈明',aliases:[],phoneNumbers:['13900139000'],relation:'同事'}],
     rules:{callRecordingOwnerAlwaysPresent:false,autoEnrollVoiceprint:false},
@@ -131,7 +132,7 @@ test('OwnerIdentityService keeps attributionVersion and attributionSnapshot stab
   assert.deepEqual(service.attributionSnapshot(),firstSnapshot);
 
   // Changing canonicalName bumps attributionVersion and snapshot fingerprint.
-  service.update({canonicalName:'林舟2'});
+  await service.update({canonicalName:'林舟2'});
   const afterRename=service.get();
   const renameSnapshot=service.attributionSnapshot()!;
   assert.equal(afterRename.attributionVersion,2);
@@ -139,9 +140,9 @@ test('OwnerIdentityService keeps attributionVersion and attributionSnapshot stab
   assert.notEqual(renameSnapshot.fingerprint,firstSnapshot.fingerprint);
 
   // Revoke and re-confirm with the exact same name bumps attributionVersion (ABA-safe).
-  service.revoke();
+  await service.revoke();
   assert.equal(service.get().attributionVersion,3);
-  service.update({confirmed:true});
+  await service.update({confirmed:true});
   const reconfirmed=service.get();
   assert.equal(reconfirmed.attributionVersion,4);
   assert.equal(service.attributionSnapshot()?.version,4);

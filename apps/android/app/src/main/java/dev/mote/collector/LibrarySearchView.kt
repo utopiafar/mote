@@ -9,7 +9,7 @@ import java.time.ZoneId
 /** Searches the existing local originals and owner-only Central readers, with independent cursors. */
 internal class LibrarySearchView(private val activity: MoteActivity, private val changed: () -> Unit) {
     data class Capture(val item: JSONObject, val scope: String, val remote: Boolean)
-    data class Original(val item: JSONObject, val scope: String, val remote: Boolean)
+    data class Original(val item: JSONObject, val scope: String, val remote: Boolean, val noteOriginal: JSONObject? = null)
     private data class Criteria(val query: String, val category: String, val after: String, val before: String, val identity: Pair<String, Long>, val source: LibrarySourceFilter)
     private data class Cursor(var value: String? = null, var more: Boolean = true)
     private data class LocalPage(val captures: List<Capture>, val originals: List<Original>, val captureNext: String?, val sourceNext: Pair<String, String>?)
@@ -62,14 +62,21 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
     val hasMore get() = criteria != null && (captureCursor.more || sourceMore || remoteCursor.more || materialCursors.values.any { it.more })
     fun more() { loadLocal(); loadRemote() }
     fun notice(): String? = remoteNotice ?: if (localFailed) MoteI18n.text("读取失败") else null
-    fun captures(): List<Capture> {
-        val localVersions = localCaptures.associateBy { Triple(it.scope, it.item.optString("deviceId"), it.item.getString("id")) }
-        return localCaptures + remoteCaptures.filterNot { remote ->
-            val local = localVersions[Triple(remote.scope, remote.item.optString("deviceId"), remote.item.getString("id"))]
-            local != null && local.item.optString("libraryVersion").isNotBlank() && local.item.optString("libraryVersion") == remote.item.optString("libraryVersion")
+    companion object {
+        fun project(captures: List<Capture>, originals: List<Original>): LibraryCaptureProjection.Results<Original> {
+            // Reconcile all pages, including an original and a material that
+            // arrived on different cursors or on opposite sides of a refresh.
+            val projection = LibraryCaptureProjection()
+            captures.forEach { hit ->
+                if (hit.remote) projection.central(hit.item, hit.scope)
+                else projection.local(hit.item, hit.scope, hit.item.getString("deviceId"))
+            }
+            return projection.projectNotes(originals) { hit ->
+                if (hit.remote) hit.noteOriginal?.let { hit.scope to it } else null
+            }
         }
     }
-    fun originals(): List<Original> = localOriginals + remoteOriginals
+    fun results() = project(localCaptures + remoteCaptures, localOriginals + remoteOriginals)
 
     private fun localSource(category: String) = when (category) { "records" -> "note"; "notifications" -> "notification"; else -> "" }
     private fun loadLocal() {
@@ -153,7 +160,7 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
                     if (hit.optString("entryType") == "material") {
                         val material = hit.getJSONObject("material")
                         material.put("type", "material").put("sortAt", hit.getString("contentAt"))
-                        materials.add(Original(material, selection.server, true))
+                        materials.add(Original(material, selection.server, true, hit.optJSONObject("noteOriginal")))
                     }
                 }
                 positions[type] = page.optString("nextCursor").takeUnless { it.isBlank() || it == "null" }
@@ -168,7 +175,7 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
                 page.materialNext.forEach { (type, next) -> materialCursors[type]?.let { it.value = next; it.more = next != null } }
                 changed()
             }.onFailure { error ->
-                if (error is CentralFailure && error.status in setOf(401, 403, 404, 409, 410)) {
+                if (replaceRemote || error is CentralFailure && error.status in setOf(401, 403, 404, 409, 410)) {
                     remoteCaptures.clear(); remoteOriginals.clear()
                 }
                 remoteCursor.more = false; materialCursors.values.forEach { it.more = false }

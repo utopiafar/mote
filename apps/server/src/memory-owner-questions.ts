@@ -21,28 +21,28 @@ const context=(record:OwnerQuestionRecord)=>record.context as Context;
 
 /** Memory is one trusted provider of the shared owner-question host.
  * Reading, model interpretation and explicit continuation keep their existing owners. */
-export function installMemoryOwnerQuestions({questions,continuations,materials,store,query}:{questions:OwnerQuestionsPort;continuations:MemoryOwnerContinuationPort;materials:MaterialStore;store:Store;query:(input:QueryInput)=>Promise<QueryResult>}){
- // Drop legacy material_owner_decl retirement trigger; answers now live in context_annotations.
- const own=!store.db.isTransaction;
- if(own)store.db.exec('BEGIN IMMEDIATE');
- try{store.db.exec('DROP TRIGGER IF EXISTS memory_owner_declaration_retired;');if(own)store.db.exec('COMMIT');}
- catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
- const validateOne=(record:OwnerQuestionRecord)=>{
+export async function installMemoryOwnerQuestions({questions,continuations,materials,store,query}:{questions:OwnerQuestionsPort;continuations:MemoryOwnerContinuationPort;materials:MaterialStore;store:Store;query:(input:QueryInput)=>Promise<QueryResult>}){
+ const blockIds=async(ids:readonly string[],materialId?:string)=>{
+  const rows=await store.db.all<{id:string;block:string}>(`SELECT content_text AS id,metadata_json->>'block_id' AS block
+    FROM material_state WHERE kind='material_evidence' AND content_text=ANY($1::text[]) AND ($2::text IS NULL OR item_id=$2)`,[ids,materialId??null]);
+  return new Map(rows.map(row=>[row.id,row.block]));
+ };
+ const validateOne=async(record:OwnerQuestionRecord)=>{
   try{
    const scope=context(record);
    if(scope.continuationId){
-    const material=scope.currentRef&&materials.get(parseMaterialRef(scope.currentRef).id);
+    const material=scope.currentRef&&await materials.get(parseMaterialRef(scope.currentRef).id);
     if(!material||material.ref!==scope.currentRef||!material.attributionContext?.itemAnnotations?.some(entry=>entry.targetId===material.id))return false;
-    const job=continuations.read(scope.continuationId);if(job.status==='cancelled')return false;
-    continuations.assertCurrent(scope.continuationId,scope.currentRef!,scope.currentEvidenceIds??[]);return true;
+    const job=await continuations.read(scope.continuationId);if(job.status==='cancelled')return false;
+    await continuations.assertCurrent(scope.continuationId,scope.currentRef!,scope.currentEvidenceIds??[]);return true;
    }
-   const current=continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey);
+   const current=await continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey);
    return current.member.fingerprint===scope.member.fingerprint&&current.member.materialRef===scope.member.materialRef;
   }catch{return false;}
  };
- const validate=(record:OwnerQuestionRecord)=>materials.withReadMetadata(()=>validateOne(record));
- const validateMany=(records:readonly OwnerQuestionRecord[]):boolean[]=>materials.withReadMetadata(()=>{
-  if(!continuations.validateScopes||records.length<=1)return records.map(validateOne);
+ const validate=async (record:OwnerQuestionRecord)=>await materials.withReadMetadata(async ()=>await validateOne(record));
+ const validateMany=async (records:readonly OwnerQuestionRecord[])=>await materials.withReadMetadata(async()=>{
+  if(!continuations.validateScopes||records.length<=1)return await Promise.all(records.map(validateOne));
   const results=new Array<boolean>(records.length).fill(false);
   const batchIndices:number[]=[];
   const batchRequests:Array<{jobId:string;batchId:string;key:string;fingerprint:string;materialRef?:string}>=[];
@@ -51,23 +51,23 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    let scope:Context|undefined;
    try{scope=context(record);}catch{continue;}
    if(!scope||scope.continuationId||!scope.member){
-    results[i]=validateOne(record);
+    results[i]=await validateOne(record);
    }else{
     batchIndices.push(i);
     batchRequests.push({jobId:scope.jobId,batchId:scope.batchId,key:scope.member.anchorKey,fingerprint:scope.member.fingerprint,materialRef:scope.member.materialRef});
    }
   }
   if(batchRequests.length){
-   const batchResults=continuations.validateScopes(batchRequests);
+   const batchResults=await continuations.validateScopes(batchRequests);
    for(let j=0;j<batchIndices.length;j++)results[batchIndices[j]!]=Boolean(batchResults[j]);
   }
   return results;
  });
- const unregister=questions.register({...provider,installationEpoch:'mote.memory-owner-question@1',validate,validateMany,
+ const unregister=await questions.register({...provider,installationEpoch:'mote.memory-owner-question@1',validate,validateMany,
   answer:async(record,reply):Promise<OwnerQuestionAnswer>=>{
    if(reply.action==='unknown')return {kind:'closed',outcome:moteText('归属仍然未知，本次评估已结束；原始资料继续保留。')};
    if(reply.choiceId)return {kind:'continued',continuationId:'prepared'};
-   const scope=context(record),current=continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey);
+   const scope=context(record),current=await continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey);
    const parse=(result:QueryResult)=>interpretation.parse(JSON.parse(result.answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,'')));
    const result=await query({executionLane:'interactive',responseMode:'other',modelProfileId:current.job.modelProfileId,modelOverride:current.job.modelOverride,
     structuredAnswer:{allowBare:true,instructions:'Return ONLY {"disposition":"resolved"}, {"disposition":"unknown"}, or {"disposition":"followup","prompt":"..."} directly as one JSON object.'},
@@ -79,37 +79,46 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    const decision=parse(result);
    return decision.disposition==='followup'?{kind:'followup',prompt:decision.prompt}:decision.disposition==='unknown'?{kind:'closed',outcome:moteText('归属仍然未知，本次评估已结束；原始资料继续保留。')}:{kind:'continued',continuationId:'prepared'};
   },
-  commit:(record,reply,prepared)=>{
+  commit:async(record,reply,prepared)=>{
    const scope=context(record);
-   if(prepared.kind==='closed'){continuations.closeGap(scope.jobId,scope.batchId,scope.member.anchorKey);return prepared;}
+   if(prepared.kind==='closed'){await continuations.closeGap(scope.jobId,scope.batchId,scope.member.anchorKey);return prepared;}
    if(prepared.kind==='followup')return prepared;
-   const prior=continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey),ref=scope.member.materialRef;
+   const prior=await continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey),ref=scope.member.materialRef;
    if(!ref)throw new StoreError('Memory continuation requires a current material',409);
-   const old=materials.get(ref);if(!old)throw new StoreError('Material no longer available',409);
-   const affected=continuations.read(scope.jobId).batches.flatMap(batch=>batch.evidenceRanges.filter(range=>store.db.prepare("SELECT item_id AS material_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(range.id)?.material_id===old.id).map(range=>({...range,blockId:String(store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(range.id)!.block_id)})));
-   const updated=materials.declareContext(old.id,old.revision,{id:record.question.id,question:record.question.prompt,answer:reply.answer!});
+   const old=await materials.get(ref);if(!old)throw new StoreError('Material no longer available',409);
+   const authorized=(await continuations.read(scope.jobId)).batches.flatMap(batch=>batch.evidenceRanges);
+   const blocks=await blockIds([...authorized.map(range=>range.id),...record.question.evidence.map(span=>span.id)],old.id);
+   const affected=authorized.flatMap(range=>{
+    const blockId=blocks.get(range.id);
+    return blockId?[{...range,blockId}]:[];
+   });
+   const updated=await materials.declareContext(old.id,old.revision,{id:record.question.id,question:record.question.prompt,answer:reply.answer!});
    // The declaration changes this Material's semantic snapshot. Remap only
    // ranges already authorized in this operation; other Materials stay independent.
-   const currentByBlock=new Map(materials.evidenceIds(updated.ref).map(id=>[String(store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(id)!.block_id),id]));
+   const currentByBlock=new Map([...(await blockIds(await materials.evidenceIds(updated.ref),old.id))].map(([id,block])=>[block,id]));
    const ranges=[...new Map(affected.map(range=>{const id=currentByBlock.get(range.blockId);if(!id)throw new StoreError('The clarified evidence range is no longer available',409);return [JSON.stringify([id,range.offset,range.length]),{id,offset:range.offset,length:range.length}] as const;})).values()];
    const evidenceIds=[...new Set(ranges.map(range=>range.id))];
-   const raw=continuations.create({evidenceIds,evidenceRanges:ranges,
+   const raw=await continuations.create({evidenceIds,evidenceRanges:ranges,
     recipes:prior.job.recipes??(prior.strategy?[{id:prior.strategy.recipe.id,version:prior.strategy.recipe.version}]:undefined),
     contextTime:scope.member.contextTime??prior.job.contextTime,timeZone:prior.job.timeZone,modelProfileId:prior.job.modelProfileId,modelOverride:prior.job.modelOverride,
     originKey:'owner-reply:'+record.question.id+':'+reply.requestId,batchCharacters:prior.job.batchCharacters});
    scope.continuationId=raw.id;scope.currentRef=updated.ref;scope.currentEvidenceIds=evidenceIds;
    record.question.materialRef=updated.ref;
-   record.question.evidence=record.question.evidence.map(span=>{const block=String(store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(span.id)?.block_id);return {...span,id:currentByBlock.get(block)??span.id,ref:updated.ref};});
-   continuations.link(scope.jobId,scope.batchId,raw,scope.member.anchorKey);
-   linkOperationParent(store,'memory:'+scope.jobId,'memory:'+raw.id);
+   record.question.evidence=record.question.evidence.map(span=>{
+    const id=currentByBlock.get(blocks.get(span.id)??'');
+    if(!id)throw new StoreError('The clarified evidence is no longer available',409);
+    return {...span,id,ref:updated.ref};
+   });
+   await continuations.link(scope.jobId,scope.batchId,raw,scope.member.anchorKey);
+   await linkOperationParent(store,'memory:'+scope.jobId,'memory:'+raw.id);
    const direct=prior.strategy?.review===null;
    return {kind:'continued',continuationId:'memory:'+raw.id,outcome:direct?moteText('回答已保存到这份资料。相关范围将重新提取并校验。'):moteText('回答已保存到这份资料。相关范围将重新提取并独立复核。')};
   }
  });
- const findActiveQuestion=(filter:Omit<Parameters<typeof questions.page>[0],'limit'|'cursor'>)=>{
+ const findActiveQuestion=async (filter:Omit<Parameters<typeof questions.page>[0],'limit'|'cursor'>)=>{
   let cursor:string|undefined;
   do{
-   const page=questions.page({...filter,limit:100,cursor});
+   const page=await questions.page({...filter,limit:100,cursor});
    const active=page.items.find(item=>['open','deferred'].includes(item.state));
    if(active)return active;
    cursor=page.nextCursor??undefined;
@@ -117,25 +126,26 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
   return undefined;
  };
  continuations.setQuestions({
-  create:({job,batchId,member,question})=>{
+  create:async({job,batchId,member,question})=>{
    if(!member.materialRef)throw new StoreError('Owner questions require a published material',409);
-   const material=materials.get(member.materialRef);if(!material)throw new StoreError('Material no longer available',409);
+   const material=await materials.get(member.materialRef);if(!material)throw new StoreError('Material no longer available',409);
    // Deduplicate at Material granularity: at most one open/deferred question per
    // Material prevents multi-segment transcript splits from spamming identical prompts.
-   const existing=findActiveQuestion({materialId:material.id,state:['open','deferred']});
+   const existing=await findActiveQuestion({materialId:material.id,state:['open','deferred']});
    if(existing)return existing.id;
-   const dependencyIds=continuations.dependencies([member.id]).filter(id=>!store.db.prepare("SELECT 1 FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(id));
+   const dependencies=await continuations.dependencies([member.id]),anchors=await blockIds(dependencies);
+   const dependencyIds=dependencies.filter(id=>!anchors.has(id));
    const {draftCacheKey:_draft,ambientContext:_ambient,...persistedMember}=member;
    // The operation stays pinned to the asking job. Its work link also follows
    // later replies without depending on a changing source component.
-   const created=questions.create(provider,{key:member.anchorKey,operationId:'memory:'+job.id,workId:'memory-family:'+job.id,materialId:material.id,materialRef:member.materialRef,title:material.title,
+   const created=await questions.create(provider,{key:member.anchorKey,operationId:'memory:'+job.id,workId:'memory-family:'+job.id,materialId:material.id,materialRef:member.materialRef,title:material.title,
     prompt:question.prompt,reason:question.reason??member.reason,evidence:question.evidence.map(span=>({...span,ref:member.materialRef})),choices:question.choices,
     dependencyIds,context:{jobId:job.id,batchId,member:persistedMember}});
    return created.id;
   },
-  pending:jobId=>Boolean(findActiveQuestion({operationId:'memory:'+jobId,state:['open','deferred']}))
+  pending:async jobId=>Boolean(await findActiveQuestion({operationId:'memory:'+jobId,state:['open','deferred']}))
  });
- const unsubscribeResolved=questions.invalidation.subscribe('questionResolved',event=>{
+ const unsubscribeResolved=questions.invalidation.subscribe('questionResolved',async event=>{
   if(event.question.provider.id!==provider.id)return;
   const scope=event.providerContext as Context|undefined;
   const jobId=scope?.jobId??(event.question.operationId.startsWith('memory:')?event.question.operationId.slice('memory:'.length):undefined);
@@ -143,16 +153,16 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
   if(event.resolution==='answered'){
    const rawContinuation=event.continuationId??event.question.continuationId??(scope?.continuationId?`memory:${scope.continuationId}`:undefined);
    const continuationJobId=rawContinuation?.startsWith('memory:')?rawContinuation.slice('memory:'.length):rawContinuation;
-   continuations.wakeResolved(jobId,continuationJobId);
+   await continuations.wakeResolved(jobId,continuationJobId);
    return;
   }
   if((event.resolution==='ignored'||event.resolution==='auto_resolved_by_identity')&&scope?.batchId&&scope.member&&!scope.continuationId){
    const reason=event.resolution==='auto_resolved_by_identity'
     ?'Automatically resolved by confirmed owner identity.'
     :'Owner ignored this clarification; retained as objective observation without owner attribution.';
-   try{continuations.closeGap(jobId,scope.batchId,scope.member.anchorKey,reason);}catch{/* Batch may already be removed or retired. */}
+   try{await continuations.closeGap(jobId,scope.batchId,scope.member.anchorKey,reason);}catch{/* Batch may already be removed or retired. */}
   }
-  continuations.wakeResolved(jobId);
+  await continuations.wakeResolved(jobId);
  });
- return ()=>{unsubscribeResolved();continuations.setQuestions(undefined);unregister();};
+ return async()=>{unsubscribeResolved();continuations.setQuestions(undefined);await unregister();};
 }

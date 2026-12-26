@@ -23,7 +23,7 @@ export interface ConnectorHostAdapterOptions {
   readonly required?:readonly string[];
   /** Owner-selected optional connectors that must acquire no startup resources. */
   readonly initiallyDisabled?:readonly string[];
-  readonly pluginStates?:()=>Record<string,{enabled:boolean}>;
+  readonly pluginStates?:()=>Promise<Record<string,{enabled:boolean}>>|Record<string,{enabled:boolean}>;
   /** Private trusted assembly context for existing built-in connectors. */
   readonly context:ConnectorContext;
   readonly dispatcher:DynamicHttpDispatcher;
@@ -67,6 +67,9 @@ export interface ConnectorHostAdapter {
 const descriptorKey=(descriptor:SourceCapabilityDescriptor)=>JSON.stringify([descriptor.lifecycle,descriptor.discovery,descriptor.listening,descriptor.readOriginal,descriptor.synchronization,descriptor.externalWrite]);
 export function createConnectorHostAdapter(options:ConnectorHostAdapterOptions):ConnectorHostAdapter {
   const scopes=new Map<string,ConnectorInstanceScope>(),capabilityUsers=new Map<string,number>(),ownedKinds=new Set<string>(),ownedDescriptors=new Map<string,SourceCapabilityDescriptor>(),activations=new Map<string,ConnectorActivation>();
+  // A stopped package can only restart with a fresh, scoped activation.
+  // Never allow a missing activation to switch it to a deployment context.
+  const packages=new Set<string>();
   const required=new Set(options.required??[]);
   const installedDescriptor=(kind:string):SourceCapabilityDescriptor=>{
     const value=options.context.sources.capabilities.describe({kind:kind as never,platform:'macos',retention:'snapshot'});
@@ -269,6 +272,7 @@ export function createConnectorHostAdapter(options:ConnectorHostAdapterOptions):
       if(manifests.has(manifest.id)||scopes.has(manifest.id)||hotById.has(manifest.id))throw Error(`Connector ${manifest.id} is already known`);
       if(activation)activations.set(manifest.id,activation);else activations.delete(manifest.id);
       registry.addManifest(manifest);manifests.set(manifest.id,manifest);
+      if(activation)packages.add(manifest.id);
       try{return await runHot(manifest);}catch(error){activations.delete(manifest.id);throw error;}
     },
     known:(id:string)=>manifests.has(id),
@@ -277,7 +281,8 @@ export function createConnectorHostAdapter(options:ConnectorHostAdapterOptions):
       if(!started||closed)throw Error('Connector host adapter is not active');
       const manifest=manifests.get(id);if(!manifest)throw Error(`Connector ${id} is not known`);
       if(scopes.has(id)||hotById.has(id)||registry.inventory().some(item=>item.id===id&&item.state==='active'))throw Error(`Connector ${id} is already started`);
-      if(activation)activations.set(id,activation);else activations.delete(id);
+      if(packages.has(id)!==Boolean(activation))throw Error('Connector activation does not match its installation');
+      if(activation)activations.set(id,activation);
       return runHot(manifest);
     },
     async stop(id:string){

@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import assert from 'node:assert/strict';
 import {spawn, type ChildProcess} from 'node:child_process';
 import {randomBytes,randomUUID} from 'node:crypto';
@@ -34,11 +35,11 @@ try{
     query:async()=>{throw Error('No model belongs in the Swift contract');},close:async()=>{}}});
   const evidenceId=randomUUID();
   await central.store.ingest({id:evidenceId,deviceId,deviceName:'Generated iPhone',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated saved source body'});
-  const history=central.conversations.append(undefined,{question:'Generated saved question',evidenceIds:[evidenceId]},
+  const history=await central.conversations.append(undefined,{question:'Generated saved question',evidenceIds:[evidenceId]},
     {answer:'Generated saved answer',citations:[{id:evidenceId,appName:'Generated source',capturedAt:'2026-10-01T00:00:00Z',excerpt:'Generated saved excerpt'}],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[evidenceId]}});
-  const saved=central.memories.extract({answer:JSON.stringify({memories:[{title:'Generated Swift memory',statement:'Generated Swift statement ['+evidenceId+']',uncertainty:'Generated fixture only',evidenceIds:[evidenceId],evidence:[{id:evidenceId,quote:'Generated saved source body'}],admission:{layer:'memory',reason:'Generated Swift contract',scope:'Generated fixture only',attribution:'observed'}}]}),
+  const saved=await central.memories.extract({answer:JSON.stringify({memories:[{title:'Generated Swift memory',statement:'Generated Swift statement ['+evidenceId+']',uncertainty:'Generated fixture only',evidenceIds:[evidenceId],evidence:[{id:evidenceId,quote:'Generated saved source body'}],admission:{layer:'memory',reason:'Generated Swift contract',scope:'Generated fixture only',attribution:'observed'}}]}),
     citations:[{id:evidenceId,appName:'Generated source',capturedAt:'2026-10-01T00:00:00Z',excerpt:'Generated saved excerpt'}],trace:[],runId:randomUUID()},'generated-fixture');
-  const memory=central.memories.publish(saved.items[0]!.id);
+  const memory=await central.memories.publish(saved.items[0]!.id);
   const origin=await central.app.listen({host:'127.0.0.1',port:0});
   const response=await central.app.inject({method:'POST',url:'/api/connections/invitations',headers:{authorization:'Bearer '+token},payload:{serverUrl:origin,label:'Generated Swift contract',deviceId}});
   assert.equal(response.statusCode,200,'Generated iOS invitation failed');
@@ -73,7 +74,7 @@ try{
   });
   assert.match(output,new RegExp(caseName+'.*passed'),'The real Central contract case must execute');
   assert.doesNotMatch(output,new RegExp(caseName+'.*skipped'),'The real Central contract case cannot be skipped');
-  console.log('Real Fastify → Swift Central contract passed (generated SQLite/HTTP; no device or model).');
+  console.log('Real Fastify → Swift Central contract passed (generated PostgreSQL/HTTP; no device or model).');
 }catch(error){failure=error;}
 finally{
   process.removeListener('SIGINT',interrupt);process.removeListener('SIGTERM',interrupt);

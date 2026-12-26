@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -20,8 +21,8 @@ import { mountScopedCordisService, probeScopedCordisService } from '../src/plugi
 
 test('T2-1-01 external Cordis service plugin accesses full B2 async services, hot-reconfigures via onReconfigure, and disposes atomically', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-t2-1-parity-'));
-  const store = new EvidenceStore(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const store = await openTestStore(dir);
+  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const root = new Context();
   t.after(() => root.fiber.dispose());
@@ -169,8 +170,8 @@ test('T2-1-01 external Cordis service plugin accesses full B2 async services, ho
 
 test('T2-1-02 PluginStorageEngine isolates plugin partitions, supports range queries, atomic batch, and rejects non-JSON', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-t2-1-storage-'));
-  const store = new EvidenceStore(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const store = await openTestStore(dir);
+  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const engine = new PluginStorageEngine(store.db);
   const scopeA = engine.scope('plugin.alpha');
@@ -205,35 +206,35 @@ test('T2-1-02 PluginStorageEngine isolates plugin partitions, supports range que
 
 test('T2-1-03 guardrails: crash-loop auto-disable, .node binary rejection, circuit breaker trip, and stall monitor', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-t2-1-guardrails-'));
-  const store = new EvidenceStore(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const store = await openTestStore(dir);
+  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   // 1. Crash-loop guard: 2 hard crashes (beginBoot without finishBoot) disable on 3rd boot
   const guard = new PluginCrashLoopGuard(store.db, { maxCrashes: 2 });
-  guard.beginBoot('crashy.plugin');
+  await guard.beginBoot('crashy.plugin');
   // Simulated hard process exit #1 (no finishBoot/abortBoot)
-  guard.beginBoot('crashy.plugin');
-  assert.equal(guard.state('crashy.plugin').consecutiveCrashes, 1);
+  await guard.beginBoot('crashy.plugin');
+  assert.equal((await guard.state('crashy.plugin')).consecutiveCrashes, 1);
   // Simulated hard process exit #2 -> 3rd boot throws & marks disabled
-  assert.throws(() => guard.beginBoot('crashy.plugin'), /repeated startup crashes/);
-  assert.equal(guard.isDisabled('crashy.plugin'), true);
-  guard.reset('crashy.plugin');
-  assert.equal(guard.isDisabled('crashy.plugin'), false);
-  guard.beginBoot('crashy.plugin');
-  guard.finishBoot('crashy.plugin');
-  assert.equal(guard.state('crashy.plugin').consecutiveCrashes, 0);
+  await assert.rejects(async () => await guard.beginBoot('crashy.plugin'), /repeated startup crashes/);
+  assert.equal(await guard.isDisabled('crashy.plugin'), true);
+  await guard.reset('crashy.plugin');
+  assert.equal(await guard.isDisabled('crashy.plugin'), false);
+  await guard.beginBoot('crashy.plugin');
+  await guard.finishBoot('crashy.plugin');
+  assert.equal((await guard.state('crashy.plugin')).consecutiveCrashes, 0);
 
   // Verify PluginCenter skips crash-disabled bundled plugin during startBuilds() without failing host startup
   const executor = new ExecutionEngine(store);
   t.after(async () => { await executor.close(); });
   const control = createVaultPluginControlStore(store, () => {});
   const releases = new GitHubPluginReleases(join(dir, 'plugins'));
-  const center = new PluginCenter(store, executor, releases, control);
+  const center = new PluginCenter(executor, releases, control);
   t.after(async () => { await center.close(); });
   center.agentContext = new Context();
-  center.crashGuard.beginBoot('build.crashy');
-  center.crashGuard.beginBoot('build.crashy');
-  center.registerPlugin({
+  await center.crashGuard.beginBoot('build.crashy');
+  await center.crashGuard.beginBoot('build.crashy');
+  await center.registerPlugin({
     id: 'build.crashy',
     packageId: 'pkg.crashy',
     name: 'Crashy',
@@ -242,7 +243,7 @@ test('T2-1-03 guardrails: crash-loop auto-disable, .node binary rejection, circu
     cordisPlugin: { name: 'pkg.crashy', apply() {} },
   });
   await center.startBuilds();
-  const view = center.buildView('build.crashy');
+  const view = await center.buildView('build.crashy');
   assert.equal(view.observed, 'blocked');
   assert.ok(view.blockers.includes('crash_loop_disabled'));
 

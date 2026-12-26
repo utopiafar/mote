@@ -17,8 +17,7 @@ import {
   type ClimateYearResponse,
 } from '@mote/shared/climate-map';
 import { StoreError, type EvidenceStore } from '../../evidence-store.js';
-import { CLIMATE_MAP_REVISION, bumpProjectionRevision } from '../../projection-revisions.js';
-import { FactStreamReader } from '../../fact-stream.js';
+import { CLIMATE_MAP_REVISION } from '../../projection-scopes.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
 import type { BundledCordisConfig, MotePluginPage, MotePluginRegistration } from '../../plugin-center.js';
@@ -42,7 +41,7 @@ import { isValidDateKey, localDateKey, monthDateKeys, normalizeTimeZone } from '
 import { ClimateMapStore, ownerControlsDay } from './store.js';
 
 export interface ClimateMapPluginDeps {
-  readonly store: Pick<EvidenceStore, 'db'>;
+  readonly store: EvidenceStore;
   readonly owner: (request: FastifyRequest) => void;
   readonly isModelConfigured: () => boolean;
   readonly queryAgent?: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>;
@@ -421,7 +420,7 @@ export function createClimateMapCordisPlugin(overrides?: {
                 continue;
               }
               analyzed.push(saved);
-              autoReg.markAnalyzed(
+              await autoReg.markAnalyzed(
                 date,
                 hashInsightInputs([settings.sources, dataStore.getUndatedImportPolicy(), existing?.ownerNote ?? '', dayCtx.promptLines]),
               );
@@ -437,8 +436,8 @@ export function createClimateMapCordisPlugin(overrides?: {
         return { analyzed, skipped, failed };
       };
 
-      const applyAnalysisStates = (days: ClimateDayRecord[]): ClimateDayRecord[] => {
-        const states = ctx.motePluginJobs.insightDateStates(CLIMATE_MAP_PLUGIN_ID, days.map(day => day.date));
+      const applyAnalysisStates = async (days: ClimateDayRecord[]): Promise<ClimateDayRecord[]> => {
+        const states = await ctx.motePluginJobs.insightDateStates(CLIMATE_MAP_PLUGIN_ID, days.map(day => day.date));
         return days.map(day => {
           const state = states.get(day.date);
           return state ? { ...day, analysisState: state } : day;
@@ -454,7 +453,7 @@ export function createClimateMapCordisPlugin(overrides?: {
             timeZone: data.timeZone,
             today: data.today,
             modelConfigured: ctx.motePluginModel.isConfigured(),
-            days: applyAnalysisStates(data.days),
+            days: await applyAnalysisStates(data.days),
             summary: {
               recordedDays: data.recordedDays,
               blankDays: data.blankDays,
@@ -491,7 +490,7 @@ export function createClimateMapCordisPlugin(overrides?: {
         },
         async getDay(date, tz) {
           const day = await dataStore.getDay(date, tz);
-          return applyAnalysisStates([day])[0]!;
+          return (await applyAnalysisStates([day]))[0]!;
         },
         upsertOwnerDay: (date, body) => dataStore.upsertOwnerDay(date, body, body.timeZone),
         confirmDay: (date, tz) => dataStore.confirmDay(date, tz),
@@ -597,7 +596,6 @@ export function createClimateMapHostPlugin(defaultEnabled = true, onChanged?: ()
 export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
   const harness = createStandaloneInsightHarness({
     store: deps.store,
-    facts: new FactStreamReader(deps.store as EvidenceStore),
     defaultTimeZone: deps.defaultTimeZone,
     owner: deps.owner,
     isModelConfigured: deps.isModelConfigured,
@@ -606,7 +604,7 @@ export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
     autoAnalyzer: deps.autoAnalyzer,
     registerAgentTools: deps.registerAgentTools,
   });
-  const onChanged = () => bumpProjectionRevision(deps.store.db, CLIMATE_MAP_REVISION);
+  const onChanged = () => deps.store.invalidation.bumpProjection(CLIMATE_MAP_REVISION);
   const dataStore = new ClimateMapStore(
     harness.storage.scope(CLIMATE_MAP_PLUGIN_ID),
     harness.context,

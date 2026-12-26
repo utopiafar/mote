@@ -1,3 +1,5 @@
+import '../../scripts/test-environment.mjs';
+import {asyncFind} from '../../src/async-collections.js';
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
@@ -21,16 +23,17 @@ try{
   const headers={authorization:`Bearer ${token}`},marker='Generated original paragraph two.';
   const deadline=Date.now()+180000;
   while(Date.now()<deadline){
-    const capture=node.store.list({source:'ui_page',limit:100}).items.find(record=>record.platform==='android'&&record.metadata?.uiPage?.version===3&&record.ocrText.includes(marker));
+    const capture=(await node.store.list({source:'ui_page',limit:100})).items.find(record=>record.platform==='android'&&record.metadata?.uiPage?.version===3&&record.ocrText.includes(marker));
     if(!capture){await pause(200);continue;}
     await node.materialOrganizer.tick(100);
-    const material=node.materials.list({kind:'mote.ui-page-object',deviceId:capture.deviceId,limit:100}).items.find(material=>node.materials.members(material.ref).items.some(member=>member.id===capture.id));
+    const candidates=await node.materials.list({kind:'mote.ui-page-object',deviceId:capture.deviceId,limit:100});
+    const material=await asyncFind(candidates.items,async item=>(await node.materials.members(item.ref)).items.some(member=>member.id===capture.id));
     if(!material){await pause(200);continue;}
     const raw=await fetch(hostUrl+'/api/capture-browser/'+capture.id,{headers});assert.equal(raw.status,200);assert.equal((await raw.json() as {ocrText:string}).ocrText,capture.ocrText);
     const read=await fetch(hostUrl+`/api/materials/${material.id}/read?length=12000`,{headers});assert.equal(read.status,200);assert.ok((await read.json() as {text:string}).text.includes(marker));
     const search=await fetch(hostUrl+'/api/materials?'+new URLSearchParams({kind:'mote.ui-page-object',query:'Generated original paragraph two'}),{headers});assert.equal(search.status,200);assert.ok((await search.json() as {items:{id:string}[]}).items.some(item=>item.id===material.id));
-    const anchors=node.materials.evidenceIds(material.ref),evidence=await node.featureServices.archiveReader.evidence({ids:anchors});assert.ok(evidence.some(record=>record.ocrText.includes(marker)),'actual read-only query reader must expose the generated Android evidence');
-    assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_jobs').get()!.n,0);assert.equal(node.materials.list({kind:'mote.activity'}).items.length,0);
+    const anchors=await node.materials.evidenceIds(material.ref),evidence=await node.featureServices.archiveReader.evidence({ids:anchors});assert.ok(evidence.some(record=>record.ocrText.includes(marker)),'actual read-only query reader must expose the generated Android evidence');
+    assert.equal((await node.store.db.get('SELECT count(*) n FROM memory_jobs'))!.n,0);assert.equal((await node.materials.list({kind:'mote.activity'})).items.length,0);
     const page=capture.metadata!.uiPage!;assert.equal(page.version,3);if(page.version!==3)throw Error('Expected current Android named fields');
     writeFileSync(resultPath,JSON.stringify({ok:true,provenance:'actual_android_http_upload',captureId:capture.id,materialId:material.id,version:page.version,fieldCount:page.objects[0]!.fields.length,memberCount:material.memberCount,queryEvidenceIds:evidence.map(record=>record.id),rawRead:true,materialRead:true,searchable:true,noMemoryJobs:true}),{mode:0o600});succeeded=true;break;
   }

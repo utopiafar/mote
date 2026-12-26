@@ -289,7 +289,7 @@ export class ClimateMapStore {
       await this.storage.set(META_TIMEZONE_KEY, normalized, NS_META);
     }
     this.invalidateReadCache();
-    if (Object.keys(configPatch).length || patch.timeZone !== undefined) this.onChanged?.();
+    if (Object.keys(configPatch).length || patch.timeZone !== undefined) await this.onChanged?.();
     return this.getSettings();
   }
 
@@ -328,7 +328,7 @@ export class ClimateMapStore {
       if (inferred && ownerControlsDay(await this.getStoredDay(day.date))) return false;
       await this.storage.set(day.date, day, NS_DAYS);
       this.invalidateReadCache();
-      this.onChanged?.();
+      await this.onChanged?.();
       return true;
     });
     this.dayWrites = write.then(() => {}, () => {});
@@ -343,72 +343,16 @@ export class ClimateMapStore {
     sources: ClimateMapSettings['sources'],
   ): Promise<Map<string, number>> {
     const counts = new Map<string, number>();
-    const bump = (day: string) => {
-      if (day >= startDate && day <= endDate) counts.set(day, (counts.get(day) ?? 0) + 1);
-    };
-    const { after, before } = localDayUtcBounds(startDate, endDate, timeZone);
-    const seenCaptureIds = new Set<string>();
-
-    if (this.context.queryDailyEvidence && (await this.context.excludedSourceIds()).length === 0) {
-      const rows = await this.context.queryDailyEvidence({ startDate, endDate, timeZone });
-      for (const row of rows) {
-        if (row.recordKind === 'memory') {
-          if (sources.memories) counts.set(row.dateKey, (counts.get(row.dateKey) ?? 0) + row.count);
-          continue;
-        }
-        if (this.undatedPolicy === 'exclude' && row.basis === 'unknown') continue;
-        const bucket = captureBucket(row.sourceKind, row.mime || null, row.contentRole || null);
-        if (sources[bucket]) counts.set(row.dateKey, (counts.get(row.dateKey) ?? 0) + row.count);
+    const rows = await this.context.queryDailyEvidence({ startDate, endDate, timeZone, includeUnmirroredTurns: sources.chat });
+    for (const row of rows) {
+      if (row.recordKind === 'memory') {
+        if (sources.memories) counts.set(row.dateKey, (counts.get(row.dateKey) ?? 0) + row.count);
+        continue;
       }
-      if (sources.chat) {
-        const turns = await this.context.queryConversationTurns({ after, before, limit: 50_000 });
-        if (turns.length) {
-          const captures = await this.context.queryVisibleCaptures({ after, before, excludeActivityAndDeviceEvents: true, includeText: false, limit: 100_000 });
-          for (const capture of captures) seenCaptureIds.add(capture.id);
-        }
-        for (const turn of turns) {
-          if (!seenCaptureIds.has(turn.id)) bump(localDateKey(turn.createdAt, timeZone));
-        }
-      }
-      return counts;
+      if (this.undatedPolicy === 'exclude' && row.basis === 'unknown') continue;
+      const bucket = captureBucket(row.sourceKind, row.mime || null, row.contentRole || null);
+      if (sources[bucket]) counts.set(row.dateKey, (counts.get(row.dateKey) ?? 0) + row.count);
     }
-
-    const needsCaptures = sources.notes || sources.calendar || sources.recordings || sources.chat || sources.captures;
-    if (needsCaptures) {
-      const captures = await this.context.queryVisibleCaptures({
-        after,
-        before,
-        excludeActivityAndDeviceEvents: true,
-        includeText: false,
-        limit: 100_000,
-      });
-      for (const row of captures) {
-        if (this.undatedPolicy === 'exclude' && row.eventTimeBasis === 'unknown') continue;
-        const bucket = captureBucket(row.source, row.mime, row.contentRole);
-        if (!sources[bucket]) continue;
-        const day = localDateKey(row.timestamp, timeZone);
-        if (day >= startDate && day <= endDate) {
-          seenCaptureIds.add(row.id);
-          bump(day);
-        }
-      }
-    }
-
-    if (sources.chat) {
-      const turns = await this.context.queryConversationTurns({ after, before, limit: 50_000 });
-      for (const turn of turns) {
-        if (seenCaptureIds.has(turn.id)) continue;
-        bump(localDateKey(turn.createdAt, timeZone));
-      }
-    }
-
-    if (sources.memories) {
-      const memories = await this.context.queryHistoricalMemories({ after, before, limit: 50_000 });
-      for (const memory of memories) {
-        bump(localDateKey(memory.eventIso, timeZone));
-      }
-    }
-
     return counts;
   }
 
@@ -424,7 +368,6 @@ export class ClimateMapStore {
     type Entry = { sortTs: number; item: ClimateEvidenceItem; promptLine: string; undated: boolean };
     const datedItems: Entry[] = [];
     const undatedItems: Entry[] = [];
-    const seenCaptureIds = new Set<string>();
     let totalEvidenceCount = 0;
 
     const needsCaptures = sources.notes || sources.calendar || sources.recordings || sources.chat || sources.captures;
@@ -447,7 +390,6 @@ export class ClimateMapStore {
         const isUndated = basis === 'unknown';
         if (isUndated && this.undatedPolicy === 'exclude') continue;
         totalEvidenceCount++;
-        seenCaptureIds.add(row.id);
         const treatAsBoundedUndated = isUndated && this.undatedPolicy === 'annotated';
         if (treatAsBoundedUndated && acceptedUndated >= MAX_ACCEPTED_UNDATED) continue;
         if (!treatAsBoundedUndated && acceptedDated >= MAX_ACCEPTED_CAPTURES) continue;
@@ -479,10 +421,10 @@ export class ClimateMapStore {
     }
 
     if (sources.chat) {
-      const turns = await this.context.queryConversationTurns({ after, before, limit: 50_000 });
+      const turns = await this.context.queryConversationTurns({ after, before, unmirroredOnly: true, limit: 50_000 });
       let acceptedTurns = 0;
       for (const turn of turns) {
-        if (seenCaptureIds.has(turn.id) || localDateKey(turn.createdAt, timeZone) !== date) continue;
+        if (localDateKey(turn.createdAt, timeZone) !== date) continue;
         totalEvidenceCount++;
         if (acceptedTurns >= MAX_ACCEPTED_TURNS) continue;
         const question = excerptOf(turn.question, 220);
@@ -586,10 +528,9 @@ export class ClimateMapStore {
     const startDate = keys[0]!;
     const endDate = keys[keys.length - 1]!;
     const today = localDateKey(new Date(), tz);
-    const [stored, evidenceCounts] = await Promise.all([
-      this.getStoredRange(startDate, endDate),
-      this.countEvidenceByDate(startDate, endDate, tz, settings.sources),
-    ]);
+    const stored = await this.getStoredRange(startDate, endDate);
+    // Apply the visibility check after the stored notes have arrived.
+    const evidenceCounts = await this.countEvidenceByDate(startDate, endDate, tz, settings.sources);
 
     const counts: Record<ClimateWeather, number> = {
       flow: 0, bright: 0, calm: 0, steady: 0, tense: 0, drained: 0, blank: 0,
@@ -657,10 +598,9 @@ export class ClimateMapStore {
     const startDate = keys[0]!;
     const endDate = keys[keys.length - 1]!;
     const today = localDateKey(new Date(), tz);
-    const [stored, evidenceCounts] = await Promise.all([
-      this.getStoredRange(startDate, endDate),
-      this.countEvidenceByDate(startDate, endDate, tz, settings.sources),
-    ]);
+    const stored = await this.getStoredRange(startDate, endDate);
+    // Apply the visibility check after the stored notes have arrived.
+    const evidenceCounts = await this.countEvidenceByDate(startDate, endDate, tz, settings.sources);
 
     const counts: Record<ClimateWeather, number> = {
       flow: 0, bright: 0, calm: 0, steady: 0, tense: 0, drained: 0, blank: 0,

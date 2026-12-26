@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {formatEvidenceRef} from '@mote/shared';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,9 +18,9 @@ import {ServerDiagnostics} from '../src/diagnostics.js';
 
 test('a complete requested Material page preserves bridge disclosure and unread-original guards',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-material-budget-disclosure-'));
-  const store=new Store(directory),sources=new SourceStore(store),materials=new MaterialStore(store);
+  const store=await openTestStore(directory),sources=new SourceStore(store),materials=new MaterialStore(store);
   const diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});await diagnostics.init();
-  t.after(async()=>{await diagnostics.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await diagnostics.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   const image=await sharp({create:{width:2,height:2,channels:3,background:'#ddeeff'}}).png().toBuffer();
   const ids=[randomUUID(),randomUUID(),randomUUID(),randomUUID()],unlinkedId=randomUUID(),at='2026-09-24T00:00:00.000Z';
   for(const [index,id] of [...ids,unlinkedId].entries())await store.ingest({id,deviceId:'generated-device',deviceName:'Generated device',platform:'macos',source:'screen',capturedAt:at,durationMs:0,ocrText:`Generated original ${index}`,imageMime:'image/png',imageBase64:image.toString('base64')});
@@ -32,7 +33,7 @@ test('a complete requested Material page preserves bridge disclosure and unread-
   const draft:MaterialDraft={id:materialId('screen:generated','budget-page'),kind:'mote.screen-segment',schemaVersion:1,title:'Generated page with original members',origin:{sourceId:'screen:generated',externalId:'budget-page',deviceId:'generated-device',firstAt:at,lastAt:at},
     blocks:[5999,1999,1999,1999].map((length,index)=>({id:`generated-block-${index}`,kind:'text' as const,format:'plain',text:'"'.repeat(length),memberIds:[`member-${index}`]})),
     members:ids.map((id,index)=>({id:`member-${index}`,kind:'capture' as const,ref:`capture:${id}`})),coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}};
-  const material=materials.publish(draft);
+  const material=await materials.publish(draft);
   await queryContext.run({},async()=>{
     assert.deepEqual(await reader.evidence({ids:[unlinkedId]}),[],'an unlinked screen capture remains unavailable after another Material is published');
     await assert.rejects(reader.readImage!({id:unlinkedId}),/Image not found/);

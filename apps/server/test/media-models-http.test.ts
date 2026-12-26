@@ -17,7 +17,7 @@ import {mediaModelsFeature} from '../src/features/media.js';
 import {FUNASR_PROTOCOL} from '../src/funasr-contract.js';
 
 /** Only model bytes and worker health are generated. Central startup, asset
- * verification/publication, auth, SQLite, loopback HTTP and schemas are real. */
+ * verification/publication, auth, PostgreSQL, loopback HTTP and schemas are real. */
 test('actual authenticated model HTTP separates downloading, complete files and worker health, and does not create analysis work',async t=>{
  const native=JSON.parse(execFileSync('python3',[fileURLToPath(new URL('../../../workers/test_mote_asr_contract.py',import.meta.url)),'--emit'],{encoding:'utf8',timeout:30_000,maxBuffer:4*1024*1024}));
  const readyHealth={version:1,protocol:FUNASR_PROTOCOL,execution:'local',ocr:true,asr:true,diarization:true,identity:native.request.identity,missingDependencies:[]};
@@ -44,8 +44,8 @@ test('actual authenticated model HTTP separates downloading, complete files and 
  t.mock.method(globalThis,'fetch',(input:Parameters<typeof fetch>[0],init?:RequestInit)=>String(input).startsWith('https://fixture.invalid/')?originalFetch(`http://127.0.0.1:${workerPort}/model`,init):originalFetch(input,init));
  const view=async()=>{const response=await fetch(url+'/api/media-models',{headers});assert.equal(response.status,200);const bytes=await response.text();assert.equal(bytes.includes(directory),false);return mediaModelsViewSchema.parse(JSON.parse(bytes));};
  const post=async(path:string,auth=headers)=>fetch(url+path,{method:'POST',headers:{...auth,'content-type':'application/json'},body:'{}'});
- const before=node.modelAuthorization.view(),perception=node.perception.settings(),steps=()=>node.store.db.prepare('SELECT COUNT(*) AS count FROM jobs').get()!.count;
- const initialSteps=steps();
+ const before=await node.modelAuthorization.view(),perception=node.perception.settings(),steps=async ()=>(await node.store.db.get('SELECT COUNT(*) AS count FROM jobs'))!.count;
+ const initialSteps=await steps();
  assert.equal((await fetch(url+'/api/media-models')).status,401);assert.equal((await post('/api/media-models/local-image/install',{} as typeof headers)).status,401);
  const invitation=node.connections.invite({serverUrl:'https://fixture.invalid',label:'Generated collector'},'collector');
  const collector=await node.connections.redeem({code:invitation.invitation.code,deviceId:'generated-models-collector',deviceName:'Generated',platform:'android'});
@@ -76,7 +76,7 @@ test('actual authenticated model HTTP separates downloading, complete files and 
  await rm(join(node.featureServices.mediaAssets.path('dialogue'),'component/model.bin'));health=readyHealth;
  const missing=await view();assert.equal(missing.dialogue!.state,'not_installed');assert.equal(missing.dialogue!.runtimeReady,false,'a healthy endpoint cannot hide a required missing weight');
  assert.equal((await post('/api/media-models/unlisted/install')).status,400);
- assert.equal(steps(),initialSteps);assert.deepEqual(node.modelAuthorization.view(),before);assert.deepEqual(node.perception.settings(),perception);
+ assert.equal(await steps(),initialSteps);assert.deepEqual(await node.modelAuthorization.view(),before);assert.deepEqual(node.perception.settings(),perception);
 });
 
 test('an actual loopback image health producer can supply the asset feature seam without enabling a plugin or starting a worker',async t=>{

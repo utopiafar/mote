@@ -10,8 +10,8 @@ const capacityWaiting=(error:unknown)=>error instanceof ExecutionFailure&&error.
 
 export type RunExecutionOptions={executor?:ExecutionEngine;concurrency?:()=>number};
 export type RunDeadline={timeoutMs?:number|null};
-export type RunExecutionContext={signal:AbortSignal;operationId:string;jobId:string;commit:<T>(write:()=>T)=>T};
-type Pending={work:(signal:AbortSignal,execution:RunExecutionContext)=>Promise<unknown>;done:Promise<void>;finish:()=>void};
+export type RunExecutionContext={signal:AbortSignal;operationId:string;jobId:string;commit:<T>(write:()=>T|Promise<T>)=>Promise<T>};
+type Pending={work:(signal:AbortSignal,execution:RunExecutionContext)=>Promise<unknown>;beforeCommit?:()=>void|Promise<void>;done:Promise<void>;finish:()=>void};
 /** Non-replayable interactive work uses the same claims and commit fences as
  * background work. Only identifiers enter durable inputs; prompts stay in their
  * existing vault. A restart records interruption, never resubmits a model call. */
@@ -24,37 +24,52 @@ export class RunExecution {
  private stopping?:Promise<void>;
  private ownerId=randomUUID();
  private unwatchRevocation?:()=>void;
- constructor(private store:Store,readonly kind:'insight',private callbacks:{exists?:(id:string)=>boolean;project:(id:string,step:ExecutionStep)=>void;commit:(id:string,result:unknown)=>void;failure:(id:string,error:unknown)=>void},options:RunExecutionOptions={}){
+ constructor(private store:Store,readonly kind:'insight',private callbacks:{exists:(id:string)=>Promise<boolean>;project:(id:string,step:ExecutionStep)=>Promise<void>;commit:(id:string,result:unknown)=>Promise<void>;failure:(id:string,error:unknown)=>Promise<void>},options:RunExecutionOptions={}){
   this.engine=options.executor??new ExecutionEngine(store);
   this.unregister=this.engine.register({kind:`${kind}.run.${this.ownerId}`,pool:'personal-insight',concurrency:options.concurrency??(()=>1),policy:EXECUTION_POLICIES.orchestration,maxAttempts:1,
    timeoutMs:step=>typeof step.input.timeoutMs==='number'?step.input.timeoutMs:null,
-   validate:step=>this.pending.has(String(step.input.runId))&&(this.callbacks.exists?.(String(step.input.runId))??true),
-   execute:async(step,signal)=>{const id=String(step.input.runId),pending=this.pending.get(id)!;
-    const fence=String(store.db.prepare('SELECT fence FROM jobs WHERE id=?').get(step.id)?.fence??'');
-    const commit=<T>(write:()=>T):T=>{signal.throwIfAborted();const db=store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{if(!fence||!this.engine.isCurrentGrant(step.id,fence))throw new StoreError('Run execution grant expired',409);const result=write();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}};
-    try{return await withExecutionCancellation(signal,()=>pending.work(signal,{signal,operationId:step.operationId,jobId:id,commit}));}
-    catch(error){if(!signal.aborted&&!capacityWaiting(error)){try{commit(()=>this.callbacks.failure(id,error));}catch{/* A revoked/deleted run cannot write failure history. */}}throw error;}
+   validate:async step=>this.pending.has(String(step.input.runId))&&await this.callbacks.exists(String(step.input.runId)),
+   execute:async(step,signal,grant)=>{
+    const id=String(step.input.runId),pending=this.pending.get(id)!;
+    try{return await withExecutionCancellation(signal,()=>pending.work(signal,{signal,operationId:step.operationId,jobId:id,commit:grant.commit}));}
+    catch(error){
+     if(!signal.aborted&&!capacityWaiting(error)){
+      try{await grant.commit(()=>this.callbacks.failure(id,error));}catch(failure){
+       if(!signal.aborted&&await this.callbacks.exists(id))throw failure;
+      }
+     }
+     throw error;
+    }
    },
-   commit:(step,result)=>this.callbacks.commit(String(step.input.runId),result),
+   commit:async(step,result)=>{
+    const id=String(step.input.runId);
+    await this.pending.get(id)?.beforeCommit?.();
+    await this.callbacks.commit(id,result);
+   },
    classify:error=>error instanceof ExecutionFailure&&error.category==='waiting'?error:new ExecutionFailure('permanent',error instanceof ExecutionFailure?error.code:error instanceof DOMException&&error.name==='TimeoutError'?'timeout':'run_failed'),
-   project:step=>{const id=String(step.input.runId);if(this.engine.closed&&step.state==='waiting'){this.engine.fail(step.id,'interrupted');return;}this.callbacks.project(id,step);if(!['waiting','running'].includes(step.state))this.finish(id);},
+   project:async step=>{
+    const id=String(step.input.runId);
+    if(this.engine.closed&&step.state==='waiting'){await this.engine.fail(step.id,'interrupted');return;}
+    await this.callbacks.project(id,step);
+    if(!['waiting','running'].includes(step.state))this.store.db.afterCommit(()=>this.finish(id));
+   },
   });
  }
  id(id:string){return `${this.kind}:${id}`;}
  step(id:string){return this.engine.get(this.id(id));}
  /** Reconcile current durable receipts without replaying prompts. Single-process
   * Central marks any leftover running/waiting step not owned by this instance as interrupted. */
- restore(id:string,input:{state:ExecutionStep['state'];attempts?:number;createdAt:string;updatedAt:string;error?:string;availableAt?:number}){
-  void input;
-  const stepId=this.id(id),prior=this.engine.get(stepId);
-  if(prior){
+ async restore(id:string){
+  await this.store.db.transaction(async tx=>{
+   const stepId=this.id(id);
+   await tx.get('SELECT id FROM jobs WHERE id=$1 FOR UPDATE',[stepId]);
+   const prior=await this.engine.get(stepId);
+   if(!prior)throw new StoreError('Run receipt has no canonical execution step',409);
    if(['waiting','running'].includes(prior.state)&&!this.pending.has(id)&&!this.engine.isActiveStep(stepId)){
-    this.engine.fail(stepId,'interrupted');
-    this.callbacks.project(id,this.engine.get(stepId)!);
-   }else this.callbacks.project(id,prior);
-   return;
-  }
-  throw new StoreError('Run receipt has no canonical execution step',409);
+    await this.engine.fail(stepId,'interrupted');
+    await this.callbacks.project(id,(await this.engine.get(stepId))!);
+   }else await this.callbacks.project(id,prior);
+  });
  }
  private watchRevocations(){
   if(this.unwatchRevocation)return;
@@ -62,38 +77,73 @@ export class RunExecution {
   this.unwatchRevocation=onExecutionStepRevoked(this.store,stepId=>{
    if(!stepId.startsWith(prefix))return;
    const id=stepId.slice(prefix.length);
-   if(this.pending.has(id))this.sync(id);
+   if(this.pending.has(id))void this.sync(id).catch(error=>process.emitWarning(error));
   });
  }
  private unwatchIfIdle(){
   if(!this.pending.size&&this.unwatchRevocation){this.unwatchRevocation();this.unwatchRevocation=undefined;}
  }
- start(id:string,work:Pending['work'],options:RunDeadline={},journal?:()=>void){
+ async start(id:string,work:Pending['work'],options:RunDeadline&Pick<Pending,'beforeCommit'>={}){
   if(this.stopped)throw new StoreError('Feature is closed',503);
-  this.started.add(this.id(id));let finish!:()=>void;const done=new Promise<void>(resolve=>finish=resolve),pending:Pending={work,done,finish};this.pending.set(id,pending);this.watchRevocations();
-  const own=!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');
-  try{journal?.();
-   this.engine.enqueue(this.id(id),`${this.kind}.run.${this.ownerId}`,{runId:id,ownerId:this.ownerId,...(options.timeoutMs!==undefined&&options.timeoutMs!==null?{timeoutMs:Math.max(1,options.timeoutMs)}:{})},{id:this.id(id)});
-   if(own)this.store.db.exec('COMMIT');
-   void this.engine.tick().catch(error=>{this.callbacks.failure(id,error);this.engine.fail(this.id(id),'run_failed');});
-  }catch(error){if(own&&this.store.db.isTransaction)this.store.db.exec('ROLLBACK');this.pending.delete(id);this.started.delete(this.id(id));this.unwatchIfIdle();finish();throw error;}
+  let finish!:()=>void;
+  const done=new Promise<void>(resolve=>finish=resolve),pending:Pending={work,done,finish,beforeCommit:options.beforeCommit};
+  await this.store.db.transaction(async tx=>{
+   await this.engine.enqueue(this.id(id),`${this.kind}.run.${this.ownerId}`,
+     {runId:id,ownerId:this.ownerId,...(options.timeoutMs!=null?{timeoutMs:Math.max(1,options.timeoutMs)}:{})},{id:this.id(id)});
+   tx.afterCommit(()=>{
+    this.started.add(this.id(id));
+    this.pending.set(id,pending);
+    this.watchRevocations();
+    if(this.stopped)return this.engine.cancel(this.id(id));
+    void this.engine.tick().catch(async error=>{
+     await this.store.db.transaction(async()=>{
+      if((await this.step(id))?.state!=='waiting')return;
+      await this.callbacks.failure(id,error);
+      await this.engine.fail(this.id(id),'run_failed');
+     });
+    }).catch(error=>process.emitWarning(error));
+   });
+  });
  }
- cancel(id:string){this.engine.cancel(this.id(id));}
+ cancel(id:string){return this.engine.cancel(this.id(id));}
  /** Reconcile external cancellation/deletion without waiting for provider cooperation. */
  sync(id:string){
-  let step=this.step(id);
-  if(this.pending.has(id)&&this.callbacks.exists?.(id)===false&&step&&['waiting','running'].includes(step.state)){this.engine.cancel(step.id);step=this.step(id);}
-  if(step)this.callbacks.project(id,step);
-  if(!step||!['waiting','running'].includes(step.state)){this.engine.abortLocal(this.id(id));this.finish(id);}
-  return step;
+  return this.store.db.transaction(async tx=>{
+   let step=await this.step(id);
+   // Live handlers project waiting and running in the job transaction.
+   // A reader locking a waiting row could make its only claim skip it.
+   if(step&&['waiting','running'].includes(step.state)){
+    if(!this.pending.has(id)||await this.callbacks.exists(id))return step;
+    await this.engine.cancel(step.id);
+   }
+   await tx.get('SELECT id FROM jobs WHERE id=$1 FOR UPDATE',[this.id(id)]);
+   step=await this.step(id);
+   if(step)await this.callbacks.project(id,step);
+   if(!step||!['waiting','running'].includes(step.state)){
+    this.engine.abortLocal(this.id(id));tx.afterCommit(()=>this.finish(id));
+   }
+   return step;
+  });
  }
  private finish(id:string){const pending=this.pending.get(id);if(!pending)return;this.pending.delete(id);this.unwatchIfIdle();pending.finish();queueMicrotask(()=>{void this.engine.drain([this.id(id)]).finally(()=>this.started.delete(this.id(id))).catch(()=>{});});}
- async wait(id:string){this.sync(id);await this.pending.get(id)?.done;await this.engine.drain([this.id(id)]);}
- async close(){for(const id of [...this.pending.keys()])this.sync(id);await Promise.all([...this.pending.values()].map(value=>value.done));await this.engine.drain([...this.started]);this.started.clear();this.unwatchIfIdle();}
+ async wait(id:string){await this.sync(id);await this.pending.get(id)?.done;await this.engine.drain([this.id(id)]);}
+ async close(){for(const id of [...this.pending.keys()])await this.sync(id);await Promise.all([...this.pending.values()].map(value=>value.done));await this.engine.drain([...this.started]);this.started.clear();this.unwatchIfIdle();}
  /** Revoke only this feature's work; other owners and shared pools remain live. */
- stop(){if(this.stopping)return this.stopping;this.stopped=true;for(const id of [...this.pending.keys()]){const step=this.step(id);if(step&&['waiting','running'].includes(step.state)){if(this.engine.closed)this.engine.fail(step.id,'interrupted');else this.engine.cancel(step.id);}this.sync(id);}this.stopping=(async()=>{await this.close();this.unwatchRevocation?.();this.unwatchRevocation=undefined;await this.unregister();})();return this.stopping;}
+ stop(){
+  this.stopped=true;
+  return this.stopping??=(async()=>{
+   for(const id of [...this.pending.keys()]){
+    const step=await this.step(id);
+    if(step&&['waiting','running'].includes(step.state)){
+     if(this.engine.closed)await this.engine.fail(step.id,'interrupted');else await this.engine.cancel(step.id);
+    }
+    await this.sync(id);
+   }
+   await this.close();this.unwatchRevocation?.();this.unwatchRevocation=undefined;await this.unregister();
+  })();
+ }
  /** Teardown only after close; shared engines retain the same lifetime as the app. */
- dispose(){this.unwatchRevocation?.();this.unwatchRevocation=undefined;this.unregister();}
+ async dispose(){this.unwatchRevocation?.();this.unwatchRevocation=undefined;await this.unregister();}
 }
 export function runEnvelope(step:ExecutionStep):ExecutionEnvelope{
  const status=step.state==='waiting'?(step.error?'retry_wait':'queued'):step.state==='succeeded'?'completed':step.state==='superseded'?'superseded':step.state==='blocked'?'failed':step.state;

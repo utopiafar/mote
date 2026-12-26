@@ -45,7 +45,7 @@ for (const loseReceipt of [false, true]) test(
   assert.equal(f.d.querySelector('.chat-answer-actions'), null);
   await f.click('[data-message-kind="progress"] button');
   await f.waitFor(() => f.d.querySelector('.chat-message[data-state="cancelled"]'), 'cancelled receipt rendered');
-  assert.equal(server.node.conversations.message(messageId).status, 'cancelled');
+  assert.equal((await server.node.conversations.message(messageId)).status, 'cancelled');
   const messagePath = chatPath(server.conversationId) + '/messages/' + messageId;
   assert.deepEqual(writes, ['/api/conversations/messages', messagePath + '/cancel']);
   if (loseReceipt) assert.ok(checks.includes(messagePath));
@@ -77,7 +77,7 @@ test('CH1-03 sends a follow-up through the message queue and shows the real Stee
     assert.equal(writes[0].path, '/api/conversations/messages');
     await f.waitFor(() => server.node.conversations.messageByClientRequestId(writes[0].body.clientRequestId),
       'follow-up admission committed');
-    const accepted = server.node.conversations.messageByClientRequestId(writes[0].body.clientRequestId)!;
+    const accepted = (await server.node.conversations.messageByClientRequestId(writes[0].body.clientRequestId))!;
     const receipt = await act(async () => await server.settle(accepted.id));
     assert.equal(receipt.taskSteering?.targetTaskId, original.taskId);
     assert.equal(receipt.taskSteering?.state, 'accepted');
@@ -96,7 +96,7 @@ test('CH1-04 the calendar card uses the Action receipt time and connector name, 
   const id = message.result?.currentAction?.id;
   assert.ok(id);
   const f = await chatDom(t);
-  await f.waitFor(() => server.node.actions.get(id).status === 'succeeded', 'durable successful write outcome');
+  await f.waitFor(async () => (await server.node.actions.get(id)).status === 'succeeded', 'durable successful write outcome');
   const actionPath = '/api/actions/' + id;
   const receipt = await server.api('GET', actionPath);
   assert.equal(receipt.statusCode, 200, receipt.body);
@@ -151,7 +151,7 @@ test('CH1-04 a lost connector receipt shows the exact event for verification', {
   const id = message.result?.currentAction?.id;
   assert.ok(id);
   const f = await chatDom(t);
-  await f.waitFor(() => server.node.actions.get(id).status === 'uncertain', 'durable unknown write outcome');
+  await f.waitFor(async () => (await server.node.actions.get(id)).status === 'uncertain', 'durable unknown write outcome');
   const writes: string[] = [];
   await f.render(injectedApi(server.node.app, server.headers, (path, init) => {
     if (init.method === 'POST') writes.push(path);

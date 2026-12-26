@@ -318,32 +318,32 @@ test('P1-03 InsightAutoAnalyzer enforces default 30d backfill, background author
   await insertNote(oldIso, 'Old note beyond 30 day default backfill window.');
 
   const drainAuto = async () => {
-    const ids = node.executor.list({ kind: 'plugin.insight.analyze' }).items.map(s => s.id);
+    const ids = (await node.executor.list({ kind: 'plugin.insight.analyze' })).items.map(s => s.id);
     if (ids.length) await node.executor.drain(ids);
   };
 
   // 1. Explicitly turn global Background Model Processing OFF: scanning enqueues 1 step (for recent day only),
   //    and executing leaves it politely in 'waiting' with 'background_model_authorization_required' (0 model calls!).
-  const authBefore = node.modelAuthorization.view();
-  node.modelAuthorization.command({ revision: authBefore.revision, operationId: randomUUID(), action: 'off' });
+  const authBefore = await node.modelAuthorization.view();
+  await node.modelAuthorization.command({ revision: authBefore.revision, operationId: randomUUID(), action: 'off' });
   const enqueuedCount = await node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true);
   assert.equal(enqueuedCount, 1, 'only the day inside the 30-day default backfill window is enqueued');
   await drainAuto();
   assert.equal(queries.length, 0, 'background model authorization OFF blocks automatic model calls');
-  const jobsWhileOff = node.executor.list({ kind: 'plugin.insight.analyze' }).items;
+  const jobsWhileOff = (await node.executor.list({ kind: 'plugin.insight.analyze' })).items;
   assert.equal(jobsWhileOff.length, 1);
   assert.equal(jobsWhileOff[0]?.state, 'waiting');
   assert.equal(jobsWhileOff[0]?.error, 'background_model_authorization_required');
 
   // 2. Turn ON global Background Model Processing and force the waiting step ready -> executes on background lane!
-  const authView = node.modelAuthorization.view();
-  node.modelAuthorization.command({ revision: authView.revision, operationId: randomUUID(), action: 'on' });
-  node.store.db.prepare("UPDATE jobs SET available_at = 0 WHERE kind = 'plugin.insight.analyze'").run();
+  const authView = await node.modelAuthorization.view();
+  await node.modelAuthorization.command({ revision: authView.revision, operationId: randomUUID(), action: 'on' });
+  await node.store.db.run("UPDATE jobs SET available_at = 0 WHERE kind = 'plugin.insight.analyze'");
   await drainAuto();
 
   assert.equal(queries.length, 1, 'automatic analysis executed once after background authorization turned ON');
   assert.equal(queries[0]?.executionLane, 'background', 'auto-analysis runs on background execution lane');
-  const jobsAfterOn = node.executor.list({ kind: 'plugin.insight.analyze' }).items;
+  const jobsAfterOn = (await node.executor.list({ kind: 'plugin.insight.analyze' })).items;
   assert.equal(jobsAfterOn[0]?.state, 'succeeded');
 
   // 3. Re-scanning unchanged day enqueues 0 steps (input-fingerprint dedup!)

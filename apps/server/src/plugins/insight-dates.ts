@@ -34,6 +34,7 @@ function timeFormatter(timeZone: string): Intl.DateTimeFormat {
 
 export function normalizeTimeZone(raw?: string): string {
   const candidate = (raw ?? '').trim();
+  if (candidate === 'UTC') return candidate;
   if (candidate) {
     try {
       Intl.DateTimeFormat('en-US', { timeZone: candidate });
@@ -59,6 +60,7 @@ export function isValidDateKey(value: string): boolean {
 export function localDateKey(input: string | Date, timeZone: string): string {
   const date = typeof input === 'string' ? new Date(input) : input;
   if (Number.isNaN(date.getTime())) return '';
+  if (timeZone === 'UTC' && date.getUTCFullYear() >= 1000 && date.getUTCFullYear() <= 9999) return date.toISOString().slice(0, 10);
   const parts = dateFormatter(timeZone).formatToParts(date);
   const y = parts.find(p => p.type === 'year')?.value ?? '1970';
   const m = parts.find(p => p.type === 'month')?.value ?? '01';
@@ -120,6 +122,7 @@ export function localDayStartMs(dateKey: string, timeZone: string): number {
   const tz = normalizeTimeZone(timeZone);
   const [y, m, d] = dateKey.split('-').map(Number);
   const approx = Date.UTC(y, m - 1, d, 0, 0, 0);
+  if (tz === 'UTC') return approx;
   let low = approx - 15 * 3600 * 1000;
   let high = approx + 15 * 3600 * 1000;
   while (low < high) {

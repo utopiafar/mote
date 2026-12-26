@@ -25,10 +25,28 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
   const heartbeatMs=options.heartbeatMs??25_000;
   const maxConnections=options.maxConnections??32;
   const connections=new Set<()=>void>();
+  let closed=false;
 
   app.get('/api/events',async(_request,reply)=>{
+    if(closed)return reply.code(503).send();
     if(connections.size>=maxConnections)return reply.code(429).header('Retry-After','30').send({error:'events_limit'});
-    const sent={...initialRevisions,...projections.snapshot()};
+    // Subscribe first so a commit during the initial SELECT cannot be lost.
+    const sent={...initialRevisions};
+    const pending=new Map<string,number>();
+    let ready=false;
+    let debounce:NodeJS.Timeout|undefined;
+    const schedule=()=>{if(!debounce)debounce=setTimeout(flush,debounceMs);};
+    const unsubscribe=projections.subscribe((domain,revision)=>{
+      if(revision<=(sent[domain]??0))return;
+      pending.set(domain,Math.max(pending.get(domain)??0,revision));
+      if(ready)schedule();
+    });
+    connections.add(unsubscribe);
+    try{Object.assign(sent,await projections.snapshot());}
+    catch(error){unsubscribe();throw error;}
+    finally{connections.delete(unsubscribe);}
+    if(reply.raw.destroyed||reply.raw.writableEnded){unsubscribe();return reply;}
+    if(closed){unsubscribe();return reply.code(503).send();}
     reply.hijack();
     const response=reply.raw;
     response.writeHead(200,{
@@ -40,8 +58,7 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
     response.flushHeaders();
 
     let active=true;
-    let debounce:NodeJS.Timeout|undefined;
-    const pending=new Set<string>();
+
     const clearDebounce=()=>{if(debounce)clearTimeout(debounce);debounce=undefined;};
     const cleanup=()=>{
       if(!active)return;
@@ -50,27 +67,21 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
       clearInterval(heartbeat);
       unsubscribe();
       connections.delete(cleanup);
+      if(!response.destroyed&&!response.writableEnded)response.end();
     };
     const flush=()=>{
       debounce=undefined;
       if(!active||!pending.size)return;
-      // A write can still roll back after its notification. Coalesce the burst
-      // against the durable counters before advancing the client's baseline.
-      let snapshot:Record<string,number>;
-      try{snapshot=projections.snapshot();}
-      catch{cleanup();response.destroy();return;}
-      const domains=[...pending].filter(domain=>snapshot[domain]>(sent[domain]??0)).sort();
+      const snapshot=Object.fromEntries(pending);
+      const domains=[...pending.keys()].filter(domain=>snapshot[domain]>(sent[domain]??0)).sort();
       pending.clear();
       if(!domains.length)return;
       const revisions=Object.fromEntries(domains.map(domain=>[domain,snapshot[domain]]));
       Object.assign(sent,revisions);
       writeEvent(reply,'revision',{domains,revisions,ts:Date.now()});
     };
-    const unsubscribe=projections.subscribe((domain,revision)=>{
-      if(!active||revision<=(sent[domain]??0))return;
-      pending.add(domain);
-      if(!debounce)debounce=setTimeout(flush,debounceMs);
-    });
+    ready=true;
+    if(pending.size)schedule();
     const heartbeat=setInterval(()=>{if(active)response.write(': ping\n\n');},heartbeatMs);
     heartbeat.unref();
     connections.add(cleanup);
@@ -82,8 +93,9 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
 
   const controller:EventsSseController={
     get activeConnections(){return connections.size;},
-    close(){for(const cleanup of [...connections])cleanup();},
+    close(){closed=true;for(const cleanup of [...connections])cleanup();},
   };
-  app.addHook('onClose',async()=>controller.close());
+  // Hijacked responses keep the HTTP server open until the stream ends.
+  app.addHook('preClose',async()=>controller.close());
   return controller;
 }

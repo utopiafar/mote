@@ -27,11 +27,11 @@ test('notes preserve original words and explicit mood, share capture ACKs, and r
   const saved = (await app.inject({ url: `/api/notes/${input.id}`, headers })).json();
   assert.equal(saved.source, 'note'); assert.equal(saved.durationMs, 0); assert.equal(saved.blobHash, null);
   assert.equal(saved.ocrText, input.text); assert.equal(saved.mood, input.mood);
-  assert.equal(store.evidence([input.id])[0].ocrText, input.text);
-  assert.deepEqual(store.search({ query: '杂事' }).map(record => record.id), [input.id]);
-  assert.deepEqual(store.search({ query: '平静' }).map(record => record.id), [input.id]);
-  assert.equal(store.activity().totalDurationMs, 0); assert.equal(store.activity().captures, 0);
-  const archive = store.exportArchive(1_000_000);
+  assert.equal((await store.evidence([input.id]))[0].ocrText, input.text);
+  assert.deepEqual((await store.search({ query: '杂事' })).map(record => record.id), [input.id]);
+  assert.deepEqual((await store.search({ query: '平静' })).map(record => record.id), [input.id]);
+  assert.equal((await store.activity()).totalDurationMs, 0); assert.equal((await store.activity()).captures, 0);
+  const archive = await store.exportArchive(1_000_000);
   assert.equal(archive.captures[0].ocrText, input.text); assert.equal(archive.captures[0].mood, input.mood);
   assert.deepEqual(await store.importArchive(archive), { imported: 0, duplicates: 1 });
   assert.equal((await app.inject({ method: 'POST', url: '/api/notes', headers, payload: { ...input, mood: '改动后的标签' } })).statusCode, 409);
@@ -61,15 +61,15 @@ test('note deletion invalidates evidence and cannot be resurrected by an offline
   const { app, store, headers } = await fixture(t);
   const input = note({ text: '合成文本：焦虑、开心、待办都是本条原文，没有自动分类。' });
   await app.inject({ method: 'POST', url: '/api/notes', headers, payload: input });
-  assert.equal(store.evidence([input.id])[0].mood, undefined);
-  store.saveInsight({ answer: 'synthetic derived insight', evidenceDependencies: { version: 1, complete: true, ids: [input.id] } }, randomUUID());
+  assert.equal((await store.evidence([input.id]))[0].mood, undefined);
+  await store.saveInsight({ answer: 'synthetic derived insight', evidenceDependencies: { version: 1, complete: true, ids: [input.id] } }, randomUUID());
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/notes/${input.id}`, headers })).json().deleted, 1);
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/notes/${input.id}`, headers })).json().deleted, 0);
   assert.equal((await app.inject({ url: `/api/notes/${input.id}`, headers })).statusCode, 404);
   assert.equal((await app.inject({ method: 'POST', url: '/api/notes', headers, payload: input })).statusCode, 410);
-  assert.deepEqual(store.search({ query: '合成文本' }), []);
+  assert.deepEqual(await store.search({ query: '合成文本' }), []);
   // Ordinary single-record deletion preserves historical insight reports (privacy erasure deletes them).
-  assert.deepEqual(store.insights().items.map(item => item.answer), ['synthetic derived insight']);
+  assert.deepEqual((await store.insights()).items.map(item => item.answer), ['synthetic derived insight']);
 });
 
 test('malformed note metadata and blank text reject before storage', async t => {
@@ -81,7 +81,7 @@ test('malformed note metadata and blank text reject before storage', async t => 
   for (const input of [{ ...valid, source: 'screen' }, { ...valid, durationMs: 1 }, { ...valid, imageBase64: 'AAAA', imageMime: 'image/png' }]) {
     assert.equal((await app.inject({ method: 'POST', url: '/api/captures', headers, payload: input })).statusCode, 400);
   }
-  assert.equal(store.stats().captures, 0);
+  assert.equal((await store.stats()).captures, 0);
 });
 
 test('web notes use a distinct app identity from Android notes', () => {

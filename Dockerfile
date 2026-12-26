@@ -23,7 +23,25 @@ FROM dependency-base AS production-deps
 RUN npm ci --omit=dev --workspace=@mote/server --workspace=@mote/shared --workspace=@mote/agent --no-audit --no-fund && npm cache clean --force
 RUN mkdir -p apps/server/node_modules
 
+# Use the same Debian release as Node. Stage only the PostgreSQL distribution
+# and its runtime libraries. No system cluster, service, or data volume is copied.
+FROM postgres:18-bookworm AS postgres-tools
+# Debian's versioned templates link into the parent PostgreSQL share tree.
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-18-pgvector libnss-wrapper && \
+    mkdir -p /bundle && cp -a --parents /usr/lib/postgresql/18 /usr/share/postgresql /bundle/ && \
+    find /usr/lib/postgresql/18 -type f \( -name '*.so' -o -perm /111 \) -exec ldd {} \; 2>/dev/null | \
+      awk '$2=="=>" && $3 ~ /^\// { print $3 }' | sort -u | while read -r so; do \
+      install -D -m 0755 "$so" "/bundle/usr/lib/$(basename "$(dirname "$so")")/$(basename "$so")" ; done && \
+    cp -L "$(dpkg-query -L libnss-wrapper | grep '/libnss_wrapper.so$')" /bundle/usr/lib/libnss_wrapper.so
+
 FROM node:24-bookworm-slim AS core
+COPY --from=postgres-tools /bundle/ /
+COPY scripts/pg-container-entry.sh /usr/local/bin/mote-entry
+ENTRYPOINT ["sh", "/usr/local/bin/mote-entry"]
+RUN /usr/lib/postgresql/18/bin/postgres --version && /usr/lib/postgresql/18/bin/pg_dump --version && \
+    /usr/lib/postgresql/18/bin/pg_restore --version && /usr/lib/postgresql/18/bin/psql --version && \
+    test -f /usr/share/postgresql/18/extension/pg_trgm.control && \
+    test -f /usr/share/postgresql/18/extension/vector.control
 WORKDIR /app
 ENV NODE_ENV=production MOTE_CONFIG_FILE=/config/mote.yaml ELECTRON_SKIP_BINARY_DOWNLOAD=1
 COPY \
@@ -38,6 +56,7 @@ COPY \
   scripts/media-workers.mjs \
   scripts/mote.mjs \
   scripts/mote-options.mjs \
+  scripts/vault-backup.mjs \
   scripts/plugin-memory-backup.mjs \
   scripts/profile-lib.mjs \
   scripts/storage-owner-entry.mjs \
@@ -84,6 +103,11 @@ COPY official-plugins/notion/mote-plugin.json official-plugins/notion/plugin.mjs
 COPY official-plugins/qoder-cli/mote-plugin.json official-plugins/qoder-cli/plugin.mjs ./official-plugins/qoder-cli/
 COPY official-plugins/slack/mote-plugin.json official-plugins/slack/plugin.mjs ./official-plugins/slack/
 USER node
+# Startup and the offline backup/restore clusters all require a working initdb.
+# Exercise the assembled tree with the runtime UID, including linked templates.
+RUN cluster="$(mktemp -d)" && \
+    /usr/lib/postgresql/18/bin/initdb -D "$cluster" -E UTF8 --locale=C.UTF-8 --auth-local=trust --auth-host=reject && \
+    rm -rf "$cluster"
 VOLUME ["/data"]
 EXPOSE 47832
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD node apps/server/dist/healthcheck.js

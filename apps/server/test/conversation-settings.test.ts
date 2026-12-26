@@ -31,7 +31,7 @@ test('conversation settings preserve context values and multipleConversations no
   assert.equal((await get('/api/conversations/main')).json().id,original);
   // Three saved side conversations exist in the store, but no route lists them.
   const sideIds:string[]=[];
-  for(const question of ['Generated side one','Generated side two','Generated side three'])sideIds.push(node.conversations.append(undefined,{question},{answer:'Generated side answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}}).conversationId);
+  for(const question of ['Generated side one','Generated side two','Generated side three'])sideIds.push((await node.conversations.append(undefined,{question},{answer:'Generated side answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}})).conversationId);
   assert.equal((await get('/api/conversations')).statusCode,404);
   assert.equal((await get(`/api/conversations/${sideIds[0]}`)).json().turns[0].question,'Generated side one');
   assert.equal((await get(`/api/conversations/${original}`)).statusCode,200);
@@ -94,7 +94,7 @@ test('default Ask selects the main conversation while unnamed legacy and run que
   assert.equal((await settle(first.id)).status,'completed');
   const detail=await get(`/api/conversations/${main}`);assert.equal(detail.json().title,'Generated first main question');assert.deepEqual(detail.json().scope.evidenceIds,[selected]);
 
-  const side=node.conversations.append(undefined,{question:'Generated side conversation'},{answer:'Generated side answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}}).conversationId;
+  const side=(await node.conversations.append(undefined,{question:'Generated side conversation'},{answer:'Generated side answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}})).conversationId;
   assert.equal((await get('/api/conversations/main')).json().id,main);
 
   // A retry keeps targeting the conversation captured by its first receipt,

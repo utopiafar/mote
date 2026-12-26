@@ -1,5 +1,5 @@
 import type {CaptureInput,SyncCaptureItem} from '@mote/shared';
-import type {EvidenceStore as Store} from './evidence-store.js';
+import type {CaptureFence,EvidenceStore as Store} from './evidence-store.js';
 import type {SourceStore} from './sources.js';
 import type {FileStore} from './files.js';
 import {ContextAnnotationStore,withoutOwnerDescription} from './context-annotations.js';
@@ -57,56 +57,59 @@ export class IngressService {
    * the exact constructor references and never exposes them, authorizes a write or
    * becomes an ordinary service. */
   usesRepositories(store:Store,sources:SourceStore,files:FileStore){return this.store===store&&this.sources===sources&&this.files===files;}
-  async capture(input:CaptureInput,authorize?:()=>void){
-    const ack=await this.store.ingest(withoutOwnerDescription(input),result=>{authorize?.();this.annotations.bindCaptureDescription(result.id,input.metadata?.ownerDescription);});
-    this.store.captureReceived(input.deviceId);
+  async capture(input:CaptureInput,authorize?:()=>void|Promise<void>,fence?:CaptureFence){
+    const ack=await this.store.ingest(withoutOwnerDescription(input),async result=>{
+      await authorize?.();
+      await this.annotations.bindCaptureDescription(result.id,input.metadata?.ownerDescription);
+      await this.store.captureReceived(input.deviceId);
+    },fence);
     return {...ack,receipt:captureReceipt(ack)};
   }
-  async captureSettled(inputs:CaptureInput[],authorize?:(start:number,end:number)=>void){
-    const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription));
+  async captureSettled(inputs:CaptureInput[],authorize?:(start:number,end:number)=>void|Promise<void>,fence?:CaptureFence){
+    const committed=await this.store.ingestSettled(inputs,authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription),item=>this.store.prepare(withoutOwnerDescription(item)),fence?.signal,fence?.assertCurrent);
     return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
   /** Sync batch path: captures whose image bytes are already admitted as
    * content-addressed blobs. Idempotency and fingerprints are identical to the
    * inline path because both hash the same original bytes. */
-  async captureSettledBlobs(items:SyncCaptureItem[],authorize:(start:number,end:number)=>void,signal:AbortSignal){
-    const inputs=items.map(({kind,blobSha256,...input})=>withoutOwnerDescription(input));
+  async captureSettledBlobs(items:SyncCaptureItem[],authorize:(start:number,end:number)=>Promise<void>,signal:AbortSignal,assertCurrent?:()=>void){
+    const inputs=items.map(({kind,blobSha256,...input})=>input);
     const committed=await this.store.ingestSettled(inputs,authorize,
       (result,index)=>this.annotations.bindCaptureDescription(result.id,items[index]!.metadata?.ownerDescription),
-      (item,index)=>this.store.prepareSyncCapture(item,items[index]!.blobSha256),signal);
+      (item,index)=>this.store.prepareSyncCapture(withoutOwnerDescription(item),items[index]!.blobSha256),signal,assertCurrent);
     return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
-  async sourceItem(sourceId:string,input:unknown,authorize?:()=>void){
+  async sourceItem(sourceId:string,input:unknown,authorize?:()=>void|Promise<void>){
     const ack=await this.sources.upsert(sourceId,input,authorize);
     return {...ack,receipt:sourceReceipt(ack)};
   }
-  async sourceBatch(sourceId:string,inputs:unknown,authorize?:()=>void){
+  async sourceBatch(sourceId:string,inputs:unknown,authorize?:()=>void|Promise<void>){
     const result=await this.sources.upsertBatch(sourceId,inputs,authorize);
     return {...result,receipts:result.receipts.map(ack=>({...ack,receipt:sourceReceipt(ack)}))};
   }
-  async fileRevision(input:unknown,authorize:(sourceId:string)=>void){
+  async fileRevision(input:unknown,authorize:(sourceId:string)=>void|Promise<void>){
     const ack=await this.files.revision(input,authorize) as FileAck;
     return fileAcknowledgement(ack);
   }
-  async fileCommit(uploadId:string,authorize:(sourceId:string)=>void,signal?:AbortSignal){
+  async fileCommit(uploadId:string,authorize:(sourceId:string)=>void|Promise<void>,signal?:AbortSignal){
     const ack=await this.files.commit(uploadId,authorize,signal) as FileAck;
     return fileAcknowledgement(ack);
   }
-  async fileBegin(input:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
-    const upload=this.files.begin(input,authorize,admitUpload);
+  async fileBegin(input:unknown,authorize:(sourceId:string)=>void|Promise<void>,admitUpload?:()=>void){
+    const upload=await this.files.begin(input,authorize,admitUpload);
     const ack=upload.ack??await this.files.reuse(upload.uploadId,authorize);
     return {...upload,ack:ack?fileAcknowledgement(ack as FileAck):null};
   }
-  async fileRecovery(id:string,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
-    const upload=this.files.beginSnapshotRecovery(id,authorize,admitUpload);
+  async fileRecovery(id:string,authorize:(sourceId:string)=>void|Promise<void>,admitUpload?:()=>void){
+    const upload=await this.files.beginSnapshotRecovery(id,authorize,admitUpload);
     const ack=upload.ack??await this.files.reuse(upload.uploadId,authorize);
     return {...upload,ack:ack?fileAcknowledgement(ack as FileAck):null};
   }
-  fileUpload(id:string,authorize:(sourceId:string)=>void,afterPart=-1){
-    const upload=this.files.upload(id,authorize,afterPart);
+  async fileUpload(id:string,authorize:(sourceId:string)=>void|Promise<void>,afterPart=-1){
+    const upload=await this.files.upload(id,authorize,afterPart);
     return {...upload,ack:upload.ack?fileAcknowledgement(upload.ack as FileAck):null};
   }
-  async fileManifests(input:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
+  async fileManifests(input:unknown,authorize:(sourceId:string)=>void|Promise<void>,admitUpload?:()=>void){
     const result=await this.files.manifestBatch(input,authorize,admitUpload);
     return {results:(result.results as Array<{ack?:FileAck;upload?:{ack?:FileAck};[key:string]:unknown}>).map(entry=>{
       if('ack' in entry&&entry.ack)return {...entry,ack:fileAcknowledgement(entry.ack)};

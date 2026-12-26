@@ -31,10 +31,10 @@ function generatedConnector():ConnectorManifest{
     create:ctx=>{
       const now=()=>new Date().toISOString();
       const sync=async()=>{
-        ctx.sources.register({id:sourceId,name:'Generated connector',kind:sourceKind,deviceId:'generated-device',platform:'import',retention:'snapshot',enabled:true});
+        await ctx.sources.register({id:sourceId,name:'Generated connector',kind:sourceKind,deviceId:'generated-device',platform:'import',retention:'snapshot',enabled:true});
         for(const externalId of ['one','two'])await ctx.sources.upsert(sourceId,{externalId,revision:'1',observedAt:now(),title:'Generated '+externalId,text:'Generated body',kind:'file',layer:'snapshot'});
         const at=now();
-        ctx.sources.reportStatus(sourceId,{state:'idle',lastSyncAt:at,coverage:{state:'complete',window:{to:at},processed:2,remaining:0,failed:0,limitations:[],updatedAt:at}});
+        await ctx.sources.reportStatus(sourceId,{state:'idle',lastSyncAt:at,coverage:{state:'complete',window:{to:at},processed:2,remaining:0,failed:0,limitations:[],updatedAt:at}});
         return {imported:2};
       };
       return {
@@ -42,7 +42,7 @@ function generatedConnector():ConnectorManifest{
         configure:host=>{
           host.ownerRoute({method:'POST',path:'/api/connectors/generated-connector/sync',handler:()=>sync()});
           host.ownerRoute({method:'POST',path:'/api/connectors/generated-connector/preview',handler:()=>({count:2})});
-          host.ownerRoute({method:'POST',path:'/api/connectors/generated-connector/expire',handler:()=>{ctx.sources.reportStatus(sourceId,{state:'permission_required',code:'generated_permission_required'});return {state:'permission_required'};}});
+          host.ownerRoute({method:'POST',path:'/api/connectors/generated-connector/expire',handler:async ()=>{await ctx.sources.reportStatus(sourceId,{state:'permission_required',code:'generated_permission_required'});return {state:'permission_required'};}});
         },
       };
     }};
@@ -92,15 +92,15 @@ test('CN1-02 an expired authorization changes state and the navigation badge',as
 test('CN1-03 a dry run returns the count without writing source state',async t=>{
   const {app,store,services}=await fixture(t);
   assert.equal((await app.inject({method:'POST',url:'/api/connectors/generated-connector/sync',headers,payload:{}})).statusCode,200);
-  const before={heads:store.db.prepare("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_head'").get() as {count:number},
-    versions:store.db.prepare("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_version'").get() as {count:number},
-    changes:store.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM changes').get() as {seq:number}};
+  const before={heads:await store.db.get("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_head'") as {count:number},
+    versions:await store.db.get("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_version'") as {count:number},
+    changes:await store.db.get('SELECT COALESCE(MAX(seq),0) AS seq FROM changes') as {seq:number}};
   const dry=await app.inject({method:'POST',url:'/api/connections/services/'+encodeURIComponent(sourceKind)+'/dry-run',headers,payload:{}});
   assert.equal(dry.statusCode,200,dry.body);
   assert.deepEqual(dry.json(),{count:2});
-  const after={heads:store.db.prepare("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_head'").get() as {count:number},
-    versions:store.db.prepare("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_version'").get() as {count:number},
-    changes:store.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM changes').get() as {seq:number}};
+  const after={heads:await store.db.get("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_head'") as {count:number},
+    versions:await store.db.get("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_version'") as {count:number},
+    changes:await store.db.get('SELECT COALESCE(MAX(seq),0) AS seq FROM changes') as {seq:number}};
   assert.deepEqual(after,before);
   const item=(await services()).services.find(service=>service.id===sourceKind);
   assert.equal(item?.jobs[0]?.lastCount,2);
@@ -109,8 +109,8 @@ test('CN1-03 a dry run returns the count without writing source state',async t=>
 test('CN1-04 disabling a bundled connector removes its fetch jobs',async t=>{
   const {app,sources,services}=await fixture(t);
   const at=new Date().toISOString();
-  sources.register({id:'generated-gmail-source',name:'Generated Gmail',kind:'gmail',deviceId:'generated-device',platform:'import',retention:'snapshot',enabled:true});
-  sources.reportStatus('generated-gmail-source',{state:'idle',lastSyncAt:at,coverage:{state:'complete',window:{to:at},processed:3,remaining:0,failed:0,limitations:[],updatedAt:at}});
+  await sources.register({id:'generated-gmail-source',name:'Generated Gmail',kind:'gmail',deviceId:'generated-device',platform:'import',retention:'snapshot',enabled:true});
+  await sources.reportStatus('generated-gmail-source',{state:'idle',lastSyncAt:at,coverage:{state:'complete',window:{to:at},processed:3,remaining:0,failed:0,limitations:[],updatedAt:at}});
   const before=(await services()).services.find(service=>service.id==='gmail');
   assert.equal(before?.state,'connected');assert.equal(before?.jobs[0]?.lastCount,3);
   const path='/api/plugin-builds/'+encodeURIComponent('bundled:gmail'),current=await app.inject({url:path,headers});
@@ -128,16 +128,16 @@ test('installed connector tools come from the manifest action declaration',async
   const packageId='mote.official.generated',kind='mote.official.generated';
   sources.capabilities.register(kind,{lifecycle:'continuous',discovery:'explicit-selection',listening:'polling',readOriginal:'none',synchronization:'revisions',externalWrite:false});
   const at=new Date().toISOString();
-  sources.register({id:'generated-package-source',name:'Generated package source',kind,deviceId:'generated-device',platform:'import',retention:'snapshot',enabled:true});
-  sources.reportStatus('generated-package-source',{state:'idle',lastSyncAt:at,coverage:{state:'complete',window:{to:at},processed:1,remaining:0,failed:0,limitations:[],updatedAt:at}});
-  store.db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_build_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`pbi:${packageId}`,packageId,JSON.stringify({
+  await sources.register({id:'generated-package-source',name:'Generated package source',kind,deviceId:'generated-device',platform:'import',retention:'snapshot',enabled:true});
+  await sources.reportStatus('generated-package-source',{state:'idle',lastSyncAt:at,coverage:{state:'complete',window:{to:at},processed:1,remaining:0,failed:0,limitations:[],updatedAt:at}});
+  await store.db.run("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'plugin_build_instance','1','',$3,true,$4,$5) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at", [`pbi:${packageId}`,packageId,JSON.stringify({
     id:packageId,packageId,kind:'package',desired:null,observed:'stopped',blockers:[],
     package:{view:{state:'installed'},manifest:{name:'Generated package',sourceCatalog:[{id:'generated-package',title:'Generated package',kinds:[kind]}],actionCapabilities:[{id:'generated.tool'}]}},
-  }),at,at);
-  store.db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_build_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run('pbi:generated-package-instance','generated-package-instance',JSON.stringify({
+  }),at,at]);
+  await store.db.run("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'plugin_build_instance','1','',$3,true,$4,$5) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at", ['pbi:generated-package-instance','generated-package-instance',JSON.stringify({
     id:'generated-package-instance',packageId,kind:'instance',desired:{packageId,version:'1',configurationRevision:1},observed:'active',blockers:[],
     instance:{view:{packageId,desired:true,observed:'ready',issues:[],capabilities:[{id:'generated.tool',state:'verified'}]}},
-  }),at,at);
+  }),at,at]);
   const item=(await services()).services.find(service=>service.id==='generated-package');
   assert.equal(item?.name,'Generated package');assert.equal(item?.state,'connected');
   assert.deepEqual(item?.tools,['generated.tool']);
@@ -161,8 +161,8 @@ test('connected Mac and paired Android devices project with attached local sourc
     sync:{mode:'realtime',state:'idle',intervalMinutes:15,batchSize:50,pendingRecords:2},
   }});
   assert.equal(beat.statusCode,200,beat.body);
-  sources.register({id:'generated-mac-coding',name:'Generated Coding',kind:'coding-agent',deviceId:'generated-mac-studio',platform:'macos',retention:'archive',enabled:true});
-  sources.register({id:'generated-mac-files',name:'Generated Local Files',kind:'local-files',deviceId:'generated-mac-studio',platform:'macos',retention:'reference',enabled:false});
+  await sources.register({id:'generated-mac-coding',name:'Generated Coding',kind:'coding-agent',deviceId:'generated-mac-studio',platform:'macos',retention:'archive',enabled:true});
+  await sources.register({id:'generated-mac-files',name:'Generated Local Files',kind:'local-files',deviceId:'generated-mac-studio',platform:'macos',retention:'reference',enabled:false});
 
   const invite=connections.invite({serverUrl:'https://synthetic.invalid',label:'Generated Android Phone'},'collector');
   const redeemed=await connections.redeem({code:invite.invitation.code,deviceId:'generated-phone-1',deviceName:'Generated Phone',platform:'android'});
@@ -196,10 +196,10 @@ test('connected Mac and paired Android devices project with attached local sourc
 
   // Simulate stale heartbeat on Mac (>30m old for 15m interval) -> offline.
   const staleAt=new Date(Date.now()-3*60*60_000).toISOString();
-  const row=store.db.prepare('SELECT json FROM devices WHERE id=?').get('generated-mac-studio') as {json:string};
+  const row=await store.db.get('SELECT json::text AS json FROM devices WHERE id=$1', ['generated-mac-studio']) as {json:string};
   const parsed=JSON.parse(row.json);
   parsed.lastSeenAt=staleAt;
-  store.db.prepare('UPDATE devices SET json=? WHERE id=?').run(JSON.stringify(parsed),'generated-mac-studio');
+  await store.db.run('UPDATE devices SET json=$1 WHERE id=$2', [JSON.stringify(parsed),'generated-mac-studio']);
   assert.equal((await services()).devices?.find(d=>d.id==='generated-mac-studio')?.state,'offline');
 
   // Revoking the paired phone credential removes it from connected devices even though its device row stays in history.

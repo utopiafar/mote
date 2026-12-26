@@ -1,4 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type {PgDatabase} from '../pg-database.js';
+import {PgParams} from '../pg-evidence.js';
 import { Context, Service } from '@deepseek-ai/cordis';
 import { StoreError } from '../evidence-store.js';
 
@@ -24,7 +25,7 @@ export interface PluginStorageEntry<T = unknown> {
 }
 
 /** Pure async, JSON-serializable, plugin-isolated key-value/document storage port.
- * Exposes zero SQLite handles so plugins remain portable across process boundaries. */
+ * Only JSON values cross the plugin boundary. */
 export interface PluginStorageScope {
   get<T = unknown>(key: string, namespace?: string): Promise<T | null>;
   set(key: string, value: unknown, namespace?: string): Promise<void>;
@@ -81,173 +82,80 @@ function encodeValue(value: unknown): string {
   return encoded;
 }
 
-function buildRangeClauses(
-  pluginId: string,
-  namespace: string,
-  options: Pick<PluginStorageListOptions, 'prefix' | 'gte' | 'lte' | 'lt' | 'gt'>,
-): { where: string; params: string[] } {
-  const clauses = ['plugin_id = ?', 'namespace = ?'];
-  const params = [pluginId, namespace];
-  if (options.prefix !== undefined && options.prefix.length > 0) {
-    clauses.push("key LIKE ? ESCAPE '\\'");
-    params.push(options.prefix.replace(/[\\%_]/g, '\\$&') + '%');
+function buildRangeClauses(pluginId:string,options:PluginStorageListOptions){
+  const p=new PgParams();
+  const clauses=['plugin_id='+p.bind(pluginId),'namespace='+p.bind(normalizeNamespace(options.namespace))];
+  if(options.prefix)clauses.push(`starts_with(key,${p.bind(options.prefix)})`);
+  for(const [name,operator] of [['gte','>='],['gt','>'],['lte','<='],['lt','<']] as const){
+    if(options[name]!==undefined)clauses.push(`key ${operator} ${p.bind(options[name])}`);
   }
-  if (options.gte !== undefined) {
-    clauses.push('key >= ?');
-    params.push(options.gte);
-  }
-  if (options.gt !== undefined) {
-    clauses.push('key > ?');
-    params.push(options.gt);
-  }
-  if (options.lte !== undefined) {
-    clauses.push('key <= ?');
-    params.push(options.lte);
-  }
-  if (options.lt !== undefined) {
-    clauses.push('key < ?');
-    params.push(options.lt);
-  }
-  return { where: clauses.join(' AND '), params };
+  return {where:clauses.join(' AND '),p};
 }
 
-/** SQLite-backed implementation of isolated plugin KV storage. */
 export class PluginStorageEngine {
-  private schemaReady = false;
-
-  constructor(private readonly db: DatabaseSync) {}
-
-  ensureSchema(): void {
-    if (this.schemaReady) return;
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS plugin_kv (
-        plugin_id TEXT NOT NULL,
-        namespace TEXT NOT NULL,
-        key TEXT NOT NULL,
-        value_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (plugin_id, namespace, key)
-      );
-    `);
-    this.schemaReady = true;
-  }
-
-  scope(rawPluginId: string): PluginStorageScope {
-    const pluginId = normalizePluginId(rawPluginId);
-    const db = this.db;
-    const ensure = () => this.ensureSchema();
-
+  constructor(private readonly db:PgDatabase){}
+  scope(rawPluginId:string):PluginStorageScope {
+    const pluginId=normalizePluginId(rawPluginId),db=this.db;
+    const identity=(key:string,namespace?:string)=>[pluginId,normalizeNamespace(namespace),normalizeKey(key)];
     return Object.freeze<PluginStorageScope>({
-      async get<T = unknown>(key: string, namespace?: string): Promise<T | null> {
-        ensure();
-        const row = db
-          .prepare('SELECT value_json FROM plugin_kv WHERE plugin_id = ? AND namespace = ? AND key = ?')
-          .get(pluginId, normalizeNamespace(namespace), normalizeKey(key)) as { value_json: string } | undefined;
-        if (!row) return null;
-        return JSON.parse(row.value_json) as T;
+      async get<T>(key:string,namespace?:string){
+        const row=await db.get<{value_json:T}>('SELECT value_json FROM plugin_kv WHERE plugin_id=$1 AND namespace=$2 AND key=$3',
+          identity(key,namespace));
+        return row?.value_json??null;
       },
-
-      async set(key: string, value: unknown, namespace?: string): Promise<void> {
-        ensure();
-        const now = new Date().toISOString();
-        db.prepare(`
-          INSERT INTO plugin_kv (plugin_id, namespace, key, value_json, updated_at)
-          VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT(plugin_id, namespace, key) DO UPDATE SET
-            value_json = excluded.value_json,
-            updated_at = excluded.updated_at
-        `).run(pluginId, normalizeNamespace(namespace), normalizeKey(key), encodeValue(value), now);
+      async set(key,value,namespace){
+        await db.run(`INSERT INTO plugin_kv(plugin_id,namespace,key,value_json) VALUES($1,$2,$3,$4)
+          ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=clock_timestamp()`,
+          [...identity(key,namespace),encodeValue(value)]);
       },
-
-      async delete(key: string, namespace?: string): Promise<boolean> {
-        ensure();
-        const res = db
-          .prepare('DELETE FROM plugin_kv WHERE plugin_id = ? AND namespace = ? AND key = ?')
-          .run(pluginId, normalizeNamespace(namespace), normalizeKey(key));
-        return Number(res.changes) > 0;
+      async delete(key,namespace){
+        return (await db.run('DELETE FROM plugin_kv WHERE plugin_id=$1 AND namespace=$2 AND key=$3',identity(key,namespace))).changes>0;
       },
-
-      async list<T = unknown>(options: PluginStorageListOptions = {}): Promise<PluginStorageEntry<T>[]> {
-        ensure();
-        const ns = normalizeNamespace(options.namespace);
-        const { where, params } = buildRangeClauses(pluginId, ns, options);
-        const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, options.limit ?? DEFAULT_LIST_LIMIT));
-        const order = options.reverse ? 'DESC' : 'ASC';
-        const rows = db
-          .prepare(`SELECT key, value_json, updated_at FROM plugin_kv WHERE ${where} ORDER BY key ${order} LIMIT ?`)
-          .all(...params, limit) as Array<{ key: string; value_json: string; updated_at: string }>;
-        return rows.map(row => ({
-          key: row.key,
-          value: JSON.parse(row.value_json) as T,
-          updatedAt: row.updated_at,
-        }));
+      async list<T>(options:PluginStorageListOptions={}){
+        const {where,p}=buildRangeClauses(pluginId,options);
+        const limit=Math.max(1,Math.min(MAX_LIST_LIMIT,options.limit??DEFAULT_LIST_LIMIT));
+        const rows=await db.all<{key:string;value_json:T;updated_at:Date}>(`SELECT key,value_json,updated_at FROM plugin_kv
+          WHERE ${where} ORDER BY key ${options.reverse?'DESC':'ASC'} LIMIT ${p.bind(limit)}`,p.values);
+        return rows.map(row=>({key:row.key,value:row.value_json,updatedAt:row.updated_at.toISOString()}));
       },
-
-      async deleteRange(options): Promise<number> {
-        ensure();
-        const ns = normalizeNamespace(options.namespace);
-        const { where, params } = buildRangeClauses(pluginId, ns, options);
-        const res = db.prepare(`DELETE FROM plugin_kv WHERE ${where}`).run(...params);
-        return Number(res.changes);
+      async deleteRange(options){
+        const {where,p}=buildRangeClauses(pluginId,options);
+        return (await db.run(`DELETE FROM plugin_kv WHERE ${where}`,p.values)).changes;
       },
-
-      async clear(namespace?: string): Promise<number> {
-        ensure();
-        if (namespace !== undefined) {
-          const res = db
-            .prepare('DELETE FROM plugin_kv WHERE plugin_id = ? AND namespace = ?')
-            .run(pluginId, normalizeNamespace(namespace));
-          return Number(res.changes);
+      async clear(namespace){
+        return (await db.run('DELETE FROM plugin_kv WHERE plugin_id=$1 AND ($2::text IS NULL OR namespace=$2)',
+          [pluginId,namespace===undefined?null:normalizeNamespace(namespace)])).changes;
+      },
+      async batch(ops){
+        if(!ops.length)return;
+        // Preserve last-write-wins within a batch, validate even superseded
+        // values, and execute both sets of mutations as one atomic statement.
+        const entries=new Map<string,{namespace:string;key:string;value?:string}>();
+        for(const op of ops){
+          const namespace=normalizeNamespace(op.namespace),key=normalizeKey(op.key);
+          entries.set(JSON.stringify([namespace,key]),{namespace,key,value:op.type==='set'?encodeValue(op.value):undefined});
         }
-        const res = db.prepare('DELETE FROM plugin_kv WHERE plugin_id = ?').run(pluginId);
-        return Number(res.changes);
-      },
-
-      async batch(ops: readonly PluginStorageOp[]): Promise<void> {
-        if (!ops.length) return;
-        ensure();
-        const now = new Date().toISOString();
-        const own = !db.isTransaction;
-        if (own) db.exec('BEGIN IMMEDIATE');
-        try {
-          const upsert = db.prepare(`
-            INSERT INTO plugin_kv (plugin_id, namespace, key, value_json, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(plugin_id, namespace, key) DO UPDATE SET
-              value_json = excluded.value_json,
-              updated_at = excluded.updated_at
-          `);
-          const remove = db.prepare('DELETE FROM plugin_kv WHERE plugin_id = ? AND namespace = ? AND key = ?');
-          for (const op of ops) {
-            const ns = normalizeNamespace(op.namespace);
-            const key = normalizeKey(op.key);
-            if (op.type === 'set') {
-              upsert.run(pluginId, ns, key, encodeValue(op.value), now);
-            } else {
-              remove.run(pluginId, ns, key);
-            }
-          }
-          if (own) db.exec('COMMIT');
-        } catch (error) {
-          if (own && db.isTransaction) db.exec('ROLLBACK');
-          throw error;
-        }
+        await db.run(`WITH changes AS MATERIALIZED (
+          SELECT * FROM jsonb_to_recordset($2::jsonb) r(namespace text,key text,value text)
+        ), removed AS (
+          DELETE FROM plugin_kv k USING changes c WHERE k.plugin_id=$1 AND k.namespace=c.namespace AND k.key=c.key AND c.value IS NULL
+        ) INSERT INTO plugin_kv(plugin_id,namespace,key,value_json)
+          SELECT $1,namespace,key,value::jsonb FROM changes WHERE value IS NOT NULL ORDER BY namespace,key
+          ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`,
+          [pluginId,JSON.stringify([...entries.values()])]);
       },
     });
   }
 }
 
 /** Cordis host service exposing isolated async storage scopes to plugins.
- * Never exposes the underlying SQLite connection. */
+ * Never exposes the underlying PostgreSQL connection. */
 export class MotePluginStorageService extends Service {
-  private readonly engine: PluginStorageEngine;
+  readonly scope:(pluginId:string)=>PluginStorageScope;
 
-  constructor(ctx: Context, db: DatabaseSync) {
+  constructor(ctx: Context, db: PgDatabase) {
     super(ctx, 'moteStorage');
-    this.engine = new PluginStorageEngine(db);
-  }
-
-  scope(pluginId: string): PluginStorageScope {
-    return this.engine.scope(pluginId);
+    const engine=new PluginStorageEngine(db);
+    this.scope=engine.scope.bind(engine);
   }
 }

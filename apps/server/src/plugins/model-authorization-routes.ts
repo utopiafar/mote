@@ -7,6 +7,6 @@ import {sendConditionalJson} from '../http-etag.js';
  * executable task authority and cannot choose a work or execution identity. */
 export function registerModelAuthorizationRoutes(app:FastifyInstance,control:Pick<BackgroundModelAuthorization,'view'|'command'>,credential:(request:FastifyRequest)=>unknown){
   const owner=(request:FastifyRequest)=>{if(credential(request))throw new StoreError('Owner access required',403);};
-  app.get('/api/model-authorization',async(request,reply)=>{owner(request);return sendConditionalJson(request,reply,{authorization:control.view()});});
+  app.get('/api/model-authorization',async(request,reply)=>{owner(request);return sendConditionalJson(request,reply,{authorization:await control.view()});});
   app.post('/api/model-authorization/commands',{bodyLimit:65536},async request=>{owner(request);return control.command(request.body);});
 }

@@ -1,7 +1,7 @@
+import {asyncMap} from './async-collections.js';
 import { createHash } from 'node:crypto';
-import { existsSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import type { PgDatabase } from './pg-database.js';
+import { retireTaskRecordsByIds } from './task-evidence.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -17,15 +17,12 @@ import { codingDialogueText, codingHostEnvelope } from './coding-envelopes.js';
 import { codingProjectContext } from './coding-project.js';
 import { codingMessages, codingSessionRelations } from './coding-session-context.js';
 import { StoreError, type EvidenceStore as Store } from './evidence-store.js';
-import { onCodingItemsDeleted } from './retirement-hooks.js';
 import { moteText } from './i18n.js';
 import type { IngestPipeline } from './ingest-pipeline.js';
 import type { MaterialCatalogRegistry } from './material-catalog.js';
 import type { MaterialMemoryWork } from './material-memory-work.js';
 import { materialId, type CodingAppendBase, type MaterialAppendDraft, type MaterialDraft, type MaterialStore } from './materials.js';
-import type { SchemaInstallation } from './schema-installation.js';
 import type { SourceStore } from './sources.js';
-import { deleteItemFts, installUnifiedStorageSchema, isV2ExternalContentFts } from './unified-storage.js';
 
 export const hashValue = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -44,7 +41,7 @@ export const CODING_EXPOSURE_ROUTES = [
 ] as const;
 
 export interface CodingCheckpointLookup {
-  groupCheckpoint(sourceId: string, group: string): string;
+  groupCheckpoint(sourceId: string, group: string): Promise<string>;
 }
 
 export interface CodingIngestOptions {
@@ -52,7 +49,7 @@ export interface CodingIngestOptions {
   readonly memoryDependencies?: readonly string[];
   readonly settleSeconds: number;
   readonly consumers?: readonly string[];
-  readonly onProducts?: (ref: string, bindingIds: readonly string[]) => void;
+  readonly onProducts?: (ref: string, bindingIds: readonly string[]) => void|Promise<void>;
 }
 
 export interface CodingSessionSummary {
@@ -69,11 +66,6 @@ export interface CodingSessionSummary {
   readonly title?: string;
 }
 
-interface LegacyStoredCodingSession extends CodingSessionSummary {
-  readonly events?: Record<string, SourceItem>;
-  readonly revisions?: Record<string, { hash: string; observedAt: string }>;
-}
-
 export interface StoredCodingEventHead {
   readonly externalId: string;
   readonly group: string;
@@ -84,55 +76,6 @@ export interface StoredCodingEventHead {
   readonly hasRelations: boolean;
   readonly item?: SourceItem;
 }
-
-const installedDbs = new WeakSet<DatabaseSync>();
-
-export function installCodingConversationSchema(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS coding_session_events(
-      source_id TEXT NOT NULL,
-      external_id TEXT NOT NULL,
-      group_key TEXT NOT NULL,
-      revision TEXT NOT NULL,
-      observed_at TEXT NOT NULL,
-      deleted INTEGER NOT NULL DEFAULT 0,
-      is_conversation INTEGER NOT NULL DEFAULT 0,
-      has_relations INTEGER NOT NULL DEFAULT 0,
-      item_json TEXT,
-      PRIMARY KEY(source_id, external_id)
-    );
-    CREATE INDEX IF NOT EXISTS coding_session_events_group
-      ON coding_session_events(source_id, group_key, deleted, is_conversation, has_relations);
-
-    CREATE TABLE IF NOT EXISTS coding_session_revisions(
-      source_id TEXT NOT NULL,
-      external_id TEXT NOT NULL,
-      revision TEXT NOT NULL,
-      group_key TEXT NOT NULL,
-      content_hash TEXT NOT NULL,
-      observed_at TEXT NOT NULL,
-      PRIMARY KEY(source_id, external_id, revision)
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS coding_session_revisions_source
-      ON coding_session_revisions(source_id, group_key);
-  `);
-  installedDbs.add(db);
-}
-
-function ensureCodingConversationSchema(db: DatabaseSync): void {
-  if (installedDbs.has(db)) return;
-  installCodingConversationSchema(db);
-}
-
-export const codingConversationSchemaInstallation = {
-  owner: 'coding-conversation',
-  requires: [],
-  install: (db: DatabaseSync) => {
-    installUnifiedStorageSchema(db);
-    installCodingConversationSchema(db);
-    migrateLegacyCodingSessions(db);
-  },
-} as const satisfies SchemaInstallation;
 
 export function codingGroupKey(item: SourceItem): string {
   const coding = item.document?.coding;
@@ -503,240 +446,35 @@ function buildTurns(records: readonly SourceItem[]): IngestConversationTurn[] {
     });
 }
 
-function migrateSingleLegacyRow(
-  db: DatabaseSync,
-  itemId: string,
-  sourceId: string,
-  legacy: LegacyStoredCodingSession,
-  existingTitle?: string,
-): { summary: CodingSessionSummary; events: number; revisions: number } {
-  const eventsMap = legacy.events && typeof legacy.events === 'object' ? legacy.events : {};
-  const revisionsMap = legacy.revisions && typeof legacy.revisions === 'object' ? legacy.revisions : {};
-  const upsertEvent = db.prepare(`
-    INSERT INTO coding_session_events(
-      source_id,external_id,group_key,revision,observed_at,deleted,is_conversation,has_relations,item_json
-    ) VALUES(?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(source_id,external_id) DO UPDATE SET
-      group_key=excluded.group_key,
-      revision=excluded.revision,
-      observed_at=excluded.observed_at,
-      deleted=excluded.deleted,
-      is_conversation=excluded.is_conversation,
-      has_relations=excluded.has_relations,
-      item_json=excluded.item_json
-  `);
-  const insertRev = db.prepare(`
-    INSERT OR IGNORE INTO coding_session_revisions(
-      source_id,external_id,revision,group_key,content_hash,observed_at
-    ) VALUES(?,?,?,?,?,?)
-  `);
-
-  let headCount = 0;
-  let activeCount = 0;
-  let latestObservedAt: string | undefined;
-  let parentSessionId: string | undefined;
-  const relevant: SourceItem[] = [];
-  for (const [extId, rawItem] of Object.entries(eventsMap)) {
-    if (!rawItem || typeof rawItem !== 'object') continue;
-    headCount += 1;
-    const deleted = Boolean(rawItem.deleted);
-    if (!deleted) activeCount += 1;
-    if (typeof rawItem.observedAt === 'string' && (!latestObservedAt || rawItem.observedAt > latestObservedAt)) {
-      latestObservedAt = rawItem.observedAt;
-    }
-    const serialized = serializeEventPayload(rawItem);
-    upsertEvent.run(
-      sourceId,
-      rawItem.externalId || extId,
-      legacy.group,
-      rawItem.revision,
-      rawItem.observedAt,
-      deleted ? 1 : 0,
-      serialized.isConversation,
-      serialized.hasRelations,
-      serialized.itemJson,
-    );
-    if (!deleted && (serialized.isConversation || serialized.hasRelations)) {
-      relevant.push(rawItem);
-    }
-    const pSid = rawItem.document?.coding?.parentSessionId;
-    if (!parentSessionId && pSid && pSid !== rawItem.document?.coding?.sessionId) {
-      parentSessionId = pSid;
-    }
-  }
-
-  let migratedRevisions = 0;
-  for (const [revKey, meta] of Object.entries(revisionsMap)) {
-    if (!meta || typeof meta !== 'object') continue;
-    try {
-      const parsed = JSON.parse(revKey) as unknown;
-      if (Array.isArray(parsed) && typeof parsed[0] === 'string' && typeof parsed[1] === 'string') {
-        insertRev.run(sourceId, parsed[0], parsed[1], legacy.group, meta.hash, meta.observedAt);
-        migratedRevisions += 1;
-      }
-    } catch {
-      /* ignore malformed legacy revision key */
-    }
-  }
-
-  const records = relevant.length ? orderedConversation(relevant) : [];
-  const earliestRecordedAt = records.map(i => i.document?.recordedAt ?? i.observedAt).sort()[0];
-  const summary: CodingSessionSummary = {
-    group: legacy.group,
-    checkpoint: legacy.checkpoint,
-    appendEpoch: legacy.appendEpoch ?? 0,
-    eventCount: Math.max(Number(legacy.eventCount ?? 0), migratedRevisions),
-    bytes: Number(legacy.bytes ?? 0),
-    headCount,
-    activeCount,
-    ...(latestObservedAt ? { latestObservedAt } : {}),
-    ...(earliestRecordedAt ? { earliestRecordedAt } : {}),
-    ...(parentSessionId ? { parentSessionId } : {}),
-    ...(existingTitle ? { title: existingTitle } : {}),
-  };
-  db.prepare(
-    "UPDATE items SET metadata_json = json_set(COALESCE(NULLIF(metadata_json,''),'{}'), '$.codingSession', json(?)) WHERE id = ?",
-  ).run(JSON.stringify(summary), itemId);
-  return { summary, events: headCount, revisions: migratedRevisions };
+async function readSessionRow(db: PgDatabase,sourceId: string,group: string) {
+  const row=await db.get<{id:string;title:string;summary:CodingSessionSummary|null}>(
+    `SELECT id,title,metadata_json->'codingSession' AS summary FROM items
+     WHERE source_id=$1 AND external_id=$2 AND deleted_at IS NULL`,[sourceId,codingSessionExternalId(group)]);
+  if(!row?.summary)return;
+  return {id:row.id,title:row.title,summary:row.summary};
 }
 
-/** One-time idempotent migration extracting legacy inline `items.metadata_json.codingSession.{events,revisions}`
- * blobs into `coding_session_events` and `coding_session_revisions` one session at a time to bound peak memory. */
-export function migrateLegacyCodingSessions(
-  db: DatabaseSync,
-  options?: { onProgress?: (migratedSessions: number) => void },
-): { migratedSessions: number; migratedEvents: number; migratedRevisions: number } {
-  ensureCodingConversationSchema(db);
-  const hasItems = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").get();
-  if (!hasItems) return { migratedSessions: 0, migratedEvents: 0, migratedRevisions: 0 };
-
-  const candidates = db
-    .prepare(
-      `SELECT id, source_id FROM items
-       WHERE external_id LIKE 'coding-session:%'
-         AND (instr(metadata_json, '"events"') > 0 OR instr(metadata_json, '"revisions"') > 0)
-         AND (json_type(metadata_json, '$.codingSession.events') = 'object'
-           OR json_type(metadata_json, '$.codingSession.revisions') = 'object')`,
-    )
-    .all() as Array<{ id: string; source_id: string | null }>;
-
-  if (!candidates.length) return { migratedSessions: 0, migratedEvents: 0, migratedRevisions: 0 };
-
-  const selectRow = db.prepare('SELECT title, metadata_json FROM items WHERE id = ?');
-  let migratedSessions = 0;
-  let migratedEvents = 0;
-  let migratedRevisions = 0;
-  const callerInTx = db.isTransaction;
-
-  for (const cand of candidates) {
-    if (!cand.source_id) continue;
-    const row = selectRow.get(cand.id) as { title?: string; metadata_json: string } | undefined;
-    if (!row?.metadata_json) continue;
-    let parsed: { codingSession?: LegacyStoredCodingSession };
-    try {
-      parsed = JSON.parse(row.metadata_json) as { codingSession?: LegacyStoredCodingSession };
-    } catch {
-      continue;
-    }
-    const legacy = parsed.codingSession;
-    if (!legacy || !legacy.group || (!legacy.events && !legacy.revisions)) continue;
-
-    if (!callerInTx) db.exec('BEGIN IMMEDIATE');
-    try {
-      const res = migrateSingleLegacyRow(db, cand.id, cand.source_id, legacy, row.title || undefined);
-      if (!callerInTx) db.exec('COMMIT');
-      migratedSessions += 1;
-      migratedEvents += res.events;
-      migratedRevisions += res.revisions;
-      options?.onProgress?.(migratedSessions);
-    } catch (error) {
-      if (!callerInTx && db.isTransaction) db.exec('ROLLBACK');
-      throw error;
-    }
-  }
-
-  return { migratedSessions, migratedEvents, migratedRevisions };
+async function loadActiveRelevantEvents(db:PgDatabase,sourceId:string,group:string){
+  const rows=await db.all<{item_json:SourceItem}>(`SELECT item_json FROM coding_session_events
+    WHERE source_id=$1 AND group_key=$2 AND NOT deleted AND (is_conversation OR has_relations)
+      AND item_json IS NOT NULL ORDER BY receive_seq`,[sourceId,group]);
+  return rows.map(row=>row.item_json);
 }
 
-function readSessionRow(
-  db: DatabaseSync,
-  sourceId: string,
-  group: string,
-): { id: string; title: string; summary: CodingSessionSummary } | undefined {
-  const row = db
-    .prepare('SELECT id, title, metadata_json FROM items WHERE source_id=? AND external_id=? AND deleted_at IS NULL')
-    .get(sourceId, codingSessionExternalId(group)) as { id: string; title: string; metadata_json: string } | undefined;
-  if (!row?.metadata_json) return undefined;
-  try {
-    const parsed = JSON.parse(row.metadata_json) as { codingSession?: LegacyStoredCodingSession };
-    const cs = parsed.codingSession;
-    if (!cs) return undefined;
-    if (cs.events || cs.revisions) {
-      const migrated = migrateSingleLegacyRow(db, row.id, sourceId, cs, row.title || undefined);
-      return { id: row.id, title: row.title || '', summary: migrated.summary };
-    }
-    return { id: row.id, title: row.title || '', summary: cs };
-  } catch {
-    return undefined;
-  }
-}
-
-function loadActiveRelevantEvents(db: DatabaseSync, sourceId: string, group: string): SourceItem[] {
-  const rows = db
-    .prepare(
-      `SELECT item_json FROM coding_session_events
-       WHERE source_id=? AND group_key=? AND deleted=0 AND (is_conversation=1 OR has_relations=1) AND item_json IS NOT NULL
-       ORDER BY rowid ASC`,
-    )
-    .all(sourceId, group) as Array<{ item_json: string }>;
-  const items: SourceItem[] = [];
-  for (const r of rows) {
-    try {
-      items.push(JSON.parse(r.item_json) as SourceItem);
-    } catch {
-      /* ignore malformed row */
-    }
-  }
-  return items;
-}
-
-export function readCodingSessionEvents(db: DatabaseSync, sourceId: string, group: string): StoredCodingEventHead[] {
-  ensureCodingConversationSchema(db);
-  const rows = db
-    .prepare(
-      `SELECT external_id, group_key, revision, observed_at, deleted, is_conversation, has_relations, item_json
-       FROM coding_session_events
-       WHERE source_id=? AND group_key=?`,
-    )
-    .all(sourceId, group) as Array<{
-    external_id: string;
-    group_key: string;
-    revision: string;
-    observed_at: string;
-    deleted: number;
-    is_conversation: number;
-    has_relations: number;
-    item_json: string | null;
-  }>;
-  return rows.map(r => ({
-    externalId: r.external_id,
-    group: r.group_key,
-    revision: r.revision,
-    observedAt: r.observed_at,
-    deleted: Boolean(r.deleted),
-    isConversation: Boolean(r.is_conversation),
-    hasRelations: Boolean(r.has_relations),
-    ...(r.item_json ? { item: JSON.parse(r.item_json) as SourceItem } : {}),
+export async function readCodingSessionEvents(db:PgDatabase,sourceId:string,group:string):Promise<StoredCodingEventHead[]> {
+  const rows=await db.all<{external_id:string;group_key:string;revision:string;observed_at:Date;deleted:boolean;
+    is_conversation:boolean;has_relations:boolean;item_json:SourceItem|null}>(`SELECT * FROM coding_session_events
+    WHERE source_id=$1 AND group_key=$2 ORDER BY receive_seq`,[sourceId,group]);
+  return rows.map(r=>({
+    externalId:r.external_id,group:r.group_key,revision:r.revision,observedAt:r.observed_at.toISOString(),
+    deleted:r.deleted,isConversation:r.is_conversation,hasRelations:r.has_relations,...(r.item_json?{item:r.item_json}:{}),
   }));
 }
 
-export function codingGroupCheckpoint(db: DatabaseSync, sourceId: string, group: string): string {
-  const row = db
-    .prepare(
-      "SELECT json_extract(metadata_json, '$.codingSession.checkpoint') AS cp FROM items WHERE source_id=? AND external_id=? AND deleted_at IS NULL",
-    )
-    .get(sourceId, codingSessionExternalId(group)) as { cp?: string | null } | undefined;
-  return typeof row?.cp === 'string' && row.cp ? row.cp : emptyCheckpoint(sourceId, group);
+export async function codingGroupCheckpoint(db:PgDatabase,sourceId:string,group:string):Promise<string> {
+  const row=await db.get<{cp:string|null}>(`SELECT metadata_json#>>'{codingSession,checkpoint}' AS cp FROM items
+    WHERE source_id=$1 AND external_id=$2 AND deleted_at IS NULL`,[sourceId,codingSessionExternalId(group)]);
+  return row?.cp || emptyCheckpoint(sourceId,group);
 }
 
 interface PendingSessionState {
@@ -768,43 +506,38 @@ interface PendingSessionState {
  * `MaterialDraft`. Active event heads and immutable revision hashes live in dedicated indexed tables
  * (`coding_session_events` and `coding_session_revisions`) so `items.metadata_json` stays compact
  * and deduplication is O(1) per item. */
-export function ingestCodingBatch(
-  db: DatabaseSync,
+export async function ingestCodingBatch(
+  db: PgDatabase,
   pipeline: IngestPipeline,
   materials: MaterialStore,
   memoryWork: MaterialMemoryWork,
   source: SourceConnection,
   items: readonly SourceItem[],
   options: CodingIngestOptions,
-): { receipts: Array<{ id: string; sourceId: string; externalId: string; revision: string; duplicate: boolean }> } {
-  if (!db.isTransaction) throw new Error('Coding batch ingest requires an active transaction');
-  ensureCodingConversationSchema(db);
+): Promise<{ receipts: Array<{ id: string; sourceId: string; externalId: string; revision: string; duplicate: boolean }> }> {
+  if (!db.inTransaction) throw new Error('Coding batch ingest requires an active transaction');
+
 
   // Validate session identity for all items up front.
   const groups = items.map(item => codingGroupKey(item));
   const sessions = new Map<string, PendingSessionState>();
 
-  const countGroupEvents = db.prepare(
-    'SELECT COUNT(*) AS head_count, COALESCE(SUM(CASE WHEN deleted=0 THEN 1 ELSE 0 END), 0) AS active_count, MAX(observed_at) AS max_obs FROM coding_session_events WHERE source_id=? AND group_key=?',
-  );
-  const countGroupRevs = db.prepare(
-    'SELECT COUNT(*) AS rev_count FROM coding_session_revisions WHERE source_id=? AND group_key=?',
-  );
-
-  const getOrLoad = (group: string): PendingSessionState => {
+  const getOrLoad = async (group: string): Promise<PendingSessionState> => {
     let entry = sessions.get(group);
     if (entry) return entry;
-    const existing = readSessionRow(db, source.id, group);
+    const existing = await readSessionRow(db, source.id, group);
     if (existing) {
       const s = existing.summary;
       let headCount = s.headCount;
       let activeCount = s.activeCount;
       let latestObservedAt = s.latestObservedAt;
       if (headCount === undefined || activeCount === undefined) {
-        const counts = countGroupEvents.get(source.id, group) as { head_count: number; active_count: number; max_obs: string | null };
+        const counts=(await db.get<{head_count:number;active_count:number;max_obs:Date|null}>(`SELECT count(*) head_count,
+          count(*) FILTER (WHERE NOT deleted) active_count,max(observed_at) max_obs FROM coding_session_events
+          WHERE source_id=$1 AND group_key=$2`,[source.id,group]))!;
         headCount = Number(counts.head_count ?? 0);
         activeCount = Number(counts.active_count ?? 0);
-        if (!latestObservedAt && counts.max_obs) latestObservedAt = counts.max_obs;
+        if (!latestObservedAt && counts.max_obs) latestObservedAt = counts.max_obs.toISOString();
       }
       entry = {
         group,
@@ -830,7 +563,7 @@ export function ingestCodingBatch(
         deltas: [],
       };
     } else {
-      const revCounts = countGroupRevs.get(source.id, group) as { rev_count: number };
+      const revCounts=(await db.get('SELECT count(*) rev_count FROM coding_session_revisions WHERE source_id=$1 AND group_key=$2',[source.id,group]))!;
       entry = {
         group,
         checkpoint: emptyCheckpoint(source.id, group),
@@ -854,37 +587,8 @@ export function ingestCodingBatch(
     return entry;
   };
 
-  const selectRev = db.prepare(
-    'SELECT content_hash FROM coding_session_revisions WHERE source_id=? AND external_id=? AND revision=?',
-  );
-  const insertRev = db.prepare(
-    'INSERT INTO coding_session_revisions(source_id,external_id,revision,group_key,content_hash,observed_at) VALUES(?,?,?,?,?,?)',
-  );
-  const selectEvent = db.prepare(
-    'SELECT group_key, revision, observed_at, deleted FROM coding_session_events WHERE source_id=? AND external_id=?',
-  );
-  const upsertEvent = db.prepare(`
-    INSERT INTO coding_session_events(
-      source_id,external_id,group_key,revision,observed_at,deleted,is_conversation,has_relations,item_json
-    ) VALUES(?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(source_id,external_id) DO UPDATE SET
-      group_key=excluded.group_key,
-      revision=excluded.revision,
-      observed_at=excluded.observed_at,
-      deleted=excluded.deleted,
-      is_conversation=excluded.is_conversation,
-      has_relations=excluded.has_relations,
-      item_json=excluded.item_json
-  `);
-  const updateSummaryStmt = db.prepare(
-    "UPDATE items SET metadata_json = json_set(COALESCE(NULLIF(metadata_json,''),'{}'), '$.codingSession', json(?)) WHERE id = ?",
-  );
-  const updateMetadataOnlyStmt = db.prepare(
-    "UPDATE items SET revision=?, observed_at=?, updated_at=?, metadata_json = json_set(COALESCE(NULLIF(metadata_json,''),'{}'), '$.codingSession', json(?)) WHERE id = ?",
-  );
-  const maxObservedStmt = db.prepare(
-    'SELECT MAX(observed_at) AS max_obs FROM coding_session_events WHERE source_id=? AND group_key=?',
-  );
+  const updateSummary = async (summary:CodingSessionSummary,id:string) => await db.run(
+    "UPDATE items SET metadata_json=jsonb_set(metadata_json,'{codingSession}',$1::jsonb) WHERE id=$2",[summary,id]);
 
   const receipts: Array<{ id: string; sourceId: string; externalId: string; revision: string; duplicate: boolean }> = [];
   for (let i = 0; i < items.length; i++) {
@@ -892,7 +596,8 @@ export function ingestCodingBatch(
     const group = groups[i]!;
     const { observedAt: _, ...semantic } = item;
     const contentHash = hashValue(semantic);
-    const existingRev = selectRev.get(source.id, item.externalId, item.revision) as { content_hash: string } | undefined;
+    const existingRev=await db.get(`SELECT content_hash FROM coding_session_revisions
+      WHERE source_id=$1 AND external_id=$2 AND revision=$3`,[source.id,item.externalId,item.revision]);
     if (existingRev) {
       if (existingRev.content_hash !== contentHash) throw new StoreError('Revision already has different content', 409);
       receipts.push({
@@ -905,23 +610,25 @@ export function ingestCodingBatch(
       continue;
     }
 
-    const session = getOrLoad(group);
-    insertRev.run(source.id, item.externalId, item.revision, group, contentHash, item.observedAt);
+    const session = await getOrLoad(group);
+    await db.run(`INSERT INTO coding_session_revisions(source_id,external_id,revision,group_key,content_hash,observed_at)
+      VALUES($1,$2,$3,$4,$5,$6)`,[source.id,item.externalId,item.revision,group,contentHash,item.observedAt]);
     session.eventCount += 1;
     session.bytes += Buffer.byteLength(JSON.stringify(item), 'utf8');
     session.metaDirty = true;
 
-    const prior = selectEvent.get(source.id, item.externalId) as
-      | { group_key: string; revision: string; observed_at: string; deleted: number }
-      | undefined;
+    const previous=await db.get<{group_key:string;revision:string;observed_at:Date;deleted:boolean}>(
+      'SELECT group_key,revision,observed_at,deleted FROM coding_session_events WHERE source_id=$1 AND external_id=$2',
+      [source.id,item.externalId]);
+    const prior=previous&&{...previous,observed_at:previous.observed_at.toISOString()};
 
     const isNewer = !prior || Date.parse(item.observedAt) >= Date.parse(prior.observed_at);
 
     // If this externalId previously lived in another session group, detach it when moving forward
-    // (delete before upsert so the destination session receives a fresh monotonic rowid).
+    // (delete before upsert so the destination session receives a fresh receipt sequence).
     if (prior && prior.group_key !== group && isNewer) {
-      db.prepare('DELETE FROM coding_session_events WHERE source_id=? AND external_id=?').run(source.id, item.externalId);
-      const priorSession = getOrLoad(prior.group_key);
+      await db.run('DELETE FROM coding_session_events WHERE source_id=$1 AND external_id=$2',[source.id,item.externalId]);
+      const priorSession = await getOrLoad(prior.group_key);
       priorSession.headCount = Math.max(0, priorSession.headCount - 1);
       if (!prior.deleted) priorSession.activeCount = Math.max(0, priorSession.activeCount - 1);
       priorSession.changed = true;
@@ -933,17 +640,14 @@ export function ingestCodingBatch(
 
     if (isNewer) {
       const serialized = serializeEventPayload(item);
-      upsertEvent.run(
-        source.id,
-        item.externalId,
-        group,
-        item.revision,
-        item.observedAt,
-        item.deleted ? 1 : 0,
-        serialized.isConversation,
-        serialized.hasRelations,
-        serialized.itemJson,
-      );
+      await db.run(`INSERT INTO coding_session_events(
+        source_id,external_id,group_key,revision,observed_at,deleted,is_conversation,has_relations,item_json
+      ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+      ON CONFLICT(source_id,external_id) DO UPDATE SET
+        group_key=excluded.group_key,revision=excluded.revision,observed_at=excluded.observed_at,
+        deleted=excluded.deleted,is_conversation=excluded.is_conversation,has_relations=excluded.has_relations,
+        item_json=excluded.item_json`,[source.id,item.externalId,group,item.revision,item.observedAt,item.deleted,
+        Boolean(serialized.isConversation),Boolean(serialized.hasRelations),serialized.itemJson]);
       if (prior && prior.group_key === group) {
         session.rewritten = true;
         if (prior.deleted && !item.deleted) session.activeCount += 1;
@@ -997,7 +701,7 @@ export function ingestCodingBatch(
           ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
           ...(session.title ? { title: session.title } : {}),
         };
-        updateSummaryStmt.run(JSON.stringify(unchangedSummary), session.itemId);
+        await updateSummary(unchangedSummary,session.itemId);
       }
       continue;
     }
@@ -1009,7 +713,8 @@ export function ingestCodingBatch(
     if (session.rewritten) session.appendEpoch += 1;
 
     if (session.recomputeLatestObserved) {
-      const m = maxObservedStmt.get(source.id, session.group) as { max_obs: string | null };
+      const max=await db.get<{max_obs:Date|null}>('SELECT max(observed_at) max_obs FROM coding_session_events WHERE source_id=$1 AND group_key=$2',[source.id,session.group]);
+      const m={max_obs:max?.max_obs?.toISOString()};
       session.latestObservedAt = m.max_obs ?? new Date().toISOString();
     }
     const latestObserved = session.latestObservedAt ?? new Date().toISOString();
@@ -1018,9 +723,9 @@ export function ingestCodingBatch(
 
     const matId = materialId(source.id, session.group);
     if (session.deleted) {
-      materials.redactUntilRebuilt(matId, { ordinarySourceDeletion: true });
+      await materials.redactUntilRebuilt(matId, { ordinarySourceDeletion: true });
     }
-    const base = !session.rewritten && !session.deleted ? materials.codingBase(matId) : undefined;
+    const base = !session.rewritten && !session.deleted ? await materials.codingBase(matId) : undefined;
     const visibleNew = base ? conversationRecords(session.newItems) : [];
     const canAppend = Boolean(
       base &&
@@ -1071,12 +776,12 @@ export function ingestCodingBatch(
     );
 
     let allRelevant: SourceItem[] | undefined;
-    const ensureRelevant = () => {
-      if (!allRelevant) allRelevant = loadActiveRelevantEvents(db, source.id, session.group);
+    const ensureRelevant = async () => {
+      if (!allRelevant) allRelevant = await loadActiveRelevantEvents(db, source.id, session.group);
       return allRelevant;
     };
 
-    const writeSummary = (itemId: string) => {
+    const writeSummary = async (itemId: string) => {
       const stored: CodingSessionSummary = {
         group: session.group,
         checkpoint: nextCheckpoint,
@@ -1090,11 +795,11 @@ export function ingestCodingBatch(
         ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
         ...(session.title ? { title: session.title } : {}),
       };
-      updateSummaryStmt.run(JSON.stringify(stored), itemId);
+      await updateSummary(stored,itemId);
     };
 
     if (pureNonRelevantAppend) {
-      // Skip IngestPipeline and FTS rebuild when no visible conversation or relation metadata changed.
+      // Skip rebuilding visible content when no visible conversation or relation metadata changed.
       const stored: CodingSessionSummary = {
         group: session.group,
         checkpoint: nextCheckpoint,
@@ -1108,7 +813,9 @@ export function ingestCodingBatch(
         ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
         ...(session.title ? { title: session.title } : {}),
       };
-      updateMetadataOnlyStmt.run(nextCheckpoint, latestObserved, new Date().toISOString(), JSON.stringify(stored), session.itemId!);
+      await db.run(`UPDATE items SET revision=$1,observed_at=$2,updated_at=now(),
+        metadata_json=jsonb_set(metadata_json,'{codingSession}',$3::jsonb) WHERE id=$4`,
+        [nextCheckpoint,latestObserved,stored,session.itemId]);
     } else if (tailConversationAppend) {
       const orderedNew = orderedConversation(session.newItems);
       const newTurns = buildTurns(orderedNew);
@@ -1119,7 +826,7 @@ export function ingestCodingBatch(
       const earliestRecorded = session.earliestRecordedAt ?? base!.record.origin.firstAt;
       const title = session.title ?? base!.record.title ?? sessionId;
       session.title = title;
-      const ingestResult = pipeline.ingest({
+      const ingestResult = await pipeline.ingest({
         modality: 'conversation',
         sourceId: source.id,
         sourceKind: safeSlug(source.kind, 'coding-agent'),
@@ -1148,9 +855,9 @@ export function ingestCodingBatch(
           allDeleted,
         },
       });
-      writeSummary(ingestResult.id);
+      await writeSummary(ingestResult.id);
     } else {
-      const relevantItems = ensureRelevant();
+      const relevantItems = await ensureRelevant();
       const records = orderedConversation(relevantItems);
       const project = codingProjectContext(records.map(r => r.document!.coding!));
       const turns = buildTurns(records);
@@ -1162,7 +869,7 @@ export function ingestCodingBatch(
       session.parentSessionId = parentSessionId;
       const title = project.projectName ?? sessionId;
       session.title = title;
-      const ingestResult = pipeline.ingest({
+      const ingestResult = await pipeline.ingest({
         modality: 'conversation',
         sourceId: source.id,
         sourceKind: safeSlug(source.kind, 'coding-agent'),
@@ -1192,29 +899,29 @@ export function ingestCodingBatch(
         },
       });
       session.itemId = ingestResult.id;
-      writeSummary(ingestResult.id);
+      await writeSummary(ingestResult.id);
     }
 
-    memoryWork.inputs.receive({ sourceId: source.id, inputKey: nextCheckpoint });
+    await memoryWork.inputs.receive({ sourceId: source.id, inputKey: nextCheckpoint });
     const draft = canAppend
       ? buildCodingAppendDraft(source, session.group, base!, session.newItems)
-      : buildCodingMaterialDraft(source, session.group, ensureRelevant());
-    const priorRevision = materials.revisionForWrite(draft.id);
-    const published = materials.publish(draft, {
+      : buildCodingMaterialDraft(source, session.group, await ensureRelevant());
+    const priorRevision = await materials.revisionForWrite(draft.id);
+    const published = await materials.publish(draft, {
       expectedRevision: priorRevision,
       codingSnapshot: { checkpoint: nextCheckpoint, headCount: session.headCount, appendEpoch: session.appendEpoch },
     });
-    materials.setSearchable(published.id, options.index ?? true);
+    await materials.setSearchable(published.id, options.index ?? true);
     const required = [...(options.memoryDependencies ?? ['conversation'])];
     if (published.changed) {
-      memoryWork.observe(
+      await memoryWork.observe(
         published.id,
         required,
         { inputKey: nextCheckpoint, change: 'source', automatic: true },
         options.settleSeconds * 1000,
       );
     } else {
-      memoryWork.observeUnchanged(
+      await memoryWork.observeUnchanged(
         published.id,
         required,
         { inputKey: nextCheckpoint, change: 'source', automatic: true },
@@ -1222,41 +929,33 @@ export function ingestCodingBatch(
       );
     }
     if (options.consumers?.length) {
-      options.onProducts?.(published.ref, options.consumers);
+      await options.onProducts?.(published.ref, options.consumers);
     }
   }
 
   return { receipts };
 }
 
-export function hasCodingConversationData(db: DatabaseSync, sourceId: string): boolean {
+export async function hasCodingConversationData(db: PgDatabase, sourceId: string): Promise<boolean> {
   return Boolean(
-    db
-      .prepare("SELECT 1 FROM items WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%' LIMIT 1")
-      .get(sourceId),
+    await db.get("SELECT 1 FROM items WHERE source_id=$1 AND modality='conversation' AND external_id LIKE 'coding-session:%' LIMIT 1",[sourceId]),
   );
 }
 
-export function forgetCodingSource(db: DatabaseSync, sourceId: string, dataDir?: string): void {
-  ensureCodingConversationSchema(db);
-  const removed = db.prepare(
-    "SELECT id,kind,source_id,external_id FROM items WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%'",
-  ).all(sourceId) as Array<{ id: string; kind: string; source_id: string; external_id: string }>;
-  if (removed.length) {
-    if (!isV2ExternalContentFts(db)) {
-      for (const item of removed) deleteItemFts(db, item.id, item.kind);
+export async function forgetCodingSource(db:PgDatabase,sourceId:string){
+  await db.transaction(async tx=>{
+    const logs=await tx.all<{identity:string}>(`DELETE FROM assistant_change_log WHERE kind='original'
+      AND source_id=$1 AND object_id LIKE 'coding-session:%' RETURNING identity`,[sourceId]);
+    if(logs.length){
+      const work=await tx.all<{item_id:string;revision:string}>(`DELETE FROM pipeline_work_queue
+        WHERE kind='assistant_change_work' AND metadata_json->>'root'=ANY($1::text[]) RETURNING item_id,revision`,
+        [logs.map(row=>row.identity)]);
+      await retireTaskRecordsByIds(db,work.flatMap(row=>[row.item_id,row.revision]).filter(Boolean));
     }
-    onCodingItemsDeleted(db, removed.map(r => ({ sourceId: r.source_id, externalId: r.external_id })));
-  }
-  db.prepare(
-    "DELETE FROM items WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%'",
-  ).run(sourceId);
-  db.prepare('DELETE FROM coding_session_events WHERE source_id=?').run(sourceId);
-  db.prepare('DELETE FROM coding_session_revisions WHERE source_id=?').run(sourceId);
-  if (dataDir) {
-    const legacyDir = join(dataDir, 'source-archive', hashValue(sourceId));
-    if (existsSync(legacyDir)) rmSync(legacyDir, { recursive: true, force: true });
-  }
+    await tx.run("DELETE FROM items WHERE source_id=$1 AND modality='conversation' AND external_id LIKE 'coding-session:%'",[sourceId]);
+    await tx.run('DELETE FROM coding_session_events WHERE source_id=$1',[sourceId]);
+    await tx.run('DELETE FROM coding_session_revisions WHERE source_id=$1',[sourceId]);
+  });
 }
 
 export function registerCodingCatalog(catalog: MaterialCatalogRegistry): () => void {
@@ -1277,7 +976,7 @@ export interface CodingRoutesRuntime {
   options(sourceId: string): unknown;
   configure(sourceId: string, input: unknown): unknown;
   forget(sourceId: string): unknown;
-  select(source: SourceConnection): { id: string } | undefined;
+  select(source: SourceConnection): Promise<{id:string}|undefined>;
 }
 
 export interface CodingRoutesDependencies {
@@ -1305,18 +1004,14 @@ export function mountCodingRoutes(app: FastifyInstance, dependencies: CodingRout
         })
         .strict()
         .parse(req.query);
-      const all = sources.listSources().filter(source => source.kind === 'coding-agent');
-      const items = all.slice(offset, offset + limit).map(source => {
-        const stats = store.db
-          .prepare(
-            `SELECT
-              COALESCE(SUM(CAST(json_extract(metadata_json,'$.codingSession.eventCount') AS INTEGER)), 0) AS events,
-              MAX(updated_at) AS lastObservedAt,
-              COALESCE(SUM(CAST(json_extract(metadata_json,'$.codingSession.bytes') AS INTEGER)), 0) AS bytes
+      const all = (await sources.listSources()).filter(source => source.kind === 'coding-agent');
+      const items = await asyncMap(all.slice(offset, offset + limit),async source => {
+        const stats = await store.db.get(`SELECT
+              COALESCE(SUM(CAST(metadata_json#>>'{codingSession,eventCount}' AS INTEGER)), 0) AS events,
+              MAX(updated_at) AS "lastObservedAt",
+              COALESCE(SUM(CAST(metadata_json#>>'{codingSession,bytes}' AS INTEGER)), 0) AS bytes
              FROM items
-             WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%'`,
-          )
-          .get(source.id) as { events: number; lastObservedAt: string | null; bytes: number } | undefined;
+             WHERE source_id=$1 AND modality='conversation' AND external_id LIKE 'coding-session:%'`,[source.id]) as { events: number; lastObservedAt: Date | null; bytes: number } | undefined;
         return {
           source: {
             id: source.id,
@@ -1327,24 +1022,20 @@ export function mountCodingRoutes(app: FastifyInstance, dependencies: CodingRout
           },
           received: {
             events: Number(stats?.events ?? 0),
-            lastObservedAt: stats?.lastObservedAt ?? null,
+            lastObservedAt: stats?.lastObservedAt?.toISOString() ?? null,
           },
           archiveBytes: Number(stats?.bytes ?? 0),
           work: [],
           materials: Number(
-            (store.db.prepare("SELECT count(*) AS n FROM material_state WHERE kind='material_head' AND content_text=? AND current=1").get(source.id) as { n?: number } | undefined)?.n ?? 0,
+            (await store.db.get("SELECT count(*) AS n FROM material_state WHERE kind='material_head' AND content_text=$1 AND current",[source.id]) as { n?: number } | undefined)?.n ?? 0,
           ),
           indexedMaterials: Number(
-            (store.db.prepare("SELECT count(*) AS n FROM material_state s JOIN material_state h ON h.id='mh:'||s.item_id AND h.kind='material_head' WHERE s.kind='material_searchable' AND h.content_text=? AND h.current=1").get(source.id) as { n?: number } | undefined)?.n ?? 0,
+            (await store.db.get("SELECT count(*) AS n FROM material_state s JOIN material_state h ON h.id='mh:'||s.item_id AND h.kind='material_head' WHERE s.kind='material_searchable' AND h.content_text=$1 AND h.current",[source.id]) as { n?: number } | undefined)?.n ?? 0,
           ),
-          memory: store.db
-            .prepare(
-              `SELECT CASE WHEN j.id IS NOT NULL THEN json_extract(j.json,'$.status') WHEN json_extract(w.metadata_json,'$.error') IN ('memory_job_superseded','shadowed_duplicate') THEN 'superseded' WHEN w.current=0 THEN 'not_requested' WHEN json_extract(w.metadata_json,'$.error') IS NOT NULL THEN 'blocked' ELSE 'waiting' END AS state,count(*) AS count FROM pipeline_work_queue w JOIN material_state h ON h.id='mh:'||w.item_id AND h.kind='material_head' LEFT JOIN memory_jobs j ON j.id=json_extract(w.metadata_json,'$.job_id') WHERE w.kind='material_memory_request' AND h.content_text=? AND h.current=1 GROUP BY state`,
-            )
-            .all(source.id),
-          pipeline: (() => {
+          memory: await store.db.all(`SELECT CASE WHEN j.id IS NOT NULL THEN (j.json->>'status') WHEN (w.metadata_json->>'error') IN ('memory_job_superseded','shadowed_duplicate') THEN 'superseded' WHEN NOT w.current THEN 'not_requested' WHEN (w.metadata_json->>'error') IS NOT NULL THEN 'blocked' ELSE 'waiting' END AS state,count(*) AS count FROM pipeline_work_queue w JOIN material_state h ON h.id='mh:'||w.item_id AND h.kind='material_head' LEFT JOIN memory_jobs j ON j.id=(w.metadata_json->>'job_id') WHERE w.kind='material_memory_request' AND h.content_text=$1 AND h.current GROUP BY state`,[source.id]),
+          pipeline: await (async () => {
             try {
-              return runtime.select(source)?.id ?? null;
+              return (await runtime.select(source))?.id ?? null;
             } catch (error) {
               if (error instanceof StoreError && error.statusCode === 409) return null;
               throw error;
@@ -1357,17 +1048,17 @@ export function mountCodingRoutes(app: FastifyInstance, dependencies: CodingRout
     child.get('/api/source-pipelines', async () => dependencies.runtime.status());
     child.get('/api/source-pipelines/:sourceId', async req => {
       const { sourceId } = req.params as { sourceId: string };
-      dependencies.sources.getSource(sourceId);
+      await dependencies.sources.getSource(sourceId);
       return dependencies.runtime.options(sourceId);
     });
     child.delete('/api/source-pipelines/:sourceId', async req => {
       const { sourceId } = req.params as { sourceId: string };
-      dependencies.sources.getSource(sourceId);
+      await dependencies.sources.getSource(sourceId);
       return dependencies.runtime.forget(sourceId);
     });
     child.put('/api/source-pipelines/:sourceId', async req => {
       const { sourceId } = req.params as { sourceId: string };
-      dependencies.sources.getSource(sourceId);
+      await dependencies.sources.getSource(sourceId);
       return dependencies.runtime.configure(sourceId, req.body);
     });
   });

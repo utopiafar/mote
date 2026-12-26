@@ -17,7 +17,7 @@ import {createLarkBinding,type LarkBinding} from './lark-binding.js';
 import {ConnectorError,type ConnectorContext} from './types.js';
 import type {FastifyInstance} from 'fastify';
 import {ZodError} from 'zod';
-import type {PluginControlStore} from '../plugins/plugin-control-store.js';
+import {pluginControlPort,type PluginControlStore} from '../plugins/plugin-control-store.js';
 import {bundledConnector,prepareBundledConnectors} from '../bundled-connectors.js';
 
 export type {ConnectorConfig,ConnectorContext} from './types.js';
@@ -80,8 +80,8 @@ export async function registerConnectors(app:FastifyInstance,owner:Context,conte
   if(removeMemory)app.addHook('onClose',async()=>removeMemory());
   const manifests=[...builtins(testing),...additionalManifests];
   const status=connectorScope(owner,'mote.connectors','status','Connector status scope disposal failed');
-  const control=storage.controlForScope(status.scope);
-  const initiallyDisabled=prepareBundledConnectors(control,manifests.map(manifest=>manifest.id));
+  const control=pluginControlPort(storage.controlForScope(status.scope));
+  const initiallyDisabled=await prepareBundledConnectors(control,manifests.map(manifest=>manifest.id));
   app.addHook('onClose',()=>status.close());
   const states=new WeakMap<HostScope,StateStore>();
   const dispatcher=dispatcherInput??createDynamicHttpDispatcher({
@@ -91,7 +91,7 @@ export async function registerConnectors(app:FastifyInstance,owner:Context,conte
   dispatcher.attach(app);
   const adapter=createConnectorHostAdapter({
     manifests,context:ctx,dispatcher,statusScope:status.scope,bindings:{lark:larkBinding},initiallyDisabled,
-    pluginStates:()=>Object.fromEntries(control.builds().flatMap(record=>{const connector=bundledConnector(record.id);return connector?[[connector.id,{enabled:Boolean(record.desired)}]]:[];})),
+    pluginStates:async()=>Object.fromEntries((await control.builds()).flatMap(record=>{const connector=bundledConnector(record.id);return connector?[[connector.id,{enabled:Boolean(record.desired)}]]:[];})),
     required:additionalManifests.map(manifest=>manifest.id),
     scopeFor:(manifest,instanceId)=>connectorScope(owner,manifest.id,instanceId,`Connector ${instanceId} scope disposal failed`),
     stateFor:(scope,sourceKinds)=>{
@@ -110,11 +110,11 @@ export async function registerConnectors(app:FastifyInstance,owner:Context,conte
   owner.effect(()=>closeHost);
   try{await adapter.start();}
   catch(error){try{await closeHost();}catch(cleanup){throw new AggregateError([error,cleanup],'Connector host startup and disposal failed',{cause:error});}throw error;}
-  for(const record of control.builds())if(record.id.startsWith('bundled:')){
+  for(const record of await control.builds())if(record.id.startsWith('bundled:')){
     const live=adapter.inventory().find(value=>record.id==='bundled:'+value.id);
     record.observed=record.desired?(live?.active?'active':'blocked'):'stopped';
     record.blockers=record.desired&&!live?.active?[live?.error??'connector_unavailable']:[];
-    control.saveBuild(record);
+    await control.saveBuild(record);
   }
   return Object.freeze({
     start:adapter.start,inventory:adapter.inventory,contributions:adapter.contributions,configureSyncInterval:adapter.configureSyncInterval,

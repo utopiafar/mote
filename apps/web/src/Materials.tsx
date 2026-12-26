@@ -1,5 +1,6 @@
 import {ArrowUpRight,Info} from 'lucide-react';
 import {ReaderDetails} from './ReaderDetails';
+import {archivePageWithdrawn} from './archive-pages';
 import {SourceMaterialToolsContext} from './features/source-material';
 import {originalReferenceRoute,rememberOriginalReturn} from './ask-original-reference';
 import {chatHref} from './chat-link';
@@ -211,6 +212,8 @@ export function MaterialDetail({ api, material, onOpen, onOpenSavedOrigin, onSav
     finally {
         setIndexBusy(false);
     } };
+    const withdrawn = [current.error, read.error, members.error].find(archivePageWithdrawn);
+    if (withdrawn) return <p role="alert">{errorMessage(withdrawn)} <button onClick={() => { retry(); members.refresh(); }}>{moteText('重试')}</button></p>;
     const readReady = Boolean(read.data && read.data.material.ref === material.ref);
     return <SourceMaterialToolsContext.Provider value={sourceToolsContext}><article className={'panel panel-pad material-detail'+(ownerNote?' note-material-reader':'')}>{!agent&&!historical&&!rebuilding&&current.error===undefined&&current.data?.ref===material.ref&&(usesSourceView||(read.error===undefined&&readReady))&&<><button type="button" className="button material-reader-acquaintance" onClick={()=>{if(!confirmNavigation())return;const draft=unsentDrafts.get(api);if((draft?.question||draft?.attachments.length||unsentImages.get(api)?.length)&&!window.confirm(moteText('有未保存的修改。离开并丢弃修改？')))return;unsentDrafts.delete(api);unsentImages.delete(api);window.location.hash=chatHref({kind:'material',ref:selected.ref.slice('material:'.length)});}}>{moteText('初次认识')}</button><a className="button material-reader-ask" href={originalReferenceRoute('material',selected.ref)} onClick={event=>{if(!confirmNavigation()){event.preventDefault();return;}rememberOriginalReturn(api,'material',selected.ref);}}>{moteText('围绕这份资料提问')}<ArrowUpRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></a></>}<header className="material-reader-heading">
         <div><h2>{selected.kind==='mote.state-series'&&selected.title==='device_event'?moteText('设备事件'):selected.title}</h2><p>{materialKind(selected.kind, catalog?.label)}{!ownerNote&&<> · {sourceDisplay(selected.origin.sourceId)}</>}{(selected.origin.lastAt??selected.origin.firstAt)&&<> · {dateTime((selected.origin.lastAt??selected.origin.firstAt)!)}</>}</p></div>
@@ -232,6 +235,7 @@ export function MaterialDetail({ api, material, onOpen, onOpenSavedOrigin, onSav
             {codingContext.requests.map(request=><div key={request.eventId}><button className="text-button" type="button" onClick={()=>onOpen(formatEvidenceRef('capture',request.id))}>{moteText('用户原文')}{request.recordedAt?' · '+dateTime(request.recordedAt):''}</button><blockquote>{request.quote}</blockquote></div>)}
         </details>}
     </section>}
+    {!rebuilding && !usesSourceView && read.loading && !readReady && current.error === undefined && read.error === undefined && <Loading/>}
     {!rebuilding && read.error === undefined && current.error === undefined && (usesSourceView || readReady) && <FeatureView catalog={catalog} api={api} onOpen={onOpen} value={{ ...selected, representation: agent ? 'markdown' : 'owner-material', text: read.data?.text ?? '' }} fallback={!readReady ? <Loading/> : ownerNote?<NoteMaterialBody key={noteReaderKey(api,material.ref)} api={api} page={read.data!} onOpen={onOpen} onOpenSavedOrigin={openSavedOrigin} onSavedOriginSettled={onSavedOriginSettled} offset={offset} onOffset={setOffset}/>:<><AnswerMarkdown onOpen={onOpen} answer={{ answer: read.data!.text, runId: selected.ref, trace: [], citations: [] }}/><p className="fine-print">{moteText('从第 {0} 个字符开始', offset + 1)} · {read.data!.textRange.total}</p><div className="processing-actions">{offset > 0 && <button className="button" onClick={() => setOffset(0)}>{moteText('返回第一页')}</button>}{read.data!.textRange.nextOffset !== null && <button className="button" onClick={() => setOffset(read.data!.textRange.nextOffset!)}>{moteText('继续展开')}</button>}</div></>}/>}
     {!agent && <FeatureActions position="detail" catalog={catalog} api={api} onOpen={onOpen} value={{ ...selected, representation: 'owner-material', text: read.data?.text ?? '' }}/>}
     <ReaderDetails open={tab === 'origin'} opener={detailsButton} onClose={()=>setTab('body')}>

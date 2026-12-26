@@ -101,9 +101,9 @@ test('real connector scopes share the bootstrap root, stop independently and rej
   b.nextTick=deferred();await bounded(b.nextTick.promise);assert.equal(f.activeTimers(b),1);
   a.release.resolve();assert.equal((await bounded(pending)).status,502);await bounded(stopping);
   assert.equal((a.lateError as {code:string}).code,'stale_scope');
-  const stateRows=node.store.db.prepare("SELECT count(*) n FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text=?");
-  assert.equal(stateRows.get('launches')!.n,2,'both generated connectors persisted their state');
-  assert.equal(stateRows.get('late')!.n,0);
+  const stateRows=(key:string)=>node.store.db.get("SELECT count(*) n FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text=$1",[key]);
+  assert.equal((await stateRows('launches'))!.n,2,'both generated connectors persisted their state');
+  assert.equal((await stateRows('late'))!.n,0);
   await assert.rejects(a.state.compareAndSet('after-stop',null,1),{code:'stale_scope'});
   assert.equal(a.scope.cordis.fiber.uid,null);assert.equal(a.child.fiber.uid,null);
   assert.deepEqual([a.closed,a.released,a.childClosed],[1,1,1]);assert.deepEqual([b.closed,b.released,b.childClosed],[0,0,0]);

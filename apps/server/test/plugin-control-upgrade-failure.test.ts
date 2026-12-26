@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testPluginStorage} from './fixtures/plugin-storage.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,14 +15,14 @@ import {PluginCenter,type MotePluginRegistration} from '../src/plugin-center.js'
 const command=(expectedRevision:number)=>({operationId:randomUUID(),expectedRevision});
 function directory(t:TestContext){const path=mkdtempSync(join(tmpdir(),'mote-s05-'));t.after(()=>rmSync(path,{recursive:true,force:true}));return path;}
 
-function platform(path:string,plugins:MotePluginRegistration[]=[]){
-  const store=new Store(path),executor=new ExecutionEngine(store);
+async function platform(path:string,plugins:MotePluginRegistration[]=[]){
+  const store=await openTestStore(path),executor=new ExecutionEngine(store);
   const control=testPluginStorage(store).controlForScope({assertCurrent(){}} as never);
-  const center=new PluginCenter(store,executor,new GitHubPluginReleases(join(path,'packages')),control);
+  const center=new PluginCenter(executor,new GitHubPluginReleases(join(path,'packages')),control);
   const root=new Context();
   center.agentContext=root;
-  for(const plugin of plugins)center.registerPlugin(plugin);
-  return {store,executor,root,plugins:center,async close(){await center.close();await root.fiber.dispose();await executor.close();store.close();}};
+  for(const plugin of plugins)await center.registerPlugin(plugin);
+  return {store,executor,root,plugins:center,async close(){await center.close();await root.fiber.dispose();await executor.close();await store.close();}};
 }
 
 test('a rejected plugin activation fails closed with idempotent replay without affecting a running sibling',async t=>{
@@ -34,15 +35,15 @@ test('a rejected plugin activation fails closed with idempotent replay without a
     id:'broken',packageId:'fixture.broken',name:'Broken',version:'1.0.0',defaultEnabled:false,seedBuild:false,
     cordisPlugin:{name:'fixture.broken',apply(){attempts++;throw Error('generated candidate rejection');}},
   };
-  const f=platform(directory(t),[sibling,broken]);t.after(()=>f.close());
-  const ok=await f.plugins.selectBuild('sibling',{...command(f.plugins.revision()),selection:{packageId:'fixture.sibling',version:'1.0.0',configurationRevision:0}});
+  const f=await platform(directory(t),[sibling,broken]);t.after(()=>f.close());
+  const ok=await f.plugins.selectBuild('sibling',{...command(await f.plugins.revision()),selection:{packageId:'fixture.sibling',version:'1.0.0',configurationRevision:0}});
   assert.equal(ok.observed,'active');
-  const input={...command(f.plugins.revision()),selection:{packageId:'fixture.broken',version:'1.0.0',configurationRevision:0}};
+  const input={...command(await f.plugins.revision()),selection:{packageId:'fixture.broken',version:'1.0.0',configurationRevision:0}};
   const result=await f.plugins.selectBuild('broken',input);
   assert.equal(attempts,1);assert.equal(result.observed,'blocked');assert.deepEqual(result.blockers,['plugin_activation_failed']);
   const replay=await f.plugins.selectBuild('broken',input);
   assert.deepEqual(replay,result);assert.equal(attempts,1,'a replayed operation never retries the rejected candidate');
-  assert.equal(f.plugins.buildView('sibling').observed,'active');assert.equal(siblingDisposed,0);
+  assert.equal((await f.plugins.buildView('sibling')).observed,'active');assert.equal(siblingDisposed,0);
 });
 
 test('a disable with retained references stays draining until references clear, then disposes cleanly',async t=>{
@@ -51,8 +52,8 @@ test('a disable with retained references stays draining until references clear, 
     id:'one',packageId:'fixture.one',name:'One',version:'1.0.0',defaultEnabled:false,seedBuild:false,retirable:true,
     cordisPlugin:{name:'fixture.one',apply(ctx){ctx.effect(()=>()=>{disposed++;});}},
   };
-  const f=platform(directory(t),[reg]);t.after(()=>f.close());
-  const active=await f.plugins.selectBuild('one',{...command(f.plugins.revision()),selection:{packageId:'fixture.one',version:'1.0.0',configurationRevision:0}});
+  const f=await platform(directory(t),[reg]);t.after(()=>f.close());
+  const active=await f.plugins.selectBuild('one',{...command(await f.plugins.revision()),selection:{packageId:'fixture.one',version:'1.0.0',configurationRevision:0}});
   assert.equal(active.observed,'active');
   f.plugins.references=id=>id==='one'?['in-flight-op']:[];
   const draining=await f.plugins.selectBuild('one',{...command(active.revision),selection:null});
@@ -71,14 +72,14 @@ test('a restart-required plugin defers activation until the next startBuilds() a
     id:'foundation',packageId:'fixture.foundation',name:'Foundation',version:'1.0.0',defaultEnabled:false,seedBuild:false,restartRequired:true,
     cordisPlugin:{name:'fixture.foundation',apply(){starts++;}},
   });
-  let f=platform(dir,[make()]);
+  let f=await platform(dir,[make()]);
   const sel={packageId:'fixture.foundation',version:'1.0.0',configurationRevision:0};
-  const pending=await f.plugins.selectBuild('foundation',{...command(f.plugins.revision()),selection:sel});
+  const pending=await f.plugins.selectBuild('foundation',{...command(await f.plugins.revision()),selection:sel});
   assert.equal(pending.observed,'restart_required');assert.equal(pending.restartRequired,true);assert.equal(starts,0);
   await f.close();
-  f=platform(dir,[make()]);t.after(()=>f.close());
+  f=await platform(dir,[make()]);t.after(()=>f.close());
   await f.plugins.startBuilds();
-  assert.equal(f.plugins.buildView('foundation').observed,'active');assert.equal(starts,1);
-  const deferred=await f.plugins.selectBuild('foundation',{...command(f.plugins.buildView('foundation').revision),selection:null});
+  assert.equal((await f.plugins.buildView('foundation')).observed,'active');assert.equal(starts,1);
+  const deferred=await f.plugins.selectBuild('foundation',{...command((await f.plugins.buildView('foundation')).revision),selection:null});
   assert.equal(deferred.restartRequired,true);assert.ok(deferred.active);
 });

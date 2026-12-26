@@ -1,5 +1,6 @@
 /** Isolated real Central for native/Web first-data acceptance. Generated data only.
  * Caller owns its private directory and process. No model, deployment or real data. */
+import '../scripts/test-environment.mjs';
 import {buildApp} from '../dist/app.js';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {resolve,join} from 'node:path';

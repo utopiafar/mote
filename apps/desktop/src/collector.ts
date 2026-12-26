@@ -35,6 +35,7 @@ const DEFAULT_EVENT_DEBOUNCE_MS = 1500;
 export type CaptureTrigger = 'app_activated' | 'window_changed' | 'fallback' | 'manual';
 
 export interface CollectorRuntimeOptions {
+  readonly onConnectionVerified?: () => void;
   readonly daemon?: NativeDaemonPort;
   readonly eventDebounceMs?: number;
   readonly durationMaxSegmentMs?: number;
@@ -110,6 +111,7 @@ export class Collector {
   private lastImageAppId?:string;
   private lastImageAt?:number;
   private readonly powerDegrade = new PowerDegradePolicy();
+  private readonly onConnectionVerified?: () => void;
   private readonly daemon?: NativeDaemonPort;
   private readonly eventDebounceMs: number;
   private readonly durationMaxSegmentMs: number;
@@ -130,6 +132,7 @@ export class Collector {
   constructor(config: Config, private readonly queue: DurableQueue, private readonly helperPath: string, private readonly tokenStorageAvailable: () => boolean, private readonly onChange: (status: Status) => void, private readonly diagnostics?: DiagnosticsRecorder, private readonly events?: EventJournal, private readonly sources?: LocalSourceManager, private readonly history?: SyncHistory, runtime?: CollectorRuntimeOptions) {
     this.config = config; this.lastUploadAt = this.queue.stats().lastUploadAt; this.archiveAcknowledgment=this.queue.stats().archiveAcknowledgment;
     this.daemon = runtime?.daemon;
+    this.onConnectionVerified = runtime?.onConnectionVerified;
     this.capturePolicy = runtime?.capturePolicy ?? new CapturePolicyStore(this.queue.directory);
     this.eventDebounceMs = Math.max(0, runtime?.eventDebounceMs ?? DEFAULT_EVENT_DEBOUNCE_MS);
     this.durationMaxSegmentMs = Math.max(1000, Math.min(MAX_DURATION_SEGMENT_MS, runtime?.durationMaxSegmentMs ?? MAX_DURATION_SEGMENT_MS));
@@ -1112,6 +1115,13 @@ export class Collector {
     this.uploading = true; this.lastUploadError = undefined;
     const abort = this.uploadAbort = new AbortController(),configuration=this.config,generation=this.authorizationGeneration,credential=connectionToken(configuration);
     const current=()=>{abort.signal.throwIfAborted();if(this.closed||this.authorizationGeneration!==generation||connectionToken(this.config)!==credential)throw Error('Capture upload authorization changed');};
+    let received = false;
+    const acknowledge = async (id: string, observations: number) => {
+      current();
+      await this.queue.acknowledge(id, observations, configuration.serverUrl, current);
+      current();
+      received = true;
+    };
     this.publish();
     try {
       const captureRounds=this.queue.stats().depth,liveSince=Date.now();let liveBytes=0;
@@ -1145,7 +1155,7 @@ export class Collector {
               const code = receipts.get(item.record.event.id);
               if (historyRun) this.history!.settle(historyRun, item.record.event.id, code === 200 || code === 201, item.record.event.id, code);
               if (code === 200 || code === 201) {
-                current();await this.queue.acknowledge(item.record.event.id, item.record.event.stateSeries?.samples.length ?? 0,configuration.serverUrl,current);current();
+                await acknowledge(item.record.event.id, item.record.event.stateSeries?.samples.length ?? 0);
                 if (this.diagnostics?.status().enabled) this.diagnostics.recordUpload(Buffer.byteLength(JSON.stringify({ ...item.record.event, ...(item.image ? {imageBase64: item.image.toString('base64')} : {}) })));
                 this.lastUploadAt = new Date().toISOString(); this.archiveAcknowledgment={at:this.lastUploadAt,origin:configuration.serverUrl};
               }
@@ -1160,7 +1170,7 @@ export class Collector {
             if (historyRun) this.history!.attempt(historyRun, [captureHistoryItem(entry.record.event)]);
             await uploadCapture(configuration, entry.record.event, entry.image, abort.signal, onBytes);
             if (historyRun) this.history!.settle(historyRun, entry.record.event.id, true, entry.record.event.id);
-            current();await this.queue.acknowledge(entry.record.event.id, entry.record.event.stateSeries?.samples.length??0,configuration.serverUrl,current);current();
+            await acknowledge(entry.record.event.id, entry.record.event.stateSeries?.samples.length ?? 0);
           }
           void this.events?.record('UPLOAD', 'OK', { elapsedMs: Date.now() - uploadStarted });
           if (!configuration.packedUpload && this.diagnostics?.status().enabled) this.diagnostics.recordUpload(Buffer.byteLength(JSON.stringify({ ...entry.record.event, ...(entry.image ? { imageBase64: entry.image.toString('base64') } : {}) })));
@@ -1199,16 +1209,17 @@ export class Collector {
       if (!abort.signal.aborted&&!this.closed&&this.authorizationGeneration===generation) { this.lastUploadError = error instanceof Error ? error.message : moteText("同步失败，本地记录已保留"); await this.queue.syncCheckpoint(this.lastUploadAt, new Date(Date.now() + 30000).toISOString(),this.archiveAcknowledgment).catch(() => undefined); }
       void this.events?.record('QUEUE', 'STORAGE', {errorName:safeErrorName(error)}); }
     finally { try { if (historyRun) this.history!.finish(historyRun, abort.signal.aborted); } finally { this.uploading = false; this.publish(); } }
+    if (received && !abort.signal.aborted && !this.closed && this.authorizationGeneration === generation && connectionToken(this.config) === credential) this.onConnectionVerified?.();
   }
   private async sendHeartbeat(explicit = false): Promise<void> {
     if (this.config.syncPaused || this.closed || this.connectionHeld || this.heartbeatInFlight || !this.config.serverUrl || !connectionToken(this.config) || (this.config.syncMode === 'manual' && !explicit) || !this.queue.binding.matches(this.config)) return;
     this.heartbeatInFlight = true;
-    const abort=this.heartbeatAbort=new AbortController();
+    const abort=this.heartbeatAbort=new AbortController(),generation=this.authorizationGeneration;
     const state = this.state === 'stopped' ? 'paused' : this.state;
     try {
       const metadata = this.config.metadataEnabled ? await collectRecordMetadata(this.helperPath, this.queue.directory, undefined, abort.signal, this.daemon) : undefined;
       const sync = this.syncStatus();
-      await heartbeat(this.config, {
+      const connected = await heartbeat(this.config, {
         metadata, deviceId: this.config.deviceId, deviceName: this.config.deviceName, platform: currentPlatform,
         status: state, queueDepth: this.queue.stats().depth, lastCaptureAt: this.lastCaptureAt, error: this.lastUploadError,
         sync: {
@@ -1217,6 +1228,7 @@ export class Collector {
           pendingRecords: Math.min(1_000_000, sync.pendingRecords), lastUploadAt: sync.lastUploadAt, nextUploadAt: sync.nextUploadAt,
         },
       }, this.events, abort.signal);
+      if (connected && !abort.signal.aborted && !this.closed && this.authorizationGeneration === generation && connectionToken(this.config)) this.onConnectionVerified?.();
       void this.capturePolicy.syncIfDue(this.config, { force: explicit, signal: AbortSignal.any([abort.signal, this.shutdownAbort.signal]) }).then(() => {
         if (this.lastSample && this.capturePolicy.isCentralExcludedApp(this.lastSample.appId)) this.invalidateAnchor();
       }).catch(() => undefined);

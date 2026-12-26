@@ -70,7 +70,7 @@ test('a generated unconfigured profile starts, stores and reads a note, and drai
   assert.equal(read.statusCode,200,read.body);
   assert.equal(read.json().ocrText,'Generated note from an unconfigured profile.');
   assert.equal(counters.queries,0,'no model query may be attempted');
-  assert.equal((node.store.db.prepare('SELECT count(*) AS n FROM model_usage').get() as {n:number}).n,0,'no model usage receipt may be written');
+  assert.equal((await node.store.db.get('SELECT count(*) AS n FROM model_usage') as {n:number}).n,0,'no model usage receipt may be written');
   assert.deepEqual(requests,[],'no model or embedding transport request may leave the process');
   assert.equal(await codex.invoked(),false,'Codex login must not be started');
   await node.app.close();
@@ -78,7 +78,7 @@ test('a generated unconfigured profile starts, stores and reads a note, and drai
   const reopened=await node.app.inject({url:`/api/notes/${id}`,headers});
   assert.equal(reopened.statusCode,200,reopened.body);
   assert.equal(counters.queries,0);
-  assert.equal((node.store.db.prepare('SELECT count(*) AS n FROM model_usage').get() as {n:number}).n,0);
+  assert.equal((await node.store.db.get('SELECT count(*) AS n FROM model_usage') as {n:number}).n,0);
   assert.deepEqual(requests,[]);
   assert.equal(await codex.invoked(),false);
 });
@@ -96,7 +96,7 @@ test('a generated unconfigured profile keeps the existing 503 model_not_configur
   assert.equal(response.json().error,'model_not_configured');
   assert.equal(counters.queries,0);
   assert.deepEqual(requests,[]);
-  assert.equal((node.store.db.prepare('SELECT count(*) AS n FROM model_usage').get() as {n:number}).n,0);
+  assert.equal((await node.store.db.get('SELECT count(*) AS n FROM model_usage') as {n:number}).n,0);
 });
 
 test('a failed assertion releases held requests and closes every app before deleting its temporary profile',async t=>{

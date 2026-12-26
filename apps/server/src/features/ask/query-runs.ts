@@ -46,12 +46,12 @@ export function registerQueryRunRoutes(app:FastifyInstance,dependencies:QueryRun
     return dependencies.modelAuthorizationHost.manual('owner-query:'+id,queryConnections(input),()=>queryRuns().perform(id,input));
   });
   app.post('/api/query-runs/:id/cancel',async req=>queryRuns().cancel(z.object({id:z.string().uuid()}).parse(req.params).id));
-  app.get('/api/query-runs',async()=>({items:queryRuns().list()}));
+  app.get('/api/query-runs',async()=>({items:await queryRuns().list()}));
   app.get('/api/query-runs/:id',async req=>queryRuns().get(z.object({id:z.string().uuid()}).parse(req.params).id));
   app.get('/api/query-runs/:id/stream',async(req,reply)=>{
     const {id}=z.object({id:z.string().uuid()}).parse(req.params);
     // Validate run existence before hijacking so 404 uses standard JSON error handling.
-    queryRuns().get(id);
+    await queryRuns().get(id);
     reply.hijack();
     const res=reply.raw;
     res.writeHead(200,{
@@ -75,20 +75,21 @@ export function registerQueryRunRoutes(app:FastifyInstance,dependencies:QueryRun
       if(!res.writableEnded&&!res.destroyed)res.end();
     };
     req.raw.once('close',cleanup);
-    unsubscribe=queryRuns().subscribe(id,event=>{
+    unsubscribe=await queryRuns().subscribe(id,event=>{
       if(closed||res.writableEnded||res.destroyed)return;
       res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
       if(event.type==='done')cleanup();
     });
+    if(closed)unsubscribe();
   });
   app.post('/api/query-runs',async(req,reply)=>{
     const {id,input}=z.object({id:z.string().uuid(),input:queryWithAttachmentsSchema}).strict().parse(req.body);
-    if(dependencies.conversations.hasMessage(id))throw new StoreError('Run ID belongs to a conversation message',409);
+    if(await dependencies.conversations.hasMessage(id))throw new StoreError('Run ID belongs to a conversation message',409);
     if(!dependencies.agent.configured)throw new AgentNotConfiguredError();
-    return dependencies.modelAuthorizationHost.manual('owner-query:'+id,queryConnections(input),async()=>reply.code(202).send(queryRuns().start(id,input)));
+    return dependencies.modelAuthorizationHost.manual('owner-query:'+id,queryConnections(input),async()=>reply.code(202).send(await queryRuns().start(id,input)));
   });
   app.get('/api/conversations/main',async()=>dependencies.conversations.main());
-  app.post('/api/conversations/messages',async(req,reply)=>reply.code(202).send(queue().admit(conversationMessageInputSchema.parse(req.body))));
+  app.post('/api/conversations/messages',async(req,reply)=>reply.code(202).send(await queue().admit(conversationMessageInputSchema.parse(req.body))));
   app.get('/api/conversations/:id/messages/:messageId',async req=>{const params=z.object({id:z.string().uuid(),messageId:z.string().uuid()}).parse(req.params);return queue().get(params.id,params.messageId);});
   app.post('/api/conversations/:id/messages/:messageId/cancel',async req=>{const params=z.object({id:z.string().uuid(),messageId:z.string().uuid()}).parse(req.params);return queue().cancel(params.id,params.messageId);});
 }

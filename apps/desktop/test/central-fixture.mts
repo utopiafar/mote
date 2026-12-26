@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { serializeConfigDocument } from '@mote/shared/config-file';

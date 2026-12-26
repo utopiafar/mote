@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -13,12 +14,12 @@ import {ExecutionEngine} from '../src/execution-engine.js';
 
 async function fixture(t:TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-material-query-routing-'));
-  const store=new Store(directory),sources=new SourceStore(store),materials=new MaterialStore(store);
+  const store=await openTestStore(directory),sources=new SourceStore(store),materials=new MaterialStore(store);
   const executor=new ExecutionEngine(store);materials.bindIndexEngine(executor);
   const recipes=new SourceItemRecipeCatalog(store,'1');
   const diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});await diagnostics.init();
-  t.after(async()=>{await diagnostics.close();await executor.close();store.close();rmSync(directory,{recursive:true,force:true});});
-  sources.register({id:'fixture-query-routing',name:'Generated source',kind:'custom',deviceId:'fixture-device',platform:'import',retention:'archive'});
+  t.after(async()=>{await diagnostics.close();await executor.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+  await sources.register({id:'fixture-query-routing',name:'Generated source',kind:'custom',deviceId:'fixture-device',platform:'import',retention:'archive'});
   return {store,sources,materials,recipes,diagnostics};
 }
 
@@ -26,11 +27,11 @@ async function publish(materials:MaterialStore,externalId:string,captureId:strin
   const id=materialId('fixture-query-routing',externalId);
   const blocks:MaterialDraft['blocks']=[{id:'source-record',kind:'text',format:'plain',text,memberIds:[captureId]}];
   if(processed)blocks.push({id:'processed',kind:'text',format:'plain',text:processed,memberIds:[captureId]});
-  const material=materials.publish({id,kind:`mote.${kind}`,schemaVersion:1,title:`Generated ${externalId}`,
+  const material=await materials.publish({id,kind:`mote.${kind}`,schemaVersion:1,title:`Generated ${externalId}`,
     origin:{sourceId:'fixture-query-routing',externalId,deviceId:'fixture-device'},blocks,
     members:[{id:captureId,kind:'capture',ref:`capture:${captureId}`}],coverage:{state:'complete'},
     fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  materials.setSearchable(id,true);
+  await materials.setSearchable(id,true);
   await materials.index!.tick();
   return material;
 }
@@ -47,7 +48,7 @@ test('published source-item Material replaces raw discovery while a new head kee
   assert.deepEqual((await agent.timeline({limit:10}) as {items:{id:string}[]}).items.map(row=>row.id),[first.id]);
 
   const material=await publish(materials,'doc-1',first.id,'message','GENERATED_SHARED_SOURCE','GENERATED_PROCESSED_ONLY');
-  const anchors=new Set(materials.evidenceIds(material.ref));assert.equal(anchors.size,2);
+  const anchors=new Set(await materials.evidenceIds(material.ref));assert.equal(anchors.size,2);
   const shared=await agent.search({query:'GENERATED_SHARED_SOURCE'});
   assert.equal(shared.length,1);assert.ok(anchors.has(shared[0].id));assert.notEqual(shared[0].id,first.id);
   assert.deepEqual((shared.retrieval as {materialCatalog?:{matchedRefs:string[]}}).materialCatalog?.matchedRefs,[material.ref]);
@@ -80,7 +81,7 @@ test('file Material card preserves source filters, exact expansion and raw pagin
   const newer=await sources.upsert('fixture-query-routing',{externalId:'newer-file',revision:'v1',observedAt:'2026-09-20T00:01:00.000Z',
     text:'GENERATED_NEWER_FILE',kind:'file',layer:'original'});
   const material=await publish(materials,'newer-file',newer.id,'file','GENERATED_NEWER_FILE');
-  const anchor=materials.evidenceIds(material.ref)[0];assert.ok(anchor);
+  const anchor=(await materials.evidenceIds(material.ref))[0];assert.ok(anchor);
   const reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials,undefined,recipes);
   const agent=reader.agent({diagnostics});
   const search=await agent.search({query:'GENERATED_NEWER_FILE',source:'file'});

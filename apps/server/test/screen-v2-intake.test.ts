@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -25,7 +26,7 @@ import { screenImageSource } from '../src/image-inputs.js';
 
 test('Mac v2 screen captures publish host-bound client OCR products (ready without image_product_missing), organize AX-only screens into daily-events, and keep long source titles valid', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-screen-v2-'));
-  const store = new Store(directory);
+  const store = await openTestStore(directory);
   const materials = new MaterialStore(store);
   const strategies = new MemoryStrategies();
   const recipeSettings = new MemoryRecipeSettings(store, strategies);
@@ -70,10 +71,13 @@ test('Mac v2 screen captures publish host-bound client OCR products (ready witho
     await organizer.close();
     await processing.close();
     await files.close();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
 
+  await recipeSettings.initialize();
+  await images.initialize();
+  await organizer.initialize();
   const bytes = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#336699' } }).jpeg().toBuffer();
   const idWithImage = randomUUID();
   await store.ingest({
@@ -157,15 +161,15 @@ test('Mac v2 screen captures publish host-bound client OCR products (ready witho
   assert.equal(visualCalls, 3);
 
   // Image projection has real host-bound OCR products -> state='ready', zero 'image_product_missing' or 'invalid_image_product'!
-  const proj1 = imageMaterialProjection(store, idWithImage)!;
+  const proj1 = (await imageMaterialProjection(store, idWithImage))!;
   assert.ok(proj1.products.some(p => p.kind === 'ocr' && p.text === 'Client AX extracted architecture notes'));
   assert.ok(proj1.jobs.every(j => j.state === 'ready' && !j.reason));
 
-  const proj2 = imageMaterialProjection(store, idEmptyOcr)!;
+  const proj2 = (await imageMaterialProjection(store, idEmptyOcr))!;
   assert.ok(proj2.products.some(p => p.kind === 'ocr' && p.text === ''));
   assert.ok(proj2.jobs.every(j => j.state === 'ready' && !j.reason));
 
-  const proj3 = imageMaterialProjection(store, idLongOcr)!;
+  const proj3 = (await imageMaterialProjection(store, idLongOcr))!;
   const longProd = proj3.products.find(p => p.kind === 'ocr');
   assert.ok(longProd && longProd.text === longClientText);
   assert.ok((longProd.transcript?.segments.length ?? 0) >= 2);
@@ -174,10 +178,10 @@ test('Mac v2 screen captures publish host-bound client OCR products (ready witho
 
   // Verify capture-event Materials (including >10k client OCR) reach daily-events state='ready'!
   const expectedSourceId = screenImageSource('mac-v2-device', sha256);
-  const captureEventMat1 = materials.get(materialId(expectedSourceId, JSON.stringify(['daily-event', idWithImage])));
+  const captureEventMat1 = await materials.get(materialId(expectedSourceId, JSON.stringify(['daily-event', idWithImage])));
   assert.ok(captureEventMat1);
   assert.equal(captureEventMat1.artifacts?.find(a => a.key === 'daily-events')?.state, 'ready');
-  const captureEventMat3 = materials.get(materialId(expectedSourceId, JSON.stringify(['daily-event', idLongOcr])));
+  const captureEventMat3 = await materials.get(materialId(expectedSourceId, JSON.stringify(['daily-event', idLongOcr])));
   assert.ok(captureEventMat3);
   assert.equal(captureEventMat3.artifacts?.find(a => a.key === 'daily-events')?.state, 'ready');
 
@@ -186,13 +190,13 @@ test('Mac v2 screen captures publish host-bound client OCR products (ready witho
     serverOcrCalls++;
     return { durationMs: 0, segments: [] };
   };
-  images.retry(idWithImage, true);
+  await images.retry(idWithImage, true);
   await images.tick();
   await organize();
   assert.equal(serverOcrCalls, 1);
-  assert.equal(store.evidence([idWithImage])[0]?.ocrText, '');
+  assert.equal((await store.evidence([idWithImage]))[0]?.ocrText, '');
 
-  const [evidence] = store.evidence([idLongOcr]);
+  const [evidence] = await store.evidence([idLongOcr]);
   assert.equal(evidence?.ocrText, longClientText);
   assert.equal(evidence?.windowTitle, 'big-file.ts');
   assert.ok(typeof visualOcrTextSeen === 'string');
@@ -231,19 +235,19 @@ test('Mac v2 screen captures publish host-bound client OCR products (ready witho
   });
 
   await organize();
-  const intakeRow = store.db.prepare('SELECT source_id, input_key, capture_id FROM memory_input_authorizations WHERE capture_id=?').get(idTextOnly) as { source_id: string; input_key: string; capture_id: string } | undefined;
+  const intakeRow = await store.db.get('SELECT source_id, input_key, capture_id FROM memory_input_authorizations WHERE capture_id=$1', [idTextOnly]) as { source_id: string; input_key: string; capture_id: string } | undefined;
   assert.equal(intakeRow?.source_id, expectedSourceId);
   assert.equal(intakeRow?.capture_id, idTextOnly);
 
-  const textOnlyMaterial = materials.get(materialId(expectedSourceId, JSON.stringify(['daily-event', idTextOnly])));
+  const textOnlyMaterial = await materials.get(materialId(expectedSourceId, JSON.stringify(['daily-event', idTextOnly])));
   assert.ok(textOnlyMaterial, 'AX-only screen observation must produce a mote.capture-event Material');
   assert.equal(textOnlyMaterial.artifacts?.find(a => a.key === 'daily-events')?.state, 'ready');
 
-  const memoryReq = store.db.prepare('SELECT material_id, input_key FROM material_memory_requests WHERE material_id=?').get(textOnlyMaterial.id) as { material_id: string; input_key: string } | undefined;
+  const memoryReq = await store.db.get("SELECT item_id AS material_id,content_text AS input_key FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id=$1", [textOnlyMaterial.id]) as { material_id: string; input_key: string } | undefined;
   assert.equal(memoryReq?.input_key, idTextOnly);
 
   // Verify upstream SourceItem titles > 1000 characters still ingest without global windowTitle rejection!
-  sources.register({ id: 'long-title-src', name: 'Long Title Source', kind: 'custom', deviceId: 'mac-v2-device', platform: 'macos', retention: 'archive' });
+  await sources.register({ id: 'long-title-src', name: 'Long Title Source', kind: 'custom', deviceId: 'mac-v2-device', platform: 'macos', retention: 'archive' });
   const longTitle = 'A'.repeat(1500);
   const upserted = await sources.upsert('long-title-src', {
     externalId: 'long-doc-1',
@@ -254,5 +258,5 @@ test('Mac v2 screen captures publish host-bound client OCR products (ready witho
     title: longTitle,
     text: 'Body of a document with a very long title.',
   });
-  assert.equal(store.evidence([upserted.id])[0]?.windowTitle, longTitle);
+  assert.equal((await store.evidence([upserted.id]))[0]?.windowTitle, longTitle);
 });

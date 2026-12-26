@@ -1,3 +1,5 @@
+import {rejectPgWrites} from './fixtures/pg-writer.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testRegisterConnectors as registerConnectors} from './fixtures/plugin-storage.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION} from '@mote/shared';
 import {mcpContext,remoteMcpContext} from '../src/connectors/mcp-context.js';
@@ -43,18 +45,18 @@ const readToken='synthetic-read-credential-123456789';
 const writeToken='synthetic-write-credential-123456789';
 const jsonResult=(result:any)=>JSON.parse(result.content[0].text);
 async function fixture(t:any){
-  const directory=await mkdtemp(join(tmpdir(),'mote-connectors-')),store=new Store(join(directory,'vault')),sources=new SourceStore(store);
+  const directory=await mkdtemp(join(tmpdir(),'mote-connectors-')),store=await openTestStore(join(directory,'vault')),sources=new SourceStore(store);
   const ctx:ConnectorContext={store,sources,get evidenceReader(){return connectorReader(store,sources,{files:ctx.files,materials:ctx.materials,sourcePipelines:ctx.sourcePipelines,materialOrganizers:ctx.materialOrganizers});},config:{dataDir:join(directory,'vault'),token:owner,allowedOrigins:['https://synthetic.invalid'],connectors:{directory:join(directory,'private'),mcpEnabled:true,mcpReadToken:readToken,mcpWriteEnabled:true,mcpWriteToken:writeToken,mcpWriteSourceIds:['allowed'],googleClientId:'synthetic-client',googleClientSecret:'synthetic-secret',googleRedirectUri:'http://127.0.0.1/oauth/google/callback'}}};
-  sources.register({id:'allowed',name:'Synthetic source',kind:'custom',deviceId:'synthetic-device',platform:'import'});
-  sources.register({id:'other',name:'Other synthetic source',kind:'custom',deviceId:'synthetic-other',platform:'import'});
-  t.after(async()=>{await ctx.materialOrganizers?.close();store.close();await rm(directory,{recursive:true,force:true});});return {ctx,directory,store,sources};
+  await sources.register({id:'allowed',name:'Synthetic source',kind:'custom',deviceId:'synthetic-device',platform:'import'});
+  await sources.register({id:'other',name:'Other synthetic source',kind:'custom',deviceId:'synthetic-other',platform:'import'});
+  t.after(async()=>{await ctx.materialOrganizers?.close();await store.close();await rm(directory,{recursive:true,force:true});});return {ctx,directory,store,sources};
 }
 const item=(text='Synthetic evidence')=>({externalId:'synthetic-item',revision:randomUUID(),observedAt:new Date().toISOString(),title:'Synthetic item',text,kind:'file',layer:'original'});
 
 
 /** Complete generated storage fixture; the reader still enforces its original-evidence policy. */
-function seedMemory(store:Store,id:string,evidenceIds:string[],createdAt:string,details:{title:string;statement:string;uncertainty:string}){
- const records=store.evidence(evidenceIds);assert.equal(records.length,evidenceIds.length);
+async function seedMemory(store:Store,id:string,evidenceIds:string[],createdAt:string,details:{title:string;statement:string;uncertainty:string}){
+ const records=await store.evidence(evidenceIds);assert.equal(records.length,evidenceIds.length);
  const value=memorySchema.parse({version:1,id,domain:'personal',tier:'episode',kind:'episodic',...details,
   status:'published',createdAt,evidenceIds,model:'generated-fixture',runId:randomUUID(),skillVersion:'generated-fixture@1',
   admission:{layer:'memory',reason:'Generated model selected evidence for this fixture',scope:'Generated fixture only',attribution:'observed'},
@@ -62,8 +64,8 @@ function seedMemory(store:Store,id:string,evidenceIds:string[],createdAt:string,
   evidence:records.map(record=>({id:record.id,deviceId:record.deviceId,sourceId:record.provenance?.sourceId,externalId:record.provenance?.externalId,revision:record.provenance?.revision,
    capturedAt:record.capturedAt,receivedAt:record.receivedAt,offset:0,length:record.ocrText.length,quote:record.ocrText,contentHash:memoryEvidenceFingerprint(record)})),
   scopeRefs:records.flatMap(record=>{const c=record.provenance?.document?.coding;return c?[{sourceId:record.provenance?.sourceId,deviceId:record.deviceId,provider:c.provider,projectKey:c.projectKey,sessionId:c.sessionId}]:[]})});
- insertMemoryRow(store.db,id,createdAt,value);
- for(const evidenceId of evidenceIds)store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,evidenceId);
+ await insertMemoryRow(store.db,id,createdAt,value);
+ for(const evidenceId of evidenceIds)await store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',$1,'item',$2,'evidence','{}',now())", [id,evidenceId]);
  return value;
 }
 
@@ -82,7 +84,7 @@ test('a third-party recording manifest contributes owner routes, source capabili
 test('trusted assembly connector manifests register new source kinds and owner routes without core edits',async t=>{
   const {ctx,directory,sources,store}=await fixture(t),modulePath=join(directory,'synthetic-connector.mjs');
   const materials=new MaterialStore(store),organizers=new MaterialOrganizerRuntime(store,materials);ctx.materials=materials;ctx.materialOrganizers=organizers;
-  await assert.rejects(Promise.resolve().then(()=>sources.register({id:'synthetic-notes',name:'Synthetic notes',kind:'synthetic.notes',deviceId:'synthetic-notes',platform:'import'})),/Source adapter is not installed/);
+  await assert.rejects(Promise.resolve().then(async ()=>await sources.register({id:'synthetic-notes',name:'Synthetic notes',kind:'synthetic.notes',deviceId:'synthetic-notes',platform:'import'})),/Source adapter is not installed/);
   await writeFile(modulePath,`import {createHash} from 'node:crypto';
 export const events=[];
 const materialId=(sourceId,externalId)=>'mat_'+createHash('sha256').update(JSON.stringify([sourceId,externalId])).digest('hex');
@@ -94,10 +96,10 @@ export default {
       id:'synthetic.note-bundle',version:'1',slot:'source-item',priority:10,
       select:record=>record.provenance?.sourceId==='synthetic-notes'?{sourceId:record.provenance.sourceId,externalId:record.provenance.externalId}:undefined,
       identity:group=>materialId(group.sourceId,group.externalId),
-      build(reader,group){const record=reader.sourceHead();if(!record)return;
+      async build(reader,group){const record=await reader.sourceHead();if(!record)return;
         return {id:materialId(group.sourceId,group.externalId),kind:'synthetic.note-bundle',schemaVersion:1,title:record.windowTitle||'Synthetic',origin:{...group,deviceId:record.deviceId,firstAt:record.capturedAt,lastAt:record.capturedAt},
           blocks:[{id:'body',kind:'text',format:'plain',text:record.ocrText,memberIds:[record.id]}],members:[{id:record.id,kind:'capture',ref:'capture:'+record.id}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}};}
-    });ctx.sources.register({id:'synthetic-notes',name:'Synthetic notes',kind:'synthetic.notes',deviceId:'synthetic-notes',platform:'import'});events.push('init');},
+    });await ctx.sources.register({id:'synthetic-notes',name:'Synthetic notes',kind:'synthetic.notes',deviceId:'synthetic-notes',platform:'import'});events.push('init');},
     status(){return {ready:true};},
     configure(host){host.ownerRoute({method:'POST',path:'/api/connectors/synthetic/sync',handler:request=>ctx.sources.upsert('synthetic-notes',{externalId:'note-1',revision:'v1',observedAt:'2026-09-01T00:00:00Z',title:'Synthetic',text:String(request.body.text),kind:'file',layer:'original'})});host.oauthCallback({path:'/oauth/synthetic/callback',complete:async(state,code)=>{if(!state.startsWith('synthetic.')||code!=='valid')throw Error('invalid');events.push('callback');},successMessage:'Connected',failureMessage:'Invalid callback'});},
     close(){unregisterOrganizer?.();events.push('close');}
@@ -111,16 +113,16 @@ export default {
   assert.equal((await app.inject({method:'POST',url:route,headers:{'content-type':'application/json'},payload:'{"'})).statusCode,401);
   assert.equal((await app.inject({url:'/api/connectors/status',headers:{authorization:`Bearer ${owner}`}})).json().synthetic.ready,true);
   const synced=await app.inject({method:'POST',url:route,headers:{authorization:`Bearer ${owner}`},payload:{text:'Generated fixture note'}});
-  assert.equal(synced.statusCode,200);assert.equal(sources.getItem('synthetic-notes','note-1')?.text,'Generated fixture note');
-  await organizers.tick();const organized=materials.list({sourceId:'synthetic-notes'}).items;
+  assert.equal(synced.statusCode,200);assert.equal((await sources.getItem('synthetic-notes','note-1'))?.text,'Generated fixture note');
+  await organizers.tick();const organized=(await materials.list({sourceId:'synthetic-notes'})).items;
   assert.equal(organized.length,1);assert.equal(organized[0].kind,'synthetic.note-bundle');
-  assert.equal(materials.read(organized[0].ref).text,'Generated fixture note\n');
+  assert.equal((await materials.read(organized[0].ref)).text,'Generated fixture note\n');
   const invalid=await app.inject({url:'/oauth/synthetic/callback?state=short&code=valid'});assert.equal(invalid.statusCode,400);assert.equal(invalid.headers['content-security-policy'],"default-src 'none'; style-src 'none'");
   const callback=await app.inject({url:`/oauth/synthetic/callback?state=synthetic.${'a'.repeat(32)}&code=valid`});assert.equal(callback.statusCode,200);assert.equal(callback.body,'Connected');
   const loaded=await import(pathToFileURL(modulePath).href) as {events:string[]};assert.deepEqual(loaded.events,['create','init','callback']);
   await connectors.close();assert.deepEqual(module.events,['create','init','callback','close']);
   assert.ok(!organizers.registry.list().some(value=>value.id==='synthetic.note-bundle'));
-  assert.equal(sources.getSource('synthetic-notes').enabled,false);assert.equal(sources.getSource('synthetic-notes').status?.code,'source_adapter_unavailable');
+  assert.equal((await sources.getSource('synthetic-notes')).enabled,false);assert.equal((await sources.getSource('synthetic-notes')).status?.code,'source_adapter_unavailable');
   await assert.rejects(sources.upsert('synthetic-notes',item()),/Source is paused/);
 });
 
@@ -197,7 +199,7 @@ test('MCP material tools expose bounded formal revisions without original member
   const {ctx,store,sources}=await fixture(t),materials=new MaterialStore(store);ctx.materials=materials;
   const original=await sources.upsert('allowed',{...item('Generated evidence body'),externalId:'synthetic-material'});
   const id=materialId('allowed','synthetic-material');
-  const saved=materials.publish({id,kind:'document',schemaVersion:1,title:'Generated note',origin:{sourceId:'allowed',externalId:'synthetic-material'},blocks:[{id:'body',kind:'text',format:'plain',text:'Generated evidence body',memberIds:[original.id]}],members:[{id:original.id,kind:'capture',ref:`capture:${original.id}`,locator:{line:1}}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
+  const saved=await materials.publish({id,kind:'document',schemaVersion:1,title:'Generated note',origin:{sourceId:'allowed',externalId:'synthetic-material'},blocks:[{id:'body',kind:'text',format:'plain',text:'Generated evidence body',memberIds:[original.id]}],members:[{id:original.id,kind:'capture',ref:`capture:${original.id}`,locator:{line:1}}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
   const app=Fastify(),connector=registerMcp(app,mcpContext(ctx));t.after(async()=>{await connector.close();await app.close();});
   const call=async(token:string,id:number,method:string,params:Record<string,unknown>={})=>{
     const result=await app.inject({method:'POST',url:'/mcp',headers:{authorization:`Bearer ${token}`,'content-type':'application/json',accept:'application/json, text/event-stream'},payload:{jsonrpc:'2.0',id,method,params}});
@@ -214,8 +216,8 @@ test('MCP material tools expose bounded formal revisions without original member
   assert.equal(read.items[0].text,'Generated');assert.ok(!JSON.stringify(read).includes(original.id));
   const mixed=jsonResult(await call(readToken,5,'tools/call',{name:'mote_read',arguments:{refs:[saved.ref,`capture:${original.id}`]}}));
   assert.equal(mixed.items.length,2);assert.equal(mixed.items[0].ref,saved.ref);assert.equal(mixed.items[1].ref,`capture:${original.id}`);assert.deepEqual(mixed.missingRefs,[]);
-  const oldAnchor=materials.evidenceIds(saved.ref)[0];
-  const revised=materials.publish({id,kind:'document',schemaVersion:1,title:'Generated corrected note',origin:{sourceId:'allowed',externalId:'synthetic-material'},
+  const oldAnchor=(await materials.evidenceIds(saved.ref))[0];
+  const revised=await materials.publish({id,kind:'document',schemaVersion:1,title:'Generated corrected note',origin:{sourceId:'allowed',externalId:'synthetic-material'},
     blocks:[{id:'body',kind:'text',format:'plain',text:'Generated corrected body',memberIds:[original.id]}],
     members:[{id:original.id,kind:'capture',ref:`capture:${original.id}`}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}},
     {expectedRevision:saved.revision});
@@ -230,7 +232,7 @@ test('MCP material tools expose bounded formal revisions without original member
   assert.equal((await call(readToken,12,'tools/call',{name:'mote_read',arguments:{refs:[revised.ref],view:'evidence'}})).isError,true);
   const largeOne=await sources.upsert('allowed',{...item('A'.repeat(12000)),externalId:'large-1'});
   const largeTwo=await sources.upsert('allowed',{...item('B'.repeat(12000)),externalId:'large-2'});
-  const largeMat=materials.publish({id:materialId('allowed','large-1'),kind:'document',schemaVersion:1,title:'Large generated material',
+  const largeMat=await materials.publish({id:materialId('allowed','large-1'),kind:'document',schemaVersion:1,title:'Large generated material',
     origin:{sourceId:'allowed',externalId:'large-1'},blocks:[{id:'body',kind:'text',format:'plain',text:'A'.repeat(12000),memberIds:[largeOne.id]}],
     members:[{id:largeOne.id,kind:'capture',ref:`capture:${largeOne.id}`}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
   const budgetedMixedResp=await call(readToken,14,'tools/call',{name:'mote_read',arguments:{refs:[largeMat.ref,`capture:${largeTwo.id}`],length:12000}});
@@ -248,16 +250,16 @@ test('MCP model reads cannot discover or expand generated screen and Coding orig
   const screenId=randomUUID(),at='2026-09-20T01:00:00.000Z';
   await store.ingest({id:screenId,deviceId:'generated-screen',deviceName:'Generated screen',platform:'macos',source:'screen',
     capturedAt:at,durationMs:5000,appId:'generated.app',appName:'Generated App',ocrText:'MCP_SCREEN_RAW_SECRET'});
-  const screen=materials.publish({id:materialId('screen:generated','group'),kind:'mote.screen-segment',schemaVersion:1,title:'Generated screen summary',
+  const screen=await materials.publish({id:materialId('screen:generated','group'),kind:'mote.screen-segment',schemaVersion:1,title:'Generated screen summary',
     origin:{sourceId:'screen:generated',externalId:'group',deviceId:'generated-screen',firstAt:at,lastAt:at},
     blocks:[{id:'summary',kind:'text',format:'plain',text:'Generated screen summary',memberIds:[screenId]}],
     members:[{id:screenId,kind:'capture',ref:`capture:${screenId}`}],coverage:{state:'partial'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  sources.register({id:'generated-coding',name:'Generated Coding',kind:'coding-agent',deviceId:'generated-coding',platform:'import'});
+  await sources.register({id:'generated-coding',name:'Generated Coding',kind:'coding-agent',deviceId:'generated-coding',platform:'import'});
   const coding=await sources.upsert('generated-coding',{externalId:'event-1',revision:'1',observedAt:at,title:'Generated Coding event',
     text:'MCP_CODING_RAW_SECRET',kind:'message',layer:'original',document:{coding:{version:1,provider:'codex',projectKey:'generated-project',sessionId:'generated-session',eventId:'event-1',role:'user',part:0,parts:1}}});
-  const segment=store.archive.save('generated-screen-segment','generated-screen-segment','1',
+  const segment=await store.archive.save('generated-screen-segment','generated-screen-segment','1',
     {kind:'segment',text:'Generated processed screen segment',metadata:{complete:true,citations:[screenId]}},
-    [{id:screenId,fingerprint:store.archive.fingerprint(screenId)!}],'fixture','1','fixture');
+    [{id:screenId,fingerprint:(await store.archive.fingerprint(screenId))!}],'fixture','1','fixture');
   const app=Fastify(),connector=registerMcp(app,mcpContext(ctx));t.after(async()=>{await connector.close();await app.close();});
   let sequence=0;
   const call=async(name:string,args:Record<string,unknown>={})=>{
@@ -304,29 +306,29 @@ test('MCP pages ordinary, screen and Coding Materials with one raw pending fallb
     const externalId=`page-item-${n}`,receipt=await sources.upsert('allowed',{externalId,revision:'1',observedAt:at,
       title:`Generated ${n}`,text:`PAGE_TOKEN original ${n}`,kind:'message',layer:'original'});
     if(n===2){expected.add(receipt.id);continue;}
-    const id=materialId('allowed',externalId),material=materials.publish({id,kind:'mote.message',schemaVersion:1,title:`Generated material ${n}`,
+    const id=materialId('allowed',externalId),material=await materials.publish({id,kind:'mote.message',schemaVersion:1,title:`Generated material ${n}`,
       origin:{sourceId:'allowed',externalId,deviceId:'synthetic-device',firstAt:at,lastAt:at},
       blocks:[{id:'body',kind:'text',format:'plain',text:`PAGE_TOKEN processed ${n}`,memberIds:[receipt.id]}],
       members:[{id:receipt.id,kind:'capture',ref:`capture:${receipt.id}`}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-    materials.setSearchable(id,true);expected.add(materials.evidenceIds(material.ref)[0]);
+    await materials.setSearchable(id,true);expected.add((await materials.evidenceIds(material.ref))[0]);
   }
   const screenId=randomUUID();await store.ingest({id:screenId,deviceId:'generated-screen',deviceName:'Generated screen',platform:'macos',source:'screen',
     capturedAt:at,durationMs:5000,appId:'generated.app',appName:'Generated App',ocrText:'PAGE_TOKEN raw screen'});
-  const screenIdMaterial=materialId('screen:generated','page-screen'),screen=materials.publish({id:screenIdMaterial,kind:'mote.screen-segment',schemaVersion:1,title:'Generated compressed screen',
+  const screenIdMaterial=materialId('screen:generated','page-screen'),screen=await materials.publish({id:screenIdMaterial,kind:'mote.screen-segment',schemaVersion:1,title:'Generated compressed screen',
     origin:{sourceId:'screen:generated',externalId:'page-screen',deviceId:'generated-screen',firstAt:at,lastAt:at},
     blocks:[{id:'summary',kind:'text',format:'plain',text:'PAGE_TOKEN compressed screen summary',memberIds:[screenId]}],
     members:[{id:screenId,kind:'capture',ref:`capture:${screenId}`}],coverage:{state:'partial'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  materials.setSearchable(screen.id,true);expected.add(materials.evidenceIds(screen.ref)[0]);
-  sources.register({id:'page-coding',name:'Generated Coding',kind:'coding-agent',deviceId:'coding-device',platform:'import'});
+  await materials.setSearchable(screen.id,true);expected.add((await materials.evidenceIds(screen.ref))[0]);
+  await sources.register({id:'page-coding',name:'Generated Coding',kind:'coding-agent',deviceId:'coding-device',platform:'import'});
   const codingRaw=await sources.upsert('page-coding',{externalId:'event-1',revision:'1',observedAt:at,title:'Generated Coding raw',
     text:'PAGE_TOKEN Coding raw',kind:'message',layer:'original',document:{coding:{version:1,provider:'codex',projectKey:'page-project',sessionId:'page-session',eventId:'event-1',role:'user',part:0,parts:1}}});
-  const codingId=materialId('page-coding','page-session'),coding=materials.publish({id:codingId,kind:'mote.coding-session',schemaVersion:CODING_DIALOGUE_SCHEMA_VERSION,title:'Generated Coding session',
+  const codingId=materialId('page-coding','page-session'),coding=await materials.publish({id:codingId,kind:'mote.coding-session',schemaVersion:CODING_DIALOGUE_SCHEMA_VERSION,title:'Generated Coding session',
     origin:{sourceId:'page-coding',externalId:'page-session',deviceId:'coding-device',firstAt:at,lastAt:at,provider:'codex',projectKey:'page-project',sessionId:'page-session'},
     blocks:[{id:'session',kind:'text',format:'markdown-fragment',text:'PAGE_TOKEN whole Coding session',memberIds:['archive-member']}],
     members:[{id:'archive-member',kind:'archive',ref:'archive:page-coding/page-session'}],coverage:{state:'partial'},
     artifacts:[{key:'conversation',state:'ready',revision:'generated-clean-conversation-1'}],
     fidelity:{state:'derived',limitations:['tool_bodies_omitted','host_context_omitted']},retention:{original:'retained',policy:'keep'}});
-  materials.setSearchable(coding.id,true);expected.add(materials.evidenceIds(coding.ref)[0]);
+  await materials.setSearchable(coding.id,true);expected.add((await materials.evidenceIds(coding.ref))[0]);
   await materials.index!.tick();
   const app=Fastify(),connector=registerMcp(app,mcpContext(ctx));t.after(async()=>{await connector.close();await app.close();});
   let sequence=0;
@@ -346,9 +348,9 @@ test('MCP pages ordinary, screen and Coding Materials with one raw pending fallb
     assert.ok(!ids.includes(screenId));assert.ok(!ids.includes(codingRaw.id));
   }
   const codingResults=await call('mote_search',{query:'whole Coding session',limit:2});
-  assert.ok(codingResults.items.some((value:any)=>value.id===materials.evidenceIds(coding.ref)[0]));
+  assert.ok((await Promise.all(codingResults.items.map(async (value:any)=>value.id===(await materials.evidenceIds(coding.ref))[0]))).some(Boolean));
   const materialRead=await call('mote_read',{refs:[coding.ref]});assert.match(materialRead.items[0].text,/whole Coding session/);
-  const anchorRead=await call('mote_read',{refs:[`capture:${materials.evidenceIds(coding.ref)[0]}`]});
+  const anchorRead=await call('mote_read',{refs:[`capture:${(await materials.evidenceIds(coding.ref))[0]}`]});
   assert.match(anchorRead.items[0].text,/whole Coding session/);assert.ok(!JSON.stringify(anchorRead).includes(codingRaw.id));
 });
 
@@ -368,11 +370,11 @@ test('MCP real SDK isolates read/write credentials, scopes writes and exposes bo
   const names=(await reader.listTools()).tools.map(tool=>tool.name);
   assert.deepEqual([...names].sort(),['mote_activity','mote_context','mote_memories','mote_read','mote_search','mote_segments','mote_sources','mote_status']);
   assert.deepEqual((await writer.listTools()).tools.map(tool=>tool.name),['mote_put_item']);
-  const otherBefore=JSON.stringify(sources.getSource('other'));
-  const refused=await writer.callTool({name:'mote_put_item',arguments:{sourceId:'other',item:item()}});assert.equal(refused.isError,true);assert.equal(sources.listItems({sourceId:'other'}).items.length,0);
+  const otherBefore=JSON.stringify(await sources.getSource('other'));
+  const refused=await writer.callTool({name:'mote_put_item',arguments:{sourceId:'other',item:item()}});assert.equal(refused.isError,true);assert.equal((await sources.listItems({sourceId:'other'})).items.length,0);
   assert.equal(jsonResult(refused).error,'mcp_write_scope_denied');
-  assert.equal(JSON.stringify(sources.getSource('other')),otherBefore,'a denied write leaves the target source untouched');
-  assert.equal((store.db.prepare('SELECT COUNT(*) AS count FROM memories').get() as {count:number}).count,0,'a denied write admits no Memory');
+  assert.equal(JSON.stringify(await sources.getSource('other')),otherBefore,'a denied write leaves the target source untouched');
+  assert.equal((await store.db.get('SELECT COUNT(*) AS count FROM memories') as {count:number}).count,0,'a denied write admits no Memory');
   const event={...item('x'.repeat(14000)),metadata:{version:1,file:{sizeBytes:14000,createdAt:'2026-09-01T00:00:00Z'}}};
   const written=jsonResult(await writer.callTool({name:'mote_put_item',arguments:{sourceId:'allowed',item:event}}));assert.equal(written.duplicate,false);
   assert.equal(jsonResult(await writer.callTool({name:'mote_put_item',arguments:{sourceId:'allowed',item:event}})).duplicate,true);
@@ -397,6 +399,7 @@ test('MCP real SDK isolates read/write credentials, scopes writes and exposes bo
   assert.equal(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'items',deviceId:'synthetic-other'}})).items.length,0);
   await writer.callTool({name:'mote_put_item',arguments:{sourceId:'allowed',item:{...revised,revision:randomUUID(),observedAt:new Date(Date.now()+2000).toISOString(),deleted:true,text:''}}});
   assert.equal(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'items'}})).items.length,0);
+  assert.deepEqual(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'history',sourceId:'allowed',externalId:event.externalId}})).items,[]);
   assert.equal(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'items',includeDeleted:true}})).items.length,0,
     'a model read credential cannot expand a tombstoned source item');
   assert.deepEqual(jsonResult(await reader.callTool({name:'mote_read',arguments:{refs:fixtureCaptureRefs([revision.id]),view:'evidence'}})).items,[],
@@ -457,7 +460,7 @@ test('stopping the MCP transport closes its session, restart reuses the mounted 
 
 test('remote MCP uses official HTTP SDK, selected resources, explicit readonly tools and restoration revisions',async t=>{
   const {ctx,sources}=await fixture(t);ctx.config.connectors!.allowLocalMcp=true;
-  sources.register({id:'remote',name:'Synthetic remote',kind:'mcp',deviceId:'remote-fixture',platform:'import'});
+  await sources.register({id:'remote',name:'Synthetic remote',kind:'mcp',deviceId:'remote-fixture',platform:'import'});
   let text='Version A',mutations=0,resourceReads=0,toolReads=0;const remoteApp=Fastify();
   remoteApp.all('/mcp',async(req,reply)=>{
     assert.equal(req.headers.authorization,'Bearer synthetic-remote-token');
@@ -473,23 +476,23 @@ test('remote MCP uses official HTTP SDK, selected resources, explicit readonly t
   const discovery=await remote.discover(target);assert.equal(discovery.resources.length,1);assert.equal(discovery.tools.find(t=>t.name==='unsafe-write')?.readOnly,false);
   const input={...target,sourceId:'remote',resourceUris:['fixture://document']};
   assert.equal((await remote.import(input)).imported,1);assert.equal((await remote.import(input)).duplicates,1);
-  const first=sources.listItems({sourceId:'remote'}).items[0];text='Version B';await remote.import(input);text='Version A';await remote.import(input);
-  const current=sources.listItems({sourceId:'remote'}).items[0];assert.equal(current.text,'Version A');assert.notEqual(current.revision,first.revision);assert.equal(sources.history('remote',current.externalId).length,3);
+  const first=(await sources.listItems({sourceId:'remote'})).items[0];text='Version B';await remote.import(input);text='Version A';await remote.import(input);
+  const current=(await sources.listItems({sourceId:'remote'})).items[0];assert.equal(current.text,'Version A');assert.notEqual(current.revision,first.revision);assert.equal((await sources.history('remote',current.externalId)).length,3);
   await assert.rejects(remote.import({...target,sourceId:'remote',tool:{name:'unsafe-write',arguments:{},confirmedReadOnly:true}}),/mcp_tool_not_readonly/);assert.equal(mutations,0);
   assert.equal((await remote.import({...target,sourceId:'remote',tool:{name:'read-note',arguments:{},confirmedReadOnly:true}})).imported,1);
   await assert.rejects(remote.import({...target,sourceId:'remote',tool:{name:'read-note',arguments:{}}}));
-  sources.register({id:'reference',name:'Metadata only',kind:'mcp',deviceId:'reference',platform:'import',retention:'reference'});
+  await sources.register({id:'reference',name:'Metadata only',kind:'mcp',deviceId:'reference',platform:'import',retention:'reference'});
   const reads=resourceReads,toolCalls=toolReads;
   assert.equal((await remote.import({...input,sourceId:'reference'})).imported,1);
-  assert.equal(resourceReads,reads,'Reference import must not read the resource body');assert.equal(sources.listItems({sourceId:'reference'}).items[0].text,'');
+  assert.equal(resourceReads,reads,'Reference import must not read the resource body');assert.equal((await sources.listItems({sourceId:'reference'})).items[0].text,'');
   await assert.rejects(remote.import({...target,sourceId:'reference',tool:{name:'read-note',arguments:{},confirmedReadOnly:true}}),/reference_tool_denied/);assert.equal(toolReads,toolCalls);
-  const external=JSON.stringify(sources.listItems({sourceId:'remote'}));assert.ok(!external.includes(target.token));
+  const external=JSON.stringify(await sources.listItems({sourceId:'remote'}));assert.ok(!external.includes(target.token));
   await remote.close();await assert.rejects(remote.discover(target),/connector_closed/);
 });
 
 test('remote MCP reconciles complete resource membership across shrink, empty, failure and restart',async t=>{
   const {ctx,sources,store}=await fixture(t);ctx.config.connectors!.allowLocalMcp=true;
-  sources.register({id:'manifest',name:'Generated resource',kind:'mcp',deviceId:'fixture',platform:'import'});
+  await sources.register({id:'manifest',name:'Generated resource',kind:'mcp',deviceId:'fixture',platform:'import'});
   let parts=['Generated first','Generated tail','Generated final'],fail=false;
   const remoteApp=Fastify();remoteApp.all('/mcp',async(req,reply)=>{
     if(req.method!=='POST')return reply.code(405).send();
@@ -499,26 +502,26 @@ test('remote MCP reconciles complete resource membership across shrink, empty, f
   });
   await remoteApp.listen({host:'127.0.0.1',port:0});let remote=new RemoteMcp(remoteMcpContext(ctx));t.after(async()=>{await remote.close();await remoteApp.close();});
   const input={url:remoteApp.listeningOrigin+'/mcp',sourceId:'manifest',resourceUris:['fixture://membership']};
-  await remote.import(input);assert.equal(sources.listItems({sourceId:'manifest'}).items.length,3);
-  const old=sources.listItems({sourceId:'manifest'}).items;
+  await remote.import(input);assert.equal((await sources.listItems({sourceId:'manifest'})).items.length,3);
+  const old=(await sources.listItems({sourceId:'manifest'})).items;
   parts=['Generated revised'];fail=true;await assert.rejects(remote.import(input));
-  assert.equal(sources.listItems({sourceId:'manifest'}).items.length,3,'failed read cannot retract members');fail=false;
+  assert.equal((await sources.listItems({sourceId:'manifest'})).items.length,3,'failed read cannot retract members');fail=false;
   await remote.close();remote=new RemoteMcp(remoteMcpContext(ctx));await remote.import(input);
-  assert.deepEqual(sources.listItems({sourceId:'manifest'}).items.map(item=>item.text),['Generated revised']);
-  assert.equal(sources.listItems({sourceId:'manifest',includeDeleted:true}).items.filter(item=>item.deleted).length,2);
-  for(const prior of old.filter(item=>item.text!=='Generated first'))assert.equal(sources.getItem('manifest',prior.externalId)?.deleted,true);
-  store.db.exec("CREATE TRIGGER fixture_manifest_failure BEFORE UPDATE ON mcp_import_manifests BEGIN SELECT RAISE(ABORT,'generated manifest failure'); END");
+  assert.deepEqual((await sources.listItems({sourceId:'manifest'})).items.map(item=>item.text),['Generated revised']);
+  assert.equal((await sources.listItems({sourceId:'manifest',includeDeleted:true})).items.filter(item=>item.deleted).length,2);
+  for(const prior of old.filter(item=>item.text!=='Generated first'))assert.equal((await sources.getItem('manifest',prior.externalId))?.deleted,true);
+  const restore=await rejectPgWrites(store,'plugin_kv','UPDATE');
   parts=['Generated retry','Generated added'];await assert.rejects(remote.import(input));
-  assert.deepEqual(sources.listItems({sourceId:'manifest'}).items.map(item=>item.text),['Generated revised'],'member writes and manifest roll back together');
-  store.db.exec('DROP TRIGGER fixture_manifest_failure');await remote.import(input);assert.equal(sources.listItems({sourceId:'manifest'}).items.length,2);
-  parts=[];await remote.import(input);assert.equal(sources.listItems({sourceId:'manifest'}).items.length,0);
+  assert.deepEqual((await sources.listItems({sourceId:'manifest'})).items.map(item=>item.text),['Generated revised'],'member writes and manifest roll back together');
+  await restore();await remote.import(input);assert.equal((await sources.listItems({sourceId:'manifest'})).items.length,2);
+  parts=[];await remote.import(input);assert.equal((await sources.listItems({sourceId:'manifest'})).items.length,0);
   assert.deepEqual(await remote.import(input),{imported:0,duplicates:0});
-  parts=['Generated restored'];await remote.import(input);assert.deepEqual(sources.listItems({sourceId:'manifest'}).items.map(item=>item.text),parts);
+  parts=['Generated restored'];await remote.import(input);assert.deepEqual((await sources.listItems({sourceId:'manifest'})).items.map(item=>item.text),parts);
 });
 
 test('remote MCP import closes a disconnected session without replaying an unknown submission and only an explicit restart retries',async t=>{
   const {ctx,sources}=await fixture(t);ctx.config.connectors!.allowLocalMcp=true;
-  sources.register({id:'remote-disconnect',name:'Generated disconnect source',kind:'mcp',deviceId:'remote-disconnect',platform:'import'});
+  await sources.register({id:'remote-disconnect',name:'Generated disconnect source',kind:'mcp',deviceId:'remote-disconnect',platform:'import'});
   let reads=0,mode:'ok'|'drop'|'hang'='drop';
   let started!:()=>void,start=new Promise<void>(resolve=>started=resolve);
   let closed!:()=>void,closedSignal=new Promise<void>(resolve=>closed=resolve);
@@ -544,8 +547,8 @@ test('remote MCP import closes a disconnected session without replaying an unkno
   await assert.rejects(remote.import(input),(error:any)=>error.code==='mcp_network_error'&&error.statusCode===502);
   await closedSignal;
   assert.equal(reads,1,'a disconnected read result is unknown and must not be retried');
-  assert.equal(sources.listItems({sourceId:'remote-disconnect'}).items.length,0);
-  assert.equal(sources.getSource('remote-disconnect').status?.state,'error');
+  assert.equal((await sources.listItems({sourceId:'remote-disconnect'})).items.length,0);
+  assert.equal((await sources.getSource('remote-disconnect')).status?.state,'error');
   await new Promise(resolve=>setTimeout(resolve,50));assert.equal(reads,1,'the failed import stays single-shot');
   mode='hang';reads=0;start=new Promise<void>(resolve=>started=resolve);closedSignal=new Promise<void>(resolve=>closed=resolve);
   const pending=remote.import(input);
@@ -554,12 +557,12 @@ test('remote MCP import closes a disconnected session without replaying an unkno
   await assert.rejects(pending,(error:any)=>error.code==='mcp_import_failed'&&error.statusCode===502);
   await closedSignal;
   assert.equal(reads,1,'stopping the client mid-import closes the session without a blind replay');
-  assert.equal(sources.listItems({sourceId:'remote-disconnect'}).items.length,0,'an abandoned import commits no source item');
+  assert.equal((await sources.listItems({sourceId:'remote-disconnect'})).items.length,0,'an abandoned import commits no source item');
   mode='ok';reads=0;
   const restarted=new RemoteMcp(remoteMcpContext(ctx));t.after(async()=>{await restarted.close();});
   assert.deepEqual(await restarted.import(input),{imported:1,duplicates:0},'only an explicit retry after restart resumes the import');
-  assert.deepEqual(sources.listItems({sourceId:'remote-disconnect'}).items.map(item=>item.text),['Generated imported after explicit retry']);
-  assert.equal(sources.getSource('remote-disconnect').status?.state,'idle');
+  assert.deepEqual((await sources.listItems({sourceId:'remote-disconnect'})).items.map(item=>item.text),['Generated imported after explicit retry']);
+  assert.equal((await sources.getSource('remote-disconnect')).status?.state,'idle');
 });
 
 test('remote fetch allows LAN/Tailscale and bounded redirects while rejecting credentials, metadata IPs and redirect loops',async t=>{
@@ -612,39 +615,40 @@ test('Google provider counters and page order retain evidence across restart whi
     return url.searchParams.has('pageToken')?Response.json({items:[ordered[1]],nextSyncToken:'generated-sync'}):Response.json({items:[ordered[0]],nextPageToken:reverse?'different-page-token':'generated-page'});
   });
   let connector=deps.connector;t.after(()=>connector.close());await connector.init();await deps.authorize();await connector.select({calendarIds:[calendar.id]});
-  assert.equal((await connector.sync()).imported,2);const source=sources.listSources().find(s=>s.kind==='google-calendar')!,initial=sources.getItem(source.id,first.id)!;
+  assert.equal((await connector.sync()).imported,2);const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!,initial=(await sources.getItem(source.id,first.id))!;
   reverse=true;events=events.map(e=>({...e,etag:'different-provider-counter'}));
-  assert.deepEqual(await connector.sync(),{imported:0,duplicates:2,calendars:1});assert.deepEqual(sources.getItem(source.id,first.id),initial);
-  assert.equal(store.db.prepare("SELECT count(*) n FROM changes WHERE operation='supersede'").get()!.n,0);
+  assert.deepEqual(await connector.sync(),{imported:0,duplicates:2,calendars:1});assert.deepEqual(await sources.getItem(source.id,first.id),initial);
+  assert.equal((await store.db.get("SELECT count(*) n FROM changes WHERE operation='supersede'"))!.n,0);
   // Recreate the connector using the persisted OAuth/checkpoint state and the same fixture transport.
   await connector.close();const restarted=googleFixture(ctx,url=>{
     if(url.pathname.endsWith('/calendarList'))return Response.json({items:[calendar]});
     return Response.json({items:events,nextSyncToken:'generated-next-sync'});
   });connector=restarted.connector;await connector.init();
   assert.equal((await connector.sync()).imported,0);
-  let prior=sources.getItem(source.id,first.id)!;
+  let prior=(await sources.getItem(source.id,first.id))!;
   for(const patch of [{updated:'2026-09-02T00:00:00Z'},{created:'2025-01-02T00:00:00Z'},{status:'tentative'},{summary:'Generated changed title'},{description:'Generated changed body'},{start:{dateTime:new Date(Date.parse(first.start.dateTime)+60000).toISOString()}},{htmlLink:'https://calendar.google.com/generated-event'},{status:'cancelled'}]){
     events[0]={...events[0],...patch};assert.equal((await connector.sync()).imported,1);
-    const next=sources.getItem(source.id,first.id)!;assert.notEqual(next.revision,prior.revision);assert.notEqual(next.captureId,prior.captureId);
+    const next=(await sources.getItem(source.id,first.id))!;assert.notEqual(next.revision,prior.revision);assert.notEqual(next.captureId,prior.captureId);
     assert.equal((await connector.sync()).imported,0);prior=next;
   }
-  events[0]=first;await connector.sync();assert.notEqual(sources.getItem(source.id,first.id)!.revision,initial.revision);
+  events[0]=first;await connector.sync();assert.notEqual((await sources.getItem(source.id,first.id))!.revision,initial.revision);
 });
 
 test('saving Google selection preserves paused originals and requires an explicit source resume',async t=>{
-  const {ctx,sources}=await fixture(t),second={...calendar,id:'generated-new-calendar',summary:'Generated newly selected calendar'},eventReads:string[]=[];
+  const {ctx,sources,store}=await fixture(t),second={...calendar,id:'generated-new-calendar',summary:'Generated newly selected calendar'},eventReads:string[]=[];
   let listed=[calendar];
   const {connector,authorize}=googleFixture(ctx,url=>{if(url.pathname.endsWith('/calendarList'))return Response.json({items:listed});eventReads.push(url.pathname);return Response.json({items:[googleEvent('generated-event','Generated retained original')],nextSyncToken:'generated-sync'});});
   await connector.init();t.after(()=>connector.close());await authorize();await connector.select({calendarIds:[calendar.id]});
-  assert.equal((await connector.sync()).imported,1);const originalSource=sources.listSources().find(source=>source.kind==='google-calendar')!,original=sources.getItem(originalSource.id,'generated-event')!;
-  sources.update(originalSource.id,{enabled:false,initialSync:'new_only'});const context=sources.updateContext(originalSource.id,{expectedVersion:0,description:'Generated independent paused source description'});
+  assert.equal((await connector.sync()).imported,1);const originalSource=(await sources.listSources()).find(source=>source.kind==='google-calendar')!,original=(await sources.getItem(originalSource.id,'generated-event'))!;
+  await sources.update(originalSource.id,{enabled:false,initialSync:'new_only'});const context=await sources.updateContext(originalSource.id,{expectedVersion:0,description:'Generated independent paused source description'});
   listed=[{...calendar,summary:'Generated renamed existing calendar'},second];eventReads.length=0;
   await connector.select({calendarIds:[calendar.id,second.id]});
-  const paused=sources.getSource(originalSource.id);assert.equal(paused.enabled,false);assert.equal(paused.initialSync,'new_only');assert.deepEqual(paused.sourceContext,{version:context.version,fingerprint:context.fingerprint});assert.deepEqual(sources.contexts.current(originalSource.id),context);assert.match(paused.name,/Generated renamed existing calendar/);
-  assert.equal(sources.listSources().filter(source=>source.kind==='google-calendar'&&source.enabled).length,1,'A genuinely new selected calendar retains normal enabled registration');
-  assert.equal((await connector.sync()).calendars,1);assert.equal(eventReads.length,1);assert.ok(eventReads[0].includes(encodeURIComponent(second.id)),'The paused calendar is never read');assert.equal(sources.getItem(originalSource.id,'generated-event')!.captureId,original.captureId);
-  await authorize();await connector.select({calendarIds:[calendar.id]});assert.equal(sources.getSource(originalSource.id).enabled,false,'Reauthorization and saving cannot restore an archived source');eventReads.length=0;assert.deepEqual(await connector.sync(),{imported:0,duplicates:0,calendars:0});assert.deepEqual(eventReads,[]);
-  sources.update(originalSource.id,{enabled:true});assert.equal((await connector.sync()).calendars,1,'The existing explicit source resume remains effective');assert.equal(eventReads.length,1);
+  const paused=await sources.getSource(originalSource.id);assert.equal(paused.enabled,false);assert.equal(paused.initialSync,'new_only');assert.deepEqual(paused.sourceContext,{version:context.version,fingerprint:context.fingerprint});assert.deepEqual(await sources.contexts.current(originalSource.id),context);assert.match(paused.name,/Generated renamed existing calendar/);
+  assert.equal((await sources.listSources()).filter(source=>source.kind==='google-calendar'&&source.enabled).length,1,'A genuinely new selected calendar retains normal enabled registration');
+  assert.equal((await connector.sync()).calendars,1);assert.equal(eventReads.length,1);assert.ok(eventReads[0].includes(encodeURIComponent(second.id)),'The paused calendar is never read');assert.equal(await sources.getItem(originalSource.id,'generated-event'),undefined,'paused content stays hidden');
+  assert.equal((await store.ownerArchiveEvidence([original.captureId]))[0].id,original.captureId);
+  await authorize();await connector.select({calendarIds:[calendar.id]});assert.equal((await sources.getSource(originalSource.id)).enabled,false,'Reauthorization and saving cannot restore an archived source');eventReads.length=0;assert.deepEqual(await connector.sync(),{imported:0,duplicates:0,calendars:0});assert.deepEqual(eventReads,[]);
+  await sources.update(originalSource.id,{enabled:true});assert.equal((await sources.getItem(originalSource.id,'generated-event'))!.captureId,original.captureId);assert.equal((await connector.sync()).calendars,1,'The existing explicit source resume remains effective');assert.equal(eventReads.length,1);
 });
 
 test('Google OAuth state/PKCE, private refresh persistence, calendar selection and disconnect isolation',async t=>{
@@ -654,12 +658,12 @@ test('Google OAuth state/PKCE, private refresh persistence, calendar selection a
   const state=await authorize();await assert.rejects(connector.callback(state,'synthetic-code'),/state_invalid/);assert.equal(counts().exchanges,1);
   const path=join(directory,'private/google-calendar.json');assert.equal((await stat(path)).mode&0o777,0o600);assert.equal((await stat(join(directory,'private'))).mode&0o777,0o700);
   assert.equal(connector.status().connected,true);assert.ok(!JSON.stringify(connector.status()).includes('synthetic-refresh'));
-  await connector.select({calendarIds:[calendar.id]});assert.equal(sources.listSources().filter(s=>s.kind==='google-calendar').length,1);
+  await connector.select({calendarIds:[calendar.id]});assert.equal((await sources.listSources()).filter(s=>s.kind==='google-calendar').length,1);
   assert.equal((await connector.calendars()).calendars[0].selected,true);assert.ok(counts().accesses>=2);
   await assert.rejects(connector.select({calendarIds:['not-permitted']}),/not_found/);
-  await authorize();assert.equal(sources.listSources().find(s=>s.kind==='google-calendar')?.enabled,false,'Replacing the account pauses its prior sources');
+  await authorize();assert.equal((await sources.listSources()).find(s=>s.kind==='google-calendar')?.enabled,false,'Replacing the account pauses its prior sources');
   await connector.select({calendarIds:[calendar.id]});
-  await connector.disconnect();assert.equal(connector.status().connected,false);assert.equal(sources.listSources().find(s=>s.kind==='google-calendar')?.enabled,false);await assert.rejects(readFile(path),{code:'ENOENT'});
+  await connector.disconnect();assert.equal(connector.status().connected,false);assert.equal((await sources.listSources()).find(s=>s.kind==='google-calendar')?.enabled,false);await assert.rejects(readFile(path),{code:'ENOENT'});
 });
 
 test('Google full pagination, incremental token invariants, 410 rebuild, cancellation times and failed-page checkpoint',async t=>{
@@ -672,13 +676,13 @@ test('Google full pagination, incremental token invariants, 410 rebuild, cancell
     if(mode==='failure')return new Response('',{status:503});
     throw Error('Unexpected fixture mode');
   });await connector.init();t.after(()=>connector.close());await authorize();await connector.select({calendarIds:[calendar.id]});
-  assert.deepEqual(await connector.sync(),{imported:2,duplicates:0,calendars:1});const source=sources.listSources().find(s=>s.kind==='google-calendar')!;
+  assert.deepEqual(await connector.sync(),{imported:2,duplicates:0,calendars:1});const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
   assert.equal(queries.length,2);assert.equal(queries[0].searchParams.get('timeMin'),queries[1].searchParams.get('timeMin'));
-  const plan=sources.getItem(source.id,'first')!.calendar;mode='incremental';await connector.sync();
+  const plan=(await sources.getItem(source.id,'first'))!.calendar;mode='incremental';await connector.sync();
   assert.equal(queries.at(-1)!.searchParams.get('syncToken'),'sync-one');for(const key of ['timeMin','timeMax','orderBy','q','updatedMin'])assert.equal(queries.at(-1)!.searchParams.has(key),false);
-  const cancelled=sources.getItem(source.id,'first')!;assert.equal(cancelled.deleted,true);assert.deepEqual(cancelled.calendar,{...plan,status:'cancelled'});
-  assert.ok(sources.listItems({sourceId:source.id,after:plan!.start,before:plan!.end,includeDeleted:true}).items.some(item=>item.externalId==='first'));
-  mode='expired';await connector.sync();assert.equal(sources.getItem(source.id,'second')!.deleted,true);assert.equal(sources.getItem(source.id,'third')!.deleted,false);
+  const cancelled=(await sources.getItem(source.id,'first'))!;assert.equal(cancelled.deleted,true);assert.deepEqual(cancelled.calendar,{...plan,status:'cancelled'});
+  assert.ok((await sources.listItems({sourceId:source.id,after:plan!.start,before:plan!.end,includeDeleted:true})).items.some(item=>item.externalId==='first'));
+  mode='expired';await connector.sync();assert.equal((await sources.getItem(source.id,'second'))!.deleted,true);assert.equal((await sources.getItem(source.id,'third'))!.deleted,false);
   const saved=JSON.parse(await readFile(join(directory,'private/google-calendar.json'),'utf8'));assert.equal(saved.checkpoints[calendar.id].syncToken,'sync-three');
   mode='failure';await assert.rejects(connector.sync(),/rate_limited/);
   assert.equal(JSON.parse(await readFile(join(directory,'private/google-calendar.json'),'utf8')).checkpoints[calendar.id].syncToken,'sync-three');assert.equal(connector.status().state,'error');
@@ -700,11 +704,11 @@ test('Google failed final page preserves checkpoint and reference retention excl
     if(url.searchParams.has('pageToken'))return fail?new Response('',{status:503}):Response.json({items:[],nextSyncToken:'committed-after-final-page'});
     return Response.json({items:[event],nextPageToken:'final'});
   });await connector.init();t.after(()=>connector.close());await authorize();await connector.select({calendarIds:[calendar.id]});
-  const source=sources.listSources().find(s=>s.kind==='google-calendar')!;sources.update(source.id,{retention:'reference'});
-  await assert.rejects(connector.sync(),/rate_limited/);assert.equal(sources.listItems({sourceId:source.id}).items.length,0);
+  const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;await sources.update(source.id,{retention:'reference'});
+  await assert.rejects(connector.sync(),/rate_limited/);assert.equal((await sources.listItems({sourceId:source.id})).items.length,0);
   assert.equal(JSON.parse(await readFile(join(directory,'private/google-calendar.json'),'utf8')).checkpoints[calendar.id],undefined);
-  fail=false;await connector.sync();const record=sources.getItem(source.id,event.id)!;assert.equal(record.layer,'reference');assert.equal(record.text,'');
-  assert.ok(!JSON.stringify(ctx.store.evidence([record.captureId])[0]).includes('synthetic-body-never-persisted'));
+  fail=false;await connector.sync();const record=(await sources.getItem(source.id,event.id))!;assert.equal(record.layer,'reference');assert.equal(record.text,'');
+  assert.ok(!JSON.stringify((await ctx.store.evidence([record.captureId]))[0]).includes('synthetic-body-never-persisted'));
 });
 
 test('Google disconnect waits for token-refresh work and cannot resurrect credentials',async t=>{
@@ -752,31 +756,31 @@ test('stopping the Google instance mid-poll drops late results, restart replays 
   const state=new URL(started.json().authorizationUrl).searchParams.get('state')!;
   assert.equal((await app.inject({url:`/oauth/google/callback?state=${state}&code=generated-code`})).statusCode,200);
   assert.equal((await app.inject({method:'PUT',url:'/api/connectors/google/calendars',headers,payload:{calendarIds:[calendar.id]}})).statusCode,200);
-  const source=sources.listSources().find(s=>s.kind==='google-calendar')!;
+  const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
   const syncing=app.inject({method:'POST',url:'/api/connectors/google/sync',headers});
   await waiting;
   await connectors.stop('google-calendar');
   gated=false;release();
   assert.equal((await syncing).statusCode,502);
-  assert.equal(sources.listItems({sourceId:source.id}).items.length,0,'a stopped poll never commits its late results');
+  assert.equal((await sources.listItems({sourceId:source.id})).items.length,0,'a stopped poll never commits its late results');
   assert.equal(JSON.parse(await readFile(join(directory,'private/google-calendar.json'),'utf8')).checkpoints[calendar.id],undefined,'the stopped poll cannot skip unpublished items');
   const gmailStart=await app.inject({method:'POST',url:'/api/connectors/gmail/start',headers});
   const gmailState=new URL(gmailStart.json().authorizationUrl).searchParams.get('state')!;
   assert.equal((await app.inject({url:`/oauth/google/callback?state=${gmailState}&code=generated-code`})).statusCode,200);
   assert.deepEqual((await app.inject({method:'POST',url:'/api/connectors/gmail/sync',headers})).json(),{imported:1,duplicates:0,hasMore:false});
-  const gmailSource=sources.listSources().find(s=>s.kind==='gmail')!;
-  assert.equal(sources.getItem(gmailSource.id,'generated-message:0')!.text,'Generated gmail body');
+  const gmailSource=(await sources.listSources()).find(s=>s.kind==='gmail')!;
+  assert.equal((await sources.getItem(gmailSource.id,'generated-message:0'))!.text,'Generated gmail body');
   await connectors.restart('google-calendar');
   assert.deepEqual((await app.inject({method:'POST',url:'/api/connectors/google/sync',headers})).json(),{imported:1,duplicates:0,calendars:1});
-  assert.equal(sources.getItem(source.id,event.id)!.text,'Generated late page');
+  assert.equal((await sources.getItem(source.id,event.id))!.text,'Generated late page');
   assert.deepEqual((await app.inject({method:'POST',url:'/api/connectors/google/sync',headers})).json(),{imported:0,duplicates:1,calendars:1},'the replayed page dedupes instead of archiving twice');
 });
 
 test('stopping the Gmail instance mid-page drops the late response, restart resumes the confirmed cursor and Google keeps working',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'mote-connectors-')),store=new Store(join(directory,'vault'));
+  const directory=await mkdtemp(join(tmpdir(),'mote-connectors-')),store=await openTestStore(join(directory,'vault'));
   const sources=new SourceStore(store,undefined,new MemoryInputAuthorization(store,()=>true));
   const ctx:ConnectorContext={store,sources,evidenceReader:connectorReader(store,sources),config:{dataDir:join(directory,'vault'),token:owner,allowedOrigins:['https://synthetic.invalid'],connectors:{directory:join(directory,'private'),googleClientId:'synthetic-client',googleClientSecret:'synthetic-secret',googleRedirectUri:'http://127.0.0.1/oauth/google/callback'}}};
-  t.after(async()=>{store.close();await rm(directory,{recursive:true,force:true});});
+  t.after(async()=>{await store.close();await rm(directory,{recursive:true,force:true});});
   const gmailMessage=(id:string)=>({id,threadId:`generated-thread-${id}`,historyId:'9',internalDate:'1767225600000',labelIds:['INBOX'],payload:{mimeType:'text/plain',headers:[{name:'subject',value:`Generated ${id}`}],body:{data:Buffer.from(`Generated ${id} body`).toString('base64url')}}});
   let gated=true,entered!:()=>void,release!:()=>void;
   const waiting=new Promise<void>(resolve=>entered=resolve),hold=new Promise<void>(resolve=>release=resolve);
@@ -813,18 +817,18 @@ test('stopping the Gmail instance mid-page drops the late response, restart resu
   const started=await app.inject({method:'POST',url:'/api/connectors/gmail/start',headers});
   const state=new URL(started.json().authorizationUrl).searchParams.get('state')!;
   assert.equal((await app.inject({url:`/oauth/google/callback?state=${state}&code=generated-code`})).statusCode,200);
-  const gmailSource=sources.listSources().find(s=>s.kind==='gmail')!;
-  const grants=()=>store.db.prepare('SELECT * FROM memory_input_authorizations WHERE source_id=? ORDER BY input_key').all(gmailSource.id);
+  const gmailSource=(await sources.listSources()).find(s=>s.kind==='gmail')!;
+  const grants=async ()=>await store.db.all('SELECT * FROM memory_input_authorizations WHERE source_id=$1 ORDER BY input_key', [gmailSource.id]);
   const syncing=app.inject({method:'POST',url:'/api/connectors/gmail/sync',headers});
   await waiting;
   const stopping=connectors.stop('gmail');
   gated=false;release();
   await stopping;
   assert.equal((await syncing).statusCode,503,'a stopped poll reports its cancellation, never a partial page');
-  assert.equal(sources.getItem(gmailSource.id,'generated-message:0')!.text,'Generated generated-message body');
-  assert.equal(sources.getItem(gmailSource.id,'late-message:0'),undefined,'a stopped poll never commits its late response');
-  assert.equal(store.db.prepare('SELECT count(*) n FROM archived_files').get()!.n,1,'the late response archived nothing');
-  assert.equal(grants().length,1,'no semantic admission was minted for the dropped response');
+  assert.equal((await sources.getItem(gmailSource.id,'generated-message:0'))!.text,'Generated generated-message body');
+  assert.equal(await sources.getItem(gmailSource.id,'late-message:0'),undefined,'a stopped poll never commits its late response');
+  assert.equal((await store.db.get("SELECT count(*) n FROM items WHERE kind='archived_file'"))!.n,1,'the late response archived nothing');
+  assert.equal((await grants()).length,1,'no semantic admission was minted for the dropped response');
   const saved=JSON.parse(await readFile(join(directory,'private/gmail.json'),'utf8'));
   assert.equal(saved.historyId,undefined);assert.equal(saved.full.pageToken,undefined,'the failed page cannot skip unconfirmed mail');
   assert.equal((await app.inject({method:'POST',url:'/api/connectors/gmail/sync',headers})).statusCode,404,'a stopped instance releases its routes');
@@ -833,17 +837,17 @@ test('stopping the Gmail instance mid-page drops the late response, restart resu
   assert.equal((await app.inject({url:`/oauth/google/callback?state=${googleState}&code=generated-code`})).statusCode,200);
   assert.equal((await app.inject({method:'PUT',url:'/api/connectors/google/calendars',headers,payload:{calendarIds:[calendar.id]}})).statusCode,200);
   assert.deepEqual((await app.inject({method:'POST',url:'/api/connectors/google/sync',headers})).json(),{imported:1,duplicates:0,calendars:1},'Google keeps syncing while Gmail is stopped');
-  const prior=sources.getItem(gmailSource.id,'generated-message:0')!;
+  const prior=(await sources.getItem(gmailSource.id,'generated-message:0'))!;
   await connectors.restart('gmail');
   assert.deepEqual((await app.inject({method:'POST',url:'/api/connectors/gmail/sync',headers})).json(),{imported:1,duplicates:1,hasMore:true});
-  assert.deepEqual(sources.getItem(gmailSource.id,'generated-message:0'),prior,'the replayed page keeps the confirmed source revision');
-  const late=sources.getItem(gmailSource.id,'late-message:0')!;
+  assert.deepEqual(await sources.getItem(gmailSource.id,'generated-message:0'),prior,'the replayed page keeps the confirmed source revision');
+  const late=(await sources.getItem(gmailSource.id,'late-message:0'))!;
   assert.equal(late.text,'Generated late-message body');
   assert.equal(late.document?.originalMetadata?.messageId,'late-message');
   assert.equal(late.document?.originalMetadata?.threadId,'generated-thread-late-message');
   assert.match(late.revision,/^[0-9a-f]{64}$/);
-  assert.equal(grants().length,2,'replaying the confirmed page mints no duplicate model admission');
-  assert.equal(store.db.prepare('SELECT count(*) n FROM archived_files').get()!.n,2);
+  assert.equal((await grants()).length,2,'replaying the confirmed page mints no duplicate model admission');
+  assert.equal((await store.db.get("SELECT count(*) n FROM items WHERE kind='archived_file'"))!.n,2);
   assert.equal(JSON.parse(await readFile(join(directory,'private/gmail.json'),'utf8')).full.pageToken,'generated-page-2','the confirmed cursor advanced exactly one page');
   assert.deepEqual((await app.inject({method:'POST',url:'/api/connectors/gmail/sync',headers})).json(),{imported:0,duplicates:0,hasMore:false});
   assert.equal(JSON.parse(await readFile(join(directory,'private/gmail.json'),'utf8')).historyId,'7');
@@ -882,40 +886,40 @@ test('cancelling or stopping the Lark instance mid-fetch drops late CLI results 
   assert.equal((await settle()).job?.state,'completed');
   const selection={documents:['https://fixture.feishu.cn/docx/GeneratedDoc123'],calendarIds:[],pastDays:30,futureDays:90,timeZone:'Asia/Shanghai',autoSync:false};
   assert.equal((await app.inject({method:'PUT',url:'/api/connectors/lark/selection',headers,payload:selection})).statusCode,200);
-  const source=sources.listSources().find(value=>value.kind==='lark-docs')!;
+  const source=(await sources.listSources()).find(value=>value.kind==='lark-docs')!;
   await app.inject({method:'POST',url:'/api/connectors/lark/sync',headers});
   await fetchEntered(1);
   await app.inject({method:'POST',url:'/api/connectors/lark/cancel',headers});
   assert.equal((await settle()).job?.state,'cancelled');
   assert.equal(aborts,1,'cancel must close the gated CLI child');
-  assert.equal(sources.listItems({sourceId:source.id}).items.length,0,'a CLI result arriving after cancel must not commit');
+  assert.equal((await sources.listItems({sourceId:source.id})).items.length,0,'a CLI result arriving after cancel must not commit');
   await app.inject({method:'POST',url:'/api/connectors/lark/sync',headers});
   await fetchEntered(2);
   await connectors.stop('lark');
   assert.equal(aborts,2,'stopping the instance must close the gated CLI child');
-  assert.equal(sources.listItems({sourceId:source.id}).items.length,0,'a CLI result arriving after stop must not commit');
+  assert.equal((await sources.listItems({sourceId:source.id})).items.length,0,'a CLI result arriving after stop must not commit');
   assert.equal((await app.inject({method:'GET',url:'/api/connectors/lark',headers})).statusCode,404);
   gated=false;
   await connectors.restart('lark');
   await app.inject({method:'POST',url:'/api/connectors/lark/sync',headers});
   const synced=await settle();
   assert.equal(synced.job?.state,'completed');assert.equal(synced.job?.result?.imported,1);
-  const item=sources.getItem(source.id,'GeneratedDoc123')!;
+  const item=(await sources.getItem(source.id,'GeneratedDoc123'))!;
   assert.equal(item.text,'Generated late body');assert.equal(fetches,3);
   await app.inject({method:'POST',url:'/api/connectors/lark/sync',headers});
   assert.equal((await settle()).job?.result?.duplicates,1);
-  assert.equal(sources.getItem(source.id,'GeneratedDoc123')!.revision,item.revision,'an unchanged provider revision must not move the material revision');
-  assert.equal(sources.history(source.id,'GeneratedDoc123').length,1,'the replayed fetch dedupes instead of archiving twice');
+  assert.equal((await sources.getItem(source.id,'GeneratedDoc123'))!.revision,item.revision,'an unchanged provider revision must not move the material revision');
+  assert.equal((await sources.history(source.id,'GeneratedDoc123')).length,1,'the replayed fetch dedupes instead of archiving twice');
 });
 
 test('Google real provider timestamps remain distinct from observation and metadata-only changes create revisions',async t=>{
   const {sources,store}=await fixture(t),event={...googleEvent('metadata-event','Synthetic calendar record'),created:'2025-01-01T01:00:00Z',updated:'2026-09-01T02:00:00Z'},first=googleItem(event,calendar);
-  await sources.upsert('allowed',first);const original=sources.getItem('allowed',event.id)!;
+  await sources.upsert('allowed',first);const original=(await sources.getItem('allowed',event.id))!;
   assert.deepEqual(original.metadata,{version:1,provider:{createdAt:event.created,updatedAt:event.updated}});
   assert.equal(original.modifiedAt,event.updated);assert.notEqual(original.observedAt,event.updated);assert.notEqual(original.calendar!.start,original.observedAt);
   const next=googleItem({...event,created:'2025-01-02T01:00:00Z'},calendar,original);assert.notEqual(next.revision,first.revision);await sources.upsert('allowed',next);
-  assert.equal(sources.history('allowed',event.id).length,2);assert.deepEqual(store.evidence([original.captureId])[0].provenance!.metadata,original.metadata);
-  const prior=sources.getItem('allowed',event.id)!,cancel=googleItem({id:event.id,status:'cancelled'},calendar,prior);await sources.upsert('allowed',cancel);
+  assert.equal((await sources.history('allowed',event.id)).length,2);assert.deepEqual((await store.historicalEvidence([original.captureId]))[0].provenance!.metadata,original.metadata);
+  const prior=(await sources.getItem('allowed',event.id))!,cancel=googleItem({id:event.id,status:'cancelled'},calendar,prior);await sources.upsert('allowed',cancel);
   assert.deepEqual(cancel.metadata,prior.metadata);assert.equal(cancel.modifiedAt,prior.modifiedAt);assert.equal(cancel.calendar!.status,'cancelled');assert.equal(cancel.text,'');
   const unknown=googleItem(googleEvent('unknown-timestamps','Synthetic unknown'),calendar);assert.equal(unknown.metadata,undefined);assert.equal(unknown.modifiedAt,undefined);
   const reference=googleItem(event,calendar,undefined,true);assert.equal(reference.text,'');assert.deepEqual(reference.metadata,first.metadata);
@@ -926,7 +930,7 @@ test('MCP context pages every published memory under a small serialized budget',
  const expected=new Set<string>();
  for(let i=0;i<7;i++){
    const original=await sources.upsert('allowed',{...item('Generated memory evidence '+i),externalId:'memory-page-'+i});const id=randomUUID(),at=new Date().toISOString();expected.add(id);
-   seedMemory(store,id,[original.id],at,{title:'Generated memory '+i,statement:'Generated memory prose '.repeat(30),uncertainty:'Fixture only'});
+   await seedMemory(store,id,[original.id],at,{title:'Generated memory '+i,statement:'Generated memory prose '.repeat(30),uncertainty:'Fixture only'});
  }
  const seen:string[]=[];let cursor:string|undefined;
  for(let pageNumber=0;pageNumber<30;pageNumber++){
@@ -961,13 +965,13 @@ test('concurrent connector closes await the same in-progress transport shutdown'
 });
 
 
-test('calendar adapter receives working source capabilities without owner token, SQLite, or unrelated services',async t=>{
+test('calendar adapter receives working source capabilities without an owner token, database access or unrelated services',async t=>{
  const {ctx,sources}=await fixture(t),projected=googleCalendarContext(ctx);
  assert.equal(Reflect.has(projected,'store'),false);assert.equal(Reflect.has(projected.configuration,'token'),false);assert.equal(Reflect.has(projected.configuration,'mcpReadToken'),false);assert.equal(Reflect.has(projected.sources,'store'),false);assert.equal(Reflect.has(projected.sources,'capabilities'),false);
- projected.sources.register({id:'generated-calendar-projection',name:'Generated calendar capability',kind:'google-calendar',deviceId:'generated-calendar',platform:'import',retention:'snapshot'});
+ await projected.sources.register({id:'generated-calendar-projection',name:'Generated calendar capability',kind:'google-calendar',deviceId:'generated-calendar',platform:'import',retention:'snapshot'});
  await projected.sources.upsert('generated-calendar-projection',googleItem(googleEvent('generated-event','Generated calendar projection fixture'),calendar));
- assert.equal(projected.sources.getItem('generated-calendar-projection','generated-event')?.text,'Generated calendar projection fixture');
- projected.sources.update('generated-calendar-projection',{enabled:false});assert.equal(sources.getSource('generated-calendar-projection').enabled,false);
+ assert.equal((await projected.sources.getItem('generated-calendar-projection','generated-event'))?.text,'Generated calendar projection fixture');
+ await projected.sources.update('generated-calendar-projection',{enabled:false});assert.equal((await sources.getSource('generated-calendar-projection')).enabled,false);
  const connector=new GoogleCalendarConnector(projected);await connector.init();await connector.close();
 });
 
@@ -983,15 +987,15 @@ test('MCP projection separates read tools and scoped writes without global Store
  const records=await local.read.queryReader(()=>undefined).evidence({ids:[record.id]});
  assert.deepEqual(records.map(value=>value.id),[record.id]);assert.equal(records[0].ocrText,'Generated projected MCP evidence');
  ctx.config.connectors!.mcpEnabled=false;assert.equal(local.configuration().mcpEnabled,false,'selected configuration remains live for transport admission');
- assert.equal(remote.sources.getItem('allowed','synthetic-item')?.captureId,record.id);
+ assert.equal((await remote.sources.getItem('allowed','synthetic-item'))?.captureId,record.id);
 });
 
 test('mote_sources budgets the complete directory page and resumes by source ID after deletion or loss of access',async t=>{
   const {ctx,sources}=await fixture(t),context=mcpContext(ctx),app=Fastify();
-  const template=sources.listSources()[0];
+  const template=(await sources.listSources())[0];
   const all=Array.from({length:90},(_,i)=>({...template,id:'fixture:'+String(i).padStart(3,'0'),name:'多语言😀'.repeat(35)+i}));
   let visible=all.slice().reverse();
-  context.read.sources.listSources=()=>visible;
+  context.read.sources.listSources=async()=>visible;
   const connector=registerMcp(app,context);t.after(async()=>{await connector.close();await app.close();});
   const call=async(args:Record<string,unknown>,token=readToken)=>{
     const response=await app.inject({method:'POST',url:'/mcp',headers:{authorization:'Bearer '+token,accept:'application/json, text/event-stream'},
@@ -1023,4 +1027,74 @@ test('mote_sources budgets the complete directory page and resumes by source ID 
   visible=[{...all[0],name:'超'.repeat(24000)}];
   assert.equal((await call({limit:1})).error,'source_entry_too_large');
   visible=[];assert.deepEqual(await call({cursor:page.nextCursor}),{items:[],nextCursor:null});
+});
+
+test('Google rejects late pages and empty cursors after pause and resume',async t=>{
+  const {ctx,sources}=await fixture(t);
+  let interrupt=true,empty=false;
+  const tokens:(string|null)[]=[];
+  const {connector,authorize}=googleFixture(ctx,async url=>{
+    if(url.pathname.endsWith('/calendarList'))return Response.json({items:[calendar]});
+    tokens.push(url.searchParams.get('syncToken'));
+    if(interrupt){
+      const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
+      await sources.update(source.id,{enabled:false});await sources.update(source.id,{enabled:true});
+      await sources.reportStatus(source.id,{state:'idle',code:'fresh'});
+    }
+    return Response.json({items:empty?[]:[googleEvent('generated','Generated')],nextSyncToken:interrupt?'old':'good'});
+  });
+  await connector.init();t.after(()=>connector.close());await authorize();await connector.select({calendarIds:[calendar.id]});
+  await assert.rejects(connector.sync());
+  const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
+  assert.equal(source.status?.code,'fresh');assert.equal(await sources.getItem(source.id,'generated'),undefined);
+  interrupt=false;assert.equal((await connector.sync()).imported,1);
+  empty=true;interrupt=true;await assert.rejects(connector.sync());
+  interrupt=false;await connector.sync();assert.deepEqual(tokens,[null,null,'good','good']);
+});
+
+test('Google never retries a stale 410 under a changed scope or overwrites fresh status',async t=>{
+  const {ctx,sources}=await fixture(t);
+  let stale=false;
+  const tokens:(string|null)[]=[];
+  const {connector,authorize}=googleFixture(ctx,async url=>{
+    if(url.pathname.endsWith('/calendarList'))return Response.json({items:[calendar]});
+    tokens.push(url.searchParams.get('syncToken'));
+    if(stale){
+      stale=false;
+      const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
+      await sources.resetCoverage(source.id);
+      await sources.reportStatus(source.id,{state:'idle',code:'new_scope'});
+      return new Response('',{status:410});
+    }
+    return Response.json({items:[],nextSyncToken:'confirmed'});
+  });
+  await connector.init();t.after(()=>connector.close());await authorize();await connector.select({calendarIds:[calendar.id]});
+  await connector.sync();stale=true;await assert.rejects(connector.sync());
+  assert.deepEqual(tokens,[null,'confirmed']);
+  assert.equal((await sources.listSources()).find(s=>s.kind==='google-calendar')?.status?.code,'new_scope');
+  await connector.sync();
+  assert.deepEqual(tokens,[null,'confirmed','confirmed']);
+});
+
+test('Google rejects late pages and empty cursors after retention changes back',async t=>{
+  const {ctx,sources}=await fixture(t);
+  let interrupt=true,empty=false;
+  const tokens:(string|null)[]=[];
+  const {connector,authorize}=googleFixture(ctx,async url=>{
+    if(url.pathname.endsWith('/calendarList'))return Response.json({items:[calendar]});
+    tokens.push(url.searchParams.get('syncToken'));
+    if(interrupt){
+      const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
+      await sources.update(source.id,{retention:'reference'});await sources.update(source.id,{retention:source.retention});
+      await sources.reportStatus(source.id,{state:'idle',code:'fresh'});
+    }
+    return Response.json({items:empty?[]:[googleEvent('generated','Generated')],nextSyncToken:interrupt?'old':'good'});
+  });
+  await connector.init();t.after(()=>connector.close());await authorize();await connector.select({calendarIds:[calendar.id]});
+  await assert.rejects(connector.sync());
+  const source=(await sources.listSources()).find(s=>s.kind==='google-calendar')!;
+  assert.equal(source.status?.code,'fresh');assert.equal(await sources.getItem(source.id,'generated'),undefined);
+  interrupt=false;assert.equal((await connector.sync()).imported,1);
+  empty=true;interrupt=true;await assert.rejects(connector.sync());
+  interrupt=false;await connector.sync();assert.deepEqual(tokens,[null,null,'good','good']);
 });

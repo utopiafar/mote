@@ -1,51 +1,25 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type {PgDatabase} from './pg-database.js';
+import {PgParams} from './pg-evidence.js';
+import {visibleCaptureSql} from './file-access.js';
+import {listShadowedCaptureIds} from './cross-source-dedup.js';
+import {readProjectionRevision} from './projection-revisions.js';
+import {StoreError} from './store-error.js';
 import { resolveCaptureEventTime, structuredMobileFactSchema, type CaptureInput, type CaptureRecord, type EventTimeBasis, type StructuredMobileFact } from '@mote/shared';
 import type { EvidenceStore as Store } from './evidence-store.js';
 import { localDayUtcBounds, normalizeTimeZone, splitIntervalByLocalDay } from './plugins/insight-dates.js';
 import { ContextReadService, type ContextItemView } from './context-read-service.js';
-import { hydrateDerivedCaptureText, listAllShadowedIds } from './ingest-adapters.js';
+import { hydrateDerivedCaptureText } from './ingest-adapters.js';
 
-/** Read currently excluded source IDs from persisted `background-model-authorization`
- * state when no live authorization callback is provided. */
-export function readExcludedSourceIds(db: DatabaseSync): string[] {
-  for (const table of ['runtime_state']) {
-    try {
-      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
-      const row = db
-        .prepare(`SELECT value FROM ${table} WHERE key = 'background-model-authorization'`)
-        .get() as { value?: string } | undefined;
-      if (!row?.value) continue;
-      const parsed = JSON.parse(String(row.value)) as { excludedSourceIds?: unknown };
-      if (!Array.isArray(parsed.excludedSourceIds)) return [];
-      return [...new Set(parsed.excludedSourceIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
-    } catch {
-      /* ignore */
-    }
-  }
-  return [];
+export async function readExcludedSourceIds(db:PgDatabase){
+  return [...await new ContextReadService(db).excludedSourceIds()];
 }
 
-/** Read whether the owner's global background model processing switch is ON.
- * Defaults to true when the authorization state is absent in isolated fixtures. */
-export function readBackgroundModelAuthorized(db: DatabaseSync): boolean {
-  for (const table of ['runtime_state']) {
-    try {
-      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
-      const row = db
-        .prepare(`SELECT value FROM ${table} WHERE key = 'background-model-authorization'`)
-        .get() as { value?: string } | undefined;
-      if (!row?.value) continue;
-      const parsed = JSON.parse(String(row.value)) as { state?: unknown };
-      return parsed.state === 'on';
-    } catch {
-      /* ignore */
-    }
-  }
-  return true;
+export function readBackgroundModelAuthorized(db:PgDatabase){
+  return new ContextReadService(db).isBackgroundAuthorized();
 }
 
 export interface FactStreamReaderOptions {
-  readonly getExcludedSourceIds?: () => readonly string[];
+  readonly getExcludedSourceIds?: () => readonly string[] | Promise<readonly string[]>;
 }
 
 export type FactSource = CaptureInput['source'];
@@ -416,322 +390,126 @@ export class FactStreamReader {
   constructor(
     private readonly store: Pick<Store, 'db' | 'currentEvidenceIds' | 'evidence'>,
     private readonly options?: FactStreamReaderOptions,
+    private readonly additionalExclusions?:()=>readonly string[]|Promise<readonly string[]>,
   ) {
     this.contextReader = new ContextReadService(store.db, {
       getExcludedSourceIds: options?.getExcludedSourceIds,
     });
   }
 
-  private hasLegacyCaptures(): boolean {
-    if (!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").get()) return false;
-    return (this.store.db.prepare('PRAGMA table_info(items)').all() as Array<{ name: string }>).some(c => c.name === 'fingerprint');
+  withExclusions(extra?:()=>readonly string[]|Promise<readonly string[]>){
+    if(!extra||extra===this.options?.getExcludedSourceIds)return this;
+    return new FactStreamReader(this.store,this.options,async()=>[...(await this.additionalExclusions?.()??[]),...await extra()]);
+  }
+  private async excluded(){
+    return this.contextReader.excludedSourceIds(await this.additionalExclusions?.());
   }
 
-  private excludedSourceIds(): string[] {
-    const raw = this.options?.getExcludedSourceIds
-      ? this.options.getExcludedSourceIds()
-      : readExcludedSourceIds(this.store.db);
-    if (!raw.length) return [];
-    return [...new Set(raw.filter(id => typeof id === 'string' && id.length > 0))];
+  /** Hydrate a bounded keyset window at a time. The same policy and event
+   * timestamps govern single queries and whole civil days. */
+  private async scan(args:FactStreamQuery,accept:(fact:NormalizedFact)=>void,limit?:number){
+    const db=this.store.db;
+    const p=new PgParams(),excluded=p.bind([...await this.excluded()]);
+    const order=args.timeMode==='added'?'i.occurred_at':'i.context_at';
+    const source=`coalesce(i.capture_source,i.payload_json->>'kind',CASE WHEN i.modality='blob' THEN 'file'
+      WHEN i.source_kind='note' THEN 'note' ELSE 'screen' END)`;
+    const clauses=[visibleCaptureSql(db),'i.deleted_at IS NULL','NOT i.privacy_excluded','i.canonical_item_id IS NULL',
+      "i.kind<>'archived_file'",`${order} IS NOT NULL`,`coalesce(i.source_id,'')<>ALL(${excluded}::text[])`,
+      `('device:'||coalesce(i.device_id,''))<>ALL(${excluded}::text[])`];
+    if(args.timeMode==='event')clauses.push("i.event_time_basis<>'unknown'");
+    if(args.after)clauses.push((args.timeMode==='added'?order:'i.context_end')+'>='+p.bind(args.after));
+    if(args.before)clauses.push(order+'<'+p.bind(args.before));
+    if(args.deviceId)clauses.push('i.device_id='+p.bind(args.deviceId));
+    if(args.platform)clauses.push('i.platform='+p.bind(args.platform));
+    if(args.appIds?.length)clauses.push('i.app_id=ANY('+p.bind(args.appIds)+')');
+    if(args.sources?.length)clauses.push(source+'=ANY('+p.bind(args.sources)+')');
+    if(args.sourceIds)clauses.push("coalesce(i.source_id,'device:'||i.device_id)=ANY("+p.bind(args.sourceIds)+')');
+    type Member={id:string;at:Date;capture:boolean};
+    let last:Member|undefined,count=0;
+    while(limit===undefined||count<limit){
+      const window=Math.min(250,limit===undefined?250:limit-count);
+      const batch=new PgParams();
+      batch.values.push(...p.values);
+      const seek=last?` AND (${order},i.id)>(${batch.bind(last.at)},${batch.bind(last.id)})`:'';
+      const rows:Member[]=await db.all<Member>(`SELECT i.id,${order} at,i.fingerprint IS NOT NULL capture FROM items i
+        WHERE ${clauses.join(' AND ')}${seek} ORDER BY ${order},i.id LIMIT ${batch.bind(window)}`,batch.values);
+      if(!rows.length)break;
+      last=rows.at(-1);
+      const ids=rows.map(r=>r.id);
+      const shadowed=await listShadowedCaptureIds(this.store,ids);
+      const contexts=new Map((await this.contextReader.getByIds(ids,{excludedSourceIds:await this.additionalExclusions?.()})).map(c=>[c.id,c]));
+      const originals=await this.store.evidence(rows.filter(r=>r.capture).map(r=>r.id));
+      const captures=new Map(originals.map(c=>[c.id,c]));
+      const empty=originals.filter(r=>!r.ocrText.trim()).map(r=>r.id);
+      const extras=empty.length?await hydrateDerivedCaptureText(db,empty):new Map<string,string>();
+      for(const {id,capture} of rows){
+        const item=contexts.get(id),record=captures.get(id);
+        if(!item||shadowed.has(id)||capture&&!record)continue;
+        const fact=record?mergeStructuredProjection(normalizeCaptureFact(record),item):contextItemToNormalizedFact(item);
+        const text=!fact.text?extras.get(id):undefined;
+        accept(text?{...fact,text}:fact);
+        count++;
+      }
+      if(rows.length<window)break;
+    }
   }
 
-  private buildWhere(args: FactStreamQuery): { where: string; params: (string | number)[]; orderBy: string } {
-    const mode: FactTimeMode = args.timeMode ?? 'event_or_added';
-    const clauses: string[] = ['c.fingerprint IS NOT NULL', 'c.deleted_at IS NULL', "COALESCE(json_extract(c.payload_json, '$.privacy.excluded'), 0) = 0"];
-    const params: (string | number)[] = [];
-    const excluded = this.excludedSourceIds();
-    if (excluded.length) {
-      const placeholders = excluded.map(() => '?').join(',');
-      clauses.push(`COALESCE(json_extract(c.payload_json, '$.provenance.sourceId'), 'device:' || c.device_id) NOT IN (${placeholders})`);
-      params.push(...excluded);
+  private async snapshot<T>(read:()=>Promise<T>){
+    const state=async()=>JSON.stringify([await readProjectionRevision(this.store.db,'library'),
+      [...await this.excluded()].sort()]);
+    for(let attempt=0;attempt<3;attempt++){
+      const result=await this.store.db.transaction(async()=>({revision:await state(),value:await read()}),
+        {isolation:'repeatable read'});
+      if(await state()===result.revision)return result.value;
     }
-    if (mode === 'added') {
-      if (args.after) {
-        clauses.push('c.occurred_at >= ?');
-        params.push(args.after);
-      }
-      if (args.before) {
-        clauses.push('c.occurred_at < ?');
-        params.push(args.before);
-      }
-    } else {
-      if (mode === 'event') {
-        clauses.push("COALESCE(c.event_time_basis, 'observed') != 'unknown'");
-      }
-      if (args.after) {
-        clauses.push('COALESCE(c.context_end, c.context_at, c.occurred_at) >= ?');
-        params.push(args.after);
-      }
-      if (args.before) {
-        clauses.push('COALESCE(c.context_at, c.occurred_at) < ?');
-        params.push(args.before);
-      }
-    }
-    if (args.deviceId) {
-      clauses.push('c.device_id = ?');
-      params.push(args.deviceId);
-    }
-    if (args.platform) {
-      clauses.push("json_extract(c.payload_json, '$.platform') = ?");
-      params.push(args.platform);
-    }
-    if (args.sources?.length) {
-      const placeholders = args.sources.map(() => '?').join(',');
-      clauses.push(`json_extract(c.payload_json, '$.source') IN (${placeholders})`);
-      params.push(...args.sources);
-    }
-    if (args.appIds?.length) {
-      const placeholders = args.appIds.map(() => '?').join(',');
-      clauses.push(`json_extract(c.payload_json, '$.appId') IN (${placeholders})`);
-      params.push(...args.appIds);
-    }
-    if (args.sourceIds !== undefined) {
-      clauses.push(`COALESCE(json_extract(c.payload_json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (SELECT value FROM json_each(?))`);
-      params.push(JSON.stringify(args.sourceIds));
-    }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const orderBy = mode === 'added'
-      ? 'c.occurred_at ASC, c.id ASC'
-      : 'COALESCE(c.context_at, c.occurred_at) ASC, c.id ASC';
-    return { where, params, orderBy };
+    throw new StoreError('Fact visibility changed during retrieval',409);
   }
 
-  query(args: FactStreamQuery = {}): NormalizedFact[] {
-    if (!this.hasLegacyCaptures()) {
-      const limit = Math.max(1, Math.min(2000, args.limit ?? 500));
-      const items = this.contextReader.query({
-        after: args.after,
-        before: args.before,
-        excludedSourceIds: this.excludedSourceIds(),
-        ...(args.sourceIds !== undefined ? { sourceIds: args.sourceIds } : {}),
-        limit,
-      });
-      return items
-        .map(contextItemToNormalizedFact)
-        .filter(fact => {
-          if (args.deviceId && fact.deviceId !== args.deviceId) return false;
-          if (args.platform && fact.platform !== args.platform) return false;
-          if (args.sources?.length && !args.sources.includes(fact.source)) return false;
-          if (args.appIds?.length && !args.appIds.includes(fact.appId)) return false;
-          if (args.timeMode === 'event' && fact.eventTimeBasis === 'unknown') return false;
-          return true;
-        })
-        .sort((a, b) => a.occurredAt.localeCompare(b.occurredAt) || a.id.localeCompare(b.id));
-    }
-    const { where, params, orderBy } = this.buildWhere(args);
-    const limit = Math.max(1, Math.min(2000, args.limit ?? 500));
-    const rows = this.store.db
-      .prepare(`SELECT c.id FROM items c ${where} ORDER BY ${orderBy} LIMIT ?`)
-      .all(...params, limit) as { id: string }[];
-    if (!rows.length) return [];
-    const current = this.store.currentEvidenceIds(rows.map(row => row.id));
-    const shadowed = listAllShadowedIds(this.store.db, this.store as Store);
-    const ids = rows.map(row => row.id).filter(id => current.has(id) && !shadowed.has(id));
-    if (!ids.length) return [];
-    const records = this.store.evidence(ids);
-    const emptyTextIds = records.filter(r => !(r.ocrText ?? '').trim()).map(r => r.id);
-    const hydrated = emptyTextIds.length ? hydrateDerivedCaptureText(this.store.db, emptyTextIds) : new Map<string, string>();
-    const byId = new Map(records.map(record => [record.id, record]));
-    const result: NormalizedFact[] = [];
-    for (const id of ids) {
-      const record = byId.get(id);
-      if (!record) continue;
-      const base = normalizeCaptureFact(record);
-      const contextItem = this.contextReader.getById(id,{includeDeleted:true,includePrivacyExcluded:true});
-      const fact = mergeStructuredProjection(base, contextItem);
-      const extra = !fact.text ? hydrated.get(id) : undefined;
-      result.push(extra ? { ...fact, text: extra } : fact);
-    }
-    return result;
-  }
-
-  /** Read an entire local civil day using exact DST-aware UTC boundaries without
-   * morning truncation, deduplicating repetitive captures and separating dated
-   * facts from undated added-today items with an independent quota. */
-  queryDay(args: FactDayQuery): FactDayResult {
-    const tz = normalizeTimeZone(args.timeZone);
-    const { after, before } = localDayUtcBounds(args.date, args.date, tz);
-    if (!this.hasLegacyCaptures()) {
-      const items = this.query({ after, before, sources: args.sources, timeMode: args.timeMode ?? 'event_or_added', limit: 2000 });
-      const dated = items.filter(f => f.eventTimeBasis !== 'unknown');
-      const undated = items.filter(f => f.eventTimeBasis === 'unknown');
-      return {
-        dated: spreadSampleFacts(dated, args.maxDated ?? 400),
-        undated: spreadSampleFacts(undated, args.maxUndated ?? 8),
-        totalMatched: items.length,
-      };
-    }
-    const { where, params, orderBy } = this.buildWhere({
-      after,
-      before,
-      sources: args.sources,
-      timeMode: args.timeMode ?? 'event_or_added',
+  query(args:FactStreamQuery={}){
+    return this.snapshot(async()=>{
+      const facts:NormalizedFact[]=[];
+      await this.scan(args,fact=>facts.push(fact),Math.max(1,Math.min(2000,args.limit??500)));
+      return facts;
     });
-    const stmt = this.store.db.prepare(`SELECT c.id FROM items c ${where} ORDER BY ${orderBy}`);
-    const day = createDayFactCollector(args);
-    const shadowed = listAllShadowedIds(this.store.db, this.store as Store);
-    const flushBatch = (batchIds: string[]) => {
-      if (!batchIds.length) return;
-      const current = this.store.currentEvidenceIds(batchIds);
-      const liveIds = batchIds.filter(id => current.has(id) && !shadowed.has(id));
-      if (!liveIds.length) return;
-      const records = this.store.evidence(liveIds);
-      const emptyTextIds = records.filter(r => !(r.ocrText ?? '').trim()).map(r => r.id);
-      const hydrated = emptyTextIds.length ? hydrateDerivedCaptureText(this.store.db, emptyTextIds) : new Map<string, string>();
-      const byId = new Map(records.map(r => [r.id, r]));
-      for (const id of liveIds) {
-        const record = byId.get(id);
-        if (!record) continue;
-        const baseFact = normalizeCaptureFact(record);
-        const contextItem=this.contextReader.getById(id,{includeDeleted:true,includePrivacyExcluded:true});
-        const merged = mergeStructuredProjection(baseFact, contextItem);
-        const extra = !merged.text ? hydrated.get(id) : undefined;
-        const fact = extra ? { ...merged, text: extra } : merged;
-        day.add(fact);
-      }
-    };
-
-    const batch: string[] = [];
-    for (const row of stmt.iterate(...params) as Iterable<{ id: string }>) {
-      batch.push(row.id);
-      if (batch.length >= 250) {
-        flushBatch(batch.splice(0, batch.length));
-      }
-    }
-    flushBatch(batch);
-
-    return day.result();
   }
 
-  /** Lightweight single-pass duration facts clipped to exact `[after, before)`
-   * bounds — splits multi-hour `stateSeries` and scalar `durationMs` cleanly
-   * across midnight boundaries. */
-  *durationFacts(args: { after: string; before: string; sourceIds?: readonly string[] }): Generator<DurationFact> {
-    const afterMs = Date.parse(args.after);
-    const beforeMs = Date.parse(args.before);
-    if (!Number.isFinite(afterMs) || !Number.isFinite(beforeMs) || beforeMs <= afterMs) return;
-    if (!this.hasLegacyCaptures()) {
-      const items = this.contextReader.query({ after: args.after, before: args.before, excludedSourceIds: this.excludedSourceIds(), ...(args.sourceIds !== undefined ? { sourceIds: args.sourceIds } : {}), limit: 10_000 });
-      for (const item of items) {
-        const fact = contextItemToNormalizedFact(item);
-        if (fact.source !== 'activity' && fact.source !== 'media') continue;
-        if (fact.durationMs <= 0) continue;
-        const startMs = Date.parse(fact.occurredAt);
-        const endMs = startMs + fact.durationMs;
-        if (!Number.isFinite(startMs)) continue;
-        const cs = Math.max(afterMs, startMs);
-        const ce = Math.min(beforeMs, endMs);
-        if (ce > cs) {
-          yield { capturedAt: fact.capturedAt, startAt: new Date(cs).toISOString(), deviceId: fact.deviceId, source: fact.source, platform: fact.platform, appId: fact.appId, appName: fact.appName, durationMs: ce - cs };
-        }
-      }
-      return;
-    }
-    // Widen SQL scan start by 6h (max stateSeries span) and end by 5m (max scalar
-    // durationMs) so intervals crossing either boundary are clipped accurately.
-    const scanAfter = new Date(afterMs - 6 * 3600_000).toISOString();
-    const scanBefore = new Date(beforeMs + 300_000).toISOString();
-    const excluded = this.excludedSourceIds();
-    const excludeClause = excluded.length
-      ? ` AND COALESCE(json_extract(c.payload_json, '$.provenance.sourceId'), 'device:' || c.device_id) NOT IN (${excluded.map(() => '?').join(',')})`
-      : '';
-    const grantClause = args.sourceIds !== undefined
-      ? " AND COALESCE(json_extract(c.payload_json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (SELECT value FROM json_each(?))"
-      : '';
-    const grantValues = args.sourceIds !== undefined ? [JSON.stringify(args.sourceIds)] : [];
-    const stmt = this.store.db.prepare(`
-      SELECT
-        c.occurred_at AS captured_at,
-        c.device_id,
-        json_extract(c.payload_json, '$.source') AS source,
-        json_extract(c.payload_json, '$.platform') AS platform,
-        json_extract(c.payload_json, '$.appId') AS app_id,
-        json_extract(c.payload_json, '$.appName') AS app_name,
-        json_extract(c.payload_json, '$.durationMs') AS duration_ms,
-        json_extract(c.payload_json, '$.stateSeries.samples') AS samples_json
-      FROM items c
-      WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
-        AND c.occurred_at >= ? AND c.occurred_at < ?
-        AND COALESCE(json_extract(c.payload_json, '$.privacy.excluded'), 0) = 0
-        AND json_extract(c.payload_json, '$.source') IN ('activity', 'media')${excludeClause}${grantClause}
-        AND (NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind = 'source_version' AND v.content_text = c.id)
-          OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind = 'source_head' AND h.content_text = c.id AND h.current = 1))
-      ORDER BY c.occurred_at ASC, c.id ASC
-    `);
-    for (const raw of stmt.iterate(scanAfter, scanBefore, ...excluded, ...grantValues)) {
-      const row = raw as {
-        captured_at: string;
-        device_id: string | null;
-        source: 'activity' | 'media';
-        platform: string | null;
-        app_id: string | null;
-        app_name: string | null;
-        duration_ms: number | null;
-        samples_json: string | null;
-      };
-      const base = {
-        deviceId: row.device_id ?? '',
-        source: row.source,
-        platform: row.platform ?? '',
-        appId: row.app_id ?? '',
-        appName: row.app_name ?? '',
-      };
-      let emittedFromSeries = false;
-      if (row.samples_json) {
-        try {
-          const samples = JSON.parse(row.samples_json) as Array<{ at?: string; durationMs?: number }>;
-          if (Array.isArray(samples) && samples.length) {
-            emittedFromSeries = true;
-            for (const sample of samples) {
-              const dur = Math.max(0, Number(sample?.durationMs ?? 0));
-              const endMs = Date.parse(sample?.at ?? '');
-              if (dur <= 0 || !Number.isFinite(endMs)) continue;
-              const clippedStart = Math.max(afterMs, endMs - dur);
-              const clippedEnd = Math.min(beforeMs, endMs);
-              if (clippedEnd <= clippedStart) continue;
-              yield {
-                ...base,
-                startAt: new Date(clippedStart).toISOString(),
-                capturedAt: new Date(clippedEnd).toISOString(),
-                durationMs: clippedEnd - clippedStart,
-              };
-            }
-          }
-        } catch {
-          // fall back to scalar durationMs
-        }
-      }
-      if (!emittedFromSeries) {
-        const dur = Math.max(0, Number(row.duration_ms ?? 0));
-        const endMs = Date.parse(row.captured_at);
-        if (dur > 0 && Number.isFinite(endMs)) {
-          const clippedStart = Math.max(afterMs, endMs - dur);
-          const clippedEnd = Math.min(beforeMs, endMs);
-          if (clippedEnd > clippedStart) {
-            yield {
-              ...base,
-              startAt: new Date(clippedStart).toISOString(),
-              capturedAt: new Date(clippedEnd).toISOString(),
-              durationMs: clippedEnd - clippedStart,
-            };
-          }
-        } else if (Number.isFinite(endMs) && endMs >= afterMs && endMs < beforeMs) {
-          yield {
-            ...base,
-            startAt: row.captured_at,
-            capturedAt: row.captured_at,
-            durationMs: 0,
-          };
-        }
-      }
+  queryDay(args:FactDayQuery){
+    return this.snapshot(async()=>{
+      const bounds=localDayUtcBounds(args.date,args.date,normalizeTimeZone(args.timeZone));
+      const day=createDayFactCollector(args);
+      await this.scan({...bounds,sources:args.sources,timeMode:args.timeMode},day.add);
+      return day.result();
+    });
+  }
+
+  /** Samples end at their observation time. A series can straddle midnight. */
+  async *durationFacts(args:{after:string;before:string;sourceIds?:readonly string[]}):AsyncGenerator<DurationFact>{
+    const afterMs=Date.parse(args.after),beforeMs=Date.parse(args.before);
+    if(!Number.isFinite(afterMs)||!Number.isFinite(beforeMs)||afterMs>=beforeMs)return;
+    type Interval={deviceId:string;source:'media'|'activity';platform:string;appId:string;appName:string;at:Date;duration:number};
+    const rows=await this.snapshot(async()=>this.store.db.all<Interval>(`SELECT i.device_id "deviceId",i.capture_source source,
+      i.platform,coalesce(i.app_id,'') "appId",coalesce(i.payload_json->>'appName','') "appName",
+      coalesce((v.sample->>'at')::timestamptz,i.occurred_at) at,
+      coalesce((v.sample->>'durationMs')::int,(i.payload_json->>'durationMs')::int,0) duration
+      FROM items i LEFT JOIN LATERAL jsonb_array_elements(i.payload_json#>'{stateSeries,samples}') WITH ORDINALITY v(sample,n) ON true
+      WHERE i.fingerprint IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.canonical_item_id IS NULL
+        AND i.capture_source IN ('activity','media') AND i.occurred_at>=$1::timestamptz-interval '6 hours'
+        AND i.occurred_at<$2::timestamptz+interval '5 minutes' AND ${visibleCaptureSql(this.store.db)}
+        AND coalesce(i.source_id,'')<>ALL($3::text[]) AND ('device:'||i.device_id)<>ALL($3)
+        AND ($4::text[] IS NULL OR coalesce(i.source_id,'device:'||i.device_id)=ANY($4))
+      ORDER BY i.occurred_at,i.id,v.n`,[args.after,args.before,[...await this.excluded()],args.sourceIds]));
+    for(const {duration,at,...base} of rows){
+      const end=at.getTime(),lo=Math.max(afterMs,end-duration),hi=Math.min(beforeMs,end);
+      if(hi>lo||duration===0&&end>=afterMs&&end<beforeMs)
+        yield {...base,startAt:new Date(lo).toISOString(),capturedAt:new Date(hi).toISOString(),durationMs:hi-lo};
     }
   }
 
   /** Split duration facts by local civil day across `[from, to]` in `timeZone`. */
-  *durationFactsByDay(args: { from: string; to: string; timeZone: string; sourceIds?: readonly string[] }): Generator<DurationFact & { date: string }> {
+  async *durationFactsByDay(args: { from: string; to: string; timeZone: string; sourceIds?: readonly string[] }): AsyncGenerator<DurationFact & { date: string }> {
     const tz = normalizeTimeZone(args.timeZone);
     const { after, before } = localDayUtcBounds(args.from, args.to, tz);
-    for (const fact of this.durationFacts({ after, before, ...(args.sourceIds !== undefined ? { sourceIds: args.sourceIds } : {}) })) {
+    for await (const fact of this.durationFacts({ after, before, ...(args.sourceIds !== undefined ? { sourceIds: args.sourceIds } : {}) })) {
       const startMs = Date.parse(fact.startAt);
       const endMs = startMs + fact.durationMs;
       if (fact.durationMs <= 0 || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
@@ -750,10 +528,10 @@ export class FactStreamReader {
     }
   }
 
-  windows(args: { after?: string; before?: string; windowMinutes?: number; deviceId?: string; limit?: number } = {}): FactWindow[] {
+  async windows(args: { after?: string; before?: string; windowMinutes?: number; deviceId?: string; limit?: number } = {}): Promise<FactWindow[]> {
     const windowMinutes = Math.max(5, Math.min(120, args.windowMinutes ?? 15));
     const windowMs = windowMinutes * 60 * 1000;
-    const facts = this.query({
+    const facts = await this.query({
       after: args.after,
       before: args.before,
       deviceId: args.deviceId,
@@ -814,8 +592,8 @@ export class FactStreamReader {
       }));
   }
 
-  summarizeRange(args: { after: string; before: string; deviceId?: string; windowMinutes?: number }): FactRangeSummary {
-    const windows = this.windows({ after: args.after, before: args.before, deviceId: args.deviceId, windowMinutes: args.windowMinutes, limit: 2000 });
+  async summarizeRange(args: { after: string; before: string; deviceId?: string; windowMinutes?: number }): Promise<FactRangeSummary> {
+    const windows = await this.windows({ after: args.after, before: args.before, deviceId: args.deviceId, windowMinutes: args.windowMinutes, limit: 2000 });
     const countsBySource: Record<string, number> = {};
     const appMap = new Map<string, { appId: string; appName: string; durationMs: number; samples: number }>();
     let totalFacts = 0;

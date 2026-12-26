@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {connectorsConfigDomain} from '../src/config.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -5,6 +6,8 @@ import {mkdtemp,readFile,writeFile,rm,lstat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
+import {connect} from 'node:net';
+import {once} from 'node:events';
 import {gzipSync} from 'node:zlib';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -20,12 +23,12 @@ const owner='synthetic-owner-for-connection-tests';
 const headers=(token=owner)=>({authorization:`Bearer ${token}`,'x-mote-ingress-version':'2'});
 function config(directory:string):ConfigurationPlatformOptions{return {path:(directory)+'/mote.yaml',privateCredential:{token:owner,tokenPath:join(directory,'owner-token')},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:4*1024*1024},server:{host:'127.0.0.1',port:0,profile:'test',allowedOrigins:['https://synthetic.invalid']},execution:{insightIntervalHours:0},models:{deployment:{model:'',baseUrl:'https://api.deepseek.com',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:true}}};}
 async function fixture(t:TestContext,options:{clock?:()=>number;mcp?:boolean;mcpWriteEnabled?:boolean}={}){
-  const directory=await mkdtemp(join(tmpdir(),'mote-connections-')),cfg=config(directory),storageOptions={},store=new Store(directory,storageOptions),sources=new SourceStore(store);
+  const directory=await mkdtemp(join(tmpdir(),'mote-connections-')),cfg=config(directory),storageOptions={},store=await openTestStore(directory,storageOptions),sources=new SourceStore(store);
   if(options.mcp)cfg.initialDocument!.connectors={directory:join(directory,'connectors'),mcpEnabled:true,mcpReadToken:'synthetic-static-read-mcp-token-123456789',mcpWriteEnabled:options.mcpWriteEnabled??true,mcpWriteToken:'synthetic-static-write-mcp-token-123456789',mcpWriteSourceIds:['allowed']};
   const connections=new Connections(store,sources,{clock:options.clock});
   let value=await buildApp(cfg,{store,agent:inactive,connections});
   const restart=async()=>{await value.app.close();value=await buildApp(cfg,{store,agent:inactive,connections:new Connections(store,sources,{clock:options.clock})});return value;};
-  t.after(async()=>{await value.app.close();store.close();await rm(directory,{recursive:true,force:true});});
+  t.after(async()=>{await value.app.close();await store.close();await rm(directory,{recursive:true,force:true});});
   return {...value,directory,cfg,storageOptions,restart};
 }
 const invite=(app:Awaited<ReturnType<typeof buildApp>>['app'],deviceId?:string)=>app.inject({method:'POST',url:'/api/connections/invitations',headers:headers(),payload:{serverUrl:'https://synthetic.invalid',label:'Synthetic phone',...(deviceId?{deviceId}:{})}});
@@ -34,6 +37,46 @@ async function paired(app:Awaited<ReturnType<typeof buildApp>>['app'],deviceId='
 const note=(deviceId='synthetic-phone')=>({id:randomUUID(),deviceId,deviceName:'Synthetic phone',platform:'android',capturedAt:new Date().toISOString(),text:'Synthetic authored note; no actual personal text.'});
 const source=(id:string,deviceId='synthetic-phone')=>({id,deviceId,name:'Synthetic source',kind:'local-files',platform:'import',retention:'snapshot',enabled:true});
 const item=()=>({externalId:'one',revision:randomUUID(),observedAt:new Date().toISOString(),title:'Synthetic file',text:'Synthetic file evidence',kind:'file',layer:'snapshot'});
+
+test('Central shutdown finishes the owner event stream while the browser is still connected',async t=>{
+  const {app}=await fixture(t);
+  const origin=await app.listen({host:'127.0.0.1',port:0});
+  const stream=await fetch(origin+'/api/events',{headers:headers(),signal:AbortSignal.timeout(5000)});
+  assert.equal(stream.status,200);
+  const reader=stream.body!.getReader();
+  assert.match(new TextDecoder().decode((await reader.read()).value),/event: ready/);
+  const closing=app.close();
+  while(!(await reader.read()).done){/* drain events already sent before shutdown */}
+  await closing;
+  assert.equal(app.server.listening,false);
+});
+
+test('shutdown releases preconnected and incomplete HTTP clients while an accepted response drains',async t=>{
+  const {app}=await fixture(t);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  app.get('/api/generated-held-response',async()=>{entered.resolve();await release.promise;return {finished:true};});
+  const origin=await app.listen({host:'127.0.0.1',port:0});
+  const port=Number(new URL(origin).port);
+  const pending=[connect(port,'127.0.0.1'),connect(port,'127.0.0.1')];
+  try{
+    await Promise.all(pending.map(socket=>once(socket,'connect')));
+    pending[1].write('GET /api/health HTTP/1.1\r\nHost: localhost\r\n');
+    const response=fetch(origin+'/api/generated-held-response',{headers:headers()});
+    await entered.promise;
+    const signal=AbortSignal.timeout(3000);
+    const removed=Promise.all(pending.map(socket=>once(socket,'close',{signal})));
+    const closing=app.close();
+    await removed;
+    const drained=once(app.server,'close',{signal});
+    release.resolve();
+    assert.deepEqual(await (await response).json(),{finished:true});
+    await drained;
+    await closing;
+  }finally{
+    release.resolve();
+    for(const socket of pending)socket.destroy();
+  }
+});
 
 test('root tickets issue independent durable owner sessions and logout disconnects only that event stream',async t=>{
   const {app,directory,restart}=await fixture(t);
@@ -91,7 +134,7 @@ test('collector source grants persist across restart, while static MCP bearers n
     kind:'source_item',sourceId,source:{deviceId:'synthetic-phone',name:'Test',kind:'custom',platform:'android'},item:item(),
   }]}});
   assert.equal((await post('forbidden')).statusCode,403);
-  assert.throws(()=>fresh.sources.getSource('forbidden'),{statusCode:404});
+  await assert.rejects(async ()=>await fresh.sources.getSource('forbidden'),{statusCode:404});
   assert.equal((await post('allowed')).json().acked.length,1);
   for(const access of ['read','write']){
     const mcp=headers('synthetic-static-'+access+'-mcp-token-123456789');
@@ -196,7 +239,7 @@ test('expired, cancelled and restart-lost invitations cannot mint credentials',a
 
 test('existing device identity requires explicit owner binding and replaces only that device credential',async t=>{
   const {app,store,connections}=await fixture(t);
-  store.heartbeat({deviceId:'legacy-device',deviceName:'Existing manual-token device',platform:'android',status:'offline',queueDepth:0});
+  await store.heartbeat({deviceId:'legacy-device',deviceName:'Existing manual-token device',platform:'android',status:'offline',queueDepth:0});
   const unbound=(await invite(app)).json().invitation.code;
   const refused=await redeem(app,unbound,'legacy-device');assert.equal(refused.statusCode,409);assert.equal(refused.json().error,'device_already_registered');
   const bound=(await invite(app,'legacy-device')).json().invitation.code;
@@ -214,7 +257,7 @@ test('paired clients have the same archive, source and management permissions as
   const original=note('owner-device');await app.inject({method:'POST',url:'/api/notes',headers:headers(),payload:original});
   const own=note();assert.equal((await app.inject({method:'POST',url:'/api/notes',headers:auth,payload:own})).statusCode,201);
   assert.equal((await app.inject({method:'POST',url:'/api/notes',headers:auth,payload:note('owner-device')})).statusCode,201);
-  sources.register(source('foreign','owner-device'));await sources.upsert('foreign',item());
+  await sources.register(source('foreign','owner-device'));await sources.upsert('foreign',item());
   assert.equal((await app.inject({method:'PUT',url:'/api/sources/foreign/items',headers:auth,payload:item()})).statusCode,200);
   for(const url of ['/api/status','/api/configuration','/api/captures','/api/notes','/api/devices','/api/activity','/api/export','/api/updates','/api/memories','/api/connections','/api/diagnostics','/api/support-bundle','/api/software-update',`/api/captures/${own.id}`,`/api/notes/${own.id}`,'/api/sources','/api/source-items?deviceId=owner-device','/api/sources/foreign/items','/api/sources/foreign/item?externalId=one','/api/sources/foreign/history?externalId=one']){
     const ownerReply=await app.inject({url,headers:headers()}),clientReply=await app.inject({url,headers:auth});assert.equal(clientReply.statusCode,ownerReply.statusCode,url);
@@ -222,7 +265,7 @@ test('paired clients have the same archive, source and management permissions as
   for(const url of ['/api/query','/api/import','/api/index/retry','/api/connections/mcp','/api/connections/invitations','/api/connectors/google/start','/api/connectors/gmail/start','/api/connectors/gmail/sync']){
     const ownerReply=await app.inject({method:'POST',url,headers:headers(),payload:{}}),clientReply=await app.inject({method:'POST',url,headers:auth,payload:{}});assert.equal(clientReply.statusCode,ownerReply.statusCode,url);
   }
-  assert.equal((await app.inject({method:'DELETE',url:`/api/captures/${original.id}`,headers:auth})).statusCode,200);assert.equal(store.evidence([original.id]).length,0);
+  assert.equal((await app.inject({method:'DELETE',url:`/api/captures/${original.id}`,headers:auth})).statusCode,200);assert.equal((await store.evidence([original.id])).length,0);
 });
 
 test('revocation during capture preparation prevents commit and leaves no new evidence',async t=>{
@@ -231,22 +274,22 @@ test('revocation during capture preparation prevents commit and leaves no new ev
   store.prepare=async raw=>{const value=await prepare(raw);entered();await gate;return value;};
   const input=note(),pending=app.inject({method:'POST',url:'/api/notes',headers:headers(client.token),payload:input});
   await inside;assert.equal((await app.inject({method:'DELETE',url:`/api/connections/${client.credentialId}`,headers:headers()})).statusCode,200);resume();
-  assert.equal((await pending).statusCode,401);assert.equal(store.evidence([input.id]).length,0);
+  assert.equal((await pending).statusCode,401);assert.equal((await store.evidence([input.id])).length,0);
 });
 
 test('revocation during source ingestion also rolls back the capture and source revision',async t=>{
-  const {app,store,sources}=await fixture(t),client=await paired(app);sources.register(source('owned'));
+  const {app,store,sources}=await fixture(t),client=await paired(app);await sources.register(source('owned'));
   let entered!:()=>void,resume!:()=>void;const inside=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>resume=r),prepare=store.prepare.bind(store);
   store.prepare=async raw=>{const value=await prepare(raw);entered();await gate;return value;};
   const pending=app.inject({method:'PUT',url:'/api/sources/owned/items',headers:headers(client.token),payload:item()});
   await inside;await app.inject({method:'DELETE',url:`/api/connections/${client.credentialId}`,headers:headers()});resume();
-  assert.equal((await pending).statusCode,401);assert.equal(sources.history('owned','one').length,0);assert.equal(store.list().items.length,0);
+  assert.equal((await pending).statusCode,401);assert.equal((await sources.history('owned','one')).length,0);assert.equal((await store.list()).items.length,0);
 });
 
 test('failed durable writes neither consume invitations nor revoke the previous device credential',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'mote-connection-write-failure-')),store=new Store(directory),sources=new SourceStore(store);
+  const directory=await mkdtemp(join(tmpdir(),'mote-connection-write-failure-')),store=await openTestStore(directory),sources=new SourceStore(store);
   let saved:unknown,fail=false;const file:ConnectionFile={read:async()=>saved,write:async value=>{if(fail)throw Error('synthetic private disk failure');saved=structuredClone(value);}};
-  const connections=new Connections(store,sources,{file});await connections.init();t.after(async()=>{await connections.close();store.close();await rm(directory,{recursive:true,force:true});});
+  const connections=new Connections(store,sources,{file});await connections.init();t.after(async()=>{await connections.close();await store.close();await rm(directory,{recursive:true,force:true});});
   const invite=()=>connections.invite({serverUrl:'https://synthetic.invalid',label:'Synthetic',deviceId:'same'}).invitation.code;
   const redeem=(code:string)=>connections.redeem({code,deviceId:'same',deviceName:'Synthetic',platform:'android'});
   const first=await redeem(invite()),code=invite();fail=true;
@@ -273,9 +316,9 @@ test('redemption bursts bound HTTP attempts while preserving expired invitation 
 });
 
 test('large MCP scopes cannot create an unreadable credential file and a full registry remains revocable',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'mote-connection-capacity-')),store=new Store(directory),sources=new SourceStore(store);
+  const directory=await mkdtemp(join(tmpdir(),'mote-connection-capacity-')),store=await openTestStore(directory),sources=new SourceStore(store);
   let saved:unknown;const file:ConnectionFile={read:async()=>saved,write:async value=>{saved=structuredClone(value);}};
-  const connections=new Connections(store,sources,{file});await connections.init();t.after(async()=>{await connections.close();store.close();await rm(directory,{recursive:true,force:true});});
+  const connections=new Connections(store,sources,{file});await connections.init();t.after(async()=>{await connections.close();await store.close();await rm(directory,{recursive:true,force:true});});
   const cfg={directory,mcpEnabled:true,mcpWriteEnabled:true,mcpWriteSourceIds:Array.from({length:500},(_,i)=>`${i}-`+'a'.repeat(120))};
   let first:string|undefined,limited=false;
   for(let i=0;i<50;i++){try{const issued=await connections.mintMcp({serverUrl:'https://synthetic.invalid',label:'Large synthetic scope',access:'write'},cfg);first??=issued.credential.id;}catch(e){assert.equal((e as ConnectionError).code,'connection_limit');limited=true;break;}}
@@ -285,7 +328,7 @@ test('large MCP scopes cannot create an unreadable credential file and a full re
 });
 
 test('minted MCP credentials use the real SDK with independent read/write, fixed sources and revocation',async t=>{
-  const initial=await fixture(t,{mcp:true}),{sources,restart}=initial;let app=initial.app,configService=initial.configService;sources.register(source('allowed','mcp-owner'));sources.register(source('later','mcp-owner'));
+  const initial=await fixture(t,{mcp:true}),{sources,restart}=initial;let app=initial.app,configService=initial.configService;await sources.register(source('allowed','mcp-owner'));await sources.register(source('later','mcp-owner'));
   await app.listen({host:'127.0.0.1',port:0});const endpoint=new URL('/mcp',app.listeningOrigin),clients:Client[]=[];
   t.after(async()=>{await Promise.allSettled(clients.map(c=>c.close()));});
   const mint=async(access:'read'|'write')=>{const r=await app.inject({method:'POST',url:'/api/connections/mcp',headers:headers(),payload:{serverUrl:app.listeningOrigin,label:'Synthetic MCP',access}});assert.equal(r.statusCode,200);return r.json();};
@@ -325,14 +368,14 @@ test('paired clients preserve content-free activity and bounded heartbeat metada
   const capture={id:randomUUID(),deviceId:'synthetic-phone',deviceName:'Synthetic phone',platform:'android',capturedAt:new Date().toISOString(),durationMs:15000,source:'activity',appId:'synthetic.activity',appName:'Synthetic app',ocrText:'',windowTitle:'',privacy:{excluded:false,redacted:false,mode:'none',collection:'activity'},metadata};
   const send=(body:unknown)=>app.inject({method:'POST',url:'/api/captures',headers:headers(key.token),payload:body});
   assert.equal((await send(capture)).statusCode,201);assert.equal((await send(capture)).json().duplicate,true);
-  assert.deepEqual(store.evidence([capture.id])[0].metadata,metadata);
+  assert.deepEqual((await store.evidence([capture.id]))[0].metadata,metadata);
   assert.equal((await send({...capture,id:randomUUID(),deviceId:'another-device'})).statusCode,201);
   assert.equal((await send({...capture,id:randomUUID(),platform:'macos'})).statusCode,201);
   assert.equal((await send({...capture,id:randomUUID(),ocrText:'Synthetic forbidden hidden activity content'})).statusCode,400);
   assert.equal((await send({...capture,id:randomUUID(),windowTitle:'Synthetic forbidden window title'})).statusCode,400);
   const beat=await app.inject({method:'POST',url:'/api/devices/heartbeat',headers:headers(key.token),payload:{deviceId:'synthetic-phone',deviceName:'Synthetic phone',platform:'android',status:'capturing',queueDepth:0,metadata}});
-  assert.equal(beat.statusCode,200);assert.deepEqual(store.devices().find(d=>d.deviceId==='synthetic-phone')!.metadata,metadata);
-  assert.equal(store.activity().activityEvents,3);assert.equal(store.activity().contentCaptures,0);assert.equal(store.stats().imageCaptures,0);
+  assert.equal(beat.statusCode,200);assert.deepEqual((await store.devices()).find(d=>d.deviceId==='synthetic-phone')!.metadata,metadata);
+  assert.equal((await store.activity()).activityEvents,3);assert.equal((await store.activity()).contentCaptures,0);assert.equal((await store.stats()).imageCaptures,0);
   const log=JSON.stringify(diagnostics.events(0,500));for(const privateField of ['synthetic.activity','Synthetic forbidden hidden activity content','Synthetic forbidden window title','Synthetic OS',key.token])assert.ok(!log.includes(privateField));
 });
 
@@ -363,18 +406,25 @@ test('capture batches isolate per-item failure, retry idempotently and validate 
   assert.equal((await post([capture()],'invalid')).statusCode,401);
 });
 
-test('batch SQLite write failures preserve accepted receipts and permit idempotent replay',async t=>{
+test('batch PostgreSQL write failures preserve accepted receipts and permit idempotent replay',async t=>{
   const {app,store}=await fixture(t);
-  // The first three records commit; later SQLite writes fail while accepted
+  // The first three records commit; later PostgreSQL writes fail while accepted
   // receipts remain readable and can be safely replayed.
-  store.db.exec("CREATE TRIGGER generated_batch_failure BEFORE INSERT ON items WHEN NEW.device_id='quota-fixture' AND (SELECT count(*) FROM items WHERE device_id='quota-fixture')>=3 BEGIN SELECT RAISE(ABORT,'Generated SQLite batch write failure'); END");
+  await store.db.exec(`CREATE FUNCTION fail_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.device_id='quota-fixture' AND (SELECT count(*) FROM items WHERE device_id='quota-fixture')>=3 THEN
+        RAISE check_violation USING TABLE=TG_TABLE_NAME, MESSAGE='Generated PostgreSQL batch write failure';
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER generated_batch_failure BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION fail_batch()`);
   const captures=Array.from({length:25},()=>({id:randomUUID(),deviceId:'quota-fixture',deviceName:'Synthetic quota fixture',platform:'android',capturedAt:new Date().toISOString(),durationMs:0,source:'activity',appId:'fixture.reader',appName:'Generated reader',privacy:{excluded:false,redacted:false,mode:'none',collection:'activity'}}));
   const send=()=>app.inject({method:'POST',url:'/api/captures/batch',headers:headers(),payload:{captures}});
   const first=await send();assert.equal(first.statusCode,200);
   const statuses=first.json().results.map((r:{status:number})=>r.status);
-  assert.ok(statuses.includes(201));assert.ok(statuses.includes(500));
+  assert.deepEqual(statuses,[201,201,201,...Array(22).fill(500)]);
   assert.deepEqual((await send()).json().results.map((r:{status:number})=>r.status),statuses.map((s:number)=>s===201?200:s));
-  store.db.exec('DROP TRIGGER generated_batch_failure');
+  await store.db.exec('DROP TRIGGER generated_batch_failure ON items; DROP FUNCTION fail_batch()');
   assert.deepEqual((await send()).json().results.map((r:{status:number})=>r.status),statuses.map((s:number)=>s===201?200:201));
   assert.deepEqual((await send()).json().results.map((r:{status:number})=>r.status),Array(25).fill(200));
 });
@@ -395,13 +445,13 @@ test('gzip JSONL capture bundles are unpacked, scoped and acknowledged per recor
 
 test('attribution controls require owner authority and paired owner clients can correct a material',async t=>{
   const {app,materials,materialOrganizer,sources}=await fixture(t,{mcp:true}),client=await paired(app);
-  sources.register(source('attribution'));
+  await sources.register(source('attribution'));
   const patch={ownerRelation:'third_party'};
   assert.equal((await app.inject({method:'PATCH',url:'/api/sources/attribution',payload:patch})).statusCode,401);
   assert.equal((await app.inject({method:'PATCH',url:'/api/sources/attribution',headers:headers('synthetic-static-write-mcp-token-123456789'),payload:patch})).statusCode,401);
   const declared=await app.inject({method:'PATCH',url:'/api/sources/attribution',headers:headers(client.token),payload:patch});assert.equal(declared.statusCode,200);assert.equal(declared.json().ownerRelationVersion,1);
   await sources.upsert('attribution',item());await materialOrganizer.tick(50);
-  const material=materials.list({sourceId:'attribution'}).items[0]!;assert.equal(material.attributionContext?.ownerRelation,'third_party');
+  const material=(await materials.list({sourceId:'attribution'})).items[0]!;assert.equal(material.attributionContext?.ownerRelation,'third_party');
   const payload={expectedRevision:material.revision,ownerRelation:'owner'};
   assert.equal((await app.inject({method:'PATCH',url:`/api/materials/${material.id}/context`,payload})).statusCode,401);
   const corrected=await app.inject({method:'PATCH',url:`/api/materials/${material.id}/context`,headers:headers(client.token),payload});assert.equal(corrected.statusCode,200);assert.equal(corrected.json().attributionContext.basis,'owner_material');
@@ -460,7 +510,7 @@ test('collector uses actual HTTP for resumable intake without receiving archive 
   const ack=await request(`/api/file-sync/v1/uploads/${upload.uploadId}/commit`,'POST',{});
   assert.deepEqual(await request('/api/file-sync/v1/head?sourceId=collected&externalId=generated-file'),{revision:'v1',forgotten:false});
   await request('/api/file-sync/v1/recovery?sourceId=collected');
-  assert.equal(sources.getItem('collected','generated-file')?.revision,'v1');
+  assert.equal((await sources.getItem('collected','generated-file'))?.revision,'v1');
   for(const path of ['/api/captures','/api/notes','/api/status','/api/configuration','/api/export','/api/connections','/api/capture-browser','/api/capture-browser/updates?deviceId=synthetic-phone','/api/source-items','/api/sources/collected/items','/api/sources/collected/item?externalId=one','/api/sources/collected/history?externalId=one','/api/sources/collected/catalog','/api/sources/collected/context','/api/files',`/api/files/${ack.id}/content`,'/api/not-a-collector-route']){
     await request(path,'GET',undefined,403);await request(path,'HEAD',undefined,403);
   }
@@ -471,8 +521,8 @@ test('collector uses actual HTTP for resumable intake without receiving archive 
 
 test('collector binds source, platform and capture identity and omits owner declarations from every source response',async t=>{
   const {app,sources,store}=await fixture(t),client=await collector(app),auth=headers(client.token);
-  sources.register({...source('own'),platform:'android',ownerRelation:'owner'});sources.updateContext('own',{expectedVersion:0,description:'Generated owner-only context'});
-  sources.register(source('foreign','foreign-device'));sources.register({...source('wrong-platform'),platform:'linux'});
+  await sources.register({...source('own'),platform:'android',ownerRelation:'owner'});await sources.updateContext('own',{expectedVersion:0,description:'Generated owner-only context'});
+  await sources.register(source('foreign','foreign-device'));await sources.register({...source('wrong-platform'),platform:'linux'});
   const calls=[{url:'/api/sources'},{method:'POST' as const,url:'/api/sources',payload:{...source('own'),platform:'android'}},{method:'PATCH' as const,url:'/api/sources/own',payload:{name:'Renamed'}}];
   for(const call of calls){const response=await app.inject({...call,headers:auth});assert.equal(response.statusCode,200,response.body);for(const s of response.json().items??[response.json()]){assert.equal(s.deviceId,'synthetic-phone');for(const key of ['ownerRelation','ownerRelationVersion','sourceContext'])assert.equal(key in s,false,key);}}
   assert.ok((await app.inject({url:'/api/sources',headers:headers()})).json().items.find((s:any)=>s.id==='own').sourceContext);
@@ -480,13 +530,13 @@ test('collector binds source, platform and capture identity and omits owner decl
   for(const id of ['foreign','wrong-platform'])for(const method of ['PATCH','PUT'] as const){const response=await app.inject({method,url:`/api/sources/${id}${method==='PUT'?'/items':''}`,headers:auth,payload:method==='PUT'?item():{name:'Denied'}});assert.equal(response.statusCode,403,response.body);}
   for(const body of [note('foreign-device'),{...note(),platform:'linux'}])assert.equal((await app.inject({method:'POST',url:'/api/notes',headers:auth,payload:body})).statusCode,403);
   const foreign=note('foreign-device');await app.inject({method:'POST',url:'/api/notes',headers:headers(),payload:foreign});
-  assert.equal((await app.inject({method:'POST',url:'/api/notes',headers:auth,payload:{...note(),id:foreign.id}})).statusCode,403);assert.equal(store.evidence([foreign.id])[0].deviceId,'foreign-device');
+  assert.equal((await app.inject({method:'POST',url:'/api/notes',headers:auth,payload:{...note(),id:foreign.id}})).statusCode,403);assert.equal((await store.evidence([foreign.id]))[0].deviceId,'foreign-device');
   assert.equal((await app.inject({method:'POST',url:'/api/notes',headers:{authorization:`Bearer ${client.token}`},payload:note()})).statusCode,426);
   assert.equal((await app.inject({method:'PATCH',url:'/api/sources/own',headers:auth,payload:{ownerRelation:'third_party'}})).statusCode,403);
   assert.equal((await app.inject({url:'/api/file-sync/v1/head?sourceId=foreign&externalId=one',headers:auth})).statusCode,403);
   const own=noteCapture(note()),foreignCapture=noteCapture(note('foreign-device'));
   assert.equal((await app.inject({method:'POST',url:'/api/captures/batch',headers:auth,payload:{captures:[own,foreignCapture]}})).statusCode,403);
-  assert.equal(store.evidence([own.id]).length,0,'scope validation precedes every batch write');
+  assert.equal((await store.evidence([own.id])).length,0,'scope validation precedes every batch write');
   const c=noteCapture(note());const bundle=await app.inject({method:'POST',url:'/api/captures/bundle',headers:{...auth,'content-type':'application/gzip'},payload:gzipSync(JSON.stringify(c)+'\n')});
   assert.equal(bundle.statusCode,200,bundle.body);assert.equal(bundle.json().results[0].status,201);
 
@@ -503,10 +553,60 @@ test('owner and collector credentials rotate independently for one device and co
 });
 
 test('collector revoked during source preparation cannot publish evidence or a revision',async t=>{
-  const {app,store,sources}=await fixture(t),client=await collector(app);sources.register({...source('owned'),platform:'android'});
+  const {app,store,sources}=await fixture(t),client=await collector(app);await sources.register({...source('owned'),platform:'android'});
   let entered!:()=>void,resume!:()=>void;const inside=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>resume=r),prepare=store.prepare.bind(store);
   store.prepare=async raw=>{const value=await prepare(raw);entered();await gate;return value;};
   const pending=app.inject({method:'PUT',url:'/api/sources/owned/items',headers:headers(client.token),payload:item()});
   await inside;await app.inject({method:'DELETE',url:`/api/connections/${client.credentialId}`,headers:headers()});resume();
-  assert.equal((await pending).statusCode,401);assert.equal(sources.history('owned','one').length,0);assert.equal(store.list().items.length,0);
+  assert.equal((await pending).statusCode,401);assert.equal((await sources.history('owned','one')).length,0);assert.equal((await store.list()).items.length,0);
+});
+
+test('paired owner revocation stops the next archive chunk on an open socket',async t=>{
+  const {app,connections,archivedFiles,store}=await fixture(t),client=await paired(app);
+  const {FILE_PART_BYTES}=await import('@mote/shared');
+  const bytes=Buffer.alloc(FILE_PART_BYTES+1000,1);bytes.fill(2,FILE_PART_BYTES);
+  const file=await archivedFiles.put({name:'generated.bin',bytes});
+  const read=store.assets.bytesAsync.bind(store.assets),release=Promise.withResolvers<void>();
+  t.mock.method(store.assets,'bytesAsync',async function*(...args:Parameters<typeof read>){
+    let first=true;
+    for await(const part of read(...args)){if(!first)await release.promise;first=false;yield part;}
+  });
+  const origin=await app.listen({host:'127.0.0.1',port:0});
+  const response=await fetch(origin+'/api/archived-files/'+file.id+'/content',{headers:headers(client.token)});
+  assert.equal(response.status,200);
+  const reader=response.body!.getReader();
+  let seen=0;
+  try{
+    while(seen<FILE_PART_BYTES){
+      const {done,value}=await reader.read();assert.ok(!done);seen+=value.length;
+    }
+    await connections.revoke(client.credentialId);
+  }finally{release.resolve();}
+  await assert.rejects(async()=>{for(;;){const {done,value}=await reader.read();if(done)return;seen+=value.length;}});
+  assert.equal(seen,FILE_PART_BYTES);
+});
+
+test('paired owner revocation after archive insert rolls back upload and allows an authorized retry',async t=>{
+  const {app,connections,store}=await fixture(t),client=await paired(app),authorization=headers(client.token);
+  const started=await app.inject({method:'POST',url:'/api/import-uploads',headers:authorization,payload:{name:'generated.bin',sizeBytes:3}});
+  assert.equal(started.statusCode,200);
+  const path='/api/import-uploads/'+started.json().id;
+  assert.equal((await app.inject({method:'PUT',url:path+'/parts/0',headers:{...authorization,'content-type':'application/octet-stream'},payload:Buffer.from('abc')})).statusCode,200);
+  const {PgTransaction}=await import('../src/pg-database.js');
+  const run=PgTransaction.prototype.run,entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  t.mock.method(PgTransaction.prototype,'run',async function(this:InstanceType<typeof PgTransaction>,...args:Parameters<typeof run>){
+    const result=await run.apply(this,args);
+    if(args[0].includes("VALUES($1,'archived_file'"))store.db.beforeCommit(async()=>{entered.resolve();await release.promise;});
+    return result;
+  });
+  const commit=(token?:string)=>app.inject({method:'POST',url:path+'/commit',headers:headers(token)});
+  const pending=commit(client.token).then(res=>res);
+  try{
+    await Promise.race([entered.promise,pending.then(res=>assert.fail('missed insert '+res.statusCode))]);
+    await connections.revoke(client.credentialId);
+  }finally{release.resolve();}
+  assert.equal((await pending).statusCode,401);
+  assert.equal(await store.db.get("SELECT id FROM items WHERE kind='archived_file'"),undefined);
+  const retry=await commit();assert.equal(retry.statusCode,200);
+  assert.equal((await commit()).json().id,retry.json().id);
 });

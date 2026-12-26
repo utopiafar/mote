@@ -1,3 +1,4 @@
+import {asyncSome} from './async-collections.js';
 import {z} from 'zod';
 import {evidenceDependenciesSchema,sourceContextDeclarationSchema} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
@@ -22,19 +23,19 @@ export type MaterialDerivation=z.infer<typeof materialDerivationSchema>;
 /** Uses the real current read consumer supplied by the Material/Evidence owner.
  * No native session identity, activation, state namespace or persisted grant is
  * consulted when an independently accepted product is read. */
-export function materialDerivationAllowed(input:{store:Store;sourceContexts:SourceContextStore;sourceId:string;externalId:string;derivation:MaterialDerivation;evidenceAllowed:(ids:readonly string[])=>boolean}):boolean {
+export async function materialDerivationAllowed(input:{store:Store;sourceContexts:SourceContextStore;sourceId:string;externalId:string;derivation:MaterialDerivation;evidenceAllowed:(ids:readonly string[])=>boolean|Promise<boolean>}):Promise<boolean> {
   const {store,sourceContexts,sourceId,externalId,derivation,evidenceAllowed}=input;
   try{
-    const source=store.db.prepare("SELECT kind FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId);
-    const item=store.db.prepare("SELECT v.content_text AS capture_id,CASE WHEN h.current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state v JOIN connector_sync_state h ON h.kind='source_head' AND h.item_id=v.item_id AND h.revision=v.revision JOIN items c ON c.id=v.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE v.kind='source_version' AND v.item_id=? AND v.revision=? AND json_extract(v.metadata_json,'$.revision')=? AND v.content_text=?").get(sourceId,externalId,derivation.sourceItem.revision,derivation.sourceItem.captureId);
+    const source=await store.db.get("SELECT kind FROM sources WHERE id=$1 AND (config_json#>>'{id}') IS NOT NULL",[sourceId]);
+    const item=await store.db.get("SELECT v.content_text AS capture_id,CASE WHEN NOT h.current THEN 1 ELSE 0 END AS deleted FROM connector_sync_state v JOIN connector_sync_state h ON h.kind='source_head' AND h.item_id=v.item_id AND h.revision=v.revision JOIN items c ON c.id=v.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE v.kind='source_version' AND v.item_id=$1 AND v.revision=$2 AND (v.metadata_json#>>'{revision}')=$3 AND v.content_text=$4",[sourceId,externalId,derivation.sourceItem.revision,derivation.sourceItem.captureId]);
     if(!source||!item||item.deleted)return false;
     for(const group of derivation.groups){
-      assertSourceContextDependencies(sourceContexts,group.sourceContextDependencies);
+      await assertSourceContextDependencies(sourceContexts,group.sourceContextDependencies);
       for(const pin of group.memoryPins){
-        const row=store.db.prepare('SELECT json FROM memories WHERE id=?').get(pin.id);if(!row)return false;const memory=JSON.parse(String(row.json));
+        const row=await store.db.get('SELECT json::text FROM memories WHERE id=$1',[pin.id]);if(!row)return false;const memory=JSON.parse(String(row.json));
         if(memory.status!=='published'||memory.fingerprint!==pin.fingerprint||pin.version!==undefined&&memory.version!==pin.version)return false;
       }
-      if(!evidenceAllowed(group.evidenceDependencies.ids)||group.originalEvidenceIds.some(id=>!evidenceAllowed([id])))return false;
+      if(!await evidenceAllowed(group.evidenceDependencies.ids)||await asyncSome(group.originalEvidenceIds,async id=>!await evidenceAllowed([id])))return false;
     }
     return true;
   }catch{return false;}

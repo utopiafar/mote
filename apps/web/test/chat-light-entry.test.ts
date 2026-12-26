@@ -1,3 +1,4 @@
+import {generatedTaskCount} from '../../server/test/fixtures/generated-history.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';
@@ -20,7 +21,7 @@ import {unsentDrafts} from '../src/plugins/ask/chat-drafts';
 import {featuresReady} from '../src/features/bootstrap';
 const question='Generated Light acquaintance question';
 const deferred=()=>{let release!:()=>void;const promise=new Promise<void>(resolve=>{release=resolve;});return {promise,release};};
-async function until(check:()=>boolean,label:string){const end=Date.now()+10000;while(Date.now()<end){if(check())return;await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});}assert.fail('Generated Light DOM did not settle: '+label);}
+async function until(check:()=>boolean|Promise<boolean>,label:string){const end=Date.now()+10000;while(Date.now()<end){if(await check())return;await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});}assert.fail('Generated Light DOM did not settle: '+label);}
 async function fixture(t:any,hold=false){
  await featuresReady;configureLocale(()=> 'zh-CN');
  const directory=mkdtempSync(join(tmpdir(),'mote-web-light-entry-')),token='generated-light-dom-owner',headers={authorization:'Bearer '+token},entered=deferred(),held=deferred(),seen:QueryInput[]=[],calls:{path:string;method:string;body?:any}[]=[];
@@ -66,7 +67,7 @@ test('a real selected Material prepares a guarded chat reference and the main co
  await until(()=>f.d.body.textContent!.includes('Generated Light acquaintance from the selected Material.'),'actual completed answer DOM');
  const posts=f.calls.filter(call=>call.path==='/api/conversations/messages'&&call.method==='POST');assert.equal(posts.length,1);assert.equal(posts[0].body.anchorMaterialRef,f.material.ref);assert.equal(posts[0].body.scope.kind,'selection');assert.deepEqual(posts[0].body.scope.sourceIds,[f.sourceId]);
  assert.equal(f.seen.length,1);assert.deepEqual(f.seen[0].hostToolSelection,['material_read','evidence']);assert.equal(f.calls.some(call=>call.path==='/api/assistant/onboarding'&&call.method==='POST'),false);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.onboarding'").get()!.n,0);
+ assert.equal(await generatedTaskCount(f.node.store,'assistant.onboarding'),0);
 });
 
 test('a Material revision change after the chat reference loads fails the send without replacing the pin',async t=>{
@@ -82,7 +83,7 @@ test('the real pending acquaintance can be cancelled in Conversations and a late
  await until(()=>[...f.d.querySelectorAll('button')].some(button=>button.getAttribute('aria-label')==='停止这条回答'),'durable pending message');
  await act(async()=>[...f.d.querySelectorAll<HTMLButtonElement>('button')].find(button=>button.getAttribute('aria-label')==='停止这条回答')!.click());
  const accepted=f.calls.find(call=>call.path==='/api/conversations/messages'&&call.method==='POST')!.body;
- await until(()=>f.node.conversations.messageByClientRequestId(accepted.clientRequestId)?.status==='cancelled','actual owner cancel receipt');
+ await until(async()=>(await f.node.conversations.messageByClientRequestId(accepted.clientRequestId))?.status==='cancelled','actual owner cancel receipt');
  f.held.release();
  await until(()=>Boolean(f.d.querySelector('.chat-message[data-state=cancelled]')),'cancelled receipt DOM');
  assert.equal(f.d.body.textContent!.includes('Generated Light acquaintance from the selected Material.'),false);assert.equal(f.seen.length,1);assert.equal(f.calls.filter(call=>call.path.endsWith('/cancel')&&call.method==='POST').length,1);

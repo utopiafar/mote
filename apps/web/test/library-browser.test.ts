@@ -1,3 +1,4 @@
+import {centralRequests} from './fixtures/central-requests.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';
@@ -120,7 +121,13 @@ test('record pagination and explicit device filters keep their request scope whi
 test('switching collections or authenticated nodes cannot retain an old selected object or a late page',async t=>{
   const {root,d}=await fixture(t),oldPage=deferred();let signal:AbortSignal|undefined;
   const oldApi=apiWith((path,init)=>{signal=init?.signal as AbortSignal;return oldPage.promise;});
-  const newApi=apiWith(path=>path.startsWith('/api/library/browse?')?{items:[],nextCursor:null}:path.startsWith('/api/capture-browser/timeline?')?timeline([row(other)]):capture(other));
+  const newApi=apiWith(path=>{
+    if(path==='/api/devices')return {items:[],disconnectedDeviceIds:[]};
+    if(path==='/api/connections'||path==='/api/sources')return {items:[]};
+    if(path.startsWith('/api/library/browse?'))return {items:[],nextCursor:null};
+    if(path.startsWith('/api/capture-browser/timeline?'))return timeline([row(other)]);
+    return capture(other);
+  });
   await act(async()=>root.render(view(oldApi)));
   await act(async()=>root.render(view(newApi)));
   assert.equal(signal?.aborted,true);
@@ -129,6 +136,7 @@ test('switching collections or authenticated nodes cannot retain an old selected
   assert.match(d.querySelector('.library-master')!.textContent!,/Generated b/);assert.doesNotMatch(d.querySelector('.library-master')!.textContent!,/Generated a/);
   assert.match(d.querySelector('.library-detail')!.textContent!,/Generated b/);
   await act(async()=>root.render(view(newApi,{tab:'materials'})));
+  assert.ok(d.querySelector('.library-source-bar'),'the new owner renders the Material collection without falling back to the error boundary');
   assert.equal(d.querySelector('.library-browser')?.classList.contains('has-selection'),false);
   await act(async()=>root.render(view(newApi)));
   assert.equal(d.querySelector('.library-browser')?.classList.contains('has-selection'),false,'returning to an earlier collection does not resurrect its old choice');
@@ -244,9 +252,11 @@ test('owner browse real note producer reaches the current original reader and ig
  const original=await node.app.inject({url:'/api/library/browse?limit=24',headers});assert.equal(original.statusCode,200);assert.equal(original.json().items[0].ref,'capture:'+id);
  const pending=deferred();let signal:AbortSignal|undefined;
  const oldApi=apiWith((_path,init)=>{signal=init?.signal as AbortSignal;return pending.promise;});
- const opened:string[]=[],currentApi={request:async(path:string)=>{const response=await node.app.inject({url:path,headers});assert.equal(response.statusCode,200,response.body);return response.json();}} as Api;
+ const {track,flush}=centralRequests();
+ const opened:string[]=[],currentApi={request:async(path:string)=>{const response=await track(path,node.app.inject({url:path,headers}));assert.equal(response.statusCode,200,response.body);return response.json();}} as Api;
  await act(async()=>root.render(React.createElement(LibraryMaterials,{api:oldApi,revision:0,onSelect:ref=>opened.push(ref)})));
  await act(async()=>root.render(React.createElement(LibraryMaterials,{api:currentApi,revision:0,onSelect:ref=>opened.push(ref)})));
+ await flush();
  assert.equal(signal?.aborted,true);assert.equal(d.querySelector('.library-record-preview')?.textContent,'Actual generated original note, without invented publication.');
  await act(async()=>d.querySelector<HTMLButtonElement>('.original-note-row')!.click());assert.deepEqual(opened,['capture:'+id]);
  await act(async()=>pending.resolve({...original.json(),items:[{...original.json().items[0],ref:'capture:'+other,capture:{...original.json().items[0].capture,textPreview:'STALE OWNER RESPONSE'}}]}));assert.doesNotMatch(d.body.textContent!,/STALE OWNER RESPONSE/);

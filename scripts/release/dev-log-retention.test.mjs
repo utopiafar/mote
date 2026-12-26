@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, readdir, rm, stat, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import {DEFAULT_LOG_RETENTION} from '../../apps/server/src/log-retention-config.mjs';
 import { parseConfigDocument, serializeConfigDocument } from '../../packages/shared/src/config-file.ts';

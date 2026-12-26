@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testPluginControl} from './fixtures/plugin-storage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,9 +24,9 @@ const fixtureCatalogEntry:OfficialPluginCatalogEntry={...official,name:'Fixture 
 const fixtureCatalog:readonly OfficialPluginCatalogEntry[]=[fixtureCatalogEntry];
 const sha256=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 
-function waitFor(check:()=>boolean,description:string){
+function waitFor(check:()=>boolean|Promise<boolean>,description:string){
   const until=Date.now()+8000;
-  return (async()=>{while(Date.now()<until){if(check())return;await new Promise(resolve=>setTimeout(resolve,25));}throw new Error('Timed out waiting for '+description);})();
+  return (async()=>{while(Date.now()<until){if(await check())return;await new Promise(resolve=>setTimeout(resolve,25));}throw new Error('Timed out waiting for '+description);})();
 }
 
 function rejectingGitHub(calls:string[]):PluginReleaseTransport{
@@ -44,9 +45,9 @@ test('the public official catalog excludes fixtures and unverified upstream reci
 test('production resolver packages the in-repo fixture without GitHub, then install, configure, check and enable reach ConnectorHost',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-official-connector-')),githubCalls:string[]=[];
   t.after(()=>rmSync(directory,{recursive:true,force:true}));
-  const store=new Store(directory),executor=new ExecutionEngine(store);
+  const store=await openTestStore(directory),executor=new ExecutionEngine(store);
   const releases=new GitHubPluginReleases(join(directory,'packages'),rejectingGitHub(githubCalls),repoRoot,fixtureCatalog);
-  const plugins=new PluginCenter(store,executor,releases,testPluginControl(store));
+  const plugins=new PluginCenter(executor,releases,testPluginControl(store));
   t.after(()=>plugins.close());
   const installedConnectors:string[]=[];
   plugins.connectorHost={
@@ -56,7 +57,7 @@ test('production resolver packages the in-repo fixture without GitHub, then inst
     inventory:()=>installedConnectors.map(id=>({id,active:true})),
   };
 
-  const view=plugins.view();
+  const view=await plugins.view();
   assert.equal(view.catalog.some(entry=>entry.repository===official.repository),false,'the fixture resolves privately without appearing in the public directory');
   assert.equal(view.sourceContributions?.length??0,0);
 
@@ -70,13 +71,13 @@ test('production resolver packages the in-repo fixture without GitHub, then inst
   assert.equal(githubCalls.length,0,'in-repo resolution never calls GitHub');
   assert.equal(JSON.stringify(preview).includes(official.localDirectory),false,'the preview never exposes a local path');
 
-  plugins.install({previewId:preview.id,expectedRevision:view.revision,operationId:randomUUID()});
-  await waitFor(()=>plugins.view().packages[0]?.state==='installed','official connector install');
-  const pkg=plugins.view().packages[0]!;
+  await plugins.install({previewId:preview.id,expectedRevision:view.revision,operationId:randomUUID()});
+  await waitFor(async ()=>(await plugins.view()).packages[0]?.state==='installed','official connector install');
+  const pkg=(await plugins.view()).packages[0]!;
   assert.equal(pkg.runtime,'service');
   assert.equal(pkg.source.digest,preview.source.digest);
   assert.equal(pkg.desired,false);
-  assert.equal(plugins.view().instances.length,0,'install creates no default instance and enables nothing');
+  assert.equal((await plugins.view()).instances.length,0,'install creates no default instance and enables nothing');
   const installed=join(directory,'packages',preview.source.digest);
   const archive=readFileSync(join(installed,'mote-source.zip'));
   const lock=JSON.parse(readFileSync(join(installed,'mote-install-lock.json'),'utf8')) as {digest:string;source:{repository:string;tag:string;commit:string;digest:string}};
@@ -85,40 +86,42 @@ test('production resolver packages the in-repo fixture without GitHub, then inst
   assert.deepEqual(lock.source,preview.source);
   assert.equal(readFileSync(join(installed,fixtureEntry)).equals(readFileSync(join(fixtureRoot,fixtureEntry))),true);
 
-  let contributions=plugins.view().sourceContributions??[];
+  let contributions=(await plugins.view()).sourceContributions??[];
   assert.equal(contributions.length,1);
   assert.equal(contributions[0]!.title,'官方连接器夹具');
   assert.equal(contributions[0]!.kinds[0],'mote.official.fixture-connector');
   assert.equal(contributions[0]!.state,'installed');
   assert.equal(contributions[0]!.target.href,'#/connections?setup=official-fixture-connector');
 
-  const instance=plugins.configure(undefined,{packageId:pkg.id,name:'Fixture connector',scope:'default',configuration:{},expectedRevision:plugins.view().revision,operationId:randomUUID()});
+  const instance=await plugins.configure(undefined,{packageId:pkg.id,name:'Fixture connector',scope:'default',configuration:{},expectedRevision:(await plugins.view()).revision,operationId:randomUUID()});
   assert.equal(instance.observed,'configured');
-  contributions=plugins.view().sourceContributions??[];
+  contributions=(await plugins.view()).sourceContributions??[];
   assert.equal(contributions[0]!.state,'configured');
 
-  plugins.action(instance.id,'check',{expectedRevision:instance.revision,operationId:randomUUID()});
-  await waitFor(()=>plugins.instanceView(instance.id).observed==='ready','service connector check');
-  const checked=plugins.instanceView(instance.id);
+  await plugins.action(instance.id,'check',{expectedRevision:instance.revision,operationId:randomUUID()});
+  await waitFor(async ()=>(await plugins.instanceView(instance.id)).observed==='ready','service connector check');
+  const checked=await plugins.instanceView(instance.id);
   assert.ok(checked.capabilities.some(value=>value.id==='source.connector'&&value.state==='verified'));
   assert.ok(checked.allowedActions.includes('enable'));
 
-  plugins.action(instance.id,'enable',{expectedRevision:checked.revision,operationId:randomUUID()});
+  await plugins.action(instance.id,'enable',{expectedRevision:checked.revision,operationId:randomUUID()});
   await waitFor(()=>installedConnectors.includes('official-fixture-connector'),'connector host install');
-  await waitFor(()=>plugins.instanceView(instance.id).desired===true&&plugins.instanceView(instance.id).observed==='ready','service connector enable');
-  contributions=plugins.view().sourceContributions??[];
+  await waitFor(async ()=>(await plugins.instanceView(instance.id)).desired===true&&(await plugins.instanceView(instance.id)).observed==='ready','service connector enable');
+  contributions=(await plugins.view()).sourceContributions??[];
   assert.equal(contributions[0]!.state,'enabled');
 
-  const build=plugins.buildView(instance.id);
+  const build=await plugins.buildView(instance.id);
   assert.equal(build.runtime,'service');
   await plugins.selectBuild(instance.id,{expectedRevision:build.revision,operationId:randomUUID(),selection:null});
   assert.equal(installedConnectors.includes('official-fixture-connector'),false,'the shared build switch stops the real service connector, not just its desired-state row');
-  const stoppedBuild=plugins.buildView(instance.id);
+  const stoppedBuild=await plugins.buildView(instance.id);
   await plugins.selectBuild(instance.id,{expectedRevision:stoppedBuild.revision,operationId:randomUUID(),selection:{packageId:pkg.id,version:pkg.version,configurationRevision:stoppedBuild.revision}});
   assert.equal(installedConnectors.includes('official-fixture-connector'),true,'the shared build switch reactivates the service connector');
 
-  const enabled=plugins.instanceView(instance.id);
-  plugins.action(instance.id,'disable',{expectedRevision:enabled.revision,operationId:randomUUID()});
+  assert.equal((await plugins.buildView(instance.id)).revision,stoppedBuild.revision+1,
+    'mount completion must not invalidate an off command issued for the accepted selection');
+  const enabled=await plugins.instanceView(instance.id);
+  await plugins.action(instance.id,'disable',{expectedRevision:enabled.revision,operationId:randomUUID()});
   await waitFor(()=>!installedConnectors.includes('official-fixture-connector'),'connector host stop');
 
   let enter!:()=>void,release!:()=>void;
@@ -127,12 +130,15 @@ test('production resolver packages the in-repo fixture without GitHub, then inst
   plugins.connectorHost={...host,
     async install(manifest,activation){enter();await held;await host.install(manifest,activation);},
     async restart(id,activation){enter();await held;await host.restart!(id,activation);}};
-  const beforeRestart=plugins.buildView(instance.id);
+  const beforeRestart=await plugins.buildView(instance.id);
   const starting=plugins.selectBuild(instance.id,{expectedRevision:beforeRestart.revision,operationId:randomUUID(),selection:{packageId:pkg.id,version:pkg.version,configurationRevision:beforeRestart.revision}});
   await entered;
-  const stopping=plugins.selectBuild(instance.id,{expectedRevision:plugins.buildView(instance.id).revision,operationId:randomUUID(),selection:null});
-  release();await Promise.all([starting,stopping]);
-  assert.equal(plugins.buildView(instance.id).desired,null);
+  const stopping=plugins.selectBuild(instance.id,{expectedRevision:(await plugins.buildView(instance.id)).revision,operationId:randomUUID(),selection:null});
+  // The host must finish installing only after the newer off selection commits.
+  // Starting the asynchronous command alone does not establish that ordering.
+  const off=waitFor(async ()=>(await plugins.buildView(instance.id)).desired===null,'off selection committed during install');
+  await Promise.all([starting,stopping,off.finally(release)]);
+  assert.equal((await plugins.buildView(instance.id)).desired,null);
   assert.equal(installedConnectors.includes('official-fixture-connector'),false,'a late service activation cannot outlive a newer off selection');
 });
 
@@ -152,7 +158,7 @@ test('official local identity rejects wrong tags and arbitrary local paths witho
   await assert.rejects(releases.resolve({repository:'generated-fixture/not-official',tag:'v1'}),/GitHub transport must not be used/);
   assert.equal(githubCalls.length,1,'non-catalog identities still use the GitHub path');
 
-  const store=new Store(directory),executor=new ExecutionEngine(store),plugins=new PluginCenter(store,executor,releases,testPluginControl(store));
+  const store=await openTestStore(directory),executor=new ExecutionEngine(store),plugins=new PluginCenter(executor,releases,testPluginControl(store));
   t.after(()=>plugins.close());
   await assert.rejects(plugins.resolve({repository:official.repository,tag:official.tag,localDirectory:official.localDirectory}),/Unrecognized key|Invalid input|validation/i);
 });
@@ -216,32 +222,32 @@ test('production HTTP resolve accepts only {repository, tag} and drives the in-r
   assert.equal(wrongTag.statusCode,422);
   assert.equal(githubCalls.length,0);
 
-  let view=node.pluginCenter.view();
+  let view=await node.pluginCenter.view();
   const install=await node.app.inject({method:'POST',url:'/api/plugins/install',headers,payload:{previewId:preview.id,expectedRevision:view.revision,operationId:randomUUID()}});
   assert.equal(install.statusCode,200);
-  await waitFor(()=>node.pluginCenter.view().packages[0]?.state==='installed','official HTTP install');
-  view=node.pluginCenter.view();
+  await waitFor(async ()=>(await node.pluginCenter.view()).packages[0]?.state==='installed','official HTTP install');
+  view=await node.pluginCenter.view();
   const packageId=view.packages[0]!.id;
 
   const configured=await node.app.inject({method:'POST',url:'/api/plugin-instances',headers,payload:{packageId,name:'Generated official fixture instance',scope:'default',configuration:{},expectedRevision:view.revision,operationId:randomUUID()}});
   assert.equal(configured.statusCode,200);
   const instance=configured.json() as {id:string;revision:number};
-  const started=node.pluginCenter.instanceView(instance.id);
+  const started=await node.pluginCenter.instanceView(instance.id);
   const check=await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/check',headers,payload:{expectedRevision:instance.revision,operationId:randomUUID()}});
   assert.equal(check.statusCode,200);
-  await waitFor(()=>node.pluginCenter.instanceView(instance.id).observed==='ready','official HTTP check');
-  const checked=node.pluginCenter.instanceView(instance.id);
+  await waitFor(async ()=>(await node.pluginCenter.instanceView(instance.id)).observed==='ready','official HTTP check');
+  const checked=await node.pluginCenter.instanceView(instance.id);
   const enable=await node.app.inject({method:'POST',url:'/api/plugin-instances/'+instance.id+'/enable',headers,payload:{expectedRevision:checked.revision,operationId:randomUUID()}});
   assert.equal(enable.statusCode,200);
-  await waitFor(()=>{const value=node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'official HTTP enable');
+  await waitFor(async ()=>{const value=await node.pluginCenter.instanceView(instance.id);return value.desired&&value.observed==='ready';},'official HTTP enable');
 
-  const contributions=(node.pluginCenter.view().sourceContributions??[]);
+  const contributions=((await node.pluginCenter.view()).sourceContributions??[]);
   assert.equal(contributions.length,1);
   assert.equal(contributions[0]!.state,'enabled');
   assert.equal(contributions[0]!.target.href,'#/connections?setup=official-fixture-connector');
   const status=await node.app.inject({url:'/api/connectors/official-fixture-connector/status',headers});
   assert.equal(status.statusCode,200);
   assert.equal((status.json() as {ready:boolean}).ready,true);
-  assert.ok(node.pluginCenter.view().packages[0]!.source.commit.match(/^[a-f0-9]{40}$/));
+  assert.ok((await node.pluginCenter.view()).packages[0]!.source.commit.match(/^[a-f0-9]{40}$/));
   assert.ok(started.allowedActions.includes('check'));
 });

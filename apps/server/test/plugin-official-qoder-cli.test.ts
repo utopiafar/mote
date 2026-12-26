@@ -9,6 +9,7 @@ import {officialPluginCatalog, OFFICIAL_PLUGIN_CATALOG} from '../src/official-pl
 import {officialPluginLocalDirectory, pluginManifestSchema} from '../src/plugin-release.js';
 import {cliDriverFromModule, isAgentRuntimeCapability} from '../src/plugins/service-plugin-loader.js';
 import {buildApp} from '../src/app.js';
+import {PluginCrashLoopGuard} from '../src/plugins/plugin-guardrails.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {PluginInstanceView} from '@mote/shared';
 import type {ModelSettingsView, ModelTestResult} from '@mote/shared/models';
@@ -25,12 +26,14 @@ const official = {
 function createFakeQoderCli(dir: string, options: {loggedIn: boolean; recordId?: string}) {
   const file = join(dir, 'fake-qodercli.mjs');
   const script = `#!/usr/bin/env node
-import {readFileSync} from 'node:fs';
+import {appendFileSync,readFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 
 const args = process.argv.slice(2);
 const loggedIn = ${JSON.stringify(options.loggedIn)};
+const stage=args.includes('status')?'probe':args.includes('--list-models')?'list':'execute';
+appendFileSync(${JSON.stringify(join(dir,'environment.log'))}, stage + (process.env.MOTE_DATABASE_URL?' exposed':' isolated')+'\\n');
 
 if (args.includes('status')) {
   console.log(JSON.stringify({logged_in: loggedIn, version: '1.1.106-test', allow_byok: 0}));
@@ -311,6 +314,9 @@ test('official catalog exposes qoder-cli under agent-runtimes and validates driv
 test('qoder-cli official plugin installs, probes, lists models, passes connection test, and toggles live availability', async t => {
   const workDir = mkdtempSync(join(tmpdir(), 'mote-qoder-e2e-'));
   const ownerToken = 'mote-test-owner-token-' + randomUUID();
+  const priorUrl=process.env.MOTE_DATABASE_URL;
+  process.env.MOTE_DATABASE_URL='postgresql:///generated-inheritance-test';
+  t.after(()=>{if(priorUrl===undefined)delete process.env.MOTE_DATABASE_URL;else process.env.MOTE_DATABASE_URL=priorUrl;});
   const fakeLoggedInCli = createFakeQoderCli(workDir, {loggedIn: true});
   const loggedOutDir = mkdtempSync(join(tmpdir(), 'mote-qoder-out-'));
   const loggedOutPath = createFakeQoderCli(loggedOutDir, {loggedIn: false});
@@ -483,6 +489,9 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
   assert.equal(probe.json.ok, true);
   assert.equal(probe.json.code, 'ok');
 
+  const observed=readFileSync(join(workDir,'environment.log'),'utf8').trim().split('\n');
+  assert.deepEqual([...new Set(observed)].sort(),['execute isolated','list isolated','probe isolated']);
+
   // 6. Assign memory module to qoder-eco and verify disabling the plugin immediately reflects configured: false.
   const assigned = await api<ModelSettingsView>('PUT', '/api/model-settings/defaults', {
     revision: saved.json.revision,
@@ -496,6 +505,7 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
 
   // 7. Restart Central and verify resumeCliRuntimeInstances restores live CLI runtime before assembleAgent.
   await node.app.close();
+  const boots = t.mock.method(PluginCrashLoopGuard.prototype, 'beginBoot');
   node = await buildApp({path: configOptions.path, privateCredential: configOptions.privateCredential}, {backgroundWorker: false});
   const restartedModels = await api<ModelSettingsView>('GET', '/api/model-settings');
   assert.ok(restartedModels.json.cliRuntimes?.some(rt => rt.instanceId === readyInst.id));
@@ -508,6 +518,9 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
   const liveInst = enabledPlugins.json.instances.find(i => i.id === readyInst.id)!;
   assert.equal(liveInst.desired, true);
   assert.equal(liveInst.observed, 'ready');
+  assert.equal(boots.mock.calls.filter(call => call.arguments[0] === readyInst.id).length, 1,
+    'restoring the selection must keep the CLI mounted by early startup');
+  boots.mock.restore();
   assert.ok(liveInst.allowedActions.includes('configure'), 'enabled CLI runtime should expose configure action');
   assert.ok(liveInst.allowedActions.includes('disable'));
   const windowField = liveInst.configurationSchema.find(field => field.id === 'contextWindow');
@@ -743,7 +756,7 @@ console.log(JSON.stringify({type:'result',result:JSON.stringify({answer,citation
     modelProfileId: 'qoder-cap',
   });
   assert.equal(startRes.status, 202, JSON.stringify(startRes.json));
-  const rows = node.store.db.prepare('SELECT json FROM memory_batches WHERE job_id = ?').all(startRes.json.id) as {json: string}[];
+  const rows = await node.store.db.all('SELECT json::text AS json FROM memory_batches WHERE job_id = $1', [startRes.json.id]) as {json: string}[];
   assert.ok(rows.length >= 2, `expected cli-plugin requestCapacity to split <12k-char captures into >=2 batches, got ${rows.length}`);
   for (const row of rows) {
     const parsed = JSON.parse(row.json) as {readRanges?: unknown[]};

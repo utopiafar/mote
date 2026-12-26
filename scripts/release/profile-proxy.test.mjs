@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {serverEnvironment} from '../dev-server.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {spawn,spawnSync} from 'node:child_process';
@@ -135,4 +136,28 @@ test('profile startup bypasses local authenticated HTTP and fetch while remote m
   }
   assert.equal(direct.length,8);assert.ok(direct.every(item=>item.authorization==='Bearer generated-loopback-token'));
   assert.equal(proxied.length,4);assert.ok(proxied.every(item=>item.path==='http://proxy-fixture.invalid/model.json'&&item.authorization===undefined),'loopback credential never reaches the download proxy');
+});
+
+test('development startup takes only the selected external database and rejects missing selection',()=>{
+ const key='MOTE_TEST_SELECTED_DATABASE',original=process.env[key],ambient=process.env.MOTE_DATABASE_URL;
+ const selected={...profile,meta:{...profile.meta,databaseUrlEnv:key}};
+ try{
+   process.env.MOTE_DATABASE_URL='ambient-must-not-be-used';delete process.env[key];
+   assert.equal(serverEnvironment(profile).MOTE_DATABASE_URL,undefined);
+   assert.throws(()=>serverEnvironment(selected),/selected external database URL/);
+   process.env[key]='postgresql://127.0.0.1:1/generated';
+   const env=serverEnvironment(selected);
+   assert.equal(env.MOTE_DATABASE_URL,process.env[key]);assert.equal(env[key],undefined);
+ }finally{
+   if(original===undefined)delete process.env[key];else process.env[key]=original;
+   if(ambient===undefined)delete process.env.MOTE_DATABASE_URL;else process.env.MOTE_DATABASE_URL=ambient;
+ }
+});
+
+test('launchd preserves only the absolute PostgreSQL tool directory from database settings',()=>{
+ const tools='/generated/PG & tools/bin',env={MOTE_PG_BIN_DIR:tools,MOTE_DATABASE_URL:'generated-private'};
+ const xml=launchdXml(profile,'/generated/node',env).contents;
+ assert.equal(plistEnvironment(xml).MOTE_PG_BIN_DIR,tools);
+ assert.ok(!xml.includes('generated-private'));
+ for(const path of ['relative','/generated:\n','/dir\0'])assert.throws(()=>launchdXml(profile,'/generated/node',{MOTE_PG_BIN_DIR:path}),/MOTE_PG_BIN_DIR/);
 });

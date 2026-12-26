@@ -1,5 +1,9 @@
-import { randomUUID } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
+import type {PgDatabase,PgTransaction} from './pg-database.js';
+import {visibleCaptureSql} from './file-access.js';
+import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
+import {lockEvidence,writeChanges,removeArtifacts} from './pg-evidence.js';
+import {bumpProjectionRevision} from './projection-revisions.js';
 import {
   canonicalIngestEnvelopeSchema,
   parseCallRecordingFilename,
@@ -14,12 +18,9 @@ import {
 } from '@mote/shared';
 import {
   ALLOWED_ITEM_OUTPUT_KINDS,
-  installV2CoreOverlay,
-  isV2ExternalContentFts,
-  upsertItemFts,
   type ItemOutputKind,
 } from './unified-storage.js';
-import { StoreError } from './evidence-store.js';
+import { StoreError } from './store-error.js';
 
 export interface OwnerIdentitySnapshot {
   readonly canonicalName?: string;
@@ -46,11 +47,11 @@ export interface IngestAssetInput {
   readonly bytes: number;
   readonly mime?: string;
   readonly parts?: number;
-  readonly format?: string;
   readonly metadata?: Record<string, unknown>;
 }
 
 export interface ItemOutputInput {
+  readonly expectedRevision?: string;
   readonly id?: string;
   readonly itemId: string;
   readonly kind: ItemOutputKind;
@@ -91,7 +92,7 @@ export interface IngestPipelineOptions {
   readonly now?: () => string;
   readonly getOwnerIdentity?: () => OwnerIdentitySnapshot | undefined;
   readonly getOwnerSpeakerForItem?: (itemId: string) => string | undefined;
-  readonly skipOverlay?: boolean;
+
 }
 
 const OUTPUT_KIND_SET = new Set<string>(ALLOWED_ITEM_OUTPUT_KINDS);
@@ -332,219 +333,155 @@ function rankSiblings(candidates: SiblingCandidate[]): SiblingCandidate[] {
   });
 }
 
-function runInTx<T>(db: DatabaseSync, fn: () => T): T {
-  const own = !db.isTransaction;
-  if (own) db.exec('BEGIN IMMEDIATE');
-  try {
-    const out = fn();
-    if (own) db.exec('COMMIT');
-    return out;
-  } catch (error) {
-    if (own && db.isTransaction) db.exec('ROLLBACK');
-    throw error;
-  }
+// The capture and canonical envelope writers share one winner selection,
+// including withdrawal of derived content when a previously visible peer loses.
+export async function regroupIngestSiblings(db:PgDatabase,tx:PgTransaction,itemId:string,ts:string,
+  assetHash:string|null,semanticFp:string|null,existing?:{asset_hash:string|null;semantic_fingerprint:string|null}){
+  let canonicalItemId:string|null=null;
+  const promotedSiblingIds:string[]=[];
+  const regroup=async(hash:string|null,semantic:string|null)=>{
+    if(!hash&&!semantic)return;
+    const rows=await tx.all<Omit<SiblingCandidate,'observed_at'>&{observed_at:Date}>(`
+      SELECT id,source_id,source_kind,observed_at,canonical_item_id FROM items
+      WHERE (asset_hash=$1 OR semantic_fingerprint=$2) AND deleted_at IS NULL AND NOT privacy_excluded
+        AND (metadata_json ? 'ingestFingerprint' OR (capture_source='calendar' AND semantic_fingerprint=$2
+          AND EXISTS (SELECT FROM connector_sync_state h WHERE h.kind='source_head' AND h.current
+            AND h.item_id=items.source_id AND h.revision=items.external_id AND h.content_text=items.id)))
+      ORDER BY id FOR UPDATE`,[hash,semantic]);
+    const ranked=rankSiblings(rows.map(row=>({...row,observed_at:row.observed_at.toISOString()})));
+    const multiple=new Set(rows.map(row=>row.source_id)).size>1;
+    for(const row of ranked){
+      const winner=multiple&&row!==ranked[0]?ranked[0]!.id:null;
+      if(row.id===itemId)canonicalItemId=winner;
+      if(row.canonical_item_id===winner)continue;
+      await tx.run('UPDATE items SET canonical_item_id=$2,updated_at=$3 WHERE id=$1',[row.id,winner,ts]);
+      if(row.id!==itemId){
+        if(!promotedSiblingIds.includes(row.id))promotedSiblingIds.push(row.id);
+        if(winner){
+          const stale=await removeArtifacts(tx,[],[row.id]);
+          await revokeMemoryEvidence(db,[row.id,...stale],false);
+        }
+      }
+    }
+  };
+  if(existing&&(existing.asset_hash!==assetHash||existing.semantic_fingerprint!==semanticFp))
+    await regroup(existing.asset_hash,existing.semantic_fingerprint);
+  await regroup(assetHash,semanticFp);
+  return {canonicalItemId,promotedSiblingIds};
 }
 
-/** Single canonical ingest pipeline for all ingress channels (device capture,
- * file-sync, connectors, imports, coding agents, notes, MCP, and plugins). */
 export class IngestPipeline {
   private readonly now: () => string;
-  private readonly externalFts: boolean;
-
-  constructor(
-    private readonly db: DatabaseSync,
-    private readonly options: IngestPipelineOptions = {},
-  ) {
+  constructor(private readonly db: PgDatabase, private readonly options: IngestPipelineOptions = {}) {
     this.now = options.now ?? (() => new Date().toISOString());
-    if (!options.skipOverlay) installV2CoreOverlay(db);
-    this.externalFts = isV2ExternalContentFts(db);
   }
 
-  upsertSource(input: IngestSourceInput): void {
-    const ts = this.now();
-    this.db.prepare(`
-      INSERT INTO sources(id,kind,name,device_id,platform,enabled,excluded,owner_account_json,config_json,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET
-        kind=excluded.kind,
-        name=CASE WHEN excluded.name!='' THEN excluded.name ELSE sources.name END,
-        device_id=COALESCE(excluded.device_id,sources.device_id),
-        platform=excluded.platform,
-        enabled=excluded.enabled,
-        excluded=excluded.excluded,
+  async upsertSource(input: IngestSourceInput) {
+    await this.db.run(`INSERT INTO sources(id,kind,name,device_id,platform,enabled,excluded,owner_account_json,config_json,created_at,updated_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
+      ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=coalesce(nullif(excluded.name,''),sources.name),
+        device_id=COALESCE(excluded.device_id,sources.device_id),platform=excluded.platform,
+        enabled=excluded.enabled,excluded=excluded.excluded,
         owner_account_json=COALESCE(excluded.owner_account_json,sources.owner_account_json),
-        config_json=CASE WHEN excluded.config_json='{}' AND sources.config_json!='{}' THEN sources.config_json ELSE excluded.config_json END,
-        updated_at=excluded.updated_at
-    `).run(
-      input.id,
-      input.kind,
-      input.name ?? '',
-      input.deviceId ?? null,
-      input.platform ?? 'other',
-      input.enabled === false ? 0 : 1,
-      input.excluded === true ? 1 : 0,
-      input.ownerAccount ? JSON.stringify(input.ownerAccount) : null,
-      JSON.stringify(input.config ?? {}),
-      ts,
-      ts,
-    );
+        config_json=coalesce(nullif(excluded.config_json,'{}'),sources.config_json),updated_at=excluded.updated_at`,
+      [input.id,input.kind,input.name??'',input.deviceId,input.platform??'other',input.enabled??true,
+        input.excluded??false,input.ownerAccount,input.config??{},this.now()]);
   }
 
-  ensureAsset(input: IngestAssetInput): void {
-    const ts = this.now();
-    this.db.prepare(`
-      INSERT OR IGNORE INTO assets(hash,bytes,parts,format,mime,metadata_json,created_at)
-      VALUES(?,?,?,?,?,?,?)
-    `).run(
-      input.hash,
-      input.bytes,
-      input.parts ?? 1,
-      input.format ?? 'chunks',
-      input.mime ?? 'application/octet-stream',
-      JSON.stringify(input.metadata ?? {}),
-      ts,
-    );
+  async ensureAsset(input: IngestAssetInput) {
+    await this.db.run(`INSERT INTO assets(hash,bytes,parts,format,mime,metadata_json,created_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
+      [input.hash,input.bytes,input.parts??1,'chunks',input.mime??'application/octet-stream',input.metadata??{},this.now()]);
   }
 
-  addEvidenceLink(input: EvidenceLinkInput): void {
-    this.db.prepare(`
-      INSERT OR REPLACE INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at)
-      VALUES(?,?,?,?,?,?,?)
-    `).run(
-      input.ownerType,
-      input.ownerId,
-      input.targetType,
-      input.targetId,
-      input.role ?? 'evidence',
-      JSON.stringify(input.metadata ?? {}),
-      this.now(),
-    );
+  async addEvidenceLink(input: EvidenceLinkInput) {
+    await this.db.transaction(async tx=>{
+      if(['item','capture'].includes(input.targetType) && !await tx.get(
+        'SELECT id FROM items WHERE id=$1 AND deleted_at IS NULL AND NOT privacy_excluded FOR SHARE',[input.targetId]))
+        throw new StoreError('Evidence unavailable',410);
+      await tx.run(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(owner_type,owner_id,target_type,target_id,role)
+        DO UPDATE SET metadata_json=excluded.metadata_json`,
+        [input.ownerType,input.ownerId,input.targetType,input.targetId,input.role??'evidence',input.metadata??{},this.now()]);
+    });
   }
 
-  /** Record a derived output (OCR, ASR, transcript, summary, document_text, etc.)
-   * and immediately fold it back into `items.content_text` + `items_fts`.
-   * Rejects queue/dirty-flag/lease kinds at both application and SQLite CHECK levels. */
-  recordOutput(input: ItemOutputInput): string {
-    if (!OUTPUT_KIND_SET.has(input.kind)) {
-      throw new StoreError(`Disallowed item_outputs kind "${input.kind}" (queues and dirty flags belong in jobs/runtime_state)`, 422);
-    }
-    return runInTx(this.db, () => {
-      const item = this.db.prepare('SELECT id,kind,title,body_text FROM items WHERE id=?').get(input.itemId) as
-        | { id: string; kind: string; title: string; body_text: string }
-        | undefined;
-      if (!item) throw new StoreError(`Item not found: ${input.itemId}`, 404);
-      const id = input.id ?? randomUUID();
-      const ts = this.now();
-      const isCurrent = input.current !== false;
-      if (isCurrent) {
-        this.db.prepare('UPDATE item_outputs SET current=0,updated_at=? WHERE item_id=? AND kind=? AND current=1').run(ts, input.itemId, input.kind);
-      }
-      this.db.prepare(`
-        INSERT OR REPLACE INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?)
-      `).run(
-        id,
-        input.itemId,
-        input.kind,
-        input.revision ?? '1',
-        input.contentText,
-        JSON.stringify(input.metadata ?? {}),
-        isCurrent ? 1 : 0,
-        ts,
-        ts,
-      );
-      this.rebuildItemContentText(input.itemId, item.kind, item.title, item.body_text);
+  async recordOutput(input: ItemOutputInput) {
+    if(!OUTPUT_KIND_SET.has(input.kind))throw new StoreError('Disallowed item_outputs kind',422);
+    return this.db.transaction(async tx=>{
+      const item=await tx.get<{revision:string;body_text:string}>(`SELECT i.revision,i.body_text FROM items i
+        WHERE i.id=$1 AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.canonical_item_id IS NULL
+          AND ${visibleCaptureSql(this.db)} FOR UPDATE OF i`,[input.itemId]);
+      if(!item)throw new StoreError('Item not found',404);
+      if(input.expectedRevision!==undefined&&item.revision!==input.expectedRevision)throw new StoreError('Item revision changed',409);
+      const id=input.id??randomUUID(), current=input.current!==false, ts=this.now();
+      if(current)await tx.run('UPDATE item_outputs SET current=false,updated_at=$1 WHERE item_id=$2 AND kind=$3 AND current',[ts,input.itemId,input.kind]);
+      const saved=await tx.run(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,
+        content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=excluded.current,updated_at=excluded.updated_at
+        WHERE item_outputs.item_id=excluded.item_id AND item_outputs.kind=excluded.kind`,
+        [id,input.itemId,input.kind,input.revision??'1',input.contentText,input.metadata??{},current,ts]);
+      if(!saved.changes)throw new StoreError('Output identity conflict',409);
+      await this.rebuildItemContentText(tx,input.itemId,item.body_text);
+      await writeChanges(tx,[input.itemId],'upsert');
+      await bumpProjectionRevision(this.db,'ideas-content','library');
       return id;
     });
   }
 
-  private rebuildItemContentText(itemId: string, kind: string, title: string, bodyText: string): string {
-    const outputs = this.db.prepare(
-      "SELECT content_text FROM item_outputs WHERE item_id=? AND current=1 AND content_text!='' AND kind NOT IN ('file_artifact','file_coverage','file_snapshot_text','file_snapshot_index','file_review') ORDER BY CASE kind WHEN 'transcript' THEN 0 WHEN 'asr' THEN 1 WHEN 'refinement' THEN 2 WHEN 'document_text' THEN 3 WHEN 'ocr' THEN 4 ELSE 5 END, created_at ASC",
-    ).all(itemId) as Array<{ content_text: string }>;
-    const parts: string[] = [];
-    const seen = new Set<string>();
-    for (const raw of [bodyText, ...outputs.map(o => o.content_text)]) {
-      const trimmed = raw.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      parts.push(trimmed);
-    }
-    const fused = parts.join('\n\n');
-    this.db.prepare('UPDATE items SET content_text=?,updated_at=? WHERE id=?').run(fused, this.now(), itemId);
-    if (!this.externalFts) {
-      upsertItemFts(this.db, itemId, kind, title, fused);
-    }
-    return fused;
+  private async rebuildItemContentText(tx:PgTransaction,id:string,body:string) {
+    const outputs=await tx.all<{content_text:string}>(`SELECT content_text FROM item_outputs
+      WHERE item_id=$1 AND current AND content_text!='' AND kind NOT IN ('file_artifact','file_coverage','file_snapshot_text','file_snapshot_index','file_review')
+      ORDER BY CASE kind WHEN 'transcript' THEN 0 WHEN 'asr' THEN 1 WHEN 'refinement' THEN 2 WHEN 'document_text' THEN 3 WHEN 'ocr' THEN 4 ELSE 5 END,created_at,id`,[id]);
+    const fused=[...new Set([body,...outputs.map(o=>o.content_text)].map(s=>s.trim()).filter(Boolean))].join('\n\n');
+    await tx.run(`UPDATE items SET content_text=$2,search_text=concat_ws(chr(10),title,$2::text,summary),
+      embedding=NULL,embedding_model=NULL,updated_at=$3 WHERE id=$1`,[id,fused,this.now()]);
   }
 
-  private readSourceOwnerAccount(sourceId: string): Record<string, unknown> | undefined {
-    const row = this.db.prepare('SELECT owner_account_json FROM sources WHERE id=?').get(sourceId) as { owner_account_json: string | null } | undefined;
-    if (!row?.owner_account_json) return undefined;
-    try {
-      const parsed = JSON.parse(row.owner_account_json);
-      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined;
-    } catch {
-      return undefined;
-    }
+  async ingest(raw:CanonicalIngestEnvelopeInput) {
+    return (await this.ingestBatch([raw]))[0]!;
   }
 
-  ingest(rawInput: CanonicalIngestEnvelopeInput): IngestResult {
-    const envelope = canonicalIngestEnvelopeSchema.parse(rawInput);
-    return runInTx(this.db, () => this.ingestInTx(envelope));
+  async ingestBatch(raw:readonly CanonicalIngestEnvelopeInput[]) {
+    const envelopes=raw.map(e=>canonicalIngestEnvelopeSchema.parse(e));
+    return this.db.transaction(async tx=>{
+      await lockEvidence(tx,envelopes.flatMap(e=>[
+        JSON.stringify([e.sourceId,e.externalId]),...(e.id?[e.id]:[]),
+        ...(e.blob?.assetHash?[e.blob.assetHash]:[]),...(e.semanticFingerprint?[e.semanticFingerprint]:[])
+      ]));
+      const results:IngestResult[]=[];
+      for(const envelope of envelopes)results.push(await this.ingestInTx(tx,envelope));
+      if(results.some(r=>!r.deduplicated))await bumpProjectionRevision(this.db,'ideas-content','library');
+      return results;
+    });
   }
 
-  ingestBatch(rawInputs: readonly CanonicalIngestEnvelopeInput[]): IngestResult[] {
-    const envelopes = rawInputs.map(i => canonicalIngestEnvelopeSchema.parse(i));
-    return runInTx(this.db, () => envelopes.map(e => this.ingestInTx(e)));
-  }
-
-  private ingestInTx(envelope: CanonicalIngestEnvelope): IngestResult {
-    const ts = this.now();
-    // Ensure source row exists lazily if adapter didn't pre-register it.
-    this.db.prepare(`
-      INSERT OR IGNORE INTO sources(id,kind,name,device_id,platform,enabled,excluded,config_json,created_at,updated_at)
-      VALUES(?,?,?,?,?,1,0,'{}',?,?)
-    `).run(envelope.sourceId, envelope.sourceKind, envelope.sourceKind, envelope.deviceId, envelope.platform, ts, ts);
-
-    const existing = this.db.prepare(
-      'SELECT id,revision,body_text,payload_json,canonical_item_id,deleted_at,occurred_at,time_basis,time_source,owner_role FROM items WHERE source_id=? AND external_id=?',
-    ).get(envelope.sourceId, envelope.externalId) as
-      | {
-          id: string;
-          revision: string;
-          body_text: string;
-          payload_json: string;
-          canonical_item_id: string | null;
-          deleted_at: string | null;
-          occurred_at: string;
-          time_basis: string;
-          time_source: string;
-          owner_role: string;
-        }
-      | undefined;
-
-    const isAppendConversation = Boolean(envelope.modality === 'conversation' && envelope.conversation?.appendOnly);
-    if (existing && existing.revision === envelope.revision && !envelope.deleted && !existing.deleted_at && !isAppendConversation) {
-      return {
-        id: existing.id,
-        created: false,
-        updated: false,
-        deduplicated: true,
-        shadowed: existing.canonical_item_id !== null,
-        canonicalItemId: existing.canonical_item_id,
-        promotedSiblingIds: [],
-        shouldProcess: false,
-        needsAsr: false,
-        occurredAt: existing.occurred_at,
-        timeBasis: (existing.time_basis as EventTimeBasis) || 'unknown',
-        timeSource: existing.time_source || 'legacy',
-        ownerRole: (existing.owner_role as IngestOwnerRole) || 'unknown',
+  private async ingestInTx(tx:PgTransaction,envelope:CanonicalIngestEnvelope):Promise<IngestResult>{
+    const ts=this.now();
+    await tx.run(`INSERT INTO sources(id,kind,name,device_id,platform,created_at,updated_at)
+      VALUES($1,$2,$2,$3,$4,$5,$5) ON CONFLICT DO NOTHING`,[envelope.sourceId,envelope.sourceKind,envelope.deviceId,envelope.platform,ts]);
+    const source=await tx.get<{owner_account_json:Record<string,unknown>;enabled:boolean;excluded:boolean}>(
+      'SELECT owner_account_json,enabled,excluded FROM sources WHERE id=$1 FOR SHARE',[envelope.sourceId]);
+    if(!envelope.deleted&&(!source?.enabled||source.excluded))throw new StoreError('Source unavailable',403);
+    const existing=await tx.get<{id:string;revision:string;asset_hash:string|null;semantic_fingerprint:string|null;payload_json:{turns?:IngestConversationTurn[]};canonical_item_id:string|null;
+      deleted_at:Date|null;occurred_at:Date;time_basis:EventTimeBasis;time_source:string;owner_role:IngestOwnerRole;signature:string}>(`
+      SELECT *,metadata_json->>'ingestFingerprint' AS signature FROM items
+      WHERE source_id=$1 AND external_id=$2 AND fingerprint IS NULL AND metadata_json ? 'ingestFingerprint' FOR UPDATE`,
+      [envelope.sourceId,envelope.externalId]);
+    const signature=createHash('sha256').update(JSON.stringify(envelope)).digest('hex');
+    const isAppendConversation=Boolean(envelope.modality==='conversation'&&envelope.conversation?.appendOnly);
+    if(existing&&envelope.id&&existing.id!==envelope.id)throw new StoreError('Item identity conflict',409);
+    if(existing?.deleted_at&&!envelope.deleted)throw new StoreError('Item deleted',410);
+    if(existing?.revision===envelope.revision&&Boolean(existing.deleted_at)===Boolean(envelope.deleted)){
+      if(existing.signature===signature)return {
+        id:existing.id,created:false,updated:false,deduplicated:true,shadowed:existing.canonical_item_id!==null,
+        canonicalItemId:existing.canonical_item_id,promotedSiblingIds:[],shouldProcess:false,needsAsr:false,
+        occurredAt:existing.occurred_at.toISOString(),timeBasis:existing.time_basis,timeSource:existing.time_source,ownerRole:existing.owner_role
       };
+      if(!isAppendConversation)throw new StoreError('Conflicting item revision',409);
     }
-
-    const itemId = existing?.id ?? envelope.id ?? randomUUID();
-
+    const itemId=existing?.id??envelope.id??randomUUID();
+    if(!existing&&await tx.get("SELECT 1 FROM changes WHERE id=$1 AND operation='delete'",[itemId]))throw new StoreError('Item deleted',410);
     // Merge append-only conversation turns if updating an existing thread.
     let payload: Record<string, unknown> = {};
     let bodyText = envelope.text;
@@ -558,7 +495,7 @@ export class IngestPipeline {
       let priorTurns: IngestConversationTurn[] = [];
       if (existing && isAppendConversation) {
         try {
-          const parsed = JSON.parse(existing.payload_json) as { turns?: IngestConversationTurn[] };
+          const parsed = existing.payload_json as { turns?: IngestConversationTurn[] };
           if (Array.isArray(parsed.turns)) priorTurns = parsed.turns;
         } catch { /* ignore */ }
       }
@@ -572,7 +509,7 @@ export class IngestPipeline {
     }
 
     if (envelope.blob?.assetHash) {
-      this.ensureAsset({
+      await this.ensureAsset({
         hash: envelope.blob.assetHash,
         bytes: envelope.blob.sizeBytes ?? 0,
         mime: envelope.blob.mimeType ?? envelope.mimeType ?? 'application/octet-stream',
@@ -583,7 +520,7 @@ export class IngestPipeline {
     const { participants, ownerRole } = bindParticipantsAndOwnerRole(
       effectiveEnvelope,
       this.options.getOwnerIdentity?.(),
-      this.readSourceOwnerAccount(envelope.sourceId),
+      source?.owner_account_json,
       this.options.getOwnerSpeakerForItem?.(itemId),
     );
 
@@ -592,163 +529,45 @@ export class IngestPipeline {
     const semanticFp = envelope.semanticFingerprint ?? null;
     const kind = envelope.sourceKind;
     const deletedAt = envelope.deleted ? ts : null;
-
-    if (!existing) {
-      this.db.prepare(`
-        INSERT INTO items(
-          id,kind,modality,source_id,source_kind,external_id,revision,
-          canonical_item_id,semantic_fingerprint,device_id,device_name,platform,
-          observed_at,modified_at,occurred_at,occurred_end,time_basis,time_precision,time_source,
-          participants_json,owner_role,title,body_text,content_text,summary,uri,mime,asset_hash,
-          payload_json,provider_meta_json,metadata_json,index_status,privacy_excluded,
-          created_at,updated_at,deleted_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-      `).run(
-        itemId,
-        kind,
-        envelope.modality,
-        envelope.sourceId,
-        envelope.sourceKind,
-        envelope.externalId,
-        envelope.revision,
-        null,
-        semanticFp,
-        envelope.deviceId,
-        envelope.deviceName ?? '',
-        envelope.platform,
-        envelope.observedAt,
-        envelope.modifiedAt ?? null,
-        resolvedTime.occurredAt,
-        resolvedTime.occurredEnd,
-        resolvedTime.basis,
-        resolvedTime.precision,
-        resolvedTime.source,
-        JSON.stringify(participants),
-        ownerRole,
-        envelope.title,
-        bodyText,
-        bodyText,
-        envelope.summary ?? null,
-        envelope.uri ?? null,
-        mime,
-        assetHash,
-        JSON.stringify(payload),
-        JSON.stringify(envelope.providerMeta ?? {}),
-        '{}',
-        'ready',
-        envelope.privacyExcluded ? 1 : 0,
-        ts,
-        ts,
-        deletedAt,
-      );
-    } else {
-      this.db.prepare(`
-        UPDATE items SET
-          kind=?,modality=?,source_kind=?,revision=?,
-          semantic_fingerprint=?,device_id=?,device_name=?,platform=?,
-          observed_at=?,modified_at=?,occurred_at=?,occurred_end=?,time_basis=?,time_precision=?,time_source=?,
-          participants_json=?,owner_role=?,title=?,body_text=?,summary=?,uri=?,mime=?,asset_hash=?,
-          payload_json=?,provider_meta_json=?,privacy_excluded=?,updated_at=?,deleted_at=?
-        WHERE id=?
-      `).run(
-        kind,
-        envelope.modality,
-        envelope.sourceKind,
-        envelope.revision,
-        semanticFp,
-        envelope.deviceId,
-        envelope.deviceName ?? '',
-        envelope.platform,
-        envelope.observedAt,
-        envelope.modifiedAt ?? null,
-        resolvedTime.occurredAt,
-        resolvedTime.occurredEnd,
-        resolvedTime.basis,
-        resolvedTime.precision,
-        resolvedTime.source,
-        JSON.stringify(participants),
-        ownerRole,
-        envelope.title,
-        bodyText,
-        envelope.summary ?? null,
-        envelope.uri ?? null,
-        mime,
-        assetHash,
-        JSON.stringify(payload),
-        JSON.stringify(envelope.providerMeta ?? {}),
-        envelope.privacyExcluded ? 1 : 0,
-        ts,
-        deletedAt,
-        itemId,
-      );
+    const fields={
+      kind,modality:envelope.modality,source_id:envelope.sourceId,source_kind:kind,external_id:envelope.externalId,
+      revision:envelope.revision,semantic_fingerprint:semanticFp,canonical_item_id:null,device_id:envelope.deviceId,
+      device_name:envelope.deviceName??'',platform:envelope.platform,observed_at:envelope.observedAt,modified_at:envelope.modifiedAt,
+      occurred_at:resolvedTime.occurredAt,occurred_end:resolvedTime.occurredEnd,context_at:resolvedTime.occurredAt,
+      context_end:resolvedTime.occurredEnd??resolvedTime.occurredAt,event_time_basis:resolvedTime.basis,time_basis:resolvedTime.basis,
+      time_precision:resolvedTime.precision,time_source:resolvedTime.source,participants_json:JSON.stringify(participants),
+      owner_role:ownerRole,title:envelope.title,body_text:bodyText,summary:envelope.summary,uri:envelope.uri,mime,asset_hash:assetHash,
+      payload_json:payload,provider_meta_json:envelope.providerMeta??{},metadata_json:{ingestFingerprint:signature},
+      index_status:'ready',privacy_excluded:envelope.privacyExcluded??false,updated_at:ts,deleted_at:deletedAt
+    };
+    const names=Object.keys(fields),values=Object.values(fields);
+    if(existing){
+      const chunks=await tx.all<{id:string}>('SELECT id FROM item_chunks WHERE item_id=$1 FOR UPDATE',[itemId]);
+      const inputs=[itemId,...chunks.map(r=>r.id)];
+      const obsolete=await removeArtifacts(tx,[],inputs);
+      await revokeMemoryEvidence(this.db,[...inputs,...obsolete],!!envelope.deleted||!!envelope.privacyExcluded);
+      await tx.run(`UPDATE items SET ${names.map((n,i)=>n+'=$'+(i+2))} WHERE id=$1`,[itemId,...values]);
+      await tx.run('UPDATE item_outputs SET current=false WHERE item_id=$1 AND current',[itemId]);
+      await tx.run('DELETE FROM item_chunks WHERE item_id=$1',[itemId]);
+    }else{
+      const inserted=await tx.run(`INSERT INTO items(id,${names},created_at)
+        VALUES($1,${names.map((_,i)=>'$'+(i+2))},$${values.length+2}) ON CONFLICT DO NOTHING`,[itemId,...values,ts]);
+      if(!inserted.changes)throw new StoreError('Item identity conflict',409);
     }
-
-    // Store optional pre-provided transcript on blobs (e.g. cloud recordings).
-    let hasPreProvidedTranscript = false;
-    if (envelope.blob?.transcript && !envelope.deleted) {
-      hasPreProvidedTranscript = true;
-      const tText = envelope.blob.transcript.text || (envelope.blob.transcript.turns ? renderConversationText(envelope.blob.transcript.turns) : '');
-      this.db.prepare("UPDATE item_outputs SET current=0,updated_at=? WHERE item_id=? AND kind='transcript' AND current=1").run(ts, itemId);
-      this.db.prepare(`
-        INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,1,?,?)
-      `).run(
-        randomUUID(),
-        itemId,
-        'transcript',
-        envelope.revision,
-        tText,
-        JSON.stringify({
-          ...(envelope.blob.transcript.language ? { language: envelope.blob.transcript.language } : {}),
-          ...(envelope.blob.transcript.turns ? { turns: envelope.blob.transcript.turns } : {}),
-          preProvided: true,
-        }),
-        ts,
-        ts,
-      );
+    const transcript=envelope.blob?.transcript;
+    const hasPreProvidedTranscript=Boolean(transcript);
+    if(transcript&&!envelope.deleted){
+      await tx.run(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,created_at,updated_at)
+        VALUES($1,$2,'transcript',$3,$4,$5,$6,$6)`,[randomUUID(),itemId,envelope.revision,
+        transcript.text||renderConversationText(transcript.turns??[]),
+        {language:transcript.language,turns:transcript.turns,preProvided:true},ts]);
     }
-
-    this.rebuildItemContentText(itemId, kind, envelope.title, bodyText);
-
-    // Cross-source deduplication (asset_hash or semantic_fingerprint across distinct sources).
-    let canonicalItemId: string | null = null;
-    const promotedSiblingIds: string[] = [];
-    if (!envelope.deleted && (assetHash || semanticFp)) {
-      const siblingMap = new Map<string, SiblingCandidate>();
-      if (assetHash) {
-        const rows = this.db.prepare(
-          'SELECT id,source_id,source_kind,observed_at,canonical_item_id FROM items WHERE asset_hash=? AND deleted_at IS NULL',
-        ).all(assetHash) as SiblingCandidate[];
-        for (const r of rows) siblingMap.set(r.id, r);
-      }
-      if (semanticFp) {
-        const rows = this.db.prepare(
-          'SELECT id,source_id,source_kind,observed_at,canonical_item_id FROM items WHERE semantic_fingerprint=? AND deleted_at IS NULL',
-        ).all(semanticFp) as SiblingCandidate[];
-        for (const r of rows) siblingMap.set(r.id, r);
-      }
-      const distinctSources = new Set([...siblingMap.values()].map(s => s.source_id));
-      if (distinctSources.size > 1) {
-        const ranked = rankSiblings([...siblingMap.values()]);
-        const winner = ranked[0]!;
-        if (winner.id === itemId) {
-          canonicalItemId = null;
-          this.db.prepare('UPDATE items SET canonical_item_id=NULL,updated_at=? WHERE id=?').run(ts, itemId);
-          for (const sibling of ranked.slice(1)) {
-            if (sibling.canonical_item_id !== itemId) {
-              this.db.prepare('UPDATE items SET canonical_item_id=?,updated_at=? WHERE id=?').run(itemId, ts, sibling.id);
-              promotedSiblingIds.push(sibling.id);
-            }
-          }
-        } else {
-          canonicalItemId = winner.id;
-          this.db.prepare('UPDATE items SET canonical_item_id=?,updated_at=? WHERE id=?').run(winner.id, ts, itemId);
-        }
-      }
-    }
-
+    await this.rebuildItemContentText(tx,itemId,bodyText);
+    const {canonicalItemId,promotedSiblingIds}=await regroupIngestSiblings(this.db,tx,itemId,ts,assetHash,semanticFp,existing);
+    await writeChanges(tx,[itemId],envelope.deleted?'delete':'upsert');
+    await writeChanges(tx,promotedSiblingIds,'supersede');
     const shadowed = canonicalItemId !== null;
-    const shouldProcess = !envelope.deleted && !shadowed;
+    const shouldProcess = !envelope.deleted && !envelope.privacyExcluded && !shadowed;
     const needsAsr = shouldProcess && envelope.modality === 'blob' && isAudioMimeOrName(mime ?? undefined, envelope.blob?.fileName ?? envelope.title) && !hasPreProvidedTranscript;
 
     return {

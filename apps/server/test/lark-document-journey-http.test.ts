@@ -40,35 +40,35 @@ test('all nine generated document journeys use owner HTTP intake, automatic revi
   const connectorDone=async()=>{for(let i=0;i<500;i++){const status=await request('GET','/api/connectors/lark');if(!['waiting','running'].includes(status.job?.state)){assert.equal(status.job?.state,'completed',JSON.stringify(status));return status;}await new Promise(resolve=>setTimeout(resolve,2));}throw Error('Generated connector did not settle');};
   const baselineJobIds=new Set<string>();
   const process=async()=>{
-    for(let i=0;i<30;i++){await node.materialOrganizer.tick(100);if(!node.materialOrganizer.status().pendingChanges&&!node.materialOrganizer.status().pendingSteps)break;await new Promise(resolve=>setImmediate(resolve));}
-    node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
+    for(let i=0;i<30;i++){await node.materialOrganizer.tick(100);if(!(await node.materialOrganizer.status()).pendingChanges&&!(await node.materialOrganizer.status()).pendingSteps)break;await new Promise(resolve=>setImmediate(resolve));}
+    await node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(0::bigint)) WHERE kind='material_memory_request'");
     await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);
-    for(const job of node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
-    const jobs=node.memoryPipeline.list().map(job=>node.memoryPipeline.get(job.id));assert.ok(jobs.length);
+    for(const job of await node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
+    const jobs=await Promise.all((await node.memoryPipeline.list()).map(async job=>await node.memoryPipeline.get(job.id)));assert.ok(jobs.length);
     const expectedInvalidation=(job:typeof jobs[number])=>baselineJobIds.has(job.id)&&job.status==='superseded'&&job.batches.some(batch=>batch.status==='superseded'&&batch.errorCode==='evidence_changed')&&job.batches.every(batch=>batch.status==='completed'||batch.status==='superseded'&&batch.errorCode==='evidence_changed');
     assert.ok(jobs.every(job=>job.status==='completed'||expectedInvalidation(job)),JSON.stringify(jobs.map(job=>({id:job.id,status:job.status,batches:job.batches.map(batch=>({status:batch.status,errorCode:batch.errorCode}))}))));return jobs;
   };
   await request('POST','/api/connectors/lark/check');await request('POST','/api/connectors/lark/login');await connectorDone();
   const selection={documents:[],calendarIds:[],pastDays:30,futureDays:90,timeZone:'Asia/Shanghai',autoSync:false,documentDiscovery:{created:true,edited:true,opened:true,firstSyncDays:30},folders:[],wikiRoots:[],excludedDocuments:[]};
   await request('PUT','/api/connectors/lark/selection',selection);
-  const source=node.sources.listSources().find(item=>item.kind==='lark-docs')!;assert.ok(source);
+  const source=(await node.sources.listSources()).find(item=>item.kind==='lark-docs')!;assert.ok(source);
   const context=await request('GET',`/api/sources/${source.id}/context`);await request('PATCH',`/api/sources/${source.id}/context`,{expectedVersion:context.version,description:larkJourneyOwnerContext});
-  await request('POST','/api/connectors/lark/preview');const preview=await connectorDone();assert.equal(preview.documentSync.previewTotal,9);assert.equal(node.sources.listItems({sourceId:source.id}).items.length,0);assert.equal(upstream.calls.some(call=>call.kind==='document'),false);
+  await request('POST','/api/connectors/lark/preview');const preview=await connectorDone();assert.equal(preview.documentSync.previewTotal,9);assert.equal((await node.sources.listItems({sourceId:source.id})).items.length,0);assert.equal(upstream.calls.some(call=>call.kind==='document'),false);
   await request('POST','/api/connectors/lark/sync');await connectorDone();for(const job of await process())baselineJobIds.add(job.id);
-  const items=node.sources.listItems({sourceId:source.id,limit:100}).items;
+  const items=(await node.sources.listItems({sourceId:source.id,limit:100})).items;
   assert.equal(items.filter(item=>item.kind==='file').length,9);assert.equal(items.filter(item=>item.kind==='event').length,9);
-  const selected=node.memories.list({layer:'memory',level:'detail'}),observations=node.memories.list({layer:'observation',level:'detail'});
+  const selected=await node.memories.list({layer:'memory',level:'detail'}),observations=await node.memories.list({layer:'observation',level:'detail'});
   assert.equal(selected.length,3);assert.equal(observations.length,9);
   assert.ok([...selected,...observations].every(memory=>memory.reviewReceipt?.decision==='not_required'));
   assert.ok(calls.some(call=>call.traceContext?.phase==='extract'));assert.equal(calls.filter(call=>call.traceContext?.phase==='review').length,0,'fresh single-pass defaults publish Feishu document and activity memories without a second review call');
-  for(const memory of [...selected,...observations])for(const span of memory.evidence){const original=node.memories.readEvidence([span.id])[0];assert.equal(original.ocrText.slice(span.offset,span.offset!+span.length!),span.quote);}
+  for(const memory of [...selected,...observations])for(const span of memory.evidence){const original=(await node.memories.readEvidence([span.id]))[0];assert.equal(original.ocrText.slice(span.offset,span.offset!+span.length!),span.quote);}
   upstream.advance();const changed=larkDocumentJourneys.find(item=>item.next)!;
   await request('PUT','/api/connectors/lark/selection',{...selection,documents:[`https://fixture.feishu.cn/docx/${changed.document.id}`]});
   await request('POST','/api/connectors/lark/preview');await connectorDone();await request('POST','/api/connectors/lark/sync');await connectorDone();await process();
-  assert.equal(node.sources.history(source.id,changed.document.id).length,2);
-  assert.equal(node.sources.getItem(source.id,changed.document.id)?.text,changed.next!.content);
-  const after=calls.length,jobIds=node.memoryPipeline.list().map(job=>job.id).sort();
+  assert.equal((await node.sources.history(source.id,changed.document.id)).length,2);
+  assert.equal((await node.sources.getItem(source.id,changed.document.id))?.text,changed.next!.content);
+  const after=calls.length,jobIds=(await node.memoryPipeline.list()).map(job=>job.id).sort();
   await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();await process();
-  assert.deepEqual(node.memoryPipeline.list().map(job=>job.id).sort(),jobIds);assert.equal(calls.length,after,'restart cannot fabricate new model work');
+  assert.deepEqual((await node.memoryPipeline.list()).map(job=>job.id).sort(),jobIds);assert.equal(calls.length,after,'restart cannot fabricate new model work');
   await request('POST','/api/connectors/lark/sync');await connectorDone();await process();assert.equal(calls.length,after,'repeated overlapping discovery cannot fabricate another activity or body version');
 });

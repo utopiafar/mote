@@ -9,7 +9,7 @@ import {sendConditionalJson} from '../http-etag.js';
 
 export interface PluginControlHttpDeps {
   plugins: PluginCenter;
-  bindings: { view(): MemoryBindingView };
+  bindings: { view(): Promise<MemoryBindingView> };
   automation: Pick<MemoryAutomation,'command'>;
   owner: (request: FastifyRequest) => void;
   uiPagesConfig?: () => { revision: number; pinnedPages: readonly string[] };
@@ -21,7 +21,7 @@ export interface PluginControlHttpDeps {
  * treated as enabled. */
 export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindings, automation, owner, uiPagesConfig}: PluginControlHttpDeps) {
   const id = (request: FastifyRequest) => z.object({id: z.string().min(1)}).parse(request.params).id;
-  app.get('/api/plugins', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, plugins.view()); });
+  app.get('/api/plugins', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, await plugins.view()); });
   app.get('/api/ui/plugin-pages', async (request, reply) => {
     owner(request);
     const ui = uiPagesConfig?.() ?? { revision: 0, pinnedPages: [] };
@@ -47,7 +47,7 @@ export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindin
 
   // Trusted build views are separate from package/instance views: no
   // restartPlan/blockedActions fields are invented here.
-  app.get('/api/plugin-builds', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, plugins.buildViews()); });
+  app.get('/api/plugin-builds', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, await plugins.buildViews()); });
   app.get('/api/plugin-builds/:id', async request => { owner(request); return plugins.buildView(id(request)); });
   app.patch('/api/plugin-builds/:id', async request => {
     owner(request);
@@ -67,7 +67,7 @@ export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindin
   });
   app.post('/api/plugin-builds/:id/retire', async request => { owner(request); return plugins.retireBuild(id(request), request.body); });
 
-  app.get('/api/memory-spaces/default/binding', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, bindings.view()); });
+  app.get('/api/memory-spaces/default/binding', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, await bindings.view()); });
   for (const action of ['pause', 'resume', 'stop'] as const)
-    app.post('/api/memory-spaces/default/binding/' + action, async request => { owner(request); automation.command(action, request.body); return bindings.view(); });
+    app.post('/api/memory-spaces/default/binding/' + action, async request => { owner(request); await automation.command(action, request.body); return bindings.view(); });
 }

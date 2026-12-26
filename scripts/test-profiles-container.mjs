@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, readdir, readFile, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { repository, loadProfile, profilePaths } from './profile-lib.mjs';
 import { cli, command, initializeFixture, updateEnvironment, request, note, capture, image } from './profile-fixtures.mjs';
 
@@ -24,8 +24,9 @@ try {
   profiles.push(dev, test); for (const p of profiles) volumes.add(p.meta.volume);
   // Quote and dollar characters must survive Node dotenv parsing and Compose's raw env_file.
   dev = await updateEnvironment(dev, { MOTE_TOKEN: `synthetic-${randomUUID()}-$literal-"quoted"` });
-  // Keep models disabled, while proving non-default capacity and configured key booleans cross Docker.
-  dev = await updateEnvironment(dev, { MOTE_MAX_STORAGE_MB: '23', MOTE_MODEL_API_KEY: 'synthetic-container-config-agent-key', MOTE_EMBEDDING_API_KEY: 'synthetic-container-config-embedding-key' });
+  // Keep models disabled while exercising the fixture's YAML export limit and key flags.
+  dev = await updateEnvironment(dev, { MOTE_MAX_EXPORT_MB: '23', MOTE_MODEL_API_KEY: 'synthetic-container-config-agent-key', MOTE_EMBEDDING_API_KEY: 'synthetic-container-config-embedding-key' });
+  assert.equal(dev.savedDocument.storage.maxExportBytes, 23 * 1024 * 1024);
   const config = JSON.parse((await run(dev, 'compose', ['--', 'config', '--format', 'json'])).stdout);
   // compose config escapes dollar signs for reusable configuration output.
   // Verify credential bytes at the actual container boundary after startup instead.
@@ -34,13 +35,24 @@ try {
   assert.equal(config.services.mote.environment.MOTE_CONFIG_FILE, '/config/mote.yaml');
   assert.equal(config.services.mote.ports[0].host_ip, '127.0.0.1');
   assert.notEqual(dev.project, test.project); assert.notEqual(dev.meta.volume, test.meta.volume);
+  // Initialize as the old image would, under a different login from the
+  // host-mapped owner. Exercise both offline migration and legacy role lookup.
+  const legacyUid = process.getuid?.() === 1000 ? 1001 : 1000, legacyUser = `${legacyUid}:${legacyUid}`;
+  const migrateToLegacy = () => run(dev, 'compose', ['--', 'run', '--rm', '--no-deps',
+    'storage-init', 'node', 'scripts/storage-owner-entry.mjs', '--migrate', legacyUser, '/data', dev.modelDirectory]);
+  const asLegacy = (...command) => run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', '--user', legacyUser, 'mote', ...command]);
+  await migrateToLegacy();
+  await asLegacy('/usr/lib/postgresql/18/bin/initdb', '-D', '/data/pgdata', '-E', 'UTF8', '--locale=C.UTF-8',
+    '--auth-local=trust', '--auth-host=reject');
+  await run(dev, 'start', [], {fail:true});
+  await run(dev, 'migrate-storage-owner');
   await run(dev, 'start'); await run(test, 'start');
   const literalContainer = (await run(dev,'compose',['--','ps','--quiet','mote'])).stdout.trim();
   // An invalid generated bundle must reach asset validation as the profile's
   // owner, rather than fail while creating the model cache as image UID 1000.
   const emptyModelBundle=join(directory,'empty-model-bundle');await mkdir(emptyModelBundle,{mode:0o700});
   const modelImport=await run(dev,'media-import',['--role','ocr','--from',emptyModelBundle],{fail:true});
-  assert.match(modelImport.stderr,/ENOENT.*lstat.*\/import\//);
+  assert.match(modelImport.stderr,/Invalid model asset: det\.tar\b/);
   assert.doesNotMatch(modelImport.stderr,/EACCES|EPERM/);
   const modelCacheOwner=JSON.parse(await docker(['exec',literalContainer,'node','--input-type=module','-e',`import {statSync} from 'node:fs';const info=statSync(${JSON.stringify(dev.modelDirectory+'/ocr.downloads')});console.log(JSON.stringify({uid:info.uid,gid:info.gid}));`]));
   const [modelUid,modelGid]=config.services.mote.user.split(':').map(Number);
@@ -61,7 +73,7 @@ try {
     assert.equal(configuration.configFile, '/config/mote.yaml');
     assert.equal(configuration.storage.kind, 'docker-volume'); assert.equal(configuration.storage.source, p.meta.volume);
     assert.equal(configuration.storage.mountPath, '/data'); assert.equal(configuration.storage.dataDir, '/data');
-    assert.equal(configuration.storage.sqlitePath, '/data/mote.sqlite'); assert.equal(configuration.storage.assetDir, '/data/files/objects');
+    assert.equal('sqlitePath' in configuration.storage,false); assert.equal(configuration.storage.assetDir, '/data/files/objects');
     assert.equal(configuration.storage.logDir, '/data/logs');assert.ok(domains.has('diagnostics'));
     assert.equal(Object.hasOwn(storage,'maxStorageBytes'),false);assert.equal(Object.hasOwn(storage,'retentionDays'),false);
     assert.equal(storage.maxExportBytes,Number(p.env.MOTE_MAX_EXPORT_MB)*1024*1024);assert.equal(domains.get('storage').saved.maxExportBytes,storage.maxExportBytes);
@@ -71,9 +83,12 @@ try {
     const serialized = JSON.stringify(configuration);
     for (const secret of secrets) assert.ok(!serialized.includes(JSON.stringify(secret).slice(1, -1)), 'Configuration must not contain credential values, including JSON-escaped tokens');
     const support = JSON.stringify(await request(p, '/api/support-bundle'));
-    for (const privateValue of [...secrets, p.configFile, p.directory, p.meta.volume, '/config', '/data']) {
+    for (const privateValue of [...secrets, p.configFile, p.directory, p.meta.volume]) {
       assert.ok(!support.includes(JSON.stringify(privateValue).slice(1, -1)), 'Reading owner configuration must not place secrets or paths in support bundles');
     }
+    // Match the mount roots and their descendants, including paths in prose.
+    // The public /api/configuration route template is also in this bundle.
+    assert.ok(!/\/(?:config|data)\b/.test(support), 'Support bundles must not disclose container paths');
   }
   console.info('[compose-profiles] Authenticated effective configuration, host/container storage mapping and safe support isolation passed');
   await request(dev, '/api/status', { token: test.env.MOTE_TOKEN, status: 401 });
@@ -83,14 +98,13 @@ try {
   assert.equal((await request(test, '/api/captures')).items.length, 0);
   assert.deepEqual(await request(dev, `/api/captures/${screen.id}/image`, { binary: true }), image);
   await run(dev, 'backup', ['--out', join(directory, 'running')], { fail: true });
-  console.info('[compose-profiles] Real Compose profiles, literal credentials, loopback ports, isolated data and encrypted image checks passed');
+  console.info('[compose-profiles] Real Compose profiles, literal credentials, loopback ports, isolated data and original image checks passed');
 
   // Exercise the old image's private UID 1000 storage before this host user's explicit migration.
   await run(dev, 'stop');
-  const legacyUid = process.getuid?.() === 1000 ? 1001 : 1000, legacyUser = `${legacyUid}:${legacyUid}`;
-  await run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', '--user', '0:0', '--cap-add', 'CHOWN', '--cap-add', 'DAC_OVERRIDE', 'mote', 'chown', '-R', legacyUser, '/data', dev.modelDirectory]);
+  await migrateToLegacy();
   await run(dev, 'start', [], { fail: true });
-  await run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', '--user', '0:0', '--cap-add', 'DAC_OVERRIDE', 'mote', 'node', '-e', `const fs=require('node:fs'),assert=require('node:assert/strict');assert.equal(fs.statSync('/data/mote.sqlite').uid,${legacyUid});`]);
+  await asLegacy('node', '-e', `const fs=require('node:fs'),assert=require('node:assert/strict');assert.equal(fs.statSync('/data/pgdata/PG_VERSION').uid,${legacyUid});`);
   await run(dev, 'migrate-storage-owner');
   await run(dev, 'start');
   assert.equal((await request(dev, `/api/notes/${saved.id}`)).ocrText, saved.text);
@@ -101,76 +115,75 @@ try {
   assert.equal((await request(dev, `/api/notes/${saved.id}`)).ocrText, saved.text);
   await run(dev, 'stop');
   const snapshot = join(directory, 'snapshot'); await run(dev, 'backup', ['--out', snapshot]);
-  assert.deepEqual((await readdir(snapshot)).sort(), ['backup-manifest.json', 'files', 'mote.sqlite']);
+  assert.deepEqual((await readdir(snapshot)).sort(), ['backup-manifest.json', 'database.dump', 'files']);
   const manifest = JSON.parse(await readFile(join(snapshot, 'backup-manifest.json'), 'utf8'));
-  const blob = Object.keys(manifest.checksums).find(name => name.startsWith('files/objects/') && name.endsWith('/0.plain'));
+  const digest=createHash('sha256').update(image).digest('hex'),blob=`files/objects/${digest}/0.plain`;
+  assert.equal(manifest.checksums[blob],digest,'manifest covers the uploaded image');
   assert.deepEqual(await readFile(join(snapshot, blob)), image);
-  const restored = await initializeFixture(restoredHome, 'test', { runtime: 'docker', image: imageTag }); profiles.push(restored); volumes.add(restored.meta.volume);
+  const oldImage = await docker(['image','inspect','--format','{{.Id}}',imageTag]); imageIds.add(oldImage);
+  await docker(['image','tag',oldImage,rollbackArtifactTag]);
+  const restored = await initializeFixture(restoredHome, 'test', { runtime: 'docker', image: rollbackArtifactTag }); profiles.push(restored); volumes.add(restored.meta.volume);
   await run(restored, 'restore', ['--from', snapshot]); await run(restored, 'start');
   assert.equal((await request(restored, `/api/notes/${saved.id}`)).ocrText, saved.text);
   assert.deepEqual(await request(restored, `/api/captures/${screen.id}/image`, { binary: true }), image);
   await run(restored, 'restore', ['--from', snapshot], { fail: true });
   await run(restored, 'stop'); await run(restored, 'restore', ['--from', snapshot], { fail: true });
-  console.info('[compose-profiles] Recreated containers, offline volume backup and empty-volume encrypted restore passed');
+  console.info('[compose-profiles] Recreated containers, offline volume backup and empty-volume restore passed');
 
   await run(dev, 'start');
-  const oldImage = await docker(['image','inspect','--format','{{.Id}}',imageTag]); imageIds.add(oldImage);
-  // Supply an available rollback artifact even when this Docker backend drops
-  // untagged image IDs. This does not test automatic product image retention;
-  // releases use immutable tags. Rollback below must still select the old ID.
-  await docker(['image','tag',oldImage,rollbackArtifactTag]);
-  // Rebuild the same mutable tag while its original container is still running.
-  // Rollback must restore the original image ID, not follow the overwritten tag.
+  // The CLI retired upgrade and rollback. Exercise the supported image
+  // selection and snapshot restore independently, keeping both volumes.
   const derive = join(directory,'image-derive'); await mkdir(derive);
   await writeFile(join(derive,'Dockerfile'), `FROM ${imageTag}\nLABEL dev.mote.fixture.revision=${randomUUID()}\n`);
   await docker(['build','--tag',imageTag,derive]);
   const newImage = await docker(['image','inspect','--format','{{.Id}}',imageTag]); imageIds.add(newImage);
   assert.notEqual(oldImage,newImage);
-  await run(dev, 'upgrade', ['--image', imageTag]);
-  const upgraded = await loadProfile(profilePaths('dev',home));
-  assert.equal(upgraded.meta.image,newImage); assert.equal(upgraded.meta.previous.image,oldImage);
+  await run(dev, 'stop');
+  await run(dev, 'start');
   const upgradedContainer = (await run(dev,'compose',['--','ps','--quiet','mote'])).stdout.trim();
   assert.equal(await docker(['inspect','--format','{{.Image}}',upgradedContainer]),newImage);
   const newer = note(); await request(dev, '/api/notes', { method: 'POST', body: newer, status: 201 });
   const source = { id: 'synthetic-current-google-source', name: 'Synthetic current calendar selection', kind: 'google-calendar', deviceId: 'synthetic-device', platform: 'import', retention: 'reference', enabled: false };
   await request(dev, '/api/sources', { method: 'POST', body: source });
   const credentials = { version: 1, tokens: { refresh_token: 'synthetic-offline-refresh-token' }, calendars: [{ id: 'synthetic-calendar', summary: 'Synthetic calendar', timeZone: 'Asia/Shanghai' }], checkpoints: { 'synthetic-calendar': { syncToken: 'synthetic-old-checkpoint' } } };
-  const envBeforeRollback = await readFile(dev.configFile);
+  const beforeSwitch = await readFile(dev.configFile);
   await run(dev, 'stop');
   // Write only inert fixture credentials. Google configuration is absent, so startup cannot contact Google.
   await run(dev, 'compose', ['--', 'run', '--rm', '--no-deps', 'mote', 'node', '-e', `const fs=require('node:fs');fs.mkdirSync('/data/connectors',{recursive:true,mode:0o700});fs.writeFileSync('/data/connectors/google-calendar.json',${JSON.stringify(JSON.stringify(credentials))},{mode:0o600});fs.writeFileSync('/data/connectors/opaque.json',JSON.stringify({credential:'synthetic-opaque-credential'}),{mode:0o600});`]);
   await run(dev, 'start');
-  await run(dev, 'rollback', ['--restore-data']);
-  const current = await loadProfile(profilePaths('dev', home)); volumes.add(current.meta.volume);
-  assert.notEqual(current.meta.volume, dev.meta.volume);
-  assert.equal(current.meta.image,oldImage);
-  const restoredContainer = (await run(dev,'compose',['--','ps','--quiet','mote'])).stdout.trim();
-  assert.equal(await docker(['inspect','--format','{{.Image}}',restoredContainer]),oldImage);
-  await docker(['volume', 'inspect', dev.meta.volume]);
-  assert.equal((await request(dev, `/api/notes/${saved.id}`)).ocrText, saved.text);
-  await request(dev, `/api/notes/${newer.id}`, { status: 404 });
-  assert.deepEqual(await request(dev, `/api/captures/${screen.id}/image`, { binary: true }), image);
-  assert.ok((await request(dev, '/api/sources')).items.some(item => item.id === source.id), 'Current connector source selection survives the older archive');
-  const beforeYaml=(await import('../packages/shared/src/config-file.ts')).parseConfigDocument(envBeforeRollback.toString()).savedDocument, afterYaml=current.savedDocument;
-  delete beforeYaml.revision;delete afterYaml.revision;beforeYaml.storage.source=current.meta.volume;assert.deepEqual(afterYaml,beforeYaml);
-  // Assert inside the container; never print credential bodies, even synthetic ones.
-  const restoredCredentials = { ...credentials, checkpoints: {} };
-  await docker(['exec', restoredContainer, 'node', '-e', `const fs=require('node:fs'),assert=require('node:assert/strict');assert.deepEqual(JSON.parse(fs.readFileSync('/data/connectors/google-calendar.json','utf8')),${JSON.stringify(restoredCredentials)});assert.equal(fs.statSync('/data/connectors/google-calendar.json').mode&0o777,0o600);assert.equal(fs.statSync('/data/connectors/google-calendar.json').uid,process.getuid());assert.equal(fs.statSync('/data/connectors').mode&0o777,0o700);assert.equal(fs.statSync('/data/connectors').gid,process.getgid());assert.equal(JSON.parse(fs.readFileSync('/data/connectors/opaque.json','utf8')).credential,'synthetic-opaque-credential');assert.equal(fs.existsSync('/data/connectors/.mote-rollback-connections.json'),false);`]);
-  const backupFolders = await readdir(join(dev.directory, 'backups'));
-  assert.equal(backupFolders.some(name => name.startsWith('.connectors-')), false, 'Private handoff must be removed after rollback');
-  for (const path of [current.meta.previous.backup, upgraded.meta.previous.backup]) {
-    assert.deepEqual((await readdir(path)).sort(), ['backup-manifest.json', 'files', 'mote.sqlite']);
+  await run(dev, 'stop');
+  const secondSnapshot = join(directory,'after-switch');
+  await run(dev, 'backup', ['--out',secondSnapshot]);
+  await docker(['image','tag',rollbackArtifactTag,imageTag]);
+  await run(dev, 'start');
+  await run(restored, 'start');
+  assert.notEqual(restored.meta.volume,dev.meta.volume);
+  assert.deepEqual(await readFile(dev.configFile),beforeSwitch);
+  const currentContainer = (await run(dev,'compose',['--','ps','--quiet','mote'])).stdout.trim();
+  const restoredContainer = (await run(restored,'compose',['--','ps','--quiet','mote'])).stdout.trim();
+  for (const id of [currentContainer,restoredContainer]) assert.equal(await docker(['inspect','--format','{{.Image}}',id]),oldImage);
+  assert.equal((await request(dev, `/api/notes/${newer.id}`)).ocrText,newer.text);
+  assert.equal((await request(restored, `/api/notes/${saved.id}`)).ocrText,saved.text);
+  await request(restored, `/api/notes/${newer.id}`, {status:404});
+  assert.deepEqual(await request(restored, `/api/captures/${screen.id}/image`, {binary:true}),image);
+  assert.ok((await request(dev,'/api/sources')).items.some(item=>item.id===source.id));
+  assert.ok(!(await request(restored,'/api/sources')).items.some(item=>item.id===source.id));
+  // Private state stays with the current volume. Never copy credentials into an archive.
+  await docker(['exec',restoredContainer,'node','-e',`const fs=require('node:fs'),assert=require('node:assert/strict');for(const name of ['google-calendar','opaque'])assert.ok(!fs.existsSync('/data/connectors/'+name+'.json'));`]);
+  await docker(['exec', currentContainer, 'node', '-e', `const fs=require('node:fs'),assert=require('node:assert/strict');assert.deepEqual(JSON.parse(fs.readFileSync('/data/connectors/google-calendar.json','utf8')),${JSON.stringify(credentials)});assert.equal(fs.statSync('/data/connectors/google-calendar.json').mode&0o777,0o600);assert.equal(fs.statSync('/data/connectors/google-calendar.json').uid,process.getuid());assert.equal(fs.statSync('/data/connectors').mode&0o777,0o700);assert.equal(fs.statSync('/data/connectors').gid,process.getgid());assert.equal(JSON.parse(fs.readFileSync('/data/connectors/opaque.json','utf8')).credential,'synthetic-opaque-credential');assert.equal(fs.existsSync('/data/connectors/.mote-rollback-connections.json'),false);`]);
+  for(const path of [snapshot,secondSnapshot]){
+    assert.deepEqual((await readdir(path)).sort(), ['backup-manifest.json', 'database.dump', 'files']);
     const snapshotManifest = JSON.parse(await readFile(join(path, 'backup-manifest.json'), 'utf8'));
     assert.ok(Object.keys(snapshotManifest.checksums).every(name => !name.includes('connectors')));
   }
-  console.info('[compose-profiles] Image switch, private connector permissions/selection and snapshot rollback passed; upgraded volume remains available');
+  console.info('[compose-profiles] Image switch and return, independent snapshot, private connector permissions and isolation passed');
 
   // Validate the optional proxy config without publishing TLS ports or requesting certificates.
   test = await updateEnvironment(test, { MOTE_TLS_DOMAIN: 'synthetic-mote.invalid' });
   await run(test, 'tls', ['--enable']);
   const tls = JSON.parse((await run(test, 'compose', ['--', 'config', '--format', 'json'])).stdout);
   assert.equal(tls.services.caddy.image, 'caddy:2.11.4-alpine');
-  await docker(['run', '--rm', '--env', 'MOTE_TLS_DOMAIN=synthetic-mote.invalid', '--env', 'MOTE_PORT='+test.port, '--mount', `type=bind,source=${join(repository, 'deploy/Caddyfile')},target=/etc/caddy/Caddyfile,readonly`, 'caddy:2.11.4-alpine', 'caddy', 'validate', '--config', '/etc/caddy/Caddyfile']);
+  await docker(['run', '--rm', '--network','none','--env', 'MOTE_TLS_DOMAIN=synthetic-mote.invalid', '--env', 'MOTE_PORT='+test.port, '--mount', `type=bind,source=${join(repository, 'deploy/Caddyfile')},target=/etc/caddy/Caddyfile,readonly`, 'caddy:2.11.4-alpine', 'caddy', 'validate', '--config', '/etc/caddy/Caddyfile']);
   console.info('[compose-profiles] Caddy configuration validation passed; public DNS/TLS deployment was not attempted');
 } catch (error) {
   // Preserve only this journey's container state before the normal cleanup.

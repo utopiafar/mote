@@ -1,61 +1,66 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {DatabaseSync} from 'node:sqlite';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {EvidenceStore as Store} from '../src/evidence-store.js';
-import {installSchemaPlan} from '../src/schema-installation.js';
-import {hasMaterialsSchema,installUnifiedStorageSchema,materialSchemaInstallation,RETIRED_U4_2_TABLES} from '../src/unified-storage.js';
+import {createTestPgDatabase,openTestStore} from './helpers/pg-test-harness.js';
+import {schemaSnapshot} from './helpers/pg-catalog.js';
+import {RETIRED_U4_2_TABLES} from './fixtures/retired-tables.js';
+import {installPgEpoch8Schema} from '../src/pg-schema.js';
 import {MaterialStore,materialId} from '../src/materials.js';
 import {buildApp} from '../src/app.js';
 
-const schema=(db:DatabaseSync)=>db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
-const exists=(db:DatabaseSync,name:string)=>Boolean(db.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(name));
-
-test('Material checks unified-storage prerequisites and installs indexes on material_state without legacy tables',()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  let invoked=false;
-  const plan=[{owner:'generated-first',requires:[],install:()=>{invoked=true;db.exec('CREATE TABLE generated_partial(id TEXT)');}},materialSchemaInstallation];
-  assert.throws(()=>installSchemaPlan(db,[{...materialSchemaInstallation,prerequisites:[{owner:'unified-storage',objects:[]}]}]),/material schema prerequisite unified-storage has no objects/);
-  assert.throws(()=>installSchemaPlan(db,plan),/material schema requires unified-storage object\(s\):/);
-  assert.equal(invoked,false);assert.deepEqual(schema(db),[]);assert.equal(db.isTransaction,false);
-  installUnifiedStorageSchema(db);
-  assert.equal(hasMaterialsSchema(db),false);
-  installSchemaPlan(db,[materialSchemaInstallation]);
-  assert.equal(hasMaterialsSchema(db),true);
-  assert.ok(exists(db,'material_state'));
-  assert.ok(exists(db,'material_state_head_source'));
-  for(const retired of RETIRED_U4_2_TABLES)assert.equal(exists(db,retired),false,`${retired} must stay absent`);
-  for(const name of ['settings','memories','jobs','material_organizer_inputs','material_memory_requests','material_catalog_generation'])
-   assert.equal(exists(db,name),false,`${name} must retain its own activation time`);
-  const installed=schema(db);installSchemaPlan(db,[materialSchemaInstallation]);assert.deepEqual(schema(db),installed);
- }finally{db.close();}
+// Per-feature prerequisites are now a single epoch installation. Force a
+// malformed Material parent and check that no other owner was installed.
+test('Material indexes require their scoped parent and a failed epoch install leaves no partial owners',async t=>{
+  const {db,close}=await createTestPgDatabase({empty:true});t.after(close);
+  await db.exec('CREATE TABLE material_state(id text PRIMARY KEY)');
+  const before=await schemaSnapshot(db);
+  await assert.rejects(installPgEpoch8Schema(db),{code:'42703'});
+  assert.deepEqual(await schemaSnapshot(db),before);
+  assert.equal(db.inTransaction,false);
+  await db.exec('DROP TABLE material_state');
+  await installPgEpoch8Schema(db);
+  const installed=await schemaSnapshot(db);
+  const names=new Set(installed.map(row=>row.name));
+  for(const name of ['material_state','material_head_source','material_search_text','material_anchor','material_rev_seq'])assert.ok(names.has(name),name);
+  for(const name of [...RETIRED_U4_2_TABLES,'settings','material_organizer_inputs','material_memory_requests','material_catalog_generation'])assert.ok(!names.has(name),name);
+  for(const name of ['memories','jobs','material_state'])assert.equal((await db.get('SELECT count(*) AS n FROM '+name))!.n,0);
+  await installPgEpoch8Schema(db);assert.deepEqual(await schemaSnapshot(db),installed);
 });
 
-test('rolled-back Material schema installation can be retried cleanly on the same handle',()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  installUnifiedStorageSchema(db);
-  const before=schema(db);
-  db.exec('BEGIN');installSchemaPlan(db,[materialSchemaInstallation]);
-  assert.equal(db.isTransaction,true);assert.equal(hasMaterialsSchema(db),true);
-  db.exec('ROLLBACK');assert.deepEqual(schema(db),before);assert.equal(hasMaterialsSchema(db),false);
-  installSchemaPlan(db,[materialSchemaInstallation]);
-  assert.equal(hasMaterialsSchema(db),true);assert.equal(db.isTransaction,false);
- }finally{db.close();}
+test('rolled-back Material schema installation can be retried on the same database',async t=>{
+  const {db,close}=await createTestPgDatabase({empty:true});t.after(close);
+  const before=await schemaSnapshot(db);
+  const rollback=new Error('generated rollback');
+  await assert.rejects(db.transaction(async()=>{
+    await installPgEpoch8Schema(db);
+    assert.equal(db.inTransaction,true);
+    assert.ok((await schemaSnapshot(db)).some(row=>row.name==='material_head_source'));
+    throw rollback;
+  }),error=>error===rollback);
+  assert.deepEqual(await schemaSnapshot(db),before);
+  await installPgEpoch8Schema(db);
+  assert.ok((await schemaSnapshot(db)).some(row=>row.name==='material_head_source'));
+  assert.equal(db.inTransaction,false);
 });
 
-test('lazy catalog indexes install on first use and recover after rollback',t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-material-catalog-rollback-')),store=new Store(directory),materials=new MaterialStore(store);
- t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
- const before=schema(store.db);assert.equal(exists(store.db,'material_catalog_order'),false);
- store.db.exec('BEGIN');assert.equal(materials.catalog.generation(),'0::0:0:0');assert.equal(store.db.isTransaction,true);
- store.db.exec('ROLLBACK');assert.deepEqual(schema(store.db),before);
- assert.equal(materials.catalog.generation(),'0::0:0:0');assert.ok(exists(store.db,'material_catalog_order'));
- assert.equal(exists(store.db,'material_catalog_generation'),false);
- const installed=schema(store.db);assert.equal(materials.catalog.generation(),'0::0:0:0');assert.deepEqual(schema(store.db),installed);
+// The catalog generation is derived from current heads. No DDL or mutable
+// counter is needed on the first read, including after an outer rollback.
+test('catalog generation is read-only before and after a rolled-back first use',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-material-catalog-rollback-')),store=await openTestStore(directory);
+  t.after(async()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
+  const materials=new MaterialStore(store),before=await schemaSnapshot(store.db);
+  assert.ok(!before.some(row=>row.name==='material_catalog_generation'));
+  const rollback=new Error('generated rollback');
+  await assert.rejects(store.db.transaction(async tx=>{
+    await tx.exec('SET TRANSACTION READ ONLY');
+    assert.equal(await materials.catalog.generation(),'0:0:0:0:0');
+    assert.equal(store.db.inTransaction,true);throw rollback;
+  }),error=>error===rollback);
+  assert.deepEqual(await schemaSnapshot(store.db),before);
+  for(let attempt=0;attempt<2;attempt++)assert.equal(await materials.catalog.generation(),'0:0:0:0:0');
+  assert.deepEqual(await schemaSnapshot(store.db),before);
 });
 
 test('default Host produces current Material evidence from a real source revision and preserves exact reads after restart',async t=>{
@@ -64,25 +69,25 @@ test('default Host produces current Material evidence from a real source revisio
  const dependencies={backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Generated Material schema fixtures never query a model');},close:async()=>{}}};
  let node=await buildApp(config,dependencies);
  t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
- await node.app.ready();assert.equal(exists(node.store.db,'material_catalog_order'),false);
+ await node.app.ready();const installed=await schemaSnapshot(node.store.db);
  const headers={authorization:'Bearer '+token},sourceId='generated-schema-source',externalId='generated-schema-item';
- node.sources.register({id:sourceId,name:'Generated schema source',kind:'custom',deviceId:'generated-schema-device',platform:'import',retention:'archive'});
+ await node.sources.register({id:sourceId,name:'Generated schema source',kind:'custom',deviceId:'generated-schema-device',platform:'import',retention:'archive'});
  const input=(revision:string,text:string)=>({externalId,revision,observedAt:'2026-11-17T00:00:00.000Z',kind:'message',layer:'original',text});
  await node.sources.upsert(sourceId,input('1','Generated first schema statement'));await node.materialOrganizer.tick(20);
- const id=materialId(sourceId,externalId),first=node.materials.get(id);assert.ok(first);
- assert.match(node.materials.read(first.ref).text,/Generated first schema statement/);
+ const id=materialId(sourceId,externalId),first=await node.materials.get(id);assert.ok(first);
+ assert.match((await node.materials.read(first.ref)).text,/Generated first schema statement/);
  const capture=await node.sources.upsert(sourceId,input('2','Generated current schema statement'));await node.materialOrganizer.tick(20);
- const current=node.materials.get(id);assert.ok(current);assert.notEqual(current.revision,first.revision);
- const anchors=node.materials.evidenceIds(current.ref);assert.ok(anchors.length>0);assert.ok(anchors.every(anchor=>node.materials.isCurrentEvidence(anchor)));
+ const current=await node.materials.get(id);assert.ok(current);assert.notEqual(current.revision,first.revision);
+ const anchors=await node.materials.evidenceIds(current.ref);assert.ok(anchors.length>0);assert.ok((await Promise.all(anchors.map(async anchor=>await node.materials.isCurrentEvidence(anchor)))).every(Boolean));
  const get=async(url:string)=>{const response=await node.app.inject({url,headers});assert.equal(response.statusCode,200,response.body);return response.json();};
  assert.deepEqual((await get('/api/materials/'+id)).memorySource,{status:'ready',evidenceIds:anchors});
  assert.equal((await get(`/api/materials/${id}/revisions/${first.revision}`)).memorySource,undefined);
  const read=await get(`/api/materials/${id}/read?length=4000`);assert.equal(read.material.ref,current.ref);assert.match(read.text,/Generated current schema statement/);
- await get('/api/library/catalog?limit=1');assert.ok(exists(node.store.db,'material_catalog_order'));
+ await get('/api/library/catalog?limit=1');assert.deepEqual(await schemaSnapshot(node.store.db),installed);
  await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();
- assert.equal(node.materials.get(id)?.ref,current.ref);assert.deepEqual(node.materials.evidenceIds(current.ref),anchors);
+ assert.equal((await node.materials.get(id))?.ref,current.ref);assert.deepEqual(await node.materials.evidenceIds(current.ref),anchors);
  assert.equal((await get(`/api/materials/${id}/read?length=4000`)).text,read.text);
  assert.deepEqual((await get('/api/materials/'+id)).memorySource,{status:'ready',evidenceIds:anchors});
- node.store.delete(capture.id);assert.equal(node.materials.get(id),undefined);
- assert.deepEqual(node.store.db.prepare('PRAGMA foreign_key_check').all(),[]);
+ await node.store.delete(capture.id);assert.equal(await node.materials.get(id),undefined);
+ assert.deepEqual(await node.store.db.all('SELECT conname FROM pg_constraint WHERE connamespace=current_schema()::regnamespace AND contype=\'f\' AND NOT convalidated'),[]);
 });

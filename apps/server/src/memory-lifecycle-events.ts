@@ -1,29 +1,24 @@
 import {randomUUID} from 'node:crypto';
-import type {DatabaseSync} from 'node:sqlite';
+import {allocateSequence,type PgDatabase} from './pg-database.js';
 
-function hasMemoryEvents(db:DatabaseSync):boolean{
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_events'").get());
+export async function memoryEventWatermark(db:PgDatabase,sequence:'memory_lifecycle_events'|'memory_events'='memory_lifecycle_events'){
+  return (await db.get<{n:number}>('SELECT value n FROM change_sequences WHERE name=$1',[sequence]))?.n??0;
 }
 
-/** All streams share one append-only rowid sequence. An empty journal has
- * watermark zero, while an uninstalled journal cannot establish a reset. */
-export function memoryEventWatermark(db:DatabaseSync):number|undefined {
-  if(!hasMemoryEvents(db))return;
-  return Number(db.prepare('SELECT coalesce(max(rowid),0) AS n FROM memory_events').get()!.n);
+async function append(db:PgDatabase,ids:readonly string[],kind:'memory'|'conversation',now:string){
+  await db.transaction(async tx=>{
+    const seq=await allocateSequence(tx,'memory_lifecycle_events',ids.length);
+    await tx.run(`INSERT INTO memory_lifecycle_events(seq,id,memory_id,kind,json,created_at)
+      SELECT $1::bigint+n,event_id,entity,$4,'{}',$5 FROM unnest($2::text[],$3::text[]) WITH ORDINALITY row(event_id,entity,n)`,
+      [seq-ids.length,ids.map(()=>'mev:'+randomUUID().replaceAll('-','')),ids,kind,now]);
+  });
 }
-
-/** Explicit application-layer replacement for `memory_event_insert` / `memory_event_update` triggers. */
-export function recordMemoryLifecycleEvent(db:DatabaseSync,memoryId:string,tier?:string|null,now=new Date().toISOString()):void{
-  if(tier!=='episode'||!hasMemoryEvents(db))return;
-  db.prepare(
-    "INSERT INTO memory_events(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_event','memory','','{}',1,?,?)",
-  ).run(`mev:${randomUUID().replaceAll('-','')}`,memoryId,now,now);
+export async function recordMemoryLifecycleEvents(db:PgDatabase,ids:readonly string[],now=new Date().toISOString()){
+  if(ids.length)await append(db,ids,'memory',now);
 }
-
-/** Explicit application-layer replacement for `conversation_event_insert` / `conversation_event_update` triggers. */
-export function recordConversationLifecycleEvent(db:DatabaseSync,conversationId:string,now=new Date().toISOString()):void{
-  if(!hasMemoryEvents(db))return;
-  db.prepare(
-    "INSERT INTO memory_events(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_event','conversation','','{}',1,?,?)",
-  ).run(`mev:${randomUUID().replaceAll('-','')}`,conversationId,now,now);
+export async function recordMemoryLifecycleEvent(db:PgDatabase,memoryId:string,tier?:string|null,now=new Date().toISOString()){
+  if(tier==='episode')await recordMemoryLifecycleEvents(db,[memoryId],now);
+}
+export function recordConversationLifecycleEvent(db:PgDatabase,conversationId:string,now=new Date().toISOString()){
+  return append(db,[conversationId],'conversation',now);
 }

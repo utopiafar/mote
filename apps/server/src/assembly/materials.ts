@@ -34,6 +34,7 @@ import {registerContextRoutes} from '../context-routes.js';
 import {registerEvidenceRoutes} from '../evidence-routes.js';
 import {registerMaterialRoutes} from '../material-routes.js';
 import {registerOwnerLibraryBrowse} from '../owner-library-browse.js';
+import type {NotesSourceAssembly} from '../features/notes.js';
 import {registerSourceMaterialView} from '../source-material-view.js';
 import {createContextQuery} from '../plugins/query-context.js';
 
@@ -41,7 +42,7 @@ export interface MaterialInputDependencies {
   readonly store:Store;
   readonly resources:ServerResources;
   readonly memoryRecipeSettings:MemoryRecipeSettings;
-  readonly newInputAdmission:()=>boolean;
+  readonly newInputAdmission:()=>boolean|Promise<boolean>;
   readonly invalidation?:InvalidationCoordinator;
 }
 
@@ -55,6 +56,7 @@ export async function prepareMaterials(dependencies:MaterialInputDependencies){
 }
 
 export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceReaderAssemblyDependencies,'memoryRecords'>> {
+  readonly backgroundWorker?:boolean;
   readonly routes:ServerRouteRegistry;
   readonly store:Store;
   readonly embedding:Readonly<ModelDomain['embedding']>;
@@ -69,6 +71,7 @@ export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceRea
   readonly backendContext:Context;
   readonly resources:ServerResources;
   readonly sources:SourceStore;
+  readonly notesSource:Pick<NotesSourceAssembly,'projection'>;
   readonly sourcePipelines:SourcePipelineRuntime;
   readonly files:FileStore;
   readonly fileEvidence:FileEvidence;
@@ -76,23 +79,23 @@ export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceRea
 }
 
 /** Retrieval index, material organizers and the shared evidence-context reader. */
-export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
+export async function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
   const {routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence}=dependencies;
   const indexer=new Indexer(store,embedding,diagnostics,files,
     input=>{
       const operationId=input.operationId??modelContext.getStore()?.traceContext?.operationId??'embedding:'+randomUUID(),provider='embedding',model=embedding.model;
       const meter=usageLedger.start(provider,model,'embedding',{agentId:'embedding',moduleId:'retrieval',skillId:null,operationId});
-      return {finish:(usage:TokenUsage|undefined,failed?:boolean)=>{if(usage)meter.update(usage);meter.finish(failed?'failed':'completed');}};
+      return {finish:async(usage:TokenUsage|undefined,failed?:boolean)=>{if(usage)await meter.update(usage);await meter.finish(failed?'failed':'completed');}};
     },
     {executor,operationId:()=>modelContext.getStore()?.traceContext?.operationId,
       assertModel:()=>modelAuthorization.assertCurrent(modelConnection('embedding:central',{model:embedding.model,baseUrl:embedding.baseUrl,apiKey:embedding.apiKey})),
-      authorize:(id,signal,task)=>{
-        const roots=modelAuthorizationHost.evidenceTriggers([id]),work='automatic-embedding:'+sha256(JSON.stringify(roots));
-        return modelAuthorizationHost.automatic(work,'embedding',roots,authorizedSignal=>{modelAuthorizationHost.assertEvidence([id]);return task(authorizedSignal);},signal);
+      authorize:async(id,signal,task)=>{
+        const roots=await modelAuthorizationHost.evidenceTriggers([id]),work='automatic-embedding:'+sha256(JSON.stringify(roots));
+        return modelAuthorizationHost.automatic(work,'embedding',roots,async authorizedSignal=>{await modelAuthorizationHost.assertEvidence([id]);return task(authorizedSignal);},signal);
       },
     });
   const boundIndex=materials.bindIndexEngine(executor);
-  let stopIndexTimer:(()=>void)|undefined=schedulePeriodicTask(5000,()=>indexer.tick(),()=>indexer.configured);
+  let stopIndexTimer:(()=>void)|undefined=dependencies.backgroundWorker===false?undefined:schedulePeriodicTask(5000,()=>indexer.tick(),()=>indexer.configured);
   resources.beforeClose(()=>{stopIndexTimer?.();stopIndexTimer=undefined;});
   resources.defer(async()=>{
     stopIndexTimer?.();stopIndexTimer=undefined;
@@ -102,7 +105,8 @@ export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
   });
 
   const materialOrganizer=new MaterialOrganizerRuntime(store,materials,[],executor,materialMemoryWork);
-  let stopOrganizerTimer:(()=>void)|undefined=schedulePeriodicTask(5000,()=>materialOrganizer.tick(200));
+  await materialOrganizer.initialize();
+  let stopOrganizerTimer:(()=>void)|undefined=dependencies.backgroundWorker===false?undefined:schedulePeriodicTask(5000,()=>materialOrganizer.tick(200));
   resources.beforeClose(()=>{stopOrganizerTimer?.();stopOrganizerTimer=undefined;materialOrganizer.quiesce();});
   resources.defer(async()=>{
     stopOrganizerTimer?.();stopOrganizerTimer=undefined;
@@ -138,18 +142,18 @@ export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
         if(materialsClosed||(materialsQuiescing&&request.method!=='GET'&&request.method!=='HEAD'))return reply.code(503).send({error:'feature_unavailable'});
       });
       registerMaterialRoutes(child,materials,materialOrganizer);
-      registerOwnerLibraryBrowse(child,materials,evidenceReader,files);
+      registerOwnerLibraryBrowse(child,materials,evidenceReader,files,dependencies.notesSource.projection);
       registerSourceMaterialView(child,materials);
     });
   });
   resources.beforeClose(()=>dependencies.disableCatalogChanges());
   const createMaterialWorkPage=(policy:EvidenceExposurePolicy):NonNullable<EvidenceReaderAgentOptions['materialWorkPage']>=>{
     const work=new AssistantUnderstandingReader(store,materials,evidenceReader,policy);
-    return (material,scope,ranges)=>{
-      try{return projectWorkPage(work.read({ref:material.ref,scope,limit:10}),ranges);}
+    return async(material,scope,ranges)=>{
+      try{return projectWorkPage(await work.read({ref:material.ref,scope,limit:10}),ranges);}
       catch(error){if(!(error instanceof StoreError&&(error.statusCode===404||error.statusCode===409)))throw error;}
     };
   };
   return Object.freeze({indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,
-    setMaterialConsumerTick:(callback:(()=>void)|undefined)=>materialOrganizer.setAfterTick(callback)});
+    setMaterialConsumerTick:(callback:(()=>void|Promise<void>)|undefined)=>materialOrganizer.setAfterTick(callback)});
 }

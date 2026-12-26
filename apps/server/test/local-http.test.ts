@@ -23,7 +23,7 @@ test('direct local health requests remain bounded, abortable and reject redirect
   await assert.rejects(requestLocalJson(endpoint+'/redirect',{signal:AbortSignal.timeout(1000),limit:4096}));assert.equal(redirects,0);
   await assert.rejects(requestLocalJson(endpoint+'/held',{signal:AbortSignal.timeout(30),limit:4096}),{name:'AbortError'});
   assert.deepEqual(await requestLocalJson(endpoint+'/missing-offline',{signal:AbortSignal.timeout(1000),requireOfflineExecution:true}),{});
-  assert.throws(()=>requestLocalJson('file:///etc/passwd',{signal:AbortSignal.timeout(1000)}),/HTTP\(S\) endpoint/);
+  await assert.rejects(()=>requestLocalJson('file:///etc/passwd',{signal:AbortSignal.timeout(1000)}),/HTTP\(S\) endpoint/);
 });
 
 test('only explicit local not-started receipts release an unavailable-provider guard',async t=>{

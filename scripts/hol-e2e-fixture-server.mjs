@@ -1,3 +1,4 @@
+import '../apps/server/scripts/test-environment.mjs';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';

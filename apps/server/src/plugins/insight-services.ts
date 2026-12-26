@@ -51,9 +51,9 @@ export function createInsightServices(dependencies:InsightServicesDependencies):
     if(!runs||phase==='created'||phase==='disposed')throw unavailable();
     return runs;
   };
-  const cancelActive=()=>{
+  const cancelActive=async()=>{
     const errors:unknown[]=[];
-    for(const run of manager().list())if(run.status==='running')try{manager().cancel(run.id);}catch(error){errors.push(error);}
+    for(const run of await manager().list())if(run.status==='running')try{await manager().cancel(run.id);}catch(error){errors.push(error);}
     if(errors.length)throw new AggregateError(errors,'Insight run cancellation failed');
   };
   const closeRuns=async()=>{
@@ -70,7 +70,7 @@ export function createInsightServices(dependencies:InsightServicesDependencies):
     phase='quiescing';
     runs?.pause();
     const errors:unknown[]=[];
-    try{cancelActive();}catch(error){errors.push(error);}
+    try{await cancelActive();}catch(error){errors.push(error);}
     try{await closeRuns();}catch(error){errors.push(error);}
     phase='stopped';
     if(errors.length)throw new AggregateError(errors,'Insight service stop failed');
@@ -94,12 +94,12 @@ export function createInsightServices(dependencies:InsightServicesDependencies):
         if(!dependencies.agent.configuredFor(dependencies.modelSettings.select('insight',input.modelProfileId).id))throw new AgentNotConfiguredError();
         if(dependencies.isClosing())throw new StoreError('Central node is shutting down',503);
         return dependencies.modelAuthorization.manual('owner-insight:'+requestId,dependencies.availableModelConnections(),async()=>{
-          const run=manager().start(requestId,input,(observe,signal,snapshot)=>dependencies.diagnostics.run(requestId,()=>dependencies.query(input,observe,signal,'insight:'+requestId,snapshot)));
+          const run=await manager().start(requestId,input,(observe,signal,snapshot)=>dependencies.diagnostics.run(requestId,()=>dependencies.query(input,observe,signal,'insight:'+requestId,snapshot)));
           return reply.code(202).send(run);
         });
       });
-      child.post('/api/insight-runs/:id/cancel',async req=>{const id=z.string().uuid().parse((req.params as {id:string}).id);manager().cancel(id);return manager().detail(id);});
-      child.get('/api/insight-runs',async()=>({items:manager().list()}));
+      child.post('/api/insight-runs/:id/cancel',async req=>{const id=z.string().uuid().parse((req.params as {id:string}).id);await manager().cancel(id);return manager().detail(id);});
+      child.get('/api/insight-runs',async()=>({items:await manager().list()}));
       child.get('/api/insight-runs/:id',async req=>manager().detail(z.string().uuid().parse((req.params as {id:string}).id)));
       child.post('/api/insights',async req=>{const id=randomUUID(),input=insightRequestSchema.parse(req.body??{});return dependencies.modelAuthorization.manual('owner-insight:'+id,dependencies.availableModelConnections(),()=>manager().perform(id,input,(observe,signal,snapshot)=>dependencies.query(input,observe,signal,'insight:'+id,snapshot)));});
       child.get('/api/insights',async req=>dependencies.readHistory(req.query));
@@ -110,12 +110,12 @@ export function createInsightServices(dependencies:InsightServicesDependencies):
   }
   return Object.freeze({
     get available(){return phase==='active';},
-    prepare(){
+    async prepare(){
       if(phase!=='created')throw unavailable();
-      const created=openRuns();if(!created)throw new StoreError('Insight run manager is unavailable',503);runs=created;
+      const created=openRuns();if(!created)throw new StoreError('Insight run manager is unavailable',503);runs=created;await created.initialize();
       phase='prepared';
     },
-    start(){
+    async start(){
       if(phase==='prepared'){
         phase='active';return;
       }
@@ -123,7 +123,7 @@ export function createInsightServices(dependencies:InsightServicesDependencies):
         // A natively owned manager is re-opened from the same durable profile,
         // preserving receipts, fences and the original report history.
         const created=openRuns();if(!created)throw new StoreError('Insight run manager is unavailable',503);
-        runs=created;phase='active';return;
+        runs=created;await created.initialize();phase='active';return;
       }
       throw unavailable();
     },

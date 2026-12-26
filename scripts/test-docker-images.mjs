@@ -84,17 +84,40 @@ async function installOfficialPlugins(officialPlugins){
 
 const runtimeProof=`import assert from 'node:assert/strict';
 import {accessSync,constants,existsSync,mkdtempSync,readFileSync,readdirSync,writeFileSync,rmSync} from 'node:fs';
-import {basename,join,relative,resolve} from 'node:path';import {pathToFileURL} from 'node:url';import {tmpdir} from 'node:os';import {createRequire} from 'node:module';import {spawnSync} from 'node:child_process';
+import {basename,join,relative,resolve} from 'node:path';import {pathToFileURL} from 'node:url';import {tmpdir} from 'node:os';import {createRequire} from 'node:module';import {spawnSync,execFileSync} from 'node:child_process';
 import {OFFICIAL_PLUGIN_CATALOG} from './apps/server/dist/official-plugin-catalog.js';
 import {prepareImportInput} from './apps/server/dist/import-runtime.js';
 import {createLarkRunner} from './apps/server/dist/connectors/lark-cli.js';
 import {createDwsRunner} from './apps/server/dist/connectors/dingtalk-recordings.js';
 import {cliReleases,managedCliBinary} from './apps/server/dist/connectors/cli-runtime.mjs';
 import * as agent from '@mote/agent';import {bundledSkills} from './packages/agent/dist/skills.js';
-assert.equal(typeof agent.createImportAgent,'function');assert.equal(typeof agent.createOfficialAgent,'function');
+assert.equal(typeof agent.createImportAgent,'function');assert.equal(typeof agent.createAgent,'function');
 for(const id of ['document-import','memory-extraction','coding-memory'])assert.ok(bundledSkills.some(skill=>skill.id===id&&skill.content.length));
-const require=createRequire(import.meta.url),Database=require('better-sqlite3'),db=new Database(':memory:');
-try{db.exec('create table proof(value text)');db.prepare('insert into proof values(?)').run('generated');assert.equal(db.prepare('select value from proof').get().value,'generated');}finally{db.close();}
+import {ManagedPostgresRuntime} from './apps/server/dist/pg-runtime.js';
+import {PgDatabase} from './apps/server/dist/pg-database.js';
+const require=createRequire(import.meta.url);
+const dataDir=mkdtempSync(join(tmpdir(),'mote-image-postgres-'));
+const runtime=new ManagedPostgresRuntime({dataDir,databaseUrl:''});
+try{
+  for(const fresh of [true,false]){
+    await runtime.start();
+    assert.equal(runtime.hasPgVector,true);
+    const db=new PgDatabase(runtime.poolConfig);
+    try{
+      if(fresh){
+        await db.exec('CREATE TABLE proof(value text)');
+        await db.run('INSERT INTO proof VALUES($1)',['generated']);
+      }
+      assert.equal((await db.get('SELECT value FROM proof')).value,'generated');
+    }finally{await db.close();}
+    if(fresh){
+      const dump=join(dataDir,'database.dump');
+      await runtime.dumpDatabase(dump);
+      assert.equal(spawnSync(runtime.binaries.pgRestore,['--list',dump]).status,0);
+    }
+    await runtime.stop();
+  }
+}finally{await runtime.stop();rmSync(dataDir,{recursive:true,force:true});}
 await new Promise((resolve,reject)=>{const shell=require('node-pty').spawn('/bin/bash',['--noprofile','--norc','-c','printf generated-pty'],{cwd:'/tmp',env:{PATH:'/usr/bin:/bin',HOME:'/tmp'}});let text='';const timer=setTimeout(()=>{shell.kill();reject(Error('PTY did not finish'));},5000);shell.onData(value=>text+=value);shell.onExit(({exitCode})=>{clearTimeout(timer);try{assert.equal(exitCode,0);assert.match(text,/generated-pty/);resolve();}catch(error){reject(error);}});});
 const root=mkdtempSync(join(tmpdir(),'mote-o1-runtime-'));
 try{const file='generated.yaml';writeFileSync(join(root,file),'text: generated parser evidence\\n');
@@ -105,6 +128,13 @@ if(${variant==='core'}){
 for(const path of ['/usr/bin/python3','/usr/bin/ffmpeg','/opt/mote-media/ocr/bin/python','/opt/mote-media/dialogue/bin/python',managedCliBinary('lark'),managedCliBinary('dingtalk')])assert.throws(()=>accessSync(path,constants.X_OK));
 await assert.rejects(lark({kind:'version'}),error=>error.message==='lark_cli_missing');await assert.rejects(dws({kind:'version'},undefined),error=>error.message==='dingtalk_cli_missing');
 }else{
+    for(const provider of ['lark','dingtalk']) {
+      const binary=managedCliBinary(provider),options={env:{...process.env,HOME:root},encoding:'utf8',timeout:15000};
+      const version=execFileSync(binary,provider==='dingtalk'?['version','--format','json']:['--version'],options);
+      if(provider==='dingtalk')assert.equal(JSON.parse(version).version.replace(/^v/,''),cliReleases[provider].version);
+      else assert.ok(version.includes(cliReleases[provider].version));
+      assert.ok(execFileSync(binary,['--help'],options).length>0);
+    }
 assert.match(await lark({kind:'version'}),new RegExp(cliReleases.lark.version.replaceAll('.','\\\\.')));
 const version=await dws({kind:'version'},undefined);assert.equal(String(version.version??version.data?.version).replace(/^v/,''),cliReleases.dingtalk.version);
 }
@@ -128,7 +158,7 @@ try{
   const id=await docker(['image','inspect','--format','{{.Id}}',image]);
   progress(`Consuming local image ${id}`);
   const officialPlugins=JSON.parse(await docker(['run','--rm','--pull','never','--network','none','--entrypoint','node',image,'--input-type=module','-e',runtimeProof]));
-  progress('Actual Agent/import/SQLite/PTY and optional CLI boundaries passed without a network');
+  progress('Actual Agent/import/PostgreSQL restart and dump/PTY and optional CLI boundaries passed without a network');
   progress(`Found manifests and loaded entrypoints for ${officialPlugins.length} public official plugins without a network`);
   if(variant==='full'){
     const offline=['--env','HF_HUB_OFFLINE=1','--env','TRANSFORMERS_OFFLINE=1','--env','HF_HUB_DISABLE_TELEMETRY=1','--env','PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True'];
@@ -150,9 +180,9 @@ try{
   const installed=await installOfficialPlugins(officialPlugins);
   progress(`Plugin Center resolved and installed ${installed.length} bundled official releases in an empty volume`);
   const container=await centralId();
-  const owner=await docker(['exec',container,'node','--input-type=module','-e',`import assert from 'node:assert/strict';import{statSync,writeFileSync,readFileSync}from'node:fs';import{readRuntimeListener}from'./apps/server/dist/runtime-listener.js';const listener=readRuntimeListener(process.env.MOTE_CONFIG_FILE),environment=readFileSync('/proc/'+listener.pid+'/environ','utf8').split(String.fromCharCode(0));assert.ok(environment.includes('HOME=/data'));writeFileSync('/data/generated-home-proof','generated');for(const path of ['/data','/data/mote.sqlite','/data/generated-home-proof',${JSON.stringify(profile.modelDirectory)}]){const stat=statSync(path);assert.equal(stat.uid,process.getuid());assert.equal(stat.gid,process.getgid());}console.log('generated-owner-home-checked');`]);
+  const owner=await docker(['exec',container,'node','--input-type=module','-e',`import assert from 'node:assert/strict';import{statSync,writeFileSync,readFileSync}from'node:fs';import{readRuntimeListener}from'./apps/server/dist/runtime-listener.js';const listener=readRuntimeListener(process.env.MOTE_CONFIG_FILE),environment=readFileSync('/proc/'+listener.pid+'/environ','utf8').split(String.fromCharCode(0));assert.ok(environment.includes('HOME=/data'));writeFileSync('/data/generated-home-proof','generated');for(const path of ['/data','/data/pgdata/PG_VERSION','/data/generated-home-proof',${JSON.stringify(profile.modelDirectory)}]){const stat=statSync(path);assert.equal(stat.uid,process.getuid());assert.equal(stat.gid,process.getgid());}console.log('generated-owner-home-checked');`]);
   assert.equal(owner,'generated-owner-home-checked');
-  progress('Real CLI startup, authenticated HTTP/SQLite write, Web, persistent HOME/UID and zero-worker default passed');
+  progress('Real CLI startup, authenticated HTTP/PostgreSQL write, Web, persistent HOME/UID and zero-worker default passed');
   if(variant==='core'){
     await selectWorkers(['ocr']);const refused=await run('start',[],{fail:true});assert.match(refused.stderr,/require the full image/);
     await assert.rejects(assertDockerMediaRuntime({...profile,meta:{...profile.meta,imageVariant:'full'}},async(binary,args,options)=>{const result=await command(binary,args,options);assert.equal(result.code,0);}),/lacks the requested Docker media runtime/);

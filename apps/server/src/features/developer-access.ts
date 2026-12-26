@@ -21,14 +21,14 @@ export function developerAccessFeature(dependencies:DeveloperAccessFeatureDepend
     app.get('/api/developer',request=>{owner(request);return dependencies.host.inventory();});
     app.post('/api/developer/credentials',{bodyLimit:8192},request=>{owner(request);return dependencies.host.mintCredential(request.body);});
     app.delete('/api/developer/credentials/:id',request=>{owner(request);return dependencies.host.revokeCredential((request.params as {id:string}).id);});
-    app.get('/api/developer/webhooks',request=>{owner(request);return {items:dependencies.host.inventory().endpoints};});
+    app.get('/api/developer/webhooks',async request=>{owner(request);return {items:(await dependencies.host.inventory()).endpoints};});
     app.post('/api/developer/webhooks',{bodyLimit:8192},request=>{owner(request);return dependencies.host.createWebhook(request.body);});
     app.patch('/api/developer/webhooks/:id',{bodyLimit:8192},request=>{owner(request);return dependencies.host.updateWebhook((request.params as {id:string}).id,request.body);});
     app.delete('/api/developer/webhooks/:id',request=>{owner(request);return dependencies.host.disableWebhook((request.params as {id:string}).id);});
-    app.get('/api/developer/deliveries',request=>{
+    app.get('/api/developer/deliveries',async request=>{
       owner(request);
       const raw=(request.query as {limit?:string}).limit,limit=Math.min(100,Math.max(1,Number.parseInt(raw??'50',10)||50));
-      return {items:dependencies.host.deliveries(limit)};
+      return {items:await dependencies.host.deliveries(limit)};
     });
     app.get('/api/developer/v1/events',request=>{
       const credential=dependencies.connectionIdentity(request);

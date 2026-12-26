@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "ESNext.Array", "DOM", "DOM.Iterable", "DOM.AsyncIterable"],
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx",
+    "types": ["node"]
+  },
+  "include": [
+    "scripts/benchmark-review-retrieval.ts",
+    "apps/server/src/**/*.d.ts",
+    "apps/server/test/fixtures/memory-processing-health.ts",
+    "apps/server/test/memory-processing-health.test.ts",
+    "apps/web/src/**/*.d.ts",
+    "apps/web/test/jsdom.d.ts",
+    "apps/desktop/test/*.mts",
+    "apps/android/test-fixtures/**/*.ts",
+    "apps/ios/test-fixtures/**/*.ts"
+  ]
+}

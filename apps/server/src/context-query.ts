@@ -197,9 +197,9 @@ function pageCoverage(records:number,items:number,memories:number,sources:Source
 /** Metadata remains owned by its archive, source and Memory domains. It grants
  * no Memory body access or mutation capability. */
 export interface ContextQueryMetadata {
-  archive:Pick<Store,'stats'>;
+  archive:Pick<Store,'stats'|'latestCaptureAt'>;
   sources:Pick<SourceStore,'listSources'>;
-  latestMemoryCreatedAt():string|null;
+  latestMemoryCreatedAt():Promise<string|null>;
 }
 
 type ContextMemoryRead=Pick<MemoryRead,'memory'|'memoryPage'|'memoryAsync'|'memoryPageAsync'>;
@@ -211,17 +211,17 @@ export class ContextQuery {
     private readonly metadata:ContextQueryMetadata,
   ){}
 
-  private records(args:ContextQueryInput,queryRequired=false,innerCursor?:string|null,scanLimit=MAX_SCAN){
-    return this.captures.records({...args,limit:Math.min(MAX_SCAN,scanLimit),cursor:innerCursor??undefined},queryRequired);
+  private async records(args:ContextQueryInput,queryRequired=false,innerCursor?:string|null,scanLimit=MAX_SCAN){
+    return await this.captures.records({...args,limit:Math.min(MAX_SCAN,scanLimit),cursor:innerCursor??undefined},queryRequired);
   }
 
-  private page(raw:ContextQueryInput,mode:'browse'|'search'):ContextPage {
+  private async page(raw:ContextQueryInput,mode:'browse'|'search'):Promise<ContextPage> {
     const args={...raw,limit:boundLimit(raw.limit)}, {cursor:_,limit:_limit,maxCharacters:_max,includeRecentSessions:_sessions,includeMemories:_memory,...query}=args;
-    const cursor=decodeCursor(args.cursor,mode,query),records=this.records(args,mode==='search'&&Boolean(args.query),cursor?.inner,mode==='search'?args.limit+1:MAX_SCAN);
+    const cursor=decodeCursor(args.cursor,mode,query),records=await this.records(args,mode==='search'&&Boolean(args.query),cursor?.inner,mode==='search'?args.limit+1:MAX_SCAN);
     const max=Math.max(1000,Math.min(raw.maxCharacters??MAX_RESPONSE_CHARACTERS,MAX_RESPONSE_CHARACTERS));
     const items:ContextCard[]=[],groups=new Map<string,ContextCard>();let consumed:CaptureRecord|undefined,stopped=false;
     const makeCursor=()=>consumed?encodeCursor({kind:mode,hash:hashQuery(query),inner:position(consumed)}):raw.cursor??null;
-    const result:ContextPage={items,coverage:pageCoverage(records.scanned,0,0,[],this.metadata.archive.stats() as {lastCaptureAt?:string|null},null,false),nextCursor:null,truncated:false};
+    const result:ContextPage={items,coverage:pageCoverage(records.scanned,0,0,[],{lastCaptureAt:await this.metadata.archive.latestCaptureAt()},null,false),nextCursor:null,truncated:false};
     for(const record of records.items){
       if(!matches(record,args,mode==='browse'&&Boolean(args.query))){consumed=record;continue;}
       const scope=codingScope(record),key=scope?`project:${hashQuery([record.provenance?.sourceId,record.deviceId,scope.provider,scope.projectKey])}`:`source:${record.provenance?.sourceId??record.source}`;
@@ -250,8 +250,8 @@ export class ContextQuery {
     return result;
   }
 
-  browse(raw:ContextQueryInput):ContextPage {return this.page(raw,'browse');}
-  search(raw:ContextQueryInput):ContextPage {return this.page(raw,'search');}
+  async browse(raw:ContextQueryInput):Promise<ContextPage> {return await this.page(raw,'browse');}
+  async search(raw:ContextQueryInput):Promise<ContextPage> {return await this.page(raw,'search');}
 
   /** Ranked retrieval shares the Agent's optional-vector/lexical fallback path. */
   async retrieve(raw:ContextQueryInput){
@@ -266,18 +266,10 @@ export class ContextQuery {
     return page;
   }
 
-  read(refs:string[],offset=0,length=4000,scope:Range={}):ContextReadPage {
-    return this.readResolved(refs,offset,length,scope);
-  }
+  async read(refs:string[],offset=0,length=4000,scope:Range={}){return await this.readAsync(refs,offset,length,scope,true);}
 
   async readAsync(refs:string[],offset=0,length=4000,scope:Range={},reportWithdrawn=false):Promise<ContextReadPage>{
-    const bodies=new Map<string,Memory|undefined>();
     const exposure=reportWithdrawn?{policy:defaultEvidenceExposurePolicy,operation:'expand' as const,reportWithdrawn}:undefined;
-    for(const ref of refs.slice(0,5))if(parseEvidenceRef(ref)?.kind==='memory')bodies.set(ref,await this.memory.memoryAsync(ref,scope,false,exposure));
-    return this.readResolved(refs,offset,length,scope,bodies);
-  }
-
-  private readResolved(refs:string[],offset:number,length:number,scope:Range,memories?:Map<string,Memory|undefined>):ContextReadPage {
     const result:ContextReadItem[]=[];const missing:string[]=[];
     let remaining=12000;
     offset=Math.max(0,Math.floor(offset));length=Math.max(1,Math.min(4000,Math.floor(length)));
@@ -291,22 +283,22 @@ export class ContextQuery {
       };
       const navigation=parseNavigationRef(ref);
       if(navigation){
-        const narrowed=intersectNavigationScope(navigation.scope,scope),record=narrowed?this.captures.evidence([navigation.anchor],narrowed)[0]:undefined;
+        const narrowed=intersectNavigationScope(navigation.scope,scope),record=narrowed?(await this.captures.evidence([navigation.anchor],narrowed))[0]:undefined;
         if(!record||!narrowed){missing.push(ref);continue;}
         result.push({ref,id:ref,kind:navigation.kind,text:'',textRange:{offset:0,total:0,nextOffset:null},expansion:{kind:'search',scope:navigationScope(narrowed),refs:[navigation.anchor]}});
         continue;
       }
       if(parseArtifactRef(ref)){
-        const artifact=this.captures.artifact(ref,scope);if(!artifact){missing.push(ref);continue;}
+        const artifact=await this.captures.artifact(ref,scope);if(!artifact){missing.push(ref);continue;}
         result.push({ref:artifact.ref,id:artifact.id,kind:'artifact',...readText(artifact.text),evidenceRefs:artifact.members.slice(0,30).map(id=>formatEvidenceRef('capture',id)),evidenceCount:artifact.members.length,evidenceRefsTruncated:artifact.members.length>30});
         continue;
       }
       const parsed=parseEvidenceRef(ref);if(!parsed){missing.push(ref);continue;}
       if(parsed.kind==='memory'){
-        const memory=memories?memories.get(ref):this.memory.memory(ref,scope);if(!memory){missing.push(ref);continue;}const text=`${memory.title}\n\n${memory.statement}\n\nUncertainty: ${memory.uncertainty}`;
+        const memory=await this.memory.memoryAsync(ref,scope,false,exposure);if(!memory){missing.push(ref);continue;}const text=`${memory.title}\n\n${memory.statement}\n\nUncertainty: ${memory.uncertainty}`;
         result.push({ref:formatEvidenceRef('memory',memory.id),id:memory.id,kind:'memory',...readText(text),title:memory.title,evidenceRefs:(memory.evidenceIds as string[]).map(id=>formatEvidenceRef('capture',id)),status:memory.status,applicability:memory.coding?.applicability??memory.admission?.scope});continue;
       }
-      const record=this.captures.evidence([ref],scope)[0];if(!record){missing.push(ref);continue;}
+      const record=(await this.captures.evidence([ref],scope))[0];if(!record){missing.push(ref);continue;}
       const text=record.ocrText||record.windowTitle||'';
       result.push({ref:formatEvidenceRef('capture',record.id),id:record.id,kind:kind(record),...readText(text),title:record.windowTitle||record.appName,origin:recordOrigin(record),evidenceRefs:[formatEvidenceRef('capture',record.id)]});
     }
@@ -327,44 +319,14 @@ export class ContextQuery {
     return page;
   }
 
-  context(raw:ContextQueryInput):ContextBundle {
-    const {cursor:_,limit:_limit,maxCharacters:_max,...scope}=raw,hash=hashQuery(scope),max=Math.max(1000,Math.min(raw.maxCharacters??MAX_RESPONSE_CHARACTERS,MAX_RESPONSE_CHARACTERS));
-    type Position={kind:'context';hash:string;records?:string|null;memories?:string|null};
-    let position:Position={kind:'context',hash};
-    if(raw.cursor){try{position=JSON.parse(Buffer.from(raw.cursor,'base64url').toString());if(position.kind!=='context'||position.hash!==hash)throw Error();}catch{throw new StoreError('Invalid context cursor');}}
-    const base:ContextBundle={stableMemories:[],recentSessions:[],recentRecords:[],coverage:pageCoverage(0,0,0,[],this.metadata.archive.stats() as {lastCaptureAt?:string|null},null,false),nextCursor:null,truncated:false};
-    const next:Position={...position};let total=0,budgetStopped=false;
-    // Each item advances only its own channel. No hidden item can be skipped by a presentation trim.
-    for(const channel of ['memories','records'] as const){
-      if(next[channel]===null||channel==='memories'&&raw.includeMemories===false){next[channel]=null;continue;}
-      for(let n=0;n<boundLimit(raw.limit)&&total<boundLimit(raw.limit);n++){
-        let item:ContextCard|undefined,cursor:string|null;
-        if(channel==='records'){
-          const page=this.search({...raw,cursor:next.records??undefined,limit:1,maxCharacters:max});item=page.items[0];cursor=page.nextCursor;base.coverage.recordsScanned+=page.coverage.recordsScanned;
-        }else{
-          const page=this.memory.memoryPage({...raw,cursor:next.memories??undefined,status:'published',layer:'memory',includeStale:false,level:'detail',limit:1});item=page.items[0]?cardFromMemory(page.items[0]):undefined;cursor=page.nextCursor;base.coverage.memoriesScanned+=page.items.length;
-        }
-        if(!item){next[channel]=cursor;if(!cursor)break;continue;}
-        const items=channel==='records'?base.recentRecords:base.stableMemories;items.push(item);
-        const candidate={...next,[channel]:cursor};base.nextCursor=Buffer.from(JSON.stringify(candidate)).toString('base64url');
-        if(JSON.stringify(base).length>max-32){items.pop();budgetStopped=true;break;}
-        next[channel]=cursor;total++;if(!cursor)break;
-      }
-    }
-    base.nextCursor=next.records!==null||next.memories!==null?Buffer.from(JSON.stringify(next)).toString('base64url'):null;
-    base.truncated=Boolean(base.nextCursor);base.coverage.recordsReturned=base.recentRecords.length;base.coverage.memoriesReturned=base.stableMemories.length;base.coverage.truncated=base.truncated;
-    if(raw.includeRecentSessions!==false)for(const session of this.sessionCards(base.recentRecords,raw)){base.recentSessions.push(session);if(JSON.stringify(base).length>max){base.recentSessions.pop();break;}}
-    if(!total&&budgetStopped)throw new StoreError('Context response budget too small for one item',413);
-    return base;
-  }
-
+  async context(raw:ContextQueryInput){return await this.contextAsync(raw);}
 
   async contextAsync(raw:ContextQueryInput):Promise<ContextBundle> {
     const {cursor:_,limit:_limit,maxCharacters:_max,...scope}=raw,hash=hashQuery(scope),max=Math.max(1000,Math.min(raw.maxCharacters??MAX_RESPONSE_CHARACTERS,MAX_RESPONSE_CHARACTERS));
     type Position={kind:'context';hash:string;records?:string|null;memories?:string|null};
     let position:Position={kind:'context',hash};
     if(raw.cursor){try{position=JSON.parse(Buffer.from(raw.cursor,'base64url').toString());if(position.kind!=='context'||position.hash!==hash)throw Error();}catch(error){if(error instanceof StoreError)throw error;throw new StoreError('Invalid context cursor');}}
-    const base:ContextBundle={stableMemories:[],recentSessions:[],recentRecords:[],coverage:pageCoverage(0,0,0,[],this.metadata.archive.stats() as {lastCaptureAt?:string|null},null,false),nextCursor:null,truncated:false};
+    const base:ContextBundle={stableMemories:[],recentSessions:[],recentRecords:[],coverage:pageCoverage(0,0,0,[],{lastCaptureAt:await this.metadata.archive.latestCaptureAt()},null,false),nextCursor:null,truncated:false};
     const next:Position={...position};let total=0,budgetStopped=false;
     // Each item advances only its own channel. No hidden item can be skipped by a presentation trim.
     for(const channel of ['memories','records'] as const){
@@ -372,9 +334,11 @@ export class ContextQuery {
       for(let n=0;n<boundLimit(raw.limit)&&total<boundLimit(raw.limit);n++){
         let item:ContextCard|undefined,cursor:string|null;
         if(channel==='records'){
-          const page=this.search({...raw,cursor:next.records??undefined,limit:1,maxCharacters:max});item=page.items[0];cursor=page.nextCursor;base.coverage.recordsScanned+=page.coverage.recordsScanned;
+          const page=await this.search({...raw,cursor:next.records??undefined,limit:1,maxCharacters:max});item=page.items[0];cursor=page.nextCursor;base.coverage.recordsScanned+=page.coverage.recordsScanned;
         }else{
-          const page=await this.memory.memoryPageAsync({...raw,cursor:next.memories??undefined,status:'published',layer:'memory',includeStale:false,level:'detail',limit:1},false);item=page.items[0]?cardFromMemory(page.items[0]):undefined;cursor=page.nextCursor;base.coverage.memoriesScanned+=page.items.length;
+          const page=await this.memory.memoryPageAsync({...raw,cursor:next.memories??undefined,status:'published',layer:'memory',includeStale:false,level:'detail',limit:1},false);const memory=page.items[0];
+          if(memory&&!('evidenceIds' in memory))throw new StoreError('Memory detail unavailable',409);
+          item=memory?cardFromMemory(memory):undefined;cursor=page.nextCursor;base.coverage.memoriesScanned+=page.items.length;
         }
         if(!item){next[channel]=cursor;if(!cursor)break;continue;}
         const items=channel==='records'?base.recentRecords:base.stableMemories;items.push(item);
@@ -396,10 +360,10 @@ export class ContextQuery {
     return [...map.values()].map(item=>{item.expansion!.scope=navigationScope({...scope,...item.expansion!.scope});item.ref=navigationRef('session',item.expansion!.refs[0],item.expansion!.scope);return item;});
   }
 
-  status(){
-    const stats=this.metadata.archive.stats() as Record<string,unknown>,sources=this.metadata.sources.listSources();
-    const latestAt=this.metadata.latestMemoryCreatedAt();
-    return {archive:{captures:stats.captures??0,firstCaptureAt:stats.firstCaptureAt??null,lastCaptureAt:stats.lastCaptureAt??null,bytes:stats.bytes??0,logicalBytes:stats.logicalBytes??0},index:{counts:stats.indexing??[],mode:stats.indexing?'fts5-plus-optional-embeddings':'fts5'},memories:{latestAt},sources:sources.map(source=>({id:source.id,name:source.name,kind:source.kind,enabled:source.enabled,state:source.status?.state??'unknown',lastSyncAt:source.status?.lastSyncAt??null})),limits:{maxItems:MAX_LIMIT,maxCharacters:MAX_RESPONSE_CHARACTERS}};
+  async status(){
+    const stats=await this.metadata.archive.stats() as Record<string,unknown>,sources=await this.metadata.sources.listSources();
+    const latestAt=await this.metadata.latestMemoryCreatedAt();
+    return {archive:{captures:stats.captures??0,firstCaptureAt:stats.firstCaptureAt??null,lastCaptureAt:stats.lastCaptureAt??null,bytes:stats.bytes??0,logicalBytes:stats.logicalBytes??0},index:{counts:stats.indexing??[],mode:'postgres-trigram'},memories:{latestAt},sources:sources.map(source=>({id:source.id,name:source.name,kind:source.kind,enabled:source.enabled,state:source.status?.state??'unknown',lastSyncAt:source.status?.lastSyncAt??null})),limits:{maxItems:MAX_LIMIT,maxCharacters:MAX_RESPONSE_CHARACTERS}};
   }
 }
 

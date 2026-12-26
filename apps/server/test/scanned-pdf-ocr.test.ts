@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testScope} from './fixtures/plugin-scope.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -122,21 +123,21 @@ test('cancelling PDF OCR stops requests and leaves no reusable render state',asy
 });
 
 test('file processing sends scanned pages through the configured local OCR service',async t=>{
- const dir=mkdtempSync(join(tmpdir(),'mote-scanned-pdf-')),store=new Store(dir),sources=new SourceStore(store),files=new FileStore(store,sources),processing=new FileProcessing(testScope(t),files);
- t.after(async()=>{await processing.close();store.close();rmSync(dir,{recursive:true,force:true});});
+ const dir=mkdtempSync(join(tmpdir(),'mote-scanned-pdf-')),store=await openTestStore(dir),sources=new SourceStore(store),files=new FileStore(store,sources),processing=new FileProcessing(testScope(t),files);
+ t.after(async()=>{await processing.close();await store.close();rmSync(dir,{recursive:true,force:true});});
  await processing.runtime.ready;
- sources.register({id:'generated-scanned-pdf',name:'Generated scanned PDF',kind:'local-files',deviceId:'fixture',platform:'macos',retention:'archive'});
+ await sources.register({id:'generated-scanned-pdf',name:'Generated scanned PDF',kind:'local-files',deviceId:'fixture',platform:'macos',retention:'archive'});
  const {endpoint,requests}=await startOcr(t,({page,res})=>answer(res,200,transcript(page)));
  const settings={...processing.view().settings,enabled:true,imageEndpoint:endpoint};
- processing.update({revision:processing.view().revision,settings,policy:fixtureFilePolicy(settings,processing.runtime.registry)});
+ await processing.update({revision:processing.view().revision,settings,policy:fixtureFilePolicy(settings,processing.runtime.registry)});
  const bytes=generatedPdf([{text:'Generated text page'},{image:true}]);
- const begun=files.begin({sourceId:'generated-scanned-pdf',previousRevision:null,item:{externalId:'generated-mixed.pdf',revision:'1',observedAt:'2025-01-01T00:00:00.000Z',title:'generated-mixed.pdf',text:'',kind:'file',layer:'original',mimeType:'application/pdf',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes),relativePath:'generated-mixed.pdf'},()=>{});
- files.part(begun.uploadId,0,bytes,()=>{});const receipt=await files.commit(begun.uploadId,()=>{});
+ const begun=await files.begin({sourceId:'generated-scanned-pdf',previousRevision:null,item:{externalId:'generated-mixed.pdf',revision:'1',observedAt:'2025-01-01T00:00:00.000Z',title:'generated-mixed.pdf',text:'',kind:'file',layer:'original',mimeType:'application/pdf',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes),relativePath:'generated-mixed.pdf'},()=>{});
+ await files.part(begun.uploadId,0,bytes,()=>{});const receipt=await files.commit(begun.uploadId,()=>{});
  await processing.tick();await processing.tick();
- assert.equal(files.detail(receipt.id).job.state,'succeeded');
- const text=files.chunks(receipt.id).map(chunk=>chunk.ocrText).join('\n');
+ assert.equal((await files.detail(receipt.id)).job.state,'succeeded');
+ const text=(await files.chunks(receipt.id)).map(chunk=>chunk.ocrText).join('\n');
  assert.match(text,/Generated text page/);assert.match(text,/OCR page 2/);
- const chunk=files.chunks(receipt.id).find(chunk=>chunk.ocrText.includes('OCR page 2'))!;
+ const chunk=(await files.chunks(receipt.id)).find(chunk=>chunk.ocrText.includes('OCR page 2'))!;
  assert.equal(chunk.fileEvidence?.documentLocation?.pageNumber,2);
  assert.deepEqual(requests.map(request=>request.page),[2]);
 });

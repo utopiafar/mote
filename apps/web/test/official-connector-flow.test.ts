@@ -1,3 +1,6 @@
+import {failSourceWrite,watchSourceEnables} from '../../server/test/fixtures/plugin-storage.js';
+import {InstanceState} from '../../server/src/plugin-instance-state-storage.js';
+import {openTestStore} from '../../server/test/helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act,useEffect,useState} from 'react';
@@ -87,7 +90,7 @@ async function fixture(t:TestContext,kind:OfficialProvider='notion'){
    diagnostics:{level:'silent'},connectors:{directory:join(profileDir,'connectors'),mcpEnabled:false,mcpReadToken:'',mcpWriteEnabled:false,mcpWriteToken:'',mcpWriteSourceIds:[]},
   },
  });
- const node=await buildApp(profileConfig(directory,owner),{backgroundWorker:false,connectorTesting:{fetch:provider.transport,lark:provider.runner},agent:{configured:false,async query(){throw Error('No model in the official connector flow');},async close(){}}});
+ const node=await buildApp(profileConfig(directory,owner),{store:await openTestStore(directory),backgroundWorker:false,connectorTesting:{fetch:provider.transport,lark:provider.runner},agent:{configured:false,async query(){throw Error('No model in the official connector flow');},async close(){}}});
  const origin=await node.app.listen({host:'127.0.0.1',port:0}),nativeFetch=globalThis.fetch,prior=new Map<string,PropertyDescriptor|undefined>(),locale=getLocale();configureLocale(()=> 'zh-CN');
  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:origin+'/#/connections/add',pretendToBeVisual:true});
  const requests:{path:string;method:string}[]=[],origins=new Map([['Bearer '+owner,origin]]),otherNodes:typeof node[]=[];
@@ -100,34 +103,35 @@ async function fixture(t:TestContext,kind:OfficialProvider='notion'){
  const api=createApi({token:owner}),root=createRoot(dom.window.document.getElementById('root')!);
  const local=await webFeatures.install({id:'generated.official-flow',version:'1',components:[]},[...sourcePages,...connectionsPages].map(entry=>({surface:'page' as const,entry})));
  t.after(async()=>{for(const hold of delayed)hold.release();provider.releaseAuthorization();await act(async()=>root.unmount());await local.dispose();for(const[key,value]of prior){if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);}configureLocale(()=>locale);dom.window.close();
-  for(const {app} of [...otherNodes,node]){
+  for(const {app,store} of [...otherNodes,node]){
    const closing=app.close();
    app.server.closeAllConnections();
    await closing;
+   await store.close();
   }
   delete process.env[secret];await rm(directory,{recursive:true,force:true});
  });
  const until=async(check:()=>boolean|Promise<boolean>)=>{for(let attempt=0;attempt<800;attempt++){if(await check())return;await act(async()=>new Promise(resolve=>setTimeout(resolve,10)));}throw Error('The generated official source flow did not settle');};
  const request=<T=any>(path:string,body?:unknown)=>api.request<T>(path,body===undefined?undefined:{method:'POST',body:JSON.stringify(body)});
- const preview=await request('/api/plugins/resolve',{repository:definition.repository,tag:'v0.1.0'});await request('/api/plugins/install',{previewId:preview.id,expectedRevision:node.pluginCenter.view().revision,operationId:randomUUID()});await until(()=>node.pluginCenter.view().packages[0]?.state==='installed');
+ const preview=await request('/api/plugins/resolve',{repository:definition.repository,tag:'v0.1.0'});await request('/api/plugins/install',{previewId:preview.id,expectedRevision:(await node.pluginCenter.view()).revision,operationId:randomUUID()});await until(async()=>(await node.pluginCenter.view()).packages[0]?.state==='installed');
  const installed=await request('/api/plugins'),packageId=installed.packages.find((item:any)=>item.source.repository===definition.repository).id;
- const instance=await request('/api/plugin-instances',{packageId,name:'Generated official source flow',scope:'default',configuration:kind==='feishu-session'?{}:{clientId:'generated-client',clientSecret:'${'+secret+'}',redirectUri:'https://central.example/oauth/'+kind+'/callback'},expectedRevision:node.pluginCenter.view().revision,operationId:randomUUID()});
- await request('/api/plugin-instances/'+instance.id+'/check',{expectedRevision:instance.revision,operationId:randomUUID()});await until(()=>node.pluginCenter.instanceView(instance.id).observed==='ready');await request('/api/plugin-instances/'+instance.id+'/enable',{expectedRevision:node.pluginCenter.instanceView(instance.id).revision,operationId:randomUUID()});await until(()=>node.pluginCenter.instanceView(instance.id).desired&&node.pluginCenter.instanceView(instance.id).observed==='ready');
+ const instance=await request('/api/plugin-instances',{packageId,name:'Generated official source flow',scope:'default',configuration:kind==='feishu-session'?{}:{clientId:'generated-client',clientSecret:'${'+secret+'}',redirectUri:'https://central.example/oauth/'+kind+'/callback'},expectedRevision:(await node.pluginCenter.view()).revision,operationId:randomUUID()});
+ await request('/api/plugin-instances/'+instance.id+'/check',{expectedRevision:instance.revision,operationId:randomUUID()});await until(async()=>(await node.pluginCenter.instanceView(instance.id)).observed==='ready');await request('/api/plugin-instances/'+instance.id+'/enable',{expectedRevision:(await node.pluginCenter.instanceView(instance.id)).revision,operationId:randomUUID()});await until(async()=>(await node.pluginCenter.instanceView(instance.id)).desired&&(await node.pluginCenter.instanceView(instance.id)).observed==='ready');
  const button=(title:string)=>{const value=[...dom.window.document.querySelectorAll('button')].find(value=>value.textContent===title);assert.ok(value,'Missing button '+title);return value;};
  const click=async(title:string)=>act(async()=>{button(title).click();});
  const render=(selectedApi:Api=api)=>act(async()=>root.render(React.createElement(Flow,{api:selectedApi})));
  return {node,dom,api,provider,requests,request,until,button,click,render,instance,definition,
   holdNext(path:string){let release!:()=>void;const wait=new Promise<void>(resolve=>{release=resolve;}),hold={path,entered:false,released:false,release:()=>{hold.released=true;release();},wait};delayed.push(hold);return hold;},
   async otherCentral(){
-   const token='generated-other-'+randomUUID();
-   const other=await buildApp(profileConfig(join(directory,'other-central'),token),{backgroundWorker:false,agent:{configured:false,async query(){throw Error('No model in the replacement Central');},async close(){}}});
+   const token='generated-other-'+randomUUID(),otherDirectory=join(directory,'other-central');
+   const other=await buildApp(profileConfig(otherDirectory,token),{store:await openTestStore(otherDirectory),backgroundWorker:false,agent:{configured:false,async query(){throw Error('No model in the replacement Central');},async close(){}}});
    otherNodes.push(other);
    origins.set('Bearer '+token,await other.app.listen({host:'127.0.0.1',port:0}));
    return {api:createApi({token}),node:other};
   },
   async replaceAccount(){if(kind==='feishu-session'){provider.state.account='ou_generated_other';await request('/api/connectors/feishu-session/check',{});}else{if(kind==='notion')provider.notion.state.workspace='generated-workspace-B';else provider.state.team='T_GENERATED_OTHER';const started=await request('/api/connectors/'+kind+'/start',{}),target=new URL(started.authorizationUrl);const response=await nativeFetch(origin+'/oauth/'+kind+'/callback?state='+encodeURIComponent(target.searchParams.get('state')!)+'&code=generated-other-code');assert.equal(response.status,200);}await this.refresh();},
   async refresh(){await act(async()=>resources(api).invalidate(key=>key.startsWith('/api/connectors/')||key==='/api/sources'));},
-  async authorize(){await until(()=>Boolean([...dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='连接账号')));await click('连接账号');await until(()=>Boolean(dom.window.document.querySelector('.connector-authorization')));const target=new URL(dom.window.document.querySelector<HTMLAnchorElement>('.connector-authorization')!.href);assert.equal(target.hostname,kind==='notion'?'api.notion.com':kind==='slack'?'slack.com':'accounts.feishu.cn');assert.equal(target.searchParams.has('access_token'),false);if(kind==='feishu-session'){await until(provider.authorizationWaiting);provider.releaseAuthorization();await until(()=>provider.state.scopes.includes('im:message.group_msg:get_as_user'));}else{const callback=await nativeFetch(origin+'/oauth/'+kind+'/callback?state='+encodeURIComponent(target.searchParams.get('state')!)+'&code=generated-code');assert.equal(callback.status,200);}await this.refresh();await until(()=>Boolean([...dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='加载可选内容')));},
+  async authorize(){await until(()=>Boolean([...dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='连接账号')));await click('连接账号');await until(()=>Boolean(dom.window.document.querySelector('.connector-authorization')));const target=new URL(dom.window.document.querySelector<HTMLAnchorElement>('.connector-authorization')!.href);assert.equal(target.hostname,kind==='notion'?'api.notion.com':kind==='slack'?'slack.com':'accounts.feishu.cn');assert.equal(target.searchParams.has('access_token'),false);if(kind==='feishu-session'){await until(provider.authorizationWaiting);provider.releaseAuthorization();await until(()=>provider.state.scopes.includes('im:message.group_msg:get_as_user'));}else{const callback=await nativeFetch(origin+'/oauth/'+kind+'/callback?state='+encodeURIComponent(target.searchParams.get('state')!)+'&code=generated-code');assert.equal(callback.status,200);}await this.refresh();await until(()=>Boolean([...dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='加载可选内容'&&!value.disabled)));},
   assertPrivate(){const html=dom.window.document.documentElement.outerHTML;for(const secret of [owner,'generated-private-notion-token','generated-private-slack-token','generated-private-client-secret','generated-private-device-code'])assert.equal(html.includes(secret),false);assert.ok(requests.every(value=>!value.path.includes(owner)));assert.ok(provider.commands.every(value=>value!=='im-send'));assert.ok(provider.logins.every(scopes=>!scopes.includes('im:message.send_as_user')));},
  };
 }
@@ -136,18 +140,18 @@ test('Notion directory opens the formal installed connector, authorizes, saves a
  const f=await fixture(t);await f.render();await f.until(()=>Boolean([...f.dom.window.document.querySelectorAll('h3')].find(value=>value.textContent?.startsWith('Notion'))));
  const card=[...f.dom.window.document.querySelectorAll('h3')].find(value=>value.textContent?.startsWith('Notion'))!.closest<HTMLAnchorElement>('a')!;assert.equal(new URL(card.href).hash,'#/connections?setup=official-notion');await act(async()=>card.click());await f.until(()=>Boolean([...f.dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='连接账号')));
  await f.authorize();await f.click('加载可选内容');await f.until(()=>Boolean([...f.dom.window.document.querySelectorAll('label')].find(value=>value.textContent?.includes('Generated selected page'))));
- const checkbox=f.dom.window.document.querySelector<HTMLInputElement>('.official-source-connector input[type=checkbox]')!;await act(async()=>checkbox.click());await f.click('保存并同步');await f.until(()=>f.node.sources.listSources().some(source=>source.kind==='mote.official.notion'&&source.status?.coverage?.state==='complete'));await f.refresh();await f.until(()=>f.dom.window.document.body.textContent!.includes('所选范围已完成'));
- const source=f.node.sources.listSources().find(value=>value.kind==='mote.official.notion')!;assert.equal(source.initialSync,'all');assert.match(f.node.sources.getItem(source.id,'page-generated')!.text,/actual Notion body/);assert.equal(source.status?.coverage?.processed,1);
- const detail=f.dom.window.document.querySelector<HTMLAnchorElement>('a[href="#/connections?sourceId='+source.id+'"]')!;await act(async()=>detail.click());await f.until(()=>Boolean(f.dom.window.document.querySelector('.source-final-tabs')));await f.until(()=>/Generated actual/.test(f.dom.window.document.querySelector('.source-final-content:not([hidden])')?.textContent??''));await act(async()=>f.dom.window.document.querySelector<HTMLButtonElement>('.source-final-tabs button:last-child')!.click());await f.until(()=>Boolean(f.dom.window.document.querySelector('[data-official-provider=notion]')));assert.match(f.dom.window.document.body.textContent!,/generated-workspace-A/);assert.equal(f.node.sources.history(source.id,'page-generated').length,1);f.assertPrivate();
+ const checkbox=f.dom.window.document.querySelector<HTMLInputElement>('.official-source-connector input[type=checkbox]')!;await act(async()=>checkbox.click());await f.click('保存并同步');await f.until(async()=>(await f.node.sources.listSources()).some(source=>source.kind==='mote.official.notion'&&source.status?.coverage?.state==='complete'));await f.refresh();await f.until(()=>f.dom.window.document.body.textContent!.includes('所选范围已完成'));
+ const source=(await f.node.sources.listSources()).find(value=>value.kind==='mote.official.notion')!;assert.equal(source.initialSync,'all');assert.match((await f.node.sources.getItem(source.id,'page-generated'))!.text,/actual Notion body/);assert.equal(source.status?.coverage?.processed,1);
+ const detail=f.dom.window.document.querySelector<HTMLAnchorElement>('a[href="#/connections?sourceId='+source.id+'"]')!;await act(async()=>detail.click());await f.until(()=>Boolean(f.dom.window.document.querySelector('.source-final-tabs')));await f.until(()=>/Generated actual/.test(f.dom.window.document.querySelector('.source-final-content:not([hidden])')?.textContent??''));await act(async()=>f.dom.window.document.querySelector<HTMLButtonElement>('.source-final-tabs button:last-child')!.click());await f.until(()=>Boolean(f.dom.window.document.querySelector('[data-official-provider=notion]')));assert.match(f.dom.window.document.body.textContent!,/generated-workspace-A/);assert.equal((await f.node.sources.ownerHistory(source.id,'page-generated')).length,1);f.assertPrivate();
 });
 
 for(const provider of ['slack','feishu-session'] as const)test(`${provider} directory authorizes only reading, saves selected content and revisits the real source coverage`,async t=>{
  const f=await fixture(t,provider);await f.render();await f.until(()=>Boolean([...f.dom.window.document.querySelectorAll('h3')].find(value=>value.textContent===f.definition.name)));
  const card=[...f.dom.window.document.querySelectorAll('h3')].find(value=>value.textContent===f.definition.name)!.closest<HTMLAnchorElement>('a')!;await act(async()=>card.click());await f.authorize();await f.click('加载可选内容');await f.until(()=>Boolean([...f.dom.window.document.querySelectorAll('label')].find(value=>value.textContent?.includes(f.definition.candidate))));
  assert.equal(f.dom.window.document.querySelector('.official-source-connector form [role=status]')?.textContent,'已选 0 项，最多可选 100 项。');
- await act(async()=>f.dom.window.document.querySelector<HTMLInputElement>('.official-source-connector input[type=checkbox]')!.click());await f.click('保存并同步');await f.until(()=>f.node.sources.listSources().some(source=>source.kind===f.definition.kind&&source.status?.coverage?.state==='complete'));await f.refresh();await f.until(()=>f.dom.window.document.body.textContent!.includes('所选范围已完成'));
- const source=f.node.sources.listSources().find(value=>value.kind===f.definition.kind)!;assert.equal(source.initialSync,'all');assert.match(f.node.sources.getItem(source.id,f.definition.externalId)!.text,/Generated actual/);assert.equal(source.status?.coverage?.processed,1);
- const detail=f.dom.window.document.querySelector<HTMLAnchorElement>('a[href="#/connections?sourceId='+source.id+'"]')!;await act(async()=>detail.click());await f.until(()=>Boolean(f.dom.window.document.querySelector('.source-final-tabs')));await f.until(()=>/Generated actual/.test(f.dom.window.document.querySelector('.source-final-content:not([hidden])')?.textContent??''));await act(async()=>f.dom.window.document.querySelector<HTMLButtonElement>('.source-final-tabs button:last-child')!.click());await f.until(()=>Boolean(f.dom.window.document.querySelector('[data-official-provider="'+provider+'"]')));assert.equal(f.node.sources.history(source.id,f.definition.externalId).length,1);f.assertPrivate();
+ await act(async()=>f.dom.window.document.querySelector<HTMLInputElement>('.official-source-connector input[type=checkbox]')!.click());await f.click('保存并同步');await f.until(async()=>(await f.node.sources.listSources()).some(source=>source.kind===f.definition.kind&&source.status?.coverage?.state==='complete'));await f.refresh();await f.until(()=>f.dom.window.document.body.textContent!.includes('所选范围已完成'));
+ const source=(await f.node.sources.listSources()).find(value=>value.kind===f.definition.kind)!;assert.equal(source.initialSync,'all');assert.match((await f.node.sources.getItem(source.id,f.definition.externalId))!.text,/Generated actual/);assert.equal(source.status?.coverage?.processed,1);
+ const detail=f.dom.window.document.querySelector<HTMLAnchorElement>('a[href="#/connections?sourceId='+source.id+'"]')!;await act(async()=>detail.click());await f.until(()=>Boolean(f.dom.window.document.querySelector('.source-final-tabs')));await f.until(()=>/Generated actual/.test(f.dom.window.document.querySelector('.source-final-content:not([hidden])')?.textContent??''));await act(async()=>f.dom.window.document.querySelector<HTMLButtonElement>('.source-final-tabs button:last-child')!.click());await f.until(()=>Boolean(f.dom.window.document.querySelector('[data-official-provider="'+provider+'"]')));assert.equal((await f.node.sources.ownerHistory(source.id,f.definition.externalId)).length,1);f.assertPrivate();
 });
 
 async function open(f:Awaited<ReturnType<typeof fixture>>){
@@ -214,10 +218,10 @@ test('Notion saves 50 selections, blocks the 51st and allows a replacement at ca
  assert.equal(added.id,choices[50]!.id);
  assert.equal(added.initialSync,'all');
  const original=before[0]!;
- assert.equal(f.node.sources.getSource(original.sourceId).enabled,false);
- assert.equal(f.node.sources.history(original.sourceId,original.id).length,1);
- assert.equal(f.node.sources.getSource(added.sourceId).enabled,true);
- assert.ok(f.node.sources.getItem(added.sourceId,added.id),'the replacement is archived through the normal sync');
+ assert.equal((await f.node.sources.getSource(original.sourceId)).enabled,false);
+ assert.equal((await f.node.sources.ownerHistory(original.sourceId,original.id)).length,1);
+ assert.equal((await f.node.sources.getSource(added.sourceId)).enabled,true);
+ assert.ok((await f.node.sources.getItem(added.sourceId,added.id)),'the replacement is archived through the normal sync');
  f.assertPrivate();
 });
 
@@ -227,35 +231,32 @@ async function choose(f:Awaited<ReturnType<typeof fixture>>,mode:'all'|'new_only
 }
 for(const provider of ['notion','slack','feishu-session'] as const)test(`${provider} saves new-only in the real source before enabling it and legacy selection preserves that policy`,async t=>{
  const f=await fixture(t,provider);await open(f);await choose(f,'new_only');
- f.node.store.db.exec(`CREATE TABLE generated_enable_modes(mode TEXT);
-  CREATE TRIGGER generated_mode_insert AFTER INSERT ON sources WHEN json_extract(new.config_json,'$.kind')='${f.definition.kind}' AND json_extract(new.config_json,'$.enabled')=1 BEGIN INSERT INTO generated_enable_modes VALUES(json_extract(new.config_json,'$.initialSync'));END;
-  CREATE TRIGGER generated_mode_update AFTER UPDATE ON sources WHEN json_extract(new.config_json,'$.kind')='${f.definition.kind}' AND json_extract(old.config_json,'$.enabled')=0 AND json_extract(new.config_json,'$.enabled')=1 BEGIN INSERT INTO generated_enable_modes VALUES(json_extract(new.config_json,'$.initialSync'));END;`);
- await f.click('保存并同步');await f.until(()=>f.node.sources.listSources().some(value=>value.kind===f.definition.kind&&value.status?.coverage?.state==='complete'));
- const source=f.node.sources.listSources().find(value=>value.kind===f.definition.kind)!;assert.equal(source.initialSync,'new_only');assert.equal(source.status?.coverage?.processed,0);assert.equal(f.node.sources.getItem(source.id,f.definition.externalId),undefined,'baseline history cannot be read during a transient default-all window');assert.deepEqual(f.node.store.db.prepare('SELECT mode FROM generated_enable_modes').all().map(value=>value.mode),['new_only']);
- const current=await f.request('/api/connectors/'+provider),selected=current.selected[0];assert.equal(selected.sourceId,source.id);assert.equal(selected.initialSync,'new_only');await f.request('/api/connectors/'+provider+'/select',{selected:[{id:selected.id,type:selected.type}]});assert.equal(f.node.sources.getSource(source.id).initialSync,'new_only','an existing consumer omitting policy preserves the host-owned policy');f.assertPrivate();
+ const enabledModes=await watchSourceEnables(f.node.store,f.definition.kind);
+ await f.click('保存并同步');await f.until(async()=>(await f.node.sources.listSources()).some(value=>value.kind===f.definition.kind&&value.status?.coverage?.state==='complete'));
+ const source=(await f.node.sources.listSources()).find(value=>value.kind===f.definition.kind)!;assert.equal(source.initialSync,'new_only');assert.equal(source.status?.coverage?.processed,0);assert.equal((await f.node.sources.getItem(source.id,f.definition.externalId)),undefined,'baseline history cannot be read during a transient default-all window');assert.deepEqual(await enabledModes(),['new_only']);
+ const current=await f.request('/api/connectors/'+provider),selected=current.selected[0];assert.equal(selected.sourceId,source.id);assert.equal(selected.initialSync,'new_only');await f.request('/api/connectors/'+provider+'/select',{selected:[{id:selected.id,type:selected.type}]});assert.equal((await f.node.sources.getSource(source.id)).initialSync,'new_only','an existing consumer omitting policy preserves the host-owned policy');f.assertPrivate();
 });
 
-for(const provider of ['notion','slack','feishu-session'] as const)for(const failure of ['mode','selection','enable'])test(`${provider} ${failure} write failure never starts a new selection with an unconfirmed history policy`,async t=>{
+for(const provider of ['notion','slack','feishu-session'] as const)for(const failure of ['mode','selection','enable'] as const)test(`${provider} ${failure} write failure never starts a new selection with an unconfirmed history policy`,async t=>{
  const f=await fixture(t,provider);await open(f);await choose(f,'new_only');
- const stateKey=provider==='feishu-session'?'feishu-session':provider;
- const sql=failure==='selection'?`CREATE TRIGGER generated_write_failure BEFORE UPDATE ON plugin_control_state WHEN new.kind='plugin_instance_state' AND new.content_text='${stateKey}' AND json_array_length(json_extract(new.metadata_json,'$.selected'))>0 BEGIN SELECT RAISE(ABORT,'generated selection write failure');END;`:`CREATE TRIGGER generated_write_failure BEFORE UPDATE ON sources WHEN json_extract(new.config_json,'$.kind')='${f.definition.kind}' AND ${failure==='enable'?"json_extract(new.config_json,'$.enabled')=1":"json_extract(new.config_json,'$.initialSync')='new_only'"} BEGIN SELECT RAISE(ABORT,'generated source write failure');END;`;
- f.node.store.db.exec(sql);await f.click('保存并同步');await f.until(()=>Boolean(f.dom.window.document.querySelector('.official-source-connector [role=alert]')));
- const sources=f.node.sources.listSources().filter(value=>value.kind===f.definition.kind);assert.equal(sources.length,1);assert.equal(sources[0]!.enabled,false);assert.equal(sources[0]!.initialSync,'new_only');assert.equal(f.node.sources.getItem(sources[0]!.id,f.definition.externalId),undefined);assert.equal(f.dom.window.document.body.textContent!.includes('同步范围已保存。'),false);assert.notEqual(sources[0]!.status?.coverage?.state,'complete');
+ const recover=await failSourceWrite(f.node.store,f.definition.kind,provider,failure);
+ await f.click('保存并同步');await f.until(()=>Boolean(f.dom.window.document.querySelector('.official-source-connector [role=alert]')));
+ const sources=(await f.node.sources.listSources()).filter(value=>value.kind===f.definition.kind);assert.equal(sources.length,1);assert.equal(sources[0]!.enabled,false);assert.equal(sources[0]!.initialSync,'new_only');assert.equal((await f.node.sources.getItem(sources[0]!.id,f.definition.externalId)),undefined);assert.equal(f.dom.window.document.body.textContent!.includes('同步范围已保存。'),false);assert.notEqual(sources[0]!.status?.coverage?.state,'complete');
  const status=await f.request('/api/connectors/'+provider);assert.equal(status.selected.length,failure==='enable'?1:0,'failed durable selection cannot remain as a new in-memory scan range');
- f.node.store.db.exec('DROP TRIGGER generated_write_failure');await f.click('保存并同步');await f.until(()=>f.node.sources.getSource(sources[0]!.id).status?.coverage?.state==='complete');assert.equal(f.node.sources.getSource(sources[0]!.id).initialSync,'new_only');assert.equal(f.node.sources.getItem(sources[0]!.id,f.definition.externalId),undefined);f.assertPrivate();
+ await recover();await f.click('保存并同步');await f.until(async()=>(await f.node.sources.getSource(sources[0]!.id)).status?.coverage?.state==='complete');assert.equal((await f.node.sources.getSource(sources[0]!.id)).initialSync,'new_only');assert.equal((await f.node.sources.getItem(sources[0]!.id,f.definition.externalId)),undefined);f.assertPrivate();
 });
 
 for(const provider of ['notion','slack','feishu-session'] as const)test(`${provider} disconnect withdraws an already completed candidate response even when its delivery ignores abort`,async t=>{
  const f=await fixture(t,provider);await open(f);const hold=f.holdNext('/api/connectors/'+provider+'/candidates');await f.click('加载可选内容');await f.until(()=>hold.entered);
  await f.click('断开连接');await f.click('取消');assert.equal((await f.request('/api/connectors/'+provider)).connected,true,'opening and cancelling review has no external effect');
  await f.click('断开连接');await f.click('确认断开');await f.until(async()=>{const status=await f.request('/api/connectors/'+provider);return provider==='feishu-session'?!status.archiveAuthorized:!status.connected;});await f.until(()=>!f.dom.window.document.querySelector('.official-source-connector form'));
- await act(async()=>hold.release());await f.until(()=>!f.dom.window.document.querySelector('.official-source-connector input[type=checkbox]'));assert.equal(f.node.sources.listSources().filter(value=>value.kind===f.definition.kind).length,0);assert.equal(f.dom.window.document.querySelector('.official-source-connector [role=alert]'),null);if(provider==='feishu-session')assert.equal((await f.request('/api/connectors/'+provider)).connected,true,'withdrawing message archiving preserves the shared Lark account binding');f.assertPrivate();
+ await act(async()=>hold.release());await f.until(()=>!f.dom.window.document.querySelector('.official-source-connector input[type=checkbox]'));assert.equal((await f.node.sources.listSources()).filter(value=>value.kind===f.definition.kind).length,0);assert.equal(f.dom.window.document.querySelector('.official-source-connector [role=alert]'),null);if(provider==='feishu-session')assert.equal((await f.request('/api/connectors/'+provider)).connected,true,'withdrawing message archiving preserves the shared Lark account binding');f.assertPrivate();
 });
 
 for(const provider of ['notion','slack','feishu-session'] as const)test(`${provider} an observed upstream account change retires the former account's late candidate list`,async t=>{
  const f=await fixture(t,provider);await open(f);const before=await f.request('/api/connectors/'+provider),hold=f.holdNext('/api/connectors/'+provider+'/candidates');assert.equal(typeof before.accountId,'string');await f.click('加载可选内容');await f.until(()=>hold.entered);
  await f.replaceAccount();await f.until(()=>{const value=resources(f.api).get<any>('/api/connectors/'+provider).getSnapshot().data;return value?.accountId&&value.accountId!==before.accountId;});
- await act(async()=>hold.release());await act(async()=>new Promise(resolve=>setTimeout(resolve,20)));assert.equal(f.dom.window.document.querySelector('.official-source-connector input[type=checkbox]'),null);assert.equal(f.dom.window.document.querySelector('.official-source-connector [role=alert]'),null);assert.equal(f.node.sources.listSources().filter(value=>value.kind===f.definition.kind).length,0);f.assertPrivate();
+ await act(async()=>hold.release());await act(async()=>new Promise(resolve=>setTimeout(resolve,20)));assert.equal(f.dom.window.document.querySelector('.official-source-connector input[type=checkbox]'),null);assert.equal(f.dom.window.document.querySelector('.official-source-connector [role=alert]'),null);assert.equal((await f.node.sources.listSources()).filter(value=>value.kind===f.definition.kind).length,0);f.assertPrivate();
 });
 
 test('a real old-account read error delivered after account replacement cannot overwrite the current form',async t=>{
@@ -265,45 +266,80 @@ test('a real old-account read error delivered after account replacement cannot o
 
 test('restarting and uninstalling the installed package withdraws its former form and delayed successful candidate list',async t=>{
  const f=await fixture(t);await open(f);const hold=f.holdNext('/api/connectors/notion/candidates');await f.click('加载可选内容');await f.until(()=>hold.entered);
- await f.request('/api/plugin-instances/'+f.instance.id+'/disable',{expectedRevision:f.node.pluginCenter.instanceView(f.instance.id).revision,operationId:randomUUID()});await f.until(()=>f.node.pluginCenter.instanceView(f.instance.id).observed==='disabled');
- await f.request('/api/plugin-instances/'+f.instance.id+'/enable',{expectedRevision:f.node.pluginCenter.instanceView(f.instance.id).revision,operationId:randomUUID()});await f.until(()=>f.node.pluginCenter.instanceView(f.instance.id).observed==='ready');await act(async()=>resources(f.api).invalidate(key=>key==='/api/plugins'));await f.until(()=>resources(f.api).get<any>('/api/plugins').getSnapshot().data?.instances[0]?.revision===f.node.pluginCenter.instanceView(f.instance.id).revision);
+ await f.request('/api/plugin-instances/'+f.instance.id+'/disable',{expectedRevision:(await f.node.pluginCenter.instanceView(f.instance.id)).revision,operationId:randomUUID()});await f.until(async()=>(await f.node.pluginCenter.instanceView(f.instance.id)).observed==='disabled');
+ await f.request('/api/plugin-instances/'+f.instance.id+'/enable',{expectedRevision:(await f.node.pluginCenter.instanceView(f.instance.id)).revision,operationId:randomUUID()});await f.until(async()=>(await f.node.pluginCenter.instanceView(f.instance.id)).observed==='ready');await act(async()=>resources(f.api).invalidate(key=>key==='/api/plugins'));await f.until(async()=>resources(f.api).get<any>('/api/plugins').getSnapshot().data?.instances[0]?.revision===(await f.node.pluginCenter.instanceView(f.instance.id)).revision);
  await act(async()=>hold.release());await act(async()=>new Promise(resolve=>setTimeout(resolve,20)));assert.equal(f.dom.window.document.querySelector('.official-source-connector input[type=checkbox]'),null,'a restarted instance cannot publish its former candidate response even if the browser never saw the brief disabled state');
- await f.request('/api/plugin-instances/'+f.instance.id+'/disable',{expectedRevision:f.node.pluginCenter.instanceView(f.instance.id).revision,operationId:randomUUID()});await f.until(()=>f.node.pluginCenter.instanceView(f.instance.id).observed==='disabled');
- await f.request('/api/plugins/'+encodeURIComponent(f.instance.packageId)+'/uninstall',{expectedRevision:f.node.pluginCenter.view().revision,operationId:randomUUID()});await act(async()=>resources(f.api).invalidate(key=>key==='/api/plugins'));await f.until(()=>!f.dom.window.document.querySelector('.official-source-connector'));
- assert.equal(f.dom.window.document.querySelector('.official-source-connector'),null);assert.match(f.dom.window.document.body.textContent!,/尚未安装/);assert.equal(f.node.sources.listSources().length,0);f.assertPrivate();
+ await f.request('/api/plugin-instances/'+f.instance.id+'/disable',{expectedRevision:(await f.node.pluginCenter.instanceView(f.instance.id)).revision,operationId:randomUUID()});await f.until(async()=>(await f.node.pluginCenter.instanceView(f.instance.id)).observed==='disabled');
+ await f.request('/api/plugins/'+encodeURIComponent(f.instance.packageId)+'/uninstall',{expectedRevision:(await f.node.pluginCenter.view()).revision,operationId:randomUUID()});await act(async()=>resources(f.api).invalidate(key=>key==='/api/plugins'));await f.until(()=>!f.dom.window.document.querySelector('.official-source-connector'));
+ assert.equal(f.dom.window.document.querySelector('.official-source-connector'),null);assert.match(f.dom.window.document.body.textContent!,/尚未安装/);assert.equal((await f.node.sources.listSources()).length,0);f.assertPrivate();
 });
 
 test('changing the authenticated Central discards the previous node form and its delayed candidate response',async t=>{
+ // Exercise both vaults even if a target is set after the test runner preload.
+ // The NUL database name is rejected before connecting, and the host cannot be a socket directory.
+ const previous=process.env.MOTE_DATABASE_URL;
+ process.env.MOTE_DATABASE_URL='postgresql:///%00?host=%2Fdev%2Fnull';
+ t.after(()=>{if(previous===undefined)delete process.env.MOTE_DATABASE_URL;else process.env.MOTE_DATABASE_URL=previous;});
  const f=await fixture(t);await open(f);const hold=f.holdNext('/api/connectors/notion/candidates');await f.click('加载可选内容');await f.until(()=>hold.entered);const next=await f.otherCentral();await f.render(next.api);await f.until(()=>f.dom.window.document.body.textContent!.includes('尚未安装'));
- await act(async()=>hold.release());await act(async()=>new Promise(resolve=>setTimeout(resolve,20)));assert.equal(f.dom.window.document.querySelector('.official-source-connector'),null);assert.equal(next.node.sources.listSources().length,0);assert.equal(f.node.sources.listSources().length,0);f.assertPrivate();
+ assert.equal((await next.node.pluginCenter.view()).packages.length,0,'the replacement vault has no installed connector');
+ assert.equal((await f.node.pluginCenter.view()).packages.length,1,'the first vault retains its connector');
+ await act(async()=>hold.release());await act(async()=>new Promise(resolve=>setTimeout(resolve,20)));assert.equal(f.dom.window.document.querySelector('.official-source-connector'),null);assert.equal((await next.node.sources.listSources()).length,0);assert.equal((await f.node.sources.listSources()).length,0);f.assertPrivate();
 });
 
 test('confirmed Feishu message-read revocation withdraws its saved form and persistent complete coverage without granting sending',async t=>{
- const f=await fixture(t,'feishu-session');await open(f);await choose(f);await f.click('保存并同步');await f.until(()=>f.node.sources.listSources().some(value=>value.kind===f.definition.kind&&value.status?.coverage?.state==='complete'));const source=f.node.sources.listSources().find(value=>value.kind===f.definition.kind)!;
+ const f=await fixture(t,'feishu-session');await open(f);await choose(f);await f.click('保存并同步');await f.until(async()=>(await f.node.sources.listSources()).some(value=>value.kind===f.definition.kind&&value.status?.coverage?.state==='complete'));const source=(await f.node.sources.listSources()).find(value=>value.kind===f.definition.kind)!;
  f.provider.state.scopes=f.provider.state.scopes.filter(scope=>scope!=='im:message:readonly');await f.request('/api/connectors/feishu-session/check',{});await f.refresh();await f.until(()=>!f.dom.window.document.querySelector('.official-source-connector form'));
- const withdrawn=f.node.sources.getSource(source.id);assert.equal(withdrawn.enabled,false);assert.equal(withdrawn.syncScopeVersion,(source.syncScopeVersion??0)+1);assert.equal(withdrawn.syncPolicyVersion,source.syncPolicyVersion);assert.notEqual(withdrawn.status?.coverage?.state,'complete');assert.match(f.node.sources.getItem(source.id,f.definition.externalId)!.text,/Generated actual Feishu body/);f.assertPrivate();
+ const withdrawn=(await f.node.sources.getSource(source.id));assert.equal(withdrawn.enabled,false);assert.equal(withdrawn.syncScopeVersion,(source.syncScopeVersion??0)+1);assert.equal(withdrawn.syncPolicyVersion,source.syncPolicyVersion);assert.notEqual(withdrawn.status?.coverage?.state,'complete');assert.equal(await f.node.sources.getItem(source.id,f.definition.externalId),undefined);
+ assert.match((await f.node.sources.ownerHistory(source.id,f.definition.externalId)).find(item=>item.current)!.text,/Generated actual Feishu body/);f.assertPrivate();
+});
+
+test('Feishu archive access stays closed until the owner grant is durable, including a failed save',async t=>{
+ const save=InstanceState.prototype.compareAndSet,release=Promise.withResolvers<void>();
+ let pending=false;
+ t.mock.method(InstanceState.prototype,'compareAndSet',async function(this:InstanceState,...args:Parameters<typeof save>){
+  const [key,,value]=args;
+  if(key==='feishu-session'&&value&&typeof value==='object'&&'archiveAuthorized' in value&&value.archiveAuthorized===true){
+   pending=true;await release.promise;
+   throw new Error('generated grant write failure');
+  }
+  return save.apply(this,args);
+ });
+ const f=await fixture(t,'feishu-session'),path='/api/connectors/feishu-session';
+ await f.request(path+'/check',{});await f.request(path+'/archive/start',{});
+ await f.until(f.provider.authorizationWaiting);f.provider.releaseAuthorization();
+ try{
+  await f.until(()=>pending);
+  const during=await f.request(path);
+  assert.equal(during.job.state,'waiting');
+  assert.equal(during.archiveAuthorized,false,'a concurrent refresh must not publish an uncommitted grant');
+ }finally{release.resolve();}
+ await f.until(async()=>(await f.request(path)).job.state==='failed');
+ assert.equal((await f.request(path)).archiveAuthorized,false);
+ await assert.rejects(f.request(path+'/candidates',{}));
+ assert.equal(f.provider.commands.includes('im-chats'),false);
+ f.assertPrivate();
 });
 
 test('a pending Feishu read authorization is recoverable from real status after leaving the page and can be cancelled before retry',async t=>{
  const f=await fixture(t,'feishu-session');await f.render();await f.until(()=>Boolean([...f.dom.window.document.querySelectorAll('h3')].find(value=>value.textContent===f.definition.name)));await act(async()=>[...f.dom.window.document.querySelectorAll('h3')].find(value=>value.textContent===f.definition.name)!.closest<HTMLAnchorElement>('a')!.click());await f.until(()=>Boolean([...f.dom.window.document.querySelectorAll('button')].find(value=>value.textContent==='连接账号')));await f.click('连接账号');await f.until(f.provider.authorizationWaiting);await f.until(()=>Boolean(f.dom.window.document.querySelector('.connector-authorization')));
- await act(async()=>{f.dom.window.location.hash='#/connections/add';});await f.until(()=>!f.dom.window.document.querySelector('.official-source-connector'));await act(async()=>{f.dom.window.location.hash='#/connections?setup=official-feishu-session';});await f.until(()=>Boolean(f.dom.window.document.querySelector('.connector-authorization')));assert.equal(f.button('连接账号').disabled,true);f.assertPrivate();await f.click('取消');await f.until(()=>!f.dom.window.document.querySelector('.connector-authorization'));assert.equal((await f.request('/api/connectors/feishu-session')).archiveAuthorized,false);assert.equal(f.node.sources.listSources().length,0);await f.authorize();f.assertPrivate();
+ await act(async()=>{f.dom.window.location.hash='#/connections/add';});await f.until(()=>!f.dom.window.document.querySelector('.official-source-connector'));await act(async()=>{f.dom.window.location.hash='#/connections?setup=official-feishu-session';});await f.until(()=>Boolean(f.dom.window.document.querySelector('.connector-authorization')));assert.equal(f.button('连接账号').disabled,true);f.assertPrivate();await f.click('取消');await f.until(()=>!f.dom.window.document.querySelector('.connector-authorization'));assert.equal((await f.request('/api/connectors/feishu-session')).archiveAuthorized,false);assert.equal((await f.node.sources.listSources()).length,0);await f.authorize();f.assertPrivate();
 });
 
 for(const provider of ['notion','slack','feishu-session'] as const)test(`${provider} failed selection persistence pauses an existing source whose requested history policy changed`,async t=>{
- const f=await fixture(t,provider);await open(f);await choose(f);await f.click('保存并同步');await f.until(()=>f.node.sources.listSources().some(value=>value.kind===f.definition.kind&&value.status?.coverage?.state==='complete'));await f.refresh();await f.until(()=>!f.button('保存并同步').closest('fieldset')!.disabled);
- const source=f.node.sources.listSources().find(value=>value.kind===f.definition.kind)!,stateKey=provider==='feishu-session'?'feishu-session':provider;
+ const f=await fixture(t,provider);await open(f);await choose(f);await f.click('保存并同步');await f.until(async()=>(await f.node.sources.listSources()).some(value=>value.kind===f.definition.kind&&value.status?.coverage?.state==='complete'));await f.refresh();await f.until(()=>!f.button('保存并同步').closest('fieldset')!.disabled);
+ const source=(await f.node.sources.listSources()).find(value=>value.kind===f.definition.kind)!;
  await act(async()=>{const select=f.dom.window.document.querySelector<HTMLSelectElement>('.official-source-connector select')!;select.value='new_only';select.dispatchEvent(new f.dom.window.Event('change',{bubbles:true}));});
- f.node.store.db.exec(`CREATE TRIGGER generated_existing_selection_failure BEFORE UPDATE ON plugin_control_state WHEN new.kind='plugin_instance_state' AND new.content_text='${stateKey}' AND json_array_length(json_extract(new.metadata_json,'$.selected'))>0 BEGIN SELECT RAISE(ABORT,'generated existing selection failure');END;`);
- await f.click('保存并同步');await f.until(()=>Boolean(f.dom.window.document.querySelector('.official-source-connector [role=alert]')));assert.equal(f.node.sources.getSource(source.id).enabled,false,'a failed selection cannot leave its staged new history policy scanning on the old enabled range');assert.equal(f.node.sources.history(source.id,f.definition.externalId).length,1,'the retained original is not removed or rewritten');
- f.node.store.db.exec('DROP TRIGGER generated_existing_selection_failure');await f.click('保存并同步');await f.until(()=>f.node.sources.getSource(source.id).enabled&&f.node.sources.getSource(source.id).status?.coverage?.state==='complete');assert.equal(f.node.sources.getSource(source.id).initialSync,'new_only');f.assertPrivate();
+ const recover=await failSourceWrite(f.node.store,f.definition.kind,provider,'selection');
+ await f.click('保存并同步');await f.until(()=>Boolean(f.dom.window.document.querySelector('.official-source-connector [role=alert]')));assert.equal((await f.node.sources.getSource(source.id)).enabled,false,'a failed selection cannot leave its staged new history policy scanning on the old enabled range');assert.equal((await f.node.sources.ownerHistory(source.id,f.definition.externalId)).length,1,'the retained original is not removed or rewritten');
+ await recover();await f.click('保存并同步');await f.until(async()=>(await f.node.sources.getSource(source.id)).enabled&&(await f.node.sources.getSource(source.id)).status?.coverage?.state==='complete');assert.equal((await f.node.sources.getSource(source.id)).initialSync,'new_only');f.assertPrivate();
 });
 
 for(const provider of ['notion','slack','feishu-session'] as const)test(`${provider} a failed prerequisite pause keeps deselection retryable and cannot confirm the new scope`,async t=>{
- const f=await fixture(t,provider);await open(f);await choose(f);await f.click('保存并同步');await f.until(()=>f.node.sources.listSources().some(value=>value.kind===f.definition.kind&&value.status?.coverage?.state==='complete'));await f.until(()=>!f.button('立即同步').disabled);
- const source=f.node.sources.listSources().find(value=>value.kind===f.definition.kind)!,before=await f.request('/api/connectors/'+provider);
- f.node.store.db.exec(`CREATE TRIGGER generated_removed_pause_failure BEFORE UPDATE ON sources WHEN new.id='${source.id}' AND json_extract(new.config_json,'$.enabled')=0 BEGIN SELECT RAISE(ABORT,'generated removed source pause failure');END;`);
+ const f=await fixture(t,provider);await open(f);await choose(f);await f.click('保存并同步');await f.until(async()=>(await f.node.sources.listSources()).some(value=>value.kind===f.definition.kind&&value.status?.coverage?.state==='complete'));await f.until(()=>!f.button('立即同步').disabled);
+ const source=(await f.node.sources.listSources()).find(value=>value.kind===f.definition.kind)!,before=await f.request('/api/connectors/'+provider);
+ const recover=await failSourceWrite(f.node.store,f.definition.kind,provider,'pause',source.id);
  await act(async()=>f.dom.window.document.querySelector<HTMLInputElement>('.official-source-connector input[type=checkbox]')!.click());await f.click('保存并同步');await f.until(()=>Boolean(f.dom.window.document.querySelector('.official-source-connector [role=alert]'))||f.dom.window.document.body.textContent!.includes('同步范围已保存。'));
  assert.ok(f.dom.window.document.querySelector('.official-source-connector [role=alert]'),'a failed pause must be reported instead of claiming deselection');assert.equal(f.dom.window.document.body.textContent!.includes('同步范围已保存。'),false);
- const failed=await f.request('/api/connectors/'+provider);assert.deepEqual(failed.selected.map((item:any)=>[item.id,item.type,item.sourceId,item.initialSync]),before.selected.map((item:any)=>[item.id,item.type,item.sourceId,item.initialSync]));assert.equal(f.node.sources.getSource(source.id).enabled,true);assert.equal(f.node.sources.getSource(source.id).initialSync,source.initialSync);assert.equal(f.node.sources.history(source.id,f.definition.externalId).length,1);assert.equal(f.dom.window.document.querySelector<HTMLInputElement>('.official-source-connector input[type=checkbox]')!.checked,false,'the unsaved deselection remains available for retry');
- f.node.store.db.exec('DROP TRIGGER generated_removed_pause_failure');await f.click('保存并同步');await f.until(async()=>(await f.request('/api/connectors/'+provider)).selected.length===0);await f.until(()=>f.dom.window.document.body.textContent!.includes('同步范围已保存。'));assert.equal(f.node.sources.getSource(source.id).enabled,false);assert.equal(f.node.sources.getSource(source.id).initialSync,source.initialSync);assert.equal(f.node.sources.history(source.id,f.definition.externalId).length,1);f.assertPrivate();
+ const failed=await f.request('/api/connectors/'+provider);assert.deepEqual(failed.selected.map((item:any)=>[item.id,item.type,item.sourceId,item.initialSync]),before.selected.map((item:any)=>[item.id,item.type,item.sourceId,item.initialSync]));assert.equal((await f.node.sources.getSource(source.id)).enabled,true);assert.equal((await f.node.sources.getSource(source.id)).initialSync,source.initialSync);assert.equal((await f.node.sources.ownerHistory(source.id,f.definition.externalId)).length,1);assert.equal(f.dom.window.document.querySelector<HTMLInputElement>('.official-source-connector input[type=checkbox]')!.checked,false,'the unsaved deselection remains available for retry');
+ await recover();await f.click('保存并同步');await f.until(async()=>(await f.request('/api/connectors/'+provider)).selected.length===0);await f.until(()=>f.dom.window.document.body.textContent!.includes('同步范围已保存。'));assert.equal((await f.node.sources.getSource(source.id)).enabled,false);assert.equal((await f.node.sources.getSource(source.id)).initialSync,source.initialSync);assert.equal((await f.node.sources.ownerHistory(source.id,f.definition.externalId)).length,1);f.assertPrivate();
 });

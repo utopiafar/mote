@@ -25,7 +25,7 @@ export type DiagnosticsSettingsValue=z.infer<typeof diagnosticsSettingsSchema>;
 const revision=z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const executionUpdateSchema=z.preprocess(stripRetiredExecutionKeys,executionSettingsObjectSchema.extend({revision}).strict());
 const diagnosticsUpdateSchema=diagnosticsSettingsSchema.extend({revision}).strict();
-/** These domains share the authoritative YAML file and revision. SQLite settings are business state only. */
+/** These domains share the authoritative YAML file and revision. Vault settings are business state only. */
 export class ExecutionSettings {
   private readonly domains:{execution:ConfigurationDomain<ExecutionSettingsValue>;diagnostics:ConfigurationDomain<DiagnosticsSettingsValue>};
   constructor(input:ConfigService|{execution:ConfigurationDomain<ExecutionSettingsValue>;diagnostics:ConfigurationDomain<DiagnosticsSettingsValue>}){

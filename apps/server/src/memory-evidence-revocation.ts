@@ -1,130 +1,130 @@
-import type {StoreDatabase} from './sqlite-database.js';
+import {invalidateTaskEvidenceDb} from './task-evidence.js';
+import {retireCommitmentEvents} from './assistant-commitment-storage.js';
+import {retireCardEvidence} from './assistant-card-storage.js';
+import {recordMemoryOperationChange} from './memory-storage-schema.js';
+import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
+import type {PgDatabase} from './pg-database.js';
 import type {ReleasedMemoryOriginal} from './memory-original-retention.js';
-import {publishStepOperationChanges} from './operation-projection.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
-import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE} from './evidence-links.js';
-import {onMemoriesDeleted,onMemoriesUpdated,onMemoryBatchChanged,onMemoryJobChanged} from './retirement-hooks.js';
+import {bumpProjectionRevision} from './projection-revisions.js';
+import {lockEvidence} from './pg-evidence.js';
 
-/** Persist terminal `superseded` (or `failed` when another batch genuinely failed)
- * directly onto affected `memory_jobs` and non-running `jobs` rows in the same transaction,
- * replacing legacy read-time `input_invalidated` inference. */
-export function reconcileSupersededMemoryJobs(db:StoreDatabase,batchIds:readonly string[],reason:string){
+export async function reconcileSupersededMemoryJobs(db:PgDatabase,batchIds:readonly string[],reason:string){
   if(!batchIds.length)return;
-  const selectedBatches=JSON.stringify([...new Set(batchIds)]);
-  const nowMs=Date.now();
-  const hasJobs=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").get());
-  if(hasJobs){
-    const updatedSteps=db.prepare(`UPDATE jobs
-      SET state='superseded',fence=NULL,lease_until=0,recovery_deadline=0,error=COALESCE(NULLIF(error,''),?),updated_at=?
-      WHERE id IN (SELECT value FROM json_each(?)) AND state IN ('waiting','blocked')
-      RETURNING id`).all(reason,nowMs,selectedBatches) as {id:string}[];
-    for(const row of updatedSteps)publishStepOperationChanges(db,String(row.id));
-  }
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_jobs'").get())return;
-  const affectedJobs=db.prepare('SELECT DISTINCT job_id FROM memory_batches WHERE id IN (SELECT value FROM json_each(?))').all(selectedBatches) as {job_id:string}[];
-  if(!affectedJobs.length)return;
-  const hasQuestions=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_questions'").get());
-  const nowIso=new Date().toISOString();
-  for(const {job_id:jobId} of affectedJobs){
-    const jobRow=db.prepare("SELECT json_extract(json,'$.status') AS status,json_extract(json,'$.errorCode') AS error_code FROM memory_jobs WHERE id=?").get(jobId) as {status:string|null;error_code:string|null}|undefined;
-    if(!jobRow||['cancelled','paused','pausing'].includes(String(jobRow.status)))continue;
-    const counts=db.prepare(`SELECT
-      COALESCE(SUM(json_extract(json,'$.status')='pending'),0) AS pending,
-      COALESCE(SUM(json_extract(json,'$.status')='running'),0) AS running,
-      COALESCE(SUM(json_extract(json,'$.status')='failed'),0) AS failed,
-      COALESCE(SUM(json_extract(json,'$.status')='superseded'),0) AS superseded
-      FROM memory_batches WHERE job_id=?`).get(jobId) as {pending:number;running:number;failed:number;superseded:number}|undefined;
-    if(!counts||Number(counts.pending)>0||Number(counts.running)>0)continue;
-    if(hasJobs){
-      const activeInput=db.prepare("SELECT 1 FROM jobs WHERE operation_id=? AND kind='memory.input' AND state IN ('waiting','running') LIMIT 1").get('memory:'+jobId);
-      if(activeInput)continue;
-    }
-    if(hasQuestions){
-      const pendingQuestion=db.prepare("SELECT 1 FROM owner_questions WHERE json_extract(json,'$.operationId')=? AND json_extract(json,'$.state') IN ('open','deferred') LIMIT 1").get('memory:'+jobId);
-      if(pendingQuestion)continue;
-    }
-    const failedInput=hasJobs&&Boolean(db.prepare("SELECT 1 FROM jobs WHERE operation_id=? AND kind='memory.input' AND state IN ('blocked','failed','cancelled') LIMIT 1").get('memory:'+jobId));
-    if(Number(counts.failed)>0||failedInput){
-      if(jobRow.status!=='failed'){
-        db.prepare("UPDATE memory_jobs SET json=json_set(json_remove(json,'$.waitReason'),'$.status','failed','$.updatedAt',?) WHERE id=?").run(nowIso,jobId);
-        bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
-      }
-      continue;
-    }
-    if(Number(counts.superseded)>0){
-      const nextError=jobRow.error_code&&jobRow.error_code.length?jobRow.error_code:reason;
-      if(jobRow.status!=='superseded'||jobRow.error_code!==nextError){
-        db.prepare("UPDATE memory_jobs SET json=json_set(json_remove(json,'$.waitReason'),'$.status','superseded','$.errorCode',?,'$.updatedAt',?) WHERE id=?").run(nextError,nowIso,jobId);
-        onMemoryJobChanged(db,jobId,'superseded');
-        bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
-      }
-    }
-  }
+  await db.run(`UPDATE jobs SET state='superseded',fence=NULL,lease_until=0,recovery_deadline=0,
+    error=coalesce(nullif(error,''),$2),updated_at=$3 WHERE id=ANY($1) AND state IN ('waiting','blocked')`,[batchIds,reason,Date.now()]);
+  await db.run(`WITH affected AS (
+    SELECT job_id,bool_or(status='failed') OR EXISTS(SELECT FROM jobs WHERE operation_id='memory:'||b.job_id
+      AND kind='memory.input' AND state IN ('blocked','failed','cancelled')) AS failed
+    FROM memory_batches b WHERE job_id IN (SELECT job_id FROM memory_batches WHERE id=ANY($1))
+    GROUP BY job_id HAVING NOT bool_or(status IN ('pending','running'))
+  ) UPDATE memory_jobs j SET json=(j.json-'waitReason')||jsonb_build_object('updatedAt',now(),
+      'status',CASE WHEN a.failed THEN 'failed' ELSE 'superseded' END,'errorCode',coalesce(nullif(j.json->>'errorCode',''),$2::text))
+    FROM affected a WHERE j.id=a.job_id AND j.status NOT IN ('paused','pausing','cancelled')
+    AND NOT EXISTS(SELECT FROM jobs WHERE operation_id='memory:'||j.id AND kind='memory.input' AND state IN ('running','waiting'))
+    AND NOT EXISTS(SELECT FROM owner_questions WHERE json->>'operationId'='memory:'||j.id AND json->>'state' IN ('open','deferred'))`,[batchIds,reason]);
 }
 
-/** Record the durable provider revocation and update the local Memory
- * projection. The evidence owner supplies its existing transaction. */
-export function revokeMemoryEvidence(db:StoreDatabase,ids:readonly string[],deleted:boolean,releasedOriginal?:ReleasedMemoryOriginal){
-  // The same evidence transaction revokes host visibility and records native
-  // cleanup. A separate process may perform retention; no process-local
-  // callback or remote request can stand in for this durable outbox.
-  const priorRevocation=db.prepare('SELECT generation,json,state FROM memory_provider_evidence_revocations WHERE id=?');
-  const writeRevocation=db.prepare("INSERT INTO memory_provider_evidence_revocations VALUES(?,?,?,'submitted') ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,json=excluded.json,state='submitted'");
-  const deletedMemories=deleted?db.prepare(`SELECT owner_id AS memory_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memory}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND target_id=?`):undefined;
-  const keep=Object.keys(releasedOriginal?.memoryFingerprints??{});
-  // A revision makes cards stale through the existing Memory state. Preserve
-  // their exact past publication identity for owner history and later forget;
-  // it never authorizes another card or survives strict privacy deletion.
-  for(const id of ids){
-    const prior=priorRevocation.get(id),saved=prior?JSON.parse(String(prior.json)):undefined,retained=prior?.state==='submitted'?saved:undefined;
-    const retainedOriginal=releasedOriginal??(!deleted?saved?.releasedOriginal:undefined);
-    const dependent=deletedMemories?.all(id).map(row=>String(row.memory_id))??[];
-    const memoryIds=[...new Set([...(retained?.memoryIds??[]),...dependent])].filter(memoryId=>!keep.includes(memoryId));
-    writeRevocation.run(id,Number(prior?.generation??0)+1,JSON.stringify({evidenceId:id,deleted:deleted||Boolean(retained?.deleted),memoryIds,...(retainedOriginal?{releasedOriginal:retainedOriginal}:{})}));
-  }
-  // A file can retire thousands of anchors in one commit. Evaluate their
-  // shared Memory and checkpoint dependencies once for the whole revision.
-  const selected=JSON.stringify(ids),reason=deleted?'evidence_deleted':'evidence_changed';
-  const memDepSub=`SELECT owner_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memory}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND target_id IN (SELECT value FROM json_each(?))`;
-  const batchDepSub=`SELECT owner_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memoryBatch}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND target_id IN (SELECT value FROM json_each(?))`;
-  const jobDepSub=`SELECT owner_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memoryJob}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND target_id IN (SELECT value FROM json_each(?))`;
-  if(deleted){
-    const removed=db.prepare(`DELETE FROM memories WHERE id IN (${memDepSub}) AND id NOT IN (SELECT value FROM json_each(?)) RETURNING id`).all(selected,JSON.stringify(keep)).map(r=>String(r.id));
-    if(removed.length)onMemoriesDeleted(db,removed);
-    // Retained results lose their original evidence even when no memory row is deleted.
-    else if(keep.length)bumpProjectionRevision(db,MEMORY_RESULTS_REVISION);
-  }else{
-    const updated=db.prepare(`UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?) WHERE id IN (${memDepSub}) AND (json_extract(json,'$.status')!='stale' OR coalesce(json_extract(json,'$.staleReason'),'')!='evidence_changed') RETURNING id,json_extract(json,'$.tier') AS tier`).all(new Date().toISOString(),selected) as Array<{id:string;tier:string|null}>;
-    if(updated.length)onMemoriesUpdated(db,updated);
-  }
-  db.prepare(`DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?)) OR evidence_id IN (SELECT target_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memoryBatch}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND owner_id IN (${batchDepSub}))`).run(selected,selected);
-  const updatedBatches=db.prepare(`UPDATE memory_batches
-    SET json=CASE WHEN json_type(json,'$.coverage')='array'
-      THEN json_set(
-        json_remove(json,'$.private','$.workerGoal','$.workerInstruction'),
-        '$.status','superseded',
-        '$.errorCode',?,
-        '$.privateRetired',json('true'),
-        '$.coverage',json(coalesce((SELECT json_group_array(json_remove(value,'$.reason','$.contextRefs','$.question','$.attributionContext')) FROM json_each(memory_batches.json,'$.coverage')),'[]'))
-      )
-      ELSE json_set(
-        json_remove(json,'$.private','$.workerGoal','$.workerInstruction'),
-        '$.status','superseded',
-        '$.errorCode',?,
-        '$.privateRetired',json('true')
-      ) END
-    WHERE id IN (${batchDepSub})
-      AND (json_extract(json,'$.status')!='superseded' OR coalesce(json_extract(json,'$.errorCode'),'')!=? OR coalesce(json_extract(json,'$.privateRetired'),0)!=1)
-    RETURNING id,job_id`).all(reason,reason,selected,reason) as {id:string;job_id:string}[];
-  if(updatedBatches.length){
-    for(const row of updatedBatches)onMemoryBatchChanged(db,String(row.id),String(row.job_id),'superseded',true);
-    reconcileSupersededMemoryJobs(db,updatedBatches.map(row=>String(row.id)),reason);
-  }
-  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_jobs'").get()){
-    db.prepare(`UPDATE memory_jobs
-      SET json=json_set(json_remove(json,'$.private','$.workPackage.goal','$.workPackage.instruction'),'$.privateRetired',json('true'))
-      WHERE coalesce(json_extract(json,'$.privateRetired'),0)!=1
-        AND (id IN (SELECT job_id FROM memory_batches WHERE id IN (${batchDepSub}))
-          OR id IN (${jobDepSub}))`).run(selected,selected);
-  }
+// A card can share several release receipts with other cards. Remove the
+// forgotten fingerprint from every receipt, retaining the surviving proofs.
+async function removeReleaseFingerprints(tx:Pick<PgDatabase,'run'>,ids:readonly string[]){
+  if(ids.length)await tx.run(`UPDATE memory_provider_evidence_revocations
+    SET json=jsonb_set(json,'{releasedOriginal,memoryFingerprints}',(json#>'{releasedOriginal,memoryFingerprints}')-$1::text[])
+    WHERE (json#>'{releasedOriginal,memoryFingerprints}') ?| $1::text[]`,[ids]);
+}
+
+/** Retire provider access, private work and checkpoints in the same commit.
+ * A newer generation carries unacknowledged removals forward. */
+export async function revokeMemoryEvidence(db:PgDatabase,ids:readonly string[],deleted:boolean,releasedOriginal?:ReleasedMemoryOriginal){
+  if(!ids.length)return [];
+  return db.transaction(async tx=>{
+    const keys=[...new Set(ids)],keep=Object.keys(releasedOriginal?.memoryFingerprints??{});
+    await lockEvidence(tx,keys.map(k=>'revoke:'+k));
+    const reason=deleted?'evidence_deleted':'evidence_changed';
+    const dependencies=await tx.all<{target_id:string;owner_type:string;owner_id:string}>(`SELECT target_id,owner_type,owner_id FROM evidence_links
+      WHERE target_id=ANY($1) AND target_type IN ('item','capture','ctx_artifact') AND role IN ('evidence','artifact_dep')
+        AND owner_type IN ('memory','memory_batch','memory_job') FOR UPDATE`,[keys]);
+    // Follow related cards transitively. UNION terminates cycles and preserves
+    // which input caused each revocation for the durable provider outbox.
+    const direct=dependencies.filter(r=>r.owner_type==='memory'&&!keep.includes(r.owner_id));
+    if(direct.length){
+      const derived=await tx.all<{target_id:string;owner_id:string;owner_type:string}>(`WITH RECURSIVE cards(target_id,id) AS (
+        SELECT * FROM unnest($1::text[],$2::text[])
+        UNION SELECT c.target_id,m.id FROM cards c JOIN memories m ON (m.json->'relatedMemoryIds') ? c.id
+          WHERE m.id<>ALL($3)
+      ) SELECT target_id,id AS owner_id,'memory' AS owner_type FROM cards`,
+        [direct.map(r=>r.target_id),direct.map(r=>r.owner_id),keep]);
+      dependencies.push(...derived);
+    }
+    const matching=(kind:string)=>[...new Set(dependencies.filter(r=>r.owner_type===kind).map(r=>r.owner_id))];
+    const memories=matching('memory').filter(id=>!keep.includes(id)),batches=matching('memory_batch');
+    for(const id of keys){
+      const prior=await tx.get<{json:{deleted:boolean;memoryIds:string[];releasedOriginal?:ReleasedMemoryOriginal};state:string}>(
+        'SELECT json,state FROM memory_provider_evidence_revocations WHERE id=$1 FOR UPDATE',[id]);
+      const pending=prior?.state==='submitted'?prior.json:undefined;
+      const dependent=deleted?dependencies.filter(r=>r.owner_type==='memory'&&r.target_id===id).map(r=>r.owner_id):[];
+      const memoryIds=[...new Set([...(pending?.memoryIds??[]),...dependent])].filter(m=>!keep.includes(m));
+      const payload={evidenceId:id,deleted:deleted||!!pending?.deleted,memoryIds,
+        releasedOriginal:releasedOriginal??(!deleted?prior?.json.releasedOriginal:undefined)};
+      await tx.run(`INSERT INTO memory_provider_evidence_revocations AS r(id,generation,json,state) VALUES($1,1,$2,'submitted')
+        ON CONFLICT(id) DO UPDATE SET generation=r.generation+1,json=excluded.json,state='submitted'`,[id,payload]);
+    }
+    type Changed={id:string;tier:string|null};
+    let changed:Changed[];
+    if(deleted){
+      changed=await tx.all<Changed>('DELETE FROM memories WHERE id=ANY($1) RETURNING id,tier',[memories]);
+      await tx.run("DELETE FROM evidence_links WHERE owner_type='memory' AND owner_id=ANY($1)",[memories]);
+      await removeReleaseFingerprints(tx,memories);
+    }else{
+      changed=await tx.all<Changed>(`UPDATE memories SET status='stale',updated_at=now(),embedding=NULL,embedding_model=NULL,
+        json=json||jsonb_build_object('status','stale','staleReason','evidence_changed','updatedAt',now()) WHERE id=ANY($1)
+          AND status<>'stale' RETURNING id,tier`,[memories]);
+    }
+    for(const row of changed)await recordMemoryLifecycleEvent(db,row.id,row.tier);
+    await recordMemoryOperationChange(db,changed.map(r=>r.id));
+    await tx.run(`DELETE FROM memory_checkpoints WHERE evidence_id=ANY($1) OR evidence_id IN
+      (SELECT target_id FROM evidence_links WHERE owner_type='memory_batch' AND owner_id=ANY($2))`,[keys,batches]);
+    await tx.run(`UPDATE memory_batches SET json=(json-ARRAY['private','workerGoal','workerInstruction'])||
+      jsonb_build_object('status','superseded','errorCode',$2::text,'privateRetired',true)||
+      CASE WHEN jsonb_typeof(json->'coverage')='array' THEN jsonb_build_object('coverage',
+        coalesce((SELECT jsonb_agg(value-ARRAY['reason','contextRefs','question','attributionContext']) FROM jsonb_array_elements(json->'coverage')),'[]'))
+        ELSE '{}'::jsonb END WHERE id=ANY($1)`,[batches,reason]);
+    await tx.run(`UPDATE memory_jobs SET json=(json-'private'#-'{workPackage,goal}'#-'{workPackage,instruction}')||'{"privateRetired":true}'
+      WHERE id=ANY($1) OR id IN (SELECT job_id FROM memory_batches WHERE id=ANY($2))`,[matching('memory_job'),batches]);
+    // The set-based invalidation above bypasses the per-batch save hook.
+    // Retire private drafts before releasing the evidence locks.
+    if(batches.length)await tx.run("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=ANY($1)",[batches]);
+    await reconcileSupersededMemoryJobs(db,batches,reason);
+    if(memories.length||keep.length||batches.length)await bumpProjectionRevision(db,'memory-results','assistant','ideas-base');
+    return memories;
+  });
+}
+
+// Changes to an interpretation revoke permission to reuse its downstream
+// products. The original capture is independent and remains available.
+export async function retireMemoryProducts(db:PgDatabase,ids:readonly string[],deleted=false){
+  if(!ids.length)return;
+  await db.transaction(async tx=>{
+    await invalidateTaskEvidenceDb(db,ids,deleted);
+    await retireCommitmentEvents(db,ids,[],deleted);
+    await retireCardEvidence(db,ids,[],deleted);
+    if(deleted){
+      await tx.run("DELETE FROM evidence_links WHERE (owner_type='memory' AND owner_id=ANY($1)) OR (target_type='item' AND target_id=ANY($1))",[ids]);
+      await removeReleaseFingerprints(tx,ids);
+      await recordMemoryOperationChange(db,ids);
+    }
+    await bumpProjectionRevision(db,'memory-results','assistant','ideas-base');
+  });
+}
+
+export async function invalidateMemoryDescendants(db:PgDatabase,id:string,reason:'memory_deleted'|'evidence_changed'){
+  const rows=await db.all<{id:string;tier:string|null}>(`WITH RECURSIVE affected(id) AS (
+    SELECT $1::text UNION SELECT m.id FROM affected a JOIN memories m ON (m.json->'relatedMemoryIds') ? a.id
+  ) UPDATE memories SET status='stale',updated_at=now(),embedding=NULL,embedding_model=NULL,
+    json=json||jsonb_build_object('status','stale','staleReason',$2::text,'updatedAt',now())
+    WHERE id IN (SELECT id FROM affected) AND id<>$1 RETURNING id,tier`,[id,reason]);
+  const ids=rows.map(r=>r.id);
+  for(const row of rows)await recordMemoryLifecycleEvent(db,row.id,row.tier);
+  await recordMemoryOperationChange(db,ids);
+  await retireMemoryProducts(db,ids);
+  return ids;
 }

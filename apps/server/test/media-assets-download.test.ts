@@ -9,9 +9,9 @@ import {join} from 'node:path';
 import {MEDIA_CATALOG,MediaAssets} from '../src/media-assets.js';
 
 const turn=()=>new Promise<void>(resolve=>setImmediate(resolve));
-async function until(condition:()=>boolean,message:string){
+async function until(condition:()=>boolean|Promise<boolean>,message:string){
  const deadline=performance.now()+2000;
- while(!condition()){assert.ok(performance.now()<deadline,message);await turn();}
+ while(!await condition()){assert.ok(performance.now()<deadline,message);await turn();}
 }
 type Request={source:string;offset:number;response:ServerResponse};
 function headers(request:Request,data:Buffer){

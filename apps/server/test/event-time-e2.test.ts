@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -7,18 +8,19 @@ import test from 'node:test';
 import { resolveCaptureEventTime } from '@mote/shared';
 import { EvidenceStore } from '../src/evidence-store.js';
 import { FactStreamReader } from '../src/fact-stream.js';
-import { initializeReadModels } from '../src/read-models.js';
+import { SourceStore } from '../src/sources.js';
 import { MemoryStore, openMemoryRecords } from '../src/memory.js';
 import { normalizeModelEventTime } from '../src/memory-validation.js';
 import { ClimateMapStore } from '../src/plugins/climate-map/store.js';
 import { createMoteContextPort } from '../src/plugins/plugin-context-service.js';
 import { PluginStorageEngine } from '../src/plugins/plugin-storage.js';
 
-function makeTempStore(t: test.TestContext): EvidenceStore {
+async function makeTempStore(t: test.TestContext): Promise<EvidenceStore> {
   const dir = mkdtempSync(join(tmpdir(), 'mote-e2-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const store = new EvidenceStore(dir, { dbPath: join(dir, 'evidence.db') });
-  t.after(() => store.close());
+  const store = await openTestStore(dir);
+  t.after(async () => { await store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const sources = new SourceStore(store);
+  for (const id of ['src-rec', 'src-import']) await sources.register({ id, name: id, kind: 'custom', deviceId: 'phone-1', platform: 'android' });
   return store;
 }
 
@@ -118,8 +120,8 @@ test('resolveCaptureEventTime resolves document.inferredAt, originalMetadata hin
   assert.equal(explicitRecorded.effectiveAt, '2025-05-01T08:00:00.000Z');
 });
 
-test('initializeReadModels idempotently upgrades previously unknown call-recording captures to inferred', t => {
-  const store = makeTempStore(t);
+test('ingest resolves unknown call-recording time once and replay preserves its inferred projection', async t => {
+  const store = await makeTempStore(t);
   const id = randomUUID();
   const capturedAt = '2026-03-20T09:00:00.000Z';
   const payload = {
@@ -132,7 +134,6 @@ test('initializeReadModels idempotently upgrades previously unknown call-recordi
     appName: 'Files',
     windowTitle: 'CallRecord_2025-04-10_19-30-22.m4a',
     capturedAt,
-    receivedAt: capturedAt,
     durationMs: 0,
     ocrText: 'Call transcript discussing Q2 launch',
     privacy: { excluded: false, redacted: false, mode: 'none', collection: 'content' },
@@ -142,26 +143,24 @@ test('initializeReadModels idempotently upgrades previously unknown call-recordi
       revision: 'r1',
       layer: 'original',
       mimeType: 'audio/m4a',
-      metadata: { file: { deviceTimeZone: 'Asia/Shanghai' } },
+      metadata: { version: 1, file: { deviceTimeZone: 'Asia/Shanghai' } },
       document: { timeBasis: 'unknown', path: '/Recordings/CallRecord_2025-04-10_19-30-22.m4a' },
     },
   };
-  store.db.prepare(
-    'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status) VALUES(?,?,?,?,?,?,?,?,?)',
-  ).run(id, 'phone-1', capturedAt, capturedAt, JSON.stringify(payload), `fp-${id}`, null, 'audio/m4a', 'indexed');
-
-  // Simulate pre-E2 state where row had event_time_basis='unknown' and context_at=capturedAt
-  store.db.prepare("UPDATE captures SET context_at=?, context_end=?, event_time_basis='unknown' WHERE id=?").run(capturedAt, capturedAt, id);
-
-  initializeReadModels(store.db);
-
-  const row = store.db.prepare('SELECT context_at, event_time_basis FROM captures WHERE id=?').get(id) as { context_at: string; event_time_basis: string };
+  // Epoch 8 builds the read model on ingest. The SQLite reopen backfill
+  // becomes a check that an unknown basis is projected once, even on replay.
+  const read = () => store.db.get<{context_at: Date; event_time_basis: string; version: string}>(
+    'SELECT context_at, event_time_basis, xmin::text AS version FROM items WHERE id=$1', [id]);
+  assert.equal((await store.ingest(payload)).duplicate, false);
+  const row = (await read())!;
+  assert.equal((await store.ingest(payload)).duplicate, true);
+  assert.deepEqual(await read(), row);
   assert.equal(row.event_time_basis, 'inferred');
-  assert.equal(row.context_at, '2025-04-10T11:30:22.000Z');
+  assert.equal(row.context_at.toISOString(), '2025-04-10T11:30:22.000Z');
 });
 
 test('Memory independent eventTime normalizes partial precisions, supports overlap queries without weakening strict disclosure after/before, and places memories accurately in Climate Map', async t => {
-  const store = makeTempStore(t);
+  const store = await makeTempStore(t);
   const memories: MemoryStore = openMemoryRecords(store);
 
   // Verify partial precision normalization
@@ -183,7 +182,7 @@ test('Memory independent eventTime normalizes partial precisions, supports overl
   });
 
   // Insert two original captures on different dates
-  const insertCap = (at: string, text: string, extra?: Record<string, unknown>) => {
+  const insertCap = async (at: string, text: string, extra?: Record<string, unknown>) => {
     const id = randomUUID();
     const record = {
       id,
@@ -195,21 +194,18 @@ test('Memory independent eventTime normalizes partial precisions, supports overl
       appName: 'Notes',
       windowTitle: 'Journal',
       capturedAt: at,
-      receivedAt: at,
       durationMs: 0,
       ocrText: text,
       privacy: { excluded: false, redacted: false, mode: 'none', collection: 'content' },
       ...extra,
     };
-    store.db.prepare(
-      'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status) VALUES(?,?,?,?,?,?,?,?,?)',
-    ).run(id, 'mac-1', at, at, JSON.stringify(record), `fp-${id}`, null, null, 'indexed');
+    await store.ingest(record);
     return id;
   };
 
-  const capMar01 = insertCap('2026-03-01T04:00:00.000Z', 'Started planning the spring mountain hike.');
-  const capMar15 = insertCap('2026-03-15T04:00:00.000Z', 'Retrospective note: we actually hiked the ridge on March 8th and felt energized.');
-  const capInferred = insertCap('2026-03-20T09:00:00.000Z', 'Imported diary entry about rainy autumn reading.', {
+  const capMar01 = await insertCap('2026-03-01T04:00:00.000Z', 'Started planning the spring mountain hike.');
+  const capMar15 = await insertCap('2026-03-15T04:00:00.000Z', 'Retrospective note: we actually hiked the ridge on March 8th and felt energized.');
+  const capInferred = await insertCap('2026-03-20T09:00:00.000Z', 'Imported diary entry about rainy autumn reading.', {
     source: 'file',
     windowTitle: '2026-03-04-diary.md',
     provenance: {
@@ -228,7 +224,7 @@ test('Memory independent eventTime normalizes partial precisions, supports overl
   });
 
   // Extract Memory 1: independent eventTime (Mar 8) decoupled from validFrom (Mar 15)
-  const m1 = memories.extract({
+  const m1 = (await memories.extract({
     runId: 'run-e2-1',
     answer: JSON.stringify({
       memories: [{
@@ -244,11 +240,11 @@ test('Memory independent eventTime normalizes partial precisions, supports overl
     }),
     citations: [{ id: capMar15, capturedAt: '2026-03-15T04:00:00.000Z', source: 'note', title: 'Journal' }],
     usage: { model: 'test-model' },
-  }, 'test-model', { timeZone: 'Asia/Shanghai', at: '2026-03-15T05:00:00.000Z' }).items[0]!;
-  memories.publish(m1.id, m1.version, '2026-03-15T05:01:00.000Z');
+  }, 'test-model', { timeZone: 'Asia/Shanghai', at: '2026-03-15T05:00:00.000Z' })).items[0]!;
+  await memories.publish(m1.id, m1.version, '2026-03-15T05:01:00.000Z');
 
   // Extract Memory 2: multi-evidence memory spanning Mar 1 and Mar 15 (no explicit eventTime)
-  const m2 = memories.extract({
+  const m2 = (await memories.extract({
     runId: 'run-e2-2',
     answer: JSON.stringify({
       memories: [{
@@ -268,11 +264,11 @@ test('Memory independent eventTime normalizes partial precisions, supports overl
       { id: capMar15, capturedAt: '2026-03-15T04:00:00.000Z', source: 'note', title: 'Journal' },
     ],
     usage: { model: 'test-model' },
-  }, 'test-model', { timeZone: 'Asia/Shanghai', at: '2026-03-15T05:05:00.000Z' }).items[0]!;
-  memories.publish(m2.id, m2.version, '2026-03-15T05:06:00.000Z');
+  }, 'test-model', { timeZone: 'Asia/Shanghai', at: '2026-03-15T05:05:00.000Z' })).items[0]!;
+  await memories.publish(m2.id, m2.version, '2026-03-15T05:06:00.000Z');
 
   // Extract Memory 3: derived from inferredAt capture
-  const m3 = memories.extract({
+  const m3 = (await memories.extract({
     runId: 'run-e2-3',
     answer: JSON.stringify({
       memories: [{
@@ -286,25 +282,25 @@ test('Memory independent eventTime normalizes partial precisions, supports overl
     }),
     citations: [{ id: capInferred, capturedAt: '2026-03-20T09:00:00.000Z', source: 'file', title: '2026-03-04-diary.md' }],
     usage: { model: 'test-model' },
-  }, 'test-model', { timeZone: 'Asia/Shanghai', at: '2026-03-20T09:05:00.000Z' }).items[0]!;
-  memories.publish(m3.id, m3.version, '2026-03-20T09:06:00.000Z');
+  }, 'test-model', { timeZone: 'Asia/Shanghai', at: '2026-03-20T09:05:00.000Z' })).items[0]!;
+  await memories.publish(m3.id, m3.version, '2026-03-20T09:06:00.000Z');
 
-  // Verify stored SQLite event columns
-  const m1Row = store.db.prepare('SELECT event_start, event_end, event_time_basis FROM memories WHERE id=?').get(m1.id) as { event_start: string; event_end: string; event_time_basis: string };
-  assert.equal(m1Row.event_start, '2026-03-07T16:00:00.000Z'); // 2026-03-08T00:00:00+08:00
+  // Verify stored PostgreSQL event columns
+  const m1Row = await store.db.get('SELECT event_start, event_end, event_time_basis FROM memories WHERE id=$1', [m1.id]) as { event_start: Date; event_end: Date; event_time_basis: string };
+  assert.equal(m1Row.event_start.toISOString(), '2026-03-07T16:00:00.000Z'); // 2026-03-08T00:00:00+08:00
   assert.equal(m1Row.event_time_basis, 'occurred');
 
-  const m3Row = store.db.prepare('SELECT event_start, event_time_basis FROM memories WHERE id=?').get(m3.id) as { event_start: string; event_time_basis: string };
-  assert.equal(m3Row.event_start, '2026-03-04T12:00:00.000Z');
+  const m3Row = await store.db.get('SELECT event_start, event_time_basis FROM memories WHERE id=$1', [m3.id]) as { event_start: Date; event_time_basis: string };
+  assert.equal(m3Row.event_start.toISOString(), '2026-03-04T12:00:00.000Z');
   assert.equal(m3Row.event_time_basis, 'inferred');
 
   // Overlap query (eventAfter / eventBefore) finds m2 across the middle of its Mar 1 .. Mar 15 span
-  const overlap = memories.page({ includeHistory: true, eventAfter: '2026-03-05T00:00:00.000Z', eventBefore: '2026-03-06T00:00:00.000Z' });
+  const overlap = await memories.page({ includeHistory: true, eventAfter: '2026-03-05T00:00:00.000Z', eventBefore: '2026-03-06T00:00:00.000Z' });
   assert.ok(overlap.items.some(item => item.id === m2.id), 'eventAfter/eventBefore overlap finds multi-evidence memory spanning the window');
   assert.ok(!overlap.items.some(item => item.id === m1.id), 'm1 on Mar 8 does not match Mar 5 window');
 
   // Strict disclosure query (after / before) still rejects m2 because Mar 1 evidence is outside [Mar 5, Mar 16)
-  const strict = memories.page({ includeHistory: true, after: '2026-03-05T00:00:00.000Z', before: '2026-03-16T00:00:00.000Z' });
+  const strict = await memories.page({ includeHistory: true, after: '2026-03-05T00:00:00.000Z', before: '2026-03-16T00:00:00.000Z' });
   assert.ok(!strict.items.some(item => item.id === m2.id), 'strict after/before still enforces ALL-evidence containment for disclosure security');
   assert.ok(strict.items.some(item => item.id === m1.id), 'm1 whose sole evidence is Mar 15 satisfies strict window');
 

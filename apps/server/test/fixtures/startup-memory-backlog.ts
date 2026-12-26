@@ -40,7 +40,7 @@ if(mode==='seed'){
   // claims above remain unactivated. Recovering this independent manual job
   // exercises the same native-stage binding read against the whole backlog.
   const manualId=await withFixtureOwnerModelWork(node,async()=>{
-   const job=node.memoryPipeline.create({evidenceIds:[receipt.id],evidenceRanges});void node.memoryPipeline.run(job.id).catch(()=>{});return job.id;
+   const job=await node.memoryPipeline.create({evidenceIds:[receipt.id],evidenceRanges});void node.memoryPipeline.run(job.id).catch(()=>{});return job.id;
   });
   await writeFile(join(directory,'expected.json'),JSON.stringify({ids,manualId,receiptId:receipt.id,text}),{mode:0o600});
  }finally{await node.app.close();}

@@ -1,3 +1,4 @@
+import {setFixtureModelProcessing} from './fixtures/model-authorization.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -6,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
-import { RETIRED_U4_1_TABLES } from '../src/unified-storage.js';
+import { RETIRED_U4_1_TABLES } from './fixtures/retired-tables.js';
 
 const inactive = {
   configured: false,
@@ -50,13 +51,15 @@ test('U4-1: retires 8 source/settings/sub-queue tables, preserves /api/sources D
 
   for (const table of RETIRED_U4_1_TABLES) {
     assert.equal(
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table),
+      await db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname=$1", [table]),
       undefined,
       `retired table ${table} must not exist`,
     );
   }
-  assert.equal(db.prepare("SELECT value FROM runtime_state WHERE key='backend_epoch'").get()?.value, '7');
-  assert.ok(db.prepare("SELECT value FROM runtime_state WHERE key='background-model-authorization'").get());
+  assert.equal((await db.get("SELECT value FROM runtime_state WHERE key='backend_epoch'"))?.value, '8');
+  // The setting is now materialized at the first owner command.
+  await setFixtureModelProcessing(node,'off');
+  assert.ok(await db.get("SELECT value FROM runtime_state WHERE key='background-model-authorization'"));
 
   // Lazy IngestPipeline placeholder sources (config_json='{}') must not leak into /api/sources.
   const capRes = await node.app.inject({
@@ -84,7 +87,7 @@ test('U4-1: retires 8 source/settings/sub-queue tables, preserves /api/sources D
   assert.ok(!beforeIds.some(id => id.startsWith('device:')), `lazy source leaked into /api/sources: ${beforeIds.join(',')}`);
 
   // Register source, upsert 2 revisions, verify history/head, tombstone deletion, and 410 on deleted revision.
-  const registered = node.sources.register({
+  const registered = await node.sources.register({
     id: 'u4-1-src',
     name: 'U4-1 Source',
     kind: 'custom',
@@ -92,7 +95,7 @@ test('U4-1: retires 8 source/settings/sub-queue tables, preserves /api/sources D
     platform: 'import',
   });
   assert.equal(registered.id, 'u4-1-src');
-  assert.equal(db.prepare('SELECT kind, enabled FROM sources WHERE id=?').get('u4-1-src')?.kind, 'custom');
+  assert.equal((await db.get('SELECT kind, enabled FROM sources WHERE id=$1', ['u4-1-src']))?.kind, 'custom');
 
   const r1 = await node.sources.upsert('u4-1-src', {
     externalId: 'doc-1',
@@ -112,11 +115,11 @@ test('U4-1: retires 8 source/settings/sub-queue tables, preserves /api/sources D
     title: 'Second',
     text: 'Body v2',
   });
-  assert.equal(node.sources.getItem('u4-1-src', 'doc-1')?.captureId, r2.id);
-  assert.equal(node.sources.history('u4-1-src', 'doc-1').length, 2);
+  assert.equal((await node.sources.getItem('u4-1-src', 'doc-1'))?.captureId, r2.id);
+  assert.equal((await node.sources.history('u4-1-src', 'doc-1')).length, 2);
 
   // Soft delete via Store keeps source_version tombstone -> 410 on duplicate re-ingest.
-  node.store.delete(r1.id);
+  await node.store.delete(r1.id);
   await assert.rejects(
     () => node.sources.upsert('u4-1-src', {
       externalId: 'doc-1',
@@ -131,12 +134,12 @@ test('U4-1: retires 8 source/settings/sub-queue tables, preserves /api/sources D
   );
 
   // Update owner account & context & toggle enabled.
-  const updated = node.sources.update('u4-1-src', { enabled: false, ownerRelation: 'owner' });
+  const updated = await node.sources.update('u4-1-src', { enabled: false, ownerRelation: 'owner' });
   assert.equal(updated.enabled, false);
-  assert.equal(db.prepare('SELECT enabled FROM sources WHERE id=?').get('u4-1-src')?.enabled, 0);
+  assert.equal((await db.get('SELECT enabled FROM sources WHERE id=$1', ['u4-1-src']))?.enabled, false);
 
   // Delete source removes it cleanly without FK errors.
-  assert.equal(node.sources.deleteSource('u4-1-src'), true);
-  assert.throws(() => node.sources.getSource('u4-1-src'), { statusCode: 404 });
-  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.equal(await node.sources.deleteSource('u4-1-src'), true);
+  await assert.rejects(async () => await node.sources.getSource('u4-1-src'), { statusCode: 404 });
+  assert.deepEqual(await db.all('SELECT conname FROM pg_constraint WHERE connamespace=current_schema()::regnamespace AND contype=\'f\' AND NOT convalidated'), []);
 });

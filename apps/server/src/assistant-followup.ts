@@ -1,3 +1,4 @@
+import {asyncMap,asyncFilter,asyncSome,asyncEvery} from './async-collections.js';
 import {createHash} from 'node:crypto';
 import {yieldTurn} from './event-loop-yield.js';
 import {z} from 'zod';
@@ -19,7 +20,7 @@ import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import type {ContextRecallService,RelatedMaterialLead} from './context-recall.js';
 import {findShadowedMaterialDuplicate} from './cross-source-dedup.js';
 import {FileObservationReader,type FileObservation} from './file-observations.js';
-import {readCurrentMemoryPage} from './current-memory.js';
+import {readCurrentMemoryDetails} from './current-memory.js';
 import {EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import {parseMaterialRef,type CodingRequest,type MaterialStore} from './materials.js';
 import type {ModelConnection} from './background-model-authorization.js';
@@ -32,10 +33,7 @@ import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records
 import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
 import type {EventFields,ServerDiagnostics} from './diagnostics.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
-import {readLanes} from './read-lanes.js';
-import {pendingFollowups,retryCandidates} from './assistant-discovery.js';
-import {readFollowupStatus,type FollowupPolicy} from './assistant-followup-status.js';
-import {ASSISTANT_REVISION} from './projection-revisions.js';
+import {AssistantFollowupStorage,type FollowupPolicy} from './assistant-followup-storage.js';
 
 // The transport ceiling is not a packing target. Leave room for small context
 // changes while the complete provider request keeps its own budget gate.
@@ -181,14 +179,14 @@ const inputSchema=z.object({operationId:z.string().min(1).max(512),requestId:z.s
  mode:z.discriminatedUnion('kind',[z.object({kind:z.literal('change')}).strict(),z.object({kind:z.literal('briefing'),after:z.string().datetime({offset:true}),before:z.string().datetime({offset:true})}).strict()]),
 }).strict().refine(value=>value.mode.kind!=='briefing'||Date.parse(value.mode.after)<Date.parse(value.mode.before));
 type Input=z.infer<typeof inputSchema>;
-type Card=ReturnType<AssistantCards['review']>['items'][number];
+type Card=Awaited<ReturnType<AssistantCards['review']>>['items'][number];
 type CardPin=Pick<Card,'id'|'revision'|'state'|'kind'>&{version?:string;matterId?:string|null;evidenceStale?:boolean;acceptedTaskId?:string|null;feedbackDigest?:string;feedback:Pick<Card['feedback'][number],'action'>[]};
-type Commitment=ReturnType<AssistantCommitments['get']>;
+type Commitment=Awaited<ReturnType<AssistantCommitments['get']>>;
 type RecordingInput={captureId:string;materialRef:string;evidenceIds:string[];at:string;changed:boolean};
 type ActivityOriginal={id:string;offset:number;quote:string;materialRef:string};
 type Snapshot={input:Input;questionPins?:{id:string;revision:number}[];batchId:string;cards:CardPin[];commitments:Commitment[];matterRevisions:{id:string;revision:number}[];
  memoryRevisions:{id:string;version:number;fingerprint:string}[];materialRefs:string[];evidenceIds:string[];dependencies:string[];suppressionIds:string[];
- materialProducts:{ref:string;products:string[];nextCursor:string|null;coverage:ReturnType<AssistantUnderstandingReader['read']>['coverage']}[];
+ materialProducts:{ref:string;products:string[];nextCursor:string|null;coverage:Awaited<ReturnType<AssistantUnderstandingReader['read']>>['coverage']}[];
  codingRequests?:{materialId:string;requests:CodingRequest[]}[];
  recordings?:RecordingInput[];topicMatters?:{id:string;revision:number}[];
  pins:SourceContextDeclaration[];originals:{id:string;offset:number;quote:string}[];workEvidence?:{id:string;offset:number;quote:string}[];activityOriginals?:ActivityOriginal[];observations:FileObservation[];historicalIds:string[];admission:BatchAdmission;
@@ -280,6 +278,7 @@ Cite activityOriginals or workEvidence ({evidenceIndex|workEvidenceIndex,quote?}
  * original receipt is created here; tasks retain the private snapshot. */
 export class AssistantFollowup {
  private readonly tasks:TaskRecords;
+ private readonly persistence:AssistantFollowupStorage;
  private readonly understanding:AssistantUnderstandingReader;
  private readonly files:FileObservationReader;
  private readonly deferredBackoff=new Map<string,{attempts:number;nextAt:number;stamp:string}>();
@@ -291,119 +290,75 @@ export class AssistantFollowup {
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly reader:EvidenceReader,
   private readonly cards:AssistantCards,private readonly commitments:AssistantCommitments,private readonly matters:AssistantMatters,
   private readonly batch:BatchProcessing,private readonly assertCurrent:AssertTaskCurrent,private readonly now=()=>new Date().toISOString(),private readonly control?:BackgroundModelAuthorization,
-  private readonly allowsAutomatic:(ids:readonly string[])=>boolean=()=>false,private readonly diagnostics?:Pick<ServerDiagnostics,'record'>&Partial<Pick<ServerDiagnostics,'accepts'>>,
+  private readonly allowsAutomatic:(ids:readonly string[])=>boolean|Promise<boolean>=()=>false,private readonly diagnostics?:Pick<ServerDiagnostics,'record'>&Partial<Pick<ServerDiagnostics,'accepts'>>,
   private readonly questions?:Pick<OwnerQuestionsPort,'get'|'page'>,
   private readonly requestCapacity?:(input?:Pick<QueryInput,'modelProfileId'|'modelOverride'|'modelBudget'>)=>AssistantRequestCapacity|undefined,
-  private readonly defaultTimeZone?:()=>string,
+  private readonly defaultTimeZone?:()=>string|Promise<string>,
   private readonly runtimeOptions?:{
    getSettings?:()=>AssistantSettings;
    contextRecall?:ContextRecallService;
    ownerIdentity?:OwnerIdentityService;
    ambientContext?:AmbientContextResolver;
   }){
+  this.persistence=new AssistantFollowupStorage(store);
   this.tasks=new TaskRecords(store);this.understanding=new AssistantUnderstandingReader(store,materials,reader);this.files=new FileObservationReader(reader);
-  this.pruneSettledAutomaticFollowups();
  }
+ initialize(){return this.persistence.initialize();}
  private settings():AssistantSettings{
   return this.runtimeOptions?.getSettings?.()??DEFAULT_ASSISTANT_SETTINGS;
  }
  private backfillMaxAgeMs():number{
   return this.settings().backfillDays*86_400_000;
  }
- private isHistoricalItem(input:{contentAt?:string;ingestedAt?:string;title?:string|null;modifiedAt?:string|null;timeZone?:string|null}):boolean{
+ private async isHistoricalItem(input:{contentAt?:string;ingestedAt?:string;title?:string|null;modifiedAt?:string|null;timeZone?:string|null}):Promise<boolean>{
   return isHistoricalContentBackfill({
    contentAt:input.contentAt,
    ingestedAt:input.ingestedAt,
    title:input.title??undefined,
    modifiedAt:input.modifiedAt??undefined,
-   timeZone:input.timeZone??this.resolveTimeZone(),
+   timeZone:input.timeZone??await this.resolveTimeZone(),
   },this.backfillMaxAgeMs());
  }
- private static readonly SETTLED_PRUNE_KEY='assistant-followup-prune-v1';
  private isSettledSnapshot(value:unknown):value is {settled:true;input:Input;admission:Snapshot['admission'];batchId:string}{
   return Boolean(value&&typeof value==='object'&&(value as {settled?:unknown}).settled===true);
- }
- /** Slim persisted payloads and redundant task_evidence on settled automatic
-  * assistant-followup operations (keeping head rows + tiny summary result).
-  * Never touches user-initiated assistant.task, manual followups, or active/blocked work. */
- private pruneSettledAutomaticFollowup(operationId:string){
-  if(!operationId.startsWith('assistant-followup:'))return;
-  const db=this.store.db;
-  const head=db.prepare("SELECT id,state,input_json FROM task_records WHERE operation_id=? AND kind='assistant.followup'").get(operationId) as {id:string;state:string;input_json:string|null}|undefined;
-  if(!head||!['succeeded','cancelled','stale'].includes(head.state))return;
-  let parsed:Record<string,unknown>|undefined;
-  if(head.input_json){
-   try{parsed=JSON.parse(head.input_json.startsWith('json:')?head.input_json.slice(5):head.input_json) as Record<string,unknown>;}catch{return;}
-   const admission=(parsed?.admission as {kind?:unknown}|undefined)?.kind;
-   if(admission!=='automatic')return;
-  }
-  const own=!db.isTransaction;
-  if(own)db.exec('BEGIN IMMEDIATE');
-  try{
-   db.prepare("UPDATE task_records SET input_json=NULL,result_json=NULL WHERE operation_id=? AND kind IN ('batch','batch.item') AND (input_json IS NOT NULL OR result_json IS NOT NULL)").run(operationId);
-   if(head.state==='succeeded'&&parsed&&!parsed.settled&&parsed.input&&parsed.admission&&typeof parsed.batchId==='string'){
-    const compact=JSON.stringify({settled:true,input:parsed.input,admission:parsed.admission,batchId:parsed.batchId});
-    db.prepare('UPDATE task_records SET input_json=? WHERE id=?').run(compact,head.id);
-   }else if(head.state!=='succeeded'){
-    db.prepare('UPDATE task_records SET input_json=NULL,result_json=NULL WHERE id=? AND (input_json IS NOT NULL OR result_json IS NOT NULL)').run(head.id);
-   }
-   db.prepare("DELETE FROM evidence_links WHERE owner_type='task' AND owner_id IN (SELECT id FROM task_records WHERE operation_id=? AND kind IN ('assistant.followup','batch','batch.item'))").run(operationId);
-   if(own)db.exec('COMMIT');
-  }catch(error){
-   if(own&&db.isTransaction)db.exec('ROLLBACK');
-   throw error;
-  }
- }
- private pruneSettledAutomaticFollowups(){
-  const db=this.store.db;
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get())return;
-  if(db.prepare('SELECT 1 FROM runtime_state WHERE key=?').get(AssistantFollowup.SETTLED_PRUNE_KEY))return;
-  const ops=db.prepare("SELECT DISTINCT operation_id FROM task_records WHERE operation_id LIKE 'assistant-followup:%' AND kind='assistant.followup' AND state IN ('succeeded','cancelled','stale')").all() as {operation_id:string}[];
-  for(const {operation_id} of ops)this.pruneSettledAutomaticFollowup(operation_id);
-  db.prepare('INSERT OR REPLACE INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run(AssistantFollowup.SETTLED_PRUNE_KEY,'1',new Date().toISOString());
  }
  private resolveTimeZone(explicit?:string,scopeZone?:string){
   return explicit??scopeZone??this.defaultTimeZone?.();
  }
- private transaction<T>(run:()=>T):T{
-  this.store.db.exec('SAVEPOINT assistant_followup_write');
-  try{const result=run();this.store.db.exec('RELEASE assistant_followup_write');return result;}
-  catch(error){this.store.db.exec('ROLLBACK TO assistant_followup_write; RELEASE assistant_followup_write');throw error;}
- }
- private prior(input:Input,admission:Snapshot['admission']){
-  const prior=this.store.db.prepare('SELECT id FROM task_records WHERE request_id=?').get('assistant-followup:'+input.requestId);
+ private async prior(input:Input,admission:Snapshot['admission']){
+  const prior=await this.persistence.existing(input.requestId);
   if(!prior)return;
-  const task=this.tasks.get(String(prior.id));
-  const saved=this.readSnapshot(task);
+  const task=await this.tasks.get(prior);
+  const saved=await this.readSnapshot(task);
   if(task.kind!=='assistant.followup'||canonicalRecipeJson(saved.input)!==canonicalRecipeJson(input)||canonicalRecipeJson(saved.admission)!==canonicalRecipeJson(admission))throw new StoreError('Assistant request ID was reused with different input',409);
   return task;
  }
  /** A product checkpoint joins the same transaction as admission, so recovery
   * cannot lose the link to an already queued analysis. */
- async start(raw:Input,admission:{identities:readonly string[];connections:ModelConnection[]},assertActive:()=>void=()=>{},accepted:(task:TaskRecord)=>void=()=>{}){
-  return this.analyze(raw,{kind:'manual',identities:[...admission.identities].sort(),connections:[...admission.connections].sort((a,b)=>a.id.localeCompare(b.id)||a.fingerprint.localeCompare(b.fingerprint))},assertActive,accepted,undefined,true);
+ async start(raw:Input,admission:{identities:readonly string[];connections:ModelConnection[]},assertActive:()=>void|Promise<void>=()=>{},accepted:(task:TaskRecord)=>void|Promise<void>=()=>{}){
+  return await this.analyze(raw,{kind:'manual',identities:[...admission.identities].sort(),connections:[...admission.connections].sort((a,b)=>a.id.localeCompare(b.id)||a.fingerprint.localeCompare(b.fingerprint))},assertActive,accepted,undefined,true);
  }
- private async analyze(raw:Input,selectedAdmission:BatchAdmission,assertActive:()=>void,accepted:(task:TaskRecord)=>void,submit?:(request:BatchRequest)=>TaskRecord,allowSavedContext=false,changedRefs?:ReadonlySet<string>){
+ private async analyze(raw:Input,selectedAdmission:BatchAdmission,assertActive:()=>void|Promise<void>,accepted:(task:TaskRecord)=>void|Promise<void>,submit?:(request:BatchRequest)=>Promise<TaskRecord>,allowSavedContext=false,changedRefs?:ReadonlySet<string>){
   if(this.closed)throw new StoreError('Assistant consumer is closed',409);
-  assertActive();
+  await assertActive();
   const input=inputSchema.parse(raw),scope=input.scope;
   if(empty(scope))throw new StoreError('Assistant analysis has an empty evidence scope',409);
   if(new Set(input.materialRefs).size!==input.materialRefs.length)throw new StoreError('Material references must be distinct');
-  const accept=(task:TaskRecord)=>this.transaction(()=>{assertActive();accepted(task);return task;});
-  const prior=this.prior(input,selectedAdmission);if(prior)return accept(prior);
-  const asOf=this.now(),views:ReturnType<AssistantUnderstandingReader['read']>[]=[];
-  for(const ref of input.materialRefs){assertActive();views.push(this.understanding.read({ref,scope,limit:10}));await yieldTurn();assertActive();}
+  const accept=async (task:TaskRecord)=>await this.persistence.commit(async()=>{await assertActive();await accepted(task);return task;});
+  const prior=await this.prior(input,selectedAdmission);if(prior)return await accept(prior);
+  const asOf=this.now(),views:Awaited<ReturnType<AssistantUnderstandingReader['read']>>[]=[];
+  for(const ref of input.materialRefs){await assertActive();views.push(await this.understanding.read({ref,scope,limit:10}));await yieldTurn();await assertActive();}
   const questionPins=[...(input.ownerQuestions??[])];
   if(this.questions)for(const view of views){let cursor:string|undefined;do{
-   const page=this.questions.page({materialId:view.material.id,state:['open','deferred','closed'],limit:100,cursor});
+   const page=await this.questions.page({materialId:view.material.id,state:['open','deferred','closed'],limit:100,cursor});
    for(const question of page.items)if(question.materialRef===view.material.ref&&question.evidence.every(span=>view.disclosureDependencies.ids.includes(span.id))&&!questionPins.some(pin=>pin.id===question.id))questionPins.push({id:question.id,revision:question.revision});
    if(questionPins.length>100)throw new StoreError('Assistant owner questions exceed the bounded review',413);
    cursor=page.nextCursor??undefined;
   }while(cursor);}
   questionPins.sort((a,b)=>a.id.localeCompare(b.id));
-  const fileRecords=this.store.evidenceMetadata(unique(views.flatMap(view=>view.disclosureDependencies.ids)))
+  const fileRecords=(await this.store.evidenceMetadata(unique(views.flatMap(view=>view.disclosureDependencies.ids))))
    .filter(record=>record.source==='file'&&record.provenance);
-  const observations=fileRecords.map(record=>this.files.read({captureId:record.id,scope}));
+  const observations=await asyncMap(fileRecords,async record=>await this.files.read({captureId:record.id,scope}));
   const recordings:RecordingInput[]=input.mode.kind==='change'?views.flatMap(view=>{
    const {material}=view;
    const record=fileRecords.find(value=>value.provenance?.sourceId===material.origin.sourceId&&value.provenance.externalId===material.origin.externalId&&
@@ -414,18 +369,18 @@ export class AssistantFollowup {
   const materialProducts=views.map(view=>({ref:view.material.ref,products:view.products.map(product=>product.ref),nextCursor:view.nextCursor,coverage:view.coverage}));
   const workEvidence=input.mode.kind==='change'?workEvidenceForProducts(views.filter(view=>
    view.material.kind==='mote.coding-session'&&(changedRefs?.has(view.material.ref)??true)).flatMap(view=>view.products)):[];
-  const memoryPage=await readCurrentMemoryPage(this.reader,scope,{level:'detail',limit:10,asOf});
-  const review=this.cards.review(scope),commitmentPage=this.commitments.page({scope,limit:30});
+  const memoryPage=await readCurrentMemoryDetails(this.reader,scope,{level:'detail',limit:10,asOf});
+  const review=await this.cards.review(scope),commitmentPage=await this.commitments.page({scope,limit:30});
   if(commitmentPage.nextCursor)throw new StoreError('Assistant commitments exceed the bounded review; narrow the scope',413);
   const cards=review.items,contextCards=cards.filter(card=>!suppressionOnly(card));
   // Unsuppressed history still needs a grant to interpret or update the issue.
   // A never-remind issue is retained only as an owner constraint, without prose.
   if(contextCards.some(historicalCard)){
-   const historical=this.historicalDependencies(unique([...contextCards.flatMap(card=>card.disclosureDependencies.ids),...memoryPage.items.flatMap(memory=>[memory.id,...memory.evidenceIds])]),observations,scope);
+   const historical=await this.historicalDependencies(unique([...contextCards.flatMap(card=>card.disclosureDependencies.ids),...memoryPage.items.flatMap(memory=>[memory.id,...memory.evidenceIds])]),observations,scope);
    if(!historical?.length)throw new StoreError('Historical assistant context requires a current-evidence review',409);
   }
   const commitments=commitmentPage.items;
-  const matterPage=this.matters.page({state:'active',limit:100});
+  const matterPage=await this.matters.page({state:'active',limit:100});
   if(matterPage.nextCursor)throw new StoreError('Assistant matters exceed the bounded review; narrow the scope',413);
   const readable=new Set([...views.flatMap(view=>view.disclosureDependencies.ids),...memoryPage.items.flatMap(memory=>memory.evidenceIds),
    ...contextCards.flatMap(card=>card.evidenceDependencies.ids),...commitments.flatMap(item=>item.evidenceDependencies.ids)]);
@@ -433,7 +388,7 @@ export class AssistantFollowup {
   const recordingCaptures=fileRecords.filter(record=>recordings.some(recording=>recording.changed&&recording.captureId===record.id));
   const topicMatters=matterPage.items.filter(matter=>recordingCaptures.some(recording=>recordingWithinMatter(matter.scope,recording))&&
    matter.evidenceIds.every(id=>readable.has(id)));
-  await yieldTurn();assertActive();
+  await yieldTurn();await assertActive();
   const originals:{id:string;offset:number;quote:string}[]=[];
   const activityOriginals:ActivityOriginal[]=[];
   const codingRequests:NonNullable<Snapshot['codingRequests']>=[];
@@ -445,16 +400,16 @@ export class AssistantFollowup {
    const activityInput=input.mode.kind==='change'&&(changedRefs?.has(material.ref)??true)&&
     (recording?.changed||['mote.file','mote.coding-session','mote.note'].includes(material.kind));
    if(['ready','partial'].includes(view.coverage.extraction.status)&&material.textLength){
-    const page=this.reader.materialRead({ref:material.ref,...scope,offset:0,length:Math.min(material.textLength,recording?12000:activityInput?4200:1000)});
+    const page=await this.reader.materialRead({ref:material.ref,...scope,offset:0,length:Math.min(material.textLength,recording?12000:activityInput?4200:1000)});
     const spans=page.spans.filter(span=>span.kind==='text'&&span.evidenceId&&span.evidenceOffset!==undefined);
-    const records=new Map(this.reader.memories.readCurrentEvidence(unique(spans.map(span=>span.evidenceId!))).map(record=>[record.id,record]));
+    const records=new Map((await this.reader.memories.readCurrentEvidence(unique(spans.map(span=>span.evidenceId!)))).map(record=>[record.id,record]));
     const windows=spans.flatMap(span=>{
      const record=records.get(span.evidenceId!);
      // Material pages can append a layout newline to a block; that separator
      // is not part of the cited original and must not enter the quote.
      const length=Math.min(span.pageRange.end-span.pageRange.start,(record?.ocrText.length??0)-span.evidenceOffset!);return length<1?[]:[{id:span.evidenceId!,offset:span.evidenceOffset!,length,start:span.pageRange.start}];
     });
-    try{const selected=this.understanding.readOriginals({ref:material.ref,scope,ranges:windows});
+    try{const selected=await this.understanding.readOriginals({ref:material.ref,scope,ranges:windows});
      const offered:typeof originals=[];
      for(const [index,original] of selected.entries()){
       if(!original||original.quote!==page.text.slice(windows[index].start,windows[index].start+windows[index].length))continue;
@@ -471,24 +426,24 @@ export class AssistantFollowup {
     body={text:page.text,complete:page.text.length===material.textLength&&view.coverage.extraction.status==='ready'};
    }
    for(const product of view.products)for(const original of product.sourceEvidence)originals.push({id:original.id,offset:original.offset,quote:original.quote});
-   const parent=this.materials.codingContext(material);
-   const codingChild=Boolean(parent)||this.materials.isCodingChild(material);
+   const parent=await this.materials.codingContext(material);
+   const codingChild=Boolean(parent)||await this.materials.isCodingChild(material);
    const available=parent?.requests.filter(request=>!selectedIds||selectedIds.has(request.id)).slice(0,4)??[];
-   const parentRecords=new Map(this.reader.memories.readCurrentEvidence(unique(available.map(request=>request.id))).map(record=>[record.id,record]));
-   const requests=available.filter(request=>{
+   const parentRecords=new Map((await this.reader.memories.readCurrentEvidence(unique(available.map(request=>request.id)))).map(record=>[record.id,record]));
+   const requests=await asyncFilter(available,async request=>{
     const record=parentRecords.get(request.id);
     return Boolean(record&&withinEvidenceScope(record,scope)&&record.ocrText.slice(request.offset,request.offset+request.quote.length)===request.quote&&
-      this.reader.contextDependenciesAllowed([request.id]));
+      await this.reader.contextDependenciesAllowed([request.id]));
    });
    originals.push(...requests.map(({id,offset,quote})=>({id,offset,quote})));
    if(codingChild){
     codingRequests.push({materialId:material.id,requests});
    }
-   const ambientContext=this.runtimeOptions?.ambientContext?.resolveForMaterial(material.ref,material.title);
+   const ambientContext=await this.runtimeOptions?.ambientContext?.resolveForMaterial(material.ref,material.title);
    materialContext.push({ref:material.ref,title:material.title,origin:material.origin,attributionContext:material.attributionContext,...(ambientContext?{ambientContext}:{}),coverage:view.coverage,products:view.products.map(product=>({summary:product.summary,events:product.events,workRecords:product.workRecords,generatedAt:product.generatedAt})),
     productsTruncated:Boolean(view.nextCursor),...(body?{body}:{}),...(recording?{recording:recording.changed?'new':'context'}:{}),
     ...(codingChild?{parentRequests:requests.map(({id,offset,quote,recordedAt})=>({id,offset,length:quote.length,recordedAt}))}:{})});
-   await yieldTurn();assertActive();
+   await yieldTurn();await assertActive();
   }
   const settings=this.settings();
   // Stage-1 deterministic pre-recall: pull entity/keyword-matched Memories across
@@ -499,21 +454,22 @@ export class AssistantFollowup {
   let recalledRelatedMaterials:RelatedMaterialLead[]=[];
   let stage2MaxToolCalls:number|undefined;
   if(input.mode.kind==='change'&&this.runtimeOptions?.contextRecall){
-   const selectedScopeSet=scope.evidenceIds?new Set(taskEvidenceIds(this.store,deps(scope.evidenceIds))):undefined;
-   const recallAllowed=(ids:readonly string[])=>{
+   const selectedScopeSet=scope.evidenceIds?new Set(await taskEvidenceIds(this.store,deps(scope.evidenceIds))):undefined;
+   const recallAllowed=async (ids:readonly string[])=>{
     if(!ids.length)return false;
-    if(selectedAdmission.kind==='automatic'&&!this.allowsAutomatic(ids))return false;
-    if(!this.reader.contextDependenciesAllowed(ids))return false;
+    if(selectedAdmission.kind==='automatic'&&!await this.allowsAutomatic(ids))return false;
+    if(!await this.reader.contextDependenciesAllowed(ids))return false;
     if(selectedScopeSet){
-     const expanded=taskEvidenceIds(this.store,deps(ids));
+     const expanded=await taskEvidenceIds(this.store,deps(ids));
      if(expanded.some(id=>Boolean(parseEvidenceId(id))&&!selectedScopeSet.has(id)))return false;
     }
     return true;
    };
    const titles=views.map(view=>view.material.title).filter(Boolean);
    const excerpts=materialContext.map(item=>item.body?.text??item.products.map(p=>p.summary).join(' ')).filter(Boolean);
+   const fileTimeZone=await this.resolveTimeZone(undefined,scope.timeZone);
    const contentTimes=fileRecords.map(rec=>effectiveContentTimeMs({
-    contentAt:sourceContentTime(rec),ingestedAt:rec.capturedAt,title:rec.windowTitle,modifiedAt:rec.provenance?.modifiedAt,timeZone:this.resolveTimeZone(undefined,scope.timeZone),
+    contentAt:sourceContentTime(rec),ingestedAt:rec.capturedAt,title:rec.windowTitle,modifiedAt:rec.provenance?.modifiedAt,timeZone:fileTimeZone,
    })).filter((ms):ms is number=>ms!==undefined);
    const recalled=await this.runtimeOptions.contextRecall.recall({
     titles,
@@ -538,7 +494,7 @@ export class AssistantFollowup {
    }
    recalledRelatedMaterials=recalled.relatedMaterials;
    stage2MaxToolCalls=recalled.stage2MaxToolCalls;
-   await yieldTurn();assertActive();
+   await yieldTurn();await assertActive();
   }
   // Read-only git verification for Coding sessions so already-fixed review items
   // can be resolved or skipped rather than opening stale Ideas cards.
@@ -561,23 +517,23 @@ export class AssistantFollowup {
     const status=await inspectCodingRepoGitStatus({cwd:target.cwd,sinceIso:target.sinceIso,mentionedPaths:[...target.paths]});
     if(status.available)codingGitContext.push({...status,...(target.projectName?{projectName:target.projectName}:{})});
    }
-   await yieldTurn();assertActive();
+   await yieldTurn();await assertActive();
   }
   const memoryRevisions=mergedMemories.map(memory=>({id:memory.id,version:memory.version,fingerprint:memory.fingerprint}));
-  const contextDependencies=taskEvidenceIds(this.store,deps([...views.flatMap(view=>view.disclosureDependencies.ids),...views.flatMap(view=>view.products.map(product=>{const parsed=parseArtifactRef(product.ref);if(!parsed)throw new StoreError('Semantic product reference is invalid',409);return parsed.id;})),...mergedMemories.flatMap(memory=>[memory.id,...memory.evidenceIds]),
+  const contextDependencies=await taskEvidenceIds(this.store,deps([...views.flatMap(view=>view.disclosureDependencies.ids),...views.flatMap(view=>view.products.map(product=>{const parsed=parseArtifactRef(product.ref);if(!parsed)throw new StoreError('Semantic product reference is invalid',409);return parsed.id;})),...mergedMemories.flatMap(memory=>[memory.id,...memory.evidenceIds]),
    ...contextCards.flatMap(card=>card.disclosureDependencies.ids),...commitments.flatMap(item=>item.evidenceDependencies.ids),...observations.flatMap(observation=>observation.disclosureDependencies.ids),
    ...codingRequests.flatMap(context=>context.requests.map(request=>request.id))]));
   // Suppression-only lineage still invalidates private tasks on withdrawal or
   // deletion. Shared dependencies keep their evidence role and need a grant.
-  const dependencies=unique([...contextDependencies,...taskEvidenceIds(this.store,review.disclosureDependencies)]),contextIds=new Set(contextDependencies);
+  const dependencies=unique([...contextDependencies,...await taskEvidenceIds(this.store,review.disclosureDependencies)]),contextIds=new Set(contextDependencies);
   const suppressionIds=dependencies.filter(id=>!contextIds.has(id));
-  const pendingOwnerQuestions=questionPins.map(pin=>{
-   const question=this.currentQuestion(pin);
+  const pendingOwnerQuestions=await asyncMap(questionPins,async pin=>{
+   const question=await this.currentQuestion(pin);
    if(!views.some(view=>view.material.id===question.materialId&&view.material.ref===question.materialRef)||
     question.evidence.some(span=>!contextDependencies.includes(span.id)))throw new StoreError('Assistant owner question exceeds its evidence scope',409);
    return {id:question.id,revision:question.revision,state:question.state,prompt:question.prompt,reason:question.reason,evidence:question.evidence};
   });
-  const currentRecords=this.reader.memories.readCurrentEvidence(contextDependencies);
+  const currentRecords=await this.reader.memories.readCurrentEvidence(contextDependencies);
   const currentRecordIds=new Set(currentRecords.map(record=>record.id));
   const evidenceIds=unique(contextDependencies.filter(id=>currentRecordIds.has(id)));
   const visibleRelatedMaterials=recalledRelatedMaterials.filter(lead=>!lead.captureId||currentRecordIds.has(lead.captureId));
@@ -617,102 +573,97 @@ export class AssistantFollowup {
   // full model request must still fit before any original receipt is claimed.
   const queryContext=bytes>limit&&allowSavedContext&&capacity?context:undefined;
   if(bytes>limit&&!queryContext)throw new AssistantContextLimit(bytes,{taskContextBytes:bytes,taskContextLimitBytes:limit,materialCount:views.length,...contextSectionSizes(context as Record<string,unknown>)});
-  const historicalIds=this.historicalDependencies(contextDependencies,observations,scope);
+  const historicalIds=await this.historicalDependencies(contextDependencies,observations,scope);
   if(!historicalIds)throw new StoreError('Historical assistant context requires a current-evidence review',409);
-  await yieldTurn();assertActive();
+  await yieldTurn();await assertActive();
   if(views.some(view=>!view.disclosureDependencies.complete))throw new StoreError('Assistant material lineage is incomplete',409);
-  const memoryRecords=this.reader.memories.readEvidence(unique(mergedMemories.flatMap(memory=>memory.evidenceIds)));
-  const pins=liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([...views.map(view=>view.sourceContextDependencies),...contextCards.map(card=>card.sourceContextDependencies),...commitments.map(item=>item.sourceContextDependencies),
-   ...this.materials.contextsForEvidence(memoryRecords).map(context=>sourceContextPins(context))]));
-  const timeZone=this.resolveTimeZone(undefined,scope.timeZone);
-  this.prepareRequest(withAssistantCardOutput({question,taskContext:context,evidenceIds,contextTime:asOf,executionLane:'background',...(timeZone?{timeZone}:{})},outputSchema,followupOutputFormat),originals,capacity,input.materialRefs.length===1,currentRecords);
-  await yieldTurn();assertActive();
-  const completedEarlier=this.prior(input,selectedAdmission);if(completedEarlier)return accept(completedEarlier);
+  const memoryRecords=await this.reader.memories.readEvidence(unique(mergedMemories.flatMap(memory=>memory.evidenceIds)));
+  const pins=await liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([...views.map(view=>view.sourceContextDependencies),...contextCards.map(card=>card.sourceContextDependencies),...commitments.map(item=>item.sourceContextDependencies),
+   ...(await this.materials.contextsForEvidence(memoryRecords)).map(context=>sourceContextPins(context))]));
+  const timeZone=await this.resolveTimeZone(undefined,scope.timeZone);
+  await this.prepareRequest(withAssistantCardOutput({question,taskContext:context,evidenceIds,contextTime:asOf,executionLane:'background',...(timeZone?{timeZone}:{})},outputSchema,followupOutputFormat),originals,capacity,input.materialRefs.length===1,currentRecords);
+  await yieldTurn();await assertActive();
+  const completedEarlier=await this.prior(input,selectedAdmission);if(completedEarlier)return await accept(completedEarlier);
   // The query context and task lineage already retain the relevant evidence.
   // Publication fences semantic card state (version, state, matter link, task link,
   // staleness, non-read feedback) so marking a card read does not abort in-flight work.
-  const acceptedTasks=this.cardAcceptedTaskIds(cards.map(card=>card.id));
+  const acceptedTasks=await this.persistence.cardAcceptedTaskIds(cards.map(card=>card.id));
   const cardPins:CardPin[]=cards.map(({id,revision,state,kind,version,matterId,evidenceStale,feedback})=>({
    id,revision,state,kind,version,matterId,evidenceStale:Boolean(evidenceStale),
    acceptedTaskId:acceptedTasks.get(id)??null,feedbackDigest:sha256(canonicalRecipeJson(feedback)),
    feedback:feedback.some(item=>item.action==='never_remind')?[{action:'never_remind'}]:[],
   }));
-  this.assertSnapshot({input,questionPins,batchId:'',cards:cardPins,commitments,matterRevisions:matters.map(matter=>({id:matter.id,revision:matter.revision})),memoryRevisions,materialRefs:input.materialRefs,materialProducts,evidenceIds,dependencies,suppressionIds,pins,originals,observations,historicalIds,admission:selectedAdmission});
-  await yieldTurn();assertActive();
-  return this.transaction(()=>{
-   assertActive();
-   const existing=this.prior(input,selectedAdmission);if(existing)return accept(existing);
+  await this.assertSnapshot({input,questionPins,batchId:'',cards:cardPins,commitments,matterRevisions:matters.map(matter=>({id:matter.id,revision:matter.revision})),memoryRevisions,materialRefs:input.materialRefs,materialProducts,evidenceIds,dependencies,suppressionIds,pins,originals,observations,historicalIds,admission:selectedAdmission});
+  await yieldTurn();await assertActive();
+  return await this.persistence.commit(async()=>{
+   await assertActive();
+   const existing=await this.prior(input,selectedAdmission);if(existing)return await accept(existing);
    const operationId='assistant-followup:'+sha256(canonicalRecipeJson([input.operationId,input.requestId]));
    const request={operationId,requestId:input.requestId,items:[{question,evidenceIds,...(queryContext?{}:{taskContext:context})}]};
-   const batch=submit?submit(request):this.batch.submit(request,selectedAdmission);
+   const batch=submit?await submit(request):await this.batch.submit(request,selectedAdmission);
    // The batch input contains derived context as well as original reads. Its
    // persisted parent and item must retain the same complete invalidation
    // lineage, including Memory IDs, even though those IDs are not read grants.
-   const allDependencies=taskEvidenceIds(this.store,deps(dependencies));
-   addTaskEvidence(this.store,batch.id,allDependencies);
-   for(const step of this.batch.progress(batch.id).items){const itemId=(step.input as {itemId?:unknown}).itemId;
+   const allDependencies=await taskEvidenceIds(this.store,deps(dependencies));
+   await addTaskEvidence(this.store,batch.id,allDependencies);
+   for(const step of (await this.batch.progress(batch.id)).items){const itemId=(step.input as {itemId?:unknown}).itemId;
     if(typeof itemId!=='string')throw new StoreError('Assistant batch item is unavailable',409);
-    addTaskEvidence(this.store,itemId,allDependencies);
+    await addTaskEvidence(this.store,itemId,allDependencies);
    }
    const snapshot:Snapshot={input,questionPins,batchId:batch.id,cards:cardPins,commitments,matterRevisions:matters.map(matter=>({id:matter.id,revision:matter.revision})),memoryRevisions,
     materialRefs:input.materialRefs,materialProducts,evidenceIds,dependencies,suppressionIds,pins,originals,observations,historicalIds,admission:selectedAdmission,
     ...(recordings.length?{recordings,topicMatters:topicMatters.map(({id,revision})=>({id,revision}))}:{}),
     ...(codingRequests.length?{codingRequests}:{}),...(workEvidence.length?{workEvidence}:{}),...(activityOriginals.length?{activityOriginals}:{}),...(queryContext?{queryContext}:{})};
-   this.assertSnapshot(snapshot);
-   const task=this.tasks.create({operationId,requestId:'assistant-followup:'+input.requestId,kind:'assistant.followup',input:snapshot,evidenceDependencies:deps(dependencies)},
-    ids=>this.assertDependencies(snapshot,ids),{maxInputBytes:BATCH_TASK_INPUT_MAX_BYTES});
-   accepted(task);return task;
+   await this.assertSnapshot(snapshot);
+   const task=await this.tasks.create({operationId,requestId:'assistant-followup:'+input.requestId,kind:'assistant.followup',input:snapshot,evidenceDependencies:deps(dependencies)},
+    async ids=>await this.assertDependencies(snapshot,ids),{maxInputBytes:BATCH_TASK_INPUT_MAX_BYTES});
+   await accepted(task);return task;
   });
  }
  /** Historical text is context, never a current retrieval grant. A retained
   * predecessor needs a selected file successor or a current owner correction. */
- private historicalDependencies(ids:readonly string[],observations:readonly FileObservation[],scope:QueryScope):string[]|undefined{
-  const predecessors=new Set(observations.flatMap(value=>{
-   if(!value.previous||!('captureId' in value.previous))return [];
-   // Logical identity comes from the upload registry's predecessor chain,
-   // never hashes, titles or semantic similarity. Earlier card revisions can
-   // still depend on more than the immediately preceding file version.
-   return this.store.db.prepare(`WITH RECURSIVE versions(capture_id,previous) AS (
-    SELECT item_id,json_extract(metadata_json,'$.manifest.previousRevision') FROM file_control_state WHERE id='fv:'||? AND kind='file_version'
-    UNION SELECT v.item_id,json_extract(v.metadata_json,'$.manifest.previousRevision') FROM file_control_state v
-     JOIN connector_sync_state s ON s.kind='source_version' AND s.content_text=v.item_id JOIN versions p ON json_extract(s.metadata_json,'$.revision')=p.previous
-     WHERE v.kind='file_version' AND s.item_id=? AND s.revision=?) SELECT capture_id FROM versions WHERE capture_id!=?`)
-    .all(value.current.captureId,value.sourceId,value.externalId,value.current.captureId).map(row=>String(row.capture_id));
-  })),historical:string[]=[],checkedRoots=new Set<string>();
+ private async historicalDependencies(ids:readonly string[],observations:readonly FileObservation[],scope:QueryScope):Promise<string[]|undefined>{
+  const predecessors=await this.persistence.predecessors(observations),historical:string[]=[],checkedRoots=new Set<string>();
   // A saved owner answer can supersede a Material's attribution without
   // replacing its original. Only the current scoped Material and that exact
   // validated answer authorize reading its earlier assistant interpretation.
-  const anchors=this.store.db.prepare("SELECT e.content_text AS id,e.item_id AS material_id FROM json_each(?) wanted CROSS JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence' WHERE e.current=0").all(JSON.stringify([...new Set(ids)]));
+  const anchors=await this.persistence.retiredAnchors(ids);
   const declared=new Set<string>();
-  for(const materialId of unique(anchors.map(row=>String(row.material_id)))){
-   const material=this.materials.get(materialId);if(!material)continue;
-   let view:ReturnType<AssistantUnderstandingReader['read']>;
-   try{view=this.understanding.read({ref:material.ref,scope,limit:1});}catch(error){if(error instanceof StoreError&&error.statusCode===404)continue;throw error;}
-   const answered=this.questions?.page({materialId,state:'answered'}).items??[];
+  for(const materialId of unique(anchors.map(row=>row.materialId))){
+   const material=await this.materials.get(materialId);if(!material)continue;
+   let view:Awaited<ReturnType<AssistantUnderstandingReader['read']>>;
+   try{view=await this.understanding.read({ref:material.ref,scope,limit:1});}catch(error){if(error instanceof StoreError&&error.statusCode===404)continue;throw error;}
+   const answered=(await this.questions?.page({materialId,state:'answered'}))?.items??[];
    if(answered.some(question=>question.materialRef===material.ref&&question.continuationId)){declared.add(materialId);}
   }
-  const declaredAnchors=new Set(anchors.filter(row=>declared.has(String(row.material_id))).map(row=>String(row.id)));
+  const declaredAnchors=new Set(anchors.filter(row=>declared.has(row.materialId)).map(row=>row.id));
   // Retain the old interpretation's original lineage with its retired anchor.
   // The same originals remain current query grants and exact proof targets in
   // the new batch; the historical anchor itself is never a retrieval grant.
-  if(declaredAnchors.size)historical.push(...taskEvidenceIds(this.store,deps([...declaredAnchors])));
+  if(declaredAnchors.size)historical.push(...await taskEvidenceIds(this.store,deps([...declaredAnchors])));
   // Active Material anchors cannot be historical dependencies. Resolve their
   // identity in bulk and leave disclosure to the caller's current policy check.
-  const activeAnchors=this.materials.currentEvidenceIds(ids);
+  const activeAnchors=await this.materials.currentEvidenceIds(ids);
   // The canonical reader gives a capture with the same ID precedence.
-  for(const capture of this.store.evidenceMetadata([...activeAnchors]))activeAnchors.delete(capture.id);
+  for(const capture of await this.store.evidenceMetadata([...activeAnchors]))activeAnchors.delete(capture.id);
   const otherIds=ids.filter(id=>!activeAnchors.has(id));
   // Current preferred file chunks also have no historical role. Preserve the
   // canonical reader's capture and Material precedence if identities overlap.
-  const chunks=this.reader.files?.currentEvidenceIds(otherIds)??new Set<string>(),chunkIds=[...chunks];
-  for(const capture of this.store.evidenceMetadata(chunkIds))chunks.delete(capture.id);
-  for(const anchor of this.materials.evidence(chunkIds))chunks.delete(anchor.id);
+  const chunks=await this.reader.files?.currentEvidenceIds(otherIds)??new Set<string>(),chunkIds=[...chunks];
+  for(const capture of await this.store.evidenceMetadata(chunkIds))chunks.delete(capture.id);
+  for(const anchor of await this.materials.evidence(chunkIds))chunks.delete(anchor.id);
   const unresolved=otherIds.filter(id=>!chunks.has(id));
-  const current=new Set(this.reader.memories.readCurrentEvidence(unresolved).map(record=>record.id));
-  const records=new Map(this.reader.memories.readEvidence(unresolved.filter(id=>!current.has(id))).map(record=>[record.id,record]));
-  const memories=this.store.db.prepare('SELECT json FROM memories WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids));
-  for(const memory of memories){
-   let value=JSON.parse(String(memory.json));if(value.status!=='published')return;
+  const current=new Set((await this.reader.memories.readCurrentEvidence(unresolved)).map(record=>record.id));
+  const candidates=unresolved.filter(id=>!current.has(id));
+  const records=new Set((await this.reader.memories.readEvidence(candidates,{historical:true})).map(record=>record.id));
+  const fileRoots=new Set((await this.store.historicalEvidence(candidates,true)).filter(record=>record.source==='file').map(record=>record.id));
+  // Superseded chunks are absent from the current body reader. Resolve only
+  // their parent IDs, then verify the full manifest chain and policy below.
+  const {chunkParents,singleMembers}=await this.persistence.historicalRoots(candidates);
+  const links=await this.persistence.correctionLinks(ids);
+  for(const id of new Set(ids)){
+   const memory=links.get(id);if(!memory)continue;
+   let value=memory;if(value.status!=='published')return;
    if(!value.supersededBy)continue;
    const predecessor=value.id,visited=new Set<string>();
    // Follow explicit owner corrections only. A model's supersedes relation is
@@ -720,110 +671,100 @@ export class AssistantFollowup {
    // must have supplied the successor and its original correction note.
    while(value.supersededBy){
     if(visited.has(value.id))return;visited.add(value.id);
-    const row=this.store.db.prepare('SELECT json FROM memories WHERE id=?').get(value.supersededBy);if(!row)return;
-    const next=JSON.parse(String(row.json));
+    const next=links.get(value.supersededBy);if(!next)return;
     if(next.status!=='published'||next.correction?.memoryId!==value.id||next.correction.fingerprint!==value.fingerprint)return;
     value=next;
    }
-   if(!ids.includes(value.id)||!ids.includes(value.correction.noteId)||!this.reader.contextDependenciesAllowed([value.id,value.correction.noteId]))return;
-   historical.push(...taskEvidenceIds(this.store,deps([predecessor])));
+   if(!value.correction||!ids.includes(value.id)||!ids.includes(value.correction.noteId)||!await this.reader.contextDependenciesAllowed([value.id,value.correction.noteId]))return;
+   historical.push(...await taskEvidenceIds(this.store,deps([predecessor])));
   }
-  for(const id of ids){
-   if(declaredAnchors.has(id))continue;
-   const record=records.get(id);
-   if(!record||current.has(id))continue;
-   let root=this.store.evidenceMetadata([id])[0]?.source==='file'?id:undefined;
-   root??=this.store.db.prepare('SELECT item_id AS capture_id FROM item_chunks WHERE id=?').get(id)?.capture_id as string|undefined;
-   if(!root){const members=this.store.db.prepare(`SELECT m.target_id AS ref FROM material_state e JOIN evidence_links m
-     ON m.owner_type='material_rev' AND m.owner_id=e.item_id||'@'||e.revision WHERE e.id='me:'||? AND e.kind='material_evidence' AND m.target_type='capture'`).all(id);
-    if(members.length===1)root=String(members[0].ref).replace(/^capture:/,'');
-   }
+  for(const id of candidates){
+   if(declaredAnchors.has(id)||!records.has(id)&&!chunkParents.has(id))continue;
+   const root=fileRoots.has(id)?id:chunkParents.get(id)??singleMembers.get(id);
    if(!root||!predecessors.has(root))return;
-   if(!checkedRoots.has(root)){if(!this.reader.fileHistoricalObservationAllowed(root,scope))return;checkedRoots.add(root);}
+   if(!checkedRoots.has(root)){if(!await this.reader.fileHistoricalObservationAllowed(root,scope))return;checkedRoots.add(root);}
    historical.push(id);
   }
-  if(historical.length&&!this.reader.contextDependenciesAllowed(historical,undefined,true))return;
+  if(historical.length&&!await this.reader.contextDependenciesAllowed(historical,undefined,true))return;
   return unique(historical);
  }
- private assertDependencies(snapshot:Snapshot,ids:readonly string[]){
+ private async assertDependencies(snapshot:Snapshot,ids:readonly string[]){
   if(this.closed)throw new StoreError('Assistant consumer is closed',409);
-  for(const pin of snapshot.questionPins??snapshot.input.ownerQuestions??[])this.currentQuestion(pin);
+  for(const pin of snapshot.questionPins??snapshot.input.ownerQuestions??[])await this.currentQuestion(pin);
   const suppression=new Set(snapshot.suppressionIds),contextIds=ids.filter(id=>!suppression.has(id));
-  if(!this.reader.contextDependenciesAllowed(ids.filter(id=>suppression.has(id)),undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
-  const historical=this.historicalDependencies(contextIds,snapshot.observations,snapshot.input.scope);
+  if(!await this.reader.contextDependenciesAllowed(ids.filter(id=>suppression.has(id)),undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
+  const historical=await this.historicalDependencies(contextIds,snapshot.observations,snapshot.input.scope);
   if(!historical)throw new StoreError('Historical assistant context requires a current-evidence review',409);
-  this.assertCurrent(contextIds.filter(id=>!historical.includes(id)));
+  await this.assertCurrent(contextIds.filter(id=>!historical.includes(id)));
   for(const observation of snapshot.observations){
-   const current=this.files.read({captureId:observation.current.captureId,scope:snapshot.input.scope});
+   const current=await this.files.read({captureId:observation.current.captureId,scope:snapshot.input.scope});
    if(canonicalRecipeJson(current)!==canonicalRecipeJson(observation))throw new StoreError('File observation changed; analyze again',409);
   }
   if(snapshot.admission.kind==='automatic'){
-   if(!this.control||snapshot.batchId&&this.control.workState('batch:'+snapshot.batchId)!=='current'||!this.allowsAutomatic(snapshot.dependencies))
+   if(!this.control||snapshot.batchId&&await this.control.workState('batch:'+snapshot.batchId)!=='current'||!await this.allowsAutomatic(snapshot.dependencies))
     throw new StoreError('Assistant automatic context is no longer permitted',409);
-   if(snapshot.batchId&&['cancelled','stale'].includes(this.batch.state(snapshot.batchId)))throw new StoreError('Assistant automatic analysis was stopped',409);
+   if(snapshot.batchId&&['cancelled','stale'].includes(await this.batch.state(snapshot.batchId)))throw new StoreError('Assistant automatic analysis was stopped',409);
   }
  }
- private currentQuestion(pin:{id:string;revision:number}){
-  const question=this.questions?.get(pin.id);
+ private async currentQuestion(pin:{id:string;revision:number}){
+  const question=await this.questions?.get(pin.id);
   if(!question||question.revision!==pin.revision||!['open','deferred','closed'].includes(question.state))throw new StoreError('Assistant owner question changed; analyze again',409);
   return question;
  }
- ownerContextChanged(taskId:string,pins:{id:string;revision:number}[]){
-  const task=this.tasks.get(taskId);
+ async ownerContextChanged(taskId:string,pins:{id:string;revision:number}[]){
+  const task=await this.tasks.get(taskId);
   if(['stale','cancelled'].includes(task.state))return false;
-  const snapshot=this.tasks.input<Snapshot>(task.id,task.revision,ids=>{
-   if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
+  const snapshot=await this.tasks.input<Snapshot>(task.id,task.revision,async ids=>{
+   if(!await this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
   });
   return canonicalRecipeJson(snapshot.input.ownerQuestions??[])!==canonicalRecipeJson(pins);
  }
- private readSnapshot(task:TaskRecord){
+ private async readSnapshot(task:TaskRecord){
   // Settled automatic work retains only scope, admission and batch identity.
   // Live snapshots still require current source and file successor pins.
-  const saved=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
-   if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
+  const saved=await this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,async ids=>{
+   if(!await this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
   });
-  if(!this.isSettledSnapshot(saved))this.assertDependencies(saved,saved.dependencies);
+  if(!this.isSettledSnapshot(saved))await this.assertDependencies(saved,saved.dependencies);
   return saved;
  }
- private snapshot(task:TaskRecord){
-  const saved=this.readSnapshot(task);
+ private async snapshot(task:TaskRecord){
+  const saved=await this.readSnapshot(task);
   if(this.isSettledSnapshot(saved))throw new StoreError('Assistant analysis is already settled',409);
   return saved;
  }
- assertBatchDependencies(taskId:string,ids:readonly string[]){
-  const row=this.store.db.prepare(`SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id
-   WHERE b.id=? AND f.kind='assistant.followup'`).get(taskId);
-  if(!row)return false;
-  const task=this.tasks.get(String(row.id)),snapshot=this.snapshot(task);
+ async assertBatchDependencies(taskId:string,ids:readonly string[]){
+  const reviewId=await this.persistence.reviewFor(taskId);
+  if(!reviewId)return false;
+  const task=await this.tasks.get(reviewId),snapshot=await this.snapshot(task);
   const dependencies=new Set(snapshot.dependencies);
   if(ids.some(id=>!dependencies.has(id)))throw new StoreError('Assistant batch context changed',409);
   return true;
  }
  /** Only the owner of this batch can supply its saved review context and
   * initial original spans. No saved input is rewritten. */
- prepareQuery(input:QueryInput):QueryInput{
+ async prepareQuery(input:QueryInput):Promise<QueryInput>{
   const batchId=input.traceContext?.jobId;if(!batchId)return input;
-  const row=this.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND b.kind='batch' AND f.kind='assistant.followup'").get(batchId);
-  if(!row)return input;
-  const taskId=String(row.id);
-  const snapshot=this.snapshot(this.tasks.get(taskId));
+  const taskId=await this.persistence.reviewFor(batchId,true);
+  if(!taskId)return input;
+  const snapshot=await this.snapshot(await this.tasks.get(taskId));
   if(snapshot.batchId!==batchId||canonicalRecipeJson(unique(input.evidenceIds??[]))!==canonicalRecipeJson(unique(snapshot.evidenceIds)))throw new StoreError('Assistant batch context changed',409);
-  const timeZone=this.resolveTimeZone(input.timeZone,snapshot.input.scope.timeZone);
+  const timeZone=await this.resolveTimeZone(input.timeZone,snapshot.input.scope.timeZone);
   const zonedInput=timeZone&&!input.timeZone?{...input,timeZone}:input;
   const validated=withAssistantCardOutput(zonedInput,outputSchema,followupOutputFormat,
-   (output,result)=>{
+   async (output,result)=>{
     const readRanges=result.evidenceReadRanges;
-    const cardQuote=this.cardQuoteIssue(output.cards,snapshot,readRanges);
+    const cardQuote=await this.cardQuoteIssue(output.cards,snapshot,readRanges);
     if(cardQuote)return {code:'assistant_card_quote',detail:cardQuote,fieldPath:'cards',problem:'quote_mismatch'} satisfies AssistantCheckIssue;
     const cardIdentity=followupCardIdentityIssue(output.cards,snapshot.cards);
     if(cardIdentity)return {code:'assistant_card_identity',detail:cardIdentity,fieldPath:'cards',problem:'card_identity'} satisfies AssistantCheckIssue;
     const cardActionable=assistantCardActionabilityIssue(output.cards);
     if(cardActionable)return {code:'assistant_card_actionability',detail:cardActionable,fieldPath:'cards',problem:'card_actionability'} satisfies AssistantCheckIssue;
-    const activity=this.activityIssue(output.activities,snapshot,readRanges);
+    const activity=await this.activityIssue(output.activities,snapshot,readRanges);
     if(activity)return {code:'assistant_activity',detail:activity,fieldPath:'activities',problem:'activity_evidence'} satisfies AssistantCheckIssue;
-    const recordingItem=this.recordingItemIssue(output.recordingItems,snapshot);
+    const recordingItem=await this.recordingItemIssue(output.recordingItems,snapshot);
     if(recordingItem)return {code:'assistant_recording_item',detail:recordingItem,fieldPath:'recordingItems',problem:'recording_evidence'} satisfies AssistantCheckIssue;
-    const commitment=this.commitmentIssue(output.commitments,snapshot,readRanges);
+    const commitment=await this.commitmentIssue(output.commitments,snapshot,readRanges);
     if(commitment)return {code:'assistant_commitment',detail:commitment,fieldPath:'commitments',problem:'commitment_evidence'} satisfies AssistantCheckIssue;
    },
    failure=>{
@@ -839,15 +780,15 @@ export class AssistantFollowup {
   if(saved&&!capacity)throw new AssistantContextLimit(Buffer.byteLength(JSON.stringify(saved)));
   // The saved batch owns its exact group. Page its original catalog when
   // needed so a retry can keep every grant and the same material selection.
-  return this.prepareRequest(saved?{...validated,taskContext:saved}:validated,snapshot.originals,capacity,true,undefined,{jobId:taskId,batchId});
+  return await this.prepareRequest(saved?{...validated,taskContext:saved}:validated,snapshot.originals,capacity,true,undefined,{jobId:taskId,batchId});
  }
- private prepareRequest(input:QueryInput,originals:Snapshot['originals'],capacity:AssistantRequestCapacity|undefined,allowCatalogPaging:boolean,currentRecords?:ReturnType<EvidenceReader['memories']['readCurrentEvidence']>,correlation?:{jobId?:string;batchId?:string}){
+ private async prepareRequest(input:QueryInput,originals:Snapshot['originals'],capacity:AssistantRequestCapacity|undefined,allowCatalogPaging:boolean,currentRecords?:Awaited<ReturnType<EvidenceReader['memories']['readCurrentEvidence']>>,correlation?:{jobId?:string;batchId?:string}){
   const context=input.taskContext;
   if(!capacity){
    if(!context||'originals' in context)return input;
    const taskContext={...context,originals};return {...input,taskContext};
   }
-  const records=currentRecords??this.reader.memories.readCurrentEvidence(input.evidenceIds??[]),prepared=assistantQueryWithinCapacity(input,originals,records,capacity,allowCatalogPaging);
+  const records=currentRecords??await this.reader.memories.readCurrentEvidence(input.evidenceIds??[]),prepared=assistantQueryWithinCapacity(input,originals,records,capacity,allowCatalogPaging);
   if(!prepared){
    let sizes:Record<string,number>|undefined;
    try{sizes={...assistantRequestBreakdown(input,originals,records,capacity),allowCatalogPaging:allowCatalogPaging?1:0};}catch{sizes=undefined;}
@@ -869,37 +810,12 @@ export class AssistantFollowup {
   const parsed=Date.parse(this.now());
   return Number.isFinite(parsed)?parsed:Date.now();
  }
- private globalBackoffStamp(){
+ private async globalBackoffStamp(){
   const capacity=this.requestCapacity?.();
-  return `${this.control?.view().revision??0}:${capacity?.contextWindow??0}:${capacity?.maxOutputTokens??0}`;
+  return `${(await this.control?.view())?.revision??0}:${capacity?.contextWindow??0}:${capacity?.maxOutputTokens??0}`;
  }
- private targetBackoffStamp(target:{materialId:string|null;captureId:string|null}){
-  const db=this.store.db;
-  const material=target.materialId
-   ?db.prepare("SELECT revision,CASE WHEN current=0 THEN 1 ELSE 0 END AS retired FROM material_state WHERE id='mh:'||? AND kind='material_head'").get(target.materialId) as {revision:string;retired:number}|undefined
-   :undefined;
-  const targetCaptureIds=new Set<string>();
-  if(target.captureId)targetCaptureIds.add(target.captureId);
-  if(target.materialId&&material&&!material.retired){
-   for(const row of db.prepare("SELECT substr(target_id,9) AS id FROM evidence_links WHERE owner_type='material_rev' AND owner_id=?||'@'||? AND target_type='capture' AND substr(target_id,1,8)='capture:'").all(target.materialId,material.revision) as {id:string}[]){
-    if(row.id)targetCaptureIds.add(row.id);
-   }
-  }
-  const captureList=[...targetCaptureIds];
-  const targetDeletionSeq=captureList.length
-   ?Number((db.prepare("SELECT COALESCE(MAX(seq),0) AS n FROM changes WHERE id IN (SELECT value FROM json_each(?)) AND operation IN ('delete','supersede')").get(JSON.stringify(captureList)) as {n:number}).n)
-   :0;
-  const artifacts=(db.prepare(`WITH RECURSIVE related(id) AS (
-    SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type IN ('item','capture') AND e.role='input' AND e.target_id IN (SELECT value FROM json_each(?))
-    UNION SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type='material' AND e.role GLOB 'material:*' AND e.target_id=?
-    UNION SELECT e.owner_id FROM related r CROSS JOIN evidence_links e ON e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact' AND e.role='parent' AND e.target_id=r.id
-   ) SELECT a.id,a.revision FROM related r CROSS JOIN item_outputs a ON a.id=r.id
-    WHERE +a.kind='ctx_artifact' ORDER BY a.id`).all(JSON.stringify(captureList),target.materialId??'') as {id:string;revision:string}[])
-   .map(row=>`${row.id}@${row.revision}`).join(',');
-  return `${material?.revision??''}:${material?.retired??0}:${targetDeletionSeq}:${artifacts}`;
- }
- private backoffStamp(target:{materialId:string|null;captureId:string|null},globalStamp=this.globalBackoffStamp()){
-  return `${globalStamp}|${this.targetBackoffStamp(target)}`;
+ private async backoffStamp(target:{materialId:string|null;captureId:string|null},globalStamp?:string){
+  return `${globalStamp??await this.globalBackoffStamp()}|${await this.persistence.targetBackoffStamp(target)}`;
  }
  private isDeferred(taskId:string,nowMs:number,stamp:string){
   const entry=this.deferredBackoff.get(taskId);
@@ -924,38 +840,45 @@ export class AssistantFollowup {
   * and BatchProcessing handle the queue, original receipts and recovery. */
  tick(changes:AssistantChangeFeed):Promise<void>{
   if(this.closed)return Promise.resolve();
-  if(this.polling){
-   this.rerun=true;
-   return this.polling.then(()=>this.closed||!this.rerun?undefined:this.tick(changes));
-  }
-  this.rerun=false;
-  this.polling=this.consume(changes).catch(error=>{if(!this.closed)this.reportFailure(undefined,error);throw error;}).finally(()=>{this.polling=undefined;});
-  return this.polling;
+  // Every caller joins the same drain. The first completion must not clear
+  // another caller's pending read while a second pass is running.
+  if(this.polling){this.rerun=true;return this.polling;}
+  return this.polling=this.poll(changes);
+ }
+ private async poll(changes:AssistantChangeFeed){
+  try{
+   do{
+    this.rerun=false;
+    await this.consume(changes);
+   }while(!this.closed&&this.rerun);
+  }catch(error){
+   if(!this.closed)this.reportFailure(undefined,error);
+   throw error;
+  }finally{this.polling=undefined;}
  }
  private async consume(changes:AssistantChangeFeed){
   const active=()=>{if(this.closed)throw new StoreError('Assistant consumer is closed',409);};
   // A completed analysis may have committed immediately before a restart.
   // The saved result completes the change records without another model request or publication.
-  const pool=readLanes(this.store.db);
   let running=false,after:[string,string]=['',''],pendingCount=0;
-  while(this.store.db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision!='' LIMIT 1").get()){
-   const pending=pool?(await pool.background.run({type:'assistant.pending',dbPath:pool.dbPath,after})).rows:pendingFollowups(this.store.db,after);
+  for(;;){
+   const {rows:pending,next}=await changes.pendingFollowups(after);
    active();pendingCount+=pending.length;
    // Batch commit schedules this poll in a microtask. Let lease timers and HTTP
    // run before reopening the batch and follow-up evidence in a fresh read.
    if(pending.length){await yieldTurn();active();}
    for(const row of pending){
-    const task=this.tasks.get(String(row.id)),batchId=String(row.batch_id);
+    const task=await this.tasks.get(row.id),batchId=row.batchId;
     // An accepted owner retry returns a blocked analysis to waiting.
     // Legacy multi-item blocked batches (from before split-retry existed) split
     // once into isolated singleton items while single-item blocked batches wait
     // for explicit owner retry without reopening a writer transaction every poll.
     if(task.state==='blocked'){
-     if(Number(row.work_count)>1&&this.control?.view().state==='on'){
-      const released=changes.releaseForSplit(batchId,()=>{
-       this.batch.supersede(batchId);
-       const refreshed=this.tasks.get(task.id);
-       if(refreshed.state==='blocked')this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
+     if(row.workIds.length>1&&(await this.control?.view())?.state==='on'){
+      const released=await changes.releaseForSplit(batchId,async ()=>{
+       await this.batch.supersede(batchId);
+       const refreshed=await this.tasks.get(task.id);
+       if(refreshed.state==='blocked')await this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
       });
       for(const id of released){
        if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
@@ -964,20 +887,20 @@ export class AssistantFollowup {
      }
      await yieldTurn();active();continue;
     }
-    if(task.state==='stale'||task.state==='cancelled'){changes.settle(batchId,task.state);this.pruneSettledAutomaticFollowup(task.operationId);await yieldTurn();active();continue;}
-    const progress=this.batch.progress(batchId);
+    if(task.state==='stale'||task.state==='cancelled'){await changes.settle(batchId,task.state);await this.persistence.pruneSettled(task.operationId);await yieldTurn();active();continue;}
+    const progress=await this.batch.progress(batchId);
     if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
      const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='superseded')?'stale':'blocked';
-     const released=state==='blocked'?changes.releaseForSplit(batchId):[];
+     const released=state==='blocked'?await changes.releaseForSplit(batchId):[];
      if(state==='blocked')this.diagnostics?.record('agent.followup_rejected',{jobId:task.id,batchId,rejectReason:'batch_failed',
-      sizes:{workItems:Number(row.work_count),released:released.length,failedSteps:progress.items.filter(step=>step.state==='failed').length,
+      sizes:{workItems:row.workIds.length,released:released.length,failedSteps:progress.items.filter(step=>step.state==='failed').length,
        blockedSteps:progress.items.filter(step=>step.state==='blocked').length}},'warn');
-     this.transaction(()=>{
+     await this.persistence.commit(async()=>{
       const nextTaskState=released.length?'cancelled':state;
-      if(task.state!==nextTaskState)this.tasks.setState(task.id,task.revision,nextTaskState);
-      if(!released.length)changes.settle(batchId,state);
+      if(task.state!==nextTaskState)await this.tasks.setState(task.id,task.revision,nextTaskState);
+      if(!released.length)await changes.settle(batchId,state);
      });
-     if(released.length||state==='cancelled'||state==='stale')this.pruneSettledAutomaticFollowup(task.operationId);
+     if(released.length||state==='cancelled'||state==='stale')await this.persistence.pruneSettled(task.operationId);
      for(const id of released){
       if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
       this.isolatedWorkIds.add(id);
@@ -986,38 +909,37 @@ export class AssistantFollowup {
     }
     if(progress.task.state!=='succeeded'){running=true;await yieldTurn();active();continue;}
     try{
-     const completedWorkIds=(this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").all(batchId) as {task_id:string}[]).map(entry=>entry.task_id);
      const result=await this.finish(task.id,active);
      await yieldTurn();active();
-     changes.complete(batchId,result);
-     for(const id of completedWorkIds)this.conflictRetries.delete(id);
-     this.pruneSettledAutomaticFollowup(task.operationId);
+     await changes.complete(batchId,result);
+     for(const id of row.workIds)this.conflictRetries.delete(id);
+     await this.persistence.pruneSettled(task.operationId);
      this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
-      sizes:{workItems:Number(row.work_count),cards:result.cardIds.length,commitments:result.commitmentIds.length}},'debug');
+      sizes:{workItems:row.workIds.length,cards:result.cardIds.length,commitments:result.commitmentIds.length}},'debug');
     }
     catch(error){active();this.reportFailure(task.id,error,undefined,'save',{batchId});
-     const current=this.tasks.get(task.id);
+     const current=await this.tasks.get(task.id);
      const canSplit=!['stale','cancelled','succeeded','blocked'].includes(current.state);
-     let released=canSplit?changes.releaseForSplit(batchId):[];
+     let released=canSplit?await changes.releaseForSplit(batchId):[];
      let conflictRetried=false;
      // Bounded automatic retry for single-item state-drift 409 conflicts so
      // concurrent card/memory updates don't leave valid work stranded in blocked.
-     if(!released.length&&canSplit&&this.control?.view().state==='on'&&error instanceof StoreError&&error.statusCode===409){
+     if(!released.length&&canSplit&&(await this.control?.view())?.state==='on'&&error instanceof StoreError&&error.statusCode===409){
       const reason=followupRejectReason(error);
       if(recoverableConflictReasons.has(reason)){
-       const workRow=this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").get(batchId) as {task_id:string}|undefined;
-       const used=workRow?(this.conflictRetries.get(workRow.task_id)??0):automaticConflictMaxRetries;
-       if(workRow&&used<automaticConflictMaxRetries){
-        const retriedIds=changes.releaseBlockedBatch(batchId,()=>{
-         this.batch.supersede(batchId);
-         const refreshed=this.tasks.get(task.id);
-         if(!['stale','cancelled','succeeded'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
+       const workId=row.workIds.length===1?row.workIds[0]:undefined;
+       const used=workId?(this.conflictRetries.get(workId)??0):automaticConflictMaxRetries;
+       if(workId&&used<automaticConflictMaxRetries){
+        const retriedIds=await changes.releaseBlockedBatch(batchId,async ()=>{
+         await this.batch.supersede(batchId);
+         const refreshed=await this.tasks.get(task.id);
+         if(!['stale','cancelled','succeeded'].includes(refreshed.state))await this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
         });
         if(retriedIds.length){
-         if(this.conflictRetries.size>=10000&&!this.conflictRetries.has(workRow.task_id)){
+         if(this.conflictRetries.size>=10000&&!this.conflictRetries.has(workId)){
           const first=this.conflictRetries.keys().next().value;if(first!==undefined)this.conflictRetries.delete(first);
          }
-         this.conflictRetries.set(workRow.task_id,used+1);
+         this.conflictRetries.set(workId,used+1);
          released=retriedIds;conflictRetried=true;
          this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,attempt:used+1,
           sizes:{conflictAutoRetry:1,released:retriedIds.length}},'info');
@@ -1026,16 +948,16 @@ export class AssistantFollowup {
       }
      }
      if(!conflictRetried){
-      this.transaction(()=>{
-       const refreshed=this.tasks.get(task.id);
+      await this.persistence.commit(async()=>{
+       const refreshed=await this.tasks.get(task.id);
        const nextTaskState=released.length?'cancelled':'blocked';
-       if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
-       if(!released.length)changes.settle(batchId,'blocked');
+       if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))await this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
+       if(!released.length)await changes.settle(batchId,'blocked');
       });
       this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
-       sizes:{workItems:Number(row.work_count),released:released.length,blocked:released.length?0:1}},'debug');
+       sizes:{workItems:row.workIds.length,released:released.length,blocked:released.length?0:1}},'debug');
      }
-     if(released.length)this.pruneSettledAutomaticFollowup(task.operationId);
+     if(released.length)await this.persistence.pruneSettled(task.operationId);
      for(const id of released){
       if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
       this.isolatedWorkIds.add(id);
@@ -1043,29 +965,31 @@ export class AssistantFollowup {
     }
     await yieldTurn();active();
    }
-   if(pending.length<64)break;
-   after=[pending.at(-1)!.id,pending.at(-1)!.batch_id];
+   if(!next)break;
+   after=next;
   }
-  if(running||!this.control||this.control.view().state!=='on')return;
-  const excluded=new Set(this.control.view().excludedSourceIds),all:QueryScope={kind:'all'};
+  if(running||!this.control)return;
+  const authority=await this.control.view();
+  if(authority.state!=='on')return;
+  const excluded=new Set(authority.excludedSourceIds),all:QueryScope={kind:'all'};
   const nowMs=this.clockMs();
   let cachedGlobalStamp:string|undefined;
-  const currentGlobalStamp=()=>cachedGlobalStamp??=this.globalBackoffStamp();
+  const currentGlobalStamp=async ()=>cachedGlobalStamp??=await this.globalBackoffStamp();
   let reviewable:Awaited<ReturnType<AssistantChangeFeed['selectReady']>>=[];
   const maxBackfillAgeMs=this.backfillMaxAgeMs();
   for(let round=0;round<5;round++){
    const ready=await changes.selectReady(5,
-    input=>Boolean(input.material)&&!excluded.has(input.sourceId)&&this.allowsAutomatic(input.evidenceIds),
+    async input=>Boolean(input.material)&&!excluded.has(input.sourceId)&&await this.allowsAutomatic(input.evidenceIds),
     active,
-    row=>{
+    async row=>{
      if(excluded.has(row.sourceId))return false;
      // Bulk archive imports ('upload') and historical backfills older than the
      // configured backfillDays window stay searchable and Memory-eligible
      // without crowding out real-time automatic Feed/Goals follow-up.
-     if(row.sourceKind==='upload'||this.isHistoricalItem({contentAt:row.contentAt,ingestedAt:row.ingestedAt,title:row.titleHint,modifiedAt:row.modifiedAt,timeZone:row.deviceTimeZone}))return false;
+     if(row.sourceKind==='upload'||await this.isHistoricalItem({contentAt:row.contentAt,ingestedAt:row.ingestedAt,title:row.titleHint,modifiedAt:row.modifiedAt,timeZone:row.deviceTimeZone}))return false;
      if(!row.blocked){this.deferredBackoff.delete(row.taskId);return true;}
      if(!this.deferredBackoff.has(row.taskId))return true;
-     return !this.isDeferred(row.taskId,nowMs,this.backoffStamp({materialId:row.materialId,captureId:row.captureId},currentGlobalStamp()));
+     return !this.isDeferred(row.taskId,nowMs,await this.backoffStamp({materialId:row.materialId,captureId:row.captureId},await currentGlobalStamp()));
     },{requireMaterial:true,excludeSourceKinds:['upload'],excludeSourceIds:[...excluded],maxBackfillAgeMs});
    if(!ready.length)return;
    // Finished audio recordings with zero speech text, zero semantic products,
@@ -1074,7 +998,7 @@ export class AssistantFollowup {
    // spending a model call.
    let skippedEmpty=0;
    for(const candidate of ready){
-    if(this.isEmptySilentRecording(candidate,all)&&changes.settleEmpty(candidate.task.id)){
+    if(await this.isEmptySilentRecording(candidate,all)&&await changes.settleEmpty(candidate.task.id)){
      this.deferredBackoff.delete(candidate.task.id);
      this.isolatedWorkIds.delete(candidate.task.id);
      this.conflictRetries.delete(candidate.task.id);
@@ -1082,7 +1006,7 @@ export class AssistantFollowup {
      this.diagnostics?.record('agent.followup_lifecycle',{jobId:candidate.task.id,sizes:{skippedEmptyRecording:1}},'info');
      continue;
     }
-    if(this.isShadowedDuplicateSource(candidate,all)&&changes.settleEmpty(candidate.task.id)){
+    if(await this.isShadowedDuplicateSource(candidate,all)&&await changes.settleEmpty(candidate.task.id)){
      this.deferredBackoff.delete(candidate.task.id);
      this.isolatedWorkIds.delete(candidate.task.id);
      this.conflictRetries.delete(candidate.task.id);
@@ -1119,10 +1043,10 @@ export class AssistantFollowup {
      this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0].task.id,statusCode:error instanceof StoreError?error.statusCode:500,sizes:{selectedBefore:selected.length,selectedAfter:1}},'debug');
      selected=selected.slice(0,1);includeCatalog=false;continue;
     }
-    this.reportFailure(selected[0].task.id,error,undefined,'prepare');changes.defer(selected[0].task.id);
+    this.reportFailure(selected[0].task.id,error,undefined,'prepare');await changes.defer(selected[0].task.id);
     let failedMaterialId:string|null=null;
     if(selected[0].input.material){try{failedMaterialId=parseMaterialRef(selected[0].input.material.ref).id;}catch{}}
-    const stamp=this.backoffStamp({materialId:failedMaterialId,captureId:selected[0].input.captureId??null});
+    const stamp=await this.backoffStamp({materialId:failedMaterialId,captureId:selected[0].input.captureId??null});
     this.recordDeferred(selected[0].task.id,this.clockMs(),stamp);
     const deferred=this.deferredBackoff.get(selected[0].task.id);
     this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0].task.id,attempt:deferred?.attempts,delayMs:deferred?Math.max(0,deferred.nextAt-this.clockMs()):undefined,
@@ -1131,24 +1055,24 @@ export class AssistantFollowup {
    }
   }
  }
- private isEmptySilentRecording(candidate:ReturnType<AssistantChangeFeed['ready']>[number],all:QueryScope):boolean{
+ private async isEmptySilentRecording(candidate:Awaited<ReturnType<AssistantChangeFeed['ready']>>[number],all:QueryScope):Promise<boolean>{
   const ref=candidate.input.material?.ref;
   if(!ref)return false;
-  let view:ReturnType<AssistantUnderstandingReader['read']>;
-  try{view=this.understanding.read({ref,scope:all,limit:10});}catch{return false;}
+  let view:Awaited<ReturnType<AssistantUnderstandingReader['read']>>;
+  try{view=await this.understanding.read({ref,scope:all,limit:10});}catch{return false;}
   if(view.coverage.extraction.status!=='ready'||view.material.coverage.state!=='complete'||view.products.length>0)return false;
-  const records=this.store.evidenceMetadata(view.disclosureDependencies.ids);
+  const records=await this.store.evidenceMetadata(view.disclosureDependencies.ids);
   const fileRecords=records.filter(record=>record.source==='file'&&record.provenance);
   if(!fileRecords.length||!fileRecords.every(record=>Boolean(record.provenance?.mimeType?.startsWith('audio/'))))return false;
   for(const record of fileRecords){
-   try{if(this.files.read({captureId:record.id,scope:all}).previous)return false;}catch{return false;}
+   try{if((await this.files.read({captureId:record.id,scope:all})).previous)return false;}catch{return false;}
   }
-  if(this.cards.review({kind:'selection',evidenceIds:view.disclosureDependencies.ids}).items.length>0)return false;
+  if((await this.cards.review({kind:'selection',evidenceIds:view.disclosureDependencies.ids})).items.length>0)return false;
   if(!view.material.textLength)return true;
-  const page=this.reader.materialRead({ref,...all,offset:0,length:Math.min(view.material.textLength,12000)});
+  const page=await this.reader.materialRead({ref,...all,offset:0,length:Math.min(view.material.textLength,12000)});
   const spans=page.spans.filter(span=>span.kind==='text'&&span.evidenceId&&span.evidenceOffset!==undefined);
   if(!spans.length)return true;
-  const current=new Map(this.reader.memories.readCurrentEvidence(unique(spans.map(span=>span.evidenceId!))).map(record=>[record.id,record]));
+  const current=new Map((await this.reader.memories.readCurrentEvidence(unique(spans.map(span=>span.evidenceId!)))).map(record=>[record.id,record]));
   const windows=spans.flatMap(span=>{
    const record=current.get(span.evidenceId!);
    const length=Math.min(span.pageRange.end-span.pageRange.start,(record?.ocrText.length??0)-span.evidenceOffset!);
@@ -1156,25 +1080,25 @@ export class AssistantFollowup {
   });
   if(!windows.length)return true;
   try{
-   const selected=this.understanding.readOriginals({ref,scope:all,ranges:windows});
+   const selected=await this.understanding.readOriginals({ref,scope:all,ranges:windows});
    return !selected.some((original,index)=>Boolean(original&&original.quote===page.text.slice(windows[index]!.start,windows[index]!.start+windows[index]!.length)));
   }catch(error){
    if(error instanceof StoreError&&(error.statusCode===404||error.statusCode===416))return true;
    return false;
   }
  }
- private isShadowedDuplicateSource(candidate:ReturnType<AssistantChangeFeed['ready']>[number],all:QueryScope):boolean{
+ private async isShadowedDuplicateSource(candidate:Awaited<ReturnType<AssistantChangeFeed['ready']>>[number],all:QueryScope):Promise<boolean>{
   if(!this.settings().dedupCrossSourceContent)return false;
   const ref=candidate.input.material?.ref;
   if(!ref)return false;
-  let view:ReturnType<AssistantUnderstandingReader['read']>;
-  try{view=this.understanding.read({ref,scope:all,limit:1});}catch{return false;}
-  const fileCaptureIds=this.store.evidenceMetadata(view.disclosureDependencies.ids)
+  let view:Awaited<ReturnType<AssistantUnderstandingReader['read']>>;
+  try{view=await this.understanding.read({ref,scope:all,limit:1});}catch{return false;}
+  const fileCaptureIds=(await this.store.evidenceMetadata(view.disclosureDependencies.ids))
    .filter(record=>record.source==='file'&&record.provenance)
    .map(record=>record.id);
   if(!fileCaptureIds.length)return false;
-  if(!findShadowedMaterialDuplicate(this.store,fileCaptureIds))return false;
-  if(this.cards.review({kind:'selection',evidenceIds:view.disclosureDependencies.ids}).items.length>0)return false;
+  if(!await findShadowedMaterialDuplicate(this.store,fileCaptureIds))return false;
+  if((await this.cards.review({kind:'selection',evidenceIds:view.disclosureDependencies.ids})).items.length>0)return false;
   return true;
  }
  private readonly reportedFailures=new WeakSet<object>();
@@ -1194,23 +1118,23 @@ export class AssistantFollowup {
   if(rejectReason)
    this.diagnostics?.record('agent.followup_rejected',{jobId:taskId,...(runId?{runId}:{}),...(extra?.batchId?{batchId:extra.batchId}:{}),rejectReason,...(phase?{rejectPhase:phase}:{}),...(extra?.sizes?{sizes:extra.sizes}:{})},'warn');
  }
- private async consumeGroup(changes:AssistantChangeFeed,ready:ReturnType<AssistantChangeFeed['ready']>,excluded:Set<string>,all:QueryScope,active:()=>void,includeCatalog:boolean){
+ private async consumeGroup(changes:AssistantChangeFeed,ready:Awaited<ReturnType<AssistantChangeFeed['ready']>>,excluded:Set<string>,all:QueryScope,active:()=>void,includeCatalog:boolean){
   const refs=unique(ready.map(candidate=>candidate.input.material!.ref));
-  const uploadSourceIds=new Set((this.store.db.prepare("SELECT id FROM sources WHERE kind='upload' AND json_extract(config_json,'$.id') IS NOT NULL").all() as {id:string}[]).map(row=>row.id));
+  const uploadSourceIds=includeCatalog?await this.persistence.uploadSources():new Set<string>();
   const catalogEvidence=new Map<string,readonly string[]>();
   // Background context is a bounded page from the same authorized catalog.
   // Relevance and issue identity are left to the interpreter.
   let cursor:string|undefined,scanned=0;
   if(includeCatalog)do{
    active();
-   const page=this.materials.list({limit:30,cursor});
+   const page=await this.materials.list({limit:30,cursor});
    for(const material of page.items){
     active();
     if(refs.length===5||scanned>=catalogPaddingScanLimit)break;
     scanned++;
     if(refs.includes(material.ref)||excluded.has(material.origin.sourceId)||uploadSourceIds.has(material.origin.sourceId))continue;
-    try{const view=this.understanding.read({ref:material.ref,scope:all,limit:10});
-     if(this.allowsAutomatic(view.disclosureDependencies.ids)){refs.push(material.ref);catalogEvidence.set(material.ref,view.disclosureDependencies.ids);}
+    try{const view=await this.understanding.read({ref:material.ref,scope:all,limit:10});
+     if(await this.allowsAutomatic(view.disclosureDependencies.ids)){refs.push(material.ref);catalogEvidence.set(material.ref,view.disclosureDependencies.ids);}
     }catch(error){if(!(error instanceof StoreError&&(error.statusCode===404||error.statusCode===409)))throw error;}
     await yieldTurn();active();
    }
@@ -1218,13 +1142,13 @@ export class AssistantFollowup {
    if(cursor&&refs.length<5&&scanned<catalogPaddingScanLimit){await yieldTurn();active();}
   }while(cursor&&refs.length<5&&scanned<catalogPaddingScanLimit);
   const group=[...ready];
-  for(const candidate of changes.covered(refs)){
+  for(const candidate of await changes.covered(refs)){
    if(uploadSourceIds.has(candidate.input.sourceId)||candidate.task.state==='blocked'||this.isolatedWorkIds.has(candidate.task.id)||group.some(value=>value.task.id===candidate.task.id))continue;
-   const material=candidate.input.material?this.materials.get(candidate.input.material.ref):undefined;
-   const capture=candidate.input.captureId?this.store.evidenceMetadata([candidate.input.captureId])[0]:undefined;
+   const material=candidate.input.material?await this.materials.get(candidate.input.material.ref):undefined;
+   const capture=candidate.input.captureId?(await this.store.evidenceMetadata([candidate.input.captureId]))[0]:undefined;
    const contentAt=material?.origin.lastAt??candidate.input.document?.recordedAt??candidate.input.observedAt??'';
    const ingestedAt=candidate.input.observedAt??material?.createdAt??'';
-   if(this.isHistoricalItem({contentAt,ingestedAt,title:capture?.windowTitle??material?.title,modifiedAt:capture?.provenance?.modifiedAt}))continue;
+   if(await this.isHistoricalItem({contentAt,ingestedAt,title:capture?.windowTitle??material?.title,modifiedAt:capture?.provenance?.modifiedAt}))continue;
    group.push(candidate);
   }
   // Native notes are authorized as device originals; their Material catalog
@@ -1233,44 +1157,44 @@ export class AssistantFollowup {
   const selected:string[]=[];
   for(const ref of refs){
    active();
-   selected.push(...(catalogEvidence.get(ref)??this.understanding.read({ref,scope:all,limit:10}).disclosureDependencies.ids));
+   selected.push(...(catalogEvidence.get(ref)??(await this.understanding.read({ref,scope:all,limit:10})).disclosureDependencies.ids));
    await yieldTurn();active();
   }
   let hasOwnerStatements=false;
   for(const ref of refs){
-   const material=this.materials.get(ref);if(!material)continue;
+   const material=await this.materials.get(ref);if(!material)continue;
    if(material.attributionContext?.itemAnnotations?.some(entry=>Boolean(entry.note?.length)))hasOwnerStatements=true;
    if(includeCatalog){
-    const requests=this.materials.codingContext(material)?.requests.slice(0,4)??[];
-    for(const request of requests)if(this.allowsAutomatic([request.id]))selected.push(request.id);
+    const requests=(await this.materials.codingContext(material))?.requests.slice(0,4)??[];
+    for(const request of requests)if(await this.allowsAutomatic([request.id]))selected.push(request.id);
    }
   }
   const observations:FileObservation[]=[];
-  for(const record of this.store.evidenceMetadata(selected))if(record.source==='file'&&record.provenance){
-   const observation=this.files.read({captureId:record.id,scope:all});
+  for(const record of await this.store.evidenceMetadata(selected))if(record.source==='file'&&record.provenance){
+   const observation=await this.files.read({captureId:record.id,scope:all});
    observations.push(observation);
    selected.push(...observation.disclosureDependencies.ids);
   }
   await yieldTurn();active();
   const hasHistoricalGrantCandidate=hasOwnerStatements||observations.some(observation=>Boolean(observation.previous&&'captureId' in observation.previous));
-  const reviewedCards=this.cards.review(all,30,{staleMode:'suppression_only'}).items;
+  const reviewedCards=(await this.cards.review(all,30,{staleMode:'suppression_only'})).items;
   await yieldTurn();active();
   const seenCardIds=new Set(reviewedCards.map(card=>card.id));
   const suppressionCards:Card[]=[];
   for(const card of reviewedCards){
-   if(!this.allowsAutomatic(card.evidenceDependencies.ids))continue;
+   if(!await this.allowsAutomatic(card.evidenceDependencies.ids))continue;
    if(!historicalCard(card)){selected.push(...card.evidenceDependencies.ids);continue;}
    if(suppressionOnly(card)){suppressionCards.push(card);continue;}
-   if(hasHistoricalGrantCandidate&&this.historicalDependencies(card.disclosureDependencies.ids,observations,all)?.length){
+   if(hasHistoricalGrantCandidate&&(await this.historicalDependencies(card.disclosureDependencies.ids,observations,all))?.length){
     selected.push(...card.evidenceDependencies.ids);
    }
   }
   if(hasHistoricalGrantCandidate){
-   const historicalCards=this.cards.review(all,30).items;
+   const historicalCards=(await this.cards.review(all,30)).items;
    await yieldTurn();active();
    for(const card of historicalCards){
-    if(seenCardIds.has(card.id)||!historicalCard(card)||suppressionOnly(card)||!this.allowsAutomatic(card.evidenceDependencies.ids))continue;
-    if(this.historicalDependencies(card.disclosureDependencies.ids,observations,all)?.length){
+    if(seenCardIds.has(card.id)||!historicalCard(card)||suppressionOnly(card)||!await this.allowsAutomatic(card.evidenceDependencies.ids))continue;
+    if((await this.historicalDependencies(card.disclosureDependencies.ids,observations,all))?.length){
      selected.push(...card.evidenceDependencies.ids);
     }
    }
@@ -1278,10 +1202,10 @@ export class AssistantFollowup {
   for(const card of suppressionCards){
    if(!card.evidenceDependencies.ids.length)continue;
    const candidateIds=unique([...selected,...card.evidenceDependencies.ids].filter(id=>Boolean(parseEvidenceId(id))));
-   const shared=this.cards.review({kind:'selection',evidenceIds:candidateIds}).items;
-   const blockedByHistorical=shared.some(other=>
+   const shared=(await this.cards.review({kind:'selection',evidenceIds:candidateIds})).items;
+   const blockedByHistorical=await asyncSome(shared,async other=>
     historicalCard(other)&&!suppressionOnly(other)&&
-    (!hasHistoricalGrantCandidate||!this.historicalDependencies(other.disclosureDependencies.ids,observations,all)?.length));
+    (!hasHistoricalGrantCandidate||!(await this.historicalDependencies(other.disclosureDependencies.ids,observations,all))?.length));
    if(!blockedByHistorical)selected.push(...card.evidenceDependencies.ids);
    await yieldTurn();active();
   }
@@ -1292,7 +1216,7 @@ export class AssistantFollowup {
    const recallTitles:string[]=[];
    const recallExcludeIds=new Set<string>();
    for(const ref of refs){
-    const mat=this.materials.get(ref);
+    const mat=await this.materials.get(ref);
     if(mat){recallTitles.push(mat.title);recallExcludeIds.add(mat.id);}
    }
    const recalled=await this.runtimeOptions.contextRecall.recall({
@@ -1300,39 +1224,34 @@ export class AssistantFollowup {
     excerpts:[],
     asOf:this.now(),
     excludeMaterialIds:recallExcludeIds,
-   },ids=>this.allowsAutomatic(ids)&&this.reader.contextDependenciesAllowed(ids));
+   },async ids=>await this.allowsAutomatic(ids)&&await this.reader.contextDependenciesAllowed(ids));
    const extraIds=recalled.evidenceIds.filter(id=>Boolean(parseEvidenceId(id)));
    if(extraIds.length){
     const candidateIds=unique([...selected,...extraIds].filter(id=>Boolean(parseEvidenceId(id))));
-    const shared=this.cards.review({kind:'selection',evidenceIds:candidateIds}).items;
-    const blockedByHistorical=shared.some(other=>
+    const shared=(await this.cards.review({kind:'selection',evidenceIds:candidateIds})).items;
+    const blockedByHistorical=await asyncSome(shared,async other=>
      historicalCard(other)&&!suppressionOnly(other)&&
-     (!hasHistoricalGrantCandidate||!this.historicalDependencies(other.disclosureDependencies.ids,observations,all)?.length));
-    if(!blockedByHistorical&&this.allowsAutomatic(extraIds))selected.push(...extraIds);
+     (!hasHistoricalGrantCandidate||!(await this.historicalDependencies(other.disclosureDependencies.ids,observations,all))?.length));
+    if(!blockedByHistorical&&await this.allowsAutomatic(extraIds))selected.push(...extraIds);
    }
    await yieldTurn();active();
   }
-  const lineage=taskEvidenceIds(this.store,deps(selected));
-  if(!this.allowsAutomatic(lineage))throw new StoreError('Assistant automatic context is no longer permitted',409);
+  const lineage=await taskEvidenceIds(this.store,deps(selected));
+  if(!await this.allowsAutomatic(lineage))throw new StoreError('Assistant automatic context is no longer permitted',409);
   // Internal artifact dependencies participate in policy and invalidation.
   // The selected evidence scope only accepts public evidence identities.
   const scope:QueryScope={kind:'selection',evidenceIds:lineage.filter(id=>Boolean(parseEvidenceId(id)))};
   const requestId='assistant-change:'+group.map(candidate=>`${candidate.task.id}@${candidate.task.revision}`).sort().join(':');
   await this.analyze({operationId:requestId,requestId,scope,materialRefs:refs,mode:{kind:'change'}},
    {kind:'automatic',purpose:'assistant',roots:group.map(candidate=>candidate.input.root)},active,()=>{},
-   request=>changes.submit(group[0].task.id,request,this.batch,{evidenceIds:request.items.flatMap(item=>item.evidenceIds),taskIds:group.slice(1).map(candidate=>candidate.task.id)}),
+   async request=>await changes.submit(group[0].task.id,request,this.batch,{evidenceIds:request.items.flatMap(item=>item.evidenceIds),taskIds:group.slice(1).map(candidate=>candidate.task.id)}),
    !includeCatalog,new Set(group.map(candidate=>candidate.input.material!.ref)));
   for(const candidate of group)this.deferredBackoff.delete(candidate.task.id);
  }
  async close(){this.closed=true;await this.polling?.catch(()=>{});}
- private cardAcceptedTaskIds(ids:readonly string[]){
-  if(!ids.length)return new Map<string,string|null>();
-  const rows=this.store.db.prepare('SELECT id,accepted_task_id FROM assistant_cards WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)) as {id:string;accepted_task_id:string|null}[];
-  return new Map(rows.map(row=>[String(row.id),row.accepted_task_id?String(row.accepted_task_id):null]));
- }
- private assertSnapshot(snapshot:Snapshot,onDrift?:(sizes:Record<string,number>)=>void){
-  this.assertDependencies(snapshot,snapshot.dependencies);assertSourceContextDependencies(this.reader.sources.contexts,snapshot.pins);
-  const views=snapshot.materialRefs.map(ref=>this.understanding.read({ref,scope:snapshot.input.scope,limit:10}));
+ private async assertSnapshot(snapshot:Snapshot,onDrift?:(sizes:Record<string,number>)=>void){
+  await this.assertDependencies(snapshot,snapshot.dependencies);await assertSourceContextDependencies(this.reader.sources.contexts,snapshot.pins);
+  const views=await asyncMap(snapshot.materialRefs,async ref=>await this.understanding.read({ref,scope:snapshot.input.scope,limit:10}));
   const materialProducts=views.map(view=>({ref:view.material.ref,products:view.products.map(product=>product.ref),nextCursor:view.nextCursor,coverage:view.coverage}));
   if(canonicalRecipeJson(materialProducts)!==canonicalRecipeJson(snapshot.materialProducts)){
    onDrift?.({viewsBefore:snapshot.materialProducts.length,viewsAfter:materialProducts.length,
@@ -1340,10 +1259,10 @@ export class AssistantFollowup {
     productsAfter:materialProducts.reduce((sum,entry)=>sum+entry.products.length,0)});
    throw new StoreError('Understanding changed; analyze again',409);
   }
-  const current=this.cards.review(snapshot.input.scope);
+  const current=await this.cards.review(snapshot.input.scope);
   const useContentFence=snapshot.cards.every(card=>card.version!==undefined);
   if(useContentFence){
-   const acceptedTasks=this.cardAcceptedTaskIds(current.items.map(card=>card.id));
+   const acceptedTasks=await this.persistence.cardAcceptedTaskIds(current.items.map(card=>card.id));
    const currentFence=current.items.map(card=>[card.id,card.version,card.state,card.matterId??null,Boolean(card.evidenceStale),acceptedTasks.get(card.id)??null,sha256(canonicalRecipeJson(card.feedback))]);
    const pinnedFence=snapshot.cards.map(card=>[card.id,card.version,card.state,card.matterId??null,Boolean(card.evidenceStale),card.acceptedTaskId??null,card.feedbackDigest??'']);
    if(JSON.stringify(currentFence)!==JSON.stringify(pinnedFence)){
@@ -1359,19 +1278,19 @@ export class AssistantFollowup {
    onDrift?.({cardsBefore:snapshot.cards.length,cardsAfter:current.items.length,useContentFence:0});
    throw new StoreError('Assistant cards changed; analyze again',409);
   }
-  const commitments=this.commitments.page({scope:snapshot.input.scope,limit:30});
+  const commitments=await this.commitments.page({scope:snapshot.input.scope,limit:30});
   if(commitments.nextCursor||JSON.stringify(commitments.items.map(item=>[item.id,item.revision]))!==JSON.stringify(snapshot.commitments.map(item=>[item.id,item.revision]))){
    onDrift?.({commitmentsBefore:snapshot.commitments.length,commitmentsAfter:commitments.items.length,nextCursor:commitments.nextCursor?1:0});
    throw new StoreError('Commitments changed; analyze again',409);
   }
-  const matters=this.matters.page({state:'active',limit:100});
+  const matters=await this.matters.page({state:'active',limit:100});
   const readable=new Set(snapshot.dependencies.filter(id=>!snapshot.suppressionIds.includes(id)));
   const visible=matters.items.filter(matter=>scopeContains(snapshot.input.scope,matter.scope)&&matter.evidenceIds.every(id=>readable.has(id))).map(matter=>({id:matter.id,revision:matter.revision}));
   if(matters.nextCursor||JSON.stringify(visible)!==JSON.stringify(snapshot.matterRevisions)){
    onDrift?.({mattersBefore:snapshot.matterRevisions.length,mattersAfter:visible.length,nextCursor:matters.nextCursor?1:0});
    throw new StoreError('Matter changed; analyze again',409);
   }
-  for(const pin of snapshot.memoryRevisions){const memory=this.reader.memories.get(pin.id);
+  for(const pin of snapshot.memoryRevisions){const memory=await this.reader.memories.get(pin.id);
    if(memory.status!=='published'||memory.supersededBy||memory.version!==pin.version||memory.fingerprint!==pin.fingerprint||memory.validFrom&&Date.parse(memory.validFrom)>Date.parse(this.now())||memory.validUntil&&Date.parse(memory.validUntil)<=Date.parse(this.now())){
     onDrift?.({memoryPins:snapshot.memoryRevisions.length,superseded:memory.supersededBy?1:0,versionChanged:memory.version!==pin.version?1:0,fingerprintChanged:memory.fingerprint!==pin.fingerprint?1:0});
     throw new StoreError('Memory changed; analyze again',409);
@@ -1379,13 +1298,13 @@ export class AssistantFollowup {
   }
   return {views,cards:current.items,commitments:commitments.items,matters:matters.items};
  }
- private resolveRetrievedOriginalQuote(item:{id:string;quote:string;offset?:number},snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+ private async resolveRetrievedOriginalQuote(item:{id:string;quote:string;offset?:number},snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
   const isRecordingRef=Boolean(snapshot.recordings?.some(recording=>recording.captureId===item.id||recording.evidenceIds.includes(item.id)));
   const spans=snapshot.originals.filter(original=>original.id===item.id);
   if(!isRecordingRef&&readRanges?.length&&snapshot.evidenceIds.includes(item.id)){
    const matchingRanges=readRanges.filter(range=>range.id===item.id&&range.length>0);
    if(matchingRanges.length){
-    const record=this.reader.memories.readCurrentEvidence([item.id])[0];
+    const record=(await this.reader.memories.readCurrentEvidence([item.id]))[0];
     if(record){
      for(const range of matchingRanges){
       const slice=record.ocrText.slice(range.offset,range.offset+range.length);
@@ -1396,22 +1315,22 @@ export class AssistantFollowup {
   }
   return resolveAssistantOriginalQuote(spans,item);
  }
- private cardQuoteIssue(cards:readonly z.infer<typeof cardProposal>[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+ private async cardQuoteIssue(cards:readonly z.infer<typeof cardProposal>[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
   for(const [index,card] of cards.entries()){
-   if(card.evidence.some(item=>!this.resolveRetrievedOriginalQuote(item,snapshot,readRanges))||
+   if(await asyncSome(card.evidence,async item=>!await this.resolveRetrievedOriginalQuote(item,snapshot,readRanges))||
     card.codingNextStep&&!containsExactAssistantQuote(snapshot.originals,card.codingNextStep.request))
     return `Card ${index+1} contains a quote outside its supplied original. Copy its id, offset and quote exactly or omit the unsupported card.`;
   }
  }
- private originalIncludes(item:{id:string;quote:string;offset?:number},snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
-  return Boolean(this.resolveRetrievedOriginalQuote(item,snapshot,readRanges));
+ private async originalIncludes(item:{id:string;quote:string;offset?:number},snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+  return Boolean(await this.resolveRetrievedOriginalQuote(item,snapshot,readRanges));
  }
  private indexedActivityQuote(ref:z.infer<typeof assistantActivityEvidenceRef>,snapshot:Snapshot){
   const entry=snapshot.activityOriginals?.[ref.evidenceIndex];if(!entry)return;
   const quote=ref.quote??entry.quote,offset=entry.quote.indexOf(quote);
   if(offset>=0)return {id:entry.id,offset:entry.offset+offset,quote};
  }
- private activityIssue(activities:z.infer<typeof activityProposal>[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+ private async activityIssue(activities:z.infer<typeof activityProposal>[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
   const used=new Set<string>();
   for(const [index,item] of activities.entries()){
    if(item.cardId){
@@ -1428,53 +1347,53 @@ export class AssistantFollowup {
      if(!resolveAssistantWorkEvidence(ref,snapshot.workEvidence))return `Activity ${index+1} needs a valid workEvidenceIndex from workEvidence. Omit quote to cite the whole supplied span, or copy an exact substring.`;
     }else{
      const isRecordingRef=Boolean(snapshot.recordings?.some(recording=>recording.captureId===ref.id||recording.evidenceIds.includes(ref.id)));
-     if(isRecordingRef||snapshot.recordings?.length&&!this.resolveRetrievedOriginalQuote(ref,snapshot,readRanges)){
-      try{this.recordingEvidence(ref,snapshot);}
+     if(isRecordingRef||snapshot.recordings?.length&&!await this.resolveRetrievedOriginalQuote(ref,snapshot,readRanges)){
+      try{await this.recordingEvidence(ref,snapshot);}
       catch(error){if(error instanceof StoreError)return `Activity ${index+1} contains a quote outside the selected new recording. Use an exact quote from the selected original or use evidenceIndex.`;throw error;}
-     }else if(!this.resolveRetrievedOriginalQuote(ref,snapshot,readRanges)){
+     }else if(!await this.resolveRetrievedOriginalQuote(ref,snapshot,readRanges)){
       return `Activity ${index+1} contains a quote outside the supplied or retrieved originals. Use an exact substring from originals, retrieved context ranges, activityOriginals (evidenceIndex), or workEvidence (workEvidenceIndex).`;
      }
     }
    }
   }
  }
- private activityEvidence(ref:z.infer<typeof activityProposal>['evidence'][number],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+ private async activityEvidence(ref:z.infer<typeof activityProposal>['evidence'][number],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
   const original='workEvidenceIndex' in ref?resolveAssistantWorkEvidence(ref,snapshot.workEvidence):
    'evidenceIndex' in ref?this.indexedActivityQuote(ref,snapshot):undefined;
   if(original){
-   const {records,resolved}=this.resolveProof([original],snapshot,readRanges);
+   const {records,resolved}=await this.resolveProof([original],snapshot,readRanges);
    return {original:resolved[0]!,record:records.get(original.id)!};
   }
   if('id' in ref){
    const isRecordingRef=Boolean(snapshot.recordings?.some(recording=>recording.captureId===ref.id||recording.evidenceIds.includes(ref.id)));
    if(isRecordingRef){
-    const {recording:_,...recordingOriginal}=this.recordingEvidence(ref,snapshot);
-    return {original:recordingOriginal,record:this.reader.memories.readCurrentEvidence([recordingOriginal.id])[0]!};
+    const {recording:_,...recordingOriginal}=await this.recordingEvidence(ref,snapshot);
+    return {original:recordingOriginal,record:(await this.reader.memories.readCurrentEvidence([recordingOriginal.id]))[0]!};
    }
-   const resolvedOriginal=this.resolveRetrievedOriginalQuote(ref,snapshot,readRanges);
+   const resolvedOriginal=await this.resolveRetrievedOriginalQuote(ref,snapshot,readRanges);
    if(resolvedOriginal){
-    const {records,resolved}=this.resolveProof([resolvedOriginal],snapshot,readRanges);
+    const {records,resolved}=await this.resolveProof([resolvedOriginal],snapshot,readRanges);
     return {original:resolved[0]!,record:records.get(resolvedOriginal.id)!};
    }
    if(snapshot.recordings?.length){
-    const {recording:_,...recordingOriginal}=this.recordingEvidence(ref,snapshot);
-    return {original:recordingOriginal,record:this.reader.memories.readCurrentEvidence([recordingOriginal.id])[0]!};
+    const {recording:_,...recordingOriginal}=await this.recordingEvidence(ref,snapshot);
+    return {original:recordingOriginal,record:(await this.reader.memories.readCurrentEvidence([recordingOriginal.id]))[0]!};
    }
   }
   throw new StoreError('Activity quotation is outside the selected original',409);
  }
- private recordingItemIssue(items:z.infer<typeof recordingItemProposal>[],snapshot:Snapshot){
+ private async recordingItemIssue(items:z.infer<typeof recordingItemProposal>[],snapshot:Snapshot){
   for(const [index,item] of items.entries()){
    const references=[...(item.action==='new'?[item.evidence]:[]),...(item.progress?[item.progress.evidence]:[])];
    for(const reference of references){
-    try{this.recordingEvidence(reference,snapshot);}
+    try{await this.recordingEvidence(reference,snapshot);}
     catch(error){if(error instanceof StoreError)return `Recording item ${index+1} contains a quote outside the selected new recording. Use the exact evidenceIndex and substring or omit the item.`;throw error;}
    }
   }
  }
- private commitmentIssue(items:z.infer<typeof outputSchema>['commitments'],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+ private async commitmentIssue(items:z.infer<typeof outputSchema>['commitments'],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
   for(const [index,item] of items.entries()){
-   if(item.evidence.some(quote=>!this.originalIncludes(quote,snapshot,readRanges)))
+   if(await asyncSome(item.evidence,async quote=>!await this.originalIncludes(quote,snapshot,readRanges)))
     return `Commitment ${index+1} needs an exact id, offset and quotation from the supplied originals.`;
    if(item.commitmentId&&!snapshot.commitments.some(value=>value.id===item.commitmentId))
     return `Commitment ${index+1} must use an offered commitmentId or null.`;
@@ -1496,11 +1415,11 @@ export class AssistantFollowup {
     return `Commitment ${index+1}: setting changes.status to "completed" requires kind "progress".`;
   }
  }
- private resolveProof(items:readonly {id:string;quote:string;offset?:number}[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
-  const records=new Map(this.reader.memories.readCurrentEvidence(unique(items.map(item=>item.id))).map(record=>[record.id,record]));
+ private async resolveProof(items:readonly {id:string;quote:string;offset?:number}[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+  const records=new Map((await this.reader.memories.readCurrentEvidence(unique(items.map(item=>item.id)))).map(record=>[record.id,record]));
   const resolved:{id:string;offset:number;quote:string}[]=[];
   for(const item of items){
-   const matched=this.resolveRetrievedOriginalQuote(item,snapshot,readRanges);
+   const matched=await this.resolveRetrievedOriginalQuote(item,snapshot,readRanges);
    if(!matched)throw new StoreError('Assistant quotation is not in the supplied original',409);
    const current=records.get(matched.id);
    if(!current||current.ocrText.slice(matched.offset,matched.offset+matched.quote.length)!==matched.quote)throw new StoreError('Assistant quotation is no longer current',409);
@@ -1508,16 +1427,16 @@ export class AssistantFollowup {
   }
   return {records,resolved};
  }
- private recordingEvidence(reference:z.infer<typeof recordingItemEvidence>,snapshot:Snapshot){
+ private async recordingEvidence(reference:z.infer<typeof recordingItemEvidence>,snapshot:Snapshot){
   const indexed='evidenceIndex' in reference?snapshot.activityOriginals?.[reference.evidenceIndex]:undefined;
   const item='evidenceIndex' in reference?this.indexedActivityQuote(reference,snapshot):reference;
   const error=()=>new StoreError('Progress or item quotation is outside the selected new recording',409);
   if(!item)throw error();
-  const record=this.reader.memories.readCurrentEvidence([item.id])[0];
+  const record=(await this.reader.memories.readCurrentEvidence([item.id]))[0];
   const chunk=fileEvidenceSchema.safeParse((record as (CaptureRecord&{fileEvidence?:unknown})|undefined)?.fileEvidence).data;
   const anchorChunk=record?.appId==='mote.material'&&record.provenance?.document?.contentRole==='transcript'?
    parseEvidenceId(record.provenance.uri?.split('#chunk:')[1]??''):undefined;
-  const captureId=chunk?.captureId??(anchorChunk?this.reader.files?.readableFile(anchorChunk):record?.id);
+  const captureId=chunk?.captureId??(anchorChunk?await this.reader.files?.readableFile(anchorChunk):record?.id);
   const recording=snapshot.recordings?.find(input=>input.changed&&(indexed?input.materialRef===indexed.materialRef&&input.evidenceIds.includes(item.id):
    input.captureId===captureId&&(chunk||input.evidenceIds.includes(item.id))));
   let offset=-1;
@@ -1534,25 +1453,25 @@ export class AssistantFollowup {
    throw error();
   return {id:item.id,offset,quote:item.quote,ref:formatEvidenceRef('capture',recording.captureId),recording};
  }
- private recordingPublication(
+ private async recordingPublication(
   item:z.infer<typeof recordingItemProposal>,
   id:string,
   version:string,
   snapshot:Snapshot,
-  resolveLineage:(input:{evidenceIds:readonly string[];cardIds?:readonly string[];matterId?:string|null})=>{publicDependencies:AssistantCardPublication['evidenceDependencies'];internalDependencies:string[];historicalIds:string[];pins:SourceContextDeclaration[]},
- ):{publication:AssistantCardPublication;internalDependencies:string[];historicalIds:string[]}|undefined{
+  resolveLineage:(input:{evidenceIds:readonly string[];cardIds?:readonly string[];matterId?:string|null})=>Promise<{publicDependencies:AssistantCardPublication['evidenceDependencies'];internalDependencies:string[];historicalIds:string[];pins:SourceContextDeclaration[]}>,
+ ):Promise<{publication:AssistantCardPublication;internalDependencies:string[];historicalIds:string[]}|undefined>{
   const isNew=item.action==='new';
   const pin=isNew?undefined:snapshot.cards.find(card=>card.id===item.cardId);
   if(!isNew&&pin?.kind!=='topic')throw new StoreError('Recording item is unavailable',409);
   if(pin&&(pin.state!=='open'||pin.feedback.some(feedback=>feedback.action==='never_remind')))return;
-  const prior=pin?this.cards.get(pin.id,snapshot.input.scope):undefined;
-  const original=isNew?this.recordingEvidence(item.evidence,snapshot):prior?.evidence[0];
+  const prior=pin?await this.cards.get(pin.id,snapshot.input.scope):undefined;
+  const original=isNew?await this.recordingEvidence(item.evidence,snapshot):prior?.evidence[0];
   const originalRef=original?.ref?parseEvidenceRef(original.ref):undefined;
   if(!original||originalRef?.kind!=='capture')throw new StoreError('Recording item original is unavailable',409);
-  const originalRecord=this.store.evidenceMetadata([originalRef.id])[0];
+  const originalRecord=(await this.store.evidenceMetadata([originalRef.id]))[0];
   if(!originalRecord)throw new StoreError('Recording item original is unavailable',409);
   const recordedAt=sourceContentTime(originalRecord);
-  const progress=item.progress?this.recordingEvidence(item.progress.evidence,snapshot):undefined;
+  const progress=item.progress?await this.recordingEvidence(item.progress.evidence,snapshot):undefined;
   if(prior&&progress){
    const latestAt=Math.max(Date.parse(recordedAt),Date.parse(prior.recording?.lastProgress?.at??recordedAt));
    if(Date.parse(progress.recording.at)<latestAt||prior.evidence.some(evidence=>evidence.ref===progress.ref&&
@@ -1563,8 +1482,8 @@ export class AssistantFollowup {
    const matterPin=snapshot.topicMatters?.find(matter=>matter.id===matterId);
    // A later recording outside a saved matter's scope leaves that item alone.
    if(!isNew&&!matterPin)return;
-   const matter=matterPin&&this.matters.get(matterPin.id);
-   const roots=unique([originalRef.id,...(progress?[progress.recording.captureId]:[])]),records=this.store.evidenceMetadata(roots);
+   const matter=matterPin&&await this.matters.get(matterPin.id);
+   const roots=unique([originalRef.id,...(progress?[progress.recording.captureId]:[])]),records=await this.store.evidenceMetadata(roots);
    if(!matter||matter.state!=='active'||matter.revision!==matterPin.revision||records.length!==roots.length||
     records.some(record=>!recordingWithinMatter(matter.scope,record)))throw new StoreError('Recording item matter is unavailable',409);
   }
@@ -1585,7 +1504,7 @@ export class AssistantFollowup {
    caveat=displayText(item.caveat).slice(0,80)||undefined;
   }
   const lastProgress=item.progress&&progress?{summary:displayText(item.progress.summary),at:progress.recording.at,evidenceId:progress.recording.captureId}:undefined;
-  const lineage=resolveLineage({
+  const lineage=await resolveLineage({
    evidenceIds:unique([original.id,originalRef.id,...(progress?[progress.id,progress.recording.captureId]:[])]),
    cardIds:prior?[prior.id]:[],
    matterId,
@@ -1599,7 +1518,7 @@ export class AssistantFollowup {
    historicalIds:lineage.historicalIds,
   };
  }
- private codingCardStep(item:z.infer<typeof cardProposal>,resolvedEvidence:{id:string;offset:number;quote:string}[],records:Map<string,CaptureRecord>,snapshot:Snapshot){
+ private async codingCardStep(item:z.infer<typeof cardProposal>,resolvedEvidence:{id:string;offset:number;quote:string}[],records:Map<string,CaptureRecord>,snapshot:Snapshot){
   const materialIds=unique([...records.values()].flatMap(record=>{
    const source=record.provenance;
    return source?.document?.coding?[source.externalId]:[];
@@ -1607,45 +1526,45 @@ export class AssistantFollowup {
   if(!materialIds.length||item.action==='resolve')return {eligible:true};
   const next=item.codingNextStep;
   if(!next||!containsExactAssistantQuote(snapshot.originals,next.request))return {eligible:false};
-  const request=this.reader.memories.readCurrentEvidence([next.request.id])[0];
+  const request=(await this.reader.memories.readCurrentEvidence([next.request.id]))[0];
   if(!request||request.ocrText.slice(next.request.offset,next.request.offset+next.request.quote.length)!==next.request.quote)throw new StoreError('Assistant quotation is no longer current',409);
   if(!isVerifiedCodingNextStepRequest(request,next,item.action))return {eligible:false};
   const sameRequest=(candidate:CodingRequest)=>candidate.id===next.request.id&&candidate.offset<=next.request.offset&&
     next.request.offset+next.request.quote.length<=candidate.offset+candidate.quote.length;
-  if(!materialIds.every(id=>{
-   const material=this.materials.get(id);
+  if(!await asyncEvery(materialIds,async id=>{
+   const material=await this.materials.get(id);
    if(!material)return false;
    const child=snapshot.codingRequests?.find(context=>context.materialId===id);
-   if(!child)return !this.materials.isCodingChild(material)&&id===request.provenance?.externalId;
-   return child.requests.some(sameRequest)&&Boolean(this.materials.codingContext(material)?.requests.some(sameRequest));
+   if(!child)return !await this.materials.isCodingChild(material)&&id===request.provenance?.externalId;
+   return child.requests.some(sameRequest)&&Boolean((await this.materials.codingContext(material))?.requests.some(sameRequest));
   }))return {eligible:false};
   const {codingNextStep:step,evidence}=withCodingRequestEvidence(resolvedEvidence,next);
   return {eligible:true,step,evidence};
  }
  /** Finish only from the batch's persisted actual result. A revision conflict is
   * recoverable by starting a fresh analysis; no stale output is merged. */
- async finish(taskId:string,assertActive:()=>void=()=>{}){
-  assertActive();
-  const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
+ async finish(taskId:string,assertActive:()=>void|Promise<void>=()=>{}){
+  await assertActive();
+  const task=await this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
   if(task.state==='succeeded'){
-   const raw=this.readSnapshot(task);
-   if(this.isSettledSnapshot(raw))return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,()=>{})!;
-   return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,ids=>this.assertDependencies(raw,ids))!;
+   const raw=await this.readSnapshot(task);
+   if(this.isSettledSnapshot(raw))return (await this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,()=>{}))!;
+   return (await this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,async ids=>await this.assertDependencies(raw,ids)))!;
   }
-  const snapshot=this.snapshot(task),check=(ids:readonly string[])=>this.assertDependencies(snapshot,ids);
-  const result=this.batch.result(snapshot.batchId) as (ReturnType<BatchProcessing['result']>&{evidenceReadRanges?:readonly {id:string;offset:number;length:number}[]})|undefined;
+  const snapshot=await this.snapshot(task),check=async (ids:readonly string[])=>await this.assertDependencies(snapshot,ids);
+  const result=await this.batch.result(snapshot.batchId) as (Awaited<ReturnType<BatchProcessing['result']>>&{evidenceReadRanges?:readonly {id:string;offset:number;length:number}[]})|undefined;
   if(!result)throw new StoreError('Assistant analysis is not complete',409);
   const readRanges=result.evidenceReadRanges;
   let phase:RejectPhase='parse',rejectSizes:Record<string,number>|undefined;
   try{
   const output=parseOutput(result.answer);
   phase='activity_check';
-  const activityError=this.activityIssue(output.activities,snapshot,readRanges);
+  const activityError=await this.activityIssue(output.activities,snapshot,readRanges);
   if(activityError)throw new StoreError(activityError,409);
   phase='memory_check';
   // Re-read the external Memory provider before the synchronous transaction.
   const asOfNow=this.now();
-  const memory=await readCurrentMemoryPage(this.reader,snapshot.input.scope,{level:'detail',limit:10,asOf:asOfNow});
+  const memory=await readCurrentMemoryDetails(this.reader,snapshot.input.scope,{level:'detail',limit:10,asOf:asOfNow});
   let pinnedMemories=memory.items;
   if(snapshot.input.mode.kind==='briefing'){
    if(JSON.stringify(memory.items.map(item=>[item.id,item.version,item.fingerprint]))!==JSON.stringify(snapshot.memoryRevisions.map(item=>[item.id,item.version,item.fingerprint]))){
@@ -1669,7 +1588,7 @@ export class AssistantFollowup {
    const verifiedPins:typeof memory.items=[];
    let pinMissing=0,pinRevised=0;
    for(const pin of snapshot.memoryRevisions){
-    const current=pageById.get(pin.id)??(await readCurrentMemoryPage(this.reader,snapshot.input.scope,{id:pin.id,layer:'all',level:'detail',limit:1,asOf:asOfNow})).items[0];
+    const current=pageById.get(pin.id)??(await readCurrentMemoryDetails(this.reader,snapshot.input.scope,{id:pin.id,layer:'all',level:'detail',limit:1,asOf:asOfNow})).items[0];
     if(!current){pinMissing++;continue;}
     if(current.version!==pin.version||current.fingerprint!==pin.fingerprint){pinRevised++;continue;}
     verifiedPins.push(current);
@@ -1693,9 +1612,9 @@ export class AssistantFollowup {
    pinnedMemories=verifiedPins;
   }
   phase='snapshot_check';
-  return this.transaction(()=>{
-   assertActive();
-   const verified=this.assertSnapshot(snapshot,sizes=>{rejectSizes=sizes;}),cardIds:string[]=[],commitmentIds:string[]=[],scope=snapshot.input.scope;
+  return await this.persistence.commit(async()=>{
+   await assertActive();
+   const verified=await this.assertSnapshot(snapshot,sizes=>{rejectSizes=sizes;}),cardIds:string[]=[],commitmentIds:string[]=[],scope=snapshot.input.scope;
    phase='cards';
    // Each published card/commitment binds only the lineage that actually
    // established or updated it (its cited materials, updated prior cards,
@@ -1704,10 +1623,10 @@ export class AssistantFollowup {
    const allowedSet=new Set(snapshot.dependencies.filter(id=>!snapshot.suppressionIds.includes(id)));
    const pinKey=(pin:SourceContextDeclaration)=>`${pin.sourceId}:${pin.version}:${pin.fingerprint}`;
    const allowedPins=new Set(snapshot.pins.map(pinKey));
-   const viewMeta=verified.views.map(view=>{
+   const viewMeta=await asyncMap(verified.views,async view=>{
     const productIds=view.products.map(product=>{const parsed=parseArtifactRef(product.ref);if(!parsed)throw new StoreError('Semantic product reference is invalid',409);return parsed.id;});
-    const ownIds=new Set(taskEvidenceIds(this.store,deps(view.disclosureDependencies.ids)));
-    const anchors=(this.store.db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id=? AND revision=? ORDER BY content_text").all(view.material.id,view.material.revision) as {id:string}[]).map(row=>row.id);
+    const ownIds=new Set(await taskEvidenceIds(this.store,deps(view.disclosureDependencies.ids)));
+    const anchors=await this.persistence.revisionAnchors(view.material.id,view.material.revision);
     const anchorSet=new Set(anchors),firstAnchorId=anchors[0];
     const nonAnchorDisclosureIds=view.disclosureDependencies.ids.filter(id=>!anchorSet.has(id));
     const observations=snapshot.observations.filter(observation=>ownIds.has(observation.current.captureId));
@@ -1717,9 +1636,9 @@ export class AssistantFollowup {
    const cardById=new Map(verified.cards.map(card=>[card.id,card]));
    const commitmentById=new Map(verified.commitments.map(item=>[item.id,item]));
    const matterById=new Map(verified.matters.map(matter=>[matter.id,matter]));
-   const resolveItemLineage=(lineageInput:{evidenceIds:readonly string[];cardIds?:readonly string[];commitmentId?:string|null;matterId?:string|null;personMemoryId?:string|null;includeAllMaterials?:boolean})=>{
+   const resolveItemLineage=async (lineageInput:{evidenceIds:readonly string[];cardIds?:readonly string[];commitmentId?:string|null;matterId?:string|null;personMemoryId?:string|null;includeAllMaterials?:boolean})=>{
     const raw=new Set<string>(lineageInput.evidenceIds);
-    const expandedSeeds=lineageInput.evidenceIds.length?new Set(taskEvidenceIds(this.store,deps(lineageInput.evidenceIds))):new Set<string>();
+    const expandedSeeds=lineageInput.evidenceIds.length?new Set(await taskEvidenceIds(this.store,deps(lineageInput.evidenceIds))):new Set<string>();
     const pins:SourceContextDeclaration[]=[];
     const includeAll=Boolean(lineageInput.includeAllMaterials)||(lineageInput.evidenceIds.length===0&&!(lineageInput.cardIds?.length)&&!lineageInput.commitmentId);
     for(const meta of viewMeta){
@@ -1737,8 +1656,8 @@ export class AssistantFollowup {
      pins.push(...meta.view.sourceContextDependencies);
     }
     if(lineageInput.evidenceIds.length){
-     const seedRecords=this.reader.memories.readEvidence(unique(lineageInput.evidenceIds));
-     for(const context of this.materials.contextsForEvidence(seedRecords)){const sc=sourceContextPins(context);if(sc.length)pins.push(...sc);}
+     const seedRecords=await this.reader.memories.readEvidence(unique(lineageInput.evidenceIds));
+     for(const context of await this.materials.contextsForEvidence(seedRecords)){const sc=sourceContextPins(context);if(sc.length)pins.push(...sc);}
     }
     for(const cardId of lineageInput.cardIds??[]){
      const priorCard=cardById.get(cardId);
@@ -1757,7 +1676,7 @@ export class AssistantFollowup {
      const matter=matterById.get(lineageInput.matterId);
      if(matter)for(const id of matter.evidenceIds)raw.add(id);
     }
-    const preMemory=raw.size?new Set(taskEvidenceIds(this.store,deps([...raw]))):new Set<string>();
+    const preMemory=raw.size?new Set(await taskEvidenceIds(this.store,deps([...raw]))):new Set<string>();
     const matchedMemoryEvidence:string[]=[];
     for(const mem of pinnedMemories){
      const matches=includeAll||lineageInput.personMemoryId===mem.id||mem.evidenceIds.some((id:string)=>preMemory.has(id)||expandedSeeds.has(id));
@@ -1766,10 +1685,10 @@ export class AssistantFollowup {
      for(const id of mem.evidenceIds){raw.add(id);matchedMemoryEvidence.push(id);}
     }
     if(matchedMemoryEvidence.length){
-     const records=this.reader.memories.readEvidence(unique(matchedMemoryEvidence));
-     for(const context of this.materials.contextsForEvidence(records)){const sc=sourceContextPins(context);if(sc.length)pins.push(...sc);}
+     const records=await this.reader.memories.readEvidence(unique(matchedMemoryEvidence));
+     for(const context of await this.materials.contextsForEvidence(records)){const sc=sourceContextPins(context);if(sc.length)pins.push(...sc);}
     }
-    const expanded=raw.size?taskEvidenceIds(this.store,deps([...raw])):[];
+    const expanded=raw.size?await taskEvidenceIds(this.store,deps([...raw])):[];
     const itemDeps=expanded.filter(id=>allowedSet.has(id));
     const itemDepSet=new Set(itemDeps);
     return {
@@ -1784,7 +1703,7 @@ export class AssistantFollowup {
    // Prefer the dedicated proposal if a review used both paths for one card.
    const activityIds=new Set(output.activities.map(item=>item.cardId));
    for(const [index,item] of output.cards.entries()){
-    const {records,resolved:resolvedEvidence}=this.resolveProof(item.evidence,snapshot,readRanges);
+    const {records,resolved:resolvedEvidence}=await this.resolveProof(item.evidence,snapshot,readRanges);
     const identity=followupCardIdentity(item,snapshot.cards);
     if(identity.kind==='invalid')throw new StoreError(identity.reason,409);
     // A saved answer can explicitly identify a duplicate under the earlier prompt.
@@ -1793,7 +1712,7 @@ export class AssistantFollowup {
     const existing=identity.existing;
     if(existing?.kind==='activity'&&(existing.state!=='open'||activityIds.has(existing.id)))continue;
     // A Coding activity records progress. Only a proposed task needs a verified next step.
-    const coding=existing?.kind==='activity'?{eligible:true}:this.codingCardStep(item,resolvedEvidence,records,snapshot);
+    const coding=existing?.kind==='activity'?{eligible:true}:await this.codingCardStep(item,resolvedEvidence,records,snapshot);
     if(!coding.eligible)continue;
     // Enforce Feed vs Ideas separation even on saved answers that slip past repair.
     if(!existing&&assistantCardActionabilityIssue([item]))continue;
@@ -1804,7 +1723,7 @@ export class AssistantFollowup {
      if(activeSettings.codingReviewIdeas==='off'||activeSettings.codingMaxOpenPerRepo<=0)continue;
      const repoSubject=(item.feed?.subject??codingRecord?.provenance?.document?.coding?.projectName??'').trim();
      const repoKey=repoSubject.toLocaleLowerCase();
-     const existingOpen=this.cards.openCodingCardCount(scope,repoSubject||undefined);
+     const existingOpen=await this.cards.openCodingCardCount(scope,repoSubject||undefined);
      const batchAdded=newCodingPublishedByRepo.get(repoKey)??0;
      if(existingOpen+batchAdded>=activeSettings.codingMaxOpenPerRepo)continue;
      newCodingPublishedByRepo.set(repoKey,batchAdded+1);
@@ -1812,7 +1731,7 @@ export class AssistantFollowup {
     if(item.matterId&&!snapshot.matterRevisions.some(matter=>matter.id===item.matterId))throw new StoreError('Assistant referenced an unavailable matter',409);
     const id=existing?.id??stableId(task.id,'card',index),kind=existing?.kind??(item.action==='confirm'?'question':snapshot.input.mode.kind==='briefing'?'briefing':'suggestion');
     const cardEvidence=coding.evidence??resolvedEvidence;
-    const lineage=resolveItemLineage({
+    const lineage=await resolveItemLineage({
      evidenceIds:unique(cardEvidence.map(proof=>proof.id)),
      cardIds:unique([...(existing?[existing.id]:[]),...item.relatedCardIds]),
      matterId:item.matterId,
@@ -1827,7 +1746,7 @@ export class AssistantFollowup {
      ...(item.feed?.action!==undefined?{action:item.feed.action}:{}),...(item.feed?.gist!==undefined?{gist:item.feed.gist}:{}),
      evidence:cardEvidence,
      ...(coding.step?{codingNextStep:coding.step}:{}),evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})};
-    const saved=this.cards.publishProposal(publication,existing?(cardById.get(existing.id)?.revision??existing.revision):undefined,scope,check,lineage.internalDependencies,lineage.historicalIds);
+    const saved=await this.cards.publishProposal(publication,existing?(cardById.get(existing.id)?.revision??existing.revision):undefined,scope,check,lineage.internalDependencies,lineage.historicalIds);
     if(saved){
      cardIds.push(id);
      if(activity)activityIds.add(id);
@@ -1836,28 +1755,28 @@ export class AssistantFollowup {
    phase='recording_items';
    for(const [index,item] of output.recordingItems.entries()){
     const id=item.action==='new'?stableId(task.id,'topic',index):item.cardId;
-    const built=this.recordingPublication(item,id,`followup:${task.id}:topic:${index}`,snapshot,resolveItemLineage);
+    const built=await this.recordingPublication(item,id,`followup:${task.id}:topic:${index}`,snapshot,resolveItemLineage);
     if(!built)continue;
     const pinned=snapshot.cards.find(card=>card.id===id);
     const revision=pinned?(cardById.get(id)?.revision??pinned.revision):undefined;
-    this.cards.publish(built.publication,revision,scope,check,built.internalDependencies,built.historicalIds);cardIds.push(id);
+    await this.cards.publish(built.publication,revision,scope,check,built.internalDependencies,built.historicalIds);cardIds.push(id);
    }
    phase='activities';
    for(const [index,item] of output.activities.entries()){
     const existing=item.cardId?snapshot.cards.find(card=>card.id===item.cardId):undefined;
     if(item.cardId&&existing?.kind!=='activity')throw new StoreError('Activity is unavailable',409);
     if(existing&&(existing.state!=='open'||existing.feedback.some(feedback=>feedback.action==='never_remind')))continue;
-    const prior=existing?this.cards.get(existing.id,scope):undefined;
-    const supported=item.evidence.map(ref=>this.activityEvidence(ref,snapshot,readRanges));
+    const prior=existing?await this.cards.get(existing.id,scope):undefined;
+    const supported=await asyncMap(item.evidence,async ref=>await this.activityEvidence(ref,snapshot,readRanges));
     const evidence=supported.map(value=>value.original),main=supported[0]!;
     const id=existing?.id??stableId(task.id,'activity',index);
     const matterId=prior?.matterId??item.matterId??null;
-    const lineage=resolveItemLineage({
+    const lineage=await resolveItemLineage({
      evidenceIds:unique(supported.flatMap(value=>[value.original.id,value.record.id])),
      cardIds:existing?[existing.id]:[],
      matterId,
     });
-    const saved=this.cards.publishProposal({id,kind:'activity',matterId,version:`followup:${task.id}:activity:${index}`,state:'open',
+    const saved=await this.cards.publishProposal({id,kind:'activity',matterId,version:`followup:${task.id}:activity:${index}`,state:'open',
      title:recordingDisplayText(item.title,evidence),body:recordingDisplayText(item.body,evidence),...item.feed,evidence,
      activity:activityUpdate(main.record,main.original,item.update),
      evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})},existing?(cardById.get(existing.id)?.revision??existing.revision):undefined,scope,check,lineage.internalDependencies,lineage.historicalIds);
@@ -1865,13 +1784,13 @@ export class AssistantFollowup {
    }
    phase='commitments';
    for(const [index,item] of output.commitments.entries()){
-    const {resolved:commitmentEvidence}=this.resolveProof(item.evidence,snapshot,readRanges);const existing=item.commitmentId?snapshot.commitments.find(value=>value.id===item.commitmentId):undefined;
+    const {resolved:commitmentEvidence}=await this.resolveProof(item.evidence,snapshot,readRanges);const existing=item.commitmentId?snapshot.commitments.find(value=>value.id===item.commitmentId):undefined;
     if(item.commitmentId&&!existing)throw new StoreError('Assistant referenced an unavailable commitment',409);
     if(item.changes.matterId&&!snapshot.matterRevisions.some(matter=>matter.id===item.changes.matterId)||
       item.changes.personMemoryId&&!snapshot.memoryRevisions.some(memory=>memory.id===item.changes.personMemoryId)||item.changes.todoId)
      throw new StoreError('Assistant referenced an unavailable commitment link',409);
     const commitmentId=existing?.id??stableId(task.id,'commitment',index),eventId=stableId(task.id,'event',index);
-    const lineage=resolveItemLineage({
+    const lineage=await resolveItemLineage({
      evidenceIds:unique(commitmentEvidence.map(proof=>proof.id)),
      commitmentId:existing?.id??null,
      matterId:item.changes.matterId??existing?.matterId??null,
@@ -1879,27 +1798,27 @@ export class AssistantFollowup {
      includeAllMaterials:snapshot.admission.kind==='manual',
     });
     const proposal=commitmentProposalSchema.parse({...item,evidence:commitmentEvidence,commitmentId,eventId,evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})});
-    this.commitments.publish(proposal,existing?.revision,scope,check,lineage.internalDependencies,lineage.historicalIds);commitmentIds.push(commitmentId);
+    await this.commitments.publish(proposal,existing?.revision,scope,check,lineage.internalDependencies,lineage.historicalIds);commitmentIds.push(commitmentId);
    }
    phase='save';
-   const saved={reason:output.reason,cardIds,commitmentIds};this.tasks.saveResult(task.id,task.revision,saved,deps(snapshot.dependencies),check);return saved;
+   const saved={reason:output.reason,cardIds,commitmentIds};await this.tasks.saveResult(task.id,task.revision,saved,deps(snapshot.dependencies),check);return saved;
   });
   }catch(error){this.reportFailure(task.id,error,result.runId,phase,{batchId:snapshot.batchId,...(rejectSizes?{sizes:rejectSizes}:{})});throw error;}
  }
- progress(taskId:string){
-  const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
+ async progress(taskId:string){
+  const task=await this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
   if(task.state==='cancelled'||task.state==='stale')return {task};
-  const {batchId}=this.readSnapshot(task);
-  return {task,batch:this.batch.progress(batchId)};
+  const {batchId}=await this.readSnapshot(task);
+  return {task,batch:await this.batch.progress(batchId)};
  }
- private assertRetryable(task:TaskRecord,snapshot:Snapshot){
-  this.assertSnapshot(snapshot);
-  const progress=this.batch.progress(snapshot.batchId);
+ private async assertRetryable(task:TaskRecord,snapshot:Snapshot){
+  await this.assertSnapshot(snapshot);
+  const progress=await this.batch.progress(snapshot.batchId);
   if(!['waiting','blocked','failed'].includes(task.state)||progress.items.some(item=>item.state==='running')||
-   this.control&&this.control.workState('batch:'+snapshot.batchId)!=='current'||
-   snapshot.admission.kind==='automatic'&&this.control?.view().state!=='on')throw new StoreError('Assistant analysis is not retryable',409);
+   this.control&&await this.control.workState('batch:'+snapshot.batchId)!=='current'||
+   snapshot.admission.kind==='automatic'&&(await this.control?.view())?.state!=='on')throw new StoreError('Assistant analysis is not retryable',409);
   if(task.state==='blocked'&&progress.task.state==='succeeded'){
-   const saved=this.batch.result(snapshot.batchId);
+   const saved=await this.batch.result(snapshot.batchId);
    if(saved){
     const identities=parseOutput(saved.answer).cards.map(card=>followupCardIdentity(card,snapshot.cards).kind);
     if(identities.includes('duplicate')&&!identities.includes('invalid'))return 'publication';
@@ -1908,63 +1827,62 @@ export class AssistantFollowup {
   if(!['blocked','failed'].includes(progress.task.state)||!progress.items.some(item=>['failed','blocked'].includes(item.state)))throw new StoreError('Assistant analysis is not retryable',409);
   return 'batch';
  }
- retryView(taskId:string,scope:QueryScope){
-  const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup'||['stale','cancelled'].includes(task.state))throw new StoreError('Assistant analysis not found',404);
-  const snapshot=this.readSnapshot(task);
+ async retryView(taskId:string,scope:QueryScope){
+  const task=await this.tasks.get(taskId);if(task.kind!=='assistant.followup'||['stale','cancelled'].includes(task.state))throw new StoreError('Assistant analysis not found',404);
+  const snapshot=await this.readSnapshot(task);
   if(!scopeContains(queryScopeSchema.parse(scope),snapshot.input.scope))throw new StoreError('Assistant analysis not found',404);
   const allowedActions:('retry')[]=[];
   if(!this.isSettledSnapshot(snapshot)){
-   try{this.assertRetryable(task,snapshot);allowedActions.push('retry');}catch(error){if(!(error instanceof StoreError&&error.statusCode===409))throw error;}
+   try{await this.assertRetryable(task,snapshot);allowedActions.push('retry');}catch(error){if(!(error instanceof StoreError&&error.statusCode===409))throw error;}
   }
-  return {task,batch:this.batch.progress(snapshot.batchId),scope:snapshot.input.scope,allowedActions};
+  return {task,batch:await this.batch.progress(snapshot.batchId),scope:snapshot.input.scope,allowedActions};
  }
  /** Owner command only. The existing batch executor and automatic work keep
   * their saved identity and authorization; model tools cannot call this. */
- retry(taskId:string,expectedRevision:number,scope:QueryScope,changes:AssistantChangeFeed){
-  return this.transaction(()=>{
-   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup'||task.revision!==expectedRevision)throw new StoreError('Assistant analysis changed; reload before continuing',409);
-   const snapshot=this.snapshot(task);
+ async retry(taskId:string,expectedRevision:number,scope:QueryScope,changes:AssistantChangeFeed){
+  return await this.persistence.commit(async()=>{
+   const task=await this.tasks.get(taskId);if(task.kind!=='assistant.followup'||task.revision!==expectedRevision)throw new StoreError('Assistant analysis changed; reload before continuing',409);
+   const snapshot=await this.snapshot(task);
    if(canonicalRecipeJson(queryScopeSchema.parse(scope))!==canonicalRecipeJson(snapshot.input.scope))throw new StoreError('Assistant batch context changed',409);
-   if(this.assertRetryable(task,snapshot)==='batch')this.batch.retry(snapshot.batchId);
-   changes.resume(snapshot.batchId);
-   this.tasks.setState(task.id,task.revision,'waiting');
-   return this.retryView(taskId,scope);
+   if(await this.assertRetryable(task,snapshot)==='batch')await this.batch.retry(snapshot.batchId);
+   await changes.resume(snapshot.batchId);
+   await this.tasks.setState(task.id,task.revision,'waiting');
+   return await this.retryView(taskId,scope);
   });
  }
- result(taskId:string,scope:QueryScope){
-  const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup'||task.state!=='succeeded')return;
-  const raw=this.readSnapshot(task);
+ async result(taskId:string,scope:QueryScope){
+  const task=await this.tasks.get(taskId);if(task.kind!=='assistant.followup'||task.state!=='succeeded')return;
+  const raw=await this.readSnapshot(task);
   if(this.isSettledSnapshot(raw)){
    if(!scopeContains(queryScopeSchema.parse(scope),raw.input.scope))return;
-   return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,()=>{});
+   return await this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,()=>{});
   }
   if(!scopeContains(queryScopeSchema.parse(scope),raw.input.scope))return;
-  return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,ids=>this.assertDependencies(raw,ids));
+  return await this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,async ids=>await this.assertDependencies(raw,ids));
  }
- cancel(taskId:string){
-  const saved=this.tasks.get(taskId);if(saved.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
+ async cancel(taskId:string){
+  const saved=await this.tasks.get(taskId);if(saved.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
   if(['succeeded','cancelled','stale'].includes(saved.state))return saved;
   // Cancellation uses ownership metadata, never an obsolete answer snapshot.
-  const batch=this.store.db.prepare("SELECT id FROM task_records WHERE operation_id=? AND kind='batch'").get(saved.operationId);
-  if(batch)this.batch.cancel(String(batch.id));
-  const task=this.tasks.get(taskId);return ['succeeded','cancelled','stale'].includes(task.state)?task:this.tasks.setState(task.id,task.revision,'cancelled');
+  const batchId=await this.persistence.batchFor(saved.operationId);
+  if(batchId)await this.batch.cancel(batchId);
+  const task=await this.tasks.get(taskId);return ['succeeded','cancelled','stale'].includes(task.state)?task:await this.tasks.setState(task.id,task.revision,'cancelled');
  }
  /** Bounded owner-facing count of eligible recent change-feed items still
   * waiting/running or blocked from publishing Dynamics cards. */
- followupPolicy():FollowupPolicy{
-  const control=this.control?.view();
+ private async followupPolicy():Promise<FollowupPolicy>{
+  const control=await this.control?.view();
   return {autoOn:control?.state==='on',excludedSourceIds:control?.excludedSourceIds??[],
-    timeZone:this.resolveTimeZone(),maxAgeMs:this.backfillMaxAgeMs()};
+    timeZone:await this.resolveTimeZone(),maxAgeMs:this.backfillMaxAgeMs()};
  }
- feedStatus():FeedFollowupStatus {
-  return readFollowupStatus(this.store.db,this.followupPolicy());
+ async feedStatus():Promise<FeedFollowupStatus> {
+  return await this.persistence.status(await this.followupPolicy());
  }
  /** Explicit owner action: release blocked automatic follow-up batches and
   * deferred items for isolated single-item re-analysis, newest content first. */
- async retryBlocked(changes:AssistantChangeFeed,assertActive:()=>void):Promise<FeedFollowupRetryResult> {
+ async retryBlocked(changes:AssistantChangeFeed,assertActive:()=>void|Promise<void>):Promise<FeedFollowupRetryResult> {
   if(this.closed)throw new StoreError('Assistant consumer is closed',409);
-  if(!this.control||this.control.view().state!=='on')throw new StoreError('Automatic background assistant is not enabled',409);
-  const pool=readLanes(this.store.db);
+  if(!this.control||(await this.control.view()).state!=='on')throw new StoreError('Automatic background assistant is not enabled',409);
   const addIsolated=(id:string)=>{
    this.deferredBackoff.delete(id);
    this.conflictRetries.delete(id);
@@ -1974,72 +1892,45 @@ export class AssistantFollowup {
   let retried=0,blockedBatches=0,blockedDeferred=0,eligibleDeferred=0;
   // Revalidate each discovered batch or page of task IDs on the writer.
   // No grant, active lease or task state is assumed to survive an await.
-  const eligible=(claimed:boolean,ids:string[],excluded:Set<string>)=>{
-   const rows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
-    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'') content_at,
-    COALESCE(c.occurred_at,h.created_at,'') ingested_at,
-    s.kind source_kind,
-    COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
-    json_extract(c.payload_json,'$.provenance.modifiedAt') modified_at,
-    json_extract(c.payload_json,'$.metadata.deviceTimeZone') device_time_zone
-    FROM pipeline_work_queue w
-    LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
-    LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
-    LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
-    WHERE w.kind='assistant_change_work' AND ${claimed?'w.revision=?':`w.revision='' AND w.current=1
-      AND w.item_id IN (SELECT value FROM json_each(?))`}`).iterate(claimed?ids[0]!:JSON.stringify(ids));
-   const selected=new Set<string>();
-   for(const row of rows){
-    if(excluded.has(String(row.source_id))||row.source_kind==='upload'||this.isHistoricalItem({
-     contentAt:String(row.content_at),ingestedAt:String(row.ingested_at),title:row.title_hint as string|null,
-     modifiedAt:row.modified_at as string|null,timeZone:row.device_time_zone as string|null}))continue;
-    selected.add(String(row.task_id));
-   }
-   return selected;
-  };
   for(const claimed of [true,false]){
    let after='';
    for(;;){
-    const query={claimed,after};
-    const page=pool?(await pool.interactive.run({type:'assistant.retryPage',dbPath:pool.dbPath,query})).rows:
-      retryCandidates(this.store.db,query);
-    assertActive();
-    const control=this.control.view();
-    if(this.closed||control.state!=='on')throw new StoreError('Automatic background assistant is not enabled',409);
-    const excluded=new Set(control.excludedSourceIds);
+    const {rows:page,next}=await this.persistence.retryPage({claimed,after});
+    const eligible=async (selection:{batch:string;followup:string}|{deferred:string[]})=>{
+     await assertActive();
+     const policy=await this.followupPolicy();
+     if(this.closed||!policy.autoOn)throw new StoreError('Automatic background assistant is not enabled',409);
+     return this.persistence.retryableChanges(policy,selection);
+    };
     if(claimed){
      blockedBatches+=page.length;
      for(const {id,followup} of page){
-      if(!followup||!this.store.db.prepare(`SELECT 1 FROM pipeline_work_queue w
-       JOIN task_records c ON c.id=w.item_id JOIN task_records b ON b.id=w.revision
-       JOIN task_records f ON f.operation_id=b.operation_id AND f.kind='assistant.followup'
-       WHERE w.kind='assistant_change_work' AND w.current=1 AND w.revision=? AND f.id=?
-        AND (c.state='blocked' OR f.state='blocked') LIMIT 1`).get(id,followup))continue;
-      const ids=eligible(true,[id],excluded);
-      if(!ids.size)continue;
-      const released=changes.releaseBlockedBatch(id,()=>{
-       this.batch.supersede(id);
-       const current=this.tasks.get(followup);
-       if(!['stale','cancelled','succeeded'].includes(current.state))this.tasks.setState(current.id,current.revision,'cancelled');
-      },ids);
+      if(!followup)continue;
+      const released=await changes.releaseBlockedBatch(id,async ()=>{
+       await this.batch.supersede(id);
+       const current=await this.tasks.get(followup);
+       if(!['stale','cancelled','succeeded'].includes(current.state))await this.tasks.setState(current.id,current.revision,'cancelled');
+      },()=>eligible({batch:id,followup}));
       for(const taskId of released){addIsolated(taskId);retried++;}
      }
     }else if(page.length){
      blockedDeferred+=page.length;
-     const ids=eligible(false,page.map(row=>row.id),excluded);
-     eligibleDeferred+=ids.size;
-     for(const id of changes.requeueBlockedWork([...ids])){addIsolated(id);retried++;}
+     const deferred=page.map(row=>row.id);
+     const released=await changes.requeueBlockedWork(deferred,async()=>{
+      const ids=await eligible({deferred});
+      eligibleDeferred+=ids.size;
+      return ids;
+     });
+     for(const id of released){addIsolated(id);retried++;}
     }
-    if(page.length<64)break;
-    after=page.at(-1)!.id;
+    if(!next)break;
+    after=next;
    }
   }
-  if(retried>0){
-   this.store.invalidation.bumpProjection(ASSISTANT_REVISION);
-   void this.tick(changes).catch(()=>{});
-  }
-  const status=pool?(await pool.interactive.run({type:'assistant.followupStatus',dbPath:pool.dbPath,policy:this.followupPolicy()})).status:this.feedStatus();
-  assertActive();
+  // Task state and input changes already publish the Assistant revision at commit.
+  if(retried>0)void this.tick(changes).catch(()=>{});
+  const status=await this.feedStatus();
+  await assertActive();
   this.diagnostics?.record('agent.followup_retry',{count:retried,sizes:{retried,blockedBatches,blockedDeferred,
    eligibleDeferred,blockedAfter:status.blockedCount,pendingAfter:status.pendingCount}},'info');
   return {retried,...status};

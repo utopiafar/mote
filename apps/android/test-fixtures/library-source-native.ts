@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import assert from 'node:assert/strict';
 import {spawn, type ChildProcess} from 'node:child_process';
 import {randomBytes, randomUUID} from 'node:crypto';
@@ -38,7 +39,7 @@ try {
   const sourceId = 'generated-library-reader';
   const externalId = 'generated-library-external';
   const body = Array.from({length: 180}, (_, index) => `Generated exact Library line ${String(index).padStart(3, '0')}`).join('\n');
-  const published = central.materials.publish({
+  const published = await central.materials.publish({
     id: materialId(sourceId, externalId), kind: 'mote.document', schemaVersion: 1,
     title: 'Generated exact Library material',
     origin: {sourceId, externalId, deviceId: 'generated-library-device', firstAt: when, lastAt: when},
@@ -46,12 +47,12 @@ try {
     blocks: [{id: 'body', kind: 'text', format: 'plain', text: body, memberIds: []}],
     coverage: {state: 'complete'}, fidelity: {state: 'derived'}, retention: {original: 'retained', policy: 'keep'},
   });
-  const first = central.materials.read(published.ref, {offset: 0, length: 4000});
+  const first = await central.materials.read(published.ref, {offset: 0, length: 4000});
   assert.ok(first.textRange.nextOffset !== null, 'Generated body must need a continuation page');
-  const second = central.materials.read(published.ref, {offset: first.textRange.nextOffset, length: 4000});
-  const members = central.materials.members(published.ref, {offset: 0, limit: 20});
+  const second = await central.materials.read(published.ref, {offset: first.textRange.nextOffset, length: 4000});
+  const members = await central.materials.members(published.ref, {offset: 0, limit: 20});
   const evidenceId = randomUUID();
-  central.store.ingest({id: evidenceId, deviceId: 'generated-library-device', deviceName: 'Generated library device',
+  await central.store.ingest({id: evidenceId, deviceId: 'generated-library-device', deviceName: 'Generated library device',
     platform: 'import', source: 'note', capturedAt: when, durationMs: 0,
     ocrText: Array.from({length: 300}, (_, index) => `Generated evidence line ${String(index).padStart(3, '0')}`).join('\n')});
   const origin = await central.app.listen({host: '127.0.0.1', port: 0});

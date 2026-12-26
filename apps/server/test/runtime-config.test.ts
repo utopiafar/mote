@@ -123,16 +123,16 @@ test('YAML diagnostics validate the trace deadline before applying execution lim
  assert.equal(node.diagnostics.snapshot().agentTrace.enabled,false);
 });
 
-test('legacy SQLite execution and diagnostics rows never override YAML and remain preserved',async t=>{
+test('legacy execution and diagnostics rows in runtime_state never override YAML and remain preserved',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-runtime-legacy-'));let node=await buildApp(config(directory),{agent:inactive,backgroundWorker:false});
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  const rows={execution:JSON.stringify({interactiveConcurrency:8,agentConcurrency:63,llmConcurrency:62,memoryConcurrency:15}),diagnostics:JSON.stringify({enabled:false,debug:true,traceEnabled:true,level:'silent'})};
- node.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('execution-settings',rows.execution);node.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('diagnostics-settings',rows.diagnostics);
+ await node.store.db.run('INSERT INTO runtime_state(key,value) VALUES($1,$2)', ['execution-settings',rows.execution]);await node.store.db.run('INSERT INTO runtime_state(key,value) VALUES($1,$2)', ['diagnostics-settings',rows.diagnostics]);
  await node.app.close();node=await buildApp(config(directory),{agent:inactive,backgroundWorker:false});
  const execution=(await node.app.inject({url:'/api/execution-settings',headers})).json(),diagnostics=(await node.app.inject({url:'/api/diagnostics-settings',headers})).json();assert.equal(execution.llmConcurrency,4);assert.equal(execution.interactiveConcurrency,2);assert.equal(diagnostics.enabled,true);assert.equal(diagnostics.debug,false);
- assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='execution-settings'").get()?.value,rows.execution);assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='diagnostics-settings'").get()?.value,rows.diagnostics);
+ assert.equal((await node.store.db.get("SELECT value FROM runtime_state WHERE key='execution-settings'"))?.value,rows.execution);assert.equal((await node.store.db.get("SELECT value FROM runtime_state WHERE key='diagnostics-settings'"))?.value,rows.diagnostics);
  const saved=await node.app.inject({method:'PUT',url:'/api/diagnostics-settings',headers,payload:{revision:diagnostics.revision,enabled:false,debug:false,traceEnabled:false,level:'info'}});assert.equal(saved.statusCode,200,saved.body);
- assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='diagnostics-settings'").get()?.value,rows.diagnostics);assert.equal(parse(await readFile(join(directory,'mote.yaml'),'utf8')).diagnostics.enabled,false);
+ assert.equal((await node.store.db.get("SELECT value FROM runtime_state WHERE key='diagnostics-settings'"))?.value,rows.diagnostics);assert.equal(parse(await readFile(join(directory,'mote.yaml'),'utf8')).diagnostics.enabled,false);
 });
 
 test('a later domain application failure restores the old model generation and keeps its in-flight lease',async t=>{

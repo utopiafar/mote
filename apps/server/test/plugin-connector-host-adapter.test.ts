@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -47,11 +48,11 @@ function manifest(id:string,options:{prefix?:string;statusKey?:string;onClose?:(
     })};
 }
 async function fixture(t:import('node:test').TestContext){
-  const directory=mkdtempSync(join(tmpdir(),'mote-connector-adapter-')),store=new Store(directory),sources=new SourceStore(store);
+  const directory=mkdtempSync(join(tmpdir(),'mote-connector-adapter-')),store=await openTestStore(directory),sources=new SourceStore(store);
   const context:ConnectorContext={evidenceReader:connectorReader(store,sources),sources,store,config:{dataDir:directory,token:'generated-owner-token',allowedOrigins:[],connectors:{directory:join(directory,'connectors')}}};
   const app=Fastify(),dispatcher=createDynamicHttpDispatcher({authorize:request=>request.headers.authorization==='Bearer generated-owner'});
   dispatcher.attach(app);
-  t.after(async()=>{await app.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await app.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   return {directory,store,sources,context,app,dispatcher};
 }
 const headers={authorization:'Bearer generated-owner'};
@@ -176,7 +177,7 @@ test('adapter close joins a pending hot install and its late cleanup',async t=>{
   let resolveCreate!:()=>void,enteredCreate!:()=>void,releaseLate!:()=>void;
   const held=new Promise<void>(resolve=>{resolveCreate=resolve;}),entered=new Promise<void>(resolve=>{enteredCreate=resolve;}),lateClose=new Promise<void>(resolve=>{releaseLate=resolve;});
   let initialized=0,closed=0;
-  const late:ConnectorManifest={apiVersion:1,id:'generated-hot-late',sourceKinds:[{kind:'generated.hot-late',capabilities}],create:async()=>{enteredCreate();await held;return {init:()=>{initialized++;},close:()=>{closed++;return lateClose;}};}};
+  const late:ConnectorManifest={apiVersion:1,id:'generated-hot-late',sourceKinds:[{kind:'generated.hot-late',capabilities}],create:async()=>{enteredCreate();await held;return {init:async()=>{initialized++;},close:()=>{closed++;return lateClose;}};}};
   const adapter=createConnectorHostAdapter({manifests:[manifest('generated-hot-late-ok',{statusKey:'ok'})],context:f.context,dispatcher:f.dispatcher,statusScope:statusScope.scope,
     scopeFor:m=>{const scope=instanceScope(m.id);scopes.push(scope);return scope;}});
   t.after(async()=>{releaseLate();resolveCreate();for(const scope of scopes)await scope.close().catch(()=>{});});
@@ -195,7 +196,7 @@ test('stop during a pending hot install prevents late activation',async t=>{
   let resolveCreate!:()=>void,enteredCreate!:()=>void;
   const held=new Promise<void>(resolve=>{resolveCreate=resolve;}),entered=new Promise<void>(resolve=>{enteredCreate=resolve;});
   let initialized=0;
-  const late:ConnectorManifest={apiVersion:1,id:'generated-hot-stop',sourceKinds:[{kind:'generated.hot-stop',capabilities}],create:async()=>{enteredCreate();await held;return {init:()=>{initialized++;},close:()=>{}};}};
+  const late:ConnectorManifest={apiVersion:1,id:'generated-hot-stop',sourceKinds:[{kind:'generated.hot-stop',capabilities}],create:async()=>{enteredCreate();await held;return {init:async()=>{initialized++;},close:()=>{}};}};
   const adapter=createConnectorHostAdapter({manifests:[manifest('generated-hot-stop-ok',{statusKey:'ok'})],context:f.context,dispatcher:f.dispatcher,statusScope:statusScope.scope,
     scopeFor:m=>{const scope=instanceScope(m.id);scopes.push(scope);return scope;}});
   t.after(async()=>{resolveCreate();for(const scope of scopes)await scope.close().catch(()=>{});});
@@ -483,7 +484,7 @@ test('close during a pending connector create disposes the late instance without
   let resolveCreate!:()=>void,enteredCreate!:()=>void,releaseLate!:()=>void;
   const held=new Promise<void>(resolve=>{resolveCreate=resolve;}),entered=new Promise<void>(resolve=>{enteredCreate=resolve;}),lateClose=new Promise<void>(resolve=>{releaseLate=resolve;});
   let initialized=0,closed=0;
-  const late:ConnectorManifest={apiVersion:1,id:'generated-late',sourceKinds:[{kind:'generated.late',capabilities}],create:async()=>{enteredCreate();await held;return {init:()=>{initialized++;},close:()=>{closed++;return lateClose;}};}};
+  const late:ConnectorManifest={apiVersion:1,id:'generated-late',sourceKinds:[{kind:'generated.late',capabilities}],create:async()=>{enteredCreate();await held;return {init:async()=>{initialized++;},close:()=>{closed++;return lateClose;}};}};
   const adapter=createConnectorHostAdapter({manifests:[late],context:f.context,dispatcher:f.dispatcher,statusScope:statusScope.scope,
     scopeFor:m=>{const scope=instanceScope(m.id);scopes.push(scope);return scope;}});
   t.after(async()=>{releaseLate();resolveCreate();for(const scope of scopes)await scope.close().catch(()=>{});});
@@ -583,4 +584,31 @@ test('adapter startup installs capability once and close is idempotent',async t=
   assert.equal((await f.app.inject({url:'/api/connectors/status',headers})).statusCode,404);
   assert.deepEqual(closed,['c','c']);
   assert.equal(f.sources.capabilities.has('generated.connector'),false);
+});
+
+test('installed connectors have no vault, deployment secrets, owner history or cross-kind source access',async t=>{
+  const f=await fixture(t),status=instanceScope('status');
+  const adapter=createConnectorHostAdapter({manifests:[],context:f.context,dispatcher:f.dispatcher,
+    statusScope:status.scope,scopeFor:m=>instanceScope(m.id)});
+  t.after(async()=>{await adapter.close();await status.close();});
+  await f.sources.register({id:'other-source',kind:'custom',name:'Other',deviceId:'generated',platform:'import',retention:'snapshot',enabled:true});
+  await adapter.start();
+  let host!:import('../src/connectors/registry.js').InstalledConnectorContext;
+  await adapter.install({...manifest('generated-restricted'),create(context){host=context as unknown as typeof host;return {};}},
+    {configuration:{},secrets:{},catalog:[{kinds:['generated.connector']}]});
+  for(const key of ['store','evidenceReader','files','ownerAuthorization'])assert.equal(key in host,false);
+  for(const key of ['token','dataDir'])assert.equal(key in host.config,false);
+  for(const key of ['store','db','ownerHistory','sourceForUpdate','capabilities'])assert.equal(key in host.sources,false);
+  await assert.rejects(host.sources.getSource('other-source'),{code:'connector_source_forbidden'});
+  await assert.rejects(host.sources.update('other-source',{enabled:false}),{code:'connector_source_forbidden'});
+  assert.equal((await f.sources.getSource('other-source')).enabled,true);
+  const previous=host.sources;
+  await adapter.stop('generated-restricted');
+  await assert.rejects(previous.getSource('other-source'));
+  await assert.rejects(adapter.restart('generated-restricted'),/activation does not match/);
+  await adapter.restart('generated-restricted',{configuration:{},secrets:{},catalog:[{kinds:['generated.connector']}]});
+  assert.notEqual(host.sources,previous);
+  assert.equal('store' in host,false);
+  await assert.rejects(host.sources.getSource('other-source'),{code:'connector_source_forbidden'});
+  await assert.rejects(previous.getSource('other-source'));
 });

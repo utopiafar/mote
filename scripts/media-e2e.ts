@@ -1,3 +1,4 @@
+import '../apps/server/scripts/test-environment.mjs';
 import {runInjectedQuery} from './query-run.js';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';

@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,rm,symlink,writeFile} from 'node:fs/promises';
@@ -9,7 +10,6 @@ import {privateDirectory,privateFile} from '../src/private-storage.js';
 import {resolveDefaultTimeZone} from '../src/timezone-resolution.js';
 import {parseCallRecordingFilename} from '@mote/shared';
 import {AUDIO_FAST_LANE_MAX_BYTES,orderFileJobsDualLane,selectDualLaneFileJobs} from '../src/file-processing.js';
-import {insertFileJob,insertFileVersion} from '../src/unified-storage.js';
 
 const syntheticDevice=(id:string,timeZone:string,lastSeenAt:string):DeviceRecord=>({
   deviceId:id,name:'Synthetic Phone',platform:'android',lastSeenAt,
@@ -62,23 +62,22 @@ test('orderFileJobsDualLane prioritizes short recordings ahead of >5MB long audi
 
 test('selectDualLaneFileJobs prevents >100 older long audio jobs from starving fresh short calls and handles null mimeType',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'mote-dual-lane-'));
-  const store=new EvidenceStore(dir);
-  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
-  store.db.exec('PRAGMA foreign_keys = OFF');
+  const store=await openTestStore(dir);
+  t.after(async()=>{await store.close();await rm(dir,{recursive:true,force:true});});
+  // work_seq is the durable admission order. Insert real manifest and
+  // queue rows in that order with all constraints enabled.
+  const files=Array.from({length:105},(_,i)=>({id:'long-'+i,sizeBytes:AUDIO_FAST_LANE_MAX_BYTES+4_000_000,item:{mimeType:'audio/mpeg'}}));
+  const inputs=[...files,{id:'short-fresh',sizeBytes:250_000,item:{mimeType:'audio/mpeg'}},
+    {id:'doc-null-mime',sizeBytes:AUDIO_FAST_LANE_MAX_BYTES+1_000_000,item:{}}];
+  await store.db.transaction(async tx=>{
+    for(const {id,...manifest} of inputs){
+      await tx.run(`INSERT INTO file_control_state(id,item_id,kind,revision,metadata_json)
+        VALUES('fv:'||$1,$1,'file_version','r1',$2)`,[id,{source_id:'src-1',external_id:'ext-'+id,manifest}]);
+      await tx.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision) VALUES('fj:'||$1,$1,'file_job','waiting')`,[id]);
+    }
+  });
 
-  // Insert 105 older long audio jobs (>5 MB) first
-  for(let i=0;i<105;i++){
-    const id=`long-${i}`;
-    insertFileVersion(store.db,id,'src-1',`ext-long-${i}`,'r1',{sizeBytes:AUDIO_FAST_LANE_MAX_BYTES+4_000_000,item:{mimeType:'audio/mpeg'}},null);
-    insertFileJob(store.db,id);
-  }
-  // Insert a fresh short audio call at row 106 AND a >5 MB file with null mimeType at row 107
-  insertFileVersion(store.db,'short-fresh','src-1','ext-short-fresh','r1',{sizeBytes:250_000,item:{mimeType:'audio/mpeg'}},null);
-  insertFileJob(store.db,'short-fresh');
-  insertFileVersion(store.db,'doc-null-mime','src-1','ext-doc-null','r1',{sizeBytes:AUDIO_FAST_LANE_MAX_BYTES+1_000_000,item:{}},null);
-  insertFileJob(store.db,'doc-null-mime');
-
-  const selected=selectDualLaneFileJobs(store.db,Date.now());
+  const selected=await selectDualLaneFileJobs(store.db,Date.now());
   const ordered=orderFileJobsDualLane(selected).map(j=>j.captureId);
   assert.equal(ordered[0],'short-fresh');
   assert.equal(ordered[1],'doc-null-mime');

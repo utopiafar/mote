@@ -1,3 +1,4 @@
+import {readOnlyRequest} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -31,7 +32,7 @@ async function createNode(t:import('node:test').TestContext){
       diagnostics:{level:'silent'},
     },
   };
-  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Unexpected model call');},close:async()=>{}}});
+  const node=await buildApp(config,{backgroundWorker:false,deferBackgroundStart:true,agent:{configured:false,query:async()=>{throw Error('Unexpected model call');},close:async()=>{}}});
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
   return node;
 }
@@ -67,26 +68,26 @@ test('auto-archive sweep archives stale cards and unconfirmed commitments, prese
   await store.ingest({id:freshCapId,deviceId:'dev',deviceName:'Dev',platform:'import',source:'note',capturedAt:'2026-12-12T08:00:00Z',durationMs:0,ocrText:'Generated fresh note from December'});
   await store.ingest({id:futureCapId,deviceId:'dev',deviceName:'Dev',platform:'import',source:'note',capturedAt:'2026-10-01T08:00:00Z',durationMs:0,ocrText:'Generated old note with explicit 2027-02-01 deadline'});
 
-  const oldSuggestion=cards.publish({
+  const oldSuggestion=await cards.publish({
     id:randomUUID(),kind:'suggestion',matterId:null,version:'v1',state:'open',
     title:'我可以整理十月份旧方案',body:'一份很久以前的建议。',
     evidence:[{id:oldCapId,offset:0,quote:'Generated old note from October'}],
     evidenceDependencies:{version:1,complete:true,ids:[oldCapId]},
   },undefined,all,()=>{});
-  const freshSuggestion=cards.publish({
+  const freshSuggestion=await cards.publish({
     id:randomUUID(),kind:'suggestion',matterId:null,version:'v1',state:'open',
     title:'我可以整理十二月新方案',body:'一份近期建议。',
     evidence:[{id:freshCapId,offset:0,quote:'Generated fresh note from December'}],
     evidenceDependencies:{version:1,complete:true,ids:[freshCapId]},
   },undefined,all,()=>{});
-  const oldTopic=cards.publish({
+  const oldTopic=await cards.publish({
     id:randomUUID(),kind:'topic',matterId:null,version:'v1',state:'open',
     title:'十月份旧议题',body:'没有后续进展的旧想法。',
     evidence:[{id:oldCapId,offset:0,quote:'Generated old note from October',ref:`capture:${oldCapId}`}],
     recording:{kind:'topic',recordedAt:'2026-10-01T08:00:00Z'},
     evidenceDependencies:{version:1,complete:true,ids:[oldCapId]},
   },undefined,all,()=>{});
-  const futureTopic=cards.publish({
+  const futureTopic=await cards.publish({
     id:randomUUID(),kind:'topic',matterId:null,version:'v1',state:'open',
     title:'带未来截止日期的计划',body:'明确写着明年二月。',
     evidence:[{id:futureCapId,offset:0,quote:'Generated old note with explicit 2027-02-01 deadline',ref:`capture:${futureCapId}`}],
@@ -95,14 +96,14 @@ test('auto-archive sweep archives stale cards and unconfirmed commitments, prese
   },undefined,all,()=>{});
 
   // Backdate updated_at on the old rows so age-based decay applies cleanly.
-  store.db.prepare('UPDATE assistant_cards SET created_at=?,updated_at=? WHERE id IN (?,?)').run(
+  await store.db.run('UPDATE assistant_cards SET created_at=$1,updated_at=$2 WHERE id IN ($3,$4)', [
     '2026-10-01T08:00:00Z','2026-10-01T08:00:00Z',oldSuggestion.id,oldTopic.id,
-  );
+  ]);
 
   // Publish one stale pending_confirmation commitment and one confirmed commitment.
   const staleCommitmentId=randomUUID();
   const confirmedCommitmentId=randomUUID();
-  commitments.publish({
+  await commitments.publish({
     commitmentId:staleCommitmentId,eventId:randomUUID(),kind:'commitment',occurredAt:'2026-10-01T08:00:00Z',
     summary:'Old inferred promise',
     changes:{title:'十月待确认承诺',status:'pending_confirmation'},
@@ -110,7 +111,7 @@ test('auto-archive sweep archives stale cards and unconfirmed commitments, prese
     evidence:[{id:oldCapId,offset:0,quote:'Generated old note from October'}],
     evidenceDependencies:{version:1,complete:true,ids:[oldCapId]},
   },undefined,all,()=>{});
-  commitments.publish({
+  await commitments.publish({
     commitmentId:confirmedCommitmentId,eventId:randomUUID(),kind:'commitment',occurredAt:'2026-10-01T08:00:00Z',
     summary:'Confirmed promise',
     changes:{title:'已确认长期承诺',status:'confirmed'},
@@ -118,25 +119,23 @@ test('auto-archive sweep archives stale cards and unconfirmed commitments, prese
     evidence:[{id:oldCapId,offset:0,quote:'Generated old note from October'}],
     evidenceDependencies:{version:1,complete:true,ids:[oldCapId]},
   },undefined,all,()=>{});
-  store.db.prepare('UPDATE assistant_commitments SET created_at=?,updated_at=? WHERE id IN (?,?)').run(
+  await store.db.run('UPDATE assistant_commitments SET created_at=$1,updated_at=$2 WHERE id IN ($3,$4)', [
     '2026-10-01T08:00:00Z','2026-10-01T08:00:00Z',staleCommitmentId,confirmedCommitmentId,
-  );
+  ]);
 
   // Run lifecycle sweep as of 2026-12-16 (30-day default autoArchiveDays).
-  const swept=runAssistantLifecycleSweep('2026-12-16T08:00:00Z');
+  const swept=await runAssistantLifecycleSweep('2026-12-16T08:00:00Z');
   assert.ok(swept.archivedCardIds.includes(oldSuggestion.id));
   assert.ok(swept.archivedCardIds.includes(oldTopic.id));
   assert.ok(!swept.archivedCardIds.includes(freshSuggestion.id));
   assert.ok(!swept.archivedCardIds.includes(futureTopic.id));
   assert.deepEqual(swept.archivedCommitmentIds,[staleCommitmentId]);
 
-  // Ensure Fastify onReady hooks (including projection revision triggers) have run before measuring read-only GET writes.
   await app.ready();
-  // Verify Ideas view hides oldSuggestion, keeps freshSuggestion, exposes autoArchived, and does ZERO SQLite writes!
-  const changesBefore=Number(store.db.prepare('SELECT total_changes() n').get()!.n);
-  const ideasRes=await app.inject({url:'/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(all)}),headers});
+  const ideasRes=await readOnlyRequest(store.db,async()=>await app.inject({
+    url:'/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(all)}),headers,
+  }));
   assert.equal(ideasRes.statusCode,200,ideasRes.body);
-  assert.equal(Number(store.db.prepare('SELECT total_changes() n').get()!.n),changesBefore,'GET /api/assistant/ideas must perform zero SQLite writes');
   const ideas=ideasViewSchema.parse(ideasRes.json());
   assert.deepEqual(ideas.mine.map(i=>i.id),[freshSuggestion.id]);
   assert.deepEqual(ideas.autoArchived?.map(i=>i.id),[oldSuggestion.id]);
@@ -166,7 +165,7 @@ test('auto-archive sweep archives stale cards and unconfirmed commitments, prese
   assert.deepEqual(restoredCommitIds,[staleCommitmentId]);
 
   // Re-running sweep right after restore must respect restoredAt and leave restored items alone.
-  const sweptAgain=runAssistantLifecycleSweep('2026-12-16T09:00:00Z');
+  const sweptAgain=await runAssistantLifecycleSweep('2026-12-16T09:00:00Z');
   assert.deepEqual(sweptAgain.archivedCardIds,[]);
   assert.deepEqual(sweptAgain.archivedCommitmentIds,[]);
 });
@@ -181,13 +180,13 @@ test('Ideas collapses duplicate legacy owner questions per material and dismissi
     validate:()=>true,
     answer:()=>({kind:'continued',continuationId:'test'}),
   };
-  questions.register(provider);
+  await questions.register(provider);
 
   const capId=randomUUID();
   await store.ingest({id:capId,deviceId:'dev',deviceName:'Dev',platform:'import',source:'note',capturedAt:'2026-12-15T08:00:00Z',durationMs:0,ocrText:'林舟和陈明讨论项目进度'});
   const sharedMaterialId='mat-shared-001';
   for(let i=0;i<3;i++){
-    questions.create(provider,{
+    await questions.create(provider,{
       key:`dup-chunk-${i}`,operationId:'op:test',workId:'work:test',
       materialId:sharedMaterialId,
       title:`请确认「林舟」是否为本人 (${i})`,

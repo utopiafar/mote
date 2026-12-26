@@ -76,9 +76,8 @@ test('the external sample reads and writes host-bound state across restart and d
 
 test('a running server installs, stops and re-enables one connector without touching siblings', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-connector-hot-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const node = await buildApp(config(directory), { backgroundWorker: false, connectorManifests: [externalManifest] });
-  t.after(() => node.app.close());
+  t.after(async () => { try { await node.app.close(); } finally { rmSync(directory, { recursive: true, force: true }); } });
   const connectors = node.featureServices.connectors;
   const route = '/api/connectors/generated-hot';
   const callback = `/oauth/google/callback?state=generated.${'a'.repeat(24)}&code=generated-code`;

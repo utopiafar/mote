@@ -14,9 +14,9 @@ test('Memory jobs paginate the whole queue with a stable tie-breaker and bounded
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
   const evidenceId=randomUUID();
   await node.store.ingest({id:evidenceId,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-09-20T00:00:00Z',durationMs:0,ocrText:'Generated pagination evidence'});
-  const ids=Array.from({length:67},()=>node.memoryPipeline.create({evidenceIds:[evidenceId]}).id);
+  const ids:string[]=[];for(let i=0;i<67;i++)ids.push((await node.memoryPipeline.create({evidenceIds:[evidenceId]})).id);
   const at='2026-09-21T00:00:00.000Z';
-  node.store.db.prepare('UPDATE memory_jobs SET created_at=?').run(at);
+  await node.store.db.run('UPDATE memory_jobs SET created_at=$1', [at]);
   const headers={authorization:'Bearer '+token},seen:string[]=[];
   let cursor:string|null=null;
   do{
@@ -27,9 +27,9 @@ test('Memory jobs paginate the whole queue with a stable tie-breaker and bounded
     cursor=page.nextCursor;
   }while(cursor);
   assert.deepEqual(seen,[...ids].sort().reverse());assert.equal(new Set(seen).size,67);
-  const first=node.memoryPipeline.page({limit:10});
-  const newer=node.memoryPipeline.create({evidenceIds:[evidenceId]}).id;
-  const second=node.memoryPipeline.page({limit:10,cursor:first.nextCursor!});
+  const first=await node.memoryPipeline.page({limit:10});
+  const newer=(await node.memoryPipeline.create({evidenceIds:[evidenceId]})).id;
+  const second=await node.memoryPipeline.page({limit:10,cursor:first.nextCursor!});
   assert.ok(!second.items.some(item=>first.items.some(prior=>prior.id===item.id)||item.id===newer));
   assert.equal((await node.app.inject({url:'/api/memory-jobs',headers})).json().items.length,30);
   for(const query of ['limit=101','limit=0','cursor=malformed','unknown=true'])assert.equal((await node.app.inject({url:'/api/memory-jobs?'+query,headers})).statusCode,400,query);

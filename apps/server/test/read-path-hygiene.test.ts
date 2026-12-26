@@ -1,3 +1,4 @@
+import {observeRowWrites} from './fixtures/pg-writer.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
@@ -80,12 +81,12 @@ async function setupServer(t:test.TestContext){
 }
 
 const defer=()=>{let resolve!:()=>void;const promise=new Promise<void>(r=>resolve=r);return {promise,resolve};};
-async function until(condition:()=>boolean,what:string){
+async function until(condition:()=>boolean|Promise<boolean>,what:string){
   const deadline=Date.now()+10000;
-  while(!condition()){assert.ok(Date.now()<deadline,'timed out waiting for '+what);await new Promise(r=>setTimeout(r,10));}
+  while(!await condition()){assert.ok(Date.now()<deadline,'timed out waiting for '+what);await new Promise(r=>setTimeout(r,10));}
 }
 
-test('E2E: image, thumbnail, and multi-part file reads perform zero SQLite writes and keep StorageLedger cache warm',async t=>{
+test('E2E: image, thumbnail, and multi-part file reads perform zero PostgreSQL writes and keep StorageLedger cache warm',async t=>{
   const {app,store,base,headers}=await setupServer(t);
 
   // Ingest a synthetic screenshot capture and upload both an image file and a multi-part (>4 MiB) binary file.
@@ -116,16 +117,8 @@ test('E2E: image, thumbnail, and multi-part file reads perform zero SQLite write
   // Prime /api/status so StorageLedger cache is warm.
   const statusWarm=await fetch(`${base}/api/status`,{headers});
   assert.equal(statusWarm.status,200);
-  const totalChangesBefore=Number((store.db.prepare('SELECT total_changes() AS n').get() as {n:number}).n);
-
-  // Watch for any StorageLedger full-table SUM recomputation during reads.
-  let ledgerMeterScans=0;
-  const origPrepare=store.db.prepare.bind(store.db);
-  store.db.prepare=((sql:string)=>{
-    if(sql.startsWith('SELECT COALESCE(SUM(')&&sql.includes(') AS n FROM "'))ledgerMeterScans++;
-    return origPrepare(sql);
-  }) as typeof store.db.prepare;
-
+  const wrote=await observeRowWrites(store);
+  const queries=t.mock.method(store.db,'all');
   try{
     const captureImg=await fetch(`${base}/api/captures/${captureId}/image`,{headers});
     assert.equal(captureImg.status,200);
@@ -147,15 +140,16 @@ test('E2E: image, thumbnail, and multi-part file reads perform zero SQLite write
     assert.equal(fileFull.status,200);
     assert.deepEqual(Buffer.from(await fileFull.arrayBuffer()),multiPartBytes);
 
-    const totalChangesAfter=Number((store.db.prepare('SELECT total_changes() AS n').get() as {n:number}).n);
-    assert.equal(totalChangesAfter,totalChangesBefore,'read-only image/thumbnail/file requests must not increment SQLite total_changes()');
+    assert.equal(await wrote(),false,'asset reads perform no row writes');
+
 
     // Subsequent /api/status must hit the warm StorageLedger cache with zero table SUM scans.
     const statusAfter=await fetch(`${base}/api/status`,{headers});
     assert.equal(statusAfter.status,200);
-    assert.equal(ledgerMeterScans,0,'reading assets must not invalidate StorageLedger cache');
+    const meterScans=queries.mock.calls.filter(call=>/sum\(pg_column_size\(t\)\)/i.test(String(call.arguments[0])));
+    assert.equal(meterScans.length,0,'reading assets must not invalidate StorageLedger cache');
   }finally{
-    store.db.prepare=origPrepare;
+    queries.mock.restore();
   }
 });
 
@@ -189,7 +183,7 @@ test('E2E: GET commitments/goals and Lark state status perform zero DDL and neve
   // Seed a commitment linking both todoId and matterId so reading commitments exercises both reference paths.
   const commitmentId=randomUUID();
   const quote='Generated commitment note';
-  const proposed=node.featureServices.assistantCommitments.publish({
+  const proposed=await node.featureServices.assistantCommitments.publish({
     kind:'commitment',
     commitmentId,
     eventId:randomUUID(),
@@ -207,9 +201,9 @@ test('E2E: GET commitments/goals and Lark state status perform zero DDL and neve
   // Spy on db.exec for DDL statements.
   const ddlCalls:string[]=[];
   const origExec=store.db.exec.bind(store.db);
-  store.db.exec=((sql:string)=>{
+  store.db.exec=(async (sql:string)=>{
     if(/\b(?:CREATE|DROP|ALTER)\b/i.test(sql))ddlCalls.push(sql);
-    return origExec(sql);
+    return await origExec(sql);
   }) as typeof store.db.exec;
 
   try{
@@ -222,11 +216,14 @@ test('E2E: GET commitments/goals and Lark state status perform zero DDL and neve
     assert.ok(commitmentsBody.items.some(item=>item.id===commitmentId),'expected linked commitment to be returned via HTTP');
 
     // Repeated Lark document state instantiation + sweepForgotten on clean state must execute zero DDL and zero writes.
-    const changesBefore=Number((store.db.prepare('SELECT total_changes() AS n').get() as {n:number}).n);
-    const larkState=larkDocumentState(store,'acct-1','src-1','scope-1');
-    larkState.sweepForgotten();
-    const changesAfter=Number((store.db.prepare('SELECT total_changes() AS n').get() as {n:number}).n);
-    assert.equal(changesAfter,changesBefore,'clean larkDocumentState + sweepForgotten must not write SQLite');
+    await store.db.transaction(async tx=>{
+      await tx.run('SET TRANSACTION READ ONLY');
+      const changes=async()=>(await tx.get('SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint n FROM pg_stat_xact_user_tables'))!.n;
+      const before=await changes();
+      const larkState=larkDocumentState(store,'acct-1','src-1','scope-1');
+      await larkState.sweepForgotten();
+      assert.equal(await changes(),before,'a clean Lark sweep must leave rows unchanged');
+    });
     assert.deepEqual(ddlCalls,[],'read paths must not execute DDL that wipes the prepared-statement cache');
   }finally{
     store.db.exec=origExec;
@@ -247,9 +244,9 @@ test('E2E: file streaming, detail, and aborted queued thumbnails avoid files.det
 
   let detailCalls=0;
   const origDetail=files.detail.bind(files);
-  files.detail=((id:string,includeArtifacts?:boolean)=>{
+  files.detail=(async (id:string,includeArtifacts?:boolean)=>{
     detailCalls++;
-    return origDetail(id,includeArtifacts);
+    return await origDetail(id,includeArtifacts);
   }) as typeof files.detail;
 
   try{
@@ -324,11 +321,11 @@ test('E2E: readEvidenceImage reads a multi-hundred-KiB image in a single asset p
   const ack=await uploadFile(app,headers,fileManifest(largePng,'image/png','large-noise.png','generated://large-noise'),largePng);
 
   let assetBytesCalls=0;
-  const origBytes=store.assets.bytes.bind(store.assets);
-  store.assets.bytes=((hash:string,start?:number,end?:number)=>{
+  const origBytes=store.assets.bytesAsync.bind(store.assets);
+  store.assets.bytesAsync=((...args:Parameters<typeof origBytes>)=>{
     assetBytesCalls++;
-    return origBytes(hash,start,end);
-  }) as typeof store.assets.bytes;
+    return origBytes(...args);
+  }) as typeof store.assets.bytesAsync;
 
   try{
     const result=await readEvidenceImage(store,files,archivedFiles,{id:ack.id,view:'image'},()=>true);
@@ -337,6 +334,6 @@ test('E2E: readEvidenceImage reads a multi-hundred-KiB image in a single asset p
     assert.equal(result.imageView.original.height,height);
     assert.equal(assetBytesCalls,1,'readEvidenceImage must read the file asset in one pass instead of 64 KiB slices');
   }finally{
-    store.assets.bytes=origBytes;
+    store.assets.bytesAsync=origBytes;
   }
 });

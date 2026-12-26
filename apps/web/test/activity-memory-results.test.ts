@@ -1,3 +1,5 @@
+import {trackRequests,settleRequests} from './fixtures/injected-requests.js';
+import {seedPublishedMemory,seedMemoryReceipt,retitleMemory} from '../../server/test/fixtures/generated-history.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -141,9 +143,9 @@ test('Activity passes work state and updatedAt to result refreshes without rerea
  await act(async()=>root.render(React.createElement(Activity,{api,onOpen:()=>{},onNavigate:()=>{}})));assert.equal(c.reads.length,22);
  const update=(value:Partial<WorkActivity>)=>act(async()=>{work={...work,...value};resources(api).get(path).refresh();});
  await update({updatedAt:'two'});assert.equal(c.reads.length,44,'the parent propagates updatedAt');
- for(const state of ['needs_input','completed','failed','cancelled','stale','excluded'] satisfies WorkState[]){await update({state});const count=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,state+' does not poll results');}
- for(const [index,state] of (['running','waiting'] satisfies WorkState[]).entries()){await update({state});const count=c.reads.length;const waitMs=index===0?15000:30000;await act(async()=>{t.mock.timers.tick(waitMs);await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,count+1,state+' performs lightweight membership check');}
- await update({state:'completed',updatedAt:'three'});const count=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,'entering a terminal state clears an existing live timer');assert.equal(d.querySelectorAll('[data-activity-memory-id]').length,20);
+ for(const state of ['needs_input','completed','failed','cancelled','stale','excluded'] satisfies WorkState[]){await update({state});const count:number=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,state+' does not poll results');}
+ for(const [index,state] of (['running','waiting'] satisfies WorkState[]).entries()){await update({state});const count:number=c.reads.length;const waitMs=index===0?15000:30000;await act(async()=>{t.mock.timers.tick(waitMs);await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,count+1,state+' performs lightweight membership check');}
+ await update({state:'completed',updatedAt:'three'});const count:number=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,'entering a terminal state clears an existing live timer');assert.equal(d.querySelectorAll('[data-activity-memory-id]').length,20);
 });
 
 test('the manual refresh button rereads Memory results while the work receipt stays unchanged',async t=>{
@@ -180,24 +182,26 @@ test('a real Central receipt stays unchanged while the manual button rereads a d
  const at='2026-11-01T00:00:00Z',captureId=randomUUID(),text='Generated Activity refresh original.';
  const note=await node.app.inject({method:'POST',url:'/api/notes',headers:{authorization:'Bearer '+token},payload:{id:captureId,deviceId:'generated-activity',deviceName:'Generated fixture',platform:'import',capturedAt:at,text}});
  assert.equal(note.statusCode,201,note.body);
- const evidence=node.memories.readEvidence([captureId])[0],memoryIds=[id(1),id(2),id(3)].sort();
+ const evidence=(await node.memories.readEvidence([captureId]))[0],memoryIds=[id(1),id(2),id(3)].sort();
  for(const [index,memoryId] of memoryIds.entries()){
   const memory={version:1,domain:'personal',tier:'episode',kind:'episodic',id:memoryId,title:'Generated contract result '+(index+1),statement:'Generated fixture statement.',uncertainty:'Generated fixture only.',status:'published',createdAt:at,model:'controlled-fixture',runId:'controlled-fixture',fingerprint:createHash('sha256').update(memoryId).digest('hex'),evidenceIds:[captureId],evidence:[{id:captureId,deviceId:evidence.deviceId,capturedAt:evidence.capturedAt,receivedAt:evidence.receivedAt,offset:0,length:text.length,quote:text,contentHash:memoryEvidenceFingerprint(evidence)}],admission:{layer:'memory',reason:'Generated contract fixture',scope:'Generated UI contract',attribution:'user'}};
-  node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memoryId,at,JSON.stringify(memory));node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(memoryId,captureId);
+  await seedPublishedMemory(node.store,memory);
  }
  const jobId='generated-refresh-job',job={id:jobId,createdAt:at,updatedAt:at,status:'completed',evidenceIds:[captureId],memoryIds,materialInputs:[],materialRefs:{},workPackage:{goal:'Generated refresh contract',instruction:'Generated controlled receipts'}};
- node.store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run(jobId,at,JSON.stringify(job));
- const api={request:async(path:string,init?:RequestInit)=>{const response=await node.app.inject({method:(init?.method as 'GET'|'POST'|'DELETE'|undefined)??'GET',url:path,headers:{authorization:'Bearer '+token}}),body=response.json();if(response.statusCode>=400)throw new ApiError(typeof body?.message==='string'?body.message:response.body,response.statusCode);return body;},setAgentTimeout:()=>{}} as Api;
+ await seedMemoryReceipt(node.store,job);
+ const api=trackRequests({request:async(path:string,init?:RequestInit)=>{const response=await node.app.inject({method:(init?.method as 'GET'|'POST'|'DELETE'|undefined)??'GET',url:path,headers:{authorization:'Bearer '+token}}),body=response.json();if(response.statusCode>=400)throw new ApiError(typeof body?.message==='string'?body.message:response.body,response.statusCode);return body;},setAgentTimeout:()=>{}} as Api);
  const {root,d}=await fixture(t);location.hash='#/activity?work=memory%3A'+jobId;
  t.mock.timers.enable({apis:['setTimeout']});
  await act(async()=>root.render(React.createElement(Activity,{api,onOpen:()=>{},onNavigate:()=>{}})));
+ await settleRequests(api);
  const first=(await node.app.inject({method:'GET',url:'/api/work-activity/memory%3A'+jobId+'?limit=20',headers:{authorization:'Bearer '+token}})).json().updatedAt;
  assert.equal(d.querySelectorAll('[data-activity-memory-id]').length,3,'the serialized page feeds the real consumer');assert.match(d.body.textContent!,/Generated contract result 1/);
  // A second client deletes one result through the real route and another
  // write retitles a second; neither touches the memory_jobs receipt row.
  const removed=await api.request('/api/memories/'+memoryIds[2],{method:'DELETE'});assert.equal(removed.deleted,1);
- const row=node.store.db.prepare('SELECT json FROM memories WHERE id=?').get(memoryIds[0])!;node.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify({...JSON.parse(String(row.json)),title:'Retitled by another client'}),memoryIds[0]);
+ await retitleMemory(node.store,memoryIds[0],'Retitled by another client');
  await act(async()=>click(d,'刷新'));
+ await settleRequests(api);
  assert.equal((await node.app.inject({method:'GET',url:'/api/work-activity/memory%3A'+jobId+'?limit=20',headers:{authorization:'Bearer '+token}})).json().updatedAt,first,'the reread happens against an identical receipt');
  assert.equal(d.querySelectorAll('[data-activity-memory-id]').length,2,'the real delete removes the rendered row');assert.match(d.body.textContent!,/Retitled by another client/,'the current serialization reaches the rendered list');
 });

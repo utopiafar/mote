@@ -25,12 +25,12 @@ test('material and context routes stay plugin-owned and never expose deleted ori
   const headers={authorization:`Bearer ${options.privateCredential!.token}`},captureId=randomUUID();
   await node.store.ingest({id:captureId,deviceId:'generated-route-device',deviceName:'Generated',platform:'import',source:'note',
     capturedAt:'2026-11-04T00:00:00.000Z',durationMs:0,ocrText:'Generated route original'});
-  const published=node.materials.publish(draft(captureId));
+  const published=await node.materials.publish(draft(captureId));
 
   assert.equal(typeof node.indexer.tick,'function');
-  node.materials.setSearchable(published.id,true);
+  await node.materials.setSearchable(published.id,true);
   await node.materials.index!.tick();
-  assert.equal(node.materials.get(published.id)?.indexing.state,'indexed','the selected default Indexer consumes a published Material');
+  assert.equal((await node.materials.get(published.id))?.indexing.state,'indexed','the selected default Indexer consumes a published Material');
   const list=await node.app.inject({url:'/api/materials',headers});assert.equal(list.statusCode,200,list.body);
   assert.deepEqual(Object.keys(list.json()).sort(),['items','nextCursor']);
   assert.ok(list.json().items.some((item:{ref:string})=>item.ref===published.ref));
@@ -41,7 +41,7 @@ test('material and context routes stay plugin-owned and never expose deleted ori
   assert.deepEqual(Object.keys(search.json()).sort(),['coverage','items','nextCursor','truncated']);
   assert.ok(search.json().items.length>0);
 
-  node.store.delete(captureId);
+  await node.store.delete(captureId);
   assert.equal((await node.app.inject({url:`/api/materials/${published.id}/read?revision=${published.revision}`,headers})).statusCode,404,
     'a revoked source cannot be read through a retained Material revision');
   const read=await node.app.inject({method:'POST',url:'/api/context/read',headers,payload:{refs:['capture:'+captureId]}});

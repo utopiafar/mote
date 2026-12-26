@@ -66,6 +66,7 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - run: bash scripts/ci/install-postgres.sh
       - name: Install the ASR process fixture dependency
         run: |
           sudo apt-get update -q
@@ -139,7 +140,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with: { node-version: '24', cache: npm }
       - run: npm ci --ignore-scripts
-      - run: npm rebuild better-sqlite3
+      - run: bash scripts/ci/install-postgres.sh
       - run: npm run build:libs
       - name: Run the selected specialist suite at its original scale
         env:

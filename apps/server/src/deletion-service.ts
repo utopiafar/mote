@@ -1,43 +1,36 @@
-import type { DatabaseSync } from 'node:sqlite';
-import { ingestSourcePrecedence } from './ingest-pipeline.js';
-import { deleteItemFts, deleteMaterialsRows, isV2ExternalContentFts, upsertItemFts } from './unified-storage.js';
-import type { InvalidationCoordinator } from './invalidation-coordinator.js';
-import {
-  EVIDENCE_LINK_OWNER,
-  EVIDENCE_LINK_ROLE,
-  EVIDENCE_LINK_TARGET,
-  deleteEvidenceLinksByOwner,
-  deleteEvidenceLinksByTarget,
-  hasEvidenceLinksTable,
-} from './evidence-links.js';
-import {
-  invalidateAssistantCardEvidenceDb,
-  retireReminderCardsForEvidence,
-} from './assistant-card-storage.js';
-import { invalidateAssistantCommitmentEvidenceDb } from './assistant-commitment-storage.js';
-import {
-  retireOwnerQuestionsForEvidence,
-  retireOwnerQuestionsForMaterials,
-} from './owner-questions-schema.js';
-import {
-  invalidateTaskEvidenceDb,
-  reconcileRetiredTaskRecords,
-} from './task-evidence.js';
-import {
-  cleanupMemoryDeletionDependencies,
-  deleteSourceConnectionInTransaction,
-  finishCaptureDeletion,
-  finishMaterialsDeletion,
-  onCodingItemsDeleted,
-  onMaterialHeadUpdated,
-  onMemoriesDeleted,
-  onMaterialsDeleted,
-  onSourceHeadMarkedDeleted,
-  prepareCaptureDeletion,
-  retireBrowsingFootprints,
-} from './retirement-hooks.js';
-import { ASSISTANT_REVISION, IDEAS_BASE_REVISION, LIBRARY_REVISION, MEMORY_RESULTS_REVISION, bumpProjectionRevision } from './projection-revisions.js';
-import { recordConversationLifecycleEvent } from './memory-lifecycle-events.js';
+import {collectUnownedAssets} from './assets.js';
+import {BROWSING_FOOTPRINT_PLUGIN_ID} from '@mote/shared/browsing-footprint';
+import {detachMaterialChunks,eraseMaterialContent} from './material-retirement.js';
+import {retireCommitmentEvents} from './assistant-commitment-storage.js';
+import {retireCardEvidence} from './assistant-card-storage.js';
+import {retireOwnerQuestions} from './owner-questions-schema.js';
+import {deleteTaskRecordsByIds,retireTaskRecordsByIds} from './task-evidence.js';
+import {materialAnchors} from './evidence-dependencies.js';
+import {invalidateEvidenceHistory} from './evidence-history.js';
+import type {PgDatabase,PgTransaction} from './pg-database.js';
+import type {InvalidationCoordinator} from './invalidation-coordinator.js';
+import {ingestSourcePrecedence} from './ingest-pipeline.js';
+import {dirtyObservationGroups,lockEvidence,removeArtifacts,writeChanges} from './pg-evidence.js';
+import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
+import {ACTIONS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {StoreError} from './store-error.js';
+
+// Scrub proposal bodies and their quotes in the deletion transaction, even
+// when no client subsequently opens the action. Keep claimed effect receipts.
+async function retireActionEvidence(db:PgDatabase,tx:PgTransaction,ids:readonly string[]){
+  if(!ids.length)return;
+  await lockEvidence(tx,['actions:proposals']);
+  const event={title:'来源已删除的日程建议',start:null,end:null,timeZone:null,allDay:false,location:'',description:''};
+  const changed=await tx.run(`UPDATE action_proposals SET json=(
+    CASE WHEN json->>'status' IN ('proposed','approved','dismissed','stale') THEN
+      (CASE WHEN jsonb_typeof(json->'related')='object' THEN jsonb_set(json,'{related,event}',$2::jsonb) ELSE json END - 'message')
+      ||jsonb_build_object('event',$2::jsonb,'status','stale')
+    ELSE json END
+    ||jsonb_build_object('evidence','[]'::jsonb,'version',(json->>'version')::bigint+1,'uncertainty',''))
+    WHERE EXISTS(SELECT FROM jsonb_array_elements(json->'evidence') e WHERE e->>'id'=ANY($1::text[]))`,[ids,event]);
+  await tx.run("DELETE FROM pipeline_work_queue WHERE kind='action_job' AND item_id=ANY($1)",[ids]);
+  if(changed.changes)await bumpProjectionRevision(db,ACTIONS_REVISION);
+}
 
 export interface DeletionResult {
   readonly deletedItemIds: readonly string[];
@@ -76,889 +69,315 @@ export interface PrivacyForgetResult extends DeletionResult {
 
 export interface HardDeleteOptions {
   readonly retireMemories?: boolean;
+  readonly preserveDialogue?: boolean;
   readonly gcAssets?: boolean;
 }
 
 export interface DeletionServiceOptions {
   readonly now?: () => string;
   readonly invalidation?: InvalidationCoordinator;
-  readonly beforeHide?: (evidenceIds: readonly string[]) => void;
+  readonly beforeHide?: (evidenceIds: readonly string[],mode:'hide'|'release',preserveDialogue:boolean) => Promise<Record<string,string>>;
 }
 
-function runInTx<T>(db: DatabaseSync, fn: () => T): T {
-  const own = !db.isTransaction;
-  if (own) db.exec('BEGIN IMMEDIATE');
-  try {
-    const out = fn();
-    if (own) db.exec('COMMIT');
-    return out;
-  } catch (error) {
-    if (own && db.isTransaction) db.exec('ROLLBACK');
-    throw error;
-  }
+type Target={itemIds?:readonly string[];captureIds?:readonly string[];materialIds?:readonly string[];sourceIds?:readonly string[]};
+type Id={id:string};
+type Original=Id&{kind:string;observation_key:string|null;asset_hash:string|null;fingerprint:string|null};
+
+// Expiry can remove only part of an owner's rejection. Rebuild identity from
+// the surviving edges and discard every copied quote, including mixed quotes.
+async function pruneRejections(tx:PgTransaction,ids:readonly string[]){
+  const rows=await tx.all<Id>(`SELECT id FROM memory_deletions WHERE id IN (
+    SELECT owner_id FROM evidence_links WHERE owner_type='memory_deletion' AND target_type='item' AND target_id=ANY($1)
+  ) ORDER BY id FOR UPDATE`,[ids]);
+  if(!rows.length)return;
+  const affected=rows.map(r=>r.id);
+  await tx.run(`DELETE FROM evidence_links WHERE owner_type='memory_deletion' AND owner_id=ANY($1)
+    AND target_type='item' AND target_id=ANY($2)`,[affected,ids]);
+  await tx.run(`WITH remaining AS (
+      SELECT owner_id,target_id,metadata_json FROM evidence_links WHERE owner_type='memory_deletion' AND owner_id=ANY($1)
+    ) UPDATE memory_deletions m SET json=json||jsonb_build_object(
+      'dependencies',ARRAY(SELECT DISTINCT target_id FROM remaining WHERE owner_id=m.id ORDER BY target_id),
+      'originKeys',ARRAY(SELECT DISTINCT k FROM remaining r CROSS JOIN LATERAL jsonb_array_elements_text(r.metadata_json->'originKeys') k
+        WHERE r.owner_id=m.id ORDER BY k),
+      'lineageKeys',ARRAY(SELECT DISTINCT k FROM remaining r CROSS JOIN LATERAL jsonb_array_elements_text(r.metadata_json->'lineageKeys') k
+        WHERE r.owner_id=m.id ORDER BY k),'originalTexts','[]'::jsonb) WHERE m.id=ANY($1)`,[affected]);
+  await tx.run(`DELETE FROM memory_deletions WHERE id=ANY($1) AND json->'dependencies'='[]'::jsonb`,[affected]);
 }
 
-function hasTable(db: DatabaseSync, name: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+// Archive identities can have multiple independent receipts. Only
+// ArchivedFileStore.removeUnreferenced can retire the last owner.
+function assertItemOwnership(rows:Original[]){
+  if(rows.some(row=>row.kind==='archived_file'))throw new StoreError('Release archived files through their owner',409);
 }
 
-function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
-  if (!hasTable(db, table)) return false;
-  return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(c => c.name === column);
-}
-
-function isAssetStillReferenced(db: DatabaseSync, assetHash: string): boolean {
-  if (hasColumn(db, 'items', 'asset_hash') && db.prepare('SELECT 1 FROM items WHERE asset_hash=? LIMIT 1').get(assetHash)) return true;
-  if (hasTable(db, 'file_control_state')) {
-    if (db.prepare("SELECT 1 FROM file_control_state WHERE kind IN ('file_version','file_snapshot_input') AND content_text=? LIMIT 1").get(assetHash)) return true;
-    if (db.prepare("SELECT 1 FROM file_control_state WHERE kind='file_asset' AND json_extract(metadata_json,'$.objectHash')=? LIMIT 1").get(assetHash)) return true;
-    if (db.prepare("SELECT 1 FROM file_control_state WHERE kind='asset_pin' AND item_id=? AND CAST(revision AS INTEGER)>? LIMIT 1").get(assetHash, Date.now())) return true;
-  }
-  if (hasTable(db, 'item_outputs') && db.prepare("SELECT 1 FROM item_outputs WHERE kind='file_snapshot_text' AND content_text=? LIMIT 1").get(assetHash)) return true;
-  if (hasTable(db, 'material_state') && db.prepare("SELECT 1 FROM material_state WHERE kind IN ('material_block','material_block_version') AND json_extract(metadata_json,'$.asset_hash')=? LIMIT 1").get(assetHash)) return true;
-  return false;
-}
-
-function gcUnreferencedAssets(db: DatabaseSync, candidates: Iterable<string>): string[] {
-  if (!hasTable(db, 'assets')) return [];
-  const freed: string[] = [];
-  for (const hash of new Set(candidates)) {
-    if (!hash || isAssetStillReferenced(db, hash)) continue;
-    const res = db.prepare('DELETE FROM assets WHERE hash=?').run(hash);
-    if (Number(res.changes ?? 0) > 0) freed.push(hash);
-  }
-  return freed;
-}
-
-/** Explicit transactional deletion service implementing the 3-tier retirement contract
- * without implicit SQLite cascade triggers:
- *  1. `releaseOriginalAsset`: drops binary blob references while keeping text, outputs, memories, and dialogue.
- *  2. `normalDelete`: hides material from library/search and cancels in-flight tasks, open owner questions,
- *     and active reminders, while preserving generated memories and past conversation prose.
- *  3. `privacyForget`: synchronously hard-erases originals, derived outputs, `evidence_links`, linked
- *     memories, cards, commitments, task records, owner questions, and export registrations in one tx. */
 export class DeletionService {
-  private readonly now: () => string;
-  private readonly externalFts: boolean;
-  private readonly invalidation?: InvalidationCoordinator;
-  private readonly beforeHide?: DeletionServiceOptions['beforeHide'];
+  constructor(private readonly db:PgDatabase,private readonly options:DeletionServiceOptions={}){}
 
-  constructor(private readonly db: DatabaseSync, options: DeletionServiceOptions = {}) {
-    this.now = options.now ?? (() => new Date().toISOString());
-    this.externalFts = isV2ExternalContentFts(db);
-    this.invalidation = options.invalidation;
-    this.beforeHide = options.beforeHide;
+  private async promote(tx:PgTransaction,ids:string[]){
+    const promoted:string[]=[];
+    for(const id of ids){
+      const siblings=await tx.all<Id&{source_kind:string}>(`SELECT id,source_kind FROM items WHERE canonical_item_id=$1
+        AND deleted_at IS NULL AND NOT privacy_excluded AND id<>ALL($2)
+        ORDER BY observed_at,source_id,id FOR UPDATE`,[id,ids]);
+      siblings.sort((a,b)=>ingestSourcePrecedence(a.source_kind)-ingestSourcePrecedence(b.source_kind));
+      if(!siblings.length)continue;
+      const winner=siblings[0].id;
+      await tx.run('UPDATE items SET canonical_item_id=nullif($2,id),updated_at=now() WHERE canonical_item_id=$1',[id,winner]);
+      promoted.push(winner);
+    }
+    await writeChanges(tx,promoted,'upsert');
+    return promoted;
   }
 
-  private promoteNextCanonical(deletedId: string, ts: string): string | undefined {
-    if (!hasColumn(this.db, 'items', 'canonical_item_id')) return undefined;
-    const siblings = this.db.prepare(
-      'SELECT id,source_id,source_kind,observed_at FROM items WHERE canonical_item_id=? AND deleted_at IS NULL',
-    ).all(deletedId) as Array<{ id: string; source_id: string; source_kind: string; observed_at: string }>;
-    if (!siblings.length) return undefined;
-    siblings.sort((a, b) => {
-      const pa = ingestSourcePrecedence(a.source_kind);
-      const pb = ingestSourcePrecedence(b.source_kind);
-      if (pa !== pb) return pa - pb;
-      if (a.observed_at !== b.observed_at) return a.observed_at < b.observed_at ? -1 : 1;
-      if (a.source_id !== b.source_id) return a.source_id < b.source_id ? -1 : 1;
-      return a.id.localeCompare(b.id);
+  async releaseOriginalAsset(target:Target,options:{gcAssets?:boolean}={}):Promise<ReleaseAssetResult>{
+    return this.db.transaction(async tx=>{
+      const ids=[...new Set([...(target.itemIds??[]),...(target.captureIds??[])])];
+      await lockEvidence(tx,ids);
+      const rows=await tx.all<Original>('SELECT i.id,i.kind,i.fingerprint,coalesce(i.asset_hash,f.asset_hash) asset_hash FROM items i LEFT JOIN files f ON f.id=i.id WHERE i.id=ANY($1) AND coalesce(i.asset_hash,f.asset_hash) IS NOT NULL AND i.deleted_at IS NULL FOR UPDATE OF i',[ids]);
+      assertItemOwnership(rows);
+      const released=rows.map(r=>r.id);
+      await tx.run('UPDATE items SET asset_hash=NULL,updated_at=now() WHERE id=ANY($1)',[released]);
+      await tx.run('UPDATE files SET asset_hash=NULL WHERE id=ANY($1)',[released]);
+      await tx.run("UPDATE file_control_state SET content_text='',metadata_json=metadata_json-'object_hash' WHERE kind='file_version' AND item_id=ANY($1)",[released]);
+      await tx.run('DELETE FROM asset_references WHERE owner_id=ANY($1)',[released]);
+      await tx.run("DELETE FROM pipeline_work_queue WHERE item_id=ANY($1) AND kind IN ('image_input','perception_job')",[released]);
+      await writeChanges(tx,released,'upsert');
+      if(released.length)await bumpProjectionRevision(this.db,'library');
+      return {releasedItemIds:released,releasedCaptureIds:rows.filter(r=>r.fingerprint).map(r=>r.id),
+        freedAssetHashes:options.gcAssets===false?[]:await this.gc(tx,rows)};
     });
-    const nextWinner = siblings[0]!;
-    this.db.prepare('UPDATE items SET canonical_item_id=NULL,updated_at=? WHERE id=?').run(ts, nextWinner.id);
-    for (const rest of siblings.slice(1)) {
-      this.db.prepare('UPDATE items SET canonical_item_id=?,updated_at=? WHERE id=?').run(nextWinner.id, ts, rest.id);
-    }
-    return nextWinner.id;
   }
 
-  private hideItemRow(id: string, ts: string): { deleted: boolean; promotedItemId?: string } {
-    if (!hasTable(this.db, 'items')) return { deleted: false };
-    const hasCanonical = hasColumn(this.db, 'items', 'canonical_item_id');
-    const row = this.db.prepare(
-      hasCanonical ? 'SELECT id,canonical_item_id,deleted_at FROM items WHERE id=?' : 'SELECT id,NULL AS canonical_item_id,deleted_at FROM items WHERE id=?',
-    ).get(id) as { id: string; canonical_item_id: string | null; deleted_at: string | null } | undefined;
-    if (!row || row.deleted_at !== null) return { deleted: false };
-    if (hasCanonical) {
-      this.db.prepare('UPDATE items SET deleted_at=?,canonical_item_id=NULL,updated_at=? WHERE id=?').run(ts, ts, id);
-    } else {
-      this.db.prepare('UPDATE items SET deleted_at=?,updated_at=? WHERE id=?').run(ts, ts, id);
-    }
-    if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) deleteItemFts(this.db, id);
-    const promotedItemId = row.canonical_item_id === null ? this.promoteNextCanonical(id, ts) : undefined;
-    return { deleted: true, ...(promotedItemId ? { promotedItemId } : {}) };
+  private async gc(tx:PgTransaction,rows:Original[]){
+    return collectUnownedAssets(tx,rows.map(row=>row.asset_hash));
+  }
+  gcOrphanAssets(){
+    return this.db.transaction(async tx=>this.gc(tx,await tx.all<Original>('SELECT hash AS asset_hash FROM assets')));
   }
 
-  /** Tier 1 — Release original binary asset only. Preserves extracted text/transcripts,
-   * `item_outputs`, `item_chunks`, `evidence_links`,
-   * `memories`, and past conversations. */
-  releaseOriginalAsset(
-    target: { itemIds?: readonly string[]; captureIds?: readonly string[] },
-    options: { gcAssets?: boolean } = {},
-  ): ReleaseAssetResult {
-    const own = !this.db.isTransaction;
-    const result = runInTx(this.db, () => {
-      const ts = this.now();
-      const candidateAssets = new Set<string>();
-      const releasedItemIds: string[] = [];
-      const releasedCaptureIds: string[] = [];
-
-      const hasItemsAsset = hasColumn(this.db, 'items', 'asset_hash');
-      if (target.itemIds?.length && hasItemsAsset) {
-        for (const id of new Set(target.itemIds)) {
-          const row = this.db.prepare('SELECT id,asset_hash FROM items WHERE id=? AND asset_hash IS NOT NULL').get(id) as { id: string; asset_hash: string } | undefined;
-          if (!row) continue;
-          candidateAssets.add(row.asset_hash);
-          this.db.prepare('UPDATE items SET asset_hash=NULL,updated_at=? WHERE id=?').run(ts, id);
-          releasedItemIds.push(id);
+  private async remove(target:Target,mode:'hide'|'delete'|'forget',options:HardDeleteOptions&{retireReminders?:boolean}={}){
+    return this.db.transaction(async tx=>{
+      const sources=[...target.sourceIds??[]];
+      await tx.query('SELECT id FROM sources WHERE id=ANY($1) ORDER BY id FOR UPDATE',[sources]);
+      const requested=[...new Set([...(target.itemIds??[]),...(target.captureIds??[])])];
+      await lockEvidence(tx,requested);
+      const rows=await tx.all<Original>(`SELECT id,kind,observation_key,asset_hash,fingerprint FROM items
+        WHERE (id=ANY($1) OR source_id=ANY($2)) ${mode==='hide'?'AND deleted_at IS NULL':''} ORDER BY id FOR UPDATE`,[requested,sources]);
+      // Take the parent lock before looking for children. A concurrent publication must
+      // hold a parent share lock, so it either precedes this scan or sees the tombstone.
+      const parents=rows.map(r=>r.id);
+      const children=await tx.all<Original>(`WITH RECURSIVE descendants(id) AS (
+        SELECT unnest($1::text[]) UNION SELECT e.target_id FROM descendants d JOIN evidence_links e
+          ON e.owner_type='file' AND e.owner_id=d.id AND e.target_type='item' AND e.role='file_evidence'
+      ) SELECT i.id,i.kind,i.observation_key,i.asset_hash,i.fingerprint FROM items i JOIN descendants d ON d.id=i.id
+        WHERE i.id<>ALL($1) ORDER BY i.id FOR UPDATE OF i`,[parents]);
+      rows.push(...children);
+      assertItemOwnership(rows);
+      const ids=rows.map(r=>r.id);
+      const materialIds=(await tx.all<Id>(`SELECT item_id id FROM material_state WHERE kind='material_head' AND
+        (item_id=ANY($1) OR content_text=ANY($2) OR item_id IN (SELECT metadata_json->>'material_id' FROM evidence_links
+          WHERE owner_type='material_rev' AND target_type='capture' AND target_id=ANY($3))) FOR UPDATE`,
+        [target.materialIds??[],sources,ids.flatMap(id=>[id,'capture:'+id])])).map(r=>r.id);
+      const related=await tx.all<Id>(`SELECT id FROM item_chunks WHERE item_id=ANY($1)
+        UNION SELECT content_text FROM material_state WHERE kind='material_evidence' AND item_id=ANY($2)
+        UNION SELECT id FROM changes WHERE id=ANY($3) AND operation='delete' AND $5
+        UNION SELECT id FROM conversation_retired_roots WHERE id=ANY($3) OR json#>>'{scope,sourceId}'=ANY($4) OR json->>'materialId'=ANY($2)
+        UNION SELECT id FROM memory_provider_evidence_revocations WHERE json ? 'releasedOriginal'
+         AND (id=ANY($3) OR json#>>'{releasedOriginal,record,provenance,sourceId}'=ANY($4)
+              OR json#>>'{releasedOriginal,materialId}'=ANY($2))`,[ids,materialIds,requested,sources,mode==='forget']);
+      const all=[...new Set([...ids,...related.map(r=>r.id)])];
+      const anchors=await materialAnchors(tx,all);
+      const anchorIds=anchors.map(r=>r.id);
+      if(anchorIds.length){
+        const known=new Set(all);
+        all.push(...anchorIds.filter(id=>!known.has(id)));
+      }
+      // A day digest can include uncited originals. Erase the saved
+      // analysis in the same transaction even when its plugin is disabled.
+      await tx.run(`WITH removed AS (
+          DELETE FROM plugin_kv WHERE plugin_id=$1 AND namespace='items'
+            AND value_json->>'evidenceId'=ANY($2::text[])
+          RETURNING value_json->>'id' AS id,value_json->>'date' AS day
+        )
+        DELETE FROM plugin_kv WHERE plugin_id=$1 AND (
+          (namespace='item_index' AND key IN (SELECT id FROM removed)) OR
+          (namespace='digests' AND (key IN (SELECT day FROM removed) OR (value_json->'evidenceIds') ?| $2::text[])))`,
+        [BROWSING_FOOTPRINT_PLUGIN_ID,ids]);
+      const artifacts=await removeArtifacts(tx,[],all);
+      const fileOutputs=await tx.all<Id>("SELECT id FROM item_outputs WHERE kind='file_artifact' AND item_id=ANY($1)",[ids]);
+      all.push(...fileOutputs.map(r=>r.id));
+      all.push(...artifacts);
+      const preservedMemoryIds:string[]=[];
+      const preserveDialogue=mode==='hide'||mode==='delete'&&!!options.preserveDialogue;
+      let retained:Record<string,string>|undefined;
+      let retiredMemoryIds:string[]=[];
+      let removedEvidenceLinks=0;
+      if(mode==='hide'||options.retireMemories===false){
+        retained=await this.options.beforeHide?.(all,mode==='hide'?'hide':'release',preserveDialogue);
+        preservedMemoryIds.push(...(await tx.all<Id>("SELECT DISTINCT owner_id id FROM evidence_links WHERE owner_type='memory' AND target_id=ANY($1)",[all])).map(r=>r.id));
+      }else{
+        // Count direct links before revocation consumes them. Serializing by
+        // owner prevents two simultaneous removals both seeing a surviving link.
+        const direct=await tx.all<Id>(`SELECT m.id FROM memories m JOIN evidence_links d ON m.id=d.owner_id
+          WHERE d.owner_type='memory' AND d.target_type IN ('item','capture','ctx_artifact')
+            AND d.target_id=ANY($1) AND d.role IN ('evidence','artifact_dep')
+          ORDER BY m.id FOR UPDATE OF m,d`,[all]);
+        removedEvidenceLinks=direct.length;
+        if(mode==='delete'&&direct.length){
+          // An ordinary item purge may detach a corroborating link if another
+          // original still supports the record. Never detach a frozen citation
+          // or an artifact dependency, or retain a record on privacy forget.
+          await tx.run(`DELETE FROM evidence_links d USING memories m
+            WHERE d.owner_type='memory' AND d.owner_id=m.id AND d.owner_id=ANY($1)
+              AND d.target_id=ANY($2) AND d.target_type IN ('item','capture') AND d.role='evidence'
+              AND NOT (m.json ?| ARRAY['evidenceIds','evidence','evidenceRanges'])
+              AND EXISTS (SELECT FROM evidence_links r JOIN items i ON i.id=r.target_id
+                WHERE r.owner_type='memory' AND r.owner_id=d.owner_id AND r.target_type IN ('item','capture')
+                  AND r.role='evidence' AND r.target_id<>ALL($2) AND NOT i.privacy_excluded AND i.deleted_at IS NULL)`,
+            [direct.map(row=>row.id),all]);
+        }
+        retiredMemoryIds=await revokeMemoryEvidence(this.db,all,true);
+      }
+      // A release receipt must bind to a still-current Material revision.
+      // Retire its anchors only after collecting the permitted fingerprints,
+      // in the same transaction as the removal and provider revocation.
+      if(anchorIds.length)await tx.run(`UPDATE material_state SET current=false,updated_at=now()
+        WHERE kind='material_evidence' AND content_text=ANY($1)`,[anchorIds]);
+      await invalidateEvidenceHistory(this.db,[...all,...retiredMemoryIds,...materialIds],
+        preserveDialogue?'retired':true,retained);
+      const links=await tx.all<{owner_type:string;owner_id:string}>(`SELECT DISTINCT owner_type,owner_id FROM evidence_links
+        WHERE target_id=ANY($1) OR (target_type='source' AND target_id=ANY($2))`,[[...all,...retiredMemoryIds,...materialIds],sources]);
+      const owners=(...types:string[])=>[...new Set(links.filter(l=>types.includes(l.owner_type)).map(l=>l.owner_id))];
+      const retiredQuestionIds=owners('owner_question');
+      const retiredCommitmentEventIds=owners('assistant_commitment_event','assistant_commitment');
+      await retireCommitmentEvents(this.db,[...all,...retiredMemoryIds,...materialIds],sources,mode!=='hide');
+      const hide=mode==='hide';
+      const cards=hide&&options.retireReminders===false?[]:await retireCardEvidence(this.db,[...all,...retiredMemoryIds,...materialIds],sources,!hide,hide);
+      const retiredCardIds=hide?cards:owners('assistant_card');
+      const tasks=await retireTaskRecordsByIds(this.db,owners('task'),{activeOnly:hide});
+      const retiredTaskIds=hide?tasks.map(row=>row.id):owners('task');
+      await retireActionEvidence(this.db,tx,all);
+      await retireOwnerQuestions(this.db,retiredQuestionIds);
+      if(mode==='forget'){
+        await tx.run(`DELETE FROM assistant_cards c WHERE c.id=ANY($1) AND NOT EXISTS (
+          SELECT 1 FROM assistant_card_versions v WHERE v.card_id=c.id AND v.private_json IS NOT NULL)`,[retiredCardIds]);
+        await tx.run('DELETE FROM assistant_commitment_events WHERE event_id=ANY($1)',[retiredCommitmentEventIds]);
+        await tx.run('DELETE FROM owner_questions WHERE id=ANY($1)',[retiredQuestionIds]);
+        await deleteTaskRecordsByIds(this.db,retiredTaskIds);
+        const rejected=owners('memory_deletion');
+        await tx.run('DELETE FROM memory_deletions WHERE id=ANY($1)',[rejected]);
+        await tx.run("DELETE FROM evidence_links WHERE owner_type='memory_deletion' AND owner_id=ANY($1)",[rejected]);
+        await tx.run("DELETE FROM assistant_card_feedback WHERE seq IN (SELECT feedback_seq FROM assistant_card_feedback_evidence WHERE evidence_id=ANY($1))",[all]);
+      }else{
+        if(mode==='delete'&&options.retireMemories!==false)await pruneRejections(tx,all);
+      }
+      const promotedItemIds=await this.promote(tx,ids);
+      await dirtyObservationGroups(tx,rows.flatMap(r=>r.observation_key?[r.observation_key]:[]));
+      // The source head timestamp orders producer observations. Deletion
+      // must not replace that time with the server clock.
+      await tx.run("UPDATE connector_sync_state SET current=false WHERE kind='source_head' AND content_text=ANY($1)",[ids]);
+      // Invalidate the group's digest before removing its last original.
+      // Discovery can retire an empty group without retaining the removed
+      // member's private queue payload or requiring a surviving member.
+      await tx.run(`UPDATE pipeline_work_queue d SET current=false
+        FROM pipeline_work_queue g JOIN pipeline_work_queue gone
+          ON gone.kind='mo_input' AND gone.revision=g.revision
+          AND gone.content_text=g.metadata_json->>'group_json'
+        WHERE gone.item_id=ANY($1) AND g.kind='mo_group'
+          AND d.kind='mo_digest' AND d.item_id=g.content_text`,[all]);
+      await tx.run(`DELETE FROM pipeline_work_queue WHERE item_id=ANY($1)
+        OR (kind='material_index_request' AND item_id=ANY($2))`,[all,materialIds]);
+      await tx.run("DELETE FROM runtime_state WHERE key=ANY($1)",[ids.map(id=>'mobile-layout:'+id)]);
+      await tx.run("UPDATE memory_input_authorizations SET authorized=false,revoked_at=now() WHERE capture_id=ANY($1)",[ids]);
+      await tx.run("UPDATE jobs SET active=false,state='superseded',fence=NULL,payload_json=NULL,result_json=NULL,input='{}' WHERE subject_item_id=ANY($1)",[all]);
+      let removedExports=0;
+      if(mode==='hide'){
+        await tx.run('UPDATE items SET deleted_at=now(),updated_at=now(),canonical_item_id=NULL WHERE id=ANY($1)',[ids]);
+        // Hiding a member fences every published revision but leaves the
+        // identity available for a CAS rebuild from the surviving members.
+        await tx.run(`UPDATE material_state SET metadata_json=metadata_json||jsonb_build_object(
+          'min_visible_sequence',greatest(coalesce((metadata_json->>'min_visible_sequence')::int,1),(metadata_json->>'sequence')::int+1))
+          WHERE kind='material_head' AND item_id=ANY($1)`,[materialIds]);
+      }else{
+        await tx.run("DELETE FROM item_outputs WHERE item_id=ANY($1) AND kind<>'ctx_artifact'",[all]);
+        // A physical worker may still hold an accepted request. Detach
+        // and erase all evidence and execution inputs, keeping only the
+        // scoped cleanup address until that worker confirms erasure.
+        await tx.run(`UPDATE file_control_state SET item_id=id,revision='cleanup',
+          metadata_json=jsonb_build_object('state','cleanup','request_id',metadata_json->'request_id',
+            'scope',metadata_json->'scope','configuration',metadata_json->'configuration',
+            'stage',metadata_json->'stage','supported',metadata_json->'supported','input','{}',
+            'capture_id','','step_id','','generation','','issued_attempt',0)
+          WHERE item_id=ANY($1) AND kind='media_execution_call'`,[all]);
+        await tx.run('DELETE FROM file_control_state WHERE item_id=ANY($1)',[all]);
+        await tx.run("DELETE FROM file_uploads WHERE metadata_json#>>'{ack,id}'=ANY($1) OR source_id=ANY($2)",[ids,sources]);
+        await eraseMaterialContent(tx,materialIds);
+        await detachMaterialChunks(tx,ids);
+        await tx.run('DELETE FROM materials WHERE id=ANY($1)',[materialIds]);
+        await tx.run('DELETE FROM asset_references WHERE owner_id=ANY($1)',[all]);
+        await tx.run('DELETE FROM context_annotations WHERE target_id=ANY($1)',[[...all,...sources,...materialIds]]);
+        removedExports=(await tx.run('DELETE FROM outbound_exports WHERE item_id=ANY($1)',[[...all,...sources,...materialIds]])).changes;
+        // A normal release retains the ID-only task lineage for later
+        // erasure. Its input and result bodies have already been cleared.
+        removedEvidenceLinks+=(await tx.run(`DELETE FROM evidence_links WHERE
+          (target_id=ANY($1) AND ($2 OR owner_type NOT IN ('memory','memory_deletion'))
+            AND NOT ($4 AND owner_type='task' AND role='evidence'))
+          OR (owner_id=ANY($1) AND owner_type IN ('capture','item','file','ctx_artifact','material_anchor'))
+          OR (owner_type='material_rev' AND metadata_json->>'material_id'=ANY($3))`,
+          [[...all,...all.map(id=>'capture:'+id),...materialIds,...retiredMemoryIds],options.retireMemories!==false,materialIds,preserveDialogue])).changes;
+        await tx.run('DELETE FROM items WHERE id=ANY($1)',[ids]);
+        if(mode==='forget'){
+          await tx.run("DELETE FROM connector_sync_state WHERE item_id=ANY($1) OR content_text=ANY($2)",[sources,ids]);
+          await tx.run("DELETE FROM coding_session_events WHERE source_id=ANY($1)",[sources]);
+          await tx.run("DELETE FROM coding_session_revisions WHERE source_id=ANY($1)",[sources]);
+          await tx.run("DELETE FROM sources WHERE id=ANY($1)",[sources]);
         }
       }
-      if (target.captureIds?.length) {
-        const hasFiles = hasTable(this.db, 'file_control_state');
-        for (const id of new Set(target.captureIds)) {
-          let touched = releasedItemIds.includes(id);
-          if (!touched && hasItemsAsset) {
-            const row = this.db.prepare('SELECT asset_hash FROM items WHERE id=? AND asset_hash IS NOT NULL').get(id) as { asset_hash: string } | undefined;
-            if (row) {
-              candidateAssets.add(row.asset_hash);
-              this.db.prepare('UPDATE items SET asset_hash=NULL,updated_at=? WHERE id=?').run(ts, id);
-              touched = true;
-            }
-          }
-          if (hasFiles) {
-            const row = this.db.prepare("SELECT content_text AS object_hash FROM file_control_state WHERE id=? AND kind='file_version' AND content_text!=''").get(`fv:${id}`) as { object_hash: string } | undefined;
-            if (row) {
-              candidateAssets.add(row.object_hash);
-              this.db.prepare("UPDATE file_control_state SET content_text='',metadata_json=json_set(metadata_json,'$.object_hash',null),updated_at=? WHERE id=? AND kind='file_version'").run(ts, `fv:${id}`);
-              touched = true;
-            }
-          }
-          if (touched) releasedCaptureIds.push(id);
-        }
+      await writeChanges(tx,ids,'delete');
+      const freedAssetHashes=mode==='hide'||options.gcAssets===false?[]:await this.gc(tx,rows);
+      const event={captureIds:ids,materialIds,memoryIds:retiredMemoryIds,sourceId:sources[0]};
+      if(all.length||sources.length||materialIds.length){
+        if(!this.options.invalidation)await bumpProjectionRevision(this.db,'library','assistant','ideas-base');
+        else if(mode==='forget')await this.options.invalidation.onItemsForgotten(event);
+        else await this.options.invalidation.onItemsDeleted(event);
       }
-
-      const freedAssetHashes = options.gcAssets !== false ? gcUnreferencedAssets(this.db, candidateAssets) : [];
-      if (releasedItemIds.length || releasedCaptureIds.length) {
-        bumpProjectionRevision(this.db, LIBRARY_REVISION);
-      }
-      return { releasedItemIds, releasedCaptureIds, freedAssetHashes };
+      return {deletedItemIds:ids,forgottenCaptureIds:rows.filter(r=>r.fingerprint).map(r=>r.id),
+        forgottenMaterialIds:materialIds,forgottenSourceIds:sources,promotedItemIds,removedEvidenceLinks,
+        retiredMemoryIds,freedAssetHashes,retiredTaskIds,retiredQuestionIds,retiredCardIds,preservedMemoryIds,
+        retiredCommitmentEventIds,removedExports};
     });
-
-    if (own && this.invalidation && (result.releasedItemIds.length || result.releasedCaptureIds.length)) {
-      this.invalidation.bumpProjection(LIBRARY_REVISION);
-      for (const captureId of result.releasedCaptureIds) {
-        this.invalidation.onItemUpdated({ captureId, cause: 'derived' });
-      }
-    }
-    return result;
   }
-
-  /** Tier 2 — Normal delete. Hides items/captures from library/search and cancels
-   * in-flight unfinished tasks, open/deferred owner questions, and open reminder
-   * cards, while preserving historical generated memories and past conversation
-   * prose (references degrade gracefully to unavailable/deleted original). */
-  normalDelete(
-    target: { itemIds?: readonly string[]; captureIds?: readonly string[]; materialIds?: readonly string[] },
-    options: { retireReminders?: boolean; sourceId?: string } = {},
-  ): NormalDeleteResult {
-    const own = !this.db.isTransaction;
-    const result = runInTx(this.db, () => {
-      const ts = this.now();
-      const hiddenItemIds: string[] = [];
-      const hiddenCaptureIds: string[] = [];
-      const promotedItemIds: string[] = [];
-      const itemIdSet = new Set(target.itemIds ?? []);
-      const captureIdSet = new Set(target.captureIds ?? []);
-      const materialIdSet = new Set(target.materialIds ?? []);
-
-      const allTargetIds = new Set<string>([...itemIdSet, ...captureIdSet]);
-      // Resolve dependents while the originals and their canonical identities
-      // are still readable. A later rebuild must never reopen an old pinned ref.
-      const active = allTargetIds.size && hasTable(this.db, 'items') ? this.db.prepare(
-        'SELECT id FROM items WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))',
-      ).all(JSON.stringify([...allTargetIds])).map(row => String(row.id)) : [];
-      const allEvidenceIds = new Set(active);
-      if (active.length && hasTable(this.db, 'item_chunks')) {
-        for (const row of this.db.prepare('SELECT id FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(active))) {
-          allEvidenceIds.add(String(row.id));
-        }
-      }
-      if (active.length && hasEvidenceLinksTable(this.db) && hasTable(this.db, 'material_state')) {
-        const affected = this.db.prepare(`SELECT h.item_id,h.revision,MAX(CAST(json_extract(r.metadata_json,'$.sequence') AS INTEGER)) AS last_sequence,
-            CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER) AS head_sequence
-          FROM evidence_links m JOIN material_state h ON h.id='mh:'||json_extract(m.metadata_json,'$.material_id')
-          JOIN material_state r ON r.id='mr:'||h.item_id||'@'||json_extract(m.metadata_json,'$.revision') AND r.kind='material_revision'
-          WHERE m.owner_type='material_rev' AND m.target_type='capture'
-            AND m.target_id IN (SELECT 'capture:'||value FROM json_each(?))
-            AND h.kind='material_head' AND h.current=1 GROUP BY h.item_id`).all(JSON.stringify(active));
-        for (const row of affected) {
-          if (row.last_sequence === row.head_sequence) materialIdSet.add(String(row.item_id));
-          else this.db.prepare(`UPDATE material_state SET metadata_json=json_set(metadata_json,'$.min_visible_sequence',
-            max(coalesce(json_extract(metadata_json,'$.min_visible_sequence'),1),?)) WHERE id=?`).run(Number(row.last_sequence)+1,`mh:${row.item_id}`);
-        }
-      }
-      if (materialIdSet.size && hasTable(this.db, 'material_state')) {
-        for (const row of this.db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...materialIdSet]))) {
-          allEvidenceIds.add(String(row.id));
-        }
-      }
-      if (allEvidenceIds.size) this.beforeHide?.([...allEvidenceIds]);
-
-      // 1. Soft-delete all targeted items/captures in single-track `items` and promote canonical siblings.
-      const hiddenSet = new Set<string>();
-      for (const id of allTargetIds) {
-        const res = this.hideItemRow(id, ts);
-        if (res.deleted) {
-          hiddenSet.add(id);
-          if (itemIdSet.has(id) || !captureIdSet.has(id)) hiddenItemIds.push(id);
-          if (res.promotedItemId && !allTargetIds.has(res.promotedItemId)) {
-            promotedItemIds.push(res.promotedItemId);
-          }
-        }
-      }
-
-      // 2. Mark source heads deleted without removing retained memories.
-      if (hiddenSet.size) {
-        retireBrowsingFootprints(this.db, [...hiddenSet]);
-        const hasSyncState = hasTable(this.db, 'connector_sync_state');
-        const hasChanges = hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation');
-        const insChange = hasChanges ? this.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'delete',?)") : undefined;
-        for (const id of hiddenSet) {
-          if (captureIdSet.has(id)) hiddenCaptureIds.push(id);
-          if (hasSyncState) {
-            this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text=?").run(id);
-            onSourceHeadMarkedDeleted(this.db, [id]);
-          }
-          if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) {
-            deleteItemFts(this.db, id, 'capture');
-          }
-          insChange?.run(id, ts);
-        }
-      }
-
-      if (materialIdSet.size && hasTable(this.db, 'material_state')) {
-        for (const id of materialIdSet) {
-          const head = this.db.prepare("SELECT item_id AS id,content_text AS source_id,CAST(json_extract(metadata_json,'$.sequence') AS INTEGER) AS sequence,revision,CAST(COALESCE(json_extract(metadata_json,'$.min_visible_sequence'),1) AS INTEGER) AS min_visible_sequence FROM material_state WHERE id=? AND kind='material_head' AND current=1").get(`mh:${id}`) as { id: string; source_id: string; sequence: number; revision: string; min_visible_sequence: number } | undefined;
-          if (!head) continue;
-          // Implicitly affected heads can be rebuilt from surviving members.
-          const retired = Number(target.materialIds?.includes(id) === true);
-          const floor = Math.max(head.sequence + 1, head.min_visible_sequence);
-          this.db.prepare("UPDATE material_state SET current=?,metadata_json=json_set(metadata_json,'$.min_visible_sequence',?),updated_at=? WHERE id=? AND kind='material_head'").run(1-retired, floor, ts, `mh:${id}`);
-          this.db.prepare("DELETE FROM material_state WHERE id=? AND kind='material_searchable'").run(`mat_srch:${id}`);
-          onMaterialHeadUpdated(this.db, id, head.source_id, head.sequence, head.revision, retired, floor);
-          if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) deleteItemFts(this.db, id, 'material');
-        }
-      }
-
-      const evidenceList = [...allEvidenceIds];
-      // Record preserved memories (never delete or retire them in Tier 2!).
-      let preservedMemoryIds: string[] = [];
-      if (evidenceList.length && hasTable(this.db, 'memories') && hasEvidenceLinksTable(this.db)) {
-        preservedMemoryIds = this.db.prepare(
-          `SELECT DISTINCT owner_id FROM evidence_links
-           WHERE owner_type=? AND target_type IN ('item','capture') AND role=?
-             AND target_id IN (SELECT value FROM json_each(?))`,
-        ).all(EVIDENCE_LINK_OWNER.memory, EVIDENCE_LINK_ROLE.evidence, JSON.stringify(evidenceList)).map(r => String(r.owner_id));
-      }
-
-      // Cancel/supersede ONLY in-flight unfinished tasks (preserve succeeded tasks).
-      const retiredTaskRows = invalidateTaskEvidenceDb(this.db, evidenceList, 'retired');
-      const retiredTaskIds = retiredTaskRows.map(r => r.id);
-
-      // Supersede pending (open/deferred) owner questions only.
-      const retiredQuestionIds = retireOwnerQuestionsForEvidence(this.db, evidenceList, true);
-      if (materialIdSet.size) {
-        const matQs = retireOwnerQuestionsForMaterials(this.db, [...materialIdSet]);
-        retiredQuestionIds.push(...matQs);
-      }
-
-      // Retire only open real-time reminder / question cards; keep historical cards intact.
-      const retiredCardIds = options.retireReminders !== false
-        ? retireReminderCardsForEvidence(this.db, evidenceList)
-        : [];
-
-      // Mark `evidenceUnavailable: true` on referencing conversation turns while preserving prose.
-      if (evidenceList.length && hasTable(this.db, 'conversation_turns')) {
-        const encoded = JSON.stringify(evidenceList);
-        const cond = `coalesce(json_extract(conversation_turns.json,'$.evidenceDeleted'),0)!=1 AND json_extract(conversation_turns.json,'$.result') IS NOT NULL
-          AND EXISTS(SELECT 1 FROM json_each(conversation_turns.json,'$.result.evidenceDependencies.ids') d JOIN json_each(?) removed ON removed.value=d.value)`;
-        const convIds = this.db.prepare(`SELECT DISTINCT conversation_id FROM conversation_turns WHERE ${cond}`).all(encoded).map(r => String(r.conversation_id));
-        if (convIds.length) {
-          this.db.prepare(
-            `UPDATE conversation_turns SET json=json_set(json,'$.evidenceStale',json('true'),'$.evidenceUnavailable',json('true')) WHERE ${cond}`,
-          ).run(encoded);
-          for (const cid of convIds) {
-            this.db.prepare("UPDATE conversations SET json=json_set(json,'$.revision',coalesce(json_extract(json,'$.revision'),0)+1) WHERE id=?").run(cid);
-            recordConversationLifecycleEvent(this.db, cid, ts);
-          }
-        }
-      }
-
-      if (hiddenItemIds.length || hiddenCaptureIds.length || materialIdSet.size) {
-        bumpProjectionRevision(this.db, IDEAS_BASE_REVISION, LIBRARY_REVISION, ASSISTANT_REVISION);
-        if (preservedMemoryIds.length) bumpProjectionRevision(this.db, MEMORY_RESULTS_REVISION);
-      }
-
-      return {
-        hiddenItemIds,
-        hiddenCaptureIds,
-        promotedItemIds,
-        retiredTaskIds,
-        retiredQuestionIds: [...new Set(retiredQuestionIds)],
-        retiredCardIds,
-        preservedMemoryIds,
-      };
-    });
-
-    if (own && this.invalidation && (result.hiddenItemIds.length || result.hiddenCaptureIds.length || target.materialIds?.length)) {
-      this.invalidation.onItemsDeleted({
-        captureIds: [...result.hiddenItemIds, ...result.hiddenCaptureIds],
-        materialIds: target.materialIds,
-        sourceId: options.sourceId,
-      });
-    }
-    return result;
+  async normalDelete(target:Target,options:{retireReminders?:boolean;sourceId?:string}={}):Promise<NormalDeleteResult>{
+    const result=await this.remove(target,'hide',options);
+    return {...result,hiddenCaptureIds:result.forgottenCaptureIds,hiddenItemIds:result.deletedItemIds};
   }
-
-  /** Tier 3 — Privacy Forget. Synchronously hard-erases originals, derived outputs,
-   * `evidence_links`, linked memories, assistant cards, commitments, task records,
-   * owner questions, and export registrations inside a single explicit transaction. */
-  privacyForget(
-    target: {
-      itemIds?: readonly string[];
-      captureIds?: readonly string[];
-      materialIds?: readonly string[];
-      sourceIds?: readonly string[];
-    },
-    options: { gcAssets?: boolean } = {},
-  ): PrivacyForgetResult {
-    const own = !this.db.isTransaction;
-    const result = runInTx(this.db, () => {
-      const ts = this.now();
-      const itemIdSet = new Set(target.itemIds ?? []);
-      const captureIdSet = new Set(target.captureIds ?? []);
-      const materialIdSet = new Set(target.materialIds ?? []);
-      const sourceIdSet = new Set(target.sourceIds ?? []);
-
-      // Expand source IDs into their owned items and materials.
-      if (sourceIdSet.size) {
-        const srcJson = JSON.stringify([...sourceIdSet]);
-        if (hasTable(this.db, 'items')) {
-          const hasSourceCol = hasColumn(this.db, 'items', 'source_id');
-          const hasPayloadCol = hasColumn(this.db, 'items', 'payload_json');
-          if (hasSourceCol) {
-            for (const r of this.db.prepare('SELECT id FROM items WHERE source_id IN (SELECT value FROM json_each(?))').all(srcJson) as Array<{ id: string }>) {
-              itemIdSet.add(r.id);
-            }
-          }
-          if (hasPayloadCol) {
-            for (const r of this.db.prepare("SELECT id FROM items WHERE source_id IN (SELECT value FROM json_each(?))").all(srcJson) as Array<{ id: string }>) {
-              captureIdSet.add(r.id);
-            }
-          }
-        }
-        if (hasTable(this.db, 'connector_sync_state')) {
-          for (const r of this.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id IN (SELECT value FROM json_each(?))").all(srcJson) as Array<{ capture_id: string }>) {
-            captureIdSet.add(r.capture_id);
-          }
-        }
-        if (hasTable(this.db, 'material_state')) {
-          for (const r of this.db.prepare("SELECT item_id AS id FROM material_state WHERE kind='material_head' AND content_text IN (SELECT value FROM json_each(?))").all(srcJson) as Array<{ id: string }>) {
-            materialIdSet.add(r.id);
-          }
-        }
-      }
-
-      // Single-track: `captureIdSet` and `itemIdSet` live in the same `items` table.
-      const combinedItemIds = new Set<string>([...itemIdSet, ...captureIdSet]);
-      const candidateAssets = new Set<string>();
-      const existingAllIds: string[] = [];
-      const deletedItemIds: string[] = [];
-      const existingCaptureIds: string[] = [];
-      const promotedItemIds: string[] = [];
-      if (combinedItemIds.size && hasTable(this.db, 'items')) {
-        const hasAssetCol = hasColumn(this.db, 'items', 'asset_hash');
-        for (const id of combinedItemIds) {
-          const row = this.db.prepare(hasAssetCol ? 'SELECT id,asset_hash FROM items WHERE id=?' : 'SELECT id,NULL AS asset_hash FROM items WHERE id=?').get(id) as { id: string; asset_hash: string | null } | undefined;
-          if (!row) continue;
-          existingAllIds.push(row.id);
-          if (itemIdSet.has(row.id)) deletedItemIds.push(row.id);
-          if (captureIdSet.has(row.id)) existingCaptureIds.push(row.id);
-          if (row.asset_hash) candidateAssets.add(row.asset_hash);
-        }
-        if (existingAllIds.length) {
-          const hasCanonical = hasColumn(this.db, 'items', 'canonical_item_id');
-          for (const id of existingAllIds) {
-            if (hasCanonical) this.db.prepare('UPDATE items SET deleted_at=?,canonical_item_id=NULL WHERE id=?').run(ts, id);
-            else this.db.prepare('UPDATE items SET deleted_at=? WHERE id=?').run(ts, id);
-          }
-          for (const id of existingAllIds) {
-            const promoted = this.promoteNextCanonical(id, ts);
-            if (promoted && !combinedItemIds.has(promoted)) promotedItemIds.push(promoted);
-          }
-          if (hasTable(this.db, 'file_control_state')) {
-            for (const r of this.db.prepare("SELECT content_text AS object_hash FROM file_control_state WHERE kind='file_version' AND content_text!='' AND item_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(existingAllIds)) as Array<{ object_hash: string }>) {
-              candidateAssets.add(r.object_hash);
-            }
-          }
-        }
-      }
-
-      // Expand evidence IDs (items + item_chunks + material anchors).
-      const evidenceIds = new Set<string>([...combinedItemIds]);
-      if (existingAllIds.length && hasTable(this.db, 'item_chunks')) {
-        for (const r of this.db.prepare('SELECT id FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(existingAllIds)) as Array<{ id: string }>) {
-          evidenceIds.add(r.id);
-        }
-      }
-      if (existingAllIds.length && hasEvidenceLinksTable(this.db)) {
-        for (const r of this.db.prepare("SELECT DISTINCT json_extract(metadata_json,'$.material_id') AS material_id FROM evidence_links WHERE +owner_type='material_rev' AND target_type='capture' AND target_id IN (SELECT 'capture:'||value FROM json_each(?))").all(JSON.stringify(existingAllIds)) as Array<{ material_id: string }>) {
-          materialIdSet.add(r.material_id);
-        }
-      }
-      if (materialIdSet.size && hasTable(this.db, 'material_state')) {
-        for (const r of this.db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...materialIdSet])) as Array<{ id: string }>) {
-          evidenceIds.add(r.id);
-        }
-      }
-      const evidenceList = [...evidenceIds];
-      const evidenceJson = JSON.stringify(evidenceList);
-      const hasLinks = hasEvidenceLinksTable(this.db);
-      const linksBefore = hasLinks ? Number((this.db.prepare('SELECT count(*) AS n FROM evidence_links').get() as { n: number }).n) : 0;
-
-      // 1. Hard-erase linked memories (including releasedOriginal fingerprints).
-      const retiredMemoryIds: string[] = [];
-      if (evidenceList.length && hasTable(this.db, 'memories') && hasLinks) {
-        const memIds = this.db.prepare(
-          `SELECT DISTINCT owner_id FROM evidence_links
-           WHERE owner_type=? AND target_type IN ('item','capture') AND role=?
-             AND target_id IN (SELECT value FROM json_each(?))`,
-        ).all(EVIDENCE_LINK_OWNER.memory, EVIDENCE_LINK_ROLE.evidence, evidenceJson).map(r => String(r.owner_id));
-        if (memIds.length) {
-          const deleted = this.db.prepare(
-            'DELETE FROM memories WHERE id IN (SELECT value FROM json_each(?)) RETURNING id',
-          ).all(JSON.stringify(memIds)).map(r => String(r.id));
-          retiredMemoryIds.push(...deleted);
-          if (deleted.length) onMemoriesDeleted(this.db, deleted);
-        }
-      }
-      // Clear releasedOriginal receipts and record deletion in provider revocation outbox.
-      if (evidenceList.length && hasTable(this.db, 'memory_provider_evidence_revocations')) {
-        this.db.prepare(
-          `UPDATE memory_provider_evidence_revocations
-           SET json=json_remove(json_set(json,'$.deleted',json('true')),'$.releasedOriginal'),state='submitted'
-           WHERE id IN (SELECT value FROM json_each(?))`,
-        ).run(evidenceJson);
-      }
-
-      // 2. Retire/erase assistant cards (v1 versioned ledger or pure v2 table).
-      const retiredCardIds = invalidateAssistantCardEvidenceDb(this.db, evidenceList, true);
-      if (evidenceList.length && hasLinks && hasTable(this.db, 'assistant_cards') && !hasTable(this.db, 'assistant_card_versions')) {
-        const v2Cards = this.db.prepare(
-          "SELECT DISTINCT owner_id FROM evidence_links WHERE owner_type='assistant_card' AND target_type IN ('item','capture') AND target_id IN (SELECT value FROM json_each(?))",
-        ).all(evidenceJson).map(r => String(r.owner_id));
-        if (v2Cards.length) {
-          const del = this.db.prepare('DELETE FROM assistant_cards WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(JSON.stringify(v2Cards)).map(r => String(r.id));
-          retiredCardIds.push(...del);
-          deleteEvidenceLinksByOwner(this.db, EVIDENCE_LINK_OWNER.assistantCard, del);
-        }
-      }
-
-      // 3. Retire/erase assistant commitments (v1 event ledger or pure v2 table).
-      const retiredCommitmentEventIds = invalidateAssistantCommitmentEvidenceDb(this.db, evidenceList, true);
-      if (evidenceList.length && hasLinks && hasTable(this.db, 'assistant_commitments') && !hasTable(this.db, 'assistant_commitment_events')) {
-        const v2Comms = this.db.prepare(
-          "SELECT DISTINCT owner_id FROM evidence_links WHERE owner_type IN ('assistant_commitment','assistant_commitment_event') AND target_type IN ('item','capture') AND target_id IN (SELECT value FROM json_each(?))",
-        ).all(evidenceJson).map(r => String(r.owner_id));
-        if (v2Comms.length) {
-          const del = this.db.prepare('DELETE FROM assistant_commitments WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(JSON.stringify(v2Comms)).map(r => String(r.id));
-          retiredCommitmentEventIds.push(...del);
-          deleteEvidenceLinksByOwner(this.db, EVIDENCE_LINK_OWNER.assistantCommitmentEvent, del);
-          deleteEvidenceLinksByOwner(this.db, 'assistant_commitment', del);
-        }
-      }
-
-      // 4. Retire/erase task records.
-      const retiredTaskRows = invalidateTaskEvidenceDb(this.db, evidenceList, true);
-      const retiredTaskIds = retiredTaskRows.map(r => r.id);
-
-      // 5. Retire/erase owner questions (and remove their evidence_links).
-      const retiredQuestionIds = retireOwnerQuestionsForEvidence(this.db, evidenceList, false, { removeLinks: true });
-      if (materialIdSet.size) {
-        retiredQuestionIds.push(...retireOwnerQuestionsForMaterials(this.db, [...materialIdSet], { removeLinks: true }));
-      }
-
-      // 6. Clean up memory deletion rules.
-      cleanupMemoryDeletionDependencies(this.db, evidenceList);
-
-      // 7. Wipe referencing conversation turn answers & insights & working memory.
-      if (evidenceList.length) {
-        if (hasTable(this.db, 'conversation_turns')) {
-          const cond = `coalesce(json_extract(conversation_turns.json,'$.evidenceDeleted'),0)!=1 AND json_extract(conversation_turns.json,'$.result') IS NOT NULL
-            AND EXISTS(SELECT 1 FROM json_each(conversation_turns.json,'$.result.evidenceDependencies.ids') d JOIN json_each(?) removed ON removed.value=d.value)`;
-          const convIds = this.db.prepare(`SELECT DISTINCT conversation_id FROM conversation_turns WHERE ${cond}`).all(evidenceJson).map(r => String(r.conversation_id));
-          if (convIds.length) {
-            this.db.prepare(
-              `UPDATE conversation_turns SET json=json_set(json_remove(json,'$.evidenceStale','$.evidenceUnavailable','$.historyEvidenceDependencies'),'$.evidenceDeleted',json('true'),'$.result',json_object('answer','原始资料已删除或到期，这条历史回答已清除。你可以继续提问，重新检索现有资料。','citations',json('[]'),'trace',json('[]'),'runId',coalesce(json_extract(json,'$.result.runId'),''))) WHERE ${cond}`,
-            ).run(evidenceJson);
-            for (const cid of convIds) {
-              this.db.prepare("UPDATE conversations SET json=json_set(json,'$.revision',coalesce(json_extract(json,'$.revision'),0)+1) WHERE id=?").run(cid);
-              recordConversationLifecycleEvent(this.db, cid, ts);
-            }
-          }
-        }
-        if (hasTable(this.db, 'conversation_retired_roots')) {
-          this.db.prepare('DELETE FROM conversation_retired_roots WHERE id IN (SELECT value FROM json_each(?))').run(evidenceJson);
-        }
-        if (hasTable(this.db, 'insights')) {
-          this.db.prepare(
-            `DELETE FROM insights WHERE
-              EXISTS(SELECT 1 FROM json_each(insights.json,'$.citations') c WHERE json_extract(c.value,'$.id') IN (SELECT value FROM json_each(?1)))
-              OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.evidenceDependencies.ids') d WHERE d.value IN (SELECT value FROM json_each(?1)))
-              OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.originalEvidenceDependencies.ids') d WHERE d.value IN (SELECT value FROM json_each(?1)))`,
-          ).run(evidenceJson);
-        }
-      }
-
-      // 8. Remove export registrations (and derived artifacts/outputs/chunks).
-      let removedExports = 0;
-      const exportTargets = [...new Set([...itemIdSet, ...captureIdSet, ...materialIdSet, ...sourceIdSet])];
-      if (exportTargets.length && hasTable(this.db, 'outbound_exports')) {
-        removedExports = Number(
-          this.db.prepare("DELETE FROM outbound_exports WHERE kind='outbound_export_item' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(exportTargets)).changes ?? 0,
-        );
-      }
-
-      // 9. Delete single-track `items` rows (and all dependent outputs, chunks, FTS, hooks, materials).
-      const forgottenCaptureIds: string[] = [];
-      if (existingAllIds.length) {
-        const hasOutputs = hasTable(this.db, 'item_outputs');
-        const hasChunks = hasTable(this.db, 'item_chunks');
-        const hasExternalId = hasColumn(this.db, 'items', 'external_id');
-        const prepared = prepareCaptureDeletion(this.db, existingAllIds, {
-          retireTasksMode: 'all',
-          retireCardsMode: 'all',
-          retireCommitments: true,
-          retireQuestionsMode: 'all',
-          removeQuestionLinks: true,
-          removeExports: true,
-        });
-        if (hasExternalId) {
-          for (const id of existingAllIds) {
-            const itemMeta = this.db.prepare('SELECT source_id,external_id FROM items WHERE id=?').get(id) as { source_id: string | null; external_id: string | null } | undefined;
-            if (itemMeta?.source_id && itemMeta.external_id?.startsWith('coding-session:')) {
-              onCodingItemsDeleted(this.db, [{ sourceId: itemMeta.source_id, externalId: itemMeta.external_id }]);
-            }
-          }
-        }
-        const delIds = this.db.prepare('DELETE FROM items WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(JSON.stringify(existingAllIds)).map(r => String(r.id));
-        const delSet = new Set(delIds);
-        for (const id of existingCaptureIds) if (delSet.has(id)) forgottenCaptureIds.push(id);
-        if (delIds.length && hasTable(this.db, 'file_control_state')) {
-          this.db.prepare("DELETE FROM file_control_state WHERE kind='capture_file' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(delIds));
-        }
-        if (delIds.length && hasTable(this.db, 'connector_sync_state')) {
-          this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text IN (SELECT value FROM json_each(?))").run(JSON.stringify(delIds));
-          onSourceHeadMarkedDeleted(this.db, delIds);
-        }
-        if (delIds.length && hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation')) {
-          const insChange = this.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'delete',?)");
-          for (const cid of delIds) insChange.run(cid, ts);
-        }
-        finishCaptureDeletion(this.db, prepared);
-        for (const id of existingAllIds) {
-          if (hasOutputs) this.db.prepare('DELETE FROM item_outputs WHERE item_id=?').run(id);
-          if (hasChunks) this.db.prepare('DELETE FROM item_chunks WHERE item_id=?').run(id);
-          if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) deleteItemFts(this.db, id);
-        }
-      }
-
-      const forgottenMaterialIds: string[] = [];
-      if (materialIdSet.size && hasTable(this.db, 'material_state')) {
-        const matList = [...materialIdSet];
-        const preparedMat = onMaterialsDeleted(this.db, matList, { removeQuestionLinks: true, removeExports: true });
-        const delMats = deleteMaterialsRows(this.db, matList);
-        forgottenMaterialIds.push(...delMats);
-        finishMaterialsDeletion(this.db, preparedMat);
-      }
-
-      // 10. Delete sources (Clean v2 `sources`).
-      const forgottenSourceIds: string[] = [];
-      for (const sid of sourceIdSet) {
-        let deleted = deleteSourceConnectionInTransaction(this.db, sid) > 0;
-        if (hasTable(this.db, 'sources')) {
-          const r = this.db.prepare('DELETE FROM sources WHERE id=?').run(sid);
-          if (Number(r.changes ?? 0) > 0) deleted = true;
-        }
-        if (deleted) forgottenSourceIds.push(sid);
-      }
-
-      // 11. Hard-erase all remaining `evidence_links` & `context_annotations` touching any forgotten entity.
-      if (hasLinks && evidenceList.length) {
-        const captureRefs = evidenceList.map(id => `capture:${id}`);
-        deleteEvidenceLinksByTarget(this.db, EVIDENCE_LINK_TARGET.item, evidenceList);
-        deleteEvidenceLinksByTarget(this.db, 'capture', [...evidenceList, ...captureRefs]);
-        deleteEvidenceLinksByOwner(this.db, EVIDENCE_LINK_OWNER.item, evidenceList);
-        deleteEvidenceLinksByOwner(this.db, 'capture', evidenceList);
-        deleteEvidenceLinksByOwner(this.db, 'file', evidenceList);
-      }
-      if (hasLinks && sourceIdSet.size) {
-        deleteEvidenceLinksByTarget(this.db, EVIDENCE_LINK_TARGET.source, [...sourceIdSet]);
-      }
-      if (hasTable(this.db, 'context_annotations')) {
-        if (evidenceList.length) {
-          this.db.prepare("DELETE FROM context_annotations WHERE target_type='item' AND target_id IN (SELECT value FROM json_each(?))").run(evidenceJson);
-        }
-        if (sourceIdSet.size) {
-          this.db.prepare("DELETE FROM context_annotations WHERE target_type='source' AND target_id IN (SELECT value FROM json_each(?))").run(JSON.stringify([...sourceIdSet]));
-        }
-      }
-      const linksAfter = hasLinks ? Number((this.db.prepare('SELECT count(*) AS n FROM evidence_links').get() as { n: number }).n) : 0;
-      const removedEvidenceLinks = Math.max(0, linksBefore - linksAfter);
-
-      // 12. GC unreferenced assets.
-      const freedAssetHashes = options.gcAssets !== false ? gcUnreferencedAssets(this.db, candidateAssets) : [];
-
-      if (deletedItemIds.length || forgottenCaptureIds.length || forgottenMaterialIds.length || forgottenSourceIds.length) {
-        bumpProjectionRevision(this.db, IDEAS_BASE_REVISION, LIBRARY_REVISION, ASSISTANT_REVISION);
-      }
-
-      return {
-        deletedItemIds,
-        promotedItemIds,
-        removedEvidenceLinks,
-        retiredMemoryIds: [...new Set(retiredMemoryIds)],
-        freedAssetHashes,
-        forgottenCaptureIds,
-        forgottenMaterialIds,
-        forgottenSourceIds,
-        retiredCardIds: [...new Set(retiredCardIds)],
-        retiredCommitmentEventIds: [...new Set(retiredCommitmentEventIds)],
-        retiredTaskIds: [...new Set(retiredTaskIds)],
-        retiredQuestionIds: [...new Set(retiredQuestionIds)],
-        removedExports,
-      };
-    });
-
-    if (own && this.invalidation && (result.deletedItemIds.length || result.forgottenCaptureIds.length || result.forgottenMaterialIds.length || result.forgottenSourceIds.length)) {
-      this.invalidation.onItemsForgotten({
-        captureIds: [...result.deletedItemIds, ...result.forgottenCaptureIds],
-        materialIds: result.forgottenMaterialIds,
-        sourceId: result.forgottenSourceIds[0],
-      });
-    }
-    return result;
+  privacyForget(target:Target,options:HardDeleteOptions={}):Promise<PrivacyForgetResult>{
+    return this.remove(target,'forget',{...options,retireMemories:true});
   }
-
-  softDeleteItem(id: string): { deleted: boolean; promotedItemId?: string } {
-    return runInTx(this.db, () => this.hideItemRow(id, this.now()));
+  async softDeleteItem(id:string){
+    const r=await this.normalDelete({itemIds:[id]});
+    return {deleted:!!r.hiddenItemIds.length,promotedItemId:r.promotedItemIds[0]};
   }
-
-  restoreItem(id: string): boolean {
-    return runInTx(this.db, () => {
-      const hasContentText = hasColumn(this.db, 'items', 'content_text');
-      const row = this.db.prepare(
-        hasContentText
-          ? 'SELECT id,kind,title,content_text,body_text,deleted_at FROM items WHERE id=?'
-          : 'SELECT id,kind,title,NULL AS content_text,body_text,deleted_at FROM items WHERE id=?',
-      ).get(id) as
-        | { id: string; kind: string; title: string; content_text: string | null; body_text: string; deleted_at: string | null }
-        | undefined;
-      if (!row || row.deleted_at === null) return false;
-      this.db.prepare('UPDATE items SET deleted_at=NULL,updated_at=? WHERE id=?').run(this.now(), id);
-      if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) upsertItemFts(this.db, row.id, row.kind, row.title, row.content_text || row.body_text || '');
+  async restoreItem(id:string){
+    return this.db.transaction(async tx=>{
+      await lockEvidence(tx,[id]);
+      const restored=await tx.run('UPDATE items SET deleted_at=NULL,updated_at=now() WHERE id=$1 AND deleted_at IS NOT NULL',[id]);
+      if(!restored.changes)return false;
+      await writeChanges(tx,[id],'upsert');
+      await bumpProjectionRevision(this.db,'library','ideas-base');
       return true;
     });
   }
-
-  hardDeleteItem(id: string, options: HardDeleteOptions = {}): DeletionResult {
-    return this.hardDeleteItems([id], options);
+  hardDeleteItem(id:string,options?:HardDeleteOptions){return this.hardDeleteItems([id],options);}
+  hardDeleteItems(ids:readonly string[],options?:HardDeleteOptions):Promise<DeletionResult>{
+    return this.remove({itemIds:ids},'delete',options);
   }
-
-  hardDeleteItems(ids: readonly string[], options: HardDeleteOptions = {}): DeletionResult {
-    if (!ids.length) {
-      return { deletedItemIds: [], promotedItemIds: [], removedEvidenceLinks: 0, retiredMemoryIds: [], freedAssetHashes: [] };
-    }
-    const own = !this.db.isTransaction;
-    const result = runInTx(this.db, () => {
-      const ts = this.now();
-      const idSet = new Set(ids);
-      const deletedItemIds: string[] = [];
-      const promotedItemIds: string[] = [];
-      const candidateAssets = new Set<string>();
-      const candidateMemoryIds = new Set<string>();
-      let removedEvidenceLinks = 0;
-
-      // 1. Collect affected items, assets, and linked memories.
-      const hasLinks = hasEvidenceLinksTable(this.db);
-      for (const id of idSet) {
-        const row = this.db.prepare('SELECT id,asset_hash FROM items WHERE id=?').get(id) as { id: string; asset_hash: string | null } | undefined;
-        if (!row) continue;
-        deletedItemIds.push(row.id);
-        if (row.asset_hash) candidateAssets.add(row.asset_hash);
-        if (hasLinks) {
-          const links = this.db.prepare(
-            "SELECT owner_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND target_id=?",
-          ).all(id) as Array<{ owner_id: string }>;
-          for (const l of links) candidateMemoryIds.add(l.owner_id);
-        }
-      }
-
-      if (!deletedItemIds.length) {
-        return { deletedItemIds: [], promotedItemIds: [], removedEvidenceLinks: 0, retiredMemoryIds: [], freedAssetHashes: [] };
-      }
-
-      // 2. Mark items being removed so sibling promotion never picks another doomed item.
-      for (const id of deletedItemIds) {
-        this.db.prepare('UPDATE items SET deleted_at=?,canonical_item_id=NULL WHERE id=?').run(ts, id);
-      }
-      for (const id of deletedItemIds) {
-        const promoted = this.promoteNextCanonical(id, ts);
-        if (promoted && !idSet.has(promoted)) promotedItemIds.push(promoted);
-      }
-
-      // 3. Remove derived outputs, chunks, evidence_links, FTS entries, and the items themselves.
-      const hasOutputs = hasTable(this.db, 'item_outputs');
-      const hasChunks = hasTable(this.db, 'item_chunks');
-      for (const id of deletedItemIds) {
-        if (hasOutputs) this.db.prepare('DELETE FROM item_outputs WHERE item_id=?').run(id);
-        if (hasChunks) this.db.prepare('DELETE FROM item_chunks WHERE item_id=?').run(id);
-        if (hasLinks) {
-          const r1 = this.db.prepare("DELETE FROM evidence_links WHERE (owner_type IN ('item','capture') AND owner_id=?) OR (target_type IN ('item','capture') AND target_id=?)").run(id, id);
-          removedEvidenceLinks += Number(r1.changes ?? 0);
-        }
-        if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) deleteItemFts(this.db, id);
-        this.db.prepare('DELETE FROM items WHERE id=?').run(id);
-      }
-
-      // 4. Optionally retire memories whose last remaining item evidence was deleted.
-      const retiredMemoryIds: string[] = [];
-      if (options.retireMemories && candidateMemoryIds.size > 0 && hasTable(this.db, 'memories') && hasLinks) {
-        const memCols = new Set((this.db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).map(c => c.name));
-        const hasStatus = memCols.has('status');
-        const deletedMemIds: string[] = [];
-        for (const memId of candidateMemoryIds) {
-          const remaining = this.db.prepare(
-            "SELECT 1 FROM evidence_links WHERE owner_type='memory' AND owner_id=? AND target_type IN ('item','capture') LIMIT 1",
-          ).get(memId);
-          if (!remaining) {
-            if (hasStatus) {
-              const res = this.db.prepare("UPDATE memories SET status='retired',updated_at=? WHERE id=? AND status!='retired'").run(ts, memId);
-              if (Number(res.changes ?? 0) > 0) retiredMemoryIds.push(memId);
-            } else {
-              const res = this.db.prepare('DELETE FROM memories WHERE id=?').run(memId);
-              if (Number(res.changes ?? 0) > 0) {
-                retiredMemoryIds.push(memId);
-                deletedMemIds.push(memId);
-              }
-            }
-          }
-        }
-        if (deletedMemIds.length) onMemoriesDeleted(this.db, deletedMemIds);
-        else if (retiredMemoryIds.length) bumpProjectionRevision(this.db, MEMORY_RESULTS_REVISION);
-      }
-
-      // 5. Optionally GC unreferenced assets.
-      const freedAssetHashes = options.gcAssets && candidateAssets.size > 0
-        ? gcUnreferencedAssets(this.db, candidateAssets)
-        : [];
-
-      return { deletedItemIds, promotedItemIds, removedEvidenceLinks, retiredMemoryIds, freedAssetHashes };
-    });
-
-    if (own && this.invalidation && result.deletedItemIds.length) {
-      this.invalidation.onItemsForgotten({ captureIds: result.deletedItemIds });
-    }
-    return result;
+  hardDeleteSource(sourceId:string,options?:HardDeleteOptions):Promise<DeletionResult>{
+    return this.remove({sourceIds:[sourceId]},'forget',options);
   }
-
-  hardDeleteSource(sourceId: string, options: HardDeleteOptions = {}): DeletionResult {
-    return runInTx(this.db, () => {
-      const rows = hasTable(this.db, 'items')
-        ? this.db.prepare('SELECT id FROM items WHERE source_id=?').all(sourceId) as Array<{ id: string }>
-        : [];
-      const result = this.hardDeleteItems(rows.map(r => r.id), options);
-      if (hasTable(this.db, 'sources')) {
-        this.db.prepare('DELETE FROM sources WHERE id=?').run(sourceId);
-      }
-      return result;
-    });
-  }
-
-  /** Single-track transactional purge invoked by `EvidenceStore.deleteInTransaction` / `prune`.
-   * Caller must hold an active transaction and invoke semantic memory invalidation beforehand. */
-  purgeItemsInTransaction(
-    ids: readonly string[],
-    options: { removeQuestionLinks?: boolean; removeExports?: boolean; removeAllTargetLinks?: boolean; removeAnnotations?: boolean; gcAssets?: boolean } = {},
-  ): { deletedIds: string[]; freedAssetHashes: string[] } {
-    const unique = [...new Set(ids)];
-    if (!unique.length || !hasTable(this.db, 'items')) return { deletedIds: [], freedAssetHashes: [] };
-    const ts = this.now();
-    const encoded = JSON.stringify(unique);
-    const candidateAssets = new Set<string>();
-    if (hasColumn(this.db, 'items', 'asset_hash')) {
-      for (const r of this.db.prepare('SELECT asset_hash FROM items WHERE asset_hash IS NOT NULL AND id IN (SELECT value FROM json_each(?))').all(encoded) as Array<{ asset_hash: string }>) {
-        candidateAssets.add(r.asset_hash);
-      }
-    }
-    if (hasTable(this.db, 'file_control_state')) {
-      for (const r of this.db.prepare("SELECT content_text AS h FROM file_control_state WHERE kind='file_version' AND content_text!='' AND item_id IN (SELECT value FROM json_each(?))").all(encoded) as Array<{ h: string }>) {
-        candidateAssets.add(r.h);
-      }
-    }
-    const prepared = prepareCaptureDeletion(this.db, unique, {
-      removeQuestionLinks: options.removeQuestionLinks,
-      removeExports: options.removeExports,
-      removeAllTargetLinks: options.removeAllTargetLinks,
-    });
-    const hasCanonical = hasColumn(this.db, 'items', 'canonical_item_id');
-    if (hasCanonical) {
-      for (const id of unique) this.db.prepare('UPDATE items SET deleted_at=?,canonical_item_id=NULL WHERE id=?').run(ts, id);
-      for (const id of unique) this.promoteNextCanonical(id, ts);
-    }
-    const deletedIds = this.db.prepare('DELETE FROM items WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(encoded).map(r => String(r.id));
-    finishCaptureDeletion(this.db, prepared);
-    if (hasTable(this.db, 'item_outputs')) this.db.prepare('DELETE FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?))').run(encoded);
-    if (hasTable(this.db, 'item_chunks')) this.db.prepare('DELETE FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').run(encoded);
-    if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) {
-      for (const id of unique) deleteItemFts(this.db, id);
-    }
-    if (options.removeAllTargetLinks && hasEvidenceLinksTable(this.db)) {
-      const refs = [...unique, ...unique.map(id => `capture:${id}`)];
-      deleteEvidenceLinksByTarget(this.db, EVIDENCE_LINK_TARGET.item, unique);
-      deleteEvidenceLinksByTarget(this.db, 'capture', refs);
-      deleteEvidenceLinksByOwner(this.db, EVIDENCE_LINK_OWNER.item, unique);
-      deleteEvidenceLinksByOwner(this.db, 'capture', unique);
-    }
-    if (options.removeAnnotations && hasTable(this.db, 'context_annotations')) {
-      this.db.prepare("DELETE FROM context_annotations WHERE target_type='item' AND target_id IN (SELECT value FROM json_each(?))").run(encoded);
-    }
-    if (deletedIds.length) {
-      const delEncoded = JSON.stringify(deletedIds);
-      if (hasTable(this.db, 'file_control_state')) {
-        this.db.prepare("DELETE FROM file_control_state WHERE kind='capture_file' AND item_id IN (SELECT value FROM json_each(?))").run(delEncoded);
-      }
-      if (hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation')) {
-        const ins = this.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'delete',?)");
-        for (const id of deletedIds) ins.run(id, ts);
-      }
-      if (hasTable(this.db, 'connector_sync_state')) {
-        this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text IN (SELECT value FROM json_each(?))").run(delEncoded);
-        onSourceHeadMarkedDeleted(this.db, deletedIds);
-      }
-      bumpProjectionRevision(this.db, IDEAS_BASE_REVISION, LIBRARY_REVISION, ASSISTANT_REVISION);
-    }
-    const freedAssetHashes = options.gcAssets ? gcUnreferencedAssets(this.db, candidateAssets) : [];
-    return { deletedIds, freedAssetHashes };
-  }
-
-  gcOrphanAssets(): string[] {
-    if (!hasTable(this.db, 'assets')) return [];
-    return runInTx(this.db, () => {
-      const orphans = this.db.prepare(
-        'SELECT a.hash FROM assets a LEFT JOIN items i ON i.asset_hash=a.hash WHERE i.id IS NULL',
-      ).all() as Array<{ hash: string }>;
-      return gcUnreferencedAssets(this.db, orphans.map(o => o.hash));
-    });
+  async purgeItemsInTransaction(ids:readonly string[],options:{gcAssets?:boolean;removeAllTargetLinks?:boolean}={}){
+    if(!this.db.inTransaction)throw new StoreError('Evidence deletion requires a transaction');
+    const r=await this.hardDeleteItems(ids,{gcAssets:options.gcAssets,retireMemories:options.removeAllTargetLinks});
+    return {deletedIds:r.deletedItemIds,freedAssetHashes:r.freedAssetHashes};
   }
 }

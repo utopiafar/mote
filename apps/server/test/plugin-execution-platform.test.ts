@@ -59,50 +59,50 @@ async function fixture(t:TestContext){
 }
 
 test('real vault restart retains retry receipts and commits one immutable operation only once',async t=>{
-  const f=await fixture(t);f.store.db.exec('CREATE TABLE generated_execution_outputs(id TEXT PRIMARY KEY,value TEXT NOT NULL)');let calls=0;
-  const handler:ExecutionHandler={...base,execute:async step=>{calls++;if(calls===1)throw new ExecutionFailure('transient','generated_retry',2000);return step.input.value;},commit:(step,value)=>{f.store.db.prepare('INSERT INTO generated_execution_outputs VALUES(?,?)').run(step.id,String(value));}};
-  await f.install([handler]);const input={value:'Generated durable result',pin:{revision:1}},id=f.platform.submission.enqueue('generated:restart',handler.kind,input);
-  await f.platform.submission.drain([id]);assert.equal(f.platform.receipt(id).step?.state,'waiting');assert.equal(f.platform.receipt(id).failure?.code,'generated_retry');const deadline=f.platform.receipt(id).step!.availableAt;
-  await f.restart();await f.install([handler]);assert.equal(f.platform.submission.enqueue('generated:restart',handler.kind,input),id);assert.equal(f.platform.receipt(id).step?.availableAt,deadline);
+  const f=await fixture(t);await f.store.db.exec('CREATE TABLE generated_execution_outputs(id TEXT PRIMARY KEY,value TEXT NOT NULL)');let calls=0;
+  const handler:ExecutionHandler={...base,execute:async step=>{calls++;if(calls===1)throw new ExecutionFailure('transient','generated_retry',2000);return step.input.value;},commit:async (step,value)=>{await f.store.db.run('INSERT INTO generated_execution_outputs VALUES($1,$2)', [step.id,String(value)]);}};
+  await f.install([handler]);const input={value:'Generated durable result',pin:{revision:1}},id=await f.platform.submission.enqueue('generated:restart',handler.kind,input);
+  await f.platform.submission.drain([id]);assert.equal((await f.platform.receipt(id)).step?.state,'waiting');assert.equal((await f.platform.receipt(id)).failure?.code,'generated_retry');const deadline=(await f.platform.receipt(id)).step!.availableAt;
+  await f.restart();await f.install([handler]);assert.equal(await f.platform.submission.enqueue('generated:restart',handler.kind,input),id);assert.equal((await f.platform.receipt(id)).step?.availableAt,deadline);
   await f.platform.submission.drain([id]);assert.equal(calls,1);f.advance(2001);await f.platform.submission.drain([id]);
-  assert.equal(f.platform.receipt(id).step?.state,'succeeded');assert.equal(calls,2);
-  assert.equal(f.platform.submission.enqueue('generated:restart',handler.kind,input),id);await f.platform.submission.drain([id]);assert.equal(calls,2);
-  assert.deepEqual(f.store.db.prepare('SELECT value FROM generated_execution_outputs').all().map(row=>row.value),[input.value]);
-  assert.equal(f.platform.trusted().operations.detail('generated:restart').operation.state,'succeeded');
-  await f.restart();await f.install([handler]);await f.platform.submission.drain([id]);assert.equal(calls,2);assert.equal(f.platform.receipt(id).step?.state,'succeeded');
+  assert.equal((await f.platform.receipt(id)).step?.state,'succeeded');assert.equal(calls,2);
+  assert.equal(await f.platform.submission.enqueue('generated:restart',handler.kind,input),id);await f.platform.submission.drain([id]);assert.equal(calls,2);
+  assert.deepEqual((await f.store.db.all('SELECT value FROM generated_execution_outputs')).map(row=>row.value),[input.value]);
+  assert.equal((await f.platform.trusted().operations.detail('generated:restart')).operation.state,'succeeded');
+  await f.restart();await f.install([handler]);await f.platform.submission.drain([id]);assert.equal(calls,2);assert.equal((await f.platform.receipt(id)).step?.state,'succeeded');
 });
 
 test('restored jobs retain real C04 model grants and fail closed after an explicit epoch stop',async t=>{
   const f=await fixture(t),control=f.authorization.trusted().modelAuthorization,connection=f.model;let calls=0;
   const handler={...base,execute:async()=>{calls++;return null;}};await f.install([handler]);
-  control.command({action:'on',revision:0,operationId:randomUUID()});
-  f.store.db.exec('BEGIN IMMEDIATE');control.receive('generated-original',{sourceId:'generated-source'});f.store.db.exec('COMMIT');control.automatic('generated-authorized-work',['generated-original'],'working');
-  const id=await control.run('generated-authorized-work',async()=>f.platform.submission.enqueue('generated:grant',handler.kind,{revision:1}));
-  control.command({action:'stop',revision:control.view().revision,operationId:randomUUID()});await f.restart();await f.install([handler]);await f.platform.submission.drain([id]);
-  assert.equal(calls,0);assert.equal(f.platform.receipt(id).step?.state,'waiting');assert.equal(f.platform.receipt(id).step?.attempts,0);assert.equal(f.platform.receipt(id).failure?.code,'background_model_authorization_required');
-  f.authorization.trusted().modelAuthorization.command({action:'on',revision:f.authorization.trusted().modelAuthorization.view().revision,operationId:randomUUID()});f.advance(60000);await f.platform.submission.drain([id]);
-  assert.equal(calls,1);assert.equal(f.platform.receipt(id).step?.state,'succeeded');
+  await control.command({action:'on',revision:0,operationId:randomUUID()});
+  await f.store.db.transaction(()=>control.receive('generated-original',{sourceId:'generated-source'}));await control.automatic('generated-authorized-work',['generated-original'],'working');
+  const id=await control.run('generated-authorized-work',async()=>await f.platform.submission.enqueue('generated:grant',handler.kind,{revision:1}));
+  await control.command({action:'stop',revision:(await control.view()).revision,operationId:randomUUID()});await f.restart();await f.install([handler]);await f.platform.submission.drain([id]);
+  assert.equal(calls,0);assert.equal((await f.platform.receipt(id)).step?.state,'waiting');assert.equal((await f.platform.receipt(id)).step?.attempts,0);assert.equal((await f.platform.receipt(id)).failure?.code,'background_model_authorization_required');
+  await f.authorization.trusted().modelAuthorization.command({action:'on',revision:(await f.authorization.trusted().modelAuthorization.view()).revision,operationId:randomUUID()});f.advance(60000);await f.platform.submission.drain([id]);
+  assert.equal(calls,1);assert.equal((await f.platform.receipt(id)).step?.state,'succeeded');
 });
 
 test('scope handler removal fences late grants, preserves recoverable work and lets another pool advance',async t=>{
   const f=await fixture(t),started=deferred(),release=deferred();let grant!:ExecutionGrant,signal!:AbortSignal,commits=0;
-  t.after(()=>release.resolve());f.store.db.exec('CREATE TABLE generated_late_commits(value TEXT)');
+  t.after(()=>release.resolve());await f.store.db.exec('CREATE TABLE generated_late_commits(value TEXT)');
   const handler={...base,execute:async(_step:Parameters<ExecutionHandler['execute']>[0],current:AbortSignal,currentGrant:ExecutionGrant)=>{signal=current;grant=currentGrant;started.resolve();await release.promise;return 'generated late';},commit:()=>{commits++;}};
-  const owner=await f.install([handler]);const id=f.platform.submission.enqueue('generated:inflight',handler.kind,{}),queued=f.platform.submission.enqueue('generated:queued',handler.kind,{}),run=f.platform.submission.drain([id]);await started.promise;
-  await f.install([{...base,kind:'generated.other',pool:'generated.other',commit:()=>{commits++;}}]);const other=f.platform.submission.enqueue('generated:other','generated.other',{});await f.platform.submission.drain([other]);assert.equal(f.platform.receipt(other).step?.state,'succeeded');
-  await owner.close('revoked');await run;assert.equal(signal.aborted,true);assert.equal(f.platform.receipt(id).step?.state,'waiting');assert.equal(f.platform.receipt(queued).step?.state,'waiting');
-  assert.throws(()=>f.platform.submission.enqueue('generated:late',handler.kind,{}));assert.throws(()=>grant.commit(()=>f.store.db.prepare('INSERT INTO generated_late_commits VALUES(?)').run('forbidden')));
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM generated_late_commits').get()!.n,0);release.resolve();await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(commits,1);
-  await f.install([{...base,commit:()=>{commits++;}}]);await f.platform.submission.drain([id,queued]);assert.equal(f.platform.receipt(id).step?.state,'succeeded');assert.equal(f.platform.receipt(queued).step?.state,'succeeded');assert.equal(commits,3);
+  const owner=await f.install([handler]);const id=await f.platform.submission.enqueue('generated:inflight',handler.kind,{}),queued=await f.platform.submission.enqueue('generated:queued',handler.kind,{}),run=f.platform.submission.drain([id]);await started.promise;
+  await f.install([{...base,kind:'generated.other',pool:'generated.other',commit:()=>{commits++;}}]);const other=await f.platform.submission.enqueue('generated:other','generated.other',{});await f.platform.submission.drain([other]);assert.equal((await f.platform.receipt(other)).step?.state,'succeeded');
+  await owner.close('revoked');await run;assert.equal(signal.aborted,true);assert.equal((await f.platform.receipt(id)).step?.state,'waiting');assert.equal((await f.platform.receipt(queued)).step?.state,'waiting');
+  await assert.rejects(async ()=>await f.platform.submission.enqueue('generated:late',handler.kind,{}));await assert.rejects(async ()=>await grant.commit(async ()=>await f.store.db.run('INSERT INTO generated_late_commits VALUES($1)', ['forbidden'])));
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM generated_late_commits'))!.n,0);release.resolve();await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(commits,1);
+  await f.install([{...base,commit:()=>{commits++;}}]);await f.platform.submission.drain([id,queued]);assert.equal((await f.platform.receipt(id)).step?.state,'succeeded');assert.equal((await f.platform.receipt(queued)).step?.state,'succeeded');assert.equal(commits,3);
 });
 
 test('quiesce refuses new work but lets an accepted lease commit without starting the backlog',async t=>{
   const f=await fixture(t),started=deferred(),release=deferred();let calls=0,commits=0;t.after(()=>release.resolve());
   await f.install([{...base,execute:async()=>{calls++;started.resolve();await release.promise;return null;},commit:()=>{commits++;}}]);
-  const id=f.platform.submission.enqueue('generated:accepted',base.kind,{}),queued=f.platform.submission.enqueue('generated:backlog',base.kind,{}),run=f.platform.submission.drain([id]);await started.promise;
-  f.platform.quiesce();assert.throws(()=>f.platform.submission.enqueue('generated:new',base.kind,{}),{statusCode:503});assert.throws(()=>f.platform.trusted().executor.enqueue('generated:raw-new',base.kind,{}),{statusCode:503});
-  await f.platform.tick();release.resolve();await run;assert.equal(calls,1);assert.equal(commits,1);assert.equal(f.platform.receipt(queued).step?.state,'waiting');
-  await f.restart();await f.install([base]);await f.platform.submission.drain([queued]);assert.equal(f.platform.receipt(queued).step?.state,'succeeded');
+  const id=await f.platform.submission.enqueue('generated:accepted',base.kind,{}),queued=await f.platform.submission.enqueue('generated:backlog',base.kind,{}),run=f.platform.submission.drain([id]);await started.promise;
+  f.platform.quiesce();await assert.rejects(async ()=>await f.platform.submission.enqueue('generated:new',base.kind,{}),{statusCode:503});await assert.rejects(async ()=>await f.platform.trusted().executor.enqueue('generated:raw-new',base.kind,{}),{statusCode:503});
+  await f.platform.tick();release.resolve();await run;assert.equal(calls,1);assert.equal(commits,1);assert.equal((await f.platform.receipt(queued)).step?.state,'waiting');
+  await f.restart();await f.install([base]);await f.platform.submission.drain([queued]);assert.equal((await f.platform.receipt(queued)).step?.state,'succeeded');
 });
 
 test('leaf provider gate consumes configuration and durable provider cooldowns survive resource replacement',async t=>{
@@ -116,18 +116,18 @@ test('leaf provider gate consumes configuration and durable provider cooldowns s
   const gate=f.platform.assembly.llmGate,started=deferred(),release=deferred();t.after(()=>release.resolve());let accepted=false;
   const running=gate.run(async()=>{started.resolve();await release.promise;accepted=true;return 42;},undefined,undefined,'interactive');await started.promise;const waiting=assert.rejects(gate.run(async()=>0,undefined,undefined,'interactive'));
   const lateFailure=assert.rejects(provider.run({...settings,apiKey:'generated-late-key'},async()=>{await release.promise;throw new ProviderFailure({category:'transient',code:'rate_limited',retryAfterMs:60000});}),ProviderFailure);
-  await f.platform.close();await waiting;assert.equal(accepted,false,'local close is not proof of remote rollback');assert.throws(()=>provider.check(settings),{statusCode:503});release.resolve();assert.equal(await running,42);await lateFailure;assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='provider_cooldowns'").get()!.n,0,'provider cooldowns stay in-memory without a sqlite table');assert.equal(f.store.db.isOpen,true);
+  await f.platform.close();await waiting;assert.equal(accepted,false,'local close is not proof of remote rollback');assert.throws(()=>provider.check(settings),{statusCode:503});release.resolve();assert.equal(await running,42);await lateFailure;assert.equal((await f.store.db.get("SELECT count(*) n FROM pg_class WHERE relname='provider_cooldowns'"))!.n,0,'provider cooldowns stay in-memory without a persisted relation');assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);
   await f.restart();assert.doesNotThrow(()=>f.platform.assembly.providerAdmission.check(settings));
 });
 
 test('the actual SourcePipeline serializes work into the owned engine and publishes retained Coding material',async t=>{
   const f=await fixture(t),materials=new MaterialStore(f.store),runtime=new SourcePipelineRuntime(f.store,materials,[],testScope(t),f.platform.trusted().executor);await runtime.ready;
   f.beforeClose(async()=>{await runtime.close();await materials.index?.close();});
-  const sources=new SourceStore(f.store,runtime);sources.register({id:'generated-coding',name:'Generated coding',kind:'coding-agent',deviceId:'generated-device',platform:'macos'});
+  const sources=new SourceStore(f.store,runtime);await sources.register({id:'generated-coding',name:'Generated coding',kind:'coding-agent',deviceId:'generated-device',platform:'macos'});
   const event={externalId:'generated-event',revision:'1',observedAt:'2026-11-03T01:00:00Z',kind:'message',layer:'snapshot',text:'Generated durable source requirement and result.',document:{contentRole:'transcript',coding:{version:1,provider:'codex',sessionId:'generated-session',projectKey:'generated-project',eventId:'000001',role:'user',attribution:'human',part:0,parts:1}}};
-  const receipt=await sources.upsert('generated-coding',event);await runtime.tick();const published=materials.list().items[0];assert.ok(published);assert.match(materials.read(published.ref,{length:12000}).text,/Generated durable source requirement/);
-  const convCount=Number((f.store.db.prepare("SELECT count(*) n FROM items WHERE source_id='generated-coding' AND modality='conversation'").get() as {n:number}).n);assert.equal(convCount,1);
-  const repeated=await sources.upsert('generated-coding',event);assert.equal(repeated.id,receipt.id);assert.equal(repeated.duplicate,true);await runtime.tick();assert.equal(materials.list().items[0].ref,published.ref);
+  const receipt=await sources.upsert('generated-coding',event);await runtime.tick();const published=(await materials.list()).items[0];assert.ok(published);assert.match((await materials.read(published.ref,{length:12000})).text,/Generated durable source requirement/);
+  const convCount=Number((await f.store.db.get("SELECT count(*) n FROM items WHERE source_id='generated-coding' AND modality='conversation'") as {n:number}).n);assert.equal(convCount,1);
+  const repeated=await sources.upsert('generated-coding',event);assert.equal(repeated.id,receipt.id);assert.equal(repeated.duplicate,true);await runtime.tick();assert.equal((await materials.list()).items[0].ref,published.ref);
   await runtime.close();assert.equal(f.platform.trusted().executor.closed,false);await materials.index?.close();
 });
 
@@ -138,18 +138,18 @@ test('execution platform guards the flat public submission port without publishi
   const scope=createScope();
   let committed=0;platform.handlersForAssembly(scope.scope).register({...base,commit:()=>{committed++;}});
   const retained=platform.submission;
-  assert.equal(retained.get('generated-absent'),undefined);assert.equal('store' in retained,false);assert.equal('register' in retained,false);
-  const id=retained.enqueue('generated:public-contract',base.kind,{revision:1});await retained.drain([id]);assert.equal(retained.get(id)?.state,'succeeded');assert.equal(committed,1);
-  await platform.stop('restart');assert.throws(()=>retained.get('generated-absent'),{statusCode:503});assert.equal(f.store.db.isOpen,true);assert.ok(f.store.stats());
+  assert.equal(await retained.get('generated-absent'),undefined);assert.equal('store' in retained,false);assert.equal('register' in retained,false);
+  const id=await retained.enqueue('generated:public-contract',base.kind,{revision:1});await retained.drain([id]);assert.equal((await retained.get(id))?.state,'succeeded');assert.equal(committed,1);
+  await platform.stop('restart');await assert.rejects(async ()=>await retained.get('generated-absent'),{statusCode:503});assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);assert.ok(await f.store.stats());
 });
 
 
 test('a failed H04 handler prepare releases earlier registrations without deleting durable work',async t=>{
   const f=await fixture(t);
   await assert.rejects(f.install([base,base]),/Duplicate execution handler/);
-  assert.throws(()=>f.platform.submission.enqueue('generated:orphan',base.kind,{}),{statusCode:503});
-  assert.equal(f.platform.trusted().executor.list().items.length,0);
-  await f.install([base]);const id=f.platform.submission.enqueue('generated:reinstalled',base.kind,{revision:1});await f.platform.submission.drain([id]);assert.equal(f.platform.receipt(id).step?.state,'succeeded');assert.equal(f.store.db.isOpen,true);
+  await assert.rejects(async ()=>await f.platform.submission.enqueue('generated:orphan',base.kind,{}),{statusCode:503});
+  assert.equal((await f.platform.trusted().executor.list()).items.length,0);
+  await f.install([base]);const id=await f.platform.submission.enqueue('generated:reinstalled',base.kind,{revision:1});await f.platform.submission.drain([id]);assert.equal((await f.platform.receipt(id)).step?.state,'succeeded');assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);
 });
 
 
@@ -163,40 +163,40 @@ test('accepted real import preparation keeps its preview and blocked confirmatio
   const job=await imports.create({processing:'preview',files:[{name:'generated.unknown',dataBase64:Buffer.from('Generated original bytes').toString('base64')}]});
   const preparing=imports.prepare(job.id);await started.promise;f.platform.quiesce();release.resolve();const preview=await preparing;
   assert.equal(preview.status,'awaiting_confirmation');assert.equal(preview.preview?.count,1);
-  const phases=engine.list({operationId:'import:'+job.id}).items;assert.equal(phases.find(step=>step.kind==='imports.prepare')?.state,'succeeded');
-  const confirmation=phases.find(step=>step.kind==='imports.commit');assert.ok(confirmation);assert.equal(confirmation.state,'blocked');assert.equal(confirmation.error,'awaiting_confirmation');assert.equal(confirmation.attempts,0);assert.equal(f.store.stats().captures,0);
+  const phases=(await engine.list({operationId:'import:'+job.id})).items;assert.equal(phases.find(step=>step.kind==='imports.prepare')?.state,'succeeded');
+  const confirmation=phases.find(step=>step.kind==='imports.commit');assert.ok(confirmation);assert.equal(confirmation.state,'blocked');assert.equal(confirmation.error,'awaiting_confirmation');assert.equal(confirmation.attempts,0);assert.equal((await f.store.stats()).captures,0);
 });
 
 
 test('an accepted terminal projection persists its child during quiesce without lending admission to late callbacks',async t=>{
   const f=await fixture(t),engine=f.platform.trusted().executor,started=deferred(),release=deferred(),late=deferred();let child='',lateAttempt:Promise<boolean>|undefined,calls=0;
-  t.after(()=>{release.resolve();late.resolve();});f.store.db.exec('CREATE TABLE generated_projection_outputs(id TEXT PRIMARY KEY)');
+  t.after(()=>{release.resolve();late.resolve();});await f.store.db.exec('CREATE TABLE generated_projection_outputs(id TEXT PRIMARY KEY)');
   const next={...base,kind:'generated.projected-child',pool:'generated.projected-child',execute:async()=>{calls++;return null;}};
-  const parent:ExecutionHandler={...base,execute:async step=>{lateAttempt=late.promise.then(()=>{try{engine.enqueue('generated:detached',next.kind,{});return false;}catch{return true;}});started.resolve();await release.promise;return step.id;},
-    commit:step=>{f.store.db.prepare('INSERT INTO generated_projection_outputs VALUES(?)').run(step.id);},
-    project:step=>{if(step.state==='succeeded')child=engine.enqueue(step.operationId,next.kind,{parent:step.id},{dependencies:[step.id]});}};
-  await f.install([parent,next]);const id=f.platform.submission.enqueue('generated:projection',parent.kind,{}),run=f.platform.submission.drain([id]);await started.promise;
-  const backlog=f.platform.submission.enqueue('generated:backlog',next.kind,{backlog:true});
-  f.platform.quiesce();assert.throws(()=>engine.enqueue('generated:new-external',next.kind,{}),{statusCode:503});assert.throws(()=>engine.register({...next,kind:'generated.new-external'}),{statusCode:503});release.resolve();await run;
-  assert.equal(engine.get(id)?.state,'succeeded');assert.ok(child);assert.equal(engine.get(child)?.state,'waiting');assert.equal(engine.get(backlog)?.state,'waiting');assert.equal(calls,0);
-  late.resolve();assert.equal(await lateAttempt,true);assert.equal(engine.list({operationId:'generated:detached'}).items.length,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM generated_projection_outputs').get()!.n,1);
-  await f.restart();await f.install([next]);await f.platform.submission.drain([child,backlog]);assert.equal(calls,2);assert.equal(f.platform.receipt(child).step?.state,'succeeded');
+  const parent:ExecutionHandler={...base,execute:async step=>{lateAttempt=late.promise.then(async ()=>{try{await engine.enqueue('generated:detached',next.kind,{});return false;}catch{return true;}});started.resolve();await release.promise;return step.id;},
+    commit:async step=>{await f.store.db.run('INSERT INTO generated_projection_outputs VALUES($1)', [step.id]);},
+    project:async step=>{if(step.state==='succeeded')child=await engine.enqueue(step.operationId,next.kind,{parent:step.id},{dependencies:[step.id]});}};
+  await f.install([parent,next]);const id=await f.platform.submission.enqueue('generated:projection',parent.kind,{}),run=f.platform.submission.drain([id]);await started.promise;
+  const backlog=await f.platform.submission.enqueue('generated:backlog',next.kind,{backlog:true});
+  f.platform.quiesce();await assert.rejects(async ()=>await engine.enqueue('generated:new-external',next.kind,{}),{statusCode:503});assert.throws(()=>engine.register({...next,kind:'generated.new-external'}),{statusCode:503});release.resolve();await run;
+  assert.equal((await engine.get(id))?.state,'succeeded');assert.ok(child);assert.equal((await engine.get(child))?.state,'waiting');assert.equal((await engine.get(backlog))?.state,'waiting');assert.equal(calls,0);
+  late.resolve();assert.equal(await lateAttempt,true);assert.equal((await engine.list({operationId:'generated:detached'})).items.length,0);assert.equal((await f.store.db.get('SELECT count(*) n FROM generated_projection_outputs'))!.n,1);
+  await f.restart();await f.install([next]);await f.platform.submission.drain([child,backlog]);assert.equal(calls,2);assert.equal((await f.platform.receipt(child)).step?.state,'succeeded');
 });
 
 
 test('an accepted replay program durably yields its child during quiesce and resumes the same artifact once',async t=>{
   const f=await fixture(t),started=deferred(),release=deferred();let calls=0;const child='generated-replay-child';t.after(()=>release.resolve());
-  f.store.db.exec('CREATE TABLE generated_replay_outputs(id TEXT PRIMARY KEY,value TEXT)');
+  await f.store.db.exec('CREATE TABLE generated_replay_outputs(id TEXT PRIMARY KEY,value TEXT)');
   const parent:ExecutionHandler={...base,execute:async(step,signal)=>{
     started.resolve();await release.promise;
     return f.platform.trusted().executor.runStep({id:child,operationId:step.operationId,kind:'generated.replay',pool:'generated.replay',input:{parent:step.id},signal,validate:()=>true,
-      execute:async()=>{calls++;return 'Generated replay artifact';},commit:value=>{f.store.db.prepare('INSERT INTO generated_replay_outputs VALUES(?,?)').run(child,String(value));},
-      read:()=>{const row=f.store.db.prepare('SELECT value FROM generated_replay_outputs WHERE id=?').get(child);return row?String(row.value):undefined;},project:()=>{}});
-  },commit:(step,value)=>{f.store.db.prepare('INSERT INTO generated_replay_outputs VALUES(?,?)').run(step.id,String(value));}};
-  await f.install([parent]);const id=f.platform.submission.enqueue('generated:replay',parent.kind,{}),run=f.platform.submission.drain([id]);await started.promise;f.platform.quiesce();release.resolve();await run;
-  assert.equal(f.platform.receipt(id).step?.state,'waiting');assert.equal(f.platform.receipt(id).step?.error,'step_pending');assert.equal(f.platform.receipt(id).step?.attempts,0);assert.equal(f.platform.receipt(child).step?.state,'waiting');assert.equal(calls,0);
+      execute:async()=>{calls++;return 'Generated replay artifact';},commit:async value=>{await f.store.db.run('INSERT INTO generated_replay_outputs VALUES($1,$2)', [child,String(value)]);},
+      read:async ()=>{const row=await f.store.db.get('SELECT value FROM generated_replay_outputs WHERE id=$1', [child]);return row?String(row.value):undefined;},project:()=>{}});
+  },commit:async (step,value)=>{await f.store.db.run('INSERT INTO generated_replay_outputs VALUES($1,$2)', [step.id,String(value)]);}};
+  await f.install([parent]);const id=await f.platform.submission.enqueue('generated:replay',parent.kind,{}),run=f.platform.submission.drain([id]);await started.promise;f.platform.quiesce();release.resolve();await run;
+  assert.equal((await f.platform.receipt(id)).step?.state,'waiting');assert.equal((await f.platform.receipt(id)).step?.error,'step_pending');assert.equal((await f.platform.receipt(id)).step?.attempts,0);assert.equal((await f.platform.receipt(child)).step?.state,'waiting');assert.equal(calls,0);
   await f.restart();await f.install([parent]);f.advance(2);await f.platform.submission.drain([id]);await f.platform.trusted().executor.drain([child]);f.advance(2);await f.platform.submission.drain([id]);
-  assert.equal(f.platform.receipt(id).step?.state,'succeeded');assert.equal(f.platform.receipt(child).step?.state,'succeeded');assert.equal(calls,1);assert.equal(f.store.db.prepare('SELECT count(*) n FROM generated_replay_outputs').get()!.n,2);
+  assert.equal((await f.platform.receipt(id)).step?.state,'succeeded');assert.equal((await f.platform.receipt(child)).step?.state,'succeeded');assert.equal(calls,1);assert.equal((await f.store.db.get('SELECT count(*) n FROM generated_replay_outputs'))!.n,2);
 });
 
 
@@ -204,18 +204,18 @@ for(const mode of ['queued','after-preparation','stop'] as const)test(`accepted 
   const f=await fixture(t),occupied=deferred(),release=deferred(),started=deferred(),prepared=deferred();let commits=0,calls=0;t.after(()=>{release.resolve();prepared.resolve();});
   f.platform.refreshSettings({...f.settings.execution(),llmConcurrency:1});const gate=f.platform.assembly.llmGate;
   const holding=gate.run(async()=>{occupied.resolve();await release.promise;});await occupied.promise;
-  await f.install([{...base,execute:async(_step,signal,grant)=>{started.resolve();if(mode==='after-preparation')await prepared.promise;return gate.run(async()=>{signal.throwIfAborted();grant.assert();calls++;return 'Generated admitted gate result';},signal);},commit:()=>{commits++;}}]);
-  const id=f.platform.submission.enqueue('generated:gate-quiesce',base.kind,{}),run=f.platform.submission.drain([id]);await started.promise;
+  await f.install([{...base,execute:async(_step,signal,grant)=>{started.resolve();if(mode==='after-preparation')await prepared.promise;return gate.run(async()=>{signal.throwIfAborted();await grant.assert();calls++;return 'Generated admitted gate result';},signal);},commit:()=>{commits++;}}]);
+  const id=await f.platform.submission.enqueue('generated:gate-quiesce',base.kind,{}),run=f.platform.submission.drain([id]);await started.promise;
   if(mode!=='after-preparation')assert.equal(gate.snapshot().waiting,1);
   f.platform.quiesce();
   if(mode==='stop'){
-    await f.platform.stop('restart');await run;assert.equal(f.store.db.isOpen,true);assert.throws(()=>f.platform.assembly,{statusCode:503});
+    await f.platform.stop('restart');await run;assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);assert.throws(()=>f.platform.assembly,{statusCode:503});
   }else{
-    prepared.resolve();release.resolve();await holding;await run;assert.equal(f.platform.receipt(id).step?.state,'succeeded');assert.equal(f.platform.receipt(id).step?.attempts,1);assert.equal(commits,1);assert.equal(calls,1);
+    prepared.resolve();release.resolve();await holding;await run;assert.equal((await f.platform.receipt(id)).step?.state,'succeeded');assert.equal((await f.platform.receipt(id)).step?.attempts,1);assert.equal(commits,1);assert.equal(calls,1);
   }
   if(mode==='stop'){
-    release.resolve();await holding;await f.restart();assert.equal(f.platform.receipt(id).step?.state,'waiting');assert.equal(f.platform.receipt(id).step?.attempts,0);
-    await f.install([{...base,execute:async()=>{calls++;return null;},commit:()=>{commits++;}}]);await f.platform.submission.drain([id]);assert.equal(f.platform.receipt(id).step?.state,'succeeded');assert.equal(commits,1);assert.equal(calls,1);
+    release.resolve();await holding;await f.restart();assert.equal((await f.platform.receipt(id)).step?.state,'waiting');assert.equal((await f.platform.receipt(id)).step?.attempts,0);
+    await f.install([{...base,execute:async()=>{calls++;return null;},commit:()=>{commits++;}}]);await f.platform.submission.drain([id]);assert.equal((await f.platform.receipt(id)).step?.state,'succeeded');assert.equal(commits,1);assert.equal(calls,1);
   }
 });
 
@@ -226,14 +226,14 @@ test('actual text FileProcessing preserves its successful artifact and summary p
   engine.register=handler=>register({...handler,execute:async(step,signal,grant)=>{const result=await handler.execute(step,signal,grant);if(handler.kind==='files.pipeline'){started.resolve();await release.promise;}return result;}});
   try{processing=new FileProcessing(testScope(t),files,undefined,undefined,{executor:engine});}finally{engine.register=register;}
   f.beforeClose(async()=>{release.resolve();await processing.close();await files.close();});
-  await processing.runtime.ready;const settings={...processing.view().settings,enabled:true,summarize:false};processing.update({revision:processing.view().revision,settings,policy:fixtureFilePolicy(settings,processing.runtime.registry)});
-  sources.register({id:'generated-processing',name:'Generated processing',kind:'local-files',deviceId:'generated-device',platform:'macos',retention:'archive'});
-  const bytes=Buffer.from('Generated actual text processing artifact.'),upload=files.begin({sourceId:'generated-processing',item:{externalId:'generated.txt',revision:'1',observedAt:'2026-11-03T01:00:00Z',title:'Generated text',kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
+  await processing.runtime.ready;const settings={...processing.view().settings,enabled:true,summarize:false};await processing.update({revision:processing.view().revision,settings,policy:fixtureFilePolicy(settings,processing.runtime.registry)});
+  await sources.register({id:'generated-processing',name:'Generated processing',kind:'local-files',deviceId:'generated-device',platform:'macos',retention:'archive'});
+  const bytes=Buffer.from('Generated actual text processing artifact.'),upload=await files.begin({sourceId:'generated-processing',item:{externalId:'generated.txt',revision:'1',observedAt:'2026-11-03T01:00:00Z',title:'Generated text',kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});await files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
   // tick's next prepare pass is external admission and remains fenced. The
   // already-accepted pipeline transaction and its projection must still finish.
   const stoppedPump=assert.rejects(processing.tick(),{statusCode:503});await started.promise;f.platform.quiesce();release.resolve();await stoppedPump;
-  const steps=engine.list({operationId:'file:'+ack.id}).items;assert.equal(steps.find(step=>step.kind==='files.pipeline')?.state,'succeeded');const summary=steps.find(step=>step.kind==='files.summary');assert.ok(summary);assert.equal(summary.attempts,0);assert.equal(summary.state,'waiting');assert.equal(summary.error,undefined);
-  assert.equal(files.detail(ack.id).job.state,'succeeded');assert.match(JSON.stringify(files.chunks(ack.id)),/Generated actual text processing artifact/);assert.equal(f.store.db.isTransaction,false);
+  const steps=(await engine.list({operationId:'file:'+ack.id})).items;assert.equal(steps.find(step=>step.kind==='files.pipeline')?.state,'succeeded');const summary=steps.find(step=>step.kind==='files.summary');assert.ok(summary);assert.equal(summary.attempts,0);assert.equal(summary.state,'waiting');assert.equal(summary.error,undefined);
+  assert.equal((await files.detail(ack.id)).job.state,'succeeded');assert.match(JSON.stringify(await files.chunks(ack.id)),/Generated actual text processing artifact/);assert.equal(f.store.db.inTransaction,false);
 });
 
 test('public execution ports are frozen function-only closures with no Store or class escape',async t=>{
@@ -247,6 +247,6 @@ test('public execution ports are frozen function-only closures with no Store or 
     assert.throws(()=>structuredClone(port),/could not be cloned|DataCloneError/i);
   }
   assert.equal(assembly.executor.closed(),false);assert.equal(assembly.executor.sameVault(f.store),true);
-  assert.equal(assembly.executor.get('generated-missing'),undefined);assert.equal(assembly.operations.page().items.length,0);
-  await f.platform.close();assert.equal(assembly.executor.closed(),true);assert.throws(()=>assembly.executor.enqueue('generated:late','generated.execution',{}));
+  assert.equal(await assembly.executor.get('generated-missing'),undefined);assert.equal((await assembly.operations.page()).items.length,0);
+  await f.platform.close();assert.equal(assembly.executor.closed(),true);await assert.rejects(async ()=>await assembly.executor.enqueue('generated:late','generated.execution',{}));
 });

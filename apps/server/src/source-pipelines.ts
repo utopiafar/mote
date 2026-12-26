@@ -1,24 +1,13 @@
+import { SourcePipelineStore } from './sources.js';
 import { z } from 'zod';
 import type { Context, Plugin } from '@deepseek-ai/cordis';
 import type { SourceConnection, SourceItem } from '@mote/shared';
-import {
-  codingConversationSchemaInstallation,
-  codingGroupCheckpoint,
-  forgetCodingSource,
-  hasCodingConversationData,
-  ingestCodingBatch,
-  registerCodingCatalog,
-} from './coding-conversation.js';
-import { forgetRetiredConversationRoots } from './conversation-retention.js';
+import { registerCodingCatalog } from './coding-conversation.js';
 import { StoreError, type EvidenceStore as Store } from './evidence-store.js';
 import { ExecutionEngine } from './execution-engine.js';
-import { IngestPipeline } from './ingest-pipeline.js';
-import { deleteMemoryDeletionsByIds, onSourceConnectionChanged } from './retirement-hooks.js';
 import { MaterialMemoryWork, type MaterialMemoryRunner, type MemoryWorkCandidate } from './material-memory-work.js';
 import type { MaterialStore } from './materials.js';
 import { PluginEpochs, PluginResourceScope, type HostScope } from './runtime-scope.js';
-import { installSchemaPlan } from './schema-installation.js';
-import { sourcePipelineSchemaInstallation } from './source-state-schema.js';
 
 export interface SourcePipeline {
   id: string;
@@ -142,7 +131,7 @@ const configuration = z
 export class SourcePipelineRuntime {
   readonly registry: SourcePipelineRegistry;
   readonly context: Context;
-  readonly pipeline: IngestPipeline;
+  private readonly records: SourcePipelineStore;
   private readonly resources: PluginResourceScope;
   readonly engine: ExecutionEngine;
   private readonly ownsEngine: boolean;
@@ -152,8 +141,8 @@ export class SourcePipelineRuntime {
   private initializing = true;
   readonly memoryWork: MaterialMemoryWork;
   readonly ready: Promise<void>;
-  private productConsumer?: { observeProducts: (ref: string, bindingIds: readonly string[]) => void };
-  private memoryCandidateAllowed?: (candidate: MemoryWorkCandidate) => boolean;
+  private productConsumer?: { observeProducts: (ref: string, bindingIds: readonly string[]) => void|Promise<void> };
+  private memoryCandidateAllowed?: (candidate: MemoryWorkCandidate) => boolean|Promise<boolean>;
 
   constructor(
     readonly store: Store,
@@ -167,7 +156,6 @@ export class SourcePipelineRuntime {
     scope.assertCurrent();
     this.resources = new PluginResourceScope(undefined, 'Source pipeline plugin scope disposal failed');
     this.registry = new SourcePipelineRegistry(scope);
-    this.pipeline = new IngestPipeline(store.db);
     scope.defer(() => this.resources.close());
     this.engine = executor ?? new ExecutionEngine(store);
     this.ownsEngine = !executor;
@@ -178,8 +166,9 @@ export class SourcePipelineRuntime {
     });
     this.context = services.ctx;
     this.resources.retire(() => services.dispose());
-    installSchemaPlan(store.db, [sourcePipelineSchemaInstallation, codingConversationSchemaInstallation]);
     this.memoryWork = memoryWork ?? new MaterialMemoryWork(store, materials);
+
+    this.records = new SourcePipelineStore(store,materials,this.memoryWork);
 
     // Register the built-in Coding conversation pipeline backed directly by `IngestPipeline`.
     const unregisterCatalog = registerCodingCatalog(materials.catalog.registry);
@@ -241,13 +230,16 @@ export class SourcePipelineRuntime {
     })();
   }
 
-  setProductConsumer(consumer: { observeProducts: (ref: string, bindingIds: readonly string[]) => void }) {
+  setProductConsumer(consumer: { observeProducts: (ref: string, bindingIds: readonly string[]) => void|Promise<void> }) {
     this.productConsumer = consumer;
   }
 
-  setMemoryCandidateAllowed(allowCandidate?: (candidate: MemoryWorkCandidate) => boolean) {
+  setMemoryCandidateAllowed(allowCandidate?: (candidate: MemoryWorkCandidate) => boolean|Promise<boolean>) {
     this.memoryCandidateAllowed = allowCandidate;
   }
+
+  private pauseSource?: (sourceId:string)=>Promise<unknown>;
+  bindSourcePause(pause:(sourceId:string)=>Promise<unknown>) { this.pauseSource=pause; }
 
   private assertAccepting() {
     if (!this.accepting || this.stopped || this.initializing) {
@@ -272,47 +264,31 @@ export class SourcePipelineRuntime {
     this.accepting = false;
   }
 
-  groupCheckpoint(sourceId: string, group: string): string {
-    return codingGroupCheckpoint(this.store.db, sourceId, group);
+  async groupCheckpoint(sourceId: string, group: string): Promise<string> {
+    return this.records.groupCheckpoint(sourceId,group);
   }
 
-  private configJson(sourceId: string): string | null {
-    return (
-      (
-        this.store.db
-          .prepare("SELECT metadata_json AS json FROM connector_sync_state WHERE id=? AND kind='source_pipeline_config'")
-          .get(`sp_cfg:${sourceId}`) as { json: string } | undefined
-      )?.json ?? null
-    );
-  }
-
-  private binding(sourceId: string): { pipeline_id: string; storage: string | null } | undefined {
-    const row = this.store.db
-      .prepare("SELECT revision AS pipeline_id,content_text AS storage FROM connector_sync_state WHERE id=? AND kind='source_pipeline_binding'")
-      .get(`sp_bind:${sourceId}`) as { pipeline_id: string; storage: string } | undefined;
-    if (!row) return undefined;
-    // Legacy `archive` bindings for `mote.coding` map seamlessly to `conversation`.
-    const storage = row.pipeline_id === 'mote.coding' && row.storage === 'archive' ? 'conversation' : row.storage || null;
-    return { pipeline_id: row.pipeline_id, storage };
-  }
-
-  select(source: SourceConnection): SourcePipeline | undefined {
+  async select(source: SourceConnection): Promise<SourcePipeline | undefined> {
     this.assertAccepting();
-    const pipeline = this.selected(source);
+    const pipeline = await this.selected(source);
+    this.assertAccepting();
     if (pipeline && !this.registry.accepting(pipeline.id)) {
       throw new StoreError('Source pipeline unavailable', 409);
     }
     return pipeline;
   }
 
-  selectionForRead(source: SourceConnection): SourcePipeline | undefined {
-    return this.selected(source);
+  async selectionForRead(source: SourceConnection): Promise<SourcePipeline | undefined> {
+    return await this.selected(source);
   }
 
-  private selected(source: SourceConnection): SourcePipeline | undefined {
+  private async selected(source: SourceConnection): Promise<SourcePipeline | undefined> {
+    return this.resolve(source,await this.records.binding(source.id));
+  }
+
+  private resolve(source:SourceConnection,binding?:{id:string;storage:string}){
     if (this.stopped) throw new StoreError('Source pipeline unavailable', 409);
-    const binding = this.binding(source.id);
-    const pipeline = binding ? this.registry.get(String(binding.pipeline_id)) : this.registry.forKind(source.kind);
+    const pipeline = binding ? this.registry.get(binding.id) : this.registry.forKind(source.kind);
     if (binding && !pipeline) throw new StoreError('Source pipeline unavailable', 409);
     if (pipeline && !pipeline.sourceKinds.includes(source.kind)) {
       throw new StoreError('Source pipeline kind mismatch', 409);
@@ -329,36 +305,23 @@ export class SourcePipelineRuntime {
     return pipeline;
   }
 
-  async receiveAsync(source: SourceConnection, items: SourceItem[], validate: () => void) {
-    return this.receive(source, items, validate);
-  }
-
-  receive(source: SourceConnection, items: SourceItem[], validate: () => void) {
-    const pipeline = this.select(source);
+  async receive(source: SourceConnection, items: SourceItem[], validate: () => unknown) {
+    const epoch=this.authorityEpoch();
+    const pipeline = await this.select(source);
     if (!pipeline || pipeline.storage !== 'conversation') return undefined;
-    const db = this.store.db;
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      validate();
-      if (this.select(source) !== pipeline) throw new StoreError('Source pipeline changed', 409);
-      const opts = this.storedOptions(source.id);
-      const result = ingestCodingBatch(db, this.pipeline, this.materials, this.memoryWork, source, items, {
+    return this.records.receive(source,items,pipeline,async()=>{
+      const opts=await this.options(source.id);
+      return {
         index: opts.index ?? pipeline.index === 'material',
         memoryDependencies: opts.memoryDependencies ?? pipeline.memoryDependencies ?? ['conversation'],
         settleSeconds: opts.settleSeconds,
         consumers: opts.consumers,
-        onProducts: (ref, bindings) => this.productConsumer?.observeProducts(ref, bindings),
-      });
-      const nowIso = new Date().toISOString();
-      db.prepare(
-        "INSERT OR IGNORE INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_pipeline_binding',?,?,'{}',1,?,?)",
-      ).run(`sp_bind:${source.id}`, source.id, pipeline.id, pipeline.storage, nowIso, nowIso);
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
-      throw error;
-    }
+        onProducts: async (ref,bindings)=>await this.productConsumer?.observeProducts(ref,bindings),
+      };
+    },async()=>{
+      await validate();
+      if(await this.select(source)!==pipeline||epoch!==this.authorityEpoch())throw new StoreError('Source pipeline changed',409);
+    });
   }
 
   async tick(_limit = 10) {
@@ -372,24 +335,14 @@ export class SourcePipelineRuntime {
     await this.materials.index?.tick();
   }
 
-  private storedOptions(sourceId: string) {
-    const json = this.configJson(sourceId);
-    return configuration.parse(json ? JSON.parse(json) : {});
+  async options(sourceId:string){
+    return configuration.parse(await this.records.options(sourceId));
   }
 
-  options(sourceId: string) {
-    return this.storedOptions(sourceId);
-  }
-
-  configure(sourceId: string, input: unknown) {
+  async configure(sourceId:string,input:unknown){
     this.assertAccepting();
-    const value = configuration.parse(input);
-    const db = this.store.db;
-    const nowIso = new Date().toISOString();
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const sourceRow = db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as { json: string } | undefined;
-      const source = sourceRow ? (JSON.parse(sourceRow.json) as SourceConnection) : undefined;
+    const value=configuration.parse(input),epoch=this.authorityEpoch();
+    return this.records.configure(sourceId,value,async source=>{
       let selected: SourcePipeline | undefined;
       if (value.pipelineId) {
         if (!source) throw new StoreError('Source not found', 404);
@@ -397,109 +350,56 @@ export class SourcePipelineRuntime {
         if (!selected || !selected.sourceKinds.includes(source.kind)) {
           throw new StoreError('Pipeline unavailable for source kind', 409);
         }
-        const binding = this.binding(sourceId);
+        const binding = await this.records.binding(sourceId);
         const storage =
           binding?.storage ??
-          (binding ? this.registry.get(String(binding.pipeline_id))?.storage : this.registry.forKind(source.kind)?.storage);
+          (binding ? this.registry.get(binding.id)?.storage : this.registry.forKind(source.kind)?.storage);
         if (binding && !storage) throw new StoreError('Previous storage contract is unavailable; reconnect this source', 409);
         if (storage && storage !== selected.storage) {
           throw new StoreError('Changing physical storage requires a fresh source identity', 409);
         }
         if (!this.registry.accepting(selected.id)) throw new StoreError('Source pipeline unavailable', 409);
-        db.prepare(
-          `INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-           VALUES(?,?,'source_pipeline_binding',?,?,'{}',1,?,?)
-           ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,updated_at=excluded.updated_at`,
-        ).run(`sp_bind:${sourceId}`, sourceId, selected.id, selected.storage, nowIso, nowIso);
-      } else if (source) {
-        selected = this.select(source);
-      }
-      db.prepare(
-        `INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-         VALUES(?,?,'source_pipeline_config','1','',?,1,?,?)
-         ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,
-      ).run(`sp_cfg:${sourceId}`, sourceId, JSON.stringify(value), nowIso, nowIso);
-      db.exec('COMMIT');
-      return this.options(sourceId);
-    } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
+      } else if(source)selected=await this.select(source);
+      return selected;
+    },selected=>{
+      this.assertAccepting();
+      if(epoch!==this.authorityEpoch()||selected&&!this.registry.accepting(selected.id))throw new StoreError('Source pipeline unavailable',409);
+    });
+  }
+
+  async memoryAllowed(sourceId:string):Promise<boolean>{
+    if(this.stopped||this.initializing)return false;
+    const scope=await this.records.conversationScope(sourceId);
+    if(this.stopped||this.initializing)return false;
+    if(!scope||scope.binding.storage==='records')return true;
+    if(!scope.source?.enabled||scope.binding.storage!=='conversation')return false;
+    try{return this.resolve(scope.source,scope.binding)?.storage==='conversation';}
+    catch(error){
+      if(error instanceof StoreError&&error.statusCode===409)return false;
       throw error;
     }
   }
 
-  memoryAllowed(sourceId: string): boolean {
-    if (this.stopped || this.initializing) return false;
-    try {
-      const binding = this.binding(sourceId);
-      if (!binding || binding.storage !== 'conversation') return true;
-      const row = this.store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as { json: string } | undefined;
-      return Boolean(row && this.selected(JSON.parse(row.json) as SourceConnection)?.storage === 'conversation');
-    } catch {
-      return false;
-    }
-  }
-
-  drainMemory(pipeline: MaterialMemoryRunner, enabled: boolean, _limit = 64) {
+  async drainMemory(pipeline: MaterialMemoryRunner, enabled: boolean, _limit = 64) {
     if (!this.accepting || this.stopped || this.initializing) return Promise.resolve(0);
-    return this.memoryWork.drainBounded(
+    return await this.memoryWork.drainBounded(
       pipeline,
       enabled,
       64,
-      id => {
-        const material = this.materials.get(id);
-        return Boolean(this.accepting && !this.stopped && !this.initializing && material && this.memoryAllowed(material.origin.sourceId));
+      async id => {
+        const material = await this.materials.get(id);
+        return Boolean(this.accepting && !this.stopped && !this.initializing && material && await this.memoryAllowed(material.origin.sourceId));
       },
       this.memoryCandidateAllowed,
     );
   }
 
-  forget(sourceId: string) {
-    if (this.stopped) throw new StoreError('Source pipeline unavailable', 409);
-    const db = this.store.db;
-    if (!this.binding(sourceId) && !hasCodingConversationData(db, sourceId)) {
-      throw new StoreError('Source has no pipeline', 409);
-    }
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const priorSource = db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as { json?: string } | undefined;
-      db.prepare("UPDATE sources SET enabled=0,config_json=json_set(config_json,'$.enabled',json('false')),updated_at=? WHERE id=?").run(new Date().toISOString(), sourceId);
-      if (priorSource?.json) {
-        const nextSource = db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as { json?: string } | undefined;
-        onSourceConnectionChanged(db, sourceId, priorSource.json, nextSource?.json);
-      }
-      forgetRetiredConversationRoots(this.store, { sourceId });
-      this.store.revokeReleasedMemory({ sourceId });
-      if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_deletions'").get()) {
-        const hasLinks = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name='evidence_links'").get());
-        const deletionIds = db.prepare(
-          hasLinks
-            ? `SELECT id FROM memory_deletions WHERE id IN (
-                SELECT d.owner_id FROM evidence_links d
-                LEFT JOIN items c ON c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
-                LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence'
-                LEFT JOIN material_state m ON m.id='mh:'||e.item_id AND m.kind='material_head'
-                WHERE d.owner_type='memory_deletion' AND d.target_type='item'
-                  AND (json_extract(c.payload_json,'$.provenance.sourceId')=? OR m.content_text=?))
-                OR EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`
-            : `SELECT id FROM memory_deletions WHERE EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`,
-        ).all(...(hasLinks ? [sourceId, sourceId, sourceId] : [sourceId])).map(r => String(r.id));
-        if (deletionIds.length) deleteMemoryDeletionsByIds(db, deletionIds);
-      }
-      for (const row of db.prepare("SELECT item_id AS id FROM material_state WHERE kind='material_head' AND content_text=?").all(sourceId) as Array<{ id: string }>) {
-        this.memoryWork.withdraw(String(row.id));
-        this.materials.forget(String(row.id));
-      }
-      this.memoryWork.inputs.forgetSource(sourceId);
-      db.prepare("DELETE FROM pipeline_work_queue WHERE kind='source_pipeline_work' AND item_id=?").run(sourceId);
-      db.prepare("DELETE FROM connector_sync_state WHERE kind IN ('source_pipeline_binding','source_archive_version') AND item_id=?").run(sourceId);
-      forgetCodingSource(db, sourceId, this.store.directory);
-      db.exec('COMMIT');
-    } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
-      throw error;
-    }
-    this.store.invalidation.onItemsForgotten({ sourceId });
-    return { erased: true, sourcePaused: true };
+  async forget(sourceId:string) {
+    this.assertAccepting();
+    const pause=this.pauseSource;
+    if(!pause)throw new StoreError('Source control is unavailable',503);
+    await this.records.forget(sourceId,pause,()=>this.assertAccepting());
+    return {erased:true,sourcePaused:true};
   }
 
   status() {

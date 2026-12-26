@@ -117,11 +117,18 @@ test('129 durable tail ACK replays and paged receipt consumers stay outside admi
     for(let i=0;i<129;i++){
       const put=await f.call(route+'/'+id+'/parts/300','PUT',tail);assert.equal(put.status,200,put.text);assert.equal(put.body.hash,sha256(tail));
     }
-    const path=join(f.directory,domain==='file'?'files/uploads':'import-uploads',id+'.session.json');
-    const session=JSON.parse(await readFile(path,'utf8'));
-    assert.equal(session.parts['300'].hash,sha256(tail));
-    for(let part=0;part<300;part++)session.parts[part]={part,hash:'a'.repeat(64),bytes:PART};
-    await writeFile(path,JSON.stringify(session));
+    if(domain==='file'){
+      const stored=await f.node.store.db.all('SELECT idx,hash FROM file_parts WHERE upload_id=$1',[id]);
+      assert.deepEqual(stored,[{idx:300,hash:sha256(tail)}]);
+      await f.node.store.db.run(`INSERT INTO file_parts(upload_id,idx,bytes,hash)
+        SELECT $1,part,$2,$3 FROM generate_series(0,299) part`,[id,PART,'a'.repeat(64)]);
+    }else{
+      const path=join(f.directory,'import-uploads',id+'.session.json');
+      const session=JSON.parse(await readFile(path,'utf8'));
+      assert.equal(session.parts['300'].hash,sha256(tail));
+      for(let part=0;part<300;part++)session.parts[part]={part,hash:'a'.repeat(64),bytes:PART};
+      await writeFile(path,JSON.stringify(session));
+    }
     const response=await f.call(route+'/'+id);assert.equal(response.status,200);const page=response.body as FilePartPage;
     assert.equal(page.parts.length,FILE_PART_RECEIPTS);assert.equal(page.nextPart,255);
     let count=0,reads=0;

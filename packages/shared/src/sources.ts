@@ -142,6 +142,9 @@ export const sourceConnectionSchema=z.object({
   sourceContext:sourceDescriptionDeclarationSchema.omit({sourceId:true}).optional(),
   /** Read-only host generation for the effective synchronization range. */
   syncScopeVersion:z.number().int().nonnegative().safe().optional(),
+  /** Read-only pause generation. A resumed source retains the history range
+   * but may not complete a request admitted before its last pause. */
+  syncAccessVersion:z.number().int().nonnegative().safe().optional(),
   /** Read-only owner history-policy generation. Authorization-only resets
    * change syncScopeVersion while preserving this approved range identity. */
   syncPolicyVersion:z.number().int().nonnegative().safe().optional(),

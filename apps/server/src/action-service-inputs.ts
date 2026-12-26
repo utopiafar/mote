@@ -23,11 +23,11 @@ import type {AssistantTasks} from './assistant-tasks.js';
  * assembly until its remaining consumers migrate to domain ports. */
 export interface ActionsInputDependencies {
   readonly store:Store;readonly files:FileStore;readonly sources:SourceStore;readonly connections:Connections;readonly executor:ExecutionEngine;
-  readonly actionProviders:()=>ActionPluginProvider[];
+  readonly actionProviders:()=>ActionPluginProvider[]|Promise<ActionPluginProvider[]>;
   readonly connectorAction?:(input:{target:CentralConnectorActionTarget;request:ConnectorActionExecution})=>Promise<ConnectorActionReceipt>;
   readonly query:(input:QueryInput)=>Promise<QueryResult>;readonly configured:()=>boolean;
   readonly assistantTasks?:Pick<AssistantTasks,'actionSource'|'actionCurrent'>;
-  readonly readEvidence?:(ids:string[])=>CaptureRecord[];readonly currentEvidence?:(id:string)=>boolean;
+  readonly readEvidence?:(ids:string[])=>Promise<CaptureRecord[]>;readonly currentEvidence?:(id:string)=>Promise<boolean>;
   readonly semanticArtifacts?:(ids:string[],operationId?:string,mode?:'lifecycle')=>Promise<string[]>;
   readonly configService?:ConfigService;
   readonly ownerCalendarAuthority?:OwnerCalendarAuthority;
@@ -49,7 +49,7 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
       if(errors.length)throw new AggregateError(errors,'Actions domain disposal failed');
     })();
     try{
-      if(deps.store.db.isTransaction)throw new StoreError('Actions services preparation requires an idle vault transaction',503);
+      if(deps.store.db.inTransaction)throw new StoreError('Actions services preparation requires an idle vault transaction',503);
       let capabilities:ActionCapabilities|undefined,assistant:AssistantActions|undefined,ownerCalendar:OwnerCalendarInstructions|undefined;
       actions=new Actions(deps.store,deps.files,deps.query,deps.configured,{executor:deps.executor,semanticArtifacts:deps.semanticArtifacts,configService:deps.configService,
         connectorTargets:()=>capabilities?.centralConnectors()??[],messageSendAuthorized:target=>capabilities?.messageSendGranted(target)??false,
@@ -58,7 +58,7 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
       const current=actions,todos=new TodoStore(deps.store,id=>assistant?.currentTodo(id)??true);
       capabilities=new ActionCapabilities(deps.store,deps.sources,deps.connections,deps.actionProviders);
       const currentCapabilities=capabilities,managed=new ManagedCalendar(deps.store,current,currentCapabilities,deps.connections,deps.connectorAction);
-      if(deps.ownerCalendarAuthority)ownerCalendar=new OwnerCalendarInstructions(deps.store,current,deps.ownerCalendarAuthority,target=>currentCapabilities.resolveCentralTarget(target)?.identity);
+      if(deps.ownerCalendarAuthority)ownerCalendar=new OwnerCalendarInstructions(deps.store,current,deps.ownerCalendarAuthority,async target=>(await currentCapabilities.resolveCentralTarget(target))?.identity);
       if(deps.assistantTasks)assistant=createAssistantActions(deps.store,deps.assistantTasks,current,todos,managed);
       const track=(work:Promise<void>)=>{
         pending.add(work);void work.then(()=>pending.delete(work),()=>pending.delete(work));return work;
@@ -68,7 +68,8 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
         if(!closed)void track(managed.dispatchApprovedAction(id)).catch(()=>{});
       }):undefined;
       externalCalendar=calendar;
-      current.recoverCurrentCalendar();
+      await current.initialize();
+      await current.recoverClaimedConnectors();
       assemblyActions=current;
       return Object.freeze({
         ...(calendar?{externalCalendar:{
@@ -77,10 +78,11 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
         ...(ownerCalendar?{ownerCalendar:{
           offerOwnerCalendar:ownerCalendar.offer.bind(ownerCalendar),proposeOwnerCalendar:ownerCalendar.propose.bind(ownerCalendar),acceptOwnerCalendar:ownerCalendar.accept.bind(ownerCalendar),
           wakeOwnerCalendar(id:string){
-            // This callback may be requested inside the query transaction. It
-            // reads the durable accepted receipt only after that synchronous
-            // transaction returned; rollback leaves no executable Action.
-            queueMicrotask(()=>{if(!closed&&!deps.store.db.isTransaction&&ownerCalendar!.accepted(id))void tickManaged().catch(()=>{});});
+            deps.store.db.afterCommit(()=>{
+              if(!closed)void track((async()=>{
+                if(await ownerCalendar!.accepted(id)&&!closed)await tickManaged();
+              })()).catch(()=>{});
+            });
           },
         }}:{}),
         async tick(){if(closed)throw new StoreError('Actions services are unavailable',503);await current.tick();if(!closed)await tickManaged();},
@@ -88,14 +90,14 @@ export function createActionsServiceInputs(deps:ActionsInputDependencies){
         routes(app:FastifyInstance){
           registerActions(app,current,deps.connections,deps.authorization.credential,()=>{void tickManaged().catch(()=>{});},request=>{const identity=deps.authorization.connectionIdentity(request);return !identity||deps.connections.isOwner(identity);});
           registerTodoRoutes(app,todos);
-          registerActionCapabilityRoutes(app,{capabilities:currentCapabilities,managed,connections:deps.connections,connectionIdentity:deps.authorization.connectionIdentity});
+          registerActionCapabilityRoutes(app,{background:track,capabilities:currentCapabilities,managed,connections:deps.connections,connectionIdentity:deps.authorization.connectionIdentity});
           if(calendar){
             const assertOwner=(request:FastifyRequest)=>{
               const identity=deps.authorization.connectionIdentity(request);
               if(identity&&!deps.connections.isOwner(identity))throw new StoreError('Owner access required',403);
               if(identity)deps.connections.assertActive(identity);
             };
-            app.get('/api/connections/mcp/calendar',request=>{assertOwner(request);return {items:calendar.targets()};});
+            app.get('/api/connections/mcp/calendar',async request=>{assertOwner(request);const items=await calendar.targets();assertOwner(request);return {items};});
             app.post('/api/connections/mcp/calendar',{bodyLimit:8192},request=>calendar.mint(request.body,()=>assertOwner(request)));
           }
           if(assistant)registerAssistantActionRoutes(app,assistant,request=>{

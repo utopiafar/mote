@@ -16,3 +16,12 @@ export async function readCurrentMemoryPage(reader:Pick<MemoryRead,'memoryPageAs
   ...(kind==='selection'&&scope.sourceIds!==undefined?{sourceIds:scope.sourceIds}:{}),
  },false);
 }
+
+/** A detail consumer must never silently use an overview as a pinned memory. */
+export async function readCurrentMemoryDetails(reader:Pick<MemoryRead,'memoryPageAsync'>,scope:QueryScope,options:Parameters<typeof readCurrentMemoryPage>[2]){
+ const page=await readCurrentMemoryPage(reader,scope,{...options,level:'detail'});
+ return {...page,items:page.items.map(item=>{
+  if(!('evidence' in item))throw Error('Memory detail unavailable');
+  return item;
+ })};
+}

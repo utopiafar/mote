@@ -16,10 +16,10 @@ Choose the relevant scenario under the testing policy; this table is not a fixed
 
 ## Android intake contract
 
-The light Android intake contract starts a private `buildApp` with generated SQLite data and feeds its real HTTP responses into Kotlin `CentralClient`, `CentralAttachments.upload`, and the production part/final receipt validators:
+The light Android intake contract starts a private `buildApp` with a disposable PostgreSQL database and feeds its real HTTP responses into Kotlin `CentralClient`, `CentralAttachments.upload`, and the production part/final receipt validators:
 
 ```sh
-# Shared/Agent compiled inputs and the current Node SQLite ABI must be ready.
+# Shared/Agent compiled inputs and PostgreSQL 18 tools must be ready.
 node --import tsx apps/android/test-fixtures/central-kotlin-contract.ts
 # Include the ordinary Android JVM units in the same Gradle invocation:
 node --import tsx apps/android/test-fixtures/central-kotlin-contract.ts --all-unit-tests
@@ -42,7 +42,7 @@ The script starts an isolated loopback Central and supplies a generated owner cr
 
 ## Android local content readback contract
 
-With the same built libraries, Node SQLite ABI, JDK and SDK prerequisites:
+With the same built libraries, PostgreSQL 18 tools, JDK and SDK prerequisites:
 
 ```sh
 node --import tsx apps/android/test-fixtures/storage-readback-contract.ts
@@ -52,7 +52,7 @@ This small generated-data contract runs the actual `CaptureRecordsActivity` and 
 
 ## Android advanced Web contract
 
-With the same built libraries, Node SQLite ABI, JDK and SDK prerequisites, run:
+With the same built libraries, PostgreSQL 18 tools, JDK and SDK prerequisites, run:
 
 ```sh
 node --import tsx apps/android/test-fixtures/advanced-web.ts
@@ -107,7 +107,7 @@ The switch applies only to the test process: it shows fixture windows and allows
 MOTE_TEST_ANDROID_SERIAL=emulator-5582 electron scripts/journeys/plugin-controls-clients.cjs
 ```
 
-`ANDROID_HOME` 选择 adb，`PATH` 或 `MOTE_NODE_EXECUTABLE` 提供匹配 SQLite ABI 的 Node 24+。脚本只接受 `emulator-*` 串号。Android instrumentation 在修改前要求无账号、无采集和无待传数据；它验证手机关闭 Gmail 后 Web/Mac 自动更新、Web 开启后手机自动更新、Google Calendar 独立停止与恢复，以及 Activity 重建后的状态。Mac 必须通过真实设置行和短期登录票据进入插件中心。脚本启动独立的私有生成 Central 与 Mac profile，只拦截外部浏览器启动并加载到隐藏浏览器窗口；不接触个人 Central、原生采集权限或真实第三方账号。截图与回执位于忽略目录 `.mote/plugin-controls-clients`，并区分为 fixture 与 emulator 证据。
+`ANDROID_HOME` 选择 adb，`PATH` 或 `MOTE_NODE_EXECUTABLE` 提供 Node 24+，另需 PostgreSQL 18 工具链。脚本只接受 `emulator-*` 串号。Android instrumentation 在修改前要求无账号、无采集和无待传数据；它验证手机关闭 Gmail 后 Web/Mac 自动更新、Web 开启后手机自动更新、Google Calendar 独立停止与恢复，以及 Activity 重建后的状态。Mac 必须通过真实设置行和短期登录票据进入插件中心。脚本启动独立的私有生成 Central 与 Mac profile，只拦截外部浏览器启动并加载到隐藏浏览器窗口；不接触个人 Central、原生采集权限或真实第三方账号。截图与回执位于忽略目录 `.mote/plugin-controls-clients`，并区分为 fixture 与 emulator 证据。
 
 Android instrumentation and ADB UI checks prefer the dedicated, windowless `mote_fixture_api35` emulator. Start it in another terminal (adjust the SDK path to your machine):
 
@@ -133,7 +133,9 @@ For an explicitly requested native installer check, `node apps/server/test/media
 
 Use the affected app's focused command: [server](../apps/server/AGENTS.md), [web](../apps/web/AGENTS.md), [desktop](../apps/desktop/AGENTS.md), [Android](../apps/android/AGENTS.md), [iOS](ios.md). For Agent tests, build changed or missing shared/Agent inputs with `npm run build:libs`, then select an existing file, for example `node --test packages/agent/test/task-context.test.mjs` from the root. A package's `npm test` always runs its full glob, so appending a filename does not narrow it. Use Node `--test-name-pattern` before the filename for a single diagnostic case and report that selection.
 
-Never build shared inputs concurrently with another agent or session. `better-sqlite3` must match the active Node ABI.
+Never build shared inputs concurrently with another agent or session. Keep `MOTE_DATABASE_URL` unset and run tests as an unprivileged user.
+
+The Server and Web workspace test commands and CI plans preload [the test environment](../apps/server/scripts/test-environment.mjs) to clear inherited PostgreSQL targets. For a direct Node invocation from the repository root, put `--import ./apps/server/scripts/test-environment.mjs` before `--import tsx`. When adding a standalone fixture that starts Central, import the same module before the app. URL-mode tests construct their own URL from the disposable cluster's Unix socket after startup.
 
 ## Evidence reporting
 
@@ -153,17 +155,16 @@ exit "$check_status"
 
 ## Backup and restore
 
-[combined-backup-recovery.test.ts](../apps/server/test/combined-backup-recovery.test.ts) runs the production backup/restore path with generated current-epoch data. It checks chunk bytes and hashes, source revisions, corrected Memory, partial imports, checkpoints, restart and foreign-lease invalidation. [mvp-baseline.test.ts](../apps/server/test/mvp-baseline.test.ts) covers real query shutdown/restore and rejects an old epoch without changing its bytes. No migration, live model or physical device is established.
-
-For an explicitly selected backup scheduling check, build Central and run the small generated-profile contract:
+Build the libraries and server first. Use disposable profiles with no inherited database URL. The external restore test provisions its own database. The connector group includes real source revocation during asynchronous work.
 
 ```sh
-node --test --test-concurrency=1 --test-timeout=120000 ops/backup-schedule.test.mjs
-# Select already built local images; this driver performs no build or pull.
-node scripts/test-backup-schedule-container.mjs --image LOCAL_CORE_IMAGE --cli LOCAL_DEPLOY_CLI_IMAGE --evidence /absolute/private/result.json
+npm run test:file -w @mote/server -- test/plugin-official-{feishu-session-connector,feishu-sync,notion-connector,slack-connector,slack-sync}.test.ts test/{import-backup,plugin-memory-backup}.test.ts
+npm run test:file -w @mote/server -- test/{assets,pg-vault-backup}.test.ts
+node --test scripts/security-tests.mjs
+node scripts/test-profiles.mjs
 ```
 
-The Native contract exercises the actual CLI and formal restore consumer, stopped/running intent, copy and restart failures, a killed lock owner, missed intervals, registered-backup retention, corruption, original-key permissions and explicit foreground watch shutdown. The Docker contract invokes the shell entry with no host Node/npm in its PATH, verifies the current operational scripts inside the selected CLI image, and checks the actual original image, stopped intent, offline restore without a service container, and container-lock recovery. Both use small generated data and remove their own profiles and processes. Docker also compares all preexisting containers, volumes, networks and image aliases before and after; it cleans only its own labeled resources. These checks do not establish model quality, physical-device behavior, OS scheduling or a new full runtime-image build.
+Check reopened originals and plugin state, refusal of unsafe manifests, rollback on failure and preservation of the source. Docker runtime checks require local images and an isolated engine. Rendering Compose configuration alone does not validate an image.
 
 ## Archive recency
 
@@ -195,7 +196,7 @@ The [generated corpus](../apps/server/test/fixtures/lark-document-journeys.ts) c
 Ordinary transport tests use generated CLI replies. The separate real-model journey uses the normal owner API and only generated text:
 
 ```sh
-node --import tsx --test apps/server/test/lark*.test.ts
+npm run test:file -w @mote/server -- 'test/lark*.test.ts'
 node --import tsx scripts/test-lark-document-journey-live.ts
 ```
 

@@ -1,3 +1,4 @@
+import {seedRecordingTranscript} from '../../server/test/fixtures/generated-history.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -9,7 +10,6 @@ import {rawTranscriptFromTar} from '../src/plugins/sources/RecordingTools';
 import {buildApp} from '../../server/src/app.js';
 import {fileExportEntries,exportTar} from '../../server/src/file-export.js';
 import {sha256} from '../../server/src/evidence-store.js';
-import {writeFileTranscriptChunks} from '../../server/src/file-transcript-chunks.js';
 const text='Generated raw <script>literal</script> and original words';
 const transcript={durationMs:1000,segments:[{startMs:0,endMs:1000,text,speaker:'SPEAKER_0'}]};
 async function bytes(stream:AsyncIterable<Uint8Array>){const parts=[];for await(const part of stream)parts.push(part);return Buffer.concat(parts);}
@@ -17,16 +17,15 @@ async function bytes(stream:AsyncIterable<Uint8Array>){const parts=[];for await(
 test('owner raw viewer reads the actual export by named entry and exact manifest pin independently of tar ordering',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-recording-export-view-')),token='generated-recording-token-1234567890';
  const node=await buildApp({path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}},{backgroundWorker:false});t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
- node.sources.register({id:'generated-recording',name:'Generated recording',kind:'local-files',deviceId:'generated',platform:'macos',retention:'archive'});
- const original=Buffer.from('Generated unavailable audio decoder fixture'),start=node.files.begin({sourceId:'generated-recording',item:{externalId:'recording.wav',revision:'1',observedAt:'2026-10-29T00:00:00Z',kind:'file',layer:'original',mimeType:'audio/wav'},sizeBytes:original.length,sha256:sha256(original)},()=>{});node.files.part(start.uploadId,0,original,()=>{});const ack=await node.files.commit(start.uploadId,()=>{}),artifact=randomUUID();
- node.store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,created_at,content_text,metadata_json,current,updated_at) VALUES(?,?,'file_artifact',?,?,?,?,1,?)").run(artifact,ack.id,'transcript','2026-10-29T00:00:00Z','generated',JSON.stringify({complete:true,transcript}),'2026-10-29T00:00:00Z');
- writeFileTranscriptChunks(node.store,ack.id,artifact,transcript,{kind:'transcript'});
+ await node.sources.register({id:'generated-recording',name:'Generated recording',kind:'local-files',deviceId:'generated',platform:'macos',retention:'archive'});
+ const original=Buffer.from('Generated unavailable audio decoder fixture'),start=await node.files.begin({sourceId:'generated-recording',item:{externalId:'recording.wav',revision:'1',observedAt:'2026-10-29T00:00:00Z',kind:'file',layer:'original',mimeType:'audio/wav'},sizeBytes:original.length,sha256:sha256(original)},()=>{});await node.files.part(start.uploadId,0,original,()=>{});const ack=await node.files.commit(start.uploadId,()=>{}),artifact=randomUUID();
+ await seedRecordingTranscript(node.store,ack.id,artifact,transcript,'2026-10-29T00:00:00Z');
  const response=await node.app.inject({url:'/api/files/'+ack.id+'/export',headers:{authorization:'Bearer '+token}});assert.equal(response.statusCode,200,response.body);
  const plain=gunzipSync(response.rawPayload);assert.deepEqual(rawTranscriptFromTar(plain,ack.id,artifact),transcript);
- const reordered=gunzipSync(await bytes(exportTar(fileExportEntries(node.files,ack.id).reverse())));assert.deepEqual(rawTranscriptFromTar(reordered,ack.id,artifact),transcript,'the reader binds manifest and current localized raw filename, never export entry position');
+ const reordered=gunzipSync(await bytes(exportTar((await fileExportEntries(node.files,ack.id)).reverse())));assert.deepEqual(rawTranscriptFromTar(reordered,ack.id,artifact),transcript,'the reader binds manifest and current localized raw filename, never export entry position');
  assert.throws(()=>rawTranscriptFromTar(plain,randomUUID(),artifact),/版本已变化/);assert.throws(()=>rawTranscriptFromTar(plain,ack.id,randomUUID()),/版本已变化/);
  const corrupt=Buffer.from(plain);corrupt[124]=57;assert.throws(()=>rawTranscriptFromTar(corrupt,ack.id,artifact),/导出无效/);
- const wrongShape=fileExportEntries(node.files,ack.id).map(entry=>entry.name.endsWith('.json')&&entry.name!=='manifest.json'?{...entry,bytes:Buffer.from(JSON.stringify({durationMs:1000,segments:[{startMs:0,endMs:1000,text:17}]}))}:entry);
+ const wrongShape=(await fileExportEntries(node.files,ack.id)).map(entry=>entry.name.endsWith('.json')&&entry.name!=='manifest.json'?{...entry,bytes:Buffer.from(JSON.stringify({durationMs:1000,segments:[{startMs:0,endMs:1000,text:17}]}))}:entry);
  const invalid=gunzipSync(await bytes(exportTar(wrongShape)));assert.throws(()=>rawTranscriptFromTar(invalid,ack.id,artifact));
 });
 

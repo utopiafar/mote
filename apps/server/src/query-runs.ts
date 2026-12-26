@@ -1,5 +1,6 @@
-import {queryRunSchemaInstallation} from './chat-storage-schema.js';
-import {installSchemaPlan} from './schema-installation.js';
+import {writeConversation} from './conversations.js';
+import {lockEvidence} from './pg-evidence.js';
+import {asyncMap} from './async-collections.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {AgentTimeoutError,type AgentAnswer,type AgentProgress,type QueryInput} from '@mote/agent';
 import {executionEnvelope,ProviderFailure,sanitizeFailureDiagnostics,type QueryResult,type SourceContextDeclaration} from '@mote/shared';
@@ -41,18 +42,19 @@ export type QueryWork={
   scope:{contextTime?:string;after?:string;before?:string;deviceId?:string;timeZone?:string;evidenceIds?:string[];anchorEvidenceIds?:string[]};
 };
 
+type MaybePromise<T>=T|Promise<T>;
 export type QueryRunCallbacks={
   contextTime?:()=>string;
-  initialReceipt?:(id:string)=>Receipt|undefined;
+  initialReceipt?:(id:string)=>MaybePromise<Receipt|undefined>;
   requestIdentity?:(id:string,input:unknown)=>unknown|undefined;
   resolveInput?:(input:unknown)=>unknown;
   prepare:(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress'])=>Promise<QueryInput>;
   query:(input:QueryInput)=>Promise<QueryResult>;
-  commit:(body:unknown,result:QueryResult,work:QueryWork,rememberCurrentMessage?:true)=>Receipt;
-  failure?:(body:unknown,error:unknown,work:QueryWork)=>Receipt;
-  operationUsage?:(operationId:string,createdAt:string,finishedAt:string)=>import('./usage.js').OperationUsage;
-  assertModelWork?:(work:QueryWork)=>void;
-  validateSourceContextDependencies?:(pins:SourceContextDeclaration[])=>void;
+  commit:(body:unknown,result:QueryResult,work:QueryWork,rememberCurrentMessage?:true)=>MaybePromise<Receipt>;
+  failure?:(body:unknown,error:unknown,work:QueryWork)=>MaybePromise<Receipt>;
+  operationUsage?:(operationId:string,createdAt:string,finishedAt:string)=>MaybePromise<import('./usage.js').OperationUsage>;
+  assertModelWork?:(work:QueryWork)=>MaybePromise<void>;
+  validateSourceContextDependencies?:(pins:SourceContextDeclaration[])=>MaybePromise<void>;
 };
 
 export type QueryRunOptions={
@@ -83,6 +85,7 @@ type LiveRun={
   cancelled:boolean;
   invalidatedError?:string;
   task:Promise<void>;
+  progress:Promise<void>;
 };
 
 const MAX_RETAINED_PAYLOADS=128;
@@ -104,26 +107,26 @@ export class QueryRuns {
   private unsubscribeInvalidation?:()=>void;
 
   constructor(private store:Store,private callbacks:QueryRunCallbacks,private options:QueryRunOptions={}){
-    installSchemaPlan(store.db,[queryRunSchemaInstallation]);
-    store.installContextHistoryInvalidation();
-    this.recoverInterruptedRuns();
-    this.unsubscribeInvalidation=store.onEvidenceInvalidated((evidenceIds,deleted)=>this.handleEvidenceInvalidated(evidenceIds,deleted));
   }
 
-  private recoverInterruptedRuns(){
-    const now=new Date().toISOString();
-    for(const row of this.store.db.prepare("SELECT id,json FROM query_runs WHERE json_extract(json,'$.status')='running'").all() as {id:string;json:string}[]){
-      if(this.active.has(row.id))continue;
-      const run=JSON.parse(row.json) as QueryRun;
-      // Conversation-backed turns retain their durable input in conversation_turns
-      // and are resumed by ConversationQueue on startup.
-      if(run.turnId)continue;
-      run.status='failed';
-      run.updatedAt=now;
-      run.error={code:'interrupted',message:moteText('中央重启中断了此次回答。')};
-      run.execution=executionEnvelope({status:'failed',attempts:run.execution?.attempts??0,errorCode:'interrupted',updatedAt:now});
-      this.save(run);
-    }
+  async initialize(){
+    await this.store.db.transaction(async()=>{
+      const now=new Date().toISOString();
+      const rows=await this.store.db.all<{id:string;json:QueryRun}>("SELECT id,json FROM query_runs WHERE json->>'status'='running' FOR UPDATE");
+      for(const row of rows){
+        if(this.active.has(row.id))continue;
+        const run=row.json;
+        // Conversation-backed turns retain their durable input in conversation_turns
+        // and are resumed by ConversationQueue on startup.
+        if(run.turnId)continue;
+        run.status='failed';
+        run.updatedAt=now;
+        run.error={code:'interrupted',message:moteText('中央重启中断了此次回答。')};
+        run.execution=executionEnvelope({status:'failed',attempts:run.execution?.attempts??0,errorCode:'interrupted',updatedAt:now});
+        await this.save(run);
+      }
+    });
+    this.unsubscribeInvalidation??=this.store.onEvidenceInvalidated((evidenceIds,deleted)=>this.handleEvidenceInvalidated(evidenceIds,deleted));
   }
 
   private handleEvidenceInvalidated(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined){
@@ -148,12 +151,15 @@ export class QueryRuns {
     }
   }
 
-  private exists(id:string){return Boolean(this.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(id));}
-  private raw(id:string):QueryRun{const row=this.store.db.prepare('SELECT json FROM query_runs WHERE id=?').get(id);if(!row)throw new StoreError('Query run not found',404);return JSON.parse(String(row.json));}
-  private save(run:QueryRun){
-    this.store.db.prepare('UPDATE query_runs SET json=? WHERE id=?').run(JSON.stringify(run),run.id);
-    // Streaming progress has its own channel. Other windows only need lifecycle changes.
-    if(run.status!=='running')publishQueryChange(this.store,run.id);
+  private async exists(id:string){return Boolean(await this.store.db.get('SELECT 1 FROM query_runs WHERE id=$1',[id]));}
+  private async raw(id:string,forUpdate=false):Promise<QueryRun>{
+    const row=await this.store.db.get<{json:QueryRun}>('SELECT json FROM query_runs WHERE id=$1'+(forUpdate?' FOR UPDATE':''),[id]);
+    if(!row)throw new StoreError('Query run not found',404);
+    return row.json;
+  }
+  private async save(run:QueryRun){
+    await this.store.db.run('UPDATE query_runs SET json=$1::jsonb WHERE id=$2',[JSON.stringify(run),run.id]);
+    if(run.status!=='running')await publishQueryChange(this.store,run.id);
   }
   private rawId(workOrRunId:string){return workOrRunId.startsWith('query:')?workOrRunId.slice(6):workOrRunId;}
 
@@ -191,15 +197,16 @@ export class QueryRuns {
     return live&&!live.cancelled&&!live.invalidatedError?live.token:undefined;
   }
 
-  isCurrentRun(workOrRunId:string,token:string):boolean{
+  async isCurrentRun(workOrRunId:string,token:string):Promise<boolean>{
     const live=this.active.get(this.rawId(workOrRunId));
-    return Boolean(live&&live.token===token&&!live.cancelled&&!live.invalidatedError&&!live.controller.signal.aborted&&this.exists(live.id));
+    return Boolean(live&&live.token===token&&!live.cancelled&&!live.invalidatedError&&!live.controller.signal.aborted
+      &&await this.store.db.get("SELECT 1 FROM query_runs WHERE id=$1 AND json->>'status'='running'",[live.id]));
   }
 
-  getWork(workOrRunId:string):QueryWork{
+  async getWork(workOrRunId:string):Promise<QueryWork>{
     const id=this.rawId(workOrRunId),live=this.active.get(id);
     if(live)return live.work;
-    const run=this.raw(id);
+    const run=await this.raw(id);
     return {
       id:'query:'+id,operationId:run.operationId??'query:'+id,goal:'',
       status:run.status==='completed'?'succeeded':run.status==='cancelled'?'cancelled':run.status==='running'?'running':'failed',
@@ -207,6 +214,32 @@ export class QueryRuns {
       ...(run.error?.code?{error:run.error.code}:{}),
       scope:{},
     };
+  }
+
+  /** The queue needs only durable admission and settlement, without progress
+   * projections or a wait for unrelated usage callbacks. */
+  async status(id:string){
+    return (await this.store.db.get<{status:QueryRun['status']}>("SELECT json->>'status' AS status FROM query_runs WHERE id=$1",[id]))?.status;
+  }
+
+  async messageReceipt(workId:string){
+    return this.store.db.get<{turnId:string;requestHash:string}>(`SELECT request_hash AS "requestHash",json->>'turnId' AS "turnId"
+      FROM query_runs WHERE id=$1 AND json->>'turnId' IS NOT NULL`,[this.rawId(workId)]);
+  }
+
+  async commitPreparation<T>(workId:string,token:string,signal:AbortSignal,write:()=>Promise<T>,publish?:()=>void){
+    const check=async()=>{
+      signal.throwIfAborted();
+      if(!token||!await this.isCurrentRun(workId,token)||this.currentToken(workId)!==token)
+        throw new StoreError('Query preparation grant expired',409);
+    };
+    return this.store.db.transaction(async tx=>{
+      await check();
+      const result=await write();
+      await check();
+      if(publish)tx.afterCommit(()=>{if(!signal.aborted&&this.currentToken(workId)===token)publish();});
+      return result;
+    });
   }
 
   recordEvidence(workOrRunId:string,ids:readonly string[]){
@@ -219,14 +252,14 @@ export class QueryRuns {
     const live=this.active.get(this.rawId(workOrRunId));
     if(!live||!pins.length)return;
     const next=combineSourceContextDependencies([live.sourceContextDependencies,pins]);
-    this.callbacks.validateSourceContextDependencies?.(next);
+    this.enqueue(live,async()=>{await this.callbacks.validateSourceContextDependencies?.(next);});
     live.sourceContextDependencies=next;
   }
 
-  sourceContextDependencies(workOrRunId:string):SourceContextDeclaration[]{
+  async sourceContextDependencies(workOrRunId:string):Promise<SourceContextDeclaration[]>{
     const id=this.rawId(workOrRunId),live=this.active.get(id);
     if(live)return live.sourceContextDependencies;
-    return this.exists(id)?this.raw(id).sourceContextDependencies??[]:[];
+    return await this.exists(id)?(await this.raw(id)).sourceContextDependencies??[]:[];
   }
 
   private maxConcurrency(){return Math.max(1,this.options.interactiveConcurrency?.()??4);}
@@ -282,8 +315,8 @@ export class QueryRuns {
     this.emitStream(id,{type:'reset'});
   }
 
-  subscribe(id:string,listener:(event:QueryRunStreamEvent)=>void):()=>void{
-    const current=this.get(id);
+  async subscribe(id:string,listener:(event:QueryRunStreamEvent)=>void):Promise<()=>void>{
+    const current=await this.get(id);
     if(current.status!=='running'){
       try{listener({type:'done',run:current});}catch{/* ignore */}
       return()=>{};
@@ -301,33 +334,48 @@ export class QueryRuns {
     };
   }
 
-  private observe(id:string,event:AgentProgress){
-    if(!this.exists(id))return;
-    const run=this.raw(id);
-    if(run.status!=='running'||run.evidenceRevision!==this.store.deletionRevision())return;
-    const next:AgentProgress&{at:string}={stage:event.stage,at:new Date().toISOString(),...(event.tool?{tool:event.tool.slice(0,80)}:{}),...(event.phase?{phase:event.phase}:{}),...(Number.isSafeInteger(event.step)?{step:event.step}:{}),...(Number.isSafeInteger(event.count)?{count:event.count}:{})};
-    run.events.push(next);run.events=run.events.slice(-120);run.updatedAt=next.at;
-    this.save(run);
-    this.emitStream(id,{type:'progress',event:next});
+  // The agent reports progress synchronously. Serialize its writes and join
+  // the queue before settlement, including any source validation failures.
+  private enqueue(live:LiveRun,write:()=>Promise<void>){
+    live.progress=live.progress.then(write);
+    void live.progress.catch(error=>live.controller.abort(error));
   }
 
-  private notify(id:string){
-    if(this.subscribers.has(id)&&this.exists(id)){
-      const run=this.get(id);
-      if(run.status!=='running')this.emitStream(id,{type:'done',run});
-    }
+  private observe(id:string,event:AgentProgress){
+    const live=this.active.get(id);
+    if(!live||live.controller.signal.aborted)return;
+    const next:AgentProgress&{at:string}={stage:event.stage,at:new Date().toISOString(),...(event.tool?{tool:event.tool.slice(0,80)}:{}),...(event.phase?{phase:event.phase}:{}),...(Number.isSafeInteger(event.step)?{step:event.step}:{}),...(Number.isSafeInteger(event.count)?{count:event.count}:{})};
+    this.enqueue(live,()=>this.store.db.transaction(async tx=>{
+      if(live.controller.signal.aborted||!await this.exists(id))return;
+      const run=await this.raw(id,true);
+      if(run.status!=='running'||run.evidenceRevision!==await this.store.deletionRevision())return;
+      run.events.push(next);run.events=run.events.slice(-120);run.updatedAt=next.at;
+      await this.save(run);
+      tx.afterCommit(()=>this.emitStream(id,{type:'progress',event:next}));
+    }));
+  }
+
+  private async notify(id:string){
+    try{
+      if(this.subscribers.has(id)&&await this.exists(id)){
+        const run=await this.get(id);
+        if(run.status!=='running')this.emitStream(id,{type:'done',run});
+      }
+    }finally{this.wake(id);}
+  }
+  private wake(id:string){
     const listeners=this.waiters.get(id);
     if(!listeners)return;
     this.waiters.delete(id);
     for(const resolve of listeners)resolve();
   }
 
-  get(id:string):QueryRun{
-    const run=this.raw(id);
+  async get(id:string):Promise<QueryRun>{
+    const run=await this.raw(id);
     const live=this.active.get(id);
     if(live&&run.status==='running'&&!live.cancelled){
       if(live.sourceContextDependencies.length)run.sourceContextDependencies=live.sourceContextDependencies;
-      if(this.callbacks.operationUsage)run.operationUsage=this.callbacks.operationUsage(live.operationId,run.createdAt,new Date().toISOString());
+      if(this.callbacks.operationUsage)run.operationUsage=await this.callbacks.operationUsage(live.operationId,run.createdAt,new Date().toISOString());
       const waiting=Boolean(live.waitingCode&&live.availableAt&&live.availableAt>Date.now());
       const executionStatus=waiting?'retry_wait':live.work.status==='waiting'?'queued':'running';
       run.execution=executionEnvelope({status:executionStatus,attempts:live.attempts,errorCode:waiting?live.waitingCode:undefined,availableAt:waiting?live.availableAt:undefined,updatedAt:run.updatedAt});
@@ -336,33 +384,40 @@ export class QueryRuns {
     return run;
   }
 
-  list(){
-    return this.store.db.prepare("SELECT id FROM query_runs ORDER BY json_extract(json,'$.createdAt') DESC,id DESC LIMIT 100").all().map(row=>this.get(String(row.id)));
+  async list(){
+    const rows=await this.store.db.all<{id:string}>("SELECT id FROM query_runs ORDER BY json->>'createdAt' DESC,id DESC LIMIT 100");
+    return asyncMap(rows,row=>this.get(row.id));
   }
 
   start(id:string,input:unknown,deadline:RunDeadline={}){
+    return this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['query:admission']);
+      return this.admit(id,input,deadline);
+    });
+  }
+  private async admit(id:string,input:unknown,deadline:RunDeadline){
     if(this.stopped)throw new StoreError('Feature is closed',503);
     if(typeof (input as {question?:unknown})?.question!=='string')throw new StoreError('Query requires a question',400);
-    const identity=this.callbacks.requestIdentity?.(id,input);
+    const identity=await this.callbacks.requestIdentity?.(id,input);
     const requestHash=createHash('sha256').update(JSON.stringify(identity??input)).digest('hex');
-    const existing=this.store.db.prepare('SELECT request_hash,json FROM query_runs WHERE id=?').get(id) as {request_hash:string;json:string}|undefined;
+    const existing=await this.store.db.get<{request_hash:string;json:QueryRun}>('SELECT request_hash,json FROM query_runs WHERE id=$1 FOR UPDATE',[id]);
     let resuming=false,savedRun:QueryRun|undefined;
     if(existing){
       if(existing.request_hash!==requestHash)throw new StoreError('Run ID belongs to a different request',409);
       if(identity&&this.hasPayload('query:'+id)){
-        const saved=this.payload<SavedInput>('query:'+id),resolved=this.callbacks.resolveInput?.(input)??input;
+        const saved=this.payload<SavedInput>('query:'+id),resolved=await this.callbacks.resolveInput?.(input)??input;
         if(JSON.stringify(saved.hostRequest)!==JSON.stringify(resolved))throw new StoreError('Run ID belongs to a different request',409);
       }
-      savedRun=JSON.parse(existing.json) as QueryRun;
+      savedRun=existing.json;
       if(savedRun.status==='running'&&savedRun.turnId&&!this.active.has(id)){
         resuming=true;
       }else{
         return this.get(id);
       }
     }
-    input=this.callbacks.resolveInput?.(input)??input;
+    input=await this.callbacks.resolveInput?.(input)??input;
     const request=input as {anchorEvidenceIds?:string[]|null;evidenceIds?:string[]|null;question:string;conversationId?:string;after?:string;before?:string;deviceId?:string;timeZone?:string;modelProfileId?:string;modelOverride?:string};
-    if(!resuming&&request.conversationId&&!identity&&this.store.db.prepare("SELECT 1 FROM query_runs WHERE json_extract(json,'$.conversationId')=? AND json_extract(json,'$.status')='running'").get(request.conversationId))throw new StoreError('An answer is already running in this conversation',409);
+    if(!resuming&&request.conversationId&&!identity&&await this.store.db.get("SELECT 1 FROM query_runs WHERE json->>'conversationId'=$1 AND json->>'status'='running'",[request.conversationId]))throw new StoreError('An answer is already running in this conversation',409);
     const at=resuming&&savedRun?savedRun.createdAt:new Date().toISOString(),contextTime=resuming&&savedRun?((savedRun as QueryRun&{contextTime?:string}).contextTime??savedRun.createdAt):(this.callbacks.contextTime?.()??at);
     const saved:SavedInput={question:request.question,hostRequest:structuredClone(input),language:requestLocale.getStore()??'zh-CN',...(deadline.timeoutMs!==undefined&&deadline.timeoutMs!==null?{executionTimeoutMs:Math.max(1,deadline.timeoutMs)}:{})};
     const work:QueryWork={
@@ -370,24 +425,22 @@ export class QueryRuns {
       scope:{...(request.anchorEvidenceIds?{anchorEvidenceIds:request.anchorEvidenceIds}:{}),...(request.evidenceIds?{evidenceIds:request.evidenceIds}:{}),...(request.after?{after:request.after}:{}),...(request.before?{before:request.before}:{}),...(request.deviceId?{deviceId:request.deviceId}:{}),...(request.timeZone?{timeZone:request.timeZone}:{}),contextTime},
     };
     if(!resuming){
-      const run:QueryRun&{contextTime?:string}={id,operationId:'query:'+id,status:'running',createdAt:at,updatedAt:at,contextTime,events:[],evidenceRevision:this.store.deletionRevision(),...(request.conversationId?{conversationId:request.conversationId}:{}),...this.callbacks.initialReceipt?.(id)};
-      const db=this.store.db,own=!db.isTransaction;
-      if(own)db.exec('BEGIN IMMEDIATE');
-      try{
-        db.prepare('INSERT INTO query_runs VALUES(?,?,?)').run(id,requestHash,JSON.stringify(run));
-        publishQueryChange(this.store,id);
-        if(own)db.exec('COMMIT');
-      }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+      const run:QueryRun&{contextTime?:string}={id,operationId:'query:'+id,status:'running',createdAt:at,updatedAt:at,contextTime,events:[],evidenceRevision:await this.store.deletionRevision(),...(request.conversationId?{conversationId:request.conversationId}:{}),...await this.callbacks.initialReceipt?.(id)};
+      await this.store.db.run('INSERT INTO query_runs(id,request_hash,json) VALUES($1,$2,$3::jsonb)',[id,requestHash,JSON.stringify(run)]);
+      await publishQueryChange(this.store,id);
     }
     const controller=new AbortController();
     const live:LiveRun={
       id,workId:'query:'+id,operationId:'query:'+id,token:randomUUID(),controller,payload:saved,work,
       evidenceIds:new Set([...(request.evidenceIds??[]),...(request.anchorEvidenceIds??[])]),
-      sourceContextDependencies:[],streamText:'',attempts:0,cancelled:false,task:Promise.resolve(),
+      sourceContextDependencies:[],streamText:'',attempts:0,cancelled:false,progress:Promise.resolve(),task:Promise.resolve(),
     };
-    this.active.set(id,live);
-    this.savePayload(live.workId,saved);
-    live.task=this.executeRun(live);
+    this.store.db.afterCommit(()=>{
+      this.active.set(id,live);
+      this.savePayload(live.workId,saved);
+      live.task=this.executeRun(live);
+      void live.task.catch(error=>{if(this.foreground.has(id))this.errors.set(id,error);this.wake(id);});
+    });
     return this.get(id);
   }
 
@@ -410,11 +463,11 @@ export class QueryRuns {
         timeoutTimer=setTimeout(()=>{timedOut=true;deadlineController.abort(new AgentTimeoutError());},timeoutMs);
         timeoutTimer.unref();
       }
-      if(!this.exists(id)||live.cancelled)return;
+      if(!await this.exists(id)||live.cancelled)return;
       live.work.status='running';live.work.updatedAt=new Date().toISOString();
       for(;;){
         signal.throwIfAborted();
-        if(!this.exists(id)||live.cancelled)return;
+        if(!await this.exists(id)||live.cancelled)return;
         live.attempts++;
         live.waitingCode=undefined;live.availableAt=undefined;
         try{
@@ -430,13 +483,17 @@ export class QueryRuns {
             onSourceContextDependencies:pins=>{this.recordSourceContextDependencies(live.workId,pins);prepared.onSourceContextDependencies?.(pins);},
           }));
           signal.throwIfAborted();
-          if(live.cancelled||!this.exists(id))return;
+          if(live.cancelled||!await this.exists(id))return;
           if(live.invalidatedError)throw live.controller.signal.reason??Object.assign(new StoreError('Evidence used by this answer is no longer available',409),{code:'context_evidence_restricted',reason:'ask_evidence_changed'});
-          this.commitSuccess(live,result);
+          await live.progress;
+          signal.throwIfAborted();
+          await this.commitSuccess(live,result,signal);
           return;
         }catch(error){
-          if(signal.aborted||live.cancelled||live.invalidatedError||this.interrupted||!this.exists(id))throw error;
+          if(signal.aborted||live.cancelled||live.invalidatedError||this.interrupted||!await this.exists(id))throw error;
           if(capacityWaiting(error)){
+            if(error instanceof ExecutionFailure||error instanceof ProviderFailure&&
+              (error.details.executionStarted===false||error.details.admissionWaiting))live.attempts--;
             const delay=Math.max(50,waitingDelayMs(error)??250);
             live.waitingCode=waitingCode(error);
             live.availableAt=Date.now()+delay;
@@ -454,39 +511,38 @@ export class QueryRuns {
         }
       }
     }catch(error){
-      if(!this.exists(id))return;
+      try{await live.progress;}catch(progressError){error=progressError;}
+      if(!await this.exists(id))return;
       if(live.cancelled){
-        this.markCancelled(live);
+        await this.store.db.transaction(async()=>this.markCancelled(live));
         return;
       }
       if(this.interrupted){
-        this.markInterrupted(live);
+        await this.store.db.transaction(async()=>this.markInterrupted(live));
         return;
       }
       const isTimeout=timedOut||error instanceof AgentTimeoutError||(error instanceof DOMException&&error.name==='TimeoutError');
-      this.commitFailure(live,isTimeout?new AgentTimeoutError():error,isTimeout);
+      await this.commitFailure(live,isTimeout?new AgentTimeoutError():error,isTimeout);
     }finally{
       if(timeoutTimer!==undefined)clearTimeout(timeoutTimer);
       live.controller.signal.removeEventListener('abort',onCancel);
       if(slotHeld)this.releaseSlot();
-      this.active.delete(id);
-      this.notify(id);
+      await this.notify(id).finally(()=>this.active.delete(id));
     }
   }
 
-  private commitSuccess(live:LiveRun,answer:QueryResult){
-    const {id}=live,db=this.store.db,own=!db.isTransaction;
-    if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      if(live.cancelled||live.invalidatedError||!this.exists(id))throw new StoreError('Query run is no longer active',409);
-      this.callbacks.assertModelWork?.(live.work);
-      const run=this.raw(id);
+  private commitSuccess(live:LiveRun,answer:QueryResult,signal:AbortSignal){
+    const {id}=live;
+    return writeConversation(this.store,async tx=>{
+      if(live.cancelled||live.invalidatedError||!await this.exists(id))throw new StoreError('Query run is no longer active',409);
+      await this.callbacks.assertModelWork?.(live.work);
+      const run=await this.raw(id,true);
       if(run.status!=='running')throw new StoreError('Query run already settled',409);
       const {rememberCurrentMessage,...result}=answer as QueryResult&Pick<AgentAnswer,'rememberCurrentMessage'>;
-      const receipt=this.callbacks.commit(live.payload.hostRequest,result,live.work,rememberCurrentMessage);
+      const receipt=await this.callbacks.commit(live.payload.hostRequest,result,live.work,rememberCurrentMessage);
       const now=new Date().toISOString();
       const sourcePins=result.sourceContextDependencies??(live.sourceContextDependencies.length?live.sourceContextDependencies:undefined);
-      const operationUsage=this.callbacks.operationUsage?.(live.operationId,run.createdAt,now);
+      const operationUsage=await this.callbacks.operationUsage?.(live.operationId,run.createdAt,now);
       Object.assign(run,receipt,{
         status:'completed',updatedAt:now,
         ...(result.evidenceDependencies?{evidenceDependencies:result.evidenceDependencies}:{}),
@@ -495,64 +551,62 @@ export class QueryRuns {
         execution:executionEnvelope({status:'completed',attempts:live.attempts,updatedAt:now}),
       });
       delete run.error;
-      this.save(run);
-      if(own)db.exec('COMMIT');
-      live.work.status='succeeded';live.work.updatedAt=now;
-      if(this.foreground.has(id))this.results.set(id,{...result,...receipt,...(operationUsage?{operationUsage}:{})});
-    }catch(error){
-      if(own&&db.isTransaction)db.exec('ROLLBACK');
-      throw error;
-    }
+      await this.save(run);
+      await this.callbacks.assertModelWork?.(live.work);
+      if(sourcePins)await this.callbacks.validateSourceContextDependencies?.(sourcePins);
+      signal.throwIfAborted();
+      tx.afterCommit(()=>{
+        live.work.status='succeeded';live.work.updatedAt=now;
+        if(this.foreground.has(id))this.results.set(id,{...result,...receipt,...(operationUsage?{operationUsage}:{})});
+      });
+    },{maxRetries:0});
   }
 
   private commitFailure(live:LiveRun,error:unknown,timedOut:boolean){
-    const {id}=live,db=this.store.db,own=!db.isTransaction;
-    const failure=safeError(error);
-    if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      if(!this.exists(id)){if(own)db.exec('COMMIT');return;}
-      const run=this.raw(id);
-      if(run.status!=='running'){if(own)db.exec('COMMIT');return;}
+    const {id}=live,failure=safeError(error);
+    return writeConversation(this.store,async tx=>{
+      if(!await this.exists(id))return;
+      const run=await this.raw(id,true);
+      if(run.status!=='running')return;
       const now=new Date().toISOString();
       const diagnostic=sanitizeFailureDiagnostics({...failure.diagnostic,lastTool:[...run.events].reverse().find(e=>e.stage==='tool'&&e.phase==='completed')?.tool});
       let conversation:Receipt|undefined;
       const evidenceInvalidated=Boolean(live.invalidatedError)||failure.reason==='ask_evidence_changed'||(error&&typeof error==='object'&&['context_evidence_restricted','source_context_changed'].includes(String((error as {code?:unknown}).code)));
       const shouldRecordTurnFailure=!timedOut&&(!evidenceInvalidated||this.foreground.has(id)||Boolean(run.turnId));
-      if(shouldRecordTurnFailure){try{conversation=this.callbacks.failure?.(live.payload.hostRequest,error,live.work);}catch{/* Conversation message may have been deleted or altered externally. */}}
+      if(shouldRecordTurnFailure){try{conversation=await this.store.db.transaction(async()=>this.callbacks.failure?.(live.payload.hostRequest,error,live.work));}catch{/* Conversation message may have been deleted or altered externally. */}}
       if(evidenceInvalidated)this.payloads.delete(live.workId);
       const code=timedOut?'timeout':live.invalidatedError==='evidence_deleted'?(failure.category):error&&typeof error==='object'&&(error as {code?:unknown}).code==='source_context_changed'?'source_context_changed':failure.reason??failure.category;
       const message=timedOut?moteText('模型执行超时，重试。'):failure.message;
-      const operationUsage=this.callbacks.operationUsage?.(live.operationId,run.createdAt,now);
+      const operationUsage=await this.callbacks.operationUsage?.(live.operationId,run.createdAt,now);
       const finished:QueryRun={
         ...run,...conversation,status:'failed',updatedAt:now,
         ...(operationUsage?{operationUsage}:{}),
         error:{code,message,...(failure.reason?{reason:failure.reason}:{}),diagnostic},
         execution:executionEnvelope({status:'failed',attempts:live.attempts,errorCode:code,updatedAt:now}),
       };
-      this.save(finished);
-      if(own)db.exec('COMMIT');
-      live.work.status=live.invalidatedError?'stale':'failed';live.work.error=code;live.work.updatedAt=now;
-      if(conversation&&error&&typeof error==='object')Object.assign(error,{conversation});
-      if(this.foreground.has(id))this.errors.set(id,error);
-    }catch{
-      if(own&&db.isTransaction)db.exec('ROLLBACK');
-    }
+      await this.save(finished);
+      tx.afterCommit(()=>{
+        live.work.status=live.invalidatedError?'stale':'failed';live.work.error=code;live.work.updatedAt=now;
+        if(conversation&&error&&typeof error==='object')Object.assign(error,{conversation});
+        if(this.foreground.has(id))this.errors.set(id,error);
+      });
+    });
   }
 
-  private markCancelled(live:LiveRun){
-    if(!this.exists(live.id))return;
-    const run=this.raw(live.id);
+  private async markCancelled(live:LiveRun){
+    if(!await this.exists(live.id))return;
+    const run=await this.raw(live.id,true);
     if(run.status!=='running')return;
     const now=new Date().toISOString();
     run.status='cancelled';run.updatedAt=now;
     run.execution=executionEnvelope({status:'cancelled',attempts:live.attempts,errorCode:'cancelled',updatedAt:now});
-    this.save(run);
+    await this.save(run);
     live.work.status='cancelled';live.work.error='cancelled';live.work.updatedAt=now;
   }
 
-  private markInterrupted(live:LiveRun){
-    if(!this.exists(live.id))return;
-    const run=this.raw(live.id);
+  private async markInterrupted(live:LiveRun){
+    if(!await this.exists(live.id))return;
+    const run=await this.raw(live.id,true);
     if(run.status!=='running')return;
     // Leave conversation-backed runs recoverable for restart resume.
     if(run.turnId)return;
@@ -560,40 +614,53 @@ export class QueryRuns {
     run.status='failed';run.updatedAt=now;
     run.error={code:'interrupted',message:moteText('中央重启中断了此次回答。')};
     run.execution=executionEnvelope({status:'failed',attempts:live.attempts,errorCode:'interrupted',updatedAt:now});
-    this.save(run);
+    await this.save(run);
     live.work.status='failed';live.work.error='interrupted';live.work.updatedAt=now;
   }
 
-  cancel(id:string):QueryRun{
-    const run=this.raw(id);
-    const live=this.active.get(id);
-    if(live){
-      live.cancelled=true;
-      this.markCancelled(live);
-      live.controller.abort(new StoreError('Query cancelled',409));
-      this.notify(id);
-    }else if(run.status==='running'){
+  cancel(id:string):Promise<QueryRun>{
+    return this.store.db.transaction(async tx=>{
+      const run=await this.raw(id,true);
+      if(run.status!=='running')return run;
+      const live=this.active.get(id);
       const now=new Date().toISOString();
       run.status='cancelled';run.updatedAt=now;
-      run.execution=executionEnvelope({status:'cancelled',attempts:run.execution?.attempts??0,errorCode:'cancelled',updatedAt:now});
-      this.save(run);
-      this.notify(id);
-    }
-    return this.get(id);
+      run.execution=executionEnvelope({status:'cancelled',attempts:live?.attempts??run.execution?.attempts??0,errorCode:'cancelled',updatedAt:now});
+      await this.save(run);
+      tx.afterCommit(async()=>{
+        if(live){
+          live.cancelled=true;
+          live.work.status='cancelled';live.work.error='cancelled';live.work.updatedAt=now;
+          live.controller.abort(new StoreError('Query cancelled',409));
+        }
+        await this.notify(id);
+      });
+      return run;
+    });
   }
 
-  private waitForTurn(id:string):Promise<void>{
-    return new Promise<void>(resolve=>{
-      let listeners=this.waiters.get(id);
-      if(!listeners){listeners=new Set();this.waiters.set(id,listeners);}
-      listeners.add(resolve);
-    });
+  private async waitForTurn(id:string){
+    // Register first, then reread. A completion during the SELECT must wake us.
+    let resolve!:()=>void;
+    const promise=new Promise<void>(done=>{resolve=done;});
+    let listeners=this.waiters.get(id);
+    if(!listeners){listeners=new Set();this.waiters.set(id,listeners);}
+    listeners.add(resolve);
+    try{
+      if(!this.interrupted&&(await this.get(id)).status==='running'){
+        if(this.errors.has(id))throw this.errors.get(id);
+        await promise;
+      }
+    }finally{
+      listeners.delete(resolve);
+      if(!listeners.size&&this.waiters.get(id)===listeners)this.waiters.delete(id);
+    }
   }
 
   async waitForSettlement(id:string):Promise<QueryRun>{
     for(;;){
       if(this.interrupted)throw new StoreError('Central node is shutting down; the saved work will resume',503);
-      const run=this.get(id);
+      const run=await this.get(id);
       if(run.status!=='running')return run;
       await this.waitForTurn(id);
     }
@@ -602,15 +669,15 @@ export class QueryRuns {
   async perform<T extends Receipt>(id:string,input:unknown,deadline:RunDeadline={}):Promise<T>{
     this.foreground.add(id);
     try{
-      this.start(id,input,deadline);
+      await this.start(id,input,deadline);
       for(;;){
-        if(!this.exists(id))throw new StoreError('Query was deleted while running',409);
-        const current=this.get(id);
+        if(!await this.exists(id))throw new StoreError('Query was deleted while running',409);
+        const current=await this.get(id);
         if(current.status!=='running')break;
         if(this.interrupted)throw new StoreError('Central node is shutting down; the saved work will resume',503);
         await this.waitForTurn(id);
       }
-      const run=this.get(id),result=this.results.get(id);
+      const run=await this.get(id),result=this.results.get(id);
       this.results.delete(id);
       if(run.status==='completed'&&result)return {...result,...(run.operationUsage?{operationUsage:run.operationUsage}:{})} as unknown as T;
       if(run.error?.code==='timeout')throw new AgentTimeoutError();
@@ -632,7 +699,7 @@ export class QueryRuns {
   interrupt(){
     this.interrupted=true;
     for(const live of this.active.values())live.controller.abort(new StoreError('Central node is shutting down',503));
-    for(const id of [...this.waiters.keys()])this.notify(id);
+    for(const id of [...this.waiters.keys()])this.wake(id);
   }
 
   async close(){
@@ -640,15 +707,15 @@ export class QueryRuns {
     for(const live of this.active.values())live.controller.abort(new StoreError('Query runs closed',503));
     await Promise.allSettled([...this.active.values()].map(live=>live.task));
     for(const id of [...this.subscribers.keys()]){
-      if(this.exists(id))this.emitStream(id,{type:'done',run:this.get(id)});
+      if(await this.exists(id))this.emitStream(id,{type:'done',run:await this.get(id)});
     }
     this.subscribers.clear();
-    for(const id of [...this.waiters.keys()])this.notify(id);
+    for(const id of [...this.waiters.keys()])this.wake(id);
   }
 
   async stop(){
     this.stopped=true;
-    for(const live of [...this.active.values()])this.cancel(live.id);
+    for(const live of [...this.active.values()])await this.cancel(live.id);
     await this.close();
   }
 }

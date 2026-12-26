@@ -8,16 +8,18 @@ export function isLoopback(endpoint:string){try{return ['127.0.0.1','localhost',
 
 const httpAgent=new HttpAgent({keepAlive:false});
 const httpsAgent=new HttpsAgent({keepAlive:false});
-export function requestLocalJson(endpoint:string|URL,input:{method?:'GET'|'POST'|'DELETE';headers?:Record<string,string>;body?:AsyncIterable<Buffer>;signal:AbortSignal;limit?:number;requireOfflineExecution?:boolean;onRequest?:()=>void;onResponseHeaders?:(headers:IncomingHttpHeaders)=>void}):Promise<unknown>{
+export async function requestLocalJson(endpoint:string|URL,input:{method?:'GET'|'POST'|'DELETE';headers?:Record<string,string>;body?:AsyncIterable<Buffer>;signal:AbortSignal;limit?:number;requireOfflineExecution?:boolean;onRequest?:()=>void|Promise<void>;onResponseHeaders?:(headers:IncomingHttpHeaders)=>void|Promise<void>}):Promise<unknown>{
   const url=new URL(endpoint),headers=input.headers??{},limit=input.limit??32*1024*1024;
   if(!['http:','https:'].includes(url.protocol))throw new StoreError('Local processing requires an HTTP(S) endpoint',409);
   const request=url.protocol==='https:'?httpsRequest:httpRequest,agent=url.protocol==='https:'?httpsAgent:httpAgent;
+  input.signal.throwIfAborted();
+  await input.onRequest?.();
+  input.signal.throwIfAborted();
   return new Promise((resolve,reject)=>{
     const rejected=new AbortController(),bodySignal=AbortSignal.any([input.signal,rejected.signal]);
-    input.signal.throwIfAborted();input.onRequest?.();
     const outgoing=request(url,{method:input.method??'GET',headers,signal:input.signal,agent},async incoming=>{
       try{
-        input.onResponseHeaders?.(incoming.headers);
+        await input.onResponseHeaders?.(incoming.headers);
         if((incoming.statusCode??0)<200||(incoming.statusCode??0)>=300){
           const failure=new ProviderFailure({...providerHttpFailure(incoming.statusCode??502,String(incoming.headers['retry-after']??'')),...(incoming.headers['x-mote-execution-started']==='false'?{executionStarted:false as const}:{})},undefined,{source:'http',httpStatus:incoming.statusCode??502});
           // A local worker can reject before consuming the upload. Stop reading

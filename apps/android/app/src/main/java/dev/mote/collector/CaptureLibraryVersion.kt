@@ -25,6 +25,8 @@ internal object CaptureLibraryVersion {
         copy.put("capturedAt", time(copy.getString("capturedAt")))
         copy.optJSONObject("stateSeries")?.optJSONArray("samples")?.let { samples -> repeat(samples.length()) { val sample = samples.getJSONObject(it); sample.put("at", time(sample.getString("at"))) } }
         val metadata = copy.optJSONObject("metadata"); val page = metadata?.optJSONObject("uiPage")
+        // Central binds this private annotation separately before storing the original.
+        metadata?.remove("ownerDescription")
         if (page?.optInt("version") == 3) {
             metadata.put("observedAt", time(metadata.getString("observedAt")))
             page.getJSONObject("observations").apply { put("firstAt", time(getString("firstAt"))); put("lastAt", copy.getString("capturedAt")) }

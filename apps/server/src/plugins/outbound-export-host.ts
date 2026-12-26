@@ -1,16 +1,19 @@
 import {scheduler} from '../scheduler.js';
 import {randomUUID} from 'node:crypto';
-import {existsSync,lstatSync,mkdirSync,readFileSync,realpathSync,renameSync,rmSync,statSync,writeFileSync} from 'node:fs';
+import {access,lstat,mkdir,readFile,realpath,rename,rm,stat,writeFile} from 'node:fs/promises';
+import type {ExportSelection} from '../outbound-exports.js';
+
 import {homedir} from 'node:os';
 import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
-import type {DatabaseSync} from 'node:sqlite';
 import type {MaterialRecord,MaterialStore} from '../materials.js';
 import {StoreError,sha256} from '../evidence-store.js';
-import {installSchemaPlan} from '../schema-installation.js';
-import {outboundExportSchemaInstallation} from '../plugin-surface-schema.js';
 import type {OutboundExportDescriptor} from './service-plugin-loader.js';
 
-type OutboundStore={readonly db:DatabaseSync;registerStorage(plugin:string,meters:Readonly<Record<string,string>>):void};
+async function exists(path:string){
+  try{await access(path);return true;}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
+}
+
 
 /** Screenshots and Coding Agent transcripts keep their existing Central
  * exposure restriction. An outbound package cannot widen that policy. */
@@ -33,18 +36,11 @@ export type OutboundExportStatus={
   exported:number;conflicts:OutboundExportConflict[];issues:string[];
 };
 export type OutboundExportTarget={ok:true;root:string;exists:boolean}|{ok:false;reason:string};
-type ExportItemRow={
-  instance_id:string;material_id:string;relative_path:string;revision:string|null;content_hash:string|null;
-  state:'exported'|'conflict';conflict_hash:string|null;conflict_at:string|null;updated_at:string;
-};
-
 export interface OutboundExportHostDependencies {
-  readonly store:OutboundStore;
-  readonly materials:MaterialStore;
+  readonly materials:Pick<MaterialStore,'list'|'read'|'outbound'>;
   readonly repoRoot:string;
   readonly dataDir:string;
   readonly home?:string;
-  readonly sourceKind?:(sourceId:string)=>string|undefined;
   /** Background passes are deliberately slow: every pass re-reads targets to
    * detect edits, but unchanged material is never rewritten. */
   readonly intervalMs?:number;
@@ -74,13 +70,11 @@ export class OutboundExportHost {
 
   constructor(private readonly dependencies:OutboundExportHostDependencies){
     this.home=dependencies.home??homedir();
-    const {store}=dependencies;
-    installSchemaPlan(store.db,[outboundExportSchemaInstallation]);
   }
 
   /** Whether a configured root can ever become a write sandbox. This never
    * creates the directory and never requires it to exist. */
-  inspectTarget(raw:string):OutboundExportTarget {
+  async inspectTarget(raw:string):Promise<OutboundExportTarget> {
     const input=raw.trim();
     if(!input)return {ok:false,reason:'empty_path'};
     if(input.length>4096||/[\0\r\n]/.test(input)||input.includes('\\')||!isAbsolute(input))return {ok:false,reason:'not_absolute'};
@@ -88,18 +82,18 @@ export class OutboundExportHost {
     const absolute=resolve(input),root=resolve(absolute,sep);
     if(absolute===root)return {ok:false,reason:'filesystem_root'};
     let existing=absolute;
-    while(!existsSync(existing)){
+    while(!await exists(existing)){
       const parent=dirname(existing);
       if(parent===existing)return {ok:false,reason:'unavailable'};
       existing=parent;
     }
-    let realExisting:string,stat:ReturnType<typeof statSync>;
-    try{realExisting=realpathSync(existing);stat=statSync(realExisting);}
+    let realExisting:string,isDirectory:boolean;
+    try{realExisting=await realpath(existing);isDirectory=(await stat(realExisting)).isDirectory();}
     catch{return {ok:false,reason:'unavailable'};}
-    if(!stat.isDirectory())return {ok:false,reason:'not_directory'};
-    const suffix=relative(existing,absolute),resolved=resolve(realExisting,suffix),exists=existsSync(resolved);
-    if(exists&&!statSync(resolved).isDirectory())return {ok:false,reason:'not_directory'};
-    const repo=this.realOrResolve(this.dependencies.repoRoot),data=this.realOrResolve(this.dependencies.dataDir),home=this.realOrResolve(this.home);
+    if(!isDirectory)return {ok:false,reason:'not_directory'};
+    const suffix=relative(existing,absolute),resolved=resolve(realExisting,suffix),present=await exists(resolved);
+    if(present&&!(await stat(resolved)).isDirectory())return {ok:false,reason:'not_directory'};
+    const repo=await this.realOrResolve(this.dependencies.repoRoot),data=await this.realOrResolve(this.dependencies.dataDir),home=await this.realOrResolve(this.home);
     // The target may be a real Obsidian vault below the home directory, but it
     // may not be the repository, the Central data directory, the home folder
     // itself (or one of its ancestors), or a known credential directory.
@@ -107,8 +101,8 @@ export class OutboundExportHost {
     if(within(data,resolved)||within(resolved,data))return {ok:false,reason:'data_directory_overlap'};
     if(within(resolved,home))return {ok:false,reason:'home_or_ancestor'};
     for(const denied of [join(home,'.ssh'),join(home,'.aws'),join(home,'.gnupg'),join(home,'Library','Keychains')])
-      if(within(this.realOrResolve(denied),resolved))return {ok:false,reason:'sensitive_directory'};
-    return {ok:true,root:resolved,exists};
+      if(within(await this.realOrResolve(denied),resolved))return {ok:false,reason:'sensitive_directory'};
+    return {ok:true,root:resolved,exists:present};
   }
 
   async activate(instanceId:string,input:{descriptor:OutboundExportDescriptor;configuration:Record<string,string|number|boolean>}){
@@ -118,7 +112,7 @@ export class OutboundExportHost {
     // Enable opens the gate; it does not promise that this first pass wrote
     // anything. Failures stay visible through status instead of blocking the
     // durable enable command.
-    void this.sync(instanceId,input.configuration).catch(error=>this.noteError(instanceId,error));
+    void this.sync(instanceId,input.configuration).catch(()=>{});
   }
 
   async deactivate(instanceId:string){
@@ -126,37 +120,29 @@ export class OutboundExportHost {
     if(!this.active.size)this.stopTimer();
   }
 
-  status(instanceId:string,configuration?:Record<string,string|number|boolean>):OutboundExportStatus {
+  async status(instanceId:string,configuration?:Record<string,string|number|boolean>):Promise<OutboundExportStatus> {
     const values=configuration??this.active.get(instanceId)?.configuration??{};
     const target=typeof values.targetFolder==='string'?values.targetFolder.trim():'';
-    const scope=this.scope(values),row=this.instanceRow(instanceId);
+    const scope=this.scope(values);
     const issues:[string,string|null][]=[];
     if(!target)issues.push(['outbound_target_not_configured',null]);
     else{
-      const inspected=this.inspectTarget(target);
+      const inspected=await this.inspectTarget(target);
       if(!inspected.ok)issues.push(['outbound_target_unsafe',inspected.reason]);
     }
     if(scope.issue)issues.push(['outbound_scope_invalid',scope.issue]);
     else if(!scope.ids.length)issues.push(['outbound_scope_empty',null]);
-    const conflicts=(this.dependencies.store.db.prepare(`SELECT item_id AS material_id,
-      json_extract(metadata_json,'$.relative_path') AS relative_path,
-      json_extract(metadata_json,'$.revision') AS revision,
-      json_extract(metadata_json,'$.content_hash') AS content_hash,
-      json_extract(metadata_json,'$.conflict_hash') AS conflict_hash,
-      json_extract(metadata_json,'$.conflict_at') AS conflict_at
-      FROM outbound_exports WHERE kind='outbound_export_item' AND content_text=? AND revision='conflict'
-      ORDER BY json_extract(metadata_json,'$.conflict_at') DESC LIMIT 100`).all(instanceId) as Pick<ExportItemRow,'material_id'|'relative_path'|'revision'|'content_hash'|'conflict_hash'|'conflict_at'>[])
-      .map(row=>({materialId:row.material_id,relativePath:row.relative_path,revision:row.revision??'',expectedHash:row.content_hash,actualHash:row.conflict_hash??'',at:row.conflict_at??''}));
-    const exported=Number((this.dependencies.store.db.prepare(`SELECT count(*) AS value FROM outbound_exports WHERE kind='outbound_export_item' AND content_text=? AND revision='exported'`).get(instanceId) as {value:number}).value);
+    const status=await this.dependencies.materials.outbound.status(instanceId);
     return {instanceId,active:this.active.has(instanceId),targetConfigured:Boolean(target),...(target?{targetFolder:target}:{}),
-      scopeSourceIds:scope.ids,lastSyncAt:row?.last_sync_at??undefined,lastError:row?.last_error??undefined,
-      exported,conflicts,issues:issues.map(([name,detail])=>detail?`${name}:${detail}`:name)};
+      scopeSourceIds:scope.ids,...status,issues:issues.map(([name,detail])=>detail?`${name}:${detail}`:name)};
   }
 
   sync(instanceId:string,configuration?:Record<string,string|number|boolean>):Promise<OutboundExportStatus> {
     if(this.closed)return Promise.reject(new StoreError('Outbound export host is closed',503));
     const prior=this.queues.get(instanceId)??Promise.resolve();
-    const task=prior.catch(()=>{}).then(()=>this.runSync(instanceId,configuration));
+    const active=this.active.get(instanceId);
+    const current=()=>{if(this.closed||active!==this.active.get(instanceId))throw new StoreError('Outbound authority changed',409);};
+    const task=prior.catch(()=>{}).then(async ()=>await this.runSync(instanceId,current,configuration));
     this.queues.set(instanceId,task);
     void task.finally(()=>{if(this.queues.get(instanceId)===task)this.queues.delete(instanceId);}).catch(()=>{});
     return task;
@@ -169,63 +155,71 @@ export class OutboundExportHost {
     await Promise.allSettled([...this.queues.values()]);
   }
 
-  private async runSync(instanceId:string,configuration?:Record<string,string|number|boolean>):Promise<OutboundExportStatus> {
+  private async runSync(instanceId:string,current:()=>void,configuration?:Record<string,string|number|boolean>):Promise<OutboundExportStatus> {
     const values=configuration??this.active.get(instanceId)?.configuration??{};
+    current();
     const descriptor=this.active.get(instanceId)?.descriptor??defaultDescriptor;
-    const targetValue=typeof values.targetFolder==='string'?values.targetFolder.trim():'',target=targetValue?this.inspectTarget(targetValue):undefined;
+    const targetValue=typeof values.targetFolder==='string'?values.targetFolder.trim():'',target=targetValue?await this.inspectTarget(targetValue):undefined;
     const scope=this.scope(values);
     if(!target?.ok||!scope.ids.length){
-      this.saveInstance(instanceId);
-      return this.status(instanceId,values);
+      await this.dependencies.materials.outbound.finish(instanceId);
+      return await this.status(instanceId,values);
     }
     try{
       for(const sourceId of scope.ids){
-        const kind=this.dependencies.sourceKind?.(sourceId);
-        if(kind&&sensitiveSourceKinds.has(kind))continue;
+        current();
+        const selection=await this.dependencies.materials.outbound.selection(sourceId);
+        if(!selection||selection.kind&&sensitiveSourceKinds.has(selection.kind))continue;
         let cursor:string|undefined,pages=0;
         do{
           if(++pages>1000)throw new StoreError('Outbound export source exceeds the host page budget',413);
-          const page=this.dependencies.materials.list({sourceId,limit:100,cursor});
-          for(const material of page.items)this.exportMaterial(instanceId,target.root,descriptor,material);
+          const page=await this.dependencies.materials.list({sourceId,limit:100,cursor});
+          for(const material of page.items)await this.exportMaterial(instanceId,target.root,descriptor,selection,material,current);
           cursor=page.nextCursor??undefined;
         }while(cursor);
       }
-      this.saveInstance(instanceId);
-      return this.status(instanceId,values);
+      await this.dependencies.materials.outbound.finish(instanceId);
+      return await this.status(instanceId,values);
     }catch(error){
-      this.noteError(instanceId,error);
+      await this.dependencies.materials.outbound.finish(instanceId,error instanceof Error?error.message:'outbound_export_failed');
       throw error;
     }
   }
 
-  private exportMaterial(instanceId:string,root:string,descriptor:OutboundExportDescriptor,material:MaterialRecord){
+  private async exportMaterial(instanceId:string,root:string,descriptor:OutboundExportDescriptor,selection:ExportSelection,material:MaterialRecord,current:()=>void){
+    current();
     if(sensitiveMaterialKinds.has(material.kind))return;
-    const previous=this.item(instanceId,material.id),relativePath=previous?.relative_path??this.relativePath(descriptor,material);
-    const existing=this.readTarget(root,relativePath),existingHash=existing===undefined?undefined:sha256(existing);
-    if(existingHash!==undefined){
-      if(!previous||previous.content_hash===null){
-        this.recordConflict(instanceId,material,relativePath,null,existingHash);
-        return;
-      }
-      if(existingHash!==previous.content_hash){
-        this.recordConflict(instanceId,material,relativePath,previous.content_hash,existingHash);
-        return;
-      }
-    }
-    if(previous?.state==='exported'&&previous.revision===material.revision&&existingHash===previous.content_hash)return;
-    const text=this.materialText(material),content=this.render(descriptor,material,text),hash=sha256(content);
-    this.writeTarget(root,relativePath,content);
-    const now=new Date().toISOString();
-    this.dependencies.store.db.prepare(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-      VALUES(?,?,'outbound_export_item','exported',?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET
-      revision='exported',metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
-      .run(`oei:${instanceId}:${material.id}`,material.id,instanceId,JSON.stringify({instance_id:instanceId,material_id:material.id,relative_path:relativePath,revision:material.revision,content_hash:hash,state:'exported',conflict_hash:null,conflict_at:null}),now,now);
+    const ledger=this.dependencies.materials.outbound;
+    const previous=await ledger.item(instanceId,material.id),relativePath=previous?.relativePath??this.relativePath(descriptor,material);
+    const existing=await this.readTarget(root,relativePath),existingHash=existing===undefined?undefined:sha256(existing);
+    if(previous?.state==='exported'&&previous.revision===material.revision&&existingHash===previous.contentHash)return;
+    // Rendering includes exported_at. Reconcile the exact intended file before rendering a new timestamp.
+    const targetHash=sha256(root);
+    const reconcile=existingHash!==undefined&&previous?.state==='pending'&&previous.targetHash===targetHash&&
+      previous.revision===material.revision&&previous.pendingHash===existingHash;
+    const content=reconcile?undefined:this.render(descriptor,material,await this.materialText(material));
+    const hash=content===undefined?existingHash!:sha256(content);
+    current();
+    await ledger.publish(instanceId,selection,material,relativePath,targetHash,existingHash,hash,async check=>{
+      const unchanged=async()=>{
+        await check();
+        const changed=await this.readTarget(root,relativePath);
+        current();
+        const actual=changed===undefined?undefined:sha256(changed);
+        if(actual===existingHash)return true;
+        if(actual!==undefined)await ledger.conflict(instanceId,material,relativePath,actual);
+        return false;
+      };
+      current();
+      if(content===undefined||existingHash===hash)return unchanged();
+      return this.writeTarget(root,relativePath,content,unchanged);
+    });
   }
 
-  private materialText(material:MaterialRecord){
+  private async materialText(material:MaterialRecord){
     let offset=0,text='';
     for(let page=0;page<maxReadPages;page++){
-      const read=this.dependencies.materials.read(material.ref,{offset,length:12000});
+      const read=await this.dependencies.materials.read(material.ref,{offset,length:12000});
       text+=read.text;
       if(text.length>maxMaterialCharacters)throw new StoreError('Outbound export material exceeds the host text budget',413);
       const next=read.textRange.nextOffset;
@@ -253,43 +247,30 @@ export class OutboundExportHost {
     return [descriptor.format.folder,safeSlug(material.origin.sourceId,48),`${safeSlug(material.title,72)}-${id}.${descriptor.format.extension}`].join('/');
   }
 
-  private item(instanceId:string,materialId:string){
-    const row=this.dependencies.store.db.prepare("SELECT metadata_json,updated_at FROM outbound_exports WHERE id=? AND kind='outbound_export_item'").get(`oei:${instanceId}:${materialId}`) as {metadata_json:string;updated_at:string}|undefined;
-    if(!row)return undefined;
-    return {...JSON.parse(row.metadata_json),updated_at:row.updated_at} as ExportItemRow;
+  private async readTarget(root:string,relativePath:string){
+    const target=await this.targetPath(root,relativePath);
+    if(!await exists(target))return undefined;
+    return await readFile(target);
   }
 
-  private recordConflict(instanceId:string,material:MaterialRecord,relativePath:string,expectedHash:string|null,actualHash:string){
-    const now=new Date().toISOString(),prior=this.item(instanceId,material.id);
-    const meta={instance_id:instanceId,material_id:material.id,relative_path:relativePath,revision:prior?.revision??material.revision,content_hash:prior?prior.content_hash:expectedHash,state:'conflict',conflict_hash:actualHash,conflict_at:now};
-    this.dependencies.store.db.prepare(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-      VALUES(?,?,'outbound_export_item','conflict',?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET
-      revision='conflict',metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
-      .run(`oei:${instanceId}:${material.id}`,material.id,instanceId,JSON.stringify(meta),now,now);
-  }
-
-  private readTarget(root:string,relativePath:string){
-    const target=this.targetPath(root,relativePath);
-    if(!existsSync(target))return undefined;
-    return readFileSync(target);
-  }
-
-  private writeTarget(root:string,relativePath:string,content:string){
-    const target=this.targetPath(root,relativePath),parent=dirname(target);
-    mkdirSync(parent,{recursive:true,mode:0o700});
+  private async writeTarget(root:string,relativePath:string,content:string,check:()=>Promise<boolean>){
+    const target=await this.targetPath(root,relativePath),parent=dirname(target);
+    await mkdir(parent,{recursive:true,mode:0o700});
     let parentReal:string;
-    try{parentReal=realpathSync(parent);}catch{throw new StoreError('Outbound export target folder is unavailable',422);}
+    try{parentReal=await realpath(parent);}catch{throw new StoreError('Outbound export target folder is unavailable',422);}
     if(!within(root,parentReal))throw new StoreError('Outbound export path escapes the configured target folder',422);
     const temporary=join(parent,`.mote-export-${randomUUID()}.tmp`);
     try{
-      writeFileSync(temporary,content,{mode:0o600,flag:'wx'});
-      renameSync(temporary,target);
-    }finally{rmSync(temporary,{force:true});}
+      await writeFile(temporary,content,{mode:0o600,flag:'wx'});
+      if(!await check())return false;
+      await rename(temporary,target);
+      return true;
+    }finally{await rm(temporary,{force:true});}
   }
 
   /** Every segment is checked before use. A symlink below the configured root
    * is rejected rather than followed; the root itself is already realpath'ed. */
-  private targetPath(root:string,relativePath:string){
+  private async targetPath(root:string,relativePath:string){
     const segments=pathSegments(relativePath);
     if(!segments.length||segments.some(part=>!part||part==='.'||part==='..'||part.includes('\\')||part.includes('\0')))throw new StoreError('Outbound export path is invalid',422);
     let target=root;
@@ -297,7 +278,7 @@ export class OutboundExportHost {
       target=join(target,part);
       if(!within(root,target))throw new StoreError('Outbound export path escapes the configured target folder',422);
       try{
-        const stat=lstatSync(target);
+        const stat=await lstat(target);
         if(stat.isSymbolicLink())throw new StoreError('Outbound export path crosses a symbolic link',422);
         if(index<segments.length-1){if(!stat.isDirectory())throw new StoreError('Outbound export path has an invalid file type',422);}
         else if(!stat.isFile())throw new StoreError('Outbound export path has an invalid file type',422);
@@ -316,36 +297,23 @@ export class OutboundExportHost {
     return {ids:values,issue:undefined};
   }
 
-  private instanceRow(instanceId:string){
-    const row=this.dependencies.store.db.prepare("SELECT json_extract(metadata_json,'$.last_sync_at') AS last_sync_at,json_extract(metadata_json,'$.last_error') AS last_error FROM outbound_exports WHERE id=? AND kind='outbound_export_instance'").get('oeinst:'+instanceId) as {last_sync_at:string|null;last_error:string|null}|undefined;
-    return row;
-  }
-
-  private saveInstance(instanceId:string){
-    const now=new Date().toISOString();
-    this.dependencies.store.db.prepare(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-      VALUES(?,?,'outbound_export_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
-      .run('oeinst:'+instanceId,instanceId,JSON.stringify({last_sync_at:now,last_error:null}),now,now);
-  }
-
-  private noteError(instanceId:string,error:unknown){
-    const message=error instanceof StoreError?error.message:error instanceof Error?error.message:'outbound_export_failed';
-    const now=new Date().toISOString(),prior=this.instanceRow(instanceId);
-    this.dependencies.store.db.prepare(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-      VALUES(?,?,'outbound_export_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
-      .run('oeinst:'+instanceId,instanceId,JSON.stringify({last_sync_at:prior?.last_sync_at??now,last_error:message.slice(0,500)}),now,now);
-  }
-
   private ensureTimer(){
     if(this.timer||this.closed)return;
     this.timer=scheduler.register('plugin.outbound-export.sync',this.dependencies.intervalMs??60000,()=>{
-      for(const instanceId of this.active.keys())void this.sync(instanceId).catch(error=>this.noteError(instanceId,error));
+      for(const instanceId of this.active.keys())void this.sync(instanceId).catch(()=>{});
     });
   }
 
   private stopTimer(){if(this.timer){this.timer();this.timer=undefined;}}
 
-  private realOrResolve(value:string){
-    try{return realpathSync(value);}catch{return resolve(value);}
+  private async realOrResolve(value:string){
+    const absolute=resolve(value);
+    let ancestor=absolute;
+    while(!await exists(ancestor)){
+      const parent=dirname(ancestor);
+      if(parent===ancestor)throw new StoreError('Outbound sandbox root unavailable',422);
+      ancestor=parent;
+    }
+    return resolve(await realpath(ancestor),relative(ancestor,absolute));
   }
 }

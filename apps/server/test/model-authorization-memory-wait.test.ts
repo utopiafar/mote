@@ -24,7 +24,7 @@ test('an explicit provider switch clears only the previous provider quota wait f
   diagnostics:{enabled:false,traceEnabled:false,level:'silent'}
  }};
  const calls:{provider:string;phase?:string}[]=[];
- const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(settings,reader)=>({configured:true,close:async()=>{},query:async input=>{
+ const node=await buildApp(config,{backgroundWorker:false,defaultMemoryReviewMode:'independent',createModelAgent:async(settings,reader)=>({configured:true,close:async()=>{},query:async input=>{
   const topic=fixtureTopicResult(input);if(topic)return topic;
   calls.push({provider:settings.provider,phase:input.traceContext?.phase});
   if(settings.provider==='custom')throw new ProviderFailure({category:'transient',code:'rate_limited',retryAfterMs:3600000,executionStarted:false});
@@ -49,8 +49,8 @@ test('an explicit provider switch clears only the previous provider quota wait f
  assert.equal(response.statusCode,202,response.body);
  const id=response.json().id,path='/api/memory-jobs/'+id;
  const until=Date.now()+8000;
- while(Date.now()<until&&node.memoryPipeline.get(id).batches[0]?.errorCode!=='rate_limited')await setTimeout(20);
- const blocked=node.memoryPipeline.get(id),batch=blocked.batches[0];
+ while(Date.now()<until&&(await node.memoryPipeline.get(id)).batches[0]?.errorCode!=='rate_limited')await setTimeout(20);
+ const blocked=await node.memoryPipeline.get(id),batch=blocked.batches[0];
  assert.equal(batch.errorCode,'rate_limited');
  assert.ok(batch.availableAt!>Date.now()+1000);
  const pause=await node.app.inject({method:'POST',url:path+'/pause',headers});
@@ -59,7 +59,7 @@ test('an explicit provider switch clears only the previous provider quota wait f
  for(const model of [undefined,'same-provider']){
   const refused=await retry(model);
   assert.equal(refused.json().error,'rate_limited');
-  assert.equal(node.memoryPipeline.get(id).batches[0].availableAt,batch.availableAt);
+  assert.equal((await node.memoryPipeline.get(id)).batches[0].availableAt,batch.availableAt);
  }
  const accepted=await retry('fallback-provider');
  assert.equal(accepted.statusCode,202,accepted.body);
@@ -82,7 +82,7 @@ for(const parkedPhase of ['extract','review'] as const)test(`a quota-only provid
   diagnostics:{enabled:false,traceEnabled:false,level:'silent'}
  }};
  const calls:{provider:string;phase?:string;runId:string;batchId?:string;reads:unknown}[]=[];
- const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(settings,reader)=>({configured:true,close:async()=>{},query:async input=>{
+ const node=await buildApp(config,{backgroundWorker:false,defaultMemoryReviewMode:'independent',createModelAgent:async(settings,reader)=>({configured:true,close:async()=>{},query:async input=>{
   const topic=fixtureTopicResult(input);if(topic)return topic;
   const call={provider:settings.provider,phase:input.traceContext?.phase,runId:randomUUID(),batchId:input.traceContext?.batchId,reads:input.evidenceReadRanges};
   calls.push(call);
@@ -106,12 +106,12 @@ for(const parkedPhase of ['extract','review'] as const)test(`a quota-only provid
  }
  const created=await node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds}});
  assert.equal(created.statusCode,202,created.body);
- const id=created.json().id,read=()=>node.memoryPipeline.get(id);
- for(const end=Date.now()+8000;Date.now()<end&&!read().batches.some(b=>b.errorCode==='rate_limited');)await setTimeout(20);
- const before=read(),parked=before.batches.find(b=>b.errorCode==='rate_limited'),failed=before.batches.find(b=>b.errorCode==='model_output_capacity');
+ const id=created.json().id,read=async ()=>await node.memoryPipeline.get(id);
+ for(const end=Date.now()+8000;Date.now()<end&&!(await read()).batches.some(b=>b.errorCode==='rate_limited');)await setTimeout(20);
+ const before=await read(),parked=before.batches.find(b=>b.errorCode==='rate_limited'),failed=before.batches.find(b=>b.errorCode==='model_output_capacity');
  assert.ok(parked);assert.ok(failed);assert.equal(before.batches.length,2);assert.equal(parked.phase,parkedPhase);
- const pins=()=>node.store.db.prepare("SELECT step_id,input_hash,output_hash FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").all(parked.id);
- const prior=pins(),draft=calls.find(c=>c.batchId===parked.id&&c.phase==='extract');
+ const pins=async ()=>await node.store.db.all("SELECT substr(id,5) AS step_id,content_text AS input_hash,metadata_json->>'output_hash' AS output_hash FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1 AND revision='extract'", [parked.id]);
+ const prior=await pins(),draft=calls.find(c=>c.batchId===parked.id&&c.phase==='extract');
  assert.equal(prior.length,parkedPhase==='review'?1:0);
  const url='/api/memory-jobs/'+id+'/retry?target=provider-quota';
  const accepted=await node.app.inject({method:'POST',url,headers,payload:{modelProfileId:profile}});
@@ -126,7 +126,7 @@ for(const parkedPhase of ['extract','review'] as const)test(`a quota-only provid
  assert.deepEqual(fallbackCalls.map(c=>c.phase),parkedPhase==='review'?['review']:['extract','review']);
  assert.ok(fallbackCalls.every(c=>c.batchId===parked.id));
  if(parkedPhase==='review'){
-  assert.deepEqual(pins(),prior,'the original extraction receipt stays immutable');
+  assert.deepEqual(await pins(),prior,'the original extraction receipt stays immutable');
   assert.equal(resumed.reviewReceipt?.draftRunId,draft?.runId);
   assert.deepEqual(fallbackCalls[0].reads,draft?.reads);
  }
@@ -145,35 +145,35 @@ test('A1-30: an excluded source Memory waits durably without invoking a model an
  }})});
  await node.app.ready();t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  await authorizeFixtureModels(node,{excludedSourceIds:['generated-other']});
- node.sources.register({id:'generated-other',name:'Generated other source',kind:'custom',deviceId:'generated',platform:'import'});
+ await node.sources.register({id:'generated-other',name:'Generated other source',kind:'custom',deviceId:'generated',platform:'import'});
  await node.sources.upsert('generated-other',{externalId:'generated-one',revision:'1',observedAt:'2026-01-01T00:00:00Z',kind:'message',layer:'original',text:'Generated private original'});
- await node.materialOrganizer.tick();await node.sourcePipelines.tick();node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
+ await node.materialOrganizer.tick();await node.sourcePipelines.tick();await node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(0::bigint)) WHERE kind='material_memory_request'");
  assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10),1);
- const job=node.memoryPipeline.list()[0];assert.ok(job);void node.memoryPipeline.run(job.id).catch(()=>{});
+ const job=(await node.memoryPipeline.list())[0];assert.ok(job);void node.memoryPipeline.run(job.id).catch(()=>{});
  let step:Record<string,unknown>|undefined;const deadline=Date.now()+10000;
- while(Date.now()<deadline){step=node.store.db.prepare("SELECT id,state,error,attempts,available_at,updated_at FROM jobs WHERE kind='memory.batch' AND operation_id=?").get('memory:'+job.id);if(step?.state==='waiting'&&step.error==='background_model_authorization_required')break;await setTimeout(20);}
+ while(Date.now()<deadline){step=await node.store.db.get("SELECT id,state,error,attempts,available_at,updated_at FROM jobs WHERE kind='memory.batch' AND operation_id=$1", ['memory:'+job.id]);if(step?.state==='waiting'&&step.error==='background_model_authorization_required')break;await setTimeout(20);}
  assert.equal(step?.state,'waiting');assert.equal(step?.error,'background_model_authorization_required');
  assert.ok(Number(step?.available_at)-Number(step?.updated_at)>=59000,'the parent inherits the child authorization wait');
- assert.equal(step?.attempts,0);assert.equal(calls,0);assert.equal(node.memories.list().length,0);
+ assert.equal(step?.attempts,0);assert.equal(calls,0);assert.equal((await node.memories.list()).length,0);
  // The Memory job still pins its own configuration. The background switch does
  // not replace that pin, and changing defaults parks rather than silently swaps.
  const headers={authorization:'Bearer '+config.privateCredential!.token},current=(await node.app.inject({url:'/api/model-settings',headers})).json();
  const changed=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:current.revision,defaults:current.defaults,defaultModels:{...current.defaultModels,memory:'generated-new-model'}}});assert.equal(changed.statusCode,200,changed.body);
- node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(String(step!.id));await node.executor.drain([String(step!.id)]);
- const mismatch=node.memoryPipeline.get(job.id);assert.equal(mismatch.status,'waiting_for_model');assert.equal(mismatch.errorCode,'configuration_changed');
- node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0 WHERE job_id=?').run(job.id);await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
- const row=node.store.db.prepare('SELECT ready_at,error FROM material_memory_requests WHERE job_id=?').get(job.id)!;assert.equal(row.ready_at,Number.MAX_SAFE_INTEGER);assert.equal(row.error,'memory_job_configuration_changed');
- const saved=node.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id)!.json;for(let n=0;n<3;n++)await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
- assert.equal(node.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id)!.json,saved);assert.equal(calls,0);
+ await node.store.db.run('UPDATE jobs SET available_at=0 WHERE id=$1', [String(step!.id)]);await node.executor.drain([String(step!.id)]);
+ const mismatch=await node.memoryPipeline.get(job.id);assert.equal(mismatch.status,'waiting_for_model');assert.equal(mismatch.errorCode,'configuration_changed');
+ await node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(0::bigint)) WHERE kind='material_memory_request' AND metadata_json->>'job_id'=$1", [job.id]);await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
+ const row=(await node.store.db.get("SELECT (metadata_json->>'ready_at')::bigint AS ready_at,metadata_json->>'error' AS error FROM pipeline_work_queue WHERE kind='material_memory_request' AND metadata_json->>'job_id'=$1", [job.id]))!;assert.equal(row.ready_at,Number.MAX_SAFE_INTEGER);assert.equal(row.error,'memory_job_configuration_changed');
+ const saved=(await node.store.db.get('SELECT json::text AS json FROM memory_jobs WHERE id=$1', [job.id]))!.json;for(let n=0;n<3;n++)await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
+ assert.equal((await node.store.db.get('SELECT json::text AS json FROM memory_jobs WHERE id=$1', [job.id]))!.json,saved);assert.equal(calls,0);
  const latest=(await node.app.inject({url:'/api/model-settings',headers})).json();const restored=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:latest.revision,defaults:current.defaults,defaultModels:current.defaultModels}});assert.equal(restored.statusCode,200,restored.body);
  await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
- const resumed=node.store.db.prepare('SELECT ready_at,error FROM material_memory_requests WHERE job_id=?').get(job.id)!;assert.notEqual(resumed.ready_at,Number.MAX_SAFE_INTEGER);assert.equal(resumed.error,null);assert.equal(calls,0,'the excluded source still blocks the model');
+ const resumed=(await node.store.db.get("SELECT (metadata_json->>'ready_at')::bigint AS ready_at,metadata_json->>'error' AS error FROM pipeline_work_queue WHERE kind='material_memory_request' AND metadata_json->>'job_id'=$1", [job.id]))!;assert.notEqual(resumed.ready_at,Number.MAX_SAFE_INTEGER);assert.equal(resumed.error,null);assert.equal(calls,0,'the excluded source still blocks the model');
  await authorizeFixtureModels(node,{excludedSourceIds:[]});
- node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? OR json_extract(input,'$.jobId')=?").run('memory:'+job.id,job.id);
- const memorySteps=node.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? OR json_extract(input,'$.jobId')=?").all('memory:'+job.id,job.id);
+ await node.store.db.run("UPDATE jobs SET available_at=0 WHERE operation_id=$1 OR (input#>>'{jobId}')=$2", ['memory:'+job.id,job.id]);
+ const memorySteps=await node.store.db.all("SELECT id FROM jobs WHERE operation_id=$1 OR (input#>>'{jobId}')=$2", ['memory:'+job.id,job.id]);
  // Re-inclusion can already admit this batch while the owner command yields.
  // Join that work without issuing another retry against its active attempt.
- await node.executor.drain(memorySteps.map(row=>String(row.id)));const done=await node.memoryPipeline.run(job.id);assert.equal(done.status,'completed');assert.equal(calls,1,'default single-pass extraction runs once after re-inclusion');assert.equal(done.batches[0]?.reviewReceipt?.decision,'not_required');assert.equal(node.memories.list().length,0,'the generated fixture submits no memory candidate');
+ await node.executor.drain(memorySteps.map(row=>String(row.id)));const done=await node.memoryPipeline.run(job.id);assert.equal(done.status,'completed');assert.equal(calls,1,'default single-pass extraction runs once after re-inclusion');assert.equal(done.batches[0]?.reviewReceipt?.decision,'not_required');assert.equal((await node.memories.list()).length,0,'the generated fixture submits no memory candidate');
 });
 
 test('an owner retry admits only the selected formerly excluded Memory job with the current model',async t=>{
@@ -193,31 +193,31 @@ test('an owner retry admits only the selected formerly excluded Memory job with 
  await open();t.after(async()=>{if(opened)await node.app.close();rmSync(directory,{recursive:true,force:true});});
  await authorizeFixtureModels(node,{excludedSourceIds:['generated-selected','generated-sibling']});
  for(const externalId of ['selected','sibling']){
-  const sourceId='generated-'+externalId;node.sources.register({id:sourceId,name:'Generated excluded source',kind:'custom',deviceId:'generated',platform:'import'});
+  const sourceId='generated-'+externalId;await node.sources.register({id:sourceId,name:'Generated excluded source',kind:'custom',deviceId:'generated',platform:'import'});
   await node.sources.upsert(sourceId,{externalId,revision:'1',observedAt:'2026-01-01T00:00:00Z',kind:'message',layer:'original',text:'Generated historical original '+externalId+' x'.repeat(3150)});
  }
- await node.materialOrganizer.tick();await node.sourcePipelines.tick();node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
+ await node.materialOrganizer.tick();await node.sourcePipelines.tick();await node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(0::bigint)) WHERE kind='material_memory_request'");
  assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10),2);
- const jobs=node.memoryPipeline.list();assert.equal(jobs.length,2);for(const job of jobs)void node.memoryPipeline.run(job.id).catch(()=>{});
- const batches=()=>node.store.db.prepare("SELECT id,operation_id,state,error FROM jobs WHERE kind='memory.batch' ORDER BY operation_id").all();
- const waitUntil=async(predicate:()=>boolean)=>{const end=Date.now()+10000;while(Date.now()<end){if(predicate())return;await setTimeout(20);}assert.fail('Generated Memory work did not reach the expected state');};
- await waitUntil(()=>batches().length===2&&batches().every(row=>row.state==='waiting'&&row.error==='background_model_authorization_required'));
+ const jobs=await node.memoryPipeline.list();assert.equal(jobs.length,2);for(const job of jobs)void node.memoryPipeline.run(job.id).catch(()=>{});
+ const batches=async ()=>await node.store.db.all("SELECT id,operation_id,state,error FROM jobs WHERE kind='memory.batch' ORDER BY operation_id");
+ const waitUntil=async(predicate:()=>boolean|Promise<boolean>)=>{const end=Date.now()+10000;while(Date.now()<end){if(await predicate())return;await setTimeout(20);}assert.fail('Generated Memory work did not reach the expected state');};
+ await waitUntil(async ()=>(await batches()).length===2&&(await batches()).every(row=>row.state==='waiting'&&row.error==='background_model_authorization_required'));
  assert.equal(calls.length,0);
  const headers={authorization:'Bearer '+config.privateCredential!.token},before=(await node.app.inject({url:'/api/model-settings',headers})).json();
  const changed=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:before.revision,defaults:before.defaults,defaultModels:{...before.defaultModels,memory:'generated-new-model'}}});assert.equal(changed.statusCode,200,changed.body);
- for(const row of batches()){node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(String(row.id));await node.executor.drain([String(row.id)]);}
- await waitUntil(()=>jobs.every(job=>node.memoryPipeline.get(job.id).errorCode==='configuration_changed'));
+ for(const row of await batches()){await node.store.db.run('UPDATE jobs SET available_at=0 WHERE id=$1', [String(row.id)]);await node.executor.drain([String(row.id)]);}
+ await waitUntil(async ()=>(await Promise.all(jobs.map(async job=>(await node.memoryPipeline.get(job.id)).errorCode==='configuration_changed'))).every(Boolean));
  await authorizeFixtureModels(node,{excludedSourceIds:[]});
  const selected=jobs[0],sibling=jobs[1],url='/api/memory-jobs/'+selected.id+'/retry',agent=await readAgentCredential(node.connections);
  assert.equal((await node.app.inject({method:'POST',url,headers:{authorization:'Bearer '+agent.token},payload:{}})).statusCode,403);
  assert.equal(calls.length,0,'the parked siblings stay idle without an explicit owner retry');
  const retry=await node.app.inject({method:'POST',url,headers,payload:{}});assert.equal(retry.statusCode,202,retry.body);
- await waitUntil(()=>calls.length>0);assert.equal(node.memoryPipeline.get(selected.id).configuration?.model,'generated-new-model');
- assert.equal(node.memoryPipeline.get(sibling.id).errorCode,'configuration_changed');
+ await waitUntil(()=>calls.length>0);assert.equal((await node.memoryPipeline.get(selected.id)).configuration?.model,'generated-new-model');
+ assert.equal((await node.memoryPipeline.get(sibling.id)).errorCode,'configuration_changed');
  await node.app.close();opened=false;hold=false;await open();
  const done=await node.memoryPipeline.run(selected.id);assert.equal(done.status,'completed');assert.equal(done.configuration?.model,'generated-new-model');assert.ok(calls.length>=2,'the restarted single-pass extraction reached the generated model');
  assert.ok(calls.every(call=>call.jobId===selected.id),'the owner retry must not authorize the sibling');
- assert.equal(node.memoryPipeline.get(sibling.id).errorCode,'configuration_changed');
+ assert.equal((await node.memoryPipeline.get(sibling.id)).errorCode,'configuration_changed');
  assert.equal((await node.app.inject({method:'POST',url:'/api/memory-jobs/'+sibling.id+'/cancel',headers,payload:{}})).statusCode,200);
  assert.equal((await node.app.inject({method:'POST',url:'/api/memory-jobs/'+sibling.id+'/retry',headers,payload:{}})).statusCode,409);
 });
@@ -234,7 +234,7 @@ test('an owner Memory retry renews the selected model on the same parked or fail
     embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}},
  };
  const calls:{id?:string;phase?:string;budget:number}[]=[];
- const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(settings,reader)=>({
+ const node=await buildApp(config,{backgroundWorker:false,defaultMemoryReviewMode:'independent',createModelAgent:async(settings,reader)=>({
   configured:true,close:async()=>{},
   query:async input=>{
    const topic=fixtureTopicResult(input);if(topic)return topic;
@@ -274,25 +274,25 @@ test('an owner Memory retry renews the selected model on the same parked or fail
  const waitFor=async(jobId:string,expected:string)=>{
   const end=Date.now()+7000;
   while(Date.now()<end){
-   const job=node.memoryPipeline.get(jobId);
+   const job=await node.memoryPipeline.get(jobId);
    if(job.status===expected||job.batches[0].errorCode===expected)return job;
    await setTimeout(20);
   }
-  const job=node.memoryPipeline.get(jobId);
+  const job=await node.memoryPipeline.get(jobId);
   assert.fail('Expected '+expected+', got '+job.status+' / '+job.batches[0].errorCode);
  };
  // Simulate work saved by the old retry path, which selected the profile
  // and left the existing step bound to the old owner model allowance.
- void node.memoryPipeline.acceptRetry(parked.id,true,profileId).completion.catch(()=>{});
+ void (await node.memoryPipeline.acceptRetry(parked.id,true,profileId)).completion.catch(()=>{});
  await waitFor(parked.id,'background_model_authorization_required');
  assert.equal(calls.filter(call=>call.id===parked.id).length,1);
  const retry=async(jobId:string,payload:Record<string,unknown>)=>node.app.inject({method:'POST',
    url:'/api/memory-jobs/'+jobId+'/retry',headers,payload});
  const resumed=await retry(parked.id,{});
  assert.equal(resumed.statusCode,202,resumed.body);
- node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND error='background_model_authorization_required'").run('memory:'+parked.id);
+ await node.store.db.run("UPDATE jobs SET available_at=0 WHERE operation_id=$1 AND error='background_model_authorization_required'", ['memory:'+parked.id]);
  const resumedJob=await waitFor(parked.id,'completed');
- assert.equal(node.memoryPipeline.get(failed.id).status,'failed');
+ assert.equal((await node.memoryPipeline.get(failed.id)).status,'failed');
  const selected=await retry(failed.id,{modelProfileId:profileId});
  assert.equal(selected.statusCode,202,selected.body);
  const selectedJob=await waitFor(failed.id,'completed');

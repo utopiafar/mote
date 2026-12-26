@@ -26,8 +26,8 @@ export type ImageProcessingPort=Pick<ImageProcessing,'view'|'detail'|'settings'|
 type ImageMeter=(...args:Parameters<UsageLedger['start']>)=>{
   run<T>(task:()=>Promise<T>):Promise<T>;
   update(tokens:TokenUsage):void;
-  completed():UsageReceipt|undefined;
-  failed(error:unknown):UsageReceipt|undefined;
+  completed():Promise<UsageReceipt>|undefined;
+  failed(error:unknown):Promise<UsageReceipt>|undefined;
 };
 export type ImageModelResolver=(settings:Parameters<FileAnalysis>[2])=>{settings:ModelSettings;identity:ModelAgentIdentity};
 
@@ -66,7 +66,7 @@ export interface ImageProcessingService extends PluginLifecycle {
   tick():Promise<void>;
   bindAgent(configuredFor:(id:string)=>boolean):void;
   /** The trusted processing assembly binds the one optional local-image selection after control assembly. */
-  bindLocalImages(binding:LocalImageUnderstandingBinding):void;
+  bindLocalImages(binding:LocalImageUnderstandingBinding):Promise<void>;
 }
 
 const unavailable=()=>new StoreError('Image processing is unavailable',503);
@@ -90,7 +90,7 @@ export function createImageProcessingService(dependencies:ImageProcessingService
     factory:dependencies.factory,
     metered:async(settings,attribution,task)=>{
       const meter=dependencies.admittedUsage(settings.provider,settings.model,'image-understanding',{agentId:'image-understanding',moduleId:'images',skillId:null,...attribution});
-      return meter.run(async()=>{try{const output=await task(meter.update);meter.completed();return output;}catch(error){meter.failed(error);throw error;}});
+      return meter.run(async()=>{try{const output=await task(meter.update);await meter.completed();return output;}catch(error){await meter.failed(error);throw error;}});
     },
     selection:service=>{
       const selected=dependencies.modelSettings.select('file'),resolved=dependencies.resolveFileModel({...dependencies.processing.currentSettings(),analysisModel:service}),settings=resolved.settings;
@@ -114,15 +114,15 @@ export function createImageProcessingService(dependencies:ImageProcessingService
     return task;
   };
   const control:NonNullable<FileProcessing['imageControl']>=Object.freeze({
-    owns:id=>Boolean(images?.owns(id)),
+    owns:async id=>Boolean(await images?.owns(id)),
     settings:()=>readable().settings(),
-    prepare:()=>phase==='active'&&images?images.prepare():[],
+    prepare:async()=>phase==='active'&&images?await images.prepare():[],
     tick:()=>phase==='active'||phase==='quiescing'?images?track(images.tick()):Promise.resolve():Promise.resolve(),
     retry:(id,recompute,confirmUnknown)=>writable().retry(id,recompute,confirmUnknown),
     cancel:id=>writable().cancel(id),
     cancellation:id=>readable().cancellation(id),
-    configurationChanged:()=>{if(images&&['prepared','active','quiescing'].includes(phase))images.configurationChanged();},
-    mediaCallCurrent:call=>Boolean(images&&['prepared','active','quiescing'].includes(phase)&&images.mediaCallCurrent(call)),
+    configurationChanged:async()=>{if(images&&['prepared','active','quiescing'].includes(phase))await images.configurationChanged();},
+    mediaCallCurrent:async call=>Boolean(images&&['prepared','active','quiescing'].includes(phase)&&await images.mediaCallCurrent(call)),
   });
   const port:ImageProcessingPort=Object.freeze({
     get phase(){return phase;},
@@ -170,6 +170,7 @@ export function createImageProcessingService(dependencies:ImageProcessingService
           mediaAssets:dependencies.mediaAssets,media:dependencies.media,understanding,
           ...(dependencies.probeOcr?{probeOcr:dependencies.probeOcr}:{}),
         });
+        await images.initialize();
         dependencies.processing.imageControl=undefined;
         phase='prepared';
       }catch(error){
@@ -192,7 +193,7 @@ export function createImageProcessingService(dependencies:ImageProcessingService
     close,
     tick(){return control.tick();},
     bindAgent:(configured:(id:string)=>boolean)=>{configuredFor=configured;},
-    bindLocalImages:(binding:LocalImageUnderstandingBinding)=>{activeUnderstanding=localUnderstanding(binding);images?.configurationChanged();},
+    bindLocalImages:async(binding:LocalImageUnderstandingBinding)=>{activeUnderstanding=localUnderstanding(binding);await images?.configurationChanged();},
     get perceptionForAssembly(){return readable();},
   });
 }
@@ -226,7 +227,7 @@ export function createImageProcessingRoutes(owner?:{readonly withMediaOwnerBatch
         child.put('/api/perception',async req=>required().save(req.body));
         child.post('/api/perception/:id/retry',async req=>{const {id}=z.object({id:z.string().uuid()}).parse(req.params);z.object({kind:z.literal('ocr')}).strict().parse(req.body);return withOwnerIntent(id,()=>required().retry(id));});
         child.post('/api/perception/ocr/historical-preview',async req=>required().previewHistoricalOcr(req.body??{}));
-        child.post('/api/perception/ocr/historical-process',async req=>withOwnerBatch(required().historicalOcrTargets(req.body),()=>required().processHistoricalOcr(req.body)));
+        child.post('/api/perception/ocr/historical-process',async req=>withOwnerBatch(await required().historicalOcrTargets(req.body),()=>required().processHistoricalOcr(req.body)));
       });
     },
   });

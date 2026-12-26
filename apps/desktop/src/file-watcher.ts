@@ -1,3 +1,7 @@
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
+import { createInterface } from 'node:readline';
+import { join } from 'node:path';
 import { watch as nativeWatch } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 
@@ -13,6 +17,56 @@ type FseventsModule = {
   watch: (path: string, listener: (path: string, flags: number) => void) => () => void;
 };
 
+// One helper per active watcher, with one kernel subscription per selected
+// root. FSEvents continues to provide recursive paths below those roots.
+class MacRootEvents {
+  private next = 0;
+  private child?: ChildProcessByStdio<Writable, Readable, null>;
+  private readonly subscriptions = new Map<number, (event: string) => void>();
+
+  private start() {
+    const helper = process.resourcesPath && !process.defaultApp
+      ? join(process.resourcesPath, 'native', 'mote-helper')
+      : join(__dirname, '..', 'native', 'bin', 'mote-helper');
+    const child = spawn(helper, ['watch-roots'], {stdio: ['pipe','pipe','ignore'], env: {PATH:'/usr/bin:/bin'}});
+    const lines = createInterface({input:child.stdout});
+    lines.on('line', line => {
+      const [event, id] = line.split(' ');
+      if (child === this.child) this.subscriptions.get(Number(id))?.(event);
+    });
+    const failed = () => {
+      if (child !== this.child) return;
+      this.child = undefined;
+      for (const notify of this.subscriptions.values()) notify('error');
+      this.subscriptions.clear();
+      child.kill();
+    };
+    child.once('error', failed);
+    child.once('exit', failed);
+    child.stdin.on('error', failed);
+    return child;
+  }
+
+  async watch(path:string, notify:(kind:'change'|'error')=>void) {
+    const child = this.child ??= this.start(), id = ++this.next;
+    const close = () => {
+      if (!this.subscriptions.delete(id) || child !== this.child) return;
+      if (this.subscriptions.size) child.stdin.write(JSON.stringify({id})+'\n');
+      else { this.child = undefined; child.stdin.end(); }
+    };
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(() => { close(); notify('error'); resolve(); }, 3000);
+      this.subscriptions.set(id, event => {
+        clearTimeout(timer);
+        if (event !== 'ready') notify(event === 'change' ? 'change' : 'error');
+        resolve();
+      });
+      child.stdin.write(JSON.stringify({id,path})+'\n');
+    });
+    return close;
+  }
+}
+
 export function fileWatchBackend(platform = process.platform): FileWatchBackend {
   if (platform === 'darwin') return 'fsevents';
   if (platform === 'linux') return 'inotify';
@@ -26,6 +80,8 @@ export function fileWatchBackend(platform = process.platform): FileWatchBackend 
  * path validation, filtering, metadata comparison and content reads.
  */
 export class FileWatcher {
+  private readonly roots = new MacRootEvents();
+  private generation = 0;
   private readonly watchers = new Map<string, ActiveWatcher>();
   private readonly backend: FileWatchBackend;
   /** Overlapping reconciliation runs must not both observe a missing entry
@@ -35,12 +91,13 @@ export class FileWatcher {
   get platformBackend(): FileWatchBackend { return this.backend; }
 
   setTargets(targets: readonly WatchTarget[]): Promise<void> {
-    const next = this.targets.then(() => this.applyTargets(targets));
+    const generation = this.generation;
+    const next = this.targets.then(() => generation === this.generation ? this.applyTargets(targets, generation) : undefined);
     this.targets = next.catch(() => undefined);
     return next;
   }
 
-  private async applyTargets(targets: readonly WatchTarget[]): Promise<void> {
+  private async applyTargets(targets: readonly WatchTarget[], generation: number): Promise<void> {
     const desired = new Map(targets.map(target => [target.sourceId, target]));
     for (const sourceId of [...this.watchers.keys()]) if (!desired.has(sourceId)) this.closeSource(sourceId);
     for (const target of desired.values()) {
@@ -54,7 +111,9 @@ export class FileWatcher {
         if (identity !== undefined) this.listener({ sourceId: target.sourceId, root: target.path, backend: this.backend, kind: 'rename' });
       }
       if (existing) this.closeSource(target.sourceId);
+      if (generation !== this.generation) return;
       await this.openSource(target);
+      if (generation !== this.generation) { this.closeSource(target.sourceId); return; }
     }
   }
 
@@ -65,7 +124,7 @@ export class FileWatcher {
     void Promise.resolve(watcher.close()).catch(() => undefined);
   }
 
-  close(): void { for (const sourceId of [...this.watchers.keys()]) this.closeSource(sourceId); }
+  close(): void { this.generation++; for (const sourceId of [...this.watchers.keys()]) this.closeSource(sourceId); }
 
   private async openSource(target: WatchTarget): Promise<void> {
     let selected: string;
@@ -91,7 +150,11 @@ export class FileWatcher {
           const kind = flags & (fsevents.constants.ItemRemoved | fsevents.constants.ItemRenamed) ? 'rename' : 'change';
           this.listener({ sourceId: target.sourceId, root: selected, path, backend: this.backend, kind });
         });
-        this.watchers.set(target.sourceId, { targetPath: target.path, identity: `${info.dev}:${info.ino}`, close: stop });
+        const closeRoot = await this.roots.watch(selected, kind => {
+          this.listener({ sourceId: target.sourceId, root: selected, backend: this.backend, kind });
+        });
+        this.watchers.set(target.sourceId, { targetPath: target.path, identity: `${info.dev}:${info.ino}`,
+          close: () => { closeRoot(); return stop(); } });
         return;
       }
       const watcher = nativeWatch(selected, { persistent: false, recursive: info.isDirectory() }, (eventType, filename) => {

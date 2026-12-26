@@ -38,7 +38,7 @@ test('configuration projection is serializable, preserves effective domains and 
   assert.deepEqual(JSON.parse(JSON.stringify(view)),view);
   assert.equal(view.configFile,config.path);assert.equal(view.hostConfigFile,config.initialDocument.server.hostConfigFile);assert.equal(Object.hasOwn(view,'envFile'),false);assert.equal(Object.hasOwn(view,'groups'),false);
   assert.equal(view.baseDir,directory);assert.equal(view.runtime,'docker');assert.equal(view.readOnly,false);assert.equal(view.restartRequired,false);assert.equal(view.description,'shared-configuration');assert.equal(view.storage.description,'container-storage');
-  assert.equal(view.storage.sqlitePath,join(config.initialDocument.storage.dataDir,'mote.sqlite'));assert.equal(view.storage.assetDir,join(config.initialDocument.storage.dataDir,'files','objects'));
+  assert.equal('sqlitePath' in view.storage,false);assert.equal('databaseUrl' in view.storage,false);assert.equal(view.storage.assetDir,join(config.initialDocument.storage.dataDir,'files','objects'));
   assert.equal(view.storage.kind,'docker-volume');assert.equal(view.storage.source,'synthetic-private-volume-name');assert.equal(view.storage.mountPath,'/data');
   assert.equal(value(view,'storage','maxStorageBytes'),undefined);assert.equal(value(view,'storage','retentionDays'),undefined);assert.equal(value(view,'storage','maxExportBytes'),4*1024*1024);
   assert.equal(value(view,'models','deployment.modelRequestTimeoutMs'),300000);assert.equal(value(view,'models','deployment.agentTimeoutMs'),300000);assert.equal(value(view,'models','deployment.maxTokens'),4096);assert.equal(value(view,'diagnostics','traceEnabled'),false);

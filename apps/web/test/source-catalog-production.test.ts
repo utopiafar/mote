@@ -57,11 +57,14 @@ test('production connector inventory opens built-in and third-party recording ca
   });
   await node.app.ready();
   const requests:{method:string;path:string;status:number}[]=[],navigation:string[]=[];
+  const reads=new Set<Promise<unknown>>();
   const api={request:async<T>(path:string,init?:RequestInit):Promise<T>=>{
     const method=(init?.method??'GET').toUpperCase(),record={method,path,status:0};
     requests.push(record);
     assert.equal(method,'GET','discovery and navigation cannot mutate a connector');
-    const response=await node!.app.inject({method:'GET',url:path,headers:{authorization:'Bearer '+config.privateCredential!.token}});
+    const read=Promise.resolve(node!.app.inject({method:'GET',url:path,headers:{authorization:'Bearer '+config.privateCredential!.token}}));
+    reads.add(read);
+    const response=await read.finally(()=>reads.delete(read));
     record.status=response.statusCode;
     assert.equal(response.statusCode,200,path+' '+response.body);
     return response.json() as T;
@@ -90,7 +93,7 @@ test('production connector inventory opens built-in and third-party recording ca
     Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});
   }
   root=createRoot(dom.window.document.getElementById('root')!);
-  const props:PageProps={api,status:null,devices:[],activity:{apps:[],devices:[],totalDurationMs:0,captures:0},recent:[],insights:[],onPage:page=>navigation.push(page),onOpen:()=>{},range:{},archiveTab:'materials',setArchiveTab:()=>{},timelineRevision:0,refresh:()=>{},disconnect:()=>{},sessionLifetime:'session',changeSessionLifetime:()=>{}};
+  const props:PageProps={api,status:null,devices:[],activity:{apps:[],devices:[],totalDurationMs:0,captures:0},insights:[],onPage:page=>navigation.push(page),onOpen:()=>{},range:{},archiveTab:'materials',setArchiveTab:()=>{},timelineRevision:0,refresh:()=>{},disconnect:()=>{},sessionLifetime:'session',changeSessionLifetime:()=>{}};
   const render=async(entry:PageEntry,key=entry.id)=>{await act(async()=>root!.render(React.createElement(React.Suspense,{fallback:'Generated route loading'},React.createElement(React.Fragment,{key},entry.render(props)))));};
   const providerLink=(provider:string)=>Array.from(dom!.window.document.querySelectorAll<HTMLAnchorElement>('.discovery-source-catalog a[href]')).find(link=>new URLSearchParams(link.hash.split('?')[1]).get('recordings')===provider);
   for(const provider of ['feishu','dingtalk','generated']){
@@ -107,7 +110,9 @@ test('production connector inventory opens built-in and third-party recording ca
     assert.equal(location.hash,'#/library?recordings='+provider);
   }
   assert.deepEqual(navigation,[],'provider links preserve their query rather than invoke a fallback page callback');
-  assert.ok(requests.every(request=>request.method==='GET'&&request.status===200));
+  // Navigation can finish while its read-only status refresh is in flight.
+  await act(async()=>{while(reads.size)await Promise.all(reads);});
+  assert.ok(requests.every(request=>request.method==='GET'&&request.status===200),JSON.stringify(requests));
   assert.deepEqual(providerCalls,[]);
   assert.deepEqual(generatedProviderCalls,[]);
   assert.deepEqual(cliCalls,[]);

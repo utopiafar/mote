@@ -1,3 +1,7 @@
+import {InsightSchedule} from './insight-runs.js';
+import {isAbsentSource} from './sources.js';
+import {canonicalIngestEnvelopeSchema} from '@mote/shared';
+import {assertQueryAuthority,withQueryAuthority} from './query-authority.js';
 import {AssistantMatters} from './assistant-matters.js';
 import {createProcessingPackageHost} from './plugins/service-plugin-loader.js';
 import {AssistantWorkbench} from './assistant-workbench.js';
@@ -53,7 +57,6 @@ import {agentModelConnection,captureModelIdentity} from './model-authorization-h
 import {MODEL_FEATURES,DEFAULT_MODEL_MAX_TOKENS,modelProvider} from '@mote/shared/models';
 import {CODING_DIALOGUE_SCHEMA_VERSION,formatEvidenceRef} from '@mote/shared';
 import {imageOutput} from './evidence-image.js';
-import {fileAttachmentAvailable} from './file-attachments.js';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import cors from '@fastify/cors';
 import staticFiles from '@fastify/static';
@@ -103,18 +106,17 @@ import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
 import {storageSummary} from './storage-reads.js';
-import {openReadLanes,responseReadFences} from './read-lanes.js';
+import {responseReadFences} from './response-read-fences.js';
 import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
-import {ACTIONS_REVISION,CLIMATE_MAP_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
+import {type ProjectionScope,ACTIONS_REVISION,CLIMATE_MAP_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
 import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
 import {createBrowsingFootprintHostPlugin} from './plugins/browsing-footprint/index.js';
 import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js';
 import {createAgentViewHostPlugin} from './plugins/agent-view-routes.js';
 import {createLifePulseHostPlugin} from './plugins/life-pulse/index.js';
 import {createTimeAllocationHostPlugin} from './plugins/time-allocation/index.js';
-import {migrateLegacyInsightTables} from './plugins/insight-legacy-migration.js';
 import {FactStreamReader} from './fact-stream.js';
 import type { ModelAgentFactory } from './model-agent.js';
 import { ModelCatalogError } from './model-catalog.js';
@@ -179,7 +181,7 @@ async function compressApiBuffer(raw:Buffer,encoding:ApiEncoding):Promise<Buffer
   if(encoding==='br')return brotliCompressAsync(raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:4,[zlibConstants.BROTLI_PARAM_MODE]:zlibConstants.BROTLI_MODE_TEXT}});
   return gzipCompressAsync(raw,{level:6});
 }
-export type HostDependencies={configService?:ConfigService;webRoot?:string;officialCatalog?:readonly OfficialPluginCatalogEntry[];connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;deferBackgroundStart?:boolean;memoryExecutionScope?:'extraction-review';defaultMemoryReviewMode?:'direct'|'independent';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
+export type HostDependencies={databaseUrl?:string;configService?:ConfigService;webRoot?:string;officialCatalog?:readonly OfficialPluginCatalogEntry[];connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;deferBackgroundStart?:boolean;memoryExecutionScope?:'extraction-review';defaultMemoryReviewMode?:'direct'|'independent';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
 export async function buildHost(configuration:ConfigurationPlatformOptions,dependencies?:HostDependencies) {
   const resources=new ServerResources();
   let startupApp:FastifyInstance|undefined;
@@ -207,25 +209,40 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     await app.register(staticFiles,{root:web,prefix:'/',wildcard:false,preCompressed:true,
       setHeaders:(reply,path)=>{if(relative(web,path).startsWith(`assets${sep}`))reply.header('Cache-Control','public, max-age=31536000, immutable');}});
   }
-  const foundation=await createServerFoundation({configuration,...(dependencies?.configService?{configService:dependencies.configService}:{}),...(dependencies?.store?{store:dependencies.store}:{}),...(dependencies?.backgroundWorker!==undefined?{backgroundWorker:dependencies.backgroundWorker}:{})});
+  const foundation=await createServerFoundation({configuration,databaseUrl:dependencies?.databaseUrl,...(dependencies?.configService?{configService:dependencies.configService}:{}),...(dependencies?.store?{store:dependencies.store}:{}),...(dependencies?.backgroundWorker!==undefined?{backgroundWorker:dependencies.backgroundWorker}:{})});
   resources.defer(()=>foundation.close());
   const routes=new ServerRouteRegistry();
   const configService=foundation.configService,configurationPlatform=foundation.configurationPlatform,store=foundation.store,facts=foundation.configurationBootstrap,invalidation=store.invalidation;
-  const lanes=openReadLanes(store.db);
-  if(lanes)resources.defer(()=>lanes.close());
-  const interactiveWorker=lanes?.interactive,backgroundWorker=lanes?.background,bgWorkerDbPath=lanes?.dbPath;
-  // Load the interactive read modules in parallel with host assembly. A cold
-  // request still goes through the runner, including after an idle restart.
-  void interactiveWorker?.run({type:'ping',preload:true}).catch(()=>{});
+  // Cordis registration and disposal are synchronous. Join their publications
+  // at startup, before owner reads, and before releasing the vault.
+  const publications=new Set<Promise<void>>();
+  const failedPublications=new Set<()=>Promise<void>>();
+  const publish=(work:()=>Promise<void>)=>{
+    const pending=invalidation.committed(work).catch(()=>{failedPublications.add(work);}).finally(()=>publications.delete(pending));
+    publications.add(pending);
+  };
+  const flushPublications=async()=>{
+    while(publications.size)await Promise.all(publications);
+    // These notifications only advance revision counters. A transient
+    // database failure must not permanently disable the host.
+    for(const retry of failedPublications){
+      await retry();
+      failedPublications.delete(retry);
+    }
+  };
+  resources.defer(flushPublications);
+  app.addHook('onReady',flushPublications);
+  app.addHook('preHandler',flushPublications);
   const pagePins=()=>JSON.stringify(configService.current(uiConfigDomain).pinnedPages);
   const actionPolicy=()=>JSON.stringify(configService.current(actionsConfigDomain));
   let pinned=pagePins(),policy=actionPolicy();
-  resources.defer(configService.onChange(()=>{
-    const next=pagePins();
-    if(next!==pinned){pinned=next;invalidation.bumpProjection(PLUGIN_BUILDS_REVISION);}
-    const nextPolicy=actionPolicy();
-    if(nextPolicy!==policy){policy=nextPolicy;invalidation.bumpProjection(ACTIONS_REVISION);}
-    invalidation.bumpAuthority('config');
+  resources.defer(configService.onChange(async()=>{
+    const next=pagePins(),nextPolicy=actionPolicy();
+    const scopes:ProjectionScope[]=[];
+    if(next!==pinned)scopes.push(PLUGIN_BUILDS_REVISION);
+    if(nextPolicy!==policy)scopes.push(ACTIONS_REVISION);
+    await invalidation.bumpAuthority('config',...scopes);
+    pinned=next;policy=nextPolicy;
   }));
   const config=configService.current(serverConfigDomain),embedding=configService.current(modelsConfigDomain).embedding;
   const readFeatureInventory=()=>{
@@ -248,13 +265,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     assistantOnboarding?:AssistantOnboarding;
     ambientContext?:AmbientContextResolver;
     tickAssistantFollowup:()=>void;
-    playbackAuthorization:(req:FastifyRequest)=>boolean;
+    playbackAuthorization:(req:FastifyRequest)=>Promise<boolean>;
   }={
     availableModelConnections:()=>[],
     additionalModelConnections:()=>[],
     catalogChangesEnabled:false,
     tickAssistantFollowup:()=>{},
-    playbackAuthorization:()=>false,
+    playbackAuthorization:async()=>false,
   };
   const availableModelConnections=()=>late.availableModelConnections();
   const {authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,llmGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor}=await assemblePlatform({
@@ -263,8 +280,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     availableModelConnections:()=>late.availableModelConnections(),connections:dependencies?.connections,
     assertModelEvidence:input=>assertModelEvidence(input)});
   const startDispatch=executor.deferStartupDispatch();
-  const {memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,memoryAutomation,memoryBindingControl,openRecords,topics}=memoryInputs({store,configService,resources});
-  resources.defer(memoryStrategies.onChange(()=>{invalidation.bumpAuthority('memory-strategies');}));
+  const {memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,memoryAutomation,memoryBindingControl,openRecords,topics}=await memoryInputs({store,configService,resources});
+  resources.defer(memoryStrategies.onChange(()=>publish(async()=>{await invalidation.bumpAuthority('memory-strategies');})));
   const {materials,materialMemoryWork}=await prepareMaterials({store,resources,memoryRecipeSettings,newInputAdmission:()=>memoryBindingControl.accepting(),invalidation});
   let backendContext!:Context;
   const backend=foundation.pluginHost.context.plugin((context:Context)=>{backendContext=context;});
@@ -295,19 +312,20 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     };
   };
   const memories=openRecords(materials,files);
-  const {indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,setMaterialConsumerTick}=assembleMaterials({routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
+  const {indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,setMaterialConsumerTick}=await assembleMaterials({backgroundWorker:dependencies?.backgroundWorker,routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,notesSource,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
   const allEvidence=(ids:string[])=>evidenceReader.evidence(ids.map(id=>formatEvidenceRef('capture',id)));
   const {conversations}=await prepareConversations({store,routes,modelAuthorizationHost});
-  const usageStatistics=prepareUsageStatistics(store);
+  const usageStatistics=await prepareUsageStatistics(store);
+  resources.defer(()=>usageStatistics.recorder.drain());
   const assistantDrafts=new AssistantDrafts(conversations);
   const assistantMatters=new AssistantMatters(store);
   const assistantCards=new AssistantCards(store,evidenceReader);
   const assistantCommitments=new AssistantCommitments(store,evidenceReader);
-  evidenceReader.memoryCategoryMembers=()=>{
+  evidenceReader.memoryCategoryMembers=async()=>{
     const personIds=new Set<string>(),matterEvidenceIds=new Set<string>();
     let cursor:string|undefined;
     do{
-      const page=assistantCommitments.page({scope:{kind:'all'},limit:100,...(cursor?{cursor}:{})});
+      const page=await assistantCommitments.page({scope:{kind:'all'},limit:100,...(cursor?{cursor}:{})});
       for(const item of page.items){
         if(item.personMemoryId)personIds.add(item.personMemoryId);
         if(item.matterId)for(const id of item.evidenceDependencies.ids)matterEvidenceIds.add(id);
@@ -324,13 +342,12 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const pluginCenter=pluginControl.assembly;
   // Outbound packages never write through their own code. This host owns the
   // cursor, sandbox, sensitive-source filter and hand-edit conflict ledger.
-  pluginCenter.outboundHost=new OutboundExportHost({store,materials,repoRoot:repositoryRoot,dataDir:facts.dataDir,
-    sourceKind:sourceId=>{try{return sources.getSource(sourceId).kind;}catch{return undefined;}}});
+  pluginCenter.outboundHost=new OutboundExportHost({materials,repoRoot:repositoryRoot,dataDir:facts.dataDir});
   const earlyCordisServices=await installEarlyCordisHostServices(backendContext,{outboundHost:pluginCenter.outboundHost});
   const cliRuntimeHost=new CliRuntimeHost(backendContext);
   pluginCenter.cliRuntimeHost=cliRuntimeHost;
   pluginCenter.agentContext=backendContext;
-  pluginCenter.resumeOutboundInstances();
+  await pluginCenter.resumeOutboundInstances();
   await pluginCenter.resumeCliRuntimeInstances();
   resources.beforeClose(()=>pluginControlHandle.close('shutdown'));
   // Binding control is prepared by memoryRuntime below, but its disposer keeps
@@ -365,7 +382,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Device metadata does not narrow a human client's owner permissions.
   const credential=(req:FastifyRequest)=>{const c=connectionIdentity(req);return c&&!connections.isOwner(c)?c:undefined;};
   const assertRequestActive=(req:FastifyRequest)=>{const c=connectionIdentity(req);if(c)connections.assertActive(c);};
-  const sourceOwner=(req:FastifyRequest,id:string)=>{assertRequestActive(req);const c=credential(req);if(c)connections.assertOwnSource(c,id);};
+  const sourceOwner=async(req:FastifyRequest,id:string)=>{
+    const pin=pins.get(req);
+    if(pin)authorizationPlatform.requests.assertCurrent(pin);
+    assertRequestActive(req);
+    const c=credential(req);if(c)await connections.assertOwnSource(c,id);
+    assertRequestActive(req);
+  };
   const notesCapture={authority:captureC04,route:{request:(request:FastifyRequest)=>pins.get(request)},intake:captureIntake.ports.captureIntake};
   prepareDevicesDomain({foundation,routes,resources,store,files,reader:evidenceReader,diagnostics,notesCapture});
   const syncIngress=createSyncIngress({diagnostics,serverVersion},{
@@ -391,28 +414,32 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     const ids=(modelContext.getStore() as ReaderQueryScope|undefined)?.sourceIds;
     return ids===undefined?undefined:modelEvidenceAuthority.selectedQuerySources(ids);
   };
-  const queryExposure=new EvidenceExposurePolicy([],context=>{
-      const selected=querySources();
-      return (selected===undefined||selected.includes(context.sourceId??''))&&(!readingForModel()||modelAuthorization.allowsDisclosure({sourceId:context.sourceId??'device:'+context.deviceId}));
+  const queryExposure=new EvidenceExposurePolicy([],async context=>{
+      const selected=await querySources();
+      return (selected===undefined||selected.includes(context.sourceId??''))&&(!readingForModel()||await modelAuthorization.allowsDisclosure({sourceId:context.sourceId??'device:'+context.deviceId}));
   });
   const evidenceAgentReader=evidenceReader.agent({diagnostics,allowQueryImages:()=>perception.settings().allowQueryImages,
     exposurePolicy:queryExposure,
     materialWorkPage:createMaterialWorkPage(queryExposure),
-    assertSources:ids=>{if(readingForModel())modelAuthorization.assertDisclosure(ids.map(sourceId=>({sourceId})));},
-    assertEvidence:ids=>{if(readingForModel())modelAuthorizationHost.assertEvidence(ids);},
+    assertSources:async ids=>{
+      if(!readingForModel())return;
+      // Even an empty page must respect the declarations and original
+      // deliveries pinned by earlier calls in this query.
+      await assertQueryAuthority();
+      await modelAuthorization.assertDisclosure(ids.map(sourceId=>({sourceId})));
+    },
+    assertEvidence:ids=>{if(readingForModel())return modelAuthorizationHost.assertEvidence(ids);},
     currentOperation:()=>modelContext.getStore()?.responseMode==='memory-extraction'?'memory':'query',
     currentContextTime:()=>modelContext.getStore()?.contextTime,
     currentOwnerChat:()=>modelEvidenceAuthority.ownerChatMemoryScope(modelContext.getStore())!==undefined,
     currentGrantContext:()=>modelContext.getStore(),currentProcessingEvidence:()=>modelContext.getStore()?.processingEvidence,currentMaterialInputs:()=>modelContext.getStore()?.processingMaterialInputs});
   const historyRead=conversationHistoryReader({store,conversations,current:()=>modelContext.getStore(),assert:assertModelEvidence,historyBeforeSeq:workId=>late.historyBeforeSeq?.(workId)});
-  const agentFeatures=await installAgentReadTools(backendContext,sourceScopedReader({...evidenceAgentReader,catalog:async args=>historyRead(args)??evidenceAgentReader.catalog?.(args)},querySources));
+  const agentFeatures=await installAgentReadTools(backendContext,sourceScopedReader({...evidenceAgentReader,catalog:async args=>await historyRead(args)??evidenceAgentReader.catalog?.(args)},querySources));
   const archiveReader=withAmbientContextReader(agentFeatures.reader,()=>late.ambientContext);
   const directImage=(id:string)=>modelContext.getStore()?.directImages?.find(image=>image.id===id);
-  const directImageAllowed=(id:string)=>{
-    try{const image=directImage(id),version=files.version(id);
-      return Boolean(image&&version.object_hash===image.hash&&store.evidence([id]).length&&fileAttachmentAvailable(store,id)&&
-        store.db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(version.source_id,version.external_id)?.current!==0);
-    }catch{return false;}
+  const directImageAllowed=async(id:string)=>{
+    const image=directImage(id);
+    return !!image&&await files.allowsDirectImage(id,image.hash);
   };
   const baseReader:ContextReader={...archiveReader,
     evidence:async args=>{
@@ -468,55 +495,62 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const queryWorking:Pick<WorkingMemory,'prepare'>={prepare:(...args)=>memoryWorkingHost!.prepare(...args)};
   const queryLifecycleSettings=()=>memoryLifecycleHost!.settings();
   const serverLifecycle=createServerLifecycle();
-  const {queryServices:queryRuntimeServices,query}=prepareQueryRuntime({
+  const {queryServices:queryRuntimeServices,query}=await prepareQueryRuntime({
     cliRuntimeHost,resources,store,lifecycle:serverLifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,
     executor,modelSettings,agent,observabilityAssembly,modelEvidenceAuthority,assertModelEvidence,sourceContexts,assistantDrafts,conversations,
     conversationAction:()=>workDomains.actionsServices.conversationAction,
   });
-  const batchProcessing=new BatchProcessing(store,executor,modelAuthorization,input=>{
-    const prepared=late.assistantTasks?late.assistantTasks.prepareQuery(late.assistantTasks.withTaskContext(input)):input;
-    const execute=(value:QueryInput)=>{
-      const followup=late.assistantFollowup?.prepareQuery(value)??value;
-      return query.queryAgent(late.assistantOnboarding?.prepareQuery(followup)??followup,'query','conversations');
+  const batchProcessing=new BatchProcessing(store,executor,modelAuthorization,async input=>{
+    const prepared=late.assistantTasks?await late.assistantTasks.prepareQuery(await late.assistantTasks.withTaskContext(input)):input;
+    const execute=async(value:QueryInput)=>{
+      const followup=await late.assistantFollowup?.prepareQuery(value)??value;
+      return query.queryAgent(await late.assistantOnboarding?.prepareQuery(followup)??followup,'query','conversations');
     };
     return late.assistantTasks?late.assistantTasks.execute(prepared,execute,pin=>{
       const select=(id?:string)=>{try{return modelSettings.select('chat',id);}catch(error){if(error instanceof ModelSettingsError&&error.code==='model_profile_missing')throw Object.assign(new ExecutionFailure('blocked','assistant_task_model_unavailable'),{cause:error});throw error;}};
       const profile=select(pin?.profileId??prepared.modelProfileId),model=pin?.model??prepared.modelOverride??profile.settings.model;
       const configuration=modelConfiguration(profile.id,{...profile.settings,model},modelSettings.view().revision);
-      return{modelProfileId:profile.id,modelOverride:model,configurationFingerprint:configuration.fingerprint,assertCurrent:()=>{
+      return{modelProfileId:profile.id,modelOverride:model,configurationFingerprint:configuration.fingerprint,assertCurrent:async()=>{
         const current=select(profile.id);
         if(modelConfiguration(profile.id,{...current.settings,model},modelSettings.view().revision).fingerprint!==configuration.fingerprint)throw new ExecutionFailure('blocked','assistant_task_model_changed');
-        modelAuthorization.assertCurrent(agentModelConnection({kind:'profile',id:profile.id},{...profile.settings,model}));
+        await modelAuthorization.assertCurrent(agentModelConnection({kind:'profile',id:profile.id},{...profile.settings,model}));
       }};
     }):execute(prepared);
-  },ids=>{
-    if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Batch evidence is no longer permitted',409);
+  },async ids=>{
+    if(!await evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Batch evidence is no longer permitted',409);
   },ids=>modelAuthorizationHost.assertEvidence(ids),result=>assertSourceContextDependencies(sourceContexts,result.sourceContextDependencies??[]),
     ()=>agent.configured?undefined:new ExecutionFailure('blocked','model_not_configured'),()=>1,true,memories,{
       assertDependencies:(id,ids)=>late.assistantFollowup?.assertBatchDependencies(id,ids)??false,
       prepareEvidence:async(step,signal,assertGrant)=>{await late.assistantTasks?.prepareEvidence(step,signal,assertGrant);},
       frozenEvidence:step=>late.assistantTasks?.frozenEvidence(step),
-      valid:step=>late.assistantTasks?.valid(step)??true,project:step=>late.assistantTasks?.project(step),commit:(step,result)=>{
-        late.assistantTasks?.commit(step,result);executor.localEffect(()=>queueMicrotask(()=>late.tickAssistantFollowup()));
+      valid:step=>late.assistantTasks?.valid(step)??true,
+      commit:(step,result)=>late.assistantTasks?.commit(step,result),
+      project:async step=>{
+        await late.assistantTasks?.project(step);
+        // Results, stops and permanent failures all publish through the same
+        // projection. A rolled-back transition must never wake the consumer.
+        if(step.input.automatic&&step.state!=='waiting'&&step.state!=='running')
+          executor.localEffect(late.tickAssistantFollowup);
       },
     });
-  const automaticEvidenceAllowed=(ids:readonly string[])=>{
-    const excluded=new Set(modelAuthorization.view().excludedSourceIds);
-    return !excluded.size||!modelAuthorizationHost.disclosure(ids).some(value=>excluded.has(value.sourceId));
+  const automaticEvidenceAllowed=async(ids:readonly string[])=>{
+    const excluded=new Set((await modelAuthorization.view()).excludedSourceIds);
+    return !excluded.size||!(await modelAuthorizationHost.disclosure(ids)).some(value=>excluded.has(value.sourceId));
   };
   const assistantTasks=new AssistantTasks(store,assistantCards,assistantMatters,evidenceReader,materials,conversations,sourceContexts,()=>batchProcessing,()=>late.availableModelConnections(),ownerQuestions,{
     input:ref=>late.assistantRoutines!.input(ref),current:ref=>late.assistantRoutines!.current(ref),allows:automaticEvidenceAllowed,control:modelAuthorization,
   },{workState:id=>modelAuthorization.workState(id),isCurrentGrant:(id,fence)=>executor.isCurrentGrant(id,fence),abortLocal:id=>executor.abortLocal(id)});
+  await assistantTasks.initialize();
   late.assistantTasks=assistantTasks;
   resources.defer(()=>assistantTasks.close());
-  const assistantRoutines=new AssistantRoutines(store,modelAuthorization,ref=>assistantTasks.startRoutine(ref),(ref,scope)=>{
+  const assistantRoutines=new AssistantRoutines(store,modelAuthorization,ref=>assistantTasks.startRoutine(ref),async(ref,scope)=>{
     if(scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(ref.sourceId))return;
-    const item=sources.getItem(ref.sourceId,ref.externalId);if(!item||item.deleted||!item.calendar)return;
+    const item=await sources.getItem(ref.sourceId,ref.externalId);if(!item||item.deleted||!item.calendar)return;
     if(scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(item.captureId))return;
-    const record=store.evidence([item.captureId])[0];
-    if(!record||!withinEvidenceScope(record,scope)||!evidenceReader.contextDependenciesAllowed([record.id],new EvidenceExposurePolicy())||!automaticEvidenceAllowed([record.id]))return;
+    const record=(await store.evidence([item.captureId]))[0];
+    if(!record||!withinEvidenceScope(record,scope)||!await evidenceReader.contextDependenciesAllowed([record.id],new EvidenceExposurePolicy())||!await automaticEvidenceAllowed([record.id]))return;
     return {revision:item.revision,calendar:item.calendar};
-  },(id,scope)=>{try{const matter=assistantMatters.get(id);return matter.state==='active'&&isDeepStrictEqual(matter.scope,scope);}catch{return false;}});
+  },async(id,scope)=>{try{const matter=await assistantMatters.get(id);return matter.state==='active'&&isDeepStrictEqual(matter.scope,scope);}catch{return false;}});
   late.assistantRoutines=assistantRoutines;
   let goalsAndIdeasRef:ReturnType<typeof prepareAssistantGoalAndIdeaRoutes>|undefined;
   routes.add('mote.ask',(app,scope)=>{
@@ -527,15 +561,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   assistantDrafts.setVersionValidator(context=>assistantTasks.validateDraftVersion(context));
   assistantDrafts.register('assistant.task.start',context=>assistantTasks.start(context));
   resources.defer(()=>batchProcessing.close());
-  const assistantChanges=new AssistantChangeFeed(store,materials,modelAuthorization,ids=>{
-    if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant input is no longer permitted',409);
+  const assistantChanges=new AssistantChangeFeed(store,materials,modelAuthorization,async ids=>{
+    if(!await evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant input is no longer permitted',409);
   });
+  await assistantChanges.initialize();
   // Reuse the existing Central poll; the routine does not depend on a material
   // change, and a change-feed failure cannot suppress a due occurrence.
-  setMaterialConsumerTick(()=>{
-    try{assistantChanges.tick();late.tickAssistantFollowup();}
+  setMaterialConsumerTick(async()=>{
+    try{await assistantChanges.tick();late.tickAssistantFollowup();}
     finally{
-      try{assistantRoutines.tick();}
+      try{await assistantRoutines.tick();}
       finally{void late.assistantOnboarding?.tick()?.catch(()=>{});}
     }
   });
@@ -544,15 +579,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Emit only our fixed-schema events, never serialize arbitrary request/error objects.
   const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,hotwords,voiceprints,voiceprintPlugin,auxiliaryAsr,refinement}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
   const ownerIdentity=new OwnerIdentityService(store,{voiceprints,configService,invalidation});
+  await ownerIdentity.initialize();
   const ambientContext=new AmbientContextResolver({store,ownerIdentity,voiceprints});
   late.ambientContext=ambientContext;
-  resources.defer(invalidation.subscribe('identityUpdated',({profile})=>{
+  resources.defer(invalidation.subscribe('identityUpdated',async({profile})=>{
     if(!profile.confirmed)return;
-    const shadowed=configService.current(assistantConfigDomain).dedupCrossSourceContent?listShadowedCaptureIds(store):new Set<string>();
-    ownerQuestions.resolveWhere(question=>{
+    const shadowed=configService.current(assistantConfigDomain).dedupCrossSourceContent?await listShadowedCaptureIds(store):new Set<string>();
+    await ownerQuestions.resolveWhere(async question=>{
       if(question.provider.id!=='mote.memory-owner-question')return false;
-      let mat:ReturnType<typeof materials.get>|undefined;
-      if(question.materialId){try{mat=materials.get(question.materialId);}catch{mat=undefined;}}
+      let mat:Awaited<ReturnType<typeof materials.get>>|undefined;
+      if(question.materialId){try{mat=await materials.get(question.materialId);}catch{mat=undefined;}}
       const callCtx=mat?ownerIdentity.resolveCallContext(mat.title):undefined;
       if(callCtx?.ownerAlwaysPresent)return true;
       const text=`${question.title}\n${question.prompt}\n${question.reason??''}`;
@@ -565,7 +601,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       return false;
     },'auto_resolved_by_identity');
   }));
-  const resolveAssistantTimeZone=()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone});
+  const resolveAssistantTimeZone=async()=>resolveDefaultTimeZone({devices:await store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone});
   const goalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({
     store,commitments:assistantCommitments,matters:assistantMatters,routines:assistantRoutines,
     reader:evidenceReader,actions:()=>workDomains.actions,cards:assistantCards,questions:ownerQuestions,tasks:assistantTasks,
@@ -575,9 +611,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   goalsAndIdeasRef=goalsAndIdeas;
   const contextRecall=new ContextRecallService(store,evidenceReader,{ownerIdentity,cards:assistantCards,commitments:assistantCommitments});
   pluginCenter.processingHost=createProcessingPackageHost(workflows,processing.runtime,()=>processingServices.port.phase==='active');
-  pluginCenter.registerPlugin(voiceprintPlugin.registration);
-  pluginCenter.registerPlugin(auxiliaryAsr.registration);
-  const localImages=assembleLocalImages({plugins:pluginCenter,mediaAssets,mediaPreparation,processing,media,usage:usageLedger});
+  await pluginCenter.registerPlugin(voiceprintPlugin.registration);
+  await pluginCenter.registerPlugin(auxiliaryAsr.registration);
+  const localImages=await assembleLocalImages({plugins:pluginCenter,mediaAssets,mediaPreparation,processing,media,usage:usageLedger});
   const memoryConfiguration=(id?:string,model?:string)=>{const selected=modelSettings.select('memory',id);return modelConfiguration(selected.id,{...selected.settings,...(model?{model}:{})},modelSettings.view().revision);};
   const disposeCaptureMemoryIntake=installCaptureMemoryIntake(store,materialMemoryWork,input=>modelAuthorizationHost.capture(input));
   resources.defer(disposeCaptureMemoryIntake);
@@ -593,7 +629,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     resolveMemoryPreparation:contract=>memoryPipeline.conversationPreparation(contract),
     selection:config=>{const selected=modelSettings.select('memory',typeof config?.profileId==='string'?config.profileId:undefined);
       return {...modelConfiguration(selected.id,{...selected.settings,...(typeof config?.modelOverride==='string'?{model:config.modelOverride}:{})},modelSettings.view().revision),configured:agent.configuredFor(selected.id)};},
-    resolveEvidence:page=>({records:materials.evidence([...new Set(page.spans.flatMap(span=>span.evidenceId?[span.evidenceId]:[]))]),
+    resolveEvidence:async page=>({records:await materials.evidence([...new Set(page.spans.flatMap(span=>span.evidenceId?[span.evidenceId]:[]))]),
       ranges:page.spans.map(span=>({id:span.evidenceId!,offset:span.evidenceOffset!,length:span.pageRange.end-span.pageRange.start}))}),
     // The processor owns one receipt through model, parsing and publication.
     // Keep queryAgent admission/diagnostics without metering the same run twice.
@@ -612,18 +648,18 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const semanticArtifacts=async(ids:string[],operationId?:string,mode?:'lifecycle')=>{
     const ready:string[]=[];
     for(const id of ids){
-      const artifact=store.archive.get(id);if(!artifact)continue;
+      const artifact=await store.archive.get(id);if(!artifact)continue;
       if(artifact.kind==='semantic'){ready.push(id);continue;}
       if(artifact.kind!=='segment'||artifact.metadata.complete!==true)continue;
-      const jobs=workflows.enqueue([{name:'semantic',processor:'mote.segment-understanding',inputs:[],artifactInputs:[{id,revision:artifact.revision}],config:{artifactId:id,modelFingerprint:semanticSelection().fingerprint}}]);
-      if(operationId)linkOperationParent(store,operationId,executor.get(jobs.semantic)!.operationId);
+      const jobs=await workflows.enqueue([{name:'semantic',processor:'mote.segment-understanding',inputs:[],artifactInputs:[{id,revision:artifact.revision}],config:{artifactId:id,modelFingerprint:semanticSelection().fingerprint}}]);
+      if(operationId)await linkOperationParent(store,operationId,(await executor.get(jobs.semantic))!.operationId);
       await workflows.tick();
-      const row=store.db.prepare('SELECT state,payload_json AS json,error,available_at FROM jobs WHERE id=?').get(jobs.semantic)!;
-      if(row.state==='stale')continue;
-      if(mode==='lifecycle'&&(row.state==='waiting'||row.state==='running'))throw new ExecutionFailure('waiting',String(row.error??'semantic_processing_pending'),Number(row.available_at)>Date.now()?Math.max(1000,Number(row.available_at)-Date.now()):5000);
+      const row=await executor.get(jobs.semantic);
+      if(!row||row.state==='superseded')continue;
+      if(mode==='lifecycle'&&(row.state==='waiting'||row.state==='running'))throw new ExecutionFailure('waiting',String(row.error??'semantic_processing_pending'),row.availableAt>Date.now()?Math.max(1000,row.availableAt-Date.now()):5000);
       if(mode==='lifecycle'&&(row.state==='failed'||row.state==='blocked'))throw new ExecutionFailure('blocked',row.state==='failed'?'semantic_processing_failed':'semantic_processing_blocked');
       if(row.state!=='succeeded')throw new StoreError('Semantic processing is pending or blocked',409);
-      ready.push(...JSON.parse(String(row.json)).outputs);
+      ready.push(...(await workflows.completedOutputs(jobs.semantic)).map(output=>output.id));
     }
     return [...new Set(ready)];
   };
@@ -633,17 +669,17 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(deferBackgroundStart)deferredBackgroundTicks.push(fn);
     else fn();
   };
-  app.addHook('onReady',async()=>{batchProcessing.start();});
+  app.addHook('onReady',async()=>{await batchProcessing.start();});
   app.addHook('onReady',async()=>{
     runOrDeferBackgroundTick(()=>{
-      try{assistantChanges.tick();}
-      finally{assistantRoutines.tick();}
+      void assistantChanges.tick().finally(()=>assistantRoutines.tick()).catch(error=>app.log.error(error));
     });
   });
   app.addHook('onReady',async()=>{
     runOrDeferBackgroundTick(()=>{
-      void sourcePipelines.tick().catch(()=>{});
-      void materialOrganizer.tick(200).catch(()=>{});
+      // The organizer also advances the Material index. Manual workers own
+      // their drains, including recovery of already admitted work.
+      if(dependencies?.backgroundWorker!==false)void materialOrganizer.tick(200).catch(error=>app.log.error(error));
     });
   });
   const sourceIntegration=createC10Integration({
@@ -697,7 +733,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     reply.header('X-Content-Type-Options','nosniff').header('Referrer-Policy','no-referrer');
     if(isApi)reply.header('Cache-Control','no-store');
     if(req.method==='OPTIONS'||req.routeOptions.url==='/api/health'||!isApi||(req.method==='POST'&&['/api/connections/redeem','/api/login/exchange','/api/login/requests','/api/login/poll','/api/login/ack'].includes(req.routeOptions.url??'')))return;
-    const playback=late.playbackAuthorization(req);
+    const playback=await late.playbackAuthorization(req);
     if(validBearer(req)||playback){
       if(!playback)assignRequestPin(req,reply);
       return;
@@ -725,13 +761,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(error instanceof ConfigServiceError)return reply.code(error.statusCode).send({error:error.code,message:error.code==='config_conflict'?moteText('配置已发生变化，刷新后重试。'):moteText('配置未能应用，检查配置状态后重试。'),requestId:req.id});
     reply.code(failure.status).send({error:failure.category,message:failure.message,...(failure.reason?{reason:failure.reason}:{}),requestId:req.id});
   });
-  routes.add('mote.connections',connectionsFeature({config,connectors:configService.current(connectorsConfigDomain),connections,connectionIdentity,serverVersion,store}));
+  routes.add('mote.connections',connectionsFeature({config,connectors:configService.current(connectorsConfigDomain),connections,connectionIdentity,serverVersion,store,sources,control:pluginCenter.control}));
   const workDomains=await prepareWorkDomains({routes,store,resources,executor,evidenceReader,query:query.insight,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),agent,modelSettings,isClosing:()=>serverLifecycle.isClosing(),diagnostics,activity:{store,operations:executionPlatform.trusted().operations,isCollector:request=>Boolean(credential(request))},actions:{store,files,agent,executor,configService,semanticArtifacts,sources,connections,pluginCenter,credential,connectionIdentity,assistantTasks,evidenceReader,ownerCalendarAuthority:{conversations,assertContext:assertModelEvidence},externalCalendarAuthority:{enabled:()=>configService.current(connectorsConfigDomain).mcpEnabled},queryAgent:(input,operation,moduleId,usageOwner)=>query.queryAgent(input,operation,moduleId,usageOwner)}});
   const {connectors}=await assembleConnectors({app,resources,pluginStorage:foundation.pluginStorage,backendContext,memoryRecipeSettings,diagnostics,memoryStrategies,files,sources,store,evidenceReader,materials,sourcePipelines,materialOrganizers:materialOrganizer,processing:workflows,bootstrap:facts,configService,validOwnerBearer:header=>validBearer({headers:{authorization:header}}),connections,authorizationPlatform,externalCalendar:workDomains.externalCalendar,connectorTesting:dependencies?.connectorTesting,additionalManifests:dependencies?.connectorManifests});
   // Official connector packages install through Plugin Center into this live host.
   pluginCenter.connectorHost=connectors;
   for(const connectorPlugin of createBundledConnectorPlugins(()=>pluginCenter.connectorHost)){
-    pluginCenter.registerPlugin(connectorPlugin);
+    await pluginCenter.registerPlugin(connectorPlugin);
   }
   earlyCordisServices.connectors.bindHost(connectors);
   // Built-in Google/Lark calendar writes stay deployment connectors: they reuse
@@ -755,34 +791,39 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const understandConversation:NonNullable<import('./memory-pipeline.js').MemoryPhasePorts['understand']>=async input=>{
     const refs=[...new Set(input.ranges.map(range=>input.materialRefs[range.id]))];
     if(refs.length!==1||!refs[0])return;
-    const material=materials.get(refs[0]);
+    const material=await materials.get(refs[0]);
     if(!material||material.kind!=='mote.coding-session')return;
     if(material.schemaVersion<CODING_DIALOGUE_SCHEMA_VERSION)throw new ExecutionFailure('blocked','coding_dialogue_not_clean');
-    const pages=materials.conversationInputs(material.ref,input.ranges);
+    const pages=await materials.conversationInputs(material.ref,input.ranges);
     const configuration=input.job.configuration!;
     return withQueryModelAuthority({question:'',traceContext:{jobId:input.job.id,batchId:input.parentGrant.stepId},signal:input.signal},'memories',async signal=>{
-    const jobs=workflows.enqueue([{name:'conversation',processor:'mote.coding-conversation-understanding',materialInputs:pages,
+    const jobs=await workflows.enqueue([{name:'conversation',processor:'mote.coding-conversation-understanding',materialInputs:pages,
       config:{memoryPreparation:true,modelFingerprint:configuration.fingerprint,profileId:configuration.profileId,modelOverride:configuration.model,
         contextTime:input.job.contextTime,timeZone:input.job.timeZone,language:input.job.language,generationContract:input.generationContract,processingMaterialInputs:input.materialInputs.map(pin=>({materialId:pin.materialId,required:pin.required,fingerprint:pin.fingerprint,evidenceIds:pin.evidenceIds.filter(id=>input.ranges.some(range=>range.id===id))}))}}],input.parentGrant);
-    linkOperationParent(store,'memory:'+input.job.id,executor.get(jobs.conversation)!.operationId);
+    await linkOperationParent(store,'memory:'+input.job.id,(await executor.get(jobs.conversation))!.operationId);
     const abort=()=>executor.abortLocal(jobs.conversation);signal.addEventListener('abort',abort,{once:true});
     try{await executor.drain([jobs.conversation]);signal.throwIfAborted();}
     finally{signal.removeEventListener('abort',abort);}
-    const step=executor.get(jobs.conversation)!;
+    const step=await executor.get(jobs.conversation);
+    if(!step)throw new ExecutionFailure('stale','evidence_changed');
     if(step.state==='waiting'||step.state==='running')throw new ExecutionFailure('waiting',step.error??'semantic_processing_pending',step.availableAt>Date.now()?Math.max(1000,step.availableAt-Date.now()):60000);
     if(step.state!=='succeeded'){
-      const receipt=executor.failure(step.id);
+      const receipt=await executor.failure(step.id);
       throw retainFailureContext(new ExecutionFailure(step.state==='superseded'?'stale':step.state==='failed'?'permanent':'blocked',step.state==='blocked'?'semantic_processing_blocked':step.error??'semantic_processing_failed'),
         {...receipt,jobId:input.job.id,batchId:input.parentGrant.stepId,phase:'understanding',causeStepId:step.id,causeCode:receipt?.causeCode??step.error??'semantic_processing_failed',causeState:step.state});
     }
-    const row=store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(jobs.conversation)!;
-    return (JSON.parse(String(row.json)).outputs as string[]).map(id=>({id,revision:String(store.archive.revision(id)!)}));
+    return workflows.completedOutputs(jobs.conversation);
     });
   };
-  const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',defaultMemoryReviewMode:dependencies?.defaultMemoryReviewMode,ambientContext,topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
+  const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=await memoryRuntime({store,notesSource,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',defaultMemoryReviewMode:dependencies?.defaultMemoryReviewMode,ambientContext,topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
   memoryWorkingHost=working;memoryLifecycleHost=lifecycle;
 
-  const {imports,importServices}=assembleImports({agentContext:backendContext,store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
+  const importRequestSignal=(request:FastifyRequest)=>{
+    const pin=pins.get(request);
+    if(!pin)throw new StoreError('Request is no longer authorized',401);
+    return authorizationPlatform.requestSignal(pin);
+  };
+  const {imports,importServices}=await assembleImports({requestSignal:importRequestSignal,agentContext:backendContext,store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
 
   const {queryRuns,queryRunServices}=await prepareQueryRuns({configService,cliRuntimeHost,routes,resources,store,executor,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
@@ -792,14 +833,14 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     conversationAction:()=>workDomains.actionsServices.conversationAction,
     assistantRoutines,assistantOwner:req=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);}});
   late.historyBeforeSeq=workId=>queryRunServices.queryRuns.hasPayload(workId)?queryRunServices.queryRuns.payload<import('./plugins/query-preparation.js').SavedQuery>(workId).historyBeforeSeq:undefined;
-  sourcePipelines.setMemoryCandidateAllowed(candidate=>{
-    try{const input=materialMemoryWork.planningInput(candidate);return evidenceReader.materialAllowedForMemory(candidate.ref,new EvidenceExposurePolicy(),input.required);}
+  sourcePipelines.setMemoryCandidateAllowed(async candidate=>{
+    try{const input=await materialMemoryWork.planningInput(candidate);return await evidenceReader.materialAllowedForMemory(candidate.ref,new EvidenceExposurePolicy(),input.required);}
     catch{return false;}
   });
   resources.defer(()=>{sourcePipelines.setMemoryCandidateAllowed(undefined);});
 
   async function diagnosticProjection() {
-    const devices=store.devices(),storage=await storageSummary(store);
+    const devices=await store.devices(),storage=await storageSummary(store);
     const counts={pending:0,failed:0,indexed:0,textReady:0};
     for(const row of storage.indexing as {status:string;count:number}[]){
       if(row.status==='pending')counts.pending=row.count;
@@ -807,7 +848,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       else if(row.status==='indexed')counts.indexed=row.count;
       else if(row.status==='text_ready')counts.textReady=row.count;
     }
-    return {execution:{failureReceipts:executor.failureDiagnostics(),llm:llmGate.snapshot(),delegated:executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes}};
+    return {execution:{failureReceipts:executor.failureDiagnostics(),llm:llmGate.snapshot(),delegated:await executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes}};
   }
   async function systemStatus() {
     const profiles=modelSettings.profiles(),current=modelSettings.current(),unbounded=profiles.some(p=>p.settings.agentTimeoutMs===null),agentTimeouts=profiles.map(p=>p.settings.agentTimeoutMs).filter((value):value is number=>value!==null);
@@ -817,7 +858,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
 
   app.addHook('onSend',async(req,reply,payload)=>{
     if(!req.url.startsWith('/api/')||req.method==='HEAD')return payload;
-    const ownerRead=reply.statusCode<400&&['/api/nav-state','/api/status','/api/storage-statistics','/api/assistant-cards','/api/assistant/followup/retry-blocked'].includes(req.routeOptions.url??'');
+    const ownerRead=reply.statusCode<400&&(responseReadFences.has(req)||['/api/nav-state','/api/status','/api/storage-statistics','/api/assistant-cards','/api/assistant/followup/retry-blocked'].includes(req.routeOptions.url??''));
     if(ownerRead)assertRequestActive(req);
     if(reply.statusCode<200||reply.statusCode>=300||reply.statusCode===204||reply.statusCode===205)return payload;
     if(req.url.startsWith('/api/login/')||req.url.startsWith('/api/connections/'))return payload;
@@ -841,7 +882,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     const compressed=await compressApiBuffer(raw,encoding);
     if(ownerRead){
       assertRequestActive(req);
-      if(responseReadFences.get(req)?.()===false){
+      if(await responseReadFences.get(req)?.()===false){
         reply.removeHeader('etag');
         throw new StoreError('Projection changed during compression',503);
       }
@@ -895,14 +936,14 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   configService.setHandler(connectorsConfigDomain,(next,previous)=>({apply:()=>{},publish:()=>connectors.configureSyncInterval(next.syncIntervalMs),rollback:()=>connectors.configureSyncInterval(previous.syncIntervalMs)}));
   const assistantNotifications=new AssistantNotifications(assistantCards,()=>configService.current(notificationsConfigDomain));
   const assistantWorkbench=new AssistantWorkbench(store,evidenceReader,assistantMatters,assistantCommitments,memoryOwnerPublication);
-  const ownerDefaultTimeZone=(explicit?:string)=>resolveDefaultTimeZone({
+  const ownerDefaultTimeZone=async(explicit?:string)=>resolveDefaultTimeZone({
     explicitTimeZone:explicit,
-    devices:store.devices(),
+    devices:await store.devices(),
     actionsTimeZone:configService.current(actionsConfigDomain).timeZone,
     notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone,
   });
-  const assistantFollowup=new AssistantFollowup(store,materials,evidenceReader,assistantCards,assistantCommitments,assistantMatters,batchProcessing,ids=>{
-    if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
+  const assistantFollowup=new AssistantFollowup(store,materials,evidenceReader,assistantCards,assistantCommitments,assistantMatters,batchProcessing,async ids=>{
+    if(!await evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
   },undefined,modelAuthorization,automaticEvidenceAllowed,diagnostics,ownerQuestions,input=>{
     const settings=modelSettings.select('chat',input?.modelProfileId).settings;
     const budget=input?.modelBudget??queryModelBudget({...settings,model:input?.modelOverride??settings.model},cliRuntimeHost,'followup');
@@ -919,18 +960,19 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     ownerIdentity,
     ambientContext,
   });
-  const runAssistantLifecycleSweep=(nowIso?:string)=>{
+  await assistantFollowup.initialize();
+  const runAssistantLifecycleSweep=async(nowIso?:string)=>{
     const cfg=configService.current(assistantConfigDomain);
-    const timeZone=ownerDefaultTimeZone();
-    const cardsResult=assistantCards.autoArchiveExpired({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
-    const commitmentsResult=goalsAndIdeas.goals.autoArchiveExpiredCommitments({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
+    const timeZone=await ownerDefaultTimeZone();
+    const cardsResult=await assistantCards.autoArchiveExpired({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
+    const commitmentsResult=await goalsAndIdeas.goals.autoArchiveExpiredCommitments({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
     return {archivedCardIds:cardsResult.archivedCardIds,archivedCommitmentIds:commitmentsResult.archivedCommitmentIds};
   };
   if(dependencies?.backgroundWorker!==false){
     let initialSweepTimer:ReturnType<typeof setTimeout>|undefined;
-    const stopSweep=schedulePeriodicTask(6*3_600_000,()=>{runAssistantLifecycleSweep();});
+    const stopSweep=schedulePeriodicTask(6*3_600_000,()=>runAssistantLifecycleSweep());
     app.addHook('onReady',async()=>{
-      initialSweepTimer=setTimeout(()=>{try{runAssistantLifecycleSweep();}catch{}},15_000);
+      initialSweepTimer=setTimeout(()=>{void runAssistantLifecycleSweep().catch(()=>{});},15_000);
       initialSweepTimer.unref?.();
     });
     resources.beforeClose(()=>{
@@ -942,13 +984,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};
   resources.beforeClose(async()=>{late.tickAssistantFollowup=()=>{};await assistantFollowup.close();});
   app.addHook('onReady',async()=>{runOrDeferBackgroundTick(()=>{late.tickAssistantFollowup();});});
-  const assistantOnboarding=new AssistantOnboarding(store,materials,evidenceReader,modelAuthorization,memoryPipeline,availableModelConnections,ids=>{
-    if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Onboarding evidence is no longer permitted',409);
+  const assistantOnboarding=new AssistantOnboarding(store,materials,evidenceReader,modelAuthorization,memoryPipeline,availableModelConnections,async ids=>{
+    if(!await evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Onboarding evidence is no longer permitted',409);
   },ref=>materialMemoryWork.sourceRequirements(ref),sourcePipelines,ownerQuestions,diagnostics);
   late.assistantOnboarding=assistantOnboarding;
   resources.beforeClose(()=>assistantOnboarding.close());
   app.addHook('onReady',async()=>{runOrDeferBackgroundTick(()=>{void assistantOnboarding.tick().catch(()=>{});});});
-  workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{policy:()=>assistantFollowup.followupPolicy(),status:()=>assistantFollowup.feedStatus(),retryBlocked:active=>assistantFollowup.retryBlocked(assistantChanges,active)},credential,assertRequestActive});
+  workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{status:()=>assistantFollowup.feedStatus(),retryBlocked:active=>assistantFollowup.retryBlocked(assistantChanges,active)},credential,assertRequestActive});
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
     assistantGoals:goalsAndIdeas.goals,assistantIdeas:goalsAndIdeas.ideas,ownerIdentity,ambientContext,contextRecall,runAssistantLifecycleSweep,
@@ -979,55 +1021,49 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       signal=>query.queryAgent({...input,signal},operation,moduleId),
       input.signal,
     );
-  const getExcludedSourceIds=()=>modelAuthorization.view().excludedSourceIds;
-  const isBackgroundModelAuthorized=()=>modelAuthorization.view().state==='on';
-  const pluginQueryAutomatic=(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>{
-    const authorityView=modelAuthorization.view();
-    if(authorityView.state!=='on'){
-      return Promise.reject(new ProviderFailure(
-        {category:'blocked',code:'background_model_authorization_required',executionStarted:false,admissionWaiting:true,retryAfterMs:BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS},
-        'Background model processing needs owner authorization',
-      ));
-    }
-    const excluded=new Set(authorityView.excludedSourceIds);
-    if(excluded.size&&input.evidenceIds?.length){
-      const disclosures=modelAuthorizationHost.disclosure(input.evidenceIds);
-      if(disclosures.some(disclosure=>excluded.has(disclosure.sourceId))){
-        return Promise.reject(new ProviderFailure(
-          {category:'blocked',code:'background_model_authorization_required',executionStarted:false,admissionWaiting:true,retryAfterMs:BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS},
-          'Background model processing excludes one or more selected sources',
-        ));
+  const getExcludedSourceIds=async()=>(await modelAuthorization.view()).excludedSourceIds;
+  const isBackgroundModelAuthorized=async()=>(await modelAuthorization.view()).state==='on';
+  const pluginQueryAutomatic=async(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>{
+    const checkAuthority=async()=>{
+      const authorityView=await modelAuthorization.view();
+      let message:string|undefined;
+      if(authorityView.state!=='on'){
+        message='Background model processing needs owner authorization';
+      }else if(authorityView.excludedSourceIds.length&&input.evidenceIds?.length){
+        const excluded=new Set(authorityView.excludedSourceIds);
+        const disclosures=await modelAuthorizationHost.disclosure(input.evidenceIds);
+        if(disclosures.some(disclosure=>excluded.has(disclosure.sourceId))){
+          message='Background model processing excludes one or more selected sources';
+        }
       }
-    }
-    return query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights');
+      if(message)throw new ProviderFailure(
+        {category:'blocked',code:'background_model_authorization_required',executionStarted:false,admissionWaiting:true,retryAfterMs:BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS},
+        message,
+      );
+    };
+    await checkAuthority();
+    const result=await withQueryAuthority(checkAuthority,()=>query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights'));
+    await checkAuthority();
+    return result;
   };
-  if(backgroundWorker)executor.attachBackgroundWorker(backgroundWorker);
   resources.defer(()=>shutdownVectorWorkerPool());
   const insightAutoAnalyzer=new InsightAutoAnalyzer({
-    db:store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     isModelConfigured:()=>agent.configured,
     isBackgroundAuthorized:isBackgroundModelAuthorized,
     enabled:dependencies?.backgroundWorker!==false,
-    worker:backgroundWorker,
-    dbPath:bgWorkerDbPath,
   });
   resources.beforeClose(()=>insightAutoAnalyzer.close());
-  const notifyInsightCaptures=(ids:readonly string[])=>{
+  const notifyInsightCaptures=async(ids:readonly string[])=>{
     if(!ids.length)return;
-    const rows=store.db.prepare("SELECT context_at FROM items WHERE kind='capture' AND id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...new Set(ids)])) as Array<{context_at:string|null}>;
-    insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at).filter((value):value is string=>Boolean(value)));
+    insightAutoAnalyzer.notifyContentChanged(await store.captureTimes(ids));
   };
-  resources.defer(store.onEvidenceInvalidated((ids,deleted)=>{if(ids&&!deleted)notifyInsightCaptures(ids);}));
-  resources.defer(invalidation.subscribe('itemUpdated',event=>{if(event.captureId)notifyInsightCaptures([event.captureId]);}));
-  resources.defer(invalidation.subscribe('contentChanged',event=>{
+  resources.defer(store.onEvidenceInvalidated((ids,deleted)=>{if(ids&&!deleted)return notifyInsightCaptures(ids);}));
+  resources.defer(invalidation.subscribe('itemUpdated',event=>{if(event.captureId)return notifyInsightCaptures([event.captureId]);}));
+  resources.defer(invalidation.subscribe('contentChanged',async event=>{
     if(event.occurredAt?.length)insightAutoAnalyzer.notifyContentChanged(event.occurredAt);
     if(event.materialIds?.length){
-      const rows=store.db.prepare(`SELECT DISTINCT i.context_at FROM items i
-        JOIN evidence_links e ON e.target_type='capture' AND e.target_id='capture:'||i.id
-        WHERE e.owner_type='material_rev' AND json_extract(e.metadata_json,'$.material_id') IN (SELECT value FROM json_each(?))`)
-        .all(JSON.stringify([...new Set(event.materialIds)])) as Array<{context_at:string|null}>;
-      insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at).filter((value):value is string=>Boolean(value)));
+      insightAutoAnalyzer.notifyContentChanged(await materials.contextTimes(event.materialIds));
     }
   }));
   pluginCenter.onPluginStall=(pluginId,durationMs,label)=>{
@@ -1035,11 +1071,11 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   const factStream=new FactStreamReader(store,{getExcludedSourceIds});
   const insightCordisServices=await installInsightCordisHostServices(backendContext,{
-    pagesChanged:()=>{if(!serverLifecycle.isClosing())invalidation.bumpProjection(PLUGIN_BUILDS_REVISION);},
+    pagesChanged:()=>{if(!serverLifecycle.isClosing())publish(()=>invalidation.bumpProjection(PLUGIN_BUILDS_REVISION));},
     factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone,getExcludedSourceIds},
     ingest:{
       submitCapture:async input=>{
-        const res=ingress.pipeline.ingest(input as unknown as import('@mote/shared').CanonicalIngestEnvelopeInput);
+        const res=await ingress.pipeline.ingest(canonicalIngestEnvelopeSchema.parse(input));
         return {id:res.id,duplicate:res.deduplicated||res.shadowed};
       },
     },
@@ -1055,17 +1091,18 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   for(const insightPlugin of [
     createClimateMapHostPlugin(true,()=>invalidation.bumpProjection(CLIMATE_MAP_REVISION)),
     createBrowsingFootprintHostPlugin(),
-    createSpendingLedgerHostPlugin(true,backgroundWorker?{dbPath:bgWorkerDbPath,worker:backgroundWorker,getExcludedSourceIds}:undefined),
+    createSpendingLedgerHostPlugin(true),
     createTimeAllocationHostPlugin(),
     createLifePulseHostPlugin(),
   ]){
-    pluginCenter.registerPlugin(insightPlugin.build);
+    await pluginCenter.registerPlugin(insightPlugin.build);
     insightCordisServices.routes.registerFeatureRoute(insightPlugin.routeFor(insightCordisServices.routes));
   }
-  const agentViewPlugin=createAgentViewHostPlugin({archiveReader,diagnostics,evidenceReader});
-  pluginCenter.registerPlugin(agentViewPlugin.build);
+  const agentViewPlugin=createAgentViewHostPlugin({archiveReader,diagnostics,evidenceReader,
+    readRevision:async()=>JSON.stringify([await store.contextRevision(),evidenceReader.authorityEpoch()]),
+  });
+  await pluginCenter.registerPlugin(agentViewPlugin.build);
   insightCordisServices.routes.registerFeatureRoute(agentViewPlugin.routeFor(insightCordisServices.routes));
-  migrateLegacyInsightTables(store.db,pluginCenter);
   // The same hosted control owns trusted builds and installed packages. Restore
   // only after connector and Memory consumers have attached their live ports.
   await pluginControl.startBuilds();
@@ -1073,19 +1110,12 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const ownerAudioGuard=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required',403);};
   registerCalibrationSampleRoutes(app,{dataDir:facts.dataDir,owner:ownerAudioGuard});
   registerOwnerIdentityRoutes(app,ownerIdentity,ownerAudioGuard,{
-    preview:()=>scanIdentityReprocessCandidates(store,ownerIdentity.get(),materials,id=>memories.isCurrentEvidence(id)).summary,
+    preview:async()=>(await scanIdentityReprocessCandidates(store,ownerIdentity.get(),materials,id=>memories.isCurrentEvidence(id))).summary,
     reprocess:async()=>{
-      const scan=scanIdentityReprocessCandidates(store,ownerIdentity.get(),materials,id=>memories.isCurrentEvidence(id));
+      const identity=ownerIdentity.get();
+      const scan=await scanIdentityReprocessCandidates(store,identity,materials,id=>memories.isCurrentEvidence(id));
       const fp=scan.summary.identityFingerprint;
       if(!scan.candidates.length)return {queued:0,jobIds:[],supersededMemoryIds:[],identityFingerprint:fp};
-      const allEvidenceIds=[...new Set(scan.candidates.flatMap(candidate=>candidate.evidenceIds))];
-      if(allEvidenceIds.length&&store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_checkpoints'").get()){
-        store.db.exec('BEGIN IMMEDIATE');
-        try{
-          store.db.prepare('DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?))').run(JSON.stringify(allEvidenceIds));
-          store.db.exec('COMMIT');
-        }catch(error){if(store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
-      }
       const profile=modelSettings.select('memory');
       const runAutomatically=agent.configuredFor(profile.id);
       const jobIds:string[]=[];
@@ -1096,16 +1126,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
         const batchEvidence=[...new Set(slice.flatMap(candidate=>candidate.evidenceIds))];
         if(!batchEvidence.length)continue;
         const originKey=`${IDENTITY_REPROCESS_ORIGIN_PREFIX}${fp}:${offset/IDENTITY_REPROCESS_CANDIDATES_PER_BATCH}:${runTag}`;
-        const created=await modelAuthorizationHost.manual('owner-identity-reprocess:'+randomUUID(),late.availableModelConnections(),async()=>{
-          const job=memoryPipeline.create({
-            evidenceIds:batchEvidence,
-            originKey,
-            modelProfileId:profile.id,
-            modelOverride:modelSettings.view().defaultModels?.memory,
-          });
-          if(runAutomatically)void memoryPipeline.run(job.id).catch(()=>{});
-          return job;
-        });
+        const created=await modelAuthorizationHost.manual('owner-identity-reprocess:'+randomUUID(),late.availableModelConnections(),()=>memoryPipeline.reprocessOwnerInputs({
+          evidenceIds:batchEvidence,originKey,modelProfileId:profile.id,modelOverride:modelSettings.view().defaultModels?.memory,
+        },()=>ownerIdentity.get().fingerprint===identity.fingerprint,runAutomatically));
         jobIds.push(created.id);
         queued+=slice.length;
       }
@@ -1116,17 +1139,17 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     store,
     annotations:materials.annotations,
     owner:ownerAudioGuard,
-    syncSourceRecord:sourceId=>{sources.contexts.syncSourceRecord(sourceId);},
-    refreshMaterial:materialId=>{const ref=materials.refreshItemAnnotation(materialId);invalidation.onItemAnnotated({targetType:'item',targetId:materialId,materialId,changed:Boolean(ref)});return ref;},
-    refreshSourceMaterials:sourceId=>{const ids=materials.refreshSourceAnnotation(sourceId);invalidation.onSourceAnnotated({sourceId,materialIds:ids});return ids;},
+    syncSourceRecord:async sourceId=>{await sources.contexts.syncSourceRecord(sourceId);},
+    refreshMaterial:async materialId=>{const ref=await materials.refreshItemAnnotation(materialId);await invalidation.onItemAnnotated({targetType:'item',targetId:materialId,materialId,changed:Boolean(ref)});return ref;},
+    refreshSourceMaterials:async sourceId=>{const ids=await materials.refreshSourceAnnotation(sourceId);await invalidation.onSourceAnnotated({sourceId,materialIds:ids});return ids;},
     findMaterialsForCapture:captureId=>materials.findMaterialIdsForCapture(captureId),
-    getSourceOwnerRelation:sourceId=>{try{return sources.getSource(sourceId).ownerRelation??null;}catch{return null;}},
+    getSourceOwnerRelation:async sourceId=>{try{return (await sources.getSource(sourceId)).ownerRelation??null;}catch(error){if(!isAbsentSource(error))throw error;return null;}},
     reprocess:async({materialIds,captureIds,originKey})=>{
       const evidenceIds=new Set<string>();
       for(const matId of materialIds){
-        const mat=materials.get(matId);
+        const mat=await materials.get(matId);
         if(!mat||mat.coverage.state!=='complete')continue;
-        for(const id of materials.evidenceIds(mat.ref))evidenceIds.add(id);
+        for(const id of await materials.evidenceIds(mat.ref))evidenceIds.add(id);
       }
       for(const capId of captureIds??[])evidenceIds.add(capId);
       const allIds=[...evidenceIds];
@@ -1140,13 +1163,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
         const key=allIds.length>chunkSize?`${originKey}:${offset/chunkSize}`:originKey;
         try{
           const created=await modelAuthorizationHost.manual('owner-annotation:'+randomUUID(),late.availableModelConnections(),async()=>{
-            const job=memoryPipeline.create({
+            const job=await memoryPipeline.create({
               evidenceIds:chunk,
               originKey:key,
               modelProfileId:profile.id,
               modelOverride:modelSettings.view().defaultModels?.memory,
             });
-            if(runAutomatically)void memoryPipeline.run(job.id).catch(()=>{});
+            if(runAutomatically)memoryPipeline.startOnCommit(job.id);
             return job;
           });
           jobIds.push(created.id);
@@ -1167,7 +1190,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     routes,
     files:{withMediaOwnerBatch,withMediaOwnerIntent,processing,ingress,sourceOwner,credential,evidenceReader,diagnostics,setPlaybackAuthorization:authorize=>{late.playbackAuthorization=authorize;},filesSource:filesPlatform},
     capture:{store,configService,connections,credential,assertRequestActive,diagnostics,evidenceReader,files,ingress,executor,maintenanceWorker},
-    sources:{credential,evidenceReader,sources,store,materials,sourcePipelines},
+    sources:{credential,evidenceReader,sources,store,materials,sourcePipelines,noteProjection:notesSource.projection},
     notes:{assertRequestActive,connections,credential,diagnostics,files,ingress,notesSource,notesCapture},
   });
   routes.add('mote.sync',(app:FastifyInstance)=>syncIngress.routes(app,{
@@ -1196,7 +1219,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     for(const tick of deferredBackgroundTicks.splice(0))tick();
   };
   if(!deferBackgroundStart)startDispatch();
-  return {app,startBackgroundWork,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,backgroundWorker,interactiveWorker,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  return {app,startBackgroundWork,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

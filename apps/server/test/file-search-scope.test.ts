@@ -37,7 +37,7 @@ async function fixture(t:any,query?:QueryAgent['query']){
 test('a source-only conversation reads file chunks and locations on demand without another source on the same device',async t=>{
  let f!:Awaited<ReturnType<typeof fixture>>,failure:unknown,visible='';
  f=await fixture(t,async input=>{
-  const bridge=await startBridge(f.node.featureServices.archiveReader,input);
+  const bridge=await startBridge(f.node.featureServices.archiveReader,{...input,hostContextToolMode:'catalog'});
   try{
    assert.equal(input.evidenceIds,undefined);assert.deepEqual(bridge.seedEvidence,[]);
    const call=async(tool:string,args:unknown)=>{const response=await fetch(bridge.url+'/'+tool,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});const body=await response.json() as any;assert.equal(response.status,200,JSON.stringify(body));return body;};
@@ -54,9 +54,9 @@ test('a source-only conversation reads file chunks and locations on demand witho
  visible=await f.upload('visible','selected','GENERATED_VISIBLE_FILENAME.txt','Generated shared needle selected body','2026-10-02T00:00:00Z');
  await f.upload('archive','hidden','GENERATED_HIDDEN_FILENAME.txt','Generated shared needle hidden body','2026-10-02T00:00:00Z','original');
  await f.node.processing.tick();while(await f.node.materialOrganizer.tick(100));
- const id=f.node.conversations.main().id,admitted=await f.api('POST','/api/conversations/messages',{conversationId:id,clientRequestId:randomUUID(),question:'Generated source file question',scope:{kind:'selection',sourceIds:['visible']}});assert.equal(admitted.statusCode,202,admitted.body);
+ const id=(await f.node.conversations.main()).id,admitted=await f.api('POST','/api/conversations/messages',{conversationId:id,clientRequestId:randomUUID(),question:'Generated source file question',scope:{kind:'selection',sourceIds:['visible']}});assert.equal(admitted.statusCode,202,admitted.body);
  let message:any;const deadline=Date.now()+10000;
- do{message=f.node.conversations.message(admitted.json().id);if(['completed','failed'].includes(message.status))break;await new Promise(resolve=>setTimeout(resolve,10));}while(Date.now()<deadline);
+ do{message=await f.node.conversations.message(admitted.json().id);if(['completed','failed'].includes(message.status))break;await new Promise(resolve=>setTimeout(resolve,10));}while(Date.now()<deadline);
  if(failure)throw failure;assert.equal(message.status,'completed',JSON.stringify(message));
 });
 
@@ -68,7 +68,7 @@ test('file search exposes scoped locations and current availability, and a chunk
  const archived=await upload('archive','archived','Generated archived.txt','Generated archived original','2026-10-02T00:00:00Z','original');
  await node.processing.tick();
  while(await node.materialOrganizer.tick(100));
- node.sources.reportStatus('visible',{state:'error',code:'generated_offline'});
+ await node.sources.reportStatus('visible',{state:'error',code:'generated_offline'});
  const view=await api('GET',`/api/files/${visible}/view?deviceId=device-a`);assert.equal(view.statusCode,200,view.body);
  const projected=fileViewSchema.parse(view.json());assert.equal(projected.coverage.extraction.status,'ready');assert.equal(projected.canOpenOriginal,false);
  const filename=await api('GET','/api/context/retrieve?source=file&deviceId=device-a&query=filename');assert.equal(filename.statusCode,200,filename.body);
@@ -102,7 +102,7 @@ test('file search exposes scoped locations and current availability, and a chunk
  const nextMetadata=await api('GET',metadataUrl+'&cursor='+encodeURIComponent(firstMetadata.json().nextCursor));assert.equal(nextMetadata.statusCode,200,nextMetadata.body);assert.deepEqual(nextMetadata.json().items.map((item:any)=>item.id),[older]);assert.equal(nextMetadata.json().nextCursor,null);
  const firstCatalog=await api('GET','/api/sources/visible/catalog?parent='+encodeURIComponent('file:///generated/visible/')+'&limit=1');assert.equal(firstCatalog.statusCode,200,firstCatalog.body);assert.equal(typeof firstCatalog.json().nextCursor,'string');
  const initialCounts=await api('GET','/api/sources/visible/catalog?after=2026-09-15T00%3A00%3A00Z');assert.equal(initialCounts.json().directories[0].files,1);
- const bridge=await startBridge(node.featureServices.archiveReader,{question:'Generated file query',deviceId:'device-a',executionLane:'interactive'} as any);
+ const bridge=await startBridge(node.featureServices.archiveReader,{question:'Generated file query',hostContextToolMode:'catalog',deviceId:'device-a',executionLane:'interactive'} as any);
  try{
   const send=async(tool:string,args:unknown)=>{const response=await fetch(bridge.url+'/'+tool,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});return {status:response.status,body:await response.json() as any};};
   const search=await send('search_context',{source:'file',query:'尾句'});assert.equal(search.status,200,JSON.stringify(search.body));
@@ -144,26 +144,64 @@ test('file search exposes scoped locations and current availability, and a chunk
  assert.ok(older);
 });
 
+test('pausing a folder withdraws its material, excerpts and pinned reader without deleting either copy',async t=>{
+ const {node,api,upload}=await fixture(t),body='Generated AuroraShelf opaque payload',at='2026-10-02T00:00:00Z';
+ const id=await upload('archive','same','Folder copy.txt',body,at,'original');
+ await upload('private','same','Independent copy.txt',body,at);
+ await node.processing.tick();
+ while(await node.materialOrganizer.tick(100));
+ await node.materials.index!.tick();
+ const get=async(path:string)=>{
+  const result=await api('GET','/api/'+path);
+  assert.equal(result.statusCode,200,result.body);return result.json();
+ };
+ const browse='library/browse?query=AuroraShelf';
+ const before=await get(browse);
+ assert.equal(before.items.length,2);
+ const {material,preview}=before.items.find((entry:any)=>entry.material.origin.sourceId==='archive');
+ assert.match(preview.sourceExcerpt,/AuroraShelf/);
+ const base='materials/'+material.id,revision=material.revision;
+ const chunk=(await node.files.chunks(id))[0];
+ const paths=['capture-browser/'+id,'captures/'+chunk.id,base,base+'/revisions/'+revision,...['members','read','source-view'].map(p=>base+'/'+p+'?revision='+revision)];
+ for(const path of paths)await get(path);
+ assert.equal((await api('PATCH','/api/sources/archive',{enabled:false})).statusCode,200);
+ assert.equal((await api('GET','/api/files/'+id+'/content')).statusCode,404);
+ for(const path of [browse,'library/catalog','materials']){
+  const page=await get(path);
+  assert.deepEqual(page.items.map((item:any)=>(item.material??item).origin.sourceId),['private'],path);
+  assert.doesNotMatch(JSON.stringify(page),/Folder copy|Generated archive/);
+ }
+ for(const path of paths){
+  const denied=await api('GET','/api/'+path);
+  assert.equal(denied.statusCode,404,path);
+  assert.doesNotMatch(denied.body,/AuroraShelf|Folder copy/);
+ }
+ assert.equal((await api('PATCH','/api/sources/archive',{enabled:true})).statusCode,200);
+ assert.equal((await api('GET','/api/files/'+id+'/content')).body,body);
+ assert.match((await get(base+'/read?revision='+revision)).text,/AuroraShelf/);
+ assert.equal((await get(browse)).items.length,2);
+});
+
 test('a device-reported missing original retains its independently authorized snapshot text',async t=>{
  const {node,api,upload}=await fixture(t),body='Generated snapshot retained after origin loss',id=await upload('visible','missing','Generated missing file.txt',body,'2026-10-01T00:00:00Z');
  await node.processing.tick();
- const manifest=JSON.parse(node.files.version(id).manifest) as FileRevision;
+ const manifest=JSON.parse((await node.files.version(id)).manifest) as FileRevision;
  const removed={...manifest,previousRevision:manifest.item.revision,sha256:undefined,item:{...manifest.item,revision:'deleted:generated',observedAt:'2026-10-03T00:00:00Z',deleted:true}};
  const response=await api('PUT','/api/file-sync/v1/revisions',removed);assert.equal(response.statusCode,200,response.body);
- node.files.sweep();
- const chunks=node.files.chunks(id);assert.ok(chunks.length);assert.equal(node.featureServices.evidenceReader.contextDependenciesAllowed([id,chunks[0].id]),true);
+ await node.files.sweep();
+ const chunks=await node.files.chunks(id);assert.ok(chunks.length);assert.equal(await node.featureServices.evidenceReader.contextDependenciesAllowed([id,chunks[0].id]),true);
  const view=await api('GET',`/api/files/${id}/view`);assert.equal(view.statusCode,200,view.body);assert.equal(view.json().originMissing,true);assert.equal(view.json().canOpenOriginal,false);
  const excerpt=await node.featureServices.archiveReader.readFileEvidence!({id,offset:0,length:body.length});assert.equal(excerpt.record?.ocrText,body);
  const found=await api('GET','/api/context/retrieve?source=file&query=retained');assert.equal(found.statusCode,200,found.body);assert.ok(found.json().items.some((item:any)=>item.fileView?.captureId===id));
  const catalog=await api('GET','/api/sources/visible/catalog?parent='+encodeURIComponent('file:///generated/visible/'));assert.equal(catalog.statusCode,200,catalog.body);assert.deepEqual(catalog.json().items.map((item:any)=>item.evidenceId),[id]);
- const disabled=await api('PATCH','/api/sources/visible',{enabled:false});assert.equal(disabled.statusCode,200,disabled.body);assert.equal(node.featureServices.evidenceReader.contextDependenciesAllowed([id,chunks[0].id]),false);
+ const disabled=await api('PATCH','/api/sources/visible',{enabled:false});assert.equal(disabled.statusCode,200,disabled.body);assert.equal(await node.featureServices.evidenceReader.contextDependenciesAllowed([id,chunks[0].id]),false);
 });
 
 test('retained file history stays owner-readable while context and model reads recheck the current revision and source grant',async t=>{
  const {node,api,upload}=await fixture(t),oldBody='Generated FILE_HISTORY_SCOPE previous body',newBody='Generated FILE_HISTORY_SCOPE current body';
  const previous=await upload('archive','history','Generated FILE_HISTORY_SCOPE previous.txt',oldBody,'2026-10-01T00:00:00Z','original');
  await node.processing.tick();
- const previousChunk=node.files.chunks(previous)[0];assert.ok(previousChunk,'the real text processor publishes a searchable chunk');
+ const previousChunk=(await node.files.chunks(previous))[0];assert.ok(previousChunk,'the real text processor publishes a searchable chunk');
  const bridge=await startBridge(node.featureServices.archiveReader,{question:'Generated file history query',deviceId:'device-a',executionLane:'interactive'} as any);
  try{
   const tool=async(name:string,args:unknown)=>{const response=await fetch(bridge.url+'/'+name,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});const body=await response.json() as any;assert.equal(response.status,200,JSON.stringify(body));return body;};
@@ -180,7 +218,7 @@ test('retained file history stays owner-readable while context and model reads r
 
   const current=await upload('archive','history','Generated FILE_HISTORY_SCOPE current.txt',newBody,'2026-10-02T00:00:00Z','original',sha256(Buffer.from(oldBody)));
   await node.processing.tick();
-  const currentChunk=node.files.chunks(current)[0];assert.ok(currentChunk);
+  const currentChunk=(await node.files.chunks(current))[0];assert.ok(currentChunk);
   const history=await api('GET',`/api/files/${previous}/content?deviceId=device-a&sourceId=archive`);assert.equal(history.statusCode,200,history.body);assert.equal(history.body,oldBody);
   for(const scope of ['deviceId=device-b','sourceId=visible','after=2026-10-03T00%3A00%3A00Z'])assert.equal((await api('GET',`/api/files/${previous}/content?${scope}`)).statusCode,404,scope);
   const retired=await read([previous,previousChunk.id]);assert.deepEqual(retired.items,[]);assert.deepEqual(retired.missingRefs,['capture:'+previous,'capture:'+previousChunk.id]);
@@ -210,7 +248,7 @@ test('a source withdrawn while the vector request is in flight cannot appear in 
  await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
  const indexer=new Indexer(node.store,{model:'generated-vector',baseUrl:`http://127.0.0.1:${(provider.address() as {port:number}).port}`,apiKey:''},undefined,node.files);
  try{
-  const chunk=node.files.chunks(id)[0];node.files.indexed(chunk.id,[1,0],'generated-vector');
+  const chunk=(await node.files.chunks(id))[0];await node.files.indexed(chunk.id,[1,0],'generated-vector');
   const semantic=await indexer.search({query:'unmatched semantic phrase',source:'file'});assert.equal(semantic.retrieval.mode,'hybrid');assert.ok(semantic.some(record=>record.id===chunk.id),'the real vector channel returns an authorized file chunk');
   blocking=true;
   const pending=indexer.search({query:'search',source:'file'});await started;

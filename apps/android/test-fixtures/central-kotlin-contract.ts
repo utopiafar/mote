@@ -1,3 +1,5 @@
+import {backdateDevice} from '../../server/test/fixtures/native-central.js';
+import '../../server/scripts/test-environment.mjs';
 import assert from 'node:assert/strict';
 import {spawn, type ChildProcess} from 'node:child_process';
 import {randomBytes,randomUUID} from 'node:crypto';
@@ -52,11 +54,10 @@ try {
     query: async () => { throw Error('No model belongs in the Kotlin upload contract'); }, close: async () => {}}});
   const historyEvidence=randomUUID();
   await central.store.ingest({id:historyEvidence,deviceId:'generated-kotlin-phone',deviceName:'Generated phone',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated saved source body'});
-  central.store.heartbeat({deviceId:'generated-contact-contract',deviceName:'Generated contact device',platform:'android',status:'capturing',queueDepth:0,
+  await central.store.heartbeat({deviceId:'generated-contact-contract',deviceName:'Generated contact device',platform:'android',status:'capturing',queueDepth:0,
     sync:{mode:'interval',state:'waiting',intervalMinutes:40,batchSize:20,pendingRecords:0}});
-  central.store.db.prepare("UPDATE devices SET json=json_set(json,'$.lastSeenAt',?) WHERE id=?")
-    .run(new Date(Date.now()-3*60*60_000).toISOString(),'generated-contact-contract');
-  const history=central.conversations.append(undefined,{question:'Generated saved question',evidenceIds:[historyEvidence]},
+  await backdateDevice(central.store,'generated-contact-contract',new Date(Date.now()-3*60*60_000).toISOString());
+  const history=await central.conversations.append(undefined,{question:'Generated saved question',evidenceIds:[historyEvidence]},
     {answer:'Generated saved answer',citations:[{id:historyEvidence,appName:'Generated source',capturedAt:'2026-10-01T00:00:00Z',excerpt:'Generated saved excerpt'}],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[historyEvidence]}});
   const removedList=await central.app.inject({url:'/api/conversations',headers:{authorization:'Bearer '+token}});
   assert.equal(removedList.statusCode,404,'Conversation listing is removed');
@@ -77,14 +78,14 @@ try {
   await central.store.ingest({id:notificationEvidence,deviceId:'generated-notification-device',deviceName:'Generated notification device',platform:'import',source:'note',capturedAt:new Date().toISOString(),durationMs:0,ocrText:'Generated notification evidence'});
   const publish=(id:string,version:string,remind:boolean,revision?:number)=>central!.featureServices.assistantCards.publish({id,version,kind:'suggestion',matterId:null,state:'open',title:'Generated notification '+version,body:'Generated current notification result '+version,
     ...(remind?{reminderReason:'Generated useful reminder'}:{}),evidence:[{id:notificationEvidence,quote:'Generated notification evidence'}],evidenceDependencies:{version:1,complete:true,ids:[notificationEvidence]}},revision,{kind:'all'},()=>{});
-  publish(plainId,'plain',false);let notificationCard=publish(notificationId,'v1',true);
+  await publish(plainId,'plain',false);let notificationCard=await publish(notificationId,'v1',true);
   const desktopSettings={...desktopConfig(),serverUrl:origin,token,deviceName:'Generated desktop'};
   const desktopReader=new AssistantNotificationReader(()=>desktopSettings,()=>0);
   let presentationCursor:AssistantNoticeCursor|undefined,shows=0,cancels=0;
   const desktopPresenter=new AssistantNoticePresenter({cursor:()=>presentationCursor,save:value=>{presentationCursor=value;},show:(_event,shown)=>{shows++;shown();return {close:()=>{cancels++;}};}});
   desktopPresenter.update(origin,await desktopReader.snapshot(origin),true);
   desktopPresenter.update(origin,await desktopReader.snapshot(origin),true);assert.equal(shows,1);
-  notificationCard=publish(notificationId,'v2',true,notificationCard.revision);
+  notificationCard=await publish(notificationId,'v2',true,notificationCard.revision);
   desktopPresenter.update(origin,await desktopReader.snapshot(origin),true);assert.equal(shows,1);assert.equal(cancels,1,'A new version retires the old OS summary');
   assert.equal((await desktopReader.card(origin,notificationId)).body,'Generated current notification result v2');
   assert.ok((await desktopReader.page(origin)).items.some(card=>card.id===plainId),'No reminder is required to keep a card in the inbox');
@@ -155,8 +156,8 @@ try {
   for (const attribute of ['skipped', 'failures', 'errors']) assert.match(suite, new RegExp(`\\b${attribute}="0"`), `Kotlin contract ${attribute}`);
   assert.deepEqual(await desktopReader.snapshot(origin),{items:[]},'The Android read/withdrawal is reflected on Desktop');
   await assert.rejects(desktopReader.card(origin,notificationId),'A stale notification click cannot disclose the withdrawn result');
-  console.log('Real Fastify → Kotlin upload contract passed (generated SQLite/HTTP; no device or model).');
-  console.log('Real Central → Kotlin contracts passed (generated SQLite/HTTP and assistant domain projections; no device or model).');
+  console.log('Real Fastify → Kotlin upload contract passed (generated PostgreSQL/HTTP; no device or model).');
+  console.log('Real Central → Kotlin contracts passed (generated PostgreSQL/HTTP and assistant domain projections; no device or model).');
 } catch (error) {
   failure = error;
 } finally {

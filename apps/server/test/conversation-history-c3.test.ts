@@ -1,3 +1,4 @@
+import {assertQueryAuthority} from '../src/query-authority.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
@@ -19,18 +20,18 @@ const longAnswer='GENERATED_VISIBLE answer '+'.'.repeat(3999-'GENERATED_VISIBLE 
 test('HTTP pages remain stable across new and deleted turns and locate an earlier turn',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-c3-pages-')),node=await buildApp(config(dir),{backgroundWorker:false});
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
-  const id=node.conversations.main().id,turns=[];
-  for(let i=0;i<7;i++)turns.push(node.conversations.receive({conversationId:id,question:`Generated ${i}`}));
+  const id=(await node.conversations.main()).id,turns=[];
+  for(let i=0;i<7;i++)turns.push(await node.conversations.receive({conversationId:id,question:`Generated ${i}`}));
   const page=async(query:string)=>{const res=await node.app.inject({url:`/api/conversations/${id}?${query}`,headers});assert.equal(res.statusCode,200,res.body);return res.json();};
   const first=await page('limit=2');assert.deepEqual(first.turns.map((v:any)=>v.seq),[5,6]);assert.equal(first.nextCursor,'5');
-  node.conversations.receive({conversationId:id,question:'Generated newly inserted'});
-  node.store.db.prepare('DELETE FROM conversation_turns WHERE id=?').run(turns[1].id);
+  await node.conversations.receive({conversationId:id,question:'Generated newly inserted'});
+  await node.store.db.run('DELETE FROM conversation_turns WHERE id=$1', [turns[1].id]);
   const second=await page(`limit=2&cursor=${first.nextCursor}`);assert.deepEqual(second.turns.map((v:any)=>v.seq),[3,4]);
   const third=await page(`limit=2&cursor=${second.nextCursor}`);assert.deepEqual(third.turns.map((v:any)=>v.seq),[0,2]);assert.equal(third.nextCursor,null);
   const located=await page(`limit=2&anchor=${turns[2].id}`);assert.equal(located.turns.at(-1).id,turns[2].id);
   assert.equal((await node.app.inject({url:`/api/conversations/${id}?anchor=${turns[1].id}`,headers})).statusCode,404);
-  node.store.db.prepare('DELETE FROM conversation_turns WHERE conversation_id=? AND idx=7').run(id);
-  assert.equal(node.conversations.receive({conversationId:id,question:'Generated after newest deletion'}).seq,8,'a deleted maximum sequence is never reused');
+  await node.store.db.run('DELETE FROM conversation_turns WHERE conversation_id=$1 AND idx=7', [id]);
+  assert.equal((await node.conversations.receive({conversationId:id,question:'Generated after newest deletion'})).seq,8,'a deleted maximum sequence is never reused');
   assert.equal((await node.app.inject({url:`/api/conversations/${id}?cursor=9007199254740992`,headers})).statusCode,400);
 });
 
@@ -49,8 +50,8 @@ test('a scoped model history cursor continues after the same private profile res
   }};
   node=await buildApp(config(dir),{backgroundWorker:false,agent});
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
-  const id=node.conversations.main().id;
-  for(let i=0;i<2;i++)node.conversations.append(node.conversations.get(id),{question:'GENERATED_CURSOR_SEED '+i,after},answer('Generated saved answer'));
+  const id=(await node.conversations.main()).id;
+  for(let i=0;i<2;i++)await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_CURSOR_SEED '+i,after},answer('Generated saved answer'));
   const query=()=>node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Generated cursor query',after}});
   const first=await query();if(failure)throw failure;assert.equal(first.statusCode,200,first.body);
   await node.app.close();node=await buildApp(config(dir),{backgroundWorker:false,agent});
@@ -62,9 +63,9 @@ test('a synchronous query cannot read a later turn with the same millisecond tim
   let node!:Awaited<ReturnType<typeof buildApp>>,conversationId='',failure:unknown;
   node=await buildApp(config(dir),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async(input:QueryInput)=>{
     const runId=input.traceContext!.operationId!.slice('query:'.length);
-    const run=node.store.db.prepare("SELECT json_extract(json,'$.createdAt') createdAt FROM query_runs WHERE id=?").get(runId)!;
-    const later=node.conversations.append(node.conversations.get(conversationId),{question:'GENERATED_FUTURE_TURN',after},answer('Generated later answer'));
-    node.store.db.prepare("UPDATE conversation_turns SET json=json_set(json,'$.createdAt',?) WHERE id=?").run(run.createdAt,later.turnId);
+    const run=(await node.store.db.get("SELECT (json#>>'{createdAt}') AS created_at FROM query_runs WHERE id=$1", [runId]))!;
+    const later=await node.conversations.append(await node.conversations.get(conversationId),{question:'GENERATED_FUTURE_TURN',after},answer('Generated later answer'));
+    await node.store.db.run("UPDATE conversation_turns SET json=jsonb_set(json,'{createdAt}',to_jsonb($1::text)) WHERE id=$2", [run.created_at,later.turnId]);
     const {startBridge}=await import('../../../packages/agent/dist/bridge.js'),bridge=await startBridge(node.featureServices.archiveReader,input);
     try{
       const response=await fetch(bridge.url+'/conversation_search',{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify({query:'GENERATED_FUTURE_TURN'})});
@@ -73,8 +74,8 @@ test('a synchronous query cannot read a later turn with the same millisecond tim
     }catch(error){failure=error;throw error;}finally{await bridge.close();}
   }}});
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
-  conversationId=node.conversations.main().id;
-  node.conversations.append(node.conversations.get(conversationId),{question:'Generated earlier turn',after},answer('Generated earlier answer'));
+  conversationId=(await node.conversations.main()).id;
+  await node.conversations.append(await node.conversations.get(conversationId),{question:'Generated earlier turn',after},answer('Generated earlier answer'));
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Generated bounded query',after}});
   if(failure)throw failure;assert.equal(response.statusCode,200,response.body);
 });
@@ -112,23 +113,23 @@ test('history tools enforce the current selection and erase answer previews and 
     }catch(error){failure=error;throw error;}finally{await bridge.close();}
   }}});
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
-  node.sources.register({id:'generated-c3-source',name:'Generated',kind:'upload',deviceId:'generated',platform:'import',retention:'archive'});
+  await node.sources.register({id:'generated-c3-source',name:'Generated',kind:'upload',deviceId:'generated',platform:'import',retention:'archive'});
   const ids:string[]=[];
   for(const text of ['GENERATED_HIDDEN','GENERATED_VISIBLE']){
     const id=randomUUID();await node.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:text});ids.push(id);
   }
-  selected=ids[1];const id=node.conversations.main().id;
-  node.conversations.append(node.conversations.get(id),{question:'GENERATED_NEEDLE hidden',evidenceIds:[ids[0]]},answer('GENERATED_HIDDEN answer',ids.slice(0,1)));
-  for(let i=0;i<2;i++)node.conversations.append(node.conversations.get(id),{question:'GENERATED_NEEDLE visible '+i,evidenceIds:[selected]},answer('GENERATED_VISIBLE answer',[selected]));
-  node.conversations.append(node.conversations.get(id),{question:'GENERATED_NEEDLE visible',evidenceIds:[selected]},answer(longAnswer,[selected]));
+  selected=ids[1];const id=(await node.conversations.main()).id;
+  await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_NEEDLE hidden',evidenceIds:[ids[0]]},answer('GENERATED_HIDDEN answer',ids.slice(0,1)));
+  for(let i=0;i<2;i++)await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_NEEDLE visible '+i,evidenceIds:[selected]},answer('GENERATED_VISIBLE answer',[selected]));
+  await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_NEEDLE visible',evidenceIds:[selected]},answer(longAnswer,[selected]));
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Recall selected history',evidenceIds:[selected]}});
   if(failure)throw failure;assert.equal(response.statusCode,200,response.body);
   const bytes=await sharp({create:{width:2,height:2,channels:3,background:'#224466'}}).png().toBuffer(),hash=createHash('sha256').update(bytes).digest('hex');
-  const upload=node.files.begin({sourceId:'generated-c3-source',item:{externalId:'image',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'GENERATED_PRIVATE_ATTACHMENT_NAME',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length},()=>{});
-  node.files.part(upload.uploadId,0,bytes,()=>{});const attachment=(await node.files.commit(upload.uploadId,()=>{})).captureId;
-  node.conversations.append(node.conversations.get(id),{question:'GENERATED_NEEDLE_ERASED',attachments:[{id:attachment,name:'GENERATED_PRIVATE_ATTACHMENT_NAME',mimeType:'image/png'}]},answer('GENERATED_SECRET_ANSWER',[attachment]));
+  const upload=await node.files.begin({sourceId:'generated-c3-source',item:{externalId:'image',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'GENERATED_PRIVATE_ATTACHMENT_NAME',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length},()=>{});
+  await node.files.part(upload.uploadId,0,bytes,()=>{});const attachment=(await node.files.commit(upload.uploadId,()=>{})).captureId;
+  await node.conversations.append(await node.conversations.get(id),{question:'GENERATED_NEEDLE_ERASED',attachments:[{id:attachment,name:'GENERATED_PRIVATE_ATTACHMENT_NAME',mimeType:'image/png'}]},answer('GENERATED_SECRET_ANSWER',[attachment]));
   const before=await node.app.inject({url:`/api/conversations/${id}?limit=20`,headers});assert.match(before.body,/GENERATED_SECRET_ANSWER/);assert.match(before.body,/GENERATED_PRIVATE_ATTACHMENT_NAME/);
-  node.store.invalidateConversationAnswers([attachment],true);node.store.delete(attachment);mode='erased';
+  await node.store.invalidateConversationAnswers([attachment],true);await node.store.delete(attachment);mode='erased';
   const after=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Recall the erased history',evidenceIds:[attachment]}});
   // A deleted selection itself must be rejected; use an unrestricted follow-up
   // to inspect the erased projection and its search through the actual bridge.
@@ -151,19 +152,19 @@ test('queued history reads retain their original lineage and reject changed hist
       const response=await fetch(bridge.url+'/conversation_search',{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify({query:needle})});
       const value=await response.json() as any;assert.equal(response.status,200,JSON.stringify(value));assert.equal(value.data.items.length,1,JSON.stringify({mode,value,scope:{after:input.after,evidenceIds:input.evidenceIds}}));assert.equal(value.data.items[0].id,target);
       if(mode!=='answer'){
-        if(mode==='delete')node.store.db.prepare('DELETE FROM conversation_turns WHERE id=?').run(target);
-        else node.store.invalidateConversationAnswers([withdrawn],true);
-        try{input.assertContextAuthority?.();}catch{detected=true;}
+        if(mode==='delete')await node.store.db.run('DELETE FROM conversation_turns WHERE id=$1', [target]);
+        else await node.store.invalidateConversationAnswers([withdrawn],true);
+        try{input.assertContextAuthority?.();await assertQueryAuthority();}catch{detected=true;}
       }
       return {...answer(mode==='answer'?'GENERATED_HISTORY_DERIVED':'GENERATED_LATE_RESULT'),trace:bridge.trace,evidenceDependencies:bridge.evidenceDependencies,sourceContextDependencies:bridge.sourceContextDependencies};
     }catch(error){failure=error;throw error;}finally{await bridge.close();}
   }}});
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
   const evidence=randomUUID();await node.store.ingest({id:evidence,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated old evidence'});
-  let id=node.conversations.main().id;
-  const append=(question:string,ids:string[]=[])=>node.conversations.append(node.conversations.get(id),{question,after},answer('Generated stored answer',ids)).turnId;
-  const old=append('GENERATED_OLD_NEEDLE',[evidence]);target=old;
-  for(let i=0;i<21;i++)append('Generated filler '+i);
+  let id=(await node.conversations.main()).id;
+  const append=async (question:string,ids:string[]=[])=>(await node.conversations.append(await node.conversations.get(id),{question,after},answer('Generated stored answer',ids))).turnId;
+  const old=await append('GENERATED_OLD_NEEDLE',[evidence]);target=old;
+  for(let i=0;i<21;i++)await append('Generated filler '+i);
   const run=async()=>{
     const admitted=await node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{conversationId:id,clientRequestId:randomUUID(),question:'Generated follow-up',scope:{kind:'all',after}}});
     assert.equal(admitted.statusCode,202,admitted.body);const messageId=admitted.json().id;
@@ -175,23 +176,23 @@ test('queued history reads retain their original lineage and reject changed hist
     throw Error('Generated queue did not settle');
   };
   const first=await run();if(failure)throw failure;assert.equal(first.message.status,'completed');
-  const saved=node.conversations.get(id).turns.find(turn=>turn.id===first.messageId)!;
+  const saved=(await node.conversations.get(id)).turns.find(turn=>turn.id===first.messageId)!;
   assert.ok(saved.result!.evidenceDependencies!.ids.includes(evidence),'on-demand old evidence remains a dependency of the answer');
-  node.store.invalidateConversationAnswers([evidence],true);
-  assert.equal(node.conversations.get(id).turns.find(turn=>turn.id===first.messageId)!.evidenceDeleted,true);
-  new Conversations(node.store).delete(id);id=node.conversations.main().id;
-  target=append('GENERATED_LATE_NEEDLE');for(let i=0;i<21;i++)append('Generated later filler '+i);mode='delete';
+  await node.store.invalidateConversationAnswers([evidence],true);
+  assert.equal((await node.conversations.get(id)).turns.find(turn=>turn.id===first.messageId)!.evidenceDeleted,true);
+  await new Conversations(node.store).delete(id);id=(await node.conversations.main()).id;
+  target=await append('GENERATED_LATE_NEEDLE');for(let i=0;i<21;i++)await append('Generated later filler '+i);mode='delete';
   const late=await run();if(failure)throw failure;
   assert.equal(detected,true,'the history pin is rechecked after the old turn is removed');
   assert.equal(late.message.status,'failed');
-  assert.doesNotMatch(JSON.stringify(node.conversations.get(id)),/GENERATED_LATE_RESULT/);
-  new Conversations(node.store).delete(id);id=node.conversations.main().id;withdrawn=randomUUID();
+  assert.doesNotMatch(JSON.stringify(await node.conversations.get(id)),/GENERATED_LATE_RESULT/);
+  await new Conversations(node.store).delete(id);id=(await node.conversations.main()).id;withdrawn=randomUUID();
   await node.store.ingest({id:withdrawn,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated withdrawn evidence'});
-  target=append('GENERATED_WITHDRAW_NEEDLE',[withdrawn]);for(let i=0;i<21;i++)append('Generated final filler '+i);mode='withdraw';detected=false;
+  target=await append('GENERATED_WITHDRAW_NEEDLE',[withdrawn]);for(let i=0;i<21;i++)await append('Generated final filler '+i);mode='withdraw';detected=false;
   const revoked=await run();if(failure)throw failure;
   assert.equal(detected,true,'a withdrawn original invalidates the newly read historical turn');
   assert.equal(revoked.message.status,'failed');
-  assert.doesNotMatch(JSON.stringify(node.conversations.get(id)),/GENERATED_LATE_RESULT/);
+  assert.doesNotMatch(JSON.stringify(await node.conversations.get(id)),/GENERATED_LATE_RESULT/);
 });
 
 test('the extended query authority check keeps delivered Memory pins current',async t=>{
@@ -200,19 +201,19 @@ test('the extended query authority check keeps delivered Memory pins current',as
   let node!:Awaited<ReturnType<typeof buildApp>>,detected=false;
   node=await buildApp(config(dir),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async(input:QueryInput)=>{
     input.onMemoryBodies?.([{id:memoryId,fingerprint,version:1}]);
-    input.assertContextAuthority?.();
-    node.store.db.prepare("UPDATE memories SET json=json_set(json,'$.fingerprint',?) WHERE id=?").run('2'.repeat(64),memoryId);
-    try{input.assertContextAuthority?.();}catch{detected=true;}
-    node.store.db.prepare("UPDATE memories SET json=json_set(json,'$.fingerprint',?) WHERE id=?").run(fingerprint,memoryId);
+    input.assertContextAuthority?.();await assertQueryAuthority();
+    await node.store.db.run("UPDATE memories SET json=jsonb_set(json,'{fingerprint}',to_jsonb($1::text)) WHERE id=$2", ['2'.repeat(64),memoryId]);
+    try{input.assertContextAuthority?.();await assertQueryAuthority();}catch{detected=true;}
+    await node.store.db.run("UPDATE memories SET json=jsonb_set(json,'{fingerprint}',to_jsonb($1::text)) WHERE id=$2", [fingerprint,memoryId]);
     return answer('Generated memory authority answer');
   }}});
   t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
   await node.store.ingest({id:evidenceId,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt,durationMs:0,ocrText:quote});
-  const original=node.store.evidence([evidenceId])[0];
+  const original=(await node.store.evidence([evidenceId]))[0];
   const memory={id:memoryId,version:1,title:'GENERATED_MEMORY',statement:'Generated memory statement',uncertainty:'Generated only',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:capturedAt,evidenceIds:[evidenceId],evidence:[{id:evidenceId,deviceId:original.deviceId,capturedAt,receivedAt:original.receivedAt,offset:0,length:quote.length,quote,contentHash:memoryEvidenceFingerprint(original)}],model:'fixture',runId:'fixture',fingerprint,admission:{layer:'memory',reason:'Generated',scope:'Generated',attribution:'observed'}};
-  node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memoryId,capturedAt,JSON.stringify(memory));
-  node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(memoryId,evidenceId);
-  const id=node.conversations.main().id;
+  await node.store.db.run('INSERT INTO memories(id,created_at,json) VALUES($1,$2,$3)', [memoryId,capturedAt,JSON.stringify(memory)]);
+  await node.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',$1,'item',$2,'evidence','{}',now())", [memoryId,evidenceId]);
+  const id=(await node.conversations.main()).id;
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Generated memory authority',after:'2026-09-01T00:00:00.000Z'}});
   assert.equal(response.statusCode,200,response.body);
   assert.equal(detected,true,'the extended history assertion still validates delivered Memory pins');

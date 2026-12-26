@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -44,8 +45,7 @@ test('E1-01 resolveCaptureEventTime separates scheduled calendar, recorded, obse
 
 test('E1-02 Climate Map attributes calendar events, historical expired memories by event time, and bounds undated imports', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-e1-climate-'));
-  const store = new EvidenceStore(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const store = await openTestStore(dir);
 
   const plugin = createClimateMapPlugin({
     store,
@@ -53,8 +53,8 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
     isModelConfigured: () => false,
     defaultTimeZone: () => 'Asia/Shanghai',
   });
+  t.after(async () => { try { await plugin.close(); } finally { await store.close(); rmSync(dir, { recursive: true, force: true }); } });
   await plugin.build.enable();
-  t.after(() => plugin.close());
 
   const insertCapture = async (capturedAt: string, payload: Record<string, unknown>) => {
     const id = randomUUID();
@@ -74,14 +74,18 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
     privacy: { excluded: false, collection: 'content' },
     provenance: { calendar: { start: '2026-12-10T06:00:00.000Z', end: '2026-12-10T07:00:00.000Z', allDay: false } },
   });
-  const calRow = store.db.prepare('SELECT context_at, context_end, event_time_basis FROM items WHERE id = ?').get(calId) as { context_at: string; context_end: string; event_time_basis: string };
-  assert.equal(calRow.context_at, '2026-12-10T06:00:00.000Z');
-  assert.equal(calRow.context_end, '2026-12-10T07:00:00.000Z');
+  const calRow = await store.db.get('SELECT context_at, context_end, event_time_basis FROM items WHERE id = $1', [calId]) as { context_at: Date; context_end: Date; event_time_basis: string };
+  assert.equal(calRow.context_at.toISOString(), '2026-12-10T06:00:00.000Z');
+  assert.equal(calRow.context_end.toISOString(), '2026-12-10T07:00:00.000Z');
   assert.equal(calRow.event_time_basis, 'scheduled');
 
   // 2. Historical memory extracted on Dec 16 about Nov 20 event, with validUntil already expired before Dec 16
+  const recordingId = await insertCapture('2026-12-16T01:00:00.000Z', {
+    source: 'file', ocrText: 'Generated evidence for Nov 20 sprint launch',
+    provenance: { document: { recordedAt: '2026-11-20T05:00:00.000Z', timeBasis: 'recorded', contentRole: 'transcript' } },
+  });
   const memId = randomUUID();
-  insertMemoryRow(
+  await insertMemoryRow(
     store.db,
     memId,
     '2026-12-16T08:00:00.000Z',
@@ -91,7 +95,7 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
       statement: 'Shipped milestone cleanly on Nov 20',
       status: 'published',
       validUntil: '2026-12-01T00:00:00.000Z',
-      evidence: [{ id: randomUUID(), capturedAt: '2026-12-16T01:00:00.000Z', recordedAt: '2026-11-20T05:00:00.000Z', timeBasis: 'recorded' }],
+      evidence: [{ id: recordingId, capturedAt: '2026-12-16T01:00:00.000Z', recordedAt: '2026-11-20T05:00:00.000Z', timeBasis: 'recorded' }],
     } as any,
   );
 
@@ -123,9 +127,13 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
   assert.equal(dec10.evidence[0]!.timeBasis, 'scheduled');
 
   // Historical expired memory lands on Nov 20 (event time), NOT Dec 16 (extraction time)
-  const nov20 = await plugin.store.gatherDayContext('2026-11-20', 'Asia/Shanghai', allOn);
+  const nov20 = await plugin.store.gatherDayContext('2026-11-20', 'Asia/Shanghai', { ...allOn, recordings: false });
   assert.equal(nov20.evidence.length, 1);
   assert.equal(nov20.evidence[0]!.kind, 'memory');
+
+  const withRecording = await plugin.store.gatherDayContext('2026-11-20', 'Asia/Shanghai', allOn);
+  assert.deepEqual(withRecording.evidence.map(item => item.kind).sort(), ['memory', 'recording']);
+  assert.equal(withRecording.evidence.find(item => item.kind === 'memory')?.ref, nov20.evidence[0]!.ref);
 
   // Dec 16: real notes are preserved, undated imports are bounded (<= 8) & tagged, calendar/memory did NOT pile onto Dec 16
   const dec16 = await plugin.store.gatherDayContext('2026-12-16', 'Asia/Shanghai', allOn);
@@ -139,15 +147,17 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
 
 test('E1-03 FactStreamReader eliminates 400-row morning truncation and splits midnight-spanning durations accurately', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-e1-facts-'));
-  const store = new EvidenceStore(dir);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const store = await openTestStore(dir);
 
   const facts = new FactStreamReader(store);
   const spending = createSpendingLedgerPlugin({ store, facts, owner: () => {}, isModelConfigured: () => false });
   const timeAlloc = createTimeAllocationPlugin({ store, facts, owner: () => {}, isModelConfigured: () => false });
+  t.after(async () => {
+    try { await Promise.all([spending.close(), timeAlloc.close()]); }
+    finally { await store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
   await spending.build.enable();
   await timeAlloc.build.enable();
-  t.after(() => { spending.close(); timeAlloc.close(); });
 
   const tz = 'Asia/Shanghai';
   // Insert 420 distinct morning screen captures on 2026-12-10 (01:00–08:00 CST = 17:00 Dec 9–00:00 Dec 10 UTC)

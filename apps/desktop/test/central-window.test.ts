@@ -13,13 +13,14 @@ import {
 const electron = vi.hoisted(() => ({
   exposed: [] as { name: string; api: Record<string, unknown> }[],
   send: vi.fn(),
+  sendSync: vi.fn(),
   invoke: vi.fn(),
 }));
 vi.mock('electron', () => ({
   contextBridge: {
     exposeInMainWorld: (name: string, api: Record<string, unknown>) => { electron.exposed.push({ name, api }); },
   },
-  ipcRenderer: { send: electron.send, invoke: electron.invoke },
+  ipcRenderer: { send: electron.send, sendSync: electron.sendSync, invoke: electron.invoke },
 }));
 
 const origin = 'https://central.example';
@@ -118,6 +119,29 @@ describe('MC2-01 Central main-window navigation', () => {
     }
     expect(openExternal).not.toHaveBeenCalled();
   });
+});
+
+it('keeps the collector bridge out of the provisional document before Quick Note loads', async () => {
+  const restoreFrame = setMainFrame(true);
+  electron.exposed.length = 0;
+  electron.sendSync.mockReset();
+  try {
+    vi.stubGlobal('location', new URL('about:blank'));
+    vi.resetModules();
+    await import('../src/preload');
+    expect(electron.sendSync).not.toHaveBeenCalled();
+    expect(electron.exposed).toHaveLength(0);
+    vi.stubGlobal('location', new URL('file:///generated/index.html#quick-note'));
+    vi.resetModules();
+    electron.sendSync.mockReturnValueOnce(null);
+    await import('../src/preload');
+    expect(electron.exposed).toHaveLength(0);
+    vi.resetModules();
+    electron.sendSync.mockReturnValueOnce({preference:'auto',scheme:'dark'});
+    await import('../src/preload');
+    expect(electron.exposed.map(entry=>entry.name)).toEqual(['mote']);
+    expect(electron.exposed[0].api.initialAppearance).toEqual({preference:'auto',scheme:'dark'});
+  } finally { restoreFrame(); }
 });
 
 describe('MC2-02 Central main-window preload', () => {
@@ -269,6 +293,38 @@ describe('MC2-04 offline main window', () => {
 });
 
 describe('MC2-04 repeated offline fallback', () => {
+  it('coalesces Connect and verified recovery, with a fresh one-use ticket and no online reload', async () => {
+    const request=mockTicketRequest();
+    request.mockRejectedValueOnce(Error('generated offline'));
+    const loadURL=vi.fn(async (_url:string)=>{});
+    const loader=new CentralWindowLoader({loadURL,isDestroyed:()=>false},()=>({serverUrl:origin,token:credential}),offlineUrl);
+    await loader.load();
+    expect(loader.offline).toBe(true);
+    await Promise.all([loader.retry(),loader.retry()]);
+    expect(loader.offline).toBe(false);
+    await loader.retry();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(loadURL).toHaveBeenCalledTimes(2);
+    const url=loadURL.mock.calls[1][0],attempt=new URL(url).searchParams.get('desktopLogin');
+    expect(url).not.toContain(ticket);
+    expect(loader.takeLoginTicket({url,origin},attempt)).toBe(ticket);
+    expect(loader.takeLoginTicket({url,origin},attempt)).toBeUndefined();
+  });
+
+  it('leaves Connect available to open settings when signed out or still unreachable', async () => {
+    const request=mockTicketRequest();
+    request.mockRejectedValue(Error('generated offline'));
+    const settings={serverUrl:origin,token:credential,authSignedOut:false};
+    const loadURL=vi.fn(async (_url:string)=>{});
+    const loader=new CentralWindowLoader({loadURL,isDestroyed:()=>false},()=>settings,offlineUrl);
+    await loader.load();await loader.retry();
+    settings.authSignedOut=true;
+    await loader.retry();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(loadURL.mock.calls).toEqual([[offlineUrl],[offlineUrl]]);
+    expect(loader.offline).toBe(true);
+  });
+
   it('restores offline.html again when a retry fails while the window is already offline', async () => {
     const fallback = new CentralWindowFallback();
     const loads: string[] = [];

@@ -28,14 +28,14 @@ const configuration=(notifications:{enabled:boolean;timeZone:string;quietHours:{
  version:1,revision,configFile:'/generated/mote.yaml',lastError:null,
  domains:[{id:'notifications',saved:notifications,effective:notifications,fields:[],status:'applied'}],
  profile:'fixture',runtime:'native',hostConfigFile:null,ownerCredential:{configured:true,source:'programmatic'},baseDir:'/generated',readOnly:false,restartRequired:false,description:'shared-configuration',
- storage:{dataDir:'/generated/data',sqlitePath:'/generated/data/mote.sqlite',assetDir:'/generated/assets',logDir:'/generated/logs',kind:'local-directory',source:null,mountPath:null,description:'host-storage'},
+ storage:{dataDir:'/generated/data',assetDir:'/generated/assets',logDir:'/generated/logs',kind:'local-directory',source:null,mountPath:null,description:'host-storage'},
 });
 const status={profile:'fixture',agent:{configured:true,model:'generated-model',provider:'generated'},storage:{captures:3,blobs:0,bytes:41200000000,imageBytes:0,logicalBytes:0,indexing:[{status:'text_ready',count:3}]},index:{mode:'text',model:null},insightIntervalHours:0,serverTime:'2026-11-21T09:00:00+08:00'} as Status;
 
 test('ST1-01 the settings landing groups destinations without sending a model probe',async t=>{
  const {root,d,w}=await fixture(t),reads:string[]=[],destinations:string[]=[];
  const api={request:async(path:string)=>{reads.push(path);if(path==='/api/configuration')return configuration({enabled:true,timeZone:'Asia/Shanghai',quietHours:{start:'22:00',end:'08:00'}});if(path==='/api/model-authorization')return {authorization:{revision:2,state:'on',excludedSourceIds:[]}};if(path.startsWith('/api/work-activity?'))return {items:[],nextCursor:null,counts:{running:2,waiting:3,attention:1,completed:12}};return {};}} as Api;
- await act(async()=>root.render(React.createElement(SettingsDirectory,{api,status,onPage:page=>destinations.push(page)} as never)));
+ await act(async()=>root.render(React.createElement(SettingsDirectory,{api,status,onPage:(page:string)=>destinations.push(page)} as never)));
  assert.equal(reads.some(path=>path.endsWith('/models')||path.endsWith('/test')),false,'the landing must not probe model providers');
  const labels=Array.from(d.querySelectorAll('.processing-entry-row strong')).map(value=>value.textContent);
  assert.deepEqual(labels,['模型','后台任务','后台处理','插件与扩展','外观','语言','通知','存储','使用统计','诊断','关于与更新']);
@@ -143,9 +143,9 @@ test('ST1-05 ST1-06 the notification subpage writes the existing configuration a
  const settings={enabled:true,timeZone:'Asia/Shanghai',quietHours:{start:'22:00',end:'08:00'},minIntervalMinutes:60};
  assert.deepEqual(notificationSettings(configuration(settings)).quietHours,{start:'22:00',end:'08:00'});
  const card={id:'generated-card',revision:'generated-revision',title:'Generated card',reason:'Generated reason',origin:'2026-11-20T15:00:00Z',currentVersionAt:'2026-11-20T15:00:00Z',state:'open',readAt:null,feedback:[]};
- const notifications=(candidate:unknown,now:string)=>new AssistantNotifications({notificationCandidates:()=>[candidate]} as never,()=>settings as never,()=>Date.parse(now)).snapshot({});
- assert.deepEqual(notifications(card,'2026-11-20T15:30:00Z').items,[],'a card raised at 23:00 stays quiet until 08:00');
- assert.equal(notifications(card,'2026-11-21T00:00:00Z').items.length,1,'the same card appears when quiet hours end');
+ const notifications=(candidate:unknown,now:string)=>new AssistantNotifications({notificationCandidates:async()=>[candidate]} as never,()=>settings as never,()=>Date.parse(now)).snapshot({kind:'all'});
+ assert.deepEqual((await notifications(card,'2026-11-20T15:30:00Z')).items,[],'a card raised at 23:00 stays quiet until 08:00');
+ assert.equal((await notifications(card,'2026-11-21T00:00:00Z')).items.length,1,'the same card appears when quiet hours end');
 
  const {root,d}=await fixture(t,'#/preferences/notifications');
  await act(async()=>root.render(React.createElement(Notifications,{api,onPage:()=>{}})));
@@ -160,5 +160,5 @@ test('ST1-05 ST1-06 the notification subpage writes the existing configuration a
  await act(async()=>button(d,'保存').click());
  assert.equal(writes.at(-1)!.value.enabled,false);
  const disabled={...settings,enabled:false};
- assert.deepEqual(new AssistantNotifications({notificationCandidates:()=>[card]} as never,()=>disabled as never,()=>Date.parse('2026-11-21T00:00:00Z')).snapshot({}).items,[],'disabling notifications empties the assistant snapshot');
+ assert.deepEqual((await new AssistantNotifications({notificationCandidates:async()=>[card]} as never,()=>disabled as never,()=>Date.parse('2026-11-21T00:00:00Z')).snapshot({kind:'all'})).items,[],'disabling notifications empties the assistant snapshot');
 });

@@ -1,3 +1,4 @@
+import {visibleCaptureSql} from '../src/file-access.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
@@ -5,16 +6,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { DatabaseSync } from 'node:sqlite';
+import {openTestStore} from './helpers/pg-test-harness.js';
+import {installPgEpoch8Schema} from '../src/pg-schema.js';
+import type {PgDatabase} from '../src/pg-database.js';
 import Fastify from 'fastify';
 import { Context } from '@deepseek-ai/cordis';
-import { EvidenceStore } from '../src/evidence-store.js';
 import { FeatureRoutes } from '../src/features/index.js';
 import { FactStreamReader } from '../src/fact-stream.js';
-import { memoryStorageSchemaInstallation, insertMemoryRow } from '../src/memory-storage-schema.js';
-import { unifiedStorageSchemaInstallation } from '../src/unified-storage.js';
-import { installSchemaPlan } from '../src/schema-installation.js';
-import { rebuildAllDailyEvidenceStats } from '../src/daily-evidence-stats.js';
+import {insertMemoryRow} from '../src/memory-storage-schema.js';
+import {readDailyEvidenceStats} from '../src/daily-evidence-stats.js';
 import { createMoteContextPort } from '../src/plugins/plugin-context-service.js';
 import { createClimateMapPlugin } from '../src/plugins/climate-map/index.js';
 import { MotePluginStorageService } from '../src/plugins/plugin-storage.js';
@@ -31,29 +31,11 @@ function legacyId(prefix: number, index: number): string {
   return `${String(prefix).padStart(8, '0')}-0000-4000-8000-${String(index).padStart(12, '0')}`;
 }
 
-function legacySchema(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE items(
-      id TEXT PRIMARY KEY,kind TEXT NOT NULL,source_id TEXT,device_id TEXT,external_id TEXT,revision TEXT NOT NULL DEFAULT '1',
-      fingerprint TEXT,title TEXT NOT NULL DEFAULT '',body_text TEXT NOT NULL DEFAULT '',asset_hash TEXT,mime TEXT,
-      observed_at TEXT NOT NULL DEFAULT '',occurred_at TEXT NOT NULL,context_at TEXT,context_end TEXT,event_time_basis TEXT,
-      payload_json TEXT NOT NULL DEFAULT '{}',metadata_json TEXT NOT NULL DEFAULT '{}',embedding BLOB,
-      index_status TEXT NOT NULL DEFAULT 'ready',privacy_excluded INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,updated_at TEXT NOT NULL,deleted_at TEXT
-    );
-    CREATE TABLE memories(
-      id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL,sort_at INTEGER,
-      event_start TEXT,event_end TEXT,event_time_basis TEXT
-    );
-  `);
-}
-
-function seedLegacy(db: DatabaseSync): void {
-  const insertItem = db.prepare(`INSERT INTO items(id,kind,source_id,device_id,revision,fingerprint,title,body_text,mime,observed_at,occurred_at,
-    context_at,context_end,event_time_basis,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-  const insertMemory = db.prepare('INSERT INTO memories(id,created_at,json,sort_at,event_start,event_end,event_time_basis) VALUES(?,?,?,?,?,?,?)');
+// Epoch 8 rejects legacy vaults. Exercise the denormalized fields on a populated
+// native store, preserving historical privacy, activity and document shapes.
+async function seedRows(db: PgDatabase) {
+  const captures = [], memories = [];
   const sources = ['note', 'screen', 'message', 'file', 'calendar', 'notification'];
-  db.exec('BEGIN IMMEDIATE');
   for (let index = 0; index < ITEM_COUNT; index++) {
     const id = legacyId(1, index);
     const at = new Date(START + (index % 90) * 86_400_000 + (index % 20) * 3_600_000).toISOString();
@@ -77,8 +59,17 @@ function seedLegacy(db: DatabaseSync): void {
       provenance,
       padding: 'x'.repeat(10_000 + (index % 11) * 1_000),
     };
-    insertItem.run(id, 'capture', provenance?.sourceId ?? null, 'legacy-device', '1', `fp-${index}`, payload.windowTitle, payload.ocrText,
-      source === 'file' && index % 7 === 0 ? 'audio/ogg' : null, at, at, at, at, 'observed', JSON.stringify(payload), at, at);
+    captures.push({id,kind:'capture',source_id:provenance?.sourceId,device_id:payload.deviceId,revision:'1',
+      fingerprint:'fp-'+index,title:payload.windowTitle,body_text:payload.ocrText,
+      mime:source === 'file' && index % 7 === 0 ? 'audio/ogg' : null,observed_at:at,occurred_at:at,
+      context_at:at,context_end:at,event_time_basis:'observed',payload_json:payload,created_at:at,updated_at:at,
+      capture_source:source,provenance_source_id:provenance?.sourceId,content_role:provenance?.document.contentRole,
+      privacy_excluded:payload.privacy.excluded,privacy_collection:payload.privacy.collection});
+    if (captures.length === 100) {
+      const columns = Object.keys(captures[0]!).join(',');
+      await db.run(`INSERT INTO items(${columns}) SELECT ${columns} FROM jsonb_populate_recordset(NULL::items,$1)`,
+        [JSON.stringify(captures.splice(0))]);
+    }
   }
   for (let index = 0; index < MEMORY_COUNT; index++) {
     const id = legacyId(2, index);
@@ -101,67 +92,72 @@ function seedLegacy(db: DatabaseSync): void {
       evidence: [],
       padding: 'm'.repeat(512 + index % 256),
     };
-    insertMemory.run(id, at, JSON.stringify(memory), Date.parse(at), at, at, 'occurred');
+    memories.push({id,created_at:at,json:memory,sort_at:Date.parse(at),event_start:at,event_end:at,event_time_basis:'occurred',
+      status,tier:memory.tier,kind:memory.kind,superseded_by:memory.supersededBy,valid_from:memory.validFrom,valid_until:memory.validUntil});
   }
-  db.exec('COMMIT');
+  const columns = Object.keys(memories[0]!).join(',');
+  await db.run(`INSERT INTO memories(${columns}) SELECT ${columns} FROM jsonb_populate_recordset(NULL::memories,$1)`,[JSON.stringify(memories)]);
 }
 
-function jsonDigest(db: DatabaseSync): string {
+async function jsonDigest(db: PgDatabase) {
   const hash = createHash('sha256');
-  for (const row of db.prepare('SELECT id,payload_json FROM items ORDER BY id').iterate() as Iterable<{ id: string; payload_json: string }>) {
-    hash.update(row.id).update(row.payload_json);
-  }
-  for (const row of db.prepare('SELECT id,json FROM memories ORDER BY id').iterate() as Iterable<{ id: string; json: string }>) {
-    hash.update(row.id).update(row.json);
-  }
+  for (const row of await db.all<{id:string,body:string}>(`SELECT id,payload_json::text body FROM items
+    UNION ALL SELECT id,json::text FROM memories ORDER BY id`)) hash.update(row.id).update(row.body);
   return hash.digest('hex');
 }
 
-function plan(db: DatabaseSync, sql: string): string[] {
-  return (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>).map(row => row.detail);
+async function checkFields(db: PgDatabase) {
+  const items = await db.get(`SELECT count(*) n, count(*) FILTER(WHERE
+    capture_source IS DISTINCT FROM payload_json->>'source'
+    OR provenance_source_id IS DISTINCT FROM payload_json#>>'{provenance,sourceId}'
+    OR content_role IS DISTINCT FROM payload_json#>>'{provenance,document,contentRole}'
+    OR privacy_collection IS DISTINCT FROM payload_json#>>'{privacy,collection}'
+    OR privacy_excluded IS DISTINCT FROM coalesce((payload_json#>>'{privacy,excluded}')::boolean,false)) bad FROM items`);
+  const memories = await db.get(`SELECT count(*) n, count(*) FILTER(WHERE status IS DISTINCT FROM json->>'status'
+    OR superseded_by IS DISTINCT FROM json->>'supersededBy' OR valid_from IS DISTINCT FROM (json->>'validFrom')::timestamptz
+    OR valid_until IS DISTINCT FROM (json->>'validUntil')::timestamptz OR tier IS DISTINCT FROM json->>'tier'
+    OR kind IS DISTINCT FROM json->>'kind') bad FROM memories`);
+  assert.deepEqual(items,{n:ITEM_COUNT,bad:0});
+  assert.deepEqual(memories,{n:MEMORY_COUNT,bad:0});
 }
 
-function dailyRows(db: DatabaseSync): unknown[] {
-  return db.prepare(`SELECT time_zone,date_key,record_kind,source_kind,provenance_source_id,content_role,mime,event_time_basis,evidence_count
-    FROM daily_evidence_stats ORDER BY time_zone,date_key,record_kind,source_kind,provenance_source_id,content_role,mime,event_time_basis`).all();
+// The former trigger/rebuild comparison is now a full recomputation from
+// canonical JSON against the live, column-based aggregate for every dimension.
+async function checkDaily(db: PgDatabase) {
+  const actual = await readDailyEvidenceStats(db,'2026-10-01','2026-12-31','UTC');
+  const expected = await db.all(`SELECT day_key AS "dateKey",kind AS "recordKind",source AS "sourceKind",origin AS "sourceId",
+    role AS "contentRole",mime,basis,count(*) AS count FROM (
+      SELECT left(payload_json->>'capturedAt',10) AS day_key,'capture' kind,payload_json->>'source' source,
+        coalesce(payload_json#>>'{provenance,sourceId}','device:'||(payload_json->>'deviceId')) origin,
+        coalesce(payload_json#>>'{provenance,document,contentRole}','') role,coalesce(mime,'') mime,event_time_basis basis
+      FROM items WHERE deleted_at IS NULL AND NOT (payload_json#>>'{privacy,excluded}')::boolean
+        AND payload_json->>'source' NOT IN ('activity','device_event')
+      UNION ALL SELECT left(json#>>'{eventTime,start}',10),'memory','memory','','','','occurred'
+      FROM memories WHERE json->>'status'='published' AND json->>'supersededBy' IS NULL
+    ) grouped WHERE day_key BETWEEN '2026-10-01' AND '2026-12-31' GROUP BY 1,2,3,4,5,6,7 ORDER BY 1,2,3,4,5,6,7`);
+  assert.ok(actual.some(row=>row.recordKind==='capture'));
+  assert.deepEqual(actual,expected);
 }
 
-test('legacy large-blob materialization, indexed hot queries and exact multi-month daily-projection journey', { timeout: 120_000 }, async t => {
+test('large JSONB materialization, indexed hot queries and exact multi-month daily-projection journey', {timeout:120_000}, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-perf-p2-materialized-'));
-  const filename = join(directory, 'mote.sqlite');
-  const legacy = new DatabaseSync(filename);
-  legacySchema(legacy);
-  seedLegacy(legacy);
-  assert.equal(legacy.prepare('SELECT COUNT(*) AS n FROM items').get()!.n, ITEM_COUNT);
-  assert.equal(legacy.prepare('SELECT COUNT(*) AS n FROM memories').get()!.n, MEMORY_COUNT);
-  assert.ok(Number(legacy.prepare('SELECT MIN(length(payload_json)) AS n FROM items').get()!.n) >= 10_000);
-  const beforeDigest = jsonDigest(legacy);
-
+  const store = await openTestStore(directory);
+  const {db}=store;
+  t.after(async()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
+  await seedRows(db);
+  await checkFields(db);
+  assert.ok(Number((await db.get('SELECT min(length(payload_json::text)) n FROM items'))!.n)>=10_000);
+  const beforeDigest = await jsonDigest(db);
   const migrationStarted = performance.now();
-  installSchemaPlan(legacy, [unifiedStorageSchemaInstallation, memoryStorageSchemaInstallation]);
-  const migrationMs = performance.now() - migrationStarted;
-  assert.equal(jsonDigest(legacy), beforeDigest, 'migration preserves every canonical JSON blob byte-for-byte');
-  assert.equal(legacy.prepare('SELECT COUNT(*) AS n FROM items').get()!.n, ITEM_COUNT);
-  assert.equal(legacy.prepare('SELECT COUNT(*) AS n FROM memories').get()!.n, MEMORY_COUNT);
-  const itemMismatch = legacy.prepare(`SELECT COUNT(*) AS n FROM items WHERE capture_source IS NOT json_extract(payload_json,'$.source')
-    OR provenance_source_id IS NOT json_extract(payload_json,'$.provenance.sourceId')
-    OR content_role IS NOT json_extract(payload_json,'$.provenance.document.contentRole')
-    OR privacy_collection IS NOT json_extract(payload_json,'$.privacy.collection')
-    OR privacy_excluded!=COALESCE(json_extract(payload_json,'$.privacy.excluded'),0)`).get()!.n;
-  const memoryMismatch = legacy.prepare(`SELECT COUNT(*) AS n FROM memories WHERE status IS NOT json_extract(json,'$.status')
-    OR superseded_by IS NOT json_extract(json,'$.supersededBy') OR valid_from IS NOT json_extract(json,'$.validFrom')
-    OR valid_until IS NOT json_extract(json,'$.validUntil') OR tier IS NOT json_extract(json,'$.tier') OR kind IS NOT json_extract(json,'$.kind')`).get()!.n;
-  assert.equal(itemMismatch, 0);
-  assert.equal(memoryMismatch, 0);
-
-  installSchemaPlan(legacy, [unifiedStorageSchemaInstallation, memoryStorageSchemaInstallation]);
-  assert.equal(jsonDigest(legacy), beforeDigest, 'repeated migration is idempotent and lossless');
-  assert.equal(legacy.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger' AND sql LIKE '%daily_evidence_stats%'").get()!.n, 0);
-  assert.equal(legacy.prepare("SELECT COUNT(*) AS n FROM daily_evidence_stats WHERE record_kind='capture'").get()!.n > 0, true);
-  legacy.prepare("INSERT INTO runtime_state(key,value) VALUES('backend_epoch','7')").run();
-  legacy.close();
-
-  const store = new EvidenceStore(directory);
+  for (let pass=0;pass<2;pass++){
+    await installPgEpoch8Schema(db);
+    assert.equal(await jsonDigest(db),beforeDigest,'reinstallation preserves canonical JSONB bytes');
+    await checkFields(db);
+  }
+  const migrationMs = performance.now()-migrationStarted;
+  assert.equal((await db.get("SELECT count(*) n FROM pg_trigger WHERE NOT tgisinternal AND pg_get_triggerdef(oid) LIKE '%daily_evidence_stats%'"))!.n,0);
+  await checkDaily(db);
+  await db.exec('ANALYZE items; ANALYZE memories');
   const app = Fastify();
   const root = new Context();
   const routes = new FeatureRoutes(root, app);
@@ -170,36 +166,33 @@ test('legacy large-blob materialization, indexed hot queries and exact multi-mon
   const pluginStorage = new MotePluginStorageService(storageContext, store.db);
   const context = createMoteContextPort({ db: store.db, facts: new FactStreamReader(store), defaultTimeZone: () => 'UTC' });
   t.after(async () => {
-    plugin.close();
+    await plugin.close();
     await routes.close();
     await app.close();
     await root.fiber.dispose();
     await storageContext.fiber.dispose();
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
   });
   await routes.install(plugin.route);
   await plugin.build.enable();
   await app.ready();
 
-  const prepareSpy = t.mock.method(store.db, 'prepare');
+  const reads = t.mock.method(db, 'all');
+  async function plan(match:string) {
+    const call=reads.mock.calls.find(({arguments:[sql]})=>sql.includes(match)&&!sql.startsWith('EXPLAIN'));
+    assert.ok(call,'missing query '+match);
+    const [sql,params]=call.arguments;
+    // Authorization inspects reference layers and attachment grants. The
+    // fact stream may consult 'kind' only for a row without a capture source.
+    const selection=sql.replaceAll(visibleCaptureSql(db),'')
+      .replace("coalesce(i.capture_source,i.payload_json->>'kind',","coalesce(i.capture_source,");
+    assert.doesNotMatch(selection,/json_extract|payload_json\s*(?:->|#>)|\bjson\s*(?:->|#>)/i);
+    return (await db.all('EXPLAIN (ANALYZE, BUFFERS) '+sql,params)).map(row=>row['QUERY PLAN']).join('\n');
+  }
   const visible = await context.queryVisibleCaptures({ after: '2026-11-01T00:00:00.000Z', before: '2026-12-01T00:00:00.000Z', includeText: false, limit: 100_000 });
   assert.ok(visible.length > 0);
-  const captureCall = prepareSpy.mock.calls.find(call => String(call.arguments[0]).includes('capture_source AS src'));
-  assert.ok(captureCall, 'captured materialized queryVisibleCaptures SQL');
-  const captureSql = String(captureCall.arguments[0]);
-  assert.doesNotMatch(captureSql, /json_extract/i);
-  const capturePlan = plan(store.db, captureSql);
-  assert.ok(capturePlan.some(detail => detail.startsWith('SEARCH items') && detail.includes('items_cap_effective_time')), capturePlan.join('\n'));
 
   const historical = await context.queryHistoricalMemories({ after: '2026-11-01T00:00:00.000Z', before: '2026-12-01T00:00:00.000Z', limit: 50_000 });
   assert.ok(historical.length > 0);
-  const memoryCall = prepareSpy.mock.calls.find(call => String(call.arguments[0]).includes('valid_until IS NULL OR julianday(valid_until)'));
-  assert.ok(memoryCall, 'captured materialized queryHistoricalMemories SQL');
-  const memorySql = String(memoryCall.arguments[0]);
-  assert.doesNotMatch(memorySql, /json_extract/i);
-  const memoryPlan = plan(store.db, memorySql);
-  assert.ok(memoryPlan.some(detail => detail.includes('memories_materialized_')), memoryPlan.join('\n'));
 
   const spending = new SpendingLedgerStore(pluginStorage.scope('mote.spending-ledger'), context);
   const browsing = new BrowsingFootprintStore(pluginStorage.scope('mote.browsing-footprint'), context);
@@ -207,11 +200,6 @@ test('legacy large-blob materialization, indexed hot queries and exact multi-mon
   const browsingFacts = await browsing.gatherDayFacts('2026-11-15', 'UTC');
   assert.ok(spendingFacts.length > 0);
   assert.ok(browsingFacts.length > 0);
-  const dayFactCall = prepareSpy.mock.calls.find(call => String(call.arguments[0]).includes('FROM items items WHERE'));
-  assert.ok(dayFactCall, 'captured materialized spending/browsing day-fact SQL');
-  assert.doesNotMatch(String(dayFactCall.arguments[0]), /json_extract/i);
-  const dayFactPlan = plan(store.db, String(dayFactCall.arguments[0]));
-  assert.ok(dayFactPlan.some(detail => detail.startsWith('SEARCH items USING INDEX')), dayFactPlan.join('\n'));
 
   const coldMonths: Record<string, number> = {};
   for (const month of [10, 11, 12]) {
@@ -222,11 +210,20 @@ test('legacy large-blob materialization, indexed hot queries and exact multi-mon
     coldMonths[`2026-${month}`] = elapsed;
     assert.ok(elapsed < 20, `cold month 2026-${month} took ${elapsed.toFixed(2)}ms`);
   }
-  const dailyCall = prepareSpy.mock.calls.find(call => String(call.arguments[0]).includes('FROM daily_evidence_stats WHERE time_zone=?'));
-  assert.ok(dailyCall, 'month reads the aggregate table directly');
-  assert.doesNotMatch(String(dailyCall.arguments[0]), /json_extract/i);
-  const dailyPlan = plan(store.db, String(dailyCall.arguments[0]));
-  assert.ok(dailyPlan.some(detail => detail.startsWith('SEARCH daily_evidence_stats USING PRIMARY KEY') || detail.startsWith('SEARCH daily_evidence_stats USING INDEX')), dailyPlan.join('\n'));
+  // Give the full month a selective range in a longer archive.
+  await db.exec(`INSERT INTO items(id,kind,fingerprint,occurred_at,context_at,context_end)
+      SELECT 'old-'||i,'capture','old-'||i,at,at,at FROM generate_series(1,18000) i,
+      LATERAL (SELECT '2023-01-01'::timestamptz+i*interval '1 hour' AS at) t;
+    INSERT INTO memories(id,status,sort_at) SELECT 'old-'||i,'stale',i FROM generate_series(1,18000) i;
+    ANALYZE items; ANALYZE memories;`);
+  assert.match(await plan('i.capture_source source'), /Index .*items_context/);
+  assert.match(await plan('valid_until IS NULL OR valid_until>$1'), /Index .*memories_(status|recent|event_window|validity)/);
+  assert.match(await plan('capture FROM items i'), /Index .*items_/);
+  const dailyPlan = await plan('WITH bounds AS');
+  assert.match(dailyPlan,/Index .*items_(context|device_time)/);
+  assert.match(dailyPlan,/Index Cond: .*context_at >= .*context_at </);
+  assert.match(dailyPlan,/Index .*memories_(status|tier_kind)/);
+  assert.match(dailyPlan,/Index Cond: .*status = 'published'/);
 
   for (let day = 0; day < 90; day++) {
     const date = new Date(START + day * 86_400_000).toISOString().slice(0, 10);
@@ -262,15 +259,13 @@ test('legacy large-blob materialization, indexed hot queries and exact multi-mon
     privacy: { collection: 'content', excluded: false },
   });
   const newMemoryId = randomUUID();
-  insertMemoryRow(store.db, newMemoryId, '2026-11-15T13:00:00.000Z', {
+  await insertMemoryRow(store.db, newMemoryId, '2026-11-15T13:00:00.000Z', {
     id: newMemoryId, title: 'New materialized memory', statement: 'New memory body', status: 'published', tier: 'episode', kind: 'episodic',
     eventTime: { start: '2026-11-15T13:00:00.000Z', basis: 'occurred' }, evidence: [],
   } as any);
   const removedId = legacyId(1, 1);
-  assert.equal(store.delete(removedId).deleted, 1);
-  const incremental = dailyRows(store.db);
-  rebuildAllDailyEvidenceStats(store.db);
-  assert.deepEqual(dailyRows(store.db), incremental, 'incremental capture/memory/delete maintenance exactly equals full recomputation');
+  assert.equal((await store.delete(removedId)).deleted,1);
+  await checkDaily(db);
 
   const novemberAfter = (await app.inject('/api/climate-map/month?year=2026&month=11&tz=UTC')).json() as ClimateMonthResponse;
   assert.equal(novemberAfter.days.find(day => day.date === '2026-11-15')!.evidenceCount, beforeCount + 2);

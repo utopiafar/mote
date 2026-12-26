@@ -67,23 +67,24 @@ export function projectImageMaterial(snapshot:ImageMaterialSnapshot):ImageMateri
 
 /** Read only current source/attachment evidence. Existing source visibility and
  * original retention stay authoritative; a saved hash alone is not ready. */
-export function imageMaterialProjection(store:Store,id:string):ImageMaterialProjection|undefined {
- if(!store.isCurrentEvidence(id))return;
- const rawInput=store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE id=? AND kind='image_input'").get(`img_in:${id}`) as {metadata_json:string}|undefined;
+export async function imageMaterialProjection(store:Store,id:string):Promise<ImageMaterialProjection|undefined> {
+ if(!await store.isCurrentEvidence(id))return;
+ const rawInput=await store.db.get("SELECT metadata_json::text FROM pipeline_work_queue WHERE id=$1 AND kind='image_input'",[`img_in:${id}`]) as {metadata_json:string}|undefined;
  const input=rawInput?JSON.parse(rawInput.metadata_json) as ImageInputRow:undefined;
- if(!input||!fileAttachmentAvailable(store,id))return;
- const products=store.db.prepare("SELECT id,revision AS name,json_extract(metadata_json,'$.kind') AS kind,metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND current=1 ORDER BY rowid").all(id) as ImageMaterialSnapshot['products'];
+ if(!input||!await fileAttachmentAvailable(store,id))return;
+ const products=await store.db.all("SELECT id,revision AS name,metadata_json->>'kind' AS kind,metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND current ORDER BY created_at,id",[id]) as ImageMaterialSnapshot['products'];
  // Step names are plugin-defined; active execution membership pins stage kind
  // even when it failed before publishing a product.
- const stages=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='jobs'").get()?store.db.prepare("SELECT slot AS name,substr(kind,8) AS kind FROM jobs WHERE operation_id=? AND active=1 AND kind LIKE 'images.%'").all('image:'+id):[];
+ const stages=await store.db.all("SELECT slot AS name,substr(kind,8) AS kind FROM jobs WHERE operation_id=$1 AND active AND kind LIKE 'images.%'",['image:'+id]);
  const kinds=new Map(stages.map(row=>[String(row.name),String(row.kind)]));
- const jobs=store.db.prepare("SELECT revision AS kind,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE item_id=? AND kind='perception_job'").all(id).map(row=>({name:String(row.kind),kind:kinds.get(String(row.kind)),state:String(row.state),error:row.error?String(row.error):null}));
- const settings=store.db.prepare("SELECT value FROM runtime_state WHERE key='perception-effective'").get();
+ const jobs=(await store.db.all("SELECT revision AS kind,content_text AS state,metadata_json->>'error' AS error FROM pipeline_work_queue WHERE item_id=$1 AND kind='perception_job' ORDER BY revision,id",[id])).map(row=>({name:String(row.kind),kind:kinds.get(String(row.kind)),state:String(row.state),error:row.error?String(row.error):null}));
+ const settings=await store.db.get("SELECT value FROM runtime_state WHERE key='perception-effective'");
  let originalAvailable=false;
  if(input.hash){
-  const original=input.adapter==='mote.capture-image'?store.db.prepare('SELECT asset_hash AS hash FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(id):{hash:fileProcessingObjectHash(store,id)};
-  if(original?.hash===input.hash)try{store.assets.get(input.hash);originalAvailable=true;}catch{/* Removed originals never become ready from a stale input hash. */}
+  const original=input.adapter==='mote.capture-image'?await store.db.get('SELECT asset_hash AS hash FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL',[id]):{hash:await fileProcessingObjectHash(store,id)};
+  if(original?.hash===input.hash)try{await store.assets.get(input.hash);originalAvailable=true;}catch{/* Removed originals never become ready from a stale input hash. */}
  }
+ if(!await store.isCurrentEvidence(id)||!await fileAttachmentAvailable(store,id))return;
  return projectImageMaterial({input,products,jobs,originalAvailable,understandingEnabled:!settings||JSON.parse(String(settings.value)).understandingEnabled!==false});
 }
 

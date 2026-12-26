@@ -18,7 +18,7 @@ const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/m
 
 async function settle(node:Awaited<ReturnType<typeof buildApp>>,id:string){
   for(const deadline=Date.now()+30_000;Date.now()<deadline;){
-    const job=node.imports.get(id);
+    const job=await node.imports.get(id);
     if(['completed','failed','unsupported','needs_configuration'].includes(job.status))return job;
     await delay(25);
   }
@@ -47,25 +47,25 @@ test('import-services consumes HTTP media into FileProcessing intake across acti
   assert.equal(mediaJob.media?.length,1);
   assert.equal(mediaJob.media[0].format.mimeType,'image/jpeg');
   const mediaCapture=mediaJob.media[0].captureId!;
-  const version=node.files.version(mediaCapture),manifest=JSON.parse(version.manifest) as {sourceId:string;sha256:string;sizeBytes:number;item:{externalId:string;mimeType:string}};
+  const version=await node.files.version(mediaCapture),manifest=JSON.parse(version.manifest) as {sourceId:string;sha256:string;sizeBytes:number;item:{externalId:string;mimeType:string}};
   assert.equal(version.source_id,mediaJob.sourceId);
   assert.equal(manifest.sourceId,mediaJob.sourceId);
   assert.equal(manifest.item.externalId,'file:generated.jpg');
   assert.equal(manifest.item.mimeType,'image/jpeg');
   assert.equal(manifest.sha256,createHash('sha256').update(image).digest('hex'));
   assert.equal(manifest.sizeBytes,image.length);
-  assert.deepEqual(node.archivedFiles.read(mediaJob.files[0].id),image);
+  assert.deepEqual(await node.archivedFiles.read(mediaJob.files[0].id),image);
   await node.processing.tick();
   await node.materialOrganizer.tick();
-  const mediaMaterial=node.materials.get(materialId(mediaJob.sourceId,'file:generated.jpg'));
+  const mediaMaterial=await node.materials.get(materialId(mediaJob.sourceId,'file:generated.jpg'));
   assert.ok(mediaMaterial);
-  assert.ok(node.materials.evidenceIds(mediaMaterial.ref).length>0);
-  assert.equal(node.materials.contextForEvidence(node.store.evidence([mediaCapture])[0]).itemAnnotations?.[0].targetId,mediaCapture);
+  assert.ok((await node.materials.evidenceIds(mediaMaterial.ref)).length>0);
+  assert.equal((await node.materials.contextForEvidence((await node.store.evidence([mediaCapture]))[0])).itemAnnotations?.[0].targetId,mediaCapture);
 
-  const before=node.imports.list().length;
+  const before=(await node.imports.list()).length;
   const missing=await request('POST','/api/imports',{sourcePackId:'fixture.missing-pack',files:[{name:'generated.txt',dataBase64:Buffer.from('Generated input').toString('base64')}]});
   assert.equal(missing.statusCode,409,missing.body);
-  assert.equal(node.imports.list().length,before);
+  assert.equal((await node.imports.list()).length,before);
 
   node.importServices.quiesce('disabled');
   const refused=await request('POST','/api/imports',{files:[{name:'generated.txt',dataBase64:Buffer.from('Generated input').toString('base64')}]});
@@ -73,7 +73,7 @@ test('import-services consumes HTTP media into FileProcessing intake across acti
   assert.equal((await request('GET','/api/imports/'+mediaJob.id)).statusCode,200,'accepted receipts stay readable while quiescing');
   await node.importServices.stop('disabled');
   assert.equal((await request('GET','/api/imports/'+mediaJob.id)).statusCode,503);
-  node.importServices.start();
+  await node.importServices.start();
   const reopened=await request('GET','/api/imports/'+mediaJob.id);
   assert.equal(reopened.statusCode,200,reopened.body);
   assert.equal(reopened.json<ImportJob>().status,'completed');
@@ -84,5 +84,5 @@ test('import-services consumes HTTP media into FileProcessing intake across acti
   const restarted=await node.app.inject({url:'/api/imports/'+mediaJob.id,headers});
   assert.equal(restarted.statusCode,200,restarted.body);
   assert.equal(restarted.json<ImportJob>().status,'completed');
-  assert.deepEqual(node.archivedFiles.read(mediaJob.files[0].id),image,'the same profile keeps the original bytes');
+  assert.deepEqual(await node.archivedFiles.read(mediaJob.files[0].id),image,'the same profile keeps the original bytes');
 });

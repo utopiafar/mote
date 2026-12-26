@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testScope} from './fixtures/plugin-scope.js';
 import {authorizeFixtureModels,withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 import test from 'node:test';
@@ -15,14 +16,14 @@ import {contextIndex} from '../src/context-index.js';
 import {fixtureFilePolicy} from './fixtures/file-policy.js';
 import {fileSummaryInputFingerprint} from '../src/file-summary-lineage.js';
 
-test('source directory searches exact description text, preserves scope and fences pagination after a declaration update',t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-source-directory-')),store=new Store(directory),sources=new SourceStore(store);t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
- for(let i=0;i<3;i++){const id='generated-'+i;sources.register({id,name:'Generated source '+i,deviceId:i===2?'other':'fixture',kind:'local-files',platform:'import'});sources.updateContext(id,{expectedVersion:0,description:'Generated Rare_Narrator_Label '+i});}
- const first=browseSourceContexts(store,sources,{deviceId:'fixture',query:'Rare_Narrator_Label',limit:1});assert.equal(first.items.length,1);assert.ok(first.nextCursor);assert.equal(first.items[0].citationAuthority,false);assert.ok(first.items[0].sourceContextRef);
- const second=browseSourceContexts(store,sources,{deviceId:'fixture',query:'Rare_Narrator_Label',limit:1,cursor:first.nextCursor!});assert.equal(second.items[0].id,'generated-1');assert.equal(second.nextCursor,null);
- assert.equal(browseSourceContexts(store,sources,{query:'source 1'}).items[0].id,'generated-1');assert.equal(browseSourceContexts(store,sources,{query:'missing'}).items.length,0);
- const indexed=contextIndex(store,{page:()=>({items:[],nextCursor:null})} as any,sources,{path:'/context',query:'Rare_Narrator_Label',deviceId:'fixture'});assert.equal(indexed.entries.length,2,'root metadata search must discover source descriptions');
- sources.updateContext('generated-1',{expectedVersion:1,description:'Generated changed context'});assert.throws(()=>browseSourceContexts(store,sources,{deviceId:'fixture',query:'Rare_Narrator_Label',limit:1,cursor:first.nextCursor!}),/changed/);
+test('source directory searches exact description text, preserves scope and fences pagination after a declaration update',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-source-directory-')),store=await openTestStore(directory),sources=new SourceStore(store);t.after(async ()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
+ for(let i=0;i<3;i++){const id='generated-'+i;await sources.register({id,name:'Generated source '+i,deviceId:i===2?'other':'fixture',kind:'local-files',platform:'import'});await sources.updateContext(id,{expectedVersion:0,description:'Generated Rare_Narrator_Label '+i});}
+ const first=await browseSourceContexts(store,sources,{deviceId:'fixture',query:'Rare_Narrator_Label',limit:1});assert.equal(first.items.length,1);assert.ok(first.nextCursor);assert.equal(first.items[0].citationAuthority,false);assert.ok(first.items[0].sourceContextRef);
+ const second=await browseSourceContexts(store,sources,{deviceId:'fixture',query:'Rare_Narrator_Label',limit:1,cursor:first.nextCursor!});assert.equal(second.items[0].id,'generated-1');assert.equal(second.nextCursor,null);
+ assert.equal((await browseSourceContexts(store,sources,{query:'source 1'})).items[0].id,'generated-1');assert.equal((await browseSourceContexts(store,sources,{query:'missing'})).items.length,0);
+ const indexed=await contextIndex(store,{page:()=>({items:[],nextCursor:null})} as any,sources,{path:'/context',query:'Rare_Narrator_Label',deviceId:'fixture'});assert.equal(indexed.entries.length,2,'root metadata search must discover source descriptions');
+ await sources.updateContext('generated-1',{expectedVersion:1,description:'Generated changed context'});await assert.rejects(async ()=>await browseSourceContexts(store,sources,{deviceId:'fixture',query:'Rare_Narrator_Label',limit:1,cursor:first.nextCursor!}),/changed/);
 });
 
 test('HTTP file intake uses source description in summaries; changing it preserves completed summaries without ASR or historical model calls, fences in-flight retries, and applies to new files',async t=>{
@@ -50,23 +51,23 @@ test('HTTP file intake uses source description in summaries; changing it preserv
  const bytes=Buffer.from('Generated audio fixture bytes'),begun=await request('POST','/api/file-sync/v1/uploads',{sourceId:'generated-audio',item:{externalId:'generated.wav',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'file',layer:'original',title:'Generated audio',text:'',mimeType:'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)});assert.equal(begun.statusCode,200,begun.body);
  const uploadId=begun.json().uploadId;assert.equal((await request('PUT',`/api/file-sync/v1/uploads/${uploadId}/parts/0`,bytes,{'content-type':'application/octet-stream'})).statusCode,200);
  const committed=await request('POST',`/api/file-sync/v1/uploads/${uploadId}/commit`,{});assert.equal(committed.statusCode,200,committed.body);const id=committed.json().id;
- await node.processing.tick();assert.equal(transcriptions,1);assert.equal(summaryCalls,1);assert.equal(seen[0],first);const before=node.files.detail(id).artifacts.find((item:any)=>item.kind==='summary');assert.ok(before);
- const priorFingerprint=fileSummaryInputFingerprint(node.files,id),second='Generated call recording from a shared handset; neither anonymous speaker is confirmed as me.';
- const changed=await request('PATCH','/api/sources/generated-audio/context',{expectedVersion:1,description:second});assert.equal(changed.statusCode,200,changed.body);assert.notEqual(fileSummaryInputFingerprint(node.files,id),priorFingerprint);
- assert.equal(node.files.detail(id).artifacts.some((item:any)=>item.kind==='summary'),true,'completed summary stays intact forward-only');assert.equal(node.files.detail(id).job.summary_state,'succeeded');assert.equal(node.files.chunks(id).length,10);
+ await node.processing.tick();assert.equal(transcriptions,1);assert.equal(summaryCalls,1);assert.equal(seen[0],first);const before=(await node.files.detail(id)).artifacts.find((item:any)=>item.kind==='summary');assert.ok(before);
+ const priorFingerprint=await fileSummaryInputFingerprint(node.files,id),second='Generated call recording from a shared handset; neither anonymous speaker is confirmed as me.';
+ const changed=await request('PATCH','/api/sources/generated-audio/context',{expectedVersion:1,description:second});assert.equal(changed.statusCode,200,changed.body);assert.notEqual(await fileSummaryInputFingerprint(node.files,id),priorFingerprint);
+ assert.equal((await node.files.detail(id)).artifacts.some((item:any)=>item.kind==='summary'),true,'completed summary stays intact forward-only');assert.equal((await node.files.detail(id)).job.summary_state,'succeeded');assert.equal((await node.files.chunks(id)).length,10);
  await node.processing.tick();assert.equal(transcriptions,1,'context update must preserve ASR');assert.equal(summaryCalls,1,'context update is not historical paid-work authorization');
- await withFixtureOwnerModelWork(node,async()=>node.processing.retry(id,'summary'),{identities:['capture:'+id]});await node.processing.tick();assert.equal(transcriptions,1);assert.equal(summaryCalls,2);assert.equal(seen[1],second);assert.ok(node.files.detail(id).artifacts.some((item:any)=>item.kind==='summary'));
- holdNext=true;await withFixtureOwnerModelWork(node,async()=>node.processing.retry(id,'summary'),{identities:['capture:'+id]});const running=node.processing.tick();await heldStarted;
- const held=node.processing.engine.list({operationId:'file:'+id,kind:'files.summary'}).items.find(step=>step.state==='running')!;assert.ok(held);
+ await withFixtureOwnerModelWork(node,async()=>await node.processing.retry(id,'summary'),{identities:['capture:'+id]});await node.processing.tick();assert.equal(transcriptions,1);assert.equal(summaryCalls,2);assert.equal(seen[1],second);assert.ok((await node.files.detail(id)).artifacts.some((item:any)=>item.kind==='summary'));
+ holdNext=true;await withFixtureOwnerModelWork(node,async()=>await node.processing.retry(id,'summary'),{identities:['capture:'+id]});const running=node.processing.tick();await heldStarted;
+ const held=(await node.processing.engine.list({operationId:'file:'+id,kind:'files.summary'})).items.find(step=>step.state==='running')!;assert.ok(held);
  const third='Generated call recording belongs to a visitor using this handset; my identity is unknown.';
  const during=await request('PATCH','/api/sources/generated-audio/context',{expectedVersion:2,description:third});assert.equal(during.statusCode,200,during.body);releaseHeld();await running;await node.processing.tick();
- assert.notEqual(node.processing.engine.get(held.id)?.state,'succeeded','late old-context summary cannot publish');assert.equal(summaryCalls,3,'context correction cannot authorize a replacement model call');assert.equal(transcriptions,1);
+ assert.notEqual((await node.processing.engine.get(held.id))?.state,'succeeded','late old-context summary cannot publish');assert.equal(summaryCalls,3,'context correction cannot authorize a replacement model call');assert.equal(transcriptions,1);
  const futureBytes=Buffer.from('Generated future audio fixture bytes'),future=await request('POST','/api/file-sync/v1/uploads',{sourceId:'generated-audio',item:{externalId:'future.wav',revision:'1',observedAt:'2026-10-02T00:00:00Z',kind:'file',layer:'original',title:'Generated future audio',text:'',mimeType:'audio/wav'},sizeBytes:futureBytes.length,sha256:sha256(futureBytes)});assert.equal(future.statusCode,200,future.body);
  const futureUploadId=future.json().uploadId;await request('PUT',`/api/file-sync/v1/uploads/${futureUploadId}/parts/0`,futureBytes,{'content-type':'application/octet-stream'});const futureCommit=await request('POST',`/api/file-sync/v1/uploads/${futureUploadId}/commit`,{});assert.equal(futureCommit.statusCode,200,futureCommit.body);
  holdAsr=true;const pending=node.processing.tick();await asrStarted;const fourth='Generated call recording: the pending file has its latest owner background before initial understanding.';
  const pendingChanged=await request('PATCH','/api/sources/generated-audio/context',{expectedVersion:3,description:fourth});assert.equal(pendingChanged.statusCode,200,pendingChanged.body);releaseAsr();await pending;
- assert.equal(transcriptions,2);assert.equal(summaryCalls,4);assert.equal(seen[3],fourth,'initial work pending ASR continues with the current source default');assert.ok(node.files.detail(futureCommit.json().id).artifacts.some((item:any)=>item.kind==='summary'));
+ assert.equal(transcriptions,2);assert.equal(summaryCalls,4);assert.equal(seen[3],fourth,'initial work pending ASR continues with the current source default');assert.ok((await node.files.detail(futureCommit.json().id)).artifacts.some((item:any)=>item.kind==='summary'));
  const {FileProcessing}=await import('../src/file-processing.js');await node.processing.close();const restarted=new FileProcessing(testScope(t),node.files,undefined,async records=>{summaryCalls++;return {answer:'Unexpected historical call',citations:records.map(record=>({id:record.id}))};});
- try{await restarted.tick();assert.equal(summaryCalls,4,'restart preserves completed summaries without historical rerun');assert.equal(node.files.chunks(id).length,10);}finally{await restarted.close();}
+ try{await restarted.tick();assert.equal(summaryCalls,4,'restart preserves completed summaries without historical rerun');assert.equal((await node.files.chunks(id)).length,10);}finally{await restarted.close();}
 
 });

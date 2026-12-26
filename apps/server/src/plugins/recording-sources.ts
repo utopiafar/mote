@@ -7,7 +7,6 @@ import {RecordingConnector,type RecordingProvider} from '../connectors/recording
 import {createFeishuRecordings} from '../connectors/lark-recordings.js';
 import {createDingtalkRecordings} from '../connectors/dingtalk-recordings.js';
 import {installRecordingMemory} from '../connectors/recording-memory.js';
-import {initializeRecordingMedia} from '../connectors/recording-state.js';
 import {RecordingAuthorization} from './recording-authorization.js';
 
 export {RecordingConnector} from '../connectors/recordings.js';
@@ -26,11 +25,10 @@ export type {RecordingProvider,RecordingAccount,RecordingMetadata} from '../conn
 export function recordingManifest(id:string,create:(ctx:ConnectorContext)=>RecordingProvider,options:Pick<RecordingStatus,'label'|'setup'>={}):ConnectorManifest{return {
  apiVersion:1,id:`${id}-recordings`,statusKey:`${id}-recordings`,sourceKinds:[{kind:`${id}.recordings`,capabilities:{lifecycle:'continuous',discovery:'provider-list',listening:'polling',readOriginal:'explicit-provider-read',synchronization:'revisions',externalWrite:false}}],
  create:ctx=>{
-  initializeRecordingMedia(ctx.store);
   // The authorization belongs to this activation. Retiring it cancels checks
   // and in-flight grants before the connector stops publishing; a restart
   // constructs a fresh receipt/environment cache instead of replaying one.
-  const provider=create(ctx);if(provider.id!==id)throw Error('Recording manifest and provider identity differ');const connector=new RecordingConnector(ctx,provider),authorization=provider.authorization?new RecordingAuthorization(connector,provider.authorization):undefined,status=()=>({...connector.status(),...(authorization?{authorization:authorization.status()}:{}),category:'recordings' as const,...options});
+  const provider=create(ctx);if(provider.id!==id)throw Error('Recording manifest and provider identity differ');const connector=new RecordingConnector(ctx,provider),authorization=provider.authorization?new RecordingAuthorization(connector,provider.authorization):undefined,status=async()=>({...await connector.status(),...(authorization?{authorization:authorization.status()}:{}),category:'recordings' as const,...options});
   const retire=async()=>{const errors:unknown[]=[];for(const dispose of [()=>authorization?.close(),()=>connector.close()])try{await dispose();}catch(error){errors.push(error);}if(errors.length)throw errors.length===1?errors[0]:new AggregateError(errors,'Recording source disposal failed');};
   return {status,init:()=>connector.init(),configureSyncInterval:interval=>connector.configureSyncInterval(interval),close:retire,configure:host=>{
    const path=`/api/connectors/${id}-recordings` as const;

@@ -14,8 +14,8 @@ export type DeviceRequestAuthority=Pick<AuthorizationPlatform,'bindRequest'|'rel
 /** Narrow device repository. Implemented by trusted assembly over the real
  * Store; the plugin never receives the raw Store or SQL handle. */
 export interface DeviceHeartbeatStore {
-  heartbeat(beat:Heartbeat):{ok:boolean};
-  devices():DeviceRecord[];
+  heartbeat(beat:Heartbeat):Promise<{ok:boolean}>;
+  devices():Promise<DeviceRecord[]>;
 }
 
 /** Collector identity checks stay in trusted assembly because platform ownership
@@ -98,13 +98,14 @@ export function createDevicesSource(options:DeviceSourceOptions,dependencies:Dev
       identity.assertOwnDevice(requestPin,beat);
       identity.assertOwnPlatform(requestPin,beat.platform);
       writing();authority.requests.assertCurrent(requestPin);
-      const result=devices.heartbeat(beat);
+      const result=await devices.heartbeat(beat);
+      writing();authority.requests.assertCurrent(requestPin);
       options.recordQueueSnapshot?.(beat);
       return result;
     });
     app.get('/api/devices',async(request,reply)=>{
       const requestPin=pin(request);reading();
-      const items=devices.devices(),now=Date.now();
+      const items=await devices.devices(),now=Date.now();
       reading();authority.requests.assertCurrent(requestPin);
       return sendConditionalJson(request,reply,{items,nextRefreshAt:nextDeviceContactChange(items,now),disconnectedDeviceIds:items.filter(device=>deviceContactLost(device,now)).map(device=>device.deviceId)});
     });
@@ -112,7 +113,7 @@ export function createDevicesSource(options:DeviceSourceOptions,dependencies:Dev
     // never loosens it: no collector/MCP route is registered for first data.
     app.get('/api/devices/first-data',async request=>{
       const requestPin=pin(request);reading();
-      const result=firstData();reading();authority.requests.assertCurrent(requestPin);return result;
+      const result=await firstData();reading();authority.requests.assertCurrent(requestPin);return result;
     });
   }
   return Object.freeze({

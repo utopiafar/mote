@@ -1,3 +1,4 @@
+import {setTimeout as pollDelay} from 'node:timers/promises';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -25,12 +26,12 @@ for(const entry of ['ask','insight'] as const)test(`the real Central ${entry} en
  t.mock.timers.enable({apis:['setTimeout']});
  const response=node.app.inject({method:'POST',url:entry==='ask'?'/api/query':'/api/insights',headers:{authorization:'Bearer '+token},payload:entry==='ask'?{question:'Generated queued question'}:{prompt:'Generated queued review'}});
  const result=Promise.resolve(response);
- for(let index=0;index<100&&gate.snapshot().waiting===0;index++)await turn();
+ for(const deadline=Date.now()+10000;gate.snapshot().waiting===0&&Date.now()<deadline;)await pollDelay(5);
  assert.equal(gate.snapshot().waiting,1);assert.equal(calls,0);
  t.mock.timers.tick(5001);await turn();assert.equal(gate.snapshot().waiting,1,'model capacity waiting is not task processing');assert.equal(calls,0);
  held.resolve();await blocker;const completed=await result;
  assert.equal(completed.statusCode,200,completed.body);assert.equal(calls,1);
- assert.equal(entry==='ask'?node.queryRuns.list()[0].status:node.insightRuns.list()[0].status,'completed');
+ assert.equal(entry==='ask'?(await node.queryRuns.list())[0].status:(await node.insightRuns.list())[0].status,'completed');
 });
 
 for(const stage of ['semantic grouping','summary'] as const)test(`the real Central file ${stage} waits beyond the file transport timeout for a model slot`,async t=>{
@@ -46,24 +47,24 @@ for(const stage of ['semantic grouping','summary'] as const)test(`the real Centr
  const settings={...node.processing.currentSettings(),enabled:true,audioProcessor:'fixture.queue-audio',diarizationProcessor:'fixture.queue-diarizer',semanticTurns:stage==='semantic grouping',summarize:stage==='summary',timeoutMs:1000};
  await node.processing.save({revision:node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,node.processing.runtime.registry)});
  await authorizeFixtureModels(node);node.featureRoutes.stop();
- node.sources.register({id:'generated-file-queue',name:'Generated file queue',kind:'local-files',deviceId:'generated-file-queue',platform:'android',retention:'archive'});
+ await node.sources.register({id:'generated-file-queue',name:'Generated file queue',kind:'local-files',deviceId:'generated-file-queue',platform:'android',retention:'archive'});
  const bytes=Buffer.alloc(76);bytes.write('RIFF');bytes.writeUInt32LE(bytes.length-8,4);bytes.write('WAVEfmt ',8);bytes.writeUInt32LE(16,16);bytes.writeUInt16LE(1,20);bytes.writeUInt16LE(1,22);bytes.writeUInt32LE(16000,24);bytes.writeUInt32LE(32000,28);bytes.writeUInt16LE(2,32);bytes.writeUInt16LE(16,34);bytes.write('data',36);bytes.writeUInt32LE(32,40);
- const upload=node.files.begin({sourceId:'generated-file-queue',item:{externalId:'generated.wav',revision:'1',observedAt:new Date().toISOString(),title:'Generated queued audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
- node.files.part(upload.uploadId,0,bytes,()=>{});const id=(await node.files.commit(upload.uploadId,()=>{})).id;
+ const upload=await node.files.begin({sourceId:'generated-file-queue',item:{externalId:'generated.wav',revision:'1',observedAt:new Date().toISOString(),title:'Generated queued audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+ await node.files.part(upload.uploadId,0,bytes,()=>{});const id=(await node.files.commit(upload.uploadId,()=>{})).id;
  const held=deferred(),entered=deferred(),gate=node.featureServices.llmGate,blocker=gate.run(async()=>{entered.resolve();await held.promise;});await entered.promise;
  t.after(async()=>{held.resolve();await blocker;await node.app.close();audio();diarizer();rmSync(directory,{recursive:true,force:true});});
  const processing=node.processing.tick();
- for(let index=0;index<200&&gate.snapshot().waiting===0;index++)await turn();
+ for(const deadline=Date.now()+10000;gate.snapshot().waiting===0&&Date.now()<deadline;)await pollDelay(5);
  assert.equal(gate.snapshot().waiting,1);assert.equal(calls,0);
  // AbortSignal.timeout uses Node's real timer; retain a real wait to cover both
  // the engine deadline and the issued-call ledger's former transport deadline.
  await new Promise<void>(resolve=>setTimeout(resolve,1100));
  assert.equal(gate.snapshot().waiting,1,'model admission outlives the configured file transport deadline');assert.equal(calls,0);
- assert.equal(node.processing.cancellation(id).wait,'running');
- assert.equal(node.executor.list({operationId:'file:'+id,limit:100}).items.filter(step=>step.state==='failed').length,0);
+ assert.equal((await node.processing.cancellation(id)).wait,'running');
+ assert.equal((await node.executor.list({operationId:'file:'+id,limit:100})).items.filter(step=>step.state==='failed').length,0);
  held.resolve();await blocker;await processing;
- const detail=node.files.detail(id);assert.equal(detail.job.state,'succeeded');assert.equal(calls,1);assert.equal(asrCalls,1);assert.equal(diarizeCalls,stage==='semantic grouping'?1:0);
+ const detail=await node.files.detail(id);assert.equal(detail.job.state,'succeeded');assert.equal(calls,1);assert.equal(asrCalls,1);assert.equal(diarizeCalls,stage==='semantic grouping'?1:0);
  if(stage==='summary')assert.equal(detail.job.summary_state,'succeeded');
  else assert.ok(detail.artifacts.some(artifact=>artifact.kind==='dialogue'&&artifact.semanticGrouping===true));
- assert.equal(node.processing.cancellation(id).wait,null);assert.equal(detail.hasOriginal,true);
+ assert.equal((await node.processing.cancellation(id)).wait,null);assert.equal(detail.hasOriginal,true);
 });

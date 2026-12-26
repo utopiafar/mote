@@ -105,7 +105,7 @@ async function fixture(t:TestContext,options:{cleanup?:boolean;authorize?:boolea
    assert.ok(input.anchorMaterialRef);assert.ok(reader.materialRead);assert.ok(reader.fileChunks);
    const page=await reader.materialRead({ref:input.anchorMaterialRef,length:12000});
    assert.ok(page.text.includes('完整尾段保留。'));
-   const chunks=await reader.fileChunks({id:node!.materials.members(input.anchorMaterialRef,{limit:100}).items[0].ref.replace('capture:',''),offset:0});
+   const chunks=await reader.fileChunks({id:(await node!.materials.members(input.anchorMaterialRef,{limit:100})).items[0].ref.replace('capture:',''),offset:0});
    const tail=chunks.find(row=>row.ocrText.includes('完整尾段保留。'));assert.ok(tail);
    fileEvidenceSchema.parse(tail.fileEvidence);
    return {answer:'Generated answer grounded in the saved tail.',runId:randomUUID(),trace:[],
@@ -135,7 +135,7 @@ async function fixture(t:TestContext,options:{cleanup?:boolean;authorize?:boolea
  };
  if(options.cleanup===false)await saveCleanup(false);
  await setFixtureModelProcessing(node!,options.authorize===false?'off':'on');
- node!.sources.register({id:sourceId,name:'Generated journey',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
+ await node!.sources.register({id:sourceId,name:'Generated journey',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
  const audio=readFileSync(join(runtime,'generated.wav'));
  const calls=():FunasrRequest[]=>existsSync(join(runtime,'calls.jsonl'))?readFileSync(join(runtime,'calls.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(parseFunasrRequest):[];
  let serial=0;
@@ -146,7 +146,7 @@ async function fixture(t:TestContext,options:{cleanup?:boolean;authorize?:boolea
   return String((await request('POST',`/api/file-sync/v1/uploads/${session.uploadId}/commit`,{})).json().id);
  };
  const settle=async(id:string)=>{
-  await until(async()=>{await node!.processing.tick();const job=node!.files.detail(id).job;return (!['running','waiting'].includes(job.state)||job.state==='waiting'&&job.error)&&job;},'file receipt');
+  await until(async()=>{await node!.processing.tick();const job=(await node!.files.detail(id)).job;return (!['running','waiting'].includes(job.state)||job.state==='waiting'&&job.error)&&job;},'file receipt');
  };
  const flag=(name:string,value=true)=>value?writeFileSync(join(runtime,name),'generated'):rmSync(join(runtime,name),{force:true});
  return {get node(){return node!;},directory,runtime,audio,generated,health,fingerprint,settings,modelCalls,calls,request,saveCleanup,upload,settle,flag,
@@ -154,7 +154,7 @@ async function fixture(t:TestContext,options:{cleanup?:boolean;authorize?:boolea
   hold(operation:'recognize'|'diarize'){flag('entered-'+operation,false);flag('hold-'+operation);return {entered:()=>until(()=>existsSync(join(runtime,'entered-'+operation)),operation),release:()=>flag('hold-'+operation,false)};},
   detail:async(id:string)=>(await request('GET','/api/files/'+id)).json(),
   chunks:async(id:string)=>(await request('GET','/api/files/'+id+'/chunks')).json().items as any[],
-  artifact:(id:string)=>node!.processing.artifact(id),
+  artifact:async (id:string)=>await node!.processing.artifact(id),
  };
 }
 
@@ -183,7 +183,7 @@ test('the unmodified production worker health is accepted by Central recognition
  assert.deepEqual(f.calls().map(call=>call.operation),['recognize','diarize']);
  for(const call of f.calls())assert.deepEqual(call.identity,f.health.identity,'both requests retain the complete loaded worker identity');
  const raw=detail.artifacts.find((artifact:any)=>artifact.kind==='transcript');
- assert.deepEqual(parseFunasrArchive(f.artifact(raw.id).output.payload.checkpoint).identity,f.health.identity);
+ assert.deepEqual(parseFunasrArchive((await f.artifact(raw.id)).output.payload.checkpoint).identity,f.health.identity);
 });
 
 test('speech detection with no recognized words is available to Material at its original time',async t=>{
@@ -192,9 +192,9 @@ test('speech detection with no recognized words is available to Material at its 
  assert.deepEqual(await f.chunks(id),[],'processing notices never become fictitious transcript chunks');
  const material=await until(async()=>{
   await f.node.materialOrganizer.tick(100);
-  return f.node.materials.get(materialId(sourceId,'generated-1.wav'));
+  return await f.node.materials.get(materialId(sourceId,'generated-1.wav'));
  },'Material for empty recognition');
- assert.match(f.node.materials.read(material.ref).text,/"kind":"speech_without_text","startMs":1000,"endMs":2000/);
+ assert.match((await f.node.materials.read(material.ref)).text,/"kind":"speech_without_text","startMs":1000,"endMs":2000/);
 });
 
 function clientInput(f:Awaited<ReturnType<typeof fixture>>,overrides:Partial<ProcessorInput>={}):ProcessorInput{
@@ -289,8 +289,8 @@ test('default-on cleanup completes a generated upload and preserves located orig
  const f=await fixture(t),id=await f.upload();await f.settle(id);const detail=await f.detail(id);
  assert.equal(f.node.processing.view().policy.profiles.find(profile=>profile.processorId==='audio.local-dialogue')!.parameters.deduplicate,true);
  assert.equal(detail.job.state,'succeeded',JSON.stringify({job:detail.job,steps:detail.steps}));
- const raw=detail.artifacts.find((artifact:any)=>artifact.kind==='transcript'),recognition=f.artifact(raw.id),saved=JSON.stringify(recognition),checkpoint=parseFunasrArchive(recognition.output.payload.checkpoint);
- const chunks=await f.chunks(id),dialogueId=chunks[0].fileEvidence.artifactId,current=f.artifact(dialogueId),cleanup=readDialogueCleanup(current)!;
+ const raw=detail.artifacts.find((artifact:any)=>artifact.kind==='transcript'),recognition=await f.artifact(raw.id),saved=JSON.stringify(recognition),checkpoint=parseFunasrArchive(recognition.output.payload.checkpoint);
+ const chunks=await f.chunks(id),dialogueId=chunks[0].fileEvidence.artifactId,current=await f.artifact(dialogueId),cleanup=readDialogueCleanup(current)!;
  assert.equal(current.output.type.id,'mote.cleaned-dialogue');assert.equal(current.transcript.uncorrected,true);
  assert.deepEqual(cleanup.cleanup.sourceToDerived,[0,0,1,2,3,4]);assert.deepEqual(cleanup.cleanup.sourcePrecisions,Array(6).fill('sentence'));
  assert.equal(cleanup.uncleanedTranscript.segments.length,6);assert.equal(chunks.length,5);
@@ -303,13 +303,13 @@ test('default-on cleanup completes a generated upload and preserves located orig
  assert.deepEqual(read('dialogue.original.json'),cleanup.uncleanedTranscript);assert.deepEqual(read('dialogue.cleanup.json'),cleanup.cleanup);
  assert.deepEqual(read(`artifacts/${raw.id}.json`).data.output.payload.checkpoint,recognition.output.payload.checkpoint);
  assert.equal(manifest.sourceId,sourceId);assert.equal(manifest.originalSha256,sha256(f.audio));assert.equal(manifest.selectedTranscript.artifactId,dialogueId);
- await f.restart();assert.deepEqual(f.artifact(dialogueId),current);
+ await f.restart();assert.deepEqual(await f.artifact(dialogueId),current);
  const reprocess=async()=>{
   const preview=(await f.request('POST','/api/file-processing/preview',{revision:f.node.processing.view().revision,scope:{kind:'selection',evidenceIds:[id]}})).json();assert.equal(preview.count,1);
   await f.request('POST','/api/file-processing/reprocess',{token:preview.token});await f.settle(id);assert.equal((await f.detail(id)).job.state,'succeeded');
  };
  await f.saveCleanup(false);await reprocess();assert.equal((await f.chunks(id)).length,6);
- assert.equal(JSON.stringify(f.artifact(raw.id)),saved);assert.deepEqual(f.artifact(dialogueId),current,'cleanup changes keep the prior derived evidence');
+ assert.equal(JSON.stringify(await f.artifact(raw.id)),saved);assert.deepEqual(await f.artifact(dialogueId),current,'cleanup changes keep the prior derived evidence');
  await f.saveCleanup(true);await reprocess();assert.equal((await f.chunks(id))[0].fileEvidence.artifactId,dialogueId);
  assert.deepEqual(f.calls().map(call=>call.operation),['recognize','diarize'],'cleanup revisions never repeat native inference');
 });
@@ -319,7 +319,7 @@ test('explicit cleanup-off upload preserves raw bytes before CAM, complete tail,
  t.after(held.release);
  await held.entered();
  const before=await f.detail(id),raw=before.artifacts.find((a:any)=>a.kind==='transcript');assert.ok(raw);
- const saved=JSON.stringify(f.artifact(raw.id)),checkpoint=f.artifact(raw.id).output.payload.checkpoint;
+ const saved=JSON.stringify(await f.artifact(raw.id)),checkpoint=(await f.artifact(raw.id)).output.payload.checkpoint;
  assert.deepEqual((f.calls().at(-1) as any).checkpoint,checkpoint,'real multipart carries exactly the committed checkpoint');
  held.release();await running;await f.settle(id);
  assert.equal((await f.detail(id)).job.state,'succeeded');assert.deepEqual(f.calls().map(r=>r.operation),['recognize','diarize']);
@@ -334,7 +334,7 @@ test('explicit cleanup-off upload preserves raw bytes before CAM, complete tail,
  const selected=chunks[3];
  await f.request('POST',`/api/files/${id}/corrections`,{artifactId:current,chunkId:selected.id,originalText:'使用扣迪士记录。',correctedText:'使用扣迪斯记录。'});
  chunks=await f.chunks(id);assert.equal(chunks.at(-1)!.fileEvidence.speakerAttribution.name,'Generated 乙');
- assert.equal(JSON.stringify(f.artifact(raw.id)),saved,'manual correction never rewrites recognition');
+ assert.equal(JSON.stringify(await f.artifact(raw.id)),saved,'manual correction never rewrites recognition');
  const playback=await f.request('POST',`/api/files/${id}/playback`,{}),cookie=String(playback.headers['set-cookie']).split(';')[0];
  const content=await f.node.app.inject({url:playback.json().url,headers:{cookie,range:'bytes=44-363'}});assert.equal(content.statusCode,206);assert.deepEqual(content.rawPayload,f.audio.subarray(44,364));
  const diarization=(await f.detail(id)).artifacts.find((a:any)=>a.kind==='diarization');assert.equal(diarization.engine,'CAM++ / FunASR 1.4.25');assert.equal(diarization.estimate,undefined);
@@ -342,63 +342,63 @@ test('explicit cleanup-off upload preserves raw bytes before CAM, complete tail,
  const clip=await f.request('GET',`/api/files/${id}/assets?artifactId=${diarization.id}&name=${encodeURIComponent('speaker_samples/'+sample.speaker+'.wav')}`);assert.equal(clip.rawPayload.toString('ascii',0,4),'RIFF');
  const entries=tar((await f.request('GET',`/api/files/${id}/export`)).rawPayload),manifest=JSON.parse(entries.get('manifest.json')!.toString());
  assert.equal(manifest.selectedTranscript.kind,'corrected-dialogue');assert.equal(JSON.parse(entries.get(`artifacts/${raw.id}.json`)!.toString()).data.output.payload.checkpoint.json,checkpoint.json);
- await until(async()=>{await f.node.materialOrganizer.tick(100);return f.node.materials.get(materialId(sourceId,'generated-1.wav'));},'actual default Material publication');
- const material=f.node.materials.get(materialId(sourceId,'generated-1.wav'))!,materialText=f.node.materials.read(material.ref).text;
+ await until(async()=>{await f.node.materialOrganizer.tick(100);return await f.node.materials.get(materialId(sourceId,'generated-1.wav'));},'actual default Material publication');
+ const material=(await f.node.materials.get(materialId(sourceId,'generated-1.wav')))!,materialText=(await f.node.materials.read(material.ref)).text;
  assert.ok(materialText.includes('使用扣迪斯记录。'));
  assert.match(materialText,/"uncertain":true,"transcription":\{"automatic":true\}/,'Material evidence keeps the speaker doubt alongside automatic origin');
  const tail=chunks.at(-1)!,result={answer:JSON.stringify({memories:[{title:'Generated tail',statement:'A generated recording retains its tail.',uncertainty:'Fixture only',evidenceIds:[tail.id]}]}),citations:[{id:tail.id,capturedAt:tail.capturedAt,appName:tail.appName,excerpt:tail.ocrText}],trace:[],runId:randomUUID()};
- const memory=f.node.memories.extract(fixtureMemoryResult(f.node.memories,result),'generated-selected-memory').items[0];f.node.memories.publish(memory.id);
- assert.equal(f.node.memories.get(memory.id).evidence![0].fileEvidence!.endMs,4000);
- assert.equal(f.node.memories.get(memory.id).evidence![0].fileEvidence!.transcription?.automatic,true);
+ const memory=(await f.node.memories.extract(await fixtureMemoryResult(f.node.memories,result),'generated-selected-memory')).items[0];await f.node.memories.publish(memory.id);
+ assert.equal((await f.node.memories.get(memory.id)).evidence![0].fileEvidence!.endMs,4000);
+ assert.equal((await f.node.memories.get(memory.id)).evidence![0].fileEvidence!.transcription?.automatic,true);
  const queryId=randomUUID(),accepted=await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id:queryId,input:{question:'What supports the final recorded point?',anchorMaterialRef:material.ref}}});assert.equal(accepted.statusCode,202,accepted.body);
  const asked=await until(async()=>{const view=(await f.request('GET','/api/query-runs/'+queryId)).json();return view.status!=='running'&&view;},'Ask publication');
  assert.equal(asked.status,'completed',JSON.stringify(asked));assert.equal(f.modelCalls.at(-1)!.model,'generated-selected-ask');
- const cited=f.node.conversations.get(asked.conversationId).turns[0].result!.citations[0];assert.equal(cited.id,tail.id);
+ const cited=(await f.node.conversations.get(asked.conversationId)).turns[0].result!.citations[0];assert.equal(cited.id,tail.id);
  const evidence=(await f.request('GET','/api/captures/'+cited.id)).json();assert.equal(evidence.fileEvidence.captureId,id);assert.equal(evidence.fileEvidence.endMs,4000);
  if(process.env.MOTE_ASR07_EXAMPLE_PATH){
   const path=resolve(process.env.MOTE_ASR07_EXAMPLE_PATH),workspace=fileURLToPath(new URL('../../../',import.meta.url));assert.ok(!path.startsWith(workspace.endsWith(sep)?workspace:workspace+sep));
   const example={kind:'generated-model-boundary',limits:{healthProjection:false,cleanup:false,realModels:false},pins:FUNASR_PINS,
-   health:f.health,requests:f.calls(),raw:f.artifact(raw.id),diarization:f.artifact(diarization.id),selected:f.artifact(chunks[0].fileEvidence.artifactId),
-   tail:evidence.fileEvidence,memoryEvidence:f.node.memories.get(memory.id).evidence,queryCitation:cited,exportSelection:manifest.selectedTranscript};
+   health:f.health,requests:f.calls(),raw:await f.artifact(raw.id),diarization:await f.artifact(diarization.id),selected:await f.artifact(chunks[0].fileEvidence.artifactId),
+   tail:evidence.fileEvidence,memoryEvidence:(await f.node.memories.get(memory.id)).evidence,queryCitation:cited,exportSelection:manifest.selectedTranscript};
   const json=JSON.stringify(example,null,2)+'\n';for(const privateValue of [ownerToken,workerToken,f.directory])assert.ok(!json.includes(privateValue));writeFileSync(path,json);
  }
  const original=f.node.modelSettings.view();assert.equal(f.node.modelSettings.select('file').settings.model,'generated-selected-file');assert.equal(f.node.modelSettings.select('memory').settings.model,'generated-selected-memory');
- await f.restart();assert.deepEqual(f.node.modelSettings.view(),original);assert.equal(JSON.stringify(f.artifact(raw.id)),saved);assert.equal(f.calls().filter(r=>r.operation==='recognize').length,1);
+ await f.restart();assert.deepEqual(f.node.modelSettings.view(),original);assert.equal(JSON.stringify(await f.artifact(raw.id)),saved);assert.equal(f.calls().filter(r=>r.operation==='recognize').length,1);
  t.diagnostic(JSON.stringify({kind:'generated-model-boundary',checkpointSha256:checkpoint.sha256,tail:evidence.fileEvidence,selectedTranscript:manifest.selectedTranscript,workerOperations:f.calls().map(r=>r.operation)}));
 });
 
 test('a real worker CAM failure retains recognition and restart plus scoped range retry never invokes ASR again',async t=>{
  const f=await fixture(t,{cleanup:false});f.flag('fail-diarize');const id=await f.upload();await f.settle(id);
  const detail=await f.detail(id),raw=detail.artifacts.find((a:any)=>a.kind==='transcript');assert.ok(raw);assert.equal(detail.job.state,'failed');assert.equal((await f.chunks(id)).length,6);
- const saved=JSON.stringify(f.artifact(raw.id));await f.restart();f.flag('fail-diarize',false);f.flag('flip');
+ const saved=JSON.stringify(await f.artifact(raw.id));await f.restart();f.flag('fail-diarize',false);f.flag('flip');
  await f.request('POST',`/api/files/${id}/retry`,{stage:'diarize',diarization:{artifactId:raw.id,options:{processor:'audio.diarize',speakerCount:null,range:{min:2,max:4}}}});await f.settle(id);
- assert.equal((await f.detail(id)).job.state,'succeeded');assert.deepEqual(f.calls().map(r=>r.operation),['recognize','diarize','diarize']);assert.equal(JSON.stringify(f.artifact(raw.id)),saved);
+ assert.equal((await f.detail(id)).job.state,'succeeded');assert.deepEqual(f.calls().map(r=>r.operation),['recognize','diarize','diarize']);assert.equal(JSON.stringify(await f.artifact(raw.id)),saved);
  assert.deepEqual((f.calls().at(-1) as any).speakers,{mode:'range',min:2,max:4});assert.equal((await f.chunks(id))[0].fileEvidence.speaker,'SPEAKER_1');
 });
 
 test('HTTP correction, rename and CAM-only rerun invalidate the affected Memory and withdraw old speaker confirmations',async t=>{
  const f=await fixture(t,{cleanup:false}),id=await f.upload();await f.settle(id);
- const raw=(await f.detail(id)).artifacts.find((artifact:any)=>artifact.kind==='transcript'),original=JSON.stringify(f.artifact(raw.id));
+ const raw=(await f.detail(id)).artifacts.find((artifact:any)=>artifact.kind==='transcript'),original=JSON.stringify(await f.artifact(raw.id));
  let chunks=await f.chunks(id),artifactId=chunks[0].fileEvidence.artifactId;
  await f.request('POST',`/api/files/${id}/speakers`,{artifactId,names:{SPEAKER_0:'Generated 甲',SPEAKER_1:'Generated 乙'}});
  chunks=await f.chunks(id);
- const remember=(chunk:any,label:string)=>{
+ const remember=async (chunk:any,label:string)=>{
   const result={answer:JSON.stringify({memories:[{title:label,statement:label+' observed in generated speech.',uncertainty:'Fixture only',evidenceIds:[chunk.id]}]}),
    citations:[{id:chunk.id,capturedAt:chunk.capturedAt,appName:chunk.appName,excerpt:chunk.ocrText}],trace:[],runId:randomUUID()};
-  const memory=f.node.memories.extract(fixtureMemoryResult(f.node.memories,result),'generated-selected-memory').items[0];f.node.memories.publish(memory.id);return memory;
+  const memory=(await f.node.memories.extract(await fixtureMemoryResult(f.node.memories,result),'generated-selected-memory')).items[0];await f.node.memories.publish(memory.id);return memory;
  };
- const edited=chunks[3],tail=chunks.at(-1)!,changed=remember(edited,'Generated correction target'),kept=remember(tail,'Generated unchanged tail');
+ const edited=chunks[3],tail=chunks.at(-1)!,changed=await remember(edited,'Generated correction target'),kept=await remember(tail,'Generated unchanged tail');
  await f.request('POST',`/api/files/${id}/corrections`,{artifactId,chunkId:edited.id,originalText:'使用扣迪士记录。',correctedText:'使用扣迪斯记录。'});
- assert.equal(f.node.memories.get(changed.id).status,'stale');assert.equal(f.node.memories.get(kept.id).status,'published');
+ assert.equal((await f.node.memories.get(changed.id)).status,'stale');assert.equal((await f.node.memories.get(kept.id)).status,'published');
  chunks=await f.chunks(id);assert.equal(chunks.at(-1)!.id,tail.id);assert.notEqual(chunks[3].id,edited.id);artifactId=chunks[0].fileEvidence.artifactId;
- const afterCorrection=remember(chunks[3],'Generated corrected memory');
+ const afterCorrection=await remember(chunks[3],'Generated corrected memory');
  await f.request('POST',`/api/files/${id}/speakers`,{artifactId,names:{SPEAKER_0:'Generated 甲',SPEAKER_1:'Generated 丙'}});
- assert.equal(f.node.memories.get(kept.id).status,'stale');assert.equal(f.node.memories.get(afterCorrection.id).status,'published');
+ assert.equal((await f.node.memories.get(kept.id)).status,'stale');assert.equal((await f.node.memories.get(afterCorrection.id)).status,'published');
  assert.equal((await f.chunks(id)).at(-1)!.fileEvidence.speakerAttribution.name,'Generated 丙');
  f.flag('flip');await f.request('POST',`/api/files/${id}/retry`,{stage:'diarize',diarization:{artifactId:raw.id,options:{processor:'audio.diarize',speakerCount:2,range:null}}});await f.settle(id);
- assert.equal((await f.detail(id)).job.state,'succeeded');assert.equal(f.node.memories.get(afterCorrection.id).status,'stale');
+ assert.equal((await f.detail(id)).job.state,'succeeded');assert.equal((await f.node.memories.get(afterCorrection.id)).status,'stale');
  assert.ok((await f.chunks(id)).every(chunk=>!chunk.fileEvidence.speakerAttribution));
- assert.deepEqual(f.calls().map(request=>request.operation),['recognize','diarize','diarize']);assert.equal(JSON.stringify(f.artifact(raw.id)),original);
+ assert.deepEqual(f.calls().map(request=>request.operation),['recognize','diarize','diarize']);assert.equal(JSON.stringify(await f.artifact(raw.id)),original);
 });
 
 for(const action of ['cancel','delete'] as const)test(`real in-flight CAM ${action} cannot publish a late result or lose retained raw input`,async t=>{
@@ -406,26 +406,26 @@ for(const action of ['cancel','delete'] as const)test(`real in-flight CAM ${acti
  const raw=(await f.detail(id)).artifacts.find((a:any)=>a.kind==='transcript');assert.ok(raw);
  if(action==='cancel')await f.request('POST',`/api/files/${id}/cancel`,{});else await f.request('DELETE','/api/files/'+id);
  held.release();await running;
- if(action==='cancel'){assert.equal((await f.detail(id)).job.state,'cancelled');assert.ok(f.node.files.detail(id).hasOriginal);assert.equal(f.artifact(raw.id).transcript.segments.at(-1).endMs,4000);}
+ if(action==='cancel'){assert.equal((await f.detail(id)).job.state,'cancelled');assert.ok((await f.node.files.detail(id)).hasOriginal);assert.equal((await f.artifact(raw.id)).transcript.segments.at(-1).endMs,4000);}
  else assert.equal((await f.node.app.inject({url:'/api/files/'+id,headers})).statusCode,404);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM file_artifacts WHERE capture_id=? AND kind='diarization'").get(id)!.n,0);
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_artifact' AND item_id=$1 AND revision='diarization'", [id]))!.n,0);
 });
 
 test('background authorization off prevents even a ready generated worker from receiving recognition',async t=>{
  const f=await fixture(t,{cleanup:false,authorize:false}),id=await f.upload();await f.node.processing.tick();
- assert.deepEqual(f.calls(),[]);assert.ok(f.node.files.detail(id).hasOriginal);assert.deepEqual((await f.detail(id)).artifacts,[]);
+ assert.deepEqual(f.calls(),[]);assert.ok((await f.node.files.detail(id)).hasOriginal);assert.deepEqual((await f.detail(id)).artifacts,[]);
 });
 
 test('complete silence retains its full recording duration and publishes empty standard products',async t=>{
  const f=await fixture(t,{cleanup:false});f.flag('silence');const id=await f.upload();await f.settle(id);
  const detail=await f.detail(id);assert.equal(detail.job.state,'succeeded');assert.deepEqual(await f.chunks(id),[]);
- for(const artifact of detail.artifacts.filter((a:any)=>a.kind==='transcript'||a.kind==='dialogue')){const transcript=transcriptSchema.parse(f.artifact(artifact.id).transcript);assert.equal(transcript.durationMs,4000);assert.equal(transcript.coverage,'full');assert.equal(transcript.segments.length,0);}
+ for(const artifact of detail.artifacts.filter((a:any)=>a.kind==='transcript'||a.kind==='dialogue')){const transcript=transcriptSchema.parse((await f.artifact(artifact.id)).transcript);assert.equal(transcript.durationMs,4000);assert.equal(transcript.coverage,'full');assert.equal(transcript.segments.length,0);}
 });
 
 test('legacy archived checkpoints with retired sdkWheelSha256 fail direct diarize cleanly and recover end-to-end on scoped diarize retry',async t=>{
  const f=await fixture(t,{cleanup:false}),id=await f.upload();await f.settle(id);
  const raw=(await f.detail(id)).artifacts.find((artifact:any)=>artifact.kind==='transcript');assert.ok(raw);
- const stored=f.artifact(raw.id),cp=parseFunasrArchive(stored.output.payload.checkpoint);
+ const stored=await f.artifact(raw.id),cp=parseFunasrArchive(stored.output.payload.checkpoint);
  const legacyJson=JSON.stringify({...cp,identity:{...cp.identity,sdkWheelSha256:'11ab7bd8c7574a94579b83a9f8fe837af46be6229462da5f3004a04a017cee75'}});
  const legacyArchive={json:legacyJson,sha256:sha256(legacyJson)};
  // Historical artifact remains readable, while direct diarize rejects with domain contract_mismatch (not a raw ZodError).
@@ -434,7 +434,7 @@ test('legacy archived checkpoints with retired sdkWheelSha256 fail direct diariz
   (error:unknown)=>error instanceof ProviderFailure&&error.details.code==='contract_mismatch'&&error.details.executionStarted===false);
  // Persist the legacy checkpoint into the existing vault artifact and trigger scoped re-diarization.
  stored.output.payload.checkpoint=legacyArchive;
- f.node.store.db.prepare('UPDATE file_artifacts SET json=? WHERE id=?').run(JSON.stringify(stored),raw.id);
+ await f.node.store.db.run("UPDATE item_outputs SET metadata_json=$1 WHERE id=$2 AND kind='file_artifact'", [JSON.stringify(stored),raw.id]);
  await f.request('POST',`/api/files/${id}/retry`,{stage:'diarize',diarization:{artifactId:raw.id,options:{processor:'audio.diarize',speakerCount:2,range:null}}});
  await f.settle(id);
  assert.equal((await f.detail(id)).job.state,'succeeded');

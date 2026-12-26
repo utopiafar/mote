@@ -108,9 +108,9 @@ async function fixture(t:import('node:test').TestContext,scenario:Scenario){
       const view=pixels.body.imageView;
       memories=[{title:'Generated visible shape',statement:`The retained image depicts a red rectangle. [${grant!.id}]`,uncertainty:'The creator and event date are unknown; this does not identify an owner preference.',admission:{layer:scenario.integration?'memory':'observation',reason:scenario.integration?'Retain the exact generated reference for the fixture redraw task':'Generated original visual fact',scope:'This generated image only',attribution:'observed'},evidenceIds:[grant!.id],evidence:[{id:grant!.id,image:{originalSha256:view.original.sha256,viewId:view.viewId}}]}];
       if(rewriting){memories[0].title='Edited generated shape';memories[0].statement=`A red rectangle is visible in the retained image. [${grant!.id}]`;}
-      if(phase==='review'&&scenario.deleteDuringReview&&!mutated){mutated=true;node.store.delete(rawId);}
-      if(phase==='review'&&scenario.attributionDuringReview&&!mutated){mutated=true;const material=node.materials.get(grant!.materialId)!;node.materials.correctContext(material.id,material.revision,'third_party');}
-      if(phase==='review'&&scenario.replaceDuringReview&&!mutated){mutated=true;const bytes=await sharp({create:{width:16,height:16,channels:3,background:'#0000ff'}}).png().toBuffer();const upload=node.files.begin({sourceId:'generated-memory-image',previousRevision:'1',item:{externalId:'generated.png',revision:'2',observedAt:'2026-10-02T00:00:00Z',kind:'file',layer:'original',mimeType:'image/png',title:'Generated replacement',text:''},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});node.files.part(upload.uploadId,0,bytes,()=>{});await node.files.commit(upload.uploadId,()=>{});}
+      if(phase==='review'&&scenario.deleteDuringReview&&!mutated){mutated=true;await node.store.delete(rawId);}
+      if(phase==='review'&&scenario.attributionDuringReview&&!mutated){mutated=true;const material=(await node.materials.get(grant!.materialId))!;await node.materials.correctContext(material.id,material.revision,'third_party');}
+      if(phase==='review'&&scenario.replaceDuringReview&&!mutated){mutated=true;const bytes=await sharp({create:{width:16,height:16,channels:3,background:'#0000ff'}}).png().toBuffer();const upload=await node.files.begin({sourceId:'generated-memory-image',previousRevision:'1',item:{externalId:'generated.png',revision:'2',observedAt:'2026-10-02T00:00:00Z',kind:'file',layer:'original',mimeType:'image/png',title:'Generated replacement',text:''},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});await node.files.part(upload.uploadId,0,bytes,()=>{});await node.files.commit(upload.uploadId,()=>{});}
      }
     }
    }
@@ -131,19 +131,19 @@ async function fixture(t:import('node:test').TestContext,scenario:Scenario){
  node.processing.runtime.registry.get('image.http').process=async()=>{if(scenario.ocr==='failed')throw new StoreError('Generated unsupported OCR response',422);return {durationMs:0,segments:scenario.ocr==='empty'?[]:[{startMs:0,endMs:0,text:scenario.ocrBody??'GENERATED_OCR_TEXT: the article author resigned.'}]};};
  await node.perception.save({revision:node.configService.revision,settings:{...node.perception.settings(),allowQueryImages:!scenario.denied}});
  await setFixtureModelProcessing(node,scenario.authorizationOff?'off':'on');
- node.sources.register({id:'generated-memory-image',name:'Generated images',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
- if(scenario.automatic){node.memoryRecipeSettings.configure({sourceId:'generated-memory-image',recipes:[{id:'mote.personal-memory',version:'5'}]});const settings=node.lifecycle.settings();settings.extraction.enabled=true;await node.lifecycle.save({revision:node.configService.revision,settings});}
- if(scenario.historical){const paused=await node.app.inject({method:'POST',url:'/api/memory-spaces/default/binding/pause',headers:{authorization:'Bearer '+token},payload:{expectedRevision:node.memoryBindingControl.port.view().revision,operationId:randomUUID()}});assert.equal(paused.statusCode,200,paused.body);}
+ await node.sources.register({id:'generated-memory-image',name:'Generated images',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
+ if(scenario.automatic){await node.memoryRecipeSettings.configure({sourceId:'generated-memory-image',recipes:[{id:'mote.personal-memory',version:'5'}]});const settings=node.lifecycle.settings();settings.extraction.enabled=true;await node.lifecycle.save({revision:node.configService.revision,settings});}
+ if(scenario.historical){const paused=await node.app.inject({method:'POST',url:'/api/memory-spaces/default/binding/pause',headers:{authorization:'Bearer '+token},payload:{expectedRevision:(await node.memoryBindingControl.port.view()).revision,operationId:randomUUID()}});assert.equal(paused.statusCode,200,paused.body);}
  const bytes=intake?.image.bytes??await sharp({create:{width:16,height:16,channels:3,background:'#ff0000'}}).png().toBuffer();
  rawId=await uploadMemoryImage(node,bytes);
  if(!scenario.pendingUnderstanding)await node.perception.tick();for(let i=0;i<30;i++)if(await node.materialOrganizer.tick(100)===0)break;
- const material=node.materials.list({sourceId:'generated-memory-image'}).items[0];assert.ok(material);
- const required=scenario.ocrOnly?['extracted-text']:['image-original',...(scenario.ocr==='text'&&!scenario.authorizationOff?['extracted-text']:[])],pin=node.materials.input(material.ref,required)!;assert.equal(pin.ready,true);
- const grants=memoryImageGrants(node.store,[pin]);assert.equal(grants.length,scenario.ocrOnly?0:1);if(grants.length)assert.equal(grants[0].originalSha256,sha256(bytes));
+ const material=(await node.materials.list({sourceId:'generated-memory-image'})).items[0];assert.ok(material);
+ const required=scenario.ocrOnly?['extracted-text']:['image-original',...(scenario.ocr==='text'&&!scenario.authorizationOff?['extracted-text']:[])],pin=(await node.materials.input(material.ref,required))!;assert.equal(pin.ready,true);
+ const grants=await memoryImageGrants(node.store,[pin]);assert.equal(grants.length,scenario.ocrOnly?0:1);if(grants.length)assert.equal(grants[0].originalSha256,sha256(bytes));
  const startMemory=async()=>{const response=await node.app.inject({method:'POST',url:'/api/memory-jobs',headers:{authorization:'Bearer '+token},payload:{evidenceIds:pin.evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});assert.equal(response.statusCode,202,response.body);return String(response.json().id);};
  let jobId='';
  if(!scenario.deferJob){
-  if(scenario.automatic){node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.ready_at',0) WHERE kind='material_memory_request'").run();await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);jobId=node.memoryPipeline.list()[0]?.id;assert.ok(jobId,'a fresh accepted image grants one automatic job');}
+  if(scenario.automatic){await node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(0)) WHERE kind='material_memory_request'");await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);jobId=(await node.memoryPipeline.list())[0]?.id;assert.ok(jobId,'a fresh accepted image grants one automatic job');}
   else jobId=await startMemory();
  }
  return {get node(){return node;},jobId,receipts,inputs,rawId,material,pin,grants,intake,startMemory,async restart(){await node.app.close();node=await buildApp(config,{backgroundWorker:false,createModelAgent});}};
@@ -151,7 +151,7 @@ async function fixture(t:import('node:test').TestContext,scenario:Scenario){
 
 for(const ocr of ['text','empty','failed'] as const)test(`formal generated image intake supports independent Memory proof with ${ocr} OCR`,async t=>{
  const f=await fixture(t,{ocr,ocrOnly:ocr==='text'}),done=await f.node.memoryPipeline.run(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
- const saved=f.node.memories.get(done.memoryIds[0]);assert.notEqual(saved.admission.attribution,'user');assert.ok(saved.uncertainty.includes('unknown')||saved.uncertainty.includes('not identified'));
+ const saved=await f.node.memories.get(done.memoryIds[0]);assert.notEqual(saved.admission.attribution,'user');assert.ok(saved.uncertainty.includes('unknown')||saved.uncertainty.includes('not identified'));
  if(ocr==='text'){assert.equal(f.receipts.flatMap(receipt=>receipt.ids).length,0,'sufficient OCR does not force any visual call');assert.ok(saved.evidence[0].quote);}
  else {assert.ok(saved.evidence[0].image);assert.deepEqual(f.receipts.map(receipt=>receipt.phase),['extract','review']);assert.ok(f.receipts.every(receipt=>receipt.ids.length===1),'each independent session must actually receive pixels');assert.equal(saved.evidence[0].image!.region!.width,16);}
 });
@@ -159,11 +159,11 @@ for(const ocr of ['text','empty','failed'] as const)test(`formal generated image
 test('fresh image intake automatically selects original proof rather than interpretation and runs independent visual review once',async t=>{
  const f=await fixture(t,{ocr:'empty',automatic:true}),done=await f.node.memoryPipeline.run(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.ok(f.inputs.every(input=>input.processingImages?.length===1));assert.ok(f.inputs.every(input=>!input.processingMaterialInputs?.some(pin=>pin.required.includes('image-understanding'))));
- const count=f.inputs.length;for(let i=0;i<5;i++)await f.node.materialOrganizer.tick(100);await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,true,10);assert.equal(f.inputs.length,count);assert.equal(f.node.memoryPipeline.list().length,1,'rebuilds spend no second raw-image Memory grant');
+ const count=f.inputs.length;for(let i=0;i<5;i++)await f.node.materialOrganizer.tick(100);await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,true,10);assert.equal(f.inputs.length,count);assert.equal((await f.node.memoryPipeline.list()).length,1,'rebuilds spend no second raw-image Memory grant');
 });
 
 for(const variant of ['denied','metadataOnly','skipReviewPixels','deleteDuringReview','replaceDuringReview','attributionDuringReview'] as const)test(`generated image ${variant} never publishes an unverified visual Memory or successful empty outcome`,async t=>{
- const f=await fixture(t,{ocr:'empty',[variant]:true}),done=await f.node.memoryPipeline.run(f.jobId);assert.notEqual(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,0);assert.equal(f.node.memories.list().length,0);
+ const f=await fixture(t,{ocr:'empty',[variant]:true}),done=await f.node.memoryPipeline.run(f.jobId);assert.notEqual(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,0);assert.equal((await f.node.memories.list()).length,0);
 });
 
 test('formal visual review rewrites a statement with its own delivered original pixels',async t=>{
@@ -171,38 +171,38 @@ test('formal visual review rewrites a statement with its own delivered original 
  assert.ok(f.receipts.some(receipt=>receipt.phase==='extract'&&receipt.views.length===1));
  assert.ok(f.receipts.some(receipt=>receipt.phase==='review'&&receipt.views.length===1),'the independent reviewer really receives its own pixels');
  assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
- const saved=f.node.memories.get(done.memoryIds[0]);assert.match(saved.statement,/A red rectangle is visible/);assert.equal(saved.evidence[0].image!.region,null);
+ const saved=await f.node.memories.get(done.memoryIds[0]);assert.match(saved.statement,/A red rectangle is visible/);assert.equal(saved.evidence[0].image!.region,null);
 });
 
 test('a saved visual extraction resumes only independent review after restart with its exact original grant',async t=>{
  const f=await fixture(t,{ocr:'empty',failFirstReview:true}),first=await f.node.memoryPipeline.run(f.jobId);assert.notEqual(first.status,'completed');
- assert.equal(f.inputs.filter(input=>input.traceContext?.phase==='extract').length,1);assert.equal(f.node.memories.list().length,0);
+ assert.equal(f.inputs.filter(input=>input.traceContext?.phase==='extract').length,1);assert.equal((await f.node.memories.list()).length,0);
  await f.restart();const done=await f.node.memoryPipeline.retry(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.equal(f.inputs.filter(input=>input.traceContext?.phase==='extract').length,1,'restart reuses the durable validated draft, never repeats extraction');
- assert.equal(f.receipts.filter(receipt=>receipt.phase==='review').length,1);assert.equal(f.node.memories.get(done.memoryIds[0]).evidence[0].image!.original.sha256,f.grants[0].originalSha256);
+ assert.equal(f.receipts.filter(receipt=>receipt.phase==='review').length,1);assert.equal((await f.node.memories.get(done.memoryIds[0])).evidence[0].image!.original.sha256,f.grants[0].originalSha256);
 });
 
 for(const intake of [undefined,'local'] as const)test(`${intake??'configured'} image-understanding input cannot turn an exact quotation of interpretation JSON into original proof`,async t=>{
- const f=await fixture(t,{ocr:'empty',intake,deferJob:true}),material=f.node.materials.get(f.material.id)!,pin=f.node.materials.input(material.ref,['image-understanding'])!;assert.equal(pin.ready,true);
- const record=f.node.memories.readEvidence(pin.evidenceIds)[0],claim={title:'Generated unverified authorship',statement:`The owner drew the rectangle. [${record.id}]`,uncertainty:'Generated attempted interpretation self-certification.',admission:{layer:'memory',reason:'Generated unsupported owner claim',scope:'This generated image',attribution:'user'},evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]};
- assert.throws(()=>f.node.memories.extract({answer:JSON.stringify({memories:[claim]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:randomUUID()},'generated',{validateOnly:true}),{code:'image_evidence'});
- assert.equal(f.node.memories.list().length,0);
+ const f=await fixture(t,{ocr:'empty',intake,deferJob:true}),material=(await f.node.materials.get(f.material.id))!,pin=(await f.node.materials.input(material.ref,['image-understanding']))!;assert.equal(pin.ready,true);
+ const record=(await f.node.memories.readEvidence(pin.evidenceIds))[0],claim={title:'Generated unverified authorship',statement:`The owner drew the rectangle. [${record.id}]`,uncertainty:'Generated attempted interpretation self-certification.',admission:{layer:'memory',reason:'Generated unsupported owner claim',scope:'This generated image',attribution:'user'},evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]};
+ await assert.rejects(async ()=>await f.node.memories.extract({answer:JSON.stringify({memories:[claim]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:randomUUID()},'generated',{validateOnly:true}),{code:'image_evidence'});
+ assert.equal((await f.node.memories.list()).length,0);
 });
 
 test('open integration reads only its selected current visual Memory original through the real image bridge',async t=>{
  const f=await fixture(t,{ocr:'empty',integration:true}),done=await f.node.memoryPipeline.run(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));
- const memory=f.node.memories.get(done.memoryIds[0]);assert.equal(memory.admission.layer,'memory');assert.ok(memory.evidence[0].image);
+ const memory=await f.node.memories.get(done.memoryIds[0]);assert.equal(memory.admission.layer,'memory');assert.ok(memory.evidence[0].image);
  // The generated intake has already been explicitly assessed above; this case
  // drives only the separate integration stage, not a second automatic intake.
- f.node.lifecycle.retirePending('extraction',Number(f.node.store.db.prepare("SELECT coalesce(max(rowid),0) n FROM memory_events WHERE kind='ctx_artifact_event'").get()!.n));
+ await f.node.lifecycle.retirePending('extraction',Number((await f.node.store.db.get("SELECT coalesce(max(seq),0) n FROM memory_events WHERE kind='ctx_artifact_event'"))!.n));
  const requested=await f.node.app.inject({method:'POST',url:'/api/memory-integrations',headers:{authorization:'Bearer generated-memory-image-owner'},payload:{recipe:{id:'mote.memory-integration',version:'2'},inputs:[{id:memory.id,version:memory.version,fingerprint:memory.fingerprint}]}});assert.equal(requested.statusCode,202,requested.body);
- await f.node.lifecycle.tick();const state=f.node.lifecycle.view().extensions.find(extension=>extension.id==='consolidation')!;assert.equal(state.error,undefined);assert.equal(state.active,undefined);
+ await f.node.lifecycle.tick();const state=(await f.node.lifecycle.view()).extensions.find(extension=>extension.id==='consolidation')!;assert.equal(state.error,undefined);assert.equal(state.active,undefined);
  const attempts=f.receipts.filter(receipt=>receipt.phase.startsWith('integration:'));
  assert.deepEqual(f.inputs.filter(input=>input.skill==='memory-integration').map(input=>input.traceContext?.phase),['extract','review']);
  assert.deepEqual(attempts.map(receipt=>receipt.phase),['integration:extract','integration:review']);
  assert.deepEqual(attempts.map(receipt=>receipt.ids),[[memory.evidence[0].id],[memory.evidence[0].id]]);
  assert.deepEqual(attempts[0].views,attempts[1].views);assert.notEqual(attempts[0].runId,attempts[1].runId);
- const receipt=JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM memory_control_state WHERE kind='mem_int_delivery'").get()!.json));assert.deepEqual(receipt.memoryIds,[memory.id]);
+ const receipt=JSON.parse(String((await f.node.store.db.get("SELECT metadata_json::text AS json FROM memory_control_state WHERE kind='mem_int_delivery'"))!.json));assert.deepEqual(receipt.memoryIds,[memory.id]);
 });
 test('an available original image does not wait for the fallible interpretation service',async t=>{
  const f=await fixture(t,{ocr:'empty',pendingUnderstanding:true}),done=await f.node.memoryPipeline.run(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
@@ -221,7 +221,7 @@ test('disabled archive pixels still allow OCR-backed Memory extraction and indep
  const f=await fixture(t,{ocr:'text',ocrOnly:true,denied:true}),done=await f.node.memoryPipeline.run(f.jobId);
  assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.deepEqual(f.receipts.map(receipt=>receipt.phase),['extract','review']);assert.ok(f.receipts.every(receipt=>receipt.ids.length===0));
- const saved=f.node.memories.get(done.memoryIds[0]);assert.equal(saved.evidence[0].quote,'GENERATED_OCR_TEXT: the article author resigned.');
+ const saved=await f.node.memories.get(done.memoryIds[0]);assert.equal(saved.evidence[0].quote,'GENERATED_OCR_TEXT: the article author resigned.');
  assert.equal(f.node.perception.settings().allowQueryImages,false);
 });
 
@@ -233,9 +233,9 @@ test('selected OCR plus an original locator waits for image permission without s
 });
 
 test('an OCR target with a context-only original locator completes without disclosing pixels',async t=>{
- const f=await fixture(t,{ocr:'text',denied:true,deferJob:true}),text=f.node.materials.input(f.material.ref,['extracted-text'])!,original=f.node.materials.input(f.material.ref,['image-original'])!;
- const range=(id:string)=>({id,offset:0,length:f.node.memories.readEvidence([id])[0].ocrText.length});
- const selected=f.node.memoryPipeline.create({evidenceIds:f.pin.evidenceIds,evidenceRanges:text.evidenceIds.map(range),contextEvidenceRanges:original.evidenceIds.map(range),recipes:[{id:'mote.personal-memory',version:'5'}]});
+ const f=await fixture(t,{ocr:'text',denied:true,deferJob:true}),text=(await f.node.materials.input(f.material.ref,['extracted-text']))!,original=(await f.node.materials.input(f.material.ref,['image-original']))!;
+ const range=async (id:string)=>({id,offset:0,length:(await f.node.memories.readEvidence([id]))[0].ocrText.length});
+ const selected=await f.node.memoryPipeline.create({evidenceIds:f.pin.evidenceIds,evidenceRanges:await Promise.all(text.evidenceIds.map(range)),contextEvidenceRanges:await Promise.all(original.evidenceIds.map(range)),recipes:[{id:'mote.personal-memory',version:'5'}]});
  const done=await f.node.memoryPipeline.run(selected.id);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.deepEqual(done.batches.flatMap(batch=>batch.evidenceRanges).map(range=>range.id),text.evidenceIds);
  assert.ok(f.inputs.every(input=>input.processingImages?.length===1),'the frozen optional locator remains in authorized context');
@@ -246,22 +246,22 @@ for(const denied of [false,true])test(`mixed authored text, OCR and original-ima
  const f=await fixture(t,{ocr:'text',denied,deferJob:true}),headers={authorization:'Bearer generated-memory-image-owner'};
  const raw=await f.node.sources.upsert('generated-memory-image',{externalId:'generated-message',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated author reports a project milestone; its visual attachment has separate scope.'});
  for(let i=0;i<30;i++)if(await f.node.materialOrganizer.tick(100)===0)break;
- const material=f.node.materials.list({sourceId:'generated-memory-image'}).items.find(item=>item.origin.externalId==='generated-message');assert.ok(material);
- const text=f.node.materials.input(material.ref,['source-body'])!,evidenceIds=[...text.evidenceIds,...f.pin.evidenceIds];
+ const material=(await f.node.materials.list({sourceId:'generated-memory-image'})).items.find(item=>item.origin.externalId==='generated-message');assert.ok(material);
+ const text=(await f.node.materials.input(material.ref,['source-body']))!,evidenceIds=[...text.evidenceIds,...f.pin.evidenceIds];
  const response=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});assert.equal(response.statusCode,202,response.body);
  const done=await f.node.memoryPipeline.run(response.json().id);assert.equal(done.status,denied?'waiting_for_input':'completed',JSON.stringify(done));
  assert.deepEqual(done.evidenceIds.sort(),[...evidenceIds].sort());assert.deepEqual(done.batches.flatMap(batch=>batch.evidenceRanges).map(range=>range.id).sort(),[...evidenceIds].sort());
- assert.equal(f.inputs.length,denied?0:2);assert.equal(f.node.store.isCurrentEvidence(raw.id),true);
+ assert.equal(f.inputs.length,denied?0:2);assert.equal(await f.node.store.isCurrentEvidence(raw.id),true);
  if(denied){assert.equal(done.errorCode,'image_disclosure_disabled');assert.deepEqual(done.memoryIds,[]);}
  else {assert.equal(done.memoryIds.length,1);assert.ok(done.batches.every(batch=>batch.coverage?.every(member=>['checked','no_candidates'].includes(member.state))));assert.ok(f.receipts.every(receipt=>receipt.ids.includes(f.grants[0].id)));}
 });
 
 test('a legacy locator-only checkpoint cannot silently complete a newly selected original-image target',async t=>{
  const f=await fixture(t,{ocr:'empty',denied:true,deferJob:true}),recipes=[{id:'mote.personal-memory',version:'5'}];
- const probe=f.node.memoryPipeline.create({evidenceIds:f.pin.evidenceIds,recipes}),chunk=probe.authorizedChunks[0];assert.ok(chunk.strategy);
+ const probe=await f.node.memoryPipeline.create({evidenceIds:f.pin.evidenceIds,recipes}),chunk=probe.authorizedChunks[0];assert.ok(chunk.strategy);
  // Generated persisted receipt from the old locator-as-text checkpoint contract.
  const legacyKey=sha256(JSON.stringify([chunk.id,chunk.fingerprint,chunk.offset,chunk.length,chunk.strategy,[probe.contextTime,probe.timeZone??'UTC',probe.language]]));
- f.node.store.db.prepare('INSERT INTO memory_checkpoints VALUES(?,?,?)').run(legacyKey,chunk.id,probe.createdAt);f.node.memoryPipeline.cancel(probe.id);
+ await f.node.store.db.run('INSERT INTO memory_checkpoints VALUES($1,$2,$3)', [legacyKey,chunk.id,probe.createdAt]);await f.node.memoryPipeline.cancel(probe.id);
  const response=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers:{authorization:'Bearer generated-memory-image-owner'},payload:{evidenceIds:f.pin.evidenceIds,contextTime:probe.contextTime,recipes}});assert.equal(response.statusCode,202,response.body);
  const done=await f.node.memoryPipeline.run(response.json().id);assert.equal(done.status,'waiting_for_input');assert.equal(done.errorCode,'image_disclosure_disabled');
  assert.equal(done.totalBatches,1);assert.equal(done.skippedChunks,0);assert.deepEqual(done.batches.flatMap(batch=>batch.evidenceRanges).map(range=>range.id),f.pin.evidenceIds);assert.equal(f.inputs.length,0);
@@ -278,7 +278,7 @@ test('an old incomplete image job retries to permission waiting across restart w
   const waiting=await f.node.memoryPipeline.run(f.jobId);assert.equal(waiting.status,'waiting_for_input');assert.equal(waiting.errorCode,'image_disclosure_disabled');
   assert.deepEqual(waiting.batches.flatMap(batch=>batch.evidenceRanges),frozen);assert.deepEqual(waiting.materialInputs,failed.materialInputs);assert.deepEqual(waiting.memoryIds,[]);
   assert.equal(f.inputs.length,calls,'rechecking a disabled original never spends another model call');
-  await f.restart();assert.equal(f.node.memoryPipeline.get(f.jobId).status,'waiting_for_input');
+  await f.restart();assert.equal((await f.node.memoryPipeline.get(f.jobId)).status,'waiting_for_input');
  }
  await f.node.perception.save({revision:f.node.configService.revision,settings:{...f.node.perception.settings(),allowQueryImages:true}});scenario.incompleteImage=false;
  assert.equal(f.node.perception.settings().allowQueryImages,true);assert.equal(f.node.configService.current(perceptionConfigDomain).allowQueryImages,true);
@@ -302,20 +302,20 @@ test('eight separately archived images with isolated OCR retain all sixteen froz
   await uploadMemoryImage(f.node,bytes,'1',undefined,`generated-${index}.png`);
  }
  await f.node.perception.tick();for(let i=0;i<30;i++)if(await f.node.materialOrganizer.tick(100)===0)break;
- const materials=f.node.materials.list({sourceId:'generated-memory-image'}).items;assert.equal(materials.length,8);
- const pins=materials.map(material=>f.node.materials.input(material.ref,['extracted-text','image-original'])!);assert.ok(pins.every(pin=>pin.ready));
- const evidenceIds=pins.flatMap(pin=>pin.evidenceIds);assert.equal(evidenceIds.length,16);assert.equal(memoryImageGrants(f.node.store,pins).length,8);
+ const materials=(await f.node.materials.list({sourceId:'generated-memory-image'})).items;assert.equal(materials.length,8);
+ const pins=await Promise.all(materials.map(async material=>(await f.node.materials.input(material.ref,['extracted-text','image-original']))!));assert.ok(pins.every(pin=>pin.ready));
+ const evidenceIds=pins.flatMap(pin=>pin.evidenceIds);assert.equal(evidenceIds.length,16);assert.equal((await memoryImageGrants(f.node.store,pins)).length,8);
  const response=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});assert.equal(response.statusCode,202,response.body);
  const done=await f.node.memoryPipeline.run(response.json().id);assert.equal(done.status,'waiting_for_input');assert.equal(done.errorCode,'image_disclosure_disabled');assert.equal(done.totalBatches,1);
  assert.deepEqual(done.batches.flatMap(batch=>batch.evidenceRanges).map(range=>range.id).sort(),[...evidenceIds].sort());assert.equal(done.batches.flatMap(batch=>batch.coverage??[]).filter(member=>member.imageTarget).length,8);
  assert.equal(f.inputs.length,0);assert.deepEqual(done.memoryIds,[]);assert.equal(f.node.perception.settings().allowQueryImages,false);
- await f.restart();assert.equal(f.node.memoryPipeline.get(done.id).status,'waiting_for_input');
- const cancelled=await f.node.app.inject({method:'POST',url:`/api/memory-jobs/${done.id}/cancel`,headers});assert.equal(cancelled.statusCode,200,cancelled.body);assert.equal(f.node.memoryPipeline.get(done.id).status,'cancelled');assert.equal(f.inputs.length,0);
+ await f.restart();assert.equal((await f.node.memoryPipeline.get(done.id)).status,'waiting_for_input');
+ const cancelled=await f.node.app.inject({method:'POST',url:`/api/memory-jobs/${done.id}/cancel`,headers});assert.equal(cancelled.statusCode,200,cancelled.body);assert.equal((await f.node.memoryPipeline.get(done.id)).status,'cancelled');assert.equal(f.inputs.length,0);
 });
 
 test('explicit OCR-only reselection leaves the waiting image job and its frozen scope intact',async t=>{
  const f=await fixture(t,{ocr:'text',denied:true,deferJob:true}),headers={authorization:'Bearer generated-memory-image-owner'};
- const original=f.node.materials.input(f.material.ref,['image-original'])!;
+ const original=(await f.node.materials.input(f.material.ref,['image-original']))!;
  const first=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:original.evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});
  assert.equal(first.statusCode,202,first.body);const failedId=String(first.json().id),failed=await f.node.memoryPipeline.run(failedId);
  assert.equal(failed.status,'waiting_for_input');assert.equal(failed.errorCode,'image_disclosure_disabled');assert.deepEqual(failed.memoryIds,[]);
@@ -323,33 +323,33 @@ test('explicit OCR-only reselection leaves the waiting image job and its frozen 
  assert.equal(retry.statusCode,202,retry.body);const retried=await f.node.memoryPipeline.run(failedId);
  assert.equal(retried.status,'waiting_for_input');assert.equal(retried.errorCode,'image_disclosure_disabled');assert.deepEqual(retried.materialInputs,failed.materialInputs,'retry cannot add OCR to a frozen original-only input');
  assert.ok(f.inputs.slice(before).every(input=>input.processingMaterialInputs?.every(pin=>!pin.required.includes('extracted-text'))));const afterRetry=f.inputs.length;
- const frozen=f.node.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(failedId)!.json;
- const phases=f.node.store.db.prepare("SELECT * FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? ORDER BY revision").all(retried.batches[0].id);
- const selected=f.node.materials.input(f.material.id,['extracted-text'])!;assert.equal(selected.ready,true);
+ const frozen=(await f.node.store.db.get('SELECT json::text AS json FROM memory_jobs WHERE id=$1', [failedId]))!.json;
+ const phases=await f.node.store.db.all("SELECT * FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1 ORDER BY revision", [retried.batches[0].id]);
+ const selected=(await f.node.materials.input(f.material.id,['extracted-text']))!;assert.equal(selected.ready,true);
  const recovery=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:selected.evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});
  assert.equal(recovery.statusCode,202,recovery.body);const recoveryId=String(recovery.json().id);assert.notEqual(recoveryId,failedId);
  const done=await f.node.memoryPipeline.run(recoveryId);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.deepEqual(done.materialInputs?.map(input=>input.required),[['extracted-text']]);
  assert.deepEqual(done.evidenceIds.sort(),[...selected.evidenceIds].sort());
- assert.equal(f.node.memories.get(done.memoryIds[0]).evidence[0].quote,'GENERATED_OCR_TEXT: the article author resigned.');
+ assert.equal((await f.node.memories.get(done.memoryIds[0])).evidence[0].quote,'GENERATED_OCR_TEXT: the article author resigned.');
  assert.equal(f.node.perception.settings().allowQueryImages,false);assert.equal(f.inputs.length,afterRetry+2,'the new current selection gets a fresh extraction and independent review');
- assert.equal(f.node.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(failedId)!.json,frozen);
- assert.deepEqual(f.node.store.db.prepare("SELECT * FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? ORDER BY revision").all(retried.batches[0].id),phases);
+ assert.equal((await f.node.store.db.get('SELECT json::text AS json FROM memory_jobs WHERE id=$1', [failedId]))!.json,frozen);
+ assert.deepEqual(await f.node.store.db.all("SELECT * FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1 ORDER BY revision", [retried.batches[0].id]),phases);
 });
 
 test('revoking image disclosure during extraction blocks the official task without publication or automatic replay',async t=>{
  const f=await fixture(t,{ocr:'empty',revokeImagesDuringExtract:true}),done=await f.node.memoryPipeline.run(f.jobId);
  assert.equal(done.status,'waiting_for_input',JSON.stringify(done));assert.equal(done.errorCode,'image_disclosure_disabled');
- assert.equal(done.execution?.failure?.code,'image_disclosure_disabled');assert.equal(done.memoryIds.length,0);assert.equal(f.node.memories.list().length,0);
+ assert.equal(done.execution?.failure?.code,'image_disclosure_disabled');assert.equal(done.memoryIds.length,0);assert.equal((await f.node.memories.list()).length,0);
  const count=f.inputs.length;await f.node.memoryPipeline.run(f.jobId);assert.equal(f.inputs.length,count,'a blocked permission refusal spends no automatic replay');
- await f.restart();const restored=f.node.memoryPipeline.get(f.jobId);assert.equal(restored.status,'waiting_for_input');assert.equal(restored.errorCode,'image_disclosure_disabled');
+ await f.restart();const restored=await f.node.memoryPipeline.get(f.jobId);assert.equal(restored.status,'waiting_for_input');assert.equal(restored.errorCode,'image_disclosure_disabled');
 });
 
 
 test('disabled pixels preserve the original target as waiting with no publication',async t=>{
  const f=await fixture(t,{ocr:'empty',denied:true}),done=await f.node.memoryPipeline.run(f.jobId);
  assert.equal(done.status,'waiting_for_input');assert.equal(done.errorCode,'image_disclosure_disabled');
- assert.equal(done.memoryIds.length,0);assert.equal(f.node.memories.list().length,0);assert.ok(f.receipts.every(receipt=>receipt.ids.length===0));
+ assert.equal(done.memoryIds.length,0);assert.equal((await f.node.memories.list()).length,0);assert.ok(f.receipts.every(receipt=>receipt.ids.length===0));
 });
 
 for(const intake of ['local','configured'] as const)test(`${intake} intake keeps the selected Memory model and delivers original pixels independently to extraction and review`,async t=>{
@@ -358,34 +358,34 @@ for(const intake of ['local','configured'] as const)test(`${intake} intake keeps
  assert.deepEqual(f.intake!.counts(),intake==='local'?{local:1,configured:0}:{local:0,configured:1});
  assert.deepEqual(f.receipts.map(receipt=>[receipt.phase,receipt.ids]),[['extract',[f.grants[0].id]],['review',[f.grants[0].id]]]);
  assert.notEqual(f.receipts[0].runId,f.receipts[1].runId,'two independently controlled bridge sessions deliver their own pixels');
- const saved=f.node.memories.get(done.memoryIds[0]);assert.equal(saved.evidence[0].image!.original.sha256,sha256(f.intake!.image.bytes));assert.deepEqual(saved.evidence[0].image!.region,{x:0,y:0,width:f.intake!.image.width,height:f.intake!.image.height});
- const stored=JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(f.rawId)!.json));
+ const saved=await f.node.memories.get(done.memoryIds[0]);assert.equal(saved.evidence[0].image!.original.sha256,sha256(f.intake!.image.bytes));assert.deepEqual(saved.evidence[0].image!.region,{x:0,y:0,width:f.intake!.image.width,height:f.intake!.image.height});
+ const stored=JSON.parse(String((await f.node.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND (metadata_json#>>'{kind}')='understanding' AND current=true", [f.rawId]))!.json));
  assert.equal(stored.payload.text,f.intake!.image.interpretation.text);
  assert.equal(stored.evidence.original.sha256,saved.evidence[0].image!.original.sha256,'the real intake serializer and Memory consumer refer to the same archived original');
- const interpretation=f.node.materials.input(f.node.materials.get(f.material.id)!.ref,['image-understanding'])!.evidenceIds;
+ const interpretation=(await f.node.materials.input((await f.node.materials.get(f.material.id))!.ref,['image-understanding']))!.evidenceIds;
  assert.ok(f.inputs.every(input=>input.processingImages?.length===1&&!input.processingMaterialInputs?.some(pin=>pin.required.includes('image-understanding'))));
  assert.ok(f.inputs.every(input=>!input.evidenceIds?.some(id=>interpretation.includes(id))),'selected original output never silently adopts the local description as evidence');
  assert.deepEqual(f.node.modelSettings.view(),models);assert.equal(f.node.modelSettings.select('chat').settings.model,'generated-chat-model');
- if(intake==='local'&&process.env.MOTE_IMG05_EXAMPLE_PATH)writeFileSync(process.env.MOTE_IMG05_EXAMPLE_PATH,JSON.stringify({intakeRequest:f.intake!.worker.requests[0],intakeResponse:f.intake!.responses[0],product:stored,material:f.node.materials.get(f.material.id),selectedInput:f.pin,grants:f.grants,deliveries:f.receipts,memory:saved},null,2)+'\n');
+ if(intake==='local'&&process.env.MOTE_IMG05_EXAMPLE_PATH)writeFileSync(process.env.MOTE_IMG05_EXAMPLE_PATH,JSON.stringify({intakeRequest:f.intake!.worker.requests[0],intakeResponse:f.intake!.responses[0],product:stored,material:await f.node.materials.get(f.material.id),selectedInput:f.pin,grants:f.grants,deliveries:f.receipts,memory:saved},null,2)+'\n');
 });
 
 test('a local text-only image supports quoted Memory through the same-original OCR without either session reading pixels',async t=>{
  const f=await fixture(t,{ocr:'text',intake:'local',ocrOnly:true}),done=await f.node.memoryPipeline.run(f.jobId);
  assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.equal(f.intake!.counts().local,1);assert.deepEqual(f.receipts.map(receipt=>[receipt.phase,receipt.ids.length]),[['extract',0],['review',0]]);
- const saved=f.node.memories.get(done.memoryIds[0]);assert.equal(saved.evidence[0].quote,f.intake!.image.ocr.segments[0].text);assert.equal(saved.evidence[0].image,undefined);assert.equal(saved.admission.attribution,'third_party');
+ const saved=await f.node.memories.get(done.memoryIds[0]);assert.equal(saved.evidence[0].quote,f.intake!.image.ocr.segments[0].text);assert.equal(saved.evidence[0].image,undefined);assert.equal(saved.admission.attribution,'third_party');
 });
 
 test('a local wordless image can complete with zero Memory after both sessions actually inspect it',async t=>{
  const f=await fixture(t,{ocr:'empty',intake:'local',zeroMemory:true}),done=await f.node.memoryPipeline.run(f.jobId);
- assert.equal(done.status,'completed',JSON.stringify(done));assert.deepEqual(done.memoryIds,[]);assert.equal(f.node.memories.list().length,0);
+ assert.equal(done.status,'completed',JSON.stringify(done));assert.deepEqual(done.memoryIds,[]);assert.equal((await f.node.memories.list()).length,0);
  assert.deepEqual(f.receipts.map(receipt=>[receipt.phase,receipt.ids.length]),[['extract',1],['review',1]]);
- assert.equal(f.node.memoryPipeline.get(f.jobId).batches.every(batch=>batch.status==='completed'),true,'a valid empty result is successful assessed work');
+ assert.equal((await f.node.memoryPipeline.get(f.jobId)).batches.every(batch=>batch.status==='completed'),true,'a valid empty result is successful assessed work');
 });
 
 test('local interpretation cannot certify a reviewer that only repeats the extractor',async t=>{
  const f=await fixture(t,{ocr:'empty',intake:'local',skipReviewPixels:true}),done=await f.node.memoryPipeline.run(f.jobId);
- assert.notEqual(done.status,'completed',JSON.stringify(done));assert.deepEqual(done.memoryIds,[]);assert.equal(f.node.memories.list().length,0);
+ assert.notEqual(done.status,'completed',JSON.stringify(done));assert.deepEqual(done.memoryIds,[]);assert.equal((await f.node.memories.list()).length,0);
  assert.equal(f.intake!.counts().local,1,'a successful local description is present but cannot establish Memory evidence');
  assert.ok(done.batches.some(batch=>batch.validationFailures?.some(failure=>failure.code==='image_evidence')),'the host rejects missing original proof, rather than an unrelated model failure');
  assert.ok(f.receipts.some(receipt=>receipt.phase==='extract'&&receipt.ids.length===1));const reviewed=f.receipts.filter(receipt=>receipt.phase==='review');assert.ok(reviewed.length>0&&reviewed.every(receipt=>receipt.ids.length===0));
@@ -393,7 +393,7 @@ test('local interpretation cannot certify a reviewer that only repeats the extra
 
 test('review retains the full selected image assessment when discarding its visual proposal',async t=>{
  const f=await fixture(t,{ocr:'text',intake:'local',discardVisual:true}),done=await f.node.memoryPipeline.run(f.jobId);
- assert.equal(done.status,'completed',JSON.stringify(done));assert.deepEqual(done.memoryIds,[]);assert.equal(f.node.memories.list().length,0);
+ assert.equal(done.status,'completed',JSON.stringify(done));assert.deepEqual(done.memoryIds,[]);assert.equal((await f.node.memories.list()).length,0);
  assert.deepEqual(f.receipts.map(receipt=>[receipt.phase,receipt.ids.length]),[['extract',1],['review',1]]);
 });
 
@@ -401,15 +401,15 @@ for(const change of ['delete','replace','exclude-source'] as const)test(`local i
  const held=reviewGate(),f=await fixture(t,{ocr:'empty',intake:'local',automatic:true,holdReview:held}),running=f.node.memoryPipeline.run(f.jobId);
  try{
   await Promise.race([held.started,running.then(()=>assert.fail('Review did not reach its controlled in-flight state'))]);
-  assert.equal(f.node.memories.list().length,0,'extraction is still an unpublished proposal');
+  assert.equal((await f.node.memories.list()).length,0,'extraction is still an unpublished proposal');
   const headers={authorization:'Bearer generated-memory-image-owner'};
   if(change==='delete'){
    const deleted=await f.node.app.inject({method:'DELETE',url:'/api/captures/'+f.rawId,headers});assert.equal(deleted.statusCode,200,deleted.body);
   }else if(change==='replace'){
    const bytes=await sharp({create:{width:16,height:16,channels:3,background:'#0000ff'}}).png().toBuffer();
-   const next=await uploadMemoryImage(f.node,bytes,'2','1');assert.notEqual(next,f.rawId);assert.equal(f.node.files.detail(next).sha256,sha256(bytes));
+   const next=await uploadMemoryImage(f.node,bytes,'2','1');assert.notEqual(next,f.rawId);assert.equal((await f.node.files.detail(next)).sha256,sha256(bytes));
   }else{
-   const view=f.node.modelAuthorization.view(),excluded=await f.node.app.inject({method:'POST',url:'/api/model-authorization/commands',headers,payload:{revision:view.revision,operationId:randomUUID(),action:'exclude',excludedSourceIds:['generated-memory-image']}});
+   const view=await f.node.modelAuthorization.view(),excluded=await f.node.app.inject({method:'POST',url:'/api/model-authorization/commands',headers,payload:{revision:view.revision,operationId:randomUUID(),action:'exclude',excludedSourceIds:['generated-memory-image']}});
    assert.equal(excluded.statusCode,200,excluded.body);
   }
  }finally{held.release();}
@@ -417,15 +417,15 @@ for(const change of ['delete','replace','exclude-source'] as const)test(`local i
   // Source exclusion parks an automatic job for possible re-inclusion. Join
   // its actual active batch, rather than wait for the whole recoverable job to
   // become terminal. Assert the rejected late result BEFORE cancelling cleanup.
-  await f.node.executor.drain(f.node.memoryPipeline.get(f.jobId).batches.map(batch=>batch.id));
+  await f.node.executor.drain((await f.node.memoryPipeline.get(f.jobId)).batches.map(batch=>batch.id));
   try{
-   const waiting=f.node.memoryPipeline.get(f.jobId);assert.notEqual(waiting.status,'completed',JSON.stringify(waiting));assert.deepEqual(waiting.memoryIds,[]);
+   const waiting=await f.node.memoryPipeline.get(f.jobId);assert.notEqual(waiting.status,'completed',JSON.stringify(waiting));assert.deepEqual(waiting.memoryIds,[]);
    assert.ok(waiting.batches.some(batch=>batch.errorCode==='background_model_authorization_required'));
-   assert.equal(f.node.memories.list().length,0);
-  }finally{f.node.memoryPipeline.cancel(f.jobId);await running;}
+   assert.equal((await f.node.memories.list()).length,0);
+  }finally{await f.node.memoryPipeline.cancel(f.jobId);await running;}
  }else{
   const done=await running;
-  assert.notEqual(done.status,'completed',JSON.stringify(done));assert.deepEqual(done.memoryIds,[]);assert.equal(f.node.memories.list().length,0);
+  assert.notEqual(done.status,'completed',JSON.stringify(done));assert.deepEqual(done.memoryIds,[]);assert.equal((await f.node.memories.list()).length,0);
  }
  assert.ok(f.receipts.some(receipt=>receipt.phase==='review'&&receipt.ids.length===1),'even a delivered review cannot commit after input authority changes');
 });
@@ -438,36 +438,36 @@ for(const action of ['cancel','revoke-images'] as const)test(`${action} while a 
    const response=await f.node.app.inject({method:'POST',url:`/api/memory-jobs/${f.jobId}/cancel`,headers:{authorization:'Bearer generated-memory-image-owner'}});assert.equal(response.statusCode,200,response.body);
   }else await f.node.perception.save({revision:f.node.configService.revision,settings:{...f.node.perception.settings(),allowQueryImages:false}});
  }finally{held.release();}
- const done=await running;assert.equal(done.status,action==='cancel'?'cancelled':'waiting_for_input');assert.deepEqual(done.memoryIds,[]);assert.equal(f.node.memories.list().length,0);
+ const done=await running;assert.equal(done.status,action==='cancel'?'cancelled':'waiting_for_input');assert.deepEqual(done.memoryIds,[]);assert.equal((await f.node.memories.list()).length,0);
  if(action==='revoke-images')assert.equal(done.errorCode,'image_disclosure_disabled');
- await f.restart();const restored=f.node.memoryPipeline.get(f.jobId);assert.equal(restored.status,done.status);assert.deepEqual(restored.memoryIds,[]);
+ await f.restart();const restored=await f.node.memoryPipeline.get(f.jobId);assert.equal(restored.status,done.status);assert.deepEqual(restored.memoryIds,[]);
 });
 
 test('local model waiting leaves original-backed automatic Memory available and recovery spends no new historical grant',async t=>{
  const f=await fixture(t,{ocr:'empty',intake:'waiting',automatic:true}),models=f.node.modelSettings.view();
  assert.deepEqual(f.intake!.local.port.state(),{enabled:true,state:'waiting',reason:'model_missing'});
- assert.equal(f.node.perception.detail(f.rawId).jobs.find(job=>job.name==='understanding')?.error,'model_missing');
+ assert.equal((await f.node.perception.detail(f.rawId)).jobs.find(job=>job.name==='understanding')?.error,'model_missing');
  const done=await f.node.memoryPipeline.run(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.deepEqual(f.intake!.counts(),{local:0,configured:0});assert.deepEqual(f.receipts.map(receipt=>[receipt.phase,receipt.ids.length]),[['extract',1],['review',1]]);
- const grants=()=>f.node.store.db.prepare('SELECT source_id,input_key,scope,authorized,received_at,job_id,binding_json,revoked_at FROM memory_input_authorizations ORDER BY rowid').all(),before=grants(),jobs=f.node.memoryPipeline.list().map(job=>job.id);
+ const grants=async ()=>await f.node.store.db.all('SELECT source_id,input_key,scope,authorized,received_at,job_id,binding_json,revoked_at FROM memory_input_authorizations ORDER BY source_id,input_key,scope'),before=await grants(),jobs=(await f.node.memoryPipeline.list()).map(job=>job.id);
  f.intake!.setInstalled(true);await f.intake!.local.port.refresh();
  const retried=await f.node.app.inject({method:'POST',url:`/api/images/${f.rawId}/retry`,headers:{authorization:'Bearer generated-memory-image-owner'},payload:{mode:'complete'}});assert.equal(retried.statusCode,200,retried.body);
  await f.node.perception.tick();for(let i=0;i<30;i++)if(await f.node.materialOrganizer.tick(100)===0)break;
  await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,true,10);
- assert.equal(f.node.perception.detail(f.rawId).products.some(product=>product.kind==='understanding'),true);assert.deepEqual(f.intake!.counts(),{local:1,configured:0});
- assert.deepEqual(grants(),before);assert.deepEqual(f.node.memoryPipeline.list().map(job=>job.id),jobs);assert.deepEqual(f.node.modelSettings.view(),models);
+ assert.equal((await f.node.perception.detail(f.rawId)).products.some(product=>product.kind==='understanding'),true);assert.deepEqual(f.intake!.counts(),{local:1,configured:0});
+ assert.deepEqual(await grants(),before);assert.deepEqual((await f.node.memoryPipeline.list()).map(job=>job.id),jobs);assert.deepEqual(f.node.modelSettings.view(),models);
 });
 
 test('local enablement and readiness never authorize old input; the owner can still select its original manually while background work is off',async t=>{
  const f=await fixture(t,{ocr:'empty',intake:'waiting',authorizationOff:true,automatic:true,historical:true,deferJob:true}),models=f.node.modelSettings.view();
- const grants=()=>f.node.store.db.prepare('SELECT source_id,input_key,scope,authorized,received_at,job_id,binding_json,revoked_at FROM memory_input_authorizations ORDER BY rowid').all(),before=grants();
- assert.ok(before.length>0&&before.every(row=>row.authorized===0),'the original receipt was denied at intake');
- assert.deepEqual(f.intake!.counts(),{local:0,configured:0});assert.equal(f.node.memoryPipeline.list().length,0);
+ const grants=async ()=>await f.node.store.db.all('SELECT source_id,input_key,scope,authorized,received_at,job_id,binding_json,revoked_at FROM memory_input_authorizations ORDER BY source_id,input_key,scope'),before=await grants();
+ assert.ok(before.length>0&&before.every(row=>row.authorized===false),'the original receipt was denied at intake');
+ assert.deepEqual(f.intake!.counts(),{local:0,configured:0});assert.equal((await f.node.memoryPipeline.list()).length,0);
  await f.intake!.select(false);f.intake!.setInstalled(true);await f.intake!.select(true);await f.intake!.local.port.refresh();
- const resumed=await f.node.app.inject({method:'POST',url:'/api/memory-spaces/default/binding/resume',headers:{authorization:'Bearer generated-memory-image-owner'},payload:{expectedRevision:f.node.memoryBindingControl.port.view().revision,operationId:randomUUID()}});assert.equal(resumed.statusCode,200,resumed.body);
- await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,true,10);assert.deepEqual(grants(),before);assert.equal(f.node.memoryPipeline.list().length,0);
+ const resumed=await f.node.app.inject({method:'POST',url:'/api/memory-spaces/default/binding/resume',headers:{authorization:'Bearer generated-memory-image-owner'},payload:{expectedRevision:(await f.node.memoryBindingControl.port.view()).revision,operationId:randomUUID()}});assert.equal(resumed.statusCode,200,resumed.body);
+ await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,true,10);assert.deepEqual(await grants(),before);assert.equal((await f.node.memoryPipeline.list()).length,0);
  const id=await f.startMemory(),done=await f.node.memoryPipeline.run(id);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
- assert.equal(f.node.modelAuthorization.view().state,'off');assert.deepEqual(grants(),before,'manual work does not manufacture automatic historical authorization');
+ assert.equal((await f.node.modelAuthorization.view()).state,'off');assert.deepEqual(await grants(),before,'manual work does not manufacture automatic historical authorization');
  assert.deepEqual(f.receipts.map(receipt=>[receipt.phase,receipt.ids.length]),[['extract',1],['review',1]]);
  assert.deepEqual(f.node.modelSettings.view(),models);
 });

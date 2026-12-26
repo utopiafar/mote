@@ -1,3 +1,5 @@
+import {loadRawUiTree} from '../src/cold-payloads.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -25,12 +27,12 @@ const sourceItem=(externalId=randomUUID())=>({externalId,revision:'1',observedAt
 
 async function fixture(t:TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-capture-intake-'));
-  const store=new Store(directory),materials=new MaterialStore(store),sources=new SourceStore(store),files=new FileStore(store,sources);
+  const store=await openTestStore(directory),materials=new MaterialStore(store),sources=new SourceStore(store),files=new FileStore(store,sources);
   const diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),level:'debug'});
   await diagnostics.init();
   const captureOwner=createCaptureOwner({store,sources,files,materials}),intake=createCaptureIntake({diagnostics}, {port:captureOwner.port});
   await intake.prepare();
-  const vault=await testVault(store,directory);
+  const vault=await testVault(store);
   const platform=createAuthorizationPlatform({ownerToken},{vault,availableModelConnections:()=>[]});
   await platform.prepare();captureOwner.bindRepositories(platform);await platform.start();
   intake.bindAuthorization(captureOwner.c04Port(platform));intake.start();
@@ -40,22 +42,22 @@ async function fixture(t:TestContext){
   app.addHook('onRequest',async request=>{pins.set(request,platform.bindRequest({authorization:request.headers.authorization,method:request.method,route:request.routeOptions.url!,params:request.params as {id?:string},origin:request.headers.origin}));});
   app.addHook('onResponse',async request=>{const pin=pins.get(request);if(pin)platform.releaseRequest(pin);});
   intake.routes(app,{request:request=>pins.get(request)});
-  t.after(async()=>{await app.close();await intake.close();await platform.close();await diagnostics.close();await vault.close();await files.close();store.close();rmSync(directory,{recursive:true,force:true});});
-  sources.register({id:'generated-source',name:'Generated source',kind:'custom',deviceId:'generated-phone-a',platform:'android',enabled:true,retention:'archive'});
+  t.after(async()=>{await app.close();await intake.close();await platform.close();await diagnostics.close();await vault.close();await files.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+  await sources.register({id:'generated-source',name:'Generated source',kind:'custom',deviceId:'generated-phone-a',platform:'android',enabled:true,retention:'archive'});
   const post=(path:string,token:string,body:unknown,contentType='application/json')=>app.inject({method:'POST',url:path,headers:{authorization:`Bearer ${token}`,'content-type':contentType},payload:contentType==='application/gzip'?body as Buffer:JSON.stringify(body)});
   const bundleBody=(inputs:CaptureInput[])=>gzipSync(Buffer.from(inputs.map(input=>JSON.stringify(input)).join('\n')+'\n'));
-  const upload=async(sourceId:string,name:string,bytes:Buffer)=>{const pending=files.begin({sourceId,item:{externalId:name,revision:'1',observedAt:new Date().toISOString(),title:name,kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});files.part(pending.uploadId,0,bytes,()=>{});return (await files.commit(pending.uploadId,()=>{})).id;};
+  const upload=async(sourceId:string,name:string,bytes:Buffer)=>{const pending=await files.begin({sourceId,item:{externalId:name,revision:'1',observedAt:new Date().toISOString(),title:name,kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});await files.part(pending.uploadId,0,bytes,()=>{});return (await files.commit(pending.uploadId,()=>{})).id;};
   return {store,sources,files,materials,platform,intake,captureOwner,app,diagnostics,post,bundleBody,upload};
 }
 
 test('real gzip bundle keeps per-item receipts, rejects duplicate ids and never re-archives',async t=>{
   const f=await fixture(t);
   const fileId=await f.upload('generated-source','generated-attachment.txt',Buffer.from('Generated attachment bytes'));
-  const before=f.store.db.prepare('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get() as {n:number};
+  const before=await f.store.db.get('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL') as {n:number};
   const duplicated=capture();
   const rejected=await f.post('/api/captures/bundle',ownerToken,f.bundleBody([duplicated,duplicated]),'application/gzip');
   assert.equal(rejected.statusCode,400,rejected.body);
-  assert.equal((f.store.db.prepare('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get() as {n:number}).n,before.n);
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL') as {n:number}).n,before.n);
 
   const attached=inputsAttachment(capture(),fileId);
   const inputs=[capture(),attached];
@@ -65,14 +67,14 @@ test('real gzip bundle keeps per-item receipts, rejects duplicate ids and never 
   assert.deepEqual(results.map(result=>result.id),inputs.map(input=>input.id));
   assert.deepEqual(results.map(result=>result.status),[201,201]);
   assert.ok(results.every(result=>result.receipt.version===2&&result.receipt.state==='received'&&result.receipt.duplicate===false));
-  assert.equal(f.store.evidence([inputs[0].id]).length,1);
+  assert.equal((await f.store.evidence([inputs[0].id])).length,1);
 
   const repeated=await f.post('/api/captures/bundle',ownerToken,f.bundleBody(inputs),'application/gzip');
   assert.equal(repeated.statusCode,200,repeated.body);
   const repeatedResults=repeated.json().results as Array<{status:number;receipt:{duplicate:boolean}}>;
   assert.deepEqual(repeatedResults.map(result=>result.status),[200,200]);
   assert.ok(repeatedResults.every(result=>result.receipt.duplicate===true));
-  assert.deepEqual(inputs.map(input=>f.store.evidence([input.id]).length),[1,1]);
+  assert.deepEqual(await Promise.all(inputs.map(async input=>(await f.store.evidence([input.id])).length)),[1,1]);
 
   const batchDuplicate=await f.post('/api/captures/batch',ownerToken,{captures:[duplicated,duplicated]});
   assert.equal(batchDuplicate.statusCode,400,batchDuplicate.body);
@@ -83,7 +85,7 @@ test('real gzip bundle keeps per-item receipts, rejects duplicate ids and never 
 
 test('collector attachments stay on the admitted device and revoked grants stop late writes',async t=>{
   const f=await fixture(t),foreignSource='generated-source-b';
-  f.sources.register({id:foreignSource,name:'Generated other device',kind:'custom',deviceId:'generated-phone-b',platform:'android',enabled:true,retention:'archive'});
+  await f.sources.register({id:foreignSource,name:'Generated other device',kind:'custom',deviceId:'generated-phone-b',platform:'android',enabled:true,retention:'archive'});
   const foreignFile=await f.upload(foreignSource,'generated-foreign.txt',Buffer.from('Generated foreign bytes'));
   const invitation=f.platform.assembly.connections!.invite({serverUrl:'https://generated.invalid',label:'Generated collector',deviceId:'generated-phone-a'},'collector');
   const paired=await f.platform.assembly.connections!.redeem({code:invitation.invitation.code,deviceId:'generated-phone-a',deviceName:'Generated phone',platform:'android'});
@@ -112,16 +114,16 @@ test('actual intake output is readable through the published source repository',
     assert.equal(received.receipt.state,'received');
     assert.equal(received.duplicate,false);
   }finally{f.platform.releaseRequest(pin);}
-  const item=f.intake.ports.sources.getItem('generated-source',raw.externalId);
+  const item=await f.intake.ports.sources.getItem('generated-source',raw.externalId);
   assert.equal(item?.revision,'1');
   assert.equal(item?.sourceId,'generated-source');
-  assert.equal(f.intake.ports.sources.getSource('generated-source').deviceId,'generated-phone-a');
-  assert.equal(f.intake.ports.sources.listItems({sourceId:'generated-source'}).items.length,1);
-  assert.equal(f.intake.ports.sources.history('generated-source',raw.externalId).length,1);
+  assert.equal((await f.intake.ports.sources.getSource('generated-source')).deviceId,'generated-phone-a');
+  assert.equal((await f.intake.ports.sources.listItems({sourceId:'generated-source'})).items.length,1);
+  assert.equal((await f.intake.ports.sources.history('generated-source',raw.externalId)).length,1);
   const page=await f.post('/api/captures',ownerToken,capture());
   assert.equal(page.statusCode,201,page.body);
   const importCapture=page.json() as {id:string};
-  assert.equal(f.store.evidence([importCapture.id]).length,1);
+  assert.equal((await f.store.evidence([importCapture.id])).length,1);
 });
 
 test('quiescing the plugin rejects new intake and keeps the platform authoritative',async t=>{
@@ -134,7 +136,7 @@ test('quiescing the plugin rejects new intake and keeps the platform authoritati
   await f.intake.close();
   const disposed=await f.post('/api/captures',ownerToken,capture());
   assert.equal(disposed.statusCode,503,disposed.body);
-  assert.equal(f.store.stats().captures,0);
+  assert.equal((await f.store.stats()).captures,0);
 });
 
 test('shared ingress identity accepts only its exact repositories',async t=>{
@@ -142,9 +144,9 @@ test('shared ingress identity accepts only its exact repositories',async t=>{
   assert.equal(f.captureOwner.ingress.usesRepositories(f.store,f.sources,f.files),true);
   assert.equal(f.captureOwner.ingress.usesRepositories(f.store,new SourceStore(f.store),f.files),false,'a different SourceStore is not the same ingress');
   assert.equal(f.captureOwner.ingress.usesRepositories(f.store,f.sources,new FileStore(f.store,f.sources)),false,'a different FileStore is not the same ingress');
-  const other=mkdtempSync(join(tmpdir(),'mote-ingress-other-')),otherStore=new Store(other),otherSources=new SourceStore(otherStore),otherFiles=new FileStore(otherStore,otherSources);
+  const other=mkdtempSync(join(tmpdir(),'mote-ingress-other-')),otherStore=await openTestStore(other),otherSources=new SourceStore(otherStore),otherFiles=new FileStore(otherStore,otherSources);
   try{assert.equal(f.captureOwner.ingress.usesRepositories(otherStore,otherSources,otherFiles),false,'a different Store is not the same ingress');}
-  finally{await otherFiles.close();otherStore.close();rmSync(other,{recursive:true,force:true});}
+  finally{await otherFiles.close();await otherStore.close();rmSync(other,{recursive:true,force:true});}
 });
 
 test('capture bundle accepts more than 500 observations under the gzip and 32 MiB byte limits',async t=>{
@@ -170,8 +172,9 @@ test('Android Dev 56 Stage 0 bundle accepts bounded density metadata and persist
   const accepted=await f.post('/api/captures/bundle',ownerToken,f.bundleBody([input]),'application/gzip');
   assert.equal(accepted.statusCode,200,accepted.body);
   assert.equal(accepted.json().results[0].status,201);
-  const stored=f.store.evidence([input.id])[0]!;
+  const stored=(await f.store.evidence([input.id]))[0]!;
   assert.equal(stored.metadata?.densityDpi,440);
   assert.equal(stored.metadata?.appVersionCode,56);
-  assert.equal(stored.metadata?.rawUiTree?.children?.[0]?.viewId,'title');
+  assert.equal(stored.metadata?.rawUiTree,undefined,'hot evidence omits the private accessibility tree');
+  assert.deepEqual(await loadRawUiTree(f.store.db,input.id),input.metadata!.rawUiTree);
 });

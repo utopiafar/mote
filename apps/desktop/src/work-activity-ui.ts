@@ -3,6 +3,7 @@ import {getLocale,moteText} from '@mote/shared/i18n';
 import type {DesktopApi,Status} from './contracts';
 import type {DesktopPage} from './navigation';
 import {showSkeleton,showLoadingLine} from './loading-ui';
+import {renderReadableFailure} from './ui-diagnostic';
 
 const stateNames:Record<WorkState,string>={waiting:'等待开始',running:'正在进行',needs_input:'需要处理',completed:'已完成',failed:'未能完成',cancelled:'已停止',stale:'资料变化，需要重新检查',superseded:'已更新至新版本',excluded:'按设置跳过'};
 const stageNames={preparing:'准备资料',planning:'组织工作',searching:'查找资料',checking:'交叉核对',organizing:'整理结果',saving:'保存成果',finished:'工作完成'};
@@ -25,6 +26,23 @@ export function createWorkActivityUi(api:DesktopApi,navigate:(page:DesktopPage)=
   const append=(tag:string,text:string,root:HTMLElement,className?:string)=>{const node=document.createElement(tag);node.textContent=text;if(className)node.className=className;root.append(node);return node;};
   function clear(){generation++;list.replaceChildren();message.textContent='';list.setAttribute('aria-busy','false');el<HTMLButtonElement>('work-refresh').disabled=false;nextCursor=null;el<HTMLButtonElement>('work-next').disabled=true;el<HTMLButtonElement>('work-previous').disabled=true;}
   function connected(){return Boolean(status?.config.serverUrl&&status.config.tokenConfigured&&!status.config.authSignedOut);}
+  function showFailure(error: unknown, version: number, action: 'read' | 'open') {
+    if (disposed || version !== generation || !active) return;
+    if (action === 'read') list.replaceChildren();
+
+    // Electron sends the exception as text without the original fetch cause.
+    // Only recognize known failures and retain the full diagnostic for disclosure.
+    const diagnostic = error instanceof Error ? error.message : String(error);
+    const reason = diagnostic.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+    const offline = reason === 'TypeError: fetch failed' || reason === 'fetch failed'
+      || reason.startsWith('TimeoutError: ') || (error instanceof Error && error.name === 'TimeoutError');
+    const signIn = [moteText('令牌失效。重新登录。'), moteText('先登录中央，各页面会共用这次登录')].find(text => text === reason);
+    const fallback = action === 'read' ? moteText('读取活动失败，重试。') : moteText('无法打开中央工作台，请重试。');
+    const guidance = offline ? moteText('暂时无法连接中央。连接恢复后会自动刷新工作进度。') : signIn ?? fallback;
+    const classes = message.className;
+    renderReadableFailure(message, guidance, diagnostic);
+    message.className = classes;
+  }
   function renderLocal(){
     if(!status)return;
     el('work-local-state').textContent=status.config.syncPaused?moteText('全部发送已暂停；本机记录与来源检查继续'):status.sync.message;
@@ -41,10 +59,24 @@ export function createWorkActivityUi(api:DesktopApi,navigate:(page:DesktopPage)=
       const page:WorkActivityPage=await api.workActivity({state,...(cursor!==undefined?{cursor}:{})});
       if(disposed||version!==generation||!active)return;
       list.replaceChildren();
-      for(const work of page.items){const row=document.createElement('article');row.className='work-row';const heading=document.createElement('div');heading.className='work-row-heading';append('h3',work.goal,heading);const badge=append('span',moteText(stateNames[work.state]),heading,'work-state');badge.dataset.state=work.state;row.append(heading);append('p',workProgressText(work),row,'helper');if(work.artifacts.length)append('p',work.artifacts.map(item=>item.title).join(' · '),row,'work-artifacts');const time=append('time',new Date(work.updatedAt).toLocaleString(getLocale()),row) as HTMLTimeElement;time.dateTime=work.updatedAt;const open=document.createElement('button');open.type='button';open.className='text-button';open.textContent=moteText('在中央工作台查看');open.addEventListener('click',()=>void api.openWorkActivity(work.id).catch(error=>{message.textContent=error instanceof Error?error.message:String(error);}));row.append(open);list.append(row);}
+      for(const work of page.items){
+        const row=document.createElement('article');row.className='work-row';
+        const heading=document.createElement('div');heading.className='work-row-heading';
+        append('h3',work.goal,heading);
+        const badge=append('span',moteText(stateNames[work.state]),heading,'work-state');
+        badge.dataset.state=work.state;row.append(heading);
+        append('p',workProgressText(work),row,'helper');
+        if(work.artifacts.length)append('p',work.artifacts.map(item=>item.title).join(' · '),row,'work-artifacts');
+        const time=append('time',new Date(work.updatedAt).toLocaleString(getLocale()),row) as HTMLTimeElement;
+        time.dateTime=work.updatedAt;
+        const open=document.createElement('button');
+        open.type='button';open.className='text-button';open.textContent=moteText('在中央工作台查看');
+        open.addEventListener('click',()=>void api.openWorkActivity(work.id).catch(error=>showFailure(error,version,'open')));
+        row.append(open);list.append(row);
+      }
       message.textContent=page.items.length?'':moteText(state==='active'?'目前没有正在进行的工作':state==='attention'?'目前没有需要处理的工作':'这里会显示已完成的工作');
       nextCursor=page.nextCursor;el<HTMLButtonElement>('work-next').disabled=nextCursor===null;el<HTMLButtonElement>('work-previous').disabled=cursors.length===1;
-    }catch(error){if(!disposed&&version===generation&&active){list.replaceChildren();message.textContent=error instanceof Error?error.message:String(error);}}
+    }catch(error){showFailure(error,version,'read');}
     finally{if(version===generation){reading=false;list.setAttribute('aria-busy','false');el<HTMLButtonElement>('work-refresh').disabled=false;}}
   }
   el('work-refresh').addEventListener('click',()=>void refresh(),{signal:events.signal});

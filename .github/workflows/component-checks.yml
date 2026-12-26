@@ -54,6 +54,8 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with: { node-version: '24', cache: npm }
+      - run: bash scripts/ci/install-postgres.sh
+        if: startsWith(matrix.task, 'server-') || startsWith(matrix.task, 'web') || startsWith(matrix.task, 'desktop') || matrix.task == 'tooling'
       - name: Install the ASR process fixture dependency
         if: matrix.task == 'server-1'
         run: |
@@ -84,7 +86,7 @@ jobs:
         with: { node-version: '24', cache: npm }
       - run: npm ci --ignore-scripts
         if: needs.affected.outputs.android_contract == 'true'
-      - run: npm rebuild better-sqlite3
+      - run: bash scripts/ci/install-postgres.sh
         if: needs.affected.outputs.android_contract == 'true'
       - run: npm run build -w @mote/shared && npm run build -w @mote/agent
         if: needs.affected.outputs.android_contract == 'true'

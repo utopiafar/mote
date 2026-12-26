@@ -196,6 +196,14 @@ export class CentralWindowLoader {
     return ticket.code;
   }
 
+  /** A receipt is a reason to try login, never a credential. Do not
+   * navigate an already online document or disturb an unpaired profile. */
+  async retry(): Promise<void> {
+    const settings = this.settings();
+    if (!this.offline || this.window.isDestroyed() || !pairedCentralOrigin(settings.serverUrl, connectionToken(settings))) return;
+    await this.load();
+  }
+
   load(): Promise<void> {
     return this.pendingLoad ??= Promise.resolve().then(() => this.loadCurrent());
   }

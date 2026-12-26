@@ -39,7 +39,6 @@ export interface ServerConfiguration extends ConfigServiceView {
   description: ConfigurationDescriptionCode;
   storage: {
     dataDir: string;
-    sqlitePath: string;
     assetDir: string;
     logDir: string;
     kind: 'local-directory' | 'docker-volume' | 'bind-mount' | 'unknown';

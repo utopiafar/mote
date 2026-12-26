@@ -1,3 +1,6 @@
+import {sourceContextPins} from '@mote/shared';
+import {asyncMap} from '../async-collections.js';
+import {withQueryAuthority} from '../query-authority.js';
 import {dirname,join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -39,15 +42,14 @@ import {createLocalImageProcessing,LOCAL_IMAGE_PROCESSING_INSTANCE,localImagePro
 import {HotwordService,registerBuiltinHotwordProviders} from '../hotwords.js';
 import {VoiceprintService} from '../voiceprints.js';
 import {createVoiceprintIdentityPlugin} from '../plugins/voiceprint-identity.js';
-import {migrateLegacyAudioAndIdentityConfig} from '../config-migration.js';
 import {createAuxiliaryAsrPlugin} from '../plugins/auxiliary-asr.js';
 import {TranscriptRefinementService} from '../transcript-refinement.js';
 
 export type AdmittedUsageMeter=(...args:Parameters<UsageLedger['start']>)=>{
   run<T>(task:()=>Promise<T>):Promise<T>;
   update(tokens:TokenUsage):void;
-  completed():UsageReceipt|undefined;
-  failed(error:unknown):UsageReceipt|undefined;
+  completed():Promise<UsageReceipt>|undefined;
+  failed(error:unknown):Promise<UsageReceipt>|undefined;
 };
 
 export type FileModelResolver=(settings:Parameters<FileAnalysis>[2])=>{settings:ModelSettings;identity:ModelAgentIdentity};
@@ -89,9 +91,10 @@ export async function assembleMedia(dependencies:MediaAssemblyDependencies){
 }
 
 /** Bind the optional local-image intake plugin to the control and media owners. */
-export function assembleLocalImages({plugins,mediaAssets,mediaPreparation,processing,media,usage}:{plugins:PluginCenter;mediaAssets:MediaAssets;mediaPreparation:MediaPreparation;processing:FileProcessing;media:MediaConfiguration;usage:UsageLedger}){
+export async function assembleLocalImages({plugins,mediaAssets,mediaPreparation,processing,media,usage}:{plugins:PluginCenter;mediaAssets:MediaAssets;mediaPreparation:MediaPreparation;processing:FileProcessing;media:MediaConfiguration;usage:UsageLedger}){
+  const committed=await plugins.control.observeBuild(LOCAL_IMAGE_PROCESSING_INSTANCE);
   const local=createLocalImageProcessing({
-    desired:()=>plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.desired,
+    desired:()=>committed()?.desired,
     modelStatus:async()=>{const value=await mediaPreparation.status('local-image');return {...mediaAssets.status('local-image'),runtimeReady:value.runtimeReady};},
     createWorker:signal=>({
       prepare(){},
@@ -106,10 +109,10 @@ export function assembleLocalImages({plugins,mediaAssets,mediaPreparation,proces
       quiesce(){},async stop(){await mediaPreparation.stop('local-image');},dispose(){},
     }),
   });
-  plugins.registerPlugin(local.registration);
-  if(!plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE))plugins.control.saveBuild({id:LOCAL_IMAGE_PROCESSING_INSTANCE,packageId:localImageProcessingSelection.packageId,
+  await plugins.registerPlugin(local.registration);
+  if(!await plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE))await plugins.control.saveBuild({id:LOCAL_IMAGE_PROCESSING_INSTANCE,packageId:localImageProcessingSelection.packageId,
     installationId:randomUUID(),revision:1,desired:null,retired:false,observed:'stopped',blockers:[],operationId:'builtin-local-image'});
-  imageProcessingServiceForAssembly(processing).bindLocalImages({selection:local.selection,media,usage});
+  await imageProcessingServiceForAssembly(processing).bindLocalImages({selection:local.selection,media,usage});
   return local.port;
 }
 
@@ -148,23 +151,23 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
   const mediaModelAuthority:ModelProcessingAuthority=async(request,signal,task)=>{
     const original=captureModelIdentity(request.captureId);
     const execute=async(authorizedSignal:AbortSignal)=>{
-      const assertCurrent=()=>{
-        authorizedSignal.throwIfAborted();modelAuthorization.assertCurrent(request.connection);
+      const assertCurrent=async()=>{
+        authorizedSignal.throwIfAborted();await modelAuthorization.assertCurrent(request.connection);
         if(request.stage==='file-review'){
           if(!request.ownerIntentId||!request.connection)throw new StoreError('Owner authorization required for file review',403);
-          const ids=new Set([request.captureId,...request.reviewEvidenceIds??[]]),records=store.evidenceMetadata([...ids]);
-          if(records.length!==ids.size||store.currentEvidenceIds([...ids]).size!==ids.size)throw new StoreError('Review evidence changed',409);
-          const excluded=new Set(modelAuthorization.view().excludedSourceIds);
+          const ids=new Set([request.captureId,...request.reviewEvidenceIds??[]]),records=await store.evidenceMetadata([...ids]);
+          if(records.length!==ids.size||(await store.currentEvidenceIds([...ids])).size!==ids.size)throw new StoreError('Review evidence changed',409);
+          const excluded=new Set((await modelAuthorization.view()).excludedSourceIds);
           if(records.some(r=>excluded.has(r.provenance?.sourceId??'device:'+r.deviceId)))throw new StoreError('Source excluded from model processing',403);
           return;
         }
-        if(!store.isCurrentEvidence(request.captureId))throw new StoreError('Media original is no longer available',409);
-        const records=store.evidence([request.captureId]);if(!records.length)throw new StoreError('Media original is unavailable',409);
-        modelAuthorization.assertDisclosure(records.map(record=>({sourceId:record.provenance?.sourceId??'device:'+record.deviceId})));
+        if(!await store.isCurrentEvidence(request.captureId))throw new StoreError('Media original is no longer available',409);
+        const records=await store.evidence([request.captureId]);if(!records.length)throw new StoreError('Media original is unavailable',409);
+        await modelAuthorization.assertDisclosure(records.map(record=>({sourceId:record.provenance?.sourceId??'device:'+record.deviceId})));
       };
-      assertCurrent();const result=await task(authorizedSignal,assertCurrent);assertCurrent();return result;
+      await assertCurrent();const result=await withQueryAuthority(assertCurrent,()=>task(authorizedSignal,assertCurrent));await assertCurrent();return result;
     };
-    if(request.ownerIntentId){modelAuthorization.assertOwnerIntent(request.ownerIntentId,original);return modelAuthorization.run(request.ownerIntentId,execute,signal);}
+    if(request.ownerIntentId){await modelAuthorization.assertOwnerIntent(request.ownerIntentId,original);return modelAuthorization.run(request.ownerIntentId,execute,signal);}
     return modelAuthorizationHost.automatic('automatic-media:'+request.captureId,'file',[original],execute,signal);
   };
   mediaModelAuthority.ownerIntent=id=>modelAuthorization.ownerIntent(captureModelIdentity(id));
@@ -180,12 +183,23 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     return {settings:structuredClone(selected),identity};
   };
   const analyzeFile:FileAnalysis=async(records,prompt,settings,signal,host,validateOutput,options)=>{
-    const currentRecords=()=>records.map(record=>({...record,...(record.provenance?{attributionContext:materials.contextForEvidence(record as CaptureRecord)}:{})}));
+    const livePins=new Map<string,boolean>();
+    const pinKey=(pin:import('@mote/shared').SourceContextDeclaration)=>JSON.stringify([pin.kind,pin.sourceId,pin.version,pin.fingerprint]);
+    const currentRecords=async()=>{
+      await options?.reviewAuthority?.();
+      const current=await asyncMap(records,async record=>({...record,...(record.provenance?{attributionContext:await materials.contextForEvidence(record as CaptureRecord)}:{})}));
+      for(const record of current)for(const pin of sourceContextPins(record.attributionContext)){
+        await assertSourceContextDeclarationsIntact(sourceContexts,[pin]);
+        livePins.set(pinKey(pin),await sourceContextDependenciesCurrent(sourceContexts,[pin]));
+      }
+      await options?.reviewAuthority?.();
+      return current;
+    };
     const scoped:ContextReader={search:async()=>currentRecords(),timeline:async args=>{
       const offset=args.cursor===undefined?0:Number(args.cursor);if(!Number.isSafeInteger(offset)||offset<0||offset>records.length)throw new StoreError('Invalid file analysis cursor');
-      const limit=Math.min(100,Math.max(1,args.limit??8)),items=currentRecords().slice(offset,offset+limit);
+      const limit=Math.min(100,Math.max(1,args.limit??8)),items=(await currentRecords()).slice(offset,offset+limit);
       return {items,nextCursor:offset+items.length<records.length?String(offset+items.length):null};
-    },evidence:async args=>currentRecords().filter(r=>args.ids.includes(r.id)),activity:async()=>({}),devices:async()=>[]};
+    },evidence:async args=> (await currentRecords()).filter(r=>args.ids.includes(r.id)),activity:async()=>({}),devices:async()=>[]};
     const resolved=settings.modelSnapshot?{settings:settings.modelSnapshot,identity:settings.modelIdentity}:resolveFileModel(settings);
     if(!resolved.identity)throw new StoreError('File model snapshot identity is missing',409);
     const selected=resolved.settings,identity=resolved.identity;
@@ -194,29 +208,34 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     const request:QueryInput={question:prompt,language:requestLocale.getStore()??'zh-CN',signal,traceContext:host,onUsage:meter.update,validateOutput,
       // Deliver the owner's bounded review page as untrusted evidence on the
       // first turn. A valid empty proposal need not perform a tool read.
-      ...(options?.reviewAuthority?{evidenceIds:records.map(record=>record.id),assertContextAuthority:options.reviewAuthority}:{}),
+      ...(options?.reviewAuthority?{evidenceIds:records.map(record=>record.id),assertContextAuthority:()=>signal?.throwIfAborted()}:{}),
       ...(options?.responseMode?{responseMode:options.responseMode}:{}),
       ...(options?.structuredAnswer?{structuredAnswer:options.structuredAnswer}:{}),
       onSourceContextDependencies:pins=>{
         const current=combineSourceContextDependencies([request.contextSourceContextDependencies,pins]);
-        assertSourceContextDependencies(sourceContexts,current);request.contextSourceContextDependencies=current;
+        request.contextSourceContextDependencies=current;
       },
       isLiveSourceContextPin:pin=>{
-        assertSourceContextDeclarationsIntact(sourceContexts,[pin]);
-        return sourceContextDependenciesCurrent(sourceContexts,[pin]);
+        const live=livePins.get(pinKey(pin));
+        if(live===undefined)throw new StoreError('Source context was not read in this request',409);
+        return live;
       },
     };
-    try{model=await factory(selected,scoped,undefined,identity);const result=await meter.run(()=>model!.query(request));
+    const revalidate=async()=>{
+      await options?.reviewAuthority?.();
+      await assertSourceContextDependencies(sourceContexts,request.contextSourceContextDependencies);
+    };
+    try{model=await factory(selected,scoped,undefined,identity);await revalidate();
+      const result=await withQueryAuthority(revalidate,()=>meter.run(()=>model!.query(request)));
       const pins=combineSourceContextDependencies([request.contextSourceContextDependencies,result.sourceContextDependencies]);
-      assertSourceContextDependencies(sourceContexts,pins);
-      return {...result,...(pins.length?{sourceContextDependencies:pins}:{}),usage:meter.completed()};}
-    catch(error){meter.failed(error);throw error;}finally{await model?.close();}
+      await assertSourceContextDependencies(sourceContexts,pins);
+      return {...result,...(pins.length?{sourceContextDependencies:pins}:{}),usage:await meter.completed()};}
+    catch(error){await meter.failed(error);throw error;}finally{await model?.close();}
   };
   const semanticFingerprint=()=>{const selected=modelSettings.select('memory');return modelConfiguration(selected.id,selected.settings,modelSettings.view().revision).fingerprint;};
-  await migrateLegacyAudioAndIdentityConfig(store.db,configService);
   const voiceprints=new VoiceprintService(store,configService);
   const voiceprintPlugin=createVoiceprintIdentityPlugin(voiceprints);
-  const auxiliaryAsr=createAuxiliaryAsrPlugin(store,{configService});
+  const auxiliaryAsr=createAuxiliaryAsrPlugin(configService);
   let hotwords:HotwordService|undefined;
   let refinement:TranscriptRefinementService|undefined;
   const processingServices=createProcessingServices({
@@ -226,9 +245,9 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     media,modelAuthority:mediaModelAuthority,analyze:analyzeFile,analysisSnapshot:resolveFileModel,
     analysisRevision:()=>modelSettings.view().revision,semanticFingerprint,
     hotwordsForFile:file=>hotwords?.selectForRecording({title:file.title,sourceId:file.sourceId})??[],
-    onDiarizationCommitted:event=>{
-      if(voiceprintPlugin.port.state().enabled&&event.diarization.embeddings?.length){
-        voiceprintPlugin.port.service.ingestDiarization({captureId:event.captureId,artifactId:event.artifactId,title:event.title,embeddings:event.diarization.embeddings});
+    onDiarizationCommitted:async event=>{
+      if((await voiceprintPlugin.port.state()).enabled&&event.diarization.embeddings?.length){
+        await voiceprintPlugin.port.service.ingestDiarization({captureId:event.captureId,artifactId:event.artifactId,title:event.title,embeddings:event.diarization.embeddings});
       }
     },
     refineTranscript:context=>refinement?refinement.refine(context):Promise.resolve(null),
@@ -241,8 +260,8 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
   const disposeHotwordProviders=registerBuiltinHotwordProviders(processing.runtime.hotwords,store);
   resources.defer(disposeHotwordProviders);
   refinement=new TranscriptRefinementService(store,hotwords,auxiliaryAsr.port,configService);
-  processing.onHotwordCaptured=entry=>{
-    hotwords?.upsert({term:entry.term,tier:'T1',source:'transcript-edit',weight:10,...(entry.alias?{aliases:[entry.alias]}:{})});
+  processing.onHotwordCaptured=async entry=>{
+    await hotwords?.upsert({term:entry.term,tier:'T1',source:'transcript-edit',weight:10,...(entry.alias?{aliases:[entry.alias]}:{})});
   };
   processingServices.start();
   routes.add('mote.processing',app=>processingServices.routes(app));

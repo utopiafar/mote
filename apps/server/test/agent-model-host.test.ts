@@ -19,7 +19,7 @@ test('native retries, repairs and image sends each require fresh admission and a
   let current = true;
   const revoked = new ProviderFailure({category: 'blocked', code: 'model_lease_revoked', executionStarted: false});
   const host = createAgentModelHost(settingsFor('http://127.0.0.1:1'), connection, {
-    authorization: {assertCurrent() { order.push('fence'); if (!current) throw revoked; }},
+    authorization: {async assertCurrent() { order.push('fence'); if (!current) throw revoked; }},
     admission: {check() { order.push('admission'); }},
     runModelFor: () => async task => task(),
     authorizeModelRequest() { order.push('evidence'); },
@@ -55,7 +55,7 @@ for (const mode of ['repair', 'image'] as const) {
     const address = provider.address(); assert.ok(address && typeof address !== 'string');
     const settings = settingsFor(`http://127.0.0.1:${address.port}`);
     const host = createAgentModelHost(settings, connection, {
-      authorization: {assertCurrent() { if (!current) throw revoked; }},
+      authorization: {async assertCurrent() { if (!current) throw revoked; }},
       admission: {check() {}},
       runModelFor: () => async task => task(),
       authorizeModelRequest() {

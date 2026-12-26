@@ -1,10 +1,11 @@
+import {CaptureTimeline} from '../src/capture-timeline.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { StatementSync } from 'node:sqlite';
+import { PgTransaction } from '../src/pg-database.js';
 import { buildApp } from '../src/app.js';
 import { EvidenceStore } from '../src/evidence-store.js';
 import { updateMemoryRowJson } from '../src/memory-storage-schema.js';
@@ -49,122 +50,69 @@ async function fixture(t: TestContext) {
   return { ...runtime, directory };
 }
 
-function planOf(store: EvidenceStore, sql: string, ...params: (string | number | null)[]): string {
-  const rows = store.db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...params) as Array<{ detail?: string }>;
-  return rows.map(row => String(row.detail ?? '')).join(' | ');
+async function planOf(store: EvidenceStore, sql: string, ...params: unknown[]) {
+  const rows = await store.db.all('EXPLAIN (ANALYZE, BUFFERS) ' + sql, params);
+  return rows.map(row => row['QUERY PLAN']).join('\n');
 }
 
-function countStatements<T>(store: EvidenceStore, work: () => Promise<T>): Promise<{ result: T; executions: string[] }> {
-  const executions: string[] = [];
-  const originalPrepare = store.db.prepare.bind(store.db);
-  (store.db as unknown as { prepare: (sql: string) => StatementSync }).prepare = (sql: string) => {
-    const stmt = originalPrepare(sql);
-    const wrap = <K extends 'get' | 'all' | 'run' | 'iterate'>(method: K) => {
-      const orig = stmt[method].bind(stmt) as (...args: unknown[]) => unknown;
-      (stmt as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
-        executions.push(sql);
-        return orig(...args);
-      };
-    };
-    wrap('get');
-    wrap('all');
-    wrap('run');
-    wrap('iterate');
-    return stmt;
+// Observe each execution, including named queries and transaction-bound calls.
+function statements(t: TestContext, store: EvidenceStore) {
+  const pool = t.mock.method(store.db, 'query');
+  const tx = t.mock.method(PgTransaction.prototype, 'query');
+  return {
+    reset() { pool.mock.resetCalls(); tx.mock.resetCalls(); },
+    sql() { return [...pool.mock.calls, ...tx.mock.calls].map(c => c.arguments[0]); },
   };
-  return work()
-    .then(result => ({ result, executions }))
-    .finally(() => {
-      (store.db as unknown as { prepare: typeof originalPrepare }).prepare = originalPrepare;
-    });
 }
 
-test('E2E: SQLite query plans use targeted indexes with zero temp B-tree sorts on hot paths', async t => {
+test('E2E: PostgreSQL hot paths use targeted indexes without sorting ordered pages', async t => {
   const { app, store } = await fixture(t);
-
-  // Trigger lazy MaterialCatalog index installation via live HTTP.
   const catalogRes = await app.inject({ url: '/api/library/catalog?limit=10', headers: ownerHeaders });
   assert.equal(catalogRes.statusCode, 200, catalogRes.body);
-
-  // 1. EvidenceArchive observation_key lookup
-  const obsPlan = planOf(store, 'SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND observation_key=? ORDER BY occurred_at,id LIMIT 1001', 'a'.repeat(64));
-  assert.match(obsPlan, /USING (COVERING )?INDEX items_cap_observation_key/, `obsPlan: ${obsPlan}`);
-  assert.doesNotMatch(obsPlan, /TEMP B-TREE/, `obsPlan: ${obsPlan}`);
-
-  // 2. ClimateMap effective-time range scan
-  const climatePlan = planOf(
-    store,
-    'SELECT id FROM items WHERE fingerprint IS NOT NULL AND COALESCE(context_at,occurred_at)>=? AND COALESCE(context_at,occurred_at)<=?',
-    '2026-10-01T00:00:00.000Z',
-    '2026-10-31T00:00:00.000Z',
-  );
-  assert.match(climatePlan, /USING (COVERING )?INDEX items_cap_effective_time/, `climatePlan: ${climatePlan}`);
-
-  // 3. Capture asset_hash partial index
-  const blobPlan = planOf(store, 'SELECT DISTINCT asset_hash FROM items WHERE asset_hash IS NOT NULL AND deleted_at IS NULL');
-  assert.match(blobPlan, /USING (COVERING )?INDEX items_asset/, `blobPlan: ${blobPlan}`);
-
-  // 4. MaterialCatalog order='source' (strftime sort)
-  const sourceOrderPlan = planOf(
-    store,
-    "SELECT h.item_id FROM material_state h WHERE h.kind='material_head' AND h.current=1 ORDER BY strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),json_extract(h.metadata_json,'$.first_at'),h.updated_at)) DESC,h.item_id DESC LIMIT 25",
-  );
-  assert.match(sourceOrderPlan, /USING (COVERING )?INDEX material_catalog_source_order/, `sourceOrderPlan: ${sourceOrderPlan}`);
-  assert.doesNotMatch(sourceOrderPlan, /TEMP B-TREE/, `sourceOrderPlan: ${sourceOrderPlan}`);
-
-  // 5. MaterialStore order='library'
-  const libraryOrderPlan = planOf(
-    store,
-    "SELECT h.item_id FROM material_state h WHERE h.kind='material_head' AND h.current=1 ORDER BY COALESCE(json_extract(h.metadata_json,'$.last_at'),h.updated_at) DESC,h.item_id DESC LIMIT 25",
-  );
-  assert.match(libraryOrderPlan, /USING (COVERING )?INDEX material_state_head_library_order/, `libraryOrderPlan: ${libraryOrderPlan}`);
-  assert.doesNotMatch(libraryOrderPlan, /TEMP B-TREE/, `libraryOrderPlan: ${libraryOrderPlan}`);
-
-  // 6. MemoryStore event-order sort
-  const memoryPlan = planOf(
-    store,
-    "SELECT id FROM memories WHERE json_extract(memories.json,'$.status')!='stale' ORDER BY memories.sort_at DESC,memories.created_at DESC,memories.id DESC LIMIT 31",
-  );
-  assert.match(memoryPlan, /USING INDEX memories_sort_order/, `memoryPlan: ${memoryPlan}`);
-  assert.doesNotMatch(memoryPlan, /TEMP B-TREE/, `memoryPlan: ${memoryPlan}`);
-
-  // 7. UsageStatistics tool attempts time range
-  const toolPlan = planOf(
-    store,
-    "SELECT content_text FROM plugin_control_state WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<?",
-    '2026-10-01T00:00:00.000Z',
-    '2026-10-31T00:00:00.000Z',
-  );
-  assert.match(toolPlan, /USING INDEX plugin_control_state_kind_created/, `toolPlan: ${toolPlan}`);
-
-  // 8. CaptureTimeline browse scope uses items_cap_time + items_cap_state_series instead of full SCAN items
-  const scope = store.captureBrowseScope({ after: '2026-10-01T00:00:00.000Z', before: '2026-10-02T00:00:00.000Z' });
-  const timelinePlan = planOf(store, `SELECT id FROM items${scope.where}`, ...(scope.values as (string | number)[]));
-  assert.match(timelinePlan, /items_cap_time/, `timelinePlan: ${timelinePlan}`);
-  assert.match(timelinePlan, /items_cap_state_series/, `timelinePlan: ${timelinePlan}`);
+  await store.db.exec(`
+    CREATE TEMP TABLE samples AS SELECT n,'generated-'||n id,
+      '2026-10-01T00:00:00Z'::timestamptz + n*interval '1 day' sample_at FROM generate_series(1,5000) n;
+    INSERT INTO items(id,kind,device_id,fingerprint,observed_at,occurred_at,context_at,observation_key,asset_hash,payload_json)
+      SELECT id,'capture','dev',id,sample_at,sample_at,sample_at,id,CASE WHEN n=1 THEN id END,
+        CASE WHEN n=5000 THEN '{"stateSeries":{"samples":[{"at":"2026-10-01T10:00:00Z"}]}}'::jsonb ELSE '{}' END FROM samples;
+    INSERT INTO material_state(id,item_id,kind,metadata_json,updated_at)
+      SELECT 'mh:'||id,id,'material_head',jsonb_build_object('sequence',1,'last_at',sample_at,'last_epoch',extract(epoch FROM sample_at)),sample_at FROM samples;
+    INSERT INTO memories(id,sort_at) SELECT id,n FROM samples;
+    INSERT INTO plugin_control_state(id,item_id,kind,created_at) SELECT id,id,'usage_tool_attempt',sample_at FROM samples;
+    DROP TABLE samples; ANALYZE;`);
+  // An ordered index scan must satisfy LIMIT directly. A top-N heapsort is
+  // still a sort even when PostgreSQL never spills the work to disk.
+  async function ordered(index: string, sql: string, ...params: unknown[]) {
+    const plan = await planOf(store, sql, ...params);
+    assert.match(plan, new RegExp('Index .*' + index));
+    assert.doesNotMatch(plan, /Sort|temp (?:read|written)/);
+  }
+  await ordered('items_observation', `SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL
+    AND observation_key=$1 ORDER BY occurred_at,id LIMIT 1001`, 'generated-1');
+  const climate = await planOf(store, `SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL
+    AND context_at >= $1 AND context_at <= $2`, '2026-10-01T00:00:00Z', '2026-10-31T00:00:00Z');
+  assert.match(climate, /Index .*items_context/);
+  assert.match(await planOf(store, 'SELECT DISTINCT asset_hash FROM items WHERE asset_hash IS NOT NULL AND deleted_at IS NULL'), /Index .*items_asset/);
+  const heads = "SELECT h.item_id FROM material_state h WHERE h.kind='material_head' AND h.current ORDER BY ";
+  await ordered('material_catalog_source_order', heads + "coalesce(to_timestamp((h.metadata_json->>'last_epoch')::float8),to_timestamp((h.metadata_json->>'first_epoch')::float8),h.updated_at) DESC,h.item_id DESC LIMIT 25");
+  await ordered('material_head_library_order', heads + "coalesce(to_timestamp((h.metadata_json->>'last_epoch')::float8),h.updated_at) DESC,h.item_id DESC LIMIT 25");
+  await ordered('memories_recent', "SELECT id FROM memories WHERE status!='stale' ORDER BY sort_at DESC,created_at DESC,id DESC LIMIT 31");
+  const tools = await planOf(store, `SELECT content_text FROM plugin_control_state WHERE kind='usage_tool_attempt'
+    AND created_at >= $1 AND created_at < $2`, '2026-10-01T00:00:00Z', '2026-10-31T00:00:00Z');
+  assert.match(tools, /Index .*usage_tool_window/);
+  const scope = store.captureBrowseScope({ after: '2026-10-01T00:00:00Z', before: '2026-10-03T00:00:00Z' });
+  const sql = 'SELECT i.id FROM items i WHERE ' + scope.where;
+  const timeline = await planOf(store, sql, ...scope.values);
+  assert.match(timeline, /Index .*items_occurred/);
+  assert.match(timeline, /Index .*items_state_series/);
+  assert.doesNotMatch(timeline, /Seq Scan on items/);
+  assert.deepEqual((await store.db.all(sql,scope.values)).map(r=>r.id).sort(), ['generated-1','generated-5000']);
 });
 
 test('E2E: GET /api/materials/:id and /source-view batch anchor checks and reuse read metadata across blocks', async t => {
   const { app, store, sources, materials } = await fixture(t);
-  // Install prepare spy before publishing so even MaterialStore's cached StatementSync handles are counted.
-  const executions: string[] = [];
-  const originalPrepare = store.db.prepare.bind(store.db);
-  (store.db as unknown as { prepare: (sql: string) => StatementSync }).prepare = (sql: string) => {
-    const stmt = originalPrepare(sql);
-    for (const method of ['get', 'all', 'run', 'iterate'] as const) {
-      const orig = stmt[method].bind(stmt) as (...args: unknown[]) => unknown;
-      (stmt as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
-        executions.push(sql);
-        return orig(...args);
-      };
-    }
-    return stmt;
-  };
-  t.after(() => {
-    (store.db as unknown as { prepare: typeof originalPrepare }).prepare = originalPrepare;
-  });
-
-  sources.register({
+  const queries = statements(t, store);
+  await sources.register({
     id: 'generated-doc-source',
     name: 'Generated doc source',
     kind: 'custom',
@@ -182,7 +130,7 @@ test('E2E: GET /api/materials/:id and /source-view batch anchor checks and reuse
 
   const blockCount = 60;
   const id = materialId('generated-doc-source', 'generated-multi-block-doc');
-  const published = materials.publish({
+  const published = await materials.publish({
     id,
     kind: 'mote.message',
     schemaVersion: 1,
@@ -208,19 +156,19 @@ test('E2E: GET /api/materials/:id and /source-view batch anchor checks and reuse
   });
 
   // 1. GET /api/materials/:id with 60 anchors must NOT run 60 separate isCurrentEvidence queries.
-  executions.length = 0;
+  queries.reset();
   const detailRes = await app.inject({ url: `/api/materials/${id}`, headers: ownerHeaders });
   assert.equal(detailRes.statusCode, 200, detailRes.body);
   const detailBody = detailRes.json();
   assert.equal(detailBody.memorySource.status, 'ready');
   assert.equal(detailBody.memorySource.evidenceIds.length, blockCount);
   assert.ok(
-    executions.length < 25,
-    `Expected batched anchor check (< 25 statements), got ${executions.length}`,
+    queries.sql().length < 25,
+    `Expected batched anchor check (< 25 statements), got ${queries.sql().length}`,
   );
 
   // 2. GET /api/materials/:id/source-view with 32 blocks per page must reuse readMetadata (head lookup once, not 32x).
-  executions.length = 0;
+  queries.reset();
   const viewRes = await app.inject({
     url: `/api/materials/${id}/source-view?revision=${published.revision}&block=0&length=4000`,
     headers: ownerHeaders,
@@ -228,12 +176,21 @@ test('E2E: GET /api/materials/:id and /source-view batch anchor checks and reuse
   assert.equal(viewRes.statusCode, 200, viewRes.body);
   const viewBody = viewRes.json();
   assert.equal(viewBody.items.length, 32);
-  const headSelects = executions.filter(sql => sql.includes('FROM material_state h WHERE h.id=?'));
+  // Include both the scalar read and the joined metadata read. A scalar
+  // fallback per block must count against the same one-lookup budget.
+  const headSelects = queries.sql().filter(sql => sql.includes("FROM material_state h WHERE h.id=$1")||
+    sql.includes("JOIN material_state h ON h.id='mh:'||requested.id"));
+  assert.ok(headSelects.some(sql=>sql.includes("h.id='mh:'||requested.id")&&sql.includes("h.kind='material_head'")));
   assert.equal(headSelects.length, 1, `Expected 1 material head lookup via withReadMetadata, got ${headSelects.length}`);
 
+  // The fresh permission checks use v.head. Keep them independent from
+  // metadata reuse and constant per page, including the response boundary.
+  assert.equal(queries.sql().filter(sql=>sql.includes('JOIN material_state h ON h.id=v.head')).length,2);
+  assert.equal(queries.sql().filter(sql=>sql.includes('AS block_id')&&sql.includes('AS payload')).length,1);
+
   // 3. Invalidating a single anchor must immediately drop it from currentEvidenceIds and flip memorySource off ready.
-  store.db.prepare("UPDATE material_state SET current=0 WHERE kind='material_evidence' AND id='me:'||?").run(detailBody.memorySource.evidenceIds[10]);
-  assert.equal(materials.currentEvidenceIds(detailBody.memorySource.evidenceIds).size, blockCount - 1);
+  assert.equal((await store.db.run("UPDATE material_state SET current=false WHERE kind='material_evidence' AND id='me:'||$1", [detailBody.memorySource.evidenceIds[10]])).changes, 1);
+  assert.equal((await materials.currentEvidenceIds(detailBody.memorySource.evidenceIds)).size, blockCount - 1);
   const invalidatedRes = await app.inject({ url: `/api/materials/${id}`, headers: ownerHeaders });
   assert.equal(invalidatedRes.statusCode, 200, invalidatedRes.body);
   const invalidatedBody = invalidatedRes.json();
@@ -263,22 +220,22 @@ test('E2E: GET /api/usage-statistics over 30 days runs O(1) SQL queries with exa
     });
   }
 
-  const run = await countStatements(store, () =>
-    app.inject({
+  const queries = statements(t, store);
+  const result = await app.inject({
       url: '/api/usage-statistics?from=2026-10-01&to=2026-10-30&timeZone=Asia/Shanghai',
       headers: ownerHeaders,
-    }),
-  );
-  assert.equal(run.result.statusCode, 200, run.result.body);
-  const summary = run.result.json();
+  });
+  const executions = queries.sql();
+  assert.equal(result.statusCode, 200, result.body);
+  const summary = result.json();
   assert.equal(summary.days.length, 30);
   assert.equal(summary.total.captures.screen, 3);
   for (const day of dates) {
     const entry = summary.days.find((d: { day: string }) => d.day === day);
     assert.equal(entry?.captures.screen, 1, `Expected 1 capture on ${day}`);
   }
-  const usageSqls = run.executions.filter(sql =>
-    sql.includes('captures') ||
+  const usageSqls = executions.filter(sql =>
+    sql.includes('FROM items') ||
     sql.includes('conversation_turns') ||
     sql.includes('usage_tool_attempt') ||
     sql.includes('FROM jobs'),
@@ -364,20 +321,20 @@ test('E2E: GET /api/plugins/time-allocation/summary over 30 days runs O(1) SQL q
     })),
   ]);
 
-  const run = await countStatements(store, () =>
-    app.inject({
+  const queries = statements(t, store);
+  const result = await app.inject({
       url: '/api/plugins/time-allocation/summary?from=2026-10-01&to=2026-10-30&tz=Asia/Shanghai',
       headers: ownerHeaders,
-    }),
-  );
-  assert.equal(run.result.statusCode, 200, run.result.body);
-  const body = run.result.json();
+  });
+  const executions = queries.sql();
+  assert.equal(result.statusCode, 200, result.body);
+  const body = result.json();
   assert.equal(body.totalMeasuredMs, 300_000);
   assert.equal(body.totalMediaPlaybackMs, 60_000);
   assert.equal(body.days.length, 2);
   assert.ok(
-    run.executions.length <= 15,
-    `Expected O(1) SQL statements for 30-day time-allocation summary (<= 15), got ${run.executions.length}`,
+    executions.length <= 15,
+    `Expected O(1) SQL statements for 30-day time-allocation summary (<= 15), got ${executions.length}`,
   );
 });
 
@@ -406,7 +363,7 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
   await store.ingestBatch([early, late]);
 
   // Verify observation_key populated on insert and aggregate works via index.
-  const keys = store.db.prepare('SELECT id, observation_key FROM items WHERE id IN (?, ?)').all(early.id, late.id) as {
+  const keys = await store.db.all('SELECT id, observation_key FROM items WHERE id IN ($1, $2)', [early.id, late.id]) as {
     id: string;
     observation_key: string | null;
   }[];
@@ -415,8 +372,8 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
 
   // Extract two memories in reverse order (late first, early second) and verify event-order sorting via sort_at.
   const memories = (await import('../src/memory.js')).openEvidenceMemoryRecords(store);
-  const mLate = memories.extract(
-    fixtureMemoryResult(memories, {
+  const mLate = (await memories.extract(
+    await fixtureMemoryResult(memories, {
       answer: JSON.stringify({
         memories: [
           {
@@ -433,9 +390,9 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
       runId: randomUUID(),
     }),
     'fixture',
-  ).items[0]!;
-  const mEarly = memories.extract(
-    fixtureMemoryResult(memories, {
+  )).items[0]!;
+  const mEarly = (await memories.extract(
+    await fixtureMemoryResult(memories, {
       answer: JSON.stringify({
         memories: [
           {
@@ -452,9 +409,9 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
       runId: randomUUID(),
     }),
     'fixture',
-  ).items[0]!;
-  memories.publish(mLate.id);
-  memories.publish(mEarly.id);
+  )).items[0]!;
+  await memories.publish(mLate.id);
+  await memories.publish(mEarly.id);
 
   const listRes = await app.inject({ url: '/api/memories?limit=10', headers: ownerHeaders });
   assert.equal(listRes.statusCode, 200, listRes.body);
@@ -462,105 +419,159 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
   assert.deepEqual(titles, ['Late decision', 'Early decision']);
 
   // Verify sort_at updates transactionally and rolls back cleanly.
-  const beforeSortAt = Number(store.db.prepare('SELECT sort_at FROM memories WHERE id=?').get(mEarly.id)!.sort_at);
-  store.db.exec('BEGIN');
-  const existingEarly = JSON.parse(String((store.db.prepare('SELECT json FROM memories WHERE id=?').get(mEarly.id) as { json: string }).json));
-  existingEarly.evidence[0].capturedAt = '2026-11-01T00:00:00.000Z';
-  updateMemoryRowJson(store.db, mEarly.id, existingEarly);
-  const inTxSortAt = Number(store.db.prepare('SELECT sort_at FROM memories WHERE id=?').get(mEarly.id)!.sort_at);
-  assert.equal(inTxSortAt, Date.parse('2026-11-01T00:00:00.000Z'));
-  store.db.exec('ROLLBACK');
-  const afterRollbackSortAt = Number(store.db.prepare('SELECT sort_at FROM memories WHERE id=?').get(mEarly.id)!.sort_at);
-  assert.equal(afterRollbackSortAt, beforeSortAt);
+  const sortAt = async (db: EvidenceStore['db']) => Number((await db.get('SELECT sort_at FROM memories WHERE id=$1', [mEarly.id]))!.sort_at);
+  const beforeSortAt = await sortAt(store.db);
+  assert.equal(beforeSortAt, Date.parse(early.capturedAt));
+  const rollback = new Error('generated temporal rollback');
+  await assert.rejects(store.db.transaction(async () => {
+    const existingEarly = JSON.parse(String((await store.db.get('SELECT json::text FROM memories WHERE id=$1', [mEarly.id]))!.json));
+    existingEarly.evidence[0].capturedAt = '2026-11-01T00:00:00.000Z';
+    await updateMemoryRowJson(store.db, mEarly.id, existingEarly);
+    assert.equal(await sortAt(store.db), Date.parse('2026-11-01T00:00:00.000Z'));
+    throw rollback;
+  }), error => error === rollback);
+  assert.equal(await sortAt(store.db), beforeSortAt);
 
-  // Verify upgraded-vault NULL observation_key backfill on reopen + aggregate,
-  // AND verify ALTER TABLE memories ADD COLUMN sort_at succeeds when existing
-  // item triggers referencing mote_observation_key are already in sqlite_master.
-  store.db.prepare('UPDATE items SET observation_key=NULL WHERE id=?').run(early.id);
-  store.db.exec(`
-    DROP TRIGGER IF EXISTS memories_sort_at_insert;
-    DROP TRIGGER IF EXISTS memories_sort_at_update;
-    DROP INDEX IF EXISTS memories_sort_order;
-    DROP INDEX IF EXISTS memories_status_sort_order;
-    DROP INDEX IF EXISTS memories_status_sort;
-    DROP INDEX IF EXISTS memories_materialized_status_sort;
-    DROP INDEX IF EXISTS memories_materialized_tier_kind;
-    ALTER TABLE memories DROP COLUMN sort_at;
-  `);
-  const reopened = new EvidenceStore(directory);
-  t.after(() => reopened.close());
-  const backfilled = reopened.db.prepare('SELECT observation_key FROM items WHERE id=?').get(early.id) as {
-    observation_key: string | null;
-  };
-  assert.equal(backfilled.observation_key, keys.find(k => k.id === early.id)!.observation_key);
-  const backfilledSortAt = Number(reopened.db.prepare('SELECT sort_at FROM memories WHERE id=?').get(mEarly.id)!.sort_at);
-  assert.equal(backfilledSortAt, beforeSortAt);
-  assert.ok(reopened.archive.aggregate(10) >= 1);
+  // Reinstall a missing derived column and its native indexes over populated
+  // Epoch 8 rows. The capture hash must be recovered from the canonical input.
+  await store.db.run('UPDATE items SET observation_key=NULL WHERE id=$1', [early.id]);
+  await store.db.exec('ALTER TABLE memories DROP COLUMN sort_at');
+  await app.close();
+  const reopened = await EvidenceStore.open(directory, {databaseUrl:'',maintenance:true});
+  try {
+    const backfilled = await reopened.db.get('SELECT observation_key FROM items WHERE id=$1', [early.id]);
+    assert.equal(backfilled!.observation_key, keys.find(k => k.id === early.id)!.observation_key);
+    assert.equal(await sortAt(reopened.db), beforeSortAt);
+    assert.ok((await reopened.archive.aggregate(10)) >= 1);
+  } finally { await reopened.close(); }
 });
 
-test('E2E: jobs_parent_grant_step and jobs_ancestors_covering eliminate full-table scans on tick and import restore', async t => {
+test('E2E: parent grants and JSONB ancestry avoid scanning job history on tick and import restore', async t => {
   const { store } = await fixture(t);
+  await store.db.exec(`
+    INSERT INTO jobs(id,operation_id,kind,pool,input,state,ancestors_json,payload_json)
+      SELECT 'hist-'||n,'op-'||n,'context-dag.legacy','history','{}','succeeded',
+        CASE WHEN n=2 THEN '["capture:test"]'::jsonb ELSE '[]'::jsonb END,
+        jsonb_build_object('parentGrant',jsonb_build_object('stepId','old-parent-'||n)) FROM generate_series(1,6000) n;
+    INSERT INTO memory_jobs(id,json) SELECT 'job-'||n,'{}' FROM generate_series(1,1000) n;
+    INSERT INTO memory_batches(id,job_id,idx,json) SELECT 'batch-parent-'||n,'job-'||n,0,'{"status":"pending"}' FROM generate_series(1,1000) n;
+    INSERT INTO jobs(id,operation_id,kind,pool,input,state,error)
+      SELECT 'batch-parent-'||n,'job-'||n,'memory.batch','memory.batch','{}','waiting','semantic_processing_pending' FROM generate_series(1,1000) n;
+    INSERT INTO jobs(id,operation_id,kind,pool,input,state,payload_json) VALUES
+      ('one','capture:test','context-dag.semantic','semantic','{}','failed',
+       '{"processor":"mote.coding-conversation-understanding","parentGrant":{"stepId":"batch-parent-1"},"config":{"memoryPreparation":true}}'),
+      ('two','job-2','context-dag.prepare','semantic','{}','waiting','{"parentGrant":{"stepId":"batch-parent-2"}}');
+    ANALYZE;`);
+  const linkPlan = await planOf(store, `SELECT id,ancestors_json FROM jobs WHERE operation_id=$1
+    UNION SELECT id,ancestors_json FROM jobs WHERE ancestors_json @> jsonb_build_array($1::text)`, 'capture:test');
+  assert.match(linkPlan, /Index .*jobs_operation/);
+  assert.match(linkPlan, /Index .*jobs_ancestors/);
+  assert.doesNotMatch(linkPlan, /Seq Scan on jobs/);
 
-  const linkPlan = planOf(
+  const siblingPlan = await planOf(
     store,
-    "SELECT id,ancestors_json FROM jobs WHERE operation_id=? UNION SELECT id,ancestors_json FROM jobs WHERE ancestors_json!='[]' AND instr(ancestors_json,?)>0 AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?)",
-    'capture:test',
-    'capture:test',
-    'capture:test',
-  );
-  assert.ok(linkPlan.includes('jobs_operation'), `expected jobs_operation index, got: ${linkPlan}`);
-  assert.ok(linkPlan.includes('jobs_ancestors_covering'), `expected jobs_ancestors_covering index, got: ${linkPlan}`);
-  assert.ok(!linkPlan.split(' | ').some(line => /^SCAN jobs$/.test(line.trim())), `unexpected full SCAN jobs: ${linkPlan}`);
-
-  const siblingPlan = planOf(
-    store,
-    "SELECT 1 FROM jobs sibling WHERE sibling.payload_json IS NOT NULL AND json_extract(sibling.payload_json,'$.parentGrant.stepId')=? AND sibling.state IN ('waiting','running','succeeded')",
+    "SELECT 1 FROM jobs sibling WHERE sibling.payload_json IS NOT NULL AND (sibling.payload_json#>>'{parentGrant,stepId}')=$1 AND sibling.state IN ('waiting','running','succeeded')",
     'batch-parent-1',
   );
   assert.ok(siblingPlan.includes('jobs_parent_grant_step'), `expected jobs_parent_grant_step index, got: ${siblingPlan}`);
 
   // Settlement starts from terminal semantic children. Each child looks up its
   // parent by ID and any live siblings by the parent grant.
-  const settlementPlan = planOf(
+  const settlementPlan = await planOf(
     store,
     `WITH candidates AS MATERIALIZED (
       SELECT child.id AS child_id, child.state AS child_state, child.payload_json AS child_payload, parent.id AS parent_id
       FROM jobs child
-      CROSS JOIN jobs parent ON parent.id=json_extract(child.payload_json,'$.parentGrant.stepId')
+      JOIN jobs parent ON parent.id=(child.payload_json#>>'{parentGrant,stepId}')
       JOIN memory_batches b ON b.id=parent.id
       JOIN memory_jobs j ON j.id=b.job_id
       WHERE child.pool='semantic' AND child.kind='context-dag.semantic'
         AND child.state IN ('failed','succeeded') AND child.payload_json IS NOT NULL
-        AND json_extract(child.payload_json,'$.parentGrant.stepId') IS NOT NULL
-        AND json_extract(child.payload_json,'$.processor')='mote.coding-conversation-understanding'
-        AND json_extract(child.payload_json,'$.config.memoryPreparation')=1
-        AND parent.pool='memory.batch' AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
+        AND (child.payload_json#>>'{parentGrant,stepId}') IS NOT NULL
+        AND (child.payload_json->>'processor')='mote.coding-conversation-understanding'
+        AND child.payload_json#>>'{config,memoryPreparation}'='true'
+        AND parent.pool='memory.batch' AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=$1
         AND parent.error IN ('semantic_processing_pending','background_model_authorization_required','interrupted')
     )
     SELECT DISTINCT c.parent_id AS id, c.child_state AS childState
     FROM candidates c
     WHERE NOT EXISTS(SELECT 1 FROM jobs sibling
       WHERE sibling.payload_json IS NOT NULL
-        AND json_extract(sibling.payload_json,'$.parentGrant.stepId')=+c.parent_id
+        AND (sibling.payload_json#>>'{parentGrant,stepId}')=c.parent_id
         AND sibling.state IN ('waiting','running','succeeded')
         AND sibling.kind LIKE 'context-dag.%'
         AND sibling.id!=c.child_id)`,
     Date.now(),
   );
-  assert.match(settlementPlan, /SEARCH child USING INDEX jobs_kind_state \(kind=\? AND state=\?\)/, `settlementPlan: ${settlementPlan}`);
-  assert.match(settlementPlan, /SEARCH sibling USING INDEX jobs_parent_grant_step/, `settlementPlan: ${settlementPlan}`);
-  assert.match(settlementPlan, /SEARCH parent USING INDEX .* \(id=\?\)/, `settlementPlan: ${settlementPlan}`);
-  assert.doesNotMatch(settlementPlan, /SCAN (?:child|sibling|parent)|jobs_recovery_deadline/, `settlementPlan: ${settlementPlan}`);
+  assert.match(settlementPlan, /Index .*jobs_kind_state on jobs child/, `settlementPlan: ${settlementPlan}`);
+  assert.match(settlementPlan, /(?:Index Scan using jobs_parent_grant_step on jobs sibling|Bitmap Heap Scan on jobs sibling[^]*Bitmap Index Scan on jobs_parent_grant_step)/, `settlementPlan: ${settlementPlan}`);
+  assert.match(settlementPlan, /Index .*jobs_pkey on jobs parent/, `settlementPlan: ${settlementPlan}`);
+  assert.doesNotMatch(settlementPlan, /Seq Scan on jobs (?:child|sibling|parent)|jobs_recovery_deadline/, `settlementPlan: ${settlementPlan}`);
 
-  const pendingPrepPlan = planOf(
+  const pendingPrepPlan = await planOf(
     store,
-    `SELECT e.available_at FROM memory_batches b INDEXED BY memory_batches_scheduling
+    `SELECT e.available_at FROM memory_batches b
      JOIN jobs e ON e.kind LIKE 'context-dag.%' AND e.payload_json IS NOT NULL
-       AND json_extract(e.payload_json,'$.parentGrant.stepId')=?
-     WHERE b.job_id=? AND b.id=? AND e.state IN ('waiting','running') ORDER BY e.available_at LIMIT 1`,
+       AND (e.payload_json#>>'{parentGrant,stepId}')=$1
+     WHERE b.job_id=$2 AND b.id=$3 AND e.state IN ('waiting','running') ORDER BY e.available_at LIMIT 1`,
     'batch-parent-1',
     'job-1',
     'batch-parent-1',
   );
-  assert.match(pendingPrepPlan, /SEARCH e USING INDEX jobs_parent_grant_step/, `pendingPrepPlan: ${pendingPrepPlan}`);
+  assert.match(pendingPrepPlan, /(?:Index Scan using jobs_parent_grant_step on jobs e|Bitmap Heap Scan on jobs e[^]*Bitmap Index Scan on jobs_parent_grant_step)/, `pendingPrepPlan: ${pendingPrepPlan}`);
+});
+
+test('timeline pages and expansions compute their cursor and results from one scoped session query',async t=>{
+  const {store,app}=await fixture(t);
+  const timeline=new CaptureTimeline(store),range={after:'2026-01-01T00:00:00Z',before:'2026-01-02T00:00:00Z',timeZone:'UTC',limit:1};
+  const queries=statements(t,store);
+  const scopes=()=>queries.sql().filter(sql=>sql.includes('scope_records AS')).length;
+  const empty=await timeline.page(range,'generated');
+  assert.deepEqual(empty.items,[]);
+  assert.ok(empty.revision);
+  assert.equal(scopes(),1,'the empty result still carries the digest');
+  const id=randomUUID();
+  const response=await app.inject({method:'POST',url:'/api/captures',headers:ownerHeaders,payload:{
+    id,deviceId:'generated',deviceName:'Generated',platform:'macos',capturedAt:range.after,durationMs:1000,
+    appId:'generated',appName:'Generated',windowTitle:'',source:'activity',ocrText:'',metadata:{version:1,observedAt:range.after},privacy:{collection:'activity',mode:'none'}}});
+  assert.equal(response.statusCode,201,response.body);
+  queries.reset();
+  const page=await timeline.page(range,'generated');
+  assert.notEqual(page.revision,empty.revision);
+  assert.equal(page.items[0]?.type,'group');
+  assert.equal(scopes(),1);
+  queries.reset();
+  const members=await timeline.members(range,'generated',page.items[0]!.id);
+  assert.equal(members.revision,page.revision);
+  assert.deepEqual(members.items.map(m=>m.record.id),[id]);
+  assert.equal(scopes(),1);
+});
+
+test('note search resolves file membership and presentation roles in sets without archive accounting',async t=>{
+  const {app,store}=await fixture(t);
+  const ids=Array.from({length:12},()=>randomUUID());
+  const others=Array.from({length:12},()=>randomUUID());
+  for(const [offset,id] of [...others,...ids].entries()){
+    const index=offset-others.length;
+    const text=index<0?'Unrelated note '+index:index===0?'星图 星图':'合成记录 星图 Generated note '+index;
+    const response=await app.inject({method:'POST',url:'/api/notes',headers:ownerHeaders,payload:{
+      id,deviceId:'generated',deviceName:'Generated',platform:'import',text,capturedAt:new Date(Date.UTC(2026,0,1,0,0,index)).toISOString()}});
+    assert.equal(response.statusCode,201,response.body);
+  }
+  // The oldest matching note is the strongest lexical hit. The merged context
+  // page must still use source time, including across different readers.
+  const recall=await store.searchPage({query:'星图',limit:30});
+  assert.equal(recall.items[0]?.id,ids[0]);
+  const queries=statements(t,store);
+  const response=await app.inject({url:'/api/context/search?'+new URLSearchParams({query:'星图',limit:'30'}),headers:ownerHeaders});
+  assert.equal(response.statusCode,200,response.body);
+  assert.deepEqual(response.json().items.map((item:{id:string})=>item.id),ids.slice().reverse());
+  assert.equal(response.json().coverage.originalLatestAt,'2026-01-01T00:00:11.000Z');
+  const sql=queries.sql();
+  assert.equal(sql.filter(q=>q.startsWith('SELECT id FROM files WHERE id=$1 UNION ALL')).length,0);
+  assert.equal(sql.filter(q=>q.startsWith('SELECT 1 FROM material_state WHERE id=$1')).length,0);
+  assert.equal(sql.filter(q=>q.includes('pg_column_size')).length,0);
+  assert.equal(sql.filter(q=>q.includes('WITH RECURSIVE originals(')).length,1,'one revision walk keyed by original');
+  assert.equal(sql.filter(q=>q.includes('WITH RECURSIVE originals_by_channel(')).length,1,'one separate channel walk keyed by request');
+  assert.ok(sql.length<=24,`twelve notes issued ${sql.length} queries`);
 });

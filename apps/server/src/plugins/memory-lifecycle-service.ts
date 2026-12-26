@@ -32,7 +32,7 @@ export interface MemoryLifecycleServiceDependencies {
   readonly providerCooldownCheck?:()=>void;
   readonly insights?:InsightRuns|false;
   readonly insightTimeout?:()=>number|null;
-  readonly defaultTimeZone?:()=>string;
+  readonly defaultTimeZone?:()=>string|Promise<string>;
   readonly query:(input:QueryInput,module:'memories'|'insights'|'conversations')=>Promise<QueryResult>;
   readonly model:()=>string;
   /** Background polling and periodic recovery; startup recovery always runs. */
@@ -56,7 +56,7 @@ export interface MemoryLifecycleServicePlatform extends PluginLifecycle {
   readonly port:MemoryLifecycleServicePort;
   readonly lifecycle:MemoryLifecycle;
   readonly working:WorkingMemory;
-  prepare():void;
+  prepare():Promise<void>;
   start():void;
   quiesce(reason?:StopReason):void;
   stop(reason?:StopReason):Promise<void>;
@@ -93,7 +93,7 @@ export function createMemoryLifecycleService(dependencies:MemoryLifecycleService
     if(!ready||phase!=='active'||recoveryWork)return;
     const current=readable().lifecycle;
     recoveryWork=(async()=>{
-      for(const id of recoverableMemoryJobs(dependencies.store,current)){
+      for(const id of await recoverableMemoryJobs(dependencies.store,current)){
         if(recovering.has(id)||dependencies.pipeline.isActive?.(id))continue;
         // Preparing a saved job opens its private inputs and validates every
         // pending batch. Give HTTP and execution renewals a turn between jobs.
@@ -135,24 +135,24 @@ export function createMemoryLifecycleService(dependencies:MemoryLifecycleService
     port,
     get lifecycle(){return readable().lifecycle;},
     get working(){return readable().working;},
-    prepare(){
+    async prepare(){
       if(phase!=='created')throw unavailable();
       let ownedLifecycle:MemoryLifecycle|undefined,ownedWorking:WorkingMemory|undefined;
       try{
         ownedWorking=new WorkingMemory(dependencies.store,dependencies.conversations);
         ownedLifecycle=new MemoryLifecycle(dependencies.store,dependencies.configured,Date.now,dependencies.executor,dependencies.semanticContextTime,dependencies.configService);
-        registerMemoryExtensions({
+        await registerMemoryExtensions({
           integrationSettings:dependencies.integrationSettings,lifecycle:ownedLifecycle,store:dependencies.store,files:dependencies.files,
           memories:dependencies.memories,pipeline:dependencies.pipeline,working:ownedWorking,query:dependencies.query,model:dependencies.model,
           semanticArtifacts:dependencies.semanticArtifacts,providerCooldownCheck:dependencies.providerCooldownCheck,insights:dependencies.insights,
           insightTimeout:dependencies.insightTimeout,defaultTimeZone:dependencies.defaultTimeZone,
         });
-        for(const extension of dependencies.extensions??[])ownedLifecycle.replace(extension);
+        for(const extension of dependencies.extensions??[])await ownedLifecycle.replace(extension);
         lifecycle=ownedLifecycle;working=ownedWorking;phase='prepared';
       }catch(error){
         // A mid-prepare failure must not leave a closed-over abort controller or
         // partially installed configuration handler behind.
-        void ownedLifecycle?.close().catch(()=>{});
+        await ownedLifecycle?.close().catch(()=>{});
         throw error;
       }
     },

@@ -86,7 +86,8 @@ internal class LibrarySourceView(private val activity: MoteActivity, private val
         changed(); load()
     }
     fun clearRemote() { retained = null; projection.clearCentral(); candidates.clear(); remoteRequested = false; originalCursor = null; materialCursor = null; originalMore = false; materialMore = false; sourceChoices = listOf("" to MoteI18n.text("全部来源")); changed() }
-    fun containsCapture(origin: String, item: JSONObject) = (retained ?: projection).containsCapture(origin, item)
+    fun project(captures: LibraryCaptureProjection, location: String, include: (JSONObject) -> Boolean) =
+        (retained ?: projection).project(captures, location, ::matchesCapture, include)
     private fun range(): Pair<String,String> {
         val after = day.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: "1970-01-01T00:00:00Z"
         val until = day.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: before

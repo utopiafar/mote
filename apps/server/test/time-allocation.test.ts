@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -14,10 +15,10 @@ const base = Date.parse(day + 'T12:00:00Z');
 
 async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'mote-time-allocation-'));
-  const store = new EvidenceStore(dir);
+  const store = await openTestStore(dir);
   const facts = new FactStreamReader(store);
   const plugin = createTimeAllocationPlugin({ store, facts, owner: () => {}, isModelConfigured: () => false });
-  t.after(async () => { await plugin.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await plugin.close(); await store.close(); rmSync(dir, { recursive: true, force: true }); });
   await plugin.build.enable();
   return { store, facts, time: plugin.store };
 }
@@ -100,7 +101,7 @@ test('a midnight-straddling sample is clipped before overlap attribution on both
     interval('mac', 'music', midnight - 30_000, midnight + 30_000, 'media'),
     interval('phone', 'video', midnight, midnight + 40_000, 'media'),
   ]);
-  const slices = [...facts.durationFactsByDay({ from: day, to: next, timeZone: tz })];
+  const slices = await Array.fromAsync(facts.durationFactsByDay({ from: day, to: next, timeZone: tz }));
   assert.ok(slices.filter(f => f.date === next).every(f => Date.parse(f.startAt) >= midnight));
   const summary = await time.getSummary(day, next, tz);
   assert.equal(summary.totalMeasuredMs, 120_000);

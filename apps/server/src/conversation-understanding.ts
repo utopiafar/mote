@@ -36,11 +36,11 @@ export type ConversationValidationFailureEvent={
 export type ConversationUnderstandingOptions={
  query:(input:QueryInput)=>Promise<QueryResult>;
  selection:(config?:Record<string,unknown>)=>ModelConfiguration&{configured:boolean};
- resolveMemoryPreparation?:(generationContract:string)=>Pick<ConversationPreparation,'memoryWork'|'candidatePolicy'>;
+ resolveMemoryPreparation?:(generationContract:string)=>Promise<Pick<ConversationPreparation,'memoryWork'|'candidatePolicy'>>;
  usage:UsageLedger;
  memories:Pick<MemoryStore,'extract'>;
  /** Host-owned anchor lookup. It has no raw archive or derived-product read surface. */
- resolveEvidence:(page:MaterialReadPage)=>ConversationEvidenceScope;
+ resolveEvidence:(page:MaterialReadPage)=>Promise<ConversationEvidenceScope>;
  onValidationFailure?:(event:ConversationValidationFailureEvent)=>void;
 };
 
@@ -145,7 +145,7 @@ function conversationValidationFailureEvent(error:unknown,result:QueryResult,job
 }
 
 /** The caller supplies complete bounded pages, never an arbitrary slice of raw tool logs. */
-function originalScope(pages:MaterialReadPage[],resolve:ConversationUnderstandingOptions['resolveEvidence']){
+async function originalScope(pages:MaterialReadPage[],resolve:ConversationUnderstandingOptions['resolveEvidence']){
  if(!pages.length||new Set(pages.map(page=>page.material.ref)).size!==1)throw new StoreError('One pinned Coding conversation is required',409);
  const records=new Map<string,CaptureRecord>(),ranges:EvidenceRange[]=[];
  let characters=0;
@@ -154,7 +154,7 @@ function originalScope(pages:MaterialReadPage[],resolve:ConversationUnderstandin
    !page.material.artifacts?.some(artifact=>artifact.key==='conversation'&&artifact.state==='ready'))throw new StoreError('A current rule-cleaned Coding dialogue is required',409);
   if(!page.text.length||page.textRange.offset<0||page.textRange.offset+page.text.length>page.textRange.total)throw new StoreError('Coding conversation page is unavailable',409);
   characters+=page.text.length;if(characters>12000)throw new StoreError('Conversation understanding input exceeds the bounded 12000-character budget',413);
-  const resolved=resolve(page),byId=new Map(resolved.records.map(record=>[record.id,record]));
+  const resolved=await resolve(page),byId=new Map(resolved.records.map(record=>[record.id,record]));
   const expected:EvidenceRange[]=[];
   let cursor=0;
   for(const rawSpan of page.spans){
@@ -361,12 +361,12 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
   const selected=options.selection(input.config);
   if(!selected.configured)throw new StoreError('Model not configured',409);
   if(input.config.modelFingerprint!==selected.fingerprint)throw new StoreError('Model settings changed; enqueue a new workflow',409);
-  const scope=originalScope(input.materials,options.resolveEvidence),material=input.materials[0].material;
+  const scope=await originalScope(input.materials,options.resolveEvidence),material=input.materials[0].material;
   const materialInputs=materialInputsSchema.parse(input.config.processingMaterialInputs);
   if(materialInputs.some(pin=>pin.materialId!==material.id)||scope.records.some(record=>!materialInputs.some(pin=>pin.evidenceIds.includes(record.id))))throw new StoreError('Conversation understanding needs the parent Memory material authorization',409);
   const profile=memoryProfile(scope.records[0]);
   const generationContract=typeof input.config.generationContract==='string'?input.config.generationContract:undefined;
-  const preparation=input.config.memoryPreparation===true?options.resolveMemoryPreparation?.(generationContract??''):undefined;
+  const preparation=input.config.memoryPreparation===true?await options.resolveMemoryPreparation?.(generationContract??''):undefined;
   if(input.config.memoryPreparation===true&&!preparation)throw new StoreError('Conversation preparation provider unavailable',409);
   const candidatePolicy=candidatePolicySchema.optional().parse(preparation?.candidatePolicy??input.config.candidatePolicy),candidateProfile=candidatePolicy?.profile??profile.id;
   const work=(preparation?.memoryWork??input.config.memoryWork) as {members:MemoryWorkMember[];workContract:MemoryWorkContract;instruction:string}|undefined;
@@ -376,7 +376,7 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
   const anchors=buildEvidenceAnchorsFromRanges(scope.records,scope.ranges).anchors;
   const targetTimeZone=typeof input.config.timeZone==='string'?input.config.timeZone:undefined;
   let lastParsed:{key:string;value:{output:ReturnType<typeof parseConversationProducts>;coverage:unknown}}|undefined;
-  const parse=(result:QueryResult)=>{
+  const parse=async(result:QueryResult)=>{
    const cacheKey=JSON.stringify([result.runId,result.answer,result.rawAnswerBytes,result.citations.map(citation=>citation.id)]);
    if(lastParsed?.key===cacheKey)return lastParsed.value;
    try{
@@ -396,7 +396,7 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
    let normalizedCoverage=coverage;
    if(work){const accounting=readMemoryWorkCoverage({...result,answer:JSON.stringify({memories:output.memoryCandidates,...(coverage===undefined?{}:{coverage})})},work.members,id=>scope.records.find(record=>record.id===id)?.ocrText);if(accounting.missing.length||accounting.notAssessed.length)throw new MemoryOutputValidationError('coverage','Every supplied conversation target requires completed evaluation',{workContract:work.workContract});normalizedCoverage=accounting.coverage;}
    else if(coverage!==undefined)throw retainErrorIdentity(new StoreError('Conversation products without a work contract must not invent coverage',502));
-   options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates,...(work?{coverage:normalizedCoverage}:{})})},selected.model,{workContract:work?.workContract,timeZone:targetTimeZone,profile:candidateProfile,evidenceRanges:scope.ranges,validateOnly:true});
+   await options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates,...(work?{coverage:normalizedCoverage}:{})})},selected.model,{workContract:work?.workContract,timeZone:targetTimeZone,profile:candidateProfile,evidenceRanges:scope.ranges,validateOnly:true});
    const parsedValue={output,coverage:normalizedCoverage};
    lastParsed={key:cacheKey,value:parsedValue};
    return parsedValue;
@@ -417,9 +417,9 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
     taskContext:work?{turns:[],memoryWork:{...work,instruction:conversationMemoryInstruction(work.instruction)}}:undefined,
     evidenceIds:scope.records.map(record=>record.id),evidenceRanges:scope.ranges,
     question:'The following guidance applies only to memoryCandidates (do NOT use the standalone envelope key above; put selected items in memoryCandidates inside the unified JSON object below).\n'+(candidatePolicy?.prompt??profile.prompt)+(work?'\nFor memoryCandidates and coverage, follow the range-evaluation@1 rules in taskContext.memoryWork (indexed against memoryCandidates), keeping the unified outer JSON contract below.':'')+'\nFINAL UNIFIED RESPONSE CONTRACT (the ONLY valid output shape):\n'+responsePrompt,
-    validateOutput:result=>{
+    validateOutput:async result=>{
      lastValidation=undefined;
-     try{parse(result);}catch(error){
+     try{await parse(result);}catch(error){
       lastValidation=failureContext(error);
       options.onValidationFailure?.(conversationValidationFailureEvent(error,result,host.jobId));
       const targets=claimRepairTargets.get(error as object)??semanticQuoteRepairTargets(error);
@@ -431,9 +431,9 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
      }
     },
     signal:input.signal,onUsage:usage=>{sampled=true;meter.update(usage);},onTrace:event=>{if(event.type==='model.admitted')started=true;}});
-   input.signal.throwIfAborted();const {output,coverage}=parse(result);
+   input.signal.throwIfAborted();const {output,coverage}=await parse(result);
    if(options.selection(input.config).fingerprint!==selected.fingerprint)throw new StoreError('Model settings changed during conversation understanding',409);
-   const usage=meter.finish('completed');
+   const usage=await meter.finish('completed');
    const text=conversationProductText(output);
    return [{kind:'semantic',text,metadata:{productsVersion:work?3:1,...(work?{generationContract,workContract:work.workContract,memoryCoverage:memoryRangeEvaluationCoverageSchema.parse(coverage)}:{}),configuration:selected,materialRef:material.ref,summary:output.summary,
     ...(candidatePolicy?{candidatePolicyFingerprint:candidatePolicy.fingerprint}:{}),
@@ -444,8 +444,8 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
   }catch(error){
    // Same admission-wait rule as segment understanding: no receipt while the
    // owner decision is pending.
-   if(!started&&!sampled&&error instanceof ProviderFailure&&error.details.admissionWaiting===true&&error.details.executionStarted===false)meter.discard();
-   else meter.finish('failed');
+   if(!started&&!sampled&&error instanceof ProviderFailure&&error.details.admissionWaiting===true&&error.details.executionStarted===false)await meter.discard();
+   else await meter.finish('failed');
    if(error instanceof AgentTimeoutError)throw retainFailureContext(new ProcessingFailure('permanent','provider_timeout'),
     {...failureContext(error),errorName:error.name,causeCode:error.diagnostic.code});
    if(error instanceof AgentResponseError||error instanceof z.ZodError||error instanceof SyntaxError||error instanceof MemoryOutputValidationError||error instanceof StoreError&&error.statusCode===502){

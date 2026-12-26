@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 import {structuredObject} from './fixtures/structured-page.js';
 import {planGeneratedMemory,generatedMemoryOutput} from './fixtures/memory-planning.js';
@@ -94,7 +95,7 @@ test('collector token allows own-device ui_page v3 while rejecting cross-device,
   const provRes=await node.app.inject({method:'POST',url:'/api/captures',headers:collectorHeaders,payload:withProvenance});
   assert.ok([400,403].includes(provRes.statusCode),`expected 400 or 403, got ${provRes.statusCode}`);
   const cred=node.connections.authenticate(`Bearer ${redeemed.json().token as string}`)!;
-  assert.throws(()=>node.connections.assertCapture(cred,withProvenance),(err:{statusCode?:number})=>err.statusCode===403);
+  await assert.rejects(async ()=>await node.connections.assertCapture(cred,withProvenance),(err:{statusCode?:number})=>err.statusCode===403);
 });
 
 test('usage_stats activity with stateSeries validates, ingests idempotently, and accounts non-overlapping duration',async t=>{
@@ -121,7 +122,7 @@ test('usage_stats activity with stateSeries validates, ingests idempotently, and
   });
   const second=await node.store.ingest(extended);
   assert.equal(second.duplicate,true);
-  const stats=node.store.activity({deviceId:'android-usage-1',after:'2026-10-12T09:00:00.000Z',before:'2026-10-12T10:00:00.000Z'});
+  const stats=await node.store.activity({deviceId:'android-usage-1',after:'2026-10-12T09:00:00.000Z',before:'2026-10-12T10:00:00.000Z'});
   assert.equal(stats.totalDurationMs,480_000);
   assert.equal(stats.apps.length,1);
   assert.equal(stats.apps[0]!.appId,'fixture.reader');
@@ -145,9 +146,9 @@ test('content notifications enter vector indexing with clean text while activity
   const port=(server.address() as {port:number}).port;
 
   const dir=mkdtempSync(join(tmpdir(),'mote-notif-index-'));
-  const store=new Store(dir,{embeddingEnabled:true});
+  const store=await openTestStore(dir,{embeddingEnabled:true});
   const indexer=new Indexer(store,{model:'generated-embed',baseUrl:`http://127.0.0.1:${port}`,apiKey:''});
-  t.after(async()=>{await indexer.close();store.close();rmSync(dir,{recursive:true,force:true});});
+  t.after(async()=>{await indexer.close();await store.close();rmSync(dir,{recursive:true,force:true});});
 
   const keyHash=createHash('sha256').update('generated-notif-key').digest('hex');
   const contentNotif:CaptureInput={
@@ -188,8 +189,8 @@ test('content notifications enter vector indexing with clean text while activity
   assert.ok(inputs[0]!.includes('Boarding pass'));
   assert.ok(inputs[0]!.includes('Gate B12 opens at 14:30'));
   assert.ok(!inputs[0]!.includes(keyHash),'raw notificationKey must not pollute embedding input');
-  assert.equal(store.evidence([contentNotif.id])[0]!.indexingStatus,'indexed');
-  assert.equal(store.evidence([contentNotif.id])[0]!.source,'notification','source label must remain unchanged');
+  assert.equal((await store.evidence([contentNotif.id]))[0]!.indexingStatus,'indexed');
+  assert.equal((await store.evidence([contentNotif.id]))[0]!.source,'notification','source label must remain unchanged');
 
   // Hybrid search finds the indexed content notification via vector channel
   const found=await indexer.search({query:'Boarding flight gate',limit:5});
@@ -197,12 +198,12 @@ test('content notifications enter vector indexing with clean text while activity
   assert.ok(found.some(item=>item.id===contentNotif.id));
 
   // Simulate historical text_ready content notification and verify retryIndex backfills only content notifications
-  store.db.prepare("UPDATE items SET index_status='text_ready',embedding=NULL,embedding_model=NULL WHERE id=?").run(contentNotif.id);
-  const retried=store.retryIndex();
+  await store.db.run("UPDATE items SET index_status='text_ready',embedding=NULL,embedding_model=NULL WHERE id=$1", [contentNotif.id]);
+  const retried=await store.retryIndex();
   assert.equal(retried.queued,1);
-  assert.equal(store.evidence([contentNotif.id])[0]!.indexingStatus,'pending');
-  assert.equal(store.evidence([activityNotif.id])[0]!.indexingStatus,'text_ready');
-  assert.equal(store.evidence([removedNotif.id])[0]!.indexingStatus,'text_ready');
+  assert.equal((await store.evidence([contentNotif.id]))[0]!.indexingStatus,'pending');
+  assert.equal((await store.evidence([activityNotif.id]))[0]!.indexingStatus,'text_ready');
+  assert.equal((await store.evidence([removedNotif.id]))[0]!.indexingStatus,'text_ready');
 });
 
 test('explicit note enters automatic Memory intake with personal recipe, respects opt-out and deletion, and stays idempotent',async t=>{
@@ -246,16 +247,16 @@ test('explicit note enters automatic Memory intake with personal recipe, respect
   assert.equal(post2.statusCode,200,post2.body);
 
   const sourceId=noteCaptureSource('android-note-1');
-  assert.ok(node.store.db.prepare('SELECT 1 FROM sources WHERE id=?').get(sourceId));
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_input_authorizations WHERE source_id=? AND input_key=?').get(sourceId,noteId)!.n,1);
+  assert.ok(await node.store.db.get('SELECT 1 FROM sources WHERE id=$1', [sourceId]));
+  assert.equal((await node.store.db.get('SELECT count(*) n FROM memory_input_authorizations WHERE source_id=$1 AND input_key=$2', [sourceId,noteId]))!.n,1);
 
   for(let i=0;i<10;i++)if(await node.materialOrganizer.tick(100)===0)break;
-  node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.ready_at',0) WHERE kind='material_memory_request'").run();
+  await node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(0)) WHERE kind='material_memory_request'");
   await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);
-  for(const job of node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
+  for(const job of await node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
 
   assert.ok(calls.length>=1,'explicit note should trigger automatic Memory extraction');
-  const published=node.memories.list();
+  const published=await node.memories.list();
   assert.ok(published.some(m=>m.title==='Generated note takeaway'));
 
   // Deleting a freshly ingested note before drain withdraws its automatic Memory request
@@ -263,15 +264,15 @@ test('explicit note enters automatic Memory intake with personal recipe, respect
   const post3=await node.app.inject({method:'POST',url:'/api/notes',headers:ownerHeaders,payload:{...notePayload,id:deletedNoteId,text:'Transient note to delete before Memory runs.'}});
   assert.equal(post3.statusCode,201,post3.body);
   for(let i=0;i<10;i++)if(await node.materialOrganizer.tick(100)===0)break;
-  assert.ok(node.store.db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='material_memory_request' AND json_extract(metadata_json,'$.input_key')=?").get(deletedNoteId));
-  node.store.delete(deletedNoteId);
+  assert.ok(await node.store.db.get("SELECT 1 FROM pipeline_work_queue WHERE kind='material_memory_request' AND (metadata_json#>>'{input_key}')=$1", [deletedNoteId]));
+  await node.store.delete(deletedNoteId);
   for(let i=0;i<10;i++)if(await node.materialOrganizer.tick(100)===0)break;
-  assert.equal(node.store.db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='material_memory_request' AND json_extract(metadata_json,'$.input_key')=?").get(deletedNoteId),undefined);
+  assert.equal(await node.store.db.get("SELECT 1 FROM pipeline_work_queue WHERE kind='material_memory_request' AND (metadata_json#>>'{input_key}')=$1", [deletedNoteId]),undefined);
 
   // Explicit privacy exposure opt-out blocks Memory access to the authored note material
-  const noteMaterial=node.materials.list({kind:'mote.note'}).items.find(m=>m.origin.externalId===noteId)!;
-  assert.equal(node.featureServices.evidenceReader.materialAllowedForMemory(noteMaterial.ref,new EvidenceExposurePolicy(),['authored-record']),true);
-  assert.equal(node.featureServices.evidenceReader.materialAllowedForMemory(noteMaterial.ref,new EvidenceExposurePolicy([{sourceId,operation:'memory',allow:false}]),['authored-record']),false);
+  const noteMaterial=(await node.materials.list({kind:'mote.note'})).items.find(m=>m.origin.externalId===noteId)!;
+  assert.equal(await node.featureServices.evidenceReader.materialAllowedForMemory(noteMaterial.ref,new EvidenceExposurePolicy(),['authored-record']),true);
+  assert.equal(await node.featureServices.evidenceReader.materialAllowedForMemory(noteMaterial.ref,new EvidenceExposurePolicy([{sourceId,operation:'memory',allow:false}]),['authored-record']),false);
 });
 
 test('Layer-2 mote.semantic-tree page_outline passes collector ingress, organizer isolation by immutable captureId, and automatic Memory intake',async t=>{
@@ -335,23 +336,23 @@ test('Layer-2 mote.semantic-tree page_outline passes collector ingress, organize
   assert.deepEqual(bundleRes.json().results.map((r:{status:number})=>r.status),[201,201]);
 
   for(let i=0;i<10;i++)if(await node.materialOrganizer.tick(100)===0)break;
-  const pageMaterials=node.materials.list({kind:'mote.ui-page-object'}).items;
+  const pageMaterials=(await node.materials.list({kind:'mote.ui-page-object'})).items;
   assert.equal(pageMaterials.length,2,'two Layer-2 outlines in the same Activity must stay two distinct Materials');
   assert.notEqual(pageMaterials[0]!.id,pageMaterials[1]!.id);
   assert.notEqual(pageMaterials[0]!.origin.externalId,pageMaterials[1]!.origin.externalId);
-  const memberIds=pageMaterials.flatMap(m=>node.store.db.prepare("SELECT target_id AS ref FROM evidence_links WHERE owner_type='material_rev' AND owner_id=?||'@'||? AND target_type='capture' AND role LIKE 'member:%'").all(m.id,m.revision).map(row=>String(row.ref).slice('capture:'.length))).sort();
+  const memberIds=(await Promise.all(pageMaterials.map(async m=>(await node.store.db.all("SELECT target_id AS ref FROM evidence_links WHERE owner_type='material_rev' AND owner_id=$1||'@'||$2 AND target_type='capture' AND role LIKE 'member:%'", [m.id,m.revision])).map(row=>String(row.ref).slice('capture:'.length))))).flat().sort();
   assert.deepEqual(memberIds,[chatA.id,chatB.id].sort());
 
   // Verify stored evidence preserves exact outline & truncated status
-  const stored=node.store.evidence([chatA.id,chatB.id]);
+  const stored=await node.store.evidence([chatA.id,chatB.id]);
   assert.equal(stored.length,2);
   assert.ok(stored.some(r=>r.id===chatB.id&&r.metadata?.uiPage?.truncated===true&&r.metadata?.uiPage?.status==='partial'));
 
   // Verify Layer-2 page_outline flows into automatic Memory extraction without conflation
-  node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.ready_at',0) WHERE kind='material_memory_request'").run();
+  await node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(0)) WHERE kind='material_memory_request'");
   await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);
-  for(const job of node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
-  const published=node.memories.list();
+  for(const job of await node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
+  const published=await node.memories.list();
   assert.ok(published.some(m=>m.title==='Generated outline takeaway'),'Layer-2 semantic-tree outline should enter automatic Memory');
 });
 
@@ -410,7 +411,7 @@ test('android.media-album reuses file-sync/v1 with content:// URI, originalMetad
   assert.equal(head.json().forgotten,false);
 
   // Owner forgets the synced image on Central -> emits forgotten=true and rejects revival with 410
-  const forgotten=node.files.forget(captureId);
+  const forgotten=await node.files.forget(captureId);
   assert.equal(forgotten.deleted,1);
   const headAfter=await node.app.inject({method:'GET',url:`/api/file-sync/v1/head?sourceId=${encodeURIComponent(sourceId)}&externalId=${encodeURIComponent(externalId)}`,headers:collectorHeaders});
   assert.equal(headAfter.statusCode,200,headAfter.body);

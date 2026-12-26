@@ -7,28 +7,29 @@ import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {DatabaseSync} from 'node:sqlite';
+import {testDatabaseUrl} from './helpers/pg-test-harness.js';
+import {PgDatabase} from '../src/pg-database.js';
 import {setTimeout as delay} from 'node:timers/promises';
 
 type Drain={type:'drain';drains:number;rejoins:number;fullDetailReads:number;durationMs:number;cpuMs:number;resumed:boolean};
 const digest=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
-function frozenRanges(directory:string,originalBatches?:readonly string[]){
- const db=new DatabaseSync(join(directory,'mote.sqlite'),{readOnly:true}),hash=createHash('sha256');
+async function frozenRanges(directory:string,originalBatches?:readonly string[]){
+ const db=new PgDatabase({connectionString:await testDatabaseUrl(directory),options:'-c default_transaction_read_only=on'}),hash=createHash('sha256');
  try{
-  for(const row of db.prepare("SELECT id,json_extract(json,'$.authorizedChunks') chunks,json_extract(json,'$.materialInputs') inputs,json_extract(json,'$.materialRefs') refs,json_extract(json,'$.automaticGrants') grants,json_extract(json,'$.workPackage') package FROM memory_jobs ORDER BY id").iterate())hash.update(JSON.stringify(row));
+  for(const row of await db.all("SELECT id,json->'authorizedChunks' chunks,json->'materialInputs' inputs,json->'materialRefs' refs,json->'automaticGrants' grants,json->'workPackage' package FROM memory_jobs ORDER BY id"))hash.update(JSON.stringify(row));
   const batchIds:string[]=[];
-  for(const row of db.prepare("SELECT id,job_id,idx,json_extract(json,'$.chunks') chunks,json_extract(json,'$.evidenceRanges') ranges,json_extract(json,'$.materialInputs') inputs,json_extract(json,'$.materialRefs') refs FROM memory_batches ORDER BY id").iterate()){
+  for(const row of await db.all("SELECT id,job_id,idx,json->'chunks' chunks,json->'evidenceRanges' ranges,json->'materialInputs' inputs,json->'materialRefs' refs FROM memory_batches ORDER BY id")){
    const id=String(row.id);batchIds.push(id);if(!originalBatches||originalBatches.includes(id))hash.update(JSON.stringify(row));
   }
   if(originalBatches)assert.ok(originalBatches.every(id=>batchIds.includes(id)),'transport partitioning cannot erase a saved parent');
   return {hash:hash.digest('hex'),batchIds};
- }finally{db.close();}
+ }finally{await db.close();}
 }
-function assertPartitions(directory:string,originalBatches:readonly string[]){
- const db=new DatabaseSync(join(directory,'mote.sqlite'),{readOnly:true});
+async function assertPartitions(directory:string,originalBatches:readonly string[]){
+ const db=new PgDatabase({connectionString:await testDatabaseUrl(directory),options:'-c default_transaction_read_only=on'});
  try{
   let splitParents=0;const visited=new Set<string>();
-  const batches=new Map(db.prepare('SELECT id,json FROM memory_batches').all().map(row=>[String(row.id),JSON.parse(String(row.json))]));
+  const batches=new Map((await db.all('SELECT id,json FROM memory_batches')).map(row=>[row.id,row.json]));
   const leaves=(id:string):any[]=>{assert.ok(!visited.has(id),'transport children cannot repeat or form a cycle');visited.add(id);const batch=batches.get(id);assert.ok(batch,'every transport child must remain durable');return batch.supersededBy?.length?batch.supersededBy.flatMap(leaves):[batch];};
   for(const id of originalBatches){
    const parent=batches.get(id),children=leaves(id);
@@ -42,25 +43,27 @@ function assertPartitions(directory:string,originalBatches:readonly string[]){
   }
   assert.ok(splitParents>0,'native request/review sizing must durably subdivide saved over-budget work, including after restart');
   assert.deepEqual([...visited].sort(),[...batches.keys()].sort(),'every added transport batch must descend from exactly one frozen original parent');
- }finally{db.close();}
+ }finally{await db.close();}
 }
 async function originalFiles(directory:string){
- const hash=createHash('sha256'),db=new DatabaseSync(join(directory,'mote.sqlite'),{readOnly:true});
+ const hash=createHash('sha256'),db=new PgDatabase({connectionString:await testDatabaseUrl(directory),options:'-c default_transaction_read_only=on'});
  try{
-  const rows=db.prepare("SELECT id, revision, content_text, metadata_json FROM items WHERE modality='conversation' ORDER BY id").all() as Array<{id:string;revision:string;content_text:string;metadata_json:string}>;
+  const rows=await db.all("SELECT id, revision, content_text, metadata_json::text FROM items WHERE modality='conversation' ORDER BY id") as Array<{id:string;revision:string;content_text:string;metadata_json:string}>;
   assert.ok(rows.length>0,'received coding conversations must remain persisted in items');
   for(const row of rows)hash.update(row.id).update(row.revision).update(row.content_text).update(row.metadata_json);
   return hash.digest('hex');
- }finally{db.close();}
+ }finally{await db.close();}
 }
 
 test('Central keeps HTTP responsive through native-budget source Memory recovery, debug logging and two starts with 540 frozen jobs',{timeout:180000},async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-source-startup-backlog-')),fixture=fileURLToPath(new URL('./fixtures/startup-source-memory-backlog.ts',import.meta.url));
  const socket=createServer();await new Promise<void>(resolve=>socket.listen(0,'127.0.0.1',resolve));
  const port=(socket.address() as {port:number}).port;await new Promise<void>((resolve,reject)=>socket.close(error=>error?reject(error):resolve()));
+ const databaseUrl=await testDatabaseUrl(directory);
  const children:Array<ReturnType<typeof launch>>=[];
  function launch(mode:'seed'|'serve'){
-  const child=spawn(process.execPath,['--import','tsx',fixture,mode,directory,String(port)],{stdio:['ignore','pipe','pipe','ipc'],env:{PATH:process.env.PATH,TMPDIR:tmpdir(),MOTE_CONFIG_FILE:join(directory,'mote.yaml'),...(process.env.MOTE_STARTUP_WEB_ROOT?{MOTE_STARTUP_WEB_ROOT:process.env.MOTE_STARTUP_WEB_ROOT}:{})}});
+  const child=spawn(process.execPath,['--import','tsx',fixture,mode,directory,String(port)],{stdio:['ignore','pipe','pipe','ipc'],env:{HOME:directory,PATH:process.env.PATH,TMPDIR:tmpdir(),MOTE_CONFIG_FILE:join(directory,'mote.yaml'),...(process.env.MOTE_STARTUP_WEB_ROOT?{MOTE_STARTUP_WEB_ROOT:process.env.MOTE_STARTUP_WEB_ROOT}:{})}});
+  child.send(databaseUrl);
   let output='',modelCalls=0;const drains:Drain[]=[];
   for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{output=(output+chunk.toString()).slice(-8000);});
   child.on('message',message=>{const event=message as {type:string};if(event.type==='model')modelCalls++;if(event.type==='drain')drains.push(message as Drain);});
@@ -77,10 +80,11 @@ test('Central keeps HTTP responsive through native-budget source Memory recovery
  t.diagnostic(`real source intake/Material/claim seed: ${(performance.now()-seeded).toFixed(0)} ms`);
  // The first deployed start must also build its derived indexes over the full
  // existing backlog; seeding with the candidate must not hide that work.
- const unindexed=new DatabaseSync(join(directory,'mote.sqlite'));
- try{for(const name of ['memory_jobs_scheduling','memory_jobs_queue_status','memory_batches_scheduling'])unindexed.exec('DROP INDEX '+name);}finally{unindexed.close();}
+ const indexes=['memory_jobs_scheduling','memory_jobs_created','memory_batches_ready'];
+ const unindexed=new PgDatabase(databaseUrl);
+ try{for(const name of indexes)await unindexed.exec('DROP INDEX '+name);}finally{await unindexed.close();}
  const expected=JSON.parse(await readFile(join(directory,'expected.json'),'utf8')) as {ids:string[];resumedId:string;material:string;range:unknown;webHash:string;asset:string;assetHash:string};
- const frozen=frozenRanges(directory),originals=await originalFiles(directory);
+ const frozen=await frozenRanges(directory),originals=await originalFiles(directory);
  const url=`http://127.0.0.1:${port}`,headers={authorization:'Bearer generated-source-backlog-owner-only'};
  let phase='startup';
  const request=async(path:string,method='GET')=>{
@@ -110,7 +114,9 @@ test('Central keeps HTTP responsive through native-budget source Memory recovery
   phase=`restart ${restart} original range`;const range=await request('/api/materials/'+expected.material+'/read?offset=27&length=81');assert.equal(range.status,200);assert.deepEqual(await range.json(),expected.range);
   await stop(run);await assert.rejects(readFile(join(directory,'server.pid')),{code:'ENOENT'});await assert.rejects(readFile(join(directory,'.mote.yaml.runtime.json')),{code:'ENOENT'});
   assert.ok((await readdir(join(directory,'logs'))).some(name=>name.startsWith('central.')),'enabled Central debug diagnostics must remain active through recovery and shutdown');
-  assert.equal(frozenRanges(directory,frozen.batchIds).hash,frozen.hash,'shutdown/restart must retain every frozen job and original batch target, pin and grant');assertPartitions(directory,frozen.batchIds);assert.equal(await originalFiles(directory),originals,'all original archive bytes and identities must survive');
+  assert.equal((await frozenRanges(directory,frozen.batchIds)).hash,frozen.hash,'shutdown/restart must retain every frozen job and original batch target, pin and grant');await assertPartitions(directory,frozen.batchIds);assert.equal(await originalFiles(directory),originals,'all original archive bytes and identities must survive');
+  const installed=new PgDatabase(databaseUrl);
+  try{assert.deepEqual((await installed.all("SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() AND indexname=ANY($1) ORDER BY indexname",[indexes])).map(row=>row.indexname),[...indexes].sort());}finally{await installed.close();}
   t.diagnostic(`restart ${restart}: startup ${startupMs.toFixed(0)} ms, ${latencies.length} health probes, max ${Math.max(...latencies).toFixed(0)} ms; ${run.drains.length} drains/rejoins, max drain ${Math.max(...run.drains.map(event=>event.durationMs)).toFixed(0)} ms, full detail reads 0, generated model calls ${run.modelCalls()}`);
  }
 });

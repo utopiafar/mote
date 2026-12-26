@@ -5,13 +5,13 @@ import {AssistantCards,assistantCardFeedbackSchema} from './assistant-cards.js';
 import {StoreError} from './evidence-store.js';
 import type {AssistantNotifications} from './assistant-notifications.js';
 import {etagMatches} from './file-thumbnails.js';
-import {responseReadFences} from './read-lanes.js';
+import {responseReadFences} from './response-read-fences.js';
 import {computeJsonEtag} from './http-etag.js';
 import {requestLocale} from './i18n.js';
 
 /** Owner feed and feedback project the same persisted card. Producers use the
  * domain service directly; this transport does not accept model publications. */
-export function registerAssistantCardRoutes(app:FastifyInstance,cards:AssistantCards,options:{credential:(request:FastifyRequest)=>unknown;assertRequestActive:(request:FastifyRequest)=>void;notifications:AssistantNotifications;followup?:{policy:()=>import('./assistant-followup-status.js').FollowupPolicy;status:()=>FeedFollowupStatus;retryBlocked:(assertActive:()=>void)=>Promise<FeedFollowupRetryResult>}}){
+export function registerAssistantCardRoutes(app:FastifyInstance,cards:AssistantCards,options:{credential:(request:FastifyRequest)=>unknown;assertRequestActive:(request:FastifyRequest)=>void;notifications:AssistantNotifications;followup?:{status:()=>Promise<FeedFollowupStatus>|FeedFollowupStatus;retryBlocked:(assertActive:()=>void)=>Promise<FeedFollowupRetryResult>}}){
  const owner=(request:FastifyRequest)=>{options.assertRequestActive(request);if(options.credential(request))throw new StoreError('Owner access required',403);};
  const id=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
  const scope=(raw:string):QueryScope=>{
@@ -41,25 +41,15 @@ export function registerAssistantCardRoutes(app:FastifyInstance,cards:AssistantC
   const followup=isUnrestrictedScope(query.scope)?options.followup:undefined;
   const key=()=>cards.feedCacheKey(query,{locale,followup:Boolean(followup)});
   for(let attempt=0;attempt<4;attempt++){
-   const cacheKey=key();
+   const cacheKey=await key();
    let snapshot=feedSnapshots.get(cacheKey);
    if(!snapshot){
-    const pool=cards.readPool;
-    if(pool){
-     const {dbPath,interactive}=pool;
-     const status=followup?(await interactive.run({type:'assistant.followupStatus',dbPath,policy:followup.policy()})).status:undefined;
-     const result=await interactive.run({type:'assistant.feed',dbPath,query,locale,exposure:cards.readExposure(),status});
-     snapshot=result.snapshot;
-    }else{
-     const status=followup?.status(),result=cards.feed(query);
-     snapshot=computeJsonEtag(status&&(status.pendingCount||status.blockedCount)?{...result,followupStatus:status}:result);
-    }
-    // A concurrent writer may revoke a grant or remove an original while a
-    // request waits for its worker. Never publish or memoize that response.
-    owner(request);
-    if(cacheKey!==key())continue;
+    const status=await followup?.status(),result=await cards.feed(query);
+    snapshot=computeJsonEtag(status&&(status.pendingCount||status.blockedCount)?{...result,followupStatus:status}:result);
    }
-   responseReadFences.set(request,()=>cacheKey===key());
+   owner(request);
+   if(cacheKey!==await key())continue;
+   responseReadFences.set(request,async()=>cacheKey===await key());
    rememberFeedSnapshot(cacheKey,snapshot);
    reply.header('Cache-Control','no-store').header('ETag',snapshot.etag);
    if(etagMatches(request.headers['if-none-match'],snapshot.etag))return reply.code(304).send();

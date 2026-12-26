@@ -1,17 +1,14 @@
 import {createHash} from 'node:crypto';
 import type {Context} from '@deepseek-ai/cordis';
 import type {FastifyInstance} from 'fastify';
-import type {DatabaseSync,StatementSync} from 'node:sqlite';
+import type {PgDatabase} from './pg-database.js';
 import type {NavRevisionKey,NavState} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
-import {readLanes} from './read-lanes.js';
 import {StoreError} from './evidence-store.js';
-import type {ReadExposureSnapshot} from './evidence-reader.js';
-import {NAV_REVISION,projectionFence,readProjectionRevision,projectionRevisionSource} from './projection-revisions.js';
+import {ALL_SCOPES,OPERATIONS_REVISION,QUERY_REVISION,projectionFence,projectionRevisionSource} from './projection-revisions.js';
 import {registerEventsSseRoute} from './events-sse.js';
 
-type NavBadgeRead=()=>number|boolean;
-type RevisionReader=()=>string;
+type NavBadgeRead=()=>number|boolean|Promise<number|boolean>;
 
 /** Live badge readers owned by the features that can answer them. A stopped
  * feature removes its reader; a stale reader must never answer a newer app. */
@@ -24,16 +21,6 @@ export function registerNavBadge(id:string,read:NavBadgeRead):()=>void{
   return ()=>{if(!active)return;active=false;if(navBadges.get(id)===read)navBadges.delete(id);};
 }
 
-const scalar=(statement:StatementSync):RevisionReader=>()=>String(Number((statement.get() as {value:number|bigint}).value));
-const composite=(statement:StatementSync):RevisionReader=>()=>{
-  const row=statement.get() as {count:number|bigint;total:number|bigint|null};
-  return `${Number(row.count)}:${Number(row.total??0)}`;
-};
-const sourced=(statement:StatementSync):RevisionReader=>()=>{
-  const row=statement.get() as {count:number|bigint;latest:string|null};
-  return `${Number(row.count)}:${row.latest??''}`;
-};
-
 export interface NavStateDependencies {
   readonly store:Pick<Store,'db'>;
   readonly onError?:(error:unknown)=>void;
@@ -41,34 +28,39 @@ export interface NavStateDependencies {
 
 type IdeasBadge={
   authority:()=>unknown;
-  exposure:()=>ReadExposureSnapshot;
-  cards:(now:number)=>{count:number;nextSnoozeAt:number};
-  cached:(now:number)=>{count:number;nextSnoozeAt:number}|undefined;
+  cards:(now:number)=>Promise<{count:number;nextSnoozeAt:number}>;
+  cached:(now:number)=>Promise<{count:number;nextSnoozeAt:number}|undefined>;
   questions:()=>Promise<number>;
 };
-const ideasBadges=new WeakMap<DatabaseSync,IdeasBadge>();
-export function registerNavIdeas(db:DatabaseSync,badge:IdeasBadge){
+const ideasBadges=new WeakMap<PgDatabase,IdeasBadge>();
+export function registerNavIdeas(db:PgDatabase,badge:IdeasBadge){
   ideasBadges.set(db,badge);
   return ()=>{if(ideasBadges.get(db)===badge)ideasBadges.delete(db);};
 }
 
-export function readNavAggregates(db:DatabaseSync){
-    const statements:readonly (readonly [NavRevisionKey,RevisionReader])[]=[
-      ['library',scalar(db.prepare('SELECT COALESCE(MAX(seq),0) AS value FROM changes'))],
-      ['cards',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_cards'))],
-      ['commitments',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_commitments'))],
-      ['matters',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_matters'))],
-      ['memory',composite(db.prepare("SELECT COUNT(*) AS count,COALESCE(SUM(json_extract(json,'$.version')),0) AS total FROM memories"))],
-      ['sources',sourced(db.prepare("SELECT COUNT(*) AS count,MAX(json_extract(config_json,'$.updatedAt')) AS latest FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL"))],
-      ['plugins',scalar(db.prepare("SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM runtime_state WHERE key='plugin-center-revision'),0)+COALESCE((SELECT value FROM projection_revisions WHERE name='plugin-builds'),0) AS value"))],
-    ];
-    const connections=db.prepare("SELECT EXISTS(SELECT 1 FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL AND COALESCE(json_extract(config_json,'$.enabled'),1)=1 AND json_extract(config_json,'$.status.state') IN ('permission_required','error')) AS value");
-    const revisions={} as Record<NavRevisionKey,string>;
-    for(const [key,read] of statements)revisions[key]=read();
-    return {revisions,connections:Boolean(Number(connections.get()!.value))};
+export async function readNavAggregates(db:PgDatabase){
+  const row=await db.get<Record<NavRevisionKey,string>&{connections:boolean}>(`
+    -- A folder grant can change visible originals and materials without a capture change.
+    SELECT ((SELECT coalesce(max(seq),0) FROM changes)
+        +coalesce((SELECT value FROM projection_revisions WHERE name='library'),0))::text AS library,
+      (SELECT count(*)||':'||coalesce(sum(revision),0) FROM assistant_cards) AS cards,
+      (SELECT count(*)||':'||coalesce(sum(revision),0) FROM assistant_commitments) AS commitments,
+      (SELECT count(*)||':'||coalesce(sum(revision),0) FROM assistant_matters) AS matters,
+      (SELECT count(*)||':'||coalesce(sum(nav_version),0) FROM memories) AS memory,
+      (SELECT count(*)||':'||coalesce(max(config_json->>'updatedAt'),'') FROM sources WHERE config_json->>'id' IS NOT NULL) AS sources,
+      (coalesce((SELECT value::bigint FROM runtime_state WHERE key='plugin-center-revision'),0)
+        +coalesce((SELECT value FROM projection_revisions WHERE name='plugin-builds'),0))::text AS plugins,
+      EXISTS(SELECT 1 FROM sources WHERE config_json->>'id' IS NOT NULL AND enabled
+        AND config_json#>>'{status,state}' IN ('permission_required','error')) AS connections`);
+  if(!row)throw new StoreError('Navigation revisions unavailable',503);
+  const {connections,...revisions}=row;
+  return {revisions,connections};
 }
 
 type Snapshot={body:string;etag:string};
+// Progress notifications can continue throughout a read. They update neither
+// the navigation aggregates nor Ideas. Live plugin badges supply their own value.
+const navScopes=ALL_SCOPES.filter(scope=>scope!==OPERATIONS_REVISION&&scope!==QUERY_REVISION);
 export class NavStateReader {
   readonly projections;
   private cached?:{key:string;expires:number;snapshot:Snapshot};
@@ -83,33 +75,36 @@ export class NavStateReader {
     throw new TypeError(`Invalid navigation badge value: ${id}`);
   }
   async read():Promise<Snapshot>{
-    const db=this.dependencies.store.db,pool=readLanes(db);
+    const db=this.dependencies.store.db;
     for(let attempt=0;attempt<4;attempt++){
       const ideas=ideasBadges.get(db);
       const badges=Object.create(null) as NavState['badges'];
       // Third-party badges are live callbacks with no revision contract.
       for(const [id,read] of [...navBadges].sort(([a],[b])=>a.localeCompare(b))){
         if(id==='connections')continue;
-        try{this.assign(badges,id,read());}catch(error){this.report(error);}
+        try{this.assign(badges,id,await read());}catch(error){this.report(error);}
       }
-      const key=()=>JSON.stringify([readProjectionRevision(db,NAV_REVISION),projectionFence(db),ideas?.authority(),badges]);
-      const before=key(),now=Date.now();
-      if(this.cached?.key===before&&now<this.cached.expires)return this.cached.snapshot;
-      const cachedCount=ideas?.cached(now);
-      const value=pool?await pool.interactive.run({type:'nav.read',dbPath:pool.dbPath,now,exposure:cachedCount?undefined:ideas?.exposure()}):
-        {...readNavAggregates(db),ideas:cachedCount?undefined:ideas?.cards(now)};
+      const key=async()=>{
+        const revisions=await projectionFence(db,navScopes);
+        if(revisions.some(value=>value===undefined))throw new StoreError('Navigation revisions unavailable',503);
+        return JSON.stringify([revisions,await ideas?.authority(),badges]);
+      };
+      const before=await key(),now=Date.now();
+      if(!db.inTransaction&&this.cached?.key===before&&now<this.cached.expires&&before===await key()&&ideasBadges.get(db)===ideas)return this.cached.snapshot;
+      const cachedCount=await ideas?.cached(now);
+      const value={...await readNavAggregates(db),ideas:cachedCount?undefined:await ideas?.cards(now)};
       const expires=cachedCount?.nextSnoozeAt??value.ideas?.nextSnoozeAt??Infinity;
-      if(before!==key()||Date.now()>=expires||ideasBadges.get(db)!==ideas)continue;
+      if(before!==await key()||Date.now()>=expires||ideasBadges.get(db)!==ideas)continue;
       let count=cachedCount?.count;
       if(ideas&&value.ideas){
         count=await ideas.questions()+value.ideas.count;
-        if(before!==key()||Date.now()>=expires||ideasBadges.get(db)!==ideas)continue;
+        if(before!==await key()||Date.now()>=expires||ideasBadges.get(db)!==ideas)continue;
       }
       badges.connections=value.connections;
       if(count!==undefined)badges.ideas=count;
       const body=JSON.stringify({revisions:value.revisions,badges,...(Number.isFinite(expires)?{nextRefreshAt:expires}:{})});
       const snapshot={body,etag:`"${createHash('sha256').update(body).digest('base64url')}"`};
-      this.cached={key:before,expires,snapshot};
+      if(!db.inTransaction)this.cached={key:before,expires,snapshot};
       return snapshot;
     }
     throw new StoreError('Navigation changed during read',503);

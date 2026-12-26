@@ -1,3 +1,5 @@
+import {SourceStore} from '../src/sources.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -38,20 +40,14 @@ test('effectiveContentTimeMs falls back to call-recording filename timestamp whe
 
 test('cross-source dedup ranks synced sources above upload archives for byte-identical SHA-256 files',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-dedup-'));
-  const store=new EvidenceStore(join(dir,'mote.sqlite'));
-  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  const store=await openTestStore(dir);
+  t.after(async ()=>{await store.close();rmSync(dir,{recursive:true,force:true});});
 
-  // Ensure file_versions/file_heads/source_connections exist as in live Central.
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS source_connections(id TEXT PRIMARY KEY,json TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS file_versions(capture_id TEXT PRIMARY KEY,source_id TEXT NOT NULL,object_hash TEXT,manifest TEXT NOT NULL DEFAULT '{}');
-    CREATE TABLE IF NOT EXISTS file_heads(source_id TEXT NOT NULL,external_id TEXT NOT NULL,capture_id TEXT NOT NULL,PRIMARY KEY(source_id,external_id));
-  `);
-
+  const sources=new SourceStore(store);
   const uploadSource='upload-call-zip';
   const syncedSource='local-android-calls';
-  store.db.prepare('INSERT INTO source_connections(id,json) VALUES(?,?)').run(uploadSource,JSON.stringify({id:uploadSource,kind:'upload',name:'call_rec.zip',enabled:true}));
-  store.db.prepare('INSERT INTO source_connections(id,json) VALUES(?,?)').run(syncedSource,JSON.stringify({id:syncedSource,kind:'local-files',name:'Android call_rec',enabled:true}));
+  await sources.register({id:uploadSource,kind:'upload',name:'call_rec.zip',deviceId:'dev-1',platform:'import'});
+  await sources.register({id:syncedSource,kind:'local-files',name:'Android call_rec',deviceId:'dev-1',platform:'import'});
 
   const uploadCapture=randomUUID();
   const syncedCapture=randomUUID();
@@ -60,27 +56,27 @@ test('cross-source dedup ranks synced sources above upload archives for byte-ide
   await store.ingest({id:syncedCapture,deviceId:'dev-1',deviceName:'Dev',platform:'import',source:'note',capturedAt:'2026-12-05T01:00:00Z',durationMs:0,ocrText:'Generated transcript copy B'});
   await store.ingest({id:uniqueCapture,deviceId:'dev-1',deviceName:'Dev',platform:'import',source:'note',capturedAt:'2026-12-05T02:00:00Z',durationMs:0,ocrText:'Generated unique transcript'});
 
-  const sharedHash='a'.repeat(64);
-  const uniqueHash='b'.repeat(64);
-  store.db.prepare('INSERT INTO file_versions(capture_id,source_id,external_id,revision,manifest,object_hash) VALUES(?,?,?,?,?,?)').run(uploadCapture,uploadSource,'call1.mp3','r1','{}',sharedHash);
-  store.db.prepare('INSERT INTO file_versions(capture_id,source_id,external_id,revision,manifest,object_hash) VALUES(?,?,?,?,?,?)').run(syncedCapture,syncedSource,'call1.mp3','r1','{}',sharedHash);
-  store.db.prepare('INSERT INTO file_versions(capture_id,source_id,external_id,revision,manifest,object_hash) VALUES(?,?,?,?,?,?)').run(uniqueCapture,uploadSource,'unique.mp3','r1','{}',uniqueHash);
-  store.db.prepare('INSERT INTO file_heads(source_id,external_id,capture_id) VALUES(?,?,?)').run(uploadSource,'call1.mp3',uploadCapture);
-  store.db.prepare('INSERT INTO file_heads(source_id,external_id,capture_id) VALUES(?,?,?)').run(syncedSource,'call1.mp3',syncedCapture);
-  store.db.prepare('INSERT INTO file_heads(source_id,external_id,capture_id) VALUES(?,?,?)').run(uploadSource,'unique.mp3',uniqueCapture);
+  const shared=await store.assets.put(Buffer.from('Generated identical bytes'));
+  const unique=await store.assets.put(Buffer.from('Generated unique bytes'));
+  for(const [id,sourceId,externalId,asset] of [[uploadCapture,uploadSource,'call1.mp3',shared],
+    [syncedCapture,syncedSource,'call1.mp3',shared],[uniqueCapture,uploadSource,'unique.mp3',unique]] as const){
+    await store.db.run(`INSERT INTO files(id,source_id,external_id,revision,manifest,asset_hash,mime)
+      VALUES($1,$2,$3,'r1','{}',$4,'audio/mpeg')`,[id,sourceId,externalId,asset.hash]);
+  }
+  await shared.release();await unique.release();
 
   // Even though uploadCapture was ingested earlier, syncedSource outranks static upload archive.
-  const shadowedMatch=findCanonicalDuplicateCapture(store,uploadCapture);
+  const shadowedMatch=await findCanonicalDuplicateCapture(store,uploadCapture);
   assert.ok(shadowedMatch);
   assert.equal(shadowedMatch.canonicalCaptureId,syncedCapture);
   assert.equal(shadowedMatch.canonicalSourceId,syncedSource);
 
   // Canonical synced capture is NOT shadowed.
-  assert.equal(findCanonicalDuplicateCapture(store,syncedCapture),undefined);
+  assert.equal(await findCanonicalDuplicateCapture(store,syncedCapture),undefined);
   // Unique file is NOT shadowed.
-  assert.equal(findCanonicalDuplicateCapture(store,uniqueCapture),undefined);
+  assert.equal(await findCanonicalDuplicateCapture(store,uniqueCapture),undefined);
 
-  assert.ok(findShadowedMaterialDuplicate(store,[uploadCapture]));
-  assert.equal(findShadowedMaterialDuplicate(store,[uploadCapture,uniqueCapture]),undefined);
-  assert.deepEqual([...listShadowedCaptureIds(store)],[uploadCapture]);
+  assert.ok(await findShadowedMaterialDuplicate(store,[uploadCapture]));
+  assert.equal(await findShadowedMaterialDuplicate(store,[uploadCapture,uniqueCapture]),undefined);
+  assert.deepEqual([...await listShadowedCaptureIds(store)],[uploadCapture]);
 });

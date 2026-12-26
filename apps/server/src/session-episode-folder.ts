@@ -50,7 +50,7 @@ export interface SessionEpisode {
 /** Host callbacks never come from query arguments. Hidden originals cannot
  * affect text, grouping or rank. Private lineage includes even omitted IDs. */
 export interface SessionEpisodeAccess {
-  allows(record:CaptureRecord):boolean;
+  allows(record:CaptureRecord):boolean|Promise<boolean>;
   onMembers(ids:readonly string[]):void;
 }
 
@@ -161,21 +161,21 @@ class Session {
   }
 }
 
-function foldSessionEpisodes(store:EvidenceStore,options:SessionEpisodeOptions,access?:SessionEpisodeAccess){
+async function foldSessionEpisodes(store:EvidenceStore,options:SessionEpisodeOptions,access?:SessionEpisodeAccess){
   const {after,before,gapMs,limit}=windowSchema.parse(options);
   const lower=Date.parse(after),upper=Date.parse(before);
-  const excluded=new ContextReadService(store.db).excludedSourceIds();
-  const {ids,scanTruncated}=store.sessionCaptureWindow(options,[...excluded]);
+  const excluded=await new ContextReadService(store.db).excludedSourceIds();
+  const {ids,scanTruncated}=await store.sessionCaptureWindow(options,[...excluded]);
   const sessions:Session[]=[],current=new Map<string,Session>();
   for(let offset=0;offset<ids.length;offset+=200){
-    for(const record of store.evidence(ids.slice(offset,offset+200))){
+    for(const record of await store.evidence(ids.slice(offset,offset+200))){
       const {appId,appName,deviceId,source,ocrText,metadata}=record;
       if(record.privacy.excluded||isSystemInterface(appId,record.windowTitle,Boolean(ocrText.trim()))||
         isSystemScreenshotSurface({appId,appName,activityName:metadata?.activityName||metadata?.uiPage?.activity}))continue;
       // A later state outside the window must not revive a zero-length sample.
       if(source==='activity'&&record.durationMs<=0&&
         !hasMeaningfulStateSeries(record.stateSeries?.samples.filter(sample=>Date.parse(sample.at)<upper)))continue;
-      if(access&&!access.allows(record))continue;
+      if(access&&!await access.allows(record))continue;
       const lines=source==='activity'?[]:contentLines(ocrText);
       if(source==='ui_page'&&!lines.length)continue;
       const at=Date.parse(record.capturedAt),key=JSON.stringify([deviceId,appId]);
@@ -231,8 +231,8 @@ function vectorRanking(episodes:SessionEpisode[],options:SessionEpisodeOptions){
 
 /** Bounded, read-only projection. Rank the entire authorized window before
  * limiting the page. No embedding provider or persistent episode index. */
-export function searchSessionEpisodePage(store:EvidenceStore,options:SessionEpisodeOptions,access?:SessionEpisodeAccess){
-  const {candidates,scannedCaptures,scanTruncated,limit}=foldSessionEpisodes(store,options,access);
+export async function searchSessionEpisodePage(store:EvidenceStore,options:SessionEpisodeOptions,access?:SessionEpisodeAccess){
+  const {candidates,scannedCaptures,scanTruncated,limit}=await foldSessionEpisodes(store,options,access);
   const query=options.query?.trim();
   let ranked=candidates;
   if(query||options.queryVector){
@@ -249,6 +249,6 @@ export function searchSessionEpisodePage(store:EvidenceStore,options:SessionEpis
   return {episodes,scannedCaptures,scanTruncated,matchedCount:ranked.length,hasMore:ranked.length>limit};
 }
 
-export function searchSessionEpisodes(store:EvidenceStore,options:SessionEpisodeOptions):SessionEpisode[]{
-  return searchSessionEpisodePage(store,options).episodes;
+export async function searchSessionEpisodes(store:EvidenceStore,options:SessionEpisodeOptions):Promise<SessionEpisode[]>{
+  return (await searchSessionEpisodePage(store,options)).episodes;
 }

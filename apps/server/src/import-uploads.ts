@@ -3,10 +3,8 @@ import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {rm} from 'node:fs/promises';
 import {z} from 'zod';
-import type {FastifyInstance} from 'fastify';
+import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
-import {installSchemaPlan} from './schema-installation.js';
-import {importUploadsSchemaInstallation} from './import-schema.js';
 import {ArchivedFileStore,archiveRelativePath} from './archived-files.js';
 import {FILE_MAX_BYTES,FILE_PART_RECEIPTS} from '@mote/shared';
 import {privateDirectory,readContentFile,writeContentFile} from './private-storage.js';
@@ -19,7 +17,7 @@ type Session=z.infer<typeof manifestSchema>&{id:string;fileId?:string;parts:Reco
 /** Bounded binary upload staged on disk without SQLite upload tables. */
 export class ImportUploads {
  private directory:string;private pending=new Map<string,Promise<unknown>>();private closing=new AbortController();private closed=false;private closingTask?:Promise<void>;
- constructor(private store:Store,private files:ArchivedFileStore){this.directory=join(store.directory,'import-uploads');privateDirectory(this.directory);installSchemaPlan(store.db,[importUploadsSchemaInstallation]);}
+ constructor(private store:Store,private files:ArchivedFileStore){this.directory=join(store.directory,'import-uploads');privateDirectory(this.directory);}
  private assertOpen(){if(this.closed)throw new StoreError('Import uploads are closed',503);}
  private sessionPath(id:string){return join(this.directory,`${id}.session.json`);}
  private readSession(id:string):Session|undefined{const p=this.sessionPath(id);if(!existsSync(p))return undefined;return JSON.parse(readFileSync(p,'utf8')) as Session;}
@@ -59,18 +57,19 @@ export class ImportUploads {
  }
  private async commitOnce(id:string,signal?:AbortSignal){
   const cancellation=AbortSignal.any([this.closing.signal,...(signal?[signal]:[])]);cancellation.throwIfAborted();
-  const manifest=this.load(id);if(manifest.fileId){const file=this.files.get(manifest.fileId);await this.releaseParts(id);return file;}
+  const manifest=this.load(id);if(manifest.fileId){const file=await this.files.get(manifest.fileId);await this.releaseParts(id);return file;}
   const parts=Object.values(manifest.parts).sort((a,b)=>a.part-b.part);
   if(parts.length!==Math.ceil(manifest.sizeBytes/PART))throw new StoreError('Import upload incomplete',409);
   const directory=this.directory;
   function* buffers(){let index=0;for(const part of parts){if(Number(part.part)!==index)throw new StoreError('Missing import part',409);const bytes=readContentFile(join(directory,id,String(index++)));if(bytes.length!==part.bytes||sha256(bytes)!==part.hash)throw new StoreError('Import checksum mismatch',409);yield bytes;}}
-  const file=manifest.sizeBytes<=PART?this.files.putParts({name:manifest.name,mimeType:manifest.mimeType},buffers(),manifest.sizeBytes):await this.files.putUpload({name:manifest.name,mimeType:manifest.mimeType},join(directory,id),parts,manifest.sizeBytes,cancellation,()=>{this.load(id);});
-  cancellation.throwIfAborted();this.load(id);
+  const file=manifest.sizeBytes<=PART?await this.files.putParts({name:manifest.name,mimeType:manifest.mimeType},buffers(),manifest.sizeBytes,()=>cancellation.throwIfAborted(),undefined,{signal:cancellation}):await this.files.putUpload({name:manifest.name,mimeType:manifest.mimeType},join(directory,id),parts,manifest.sizeBytes,cancellation,()=>{this.load(id);});
+  // COMMIT won. Persist the idempotent receipt even if the HTTP peer left.
+  this.load(id);
   this.writeSession({...manifest,fileId:file.id,parts:{}});
   await rm(join(this.directory,id),{force:true,recursive:true});return file;
  }
 }
-export function registerImportUploads(app:FastifyInstance,uploads:ImportUploads){
+export function registerImportUploads(app:FastifyInstance,uploads:ImportUploads,requestSignal:(request:FastifyRequest)=>AbortSignal){
  const protection=new UploadHttpProtection();protection.install(app);
  app.addContentTypeParser('application/octet-stream',{parseAs:'buffer',bodyLimit:PART},(_req,body,done)=>done(null,body));
  app.addHook('preClose',async()=>uploads.close());
@@ -79,7 +78,7 @@ export function registerImportUploads(app:FastifyInstance,uploads:ImportUploads)
  app.put('/api/import-uploads/:id/parts/:part',{bodyLimit:PART,onRequest:protection.receive},async req=>{const {id,part}=z.object({id:z.string().uuid(),part:z.coerce.number().int().safe().nonnegative()}).parse(req.params);return uploads.part(id,part,req.body as Buffer);});
  app.post('/api/import-uploads/:id/commit',async(req,reply)=>{
   const controller=new AbortController(),abort=()=>{if(!reply.raw.writableEnded)controller.abort();};req.raw.once('aborted',abort);reply.raw.once('close',abort);
-  try{return await protection.commit(req,()=>uploads.commit(z.object({id:z.string().uuid()}).parse(req.params).id,controller.signal));}finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
+  try{return await protection.commit(req,()=>uploads.commit(z.object({id:z.string().uuid()}).parse(req.params).id,AbortSignal.any([controller.signal,requestSignal(req)])));}finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
  });
  return uploads;
 }

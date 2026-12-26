@@ -1,3 +1,4 @@
+import {seedFileChunk} from './fixtures/file-chunk.js';
 import {authorizeFixtureModels,withFixtureOwnerModelWork,fixtureTopicResult} from './fixtures/model-authorization.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import test from 'node:test';
@@ -31,23 +32,24 @@ test('local file outputs are available to remote and local models across every e
  }})});
  const settings=node.lifecycle.settings();for(const key of ['consolidation','insights','working'] as const)settings[key].enabled=false;await node.lifecycle.save({revision:node.configService.revision,settings});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
- node.sources.register({id:'generated-files',name:'Generated files',kind:'local-files',deviceId:'fixture-device',platform:'import',retention:'archive'});
+ await node.sources.register({id:'generated-files',name:'Generated files',kind:'local-files',deviceId:'fixture-device',platform:'import',retention:'archive'});
  const bytes=Buffer.from('Generated original recording');
- const upload=node.files.begin({sourceId:'generated-files',item:{externalId:'recording',revision:'v1',observedAt:'2026-09-20T00:00:00Z',title:'Generated recording.wav',kind:'file',layer:'original',text:'',mimeType:'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
- node.files.part(upload.uploadId,0,bytes,()=>{});const parent=await node.files.commit(upload.uploadId,()=>{});
+ const upload=await node.files.begin({sourceId:'generated-files',item:{externalId:'recording',revision:'v1',observedAt:'2026-09-20T00:00:00Z',title:'Generated recording.wav',kind:'file',layer:'original',text:'',mimeType:'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+ await node.files.part(upload.uploadId,0,bytes,()=>{});const parent=await node.files.commit(upload.uploadId,()=>{});
  const artifact=randomUUID(),chunk=randomUUID(),text='GENERATED_ANCHOR recorded experience';
- node.store.db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(artifact,parent.id,'transcript','2026-09-20T00:00:00Z','fixture',JSON.stringify({complete:true,coverage:'full'}));
- node.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,?,?,?,?)').run(chunk,artifact,parent.id,0,1000,text,'{}');
- node.store.db.prepare("UPDATE file_jobs SET state='succeeded' WHERE capture_id=?").run(parent.id);
+ await seedFileChunk(node.store.db,parent.id,artifact,chunk,text,'transcript','2026-09-20T00:00:00Z');
+ await node.store.db.run("UPDATE pipeline_work_queue SET revision='succeeded' WHERE kind='file_job' AND item_id=$1", [parent.id]);
  while(await node.materialOrganizer.tick(100));
- const material=node.materials.get(materialId('generated-files','recording'))!,anchors=node.materials.evidenceIds(material.ref),record=node.materials.evidence(anchors).find(r=>r.ocrText===text)!;
- const memory=node.memories.extract(fixtureMemoryResult(node.memories,{answer:JSON.stringify({memories:[{title:'Generated recording Memory',statement:`Recorded experience [${record.id}]`,uncertainty:'Fixture',evidenceIds:[record.id],evidence:[{id:record.id,quote:text}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:text}],trace:[],runId:'fixture'}),'fixture').items[0];
- const segment=node.store.archive.save('generated-private-segment','generated-private-segment','1',{kind:'segment',text:'Generated recording derived segment',metadata:{complete:true}},[{id:parent.id,fingerprint:node.store.archive.fingerprint(parent.id)!}],'fixture','1','fixture');
+ const material=(await node.materials.get(materialId('generated-files','recording')))!,anchors=await node.materials.evidenceIds(material.ref),record=(await node.materials.evidence(anchors)).find(r=>r.ocrText===text)!;
+ const memory=(await node.memories.extract(await fixtureMemoryResult(node.memories,{answer:JSON.stringify({memories:[{title:'Generated recording Memory',statement:`Recorded experience [${record.id}]`,uncertainty:'Fixture',evidenceIds:[record.id],evidence:[{id:record.id,quote:text}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:text}],trace:[],runId:'fixture'}),'fixture')).items[0];
+ const segment=await node.store.archive.save('generated-private-segment','generated-private-segment','1',{kind:'segment',text:'Generated recording derived segment',metadata:{complete:true}},[{id:parent.id,fingerprint:(await node.store.archive.fingerprint(parent.id))!}],'fixture','1','fixture');
  const segmentRef=formatArtifactRef(segment.id,segment.revision);
  const excerpt=randomUUID();await node.store.ingest({id:excerpt,deviceId:'fixture-device',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-09-20T00:00:00Z',durationMs:0,ocrText:text});
- node.store.db.prepare('INSERT INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)').run(parent.id,excerpt);
+ await node.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role) VALUES('file',$1,'item',$2,'file_evidence')", [parent.id,excerpt]);
+ assert.deepEqual((await node.store.evidence([excerpt])).map(r=>r.id),[excerpt]);
+ assert.ok(!(await node.store.search({query:'GENERATED_ANCHOR'})).some(r=>r.id===excerpt),'direct references do not add derived excerpts to search');
  const dependencies=[parent.id,chunk,record.id,excerpt],hostReader=node.featureServices.evidenceReader;
- assert.equal(hostReader.contextDependenciesAllowed(dependencies),dependencies.every(id=>hostReader.deletionContextAllowed(id)),'batch metadata checks preserve file, attachment-parent and Material permission semantics');
+ assert.equal(await hostReader.contextDependenciesAllowed(dependencies),(await Promise.all(dependencies.map(async id=>await hostReader.deletionContextAllowed(id)))).every(Boolean),'batch metadata checks preserve file, attachment-parent and Material permission semantics');
  inspect=async reader=>{
   const scope={deviceId:'fixture-device'};
   const [raw,chunks,materialEvidence,catalog,search,timeline,memories,segments,items,history,excerptEvidence]=await Promise.all([
@@ -63,19 +65,24 @@ test('local file outputs are available to remote and local models across every e
  assert.deepEqual(remote,local,'model location does not change content access');
  for(const key of ['raw','chunks','materialEvidence','catalog','search','timeline','memories','segments','items','history','excerpt'])assert.ok(Number(remote[key])>0,key);
  assert.match(String(remote.materialText),/GENERATED_ANCHOR/);
- assert.ok(node.featureServices.evidenceReader.memorySelection().evidenceIds.includes(record.id));
+ assert.ok((await node.featureServices.evidenceReader.memorySelection()).evidenceIds.includes(record.id));
  for(const modelProfileId of ['env:deployment','local']){
-  const job=await withFixtureOwnerModelWork(node,async()=>node.memoryPipeline.create({evidenceIds:anchors,modelProfileId}));assert.ok(job.totalBatches>0);node.memoryPipeline.cancel(job.id);
+  const job=await withFixtureOwnerModelWork(node,async()=>await node.memoryPipeline.create({evidenceIds:anchors,modelProfileId}));assert.ok(job.totalBatches>0);await node.memoryPipeline.cancel(job.id);
  }
  await withFixtureOwnerModelWork(node,()=>node.agent.query({question:'Generated fixed evidence',evidenceIds:[record.id]}));assert.ok(Number(calls.at(-1)!.views.materialEvidence)>0);
  const owner=await node.app.inject({url:'/api/captures/'+chunk,headers:{authorization:'Bearer '+config.privateCredential!.token}});assert.equal(owner.statusCode,200);assert.equal(owner.json().ocrText,text);
  let enter!:()=>void,release!:()=>void;const entered=new Promise<void>(resolve=>enter=resolve),held=new Promise<void>(resolve=>release=resolve);
  inspect=async()=>{enter();await held;return {};};
- const {inFlight,running}=await withFixtureOwnerModelWork(node,async()=>{const inFlight=node.memoryPipeline.create({evidenceIds:anchors});return {inFlight,running:node.memoryPipeline.run(inFlight.id)};});await entered;
- node.store.delete(parent.id);release();
+ const {inFlight,running}=await withFixtureOwnerModelWork(node,async()=>{const inFlight=await node.memoryPipeline.create({evidenceIds:anchors});return {inFlight,running:node.memoryPipeline.run(inFlight.id)};});await entered;
+ await node.store.delete(parent.id);release();
  const finished=await running;assert.notEqual(finished.status,'completed');assert.equal(finished.memoryIds.length,0);
- assert.equal(node.store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);
- const beforeRetry=calls.length,retry=await node.memoryPipeline.retry(inFlight.id);assert.equal(retry.status,'failed');assert.equal(retry.memoryIds.length,0);assert.equal(calls.length,beforeRetry,'deleted original prevents another model call');
+ assert.equal((await node.store.db.get('SELECT COUNT(*) n FROM memory_checkpoints'))!.n,0);
+ const beforeRetry=calls.length;
+ assert.equal(finished.status,'superseded');
+ await assert.rejects(node.memoryPipeline.retry(inFlight.id),{statusCode:409,message:'Superseded memory job cannot be retried'});
+ assert.deepEqual((await node.memoryPipeline.get(inFlight.id)).memoryIds,[]);
+ assert.deepEqual(await node.store.evidence([excerpt]),[]);
+ assert.equal(calls.length,beforeRetry,'deleted original prevents another model call');
 });
 
 test('native local dialogue routes grouping and summaries through the configured central file model',async t=>{
@@ -141,11 +148,11 @@ print(c.serialize({'identity':identity,'recognition':recognition,'diarization':d
  Object.assign(policy.services.find(s=>s.id==='asr-local')!,{endpoint:`http://127.0.0.1:${(worker.address() as {port:number}).port}/transcribe`,apiKey:'generated-native-worker-token'});
  await node.processing.save({revision:view.revision,settings:view.settings,policy});
  await authorizeFixtureModels(node);
- node.sources.register({id:'generated-native',name:'Generated audio',kind:'local-files',deviceId:'generated',platform:'import',retention:'archive'});
- const upload=node.files.begin({sourceId:'generated-native',item:{externalId:'audio',revision:'1',observedAt:'2026-10-06T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
- node.files.part(upload.uploadId,0,bytes,()=>{});const original=await node.files.commit(upload.uploadId,()=>{});
+ await node.sources.register({id:'generated-native',name:'Generated audio',kind:'local-files',deviceId:'generated',platform:'import',retention:'archive'});
+ const upload=await node.files.begin({sourceId:'generated-native',item:{externalId:'audio',revision:'1',observedAt:'2026-10-06T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+ await node.files.part(upload.uploadId,0,bytes,()=>{});const original=await node.files.commit(upload.uploadId,()=>{});
  await node.processing.tick();
- const detail=node.files.detail(original.id);assert.equal(detail.job.state,'succeeded',JSON.stringify(detail.job));assert.equal(detail.job.summary_state,'succeeded');
+ const detail=await node.files.detail(original.id);assert.equal(detail.job.state,'succeeded',JSON.stringify(detail.job));assert.equal(detail.job.summary_state,'succeeded');
  assert.deepEqual(requests.map(request=>request.operation),['recognize','diarize']);
  const recognition=parseFunasrResponse(generated.recognition);assert.equal(recognition.status,'succeeded');
  if(recognition.status!=='succeeded'||requests[1].operation!=='diarize')assert.fail('Expected saved recognition and native diarization');
@@ -153,17 +160,17 @@ print(c.serialize({'identity':identity,'recognition':recognition,'diarization':d
  assert.equal(modelCalls.length,2);assert.equal(modelCalls[0].question,TURN_GROUP_PROMPT);assert.ok(modelCalls.every(call=>call.model==='gpt-6.1-sol'&&call.protocol==='codex-app-server'));
  assert.deepEqual(modelCalls[0].evidence.map(text=>{const turn=JSON.parse(text);return [turn.turnIndex,turn.text,turn.speaker];}),[[0,'Generated first voice','SPEAKER_0'],[1,'Generated second voice','SPEAKER_1']]);
  assert.deepEqual(modelCalls[1].evidence,['[SPEAKER_0] Generated first voice','[SPEAKER_1] Generated second voice']);
- const cleanup=node.store.db.prepare("SELECT json FROM file_artifacts WHERE capture_id=? AND json_extract(json,'$.output.type.id')='mote.cleaned-dialogue'").get(original.id);
+ const cleanup=await node.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE kind='file_artifact' AND item_id=$1 AND (metadata_json#>>'{output,type,id}')='mote.cleaned-dialogue'", [original.id]);
  assert.ok(cleanup);assert.equal(readDialogueCleanup(JSON.parse(String(cleanup.json)))!.cleanup.enabled,true);
- assert.ok(detail.artifacts.some(a=>a.kind==='dialogue'&&a.semanticGrouping===true));assert.ok(detail.artifacts.some(a=>a.kind==='summary'));assert.equal(node.files.pendingIndex('configured-embedding').length,2);
- assert.deepEqual(node.processing.explain(original.id).capabilities,{dialogue:true,summary:true});
+ assert.ok(detail.artifacts.some(a=>a.kind==='dialogue'&&a.semanticGrouping===true));assert.ok(detail.artifacts.some(a=>a.kind==='summary'));assert.equal((await node.files.pendingIndex('configured-embedding')).length,2);
+ assert.deepEqual((await node.processing.explain(original.id)).capabilities,{dialogue:true,summary:true});
 });
 
 for(const stage of ['summary','semantic grouping'] as const)test(`file ${stage} rejection reaches the real Agent repair conversation before publication`,{timeout:30000},async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-summary-citation-repair-')),requests:any[]=[];let citationId='';
  const provider=createServer(async(req,res)=>{
   let raw='';for await(const part of req)raw+=part;requests.push(JSON.parse(raw));
-  citationId=node.files.chunks(original.id)[0].id;
+  citationId=(await node.files.chunks(original.id))[0].id;
   const first=requests.length===1,empty=requests.length===2;
   const answer=stage==='summary'?(empty?'Generated uncited summary':`Generated cited summary [${citationId}]`):JSON.stringify({groups:empty?[[1]]:[[0]]});
   const delta=first?{role:'assistant',tool_calls:[{index:0,id:'generated-discovery',type:'function',function:{name:'search_context',arguments:'{"query":"generated"}'}}]}:{role:'assistant',content:JSON.stringify({answer,citationIds:stage==='summary'&&empty?[]:[citationId]})};
@@ -179,16 +186,16 @@ for(const stage of ['summary','semantic grouping'] as const)test(`file ${stage} 
  }
  const settings={...node.processing.currentSettings(),enabled:true,summarize:stage==='summary',...(stage==='semantic grouping'?{audioProcessor:'fixture.repair-audio',diarizationProcessor:'fixture.repair-diarizer',semanticTurns:true}:{})};await node.processing.save({revision:node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,node.processing.runtime.registry)});
  await authorizeFixtureModels(node);node.featureRoutes.stop();
- node.sources.register({id:'generated-summary-repair',name:'Generated summary repair',kind:'local-files',deviceId:'generated',platform:'import',retention:'archive'});
- const bytes=Buffer.from('Generated cited summary evidence'),upload=node.files.begin({sourceId:'generated-summary-repair',item:{externalId:stage==='summary'?'generated.txt':'generated.wav',revision:'1',observedAt:'2026-10-15T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:stage==='summary'?'text/plain':'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
- node.files.part(upload.uploadId,0,bytes,()=>{});const original=await node.files.commit(upload.uploadId,()=>{});
+ await node.sources.register({id:'generated-summary-repair',name:'Generated summary repair',kind:'local-files',deviceId:'generated',platform:'import',retention:'archive'});
+ const bytes=Buffer.from('Generated cited summary evidence'),upload=await node.files.begin({sourceId:'generated-summary-repair',item:{externalId:stage==='summary'?'generated.txt':'generated.wav',revision:'1',observedAt:'2026-10-15T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:stage==='summary'?'text/plain':'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+ await node.files.part(upload.uploadId,0,bytes,()=>{});const original=await node.files.commit(upload.uploadId,()=>{});
  await node.processing.tick();
- const detail=node.files.detail(original.id);assert.equal(detail.job.state,'succeeded');assert.equal(requests.length,3,'one evidence discovery, one rejected answer and one in-session correction');
+ const detail=await node.files.detail(original.id);assert.equal(detail.job.state,'succeeded');assert.equal(requests.length,3,'one evidence discovery, one rejected answer and one in-session correction');
  const messages=requests[2].messages,correction=messages.filter((message:any)=>message.role==='user').at(-1).content;
  assert.match(typeof correction==='string'?correction:JSON.stringify(correction),stage==='summary'?/invalid_summary_citations/:/invalid_semantic_grouping/);assert.ok(messages.some((message:any)=>message.role==='tool'),'repair preserves the discovered evidence');
  if(stage==='summary'){
   assert.equal(detail.job.summary_state,'succeeded');const summary=detail.artifacts.find(artifact=>artifact.kind==='summary')!;assert.deepEqual(summary.sections[0].citationIds,[citationId]);assert.equal(summary.sections[0].answer,`Generated cited summary [${citationId}]`);
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM file_summary_pages').get()!.n,1);
+  assert.equal((await node.store.db.get("SELECT count(*) n FROM item_outputs WHERE kind='file_summary_page'"))!.n,1);
  }else assert.ok(detail.artifacts.some(artifact=>artifact.kind==='dialogue'&&artifact.semanticGrouping===true));
- assert.equal(node.processing.cancellation(original.id).wait,null);
+ assert.equal((await node.processing.cancellation(original.id)).wait,null);
 });

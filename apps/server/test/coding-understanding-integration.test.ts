@@ -25,7 +25,7 @@ const owner='Generated owner: In this workspace I prefer concise written decisio
 const report='Generated assistant: Automatic tests passed; physical-device checks remain unknown. PR #123 is ready.';
 const toolSecret='PRIVATE_GENERATED_TOOL_BODY';
 const tokens=(inputTokens:number,outputTokens:number,complete=true):TokenUsage=>({measurement:'thread_cumulative',complete,inputTokens,outputTokens,totalTokens:inputTokens+outputTokens,requests:0,reportedRequests:0,cacheReadTokens:0,cacheWriteTokens:0});
-const usage=(node:Node)=>node.store.db.prepare('SELECT json FROM model_usage ORDER BY created_at,id').all().map(row=>JSON.parse(String(row.json)) as UsageReceipt);
+const usage=async (node:Node)=>(await node.store.db.all('SELECT json::text AS json FROM model_usage ORDER BY created_at,id')).map(row=>JSON.parse(String(row.json)) as UsageReceipt);
 const token='generated-coding-understanding-owner-token';
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-stub',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}});
 const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(done=>resolve=done);return {promise,resolve};};
@@ -43,16 +43,16 @@ async function appFixture(t:TestContext,query:(input:QueryInput,reader:ContextRe
  let node=await buildApp({...config(directory),...options},dependencies);
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const settings=node.lifecycle.settings();await node.lifecycle.save({revision:node.configService.revision,settings:{...settings,consolidation:{...settings.consolidation,enabled:false},insights:{...settings.insights,enabled:false},working:{...settings.working,enabled:false}}});
- node.sources.register({id:'coding',kind:'coding-agent',name:'Generated coding',deviceId:'fixture',platform:'macos'});
- node.sourcePipelines.configure('coding',{settleSeconds:0});await node.app.ready();await authorizeFixtureModels(node);
+ await node.sources.register({id:'coding',kind:'coding-agent',name:'Generated coding',deviceId:'fixture',platform:'macos'});
+ await node.sourcePipelines.configure('coding',{settleSeconds:0});await node.app.ready();await authorizeFixtureModels(node);
  return Object.assign(node,{restartFixture:async()=>{await node.app.close();node=await buildApp({...config(directory),...options},dependencies);await node.app.ready();return node;}});
 }
 async function receive(node:Node){
  await node.sources.upsertBatch('coding',[event('owner','user',owner),event('call','tool_call',toolSecret),event('result','tool_result',toolSecret),event('assistant','assistant',report)]);
  await node.sourcePipelines.tick();
- const material=node.materials.list({kind:'mote.coding-session'}).items[0];assert.ok(material);
- const page=node.materials.read(material.ref,{length:12000});assert.ok(page.text.includes(owner));assert.ok(page.text.includes(report));assert.ok(!page.text.includes(toolSecret));
- return {material,page,ids:node.materials.evidenceIds(material.ref)};
+ const material=(await node.materials.list({kind:'mote.coding-session'})).items[0];assert.ok(material);
+ const page=await node.materials.read(material.ref,{length:12000});assert.ok(page.text.includes(owner));assert.ok(page.text.includes(report));assert.ok(!page.text.includes(toolSecret));
+ return {material,page,ids:await node.materials.evidenceIds(material.ref)};
 }
 function response(id:string,text:string,output:unknown):QueryResult{return {answer:JSON.stringify(output),citations:[{id,capturedAt:recordedAt,appName:'Generated fixture',excerpt:text}],trace:[],runId:randomUUID()};}
 function products(id:string,memory:boolean){
@@ -69,22 +69,22 @@ async function supplied(input:QueryInput,reader:ContextReader){
  const records=await reader.evidence({ids:input.evidenceIds!});assert.equal(records.length,input.evidenceIds!.length,'material input admission must permit exactly the supplied originals');
  assert.ok(records.every(record=>!record.ocrText.includes(toolSecret)));return records;
 }
-function manualJob(node:Node,ids:string[],workPackage:MemoryWorkPackage={id:'generated-explicit-coding',goal:'Inspect every selected Coding range',instruction:'Preserve original attribution and each target context'}){return node.memoryPipeline.create({evidenceIds:ids,recipes:[{id:'mote.personal-memory',version:'5'}],contextTime,timeZone:'Asia/Shanghai',batchCharacters:12000,workPackage});}
-function preparationConfig(node:Node){const rows=node.store.db.prepare("SELECT payload_json AS json FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").all();assert.ok(rows.length);return rows.map(row=>{const config=JSON.parse(String(row.json)).config;assert.ok(JSON.stringify(config).length<=16000,'host transport keeps its existing bound');assert.equal(config.memoryWork,undefined,'private work metadata resolves through the host');assert.equal(config.candidatePolicy,undefined,'model policy is not copied into transport config');assert.equal(config.memoryPreparation,true);assert.match(config.generationContract,/^[a-f0-9]{64}$/);return config;});}
+async function manualJob(node:Node,ids:string[],workPackage:MemoryWorkPackage={id:'generated-explicit-coding',goal:'Inspect every selected Coding range',instruction:'Preserve original attribution and each target context'}){return await node.memoryPipeline.create({evidenceIds:ids,recipes:[{id:'mote.personal-memory',version:'5'}],contextTime,timeZone:'Asia/Shanghai',batchCharacters:12000,workPackage});}
+async function preparationConfig(node:Node){const rows=await node.store.db.all("SELECT payload_json::text AS json FROM jobs WHERE (payload_json#>>'{processor}')='mote.coding-conversation-understanding'");assert.ok(rows.length);return rows.map(row=>{const config=JSON.parse(String(row.json)).config;assert.ok(JSON.stringify(config).length<=16000,'host transport keeps its existing bound');assert.equal(config.memoryWork,undefined,'private work metadata resolves through the host');assert.equal(config.candidatePolicy,undefined,'model policy is not copied into transport config');assert.equal(config.memoryPreparation,true);assert.match(config.generationContract,/^[a-f0-9]{64}$/);return config;});}
 
 test('large Coding work metadata resolves from a generation handle while transport retains its existing bound',{timeout:15000},async t=>{
  const workPackage={id:'generated-large-coding-package',goal:'Generated goal '+'.'.repeat(1900),instruction:'Generated instruction '+'.'.repeat(3900)};let understanding=0,resolvedSize=0;
- let node!:Node;node=await appFixture(t,async(input,reader)=>{const originals=await supplied(input,reader);if(isUnderstanding(input)){understanding++;const work=input.taskContext?.memoryWork as any;assert.equal(work.package.goal,workPackage.goal);assert.equal(work.package.instruction,workPackage.instruction);assert.ok(work.members.length);assert.ok(work.authorizedMembers.length);assert.ok(Array.isArray(work.history));const [config]=preparationConfig(node),preparation=node.memoryPipeline.conversationPreparation(config.generationContract);assert.deepEqual({...work,instruction:preparation.memoryWork!.instruction},preparation.memoryWork,'candidate-field projection preserves all private work metadata');assert.match(work.instruction,/Return \{memoryCandidates:/);assert.doesNotMatch(work.instruction,/Return \{memories:/);resolvedSize=JSON.stringify(preparation).length;return response(originals[0].id,owner,products(originals[0].id,false));}return response(originals[0].id,owner,input.taskContext!.untrustedMemoryDraft);});
- const source=await receive(node),job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,source.ids,workPackage).id));assert.equal(job.status,'completed');assert.equal(understanding,1);assert.ok(resolvedSize>16000,'large policy/work payload exceeds the transport bound without enlarging it');preparationConfig(node);
- assert.throws(()=>node.memoryPipeline.conversationPreparation('f'.repeat(64)),error=>error instanceof StoreError&&error.statusCode===409);
+ let node!:Node;node=await appFixture(t,async(input,reader)=>{const originals=await supplied(input,reader);if(isUnderstanding(input)){understanding++;const work=input.taskContext?.memoryWork as any;assert.equal(work.package.goal,workPackage.goal);assert.equal(work.package.instruction,workPackage.instruction);assert.ok(work.members.length);assert.ok(work.authorizedMembers.length);assert.ok(Array.isArray(work.history));const [config]=await preparationConfig(node),preparation=await node.memoryPipeline.conversationPreparation(config.generationContract);assert.deepEqual({...work,instruction:preparation.memoryWork!.instruction},preparation.memoryWork,'candidate-field projection preserves all private work metadata');assert.match(work.instruction,/Return \{memoryCandidates:/);assert.doesNotMatch(work.instruction,/Return \{memories:/);resolvedSize=JSON.stringify(preparation).length;return response(originals[0].id,owner,products(originals[0].id,false));}return response(originals[0].id,owner,input.taskContext!.untrustedMemoryDraft);});
+ const source=await receive(node),job=await withFixtureOwnerModelWork(node,async ()=>node.memoryPipeline.run((await manualJob(node,source.ids,workPackage)).id));assert.equal(job.status,'completed');assert.equal(understanding,1);assert.ok(resolvedSize>16000,'large policy/work payload exceeds the transport bound without enlarging it');await preparationConfig(node);
+ await assert.rejects(async ()=>await node.memoryPipeline.conversationPreparation('f'.repeat(64)),error=>error instanceof StoreError&&error.statusCode===409);
 });
 
 for(const change of ['cancel','source-revision'] as const)test(`Coding preparation handle refuses ${change} authority while model output is still in flight`,{timeout:15000},async t=>{
  const started=deferred(),release=deferred();t.after(()=>release.resolve());
  const node=await appFixture(t,async(input,reader)=>{assert.ok(isUnderstanding(input));const originals=await supplied(input,reader);started.resolve();await release.promise;return response(originals[0].id,owner,products(originals[0].id,false));});
- const source=await receive(node),created=manualJob(node,source.ids),running=withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));await started.promise;const [config]=preparationConfig(node);assert.ok(node.memoryPipeline.conversationPreparation(config.generationContract).memoryWork);
- if(change==='cancel')node.memoryPipeline.cancel(created.id);else {await node.sources.upsert('coding',{...event('owner','user','Generated corrected owner expression.'),revision:'2'});await node.sourcePipelines.tick();}
- assert.throws(()=>node.memoryPipeline.conversationPreparation(config.generationContract),error=>error instanceof StoreError&&error.statusCode===409);release.resolve();const stopped=await running;assert.notEqual(stopped.status,'completed');assert.equal(node.store.archive.page({kind:'semantic'}).items.length,0);assert.equal(node.memories.list().length,0);
+ const source=await receive(node),created=await manualJob(node,source.ids),running=withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));await started.promise;const [config]=await preparationConfig(node);assert.ok((await node.memoryPipeline.conversationPreparation(config.generationContract)).memoryWork);
+ if(change==='cancel')await node.memoryPipeline.cancel(created.id);else {await node.sources.upsert('coding',{...event('owner','user','Generated corrected owner expression.'),revision:'2'});await node.sourcePipelines.tick();}
+ await assert.rejects(async ()=>await node.memoryPipeline.conversationPreparation(config.generationContract),error=>error instanceof StoreError&&error.statusCode===409);release.resolve();const stopped=await running;assert.notEqual(stopped.status,'completed');assert.equal((await node.store.archive.page({kind:'semantic'})).items.length,0);assert.equal((await node.memories.list()).length,0);
 });
 
 test('clean Coding material runs one authorized understanding and reuses its candidates for independent review',{timeout:15000},async t=>{
@@ -100,17 +100,17 @@ test('clean Coding material runs one authorized understanding and reuses its can
   }
   extraction++;throw Error('Candidate reuse must avoid a second extraction model call');
  });
- const fixture=await receive(node),job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,fixture.ids).id));
+ const fixture=await receive(node),job=await withFixtureOwnerModelWork(node,async ()=>node.memoryPipeline.run((await manualJob(node,fixture.ids)).id));
  assert.equal(job.status,'completed');assert.equal(job.memoryIds.length,1);assert.equal(understanding,1);assert.equal(review,1);assert.equal(extraction,0);assert.ok(job.batches.every(batch=>batch.strategy?.workContract==='range-evaluation@1'));
- const card=node.memories.get(job.memoryIds[0]);assert.equal(card.status,'published');assert.equal(card.reviewReceipt?.decision,'independent');assert.equal(card.reviewReceipt?.contextTime,contextTime);
- const artifact=node.store.archive.page({kind:'semantic'}).items[0];assert.ok(artifact);const full=node.store.archive.get(artifact.id)!;
+ const card=await node.memories.get(job.memoryIds[0]);assert.equal(card.status,'published');assert.equal(card.reviewReceipt?.decision,'independent');assert.equal(card.reviewReceipt?.contextTime,contextTime);
+ const artifact=(await node.store.archive.page({kind:'semantic'})).items[0];assert.ok(artifact);const full=(await node.store.archive.get(artifact.id))!;
  assert.equal(full.processor,'mote.coding-conversation-understanding');assert.equal(full.metadata.materialRef,fixture.material.ref);assert.ok(full.text.includes('device validation remains unknown'));
  assert.deepEqual(full.metadata.evidenceRanges,job.batches[0].evidenceRanges);assert.ok((full.metadata.memoryCandidates as unknown[]).length);
- const input=new AssistantUnderstandingReader(node.store,node.materials,node.featureServices.evidenceReader).read({ref:fixture.material.ref,scope:{kind:'all'}});
+ const input=await new AssistantUnderstandingReader(node.store,node.materials,node.featureServices.evidenceReader).read({ref:fixture.material.ref,scope:{kind:'all'}});
  assert.equal(input.products[0].memoryCandidates[0].admission?.attribution,'user');assert.equal(input.products[0].memoryCandidates[0].evidenceIds[0],fixture.ids[0]);
  assert.ok(input.products[0].sourceEvidence.some(evidence=>evidence.quote.includes(owner)));
  assert.equal(calls.filter(input=>isUnderstanding(input)).length,1);assert.ok(calls.filter(isUnderstanding).every(input=>input.executionLane==='background'));
- const receipts=usage(node);assert.equal(receipts.length,2,'the real app query wrapper and producer share one usage owner per actual call');
+ const receipts=await usage(node);assert.equal(receipts.length,2,'the real app query wrapper and producer share one usage owner per actual call');
  assert.deepEqual(receipts.map(receipt=>receipt.operation),['coding-conversation-understanding','memory-strategy']);assert.ok(receipts.every(receipt=>receipt.status==='completed'));assert.deepEqual(receipts.map(receipt=>receipt.tokens?.totalTokens),[118,60]);
  assert.equal((full.metadata.usage as UsageReceipt).id,receipts[0].id);assert.equal(receipts[0].attribution?.agentId,'coding-conversation-understanding');assert.ok(receipts[0].attribution?.operationId?.startsWith('workflow:'));
 });
@@ -162,32 +162,32 @@ test('Coding work can appear in Feed and Discovery with the same original while 
  t.after(()=>release.resolve());
  const fresh=[event('owner','user',owner),event('assistant','assistant',report)].map(item=>({...item,observedAt:at,document:{...item.document!,recordedAt:at}}));
  await node.sources.upsertBatch('coding',fresh);await node.sourcePipelines.tick();
- materialRef=node.materials.list({kind:'mote.coding-session'}).items[0].ref;
+ materialRef=(await node.materials.list({kind:'mote.coding-session'})).items[0].ref;
  const start=await node.app.inject({method:'POST',url:'/api/assistant/onboarding',headers,payload:{sources:['coding'],window:{days:30}}});
  assert.equal(start.statusCode,202,start.body);const {id}=start.json();
- const view=()=>node.featureServices.assistantOnboarding.get(id,{kind:'all'}),until=async(predicate:()=>boolean)=>{
+ const view=async ()=>await node.featureServices.assistantOnboarding.get(id,{kind:'all'}),until=async(predicate:()=>boolean|Promise<boolean>)=>{
   for(let attempt=0;attempt<160;attempt++){
-   if(predicate())return;
+   if(await predicate())return;
    await node.featureServices.assistantOnboarding.tick();void node.executor.tick().catch(()=>{});
    await wait(40);
   }
   assert.fail('Generated onboarding did not reach the expected checkpoint');
  };
  try{
-  await until(()=>view().counts.feed===1);await reviewing.promise;
-  const pending=view(),job=node.memoryPipeline.get(pending.items[0].memory!.id);
+  await until(async ()=>(await view()).counts.feed===1);await reviewing.promise;
+  const pending=await view(),job=await node.memoryPipeline.get(pending.items[0].memory!.id);
   assert.equal(pending.items[0].state,'pending');assert.equal(pending.counts.memories,0);
   assert.ok(job.batches.some(batch=>batch.phase==='review'&&batch.status==='running'));
   activityId=pending.items[0].result!.activityIds[0];
-  assert.deepEqual(node.featureServices.assistantCards.get(activityId,{kind:'all'}).evidence[0],activityProof!);
+  assert.deepEqual((await node.featureServices.assistantCards.get(activityId,{kind:'all'})).evidence[0],activityProof!);
   const report=await node.app.inject({method:'POST',url:'/api/insights',headers,payload:{prompt:'Review the generated Coding material'}});
   assert.equal(report.statusCode,200,report.body);
   const saved=report.json();assert.equal(saved.citations[0].id,activityProof!.id);
   assert.deepEqual(saved.citations[0].passage,{offset:activityProof!.offset,length:activityProof!.quote.length});
  }finally{release.resolve();}
- await until(()=>view().items[0].state==='completed');
- assert.deepEqual(view().items[0].result!.activityIds,[activityId!]);
- assert.equal(view().counts.memories,1);assert.equal(view().counts.feed,1);
+ await until(async ()=>(await view()).items[0].state==='completed');
+ assert.deepEqual((await view()).items[0].result!.activityIds,[activityId!]);
+ assert.equal((await view()).counts.memories,1);assert.equal((await view()).counts.feed,1);
 });
 
 test('default buildApp publishes Coding Memory in a single pass (zero review LLM calls) and supports reportFiles on /api/insights',{timeout:15000},async t=>{
@@ -202,7 +202,7 @@ test('default buildApp publishes Coding Memory in a single pass (zero review LLM
      const res=await fetch(bridge.url+'/'+name,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});
      assert.equal(res.status,200);return (await res.json() as any).data;
     };
-    const matRef=node.materials.list({kind:'mote.coding-session'}).items[0].ref;
+    const matRef=(await node.materials.list({kind:'mote.coding-session'})).items[0].ref;
     await call('material_catalog',{sourceId:'coding'});
     const page=await call('material_read',{ref:matRef,length:12000,includeWorkRecords:true});
     const proof=page.workRecords[0].claims[0].evidence[0];
@@ -218,6 +218,7 @@ test('default buildApp publishes Coding Memory in a single pass (zero review LLM
   if(input.question.includes('Review this selected historical material')){
    const work=input.taskContext!.workEvidence as {id:string;offset:number;quote:string;index:number}[];
    const chosen=work.find(item=>item.quote===owner)!;
+   if(input.question.includes('Review ideas only'))return {...response(chosen.id,chosen.quote,{reason:'No current next step',cards:[],activities:[]}),evidenceDependencies:{version:1,complete:true,ids:input.evidenceIds??[]}};
    return {...response(chosen.id,chosen.quote,{reason:'Published directly',cards:[],activities:[{action:'new',cardId:null,relatedCardIds:[],matterId:null,title:'Workspace preference',body:'Concise written decisions',reason:'Explicit user preference',evidence:[{workEvidenceIndex:chosen.index}]}]}),evidenceDependencies:{version:1,complete:true,ids:input.evidenceIds??[]}};
   }
   if(input.traceContext?.phase==='review'){reviewCalls++;throw Error('Default single-stage buildApp must not call independent review');}
@@ -229,16 +230,16 @@ test('default buildApp publishes Coding Memory in a single pass (zero review LLM
  await node.sources.upsertBatch('coding',fresh);await node.sourcePipelines.tick();
  const start=await node.app.inject({method:'POST',url:'/api/assistant/onboarding',headers,payload:{sources:['coding'],window:{days:30}}});
  assert.equal(start.statusCode,202,start.body);const {id}=start.json();
- const view=()=>node.featureServices.assistantOnboarding.get(id,{kind:'all'});
+ const view=async ()=>await node.featureServices.assistantOnboarding.get(id,{kind:'all'});
  for(let attempt=0;attempt<160;attempt++){
-  if(view().items[0]?.state==='completed')break;
+  if((await view()).items[0]?.state==='completed')break;
   await node.featureServices.assistantOnboarding.tick();void node.executor.tick().catch(()=>{});
   await wait(40);
  }
- assert.equal(view().items[0]?.state,'completed');
+ assert.equal((await view()).items[0]?.state,'completed');
  assert.equal(reviewCalls,0);
- assert.equal(view().counts.memories,1);
- assert.equal(node.memories.get(node.memories.list()[0].id).reviewReceipt?.policy,'direct-extraction@1');
+ assert.equal((await view()).counts.memories,1);
+ assert.equal((await node.memories.get((await node.memories.list())[0].id)).reviewReceipt?.policy,'direct-extraction@1');
  const insightResponse=await node.app.inject({method:'POST',url:'/api/insights',headers,payload:{prompt:'Summarize coding work'}});
  assert.equal(insightResponse.statusCode,200,insightResponse.body);
  const saved=insightResponse.json();
@@ -251,7 +252,7 @@ for(const failure of ['provider','post-query-parse'] as const)test(`Coding ${fai
  let calls=0;const node=await appFixture(t,async input=>{calls++;assert.ok(isUnderstanding(input));input.onUsage?.(tokens(47,3,failure!=='provider'));if(failure==='provider')throw Error('Generated provider failure');return {answer:'Invalid generated unified output',citations:[],trace:[],runId:randomUUID()};});
  // An unclassified provider exception has no evidence that repeating the same
  // call is safe or useful. The producer must retain its one actual-call receipt.
- const fixture=await receive(node),job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,fixture.ids).id));assert.equal(job.status,'failed');assert.equal(calls,1);const receipts=usage(node);assert.equal(receipts.length,calls,'each actual provider attempt has exactly one producer-owned receipt');assert.ok(receipts.every(receipt=>receipt.operation==='coding-conversation-understanding'&&receipt.status==='failed'&&receipt.tokens?.totalTokens===50&&receipt.tokens.complete===(failure!=='provider')));assert.equal(node.store.archive.page({kind:'semantic'}).items.length,0);assert.equal(node.memories.list().length,0);
+ const fixture=await receive(node),job=await withFixtureOwnerModelWork(node,async ()=>node.memoryPipeline.run((await manualJob(node,fixture.ids)).id));assert.equal(job.status,'failed');assert.equal(calls,1);const receipts=await usage(node);assert.equal(receipts.length,calls,'each actual provider attempt has exactly one producer-owned receipt');assert.ok(receipts.every(receipt=>receipt.operation==='coding-conversation-understanding'&&receipt.status==='failed'&&receipt.tokens?.totalTokens===50&&receipt.tokens.complete===(failure!=='provider')));assert.equal((await node.store.archive.page({kind:'semantic'})).items.length,0);assert.equal((await node.memories.list()).length,0);
 });
 
 for(const scenario of ['preparation wait','old authorization wait','changed generation','active sibling','owner-selected work'] as const)
@@ -262,41 +263,44 @@ test(`a queued Memory coordinator observes a rejected Coding preparation in the 
   const [record]=await supplied(input,reader),output=products(record.id,false);
   return response(record.id,owner,{...output,events:output.events.map(event=>({...event,sourceTime:'2001-02-01T10:00:00Z'}))});
  });
- const source=await receive(node),job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,source.ids).id));
+ const source=await receive(node),job=await withFixtureOwnerModelWork(node,async ()=>node.memoryPipeline.run((await manualJob(node,source.ids)).id));
  const batch=job.batches[0],engine=node.executor,db=node.store.db;
- const child=String(db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.parentGrant.stepId')=?").get(batch.id)!.id);
- assert.equal(engine.get(child)?.error,'invalid_model_output');
- const originalFailure=engine.failure(child)!;
+ const child=String((await db.get("SELECT id FROM jobs WHERE (payload_json#>>'{parentGrant,stepId}')=$1", [batch.id]))!.id);
+ assert.equal((await engine.get(child))?.error,'invalid_model_output');
+ const originalFailure=(await engine.failure(child))!;
  assert.equal(originalFailure.causeCode,'unsupported_source_time');assert.ok(originalFailure.runId);
  // Restore the durable state of a parent that yielded before its child's final receipt.
  // Other queued operations have never held the shared slot.
  engine.configurePool('memory.batch',{concurrency:{background:()=>1,interactive:()=>1},lane:()=>'background'});
- engine.retry(batch.id,false);
- const waitCode=scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending';
- db.prepare("UPDATE jobs SET error=?,failure_json=NULL WHERE id=?").run(waitCode,batch.id);
- engine.project(batch.id);
- if(scenario==='changed generation')db.prepare("UPDATE jobs SET payload_json=json_set(payload_json,'$.config.generationContract',?) WHERE id=?").run('0'.repeat(64),child);
- if(scenario==='active sibling'){
-  const sibling=randomUUID();
-  db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,available_at,payload_json,created_at,updated_at) SELECT ?,operation_id,kind,pool,json_set(input,'$.jobId',?),'waiting',?,json_set(payload_json,'$.id',?),created_at,updated_at FROM jobs WHERE id=?").run(sibling,sibling,Date.now()+60000,sibling,child);
- }
  const first=deferred(),release=deferred();let parentAtOtherClaim:string|undefined;
  const unregister=engine.register({kind:'generated.normal-memory-work',pool:'memory.batch',concurrency:()=>1,validate:()=>true,
-  execute:async()=>{parentAtOtherClaim=engine.get(batch.id)?.state;first.resolve();await release.promise;},commit:()=>{}});
- engine.enqueue('generated-normal-operation','generated.normal-memory-work',{});
- if(scenario==='owner-selected work')engine.preferOperationOnce('memory.batch','generated-normal-operation');
+  execute:async()=>{parentAtOtherClaim=(await engine.get(batch.id))?.state;first.resolve();await release.promise;},commit:()=>{}});
+ // Stage the full durable race in one transaction so no pump can claim a half-restored coordinator.
+ await db.transaction(async()=>{
+  await engine.retry(batch.id,false);
+  const waitCode=scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending';
+  await db.run("UPDATE jobs SET error=$1,failure_json=NULL WHERE id=$2", [waitCode,batch.id]);
+  await engine.project(batch.id);
+  if(scenario==='changed generation')await db.run("UPDATE jobs SET payload_json=jsonb_set(payload_json,'{config,generationContract}',to_jsonb($1::text)) WHERE id=$2", ['0'.repeat(64),child]);
+  if(scenario==='active sibling'){
+   const sibling=randomUUID();
+   await db.run("INSERT INTO jobs(id,operation_id,kind,pool,input,state,available_at,payload_json,created_at,updated_at) SELECT $1,operation_id,kind,pool,jsonb_set(input,'{jobId}',to_jsonb($2::text)),'waiting',$3,jsonb_set(payload_json,'{id}',to_jsonb($4::text)),created_at,updated_at FROM jobs WHERE id=$5", [sibling,sibling,Date.now()+60000,sibling,child]);
+  }
+  await engine.enqueue('generated-normal-operation','generated.normal-memory-work',{});
+  if(scenario==='owner-selected work')engine.preferOperationOnce('memory.batch','generated-normal-operation');
+ });
  try{
   void engine.tick();await first.promise;
   if(scenario==='preparation wait'||scenario==='old authorization wait'){
    assert.equal(parentAtOtherClaim,'failed','the parent should settle before an unrelated operation takes the only slot');
-   const receipt=engine.failure(batch.id)!;
+   const receipt=(await engine.failure(batch.id))!;
    assert.equal(receipt.phase,'understanding');assert.equal(receipt.causeStepId,child);
    assert.equal(receipt.runId,originalFailure.runId);assert.equal(receipt.causeCode,originalFailure.causeCode);
-   assert.equal(node.memoryPipeline.get(job.id).batches[0].status,'failed');
+   assert.equal((await node.memoryPipeline.get(job.id)).batches[0].status,'failed');
   }else assert.equal(parentAtOtherClaim,'waiting');
-  assert.equal(calls,1);assert.equal(usage(node).filter(r=>r.operation==='coding-conversation-understanding').length,1);
+  assert.equal(calls,1);assert.equal((await usage(node)).filter(r=>r.operation==='coding-conversation-understanding').length,1);
  }finally{
-  if(engine.get(batch.id)?.state==='waiting')node.memoryPipeline.cancel(job.id);
+  if((await engine.get(batch.id))?.state==='waiting')await node.memoryPipeline.cancel(job.id);
   release.resolve();await unregister();
  }
 });
@@ -308,14 +312,14 @@ for(const [failure,code] of [[()=>Error('Generated unknown preparation failure')
   if(isUnderstanding(input)){understanding++;if(fail)throw failure();return response(originals[0].id,owner,products(originals[0].id,false));}
   review++;return response(originals[0].id,owner,input.taskContext!.untrustedMemoryDraft);
  });
- const fixture=await receive(node),created=manualJob(node,fixture.ids),failed=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
+ const fixture=await receive(node),created=await manualJob(node,fixture.ids),failed=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
  assert.equal(failed.status,'failed');assert.equal(failed.errorCode,code);assert.equal(understanding,1);
- const child=node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").get()!;
- assert.equal(node.executor.get(String(child.id))?.state,'failed');
- assert.equal(node.executor.failure(String(child.id))?.code,code);
- if(code==='provider_timeout')assert.equal(node.executor.failure(String(child.id))?.causeCode,'deadline_exceeded');
+ const child=(await node.store.db.get("SELECT id FROM jobs WHERE (payload_json#>>'{processor}')='mote.coding-conversation-understanding'"))!;
+ assert.equal((await node.executor.get(String(child.id)))?.state,'failed');
+ assert.equal((await node.executor.failure(String(child.id)))?.code,code);
+ if(code==='provider_timeout')assert.equal((await node.executor.failure(String(child.id)))?.causeCode,'deadline_exceeded');
  await node.workflows.tick();await node.lifecycle.tick();await node.memoryPipeline.run(created.id);
- assert.equal(understanding,1,'background observation does not retry a terminal preparation');assert.equal(node.executor.get(String(child.id))?.state,'failed');
+ assert.equal(understanding,1,'background observation does not retry a terminal preparation');assert.equal((await node.executor.get(String(child.id)))?.state,'failed');
  if(code==='provider_timeout'){
   const availableAt=failed.batches[0].availableAt;assert.ok(availableAt);
   await wait(Math.max(0,availableAt-Date.now()+1));
@@ -325,7 +329,7 @@ for(const [failure,code] of [[()=>Error('Generated unknown preparation failure')
  assert.equal(accepted.statusCode,202,accepted.body);
  const completed=await node.memoryPipeline.run(created.id);
  assert.equal(completed.status,'completed');assert.equal(understanding,2);assert.equal(review,1);
- assert.equal(node.executor.get(String(child.id))?.state,'succeeded');assert.equal(node.store.db.prepare("SELECT count(*) n FROM jobs WHERE payload_json IS NOT NULL").get()!.n,1);
+ assert.equal((await node.executor.get(String(child.id)))?.state,'succeeded');assert.equal((await node.store.db.get("SELECT count(*) n FROM jobs WHERE payload_json IS NOT NULL"))!.n,1);
  await node.workflows.tick();assert.equal(understanding,2,'the successful preparation remains reusable');
 });
 
@@ -348,15 +352,15 @@ for(const savedFallback of [false,true])test(`an explicit Memory retry releases 
   ...initial,provider:'custom',protocol:'openai-completions',model:'generated-coding-fallback-model',baseUrl:'https://generated-fallback.invalid/v1',apiKey:'generated-unused'
  }}});
  assert.equal(saved.statusCode,200,saved.body);
- const fixture=await receive(node),created=manualJob(node,fixture.ids),path='/api/memory-jobs/'+created.id;
+ const fixture=await receive(node),created=await manualJob(node,fixture.ids),path='/api/memory-jobs/'+created.id;
  const running=withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
  const deadline=Date.now()+6500;
- while(Date.now()<deadline&&node.memoryPipeline.get(created.id).batches[0]?.errorCode!=='rate_limited')await wait(20);
- const [batch]=node.memoryPipeline.get(created.id).batches;
+ while(Date.now()<deadline&&(await node.memoryPipeline.get(created.id)).batches[0]?.errorCode!=='rate_limited')await wait(20);
+ const [batch]=(await node.memoryPipeline.get(created.id)).batches;
  assert.equal(batch.errorCode,'rate_limited');
- const child=node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.parentGrant.stepId')=?").get(batch.id);
+ const child=await node.store.db.get("SELECT id FROM jobs WHERE (payload_json#>>'{parentGrant,stepId}')=$1", [batch.id]);
  assert.ok(child);
- const old=node.executor.get(String(child.id))!;
+ const old=(await node.executor.get(String(child.id)))!;
  assert.equal(old.state,'waiting');
  assert.equal(old.error,'rate_limited');
  assert.equal(old.attempts,0);
@@ -367,16 +371,16 @@ for(const savedFallback of [false,true])test(`an explicit Memory retry releases 
 
  // Restore the durable projection created when the parent yields before its
  // child receives the quota response. The child and its original pin remain.
- node.store.db.prepare("UPDATE jobs SET error='semantic_processing_pending' WHERE id=?").run(batch.id);
- node.store.db.prepare("UPDATE memory_batches SET json=json_remove(json_set(json,'$.errorCode','semantic_processing_pending'),'$.availableAt') WHERE id=?").run(batch.id);
+ await node.store.db.run("UPDATE jobs SET error='semantic_processing_pending' WHERE id=$1", [batch.id]);
+ await node.store.db.run("UPDATE memory_batches SET json=jsonb_set(json,'{errorCode}',to_jsonb('semantic_processing_pending'::text))-'availableAt' WHERE id=$1", [batch.id]);
  if(savedFallback){
   const selected=node.modelSettings.select('memory',fallbackId);
   const configuration=modelConfiguration(selected.id,selected.settings,node.modelSettings.view().revision);
-  node.store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.configuration',json(?),'$.modelProfileId',?) WHERE id=?").run(JSON.stringify(configuration),fallbackId,created.id);
+  await node.store.db.run("UPDATE memory_jobs SET json=jsonb_set(jsonb_set(json,'{configuration}',$1::jsonb),'{modelProfileId}',to_jsonb($2::text)) WHERE id=$3", [JSON.stringify(configuration),fallbackId,created.id]);
  }
  const retry=await node.app.inject({method:'POST',url:path+'/retry',headers,payload:{modelProfileId:fallbackId}});
  assert.equal(retry.statusCode,202,retry.body);
- assert.ok(node.executor.get(batch.id)!.availableAt<old.availableAt,'the same batch must wake before the old provider resets');
+ assert.ok((await node.executor.get(batch.id))!.availableAt<old.availableAt,'the same batch must wake before the old provider resets');
  const done=await node.memoryPipeline.run(created.id);
  assert.equal(done.status,'completed');
  assert.equal(done.configuration?.provider,'custom');
@@ -384,9 +388,9 @@ for(const savedFallback of [false,true])test(`an explicit Memory retry releases 
  assert.deepEqual(done.batches[0].evidenceRanges,batch.evidenceRanges);
  assert.equal(done.batches[0].reviewReceipt?.decision,'independent');
  assert.equal(done.memoryIds.length,1);
- assert.deepEqual(node.memories.get(done.memoryIds[0]).evidenceIds,[fixture.ids[0]]);
- assert.equal(node.executor.get(old.id)?.availableAt,old.availableAt);
- assert.equal(node.executor.get(old.id)?.state,'waiting');
+ assert.deepEqual((await node.memories.get(done.memoryIds[0])).evidenceIds,[fixture.ids[0]]);
+ assert.equal((await node.executor.get(old.id))?.availableAt,old.availableAt);
+ assert.equal((await node.executor.get(old.id))?.state,'waiting');
  assert.deepEqual(calls,[{provider:'deepseek',phase:'understanding'},{provider:'custom',phase:'understanding'},{provider:'custom',phase:'review'}]);
 });
 
@@ -394,10 +398,12 @@ test('a failed Codex startup in a saved Coding tail retains its cause and retrie
  const root=mkdtempSync(join(tmpdir(),'mote-coding-codex-startup-')),executable=join(root,'missing-generated-codex');
  t.after(()=>rmSync(root,{recursive:true,force:true}));
  writeFileSync(join(root,'auth.json'),JSON.stringify({OPENAI_API_KEY:'generated-unused-credential'}),{mode:0o600});
+ // JSONB normalizes member order. Attempt identity includes the complete ordered ranges.
+ const rangeKey=(ranges:unknown)=>JSON.stringify(ranges,(_,value)=>value&&typeof value==='object'&&!Array.isArray(value)?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b))):value);
  let fail=true,tailKey='',nativeRunId:string|undefined;
  const attempts=new Map<string,number>(),reviews:string[]=[];
  const node=await appFixture(t,async(input,reader)=>{
-  const records=await supplied(input,reader),key=JSON.stringify(input.evidenceRanges);
+  const records=await supplied(input,reader),key=rangeKey(input.evidenceRanges);
   if(!isUnderstanding(input)){reviews.push(key);return response(records[0].id,'',input.taskContext!.untrustedMemoryDraft);}
   attempts.set(key,(attempts.get(key)??0)+1);
   if(fail&&key===tailKey){
@@ -411,37 +417,37 @@ test('a failed Codex startup in a saved Coding tail retains its cause and retrie
  },false,{model:'gpt-6.1-terra',modelProvider:'codex',modelProtocol:'codex-app-server',modelMaxTokens:65536,modelRequestTimeoutMs:null,agentTimeoutMs:null});
  await node.sources.upsertBatch('coding',[event('owner','user','Generated complete original. '.repeat(525))]);
  await node.sourcePipelines.tick();
- const material=node.materials.list({kind:'mote.coding-session'}).items[0],created=manualJob(node,node.materials.evidenceIds(material.ref));
+ const material=(await node.materials.list({kind:'mote.coding-session'})).items[0],created=await manualJob(node,await node.materials.evidenceIds(material.ref));
  assert.equal(created.batches.length,2);assert.equal(created.batches[0].evidenceRanges.reduce((n,range)=>n+range.length,0),12000);
- const frozen=created.batches.map(batch=>batch.evidenceRanges);tailKey=JSON.stringify(frozen[1]);
+ const frozen=created.batches.map(batch=>batch.evidenceRanges);tailKey=rangeKey(frozen[1]);
  const failed=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
  assert.equal(failed.status,'failed');assert.equal(failed.completedBatches,1);assert.equal(failed.batches[1].errorCode,'provider_failed');
  assert.equal(failed.batches[1].stage,'understanding');
- const child=String(node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.parentGrant.stepId')=?").get(failed.batches[1].id)!.id),receipt=node.executor.failure(child)!;
+ const child=String((await node.store.db.get("SELECT id FROM jobs WHERE (payload_json#>>'{parentGrant,stepId}')=$1", [failed.batches[1].id]))!.id),receipt=(await node.executor.failure(child))!;
  assert.equal(receipt.code,'provider_failed');assert.equal(receipt.causeCode,'ENOENT');assert.equal(receipt.executionStarted,false);
  assert.ok(nativeRunId);assert.equal(receipt.runId,nativeRunId);
  assert.equal(failed.failureReceipt!.runId,nativeRunId);assert.equal(failed.failureReceipt!.causeStepId,child);assert.equal(failed.failureReceipt!.causeCode,'ENOENT');assert.equal(failed.failureReceipt!.causeState,'failed');assert.equal(failed.failureReceipt!.phase,'understanding');
  assert.doesNotMatch(JSON.stringify([receipt,failed.failureReceipt]),/generated-unused-credential|missing-generated-codex|Generated complete original/);
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
+ assert.equal((await node.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,1);
  await node.workflows.tick();await node.memoryPipeline.run(created.id);
  assert.equal(attempts.get(tailKey),1,'ordinary reentry cannot reopen failed native startup');
- const resumed=await node.restartFixture(),saved=resumed.memoryPipeline.get(created.id);
- assert.deepEqual(saved.failureReceipt,failed.failureReceipt);assert.deepEqual(resumed.executor.failure(child),receipt);
+ const resumed=await node.restartFixture(),saved=await resumed.memoryPipeline.get(created.id);
+ assert.deepEqual(saved.failureReceipt,failed.failureReceipt);assert.deepEqual(await resumed.executor.failure(child),receipt);
  assert.deepEqual(saved.batches.map(batch=>batch.evidenceRanges),frozen);
  await resumed.memoryPipeline.run(created.id);assert.equal(attempts.get(tailKey),1,'restart only observes the terminal preparation');
  fail=false;
  const accepted=await resumed.app.inject({method:'POST',url:`/api/memory-jobs/${created.id}/retry`,headers:{authorization:'Bearer '+token}});assert.equal(accepted.statusCode,202,accepted.body);
  const done=await resumed.memoryPipeline.run(created.id);
- assert.equal(done.status,'completed');assert.deepEqual(done.batches.map(batch=>batch.evidenceRanges),frozen);assert.equal(attempts.get(JSON.stringify(frozen[0])),1);assert.equal(attempts.get(tailKey),2);assert.equal(reviews.length,2);
- assert.equal(resumed.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,2);assert.equal(resumed.memories.list().length,0);
+ assert.equal(done.status,'completed');assert.deepEqual(done.batches.map(batch=>batch.evidenceRanges),frozen);assert.equal(attempts.get(rangeKey(frozen[0])),1);assert.equal(attempts.get(tailKey),2);assert.equal(reviews.length,2);
+ assert.equal((await resumed.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,2);assert.equal((await resumed.memories.list()).length,0);
 });
 
 test('empty Coding candidates publish work/events and receive independent review without a second extraction',{timeout:15000},async t=>{
  let calls=0;const node=await appFixture(t,async(input,reader)=>{calls++;const originals=await supplied(input,reader);if(!isUnderstanding(input)){assert.equal(input.traceContext?.phase,'review');return response(originals[0].id,owner,input.taskContext!.untrustedMemoryDraft);}return response(originals[0].id,owner,products(originals[0].id,false));});
- const fixture=await receive(node),job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,fixture.ids).id));
- assert.equal(job.status,'completed');assert.equal(job.memoryIds.length,0);assert.equal(calls,2);const artifacts=node.store.archive.page({kind:'semantic'}).items;
- assert.equal(artifacts.length,1);const artifact=node.store.archive.get(artifacts[0].id)!;assert.deepEqual(artifact.metadata.memoryCandidates,[]);assert.ok((artifact.metadata.workRecords as unknown[]).length);assert.ok((artifact.metadata.events as unknown[]).length);
- const adapter=new AssistantUnderstandingReader(node.store,node.materials,node.featureServices.evidenceReader),input=adapter.read({ref:fixture.material.ref,scope:{kind:'all'}});
+ const fixture=await receive(node),job=await withFixtureOwnerModelWork(node,async ()=>node.memoryPipeline.run((await manualJob(node,fixture.ids)).id));
+ assert.equal(job.status,'completed');assert.equal(job.memoryIds.length,0);assert.equal(calls,2);const artifacts=(await node.store.archive.page({kind:'semantic'})).items;
+ assert.equal(artifacts.length,1);const artifact=(await node.store.archive.get(artifacts[0].id))!;assert.deepEqual(artifact.metadata.memoryCandidates,[]);assert.ok((artifact.metadata.workRecords as unknown[]).length);assert.ok((artifact.metadata.events as unknown[]).length);
+ const adapter=new AssistantUnderstandingReader(node.store,node.materials,node.featureServices.evidenceReader),input=await adapter.read({ref:fixture.material.ref,scope:{kind:'all'}});
  assert.equal(input.products.length,1);assert.equal(input.coverage.semantic.status,'ready');assert.deepEqual(input.products[0].memoryCandidates,[]);
  assert.equal(input.products[0].events[0].actor,'user');assert.equal(input.products[0].workRecords[0].results[0].basis,'assistant_reported');
  assert.ok(input.products[0].sourceEvidence.some(evidence=>evidence.quote.includes(owner)));assert.ok(!JSON.stringify(input).includes(toolSecret));
@@ -492,23 +498,23 @@ test('a failed Coding tail resumes without repeating completed pages and supplie
   return response(range.id,quote,{summary:'Generated bounded progress context',evidence:[{id:range.id,quote,offset:range.offset}],workRecords:[],events:[],memoryCandidates:[],actionCues:[]});
  });
  await node.sources.upsertBatch('coding',[event('owner','user',owner),event('assistant','assistant',report),event('progress','user',('Generated progress note.\n').repeat(490)),event('tail','user',tail)]);
- await node.sourcePipelines.tick();const material=node.materials.list({kind:'mote.coding-session'}).items[0],ids=node.materials.evidenceIds(material.ref);
- const created=manualJob(node,ids),failed=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
+ await node.sourcePipelines.tick();const material=(await node.materials.list({kind:'mote.coding-session'})).items[0],ids=await node.materials.evidenceIds(material.ref);
+ const created=await manualJob(node,ids),failed=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
  assert.equal(failed.status,'failed');assert.ok(failed.completedBatches>0);assert.equal(failed.memoryIds.length,0);
- const adapter=new AssistantUnderstandingReader(node.store,node.materials,node.featureServices.evidenceReader),partial=adapter.read({ref:material.ref,scope:{kind:'all'}}),completedRefs=partial.products.map(product=>product.ref);
+ const adapter=new AssistantUnderstandingReader(node.store,node.materials,node.featureServices.evidenceReader),partial=await adapter.read({ref:material.ref,scope:{kind:'all'}}),completedRefs=partial.products.map(product=>product.ref);
  assert.ok(completedRefs.length);assert.equal(partial.coverage.semantic.status,'partial');
  const before=new Map(attempts);failTail=false;
  const retry=await node.app.inject({method:'POST',url:`/api/memory-jobs/${created.id}/retry`,headers:{authorization:'Bearer '+token}});assert.equal(retry.statusCode,202,retry.body);
  const completed=await node.memoryPipeline.run(created.id);assert.equal(completed.status,'completed');assert.equal(completed.memoryIds.length,0);
  assert.equal([...attempts.values()].reduce((sum,count)=>sum+count,0),[...before.values()].reduce((sum,count)=>sum+count,0)+1,'retry only interprets the failed tail');
- const view=adapter.read({ref:material.ref,scope:{kind:'selection',sourceIds:['coding']}});assert.equal(view.coverage.semantic.status,'ready');assert.ok(completedRefs.every(ref=>view.products.some(product=>product.ref===ref)));
+ const view=await adapter.read({ref:material.ref,scope:{kind:'selection',sourceIds:['coding']}});assert.equal(view.coverage.semantic.status,'ready');assert.ok(completedRefs.every(ref=>view.products.some(product=>product.ref===ref)));
  assert.ok(view.products.every(product=>product.memoryCandidates.length===0));
  const reportRead=view.products.flatMap(product=>product.workRecords.flatMap(work=>work.results));assert.ok(reportRead.some(claim=>claim.actor==='assistant'&&claim.basis==='assistant_reported'&&claim.status==='reported_outcome'));
  const tailRead=view.products.find(product=>product.events.some(event=>event.status==='plan'))!;assert.ok(tailRead);
  assert.equal(tailRead.events[0].actor,'user');assert.equal(tailRead.events[0].occurredAt,undefined);assert.equal(tailRead.workRecords[0].constraints[0].status,'request');assert.ok(tailRead.workRecords[0].openItems.length);
  const original=tailRead.sourceEvidence.find(evidence=>evidence.quote===tail)!;assert.ok(original);
- assert.equal(adapter.readOriginal({ref:material.ref,scope:{kind:'all'},id:original.id,offset:original.offset,length:original.length}).quote,tail);
- assert.throws(()=>adapter.read({ref:material.ref,scope:{kind:'selection',sourceIds:[]}}),{statusCode:404});
+ assert.equal((await adapter.readOriginal({ref:material.ref,scope:{kind:'all'},id:original.id,offset:original.offset,length:original.length})).quote,tail);
+ await assert.rejects(async ()=>await adapter.read({ref:material.ref,scope:{kind:'selection',sourceIds:[]}}),{statusCode:404});
  // Feed the producer's persisted products to the production A14/K4 consumer,
  // rather than constructing another matching semantic-product fixture.
  const headers={authorization:'Bearer '+token};
@@ -519,29 +525,29 @@ test('a failed Coding tail resumes without repeating completed pages and supplie
  const followup=node.featureServices.assistantFollowup;
  (followup as unknown as {now:()=>string}).now=()=>contextTime;
  const task=await followup.start({operationId:'generated-coding-followup',requestId:randomUUID(),scope:{kind:'selection',sourceIds:['coding']},materialRefs:[material.ref],mode:{kind:'change'}},{identities:[],connections:node.featureServices.availableModelConnections()});
- const batchId=followup.progress(task.id).batch!.task.id,end=Date.now()+10000;
- while(Date.now()<end){const progress=node.batchProcessing.progress(batchId);if(['succeeded','failed','stale','cancelled','blocked'].includes(progress.task.state)||progress.items.some(item=>['failed','stale','cancelled','blocked'].includes(item.state)))break;await node.executor.tick();await new Promise(resolve=>setTimeout(resolve,10));}
+ const batchId=(await followup.progress(task.id)).batch!.task.id,end=Date.now()+10000;
+ while(Date.now()<end){const progress=await node.batchProcessing.progress(batchId);if(['succeeded','failed','stale','cancelled','blocked'].includes(progress.task.state)||progress.items.some(item=>['failed','stale','cancelled','blocked'].includes(item.state)))break;await node.executor.tick();await new Promise(resolve=>setTimeout(resolve,10));}
  if(followupFailure)throw followupFailure;
  assert.equal(followupCalls,1,'the production query must consume the supplied task context');
- assert.equal(node.batchProcessing.progress(batchId).task.state,'succeeded',JSON.stringify(node.batchProcessing.progress(batchId)));
+ assert.equal((await node.batchProcessing.progress(batchId)).task.state,'succeeded',JSON.stringify(await node.batchProcessing.progress(batchId)));
  const result=await followup.finish(task.id);assert.equal(followupCalls,1);assert.equal(result.cardIds.length,1);assert.equal(result.commitmentIds.length,1);
- const saved=node.featureServices.assistantCards.get(result.cardIds[0],{kind:'all'});assert.equal(saved.kind,'question');assert.equal(saved.codingNextStep?.kind,'decision');assert.match(saved.body,/unconfirmed/);assert.ok(saved.evidence.some(item=>item.id===original.id&&item.quote===tail));
- const commitment=node.featureServices.assistantCommitments.get(result.commitmentIds[0],{kind:'all'});assert.equal(commitment.status,'pending_confirmation');assert.equal(commitment.deadline,null);
- assert.equal(node.memories.list().length,0);
+ const saved=await node.featureServices.assistantCards.get(result.cardIds[0],{kind:'all'});assert.equal(saved.kind,'question');assert.equal(saved.codingNextStep?.kind,'decision');assert.match(saved.body,/unconfirmed/);assert.ok(saved.evidence.some(item=>item.id===original.id&&item.quote===tail));
+ const commitment=await node.featureServices.assistantCommitments.get(result.commitmentIds[0],{kind:'all'});assert.equal(commitment.status,'pending_confirmation');assert.equal(commitment.deadline,null);
+ assert.equal((await node.memories.list()).length,0);
 });
 
 test('a later import observation does not move a source-timed Coding material outside its authorized historical range',{timeout:15000},async t=>{
  const node=await appFixture(t,async(input,reader)=>{const originals=await supplied(input,reader);return response(originals[0].id,owner,isUnderstanding(input)?products(originals[0].id,false):input.taskContext!.untrustedMemoryDraft);});
  await node.sources.upsertBatch('coding',[{...event('owner','user',owner),observedAt:'2020-01-01T00:00:00Z'},
   {...event('assistant','assistant',report),observedAt:'2020-01-01T00:00:00Z'}]);
- await node.sourcePipelines.tick();const material=node.materials.list({kind:'mote.coding-session'}).items[0],ids=node.materials.evidenceIds(material.ref);
- const job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,ids).id));assert.equal(job.status,'completed');
+ await node.sourcePipelines.tick();const material=(await node.materials.list({kind:'mote.coding-session'})).items[0],ids=await node.materials.evidenceIds(material.ref);
+ const job=await withFixtureOwnerModelWork(node,async ()=>node.memoryPipeline.run((await manualJob(node,ids)).id));assert.equal(job.status,'completed');
  const adapter=new AssistantUnderstandingReader(node.store,node.materials,node.featureServices.evidenceReader),historical={kind:'all' as const,after:'2001-01-01T00:00:00Z',before:'2001-01-02T00:00:00Z'};
- const view=adapter.read({ref:material.ref,scope:historical});assert.equal(view.products.length,1);
+ const view=await adapter.read({ref:material.ref,scope:historical});assert.equal(view.products.length,1);
  assert.equal(view.material.origin.firstAt,'2001-01-01T10:00:00.000Z');assert.equal(view.products[0].events[0].sourceTime,null);
  const original=view.products[0].sourceEvidence.find(item=>item.quote.includes(owner))!;assert.equal(original.capturedAt,'2020-01-01T00:00:00Z');
- assert.ok(adapter.readOriginal({ref:material.ref,scope:historical,id:original.id,offset:original.offset,length:original.length}).quote.includes(owner));
- assert.throws(()=>adapter.read({ref:material.ref,scope:{kind:'all',after:'2001-01-02T00:00:00Z'}}),{statusCode:404});
+ assert.ok((await adapter.readOriginal({ref:material.ref,scope:historical,id:original.id,offset:original.offset,length:original.length})).quote.includes(owner));
+ await assert.rejects(async ()=>await adapter.read({ref:material.ref,scope:{kind:'all',after:'2001-01-02T00:00:00Z'}}),{statusCode:404});
  const bridge=await startBridge(node.featureServices.archiveReader,{question:'Inspect the generated historical conversation',skill:'personal-insight',after:historical.after,before:historical.before});
  try{
   const call=async(name:string,args:object)=>{
@@ -563,29 +569,29 @@ test('revoking the parent Memory grant during understanding prevents semantic an
  const ledger=node.observabilityAssembly.usage,startUsage=ledger.start.bind(ledger);
  ledger.start=(...args)=>{
   const meter=startUsage(...args);if(args[2]!=='coding-conversation-understanding')return meter;
-  const finish=meter.finish;meter.finish=status=>{const receipt=finish(status);producerSettled.resolve();return receipt;};return meter;
+  const finish=meter.finish;meter.finish=async status=>{const receipt=await finish(status);producerSettled.resolve();return receipt;};return meter;
  };
- const fixture=await receive(node),created=manualJob(node,fixture.ids),running=withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
- await started.promise;node.memoryPipeline.cancel(created.id);release.resolve();const job=await running;
+ const fixture=await receive(node),created=await manualJob(node,fixture.ids),running=withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
+ await started.promise;await node.memoryPipeline.cancel(created.id);release.resolve();const job=await running;
  assert.equal(job.status,'cancelled');await node.workflows.tick();
- assert.equal(node.store.archive.page({kind:'semantic'}).items.length,0);assert.equal(node.memories.list().length,0);assert.equal(calls,1);
- const children=node.store.db.prepare("SELECT payload_json AS json FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").all();
+ assert.equal((await node.store.archive.page({kind:'semantic'})).items.length,0);assert.equal((await node.memories.list()).length,0);assert.equal(calls,1);
+ const children=await node.store.db.all("SELECT payload_json::text AS json FROM jobs WHERE (payload_json#>>'{processor}')='mote.coding-conversation-understanding'");
  assert.ok(children.length);assert.ok(children.every(row=>{const child=JSON.parse(String(row.json));return child.parentGrant&&child.outputs.length===0;}));
  // Revoking publication returns before the issued producer unwinds. Observe
  // its real ledger finish, rather than assuming the cancelled parent drained it.
  await producerSettled.promise;assert.equal(calls,1);
- const receipts=usage(node);assert.equal(receipts.length,1);assert.equal(receipts[0].operation,'coding-conversation-understanding');assert.equal(receipts[0].status,'failed');assert.equal(receipts[0].tokens?.totalTokens,33);assert.equal(receipts[0].tokens?.complete,false);
+ const receipts=await usage(node);assert.equal(receipts.length,1);assert.equal(receipts[0].operation,'coding-conversation-understanding');assert.equal(receipts[0].status,'failed');assert.equal(receipts[0].tokens?.totalTokens,33);assert.equal(receipts[0].tokens?.complete,false);
 });
 
 test('tool-only append advances private archive without renewing automatic understanding',{timeout:15000},async t=>{
  let calls=0;const node=await appFixture(t,async(input,reader)=>{calls++;const originals=await supplied(input,reader);if(!isUnderstanding(input)){assert.equal(input.traceContext?.phase,'review');return response(originals[0].id,owner,input.taskContext!.untrustedMemoryDraft);}return response(originals[0].id,owner,products(originals[0].id,false));},true);
  const fixture=await receive(node);assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true),1);
- await new Promise<void>(resolve=>setImmediate(resolve));const row=node.store.db.prepare('SELECT job_id FROM material_memory_requests WHERE material_id=?').get(fixture.material.id)!;
+ await new Promise<void>(resolve=>setImmediate(resolve));const row=(await node.store.db.get("SELECT metadata_json->>'job_id' AS job_id FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id=$1", [fixture.material.id]))!;
  assert.ok(row.job_id);const job=await node.memoryPipeline.run(String(row.job_id));assert.equal(job.status,'completed');assert.equal(calls,1);
- const before=node.materials.codingBase(fixture.material.id)!;
+ const before=(await node.materials.codingBase(fixture.material.id))!;
  await node.sources.upsert('coding',event('late-tool','tool_result',toolSecret+'LATE'));await node.sourcePipelines.tick();
- const after=node.materials.codingBase(fixture.material.id)!;assert.equal(after.record.ref,before.record.ref);assert.ok(after.headCount>before.headCount);assert.notEqual(after.archiveCheckpoint,before.archiveCheckpoint);
- assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true),0);await node.lifecycle.tick();assert.equal(calls,1);assert.equal(node.store.archive.page({kind:'semantic'}).items.length,1);
+ const after=(await node.materials.codingBase(fixture.material.id))!;assert.equal(after.record.ref,before.record.ref);assert.ok(after.headCount>before.headCount);assert.notEqual(after.archiveCheckpoint,before.archiveCheckpoint);
+ assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true),0);await node.lifecycle.tick();assert.equal(calls,1);assert.equal((await node.store.archive.page({kind:'semantic'})).items.length,1);
 });
 
 test('long Coding conversations cover every original character through bounded interpretations without tail-only truncation',{timeout:30000},async t=>{
@@ -599,15 +605,15 @@ test('long Coding conversations cover every original character through bounded i
  });
  const long=owner+'\n'+('Generated bounded passage with Unicode 😀.\n').repeat(400)+'\nGenerated final correction: device checks are still unknown.';
  await node.sources.upsertBatch('coding',[...Array.from({length:4},(_,i)=>event('owner-'+i,'user',long.slice(i*5000,(i+1)*5000))).filter(item=>item.text),event('tool','tool_result',toolSecret)]);await node.sourcePipelines.tick();
- const material=node.materials.list({kind:'mote.coding-session'}).items[0],ids=node.materials.evidenceIds(material.ref),originals=node.materials.evidence(ids);
- const job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,ids).id));assert.equal(job.status,'completed');assert.equal(job.memoryIds.length,0);assert.ok(job.totalBatches>1);assert.equal(calls,job.totalBatches*2);
+ const material=(await node.materials.list({kind:'mote.coding-session'})).items[0],ids=await node.materials.evidenceIds(material.ref),originals=await node.materials.evidence(ids);
+ const job=await withFixtureOwnerModelWork(node,async ()=>node.memoryPipeline.run((await manualJob(node,ids)).id));assert.equal(job.status,'completed');assert.equal(job.memoryIds.length,0);assert.ok(job.totalBatches>1);assert.equal(calls,job.totalBatches*2);
  for(const original of originals){
   const ranges=covered.filter(range=>range.id===original.id).sort((a,b)=>a.offset-b.offset);let cursor=0;
   for(const range of ranges){assert.equal(range.offset,cursor);cursor+=range.length;}
   assert.equal(cursor,original.ocrText.length,'the beginning, middle and final correction all receive model coverage');
  }
  assert.equal(covered.reduce((sum,range)=>sum+range.length,0),material.textLength);
- assert.equal(node.store.archive.page({kind:'semantic'}).items.length,job.totalBatches);
+ assert.equal((await node.store.archive.page({kind:'semantic'})).items.length,job.totalBatches);
 });
 
 test('600k hidden analysis stays excluded while a long final reply remains readable through bounded batches',{timeout:15000},async t=>{
@@ -631,20 +637,20 @@ test('600k hidden analysis stays excluded while a long final reply remains reada
  const unknown=event('unknown','assistant','PRIVATE_UNKNOWN');delete unknown.document!.coding!.channel;
  const reasoning=event('reasoning','assistant','PRIVATE_REASONING');reasoning.document!.coding!.channel='analysis';
  await node.sources.upsertBatch('coding',[event('owner','user',owner),...process,host,embedded,unknown,reasoning,event('tool','tool_result',toolSecret),event('assistant','assistant',report),event('long-final','assistant',final)]);await node.sourcePipelines.tick();
- const material=node.materials.list({kind:'mote.coding-session'}).items[0];assert.ok(material.textLength>final.length&&material.textLength<16000);
+ const material=(await node.materials.list({kind:'mote.coding-session'})).items[0];assert.ok(material.textLength>final.length&&material.textLength<16000);
  for(const secret of secrets){
-  assert.equal(node.materials.list({query:secret}).items.length,0);
+  assert.equal((await node.materials.list({query:secret})).items.length,0);
  }
- const job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,node.materials.evidenceIds(material.ref)).id));
+ const job=await withFixtureOwnerModelWork(node,async ()=>node.memoryPipeline.run((await manualJob(node,await node.materials.evidenceIds(material.ref))).id));
  assert.equal(job.status,'completed');assert.ok(job.totalBatches>1);assert.equal(calls,job.totalBatches*2);
- for(const record of node.materials.evidence(node.materials.evidenceIds(material.ref))){
+ for(const record of await node.materials.evidence(await node.materials.evidenceIds(material.ref))){
   let offset=0;for(const range of covered.filter(range=>range.id===record.id).sort((a,b)=>a.offset-b.offset)){assert.equal(range.offset,offset);offset+=range.length;}
   assert.equal(offset,record.ocrText.length,'long final replies retain every character, including the tail');
  }
- const adapter=new AssistantUnderstandingReader(node.store,node.materials,node.featureServices.evidenceReader),view=adapter.read({ref:material.ref,scope:{kind:'all'}});
+ const adapter=new AssistantUnderstandingReader(node.store,node.materials,node.featureServices.evidenceReader),view=await adapter.read({ref:material.ref,scope:{kind:'all'}});
  assert.equal(view.coverage.semantic.status,'ready');assert.ok(view.products.some(product=>product.events.some(event=>event.evidence.some(evidence=>evidence.quote===tail))));
  assert.ok(secrets.every(secret=>!JSON.stringify(view).includes(secret)));
- assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='coding_conversation_contexts'").get(),undefined);
+ assert.equal(await node.store.db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='coding_conversation_contexts'"),undefined);
 });
 
 for(const scenario of ['preparation wait','old authorization wait','missing output'] as const)
@@ -658,41 +664,41 @@ test(`a queued Coding child keeps authority and a retained product resumes its M
  node.executor.configurePool('memory.batch',{concurrency:{background:()=>1,interactive:()=>1},lane:()=>'background'});
  const f=await receive(node);
  node.workflows.registry.register({id:'generated.pool-holder',version:'1',lane:'semantic',async process(){entered.resolve();await release.promise;return [{kind:'semantic',text:'Generated holder',metadata:{complete:true}}];}});
- const holder=node.workflows.enqueue([{name:'holder',processor:'generated.pool-holder',materialInputs:[{ref:f.material.ref,offset:0,length:100}]}]);
+ const holder=await node.workflows.enqueue([{name:'holder',processor:'generated.pool-holder',materialInputs:[{ref:f.material.ref,offset:0,length:100}]}]);
  const holding=node.executor.drain([holder.holder]);await entered.promise;
- const created=manualJob(node,f.ids),running=withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
- for(let n=0;n<100&&!node.store.db.prepare("SELECT 1 FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").get();n++)await new Promise(r=>setTimeout(r,10));
- assert.equal(node.memoryPipeline.get(created.id).status,'queued');assert.equal(understanding,0);
- const batch=node.memoryPipeline.get(created.id).batches[0],db=node.store.db;
- db.prepare("UPDATE jobs SET available_at=? WHERE id=? AND state='waiting'").run(Date.now()+60000,batch.id);
+ const created=await manualJob(node,f.ids),running=withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
+ for(let n=0;n<100&&!await node.store.db.get("SELECT 1 FROM jobs WHERE (payload_json#>>'{processor}')='mote.coding-conversation-understanding'");n++)await new Promise(r=>setTimeout(r,10));
+ await t.waitFor(async()=>assert.equal((await node.memoryPipeline.get(created.id)).status,'queued'));assert.equal(understanding,0);
+ const batch=(await node.memoryPipeline.get(created.id)).batches[0],db=node.store.db;
+ await db.run("UPDATE jobs SET available_at=$1 WHERE id=$2 AND state='waiting'", [Date.now()+60000,batch.id]);
  // Hold the single memory.batch slot while the child completes so the parent
  // stays waiting until the test stages the post-completion race below.
  const slotEntered=deferred(),slotRelease=deferred();t.after(()=>slotRelease.resolve());
  const unregisterSlotHolder=node.executor.register({kind:'generated.memory-slot-holder',pool:'memory.batch',concurrency:()=>1,validate:()=>true,
   execute:async()=>{slotEntered.resolve();await slotRelease.promise;},commit:()=>{}});
- const slotHolderId=node.executor.enqueue('generated-memory-slot-holder','generated.memory-slot-holder',{});
+ const slotHolderId=await node.executor.enqueue('generated-memory-slot-holder','generated.memory-slot-holder',{});
  const slotHolding=node.executor.drain([slotHolderId]);await slotEntered.promise;
- const child=node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").get()!;
- assert.equal(node.executor.get(String(child.id))!.state,'waiting');release.resolve();await holding;await node.workflows.tick();
- for(let n=0;n<100&&node.executor.get(String(child.id))!.state==='running';n++)await new Promise(r=>setTimeout(r,10));
- assert.equal(node.executor.get(String(child.id))!.state,'succeeded','waiting parent must not cause input_changed');
- assert.equal(node.executor.get(batch.id)!.availableAt,0,'completing Coding preparation wakes its waiting Memory parent immediately');
- const artifact=db.prepare("SELECT json_extract(payload_json,'$.outputs[0]') id FROM jobs WHERE id=?").get(child.id)!.id;
- assert.equal(typeof artifact,'string');assert.ok(node.store.archive.revision(String(artifact)));
- if(scenario==='missing output')db.prepare("UPDATE jobs SET payload_json=json_insert(payload_json,'$.outputs[#]',?) WHERE id=?").run('generated-missing-artifact',child.id);
+ const child=(await node.store.db.get("SELECT id FROM jobs WHERE (payload_json#>>'{processor}')='mote.coding-conversation-understanding'"))!;
+ assert.equal((await node.executor.get(String(child.id)))!.state,'waiting');release.resolve();await holding;await node.workflows.tick();
+ for(let n=0;n<100&&(await node.executor.get(String(child.id)))!.state==='running';n++)await new Promise(r=>setTimeout(r,10));
+ assert.equal((await node.executor.get(String(child.id)))!.state,'succeeded','waiting parent must not cause input_changed');
+ assert.equal((await node.executor.get(batch.id))!.availableAt,0,'completing Coding preparation wakes its waiting Memory parent immediately');
+ const artifact=(await db.get("SELECT payload_json#>>'{outputs,0}' id FROM jobs WHERE id=$1", [child.id]))!.id;
+ assert.equal(typeof artifact,'string');assert.ok(await node.store.archive.revision(String(artifact)));
+ if(scenario==='missing output')await db.run("UPDATE jobs SET payload_json=jsonb_set(payload_json,'{outputs}',(payload_json->'outputs')||jsonb_build_array($1::text)) WHERE id=$2", ['generated-missing-artifact',child.id]);
  const claimed=deferred(),unblock=deferred();let collected:unknown;
  const unregister=node.executor.register({kind:'generated.normal-memory-work',pool:'memory.batch',concurrency:()=>1,validate:()=>true,
-  execute:async()=>{collected=db.prepare("SELECT json_extract(json,'$.artifactRefs[0].id') id FROM memory_batches WHERE id=?").get(batch.id)?.id;claimed.resolve();await unblock.promise;},commit:()=>{}});
- db.prepare("UPDATE jobs SET available_at=0,error=? WHERE id=? AND state='waiting'").run(scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending',batch.id);
- node.executor.enqueue('generated-normal-operation','generated.normal-memory-work',{});
+  execute:async()=>{collected=(await db.get("SELECT json#>>'{artifactRefs,0,id}' id FROM memory_batches WHERE id=$1", [batch.id]))?.id;claimed.resolve();await unblock.promise;},commit:()=>{}});
+ await db.run("UPDATE jobs SET available_at=0,error=$1 WHERE id=$2 AND state='waiting'", [scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending',batch.id]);
+ await node.executor.enqueue('generated-normal-operation','generated.normal-memory-work',{});
  try{
   slotRelease.resolve();await slotHolding;await unregisterSlotHolder();
   void node.executor.tick();await claimed.promise;
-  if(scenario==='missing output'){assert.equal(collected,null);node.memoryPipeline.cancel(created.id);}
+  if(scenario==='missing output'){assert.equal(collected,null);await node.memoryPipeline.cancel(created.id);}
   else assert.equal(collected,artifact,'the next eligible Memory turn should attach its already published Coding artifact');
  }
  finally{slotRelease.resolve();await slotHolding.catch(()=>{});await unregisterSlotHolder();unblock.resolve();await unregister();}
  assert.equal((await running).status,scenario==='missing output'?'cancelled':'completed');assert.equal(understanding,1);
- assert.equal(review,scenario==='missing output'?0:1);assert.equal(node.memories.list().length,review);
- assert.equal(usage(node).filter(row=>row.operation==='coding-conversation-understanding').length,1);
+ assert.equal(review,scenario==='missing output'?0:1);assert.equal((await node.memories.list()).length,review);
+ assert.equal((await usage(node)).filter(row=>row.operation==='coding-conversation-understanding').length,1);
 });

@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {setFixtureModelProcessing} from './fixtures/model-authorization.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -36,7 +37,7 @@ const gate=()=>{let release!:()=>void;const promise=new Promise<void>(done=>{rel
 type Context={materials:{ref:string;title:string;origin:{sourceId:string}}[];originals:{id:string;offset:number;quote:string}[];cards:{id:string}[];memories:{statement:string}[]};
 const empty=(input:QueryInput,answer:string):QueryResult=>({answer,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[...(input.contextEvidenceDependencies?.ids??input.evidenceIds??[])]}});
 
-/** Real SQLite, owner HTTP command, Memory executor, batch and card store.
+/** Real PostgreSQL, owner HTTP command, Memory executor, batch and card store.
  * Only the two model boundaries are controlled. No real profile is opened. */
 async function fixture(t:TestContext,options:{noSuggestions?:boolean;observations?:boolean;feed?:boolean;unreviewedMemory?:boolean}={}){
  t.mock.timers.enable({apis:['Date'],now:new Date(now)});
@@ -48,19 +49,19 @@ async function fixture(t:TestContext,options:{noSuggestions?:boolean;observation
  let memory:ReturnType<typeof fixtureMemoryPipeline>,batch:BatchProcessing,followup:AssistantFollowup,onboarding:AssistantOnboarding,cards:AssistantCards,app:ReturnType<typeof Fastify>;
  let modelFailure:unknown;
  const model=async(input:QueryInput,kind:'memory'|'assistant')=>{
-  control.assertCurrent(connection);
-  assert.ok(estimateSerializedTokens({question:input.question,context:input.taskContext,evidence:reader.memories.readEvidence(input.evidenceIds??[])}).tokens+4000<=32000,
+  await control.assertCurrent(connection);
+  assert.ok(estimateSerializedTokens({question:input.question,context:input.taskContext,evidence:await reader.memories.readEvidence(input.evidenceIds??[])}).tokens+4000<=32000,
    'generated request and reserve fit the declared fixture window');
-  calls.push({kind,ids:[...(input.evidenceIds??[])],sourceIds:[...new Set(reader.memories.readEvidence(input.evidenceIds??[]).map(record=>record.provenance?.sourceId??''))]});
+  calls.push({kind,ids:[...(input.evidenceIds??[])],sourceIds:[...new Set((await reader.memories.readEvidence(input.evidenceIds??[])).map(record=>record.provenance?.sourceId??''))]});
   const hold=modelHold;if(hold?.kind===kind){modelHold=undefined;hold.entered.release();await hold.release.promise;}
   if(kind==='memory'){
-   const id=input.evidenceIds![0],record=reader.memories.readEvidence([id])[0];
+   const id=input.evidenceIds![0],record=(await reader.memories.readEvidence([id]))[0];
    const lines=options.observations?record.ocrText.split('\n'):[record.ocrText];
    const memories=lines.map((line,index)=>({title:'Generated bounded fact '+index,statement:`${line} [${id}]`,uncertainty:'Generated evidence only',evidenceIds:[id],
     ...(options.observations?{admission:{layer:'observation',reason:'Generated context to recall',scope:'This generated fixture only',attribution:'observed'},evidence:[{id,quote:line}]}:{})}));
    const result=empty(input,JSON.stringify({memories}));
    result.citations=[{id,capturedAt:record.capturedAt,appName:'Generated',excerpt:record.ocrText}];
-   return fixtureMemoryResult(reader.memories,result,input.evidenceRanges,input);
+   return await fixtureMemoryResult(reader.memories,result,input.evidenceRanges,input);
   }
   const context=input.taskContext as unknown as Context;assert.ok(context?.materials);contexts.push(context);
   if(options.noSuggestions)return empty(input,JSON.stringify({reason:'Generated current original was reviewed; no supported new help.',cards:[],commitments:[]}));
@@ -71,17 +72,17 @@ async function fixture(t:TestContext,options:{noSuggestions?:boolean;observation
    cards:[card],activities:options.feed?[{...card,title:'Generated source update'}]:[]}));
  };
  const start=async()=>{
-  store=new Store(directory,{});sources=new SourceStore(store);materials=new MaterialStore(store);
+  store=await openTestStore(directory,{});sources=new SourceStore(store);materials=new MaterialStore(store);
   reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);cards=new AssistantCards(store,reader);
   control=new BackgroundModelAuthorization(store,()=>[connection]);engine=new ExecutionEngine(store);engine.bindModelAuthority(control);
-  const assertCurrent=(ids:readonly string[])=>{if(!reader.contextDependenciesAllowed(ids))throw new StoreError('Generated evidence changed',409);};
+  const assertCurrent=async (ids:readonly string[])=>{if(!await reader.contextDependenciesAllowed(ids))throw new StoreError('Generated evidence changed',409);};
   const memoryQuery=async(input:MemoryPipelineQuery)=>{try{return await model(input,'memory');}catch(error){modelFailure=error;throw error;}};
   memory=fixtureMemoryPipeline({store,memories:reader.memories,executor:engine,models:{configured:()=>true,model:()=> 'generated-32k'},
-   admission:{materialInput:(ref,required)=>materials.input(ref,required),materialAllowedForMemory:(ref,_profile,required)=>reader.materialAllowedForMemory(ref,undefined,required),
-    materialRequirements:()=>['source-body'],evidenceAllowedForMemory:id=>reader.contextDependenciesAllowed([id])},
+   admission:{materialInput:async (ref,required)=>await materials.input(ref,required),materialAllowedForMemory:async (ref,_profile,required)=>await reader.materialAllowedForMemory(ref,undefined,required),
+    materialRequirements:()=>['source-body'],evidenceAllowedForMemory:async id=>await reader.contextDependenciesAllowed([id])},
    phases:{query:memoryQuery,...(!options.unreviewedMemory?{review:(input,result)=>reviewMemory(input,result,request=>memoryQuery(request as MemoryPipelineQuery))}:{})}});
-  batch=new BatchProcessing(store,engine,control,async input=>{try{return await model(input,'assistant');}catch(error){modelFailure=error;throw error;}},assertCurrent,()=>control.assertCurrent(connection),()=>{},()=>undefined,()=>1,false,reader.memories,{
-   assertDependencies:(id,ids)=>followup.assertBatchDependencies(id,ids),valid:()=>true,project:()=>{},commit:()=>{},
+  batch=new BatchProcessing(store,engine,control,async input=>{try{return await model(input,'assistant');}catch(error){modelFailure=error;throw error;}},assertCurrent,async ()=>await control.assertCurrent(connection),()=>{},()=>undefined,()=>1,false,reader.memories,{
+   assertDependencies:async (id,ids)=>await followup.assertBatchDependencies(id,ids),valid:()=>true,project:()=>{},commit:()=>{},
   });
   followup=new AssistantFollowup(store,materials,reader,cards,new AssistantCommitments(store,reader),new AssistantMatters(store),batch,assertCurrent);
   onboarding=new AssistantOnboarding(store,materials,reader,control,memory,()=>[connection],assertCurrent,()=>['source-body']);
@@ -90,28 +91,28 @@ async function fixture(t:TestContext,options:{noSuggestions?:boolean;observation
   registerAssistantOnboardingRoutes(app,onboarding,request=>{if(request.headers.authorization!==headers.authorization)throw new StoreError('Owner required',403);});
   await app.ready();
  };
- const close=async()=>{await onboarding.close();await app.close();await batch.close();await memory.close();await engine.close();control.close();reader.dispose();store.close();};
+ const close=async()=>{await onboarding.close();await app.close();await batch.close();await memory.close();await engine.close();control.close();reader.dispose();await store.close();};
  const releaseHeldModels:Array<()=>void>=[];
  await start();t.after(async()=>{for(const release of releaseHeldModels)release();await close();rmSync(directory,{recursive:true,force:true});});
- const publish=(sourceId:string,captureId:string,text:string,state:'ready'|'pending'|'failed'='ready')=>{
-  const capture=store.evidenceMetadata([captureId])[0],externalId=capture.provenance!.externalId,observedAt=capture.capturedAt;
-  const id=materialId(sourceId,externalId),previous=materials.get(id);
-  return materials.publish({id,kind:'mote.message',schemaVersion:1,title:'Generated '+sourceId,origin:{sourceId,externalId,deviceId:'generated',firstAt:observedAt,lastAt:observedAt},
+ const publish=async (sourceId:string,captureId:string,text:string,state:'ready'|'pending'|'failed'='ready')=>{
+  const capture=(await store.evidenceMetadata([captureId]))[0],externalId=capture.provenance!.externalId,observedAt=capture.capturedAt;
+  const id=materialId(sourceId,externalId),previous=await materials.get(id);
+  return await materials.publish({id,kind:'mote.message',schemaVersion:1,title:'Generated '+sourceId,origin:{sourceId,externalId,deviceId:'generated',firstAt:observedAt,lastAt:observedAt},
    members:[{id:'original',kind:'capture',ref:'capture:'+captureId}],blocks:state==='ready'?[{id:'body',kind:'text',format:'plain',text,memberIds:['original']}]:[],
    artifacts:[{key:'source-body',state:state==='ready'?'ready':'pending',blockIds:state==='ready'?['body']:[]},{key:'extracted-text',state,blockIds:state==='ready'?['body']:[]}],
    coverage:{state:state==='ready'?'complete':'pending'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}} satisfies MaterialDraft,{expectedRevision:previous?.revision??null});
  };
  const add=async(sourceId:string,text:string,state:'ready'|'pending'|'failed'='ready',externalId='selected',observedAt=at)=>{
-  sources.register({id:sourceId,name:'Generated '+sourceId,kind:'custom',deviceId:'generated',platform:'import'});
+  await sources.register({id:sourceId,name:'Generated '+sourceId,kind:'custom',deviceId:'generated',platform:'import'});
   const capture=await sources.upsert(sourceId,{externalId,revision:'original-v1',observedAt,kind:'message',layer:'original',text});
-  store.db.exec('BEGIN IMMEDIATE');control.receive('capture:'+capture.id,{sourceId},false);store.db.exec('COMMIT');
-  return {id:capture.id,text,material:publish(sourceId,capture.id,text,state)};
+  await store.db.transaction(async()=>{await control.receive('capture:'+capture.id,{sourceId},false);});
+  return {id:capture.id,text,material:await publish(sourceId,capture.id,text,state)};
  };
  const post=async(sources:string[],commandId?:string,days=30)=>{
   const response=await app.inject({method:'POST',url:'/api/assistant/onboarding',headers:{...headers,...(commandId?{'idempotency-key':commandId}:{})},payload:{sources,window:{days}}});
   assert.equal(response.statusCode,202,response.body);return onboardingStartResultSchema.parse(response.json());
  };
- const read=async(id:string,scope:QueryScope=all)=>onboarding.get(id,scope);
+ const read=async(id:string,scope:QueryScope=all)=>await onboarding.get(id,scope);
  const view=async(id:string,scope?:QueryScope)=>{
   const url=`/api/assistant/onboarding/${id}`+(scope?'?'+new URLSearchParams({scope:JSON.stringify(scope)}):'');
   const response=await app.inject({method:'GET',url,headers});
@@ -123,7 +124,7 @@ async function fixture(t:TestContext,options:{noSuggestions?:boolean;observation
   // in flight while this test issues cancellation, rather than deadlocking the
   // polling helper before it can observe that the provider was entered.
   while(performance.now()<end){await onboarding.tick();void engine.tick().catch(error=>{modelFailure=error;});if(modelFailure)throw modelFailure;if(await check())return;await new Promise(done=>setTimeout(done,10));}
-  throw Error('Generated onboarding did not reach the expected state: '+JSON.stringify(store.db.prepare("SELECT metadata_json FROM assistant_control_state WHERE kind='assistant_onboarding_item'").all()));
+  throw Error('Generated onboarding did not reach the expected state: '+JSON.stringify(await store.db.all("SELECT metadata_json FROM assistant_control_state WHERE kind='assistant_onboarding_item'")));
  };
  return {get store(){return store;},get sources(){return sources;},get materials(){return materials;},get cards(){return cards;},get onboarding(){return onboarding;},get reader(){return reader;},get followup(){return followup;},get memory(){return memory;},get app(){return app;},get control(){return control;},
   calls,contexts,add,publish,post,read,view,until,async restart(){await close();await start();},hold(kind:'memory'|'assistant'){const hold={kind,entered:gate(),release:gate()};modelHold=hold;releaseHeldModels.push(()=>hold.release.release());return hold;}};
@@ -140,15 +141,15 @@ test('two selected historical sources give a useful partial result, then resume 
  assert.equal(partial.coverage.extraction.completed,1);assert.equal(partial.coverage.semantic.completed,1);assert.equal(partial.pending,1);
  assert.equal(partial.items[0].result?.cardIds.length,1);assert.equal(partial.items[1].coverage.extraction.status,'pending');
  for(const item of partial.items)for(const dimension of Object.values(item.coverage))fileCoverageSchema.parse(dimension);
- assert.equal(f.cards.page({scope:all}).items.length,1);assert.equal(f.reader.memories.page().items.length,1,'normal reviewed Memory publication was used');
+ assert.equal((await f.cards.page({scope:all})).items.length,1);assert.equal((await f.reader.memories.page()).items.length,1,'normal reviewed Memory publication was used');
  const repeat=await f.post(['life','work'],requestId);assert.deepEqual(repeat,run);
- const before=f.calls.length;await f.restart();f.publish('life',life.id,life.text);
+ const before=f.calls.length;await f.restart();await f.publish('life',life.id,life.text);
  await f.until(async()=>{const progress=await f.read(run.id);return progress.completed===2;});
  const completed=await f.read(run.id);assert.equal(completed.state,'completed');assert.equal(completed.pending,0);assert.equal(completed.failed,0);
  assert.equal(f.calls.filter(call=>call.kind==='assistant').length,2);
  assert.ok(f.calls.slice(before).filter(call=>call.kind==='memory').every(call=>call.sourceIds.length===1&&call.sourceIds[0]==='life'),'completed work is not extracted again');
- assert.equal(f.cards.page({scope:all}).items.length,2);assert.equal(f.reader.memories.page().items.length,2);
- const notifications=new AssistantNotifications(f.cards,()=>notificationSettingsSchema.parse({}));assert.deepEqual(notifications.snapshot(all).items,[]);
+ assert.equal((await f.cards.page({scope:all})).items.length,2);assert.equal((await f.reader.memories.page()).items.length,2);
+ const notifications=new AssistantNotifications(f.cards,()=>notificationSettingsSchema.parse({}));assert.deepEqual((await notifications.snapshot(all)).items,[]);
  assert.ok(f.contexts.every(context=>context.materials.every(material=>material.origin.sourceId==='work'||material.origin.sourceId==='life')));
  assert.ok(f.contexts.some(context=>context.memories.some(memory=>memory.statement.includes('Generated work requirement'))),
   'independently reviewed, published Memory is available to the analysis');
@@ -173,8 +174,8 @@ test('three old originals complete one bounded historical intake without replay 
  assert.equal(f.calls.filter(call=>call.kind==='assistant').length,3);
  const calls=f.calls.length;assert.equal((await f.post(sourceIds,requestId)).id,run.id);
  await f.onboarding.tick();await f.onboarding.tick();assert.equal(f.calls.length,calls,'polling and the repeated owner request reuse completed coverage');
- assert.equal(f.cards.page({scope:all}).items.length,3,'quiet historical intake still preserves useful cards');
- assert.deepEqual(new AssistantNotifications(f.cards,()=>notificationSettingsSchema.parse({})).snapshot(all).items,[]);
+ assert.equal((await f.cards.page({scope:all})).items.length,3,'quiet historical intake still preserves useful cards');
+ assert.deepEqual((await new AssistantNotifications(f.cards,()=>notificationSettingsSchema.parse({})).snapshot(all)).items,[]);
 });
 
 test('CN2-01 selects only three requested sources in the 30-day window and caps admission at 100',async t=>{
@@ -211,15 +212,15 @@ test('CN2-02 routes nine observations through normal Memory review and counts id
   const run=await f.post(['observations']);
   await f.until(async()=>(await f.read(run.id)).state==='completed');
   assert.deepEqual(await f.view(run.id),{state:'completed',counts:{sources:1,materials:inputs.length,memories:9,ideas:inputs.length,feed:inputs.length}});
-  const memories=f.reader.memories.page({status,layer:'observation'}).items;
+  const memories=(await f.reader.memories.page({status,layer:'observation'})).items;
   assert.equal(memories.length,9);
   assert.equal(new Set(memories.map(memory=>memory.id)).size,9);
-  assert.equal(f.reader.memories.page({status:status==='proposed'?'published':'proposed'}).items.length,0);
-  if(status==='published')assert.ok(memories.every(memory=>f.reader.memories.get(memory.id).reviewReceipt?.reviewRunId));
-  assert.equal(f.cards.page({scope:all}).items.filter(card=>card.kind==='suggestion').length,inputs.length);
-  const activity=f.cards.feed(feedQuerySchema.parse({scope:JSON.stringify(all),window:'earlier',kinds:'activity'}));
+  assert.equal((await f.reader.memories.page({status:status==='proposed'?'published':'proposed'})).items.length,0);
+  if(status==='published')assert.ok((await Promise.all(memories.map(async memory=>(await f.reader.memories.get(memory.id)).reviewReceipt?.reviewRunId))).every(Boolean));
+  assert.equal((await f.cards.page({scope:all})).items.filter(card=>card.kind==='suggestion').length,inputs.length);
+  const activity=await f.cards.feed(feedQuerySchema.parse({scope:JSON.stringify(all),window:'earlier',kinds:'activity'}));
   assert.equal(activity.items.length,inputs.length);assert.ok(activity.items.every(item=>item.kind==='activity'));
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM assistant_commitments').get()!.n,0);
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM assistant_commitments'))!.n,0);
   await f.restart();
   assert.equal((await f.view(run.id)).counts.memories,9,'the saved outputs remain countable after restart');
  });
@@ -232,8 +233,8 @@ test('owner cancellation during either model phase prevents late Memory and assi
   const current=await f.read(run.id),response=await f.app.inject({method:'POST',url:`/api/assistant/onboarding/${run.id}/cancel`,headers,payload:{expectedRevision:current.revision,scope:all}});
   assert.equal(response.statusCode,200,response.body);hold.release.release();
   await f.until(async()=>{await f.onboarding.tick();return (await f.read(run.id)).state==='cancelled';});
-  assert.equal(f.cards.page({scope:all}).items.length,0);assert.equal(f.reader.memories.page().items.length,phase==='memory'?0:1);
-  await f.restart();await f.onboarding.tick();assert.equal(f.cards.page({scope:all}).items.length,0);assert.equal(f.reader.memories.page().items.length,phase==='memory'?0:1);
+  assert.equal((await f.cards.page({scope:all})).items.length,0);assert.equal((await f.reader.memories.page()).items.length,phase==='memory'?0:1);
+  await f.restart();await f.onboarding.tick();assert.equal((await f.cards.page({scope:all})).items.length,0);assert.equal((await f.reader.memories.page()).items.length,phase==='memory'?0:1);
  });
 });
 
@@ -247,10 +248,10 @@ test('CN2-03 cancellation retains completed coverage and a new owner start can c
  const retained=await f.read(run.id);assert.equal(retained.completed,1);assert.equal(retained.cancelled,1);
  const replay=await f.app.inject({method:'POST',url:'/api/assistant/onboarding',headers:{...headers,'idempotency-key':requestId},payload:{sources:['finished','unfinished'],window:{days:30}}});
  assert.equal(replay.statusCode,409,'replaying a cancelled command cannot renew permission');
- const before=f.calls.length,next=await f.post(['unfinished']);f.publish('unfinished',late.id,late.text);
+ const before=f.calls.length,next=await f.post(['unfinished']);await f.publish('unfinished',late.id,late.text);
  await f.until(async()=>(await f.read(next.id)).completed===1);
  assert.ok(f.calls.slice(before).filter(call=>call.kind==='memory').every(call=>call.sourceIds.every(source=>'unfinished'===source)));
- assert.equal((await f.read(run.id)).state,'cancelled');assert.equal(f.cards.page({scope:all}).items.length,2);
+ assert.equal((await f.read(run.id)).state,'cancelled');assert.equal((await f.cards.page({scope:all})).items.length,2);
 });
 
 test('CN2-04 a new run reuses the reviewed coverage after the owner confirms an observation',async t=>{
@@ -258,23 +259,23 @@ test('CN2-04 a new run reuses the reviewed coverage after the owner confirms an 
  await f.add('repeat','Generated confirmed observation.');
  const first=await f.post(['repeat']);
  await f.until(async()=>(await f.read(first.id)).state==='completed');
- const [pending]=f.reader.memories.page({status:'proposed',layer:'observation'}).items;
+ const [pending]=(await f.reader.memories.page({status:'proposed',layer:'observation'})).items;
  assert.ok(pending);
- const confirmed=f.reader.memories.publish(pending.id,pending.version);
+ const confirmed=await f.reader.memories.publish(pending.id,pending.version);
  const before=f.calls.filter(call=>call.kind==='memory').length;
  const second=await f.post(['repeat']);
  assert.notEqual(second.id,first.id);
  await f.until(async()=>(await f.read(second.id)).state==='completed');
  assert.equal(f.calls.filter(call=>call.kind==='memory').length,before);
- assert.deepEqual(f.reader.memories.page({status:'published',layer:'observation'}).items.map(memory=>memory.id),[confirmed.id]);
- assert.equal(f.reader.memories.page({status:'proposed'}).items.length,0);
+ assert.deepEqual((await f.reader.memories.page({status:'published',layer:'observation'})).items.map(memory=>memory.id),[confirmed.id]);
+ assert.equal((await f.reader.memories.page({status:'proposed'})).items.length,0);
  assert.equal((await f.view(second.id)).counts.memories,0);
 });
 
 test('CN2-05 skips a source whose authorization has expired and reports it beside healthy work',async t=>{
  const f=await fixture(t),unavailable=await f.add('expired','GENERATED_EXPIRED_BODY');
  await f.add('healthy','Generated healthy original.');
- f.sources.reportStatus('expired',{state:'permission_required',code:'generated-expired'});
+ await f.sources.reportStatus('expired',{state:'permission_required',code:'generated-expired'});
  const run=await f.post(['expired','healthy']);
  await f.until(async()=>(await f.read(run.id)).state==='completed');
  const expected={state:'completed',counts:{sources:1,materials:1,memories:1,ideas:1,feed:0,skippedSources:1}};
@@ -282,7 +283,7 @@ test('CN2-05 skips a source whose authorization has expired and reports it besid
  assert.ok(f.calls.every(call=>!call.ids.includes(unavailable.id)&&!call.sourceIds.includes('expired')));
  assert.doesNotMatch(JSON.stringify(f.contexts),/GENERATED_EXPIRED_BODY/);
  assert.deepEqual((await f.view(run.id,{kind:'selection',sourceIds:['healthy']})).counts,{sources:1,materials:1,memories:1,ideas:1,feed:0});
- f.sources.reportStatus('expired',{state:'idle'});
+ await f.sources.reportStatus('expired',{state:'idle'});
  await f.restart();
  assert.deepEqual(await f.view(run.id),expected,'a resumed connector cannot change a completed selection');
 });
@@ -293,19 +294,18 @@ test('CN2-05 a revoked source cannot commit held Memory and the healthy source s
  await f.add('revoked','Generated held original.','ready','selected','2020-01-03T00:00:00Z');
  const run=await f.post(['revoked','healthy']);
  await f.until(()=>f.calls.some(call=>call.sourceIds.includes('revoked')));await hold.entered.promise;
- f.store.db.exec('BEGIN IMMEDIATE');
- f.sources.reportStatus('revoked',{state:'permission_required',code:'generated-rolled-back-expiration'});
- f.store.db.exec('ROLLBACK');
+ await assert.rejects(f.store.db.transaction(async()=>{await f.sources.reportStatus('revoked',{state:'permission_required',code:'generated-rolled-back-expiration'});
+ throw Error('generated outer rollback');}),/generated outer rollback/);
  await Promise.resolve();
  const active=await f.read(run.id);
  assert.equal(active.counts.skippedSources,undefined,'a rolled-back source write cannot withdraw the in-flight job');
  assert.equal(active.items.find(item=>item.material.sourceId==='revoked')?.memory?.status,'running');
- f.sources.reportStatus('revoked',{state:'permission_required',code:'generated-expired'});
+ await f.sources.reportStatus('revoked',{state:'permission_required',code:'generated-expired'});
  hold.release.release();
  await f.until(async()=>(await f.read(run.id)).state==='completed');
  assert.deepEqual(await f.view(run.id),{state:'completed',counts:{sources:1,materials:1,memories:1,ideas:1,feed:0,skippedSources:1}});
- const [memory]=f.reader.memories.page({status:'published'}).items;
- assert.match(f.reader.memories.get(memory.id).statement,/Generated second original/);
+ const [memory]=(await f.reader.memories.page({status:'published'})).items;
+ assert.match((await f.reader.memories.get(memory.id)).statement,/Generated second original/);
  assert.equal(f.calls.filter(call=>call.sourceIds.includes('revoked')).length,1,'revocation fences the independent review and commit');
 });
 
@@ -315,17 +315,17 @@ test('CN2-05 replaces held analysis when another source is withdrawn from its se
  await f.add('healthy','Generated healthy original.','ready','selected','2020-01-03T00:00:00Z');
  const run=await f.post(['healthy','withdrawn']);
  await f.until(()=>f.calls.some(call=>call.kind==='assistant'));await hold.entered.promise;
- f.sources.reportStatus('withdrawn',{state:'permission_required',code:'generated-expired'});
+ await f.sources.reportStatus('withdrawn',{state:'permission_required',code:'generated-expired'});
  await f.onboarding.tick();hold.release.release();
  await f.until(async()=>(await f.read(run.id)).state==='completed');
  assert.deepEqual(await f.view(run.id),{state:'completed',counts:{sources:1,materials:1,memories:1,ideas:1,feed:0,skippedSources:1}});
  assert.equal(f.calls.filter(call=>call.kind==='assistant').length,2,'the healthy item is reanalyzed under the reduced grant');
- assert.equal(f.cards.page({scope:all}).items.length,1,'only the analysis under the reduced grant publishes');
+ assert.equal((await f.cards.page({scope:all})).items.length,1,'only the analysis under the reduced grant publishes');
 });
 
 test('invalid or empty starts create no model work and failure stays visible without disclosing an unselected source',async t=>{
  const f=await fixture(t),selected=await f.add('selected','Generated chosen body.'),hidden=await f.add('hidden','GENERATED_HIDDEN_BODY');
- await f.add('broken','Generated failed extraction.','failed');f.sources.register({id:'empty',name:'Generated empty',kind:'custom',deviceId:'generated',platform:'import'});
+ await f.add('broken','Generated failed extraction.','failed');await f.sources.register({id:'empty',name:'Generated empty',kind:'custom',deviceId:'generated',platform:'import'});
  for(const payload of [{sources:[],window:{days:30}},{sources:['selected'],window:{days:0}},{sources:['selected'],window:{days:30},materialRefs:[selected.material.ref]}]){
   const invalid=await f.app.inject({method:'POST',url:'/api/assistant/onboarding',headers,payload});assert.equal(invalid.statusCode,400,invalid.body);
  }
@@ -342,22 +342,25 @@ test('replacing or forgetting a selected original cannot widen the historical gr
  const f=await fixture(t),note=await f.add('replace','Generated pending original.','pending'),run=await f.post(['replace']);
  await f.sources.upsert('replace',{externalId:'selected',revision:'unselected-v2',observedAt:at,kind:'message',layer:'original',text:'GENERATED_UNSELECTED_REPLACEMENT'});
  await f.onboarding.tick();assert.equal(f.calls.length,0);assert.equal((await f.read(run.id)).items.length,0);
- const item=f.store.db.prepare("SELECT json_extract(metadata_json,'$.selection_id') AS selection_id FROM assistant_control_state WHERE kind='assistant_onboarding_item' AND item_id=?").get(run.id)!;
- f.materials.forget(note.material.id);
- assert.equal(f.store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(item.selection_id)!.input_json,null);
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM assistant_control_state WHERE kind='assistant_onboarding_item' AND item_id=?").get(run.id)!.n,0);
+ const item=(await f.store.db.get("SELECT (metadata_json#>>'{selection_id}') AS selection_id FROM assistant_control_state WHERE kind='assistant_onboarding_item' AND item_id=$1", [run.id]))!;
+ await f.materials.forget(note.material.id);
+ assert.equal((await f.store.db.get('SELECT input_json FROM task_records WHERE id=$1', [item.selection_id]))!.input_json,null);
+ assert.equal((await f.store.db.get("SELECT count(*) n FROM assistant_control_state WHERE kind='assistant_onboarding_item' AND item_id=$1", [run.id]))!.n,0);
 });
 
 test('an interrupted progress write rolls back assistant admission instead of leaving an orphan model call',async t=>{
  const f=await fixture(t);await f.add('checkpoint','Generated checkpoint input.');
- f.store.db.exec(`CREATE TRIGGER generated_onboarding_checkpoint_failure BEFORE UPDATE OF metadata_json ON assistant_control_state
-  WHEN new.kind='assistant_onboarding_item' AND json_extract(new.metadata_json,'$.followup_id') IS NOT NULL BEGIN SELECT RAISE(ABORT,'Generated checkpoint failure'); END;`);
+ await f.store.db.exec(`CREATE FUNCTION fail_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN RAISE EXCEPTION 'Generated checkpoint failure'; END $$;
+  CREATE TRIGGER generated_onboarding_checkpoint_failure BEFORE UPDATE OF metadata_json ON assistant_control_state
+  FOR EACH ROW WHEN (new.kind='assistant_onboarding_item' AND new.metadata_json->>'followup_id' IS NOT NULL)
+  EXECUTE FUNCTION fail_checkpoint();`);
  const run=await f.post(['checkpoint']);
  await f.until(async()=>{const progress=await f.read(run.id);return progress.failed===1;});
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.onboarding.analysis'").get()!.n,0);
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='batch.item'").get()!.n,0);
+ assert.equal((await f.store.db.get("SELECT count(*) n FROM task_records WHERE kind='assistant.onboarding.analysis'"))!.n,0);
+ assert.equal((await f.store.db.get("SELECT count(*) n FROM jobs WHERE kind='batch.item'"))!.n,0);
  assert.equal(f.calls.filter(call=>call.kind==='assistant').length,0,'failed admission does not send a model request');
- assert.equal(f.reader.memories.page().items.length,1,'the earlier reviewed Memory checkpoint is retained');
+ assert.equal((await f.reader.memories.page()).items.length,1,'the earlier reviewed Memory checkpoint is retained');
 });
 
 test('assembled server mounts owner-only onboarding commands without enabling automatic processing',async t=>{
@@ -372,23 +375,23 @@ test('assembled server mounts owner-only onboarding commands without enabling au
  const forbidden=await node.app.inject({method:'POST',url:'/api/assistant/onboarding',headers:{authorization:'Bearer '+collector.token},payload:{}});assert.equal(forbidden.statusCode,403);
  const id=randomUUID(),note=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt:new Date(Date.now()-86400000).toISOString(),text:'Generated host onboarding material.'}});
  assert.equal(note.statusCode,201,note.body);await node.materialOrganizer.tick(100);
- const material=node.materials.list({kind:'mote.note'}).items.find(value=>value.origin.externalId===id);assert.ok(material);
+ const material=(await node.materials.list({kind:'mote.note'})).items.find(value=>value.origin.externalId===id);assert.ok(material);
  const response=await node.app.inject({method:'POST',url:'/api/assistant/onboarding',headers,payload:{sources:[material.origin.sourceId],window:{days:30}}});
  assert.equal(response.statusCode,202,response.body);const run=onboardingStartResultSchema.parse(response.json());
  const progress=await node.app.inject({method:'GET',url:'/api/assistant/onboarding/'+run.id,headers});
  assert.equal(progress.statusCode,200,progress.body);assert.equal(onboardingViewSchema.parse(progress.json()).counts.materials,1);
- assert.equal(node.modelAuthorization.view().state,'off','manual onboarding never opens background processing');
+ assert.equal((await node.modelAuthorization.view()).state,'off','manual onboarding never opens background processing');
 });
 
 
 test('a completed zero-batch Memory job recovers its valid saved empty follow-up after a transient result write failure without a new model call',async t=>{
  const f=await fixture(t,{noSuggestions:true});await f.add('save-recovery','Generated current original with no supported suggestion.');
  const first=await f.post(['save-recovery']);await f.until(async()=>(await f.read(first.id)).state==='completed');
- f.store.db.exec("CREATE TEMP TRIGGER generated_followup_save_failure BEFORE UPDATE OF state ON task_records WHEN old.kind='assistant.onboarding.analysis' AND new.state='succeeded' BEGIN SELECT RAISE(ABORT,'generated transient result write failure'); END");
+ await f.store.db.exec("CREATE FUNCTION generated_followup_save_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF old.kind='assistant.onboarding.analysis' AND new.state='succeeded' THEN RAISE EXCEPTION 'generated transient result write failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER generated_followup_save_failure BEFORE UPDATE OF state ON task_records FOR EACH ROW EXECUTE FUNCTION generated_followup_save_failure();");
  const second=await f.post(['save-recovery']);await f.until(async()=>(await f.read(second.id)).failed===1);
  const failed=await f.read(second.id),item=failed.items[0];assert.equal(item.reason,'understanding_unavailable');assert.equal(item.memory?.status,'completed');assert.equal(item.memory?.totalBatches,0);
- const batch=f.store.db.prepare("SELECT b.state FROM task_records f JOIN task_records b ON b.operation_id=f.operation_id WHERE f.id=? AND b.kind='batch'").get(item.taskId!);assert.equal(batch?.state,'succeeded');
- const before=f.calls.length;f.store.db.exec('DROP TRIGGER generated_followup_save_failure');
+ const batch=await f.store.db.get("SELECT b.state FROM task_records f JOIN task_records b ON b.operation_id=f.operation_id WHERE f.id=$1 AND b.kind='batch'", [item.taskId!]);assert.equal(batch?.state,'succeeded');
+ const before=f.calls.length;await f.store.db.exec('DROP TRIGGER generated_followup_save_failure ON task_records; DROP FUNCTION generated_followup_save_failure()');
  await f.until(async()=>(await f.read(second.id)).state==='completed');
  const recovered=await f.read(second.id);assert.equal(recovered.failed,0);assert.equal(recovered.items[0].reason,undefined);assert.deepEqual(recovered.items[0].result?.cardIds,[]);
  assert.equal(f.calls.length,before,'recovery validates and saves the existing model result instead of repeating processing');

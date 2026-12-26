@@ -20,7 +20,7 @@ export interface MemoryPhaseReviewDependencies {
   readonly prepareReviewRequest?:PrepareMemoryReviewRequest;
   readonly deletions?:MemoryDeletions;
   /** Exact current original/model snapshot for review freshness checks. */
-  readonly snapshot?:(input:QueryInput,result:QueryResult)=>string;
+  readonly snapshot?:(input:QueryInput,result:QueryResult)=>string|Promise<string>;
   readonly taskInstructions?:string;
 }
 export interface MemoryPhasePipelineDependencies {
@@ -58,19 +58,19 @@ const unavailable=()=>new StoreError('Memory phase pipeline is unavailable',503)
  * writes the phase pipeline's durable job/range state but cannot admit work,
  * retry, call a model or publish. */
 export function createMemoryOwnerContinuations(pipeline:MemoryPipeline):MemoryOwnerContinuationPort {
-  const view=(id:string):MemoryOwnerWorkView=>{
-    const job=pipeline.get(id);
+  const view=async(id:string):Promise<MemoryOwnerWorkView>=>{
+    const job=await pipeline.get(id);
     return {id:job.id,status:job.status,batches:job.batches.map(({id,evidenceRanges})=>({id,evidenceRanges}))};
   };
   const continuations:MemoryOwnerContinuationPort={
     read:view,
-    scope:(jobId,batchId,key)=>{
-      const {job,member,strategy}=pipeline.ownerQuestionScope(jobId,batchId,key),{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters}=job;
+    scope:async(jobId,batchId,key)=>{
+      const {job,member,strategy}=await pipeline.ownerQuestionScope(jobId,batchId,key),{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters}=job;
       return {job:{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters},member,strategy};
     },
     validateScopes:requests=>pipeline.validateOwnerQuestionScopes(requests),
     assertCurrent:(jobId,ref,ids)=>pipeline.assertOwnerContinuationCurrent(jobId,ref,ids),
-    create:input=>view(pipeline.create(input).id),
+    create:async input=>view((await pipeline.create(input)).id),
     link:(jobId,batchId,continuation,key)=>pipeline.continuedOwnerQuestion(jobId,batchId,continuation,key),
     closeGap:(jobId,batchId,key,reason)=>pipeline.closeOwnerQuestion(jobId,batchId,key,reason),
     wakeResolved:(jobId,continuationJobId)=>pipeline.wakeOwnerQuestion(jobId,continuationJobId),
@@ -88,7 +88,7 @@ export function createMemoryOwnerContinuations(pipeline:MemoryPipeline):MemoryOw
 export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDependencies):MemoryPhasePipelinePlatform {
   let phase:'created'|'preparing'|'prepared'|'active'|'quiescing'|'stopped'='created';
   let pipeline:MemoryPipeline|undefined,continuations:MemoryOwnerContinuationPort|undefined,closing:Promise<void>|undefined;
-  let disposeQuestions:(()=>void)|undefined;
+  let disposeQuestions:(()=>Promise<void>)|undefined;
   let stopTimer:(()=>void)|undefined,draining=false;
   const mounted=new WeakSet<FastifyInstance>();
   const clearPoll=()=>{stopTimer?.();stopTimer=undefined;};
@@ -127,7 +127,7 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
     const errors:unknown[]=[];
     phase='stopped';clearPoll();
     pipeline=undefined;continuations=undefined;disposeQuestions=undefined;
-    try{withdrawQuestions?.();}catch(error){errors.push(error);}
+    try{await withdrawQuestions?.();}catch(error){errors.push(error);}
     if(owned)try{await owned.close();}catch(error){errors.push(error);}
     if(errors.length)throw new AggregateError(errors,'Memory phase pipeline disposal failed');
   })().finally(()=>{closing=undefined;});
@@ -147,11 +147,12 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
         writable:()=>phase==='active',
       });
     },
-    prepare(){
+    async prepare(){
       if(phase!=='created'&&phase!=='stopped')throw unavailable();
       phase='preparing';
       try{
         const owned=new MemoryPipeline({...dependencies.pipeline,phases:{...dependencies.pipeline.phases,review:runReview}});
+        try{await owned.initialize();}catch(error){await owned.close();throw error;}
         pipeline=owned;continuations=createMemoryOwnerContinuations(owned);
         phase='prepared';
       }catch(error){
@@ -159,12 +160,12 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
         throw error;
       }
     },
-    start(){
+    async start(){
       if(phase!=='prepared'&&phase!=='quiescing')throw unavailable();
       const owned=readable().pipeline,current=readable().continuations;
       owned.start();
       try{
-        if(dependencies.ownerQuestions&&dependencies.materials)disposeQuestions=installMemoryOwnerQuestions({
+        if(dependencies.ownerQuestions&&dependencies.materials)disposeQuestions=await installMemoryOwnerQuestions({
           questions:dependencies.ownerQuestions,continuations:current,
           materials:dependencies.materials,store:dependencies.pipeline.store,query:dependencies.review.query,
         });
@@ -172,17 +173,17 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
         startPoll();
       }catch(error){
         phase='quiescing';
-        disposeQuestions?.();disposeQuestions=undefined;
+        await disposeQuestions?.();disposeQuestions=undefined;
         owned.quiesce();
         throw error;
       }
     },
-    quiesce(_reason?:StopReason){
+    async quiesce(_reason?:StopReason){
       if(phase!=='active')return;
       phase='quiescing';clearPoll();
       // A withdrawn provider rejects a late reply before it can create a
       // continuation; the accepted pipeline work keeps draining.
-      disposeQuestions?.();disposeQuestions=undefined;
+      await disposeQuestions?.();disposeQuestions=undefined;
       pipeline?.quiesce();
     },
     async stop(_reason?:StopReason){await close();},

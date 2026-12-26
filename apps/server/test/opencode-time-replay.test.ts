@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -17,15 +18,14 @@ import { SourcePipelineRuntime } from '../src/source-pipelines.js';
 import { SourceStore } from '../src/sources.js';
 import { testScope } from './fixtures/plugin-scope.js';
 
-function readSessionMeta(store: Store, sourceId: string): CodingSessionSummary & { heads: StoredCodingEventHead[] } {
-  const row = store.db
-    .prepare("SELECT metadata_json FROM items WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%' LIMIT 1")
-    .get(sourceId) as { metadata_json: string } | undefined;
+async function readSessionMeta(store: Store, sourceId: string): Promise<CodingSessionSummary & { heads: StoredCodingEventHead[] }> {
+  const row = await store.db
+    .get("SELECT metadata_json::text AS metadata_json FROM items WHERE source_id=$1 AND modality='conversation' AND external_id LIKE 'coding-session:%' LIMIT 1", [sourceId]) as { metadata_json: string } | undefined;
   assert.ok(row, 'expected coding conversation item row');
   const parsed = JSON.parse(row.metadata_json) as { codingSession: CodingSessionSummary & { events?: unknown; revisions?: unknown } };
   assert.equal(parsed.codingSession.events, undefined, 'events must not be inlined inside items.metadata_json');
   assert.equal(parsed.codingSession.revisions, undefined, 'revisions must not be inlined inside items.metadata_json');
-  const heads = readCodingSessionEvents(store.db, sourceId, parsed.codingSession.group);
+  const heads = await readCodingSessionEvents(store.db, sourceId, parsed.codingSession.group);
   return { ...parsed.codingSession, heads };
 }
 
@@ -34,6 +34,7 @@ test('rescanning OpenCode repairs recorded times under stable event identities w
   const databasePath = join(root, 'opencode.db');
   const at = Date.parse('2026-09-21T14:13:20Z');
   const session = 'generated-session';
+ // Generated OpenCode input uses its own file format. Central opens PostgreSQL.
   const database = new DatabaseSync(databasePath);
   try {
     database.exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT NOT NULL,title TEXT,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL);
@@ -49,7 +50,7 @@ CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT NOT NULL,type 
   } finally {
     database.close();
   }
-  const store = new Store(join(root, 'central'));
+  const store = await openTestStore(join(root, 'central'));
   const materials = new MaterialStore(store);
   const runtime = new SourcePipelineRuntime(store, materials, [], testScope(t));
   await runtime.ready;
@@ -57,11 +58,11 @@ CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT NOT NULL,type 
   t.after(async () => {
     await sourceWork.close();
     await runtime.close();
-    store.close();
+    await store.close();
     await rm(root, { recursive: true, force: true });
   });
   const source = { ...DEFAULT_SOURCE_OPTIONS, id: 'generated-opencode', name: 'Generated OpenCode', kind: 'coding-agent', agent: 'opencode' as const, path: databasePath, deviceId: 'generated-device', platform: 'macos' as const, enabled: true };
-  sources.register({ id: source.id, name: source.name, kind: source.kind, deviceId: source.deviceId, platform: source.platform });
+  await sources.register({ id: source.id, name: source.name, kind: source.kind, deviceId: source.deviceId, platform: source.platform });
   const currentAdapter = builtInSourceAdapters().get('coding-agent');
   const adapters = new SourceAdapterRegistry().register({ ...currentAdapter, version: currentAdapter.version + 1 });
   const statePath = join(root, 'source.json');
@@ -96,7 +97,7 @@ CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT NOT NULL,type 
   };
   await engine.stage(legacy, false, '2026-10-01T00:00:00Z');
   await engine.flush(source, request);
-  const initialMeta = readSessionMeta(store, source.id);
+  const initialMeta = await readSessionMeta(store, source.id);
   const group = initialMeta.group;
   const originals = initialMeta.heads;
   assert.equal(originals.length, 7);
@@ -126,7 +127,7 @@ CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT NOT NULL,type 
   assert.equal(drained.complete, false);
   assert.deepEqual((drained.checkpoint as CodingCheckpoint).opencode!.sessions[session].incomplete, ['running']);
 
-  const meta = readSessionMeta(store, source.id);
+  const meta = await readSessionMeta(store, source.id);
   const repaired = meta.heads;
   const oldById = new Map(originals.map(head => [head.externalId, head]));
   const legacyById = new Map(legacy.items.map(item => [item.externalId, item]));
@@ -149,18 +150,18 @@ CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT NOT NULL,type 
     }
     if (legacyItem.document!.timeBasis === 'unknown') {
       assert.notEqual(head.revision, old.revision);
-      assert.equal(head.observedAt, correctedAt);
+      assert.equal(head.observedAt, new Date(correctedAt).toISOString());
     } else {
       assert.equal(head.revision, old.revision);
     }
   }
   assert.ok(!JSON.stringify(repaired).includes('Generated tool output'), 'raw tool output must not be persisted');
   assert.equal(meta.eventCount, 12);
-  const currentCheckpoint = runtime.groupCheckpoint(source.id, group);
+  const currentCheckpoint = await runtime.groupCheckpoint(source.id, group);
   await engine.stage(await scan(), false, '2026-10-03T00:00:00Z');
   await engine.flush(source, request);
-  assert.equal(runtime.groupCheckpoint(source.id, group), currentCheckpoint);
-  assert.equal(readSessionMeta(store, source.id).eventCount, 12);
+  assert.equal(await runtime.groupCheckpoint(source.id, group), currentCheckpoint);
+  assert.equal((await readSessionMeta(store, source.id)).eventCount, 12);
   assert.equal(engine.status().pending, 0);
   assert.ok(!JSON.stringify(repaired).includes('Generated unfinished reply'));
 });

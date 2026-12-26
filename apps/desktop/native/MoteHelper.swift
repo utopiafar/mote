@@ -194,6 +194,8 @@ struct MoteHelper {
 static func main() {
 do {
     switch CommandLine.arguments.dropFirst().first ?? "" {
+    case "watch-roots":
+        watchSourceRoots()
     case "daemon":
         runNativeDaemon()
     case "permission-settings-window":

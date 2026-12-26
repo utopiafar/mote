@@ -1,103 +1,81 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {DatabaseSync,constants} from 'node:sqlite';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {installSchemaPlan,type SchemaInstallation} from '../src/schema-installation.js';
-import {unifiedStorageSchemaInstallation} from '../src/unified-storage.js';
-import {assetSchemaInstallation,archivedFilesSchemaInstallation,evidenceMaterialLineageSchemaInstallation,evidenceDependenciesWithoutMaterialsInstallation,evidenceDependenciesWithMaterialsInstallation} from '../src/asset-evidence-schema.js';
-import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {ArchivedFileStore} from '../src/archived-files.js';
-import {installEvidenceDependencies} from '../src/evidence-dependencies.js';
+import {installPgEpoch8Schema} from '../src/pg-schema.js';
+import {createTestPgDatabase,openTestStore} from './helpers/pg-test-harness.js';
+import {checkInstallRetry,schemaSnapshot} from './helpers/pg-catalog.js';
 
-const schema=(db:DatabaseSync)=>db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
-const table=(db:DatabaseSync,name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-// V2 installs the shared storage first. Asset-specific steps now remove the
-// retired projections, and a failure partway through must roll that removal back.
-const plan=(entry:SchemaInstallation)=>entry.requires.includes('unified-storage')?[unifiedStorageSchemaInstallation,entry]:[entry];
-const denyDrop=(name:string,operation=Number(constants.SQLITE_DROP_TABLE))=>(db:DatabaseSync)=>
- db.setAuthorizer((code,object)=>code===operation&&object===name?constants.SQLITE_DENY:constants.SQLITE_OK);
-const repair=(db:DatabaseSync)=>db.setAuthorizer(null);
-const cases:Array<{installation:SchemaInstallation;setup:(db:DatabaseSync)=>void;fault:(db:DatabaseSync)=>void;repair:(db:DatabaseSync)=>void;label?:string}>=[
- {installation:assetSchemaInstallation,setup:db=>db.exec('CREATE TABLE asset_parts(marker);CREATE TABLE asset_pins(marker)'),fault:denyDrop('asset_pins'),repair},
- {installation:archivedFilesSchemaInstallation,setup:db=>db.exec('CREATE TABLE capture_files(marker);CREATE TABLE file_blobs(marker)'),fault:denyDrop('file_blobs'),repair},
- {installation:evidenceMaterialLineageSchemaInstallation,setup:db=>{
-   installSchemaPlan(db,[unifiedStorageSchemaInstallation]);
-   db.exec('CREATE TABLE artifact_material_inputs(marker)');
- },fault:denyDrop('artifact_material_inputs'),repair},
- {installation:assetSchemaInstallation,label:'capture references',setup:db=>db.exec(`
-   CREATE TRIGGER asset_captures_insert AFTER INSERT ON generated_outer BEGIN SELECT 1; END;
-   CREATE TRIGGER asset_captures_update AFTER UPDATE ON generated_outer BEGIN SELECT 1; END;`),
-  fault:denyDrop('asset_captures_update',constants.SQLITE_DROP_TRIGGER),repair},
- {installation:evidenceDependenciesWithoutMaterialsInstallation,setup:db=>db.exec("CREATE VIEW evidence_dependency_edges AS SELECT 'generated-old' parent_kind"),fault:db=>db.setAuthorizer(code=>code===constants.SQLITE_CREATE_VIEW?constants.SQLITE_DENY:constants.SQLITE_OK),repair:db=>db.setAuthorizer(null)},
-];
+// The shared installer owns these objects. Replace late SQLite DROP denials
+// (parts, archived blobs, material inputs, capture triggers and dependency
+// edges) with PostgreSQL DDL refusals on the corresponding live indexes.
+for(const index of ['asset_pins_hash','items_asset','evidence_links_material','asset_references_hash','evidence_links_target']){
+ for(const nested of [false,true])test(`asset dependency DDL failure restores ${index}${nested?' and caller transaction':''}`,async t=>{
+  const {db,close}=await createTestPgDatabase({empty:true});t.after(close);
+  await checkInstallRetry(db,index,nested);
+ });
+}
 
-for(const entry of cases)for(const nested of [false,true])test(`native tail failure restores ${entry.label??entry.installation.owner}${nested?' and caller transaction/savepoint; outer rollback retries':''}`,()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  db.exec('PRAGMA foreign_keys=ON;CREATE TABLE generated_outer(value TEXT)');entry.setup(db);entry.fault(db);
-  if(nested)db.exec("BEGIN;INSERT INTO generated_outer VALUES('before');SAVEPOINT generated_caller");
-  const before=schema(db);
-  assert.throws(()=>installSchemaPlan(db,plan(entry.installation)),/not authorized|already (a table|an index) named/);assert.deepEqual(schema(db),before);assert.equal(db.isTransaction,nested);
-  if(nested){db.exec("INSERT INTO generated_outer VALUES('after');ROLLBACK TO generated_caller;RELEASE generated_caller");assert.deepEqual(db.prepare('SELECT value FROM generated_outer').all().map(row=>row.value),['before']);}
-  entry.repair(db);installSchemaPlan(db,plan(entry.installation));const installed=schema(db);assert.notDeepEqual(installed,before);assert.equal(db.isTransaction,nested);
-  if(nested){
-   db.exec('ROLLBACK');assert.deepEqual(schema(db),before);entry.repair(db);installSchemaPlan(db,plan(entry.installation));assert.deepEqual(schema(db),installed);assert.equal(db.isTransaction,false);
-  }
-  installSchemaPlan(db,plan(entry.installation));assert.deepEqual(schema(db),installed);
- }finally{db.setAuthorizer(null);db.close();}
+test('epoch installer requires actual output and asset tables and leaves no retired projections',async t=>{
+ const {db,close}=await createTestPgDatabase({empty:true});t.after(close);
+ for(const name of ['assets','item_outputs']){
+  await db.exec(`CREATE VIEW ${name} AS SELECT 'generated' id`);
+  const before=await schemaSnapshot(db);
+  await assert.rejects(installPgEpoch8Schema(db),error=>['42809','42703'].includes(error.code));
+  assert.deepEqual(await schemaSnapshot(db),before);
+  await db.exec(`DROP VIEW ${name}`);
+ }
+ await installPgEpoch8Schema(db);
+ const schema=await schemaSnapshot(db);
+ for(const name of ['assets','asset_pins','asset_references','items','item_outputs'])assert.ok(schema.some(row=>row.name===name&&row.type==='r'),name);
+ for(const name of ['captures','material_heads','asset_parts','capture_files','file_blobs','artifact_material_inputs','archived_files'])
+  assert.ok(!schema.some(row=>row.name===name),name);
+ await assert.rejects(db.run("INSERT INTO asset_references(owner_type,owner_id,role,asset_hash) VALUES('item','generated','file','missing')"),{code:'23503'});
 });
 
-test('asset evidence owners validate actual prerequisites without activating unrelated schemas',()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  for(const step of [archivedFilesSchemaInstallation,assetSchemaInstallation]){
-   assert.throws(()=>installSchemaPlan(db,[step]),/missing owner unified-storage/);
-   assert.deepEqual(schema(db),[]);
-  }
-  assert.throws(()=>installSchemaPlan(db,[evidenceMaterialLineageSchemaInstallation]),/table:item_outputs/);
-  db.exec("CREATE VIEW item_outputs AS SELECT 'generated' id");
-  assert.throws(()=>installSchemaPlan(db,[evidenceMaterialLineageSchemaInstallation]),/table:item_outputs/);
-  db.exec('DROP VIEW item_outputs');
-  installSchemaPlan(db,plan(assetSchemaInstallation));
-  assert.equal(table(db,'assets'),true);
-  for(const name of ['captures','material_heads','memories','asset_references','asset_pins','artifact_material_inputs'])assert.equal(table(db,name),false);
- }finally{db.close();}
+test('dependency view resolves forward references with and without material anchors across outer rollback',async t=>{
+ const {db,close}=await createTestPgDatabase();t.after(close);
+ await db.exec(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id)
+   VALUES('memory','generated-memory','item','generated-original')`);
+ const read=()=>db.all("SELECT parent_kind,parent_id FROM evidence_dependency_edges WHERE child_kind='memory' AND child_id='generated-memory'");
+ const original=[{parent_kind:'capture',parent_id:'generated-original'}],before=await schemaSnapshot(db);
+ assert.deepEqual(await read(),original);
+ const rollback=Error('rollback generated anchor');
+ const publish=async()=>{
+  await db.exec(`INSERT INTO material_state(id,item_id,kind,revision,content_text)
+    VALUES('me:generated-original','generated-material','material_evidence','1','generated-original')`);
+  await installPgEpoch8Schema(db);
+  assert.deepEqual(await read(),[{parent_kind:'material_evidence',parent_id:'generated-original'}]);
+ };
+ await assert.rejects(db.transaction(async()=>{await publish();throw rollback;}),error=>error===rollback);
+ assert.deepEqual(await schemaSnapshot(db),before);assert.deepEqual(await read(),original);
+ await publish();assert.deepEqual(await schemaSnapshot(db),before);
 });
 
-test('dependency view preserves both material variants and forward references across outer rollback',()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  installSchemaPlan(db,[evidenceDependenciesWithoutMaterialsInstallation]);const original=schema(db);assert.equal(table(db,'memories'),false);assert.equal(table(db,'material_evidence'),false);
-  db.exec('BEGIN');installSchemaPlan(db,[evidenceDependenciesWithMaterialsInstallation]);assert.match(String(db.prepare("SELECT sql FROM sqlite_master WHERE name='evidence_dependency_edges'").get()!.sql),/FROM evidence_links d .*d.owner_type='material_anchor'/);db.exec('ROLLBACK');assert.deepEqual(schema(db),original);
-  installSchemaPlan(db,[evidenceDependenciesWithMaterialsInstallation]);assert.notDeepEqual(schema(db),original);
- }finally{db.close();}
-});
-
-test('asset producer projections reconnect after caller rollback and preserve live references',t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-asset-projection-')),store=new Store(directory);
- t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
- const db=store.db;
- db.exec('CREATE TABLE archived_files(marker);BEGIN');
- new ArchivedFileStore(store);assert.equal(table(db,'archived_files'),false);
- db.exec('ROLLBACK');assert.equal(table(db,'archived_files'),true);
- const files=new ArchivedFileStore(store),bytes=Buffer.from('Generated live asset'),file=files.put({name:'generated.bin',bytes});
- assert.equal(table(db,'archived_files'),false);
- assert.equal(db.prepare("SELECT asset_hash FROM items WHERE id=? AND kind='archived_file'").get(file.id)!.asset_hash,file.hash);
- assert.equal(db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='asset_pin'").get()!.n,0);
- store.assets.sweep();assert.deepEqual(files.read(file.id),bytes);
+test('archived file publication reconnects after caller rollback and preserves live asset references',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-asset-projection-')),store=await openTestStore(directory);
+ t.after(async()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
+ const {db}=store,bytes=Buffer.from('Generated live asset'),rollback=Error('rollback generated file');
+ const put=()=>new ArchivedFileStore(store).put({name:'generated.bin',bytes});
+ await assert.rejects(db.transaction(async()=>{await put();throw rollback;}),error=>error===rollback);
+ assert.deepEqual(await db.all("SELECT id FROM items WHERE kind='archived_file'"),[]);
+ const files=new ArchivedFileStore(store),file=await put();
+ assert.equal((await db.get("SELECT asset_hash FROM items WHERE id=$1 AND kind='archived_file'",[file.id]))!.asset_hash,file.hash);
+ assert.equal((await db.get("SELECT count(*) n FROM asset_pins"))!.n,0);
+ await store.assets.sweep();assert.deepEqual(await files.read(file.id),bytes);
 });
 
 test('archived asset capture evidence survives restart then deletion removes attachments and read authority',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-asset-evidence-restart-'));let store=new Store(directory);
- t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
- let files=new ArchivedFileStore(store),sources=new SourceStore(store);installEvidenceDependencies(store);
- const bytes=Buffer.from('Generated original evidence bytes'),file=files.put({name:'generated.txt',mimeType:'text/plain',bytes});sources.register({id:'generated-upload',name:'Generated upload',kind:'upload',deviceId:'generated',platform:'import',retention:'archive'});
- const capture=await sources.upsert('generated-upload',{externalId:'generated-entry',revision:'v1',observedAt:'2026-11-17T00:00:00Z',kind:'file',layer:'original',text:'Generated authored evidence',document:{fileId:file.id,timeBasis:'unknown',contentRole:'authored'}});files.attach(capture.id,[file.id]);
- assert.equal(store.evidence([capture.id])[0].provenance?.document?.fileId,file.id);assert.deepEqual(files.read(file.id),bytes);const hash=file.hash;
- store.close();store=new Store(directory);files=new ArchivedFileStore(store);sources=new SourceStore(store);installEvidenceDependencies(store);assert.deepEqual(files.read(file.id),bytes);assert.equal(files.listForCapture(capture.id)[0].hash,hash);assert.equal(store.evidence([capture.id]).length,1);
- store.delete(capture.id);assert.equal(store.evidence([capture.id]).length,0);assert.deepEqual(files.listForCapture(capture.id),[]);assert.throws(()=>files.attach(capture.id,[file.id]),{statusCode:409});assert.equal(store.db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='asset_pin'").get()!.n,0);
- store.close();store=new Store(directory);files=new ArchivedFileStore(store);assert.equal(store.evidence([capture.id]).length,0);assert.deepEqual(files.listForCapture(capture.id),[]);
+ const directory=mkdtempSync(join(tmpdir(),'mote-asset-evidence-restart-'));let store=await openTestStore(directory);
+ t.after(async ()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
+ let files=new ArchivedFileStore(store),sources=new SourceStore(store);
+ const bytes=Buffer.from('Generated original evidence bytes'),file=await files.put({name:'generated.txt',mimeType:'text/plain',bytes});await sources.register({id:'generated-upload',name:'Generated upload',kind:'upload',deviceId:'generated',platform:'import',retention:'archive'});
+ const capture=await sources.upsert('generated-upload',{externalId:'generated-entry',revision:'v1',observedAt:'2026-11-17T00:00:00Z',kind:'file',layer:'original',text:'Generated authored evidence',document:{fileId:file.id,timeBasis:'unknown',contentRole:'authored'}});await files.attach(capture.id,[file.id]);
+ assert.equal((await store.evidence([capture.id]))[0].provenance?.document?.fileId,file.id);assert.deepEqual(await files.read(file.id),bytes);const hash=file.hash;
+ await store.close();store=await openTestStore(directory);files=new ArchivedFileStore(store);sources=new SourceStore(store);assert.deepEqual(await files.read(file.id),bytes);assert.equal((await files.listForCapture(capture.id))[0].hash,hash);assert.equal((await store.evidence([capture.id])).length,1);
+ await store.delete(capture.id);assert.equal((await store.evidence([capture.id])).length,0);assert.deepEqual(await files.listForCapture(capture.id),[]);await assert.rejects(async ()=>await files.attach(capture.id,[file.id]),{statusCode:409});assert.equal((await store.db.get("SELECT count(*) n FROM asset_pins"))!.n,0);
+ await store.close();store=await openTestStore(directory);files=new ArchivedFileStore(store);assert.equal((await store.evidence([capture.id])).length,0);assert.deepEqual(await files.listForCapture(capture.id),[]);
 });

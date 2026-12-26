@@ -26,7 +26,7 @@ function observe(value:Bucket,id:string,interval?:Interval){
 const summarize=(value:Bucket)=>({durationMs:value.durationMs,observations:value.observations,...evidence(value)});
 
 /**
- * Consume records ordered by capturedAt - durationMs (enforced by Store's SQLite iterator).
+ * Consume records ordered by capturedAt - durationMs (enforced by the PostgreSQL iterator).
  * Keep only one union end per device/bucket and bounded evidence, never all sample metadata.
  * Only explicit, bounded playing intervals are measured; point observations imply no elapsed playback.
  */

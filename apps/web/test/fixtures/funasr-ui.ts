@@ -65,7 +65,7 @@ export async function audioCentral(t:TestContext,options:{mediaWorker?:{endpoint
  const view=node.processing.view(),policy=structuredClone(view.policy);
  policy.profiles.push({id:'fixture.funasr-reader',name:'Generated reader recipe',processorId:'fixture.funasr-reader',diarizationProcessor:'fixture.cam-reader',parameters:{},summarize:false});policy.rules.unshift({type:'audio/wav',profileId:'fixture.funasr-reader'});
  await node.processing.save({revision:view.revision,settings:node.processing.currentSettings(),policy});
- node.sources.register({id:'generated-audio-ui',name:'Generated audio UI',kind:'upload',deviceId:'generated-audio',platform:'import',retention:'archive'});
+ await node.sources.register({id:'generated-audio-ui',name:'Generated audio UI',kind:'upload',deviceId:'generated-audio',platform:'import',retention:'archive'});
  const calls:{path:string;init:RequestInit}[]=[],responses:{path:string;body:string}[]=[];
  const raw=async(path:string,init:RequestInit={})=>{
   init.signal?.throwIfAborted();calls.push({path,init});

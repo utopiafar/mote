@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import assert from 'node:assert/strict';
 import {spawn, type ChildProcess} from 'node:child_process';
 import {randomBytes, randomUUID} from 'node:crypto';
@@ -48,7 +49,7 @@ try {
   const base = 'https://github.com/generated-fixture/plugin-control/releases/download/v1/';
   const manifest = {
     schemaVersion: 1, id: 'generated.plugin-control', name: 'Generated control package', version: 'fixture-1',
-    runtime: 'worker', entry: 'provider.mjs', archive: {asset: 'adapter.zip', sha256: sha256(archive)},
+    runtime: 'worker', entry: 'provider.mjs', archive: {asset: 'adapter.zip', sha256: sha256(Buffer.from(archive))},
     capabilities: ['calendar.manage'], actionCapabilities: [fixtureCalendarCapability],
     configuration: [{id: 'endpoint', label: 'Generated endpoint', type: 'text', required: true}],
     dependencies: [], access: ['Generated fixture access'],
@@ -69,16 +70,16 @@ try {
   const preview = await request('/api/plugins/resolve', {repository: 'generated-fixture/plugin-control', tag: 'v1'});
   const initial = await request('/api/plugins');
   await request('/api/plugins/install', {operationId: randomUUID(), expectedRevision: initial.revision, previewId: preview.id});
-  const until = async (check: () => boolean, message: string) => {
+  const until = async (check: () => Promise<boolean>, message: string) => {
     const end = Date.now() + 5000;
-    while (!check()) {
+    while (!await check()) {
       assert.ok(Date.now() < end, message);
       await new Promise(done => setTimeout(done, 5));
     }
   };
-  await until(() => Boolean(node.pluginCenter.view().packages[0]) && node.pluginCenter.view().packages[0]!.state !== 'installing',
+  await until(async () => {const [item]=(await node.pluginCenter.view()).packages;return !!item&&item.state!=='installing';},
     'generated plugin installation settles');
-  const packageId = node.pluginCenter.view().packages[0]!.id;
+  const packageId = (await node.pluginCenter.view()).packages[0]!.id;
   const instance = await request('/api/plugin-instances', {operationId: randomUUID(),
     expectedRevision: (await request('/api/plugins')).revision, packageId,
     name: 'Generated control instance', scope: 'default', configuration: {endpoint: 'generated-reference'}});

@@ -16,7 +16,6 @@ import {yieldTurn} from './event-loop-yield.js';
 import {etagMatches} from './file-thumbnails.js';
 import {computeJsonEtag} from './http-etag.js';
 import {moteText,requestLocale} from './i18n.js';
-import {readLanes} from './read-lanes.js';
 import {registerNavIdeas} from './nav-state.js';
 import {readOperationProgress} from './operation-projection.js';
 import type {OwnerIdentityService} from './owner-identity.js';
@@ -27,7 +26,7 @@ import {canonicalRecipeJson} from './recipe-contract.js';
 import {taskEvidenceIds} from './task-evidence.js';
 import {TaskRecords} from './task-records.js';
 
-type IdeaCard=ReturnType<AssistantCards['ideaCandidates']>[number];
+type IdeaCard=Awaited<ReturnType<AssistantCards['ideaCandidates']>>[number];
 type QuestionSeen={watermark:number;items:Array<{id:string;revision:number}>;operationIds:Set<string>};
 type BaseCacheEntry={
  visibilityFence:string;
@@ -93,21 +92,15 @@ export type QuestionFilter={
 };
 /** Apply exactly the same evidence and visibility rules to Ideas and the
  * navigation count. No prompts or raw originals are needed by this RPC. */
-export function visibleQuestionIndexes(store:EvidenceStore,reader:EvidenceReader,
+export async function visibleQuestionIndexes(store:EvidenceStore,reader:EvidenceReader,
  {active,maxBackfillMs,timeZone,deduplicate}:QuestionFilter,scope:QueryScope=all){
  const visible:number[]=[];
  const db=store.db;
- const batchDepsStmt=db.prepare("SELECT owner_id AS question_id,target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?))");
- const hasMemoriesTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get());
- const anyMemoryStmt=hasMemoriesTable?db.prepare('SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1'):undefined;
- const hasMaterialMembers=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get())&&Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get());
- const materialCapturesBatchStmt=hasMaterialMembers?db.prepare(`SELECT h.item_id AS material_id,SUBSTR(m.target_id,9) AS capture_id FROM material_state h
-  JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
-  WHERE h.kind='material_head' AND h.item_id IN (SELECT value FROM json_each(?)) AND m.target_type='capture' AND SUBSTR(m.target_id,1,8)='capture:'`):undefined;
  const scoped=!unfiltered(scope);
- const selected=scope.evidenceIds&&new Set(taskEvidenceIds(store,{version:1,complete:true,ids:scope.evidenceIds}));
+ const selected=scope.evidenceIds&&new Set(await taskEvidenceIds(store,{version:1,complete:true,ids:scope.evidenceIds}));
  const depsByQuestion=new Map<string,string[]>();
- for(const row of batchDepsStmt.all(JSON.stringify(active.map(question=>question.id))) as {question_id:string;evidence_id:string}[]){
+ for(const row of await db.all<{question_id:string;evidence_id:string}>(`SELECT owner_id AS question_id,target_id AS evidence_id FROM evidence_links
+  WHERE owner_type='owner_question' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=ANY($1::text[])`,[active.map(question=>question.id)])){
   let list=depsByQuestion.get(row.question_id);
   if(!list){list=[];depsByQuestion.set(row.question_id,list);}
   list.push(row.evidence_id);
@@ -117,8 +110,10 @@ export function visibleQuestionIndexes(store:EvidenceStore,reader:EvidenceReader
  // Batch-resolve backing capture IDs & metadata once per page for O(1) dedup/backfill checks.
  const capturesByMaterial=new Map<string,string[]>();
  const materialIds=[...new Set(active.map(q=>q.materialId).filter((id):id is string=>Boolean(id)))];
- if(materialIds.length&&materialCapturesBatchStmt){
-  for(const row of materialCapturesBatchStmt.all(JSON.stringify(materialIds)) as {material_id:string;capture_id:string}[]){
+ if(materialIds.length){
+  for(const row of await db.all<{material_id:string;capture_id:string}>(`SELECT h.item_id AS material_id,SUBSTR(m.target_id,9) AS capture_id FROM material_state h
+  JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
+  WHERE h.kind='material_head' AND h.current AND h.item_id=ANY($1::text[]) AND m.target_type='capture' AND SUBSTR(m.target_id,1,8)='capture:'`,[materialIds])){
    if(!row.capture_id)continue;
    let list=capturesByMaterial.get(row.material_id);
    if(!list){list=[];capturesByMaterial.set(row.material_id,list);}
@@ -126,20 +121,20 @@ export function visibleQuestionIndexes(store:EvidenceStore,reader:EvidenceReader
   }
  }
  const candidateCaptureIds=[...new Set([...allIds,...[...capturesByMaterial.values()].flat()])];
- const shadowedCaptureIds=deduplicate&&candidateCaptureIds.length?listShadowedCaptureIds(store,candidateCaptureIds):new Set<string>();
+ const shadowedCaptureIds=deduplicate&&candidateCaptureIds.length?await listShadowedCaptureIds(store,candidateCaptureIds):new Set<string>();
  const metaByCaptureId=new Map(
-  candidateCaptureIds.length?store.evidenceMetadata(candidateCaptureIds).map(rec=>[rec.id,rec]):[],
+  candidateCaptureIds.length?(await store.evidenceMetadata(candidateCaptureIds)).map(rec=>[rec.id,rec]):[],
  );
  // When no dependency is a Memory ID, contextDependenciesAllowed has no cross-ID
  // retainedClaims/pausedClaims coupling, so a passing union proves every subset passes.
  const allAllowed=allIds.length===0
-  ||(Boolean(!anyMemoryStmt?.get(JSON.stringify(allIds)))&&reader.contextDependenciesAllowed(allIds));
+  ||(Boolean(!await db.get('SELECT 1 FROM memories WHERE id=ANY($1::text[]) LIMIT 1',[allIds]))&&await reader.contextDependenciesAllowed(allIds));
  for(let i=0;i<active.length;i++){
   const question=active[i]!,ids=idsByQuestion[i]!;
-  if(!allAllowed&&!reader.contextDependenciesAllowed(ids))continue;
+  if(!allAllowed&&!await reader.contextDependenciesAllowed(ids))continue;
   if(scoped){
    if(!ids.length||selected&&ids.some(id=>!selected.has(id)))continue;
-   const records=reader.memories.readEvidenceIfCurrent(ids);
+   const records=await reader.memories.readEvidenceIfCurrent(ids);
    if(!records||records.length!==ids.length||records.some(record=>record.privacy.excluded||!withinEvidenceScope(record,scope)))continue;
   }
   const captureIds=(question.materialId?capturesByMaterial.get(question.materialId):undefined)
@@ -160,7 +155,7 @@ export function visibleQuestionIndexes(store:EvidenceStore,reader:EvidenceReader
  return visible;
 }
 
-type QuestionPage=ReturnType<OwnerQuestions['page']>['items'];
+type QuestionPage=Awaited<ReturnType<OwnerQuestions['page']>>['items'];
 function questionLabel(question:QuestionPage[number]){
  const detail=displayText(question.prompt,200);
  return {detail,title:displayText(question.title,80)||displayText(detail,80)};
@@ -186,41 +181,28 @@ export class AssistantIdeas{
   private readonly extras?:{
    getSettings?:()=>AssistantSettings;
    ownerIdentity?:Pick<OwnerIdentityService,'get'|'view'|'epoch'>;
-   defaultTimeZone?:()=>string;
+   defaultTimeZone?:()=>string|Promise<string>;
   },
  ){
   this.records=new TaskRecords(store);
   this.revisions=new IdeasProjectionRevisions(store.db);
  }
 
- ensureProjectionRevisions():void{
-  this.revisions.ensure();
- }
-
- private authorityEpoch():string{
+ private async authorityEpoch():Promise<string>{
   const coordVersion=this.invalidation?.authorityVersion()??0;
   const qCoord=this.questions.invalidation&&this.questions.invalidation!==this.invalidation?this.questions.invalidation.authorityVersion():0;
-  return `${this.store.deletionRevision()}:${coordVersion}:${qCoord}:${this.reader.authorityEpoch()}`;
+  return `${await this.store.deletionRevision()}:${coordVersion}:${qCoord}:${this.reader.authorityEpoch()}`;
  }
 
- private revisionState(){
-  const rev=this.revisions.read();
-  const auth=this.authorityEpoch();
-  const baseKey=JSON.stringify([rev.schemaVersion,rev.dataVersion,rev.baseRevision,auth]);
+ private async revisionState(){
+  const {rev,excluded}=await this.revisions.readWithVisibility();
+  const auth=await this.authorityEpoch();
+  const baseKey=JSON.stringify([rev.baseRevision,auth,excluded]);
   return {rev,auth,baseKey};
  }
 
- private snapshot<T>(read:()=>T):T{
-  const db=this.store.db;
-  db.exec('SAVEPOINT assistant_ideas');
-  try{
-   const result=read();
-   db.exec('RELEASE assistant_ideas');
-   return result;
-  }catch(error){
-   if(db.isTransaction)db.exec('ROLLBACK TO assistant_ideas; RELEASE assistant_ideas');
-   throw error;
-  }
+ private async snapshot<T>(read:()=>Promise<T>){
+  return await this.store.db.transaction(read,{isolation:'repeatable read'});
  }
 
  private rememberView(key:string,entry:ViewCacheEntry){
@@ -240,25 +222,19 @@ export class AssistantIdeas{
   }
  }
 
- private questionFilter(questions:QuestionPage):QuestionFilter{
+ private async questionFilter(questions:QuestionPage):Promise<QuestionFilter>{
   const settings=this.extras?.getSettings?.()??DEFAULT_ASSISTANT_SETTINGS;
   return {active:questions.map(q=>({id:q.id,materialId:q.materialId??undefined,evidenceIds:q.evidence.map(span=>span.id)})),
-    deduplicate:settings.dedupCrossSourceContent,maxBackfillMs:settings.backfillDays*86_400_000,timeZone:this.extras?.defaultTimeZone?.()};
+    deduplicate:settings.dedupCrossSourceContent,maxBackfillMs:settings.backfillDays*86_400_000,timeZone:await this.extras?.defaultTimeZone?.()};
  }
 
  private async countNavQuestions(){
-  const pool=readLanes(this.store.db);
-  if(!pool)return this.questionIdeas(all,{watermark:0,items:[],operationIds:new Set()}).length;
   const seen=new Set<string>();
-  let exposure:ReturnType<EvidenceReader['readExposureSnapshot']>|undefined;
   let count=0,cursor:string|undefined;
-  // Provider validators are process-local. Validate a bounded page here,
-  // then offload its evidence, deduplication and historical checks.
   do{
-   const page=this.questions.page({state:['open','deferred'],limit:64,cursor});
+   const page=await this.questions.page({state:['open','deferred'],limit:64,cursor});
    if(!page.items.length)break;
-   const {visible}=await pool.interactive.run({type:'nav.questions',dbPath:pool.dbPath,
-    exposure:exposure??=this.reader.readExposureSnapshot(),filter:this.questionFilter(page.items)});
+   const visible=await visibleQuestionIndexes(this.store,this.reader,await this.questionFilter(page.items));
    for(const index of visible){
     const question=page.items[index]!;
     if(!questionLabel(question).title||question.materialId&&seen.has(question.materialId))continue;
@@ -270,17 +246,17 @@ export class AssistantIdeas{
   return count;
  }
 
- private questionIdeas(scope:QueryScope,seen:QuestionSeen):IdeaItem[]{
+ private async questionIdeas(scope:QueryScope,seen:QuestionSeen):Promise<IdeaItem[]>{
   const items:IdeaItem[]=[];
   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return items;
-  return this.reader.withReadMetadata(()=>{
+  return this.reader.withReadMetadata(async ()=>{
    const seenMaterialIds=new Set<string>();
    let cursor:string|undefined;
    do{
-    const page=this.questions.page({state:['open','deferred'],limit:100,cursor});
+    const page=await this.questions.page({state:['open','deferred'],limit:100,cursor});
     const active=page.items;
     if(!active.length)break;
-    for(const index of visibleQuestionIndexes(this.store,this.reader,this.questionFilter(active),scope)){
+    for(const index of await visibleQuestionIndexes(this.store,this.reader,await this.questionFilter(active),scope)){
      const question=active[index]!,{detail,title}=questionLabel(question);
      if(!title)continue;
      const updated=Date.parse(question.updatedAt);
@@ -301,16 +277,16 @@ export class AssistantIdeas{
   });
  }
 
- private startedIdea(card:IdeaCard,scope:QueryScope,activeQuestionOperations:ReadonlySet<string>):StartedIdea|undefined{
+ private async startedIdea(card:IdeaCard,scope:QueryScope,activeQuestionOperations:ReadonlySet<string>):Promise<StartedIdea|undefined>{
   if(!card.taskId)return;
   try{
-   const {task}=this.tasks.get(card.taskId,scope);
+   const {task}=await this.tasks.get(card.taskId,scope);
    if(task.state==='stale')return;
-   const record=this.records.get(card.taskId);
+   const record=await this.records.get(card.taskId);
    if(record.state==='stale'||activeQuestionOperations.has(record.operationId))return;
    const title=displayText('goal' in task?task.goal:card.title,80)||displayText(card.body,80);
    if(!title)return;
-   const steps=readOperationProgress(this.store,record.operationId);
+   const steps=await readOperationProgress(this.store,record.operationId);
    const showStepCount=record.state==='waiting'||record.state==='running'||record.state==='succeeded';
    const progress=showStepCount&&steps?moteText('已完成 {0}/{1}',steps.succeeded,steps.total):taskStatus[record.state]();
    const updatedAt=steps&&Number(steps.updated_at)>Date.parse(record.updatedAt)
@@ -322,7 +298,7 @@ export class AssistantIdeas{
   }
  }
 
- private read(
+ private async read(
   scope:QueryScope,
   now:number,
   includeStarted=false,
@@ -334,10 +310,10 @@ export class AssistantIdeas{
   if(canIgnoreAll&&reusableBase&&reusableBase.hasStartable&&includeStartable&&includeStarted){
    const started:StartedIdea[]=[];
    const acceptedCards=this.cards.startedIdeaCandidates
-    ?this.cards.startedIdeaCandidates(scope,now)
-    :this.cards.ideaCandidates(scope,now,{includeStarted:true,includeStartable:false}).filter(card=>Boolean(card.taskId));
+    ?await this.cards.startedIdeaCandidates(scope,now)
+    :(await this.cards.ideaCandidates(scope,now,{includeStarted:true,includeStartable:false})).filter(card=>Boolean(card.taskId));
    for(const card of acceptedCards){
-    const item=this.startedIdea(card,scope,reusableBase.questionSeen.operationIds);
+    const item=await this.startedIdea(card,scope,reusableBase.questionSeen.operationIds);
     if(item)started.push(item);
    }
    if(reusableBase.nextSnoozeAt<Infinity)onSnoozedUntil?.(reusableBase.nextSnoozeAt);
@@ -359,11 +335,11 @@ export class AssistantIdeas{
    :{watermark:0,items:[],operationIds:new Set<string>()};
   const clarifications=reuseQuestions
    ?[...reusableBase.clarifications]
-   :this.questionIdeas(scope,questionSeen);
+   :await this.questionIdeas(scope,questionSeen);
   let watermark=0;
-  for(const card of this.cards.ideaCandidates(scope,now,{includeStarted,includeStartable,onSnoozedUntil})){
+  for(const card of await this.cards.ideaCandidates(scope,now,{includeStarted,includeStartable,onSnoozedUntil})){
    if(card.taskId){
-    const item=this.startedIdea(card,scope,questionSeen.operationIds);
+    const item=await this.startedIdea(card,scope,questionSeen.operationIds);
     if(item)started.push(item);
     continue;
    }
@@ -386,15 +362,15 @@ export class AssistantIdeas{
   };
  }
 
- private viewAt(scope:QueryScope,now:number,recordSurface=false,onSnoozedUntil?:(at:number)=>void,reusableBase?:BaseCacheEntry){
-  const {questionSeen,yoursCards,clarifications,...items}=this.read(scope,now,true,onSnoozedUntil,true,reusableBase);
+ private async viewAt(scope:QueryScope,now:number,recordSurface=false,onSnoozedUntil?:(at:number)=>void,reusableBase?:BaseCacheEntry){
+  const {questionSeen,yoursCards,clarifications,...items}=await this.read(scope,now,true,onSnoozedUntil,true,reusableBase);
   const canAnnotate=unfiltered(scope);
   const autoArchived:AutoArchivedItem[]=canAnnotate
-   ?(this.cards.listAutoArchived?.({entityKind:'card',cardKinds:['suggestion','question'],limit:50})??[])
+   ?(await this.cards.listAutoArchived?.({entityKind:'card',cardKinds:['suggestion','question'],limit:50})??[])
    :[];
   let ownerIdentityNotice:OwnerIdentityNotice|undefined;
   if(canAnnotate&&this.extras?.ownerIdentity&&!this.extras.ownerIdentity.get().confirmed){
-   const identity=this.extras.ownerIdentity.view();
+   const identity=await this.extras.ownerIdentity.view();
    const hasSignal=clarifications.length>0
     ||identity.inference.pendingOwnerQuestionsCount>0
     ||Boolean(identity.inference.pendingVoiceprintAnchor)
@@ -419,87 +395,82 @@ export class AssistantIdeas{
   return {view,questionSeen,yoursCards,clarifications};
  }
 
- restoreAutoArchived(id:string){
+ async restoreAutoArchived(id:string){
   if(!this.cards.restoreAutoArchivedCard)throw new StoreError('Auto-archived card restore is unavailable',503);
-  return this.cards.restoreAutoArchivedCard(id);
+  return await this.cards.restoreAutoArchivedCard(id);
  }
 
- private computeCachedView(scope:QueryScope,locale:string,recordSurface=true):{view:IdeasView;body:string;etag:string}{
+ private async computeCachedView(scope:QueryScope,locale:string,recordSurface=true):Promise<{view:IdeasView;body:string;etag:string}>{
   const db=this.store.db,now=Date.now(),isUnfiltered=unfiltered(scope);
-  const canCache=!db.isTransaction;
+  const canCache=!db.inTransaction;
   const scopeKey=canonicalRecipeJson(scope);
   if(canCache){
-   const state=this.revisionState();
-   if(state.rev.ready){
-    const viewKey=JSON.stringify([scopeKey,locale,state.baseKey,state.rev.startedRevision]);
-    const hit=this.viewCache.get(viewKey);
-    if(hit&&hit.contentRevision===state.rev.contentRevision&&now<hit.nextSnoozeAt){
-     this.viewCache.delete(viewKey);
-     this.viewCache.set(viewKey,hit);
-     if(recordSurface&&isUnfiltered&&hit.questionSeen.length)this.questions.markSurfaced(hit.questionWatermark,hit.view.revision,hit.questionSeen);
-     const fence=this.revisionState();
-     if(fence.rev.ready&&fence.baseKey===hit.baseKey&&fence.rev.contentRevision===hit.contentRevision&&fence.rev.startedRevision===hit.startedRevision){
-      return {view:hit.view,body:hit.body,etag:hit.etag};
-     }
+   const state=await this.revisionState();
+   const viewKey=JSON.stringify([scopeKey,locale,state.baseKey,state.rev.startedRevision]);
+   const hit=this.viewCache.get(viewKey);
+   if(hit&&hit.contentRevision===state.rev.contentRevision&&now<hit.nextSnoozeAt){
+    this.viewCache.delete(viewKey);
+    this.viewCache.set(viewKey,hit);
+    if(recordSurface&&isUnfiltered&&hit.questionSeen.length)this.questions.markSurfaced(hit.questionWatermark,hit.view.revision,hit.questionSeen);
+    const fence=await this.revisionState();
+    if(fence.baseKey===hit.baseKey&&fence.rev.contentRevision===hit.contentRevision&&fence.rev.startedRevision===hit.startedRevision){
+     return {view:hit.view,body:hit.body,etag:hit.etag};
     }
    }
   }
-  for(let attempt=0;attempt<2;attempt++){
+  for(let attempt=0;attempt<8;attempt++){
    const attemptNow=attempt===0?now:Date.now();
-   const before=canCache?this.revisionState():undefined;
-   const reusableBase=canCache&&isUnfiltered&&before?.rev.ready&&this.baseCache&&this.baseCache.baseKey===before.baseKey&&this.baseCache.contentRevision===before.rev.contentRevision&&attemptNow<this.baseCache.nextSnoozeAt
+   const before=canCache?await this.revisionState():undefined;
+   const reusableBase=canCache&&isUnfiltered&&before&&this.baseCache&&this.baseCache.baseKey===before.baseKey&&this.baseCache.contentRevision===before.rev.contentRevision&&attemptNow<this.baseCache.nextSnoozeAt
     ?this.baseCache
     :undefined;
    let nextSnoozeAt=Infinity;
-   const computed=this.snapshot(()=>this.viewAt(scope,attemptNow,recordSurface,at=>{if(at<nextSnoozeAt)nextSnoozeAt=at;},reusableBase));
+   const computed=await this.snapshot(async()=>await this.viewAt(scope,attemptNow,recordSurface,at=>{if(at<nextSnoozeAt)nextSnoozeAt=at;},reusableBase));
    const {body,etag}=computeJsonEtag(computed.view);
    if(!canCache)return {view:computed.view,body,etag};
-   const after=this.revisionState();
-   if(before&&(after.rev.dataVersion!==before.rev.dataVersion||after.auth!==before.auth)){
-    if(attempt===0)continue;
-    return {view:computed.view,body,etag};
+   const after=await this.revisionState();
+   if(before&&(after.baseKey!==before.baseKey||after.rev.contentRevision!==before.rev.contentRevision||after.rev.startedRevision!==before.rev.startedRevision)){
+    continue;
    }
-   if(after.rev.ready){
-    if(isUnfiltered){
-     this.baseCache={
-      visibilityFence:JSON.stringify(projectionFence(db)),
-      baseKey:after.baseKey,
-      contentRevision:after.rev.contentRevision,
-      mine:computed.view.mine,
-      yoursCards:computed.yoursCards,
-      clarifications:computed.clarifications,
-      watermark:computed.view.watermark,
-      questionWatermark:computed.view.questionWatermark,
-      questionSeen:computed.questionSeen,
-      hasStartable:true,
-      nextSnoozeAt,
-     };
-    }
-    const viewKey=JSON.stringify([scopeKey,locale,after.baseKey,after.rev.startedRevision]);
-    this.rememberView(viewKey,{
+   if(isUnfiltered){
+    this.baseCache={
+     visibilityFence:JSON.stringify(await projectionFence(db)),
      baseKey:after.baseKey,
      contentRevision:after.rev.contentRevision,
-     startedRevision:after.rev.startedRevision,
-     view:computed.view,
-     body,
-     etag,
+     mine:computed.view.mine,
+     yoursCards:computed.yoursCards,
+     clarifications:computed.clarifications,
+     watermark:computed.view.watermark,
      questionWatermark:computed.view.questionWatermark,
-     questionSeen:computed.questionSeen.items,
+     questionSeen:computed.questionSeen,
+     hasStartable:true,
      nextSnoozeAt,
-     bytes:Buffer.byteLength(body),
-    });
+    };
    }
+   const viewKey=JSON.stringify([scopeKey,locale,after.baseKey,after.rev.startedRevision]);
+   this.rememberView(viewKey,{
+    baseKey:after.baseKey,
+    contentRevision:after.rev.contentRevision,
+    startedRevision:after.rev.startedRevision,
+    view:computed.view,
+    body,
+    etag,
+    questionWatermark:computed.view.questionWatermark,
+    questionSeen:computed.questionSeen.items,
+    nextSnoozeAt,
+    bytes:Buffer.byteLength(body),
+   });
    return {view:computed.view,body,etag};
   }
-  throw new StoreError('Unable to compute ideas view',500);
+  throw new StoreError('Ideas changed during read',409);
  }
 
- view(scope:QueryScope):IdeasView{
-  return structuredClone(this.computeCachedView(scope,requestLocale.getStore()??'').view);
+ async view(scope:QueryScope):Promise<IdeasView>{
+  return structuredClone((await this.computeCachedView(scope,requestLocale.getStore()??'')).view);
  }
 
- viewResponse(scope:QueryScope,locale=requestLocale.getStore()??''):{body:string;etag:string}{
-  const {body,etag}=this.computeCachedView(scope,locale);
+ async viewResponse(scope:QueryScope,locale=requestLocale.getStore()??''):Promise<{body:string;etag:string}>{
+  const {body,etag}=await this.computeCachedView(scope,locale);
   return {body,etag};
  }
 
@@ -507,7 +478,7 @@ export class AssistantIdeas{
   if(this.refreshes.has(viewKey))return;
   const work=(async()=>{
    await yieldTurn();
-   this.computeCachedView(scope,locale,false);
+   await this.computeCachedView(scope,locale,false);
   })().catch(()=>{});
   this.refreshes.set(viewKey,work);
   void work.finally(()=>{if(this.refreshes.get(viewKey)===work)this.refreshes.delete(viewKey);});
@@ -515,104 +486,97 @@ export class AssistantIdeas{
 
  async viewResponseSwr(scope:QueryScope,locale=requestLocale.getStore()??'',force=false):Promise<{body:string;etag:string;stale:boolean}>{
   const now=Date.now(),scopeKey=canonicalRecipeJson(scope),isUnfiltered=unfiltered(scope);
-  if(!force&&!this.store.db.isTransaction){
-   const state=this.revisionState();
-   if(state.rev.ready){
-    const viewKey=JSON.stringify([scopeKey,locale,state.baseKey,state.rev.startedRevision]);
-    const hit=this.viewCache.get(viewKey);
-    if(hit&&hit.contentRevision!==state.rev.contentRevision&&now<hit.nextSnoozeAt){
-     this.viewCache.delete(viewKey);this.viewCache.set(viewKey,hit);
-     if(isUnfiltered&&hit.questionSeen.length)this.questions.markSurfaced(hit.questionWatermark,hit.view.revision,hit.questionSeen);
-     const fence=this.revisionState();
-     if(fence.rev.ready&&fence.baseKey===hit.baseKey&&fence.rev.startedRevision===hit.startedRevision&&fence.rev.contentRevision!==hit.contentRevision){
-      this.revalidate(viewKey,scope,locale);
-      return {body:hit.body,etag:hit.etag,stale:true};
-     }
+  if(!force&&!this.store.db.inTransaction){
+   const state=await this.revisionState();
+   const viewKey=JSON.stringify([scopeKey,locale,state.baseKey,state.rev.startedRevision]);
+   const hit=this.viewCache.get(viewKey);
+   if(hit&&hit.contentRevision!==state.rev.contentRevision&&now<hit.nextSnoozeAt){
+    this.viewCache.delete(viewKey);this.viewCache.set(viewKey,hit);
+    if(isUnfiltered&&hit.questionSeen.length)this.questions.markSurfaced(hit.questionWatermark,hit.view.revision,hit.questionSeen);
+    const fence=await this.revisionState();
+    if(fence.baseKey===hit.baseKey&&fence.rev.startedRevision===hit.startedRevision&&fence.rev.contentRevision!==hit.contentRevision){
+     this.revalidate(viewKey,scope,locale);
+     return {body:hit.body,etag:hit.etag,stale:true};
     }
    }
   }
-  return {...this.computeCachedView(scope,locale),stale:false};
+  return {...await this.computeCachedView(scope,locale),stale:false};
  }
 
  registerBadge(){
   return registerNavIdeas(this.store.db,{
    authority:()=>[this.reader.authorityEpoch(),this.invalidation?.authorityVersion(),this.questions.invalidation?.authorityVersion()],
-   exposure:()=>this.reader.readExposureSnapshot(),
-   cards:now=>countIdeaCards(this.cards,now),
-   cached:now=>{
+   cards:async now=>await countIdeaCards(this.cards,now),
+   cached:async now=>{
     const cached=this.baseCache;
-    if(!cached||now>=cached.nextSnoozeAt||cached.visibilityFence!==JSON.stringify(projectionFence(this.store.db))||
-       cached.baseKey!==this.revisionState().baseKey)return;
+    if(!cached||now>=cached.nextSnoozeAt||cached.visibilityFence!==JSON.stringify(await projectionFence(this.store.db))||
+       cached.baseKey!==(await this.revisionState()).baseKey)return;
     return {count:cached.mine.length+cached.yoursCards.length+cached.clarifications.length,nextSnoozeAt:cached.nextSnoozeAt};
    },
-   questions:()=>this.countNavQuestions(),
+   questions:async ()=>await this.countNavQuestions(),
   });
  }
- count():number{
-  const db=this.store.db,now=Date.now(),canCache=!db.isTransaction;
+ async count():Promise<number>{
+  const db=this.store.db,now=Date.now(),canCache=!db.inTransaction;
   if(canCache){
-   const state=this.revisionState();
-   if(state.rev.ready&&this.baseCache&&this.baseCache.baseKey===state.baseKey&&now<this.baseCache.nextSnoozeAt){
+   const state=await this.revisionState();
+   if(this.baseCache&&this.baseCache.baseKey===state.baseKey&&this.baseCache.contentRevision===state.rev.contentRevision&&now<this.baseCache.nextSnoozeAt){
     return this.baseCache.mine.length+this.baseCache.yoursCards.length+this.baseCache.clarifications.length;
    }
   }
-  for(let attempt=0;attempt<2;attempt++){
+  for(let attempt=0;attempt<8;attempt++){
    const attemptNow=attempt===0?now:Date.now();
-   const before=canCache?this.revisionState():undefined;
+   const before=canCache?await this.revisionState():undefined;
    let nextSnoozeAt=Infinity;
-   const data=this.snapshot(()=>this.read(all,attemptNow,false,at=>{if(at<nextSnoozeAt)nextSnoozeAt=at;},false));
+   const data=await this.snapshot(async()=>await this.read(all,attemptNow,false,at=>{if(at<nextSnoozeAt)nextSnoozeAt=at;},false));
    const total=data.mine.length+data.yours.length;
    if(!canCache)return total;
-   const after=this.revisionState();
-   if(before&&(after.rev.dataVersion!==before.rev.dataVersion||after.auth!==before.auth)){
-    if(attempt===0)continue;
-    return total;
+   const after=await this.revisionState();
+   if(before&&(after.baseKey!==before.baseKey||after.rev.contentRevision!==before.rev.contentRevision||after.rev.startedRevision!==before.rev.startedRevision)){
+    continue;
    }
-   if(after.rev.ready){
-    this.baseCache={
-     visibilityFence:JSON.stringify(projectionFence(db)),
-     baseKey:after.baseKey,
-     contentRevision:after.rev.contentRevision,
-     mine:data.mine,
-     yoursCards:data.yoursCards,
-     clarifications:data.clarifications,
-     watermark:data.watermark,
-     questionWatermark:data.questionWatermark,
-     questionSeen:data.questionSeen,
-     hasStartable:false,
-     nextSnoozeAt,
-    };
-   }
+   this.baseCache={
+    visibilityFence:JSON.stringify(await projectionFence(db)),
+    baseKey:after.baseKey,
+    contentRevision:after.rev.contentRevision,
+    mine:data.mine,
+    yoursCards:data.yoursCards,
+    clarifications:data.clarifications,
+    watermark:data.watermark,
+    questionWatermark:data.questionWatermark,
+    questionSeen:data.questionSeen,
+    hasStartable:false,
+    nextSnoozeAt,
+   };
    return total;
   }
-  throw new StoreError('Unable to compute ideas count',500);
+  throw new StoreError('Ideas changed during read',409);
  }
 
- ignoreAll({upToSeq,upToQuestionAt,viewRevision}:IdeasIgnoreAllInput):IdeasIgnoreAllResult{
-  return this.snapshot(()=>{
+ async ignoreAll({upToSeq,upToQuestionAt,viewRevision}:IdeasIgnoreAllInput):Promise<IdeasIgnoreAllResult>{
+  return await this.store.db.transaction(async()=>{
    const now=Date.now();
    let ignored=0;
-   for(const card of this.cards.ideaCandidates(all,now,{upToSeq,includeStartable:false})){
+   for(const card of await this.cards.ideaCandidates(all,now,{upToSeq,includeStartable:false})){
     if(!cardIdea(card))continue;
-    this.cards.feedback(card.id,{action:'ignore',expectedRevision:card.revision},all);
+    await this.cards.feedback(card.id,{action:'ignore',expectedRevision:card.revision},all);
     ignored++;
    }
-   if(upToQuestionAt!==undefined)ignored+=viewRevision?this.questions.ignoreView(viewRevision):this.questions.ignoreAll(upToQuestionAt);
-   return {ignored,revision:this.viewAt(all,now).view.revision};
+   if(upToQuestionAt!==undefined)ignored+=viewRevision?await this.questions.ignoreView(viewRevision):await this.questions.ignoreAll(upToQuestionAt);
+   return {ignored,revision:(await this.viewAt(all,now)).view.revision};
   });
  }
 }
 
-export function countIdeaCards(cards:Pick<AssistantCards,'ideaCandidates'>,now:number){
+export async function countIdeaCards(cards:Pick<AssistantCards,'ideaCandidates'>,now:number){
  let count=0,nextSnoozeAt=Infinity;
- cards.ideaCandidates(all,now,{includeStartable:false,
+ await cards.ideaCandidates(all,now,{includeStartable:false,
   onSnoozedUntil:at=>{nextSnoozeAt=Math.min(nextSnoozeAt,at);},
   onBatch:items=>{for(const item of items)if(cardIdea(item))count++;}});
  return {count,nextSnoozeAt};
 }
 
 export function registerAssistantIdeaRoutes(app:FastifyInstance,ideas:AssistantIdeas,owner:(request:FastifyRequest)=>void,scope?:PluginResourceScope){
- app.addHook('onReady',async()=>{ideas.ensureProjectionRevisions();});
  scope?.defer(ideas.registerBadge());
  app.get('/api/assistant/ideas',async(request,reply)=>{
   owner(request);
@@ -624,11 +588,11 @@ export function registerAssistantIdeaRoutes(app:FastifyInstance,ideas:AssistantI
  });
  app.post('/api/assistant/ideas/ignore-all',{bodyLimit:16384},async request=>{
   owner(request);
-  return ideas.ignoreAll(ideasIgnoreAllInputSchema.parse(request.body));
+  return await ideas.ignoreAll(ideasIgnoreAllInputSchema.parse(request.body));
  });
  app.post('/api/assistant/ideas/auto-archived/:id/restore',{bodyLimit:1024},async(request,reply)=>{
   owner(request);
   const id=z.object({id:z.string().uuid()}).parse(request.params).id;
-  return reply.header('Cache-Control','no-store').send(ideas.restoreAutoArchived(id));
+  return reply.header('Cache-Control','no-store').send(await ideas.restoreAutoArchived(id));
  });
 }

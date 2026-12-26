@@ -1,6 +1,5 @@
 import type {FastifyInstance} from 'fastify';
-import {readLanes} from '../read-lanes.js';
-import {measureFileStorage,storageBreakdown} from '../storage-reads.js';
+import {storageBreakdown} from '../storage-reads.js';
 import type {storageStatistics} from '@mote/shared/storage-statistics';
 import {StoreError} from '../evidence-store.js';
 import type {PluginResourceScope} from '../runtime-scope.js';
@@ -28,10 +27,10 @@ export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):S
     const archiveUploads=new UploadHttpProtection(Date.now,{perIdentity:1,total:2});archiveUploads.install(app);
     const maintain=()=>files.sweep();
     if(scope)void scope.run(maintain);else void maintain();scope?.every(3600000,maintain);
-    app.post('/api/index/retry',async()=>{if(!indexer)throw new StoreError('Material index is unavailable',404);if(!indexer.configured)throw new StoreError('Embedding model is not configured',409);const result=indexer.retry();diagnostics.record('queue.snapshot',{pending:result.queued});void indexer.tick();return result;});
+    app.post('/api/index/retry',async()=>{if(!indexer)throw new StoreError('Material index is unavailable',404);if(!indexer.configured)throw new StoreError('Embedding model is not configured',409);const result=await indexer.retry();diagnostics.record('queue.snapshot',{pending:result.queued});void indexer.tick();return result;});
     registerArchiveExport(app,store,files,archivedFiles,config.maxExportBytes);
     app.get('/api/export',async(_req,reply)=>{
-      const archive=store.exportArchive(config.maxExportBytes);
+      const archive=await store.exportArchive(config.maxExportBytes);
       return reply.header('Content-Disposition',`attachment; filename="mote-${new Date().toISOString().slice(0,10)}.json"`).send(archive);
     });
     app.post('/api/import',{bodyLimit:config.maxExportBytes,onRequest:archiveUploads.receiveLargeJson},async req=>archiveUploads.produce(req,async()=>{
@@ -48,9 +47,7 @@ export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):S
     const measureStorage=()=>{
       if(pendingReport)return pendingReport;
       const run=(async()=>{
-        const pool=readLanes(store.db);
-        const report=pool?(await pool.interactive.run({type:'storage.statistics',dbPath:pool.dbPath,directory:config.dataDir,objects:files.objects})).report
-          :await measureFileStorage(store.db,config.dataDir,files.objects);
+        const report=await files.measureStorage();
         if(!closed)cachedReport={value:report,fetchedAt:Date.now()};
         return report;
       })().finally(()=>{if(pendingReport===run)pendingReport=undefined;});

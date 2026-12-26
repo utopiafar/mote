@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -24,10 +25,10 @@ const directory={path:'/context/episodes',...range};
 const phone='generated-phone';
 const pixel=async()=>(await sharp({create:{width:8,height:8,channels:3,background:'#467a91'}}).png().toBuffer()).toString('base64');
 
-function fixture(t:TestContext){
+async function fixture(t:TestContext){
   const dir=mkdtempSync(join(tmpdir(),'mote-generated-sessions-'));
-  const store=new EvidenceStore(dir,{maintenance:false});
-  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  const store=await openTestStore(dir,{maintenance:false});
+  t.after(async ()=>{await store.close();rmSync(dir,{recursive:true,force:true});});
   return store;
 }
 
@@ -52,7 +53,7 @@ function screen(second:number,appId:string,text:string,imageBase64?:string){
 }
 
 test('720 generated fragments fold into 24 bounded sessions with exact scroll and screenshot provenance',async t=>{
-  const store=fixture(t),image=await pixel();
+  const store=await fixture(t),image=await pixel();
   const rows:{id:string}[]=[],expected:{id:string}[][]=[];
   const repeated='合成列车通知显示车次变更后可以在线办理改签';
   const system=['com.android.launcher3','com.android.systemui','com.miui.home','com.android.keyguard','com.google.android.inputmethod.latin','com.android.settings','com.android.permissioncontroller','com.apple.springboard'];
@@ -73,44 +74,50 @@ test('720 generated fragments fold into 24 bounded sessions with exact scroll an
     expected.push(shown.sort((a,b)=>a.capturedAt.localeCompare(b.capturedAt)));
   }
   for(let i=0;i<rows.length;i+=300)await store.ingestBatch(rows.slice(i,i+300).reverse());
-  const changes=()=>store.db.prepare('SELECT total_changes() AS n').get()!.n;
-  const before=changes(),result=searchSessionEpisodePage(store,{...range,limit:100});
-  assert.equal(result.scannedCaptures,720);
-  assert.equal(result.scanTruncated,false);
-  assert.equal(result.hasMore,false);
-  assert.equal(result.episodes.length,24);
-  assert.equal(result.episodes.reduce((n,e)=>n+e.memberCount,0),576);
-  for(const [visit,episode] of [...result.episodes].reverse().entries()){
-    const ids=expected[visit].map(row=>row.id);
-    assert.equal(episode.deviceId,phone);
-    assert.equal(episode.appId,'generated.app.'+(visit%3));
-    assert.equal(episode.firstAt,at(visit*240+10));
-    assert.equal(episode.lastAt,at(visit*240+35));
-    assert.equal(episode.durationMs,22000,'overlapping four-second samples at two-second intervals');
-    assert.deepEqual(episode.memberIds,ids);
-    assert.equal(episode.memberCount,24);
-    assert.equal(episode.membersTruncated,false);
-    assert.deepEqual(episode.screenCaptureIds,ids.slice(-2));
-    assert.equal(episode.screenshotCount,2);
-    assert.equal(episode.hasBlindSpotScreenshots,true);
-    assert.equal(episode.contentMemberIds.length,13);
-    assert.ok(episode.contentMemberIds.includes(ids.at(-2)!));
-    assert.equal(episode.contentMemberIds.includes(ids.at(-1)!),false);
-    const lines=episode.dedupedText.split('\n');
-    assert.equal(lines.filter(line=>line.includes(repeated)).length,1);
-    assert.equal(lines.filter(line=>line.startsWith('合成分段 ')).length,12);
-    assert.ok(lines.includes('合成站台 4'));
-    assert.deepEqual(lines.filter(line=>line.startsWith('合成行程 ')),['合成行程 '+visit]);
-    assert.doesNotMatch(episode.preview,/首页|返回|推荐|更多|合成授权提示|合成通知栏/);
-    assert.match(episode.episodeId,/^ep_[a-f0-9]{32}$/);
-  }
-  assert.deepEqual(searchSessionEpisodes(store,range),result.episodes.slice(0,20));
-  assert.equal(changes(),before,'no inserts, updates or deletes during folding or ranking');
+  // PostgreSQL rejects database writes at execution and reports even temp-table writes.
+  await store.db.transaction(async tx=>{
+    await tx.run('SET TRANSACTION READ ONLY');
+    // Pending backend statistics may still include the ingest transaction.
+    const mutations=async ()=>(await tx.get('SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint n FROM pg_stat_xact_user_tables'))!.n;
+    const before=await mutations();
+    const result=await searchSessionEpisodePage(store,{...range,limit:100});
+    assert.equal(result.scannedCaptures,720);
+    assert.equal(result.scanTruncated,false);
+    assert.equal(result.hasMore,false);
+    assert.equal(result.episodes.length,24);
+    assert.equal(result.episodes.reduce((n,e)=>n+e.memberCount,0),576);
+    for(const [visit,episode] of [...result.episodes].reverse().entries()){
+      const ids=expected[visit].map(row=>row.id);
+      assert.equal(episode.deviceId,phone);
+      assert.equal(episode.appId,'generated.app.'+(visit%3));
+      assert.equal(episode.firstAt,at(visit*240+10));
+      assert.equal(episode.lastAt,at(visit*240+35));
+      assert.equal(episode.durationMs,22000,'overlapping four-second samples at two-second intervals');
+      assert.deepEqual(episode.memberIds,ids);
+      assert.equal(episode.memberCount,24);
+      assert.equal(episode.membersTruncated,false);
+      assert.deepEqual(episode.screenCaptureIds,ids.slice(-2));
+      assert.equal(episode.screenshotCount,2);
+      assert.equal(episode.hasBlindSpotScreenshots,true);
+      assert.equal(episode.contentMemberIds.length,13);
+      assert.ok(episode.contentMemberIds.includes(ids.at(-2)!));
+      assert.equal(episode.contentMemberIds.includes(ids.at(-1)!),false);
+      const lines=episode.dedupedText.split('\n');
+      assert.equal(lines.filter(line=>line.includes(repeated)).length,1);
+      assert.equal(lines.filter(line=>line.startsWith('合成分段 ')).length,12);
+      assert.ok(lines.includes('合成站台 4'));
+      assert.deepEqual(lines.filter(line=>line.startsWith('合成行程 ')),['合成行程 '+visit]);
+      assert.doesNotMatch(episode.preview,/首页|返回|推荐|更多|合成授权提示|合成通知栏/);
+      assert.match(episode.episodeId,/^ep_[a-f0-9]{32}$/);
+    }
+    assert.deepEqual(await searchSessionEpisodes(store,range),result.episodes.slice(0,20));
+    assert.equal(await mutations(),before,'no inserts, updates or deletes during folding or ranking');
+  });
   t.diagnostic('720 captures → 24 sessions (30:1, 96.67% fewer), 576 members, 48 screenshots, 24 blind spots');
 });
 
 test('gap equality, device/app isolation, state series, interval union and [after,before) boundaries',async t=>{
-  const store=fixture(t),app='generated.reader';
+  const store=await fixture(t),app='generated.reader';
   const first=page(10,app,'合成段落开端'),edge=page(190,app,'合成边界命中'),later=page(370.001,app,'另一次访问');
   const state={...activity(400,app,0),stateSeries:{version:1,samples:[
     {at:at(400),durationMs:0},{at:at(405),durationMs:4000},{at:at(410),durationMs:10000},{at:at(450),durationMs:40000},
@@ -119,33 +126,33 @@ test('gap equality, device/app isolation, state series, interval union and [afte
   const nested=activity(409,app,2000);
   await store.ingestBatch([first,other,secondary,edge,later,state,nested,activity(430,app,0),page(440,app,'窗外内容')]);
   const scope={after:at(10),before:at(440)};
-  const all=searchSessionEpisodes(store,scope);
+  const all=await searchSessionEpisodes(store,scope);
   assert.equal(all.length,4);
-  const selected=searchSessionEpisodes(store,{...scope,appId:app,deviceId:phone});
+  const selected=await searchSessionEpisodes(store,{...scope,appId:app,deviceId:phone});
   assert.deepEqual(selected.map(e=>e.memberIds),[[later.id,state.id,nested.id],[first.id,edge.id]]);
   assert.equal(selected[0].durationMs,10000);
   assert.equal(selected[0].lastAt,at(410));
   assert.equal(selected[1].durationMs,0,'elapsed browsing time is not attributed as measured activity');
   assert.deepEqual(selected,all.filter(e=>e.appId===app&&e.deviceId===phone));
-  assert.equal(searchSessionEpisodes(store,{...scope,appId:app,deviceId:phone,gapMs:179999}).length,3);
-  assert.deepEqual(searchSessionEpisodes(store,{...scope,collection:'activity'}).map(e=>e.memberIds),[[state.id,nested.id]]);
-  assert.deepEqual(searchSessionEpisodes(store,{after:at(400),before:at(405)}),[]);
-  assert.deepEqual(searchSessionEpisodes(store,{...scope,sourceIds:[]}),[]);
-  assert.deepEqual(searchSessionEpisodes(store,{...scope,source:'note'}),[]);
-  assert.deepEqual(searchSessionEpisodes(store,{...scope,sourceId:'unrelated'}),[]);
-  assert.throws(()=>searchSessionEpisodes(store,{before:at(1)} as SessionEpisodeOptions),/after/);
-  assert.throws(()=>searchSessionEpisodes(store,{after:at(1)} as SessionEpisodeOptions),/before/);
-  assert.throws(()=>searchSessionEpisodes(store,{after:at(1),before:at(1)}),/before must be later than after/);
-  assert.throws(()=>searchSessionEpisodes(store,{...range,gapMs:-1}),/gapMs/);
+  assert.equal((await searchSessionEpisodes(store,{...scope,appId:app,deviceId:phone,gapMs:179999})).length,3);
+  assert.deepEqual((await searchSessionEpisodes(store,{...scope,collection:'activity'})).map(e=>e.memberIds),[[state.id,nested.id]]);
+  assert.deepEqual(await searchSessionEpisodes(store,{after:at(400),before:at(405)}),[]);
+  assert.deepEqual(await searchSessionEpisodes(store,{...scope,sourceIds:[]}),[]);
+  assert.deepEqual(await searchSessionEpisodes(store,{...scope,source:'note'}),[]);
+  assert.deepEqual(await searchSessionEpisodes(store,{...scope,sourceId:'unrelated'}),[]);
+  await assert.rejects(async ()=>await searchSessionEpisodes(store,{before:at(1)} as SessionEpisodeOptions),/after/);
+  await assert.rejects(async ()=>await searchSessionEpisodes(store,{after:at(1)} as SessionEpisodeOptions),/before/);
+  await assert.rejects(async ()=>await searchSessionEpisodes(store,{after:at(1),before:at(1)}),/before must be later than after/);
+  await assert.rejects(async ()=>await searchSessionEpisodes(store,{...range,gapMs:-1}),/gapMs/);
 });
 
 test('stable ID includes omitted members, preserves blind spots, clips Unicode and refreshes current OCR',async t=>{
-  const store=fixture(t),app='generated.long',image=await pixel();
+  const store=await fixture(t),app='generated.long',image=await pixel();
   const text=page(100,app,'甲'.repeat(599)+'🚆'+'乙'.repeat(2398)+'🌊尾部');
   const burst=Array.from({length:80},(_,i)=>activity(10+i,app,1000));
   const blind=screen(101,app,'',image);
   await store.ingestBatch([...burst,text,blind]);
-  const [initial]=searchSessionEpisodes(store,range);
+  const [initial]=await searchSessionEpisodes(store,range);
   assert.equal(initial.memberCount,82);
   assert.equal(initial.memberIds.length,64);
   assert.equal(initial.membersTruncated,true);
@@ -154,17 +161,17 @@ test('stable ID includes omitted members, preserves blind spots, clips Unicode a
   assert.deepEqual(initial.screenCaptureIds,[blind.id]);
   assert.equal(initial.preview,'甲'.repeat(599));
   assert.equal(initial.dedupedText,'甲'.repeat(599)+'🚆'+'乙'.repeat(2398));
-  store.delete(burst[78].id);
-  const [updated]=searchSessionEpisodes(store,range);
+  await store.delete(burst[78].id);
+  const [updated]=await searchSessionEpisodes(store,range);
   assert.deepEqual(updated.memberIds,initial.memberIds);
   assert.notEqual(updated.episodeId,initial.episodeId);
   const onlyScreen={...range,source:'screen' as const};
-  const [pending]=searchSessionEpisodes(store,onlyScreen);
+  const [pending]=await searchSessionEpisodes(store,onlyScreen);
   assert.equal(pending.dedupedText,'');
   assert.ok(pending.hasBlindSpotScreenshots);
-  assert.deepEqual(searchSessionEpisodes(store,{...onlyScreen,query:'登机'}),[]);
-  store.savePerception(blind.id,'ocr',{id:randomUUID(),text:'合成登机提示',fingerprint:'a'.repeat(64)});
-  const [recognized]=searchSessionEpisodes(store,{...onlyScreen,query:'登机'});
+  assert.deepEqual(await searchSessionEpisodes(store,{...onlyScreen,query:'登机'}),[]);
+  await store.savePerception(blind.id,'ocr',{id:randomUUID(),text:'合成登机提示',fingerprint:'a'.repeat(64)});
+  const [recognized]=await searchSessionEpisodes(store,{...onlyScreen,query:'登机'});
   assert.equal(recognized.episodeId,pending.episodeId);
   assert.equal(recognized.hasBlindSpotScreenshots,false);
   assert.deepEqual(recognized.contentMemberIds,[blind.id]);
@@ -172,24 +179,24 @@ test('stable ID includes omitted members, preserves blind spots, clips Unicode a
 });
 
 test('scrolling replaces clipped paragraphs, keeps different prices and excludes private or shadowed records',async t=>{
-  const store=fixture(t),app='generated.books';
+  const store=await fixture(t),app='generated.books';
   const clipped='合成图书的详细信息涵盖装帧与目录';
   const first=page(10,app,clipped+'…\n首页 | 搜索 | 我的\n预估价格 19.90 元');
   const next=page(12,app,'新版'+clipped+'说明\n预估价格 19.99 元');
   const hidden=page(13,app,'影子正文'),privateRow=page(14,app,'已排除正文');
   await store.ingestBatch([first,next,hidden,privateRow]);
-  store.db.prepare('UPDATE items SET canonical_item_id=? WHERE id=?').run(first.id,hidden.id);
-  store.db.prepare('UPDATE items SET privacy_excluded=1 WHERE id=?').run(privateRow.id);
-  const [session]=searchSessionEpisodes(store,range);
+  await store.db.run('UPDATE items SET canonical_item_id=$1 WHERE id=$2', [first.id,hidden.id]);
+  await store.db.run('UPDATE items SET privacy_excluded=true WHERE id=$1', [privateRow.id]);
+  const [session]=await searchSessionEpisodes(store,range);
   assert.deepEqual(session.memberIds,[first.id,next.id]);
   assert.equal(session.dedupedText,'新版'+clipped+'说明\n预估价格 19.90 元\n预估价格 19.99 元');
-  assert.deepEqual(searchSessionEpisodes(store,{...range,query:'正文'}),[]);
-  store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('background-model-authorization',?)").run(JSON.stringify({state:'on',excludedSourceIds:['device:'+phone]}));
-  assert.deepEqual(searchSessionEpisodes(store,range),[]);
+  assert.deepEqual(await searchSessionEpisodes(store,{...range,query:'正文'}),[]);
+  await store.db.run("INSERT INTO runtime_state(key,value) VALUES('background-model-authorization',$1)", [JSON.stringify({state:'on',excludedSourceIds:['device:'+phone]})]);
+  assert.deepEqual(await searchSessionEpisodes(store,range),[]);
 });
 
 test('BM25 ranks body text before limiting and never uses app labels, including Chinese bigrams and questions',async t=>{
-  const store=fixture(t);
+  const store=await fixture(t);
   const pairs=[
     ['价格','降噪耳机价格 329 元'],['退票','高铁退票手续费按票价计算'],
     ['我昨天看的高铁退票手续费是多少？','高铁退票手续费按票价计算'],
@@ -205,36 +212,36 @@ test('BM25 ranks body text before limiting and never uses app labels, including 
   ].map((text,i)=>page(25+i,'generated.related.'+i,text));
   const labelOnly=Array.from({length:105-related.length},(_,i)=>({...page(60+i,'generated.feed.'+i,'合成无关记录 '+i),appName:'价格退票助手'}));
   await store.ingestBatch([...targets,...related,...labelOnly]);
-  assert.equal(searchSessionEpisodes(store,{...range,limit:999}).length,100);
-  const ranks=pairs.map(([query,body])=>{
+  assert.equal((await searchSessionEpisodes(store,{...range,limit:999})).length,100);
+  const ranks=await Promise.all(pairs.map(async ([query,body])=>{
     const target=targets.find(row=>row.ocrText===body)!;
-    const hits=searchSessionEpisodes(store,{...range,query,limit:8});
+    const hits=await searchSessionEpisodes(store,{...range,query,limit:8});
     const rank=hits.findIndex(e=>e.memberIds.includes(target.id))+1;
     assert.ok(rank>=1&&rank<=3,query+' ranked '+rank);
     return rank;
-  });
-  assert.deepEqual(searchSessionEpisodes(store,{...range,query:'助手'}),[]);
-  assert.deepEqual(searchSessionEpisodes(store,{...range,query:'价格 退票'}),[]);
-  assert.deepEqual(searchSessionEpisodes(store,{...range,query:'价格'}).map(e=>e.memberIds),[[targets[0].id],[related[0].id]]);
-  assert.deepEqual(searchSessionEpisodes(store,{...range,appId:labelOnly[0].appId,query:'价格'}),[]);
-  assert.deepEqual(searchSessionEpisodes(store,{...range,appId:targets[0].appId,query:'价格'}).map(e=>e.memberIds),[[targets[0].id]]);
+  }));
+  assert.deepEqual(await searchSessionEpisodes(store,{...range,query:'助手'}),[]);
+  assert.deepEqual(await searchSessionEpisodes(store,{...range,query:'价格 退票'}),[]);
+  assert.deepEqual((await searchSessionEpisodes(store,{...range,query:'价格'})).map(e=>e.memberIds),[[targets[0].id],[related[0].id]]);
+  assert.deepEqual(await searchSessionEpisodes(store,{...range,appId:labelOnly[0].appId,query:'价格'}),[]);
+  assert.deepEqual((await searchSessionEpisodes(store,{...range,appId:targets[0].appId,query:'价格'})).map(e=>e.memberIds),[[targets[0].id]]);
   t.diagnostic('Generated BM25 ranks among 111 sessions ['+ranks.join(', ')+'], Recall@8 = '+ranks.filter(rank=>rank>0&&rank<=8).length+'/'+pairs.length);
 });
 
 test('RRF uses normalized in-scope vectors, rejects weak lexical misses and fuses both channels',async t=>{
-  const store=fixture(t);
+  const store=await fixture(t);
   const older=page(1,'generated.train','退票流程'),newer=page(10,'generated.plane','退票入口'),noise=page(20,'generated.map','合成地图');
   await store.ingestBatch([older,newer,noise]);
-  const episodes=searchSessionEpisodes(store,range);
+  const episodes=await searchSessionEpisodes(store,range);
   const [map,plane,train]=episodes.map(e=>e.episodeId);
-  const search=(query:string,vectors:Map<string,number[]|Float32Array>,appId?:string)=>searchSessionEpisodes(store,{
+  const search=async (query:string,vectors:Map<string,number[]|Float32Array>,appId?:string)=>(await searchSessionEpisodes(store,{
     ...range,query,appId,queryVector:new Float32Array([2,0]),episodeVectors:vectors,
-  }).map(e=>e.episodeId);
-  assert.deepEqual(search('退票',new Map()),[plane,train]);
-  assert.deepEqual(search('火星大气',new Map([[map,[1,3]],[train,[0,0]],[plane,[NaN,0]],['ep_foreign',[2,0]]])),[]);
-  assert.deepEqual(search('行程泡汤咋办',new Map([[train,new Float32Array([7,1])],[map,[1,4]],[plane,[1]]])),[train]);
-  assert.deepEqual(search('行程泡汤咋办',new Map([[train,[7,1]]]),noise.appId),[]);
-  assert.deepEqual(search('退票',new Map([[train,[8,1]],[map,[1,4]]])),[train,plane,map]);
+  })).map(e=>e.episodeId);
+  assert.deepEqual(await search('退票',new Map()),[plane,train]);
+  assert.deepEqual(await search('火星大气',new Map([[map,[1,3]],[train,[0,0]],[plane,[NaN,0]],['ep_foreign',[2,0]]])),[]);
+  assert.deepEqual(await search('行程泡汤咋办',new Map([[train,new Float32Array([7,1])],[map,[1,4]],[plane,[1]]])),[train]);
+  assert.deepEqual(await search('行程泡汤咋办',new Map([[train,[7,1]]]),noise.appId),[]);
+  assert.deepEqual(await search('退票',new Map([[train,[8,1]],[map,[1,4]]])),[train,plane,map]);
 });
 
 test('context-index HTTP and the synchronous directory retain archived segments, with bounded capture summaries on the first page',async t=>{
@@ -249,8 +256,8 @@ test('context-index HTTP and the synchronous directory retain archived segments,
   const body=page(10,appId,'合成高铁退票手续费\n'+'甲'.repeat(1000)),blind=screen(12,appId,'',image);
   const earlier=page(2,'generated.editor','合成早期编辑内容');
   await store.ingestBatch([earlier,body,blind]);
-  for(const [i,record] of [earlier,body].entries())store.archive.save('generated-segment-'+i,'generated-group-'+i,'1',
-    {kind:'segment',text:'Generated segment '+i,metadata:{complete:true}},[{id:record.id,fingerprint:store.archive.fingerprint(record.id)!}],'fixture','1','config');
+  for(const [i,record] of [earlier,body].entries())await store.archive.save('generated-segment-'+i,'generated-group-'+i,'1',
+    {kind:'segment',text:'Generated segment '+i,metadata:{complete:true}},[{id:record.id,fingerprint:(await store.archive.fingerprint(record.id))!}],'fixture','1','config');
   const read=async(args:Record<string,string>)=>{
     const response=await node.app.inject({url:'/api/context-index?'+new URLSearchParams(args),headers:{authorization:'Bearer '+token}});
     assert.equal(response.statusCode,200,response.body);
@@ -284,18 +291,18 @@ test('context-index HTTP and the synchronous directory retain archived segments,
   const agentPage=await node.featureServices.archiveReader.catalog!({...directory,query:'退票'}) as typeof query;
   assert.deepEqual(agentPage.captureEpisodes,[summary],'the Cordis reader exposes the same scoped session');
   assert.deepEqual((await read({...directory,appId:'generated.absent'})).captureEpisodes,[]);
-  const sync=contextIndex(store,{page:()=>{throw Error('no memory reads');}},node.sources,{...directory,limit:1});
+  const sync=await contextIndex(store,{page:()=>{throw Error('no memory reads');}},node.sources,{...directory,limit:1});
   assert.ok('captureEpisodes' in sync);
   assert.deepEqual(JSON.parse(JSON.stringify(sync.captureEpisodes)),[summary]);
   assert.ok(sync.nextCursor);
-  const second=contextIndex(store,{page:()=>{throw Error('no memory reads');}},node.sources,{...directory,limit:1,cursor:sync.nextCursor});
+  const second=await contextIndex(store,{page:()=>{throw Error('no memory reads');}},node.sources,{...directory,limit:1,cursor:sync.nextCursor});
   assert.equal('captureEpisodes' in second,false);
   assert.equal(second.entries.length,1);
   assert.notDeepEqual(second.entries,sync.entries);
 });
 
 test('a delivered session permits only shown anchors, requires evidence before pixels, and never grants a raw UUID across runs',async t=>{
-  const store=fixture(t),sources=new SourceStore(store),reader=new EvidenceReader(store,sources);
+  const store=await fixture(t),sources=new SourceStore(store),reader=new EvidenceReader(store,sources);
   const diagnostics=new ServerDiagnostics({directory:join(store.directory,'logs'),enabled:false});
   await diagnostics.init();
   const appId='generated.chat',image=await pixel();
@@ -358,12 +365,12 @@ test('a delivered session permits only shown anchors, requires evidence before p
   const denied=await deliver('context_index',args);
   assert.deepEqual(denied.data.captureEpisodes,[]);
   allowScreens=true;
-  store.delete(blind.id);
+  await store.delete(blind.id);
   assert.deepEqual((await deliver('evidence',{ids:[blind.id]})).data,[]);
 });
 
 test('catalog discovery respects the app filter, per-run grants and post-discovery privacy changes',async t=>{
-  const store=fixture(t),reader=new EvidenceReader(store,new SourceStore(store));
+  const store=await fixture(t),reader=new EvidenceReader(store,new SourceStore(store));
   const diagnostics=new ServerDiagnostics({directory:join(store.directory,'logs'),enabled:false});
   await diagnostics.init();
   const appId='generated.detail',image=await pixel();
@@ -385,14 +392,14 @@ test('catalog discovery respects the app filter, per-run grants and post-discove
   await assert.rejects(independent.prepareDelivery('evidence',{ids:[blind.id]},new AbortController().signal),/Discover originals/);
   assert.equal((await call('evidence',{ids:[blind.id]})).data[0].id,blind.id);
   assert.equal((await call('read_image',{id:blind.id})).image?.data,image);
-  store.db.prepare('UPDATE items SET privacy_excluded=1 WHERE id=?').run(body.id);
-  store.db.prepare('UPDATE items SET canonical_item_id=? WHERE id=?').run(other.id,blind.id);
+  await store.db.run('UPDATE items SET privacy_excluded=true WHERE id=$1', [body.id]);
+  await store.db.run('UPDATE items SET canonical_item_id=$1 WHERE id=$2', [other.id,blind.id]);
   assert.deepEqual((await call('evidence',{ids:[body.id,blind.id]})).data,[]);
   await assert.rejects(call('read_image',{id:blind.id,view:'metadata'}),/outside scope|deleted/);
 });
 
 test('the latest 10,000 capture ceiling is observable and independent of the result limit',async t=>{
-  const store=fixture(t);
+  const store=await fixture(t);
   const older=page(0,'generated.earlier','超出候选范围的合成事件');
   const prefix=[older,...Array.from({length:1774},(_,i)=>activity(i+1,'generated.idle',0))];
   const start=1800,after=at(start),before=at(start+26.5*3600);
@@ -406,20 +413,20 @@ test('the latest 10,000 capture ceiling is observable and independent of the res
   });
   const all=[...prefix,...rows];
   for(let i=0;i<all.length;i+=500)await store.ingestBatch(all.slice(i,i+500));
-  const report=searchSessionEpisodePage(store,{after,before,limit:1});
+  const report=await searchSessionEpisodePage(store,{after,before,limit:1});
   assert.equal(report.scannedCaptures,8226);
   assert.equal(report.matchedCount,457);
   assert.equal(report.hasMore,true);
   assert.equal(report.episodes.length,1);
   assert.equal(report.scanTruncated,false);
-  const full=searchSessionEpisodePage(store,{after:at(0),before,query:'早期深蓝锚点',limit:1});
+  const full=await searchSessionEpisodePage(store,{after:at(0),before,query:'早期深蓝锚点',limit:1});
   assert.equal(full.scannedCaptures,10000);
   assert.equal(full.scanTruncated,true);
   assert.equal(full.matchedCount,1);
   assert.ok(full.episodes[0].memberIds.includes(rows[13].id),'a late rank pass retains matches beyond the first result page');
-  const clipped=searchSessionEpisodePage(store,{after:at(0),before,query:'超出候选范围'});
+  const clipped=await searchSessionEpisodePage(store,{after:at(0),before,query:'超出候选范围'});
   assert.deepEqual(clipped.episodes,[]);
   assert.equal(clipped.scanTruncated,true);
-  assert.deepEqual(searchSessionEpisodes(store,{after:at(0),before:after,query:'超出候选范围'})[0].memberIds,[older.id]);
+  assert.deepEqual((await searchSessionEpisodes(store,{after:at(0),before:after,query:'超出候选范围'}))[0].memberIds,[older.id]);
   t.diagnostic('Generated 26.5 h window: 8,226 captures → 457 sessions (18:1, 94.44% fewer). Wider window: 10,000 of 10,001 candidates scanned.');
 });

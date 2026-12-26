@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -24,14 +25,14 @@ async function insert(store:EvidenceStore,capturedAt:string,payload:Partial<Capt
 
 async function structured(store:EvidenceStore,capturedAt:string,payload:Partial<CaptureInput>,fact:StructuredMobileFact,confidence=0.95){
   const id=await insert(store,capturedAt,{ocrText:'合成结构化页面文本',...payload});
-  publishMobileLayoutOutputs(store.db,id,layoutInput(fact.app),{matched:true,parserId:'generated-fixture',parserVersion:'1',confidence,fact});
+  await publishMobileLayoutOutputs(store.db,id,layoutInput(fact.app),{matched:true,parserId:'generated-fixture',parserVersion:'1',confidence,fact});
   return id;
 }
 
 async function fixture(t:import('node:test').TestContext){
   const dir=mkdtempSync(join(tmpdir(),'mote-fact-read-models-'));
-  const store=new EvidenceStore(dir);
-  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  const store=await openTestStore(dir);
+  t.after(async ()=>{await store.close();rmSync(dir,{recursive:true,force:true});});
   const range={after:'2026-12-19T00:00:00.000Z',before:'2026-12-21T00:00:00.000Z',timeZone:'UTC'};
   const screen=(appId:string,appName:string)=>({source:'screen' as const,appId,appName});
 
@@ -78,7 +79,7 @@ async function fixture(t:import('node:test').TestContext){
 
 test('spending and comparison read model materializes confirmed payments and cross-app price clusters with evidence anchors',async t=>{
   const {store,range,ids}=await fixture(t);
-  const model=querySpendingAndComparisonReadModel(store,range);
+  const model=await querySpendingAndComparisonReadModel(store,range);
   assert.equal(model.after,range.after);
   assert.equal(model.before,range.before);
   assert.equal(model.truncated,false);
@@ -108,23 +109,23 @@ test('spending and comparison read model materializes confirmed payments and cro
   assert.equal(model.evidenceIds.includes(ids.browseOnlyId),false,'price-only screens without a product fact or ecommerce page are not listings');
   // Bounds are explicit: a 10-fact scan still sees the three payments and the keyboard cluster,
   // reports truncation, and the top-1 bound limits output rows.
-  const bounded=querySpendingAndComparisonReadModel(store,{...range,limit:10,topN:1});
+  const bounded=await querySpendingAndComparisonReadModel(store,{...range,limit:10,topN:1});
   assert.equal(bounded.truncated,true);
   assert.equal(bounded.scannedFacts,10);
   assert.equal(bounded.transactions.length,3);
   assert.equal(bounded.comparison.length,1);
   assert.equal(bounded.comparison[0]!.title,'合成机械键盘 87键 全新');
   assert.equal(bounded.summary.comparisonGroupCount,1,'summary only counts what the bounded scan saw');
-  assert.equal(querySpendingAndComparisonReadModel(store,{...range,limit:3}).scannedFacts,3);
-  assert.throws(()=>querySpendingAndComparisonReadModel(store,{...range,before:range.after}),/before must be after after/);
-  assert.throws(()=>querySpendingAndComparisonReadModel(store,{...range,limit:2001}));
+  assert.equal((await querySpendingAndComparisonReadModel(store,{...range,limit:3})).scannedFacts,3);
+  await assert.rejects(async ()=>await querySpendingAndComparisonReadModel(store,{...range,before:range.after}),/before must be after after/);
+  await assert.rejects(async ()=>await querySpendingAndComparisonReadModel(store,{...range,limit:2001}));
   const json=JSON.parse(JSON.stringify(model));
   assert.equal(json.transactions[0].evidenceIds[0],ids.receiptId);
 });
 
 test('commitment read model keeps high-signal promises and filters conversational noise',async t=>{
   const {store,range,ids}=await fixture(t);
-  const model=queryCommitmentReadModel(store,range);
+  const model=await queryCommitmentReadModel(store,range);
   const excerpts=model.commitments.map(commitment=>commitment.excerpt);
   assert.deepEqual(excerpts,['别忘了周五付款','好的，明天发给你','周三提交季度报告','Please submit the design draft by Friday. The weather is nice today.']);
   const owner=model.commitments[1]!;
@@ -142,14 +143,14 @@ test('commitment read model keeps high-signal promises and filters conversationa
   assert.equal(model.summary.ownerCommitments,1);
   assert.deepEqual(model.summary.byApp,{Messages:1,'WeChat':1,note:2});
   assert.ok(model.commitments.every(commitment=>commitment.score>=4));
-  const bounded=queryCommitmentReadModel(store,{...range,topN:2});
+  const bounded=await queryCommitmentReadModel(store,{...range,topN:2});
   assert.equal(bounded.commitments.length,2);
   assert.equal(bounded.summary.commitmentCount,4,'summary counts the full scan while the list stays bounded');
 });
 
 test('activity summary read model reports exact durations, session segments and capture composition per day',async t=>{
   const {store,range}=await fixture(t);
-  const model=queryActivitySummaryReadModel(store,range);
+  const model=await queryActivitySummaryReadModel(store,range);
   assert.deepEqual(model.days,['2026-12-19','2026-12-20']);
   assert.equal(model.totalActiveDurationMs,300_000+300_000+600_000+900_000+600_000);
   assert.equal(model.totalMediaPlaybackMs,60_000);
@@ -166,6 +167,6 @@ test('activity summary read model reports exact durations, session segments and 
   assert.ok(model.daily[0]!.captures>model.daily[1]!.captures);
   assert.ok(model.capturesBySource.screen>0&&model.capturesBySource.activity>0&&model.capturesBySource.note>0);
   assert.equal(model.evidenceIds.length>0,true);
-  assert.equal(queryActivitySummaryReadModel(store,{...range,timeZone:'Asia/Shanghai'}).days.includes('2026-12-21'),true,'local days follow the requested time zone');
-  assert.equal(queryActivitySummaryReadModel(store,{...range,limit:2}).truncated,true);
+  assert.equal((await queryActivitySummaryReadModel(store,{...range,timeZone:'Asia/Shanghai'})).days.includes('2026-12-21'),true,'local days follow the requested time zone');
+  assert.equal((await queryActivitySummaryReadModel(store,{...range,limit:2})).truncated,true);
 });

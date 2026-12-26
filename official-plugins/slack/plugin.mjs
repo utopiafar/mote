@@ -134,7 +134,7 @@ const connector = {
       if (item.type === 'mpim') return ('Slack · 群组私信 · ' + cleanName(item.name)).slice(0, 200);
       return ('Slack · 私信 · ' + cleanName(item.name)).slice(0, 200);
     };
-    const status = () => ({
+    const status = async () => ({
       ready: true,
       sdkVersion,
       configured: configured(),
@@ -145,18 +145,20 @@ const connector = {
       ...(doc.read?.teamId && doc.read?.userId ? {accountId: hash(JSON.stringify([doc.read.teamId, doc.read.userId]))} : {}),
       ...(doc.read?.userName ? {user: doc.read.userName} : {}),
       ...(doc.read?.teamName ? {team: doc.read.teamName} : {}),
-      selected: Array.isArray(doc.selected) ? doc.selected.map(item => {
+      selected: await Promise.all(doc.selected.map(async item => {
+        const id = sourceId(item.id);
         let source;
-        try { source = ctx.sources.getSource(sourceId(item.id)); } catch { /* A selection can exist before its source. */ }
-        return {id: item.id, type: item.type, name: item.name, sourceId: sourceId(item.id), initialSync: source?.initialSync ?? 'all'};
-      }) : [],
+        try { source = await ctx.sources.getSource(id); }
+        catch (error) { if (error?.code !== 'source_not_found') throw error; }
+        return {id: item.id, type: item.type, name: item.name, sourceId: id, initialSync: source?.initialSync ?? 'all'};
+      })),
       state: closed ? 'closed' : state,
       ...(code ? {code} : {}),
       ...(doc.lastSyncAt ? {lastSyncAt: doc.lastSyncAt} : {}),
     });
 
     const run = work => {
-      const task = sequence.catch(() => {}).then(() => {
+      const task = sequence.then(() => {
         if (closed) throw new SlackError('connector_closed', 503);
         return work();
       });
@@ -181,24 +183,24 @@ const connector = {
       docRevision = record.revision;
     };
 
-    const disableSelected = () => {
+    const disableSelected = async () => {
       for (const item of doc.selected ?? []) {
         try {
-          ctx.sources.update(sourceId(item.id), {enabled: false});
-        } catch { /* A missing historical source is already stopped. */ }
+          await ctx.sources.update(sourceId(item.id), {enabled: false});
+        } catch (error) { if (error?.code !== 'source_not_found') throw error; }
       }
     };
 
-    const ensureSources = (enable = true) => {
+    const ensureSources = async (enable = true) => {
       for (const item of doc.selected) {
         const id = sourceId(item.id);
-        ctx.sources.register({
+        const source = await ctx.sources.register({
           id, name: sourceName(item), kind: SOURCE_KIND, deviceId: DEVICE_ID,
           platform: 'import', retention: 'snapshot', enabled: true,
         });
         // A paused single source stays paused; a newly selected one is enabled.
         // A failed write must not be reported as a successfully saved scope.
-        ctx.sources.update(id, {name: sourceName(item), ...(enable ? {enabled: true} : {})});
+        if (source.name !== sourceName(item) || enable && !source.enabled) await ctx.sources.update(id, {name: sourceName(item), ...(enable ? {enabled: true} : {})});
       }
     };
 
@@ -207,7 +209,11 @@ const connector = {
       timer = undefined;
       if (!initialized || closed || !configured() || !readToken() || !doc.selected.length) return;
       timer = setInterval(() => {
-        if (!closed && readToken() && doc.selected.length) void sync().catch(() => {});
+        if (!closed && readToken() && doc.selected.length) void sync().catch(() => {
+          // No HTTP caller observes scheduled work. Surface an unexpected
+          // lease or host failure even when no checkpoint could be opened.
+          if (!closed && !code) {state = 'error'; code = 'slack_sync_failed';}
+        });
       }, intervalMs);
       timer.unref?.();
     };
@@ -346,10 +352,20 @@ const connector = {
     const validTs = value => typeof value === 'string' && /^\d+(?:\.\d{1,6})?$/.test(value) && Number.isFinite(Number(value));
     const scanPin = (item, source) => {
       const account = doc.read;
-      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0};
-      const current = () => {
+      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0,
+        ...(source.syncAccessVersion ? {syncAccessVersion: source.syncAccessVersion} : {})};
+      const check = () => {
         if (closed || doc.read !== account || !doc.selected.includes(item)) throw new SlackError('slack_scope_changed', 409);
-        try { ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion); } catch { throw new SlackError('slack_scope_changed', 409); }
+      };
+      const current = async () => {
+        try {
+          check();
+          await ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion, condition.syncAccessVersion);
+          check();
+        } catch (error) {
+          if (!['source_not_found', 'source_scope_changed'].includes(error?.code)) throw error;
+          throw new SlackError('slack_scope_changed', 409);
+        }
       };
       return {condition, current};
     };
@@ -362,14 +378,14 @@ const connector = {
       updatedAt: now(),
     });
     const saveScan = async (active, scan) => {
-      active.pin.current();
+      await active.pin.current();
       const saved = await ctx.state.compareAndSet(active.key, active.revision || null, scan, active.pin.condition);
-      active.pin.current();
+      await active.pin.current();
       active.scan = scan; active.revision = saved.revision;
     };
     const openScan = async (item, source) => {
       const pin = scanPin(item, source), key = 'slack.scan.' + doc.selected.indexOf(item);
-      const record = await ctx.state.get(key); pin.current();
+      const record = await ctx.state.get(key); await pin.current();
       const mode = source.initialSync ?? 'all';
       const scope = hash(JSON.stringify([doc.read.teamId, doc.read.userId, doc.read.connectedAt, item.id, item.firstSyncAt, mode, pin.condition.syncScopeVersion]));
       const old = record?.value, same = old?.version === 1 && old.scope === scope;
@@ -428,11 +444,11 @@ const connector = {
       };
     };
     const archiveMessage = async (active, message, counts) => {
-      active.pin.current();
+      await active.pin.current();
       if (Number(message.ts) > Date.parse(active.scan.window.to) / 1000) throw new SlackError('slack_response_invalid', 502);
-      if (active.scan.mode === 'new_only' && Number(message.ts) <= Date.parse(active.scan.baselineAt) / 1000 && !ctx.sources.getItem(active.id, message.ts)) return 0;
-      const entry = await messageItem(active.item, message); active.pin.current();
-      const result = await ctx.sources.upsert(active.id, entry, active.pin.current); active.pin.current();
+      if (active.scan.mode === 'new_only' && Number(message.ts) <= Date.parse(active.scan.baselineAt) / 1000 && !await ctx.sources.getItem(active.id, message.ts)) return 0;
+      const entry = await messageItem(active.item, message); await active.pin.current();
+      const result = await ctx.sources.upsert(active.id, entry, active.pin.current); await active.pin.current();
       result.duplicate ? counts.duplicates++ : counts.imported++;
       return 1;
     };
@@ -443,8 +459,9 @@ const connector = {
           // History may contain several pointers to one thread, or no parent.
           // The first protocol reference in this fixed window owns its replies.
           // A bounded lookup replaces an unbounded set of completed thread IDs.
+          await active.pin.current();
           const body = await readApi('GET', '/api/conversations.history', {channel: active.item.id, oldest: thread.ts, latest: String(Date.parse(active.scan.window.to) / 1000), inclusive: 'true', limit: '200', ...(thread.cursor ? {cursor: thread.cursor} : {})});
-          active.pin.current();
+          await active.pin.current();
           const batch = pageOf(body, thread.cursor, 'history', thread.before);
           const owner = batch.messages.find(message => message.ts === thread.ts || message.thread_ts === thread.ts);
           const scan = {...active.scan, failed: 0, contentPartial: false};
@@ -458,8 +475,9 @@ const connector = {
           if (owner) delete scan.thread.before;
           await saveScan(active, scan); continue;
         }
+        await active.pin.current();
         const body = await readApi('GET', '/api/conversations.replies', {channel: active.item.id, ts: thread.ts, oldest: '0', latest: String(Date.parse(active.scan.window.to) / 1000), inclusive: 'true', limit: String(MAX_REPLIES), ...(thread.cursor ? {cursor: thread.cursor} : {})});
-        active.pin.current();
+        await active.pin.current();
         const batch = pageOf(body, thread.cursor, 'replies', thread.before, thread.ts);
         const parent = body.messages.find(message => message.ts === thread.ts);
         if (!thread.cursor && !parent) throw new SlackError('slack_response_invalid', 502);
@@ -480,8 +498,9 @@ const connector = {
       if (active.scan.thread && !await readReplies(active, counts)) return;
       while (active.remaining > 0) {
         const history = active.scan.history; active.remaining--;
+        await active.pin.current();
         const body = await readApi('GET', '/api/conversations.history', {channel: active.item.id, oldest: '0', latest: String(Date.parse(active.scan.window.to) / 1000), inclusive: 'true', limit: '200', ...(history.cursor ? {cursor: history.cursor} : {})});
-        active.pin.current();
+        await active.pin.current();
         const batch = pageOf(body, history.cursor, 'history', history.before);
         for (const message of batch.messages) {
           if (active.scan.history.after && Number(message.ts) >= Number(active.scan.history.after)) continue;
@@ -510,30 +529,30 @@ const connector = {
       state = 'syncing'; code = undefined;
       const counts = {imported: 0, duplicates: 0}; let conversations = 0, active;
       try {
-        ensureSources(false);
+        await ensureSources(false);
         for (const item of doc.selected) {
-          const source = ctx.sources.getSource(sourceId(item.id));
+          const source = await ctx.sources.getSource(sourceId(item.id));
           if (!source.enabled) continue;
-          active = await openScan(item, source); active.pin.current();
-          ctx.sources.reportStatus(active.id, {state: 'syncing', coverage: coverage(active.scan)}, active.pin.condition.syncScopeVersion);
-          await readHistory(active, counts); active.pin.current();
-          ctx.sources.reportStatus(active.id, {state: 'idle', lastSyncAt: now(), coverage: coverage(active.scan)}, active.pin.condition.syncScopeVersion);
+          active = await openScan(item, source); await active.pin.current();
+          await ctx.sources.reportStatus(active.id, {state: 'syncing', coverage: coverage(active.scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);
+          await readHistory(active, counts); await active.pin.current();
+          await ctx.sources.reportStatus(active.id, {state: 'idle', lastSyncAt: now(), coverage: coverage(active.scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);
           conversations++; active = undefined;
         }
         doc.lastSyncAt = now(); await persist(); state = 'idle';
         return {...counts, conversations, selected: doc.selected.length};
       } catch (error) {
-        const stale = () => {if (!active) return closed;try {active.pin.current();return false;} catch {return true;}};
+        const stale = async () => {if (!active) return closed;try {await active.pin.current();return false;} catch (cause) { if (cause?.code === 'slack_scope_changed') return true; throw cause; }};
         const rejectStale = () => {state = 'idle'; code = 'slack_scope_changed'; throw new SlackError(code, 409);};
-        if (stale()) rejectStale();
-        const failure = error instanceof SlackError ? error : new SlackError('slack_sync_failed', 502);
+        if (await stale()) rejectStale();
+        const failure = error instanceof SlackError || error?.name === 'ConnectorError' ? error : new SlackError('slack_sync_failed', 502);
         state = [401, 403].includes(failure.statusCode) ? 'permission_required' : 'error'; code = failure.code;
         if (active) {
           let scan = {...active.scan, failed: 1, ...(code === 'slack_content_unavailable' ? {contentPartial: true} : {})};
           if (code === 'slack_cursor_invalid') {scan = {...scan, processed: 0, complete: false, history: {cursor: ''}}; delete scan.thread;}
-          try {await saveScan(active, scan);} catch {if (stale()) rejectStale();}
-          if (stale()) rejectStale();
-          try {ctx.sources.reportStatus(active.id, {state, code, coverage: coverage(scan)}, active.pin.condition.syncScopeVersion);} catch {if (stale()) rejectStale();}
+          try {await saveScan(active, scan);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
+          if (await stale()) rejectStale();
+          try {await ctx.sources.reportStatus(active.id, {state, code, coverage: coverage(scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);} catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
         }
         throw failure;
       }
@@ -554,7 +573,7 @@ const connector = {
         if (!hasScopes(token.grantedScopes, READ_SCOPES)) throw new SlackError('slack_scope_missing', 403);
         const profile = await authTest(token.accessToken);
         if (closed) throw new SlackError('connector_closed', 503);
-        disableSelected();
+        await disableSelected();
         doc = {
           version: 1,
           read: {
@@ -587,11 +606,12 @@ const connector = {
       return status();
     };
 
-    const archivePostedMessage = async (item, body, ts) => {
+    const archivePostedMessage = async (item, body, ts, pin) => {
+      await pin.current();
       const message = {ts, user: doc.send?.userId || doc.read?.userId, text: body};
       const entry = await messageItem(item, message);
-      const pin = scanPin(item, ctx.sources.getSource(sourceId(item.id))); pin.current();
-      await ctx.sources.upsert(sourceId(item.id), entry, pin.current); pin.current();
+      await pin.current();
+      await ctx.sources.upsert(sourceId(item.id), entry, pin.current); await pin.current();
       // A send receipt is not a historical scan checkpoint.
     };
 
@@ -606,6 +626,8 @@ const connector = {
       if (!sendToken() || !sendScopesOk()) throw new SlackError('slack_send_not_authorized', 403);
       const item = doc.selected.find(value => value.id === message.conversationId);
       if (!item) throw new SlackError('slack_conversation_not_selected', 403);
+      const pin = scanPin(item, await ctx.sources.getSource(sourceId(item.id)));
+      await pin.current();
       const body = await request({
         purpose: 'send',
         method: 'POST',
@@ -615,9 +637,11 @@ const connector = {
       });
       if (typeof body?.ts !== 'string' || body.channel !== item.id) throw new SlackError('slack_send_failed', 502);
       try {
-        await archivePostedMessage(item, message.text, body.ts);
-      } catch { /* The external send already happened; a failed archive must not
-        make the host retry the send. The next sync can still archive the message. */ }
+        await archivePostedMessage(item, message.text, body.ts, pin);
+      } catch {
+        // Never retry a completed send. Surface the missing local receipt for the next sync.
+        state = 'error'; code = 'slack_archive_failed';
+      }
       return {status: 'succeeded', externalId: item.id + ':' + body.ts};
     };
 
@@ -685,25 +709,26 @@ const connector = {
           });
           for (const request of selection) if (request.initialSync !== undefined) {
             const item = chosen.find(value => value.id === request.id), id = sourceId(item.id);
-            ctx.sources.register({id, name: sourceName(item), kind: SOURCE_KIND, deviceId: DEVICE_ID, platform: 'import', retention: 'snapshot', enabled: false, initialSync: request.initialSync});
-            ctx.sources.update(id, {enabled: false, initialSync: request.initialSync});
+            await ctx.sources.register({id, name: sourceName(item), kind: SOURCE_KIND, deviceId: DEVICE_ID, platform: 'import', retention: 'snapshot', enabled: false, initialSync: request.initialSync});
+            await ctx.sources.update(id, {enabled: false, initialSync: request.initialSync});
           }
           const keep = new Set(chosen.map(item => item.id));
           for (const previous of doc.selected) {
             if (keep.has(previous.id)) continue;
             try {
-              ctx.sources.update(sourceId(previous.id), {enabled: false});
+              await ctx.sources.update(sourceId(previous.id), {enabled: false});
             } catch (error) {
               // Only an actually missing source is already stopped.
-              if (error?.statusCode !== 404) throw error;
+              if (error?.code !== 'source_not_found') throw error;
             }
           }
           const previous = doc;
           doc = {...doc, selected: chosen};
           try { await persist(); } catch (error) { doc = previous; throw error; }
-          ensureSources();
+          await ensureSources();
           schedule();
-          return {status: status(), selected: status().selected};
+          const view = await status();
+          return {status: view, selected: view.selected};
         });
       },
       sync,
@@ -712,7 +737,7 @@ const connector = {
       },
       disconnect() {
         return run(async () => {
-          disableSelected();
+          await disableSelected();
           doc = {version: 1, selected: []};
           await persist();
           pending.clear();
@@ -760,7 +785,7 @@ const connector = {
         timer = undefined;
         pending.clear();
         abort.abort();
-        await sequence.catch(() => {});
+        await sequence;
       },
     };
     return instance;

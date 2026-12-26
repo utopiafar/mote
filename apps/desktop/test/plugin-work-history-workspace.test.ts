@@ -1,3 +1,4 @@
+import {backdateOperation} from '../../server/test/fixtures/native-central.js';
 import {afterEach,beforeEach,expect,it} from 'vitest';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -69,12 +70,12 @@ it('projects each real Central operation as its own job, operation identity and 
     });
     const completed = 'workflow:generated-completed-' + randomUUID();
     const failed = 'source:generated-failed-' + randomUUID();
-    node.executor.enqueue(completed, 'work-history.fixture', {}, {initial: {state: 'succeeded', attempts: 1, availableAt: 0}});
-    node.executor.enqueue(failed, 'work-history.fixture', {}, {initial: {state: 'failed', attempts: 1, availableAt: 0}});
+    await node.executor.enqueue(completed, 'work-history.fixture', {}, {initial: {state: 'succeeded', attempts: 1, availableAt: 0}});
+    await node.executor.enqueue(failed, 'work-history.fixture', {}, {initial: {state: 'failed', attempts: 1, availableAt: 0}});
     const completedTimes = {created: Date.parse('2026-10-01T10:00:00.000Z'), updated: Date.parse('2026-10-01T10:05:00.000Z')};
     const failedTimes = {created: Date.parse('2026-10-02T11:00:00.000Z'), updated: Date.parse('2026-10-02T11:07:00.000Z')};
     for (const [id, times] of [[completed, completedTimes], [failed, failedTimes]] as const)
-      node.store.db.prepare('UPDATE jobs SET created_at=?,updated_at=? WHERE operation_id=?').run(times.created, times.updated, id);
+      await backdateOperation(node.store,id,times);
 
     const completedPage = await okValue(fake.invoke(workHistoryWorkspaceChannels.workActivity, view(7, 'main'), [{state: 'completed'}])) as WorkActivityPage;
     const completedWork = completedPage.items.find(item => item.id === completed);

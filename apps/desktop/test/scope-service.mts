@@ -1,3 +1,5 @@
+import {selectMainConversation} from '../../server/test/fixtures/native-central.js';
+import '../../server/scripts/test-environment.mjs';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
@@ -41,7 +43,7 @@ node.app.post('/fixture/main',async(request,reply)=>{
  const kind=(request.body as {kind?:string}|undefined)?.kind;
  if(!kind||!Object.hasOwn(ids,kind))return reply.code(400).send({error:'unknown_generated_conversation'});
  const id=ids[kind];
- node.store.db.prepare("INSERT INTO settings(key,value) VALUES('main-conversation-id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(id);
+ await selectMainConversation(node.store,id);
  return {id};
 });
 const evidenceIds:string[]=[];
@@ -53,13 +55,13 @@ await node.materialOrganizer.tick(100);
 const stored=new Conversations(node.store);
 for(const kind of ['anchor','strict','plain']){
  const scope=kind==='anchor'?{anchorEvidenceIds:[evidenceIds[0]]}:kind==='strict'?{evidenceIds:[evidenceIds[1]]}:{};
- const {id}=stored.create();
+ const {id}=await stored.create();
  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Generated '+kind,...scope}});
  assert.equal(response.statusCode,200,response.body);
  assert.equal(response.json().conversationId,id);
  ids[kind]=id;
  readPaths.add(['','api','conversations',ids[kind]].join('/'));
- if(kind==='anchor')for(let i=1;i<21;i++)node.conversations.append(node.conversations.get(ids[kind]),{question:'Generated anchor older '+i,...scope},answer());
+ if(kind==='anchor')for(let i=1;i<21;i++)await node.conversations.append(await node.conversations.get(ids[kind]),{question:'Generated anchor older '+i,...scope},answer());
 }
 await node.app.listen({host:'127.0.0.1',port:0});
 const address=node.app.server.address();if(!address||typeof address==='string')throw Error('Missing address');

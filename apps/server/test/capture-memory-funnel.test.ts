@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -261,18 +262,18 @@ for (const recipes of [undefined, [recipe]]) {
   });
 }
 
-function materialFixture(t: TestContext) {
+async function materialFixture(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'mote-funnel-materials-'));
-  const store = new Store(directory), sources = new SourceStore(store), materials = new MaterialStore(store);
+  const store = await openTestStore(directory), sources = new SourceStore(store), materials = new MaterialStore(store);
   const organizer = new MaterialOrganizerRuntime(store, materials);
-  t.after(async () => { await organizer.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+  t.after(async () => { await organizer.close(); await store.close(); rmSync(directory, { recursive: true, force: true }); });
   const reader = new EvidenceReader(store, sources, undefined, undefined, undefined, materials);
   const bindings = [new MemoryStrategies().resolve(recipe).binding];
   return { store, materials, organizer, reader, bindings };
 }
 
 test('manual ranges check every original behind Material anchors and keep the authored note once', async t => {
-  const { store, materials, organizer, reader, bindings } = materialFixture(t);
+  const { store, materials, organizer, reader, bindings } = await materialFixture(t);
   const note = capture('generated.notes', '周五', 'note');
   const safe = capture('generated.checkout', 'Order confirmed');
   await store.ingestBatch([
@@ -280,22 +281,22 @@ test('manual ranges check every original behind Material anchors and keep the au
     capture('com.android.systemui', 'Notification shade'), capture('generated.notes', '验证码 482913', 'note'),
   ]);
   await organizer.tick(50);
-  const authored = materials.list({ kind: 'mote.note' }).items.find(item => item.origin.externalId === note.id)!;
-  const segments = materials.list({ kind: 'mote.screen-segment' }).items;
+  const authored = (await materials.list({ kind: 'mote.note' })).items.find(item => item.origin.externalId === note.id)!;
+  const segments = (await materials.list({ kind: 'mote.screen-segment' })).items;
   assert.deepEqual(segments.map(item => item.memberCount).sort(), [1, 2]);
-  const anchors = materials.evidenceIds(authored.ref);
+  const anchors = await materials.evidenceIds(authored.ref);
   assert.ok(anchors.length);
-  assert.deepEqual(new Set(reader.memorySelection(range).evidenceIds), new Set([...anchors, safe.id]));
-  const planned = reader.memoryPlanSelection(range, bindings);
+  assert.deepEqual(new Set((await reader.memorySelection(range)).evidenceIds), new Set([...anchors, safe.id]));
+  const planned = await reader.memoryPlanSelection(range, bindings);
   assert.deepEqual(planned.manualPlans.map(plan => plan.selectedRef), [authored.ref]);
   assert.deepEqual(planned.evidenceIds, [safe.id]);
-  const explicit = materials.evidenceIds(segments[0].ref);
-  const picked = reader.memoryPlanSelection(range, bindings, undefined, explicit);
+  const explicit = await materials.evidenceIds(segments[0].ref);
+  const picked = await reader.memoryPlanSelection(range, bindings, undefined, explicit);
   assert.deepEqual(picked.manualPlans.map(plan => plan.evidenceAllowList), [explicit]);
 });
 
 test('range selection throttles activity Materials even when the latest observation is listed first', async t => {
-  const { store, materials, organizer, reader, bindings } = materialFixture(t);
+  const { store, materials, organizer, reader, bindings } = await materialFixture(t);
   for (const [seconds, durationMs] of [[0, 2_500], [10, 2_500], [20, 500]]) {
     await store.ingest({
       ...capture('generated.reader', ''), source: 'activity', durationMs,
@@ -304,25 +305,25 @@ test('range selection throttles activity Materials even when the latest observat
     });
     await organizer.tick(20);
   }
-  const states = materials.list({ kind: 'mote.state-series' }).items;
+  const states = (await materials.list({ kind: 'mote.state-series' })).items;
   assert.equal(states.length, 3);
   const scope = { ...range, sourceId: states[0].origin.sourceId };
-  const planned = reader.memoryPlanSelection(scope, bindings);
+  const planned = await reader.memoryPlanSelection(scope, bindings);
   assert.equal(planned.manualPlans.length, 1);
   const selected = planned.manualPlans[0].selectedRef;
-  assert.ok([at, '2026-10-01T00:00:10.000Z'].includes(materials.get(selected)!.origin.firstAt!));
-  assert.deepEqual(reader.memorySelection(scope).evidenceIds, materials.evidenceIds(selected));
+  assert.ok([at, '2026-10-01T00:00:10.000Z'].includes((await materials.get(selected))!.origin.firstAt!));
+  assert.deepEqual((await reader.memorySelection(scope)).evidenceIds, await materials.evidenceIds(selected));
 });
 
 test('1,200 stored mobile originals remain readable and searchable while only admitted captures receive Memory authorization', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-capture-funnel-'));
-  const store = new Store(directory, { maintenance: false });
+  const store = await openTestStore(directory, { maintenance: false });
   const materials = new MaterialStore(store);
   const work = new MaterialMemoryWork(store, materials);
   const funnel = new CaptureMemoryFunnel();
   let originals = 0;
   const dispose = installCaptureMemoryIntake(store, work, () => { originals++; }, funnel);
-  t.after(() => { dispose(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+  t.after(async () => { dispose(); await store.close(); rmSync(directory, { recursive: true, force: true }); });
 
   const inputs: CaptureInput[] = [];
   const activity = (index: number, appId: string, durationMs: number): CaptureInput => {
@@ -377,12 +378,12 @@ test('1,200 stored mobile originals remain readable and searchable while only ad
   const results = await store.ingestBatch(inputs);
   assert.equal(originals, 1_200);
   assert.ok(results.every(result => !result.duplicate));
-  assert.equal(store.stats().captures, 1_200);
-  assert.equal(store.evidence(inputs.map(input => input.id)).length, 1_200);
-  assert.equal(store.search({ query: '登录验证码', limit: 200 }).length, 50);
-  assert.equal(store.search({ query: '滚动文章解释统一采集', limit: 200 }).length, 100);
+  assert.equal((await store.stats()).captures, 1_200);
+  assert.equal((await store.evidence(inputs.map(input => input.id))).length, 1_200);
+  assert.equal((await store.search({ query: '登录验证码', limit: 200 })).length, 50);
+  assert.equal((await store.search({ query: '滚动文章解释统一采集', limit: 200 })).length, 100);
 
-  const authorized = new Set((store.db.prepare('SELECT input_key FROM memory_input_authorizations WHERE authorized=1').all() as { input_key: string }[]).map(row => row.input_key));
+  const authorized = new Set((await store.db.all('SELECT input_key FROM memory_input_authorizations WHERE authorized') as { input_key: string }[]).map(row => row.input_key));
   const stats = funnel.stats();
   assert.equal(stats.evaluated, 1_200);
   assert.equal(authorized.size, stats.admitted);

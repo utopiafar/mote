@@ -9,10 +9,10 @@ export type ModelProcessingRequest={
  connection?:ModelConnection;
 };
 export type ModelProcessingAuthority={
- <T>(request:ModelProcessingRequest,signal:AbortSignal,task:(signal:AbortSignal,assertCurrent:()=>void)=>Promise<T>):Promise<T>;
+ <T>(request:ModelProcessingRequest,signal:AbortSignal,task:(signal:AbortSignal,assertCurrent:()=>void|Promise<void>)=>Promise<T>):Promise<T>;
  /** Called only at a host-controlled explicit retry/backfill boundary. The
   * returned ID is persisted, then revalidated by the host on every execution. */
  ownerIntent?:(captureId:string)=>string|undefined;
  /** A read-only negative hint; successful work still requires full authority. */
- deniedOriginal?:(captureId:string)=>boolean;
+ deniedOriginal?:(captureId:string)=>boolean|Promise<boolean>;
 };

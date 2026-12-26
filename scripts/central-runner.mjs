@@ -39,7 +39,8 @@ function safeWrite(line){
 }
 const child = spawn(process.execPath, [entry, marker], { cwd: process.cwd(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
 const events = new Set(['server.listening', 'server.stopped', 'server.stop_failed', 'server.start_failed']);
-const categories = new Set(['data_directory_in_use', 'port_in_use', 'permission', 'startup', 'shutdown', 'configuration']);
+const categories = new Set(['data_directory_in_use', 'port_in_use', 'permission', 'startup', 'shutdown', 'configuration',
+  'archive_sqlite_or_use_new_directory', 'install_matching_postgres_or_set_mote_pg_bin_dir', 'install_or_enable_pg_trgm','verify_database_and_files_pair']);
 const fields = new Set(['MOTE_CONFIG_FILE', 'version', 'revision', 'server', 'storage', 'execution', 'diagnostics', 'models', 'connectors', 'plugins', 'updates', 'media']);
 function safeLine(line, stream, byteCount = Buffer.byteLength(line)) {
   let event = { event: 'process.output_suppressed', stream, bytes: byteCount };

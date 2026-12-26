@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -8,12 +9,7 @@ import sharp from 'sharp';
 import { defaultCapturePolicy } from '@mote/shared';
 import { buildApp } from '../src/app.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
-import { EvidenceStore } from '../src/evidence-store.js';
-import { SourceStore } from '../src/sources.js';
 import { FileStore } from '../src/files.js';
-import { ArchivedFileStore } from '../src/archived-files.js';
-import { installImageSchema } from '../src/image-inputs.js';
-import { onCaptureInserted } from '../src/retirement-hooks.js';
 import { imageMaterialProjection } from '../src/image-materials.js';
 import { authorizeFixtureModels } from './fixtures/model-authorization.js';
 
@@ -340,67 +336,51 @@ test('Central routes screen captures per appId: archive skips OCR/VLM, default r
   assert.deepEqual(counts.vlmCaptureIds, [vlmId]);
 
   // Verify archive-only projection
-  const archiveDetail = f.node.perception.detail(archiveId);
+  const archiveDetail = await f.node.perception.detail(archiveId);
   assert.equal(archiveDetail.products.length, 0);
   assert.equal(archiveDetail.understandingEnabled, false);
   assert.equal(archiveDetail.jobs.find(j => j.name === 'ocr')?.state, 'cancelled');
-  assert.equal(imageMaterialProjection(f.node.store, archiveId)?.archiveOnly, true);
+  assert.equal((await imageMaterialProjection(f.node.store, archiveId))?.archiveOnly, true);
 
   // Verify default ocr-only projection
-  const ocrDetail = f.node.perception.detail(ocrOnlyId);
+  const ocrDetail = await f.node.perception.detail(ocrOnlyId);
   assert.equal(ocrDetail.understandingEnabled, false);
   assert.equal(ocrDetail.products.length, 1);
   assert.equal(ocrDetail.products[0].kind, 'ocr');
   assert.match(ocrDetail.products[0].text, /Central PP-OCRv5 text/);
 
   // Verify ocr_and_vlm projection
-  const vlmDetail = f.node.perception.detail(vlmId);
+  const vlmDetail = await f.node.perception.detail(vlmId);
   assert.equal(vlmDetail.understandingEnabled, true);
   assert.equal(vlmDetail.products.length, 2);
   assert.ok(vlmDetail.products.some(p => p.kind === 'ocr'));
   assert.ok(vlmDetail.products.some(p => p.kind === 'understanding' && p.text === 'Generated VLM screen description'));
 
   // Verify macOS client OCR reuse without calling PP-OCRv5
-  const macDetail = f.node.perception.detail(macId);
+  const macDetail = await f.node.perception.detail(macId);
   assert.equal(macDetail.understandingEnabled, false);
   assert.equal(macDetail.products.length, 1);
   assert.equal(macDetail.products[0].kind, 'ocr');
   assert.equal(macDetail.products[0].text, 'Apple Vision on-device OCR text');
 });
 
-test('installImageSchema drops legacy image_inputs table and records app_id/platform/screen_mode in pipeline_work_queue', t => {
-  const directory = mkdtempSync(join(tmpdir(), 'mote-image-schema-upgrade-'));
-  const store = new EvidenceStore(directory);
-  const sources = new SourceStore(store);
-  const files = new FileStore(store, sources);
-  new ArchivedFileStore(store);
-  t.after(async () => {
-    await files.close();
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
-  });
-  store.db.exec(`CREATE TABLE image_inputs(
-    capture_id TEXT PRIMARY KEY REFERENCES captures(id) ON DELETE CASCADE,
-    adapter TEXT NOT NULL, source_id TEXT NOT NULL, hash TEXT, mime TEXT NOT NULL,
-    revision TEXT NOT NULL, override_id TEXT, auto_eligible INTEGER NOT NULL DEFAULT 1,
-    generation INTEGER NOT NULL DEFAULT 0, reuse_allowed INTEGER NOT NULL DEFAULT 1,
-    understanding_enabled INTEGER NOT NULL DEFAULT 1, semantic_withdrawn INTEGER NOT NULL DEFAULT 0,
-    policy_json TEXT, created_at INTEGER NOT NULL
-  );`);
-  installImageSchema(store);
-  assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_inputs'").get(), undefined);
-  const now = new Date().toISOString();
-  store.db.prepare(`INSERT INTO items(id, device_id, kind, modality, occurred_at, created_at, updated_at, payload_json, fingerprint, asset_hash, mime, index_status)
-    VALUES(?, ?, 'capture', 'blob', ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-    'cap-image-upgrade-1', 'dev-upgrade-1', now, now, now,
-    JSON.stringify({ appId: 'com.example.App', platform: 'macos' }),
-    'fp-image-upgrade-1', 'hash-image-upgrade-1', 'image/png', 'pending',
-  );
-  onCaptureInserted(store.db, 'cap-image-upgrade-1');
-  const row = store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE id='img_in:cap-image-upgrade-1' AND kind='image_input'").get() as { metadata_json: string } | undefined;
-  assert.ok(row, 'onCaptureInserted should populate image_input in pipeline_work_queue');
-  const meta = JSON.parse(row.metadata_json) as Record<string, unknown>;
-  assert.equal(meta.app_id, 'com.example.App');
-  assert.equal(meta.platform, 'macos');
-  assert.ok(Object.hasOwn(meta, 'screen_mode'));
+// The old image_inputs upgrade check becomes a clean-epoch catalog check
+// plus real ingestion. Legacy file refusal is exercised by backend-epoch.
+test('screen intake stores app, platform and mode in the work queue without a parallel image table',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-image-intake-'));
+  const store=await openTestStore(directory);
+  t.after(async()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
+  const id=randomUUID();
+  const png=await sharp({create:{width:24,height:24,channels:3,background:'#233044'}}).png().toBuffer();
+  await store.ingest({id,deviceId:'dev-upgrade-1',deviceName:'Generated device',platform:'macos',source:'screen',
+    capturedAt:new Date().toISOString(),durationMs:0,appId:'com.example.App',appName:'Generated app',ocrText:'',
+    imageMime:'image/png',imageBase64:png.toString('base64')});
+  assert.equal((await store.db.get("SELECT to_regclass('image_inputs') AS legacy"))!.legacy,null);
+  const rows=await store.db.all<{metadata_json:Record<string,unknown>}>(
+    "SELECT metadata_json FROM pipeline_work_queue WHERE id=$1 AND item_id=$2 AND kind='image_input'",['img_in:'+id,id]);
+  assert.equal(rows.length,1);
+  const meta=rows[0].metadata_json;
+  assert.equal(meta.app_id,'com.example.App');
+  assert.equal(meta.platform,'macos');
+  assert.ok(Object.hasOwn(meta,'screen_mode'));
 });

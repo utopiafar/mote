@@ -30,8 +30,8 @@ export type CaptureC04Port={
   readonly requests:Readonly<{
     authenticate(authorization:string|undefined):RequestAuthority|undefined;
     assertCurrent(authority:RequestAuthority):void;
-    assertCapture(authority:RequestAuthority,input:CaptureInput):void;
-    assertOwnSource(authority:RequestAuthority,sourceId:string):void;
+    assertCapture(authority:RequestAuthority,input:CaptureInput):Promise<void>;
+    assertOwnSource(authority:RequestAuthority,sourceId:string):Promise<void>;
     assertOwnDevice(authority:RequestAuthority,input:{deviceId:string}):void;
     assertOwnPlatform(authority:RequestAuthority,platform:unknown):void;
   }>;

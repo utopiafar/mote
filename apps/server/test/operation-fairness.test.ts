@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';import assert from 'node:assert/strict';import {ConcurrencyGate} from '../src/concurrency.js';
 import {mkdtempSync,rmSync} from 'node:fs';import {join} from 'node:path';import {tmpdir} from 'node:os';import {EvidenceStore as Store} from '../src/evidence-store.js';import {ExecutionEngine} from '../src/execution-engine.js';
 test('a large operation cannot take every newly free slot ahead of a small operation',async()=>{
@@ -12,22 +13,22 @@ test('cancelled keyed waiters release bookkeeping and unkeyed calls retain FIFO 
 });
 
 test('mixed work kinds refill a free pool slot while a slow step is still running',async t=>{
- const dir=mkdtempSync(join(tmpdir(),'mote-mixed-pools-')),store=new Store(dir),engine=new ExecutionEngine(store),started:string[]=[];
+ const dir=mkdtempSync(join(tmpdir(),'mote-mixed-pools-')),store=await openTestStore(dir),engine=new ExecutionEngine(store),started:string[]=[];
  let release!:()=>void;const held=new Promise<void>(r=>release=r);
- t.after(async()=>{release();await engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
+ t.after(async()=>{release();await engine.close();await store.close();rmSync(dir,{recursive:true,force:true});});
  for(const kind of ['ocr','memory','file','interactive'])engine.register({kind,pool:kind==='interactive'?'interactive':'background',concurrency:()=>2,validate:()=>true,execute:async step=>{started.push(step.kind+':'+step.operationId);if(step.input.slow)await held;return null;},commit:()=>{}});
- const slow=engine.enqueue('large','ocr',{slow:true}),other=engine.enqueue('large','memory',{}),small=engine.enqueue('small','file',{}),query=engine.enqueue('ask','interactive',{});
+ const slow=await engine.enqueue('large','ocr',{slow:true}),other=await engine.enqueue('large','memory',{}),small=await engine.enqueue('small','file',{}),query=await engine.enqueue('ask','interactive',{});
  const running=engine.tick();
- for(let i=0;i<50&&!['succeeded'].includes(engine.get(other)!.state);i++)await new Promise(r=>setTimeout(r,5));
- assert.equal(engine.get(slow)!.state,'running');
- for(const id of [other,small,query])assert.equal(engine.get(id)!.state,'succeeded','unrelated work must complete without releasing the slow step');
+ for(let i=0;i<50&&!['succeeded'].includes((await engine.get(other))!.state);i++)await new Promise(r=>setTimeout(r,5));
+ assert.equal((await engine.get(slow))!.state,'running');
+ for(const id of [other,small,query])assert.equal((await engine.get(id))!.state,'succeeded','unrelated work must complete without releasing the slow step');
  assert.ok(started.indexOf('file:small')<started.indexOf('memory:large'),'new small operation receives a slot before the large operation repeats');
  release();await running;await engine.drain([slow,other,small,query]);
 });
 
 test('JobQueue tiered fairness scheduling preserves priority order across preferred, settlements, unseen, seen and deferred work on large queues',async t=>{
- const dir=mkdtempSync(join(tmpdir(),'mote-fairness-tiered-')),store=new Store(dir),engine=new ExecutionEngine(store);
- t.after(async()=>{await engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
+ const dir=mkdtempSync(join(tmpdir(),'mote-fairness-tiered-')),store=await openTestStore(dir),engine=new ExecutionEngine(store);
+ t.after(async()=>{await engine.close();await store.close();rmSync(dir,{recursive:true,force:true});});
  const order:string[]=[];
  let settlements:{id:string;childState:'failed'|'succeeded'}[]=[];
  engine.register({
@@ -38,17 +39,17 @@ test('JobQueue tiered fairness scheduling preserves priority order across prefer
   commit:()=>{},
  });
  // Seed one seen operation so fairnessLast is active, plus a 600-step bulk backlog.
- const seed=engine.enqueue('op-seen','work',{label:'seed'});
+ const seed=await engine.enqueue('op-seen','work',{label:'seed'});
  await engine.drain([seed]);
  order.length=0;
 
  const ids:string[]=[];
- for(let i=0;i<600;i++)ids.push(engine.enqueue('op-seen','work',{label:`seen-${i}`}));
- const deferredId=engine.enqueue('op-deferred','work',{label:'deferred'},{initial:{state:'waiting',attempts:0,availableAt:1}});
- const unseenId=engine.enqueue('op-unseen','work',{label:'unseen'});
- const settleOkId=engine.enqueue('op-seen','work',{label:'settle-ok'});
- const settleFailId=engine.enqueue('op-seen','work',{label:'settle-fail'});
- const prefId=engine.enqueue('op-pref','work',{label:'preferred'});
+ for(let i=0;i<600;i++)ids.push(await engine.enqueue('op-seen','work',{label:`seen-${i}`}));
+ const deferredId=await engine.enqueue('op-deferred','work',{label:'deferred'},{initial:{state:'waiting',attempts:0,availableAt:1}});
+ const unseenId=await engine.enqueue('op-unseen','work',{label:'unseen'});
+ const settleOkId=await engine.enqueue('op-seen','work',{label:'settle-ok'});
+ const settleFailId=await engine.enqueue('op-seen','work',{label:'settle-fail'});
+ const prefId=await engine.enqueue('op-pref','work',{label:'preferred'});
  engine.preferOperationOnce('work','op-pref');
  settlements=[{id:settleOkId,childState:'succeeded'},{id:settleFailId,childState:'failed'}];
 
@@ -64,6 +65,6 @@ test('JobQueue tiered fairness scheduling preserves priority order across prefer
  assert.ok(elapsedMs<2000,`expected fast tiered scheduling on 600-step queue, took ${elapsedMs.toFixed(1)}ms`);
 
  // Deferred step stays after immediate steps (available_at=0) until immediate work drains or is cancelled.
- engine.cancelKind('work');
+ await engine.cancelKind('work');
  assert.ok(ids.length===600&&Boolean(deferredId)&&Boolean(unseenId)&&Boolean(prefId));
 });

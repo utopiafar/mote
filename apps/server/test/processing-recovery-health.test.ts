@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp} from 'node:fs/promises';
+import {disposeChildVault} from './helpers/pg-test-harness.js';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -10,15 +11,16 @@ import {once} from 'node:events';
 test('a persisted unavailable-processor backlog serves Central health during recovery without changing evidence or spending attempts',{timeout:30000},async t=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-processing-health-'));
   const child=spawn(process.execPath,['--import','tsx',fileURLToPath(new URL('./fixtures/processing-recovery-health.ts',import.meta.url)),directory],{
-    stdio:['ignore','pipe','pipe','ipc'],env:{PATH:process.env.PATH,TMPDIR:tmpdir()},
+    stdio:['ignore','pipe','pipe','ipc'],env:{PATH:process.env.PATH,HOME:directory,TMPDIR:tmpdir()},
   });
+  assert.ok(child.stderr&&child.stdout);
   let errors='';child.stderr.on('data',chunk=>{errors=(errors+chunk.toString()).slice(-8000);});child.stdout.resume();
   const closed=once(child,'close');
   const messages:{type:string;port?:number;durationMs?:number;timerDuring?:number;transactionDuring?:boolean;total?:number}[]=[];
   child.on('message',message=>messages.push(message as typeof messages[number]));
   t.after(async()=>{
     if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
-    await closed;await rm(directory,{recursive:true,force:true});
+    await closed;await disposeChildVault(directory);
   });
   const next=async(type:string)=>{
     while(!messages.some(message=>message.type===type)){

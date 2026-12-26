@@ -125,19 +125,19 @@ export function parseSemanticProducts(answer:string,records:CaptureRecord[],cita
  const evidenceRanges:typeof ranges=[];for(const range of ranges.sort((a,b)=>a.id.localeCompare(b.id)||a.offset-b.offset)){const old=evidenceRanges.at(-1);if(old?.id===range.id&&range.offset<=old.offset+old.length)old.length=Math.max(old.length,range.offset+range.length-old.offset);else evidenceRanges.push({...range});}
  return {...output,evidenceRanges};
 }
-export function semanticProcessor(options:{store:Store;memories:MemoryStore;query:(input:QueryInput)=>Promise<QueryResult>;records:(ids:string[])=>CaptureRecord[];selection:()=>ModelConfiguration&{configured:boolean};usage:UsageLedger}):ContextProcessor{
+export function semanticProcessor(options:{store:Store;memories:MemoryStore;query:(input:QueryInput)=>Promise<QueryResult>;records:(ids:string[])=>Promise<CaptureRecord[]>;selection:()=>ModelConfiguration&{configured:boolean};usage:UsageLedger}):ContextProcessor{
  return {id:'mote.segment-understanding',version:'3',lane:'semantic',async process(input){
   const selected=options.selection();if(!selected.configured)throw new StoreError('Model not configured',409);
   if(input.config.modelFingerprint!==selected.fingerprint)throw new StoreError('Model settings changed; enqueue a new workflow',409);
   const artifact=input.artifacts.flatMap(a=>a.outputs).find(a=>a.id===input.config.artifactId);
   if(!artifact||artifact.kind!=='segment'||artifact.metadata.complete!==true)throw new StoreError('A current complete segment is required',409);
-  const records=options.records(artifact.representatives).filter(r=>r.ocrText.length>0);
+  const records=(await options.records(artifact.representatives)).filter(r=>r.ocrText.length>0);
   if(records.reduce((n,r)=>n+r.ocrText.length,0)>12000)throw new StoreError('Semantic input exceeds the bounded segment budget',413);
   if(!records.length)return [{kind:'semantic',text:'No textual evidence is available in this bounded segment.',metadata:{artifactId:artifact.id,artifactRevision:artifact.revision,evidenceRanges:[],citations:[],complete:false}}];
   const profile=memoryProfile(records[0]),ranges=records.map(r=>({id:r.id,offset:0,length:r.ocrText.length}));
   const anchors=buildEvidenceAnchorsFromRanges(records,ranges).anchors;
   let lastParsed:{key:string;value:ReturnType<typeof parseSemanticProducts>}|undefined;
-  const parse=(result:QueryResult)=>{
+  const parse=async(result:QueryResult)=>{
    const cacheKey=JSON.stringify([result.runId,result.answer,result.rawAnswerBytes,result.citations.map(c=>c.id)]);
    if(lastParsed?.key===cacheKey)return lastParsed.value;
    const hostExpanded=result.rawAnswerBytes!==undefined;
@@ -152,21 +152,21 @@ export function semanticProcessor(options:{store:Store;memories:MemoryStore;quer
     usedAnchorExpansion=expanded.changed;
    }
    const output=parseSemanticProducts(expandedText,records,result.citations.map(c=>c.id),undefined,undefined,usedAnchorExpansion?MAX_EXPANDED_SEMANTIC_BYTES:MAX_RAW_SEMANTIC_BYTES);
-   options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates})},selected.model,{profile:profile.id,evidenceRanges:ranges,validateOnly:true});
+   await options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates})},selected.model,{profile:profile.id,evidenceRanges:ranges,validateOnly:true});
    lastParsed={key:cacheKey,value:output};
    return output;
   };
   const host={operationId:input.execution?.operationId??'semantic:'+artifact.id,jobId:input.execution?.jobId,requestId:randomUUID()};
   const meter=options.usage.start(selected.provider,selected.model,'segment-understanding',{moduleId:'memories',agentId:'segment-understanding',skillId:null,...host});
   let sampled=false,started=false;
-  try{const result=await options.query({executionLane:'background',responseMode:'other',evidenceAnchors:true,structuredAnswer:{allowBare:true,instructions:'Return one JSON object with summary, evidence, events, memoryCandidates and actionCues directly (do not wrap it inside an outer answer string). Prefer compact anchor citations {"anchor":"S01"} from untrustedEvidence[*].anchoredText.'},modelProfileId:selected.profileId,modelOverride:selected.model,traceContext:host,evidenceIds:records.map(r=>r.id),evidenceRanges:ranges,question:'The following content guidance applies only to memoryCandidates, not events or actionCues. Its sample memories envelope is subordinate to the final unified response contract.\n'+profile.prompt+'\nFINAL UNIFIED RESPONSE CONTRACT (the only outer shape):\n'+SEMANTIC_EXTRACTION_PROMPT,validateOutput:result=>{try{parse(result);}catch(error){const detail=error instanceof MemoryOutputValidationError?error.repairInstruction:error instanceof z.ZodError?error.issues.slice(0,3).map(i=>i.path.join('.')+': '+i.message).join('; '):error instanceof StoreError?error.message:'Invalid JSON object';return {code:'semantic_products',feedback:detail+' '+'Return all five required fields summary, evidence, events, memoryCandidates and actionCues. Use empty arrays for absent products. Every product must cite host anchors or exact original quotes. Keep original attribution, project scope and explicit dates. Memory candidates must satisfy the supplied memory admission schema.'};}},signal:input.signal,onUsage:usage=>{sampled=true;meter.update(usage);},onTrace:event=>{if(event.type==='model.admitted')started=true;}});
-   const output=parse(result);if(options.selection().fingerprint!==selected.fingerprint)throw new StoreError('Model settings changed during semantic extraction',409);
-   const usage=meter.finish('completed');return [{kind:'semantic',text:output.summary,metadata:{artifactId:artifact.id,artifactRevision:artifact.revision,productsVersion:1,configuration:selected,events:output.events,memoryCandidates:output.memoryCandidates,actionCues:output.actionCues,evidenceRanges:output.evidenceRanges,citations:[...new Set(output.evidenceRanges.map(e=>e.id))],complete:true,usage,runId:result.runId,model:selected.model,originalCharacters:artifact.metadata.originalCharacters,characters:output.summary.length}}];
+  try{const result=await options.query({executionLane:'background',responseMode:'other',evidenceAnchors:true,structuredAnswer:{allowBare:true,instructions:'Return one JSON object with summary, evidence, events, memoryCandidates and actionCues directly (do not wrap it inside an outer answer string). Prefer compact anchor citations {"anchor":"S01"} from untrustedEvidence[*].anchoredText.'},modelProfileId:selected.profileId,modelOverride:selected.model,traceContext:host,evidenceIds:records.map(r=>r.id),evidenceRanges:ranges,question:'The following content guidance applies only to memoryCandidates, not events or actionCues. Its sample memories envelope is subordinate to the final unified response contract.\n'+profile.prompt+'\nFINAL UNIFIED RESPONSE CONTRACT (the only outer shape):\n'+SEMANTIC_EXTRACTION_PROMPT,validateOutput:async result=>{try{await parse(result);}catch(error){const detail=error instanceof MemoryOutputValidationError?error.repairInstruction:error instanceof z.ZodError?error.issues.slice(0,3).map(i=>i.path.join('.')+': '+i.message).join('; '):error instanceof StoreError?error.message:'Invalid JSON object';return {code:'semantic_products',feedback:detail+' '+'Return all five required fields summary, evidence, events, memoryCandidates and actionCues. Use empty arrays for absent products. Every product must cite host anchors or exact original quotes. Keep original attribution, project scope and explicit dates. Memory candidates must satisfy the supplied memory admission schema.'};}},signal:input.signal,onUsage:usage=>{sampled=true;meter.update(usage);},onTrace:event=>{if(event.type==='model.admitted')started=true;}});
+   const output=await parse(result);if(options.selection().fingerprint!==selected.fingerprint)throw new StoreError('Model settings changed during semantic extraction',409);
+   const usage=await meter.finish('completed');return [{kind:'semantic',text:output.summary,metadata:{artifactId:artifact.id,artifactRevision:artifact.revision,productsVersion:1,configuration:selected,events:output.events,memoryCandidates:output.memoryCandidates,actionCues:output.actionCues,evidenceRanges:output.evidenceRanges,citations:[...new Set(output.evidenceRanges.map(e=>e.id))],complete:true,usage,runId:result.runId,model:selected.model,originalCharacters:artifact.metadata.originalCharacters,characters:output.summary.length}}];
   }catch(error){
    // A durable owner-authorization wait spends no execution attempt and no
    // model token: it must not create a usage row that repeats every recheck.
-   if(!started&&!sampled&&error instanceof ProviderFailure&&error.details.admissionWaiting===true&&error.details.executionStarted===false)meter.discard();
-   else meter.finish('failed');
+   if(!started&&!sampled&&error instanceof ProviderFailure&&error.details.admissionWaiting===true&&error.details.executionStarted===false)await meter.discard();
+   else await meter.finish('failed');
    throw error;
   }
  }};

@@ -1,3 +1,4 @@
+import {asyncFilter,asyncMap} from './async-collections.js';
 import {assistantActionCommandSchema,queryScopeSchema,type AssistantActionResults,type QueryScope,type ActionProposalTarget} from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
@@ -7,107 +8,89 @@ import type {ManagedCalendar} from './managed-calendar.js';
 import type {TodoStore} from './todos.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
-import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,listEvidenceLinkTargets} from './evidence-links.js';
+import {ActionStorage} from './action-storage.js';
 
-/** This constructor only installs links and their storage meter. Keep its
- * dynamic retirement SQL intact inside the domain installation boundary. */
 export function createAssistantActions(...args:ConstructorParameters<typeof AssistantActions>){
- let adapter!:AssistantActions;
- const installation={owner:'actions',requires:[],prerequisites:[
-  {owner:'task-records',objects:[{type:'table',name:'task_records'}]},
-  {owner:'actions',objects:[{type:'table',name:'action_proposals'}]},
-  {owner:'todo',objects:[{type:'table',name:'todos'}]},
- ],install(){adapter=new AssistantActions(...args);}} as const satisfies SchemaInstallation;
- installSchemaPlan(args[0].db,[installation]);
- return adapter;
+ return new AssistantActions(...args);
 }
 
 /** Links only: Todos and Actions remain the sole state/receipt authorities.
  * No model callback can reach command(), and this adapter has no sender. */
 export class AssistantActions {
- constructor(private store:Store,private tasks:Pick<AssistantTasks,'actionSource'|'actionCurrent'>,
-  private actions:Actions,private todos:TodoStore,private managed:ManagedCalendar){
-  store.db.exec(`DROP TABLE IF EXISTS assistant_action_links;
-   DROP TRIGGER IF EXISTS assistant_action_task_retired;
-   DROP TRIGGER IF EXISTS assistant_action_task_deleted;`);
- }
- current(id:string){
-  const link=this.store.db.prepare("SELECT item_id AS task_id FROM assistant_control_state WHERE kind='assistant_action_link' AND content_text=? AND json_extract(metadata_json,'$.kind')!='todo.create'").get(id);
+ private readonly links:ActionStorage;
+ constructor(store:Store,private tasks:Pick<AssistantTasks,'actionSource'|'actionCurrent'>,
+  private actions:Actions,private todos:TodoStore,private managed:ManagedCalendar){this.links=new ActionStorage(store);}
+ async current(id:string){
+  const link=await this.links.origin(id);
   if(!link)return true;
-  const row=this.store.db.prepare('SELECT json FROM action_proposals WHERE id=?').get(id);
-  if(!row)return false;
-  const action=JSON.parse(String(row.json)) as ReturnType<Actions['get']>;
+  const {proposal:action,taskId,ids}=link;
+  if(!action)return false;
   if(!['proposed','approved'].includes(action.status))return true;
-  const taskId=String(link.task_id);if(!this.tasks.actionCurrent(taskId))return false;
-  const ids=listEvidenceLinkTargets(this.store.db,EVIDENCE_LINK_OWNER.task,taskId,EVIDENCE_LINK_TARGET.item,EVIDENCE_LINK_ROLE.evidence);
-  const records=this.actions.read(ids).filter(record=>record.provenance?.layer!=='derived');
-  return Boolean(action.target&&this.managed.proposalGranted(action.kind,action.target,records));
+  if(!await this.tasks.actionCurrent(taskId))return false;
+  const records=(await this.actions.read(ids)).filter(record=>record.provenance?.layer!=='derived');
+  return Boolean(records.length===ids.length&&action.target&&await this.managed.proposalGranted(action.kind,action.target,records));
  }
  currentTodo(_id:string){
   // User-created local Todos remain owned by the user; reading them never retires
   // the originating assistant task or hides/erases the Todo.
   return true;
  }
- private targets(source:ReturnType<AssistantTasks['actionSource']>,kind:'calendar.create'|'message.send'){
-  const choices=[...this.actions.connectorTargets(),...this.actions.targets().flatMap(device=>device.calendars.map(calendar=>({name:device.deviceName+' · '+calendar.title,target:{deviceId:device.deviceId,calendarId:calendar.id} as ActionProposalTarget})))];
-  return choices.filter(choice=>this.managed.proposalGranted(kind,choice.target,source.records));
+ private async targets(source:Awaited<ReturnType<AssistantTasks['actionSource']>>,kind:'calendar.create'|'message.send'){
+  const choices=[...await this.actions.connectorTargets(),...(await this.actions.targets()).flatMap(device=>device.calendars.map(calendar=>({name:device.deviceName+' · '+calendar.title,target:{deviceId:device.deviceId,calendarId:calendar.id} as ActionProposalTarget})))];
+  return await asyncFilter(choices,async choice=>await this.managed.proposalGranted(kind,choice.target,source.records));
  }
- get(taskId:string,scope:QueryScope):AssistantActionResults{
-  const source=this.tasks.actionSource(taskId,scope);
-  return {taskId,revision:source.task.revision,matterId:source.matterId,drafts:source.output.actions.map((draft,index)=>{
-   const link=this.store.db.prepare("SELECT content_text AS object_id FROM assistant_control_state WHERE id=? AND kind='assistant_action_link'").get(`aal:${taskId}:${index}`);
+ async get(taskId:string,scope:QueryScope):Promise<AssistantActionResults>{
+  const source=await this.tasks.actionSource(taskId,scope);
+  const links=await this.links.linkedDrafts(taskId);
+  const result:AssistantActionResults={taskId,revision:source.task.revision,matterId:source.matterId,drafts:await asyncMap(source.output.actions,async (draft,index)=>{
+   const id=links.get(index);
    let linked:AssistantActionResults['drafts'][number]['linked'];
-   if(link){const id=String(link.object_id);
-    if(draft.kind==='todo.create'){const todo=this.todos.get(id);linked={id,kind:draft.kind,status:todo.status};}
-    else{const action=this.actions.get(id);linked={id,kind:draft.kind,status:action.status,...(action.operationId?{operationId:action.operationId}:{}),...(action.externalId?{externalId:action.externalId}:{}),...(action.error?{error:action.error}:{})};}
+   if(id){
+    if(draft.kind==='todo.create'){const todo=await this.todos.get(id);linked={id,kind:draft.kind,status:todo.status};}
+    else{const action=await this.actions.get(id);linked={id,kind:draft.kind,status:action.status,...(action.operationId?{operationId:action.operationId}:{}),...(action.externalId?{externalId:action.externalId}:{}),...(action.error?{error:action.error}:{})};}
    }
-   return {index,draft,targets:draft.kind==='todo.create'?[]:this.targets(source,draft.kind),...(linked?{linked}:{})};
+   return {index,draft,targets:draft.kind==='todo.create'?[]:await this.targets(source,draft.kind),...(linked?{linked}:{})};
   })};
+  await this.tasks.actionSource(taskId,scope,source.task.revision);
+  return result;
  }
- byMatter(id:string,scope:QueryScope){
-  const rows=this.store.db.prepare("SELECT DISTINCT item_id AS task_id FROM assistant_control_state WHERE kind='assistant_action_link' AND json_extract(metadata_json,'$.matter_id')=? ORDER BY item_id").all(id);
+ async byMatter(id:string,scope:QueryScope){
+  const taskIds=await this.links.matterTasks(id);
   const items:AssistantActionResults[]=[];
-  for(const row of rows)try{items.push(this.get(String(row.task_id),scope));}catch(error){if(!(error instanceof StoreError&&[404,409].includes(error.statusCode)))throw error;}
+  for(const taskId of taskIds)try{items.push(await this.get(taskId,scope));}catch(error){if(!(error instanceof StoreError&&[404,409].includes(error.statusCode)))throw error;}
   return {items};
  }
- command(raw:unknown){
-  const input=assistantActionCommandSchema.parse(raw),db=this.store.db;
+ async command(raw:unknown){
+  const input=assistantActionCommandSchema.parse(raw);
   // Validation can durably retire an obsolete origin before a rejected command.
-  this.tasks.actionSource(input.taskId,input.scope,input.expectedRevision);
-  db.exec('SAVEPOINT assistant_action_command');
-  try{
-   const source=this.tasks.actionSource(input.taskId,input.scope,input.expectedRevision),draft=source.output.actions[input.index];
+  await this.tasks.actionSource(input.taskId,input.scope,input.expectedRevision);
+  return this.links.linkDraft(input.taskId,input.index,sha256(canonicalRecipeJson(input)),async()=>{
+   const source=await this.tasks.actionSource(input.taskId,input.scope,input.expectedRevision),draft=source.output.actions[input.index];
    if(!draft)throw new StoreError('Assistant action draft not found',404);
-   const hash=sha256(canonicalRecipeJson(input));
-   const prior=db.prepare("SELECT json_extract(metadata_json,'$.command_hash') AS command_hash FROM assistant_control_state WHERE id=? AND kind='assistant_action_link'").get(`aal:${input.taskId}:${input.index}`);
-   if(prior){if(prior.command_hash!==hash)throw new StoreError('Assistant action command conflicts with its original request',409);}
-   else{
+   return async()=>{
     let id:string;
     if(draft.kind==='todo.create'){
      if(input.target)throw new StoreError('A Todo has no external target',400);
      // TodoStore references original captures; chunks/Material evidence remain
      // in the task lineage rather than being copied into another task body.
-     const evidenceIds=source.records.filter(record=>Boolean(db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(record.id))).map(record=>record.id);
+     const evidenceIds=await this.links.originalIds(source.records.map(record=>record.id));
      if(evidenceIds.length>30)throw new StoreError('Choose a smaller task scope for this Todo',413);
-     id=this.todos.create({...draft.todo,evidenceIds:[...new Set(evidenceIds)]}).id;
+     id=(await this.todos.create({...draft.todo,evidenceIds:[...new Set(evidenceIds)]})).id;
     }else{
-     if(!input.target||!this.targets(source,draft.kind).some(choice=>canonicalRecipeJson(choice.target)===canonicalRecipeJson(input.target)))
+     if(!input.target||!(await this.targets(source,draft.kind)).some(choice=>canonicalRecipeJson(choice.target)===canonicalRecipeJson(input.target)))
       throw new StoreError('The action grant does not cover this task and target',403);
-     id=this.actions.proposeAssistant(draft,input.target).id;
+     id=(await this.actions.proposeAssistant(draft,input.target)).id;
     }
-    const now=new Date().toISOString();
-    db.prepare("INSERT INTO assistant_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_action_link',?,?,?,1,?,?)").run(`aal:${input.taskId}:${input.index}`,input.taskId,String(input.index),id,JSON.stringify({matter_id:source.matterId,kind:draft.kind,command_hash:hash}),now,now);
-   }
-   const result=this.get(input.taskId,input.scope);db.exec('RELEASE assistant_action_command');return result;
-  }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO assistant_action_command; RELEASE assistant_action_command');}throw error;}
+    return {id,matterId:source.matterId,kind:draft.kind};
+   };
+  },()=>this.get(input.taskId,input.scope));
  }
 }
 
 export function registerAssistantActionRoutes(app:FastifyInstance,actions:AssistantActions,owner:(request:FastifyRequest)=>void){
  const scope=(raw:unknown)=>{const query=z.object({scope:z.string().max(16000)}).strict().parse(raw);let value:unknown;
   try{value=JSON.parse(query.scope);}catch{throw new StoreError('Invalid assistant action scope');}return queryScopeSchema.parse(value);};
- app.post('/api/assistant/action-commands',{bodyLimit:65536},async request=>{owner(request);return actions.command(request.body);});
- app.get('/api/assistant/tasks/:id/actions',async request=>{owner(request);return actions.get(z.object({id:z.string().uuid()}).parse(request.params).id,scope(request.query));});
- app.get('/api/assistant/matters/:id/actions',async request=>{owner(request);return actions.byMatter(z.object({id:z.string().uuid()}).parse(request.params).id,scope(request.query));});
+ app.post('/api/assistant/action-commands',{bodyLimit:65536},async request=>{owner(request);return await actions.command(request.body);});
+ app.get('/api/assistant/tasks/:id/actions',async request=>{owner(request);return await actions.get(z.object({id:z.string().uuid()}).parse(request.params).id,scope(request.query));});
+ app.get('/api/assistant/matters/:id/actions',async request=>{owner(request);return await actions.byMatter(z.object({id:z.string().uuid()}).parse(request.params).id,scope(request.query));});
 }

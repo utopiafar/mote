@@ -1,3 +1,5 @@
+import {asyncEvery,asyncSome,asyncFilter} from './async-collections.js';
+import {ActionStorage} from './action-storage.js';
 import {calendarEventSchema,calendarExpired,isCentralConnectorActionTarget,type ActionConnectorChoice,type ActionGrant,type ActionProposal,type ActionProposalTarget,type CentralConnectorActionTarget,type ConnectorActionExecution,type ConnectorActionReceipt} from '@mote/shared';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
 import type {Actions} from './actions.js';
@@ -9,7 +11,8 @@ type ConnectorDispatch=(input:{target:CentralConnectorActionTarget;request:Conne
 /** Central dispatches only validated proposals; models cannot create grants or choose authority. */
 export class ManagedCalendar {
  private cursor=0;
- constructor(private store:Store,private actions:Actions,private capabilities:ActionCapabilities,private connections:Connections,private connectorAction?:ConnectorDispatch){}
+ private readonly persistence:ActionStorage;
+ constructor(store:Store,private actions:Actions,private capabilities:ActionCapabilities,private connections:Connections,private connectorAction?:ConnectorDispatch){this.persistence=new ActionStorage(store);}
  private sameTarget(a:ActionProposalTarget,b:ActionProposalTarget){
   if(isCentralConnectorActionTarget(a)||isCentralConnectorActionTarget(b))return isCentralConnectorActionTarget(a)&&isCentralConnectorActionTarget(b)&&a.packageId===b.packageId&&a.instanceId===b.instanceId&&a.instanceRevision===b.instanceRevision&&a.capabilityId===b.capabilityId&&a.capabilityVersion===b.capabilityVersion&&a.calendarId===b.calendarId;
   return a.deviceId===b.deviceId&&a.calendarId===b.calendarId;
@@ -20,33 +23,34 @@ export class ManagedCalendar {
  }
  /** A grant matches only its declared calendar action kinds and its one exact
    * target. A message.send grant is never eligible for automatic execution. */
- private matches(grant:ActionGrant,action:ActionProposal,records:ReturnType<Actions['read']>){
+ private async matches(grant:ActionGrant,action:ActionProposal,records:Awaited<ReturnType<Actions['read']>>){
   if(grant.capability.id!=='calendar.manage'||!['calendar.create','calendar.update','calendar.cancel','calendar.complete'].includes(action.kind))return false;
   const target=this.grantTarget(grant),proposalTargets=[action.target,action.related?.target].filter((value):value is ActionProposalTarget=>Boolean(value));
   if(proposalTargets.some(value=>!this.sameTarget(value,target)))return false;
-  return records.length>0&&records.every(record=>this.capabilities.inputs.allows(grant,record));
+  return records.length>0&&await asyncEvery(records,async record=>await this.capabilities.inputs.allows(grant,record));
  }
  /** Assistant proposals require a current grant for their exact destination
   * and all task dependencies. This never authorizes an individual message. */
- proposalGranted(kind:ActionProposal['kind'],target:ActionProposalTarget,records:ReturnType<Actions['read']>){
+ async proposalGranted(kind:ActionProposal['kind'],target:ActionProposalTarget,records:Awaited<ReturnType<Actions['read']>>){
   const capability=kind==='message.send'?'message.send':'calendar.manage';
-  return records.length>0&&this.capabilities.grants().some(grant=>grant.capability.id===capability&&
-   this.capabilities.available(grant)&&this.sameTarget(this.grantTarget(grant),target)&&
-   records.every(record=>this.actions.current(record.id)&&this.capabilities.inputs.allows(grant,record)));
+  return records.length>0&&await asyncSome((await this.capabilities.grants()),async grant=>grant.capability.id===capability&&
+   this.sameTarget(this.grantTarget(grant),target)&&
+   await asyncEvery(records,async record=>await this.actions.current(record.id)&&await this.capabilities.inputs.allows(grant,record))&&
+   await this.capabilities.available(grant));
  }
- async tick(){
-  const grants=this.capabilities.grants().filter(grant=>this.capabilities.available(grant));
+ async tick(background?:(work:Promise<void>)=>void){
+  const grants=await asyncFilter((await this.capabilities.grants()),async grant=>await this.capabilities.available(grant));
   if(grants.length){
-   const rows=this.store.db.prepare("SELECT rowid,id FROM action_proposals WHERE rowid>? AND json_extract(json,'$.status')='proposed' ORDER BY rowid LIMIT 50").all(this.cursor);
-   for(const row of rows){this.cursor=Number(row.rowid);const action=this.actions.get(String(row.id));
+   const rows=await this.persistence.proposedAfter(this.cursor);
+   for(const row of rows){this.cursor=row.cursor;const action=await this.actions.get(String(row.id));
     if(action.status!=='proposed'||action.managed||action.resolution||action.uncertainty)continue;
     if(['calendar.create','calendar.update'].includes(action.kind)&&(!calendarEventSchema.safeParse(action.event).success||calendarExpired(action.event)))continue;
     if(action.kind!=='calendar.create'&&!action.related)continue;
     // Any fixed proposal or native relation retains its original destination.
     // Unexported proposals may be resolved locally; this never assigns them a device.
     if(action.related?.externalId&&!action.related.target)continue;
-    const records=this.actions.read(action.evidence.map(item=>item.id));if(records.length!==action.evidence.length||!records.length)continue;
-    const matching=grants.filter(grant=>this.matches(grant,action,records));
+    const records=await this.actions.read(action.evidence.map(item=>item.id));if(records.length!==action.evidence.length||!records.length)continue;
+    const matching=await asyncFilter(grants,async grant=>await this.matches(grant,action,records));
     // Overlapping grants never silently choose a different plugin or destination.
     if(matching.length!==1)continue;
     const grant=matching[0];
@@ -55,97 +59,126 @@ export class ManagedCalendar {
      if(grant.capability.id!=='calendar.manage')continue;
      await this.dispatchAutomatic(action,grant);
     }else{
-     const db=this.store.db;db.exec('BEGIN IMMEDIATE');
      try{
-      if(!this.capabilities.available(grant))throw new StoreError('Action authorization changed',409);
-      const target=action.related?action.related.target:this.grantTarget(grant);
-      const confirmed=this.actions.confirm(action.id,{version:action.version,event:action.event,...(target?{target}:{})},true);
-      this.actions.bindManaged(action.id,{grantId:grant.id,grantRevision:grant.revision,connectionId:grant.connectionId,state:confirmed.status==='succeeded'?'succeeded':'waiting_device'});db.exec('COMMIT');
-     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');if(!(error instanceof StoreError&&[400,403,404,409].includes(error.statusCode)))throw error;}
+      await this.admit(action,grant,action.related?action.related.target:this.grantTarget(grant),'waiting_device');
+     }catch(error){if(!(error instanceof StoreError&&[400,403,404,409].includes(error.statusCode)))throw error;}
     }
    }
    if(rows.length<50)this.cursor=0;
   }
   // Owner-confirmed Central actions have no device claim step. The host records
   // the operation before dispatch and never retries an already claimed one.
-  await this.dispatchApproved();
+  if(background)background(this.dispatchApproved());else await this.dispatchApproved();
+ }
+ private async admit(action:ActionProposal,grant:ActionGrant,target:ActionProposalTarget|undefined,state:'waiting_device'|'executing'){
+  return await this.persistence.write(async()=>{
+   const current=await this.actions.get(action.id);
+   if(current.status!=='proposed'||current.version!==action.version)throw new StoreError('Action changed',409);
+   const records=await this.actions.read(current.evidence.map(item=>item.id));
+   const matches:ActionGrant[]=[];
+   for(const candidate of await this.capabilities.grants()){
+    if(await this.capabilities.available(candidate)&&await this.matches(candidate,current,records))matches.push(candidate);
+   }
+   if(records.length!==current.evidence.length||matches.length!==1||matches[0].id!==grant.id||matches[0].revision!==grant.revision)
+    throw new StoreError('Action authorization changed',409);
+   const confirmed=await this.actions.confirm(action.id,{version:action.version,event:action.event,...(target?{target}:{})},true);
+   return await this.actions.bindManaged(action.id,{grantId:grant.id,grantRevision:grant.revision,connectionId:grant.connectionId,
+     state:confirmed.status==='succeeded'?'succeeded':state});
+  });
  }
  private async dispatchAutomatic(action:ActionProposal,grant:ActionGrant){
   const target=this.grantTarget(grant);if(!isCentralConnectorActionTarget(target)||!this.connectorAction)return;
-  const db=this.store.db;db.exec('BEGIN IMMEDIATE');
-  let confirmed:ActionProposal;
-  try{
-   if(!this.capabilities.available(grant))throw new StoreError('Action authorization changed',409);
-   confirmed=this.actions.confirm(action.id,{version:action.version,event:action.event,target},true);
-   this.actions.bindManaged(action.id,{grantId:grant.id,grantRevision:grant.revision,connectionId:grant.connectionId,state:'executing'});db.exec('COMMIT');
-  }catch(error){if(db.isTransaction)db.exec('ROLLBACK');if(!(error instanceof StoreError&&[400,403,404,409].includes(error.statusCode)))throw error;return;}
-  await this.dispatch(confirmed);
+  try{await this.admit(action,grant,target,'executing');}
+  catch(error){if(!(error instanceof StoreError&&[400,403,404,409].includes(error.statusCode)))throw error;return;}
+  // The approved scan below claims this operation exactly once.
  }
  private async dispatchApproved(){
-  for(const row of this.store.db.prepare("SELECT id FROM action_proposals WHERE json_extract(json,'$.status')='approved' AND json_extract(json,'$.target.executionLocation')='central-connector' ORDER BY rowid LIMIT 20").all() as {id:string}[]){
-   await this.dispatchApprovedAction(row.id);
-  }
+  for await(const id of this.persistence.approvedConnectors())await this.dispatchApprovedAction(id);
  }
  async dispatchApprovedAction(id:string){
-  const action=this.actions.get(id);
+  const action=await this.actions.get(id);
   if(action.status==='approved')await this.dispatch(action);
  }
  private async dispatch(action:ActionProposal){
   const target=action.target,operationId=action.operationId;
   if(!target||!isCentralConnectorActionTarget(target)||!operationId||!this.connectorAction)return;
-  if(action.kind==='message.send'&&!this.capabilities.messageSendGranted(target))return;
-  const choice:ActionConnectorChoice|undefined=this.capabilities.centralConnectors().find(value=>this.sameTarget(value.target,target));
+  this.persistence.assertDispatchReady();
+  const choice:ActionConnectorChoice|undefined=(await this.capabilities.centralConnectors()).find(value=>this.sameTarget(value.target,target));
   if(!choice)return;
-  let claimed:ActionProposal;
-  try{const claim=this.actions.connectorClaim(action.id,operationId);if(!claim.mutationAllowed)return;claimed=claim;}catch{return;}
+  let claimed:ActionProposal|undefined;
   try{
-   const externalId=action.related?.externalId??action.externalId;
-   const receipt=await this.connectorAction({target,request:{capability:choice.capability,operationId,input:{kind:action.kind,event:action.event,target,...(action.message?{message:action.message}:{}),actionId:action.id,...(externalId?{externalId}:{})}}});
-   if(receipt.status==='succeeded'&&receipt.externalId){
-    this.actions.connectorReceipt(action.id,operationId,{operationId,status:'succeeded',externalId:receipt.externalId});
-    if(claimed.managed)this.actions.bindManaged(action.id,{...claimed.managed,state:'succeeded'});
-   }else{
-    this.actions.connectorReceipt(action.id,operationId,{operationId,status:'uncertain'});
-    if(claimed.managed)this.actions.bindManaged(action.id,{...claimed.managed,state:'uncertain'});
-   }
+   claimed=await this.persistence.write(async()=>{
+    const current=await this.actions.get(action.id);
+    if(current.status!=='approved'||current.operationId!==operationId||!current.target||!this.sameTarget(current.target,target))return;
+    if(current.kind==='message.send'&&!await this.capabilities.messageSendGranted(target))return;
+    if(current.managed){
+     const grant=await this.capabilities.grant(current.managed.grantId);
+     const records=await this.actions.read(current.evidence.map(item=>item.id));
+     if(!grant||grant.revision!==current.managed.grantRevision||!await this.capabilities.available(grant)||
+       records.length!==current.evidence.length||!await this.matches(grant,current,records))return;
+    }
+    const claim=await this.actions.connectorClaim(action.id,operationId);
+    if(claim.mutationAllowed)return claim;
+   });
+  }catch(error){if(error instanceof StoreError&&[403,404,409].includes(error.statusCode))return;throw error;}
+  if(!claimed)return;
+  const complete=async (status:'succeeded'|'uncertain',externalId?:string)=>await this.persistence.write(async()=>{
+   const saved=await this.actions.connectorReceipt(action.id,operationId,{operationId,status,externalId});
+   if(saved.managed)await this.actions.bindManaged(action.id,{...saved.managed,state:status});
+  });
+  try{
+   const externalId=claimed.related?.externalId??claimed.externalId;
+   const receipt=await this.connectorAction({target,request:{capability:choice.capability,operationId,input:{
+    kind:claimed.kind,event:claimed.event,target,...(claimed.message?{message:claimed.message}:{}),
+    actionId:claimed.id,...(externalId?{externalId}:{})}}});
+   if(receipt.status==='succeeded'&&receipt.externalId)await complete('succeeded',receipt.externalId);
+   else await complete('uncertain');
   }catch{
-   try{this.actions.connectorReceipt(action.id,operationId,{operationId,status:'uncertain'});}catch{/* A retained receipt is not proof of success. */}
-   if(claimed.managed){try{this.actions.bindManaged(action.id,{...claimed.managed,state:'uncertain'});}catch{}}
+   await complete('uncertain');
   }
  }
- private own(id:string,credential:ConnectionCredential){
-  this.connections.assertActive(credential);const action=this.actions.get(id);
+ private async own(id:string,credential:ConnectionCredential){
+  this.connections.assertActive(credential);const action=await this.actions.get(id);
   if(!action.managed||action.managed.connectionId!==credential.id||!action.target||isCentralConnectorActionTarget(action.target)||action.target.deviceId!==credential.deviceId)throw new StoreError('Managed action belongs to another connection',403);
   return action;
  }
- private authorized(action:ActionProposal){
-  const meta=action.managed!,grant=this.capabilities.grant(meta.grantId),records=this.actions.read(action.evidence.map(item=>item.id)),target=action.target,related=action.related?.target;
-  if(!grant||grant.revision!==meta.grantRevision||!this.capabilities.available(grant)||!target||isCentralConnectorActionTarget(target)||'executionLocation' in grant.target)return false;
+ private async authorized(action:ActionProposal){
+  const meta=action.managed!,grant=await this.capabilities.grant(meta.grantId),records=await this.actions.read(action.evidence.map(item=>item.id)),target=action.target,related=action.related?.target;
+  if(!grant||grant.revision!==meta.grantRevision||!await this.capabilities.available(grant)||!target||isCentralConnectorActionTarget(target)||'executionLocation' in grant.target)return false;
   if(target.deviceId!==grant.target.deviceId||target.calendarId!==grant.target.calendarId)return false;
   if(related&&(isCentralConnectorActionTarget(related)||related.deviceId!==grant.target.deviceId||related.calendarId!==grant.target.calendarId))return false;
-  return records.length>0&&records.length===action.evidence.length&&records.every(record=>this.actions.current(record.id)&&this.capabilities.inputs.allows(grant,record));
+  return records.length>0&&records.length===action.evidence.length&&await asyncEvery(records,async record=>await this.actions.current(record.id)&&await this.capabilities.inputs.allows(grant,record));
  }
- private atomic<T>(work:()=>T):T{const db=this.store.db;db.exec('BEGIN IMMEDIATE');try{const value=work();db.exec('COMMIT');return value;}catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}}
  manualReviewAllowed(credential:ConnectionCredential){return this.connections.isOwner(credential);}
- deliveries(credential:ConnectionCredential){
-  this.connections.assertActive(credential);void this.tick().catch(()=>{});
-  return this.store.db.prepare("SELECT id FROM action_proposals WHERE json_extract(json,'$.managed.connectionId')=? AND json_extract(json,'$.status') IN ('approved','executing','uncertain') ORDER BY rowid LIMIT 50").all(credential.id).flatMap(row=>{
-   const action=this.own(String(row.id),credential);if(action.status==='approved'&&!this.authorized(action))return [];
-   // In-flight metadata permits a retained receipt to reach Central after grant withdrawal.
-   return [{id:action.id,operationId:action.operationId,state:action.managed!.state}];
+ async deliveries(credential:ConnectionCredential,background?:(work:Promise<void>)=>void){
+  this.connections.assertActive(credential);await this.tick(background);this.connections.assertActive(credential);
+  const deliveries=await this.persistence.nativeDeliveries({connectionId:credential.id},async proposal=>{
+   const action=await this.own(proposal.id,credential);
+   if(!['approved','executing','uncertain'].includes(action.status)||action.status==='approved'&&!await this.authorized(action))return;
+   return {id:action.id,operationId:action.operationId,state:action.managed!.state};
   });
+  this.connections.assertActive(credential);
+  return deliveries;
  }
- claim(id:string,credential:ConnectionCredential){return this.atomic(()=>{
-  const action=this.own(id,credential);
-  if(!this.authorized(action)||action.managed!.state==='cancelled'||action.managed!.state==='cancel_requested')throw new StoreError('Action execution authorization is unavailable; only retained receipts may be sent',403);
-  const claimed=this.actions.claim(id,credential.deviceId!,true);
-  this.actions.bindManaged(id,{...action.managed!,state:claimed.status==='succeeded'?'succeeded':'executing'});
-  return {...claimed,managed:{...action.managed!,state:claimed.status==='succeeded'?'succeeded':'executing'},evidence:[],uncertainty:''};
- });}
- receipt(id:string,credential:ConnectionCredential,raw:unknown){return this.atomic(()=>{
-  const action=this.own(id,credential),result=this.actions.receipt(id,credential.deviceId!,raw,true);
+ async claim(id:string,credential:ConnectionCredential){
+  // Capability commands and proposal writes share actions:proposals. The
+  // connection is file-backed, so also check it after the projection flush.
+  const result=await this.persistence.write(async ()=>{
+   const action=await this.own(id,credential);
+   if(!await this.authorized(action)||action.managed!.state==='cancelled'||action.managed!.state==='cancel_requested')throw new StoreError('Action execution authorization is unavailable; only retained receipts may be sent',403);
+   const claimed=await this.actions.claim(id,credential.deviceId!,true);
+   const managed={...action.managed!,state:claimed.status==='succeeded'?'succeeded' as const:'executing' as const};
+   await this.actions.bindManaged(id,managed);
+   return {...claimed,managed,uncertainty:''};
+  });
+  if(result.mutationAllowed&&!await this.authorized(result))throw new StoreError('Action execution authorization changed',403);
+  this.connections.assertActive(credential);
+  return {...result,evidence:[]};
+ }
+ async receipt(id:string,credential:ConnectionCredential,raw:unknown){return await this.persistence.write(async ()=>{
+  const action=await this.own(id,credential),result=await this.actions.receipt(id,credential.deviceId!,raw,true);
   const state=result.status==='succeeded'?'succeeded':action.managed!.state==='cancel_requested'?'cancel_requested':'uncertain';
-  const updated=this.actions.bindManaged(id,{...action.managed!,state});return {id:updated.id,status:updated.status,managed:updated.managed,operationId:updated.operationId,externalId:updated.externalId};
+  const updated=await this.actions.bindManaged(id,{...action.managed!,state});return {id:updated.id,status:updated.status,managed:updated.managed,operationId:updated.operationId,externalId:updated.externalId};
  });}
- cancel(id:string,version:number){return this.actions.cancelManaged(id,version);}
+ async cancel(id:string,version:number){return await this.actions.cancelManaged(id,version);}
 }

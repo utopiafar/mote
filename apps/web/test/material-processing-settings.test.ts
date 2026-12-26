@@ -1,3 +1,4 @@
+import {generatedTaskCount,imageBackfillCount} from '../../server/test/fixtures/generated-history.js';
 import sharp from 'sharp';
 import {randomUUID} from 'node:crypto';
 import {PerceptionSettings} from '../src/plugins/models-processing/PerceptionSettings';
@@ -46,27 +47,27 @@ async function select(d:Document,text:string,value:string){await act(async()=>{c
 const view=(api:Api,kind:'images'|'audio'|'documents'='images')=>React.createElement(MaterialProcessing,{api,kind});
 
 test('ordinary and advanced audio settings keep dialogue preparation without the unused WeSpeaker installer',async t=>{
- const f=await fixture(t),authority=structuredClone(f.node.modelAuthorization.view()),policy=structuredClone(f.node.processing.view());
+ const f=await fixture(t),authority=structuredClone((await f.node.modelAuthorization.view())),policy=structuredClone(f.node.processing.view());
  await act(async()=>f.root.render(view(f.api,'audio')));await until(()=>!!f.d.querySelector('.material-processing-form'),'audio settings');
  const preparations=[...f.d.querySelectorAll('.media-preparation')].map(section=>section.getAttribute('aria-label'));
  assert.deepEqual(preparations,['录音转写与说话人分离','录音转写与说话人'],'both settings mounts retain the actual dialogue setup');
  assert.doesNotMatch(f.d.body.textContent!,/WeSpeaker|中文声纹模型/);
- assert.deepEqual(f.writes,[]);assert.deepEqual(f.node.modelAuthorization.view(),authority);assert.deepEqual(f.node.processing.view(),policy);
+ assert.deepEqual(f.writes,[]);assert.deepEqual((await f.node.modelAuthorization.view()),authority);assert.deepEqual(f.node.processing.view(),policy);
 });
 
 test('an explicit preparation route remains available for archive-only profiles without changing model or processing authority',async t=>{
  const f=await fixture(t),before=await f.call('/api/file-processing'),archive=before.policy.profiles.find((value:any)=>value.processorId==='archive');assert.ok(archive);
  before.policy.rules=[{type:'audio/*',profileId:archive.id},{type:'image/*',profileId:archive.id},...before.policy.rules.filter((value:any)=>value.sourceId||!['audio/*','image/*'].includes(value.type))];await f.call('/api/file-processing',{method:'PUT',body:JSON.stringify({revision:before.revision,settings:before.settings,policy:before.policy})});f.writes.length=0;
- const authority=structuredClone(f.node.modelAuthorization.view()),policy=structuredClone(f.node.processing.view()),selected=f.node.pluginCenter.buildView('local-image').desired;
+ const authority=structuredClone((await f.node.modelAuthorization.view())),policy=structuredClone(f.node.processing.view()),selected=(await f.node.pluginCenter.buildView('local-image')).desired;
  for(const [kind,role]of [['audio','dialogue'],['images','ocr'],['images','local-image']] as const){
   window.history.replaceState(null,'','#/system/models?category='+kind+'&prepare='+role);await act(async()=>{f.root.render(view(f.api,kind));window.dispatchEvent(new window.HashChangeEvent('hashchange'));});
   await until(()=>!!f.d.querySelector('[data-advanced-preparation="'+role+'"] .media-preparation'),'explicit '+role+' preparation');assert.equal(f.d.activeElement?.getAttribute('data-advanced-preparation'),role);
  }
- assert.deepEqual(f.writes,[]);assert.deepEqual(f.node.modelAuthorization.view(),authority);assert.deepEqual(f.node.processing.view(),policy);assert.deepEqual(f.node.pluginCenter.buildView('local-image').desired,selected);
+ assert.deepEqual(f.writes,[]);assert.deepEqual((await f.node.modelAuthorization.view()),authority);assert.deepEqual(f.node.processing.view(),policy);assert.deepEqual((await f.node.pluginCenter.buildView('local-image')).desired,selected);
 });
 
 test('ordinary image settings reach the default optional build without granting background models or changing processing policy',async t=>{
- const f=await fixture(t),authority=structuredClone(f.node.modelAuthorization.view()),policy=structuredClone(f.node.processing.view());
+ const f=await fixture(t),authority=structuredClone((await f.node.modelAuthorization.view())),policy=structuredClone(f.node.processing.view());
  await act(async()=>f.root.render(view(f.api)));
  const toggle=()=>f.d.querySelector<HTMLButtonElement>('.local-image-settings [role=switch]');
  await until(()=>!!toggle()&&!toggle()!.disabled,'local image setting on the ordinary image page');
@@ -76,12 +77,12 @@ test('ordinary image settings reach the default optional build without granting 
  await act(async()=>toggle()!.click());
  await until(()=>toggle()!.getAttribute('aria-checked')==='true'&&!toggle()!.disabled,'acknowledged local image selection');
  assert.deepEqual(await f.call('/api/local-image-processing'),{enabled:true,state:'waiting',reason:'model_missing'});
- assert.deepEqual(f.node.modelAuthorization.view(),authority);
+ assert.deepEqual((await f.node.modelAuthorization.view()),authority);
  assert.deepEqual(f.node.processing.view(),policy);
  await act(async()=>toggle()!.click());
  await until(()=>toggle()!.getAttribute('aria-checked')==='false'&&!toggle()!.disabled,'local image selection stopped');
  assert.deepEqual(await f.call('/api/local-image-processing'),{enabled:false,state:'stopped'});
- assert.deepEqual(f.node.modelAuthorization.view(),authority);
+ assert.deepEqual((await f.node.modelAuthorization.view()),authority);
  assert.deepEqual(f.writes.map(value=>value.path),['/api/plugin-builds/local-image','/api/plugin-builds/local-image']);
 });
 
@@ -89,13 +90,13 @@ test('image edits use real policy and perception CAS, report a partial save and 
  const f=await fixture(t),first=await f.call('/api/file-processing');
  first.policy.services.push({id:'generated-image',name:'Generated OCR',kind:'image',execution:'remote',endpoint:'https://generated.invalid/ocr',model:''});
  await f.call('/api/file-processing',{method:'PUT',body:JSON.stringify({revision:first.revision,settings:first.settings,policy:first.policy})});f.writes.length=0;
- const authority=structuredClone(f.node.modelAuthorization.view());await act(async()=>f.root.render(view(f.api)));await until(()=>!!f.d.querySelector('.material-processing-form'),'image settings');
+ const authority=structuredClone((await f.node.modelAuthorization.view()));await act(async()=>f.root.render(view(f.api)));await until(()=>!!f.d.querySelector('.material-processing-form'),'image settings');
  await select(f.d,'OCR 服务','generated-image');f.failedImage=true;await click(f.d,'保存设置');
  await until(()=>f.d.querySelector('.material-processing [data-processing-main] > [role=alert]')?.textContent?.includes('方案已保存，图片设置待核实')===true,'partial save result');assert.equal(f.writes.filter(value=>value.path==='/api/file-processing').length,1);
  assert.equal((await f.call('/api/file-processing')).policy.profiles.find((value:any)=>value.id==='central-image').serviceId,'generated-image');
  assert.equal(label(f.d,'OCR 服务').querySelector('select')!.value,'generated-image');assert.equal(button(f.d,'保存设置').disabled,false);
  f.failedImage=false;await click(f.d,'保存设置');await until(()=>f.d.querySelector('.material-processing-form [role=status]')?.textContent?.includes('设置已保存')===true,'complete image settings');assert.equal(f.writes.filter(value=>value.path==='/api/file-processing').length,1,'the completed first save is not blindly repeated');assert.equal(f.writes.filter(value=>value.path==='/api/perception').length,2);
- assert.equal((await f.call('/api/perception')).settings.ocrEndpoint,'https://generated.invalid/ocr');assert.match(f.d.querySelector('.material-processing-form [role=status]')!.textContent!,/设置已保存/);assert.deepEqual(f.node.modelAuthorization.view(),authority,'saving a service/profile does not authorize background work');
+ assert.equal((await f.call('/api/perception')).settings.ocrEndpoint,'https://generated.invalid/ocr');assert.match(f.d.querySelector('.material-processing-form [role=status]')!.textContent!,/设置已保存/);assert.deepEqual((await f.node.modelAuthorization.view()),authority,'saving a service/profile does not authorize background work');
 });
 
 test('file processing settings never offer a legacy-configuration migration hint',async t=>{
@@ -107,13 +108,13 @@ test('file processing settings never offer a legacy-configuration migration hint
 
 test('file maintenance settings show released snapshot input and cancel the real preview without starting processing',async t=>{
  const f=await fixture(t),bytes=Buffer.from('Generated preview file');
- f.node.sources.register({id:'generated-files',name:'Generated files',kind:'local-files',deviceId:'generated-device',platform:'macos',retention:'snapshot'});
- const hash=sha256(bytes),input=f.node.files.begin({sourceId:'generated-files',item:{externalId:'generated',revision:'1',observedAt:new Date().toISOString(),title:'Generated preview file',kind:'file',layer:'snapshot',text:'',mimeType:'text/plain',deleted:false,document:{fileIndex:{version:1,fileId:'generated',contentVersion:hash,mode:'index',coverage:'none',parser:'central-pending',status:'pending',totalCharacters:0,offset:0,length:0,maxIndexCharacters:8000,allowRead:false}}},sizeBytes:bytes.length,sha256:hash},()=>{});
- f.node.files.part(input.uploadId,0,bytes,()=>{});const file=(await f.node.files.commit(input.uploadId,()=>{})).id;
- await f.node.processing.tick();assert.equal(f.node.files.detail(file).job!.state,'succeeded');
+ await f.node.sources.register({id:'generated-files',name:'Generated files',kind:'local-files',deviceId:'generated-device',platform:'macos',retention:'snapshot'});
+ const hash=sha256(bytes),input=await f.node.files.begin({sourceId:'generated-files',item:{externalId:'generated',revision:'1',observedAt:new Date().toISOString(),title:'Generated preview file',kind:'file',layer:'snapshot',text:'',mimeType:'text/plain',deleted:false,document:{fileIndex:{version:1,fileId:'generated',contentVersion:hash,mode:'index',coverage:'none',parser:'central-pending',status:'pending',totalCharacters:0,offset:0,length:0,maxIndexCharacters:8000,allowRead:false}}},sizeBytes:bytes.length,sha256:hash},()=>{});
+ await f.node.files.part(input.uploadId,0,bytes,()=>{});const file=(await f.node.files.commit(input.uploadId,()=>{})).id;
+ await f.node.processing.tick();assert.equal((await f.node.files.detail(file)).job!.state,'succeeded');
  const pixels=await sharp({create:{width:4,height:4,channels:3,background:'#aabbcc'}}).png().toBuffer(),imageHash=sha256(pixels);
- const image=f.node.files.begin({sourceId:'generated-files',item:{externalId:'generated-image',revision:'1',observedAt:new Date().toISOString(),title:'Generated preview image',kind:'file',layer:'snapshot',text:'',mimeType:'image/png',deleted:false,document:{fileIndex:{version:1,fileId:'generated-image',contentVersion:imageHash,mode:'index',coverage:'none',parser:'central-pending',status:'pending',totalCharacters:0,offset:0,length:0,maxIndexCharacters:8000,allowRead:false}}},sizeBytes:pixels.length,sha256:imageHash},()=>{});
- f.node.files.part(image.uploadId,0,pixels,()=>{});const imageId=(await f.node.files.commit(image.uploadId,()=>{})).id;assert.equal(f.node.processing.imageControl?.owns(imageId),true);
+ const image=await f.node.files.begin({sourceId:'generated-files',item:{externalId:'generated-image',revision:'1',observedAt:new Date().toISOString(),title:'Generated preview image',kind:'file',layer:'snapshot',text:'',mimeType:'image/png',deleted:false,document:{fileIndex:{version:1,fileId:'generated-image',contentVersion:imageHash,mode:'index',coverage:'none',parser:'central-pending',status:'pending',totalCharacters:0,offset:0,length:0,maxIndexCharacters:8000,allowRead:false}}},sizeBytes:pixels.length,sha256:imageHash},()=>{});
+ await f.node.files.part(image.uploadId,0,pixels,()=>{});const imageId=(await f.node.files.commit(image.uploadId,()=>{})).id;assert.equal(await f.node.processing.imageControl?.owns(imageId),true);
  f.writes.length=0;await act(async()=>f.root.render(React.createElement(FileProcessingSettings,{api:f.api})));await until(()=>!!f.d.querySelector('form'),'file processing settings');
  await click(f.d,'预览已有文件重处理');await until(()=>!!f.d.querySelector('.policy-preview'),'maintenance preview');
  assert.match(f.d.querySelector('.policy-preview')!.textContent!,/需由来源设备重新上传/);
@@ -124,7 +125,7 @@ test('file maintenance settings show released snapshot input and cancel the real
  const deleted=f.writes.find(value=>value.path.startsWith('/api/file-processing/preview/'))!;assert.ok(deleted);
  assert.ok(!f.writes.some(value=>value.path==='/api/file-processing/reprocess'));
  await assert.rejects(f.call('/api/file-processing/reprocess',{method:'POST',body:JSON.stringify({token:deleted.path.split('/').at(-1)})}),{status:409});
- f.node.processing.cancel(imageId);await f.node.processing.tick();assert.equal(f.node.files.detail(file).job!.state,'succeeded');assert.equal(f.node.store.db.prepare("SELECT COUNT(*) n FROM task_records WHERE kind='file-reprocess'").get()!.n,0);
+ await f.node.processing.cancel(imageId);await f.node.processing.tick();assert.equal((await f.node.files.detail(file)).job!.state,'succeeded');assert.equal(await generatedTaskCount(f.node.store,'file-reprocess'),0);
 });
 
 test('a concurrent settings change rejects the original image draft without overwriting another owner window',async t=>{
@@ -183,8 +184,8 @@ for(const state of ['enabled','paused','stopped'] as const)test('saved '+state+'
 test('a real historical image preview can be cancelled without granting or scheduling its original',async t=>{
  const f=await fixture(t),bytes=await sharp({create:{width:12,height:12,channels:3,background:'#eadfcf'}}).png().toBuffer(),id=randomUUID();
  await f.node.store.ingest({id,deviceId:'generated-preview',deviceName:'Generated preview',platform:'import',source:'screen',capturedAt:'2026-10-29T00:00:00Z',durationMs:0,ocrText:'',ocr:{status:'disabled'},privacy:{excluded:false,redacted:false,mode:'local'},imageMime:'image/png',imageBase64:bytes.toString('base64')});
- const grant=structuredClone(f.node.modelAuthorization.view());await act(async()=>f.root.render(React.createElement(PerceptionSettings,{api:f.api})));await until(()=>!!button(f.d,'预览处理范围'),'historical controls');await click(f.d,'预览处理范围');await until(()=>f.d.body.textContent!.includes('范围内共 1 张图片'),'real one-image preview');assert.ok(button(f.d,'取消'));await click(f.d,'取消');assert.doesNotMatch(f.d.body.textContent!,/范围内共 1 张图片/);assert.equal(f.writes.filter(write=>write.path==='/api/perception/ocr/historical-process').length,0);assert.equal(f.node.store.db.prepare("SELECT COUNT(*) n FROM pipeline_work_queue WHERE kind='image_backfill'").get()!.n,0);assert.deepEqual(f.node.modelAuthorization.view(),grant);assert.ok(f.node.store.evidence([id])[0]);
+ const grant=structuredClone((await f.node.modelAuthorization.view()));await act(async()=>f.root.render(React.createElement(PerceptionSettings,{api:f.api})));await until(()=>!!button(f.d,'预览处理范围'),'historical controls');await click(f.d,'预览处理范围');await until(()=>f.d.body.textContent!.includes('范围内共 1 张图片'),'real one-image preview');assert.ok(button(f.d,'取消'));await click(f.d,'取消');assert.doesNotMatch(f.d.body.textContent!,/范围内共 1 张图片/);assert.equal(f.writes.filter(write=>write.path==='/api/perception/ocr/historical-process').length,0);assert.equal(await imageBackfillCount(f.node.store),0);assert.deepEqual((await f.node.modelAuthorization.view()),grant);assert.ok((await f.node.store.evidence([id]))[0]);
 });
 test('a late historical preview for the previous Api cannot become the new owner confirmation',async t=>{
- const f=await fixture(t),real=f.api.request.bind(f.api);let release!:(value:any)=>void,previous:any;f.api.request=async(path,init)=>{const value=await real(path,init);if(path==='/api/perception/ocr/historical-preview'){previous=value;return new Promise(resolve=>{release=resolve;});}return value;};await act(async()=>f.root.render(React.createElement(PerceptionSettings,{api:f.api})));await until(()=>!!button(f.d,'预览处理范围'),'historical controls');await click(f.d,'预览处理范围');await until(()=>Boolean(release),'actual previous preview pending');const next={request:real} as Api;await act(async()=>f.root.render(React.createElement(PerceptionSettings,{api:next})));await until(()=>!!button(f.d,'预览处理范围'),'new owner controls');await act(async()=>release(previous));assert.equal(f.d.body.textContent!.includes('范围内共'),false,'Previous owner preview must not become a new confirmation');
+ const f=await fixture(t),real=f.api.request.bind(f.api);let release!:(value:any)=>void,previous:any;f.api.request=async<T>(path:string,init?:RequestInit)=>{const value=await real<T>(path,init);if(path==='/api/perception/ocr/historical-preview'){previous=value;return new Promise<T>(resolve=>{release=resolve;});}return value;};await act(async()=>f.root.render(React.createElement(PerceptionSettings,{api:f.api})));await until(()=>!!button(f.d,'预览处理范围'),'historical controls');await click(f.d,'预览处理范围');await until(()=>Boolean(release),'actual previous preview pending');const next={request:real} as Api;await act(async()=>f.root.render(React.createElement(PerceptionSettings,{api:next})));await until(()=>!!button(f.d,'预览处理范围'),'new owner controls');await act(async()=>release(previous));assert.equal(f.d.body.textContent!.includes('范围内共'),false,'Previous owner preview must not become a new confirmation');
 });

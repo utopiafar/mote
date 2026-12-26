@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { repository, profilePaths, loadProfile, isolatedEnvironment, stopNative, withProfileLock, atomicJson, readJson } from './profile-lib.mjs';
+import { repository, profilePaths, loadProfile, isolatedEnvironment, storageEnvironment, stopNative, withProfileLock, atomicJson, readJson } from './profile-lib.mjs';
 
 const help = `Mote foreground debug server (macOS/Linux, Node 24+)
   node scripts/dev-server.mjs [--install] [--startup-timeout MS] [--profile NAME] [--home PATH]
@@ -136,13 +136,14 @@ async function assertFreePort(p) {
 }
 
 export function serverEnvironment(p) {
-  return isolatedEnvironment(p);
+  return isolatedEnvironment(p,storageEnvironment(p));
 }
 
 export async function runDevServer(options = {}, root = repository) {
   if (process.platform === 'win32' || Number(process.versions.node.split('.')[0]) < 24) throw Error('Use macOS/Linux with Node.js 24 or newer');
   const p = await loadProfile(profilePaths(options.profile ?? 'dev', options.home));
   if (p.profile === 'prod' || p.port === 47832 || p.meta.runtime !== 'native') throw Error('dev-server requires an existing native development profile, not prod');
+  const environment=serverEnvironment(p);
   const startupTimeoutMs = options.startupTimeoutMs === undefined ? DEFAULT_STARTUP_TIMEOUT_MS : Number(options.startupTimeoutMs);
   if (!Number.isInteger(startupTimeoutMs) || startupTimeoutMs < 1000 || startupTimeoutMs > 600_000) throw Error('--startup-timeout must be an integer between 1000 and 600000 milliseconds');
   const controller = new AbortController(), { signal } = controller;
@@ -164,7 +165,7 @@ export async function runDevServer(options = {}, root = repository) {
       const version = JSON.parse(await readFile(join(root, 'apps/server/package.json'), 'utf8')).version;
       marker = randomUUID();
       server = startCommand(process.execPath, [join(root, 'apps/server/dist/index.js'), `--mote-instance=${marker}`], {
-        cwd: root, env: serverEnvironment(p), signal, graceMs: 20000,
+        cwd: root, env: environment, signal, graceMs: 20000,
       });
       // Register before health checks: stop/status work on this source run too.
       await atomicJson(p.processFile, { pid: server.child.pid, marker, configurationFile: p.configFile, dataDir: p.dataDir, release: root, startedAt: new Date().toISOString() });

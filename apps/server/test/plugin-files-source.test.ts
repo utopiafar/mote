@@ -1,9 +1,10 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import Fastify from 'fastify';
+import Fastify,{type FastifyInstance,type FastifyRequest} from 'fastify';
 import {FILE_PART_BYTES,type FileRevision} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
@@ -19,16 +20,24 @@ import {fileOriginalRawRef} from '../src/file-raw-reader.js';
 import {createFilesSource,PlaybackGrants} from '../src/plugins/files-source.js';
 
 const sourceId='generated-phone';
-function fixture(t:any,options:{sweepIntervalMs?:number;clock?:()=>number}={}){
+function observePlayback(app:FastifyInstance){
+  const checks:boolean[]=[];
+  let authorize:(req:FastifyRequest)=>Promise<boolean>=async()=>false;
+  app.addHook('onRequest',async req=>{
+    if(req.routeOptions.url==='/api/files/:id/content')checks.push(await authorize(req));
+  });
+  return {checks,set:(value:typeof authorize)=>{authorize=value;}};
+}
+async function fixture(t:any,options:{sweepIntervalMs?:number;clock?:()=>number}={}){
   const directory=mkdtempSync(join(tmpdir(),'mote-files-source-'));
-  const store=new Store(directory,{}),sources=new SourceStore(store);
-  sources.register({id:sourceId,name:'Generated phone',kind:'local-files',deviceId:sourceId,platform:'android',retention:'archive'});
+  const store=await openTestStore(directory,{}),sources=new SourceStore(store);
+  await sources.register({id:sourceId,name:'Generated phone',kind:'local-files',deviceId:sourceId,platform:'android',retention:'archive'});
   const archivedFiles=new ArchivedFileStore(store),allowed={value:true};
   const source=createFilesSource({store,sources,archivedFiles,registerRoutes:registerFileRoutes,rawAccess:{
     mayReadFileVersion:()=>allowed.value,mayReadArchivedFile:()=>allowed.value,
     mayListSourceFiles:()=>allowed.value,mayListArchivedFiles:()=>allowed.value,
   }},{sweepIntervalMs:options.sweepIntervalMs??0,...(options.clock?{clock:options.clock}:{})});
-  t.after(async()=>{await source.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await source.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   return {directory,store,sources,archivedFiles,source,allowed};
 }
 function manifest(bytes:Buffer,revision='v1'):FileRevision {
@@ -37,14 +46,14 @@ function manifest(bytes:Buffer,revision='v1'):FileRevision {
 }
 function routes(fixture:{store:Store;sources:SourceStore;source:ReturnType<typeof createFilesSource>;allowed:{value:boolean}}){
   const app=Fastify(),files=fixture.source.assemblyForRoutes().files,ingress=new IngressService(fixture.store,fixture.sources,files);
-  const authorize=(_req:unknown,_source:string)=>{if(!fixture.allowed.value)throw new StoreError('Source is not authorized',403);};
+  const authorize=async(_req:unknown,_source:string)=>{if(!fixture.allowed.value)throw new StoreError('Source is not authorized',403);};
   const playback=fixture.source.assemblyForRoutes().playback;
-  const verify=registerFileRoutes(app,files,{} as FileProcessing,ingress,authorize as any,()=>undefined,{evidence:()=>[{}]} as any,undefined,async(_id:string,task:()=>unknown)=>task(),async(_ids:readonly string[],task:()=>unknown)=>task(),playback);
+  const verify=registerFileRoutes(app,files,{} as FileProcessing,ingress,authorize,()=>undefined,{evidence:async()=>[{}]} as any,undefined,async(_id,task)=>task(),async(_ids,task)=>task(),playback);
   return {app,verify};
 }
 
-test('real SQLite/blob loopback upload replays a lost part and lost final ACK to one revision, ID and byte set',async t=>{
-  const f=fixture(t);await f.source.prepare();f.source.start();
+test('a loopback upload with PostgreSQL and real blobs replays a lost part and lost final ACK to one revision, ID and byte set',async t=>{
+  const f=await fixture(t);await f.source.prepare();f.source.start();
   const {app}=routes(f);t.after(()=>app.close());
   const bytes=Buffer.alloc(FILE_PART_BYTES+4321,7),input=manifest(bytes);
   const started=await app.inject({method:'POST',url:'/api/file-sync/v1/uploads',payload:input});
@@ -63,197 +72,209 @@ test('real SQLite/blob loopback upload replays a lost part and lost final ACK to
   const beginAgain=await app.inject({method:'POST',url:'/api/file-sync/v1/uploads',payload:input});
   assert.equal(beginAgain.statusCode,200,beginAgain.body);
   assert.equal(beginAgain.json().ack?.id,ack.id);assert.equal(beginAgain.json().ack?.duplicate,true);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_versions').get()!.n,1);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM captures').get()!.n,1);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_uploads WHERE ack IS NOT NULL').get()!.n,1);
-  assert.deepEqual(Buffer.concat([...f.source.assemblyForRoutes().files.bytes(ack.id)]),bytes);
+  assert.equal((await f.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='file_version'"))!.n,1);
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL'))!.n,1);
+  assert.equal((await f.store.db.get("SELECT count(*) n FROM file_uploads WHERE state='committed' AND metadata_json->'ack' IS NOT NULL"))!.n,1);
+  assert.deepEqual(Buffer.concat(await Array.fromAsync(f.source.assemblyForRoutes().files.bytes(ack.id))),bytes);
 });
 
 test('revoked source and closed plugin reject a late final without publishing, and playback grants die with the scope',async t=>{
-  const f=fixture(t);await f.source.prepare();f.source.start();
+  const f=await fixture(t);await f.source.prepare();f.source.start();
   const files=f.source.assemblyForRoutes().files,bytes=Buffer.from('Generated authorized bytes'),input=manifest(bytes);
-  const upload=files.begin(input,()=>{if(!f.allowed.value)throw new StoreError('Source is not authorized',403);});
-  files.part(upload.uploadId,0,bytes,()=>{if(!f.allowed.value)throw new StoreError('Source is not authorized',403);});
+  const upload=await files.begin(input,()=>{if(!f.allowed.value)throw new StoreError('Source is not authorized',403);});
+  await files.part(upload.uploadId,0,bytes,()=>{if(!f.allowed.value)throw new StoreError('Source is not authorized',403);});
   f.allowed.value=false;
   await assert.rejects(files.commit(upload.uploadId,()=>{throw new StoreError('Source is not authorized',403);}),{statusCode:403});
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_versions').get()!.n,0);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM captures').get()!.n,0);
+  assert.equal((await f.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='file_version'"))!.n,0);
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL'))!.n,0);
   f.allowed.value=true;
   // The same durable session resumes once the current grant returns.
   const recovered=await files.commit(upload.uploadId,()=>{});
-  assert.deepEqual(Buffer.concat([...files.bytes(recovered.id)]),bytes);
+  assert.deepEqual(Buffer.concat(await Array.fromAsync(files.bytes(recovered.id))),bytes);
 
   const playback=f.source.assemblyForRoutes().playback,authorized=()=>{if(!f.allowed.value)throw new StoreError('Source is not authorized',403);};
   const grant=playback.issue(recovered.id,sourceId,authorized),wrongFile=playback.issue(recovered.id,sourceId,authorized);
-  assert.equal(playback.verify(recovered.id,grant.token),true);
-  assert.equal(playback.verify('00000000-0000-4000-8000-000000000000',wrongFile.token),false);
-  assert.equal(playback.verify(recovered.id,wrongFile.token),true,'a wrong-file probe must not revoke another file grant');
-  f.allowed.value=false;assert.equal(playback.verify(recovered.id,grant.token),false,'a revoked source check invalidates the token');
+  assert.equal(await playback.verify(recovered.id,grant.token),true);
+  assert.equal(await playback.verify('00000000-0000-4000-8000-000000000000',wrongFile.token),false);
+  assert.equal(await playback.verify(recovered.id,wrongFile.token),true,'a wrong-file probe must not revoke another file grant');
+  f.allowed.value=false;assert.equal(await playback.verify(recovered.id,grant.token),false,'a revoked source check invalidates the token');
   f.allowed.value=true;
   const fresh=playback.issue(recovered.id,sourceId,authorized);
-  assert.equal(playback.verify(recovered.id,fresh.token),true,'a fresh grant verifies before retirement');
+  assert.equal(await playback.verify(recovered.id,fresh.token),true,'a fresh grant verifies before retirement');
 
-  const late=files.begin(manifest(Buffer.from('Generated late final'),'v2'),()=>{});
-  files.part(late.uploadId,0,Buffer.from('Generated late final'),()=>{});
+  const late=await files.begin(manifest(Buffer.from('Generated late final'),'v2'),()=>{});
+  await files.part(late.uploadId,0,Buffer.from('Generated late final'),()=>{});
   await f.source.stop('disabled');
-  assert.equal(f.store.db.isOpen,true,'the borrowed C02 Store must stay open');
-  assert.equal(playback.verify(recovered.id,fresh.token),false,'scope retirement invalidates live playback tokens');
+  assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1,'the borrowed C02 Store must stay open');
+  assert.equal(await playback.verify(recovered.id,fresh.token),false,'scope retirement invalidates live playback tokens');
   assert.throws(()=>playback.issue(recovered.id,sourceId,()=>{}),{statusCode:503});
-  assert.throws(()=>files.part(late.uploadId,0,Buffer.from('Generated late final'),()=>{}),{statusCode:503});
+  await assert.rejects(async ()=>await files.part(late.uploadId,0,Buffer.from('Generated late final'),()=>{}),{statusCode:503});
   await assert.rejects(files.commit(late.uploadId,()=>{}),{statusCode:503});
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_versions').get()!.n,1);
+  assert.equal((await f.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='file_version'"))!.n,1);
 });
 
 test('quiesce fences new upload and metadata admissions while admitted work drains',async t=>{
-  const f=fixture(t);await f.source.prepare();f.source.start();
-  const files=f.source.assemblyForRoutes().files,bytes=Buffer.from('Generated admitted bytes'),admitted=files.begin(manifest(bytes,'admitted'),()=>{});
-  files.part(admitted.uploadId,0,bytes,()=>{});
+  const f=await fixture(t);await f.source.prepare();f.source.start();
+  const files=f.source.assemblyForRoutes().files,bytes=Buffer.from('Generated admitted bytes'),admitted=await files.begin(manifest(bytes,'admitted'),()=>{});
+  await files.part(admitted.uploadId,0,bytes,()=>{});
   const admittedCommit=files.commit(admitted.uploadId,()=>{});
   const admittedBase=manifest(Buffer.alloc(0),'admitted-metadata'),admittedReference:FileRevision={...admittedBase,item:{...admittedBase.item,externalId:'content://generated/admitted-metadata',layer:'reference',title:'Admitted reference'},sizeBytes:10**12};
   delete (admittedReference as {sha256?:string}).sha256;
   const admittedRevision=files.revision(admittedReference,()=>{});
-  const lateBytes=Buffer.from('Generated late bytes'),late=files.begin(manifest(lateBytes,'late-admission'),()=>{});
+  const lateBytes=Buffer.from('Generated late bytes'),late=await files.begin(manifest(lateBytes,'late-admission'),()=>{});
   await f.source.quiesce('upgrade');
   const ack=await admittedCommit;
-  assert.deepEqual(Buffer.concat([...files.bytes(ack.id)]),bytes,'a final admitted before quiesce may finish');
+  assert.deepEqual(Buffer.concat(await Array.fromAsync(files.bytes(ack.id))),bytes,'a final admitted before quiesce may finish');
   await admittedRevision;
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM captures').get()!.n,2,'admitted upload and metadata may finish');
-  assert.throws(()=>files.part(late.uploadId,0,lateBytes,()=>{}),{statusCode:503});
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL'))!.n,2,'admitted upload and metadata may finish');
+  await assert.rejects(async ()=>await files.part(late.uploadId,0,lateBytes,()=>{}),{statusCode:503});
   await assert.rejects(files.commit(late.uploadId,()=>{}),{statusCode:503});
-  assert.throws(()=>files.begin(manifest(bytes,'new-admission'),()=>{}),{statusCode:503});
+  await assert.rejects(async ()=>await files.begin(manifest(bytes,'new-admission'),()=>{}),{statusCode:503});
   const base=manifest(Buffer.alloc(0),'quiesced'),reference:FileRevision={...base,item:{...base.item,layer:'reference',title:'Quiesced reference'},sizeBytes:10**12};
   delete (reference as {sha256?:string}).sha256;
   await assert.rejects(files.revision(reference,()=>{}),{statusCode:503});
   await assert.rejects(files.manifestBatch({items:[{sourceId,previousRevision:null,item:reference.item}]},()=>{}),{statusCode:503});
   assert.throws(()=>f.source.assemblyForRoutes(),{statusCode:503});
-  assert.throws(()=>(files.begin as any)(manifest(bytes,'public-bypass'),()=>{},true),{statusCode:503},'extra public arguments cannot bypass quiesce');
+  await assert.rejects((files.begin as any)(manifest(bytes,'public-bypass'),()=>{},true),{statusCode:503},'extra public arguments cannot bypass quiesce');
   await assert.rejects((files.revision as any)(reference,()=>{},undefined,true),{statusCode:503},'extra public arguments cannot bypass quiesce');
   await assert.rejects((files.commit as any)(late.uploadId,()=>{},undefined,true),{statusCode:503},'extra public arguments cannot bypass quiesce');
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM captures').get()!.n,2);
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL'))!.n,2);
 });
 
 test('closed files source rejects late metadata revisions and manifest batches without publishing',async t=>{
-  const f=fixture(t);await f.source.prepare();f.source.start();
+  const f=await fixture(t);await f.source.prepare();f.source.start();
   const files=f.source.assemblyForRoutes().files;
   await f.source.stop('disabled');
   const base=manifest(Buffer.alloc(0),'late'),reference:FileRevision={...base,item:{...base.item,layer:'reference',title:'Late reference'},sizeBytes:10**12};
   delete (reference as {sha256?:string}).sha256;
   await assert.rejects(files.revision(reference,()=>{}),{statusCode:503});
   await assert.rejects(files.manifestBatch({items:[{sourceId,previousRevision:null,item:reference.item}]},()=>{}),{statusCode:503});
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM captures').get()!.n,0);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_versions').get()!.n,0);
+  assert.equal((await f.store.db.get('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL'))!.n,0);
+  assert.equal((await f.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='file_version'"))!.n,0);
 });
 
 test('HTTP playback cookie is scoped to the issuing file and stops verifying after quiesce',async t=>{
-  const f=fixture(t,{clock:()=>1000});await f.source.prepare();f.source.start();
+  const f=await fixture(t,{clock:()=>1000});await f.source.prepare();f.source.start();
   const {app,verify}=routes(f);t.after(()=>app.close());
   const bytes=Buffer.from('Generated playback bytes'),input=manifest(bytes),files=f.source.assemblyForRoutes().files;
-  const upload=files.begin(input,()=>{});files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
+  const upload=await files.begin(input,()=>{});await files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
   const response=await app.inject({method:'POST',url:`/api/files/${ack.id}/playback`,payload:{}});
   assert.equal(response.statusCode,200,response.body);
   const cookie=String(response.headers['set-cookie']).split(';')[0];
   assert.match(String(response.headers['set-cookie']),/Max-Age=300(?:;|$)/,'cookie lifetime must use the registry clock, not wall time');
   const request={routeOptions:{url:'/api/files/:id/content'},method:'GET',params:{id:ack.id},headers:{cookie}} as any;
-  assert.equal(verify(request),true);
-  assert.equal(verify({...request,params:{id:'00000000-0000-4000-8000-000000000000'}}),false);
+  assert.equal(await verify(request),true);
+  assert.equal(await verify({...request,params:{id:'00000000-0000-4000-8000-000000000000'}}),false);
   f.source.quiesce('disabled');
-  assert.equal(verify(request),false);
+  assert.equal(await verify(request),false);
 });
 
 test('files-source route contribution keeps ranged original reads and source authorization, and rejects traffic after quiesce',async t=>{
-  const f=fixture(t);await f.source.prepare();f.source.start();
+  const f=await fixture(t);await f.source.prepare();f.source.start();
   const app=Fastify();t.after(()=>app.close());
-  let playback:(req:unknown)=>boolean=()=>false;
+  const playback=observePlayback(app);
   const files=f.source.assemblyForRoutes().files,bytes=Buffer.from('0123456789'),input=manifest(bytes);
-  const upload=files.begin(input,()=>{});files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
+  const upload=await files.begin(input,()=>{});await files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
   f.source.routes(app,{
     processing:{} as FileProcessing,
     ingress:new IngressService(f.store,f.sources,files),
-    authorize:(_req,sourceId)=>{if(!f.allowed.value)throw new StoreError('Source is not authorized',403);},
+    authorize:async(_req,sourceId)=>{if(!f.allowed.value)throw new StoreError('Source is not authorized',403);},
     device:()=>undefined,
-    evidence:{evidence:()=>[{}]} as any,
-    withOwnerIntent:async(_id:string,task:()=>unknown)=>task(),
-    withOwnerBatch:async(_ids:readonly string[],task:()=>unknown)=>task(),
-    setPlaybackAuthorization:value=>{playback=value;},
+    evidence:{evidence:async()=>[{}]} as any,
+    withOwnerIntent:async(_id,task)=>task(),
+    withOwnerBatch:async(_ids,task)=>task(),
+    setPlaybackAuthorization:playback.set,
   });
   await app.ready();
   const issued=await app.inject({method:'POST',url:`/api/files/${ack.id}/playback`,payload:{}});
   assert.equal(issued.statusCode,200,issued.body);
   const cookie=String(issued.headers['set-cookie']).split(';')[0];
-  assert.equal(playback({routeOptions:{url:'/api/files/:id/content'},method:'GET',params:{id:ack.id},headers:{cookie}}),true);
   const content=await app.inject({url:`/api/files/${ack.id}/content`,headers:{cookie,range:'bytes=2-5'}});
+  assert.deepEqual(playback.checks,[true]);
   assert.equal(content.statusCode,206);assert.equal(content.body,'2345');
   assert.equal((await app.inject({url:`/api/files/${ack.id}/content`,headers:{cookie,range:'bytes=99-100'}})).statusCode,416);
   f.allowed.value=false;
   assert.equal((await app.inject({url:`/api/files/${ack.id}`,headers:{cookie}})).statusCode,403);
   f.allowed.value=true;
-  f.source.quiesce('test');
+  await f.source.quiesce('disabled');
   assert.equal((await app.inject({url:'/api/files',headers:{cookie}})).statusCode,503);
 });
 
 test('a new files-source activation on the same profile reads the previously written original',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-files-restart-'));
   const access={mayReadFileVersion:()=>true,mayReadArchivedFile:()=>false,mayListSourceFiles:()=>false,mayListArchivedFiles:()=>false};
-  const open=()=>{
-    const store=new Store(directory,{}),sources=new SourceStore(store);
-    sources.register({id:sourceId,name:'Generated phone',kind:'local-files',deviceId:sourceId,platform:'android',retention:'archive'});
+  const open=async ()=>{
+    const store=await openTestStore(directory,{}),sources=new SourceStore(store);
+    await sources.register({id:sourceId,name:'Generated phone',kind:'local-files',deviceId:sourceId,platform:'android',retention:'archive'});
     return {store,sources};
   };
-  const first=open();
-  let second:ReturnType<typeof open>|undefined,secondSource:ReturnType<typeof createFilesSource>|undefined;
-  t.after(async()=>{await secondSource?.close();first.store.close();second?.store.close();rmSync(directory,{recursive:true,force:true});});
+  const first=await open();
+  let second:Awaited<ReturnType<typeof open>>|undefined,secondSource:ReturnType<typeof createFilesSource>|undefined;
+  t.after(async()=>{await secondSource?.close();await first.store.close();await second?.store.close();rmSync(directory,{recursive:true,force:true});});
   const firstSource=createFilesSource({store:first.store,sources:first.sources,archivedFiles:new ArchivedFileStore(first.store),registerRoutes:registerFileRoutes,rawAccess:access},{sweepIntervalMs:0});
   await firstSource.prepare();firstSource.start();
   const bytes=Buffer.from('Generated restart bytes'),input=manifest(bytes),files=firstSource.assemblyForRoutes().files;
-  const upload=files.begin(input,()=>{});files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
-  await firstSource.stop();
-  second=open();secondSource=createFilesSource({store:second.store,sources:second.sources,archivedFiles:new ArchivedFileStore(second.store),registerRoutes:registerFileRoutes,rawAccess:access},{sweepIntervalMs:0});
+  const upload=await files.begin(input,()=>{});await files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
+  await firstSource.stop('shutdown');
+  second=await open();secondSource=createFilesSource({store:second.store,sources:second.sources,archivedFiles:new ArchivedFileStore(second.store),registerRoutes:registerFileRoutes,rawAccess:access},{sweepIntervalMs:0});
   await secondSource.prepare();secondSource.start();
-  assert.deepEqual(Buffer.concat([...secondSource.assemblyForRoutes().files.bytes(ack.id)]),bytes);
+  assert.deepEqual(Buffer.concat(await Array.fromAsync(secondSource.assemblyForRoutes().files.bytes(ack.id))),bytes);
 });
 
 test('import upload transport refuses a late final after its owner closes without touching ImportStore',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-import-close-')),store=new Store(directory),archived=new ArchivedFileStore(store);
+  const directory=mkdtempSync(join(tmpdir(),'mote-import-close-')),store=await openTestStore(directory),archived=new ArchivedFileStore(store);
   const uploads=new ImportUploads(store,archived),bytes=Buffer.from('Generated import bytes'),upload=uploads.begin({name:'generated.txt',sizeBytes:bytes.length});
-  t.after(async()=>{await uploads.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await uploads.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   uploads.part(upload.id,0,bytes);
   const firstClose=uploads.close(),secondClose=uploads.close();
   assert.equal(firstClose,secondClose,'concurrent close must join the same drain');
   await Promise.all([firstClose,secondClose]);
   assert.throws(()=>uploads.begin({name:'generated.txt',sizeBytes:bytes.length}),{statusCode:503});
   await assert.rejects(uploads.commit(upload.id),{statusCode:503});
-  assert.equal(store.db.prepare('SELECT count(*) n FROM archived_files').get()!.n,0);
+  assert.equal((await store.db.get("SELECT count(*) n FROM items WHERE kind='archived_file'"))!.n,0);
 });
 
 test('mote.files feature registration never closes the plugin-owned FileStore and retires its bypass on scope stop',async t=>{
-  const f=fixture(t);await f.source.prepare();f.source.start();
+  const f=await fixture(t);await f.source.prepare();f.source.start();
   const app=Fastify(),scope=new FeatureScope();t.after(async()=>{await app.close();});
-  let playback:(req:unknown)=>boolean=()=>true;
+  const playback=observePlayback(app);
   filesFeature({
     processing:{prepare(){},close(){}} as any,ingress:{} as any,
-    sourceOwner:()=>{},credential:()=>undefined,evidenceReader:{evidence:()=>[{}]} as any,
-    diagnostics:{} as any,withMediaOwnerIntent:async(_id:string,task:()=>unknown)=>task(),
-    withMediaOwnerBatch:async(_ids:readonly string[],task:()=>unknown)=>task(),
-    setPlaybackAuthorization:(value:(req:unknown)=>boolean)=>{playback=value;},
+    sourceOwner:async()=>{},credential:()=>undefined,evidenceReader:{evidence:async()=>[{}]} as any,
+    diagnostics:{} as any,withMediaOwnerIntent:async(_id,task)=>task(),
+    withMediaOwnerBatch:async(_ids,task)=>task(),
+    setPlaybackAuthorization:playback.set,
     filesSource:f.source,
   }).mount(app,scope);
   await app.ready();
+  const files=f.source.assemblyForRoutes().files,initial=Buffer.from('Generated before feature dispose');
+  const input=manifest(initial);
+  const seed=await files.begin({...input,item:{...input.item,externalId:'content://generated/seed.wav'}},()=>{});
+  await files.part(seed.uploadId,0,initial,()=>{});
+  const ack=await files.commit(seed.uploadId,()=>{});
+  const issued=await app.inject({method:'POST',url:'/api/files/'+ack.id+'/playback',payload:{}});
+  assert.equal(issued.statusCode,200,issued.body);
+  const cookie=String(issued.headers['set-cookie']).split(';')[0];
+  const read=()=>app.inject({url:'/api/files/'+ack.id+'/content',headers:{cookie}});
+  assert.equal((await read()).body,initial.toString());
+  assert.deepEqual(playback.checks,[true]);
   await scope.close();
-  const request={routeOptions:{url:'/api/files/:id/content'},method:'GET',params:{id:'00000000-0000-4000-8000-000000000000'},headers:{}};
-  assert.equal(playback(request),false,'feature retire must revoke its playback bypass');
-  const files=f.source.assemblyForRoutes().files,bytes=Buffer.from('Generated after feature dispose'),upload=files.begin(manifest(bytes),()=>{});
+  await read();
+  await app.inject({url:'/api/files/00000000-0000-4000-8000-000000000000/content'});
+  assert.deepEqual(playback.checks,[true,false,false],'feature retire must revoke its playback bypass even for an issued token');
+  const bytes=Buffer.from('Generated after feature dispose'),upload=await files.begin(manifest(bytes),()=>{});
   assert.ok(upload.uploadId,'a feature scope must not close the plugin-owned FileStore');
-  files.part(upload.uploadId,0,bytes,()=>{});
+  await files.part(upload.uploadId,0,bytes,()=>{});
   await files.commit(upload.uploadId,()=>{});
 });
 
-test('playback registry purges expired tokens and fails closed for forged checks',()=>{
+test('playback registry purges expired tokens and fails closed for forged checks',async ()=>{
   let now=1000;const grants=new PlaybackGrants({ttlMs:100,clock:()=>now,token:()=> 'a'.repeat(64)});
   const revoked=grants.issue('00000000-0000-4000-8000-000000000001',sourceId,()=>{throw new StoreError('revoked',401);});
-  assert.equal(grants.verify('00000000-0000-4000-8000-000000000001',revoked.token),false);
+  assert.equal(await grants.verify('00000000-0000-4000-8000-000000000001',revoked.token),false);
   const expiring=grants.issue('00000000-0000-4000-8000-000000000001',sourceId,()=>{});
-  assert.equal(grants.verify('00000000-0000-4000-8000-000000000001',expiring.token),true);
-  now+=101;assert.equal(grants.verify('00000000-0000-4000-8000-000000000001',expiring.token),false);
+  assert.equal(await grants.verify('00000000-0000-4000-8000-000000000001',expiring.token),true);
+  now+=101;assert.equal(await grants.verify('00000000-0000-4000-8000-000000000001',expiring.token),false);
   grants.retire();assert.equal(grants.active,false);
   assert.throws(()=>grants.issue('00000000-0000-4000-8000-000000000001',sourceId,()=>{}),{statusCode:503});
 });

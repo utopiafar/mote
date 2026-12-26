@@ -1,15 +1,16 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type {PgDatabase} from '../pg-database.js';
 import { Context, Service, type Plugin } from '@deepseek-ai/cordis';
 import { MoteAgentService, type QueryInput, type ToolDescriptor } from '@mote/agent';
 import { pluginNavIcon, type PluginNavIcon, type QueryResult } from '@mote/shared';
 import type { FastifyRequest } from 'fastify';
 import type { ConnectorManifest } from '../connectors/registry.js';
 import { StoreError } from '../evidence-store.js';
-import type { FactStreamReader } from '../fact-stream.js';
+import { FactStreamReader } from '../fact-stream.js';
 import type { FeatureRoute } from '../features/index.js';
 import type { ServerRouteRegistry } from '../foundation.js';
 import type { BundledCordisConfig, PluginConnectorHost, PluginOutboundHost } from '../plugin-center.js';
 import type { InsightAutoAnalyzer, InsightAutoDateState, InsightAutoEnsureResult, InsightAutoRegistration, InsightAutoTarget } from './insight-auto-analyzer.js';
+import { PluginContextStorage } from '../plugin-context-storage.js';
 import { MoteContextService } from './plugin-context-service.js';
 import type { PluginCircuitBreaker } from './plugin-guardrails.js';
 import { MotePluginStorageService } from './plugin-storage.js';
@@ -49,10 +50,10 @@ export interface CordisHostModelDeps {
 }
 
 export interface CordisFactStreamDeps {
-  readonly db: DatabaseSync;
+  readonly db: PgDatabase;
   readonly facts: FactStreamReader;
-  readonly defaultTimeZone?: (explicit?: string) => string;
-  readonly getExcludedSourceIds?: () => readonly string[];
+  readonly defaultTimeZone?: (explicit?: string) => string | Promise<string>;
+  readonly getExcludedSourceIds?: () => readonly string[] | Promise<readonly string[]>;
 }
 
 export interface PluginHttpRequest {
@@ -301,7 +302,7 @@ export class MotePluginJobsService extends Service {
     return registration;
   }
 
-  insightDateStates(pluginId: string, dates: readonly string[]): ReadonlyMap<string, InsightAutoDateState> {
+  async insightDateStates(pluginId: string, dates: readonly string[]): Promise<ReadonlyMap<string, InsightAutoDateState>> {
     return this.analyzer?.getDateStates(pluginId, dates) ?? new Map<string, InsightAutoDateState>();
   }
 
@@ -485,7 +486,7 @@ export async function installInsightCordisHostServices(ctx: Context, deps: Insig
   await ctx.plugin({
     name: 'mote.host.insight-cordis-services',
     apply(child) {
-      context = new MoteContextService(child, deps.factStream);
+      context = new MoteContextService(child, new PluginContextStorage(deps.factStream));
       storage = new MotePluginStorageService(child, deps.factStream.db);
       ingest = new MotePluginIngestService(child, deps.ingest);
       model = new MotePluginModelService(child, deps.model);
@@ -498,11 +499,10 @@ export async function installInsightCordisHostServices(ctx: Context, deps: Insig
 }
 
 export interface StandaloneInsightHarnessDeps {
-  readonly db?: DatabaseSync;
-  readonly store?: { readonly db: DatabaseSync };
-  readonly facts: FactStreamReader;
-  readonly defaultTimeZone?: (explicit?: string) => string;
-  readonly getExcludedSourceIds?: () => readonly string[];
+  readonly store: import('../evidence-store.js').EvidenceStore;
+  readonly facts?: FactStreamReader;
+  readonly defaultTimeZone?: (explicit?: string) => string | Promise<string>;
+  readonly getExcludedSourceIds?: () => readonly string[] | Promise<readonly string[]>;
   readonly owner: (request: FastifyRequest) => void;
   readonly isModelConfigured: () => boolean;
   readonly queryAgent?: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>;
@@ -515,15 +515,14 @@ export interface StandaloneInsightHarnessDeps {
  * `create*Plugin(deps)` directly without a full `buildHost()`. Drives the exact same
  * Cordis plugin `apply(ctx, config)` and `fiber.dispose()` lifecycle as production Central. */
 export function createStandaloneInsightHarness(deps: StandaloneInsightHarnessDeps) {
-  const db = deps.db ?? deps.store?.db;
-  if (!db) throw new Error('createStandaloneInsightHarness requires `db` or `store`');
+  const db = deps.store.db;
   const ctx = new Context();
-  const context = new MoteContextService(ctx, {
+  const context = new MoteContextService(ctx, new PluginContextStorage({
     db,
-    facts: deps.facts,
+    facts: deps.facts ?? new FactStreamReader(deps.store),
     defaultTimeZone: deps.defaultTimeZone,
     getExcludedSourceIds: deps.getExcludedSourceIds,
-  });
+  }));
   const storage = new MotePluginStorageService(ctx, db);
   new MotePluginIngestService(ctx);
   const missingQuery = async (): Promise<QueryResult> => {

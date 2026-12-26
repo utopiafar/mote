@@ -1,3 +1,5 @@
+import {setImmediate} from 'node:timers/promises';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testRegisterConnectors as registerConnectors} from './fixtures/plugin-storage.js';
 import {larkContext} from '../src/connectors/lark-context.js';
 import {gmailContext,googleCalendarContext} from '../src/connectors/google-oauth.js';
@@ -21,10 +23,10 @@ import {ConnectorError,type ConnectorContext} from '../src/connectors/types.js';
 import {connectorReader} from './fixtures/connector-reader.js';
 
 async function fixture(t:TestContext){
-  const directory=await mkdtemp(join(tmpdir(),'mote-connector-interval-')),store=new Store(join(directory,'vault'));
+  const directory=await mkdtemp(join(tmpdir(),'mote-connector-interval-')),store=await openTestStore(join(directory,'vault'));
   const privateDirectory=join(directory,'credentials');await mkdir(privateDirectory,{mode:0o700});
   const sources=new SourceStore(store),ctx:ConnectorContext={store,sources,evidenceReader:connectorReader(store,sources),config:{dataDir:directory,token:'generated-interval-owner-token',allowedOrigins:[],connectors:{directory:privateDirectory,syncIntervalMs:120000,googleClientId:'generated-client',googleClientSecret:'generated-secret',googleRedirectUri:'http://127.0.0.1/oauth/google/callback'}}};
-  t.after(async()=>{store.close();await rm(directory,{recursive:true,force:true});});
+  t.after(async()=>{await store.close();await rm(directory,{recursive:true,force:true});});
   const save=(name:string,value:unknown)=>writeFile(join(privateDirectory,name),JSON.stringify(value),{mode:0o600});
   return {ctx,save};
 }
@@ -42,14 +44,14 @@ const generatedLark:LarkRunner=async command=>{
 };
 async function larkSettled(lark:LarkConnector){
   for(let index=0;index<1000;index++){
-    const status=lark.status();if(!['running','waiting'].includes(status.job?.state??'')){assert.equal(status.job?.state,'completed',JSON.stringify(status));return;}
+    const status=await lark.status();if(!['running','waiting'].includes(status.job?.state??'')){assert.equal(status.job?.state,'completed',JSON.stringify(status));return;}
     await new Promise(resolve=>setTimeout(resolve,1));
   }throw Error('Generated interval authorization did not settle');
 }
 async function authorizeLark(lark:LarkConnector){
   await lark.refresh();lark.login();await larkSettled(lark);
   await lark.select({documents:[],calendarIds:[],pastDays:30,futureDays:90,timeZone:'UTC',autoSync:true,documentDiscovery:{created:true,edited:true,opened:true,firstSyncDays:30}});
-  lark.startPreview();await larkSettled(lark);lark.startSync();await larkSettled(lark);assert.equal(lark.status().documentSync?.confirmed,true);
+  lark.startPreview();await larkSettled(lark);lark.startSync();await larkSettled(lark);assert.equal((await lark.status()).documentSync?.confirmed,true);
 }
 const googleResult={imported:0,duplicates:0,calendars:1},gmailResult={imported:0,duplicates:0,hasMore:false};
 const larkJob={id:'generated-sync',kind:'sync' as const,state:'completed' as const};
@@ -70,15 +72,15 @@ for(const kind of ['google-calendar','gmail','lark','recordings'] as const)test(
     const recordings=new RecordingConnector(ctx,generatedRecording());t.mock.method(recordings,'tick',async()=>{polls++;});connector=recordings;
   }
   t.after(()=>connector.close());
-  connector.configureSyncInterval(60000);t.mock.timers.tick(60000);assert.equal(polls,0,'configuration before init does not start collection');
-  await connector.init();await authorize();t.mock.timers.tick(60000);assert.equal(polls,0);
+  connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await setImmediate();assert.equal(polls,0,'configuration before init does not start collection');
+  await connector.init();await authorize();t.mock.timers.tick(60000);await setImmediate();assert.equal(polls,0);
   connector.configureSyncInterval(180000);
-  t.mock.timers.tick(120000);assert.equal(polls,0,'the old timer must not fire after replacement');
-  t.mock.timers.tick(60000);assert.equal(polls,1);
-  t.mock.timers.tick(60000);connector.configureSyncInterval(180000);
-  t.mock.timers.tick(120000);assert.equal(polls,2,'an identical effective interval must not postpone the next poll');
-  connector.configureSyncInterval(60000);t.mock.timers.tick(60000);assert.equal(polls,3);
-  await connector.close();connector.configureSyncInterval(120000);t.mock.timers.tick(360000);assert.equal(polls,3);
+  t.mock.timers.tick(120000);await setImmediate();assert.equal(polls,0,'the old timer must not fire after replacement');
+  t.mock.timers.tick(60000);await setImmediate();assert.equal(polls,1);
+  t.mock.timers.tick(60000);await setImmediate();connector.configureSyncInterval(180000);
+  t.mock.timers.tick(120000);await setImmediate();assert.equal(polls,2,'an identical effective interval must not postpone the next poll');
+  connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await setImmediate();assert.equal(polls,3);
+  await connector.close();connector.configureSyncInterval(120000);t.mock.timers.tick(360000);await setImmediate();assert.equal(polls,3);
 });
 
 test('registry applies intervals to built-ins and opt-in deployment plugins through the normal registration lifecycle',async t=>{
@@ -95,12 +97,12 @@ test('registry applies intervals to built-ins and opt-in deployment plugins thro
     {apiVersion:1,id:'generated-interval-plugin',sourceKinds:[],create:context=>({configureSyncInterval:interval=>{assert.equal(context.config.connectors?.syncIntervalMs,interval);intervals.push(interval);}})},
   ]);
   t.after(async()=>{await registry.close();await app.close();});
-  t.mock.timers.tick(60000);registry.configureSyncInterval(180000);t.mock.timers.tick(120000);
+  t.mock.timers.tick(60000);await setImmediate();registry.configureSyncInterval(180000);t.mock.timers.tick(120000);await setImmediate();
   assert.deepEqual(counts,{google:0,gmail:0,lark:0,feishu:0,dingtalk:0});
-  t.mock.timers.tick(60000);assert.deepEqual(counts,{google:1,gmail:1,lark:1,feishu:1,dingtalk:1});
-  registry.configureSyncInterval(60000);t.mock.timers.tick(60000);assert.deepEqual(counts,{google:2,gmail:2,lark:2,feishu:2,dingtalk:2});
+  t.mock.timers.tick(60000);await setImmediate();assert.deepEqual(counts,{google:1,gmail:1,lark:1,feishu:1,dingtalk:1});
+  registry.configureSyncInterval(60000);t.mock.timers.tick(60000);await setImmediate();assert.deepEqual(counts,{google:2,gmail:2,lark:2,feishu:2,dingtalk:2});
   assert.deepEqual(intervals,[180000,60000]);
-  await registry.close();registry.configureSyncInterval(120000);t.mock.timers.tick(360000);
+  await registry.close();registry.configureSyncInterval(120000);t.mock.timers.tick(360000);await setImmediate();
   assert.deepEqual(counts,{google:2,gmail:2,lark:2,feishu:2,dingtalk:2});assert.deepEqual(intervals,[180000,60000]);
 });
 
@@ -132,10 +134,10 @@ for(const kind of ['google-calendar','gmail'] as const)test(`${kind} interval re
   const state=new URL((await connector.start()).authorizationUrl).searchParams.get('state')!;await connector.callback(state,'generated-code');
   if(connector instanceof GoogleCalendarConnector)await connector.select({calendarIds:['generated-calendar']});
   const running=connector.sync();await waiting;
-  connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await Promise.resolve();
+  connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await setImmediate();
   assert.equal(signal?.aborted,false);assert.equal(polls,1,'a poll during the held sync reuses its in-flight work');
   release();await running;assert.equal(connector.status().state,'idle');
-  t.mock.timers.tick(60000);await connector.sync();assert.equal(polls,2);
+  t.mock.timers.tick(60000);await setImmediate();await connector.sync();assert.equal(polls,2);
 });
 
 test('recording interval reload preserves a running durable discovery step',async t=>{
@@ -146,9 +148,9 @@ test('recording interval reload preserves a running durable discovery step',asyn
   const provider=generatedRecording();provider.discover=async(_account,_range,operationSignal)=>{discoveries++;signal=operationSignal;entered();await hold;return {ids:[]};};
   const connector=new RecordingConnector(ctx,provider);t.after(async()=>{release();await connector.close();});
   await connector.init();await connector.connect();await connector.select({enabled:true,start:'2026-09-01T00:00:00Z',end:'2026-09-02T00:00:00Z',autoSync:true,backupAudio:true});await waiting;
-  connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await Promise.resolve();
+  connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await setImmediate();
   assert.equal(signal?.aborted,false);assert.equal(discoveries,1);
-  release();await connector.drain();assert.equal(connector.status().counts.pending,0);assert.equal(connector.status().counts.failed,0);await connector.close();
+  release();await connector.drain();assert.equal((await connector.status()).counts.pending,0);assert.equal((await connector.status()).counts.failed,0);await connector.close();
 });
 
 test('recording autoSync resumes a failed discovery on the next wake instead of opening another full-range poll',async t=>{
@@ -157,16 +159,19 @@ test('recording autoSync resumes a failed discovery on the next wake instead of 
  let discoveries=0;
  const provider=generatedRecording();provider.discover=async()=>{discoveries++;if(discoveries<3)throw new ConnectorError('lark_command_failed',502);return {ids:[]};};
  const connector=new RecordingConnector(ctx,provider);t.after(()=>connector.close());
- const rows=()=>ctx.store.db.prepare("SELECT id,state,attempts FROM jobs WHERE kind='recording.generated.discover'").all() as {id:string;state:string;attempts:number}[];
+ const rows=async ()=>await ctx.store.db.all("SELECT id,state,attempts FROM jobs WHERE kind='recording.generated.discover'") as {id:string;state:string;attempts:number}[];
  await connector.init();await connector.connect();await connector.select({enabled:true,start:'2026-09-01T00:00:00Z',end:'2026-09-02T00:00:00Z',autoSync:true,backupAudio:true});await connector.drain();
- assert.equal(discoveries,1);assert.deepEqual(rows().map(row=>[row.state,row.attempts]),[['failed',1]]);
- assert.equal(connector.status().counts.failed,1);
- connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await connector.drain();
- assert.equal(discoveries,2);assert.deepEqual(rows().map(row=>[row.state,row.attempts]),[['failed',1]]);
- assert.equal(connector.status().counts.failed,1,'a wake retries the existing window without multiplying it');
- t.mock.timers.tick(60000);await connector.drain();
- assert.equal(discoveries,3);assert.deepEqual(rows().map(row=>[row.state,row.attempts]),[['succeeded',1]]);
- assert.equal(connector.status().counts.failed,0);await connector.close();
+ assert.equal(discoveries,1);assert.deepEqual((await rows()).map(row=>[row.state,row.attempts]),[['failed',1]]);
+ assert.equal((await connector.status()).counts.failed,1);
+ const ticks=t.mock.method(connector,'tick');
+ connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await setImmediate();
+ assert.equal(ticks.mock.callCount(),1);await ticks.mock.calls[0].result;await connector.drain();
+ assert.equal(discoveries,2);assert.deepEqual((await rows()).map(row=>[row.state,row.attempts]),[['failed',1]]);
+ assert.equal((await connector.status()).counts.failed,1,'a wake retries the existing window without multiplying it');
+ t.mock.timers.tick(60000);await setImmediate();
+ assert.equal(ticks.mock.callCount(),2);await ticks.mock.calls[1].result;await connector.drain();
+ assert.equal(discoveries,3);assert.deepEqual((await rows()).map(row=>[row.state,row.attempts]),[['succeeded',1]]);
+ assert.equal((await connector.status()).counts.failed,0);await connector.close();
 });
 
 test('recording autoSync leaves an authorization-blocked discovery for explicit retry',async t=>{
@@ -176,7 +181,9 @@ test('recording autoSync leaves an authorization-blocked discovery for explicit 
  const provider=generatedRecording();provider.discover=async()=>{discoveries++;throw new ConnectorError('lark_permission_required');};
  const connector=new RecordingConnector(ctx,provider);t.after(()=>connector.close());
  await connector.init();await connector.connect();await connector.select({enabled:true,start:'2026-09-01T00:00:00Z',end:'2026-09-02T00:00:00Z',autoSync:true,backupAudio:true});await connector.drain();
- const discover=connector.status().steps.find(step=>step.phase==='discover')!;assert.equal(discover.state,'blocked');assert.equal(discover.error,'recording_authorization_required');
- connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await connector.drain();
+ const discover=(await connector.status()).steps.find(step=>step.phase==='discover')!;assert.equal(discover.state,'blocked');assert.equal(discover.error,'recording_authorization_required');
+ const ticks=t.mock.method(connector,'tick');
+ connector.configureSyncInterval(60000);t.mock.timers.tick(60000);await setImmediate();
+ assert.equal(ticks.mock.callCount(),1);await ticks.mock.calls[0].result;await connector.drain();
  assert.equal(discoveries,1,'blocked authorization does not hammer the provider without a new grant');await connector.close();
 });

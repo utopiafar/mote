@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type {PgDatabase} from '../pg-database.js';
 import { StoreError } from '../evidence-store.js';
 
 /** Reject any plugin archive entry that ships a native C++ Node addon (`.node`).
@@ -13,6 +13,7 @@ export function assertNoNativeAddons(paths: Iterable<string>): void {
 }
 
 export interface PluginCrashLoopGuardOptions {
+  current?:()=>void;
   /** Number of consecutive interrupted boots before automatically disabling a plugin. Default: 2. */
   readonly maxCrashes?: number;
   readonly now?: () => number;
@@ -25,102 +26,56 @@ export interface PluginBootGuardState {
   readonly disabled: boolean;
 }
 
-/** Tracks in-flight plugin startup in SQLite so a plugin that crashes the host
+/** Tracks in-flight plugin startup in PostgreSQL so a plugin that crashes the host
  * process during boot is automatically skipped on subsequent restarts instead
  * of putting the server into a crash loop. */
 export class PluginCrashLoopGuard {
   private readonly maxCrashes: number;
   private readonly now: () => number;
-  private schemaReady = false;
 
-  constructor(private readonly db: DatabaseSync, options: PluginCrashLoopGuardOptions = {}) {
+  readonly #db: PgDatabase;
+  readonly #current?:()=>void;
+
+  constructor(db: PgDatabase, options: PluginCrashLoopGuardOptions = {}) {
+    this.#db=db;
+    this.#current=options.current;
     this.maxCrashes = Math.max(1, options.maxCrashes ?? 2);
     this.now = options.now ?? (() => Date.now());
   }
 
-  private ensureSchema(): void {
-    if (this.schemaReady) return;
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS plugin_boot_guard (
-        plugin_id TEXT PRIMARY KEY,
-        booting INTEGER NOT NULL DEFAULT 0,
-        consecutive_crashes INTEGER NOT NULL DEFAULT 0,
-        disabled INTEGER NOT NULL DEFAULT 0,
-        updated_at TEXT NOT NULL
-      );
-    `);
-    this.schemaReady = true;
+  async state(pluginId:string):Promise<PluginBootGuardState>{
+    this.#current?.();
+    const row=await this.#db.get<PluginBootGuardState>(`SELECT plugin_id AS "pluginId",booting,
+      consecutive_crashes AS "consecutiveCrashes",disabled FROM plugin_boot_guard WHERE plugin_id=$1`,[pluginId]);
+    return row??{pluginId,booting:false,consecutiveCrashes:0,disabled:false};
   }
 
-  state(pluginId: string): PluginBootGuardState {
-    this.ensureSchema();
-    const row = this.db
-      .prepare('SELECT booting, consecutive_crashes, disabled FROM plugin_boot_guard WHERE plugin_id = ?')
-      .get(pluginId) as { booting: number; consecutive_crashes: number; disabled: number } | undefined;
-    if (!row) {
-      return { pluginId, booting: false, consecutiveCrashes: 0, disabled: false };
-    }
-    return {
-      pluginId,
-      booting: row.booting === 1,
-      consecutiveCrashes: Number(row.consecutive_crashes) || 0,
-      disabled: row.disabled === 1,
-    };
+  async isDisabled(pluginId:string){return (await this.state(pluginId)).disabled;}
+
+  /** Commit the disable flag even when the caller must reject activation. */
+  async beginBoot(pluginId:string){
+    this.#current?.();
+    const result=await this.#db.get<{disabled:boolean}>(`INSERT INTO plugin_boot_guard AS g(plugin_id,booting,updated_at)
+      VALUES($1,true,$2) ON CONFLICT(plugin_id) DO UPDATE SET
+        consecutive_crashes=g.consecutive_crashes+g.booting::int,
+        disabled=g.consecutive_crashes+g.booting::int >= $3,
+        booting=g.consecutive_crashes+g.booting::int < $3,updated_at=excluded.updated_at
+      WHERE NOT g.disabled RETURNING disabled`,[pluginId,new Date(this.now()),this.maxCrashes]);
+    if(!result||result.disabled)throw new StoreError(`Plugin "${pluginId}" is disabled after repeated startup crashes`,503);
   }
 
-  isDisabled(pluginId: string): boolean {
-    return this.state(pluginId).disabled;
+  async finishBoot(pluginId:string){
+    this.#current?.();
+    await this.#db.run(`INSERT INTO plugin_boot_guard(plugin_id,updated_at) VALUES($1,$2)
+      ON CONFLICT(plugin_id) DO UPDATE SET booting=false,consecutive_crashes=0,disabled=false,updated_at=excluded.updated_at`,[pluginId,new Date(this.now())]);
   }
 
-  /** Record that `pluginId` is starting. If the previous boot never reached
-   * `finishBoot()` (indicating a hard process crash), increments the crash counter
-   * and auto-disables the plugin once `maxCrashes` is reached. */
-  beginBoot(pluginId: string): void {
-    this.ensureSchema();
-    const nowIso = new Date(this.now()).toISOString();
-    const current = this.state(pluginId);
-    if (current.disabled) {
-      throw new StoreError(`Plugin "${pluginId}" is disabled after repeated startup crashes`, 503);
-    }
-    const crashes = current.booting ? current.consecutiveCrashes + 1 : current.consecutiveCrashes;
-    if (crashes >= this.maxCrashes) {
-      this.db.prepare(`
-        INSERT INTO plugin_boot_guard (plugin_id, booting, consecutive_crashes, disabled, updated_at)
-        VALUES (?, 0, ?, 1, ?)
-        ON CONFLICT(plugin_id) DO UPDATE SET booting = 0, consecutive_crashes = excluded.consecutive_crashes, disabled = 1, updated_at = excluded.updated_at
-      `).run(pluginId, crashes, nowIso);
-      throw new StoreError(`Plugin "${pluginId}" is disabled after repeated startup crashes`, 503);
-    }
-    this.db.prepare(`
-      INSERT INTO plugin_boot_guard (plugin_id, booting, consecutive_crashes, disabled, updated_at)
-      VALUES (?, 1, ?, 0, ?)
-      ON CONFLICT(plugin_id) DO UPDATE SET booting = 1, consecutive_crashes = excluded.consecutive_crashes, disabled = 0, updated_at = excluded.updated_at
-    `).run(pluginId, crashes, nowIso);
+  async abortBoot(pluginId:string){
+    this.#current?.();
+    await this.#db.run('UPDATE plugin_boot_guard SET booting=false,updated_at=$2 WHERE plugin_id=$1',[pluginId,new Date(this.now())]);
   }
 
-  finishBoot(pluginId: string): void {
-    this.ensureSchema();
-    const nowIso = new Date(this.now()).toISOString();
-    this.db.prepare(`
-      INSERT INTO plugin_boot_guard (plugin_id, booting, consecutive_crashes, disabled, updated_at)
-      VALUES (?, 0, 0, 0, ?)
-      ON CONFLICT(plugin_id) DO UPDATE SET booting = 0, consecutive_crashes = 0, disabled = 0, updated_at = excluded.updated_at
-    `).run(pluginId, nowIso);
-  }
-
-  /** Clear the `booting` flag after a caught synchronous/async startup error so
-   * ordinary config/dependency errors are not misclassified as hard process crashes. */
-  abortBoot(pluginId: string): void {
-    this.ensureSchema();
-    const nowIso = new Date(this.now()).toISOString();
-    this.db.prepare('UPDATE plugin_boot_guard SET booting = 0, updated_at = ? WHERE plugin_id = ?').run(nowIso, pluginId);
-  }
-
-  /** Explicitly re-arm a plugin (e.g. when the owner manually re-enables or upgrades it). */
-  reset(pluginId: string): void {
-    this.ensureSchema();
-    this.db.prepare('DELETE FROM plugin_boot_guard WHERE plugin_id = ?').run(pluginId);
-  }
+  async reset(pluginId:string){this.#current?.();await this.#db.run('DELETE FROM plugin_boot_guard WHERE plugin_id=$1',[pluginId]);}
 }
 
 export interface PluginCircuitBreakerOptions {

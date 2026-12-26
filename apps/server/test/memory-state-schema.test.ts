@@ -1,51 +1,55 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {DatabaseSync} from 'node:sqlite';
 import {mkdtempSync,rmSync} from 'node:fs';
-import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {EvidenceStore as Store} from '../src/evidence-store.js';
+import {join} from 'node:path';
+import {createTestPgDatabase,openTestStore} from './helpers/pg-test-harness.js';
+import {checkInstallRetry,schemaSnapshot} from './helpers/pg-catalog.js';
 import {SourceStore} from '../src/sources.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
-import {installSchemaPlan} from '../src/schema-installation.js';
-import {MemoryPhaseOutputs,memoryPhaseOutputsSchemaInstallation} from '../src/memory-phase-outputs.js';
-import {MemoryInputAuthorization,memoryInputAuthorizationSchemaInstallation} from '../src/memory-input-authorization.js';
-const schema=(db:DatabaseSync)=>db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
-const entries=[{installation:memoryPhaseOutputsSchemaInstallation,table:'memory_phase_outputs',collision:'memory_phase_batch'}, {installation:memoryInputAuthorizationSchemaInstallation,table:'memory_input_authorizations',collision:'memory_input_authorizations_capture'}] as const;
+import {installPgEpoch8Schema} from '../src/pg-schema.js';
+import {MemoryPhaseOutputs} from '../src/memory-phase-outputs.js';
+import {MemoryInputAuthorization} from '../src/memory-input-authorization.js';
 
-test('Memory state owners reject missing real prerequisite objects before their own DDL',()=>{
- const db=new DatabaseSync(':memory:');try{for(const entry of entries){assert.throws(()=>installSchemaPlan(db,[entry.installation]),new RegExp(entry.installation.owner+' schema requires'));assert.deepEqual(schema(db),[]);assert.equal(db.isTransaction,false);}}finally{db.close();}
+// The per-owner trigger dependencies have become FKs and a closed set of
+// phase output kinds. Invalid parents and cross-owner writes fail natively.
+test('phase drafts and input grants enforce their real storage boundaries',async t=>{
+  const {db,close}=await createTestPgDatabase();t.after(close);
+  const before=await schemaSnapshot(db);
+  await assert.rejects(db.run("INSERT INTO memory_phase_drafts(id,item_id,kind) VALUES('draft','batch','memory_recipe_setting')"),{code:'23514'});
+  await assert.rejects(db.run(`INSERT INTO memory_input_authorizations(source_id,input_key,scope,authorized,received_at)
+    VALUES('missing','input','memory.default',true,now())`),{code:'23503'});
+  assert.deepEqual(await schemaSnapshot(db),before);
+  assert.equal(db.inTransaction,false);
 });
 
-for(const entry of entries)test(`${entry.installation.owner} late index failure preserves caller data and retries its real installer`,async()=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-memory-state-schema-')),store=new Store(directory),engine=new ExecutionEngine(store);
- try{
-  store.db.exec(`CREATE TABLE ${entry.collision}(marker TEXT PRIMARY KEY); INSERT INTO ${entry.collision} VALUES('retained'); BEGIN; SAVEPOINT generated_caller; INSERT INTO settings VALUES('generated-before','retained')`);
-  const before=schema(store.db);
-  const construct=()=>entry.table==='memory_phase_outputs'?new MemoryPhaseOutputs(store,engine):new MemoryInputAuthorization(store);
-  assert.throws(construct,/already a table named/);assert.deepEqual(schema(store.db),before);assert.equal(store.db.isTransaction,true);
-  assert.equal(store.db.prepare(`SELECT marker FROM ${entry.collision}`).get()?.marker,'retained');
-  assert.equal(store.db.prepare('SELECT name FROM sqlite_master WHERE name=?').get(entry.table),undefined);
-  store.db.exec("INSERT INTO settings VALUES('generated-after','usable'); RELEASE generated_caller; COMMIT");assert.equal(store.db.prepare("SELECT count(*) n FROM settings WHERE key LIKE 'generated-%'").get()?.n,2);
-  store.db.exec(`DROP TABLE ${entry.collision}`);construct();assert.ok(store.db.prepare('SELECT name FROM sqlite_master WHERE name=?').get(entry.table));
-  for(const other of entries)if(other!==entry)assert.equal(store.db.prepare('SELECT name FROM sqlite_master WHERE name=?').get(other.table),undefined,'A state installer must not activate its sibling');
- }finally{await engine.close();store.close();rmSync(directory,{recursive:true,force:true});}
+for(const index of ['memory_phase_drafts_kind','memory_authorizations_capture'])test(`${index} failure preserves caller data and retries installation`,async t=>{
+  const {db,close}=await createTestPgDatabase({empty:true});t.after(close);
+  await checkInstallRetry(db,index,true);
 });
 
 test('outer rollback permits original Memory state handles to consume real reinstalled tables and revoke their own grant',async()=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-memory-state-retry-')),store=new Store(directory),engine=new ExecutionEngine(store),sources=new SourceStore(store);
+ const directory=mkdtempSync(join(tmpdir(),'mote-memory-state-retry-')),store=await openTestStore(directory),engine=new ExecutionEngine(store),sources=new SourceStore(store);
  try{
-  sources.register({id:'generated-memory-state',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});
+  await sources.register({id:'generated-memory-state',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});
   const capture=await sources.upsert('generated-memory-state',{externalId:'one',revision:'1',observedAt:'2026-11-17T00:00:00Z',kind:'message',layer:'original',text:'Generated authorized input'});
-  const before=schema(store.db);store.db.exec('BEGIN');
+  const db=store.db,before=await schemaSnapshot(db);
   const phase=new MemoryPhaseOutputs(store,engine),authorization=new MemoryInputAuthorization(store,()=>true);
-  store.db.exec('ROLLBACK');assert.deepEqual(schema(store.db),before);
-  for(const entry of entries)installSchemaPlan(store.db,[entry.installation]);
-  assert.equal(phase.read('generated-absent','generated-input'),undefined);
-  store.db.exec('BEGIN');authorization.receive({sourceId:'generated-memory-state',inputKey:'one',captureId:capture.id});store.db.exec('COMMIT');
-  store.db.exec('BEGIN');assert.equal(authorization.claim('generated-memory-state','one','generated-job'),true);store.db.exec('COMMIT');
-  authorization.assertClaimed({sourceId:'generated-memory-state',inputKey:'one',scope:'memory.default'},'generated-job');
-  authorization.forgetSource('generated-memory-state');assert.throws(()=>authorization.assertClaimed({sourceId:'generated-memory-state',inputKey:'one',scope:'memory.default'},'generated-job'),/unavailable/);
-  assert.equal(store.db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value,'7');assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
- }finally{await engine.close();store.close();rmSync(directory,{recursive:true,force:true});}
+  const rollback=new Error('generated rollback');
+  await assert.rejects(db.transaction(async tx=>{
+    await tx.exec('DROP INDEX memory_authorizations_capture; DROP INDEX memory_phase_drafts_item');
+    await installPgEpoch8Schema(db);
+    await authorization.receive({sourceId:'generated-memory-state',inputKey:'one',captureId:capture.id});
+    throw rollback;
+  }),error=>error===rollback);
+  assert.deepEqual(await schemaSnapshot(db),before);
+  assert.equal((await db.get('SELECT count(*) AS n FROM memory_input_authorizations'))!.n,0);
+  await installPgEpoch8Schema(db);
+  assert.equal(await phase.read('generated-absent','generated-input'),undefined);
+  await db.transaction(()=>authorization.receive({sourceId:'generated-memory-state',inputKey:'one',captureId:capture.id}));
+  assert.equal(await db.transaction(()=>authorization.claim('generated-memory-state','one','generated-job')),true);
+  await authorization.assertClaimed({sourceId:'generated-memory-state',inputKey:'one',scope:'memory.default'},'generated-job');
+  await authorization.forgetSource('generated-memory-state');await assert.rejects(async ()=>await authorization.assertClaimed({sourceId:'generated-memory-state',inputKey:'one',scope:'memory.default'},'generated-job'),/unavailable/);
+  assert.equal((await store.db.get("SELECT value FROM runtime_state WHERE key='backend_epoch'"))?.value,'8');assert.deepEqual(await store.db.all('SELECT conname FROM pg_constraint WHERE connamespace=current_schema()::regnamespace AND contype=\'f\' AND NOT convalidated'),[]);
+ }finally{await engine.close();await store.close();rmSync(directory,{recursive:true,force:true});}
 });

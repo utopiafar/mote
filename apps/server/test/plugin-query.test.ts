@@ -28,13 +28,13 @@ test('HTTP preparation feeds context, attachments and source pins through the Ag
   }})});
   t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
   await node.store.ingest(original);
-  node.sources.register({id:'generated-query-plugin-source',name:'Generated source',kind:'local-files',deviceId:'generated-query-plugin-device',platform:'android'});
-  node.sources.updateContext('generated-query-plugin-source',{expectedVersion:0,description:'Generated phone calls; I am one participant.'});
-  pin=new SourceContextStore(node.store).identity('generated-query-plugin-source')!;
+  await node.sources.register({id:'generated-query-plugin-source',name:'Generated source',kind:'local-files',deviceId:'generated-query-plugin-device',platform:'android'});
+  await node.sources.updateContext('generated-query-plugin-source',{expectedVersion:0,description:'Generated phone calls; I am one participant.'});
+  pin=(await new SourceContextStore(node.store).identity('generated-query-plugin-source'))!;
   const bytes=await sharp({create:{width:2,height:2,channels:3,background:'#224466'}}).png().toBuffer(),hash=createHash('sha256').update(bytes).digest('hex');
-  node.sources.register({id:'generated-query-plugin-upload',name:'Generated upload',kind:'upload',deviceId:'generated-query-plugin-device',platform:'import',retention:'archive'});
-  const upload=node.files.begin({sourceId:'generated-query-plugin-upload',item:{externalId:'generated-image',revision:'1',observedAt:'2026-09-24T01:00:00Z',title:'Generated image',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length},()=>{});
-  node.files.part(upload.uploadId,0,bytes,()=>{});const attachmentId=(await node.files.commit(upload.uploadId,()=>{})).captureId;
+  await node.sources.register({id:'generated-query-plugin-upload',name:'Generated upload',kind:'upload',deviceId:'generated-query-plugin-device',platform:'import',retention:'archive'});
+  const upload=await node.files.begin({sourceId:'generated-query-plugin-upload',item:{externalId:'generated-image',revision:'1',observedAt:'2026-09-24T01:00:00Z',title:'Generated image',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length},()=>{});
+  await node.files.part(upload.uploadId,0,bytes,()=>{});const attachmentId=(await node.files.commit(upload.uploadId,()=>{})).captureId;
 
   const first=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Inspect the generated original and image',evidenceIds:[original.id],attachmentIds:[attachmentId]}});
   assert.equal(first.statusCode,200,first.body);const conversationId=first.json().conversationId as string;

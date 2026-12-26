@@ -1,3 +1,4 @@
+import {lockEvidence} from './pg-evidence.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
@@ -94,73 +95,39 @@ export function buildMedoidFilteredPrototype(vectors:readonly (readonly number[]
   return {prototype:l2Normalize(acc),keptCount:chosen.length};
 }
 
-export function installVoiceprintSchema(store:Store){
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS voiceprint_profiles (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'contact',
-      phone_number TEXT,
-      confirmed INTEGER NOT NULL DEFAULT 0,
-      prototype_json TEXT NOT NULL,
-      sample_count INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_voiceprint_profiles_role ON voiceprint_profiles(role, confirmed);
-    CREATE TABLE IF NOT EXISTS voiceprint_samples (
-      id TEXT PRIMARY KEY,
-      capture_id TEXT NOT NULL,
-      artifact_id TEXT NOT NULL,
-      speaker_label TEXT NOT NULL,
-      phone_number TEXT,
-      contact_hint TEXT,
-      duration_ms REAL NOT NULL,
-      vector_json TEXT NOT NULL,
-      assigned_profile_id TEXT REFERENCES voiceprint_profiles(id) ON DELETE SET NULL,
-      confidence REAL,
-      match_basis TEXT,
-      created_at TEXT NOT NULL,
-      UNIQUE(capture_id, artifact_id, speaker_label)
-    );
-    CREATE INDEX IF NOT EXISTS idx_voiceprint_samples_capture ON voiceprint_samples(capture_id, artifact_id);
-    CREATE INDEX IF NOT EXISTS idx_voiceprint_samples_phone ON voiceprint_samples(phone_number);
-  `);
-}
-
-type ProfileRow={id:string;name:string;role:string;phone_number:string|null;confirmed:number;prototype_json:string;sample_count:number;created_at:string;updated_at:string};
-type SampleRow={id:string;capture_id:string;artifact_id:string;speaker_label:string;phone_number:string|null;contact_hint:string|null;duration_ms:number;vector_json:string;assigned_profile_id:string|null;confidence:number|null;match_basis:string|null;created_at:string};
+type ProfileRow={id:string;name:string;role:string;phone_number:string|null;confirmed:boolean;prototype_json:number[];sample_count:number;created_at:Date;updated_at:Date};
+type SampleRow={id:string;capture_id:string;artifact_id:string;speaker_label:string;phone_number:string|null;contact_hint:string|null;duration_ms:number;vector_json:number[];assigned_profile_id:string|null;confidence:number|null;match_basis:string|null;created_at:Date};
 
 export class VoiceprintService {
-  private cachedEnabled?:boolean;
   constructor(private readonly store:Store,private readonly configService?:ConfigService){
-    installVoiceprintSchema(store);
+  }
+  private async write<T>(apply:()=>Promise<T>){
+    return await this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['audio:voiceprints']);
+      return await apply();
+    });
   }
 
-  private getSetting(key:string):string|undefined {
-    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get())return undefined;
-    const row=this.store.db.prepare('SELECT value FROM runtime_state WHERE key=?').get(`audio.voiceprint.${key}`) as {value:string}|undefined;
+  private async getSetting(key:string):Promise<string|undefined> {
+    const row=await this.store.db.get('SELECT value FROM runtime_state WHERE key=$1',[`audio.voiceprint.${key}`]) as {value:string}|undefined;
     return row?.value;
   }
 
-  private setSetting(key:string,value:string){
-    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get())return;
-    this.store.db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(`audio.voiceprint.${key}`,value);
+  private async setSetting(key:string,value:string){
+    await this.store.db.run('INSERT INTO runtime_state(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value',[`audio.voiceprint.${key}`,value]);
   }
 
-  isEnabled():boolean {
-    if(this.cachedEnabled!==undefined)return this.cachedEnabled;
+  async isEnabled():Promise<boolean> {
     const dom=tryReadDomain(this.configService,audioConfigDomain);
     if(dom)return dom.voiceprint.enabled;
-    return this.getSetting('enabled')!=='false';
+    return await this.getSetting('enabled')!=='false';
   }
 
-  setEnabled(enabled:boolean):{enabled:boolean} {
-    this.cachedEnabled=enabled;
+  async setEnabled(enabled:boolean):Promise<{enabled:boolean}> {
     if(this.configService&&tryReadDomain(this.configService,audioConfigDomain)){
-      void enqueueConfigDomainUpdate(this.configService,audioConfigDomain,cur=>({...cur,voiceprint:{...cur.voiceprint,enabled}}));
+      await enqueueConfigDomainUpdate(this.configService,audioConfigDomain,cur=>({...cur,voiceprint:{...cur.voiceprint,enabled}}));
     }else{
-      this.setSetting('enabled',enabled?'true':'false');
+      await this.setSetting('enabled',enabled?'true':'false');
     }
     return {enabled};
   }
@@ -169,21 +136,21 @@ export class VoiceprintService {
     return {
       id:row.id,name:row.name,role:row.role==='owner'?'owner':'contact',
       ...(row.phone_number?{phoneNumber:row.phone_number}:{}),
-      confirmed:row.confirmed!==0,sampleCount:Number(row.sample_count),
-      createdAt:row.created_at,updatedAt:row.updated_at,
+      confirmed:row.confirmed,sampleCount:Number(row.sample_count),
+      createdAt:row.created_at.toISOString(),updatedAt:row.updated_at.toISOString(),
     };
   }
 
-  listProfiles():VoiceprintProfile[] {
-    const rows=this.store.db.prepare("SELECT * FROM voiceprint_profiles ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, confirmed DESC, sample_count DESC, name ASC").all() as ProfileRow[];
+  async listProfiles():Promise<VoiceprintProfile[]> {
+    const rows=await this.store.db.all("SELECT * FROM voiceprint_profiles ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, confirmed DESC, sample_count DESC, name ASC") as ProfileRow[];
     return rows.map(r=>this.toProfile(r));
   }
 
-  private loadedProfiles():Array<{profile:VoiceprintProfile;vector:number[]}> {
-    const rows=this.store.db.prepare('SELECT * FROM voiceprint_profiles').all() as ProfileRow[];
+  private async loadedProfiles():Promise<Array<{profile:VoiceprintProfile;vector:number[]}>> {
+    const rows=await this.store.db.all('SELECT * FROM voiceprint_profiles') as ProfileRow[];
     return rows.flatMap(row=>{
       try{
-        const vec=JSON.parse(row.prototype_json) as number[];
+        const vec=row.prototype_json;
         return Array.isArray(vec)&&vec.length?[{profile:this.toProfile(row),vector:l2Normalize(vec)}]:[];
       }catch{return [];}
     });
@@ -192,69 +159,70 @@ export class VoiceprintService {
   /** Ingest per-cluster L2-normalized embeddings from a completed diarization,
    * enroll eligible contact prototypes (medoid-filtered), and return calibrated
    * speaker attributions for this recording. */
-  ingestDiarization(input:{
+  async ingestDiarization(input:{
     captureId:string;
     artifactId:string;
     title:string;
     embeddings:readonly FunasrSpeakerEmbedding[];
-  }):VoiceprintAttribution[] {
-    if(!this.isEnabled()||!input.embeddings.length)return [];
-    const db=this.store.db,now=new Date().toISOString();
-    const meta=parseCallRecordingFilename(input.title);
-    const phone=meta.phoneNumber??null;
-    const contactHint=meta.isServiceNumber?null:(meta.contactName??null);
+  }):Promise<VoiceprintAttribution[]> {
+    return await this.write(async()=>{
+      if(!await this.isEnabled()||!input.embeddings.length)return [];
+      const db=this.store.db,now=new Date().toISOString();
+      const meta=parseCallRecordingFilename(input.title);
+      const phone=meta.phoneNumber??null;
+      const contactHint=meta.isServiceNumber?null:(meta.contactName??null);
 
-    for(const entry of input.embeddings){
-      const label=`SPEAKER_${entry.speaker}`;
-      const unit=l2Normalize(entry.vector);
-      if(!unit.some(x=>x!==0))continue;
-      db.prepare(`
-        INSERT INTO voiceprint_samples(id,capture_id,artifact_id,speaker_label,phone_number,contact_hint,duration_ms,vector_json,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(capture_id,artifact_id,speaker_label) DO UPDATE SET
-          phone_number=excluded.phone_number,contact_hint=excluded.contact_hint,duration_ms=excluded.duration_ms,vector_json=excluded.vector_json
-      `).run(randomUUID(),input.captureId,input.artifactId,label,phone,contactHint,entry.durationMs,JSON.stringify(unit),now);
-    }
+      for(const entry of input.embeddings){
+        const label=`SPEAKER_${entry.speaker}`;
+        const unit=l2Normalize(entry.vector);
+        if(!unit.some(x=>x!==0))continue;
+        await db.run(`
+          INSERT INTO voiceprint_samples(id,capture_id,artifact_id,speaker_label,phone_number,contact_hint,duration_ms,vector_json,created_at)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+          ON CONFLICT(capture_id,artifact_id,speaker_label) DO UPDATE SET
+            phone_number=excluded.phone_number,contact_hint=excluded.contact_hint,duration_ms=excluded.duration_ms,vector_json=excluded.vector_json
+        `,[randomUUID(),input.captureId,input.artifactId,label,phone,contactHint,entry.durationMs,JSON.stringify(unit),now]);
+      }
 
-    // Attribute speakers against confirmed owner + contact voiceprint bank
-    const attributions=this.attributeCall(input.captureId,input.artifactId,contactHint??undefined);
+      // Attribute speakers against confirmed owner + contact voiceprint bank
+      const attributions=await this.attributeCall(input.captureId,input.artifactId,contactHint??undefined);
 
-    // Auto-enroll non-owner cluster for named non-service calls (>=2.5s) ONLY AFTER
-    // a confirmed owner anchor exists so owner-dominant calls never register the owner as a contact.
-    const hasConfirmedOwner=Boolean(db.prepare("SELECT 1 FROM voiceprint_profiles WHERE role='owner' AND confirmed=1 LIMIT 1").get());
-    if(hasConfirmedOwner&&contactHint&&!meta.isServiceNumber){
-      const ownerLabel=attributions.find(a=>a.role==='owner')?.speakerLabel;
-      const nonOwnerSamples=input.embeddings
-        .filter(e=>`SPEAKER_${e.speaker}`!==ownerLabel&&e.durationMs>=VOICEPRINT_THRESHOLDS.minEnrollDurationMs)
-        .sort((a,b)=>b.durationMs-a.durationMs);
-      if(nonOwnerSamples.length){
-        const primary=nonOwnerSamples[0];
-        // Do not pollute contact bank if open-set voiceprint already identified a DIFFERENT confirmed person (speaker swap!)
-        const primaryAttr=attributions.find(a=>a.speakerLabel===`SPEAKER_${primary.speaker}`);
-        if(!primaryAttr||primaryAttr.name===contactHint){
-          this.enrollContactFromHint(contactHint,phone??undefined,primary.vector);
+      // Auto-enroll non-owner cluster for named non-service calls (>=2.5s) ONLY AFTER
+      // a confirmed owner anchor exists so owner-dominant calls never register the owner as a contact.
+      const hasConfirmedOwner=Boolean(await db.get("SELECT 1 FROM voiceprint_profiles WHERE role='owner' AND confirmed=true LIMIT 1"));
+      if(hasConfirmedOwner&&contactHint&&!meta.isServiceNumber){
+        const ownerLabel=attributions.find(a=>a.role==='owner')?.speakerLabel;
+        const nonOwnerSamples=input.embeddings
+          .filter(e=>`SPEAKER_${e.speaker}`!==ownerLabel&&e.durationMs>=VOICEPRINT_THRESHOLDS.minEnrollDurationMs)
+          .sort((a,b)=>b.durationMs-a.durationMs);
+        if(nonOwnerSamples.length){
+          const primary=nonOwnerSamples[0];
+          // Do not pollute contact bank if open-set voiceprint already identified a DIFFERENT confirmed person (speaker swap!)
+          const primaryAttr=attributions.find(a=>a.speakerLabel===`SPEAKER_${primary.speaker}`);
+          if(!primaryAttr||primaryAttr.name===contactHint){
+            await this.enrollContactFromHint(contactHint,phone??undefined,primary.vector);
+          }
         }
       }
-    }
-    return this.attributeCall(input.captureId,input.artifactId,contactHint??undefined);
+      return await this.attributeCall(input.captureId,input.artifactId,contactHint??undefined);
+    });
   }
 
-  private enrollContactFromHint(contactName:string,phone:string|undefined,newVector:readonly number[]){
+  private async enrollContactFromHint(contactName:string,phone:string|undefined,newVector:readonly number[]){
     const db=this.store.db,now=new Date().toISOString();
-    const existing=db.prepare("SELECT * FROM voiceprint_profiles WHERE role='contact' AND name=? LIMIT 1").get(contactName) as ProfileRow|undefined;
+    const existing=await db.get("SELECT * FROM voiceprint_profiles WHERE role='contact' AND name=$1 LIMIT 1",[contactName]) as ProfileRow|undefined;
     // Gather all qualifying non-owner samples associated with this contact hint for medoid filtering
-    const ownerId=db.prepare("SELECT id FROM voiceprint_profiles WHERE role='owner' AND confirmed=1 LIMIT 1").get() as {id:string}|undefined;
-    const ownerVec=ownerId?(() => {
-      const row=db.prepare('SELECT prototype_json FROM voiceprint_profiles WHERE id=?').get(ownerId.id) as {prototype_json:string}|undefined;
-      return row?l2Normalize(JSON.parse(row.prototype_json) as number[]):undefined;
+    const ownerId=await db.get("SELECT id FROM voiceprint_profiles WHERE role='owner' AND confirmed=true LIMIT 1") as {id:string}|undefined;
+    const ownerVec=ownerId?await (async() => {
+      const row=await db.get('SELECT prototype_json FROM voiceprint_profiles WHERE id=$1',[ownerId.id]) as {prototype_json:number[]}|undefined;
+      return row?l2Normalize(row.prototype_json):undefined;
     })():undefined;
 
-    const hintRows=db.prepare('SELECT vector_json,duration_ms FROM voiceprint_samples WHERE contact_hint=? AND duration_ms>=? ORDER BY created_at DESC LIMIT 40')
-      .all(contactName,VOICEPRINT_THRESHOLDS.minEnrollDurationMs) as {vector_json:string;duration_ms:number}[];
+    const hintRows=await db.all('SELECT vector_json,duration_ms FROM voiceprint_samples WHERE contact_hint=$1 AND duration_ms>=$2 ORDER BY created_at DESC LIMIT 40',[contactName,VOICEPRINT_THRESHOLDS.minEnrollDurationMs]) as {vector_json:number[];duration_ms:number}[];
     const vectors:number[][]=[];
     for(const row of hintRows){
       try{
-        const v=l2Normalize(JSON.parse(row.vector_json) as number[]);
+        const v=l2Normalize(row.vector_json);
         if(ownerVec&&cosineSimilarity(v,ownerVec)>=VOICEPRINT_THRESHOLDS.ownerMatchCos)continue;
         vectors.push(v);
       }catch{/* ignore malformed */}
@@ -264,11 +232,9 @@ export class VoiceprintService {
     if(!prototype.length)return;
 
     if(existing){
-      db.prepare('UPDATE voiceprint_profiles SET prototype_json=?,sample_count=?,phone_number=COALESCE(phone_number,?),updated_at=? WHERE id=?')
-        .run(JSON.stringify(prototype),keptCount,phone??null,now,existing.id);
+      await db.run('UPDATE voiceprint_profiles SET prototype_json=$1,sample_count=$2,phone_number=COALESCE(phone_number,$3),updated_at=$4 WHERE id=$5',[JSON.stringify(prototype),keptCount,phone??null,now,existing.id]);
     }else{
-      db.prepare("INSERT INTO voiceprint_profiles(id,name,role,phone_number,confirmed,prototype_json,sample_count,created_at,updated_at) VALUES(?,?,'contact',?,0,?,?,?,?)")
-        .run(randomUUID(),contactName,phone??null,JSON.stringify(prototype),keptCount,now,now);
+      await db.run("INSERT INTO voiceprint_profiles(id,name,role,phone_number,confirmed,prototype_json,sample_count,created_at,updated_at) VALUES($1,$2,'contact',$3,false,$4,$5,$6,$7)",[randomUUID(),contactName,phone??null,JSON.stringify(prototype),keptCount,now,now]);
     }
   }
 
@@ -276,92 +242,92 @@ export class VoiceprintService {
    * - Owner anchor: top matching cluster >= 0.50
    * - Open-set override / unknown phone: top1 >= 0.72 AND (top1 - top2) >= 0.10 (0% stranger FP)
    * - Filename-verified contact: contact prototype >= 0.55 */
-  attributeCall(captureId:string,artifactId:string,contactHint?:string):VoiceprintAttribution[] {
-    if(!this.isEnabled())return [];
-    const samples=this.store.db.prepare('SELECT * FROM voiceprint_samples WHERE capture_id=? AND artifact_id=? ORDER BY duration_ms DESC')
-      .all(captureId,artifactId) as SampleRow[];
-    if(!samples.length)return [];
-    const profiles=this.loadedProfiles();
-    if(!profiles.length)return [];
+  async attributeCall(captureId:string,artifactId:string,contactHint?:string):Promise<VoiceprintAttribution[]> {
+    return await this.write(async()=>{
+      if(!await this.isEnabled())return [];
+      const samples=await this.store.db.all('SELECT * FROM voiceprint_samples WHERE capture_id=$1 AND artifact_id=$2 ORDER BY duration_ms DESC',[captureId,artifactId]) as SampleRow[];
+      if(!samples.length)return [];
+      const profiles=await this.loadedProfiles();
+      if(!profiles.length)return [];
 
-    const owner=profiles.find(p=>p.profile.role==='owner'&&p.profile.confirmed);
-    const contacts=profiles.filter(p=>p.profile.role==='contact');
-    const results:VoiceprintAttribution[]=[];
-    let ownerAssignedLabel:string|undefined;
+      const owner=profiles.find(p=>p.profile.role==='owner'&&p.profile.confirmed);
+      const contacts=profiles.filter(p=>p.profile.role==='contact');
+      const results:VoiceprintAttribution[]=[];
+      let ownerAssignedLabel:string|undefined;
 
-    // 1. Identify Owner cluster first (at most one cluster per call is primary owner anchor)
-    if(owner){
-      let bestSample:SampleRow|undefined,bestScore=-1;
-      for(const sample of samples){
-        const vec=JSON.parse(sample.vector_json) as number[];
-        const score=cosineSimilarity(vec,owner.vector);
-        if(score>bestScore){bestScore=score;bestSample=sample;}
-      }
-      if(bestSample&&bestScore>=VOICEPRINT_THRESHOLDS.ownerMatchCos){
-        ownerAssignedLabel=bestSample.speaker_label;
-        const attr:VoiceprintAttribution={
-          speakerLabel:bestSample.speaker_label,profileId:owner.profile.id,name:owner.profile.name,
-          role:'owner',confidence:Number(bestScore.toFixed(4)),matchBasis:'owner_anchor',
-        };
-        results.push(attr);
-        this.persistSampleAttribution(bestSample.id,attr);
-      }
-    }
-
-    // 2. Identify non-owner speaker clusters with calibrated two-tier thresholds
-    for(const sample of samples){
-      if(sample.speaker_label===ownerAssignedLabel)continue;
-      const vec=JSON.parse(sample.vector_json) as number[];
-      const scored=contacts.map(c=>({entry:c,score:cosineSimilarity(vec,c.vector)})).sort((a,b)=>b.score-a.score);
-      if(!scored.length)continue;
-      const top1=scored[0],top2=scored[1];
-      const margin=top2?top1.score-top2.score:top1.score;
-      const hint=contactHint??sample.contact_hint??undefined;
-
-      // Priority A: Strong open-set voiceprint match (>=0.72 AND margin >=0.10) — works on unknown numbers AND detects speaker swaps!
-      if(top1.score>=VOICEPRINT_THRESHOLDS.openSetMatchCos&&margin>=VOICEPRINT_THRESHOLDS.openSetMargin){
-        const attr:VoiceprintAttribution={
-          speakerLabel:sample.speaker_label,profileId:top1.entry.profile.id,name:top1.entry.profile.name,
-          role:'contact',confidence:Number(top1.score.toFixed(4)),matchBasis:'open_set_voiceprint',
-        };
-        results.push(attr);
-        this.persistSampleAttribution(sample.id,attr);
-        continue;
-      }
-
-      // Priority B: Filename-verified contact match (>=0.55)
-      if(hint){
-        const hinted=scored.find(s=>s.entry.profile.name===hint);
-        if(hinted&&hinted.score>=VOICEPRINT_THRESHOLDS.verifiedContactCos){
+      // 1. Identify Owner cluster first (at most one cluster per call is primary owner anchor)
+      if(owner){
+        let bestSample:SampleRow|undefined,bestScore=-1;
+        for(const sample of samples){
+          const vec=sample.vector_json;
+          const score=cosineSimilarity(vec,owner.vector);
+          if(score>bestScore){bestScore=score;bestSample=sample;}
+        }
+        if(bestSample&&bestScore>=VOICEPRINT_THRESHOLDS.ownerMatchCos){
+          ownerAssignedLabel=bestSample.speaker_label;
           const attr:VoiceprintAttribution={
-            speakerLabel:sample.speaker_label,profileId:hinted.entry.profile.id,name:hinted.entry.profile.name,
-            role:'contact',confidence:Number(hinted.score.toFixed(4)),matchBasis:'verified_contact',
+            speakerLabel:bestSample.speaker_label,profileId:owner.profile.id,name:owner.profile.name,
+            role:'owner',confidence:Number(bestScore.toFixed(4)),matchBasis:'owner_anchor',
           };
           results.push(attr);
-          this.persistSampleAttribution(sample.id,attr);
+          await this.persistSampleAttribution(bestSample.id,attr);
         }
       }
-    }
-    return results;
+
+      // 2. Identify non-owner speaker clusters with calibrated two-tier thresholds
+      for(const sample of samples){
+        if(sample.speaker_label===ownerAssignedLabel)continue;
+        const vec=sample.vector_json;
+        const scored=contacts.map(c=>({entry:c,score:cosineSimilarity(vec,c.vector)})).sort((a,b)=>b.score-a.score);
+        if(!scored.length)continue;
+        const top1=scored[0],top2=scored[1];
+        const margin=top2?top1.score-top2.score:top1.score;
+        const hint=contactHint??sample.contact_hint??undefined;
+
+        // Priority A: Strong open-set voiceprint match (>=0.72 AND margin >=0.10) — works on unknown numbers AND detects speaker swaps!
+        if(top1.score>=VOICEPRINT_THRESHOLDS.openSetMatchCos&&margin>=VOICEPRINT_THRESHOLDS.openSetMargin){
+          const attr:VoiceprintAttribution={
+            speakerLabel:sample.speaker_label,profileId:top1.entry.profile.id,name:top1.entry.profile.name,
+            role:'contact',confidence:Number(top1.score.toFixed(4)),matchBasis:'open_set_voiceprint',
+          };
+          results.push(attr);
+          await this.persistSampleAttribution(sample.id,attr);
+          continue;
+        }
+
+        // Priority B: Filename-verified contact match (>=0.55)
+        if(hint){
+          const hinted=scored.find(s=>s.entry.profile.name===hint);
+          if(hinted&&hinted.score>=VOICEPRINT_THRESHOLDS.verifiedContactCos){
+            const attr:VoiceprintAttribution={
+              speakerLabel:sample.speaker_label,profileId:hinted.entry.profile.id,name:hinted.entry.profile.name,
+              role:'contact',confidence:Number(hinted.score.toFixed(4)),matchBasis:'verified_contact',
+            };
+            results.push(attr);
+            await this.persistSampleAttribution(sample.id,attr);
+          }
+        }
+      }
+      return results;
+    });
   }
 
-  private persistSampleAttribution(sampleId:string,attr:VoiceprintAttribution){
-    this.store.db.prepare('UPDATE voiceprint_samples SET assigned_profile_id=?,confidence=?,match_basis=? WHERE id=?')
-      .run(attr.profileId,attr.confidence,attr.matchBasis,sampleId);
+  private async persistSampleAttribution(sampleId:string,attr:VoiceprintAttribution){
+    await this.store.db.run('UPDATE voiceprint_samples SET assigned_profile_id=$1,confidence=$2,match_basis=$3 WHERE id=$4',[attr.profileId,attr.confidence,attr.matchBasis,sampleId]);
   }
 
   /** Unsupervised cross-phone Owner Discovery: finds the voice cluster present
    * across the most distinct phone numbers (cos >= 0.65) and surfaces its best
    * 3-12s clip for the one-time "listen 3s & confirm it's me" prompt. */
-  ownerAnchorStatus():OwnerAnchorStatus {
-    const confirmedRow=this.store.db.prepare("SELECT * FROM voiceprint_profiles WHERE role='owner' AND confirmed=1 LIMIT 1").get() as ProfileRow|undefined;
+  async ownerAnchorStatus():Promise<OwnerAnchorStatus> {
+    const confirmedRow=await this.store.db.get("SELECT * FROM voiceprint_profiles WHERE role='owner' AND confirmed=true LIMIT 1") as ProfileRow|undefined;
     if(confirmedRow)return {state:'confirmed',ownerProfile:this.toProfile(confirmedRow)};
-    if(this.getSetting('owner_candidate_dismissed')==='true')return {state:'dismissed'};
+    if(await this.getSetting('owner_candidate_dismissed')==='true')return {state:'dismissed'};
 
-    const rows=this.store.db.prepare('SELECT * FROM voiceprint_samples WHERE phone_number IS NOT NULL AND duration_ms>=2000 ORDER BY created_at DESC LIMIT 200').all() as SampleRow[];
+    const rows=await this.store.db.all('SELECT * FROM voiceprint_samples WHERE phone_number IS NOT NULL AND duration_ms>=2000 ORDER BY created_at DESC LIMIT 200') as SampleRow[];
     if(rows.length<VOICEPRINT_THRESHOLDS.minDistinctPhonesForOwner)return {state:'insufficient_data'};
 
-    const items=rows.map(r=>({row:r,vec:l2Normalize(JSON.parse(r.vector_json) as number[])}));
+    const items=rows.map(r=>({row:r,vec:l2Normalize(r.vector_json)}));
     let bestIdx=-1,bestPhones=0,bestCluster:typeof items=[];
     for(let i=0;i<items.length;i++){
       const neighbors=items.filter(other=>cosineSimilarity(items[i].vec,other.vec)>=VOICEPRINT_THRESHOLDS.ownerDiscoveryLinkCos);
@@ -390,112 +356,106 @@ export class VoiceprintService {
 
   /** Confirm the one-time global Owner voiceprint anchor from a verified clip
    * and build the refined prototype from core hub samples (cos >= 0.68). */
-  confirmOwnerAnchor(input:{captureId:string;artifactId:string;speakerLabel:string;name?:string}):{ownerProfile:VoiceprintProfile;attributedCalls:number} {
-    const db=this.store.db,now=new Date().toISOString();
-    const seed=db.prepare('SELECT * FROM voiceprint_samples WHERE capture_id=? AND artifact_id=? AND speaker_label=?')
-      .get(input.captureId,input.artifactId,input.speakerLabel) as SampleRow|undefined;
-    if(!seed)throw new StoreError('Voiceprint sample not found for owner confirmation',404);
-    const seedVec=l2Normalize(JSON.parse(seed.vector_json) as number[]);
+  async confirmOwnerAnchor(input:{captureId:string;artifactId:string;speakerLabel:string;name?:string}):Promise<{ownerProfile:VoiceprintProfile;attributedCalls:number}> {
+    return await this.write(async()=>{
+      const db=this.store.db,now=new Date().toISOString();
+      const seed=await db.get('SELECT * FROM voiceprint_samples WHERE capture_id=$1 AND artifact_id=$2 AND speaker_label=$3',[input.captureId,input.artifactId,input.speakerLabel]) as SampleRow|undefined;
+      if(!seed)throw new StoreError('Voiceprint sample not found for owner confirmation',404);
+      const seedVec=l2Normalize(seed.vector_json);
 
-    // Collect core hub samples across all recordings matching seed at >= 0.68
-    const allSamples=db.prepare('SELECT * FROM voiceprint_samples WHERE duration_ms>=1500').all() as SampleRow[];
-    const coreVectors:number[][]=[seedVec];
-    for(const row of allSamples){
-      if(row.id===seed.id)continue;
-      const v=l2Normalize(JSON.parse(row.vector_json) as number[]);
-      if(cosineSimilarity(seedVec,v)>=VOICEPRINT_THRESHOLDS.ownerPrototypeCoreCos)coreVectors.push(v);
-    }
-    const {prototype,keptCount}=buildMedoidFilteredPrototype(coreVectors,VOICEPRINT_THRESHOLDS.ownerDiscoveryLinkCos);
-    const displayName=(input.name?.trim()||'Owner').slice(0,100);
+      // Collect core hub samples across all recordings matching seed at >= 0.68
+      const allSamples=await db.all('SELECT * FROM voiceprint_samples WHERE duration_ms>=1500') as SampleRow[];
+      const coreVectors:number[][]=[seedVec];
+      for(const row of allSamples){
+        if(row.id===seed.id)continue;
+        const v=l2Normalize(row.vector_json);
+        if(cosineSimilarity(seedVec,v)>=VOICEPRINT_THRESHOLDS.ownerPrototypeCoreCos)coreVectors.push(v);
+      }
+      const {prototype,keptCount}=buildMedoidFilteredPrototype(coreVectors,VOICEPRINT_THRESHOLDS.ownerDiscoveryLinkCos);
+      const displayName=(input.name?.trim()||'Owner').slice(0,100);
 
-    const existingOwner=db.prepare("SELECT * FROM voiceprint_profiles WHERE role='owner' LIMIT 1").get() as ProfileRow|undefined;
-    let ownerId:string;
-    if(existingOwner){
-      ownerId=existingOwner.id;
-      db.prepare('UPDATE voiceprint_profiles SET name=?,confirmed=1,prototype_json=?,sample_count=?,updated_at=? WHERE id=?')
-        .run(displayName,JSON.stringify(prototype),keptCount,now,ownerId);
-    }else{
-      ownerId=randomUUID();
-      db.prepare("INSERT INTO voiceprint_profiles(id,name,role,phone_number,confirmed,prototype_json,sample_count,created_at,updated_at) VALUES(?,?,'owner',NULL,1,?,?,?,?)")
-        .run(ownerId,displayName,JSON.stringify(prototype),keptCount,now,now);
-    }
-    this.setSetting('owner_candidate_dismissed','false');
+      const existingOwner=await db.get("SELECT * FROM voiceprint_profiles WHERE role='owner' LIMIT 1") as ProfileRow|undefined;
+      let ownerId:string;
+      if(existingOwner){
+        ownerId=existingOwner.id;
+        await db.run('UPDATE voiceprint_profiles SET name=$1,confirmed=true,prototype_json=$2,sample_count=$3,updated_at=$4 WHERE id=$5',[displayName,JSON.stringify(prototype),keptCount,now,ownerId]);
+      }else{
+        ownerId=randomUUID();
+        await db.run("INSERT INTO voiceprint_profiles(id,name,role,phone_number,confirmed,prototype_json,sample_count,created_at,updated_at) VALUES($1,$2,'owner',NULL,true,$3,$4,$5,$6)",[ownerId,displayName,JSON.stringify(prototype),keptCount,now,now]);
+      }
+      await this.setSetting('owner_candidate_dismissed','false');
 
-    // Now that the confirmed owner anchor is established, backfill-enroll named contacts
-    // from stored calls while safely excluding the owner's voiceprint.
-    const namedHints=db.prepare('SELECT DISTINCT contact_hint, phone_number FROM voiceprint_samples WHERE contact_hint IS NOT NULL AND duration_ms>=?')
-      .all(VOICEPRINT_THRESHOLDS.minEnrollDurationMs) as {contact_hint:string;phone_number:string|null}[];
-    for(const item of namedHints){
-      const nonOwnerVecs=db.prepare('SELECT vector_json FROM voiceprint_samples WHERE contact_hint=? AND duration_ms>=? ORDER BY created_at DESC LIMIT 40')
-        .all(item.contact_hint,VOICEPRINT_THRESHOLDS.minEnrollDurationMs) as {vector_json:string}[];
-      const filtered=nonOwnerVecs.map(r=>l2Normalize(JSON.parse(r.vector_json) as number[]))
-        .filter(v=>cosineSimilarity(v,prototype)<VOICEPRINT_THRESHOLDS.ownerMatchCos);
-      if(filtered.length)this.enrollContactFromHint(item.contact_hint,item.phone_number??undefined,filtered[0]);
-    }
+      // Now that the confirmed owner anchor is established, backfill-enroll named contacts
+      // from stored calls while safely excluding the owner's voiceprint.
+      const namedHints=await db.all('SELECT DISTINCT contact_hint, phone_number FROM voiceprint_samples WHERE contact_hint IS NOT NULL AND duration_ms>=$1',[VOICEPRINT_THRESHOLDS.minEnrollDurationMs]) as {contact_hint:string;phone_number:string|null}[];
+      for(const item of namedHints){
+        const nonOwnerVecs=await db.all('SELECT vector_json FROM voiceprint_samples WHERE contact_hint=$1 AND duration_ms>=$2 ORDER BY created_at DESC LIMIT 40',[item.contact_hint,VOICEPRINT_THRESHOLDS.minEnrollDurationMs]) as {vector_json:number[]}[];
+        const filtered=nonOwnerVecs.map(r=>l2Normalize(r.vector_json))
+          .filter(v=>cosineSimilarity(v,prototype)<VOICEPRINT_THRESHOLDS.ownerMatchCos);
+        if(filtered.length)await this.enrollContactFromHint(item.contact_hint,item.phone_number??undefined,filtered[0]);
+      }
 
-    // Retroactively attribute owner & enrolled contacts across stored voiceprint samples
-    const distinctCalls=db.prepare('SELECT DISTINCT capture_id,artifact_id FROM voiceprint_samples').all() as {capture_id:string;artifact_id:string}[];
-    let attributedCalls=0;
-    for(const call of distinctCalls){
-      const attrs=this.attributeCall(call.capture_id,call.artifact_id);
-      if(attrs.some(a=>a.role==='owner'))attributedCalls++;
-    }
-    const saved=db.prepare('SELECT * FROM voiceprint_profiles WHERE id=?').get(ownerId) as ProfileRow;
-    return {ownerProfile:this.toProfile(saved),attributedCalls};
+      // Retroactively attribute owner & enrolled contacts across stored voiceprint samples
+      const distinctCalls=await db.all('SELECT DISTINCT capture_id,artifact_id FROM voiceprint_samples') as {capture_id:string;artifact_id:string}[];
+      let attributedCalls=0;
+      for(const call of distinctCalls){
+        const attrs=await this.attributeCall(call.capture_id,call.artifact_id);
+        if(attrs.some(a=>a.role==='owner'))attributedCalls++;
+      }
+      const saved=await db.get('SELECT * FROM voiceprint_profiles WHERE id=$1',[ownerId]) as ProfileRow;
+      return {ownerProfile:this.toProfile(saved),attributedCalls};
+    });
   }
 
-  dismissOwnerCandidate():{dismissed:true} {
-    this.setSetting('owner_candidate_dismissed','true');
+  async dismissOwnerCandidate():Promise<{dismissed:true}> {
+    await this.setSetting('owner_candidate_dismissed','true');
     return {dismissed:true};
   }
 
   /** Name a speaker from a recording and optionally propagate their confirmed
    * voiceprint across matching recordings globally. */
-  assignSpeaker(input:{captureId:string;artifactId:string;speakerLabel:string;name:string;role?:'owner'|'contact';propagateGlobal?:boolean}):{profile:VoiceprintProfile;propagatedCalls:number} {
-    const cleanName=input.name.trim().slice(0,100);
-    if(!cleanName)throw new StoreError('Speaker name is required',400);
-    if(input.role==='owner'){
-      const res=this.confirmOwnerAnchor({captureId:input.captureId,artifactId:input.artifactId,speakerLabel:input.speakerLabel,name:cleanName});
-      return {profile:res.ownerProfile,propagatedCalls:res.attributedCalls};
-    }
-    const db=this.store.db,now=new Date().toISOString();
-    const sample=db.prepare('SELECT * FROM voiceprint_samples WHERE capture_id=? AND artifact_id=? AND speaker_label=?')
-      .get(input.captureId,input.artifactId,input.speakerLabel) as SampleRow|undefined;
-    if(!sample)throw new StoreError('Voiceprint sample not found for speaker assignment',404);
-    const vec=l2Normalize(JSON.parse(sample.vector_json) as number[]);
-    const existing=db.prepare("SELECT * FROM voiceprint_profiles WHERE role='contact' AND name=? LIMIT 1").get(cleanName) as ProfileRow|undefined;
-    let profileId:string;
-    if(existing){
-      profileId=existing.id;
-      const oldVec=l2Normalize(JSON.parse(existing.prototype_json) as number[]);
-      const {prototype}=buildMedoidFilteredPrototype([oldVec,vec],0.45);
-      db.prepare('UPDATE voiceprint_profiles SET confirmed=1,prototype_json=?,sample_count=sample_count+1,updated_at=? WHERE id=?')
-        .run(JSON.stringify(prototype),now,profileId);
-    }else{
-      profileId=randomUUID();
-      db.prepare("INSERT INTO voiceprint_profiles(id,name,role,phone_number,confirmed,prototype_json,sample_count,created_at,updated_at) VALUES(?,?,'contact',?,1,?,1,?,?)")
-        .run(profileId,cleanName,sample.phone_number??null,JSON.stringify(vec),now,now);
-    }
-    db.prepare("UPDATE voiceprint_samples SET assigned_profile_id=?,confidence=1.0,match_basis='manual_owner_confirmed' WHERE id=?").run(profileId,sample.id);
-
-    let propagatedCalls=0;
-    if(input.propagateGlobal!==false){
-      const calls=db.prepare('SELECT DISTINCT capture_id,artifact_id FROM voiceprint_samples WHERE capture_id!=?').all(input.captureId) as {capture_id:string;artifact_id:string}[];
-      for(const call of calls){
-        const attrs=this.attributeCall(call.capture_id,call.artifact_id);
-        if(attrs.some(a=>a.profileId===profileId))propagatedCalls++;
+  async assignSpeaker(input:{captureId:string;artifactId:string;speakerLabel:string;name:string;role?:'owner'|'contact';propagateGlobal?:boolean}):Promise<{profile:VoiceprintProfile;propagatedCalls:number}> {
+    return await this.write(async()=>{
+      const cleanName=input.name.trim().slice(0,100);
+      if(!cleanName)throw new StoreError('Speaker name is required',400);
+      if(input.role==='owner'){
+        const res=await this.confirmOwnerAnchor({captureId:input.captureId,artifactId:input.artifactId,speakerLabel:input.speakerLabel,name:cleanName});
+        return {profile:res.ownerProfile,propagatedCalls:res.attributedCalls};
       }
-    }
-    const saved=db.prepare('SELECT * FROM voiceprint_profiles WHERE id=?').get(profileId) as ProfileRow;
-    return {profile:this.toProfile(saved),propagatedCalls};
+      const db=this.store.db,now=new Date().toISOString();
+      const sample=await db.get('SELECT * FROM voiceprint_samples WHERE capture_id=$1 AND artifact_id=$2 AND speaker_label=$3',[input.captureId,input.artifactId,input.speakerLabel]) as SampleRow|undefined;
+      if(!sample)throw new StoreError('Voiceprint sample not found for speaker assignment',404);
+      const vec=l2Normalize(sample.vector_json);
+      const existing=await db.get("SELECT * FROM voiceprint_profiles WHERE role='contact' AND name=$1 LIMIT 1",[cleanName]) as ProfileRow|undefined;
+      let profileId:string;
+      if(existing){
+        profileId=existing.id;
+        const oldVec=l2Normalize(existing.prototype_json);
+        const {prototype}=buildMedoidFilteredPrototype([oldVec,vec],0.45);
+        await db.run('UPDATE voiceprint_profiles SET confirmed=true,prototype_json=$1,sample_count=sample_count+1,updated_at=$2 WHERE id=$3',[JSON.stringify(prototype),now,profileId]);
+      }else{
+        profileId=randomUUID();
+        await db.run("INSERT INTO voiceprint_profiles(id,name,role,phone_number,confirmed,prototype_json,sample_count,created_at,updated_at) VALUES($1,$2,'contact',$3,true,$4,1,$5,$6)",[profileId,cleanName,sample.phone_number??null,JSON.stringify(vec),now,now]);
+      }
+      await db.run("UPDATE voiceprint_samples SET assigned_profile_id=$1,confidence=1.0,match_basis='manual_owner_confirmed' WHERE id=$2",[profileId,sample.id]);
+
+      let propagatedCalls=0;
+      if(input.propagateGlobal!==false){
+        const calls=await db.all('SELECT DISTINCT capture_id,artifact_id FROM voiceprint_samples WHERE capture_id!=$1',[input.captureId]) as {capture_id:string;artifact_id:string}[];
+        for(const call of calls){
+          const attrs=await this.attributeCall(call.capture_id,call.artifact_id);
+          if(attrs.some(a=>a.profileId===profileId))propagatedCalls++;
+        }
+      }
+      const saved=await db.get('SELECT * FROM voiceprint_profiles WHERE id=$1',[profileId]) as ProfileRow;
+      return {profile:this.toProfile(saved),propagatedCalls};
+    });
   }
 
-  getCallAttributions(captureId:string,artifactId?:string):VoiceprintAttribution[] {
+  async getCallAttributions(captureId:string,artifactId?:string):Promise<VoiceprintAttribution[]> {
     const rows=(artifactId
-      ?this.store.db.prepare('SELECT s.*, p.name AS profile_name, p.role AS profile_role FROM voiceprint_samples s JOIN voiceprint_profiles p ON p.id=s.assigned_profile_id WHERE s.capture_id=? AND s.artifact_id=?')
-        .all(captureId,artifactId)
-      :this.store.db.prepare('SELECT s.*, p.name AS profile_name, p.role AS profile_role FROM voiceprint_samples s JOIN voiceprint_profiles p ON p.id=s.assigned_profile_id WHERE s.capture_id=? ORDER BY s.created_at DESC')
-        .all(captureId)) as (SampleRow&{profile_name:string;profile_role:string})[];
+      ?await this.store.db.all('SELECT s.*, p.name AS profile_name, p.role AS profile_role FROM voiceprint_samples s JOIN voiceprint_profiles p ON p.id=s.assigned_profile_id WHERE s.capture_id=$1 AND s.artifact_id=$2',[captureId,artifactId])
+      :await this.store.db.all('SELECT s.*, p.name AS profile_name, p.role AS profile_role FROM voiceprint_samples s JOIN voiceprint_profiles p ON p.id=s.assigned_profile_id WHERE s.capture_id=$1 ORDER BY s.created_at DESC',[captureId])) as (SampleRow&{profile_name:string;profile_role:string})[];
     return rows.map(row=>({
       speakerLabel:row.speaker_label,profileId:row.assigned_profile_id!,name:row.profile_name,
       role:row.profile_role==='owner'?'owner':'contact',
@@ -504,29 +464,23 @@ export class VoiceprintService {
     }));
   }
 
-  deleteProfile(id:string):boolean {
-    const res=this.store.db.prepare('DELETE FROM voiceprint_profiles WHERE id=?').run(id);
-    return Number(res.changes)>0;
+  async deleteProfile(id:string):Promise<boolean> {
+    return await this.write(async()=>{
+      const res=await this.store.db.run('DELETE FROM voiceprint_profiles WHERE id=$1',[id]);
+      return Number(res.changes)>0;
+    });
   }
 
   /** One-click privacy wipe: permanently clears all voiceprint profiles, sample
    * embeddings, and owner anchor settings. Transcripts remain untouched. */
-  wipeAll():{deletedProfiles:number;deletedSamples:number} {
+  async wipeAll():Promise<{deletedProfiles:number;deletedSamples:number}> {
     const db=this.store.db;
-    const own=!db.isTransaction;
-    if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      const samples=Number(db.prepare('DELETE FROM voiceprint_samples').run().changes);
-      const profiles=Number(db.prepare('DELETE FROM voiceprint_profiles').run().changes);
-      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
-        db.prepare("DELETE FROM runtime_state WHERE key LIKE 'audio.voiceprint.%' AND key!='audio.voiceprint.enabled'").run();
-      }
-      if(own)db.exec('COMMIT');
-      return {deletedProfiles:profiles,deletedSamples:samples};
-    }catch(error){
-      if(own&&db.isTransaction)db.exec('ROLLBACK');
-      throw error;
-    }
+    return await this.write(async()=>{
+      const samples=await db.run('DELETE FROM voiceprint_samples');
+      const profiles=await db.run('DELETE FROM voiceprint_profiles');
+      await db.run("DELETE FROM runtime_state WHERE key LIKE 'audio.voiceprint.%' AND key!='audio.voiceprint.enabled'");
+      return {deletedProfiles:profiles.changes,deletedSamples:samples.changes};
+    });
   }
 }
 
@@ -534,15 +488,15 @@ export function registerVoiceprintRoutes(app:FastifyInstance,service:VoiceprintS
   app.get('/api/voiceprints',async req=>{
     authorizeOwner(req);
     return {
-      enabled:service.isEnabled(),
-      ownerAnchor:service.ownerAnchorStatus(),
-      profiles:service.listProfiles(),
+      enabled:await service.isEnabled(),
+      ownerAnchor:await service.ownerAnchorStatus(),
+      profiles:await service.listProfiles(),
     };
   });
   app.post('/api/voiceprints/settings',{bodyLimit:1024},async req=>{
     authorizeOwner(req);
     const body=z.object({enabled:z.boolean()}).strict().parse(req.body);
-    return service.setEnabled(body.enabled);
+    return await service.setEnabled(body.enabled);
   });
   app.post('/api/voiceprints/owner-confirm',{bodyLimit:4096},async req=>{
     authorizeOwner(req);
@@ -550,8 +504,8 @@ export function registerVoiceprintRoutes(app:FastifyInstance,service:VoiceprintS
       z.object({action:z.literal('dismiss')}).strict(),
       z.object({captureId:z.string().uuid(),artifactId:z.string().uuid(),speakerLabel:z.string().regex(/^SPEAKER_[0-9]{1,5}$/),name:z.string().trim().min(1).max(100).optional()}).strict(),
     ]).parse(req.body);
-    if('action' in body)return service.dismissOwnerCandidate();
-    return service.confirmOwnerAnchor(body);
+    if('action' in body)return await service.dismissOwnerCandidate();
+    return await service.confirmOwnerAnchor(body);
   });
   app.post('/api/voiceprints/assign',{bodyLimit:4096},async req=>{
     authorizeOwner(req);
@@ -562,16 +516,16 @@ export function registerVoiceprintRoutes(app:FastifyInstance,service:VoiceprintS
       role:z.enum(['owner','contact']).default('contact'),
       propagateGlobal:z.boolean().default(true),
     }).strict().parse(req.body);
-    return service.assignSpeaker(body);
+    return await service.assignSpeaker(body);
   });
   app.delete('/api/voiceprints/:id',async req=>{
     authorizeOwner(req);
     const id=z.string().uuid().parse((req.params as {id:string}).id);
-    if(!service.deleteProfile(id))throw new StoreError('Voiceprint profile not found',404);
+    if(!await service.deleteProfile(id))throw new StoreError('Voiceprint profile not found',404);
     return {deleted:true};
   });
   app.delete('/api/voiceprints',async req=>{
     authorizeOwner(req);
-    return service.wipeAll();
+    return await service.wipeAll();
   });
 }

@@ -1,0 +1,353 @@
+[
+  {
+    "name": "both-existing-goldens",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        }
+      }
+    },
+    "hash": null,
+    "version": "c62a6b39ace357a1adadb71c8e271ae69b935b84c4ad56e6f063c0571131b53b"
+  },
+  {
+    "name": "offset-time",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T08:00:00+08:00",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        }
+      }
+    },
+    "hash": null,
+    "version": "c62a6b39ace357a1adadb71c8e271ae69b935b84c4ad56e6f063c0571131b53b"
+  },
+  {
+    "name": "local-state",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        }
+      },
+      "uploaded": true,
+      "_archiveOrigin": "fixture",
+      "textPreview": "generated"
+    },
+    "hash": null,
+    "version": "c62a6b39ace357a1adadb71c8e271ae69b935b84c4ad56e6f063c0571131b53b"
+  },
+  {
+    "name": "two-attachments",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        },
+        "attachments": [
+          "11111111-2222-4111-8111-111111111111",
+          "22222222-1111-4111-8111-111111111111"
+        ],
+        "noteOrigin": {
+          "text": "Generated 原件"
+        }
+      }
+    },
+    "hash": null,
+    "version": "ef0965bb04143bd2a1d79939c0ac60470bbccc06d99650c666ac4537b56250b3"
+  },
+  {
+    "name": "separate-description",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "ownerDescription": "Generated annotation",
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        },
+        "attachments": [
+          "11111111-2222-4111-8111-111111111111",
+          "22222222-1111-4111-8111-111111111111"
+        ],
+        "noteOrigin": {
+          "text": "Generated 原件"
+        }
+      }
+    },
+    "hash": null,
+    "version": "ef0965bb04143bd2a1d79939c0ac60470bbccc06d99650c666ac4537b56250b3"
+  },
+  {
+    "name": "reordered-attachments",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        },
+        "attachments": [
+          "22222222-1111-4111-8111-111111111111",
+          "11111111-2222-4111-8111-111111111111"
+        ],
+        "noteOrigin": {
+          "text": "Generated 原件"
+        }
+      }
+    },
+    "hash": null,
+    "version": "08886a5c8f950d3e59f050f212ab05e7aa116bfc7d8871a127197d0893786237"
+  },
+  {
+    "name": "same-body-new-id",
+    "input": {
+      "id": "21111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        }
+      }
+    },
+    "hash": null,
+    "version": "fa8f38eca194544227b9aa6cf8c7443c641e7da3dd91b287897470a08e20a6b5"
+  },
+  {
+    "name": "changed-origin",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        },
+        "attachments": [
+          "11111111-2222-4111-8111-111111111111",
+          "22222222-1111-4111-8111-111111111111"
+        ],
+        "noteOrigin": {
+          "text": "Changed 原件"
+        }
+      }
+    },
+    "hash": null,
+    "version": "deea91b3bbbfe00a655bfe2892924ab7505d304ea7aae0984a7f5887665a7661"
+  },
+  {
+    "name": "empty-metadata",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {}
+    },
+    "hash": null,
+    "version": "813ceae6a0aa306247f31602ce55c0364d8f53bf93db22c51669d87ee854558e"
+  },
+  {
+    "name": "only-description",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "ownerDescription": "One annotation"
+      }
+    },
+    "hash": null,
+    "version": "813ceae6a0aa306247f31602ce55c0364d8f53bf93db22c51669d87ee854558e"
+  },
+  {
+    "name": "image",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        },
+        "attachments": [
+          "11111111-2222-4111-8111-111111111111",
+          "22222222-1111-4111-8111-111111111111"
+        ],
+        "noteOrigin": {
+          "text": "Generated 原件"
+        }
+      }
+    },
+    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "version": "ba0ec6135f7000f109cbceea585e551f52625bd104f90bd3777e173e9e130ddd"
+  },
+  {
+    "name": "changed-image",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        },
+        "attachments": [
+          "11111111-2222-4111-8111-111111111111",
+          "22222222-1111-4111-8111-111111111111"
+        ],
+        "noteOrigin": {
+          "text": "Generated 原件"
+        }
+      }
+    },
+    "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "version": "f714be9951adb7f92a0229b599c9c50c286b16486f6bb3bca25c535fb2f8fe22"
+  },
+  {
+    "name": "changed-body",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "A different note",
+      "metadata": {
+        "version": 1,
+        "observedAt": "2026-10-01T00:00:00Z",
+        "state": {
+          "batteryPercent": 50.5
+        }
+      }
+    },
+    "hash": null,
+    "version": "21f0ca3991e6e2d79fd4ef82d6f0fb0fb41cfc0e19ed6bea03a2c9a8bdc8be6e"
+  },
+  {
+    "name": "reordered-keys",
+    "input": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "deviceId": "phone",
+      "deviceName": "Generated",
+      "platform": "android",
+      "capturedAt": "2026-10-01T00:00:00Z",
+      "durationMs": 0,
+      "source": "note",
+      "ocrText": "Generated </ original 🐾\n",
+      "metadata": {
+        "noteOrigin": {
+          "text": "Generated 原件"
+        },
+        "attachments": [
+          "11111111-2222-4111-8111-111111111111",
+          "22222222-1111-4111-8111-111111111111"
+        ],
+        "state": {
+          "batteryPercent": 50.5
+        },
+        "observedAt": "2026-10-01T00:00:00Z",
+        "version": 1
+      }
+    },
+    "hash": null,
+    "version": "ef0965bb04143bd2a1d79939c0ac60470bbccc06d99650c666ac4537b56250b3"
+  }
+]

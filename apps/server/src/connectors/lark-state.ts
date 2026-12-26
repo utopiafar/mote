@@ -1,60 +1,84 @@
 import type {EvidenceStore as Store} from '../evidence-store.js';
-import {installSchemaPlan,schemaObjectsExist,type SchemaInstallation} from '../schema-installation.js';
-import {installUnifiedStorageSchema} from '../unified-storage.js';
+import type {SourceStore} from '../sources.js';
+import type {SourceConnection} from '@mote/shared';
+import {visibleCaptureSql} from '../file-access.js';
 
-export const larkStateSchemaInstallation={owner:'lark-document-sync',requires:[],install:db=>{installUnifiedStorageSchema(db);db.exec('DROP TABLE IF EXISTS lark_document_sync;');}} as const satisfies SchemaInstallation;
-
-
-export interface LarkSourceReadModel {
-  sourceExists(sourceId:string):boolean;
-  forgotten(sourceId:string,externalId:string):boolean;
+export interface LarkDocumentGrant {
+  current():void;
+  validate(source:SourceConnection):void;
 }
-export interface LarkDocumentState {
-  get<T>(key:string):T|undefined;
-  set(key:string,value:unknown):void;
-  drop(key:string):void;
-  rows<T>(prefix:string,limit?:number,errorOnly?:boolean):Array<{key:string;value:T}>;
-  count(prefix:string,errorOnly?:boolean):number;
-  forgotten(externalId:string):boolean;
-  sweepForgotten():void;
-  currentKinds():Array<{kind:string;count:number}>;
-  sourceExists():boolean;
-  versionExists(externalId:string):boolean;
-}
-export function larkSourceReadModel(store:Pick<Store,'db'>):LarkSourceReadModel {
-  const {db}=store;
+
+export type LarkSourceReadModel=ReturnType<typeof larkSourceReadModel>;
+export type LarkDocumentState=ReturnType<typeof larkDocumentState>;
+
+export function larkSourceReadModel({db}:Pick<Store,'db'>){
   return {
-    sourceExists:sourceId=>Boolean(db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId)),
-    forgotten:(sourceId,externalId)=>Boolean(db.prepare("SELECT 1 FROM connector_sync_state WHERE id=? AND kind='file_forgotten'").get(`ffg:${sourceId}:${externalId}`)),
+    async sourceExists(sourceId:string){
+      return Boolean(await db.get("SELECT FROM sources WHERE id=$1 AND config_json->>'id' IS NOT NULL",[sourceId]));
+    },
+    async forgotten(sourceId:string,externalId:string){
+      return Boolean(await db.get("SELECT FROM connector_sync_state WHERE id=$1 AND kind='file_forgotten'",[`ffg:${sourceId}:${externalId}`]));
+    },
   };
 }
-/** Per-account/scope transport state; source/file facts remain explicit read projections. */
-export function larkDocumentState(store:Pick<Store,'db'>,account:string,sourceId:string,scope:string):LarkDocumentState {
+
+/** Alias and signal keys belong to the account. Discovery belongs to one scope.
+ * Encode the tuple without a NUL separator and use literal prefix comparisons. */
+export function larkDocumentState(store:Pick<Store,'db'>,account:string,sourceId:string,scope:string,
+    guard?:LarkDocumentGrant&{sources:Pick<SourceStore,'sourceForUpdate'>}){
   const {db}=store,read=larkSourceReadModel(store);
-  if(!schemaObjectsExist(db,[{type:'table',name:'plugin_kv'},{type:'table',name:'connector_sync_state'}])||schemaObjectsExist(db,[{type:'table',name:'lark_document_sync'}])){
-    installSchemaPlan(db,[larkStateSchemaInstallation]);
-  }
-  const ns=(s:string)=>`${account}\0${s}`;
+  // A provider response can outlive one or more pauses. Check its original
+  // permission in the same write as the alias, pending item or cursor.
+  const publish=async (write:()=>Promise<unknown>)=>{
+    if(!guard){await write();return;}
+    await db.transaction(async tx=>{
+      guard.validate(await guard.sources.sourceForUpdate(sourceId));
+      guard.current();
+      tx.assertAtCommit(guard.current);
+      await write();
+    });
+  };
+  const accountPrefix=JSON.stringify(account)+':';
+  const namespace=(key:string)=>accountPrefix+((key.startsWith('alias:')||key.startsWith('signal:'))?'identity':'scope:'+scope);
   return {
-    get:<T>(key:string):T|undefined=>{const s=(key.startsWith('alias:')||key.startsWith('signal:'))?'identity':scope;const row=db.prepare("SELECT value_json AS json FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key=?").get(ns(s),key) as {json:string}|undefined;return row?JSON.parse(row.json) as T:undefined;},
-    set:(key,value)=>{const s=(key.startsWith('alias:')||key.startsWith('signal:'))?'identity':scope,now=new Date().toISOString();db.prepare("INSERT INTO plugin_kv(plugin_id,namespace,key,value_json,updated_at) VALUES('lark-doc-sync',?,?,?,?) ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(ns(s),key,JSON.stringify(value),now);},
-    drop:key=>{db.prepare("DELETE FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key=?").run(ns(scope),key);},
-    rows:<T>(prefix:string,limit=-1,errorOnly=false):Array<{key:string;value:T}> => (db.prepare(`SELECT key,value_json AS json FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key LIKE ?${errorOnly?" AND json_extract(value_json,'$.error') IS NOT NULL":''} ORDER BY key LIMIT ?`).all(ns(prefix.startsWith('signal:')?'identity':scope),`${prefix}%`,limit) as {key:string;json:string}[]).map(row=>({key:row.key,value:JSON.parse(row.json) as T})),
-    count:(prefix,errorOnly=false)=>Number((db.prepare(`SELECT COUNT(*) AS count FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key LIKE ?${errorOnly?" AND json_extract(value_json,'$.error') IS NOT NULL":''}`).get(ns(scope),`${prefix}%`) as {count:number}).count),
-    forgotten:externalId=>read.forgotten(sourceId,externalId),
-    sweepForgotten:()=>{
-      const rows=db.prepare("SELECT revision AS external_id FROM connector_sync_state WHERE kind='file_forgotten' AND item_id=?").all(sourceId) as {external_id:string}[];
-      if(!rows.length)return;
-      for(const row of rows){
-        const aliases=db.prepare("SELECT key FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key LIKE 'alias:%' AND value_json=?").all(ns('identity'),JSON.stringify(row.external_id)) as {key:string}[];
-        for(const token of [row.external_id,...aliases.map(alias=>alias.key.slice(6))])for(const prefix of ['pending:','found:']){
-          const key=prefix+token;
-          db.prepare("DELETE FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace LIKE ? AND key=?").run(`${account}\0%`,key);
-        }
-      }
+    async get<T>(key:string){
+      const row=await db.get<{value_json:T}>("SELECT value_json FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=$1 AND key=$2",[namespace(key),key]);
+      return row?.value_json;
     },
-    currentKinds:()=>db.prepare("SELECT json_extract(c.payload_json,'$.source') AS kind,COUNT(*) AS count FROM connector_sync_state h JOIN items c ON c.id=h.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE h.kind='source_head' AND h.item_id=? AND h.current=1 GROUP BY json_extract(c.payload_json,'$.source')").all(sourceId) as {kind:string;count:number}[],
+    async set(key:string,value:unknown){
+      await publish(()=>db.run(`INSERT INTO plugin_kv(plugin_id,namespace,key,value_json) VALUES('lark-doc-sync',$1,$2,$3)
+        ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=now()`,[namespace(key),key,JSON.stringify(value)]));
+    },
+    async drop(key:string){
+      await publish(()=>db.run("DELETE FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=$1 AND key=$2",[namespace(key),key]));
+    },
+    rows<T>(prefix:string,limit=-1,errorOnly=false){
+      return db.all<{key:string;value:T}>(`SELECT key,value_json AS value FROM plugin_kv
+        WHERE plugin_id='lark-doc-sync' AND namespace=$1 AND starts_with(key,$2)
+        AND (NOT $3 OR value_json->>'error' IS NOT NULL) ORDER BY key LIMIT $4`,[namespace(prefix),prefix,errorOnly,limit<0?null:limit]);
+    },
+    async count(prefix:string,errorOnly=false){
+      return (await db.get<{n:number}>(`SELECT count(*) n FROM plugin_kv
+        WHERE plugin_id='lark-doc-sync' AND namespace=$1 AND starts_with(key,$2)
+        AND (NOT $3 OR value_json->>'error' IS NOT NULL)`,[namespace(prefix),prefix,errorOnly]))!.n;
+    },
+    forgotten:(externalId:string)=>read.forgotten(sourceId,externalId),
+    async sweepForgotten(){
+      if(!await db.get("SELECT 1 FROM connector_sync_state WHERE kind='file_forgotten' AND item_id=$1 LIMIT 1",[sourceId]))return;
+      await db.run(`WITH removed AS (SELECT revision AS id FROM connector_sync_state WHERE kind='file_forgotten' AND item_id=$1),
+        tokens AS (SELECT id FROM removed UNION SELECT substr(key,7) FROM plugin_kv a
+          JOIN removed r ON a.value_json=to_jsonb(r.id)
+          WHERE plugin_id='lark-doc-sync' AND namespace=$2 AND starts_with(key,'alias:'))
+        DELETE FROM plugin_kv p USING tokens t WHERE p.plugin_id='lark-doc-sync'
+          AND starts_with(p.namespace,$3) AND p.key IN ('pending:'||t.id,'found:'||t.id)`,[sourceId,namespace('alias:'),accountPrefix]);
+    },
+    currentKinds:()=>db.all<{kind:string;count:number}>(`SELECT i.capture_source AS kind,count(*) AS count
+      FROM connector_sync_state h JOIN items i ON i.id=h.content_text AND i.fingerprint IS NOT NULL AND i.deleted_at IS NULL
+      WHERE h.kind='source_head' AND h.item_id=$1 AND h.current AND NOT i.privacy_excluded AND ${visibleCaptureSql(db)}
+      GROUP BY i.capture_source`,[sourceId]),
     sourceExists:()=>read.sourceExists(sourceId),
-    versionExists:externalId=>Boolean(db.prepare("SELECT 1 FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=?").get(sourceId,externalId)),
+    async versionExists(externalId:string){
+      return Boolean(await db.get("SELECT FROM connector_sync_state WHERE kind='source_version' AND item_id=$1 AND revision=$2",[sourceId,externalId]));
+    },
   };
 }

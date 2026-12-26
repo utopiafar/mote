@@ -1,39 +1,33 @@
-import {broadenCjkTerm,queryTerms} from './lexical-bm25.js';
+import {LEXICAL_MAX_TERMS,broadenedTerms,literalTerms,queryTerms,type LexicalTerm} from './lexical-bm25.js';
+import {PgParams,substringPattern} from './pg-evidence.js';
 
-/** Literal lexical terms, never intent classification. All identifiers below
- * are fixed host SQL expressions, not request parameters. Trigram FTS5 covers
- * terms of 3+ characters across ASCII and CJK; shorter terms use substring
- * matching because the trigram tokenizer requires at least three characters. */
-export function textSearch(query:string,index:{id:string;text:string;trigrams:string;kind?:string}){
+/** The column expression is supplied by the repository. Only bound patterns
+ * reach PostgreSQL from the query. A literal term always requires a match. */
+type SearchColumn={text:string};
+function plan(index:SearchColumn,groups:LexicalTerm[][],params:PgParams){
+  const terms=new Map<string,LexicalTerm>();
   const values:string[]=[];
-  const clauses=queryTerms(query).map(term=>termClause(term,index,values));
-  return {sql:clauses.length?clauses.join(' AND '):'1',values};
-}
-
-function termClause(term:string,index:{id:string;text:string;trigrams:string;kind?:string},values:string[]){
-  if(Array.from(term).length>=3){
-    values.push('"'+term.replaceAll('"','""')+'"');
-    if(index.kind){
-      values.push(index.kind);
-      return `${index.id} IN (SELECT item_id FROM ${index.trigrams} WHERE ${index.trigrams} MATCH ? AND kind=?)`;
-    }
-    return `${index.id} IN (SELECT id FROM ${index.trigrams} WHERE ${index.trigrams} MATCH ?)`;
-  }
-  values.push(term);
-  return `instr(lower(${index.text}),lower(?))>0`;
-}
-
-/** Recall for a natural-language phrase with no literal match. Short explicit
- * terms stay required; each long CJK run contributes its content character
- * n-grams as alternatives, so a ten-character question no longer degenerates
- * into one impossible ten-character phrase. Trigrams precede bigrams because
- * the indexed trigram match is both more selective and cheaper to evaluate. */
-export function broadenedTextSearch(query:string,index:{id:string;text:string;trigrams:string;kind?:string}){
-  const values:string[]=[];
-  const clauses=queryTerms(query).map(value=>{
-    const grams=broadenCjkTerm(value);
-    if(!grams.length)return termClause(value,index,values);
-    return '('+grams.map(gram=>termClause(gram,index,values)).join(' OR ')+')';
+  const clauses=groups.map((group,position)=>{
+    // Reserve room for every later group, including a short explicit term
+    // after a long question that could consume the entire n-gram budget.
+    const available=LEXICAL_MAX_TERMS-values.length-(groups.length-position-1);
+    const alternatives=group.slice(0,available).map(term=>{
+      const pattern=substringPattern(term.text);
+      values.push(pattern);
+      terms.set(term.text,term);
+      return index.text+' ILIKE '+params.bind(pattern);
+    });
+    return alternatives.length===1?alternatives[0]:'('+alternatives.join(' OR ')+')';
   });
-  return {sql:clauses.length?clauses.join(' AND '):'1',values};
+  return {sql:clauses.join(' AND ')||'TRUE',values,terms:[...terms.values()]};
+}
+
+export function textSearch(query:string,index:SearchColumn,params=new PgParams()){
+  return plan(index,literalTerms(query).map(term=>[term]),params);
+}
+
+/** Use this second plan only after a literal miss. Alternatives belong to
+ * their original word, so broadening never drops an explicit constraint. */
+export function broadenedTextSearch(query:string,index:SearchColumn,params=new PgParams()){
+  return plan(index,queryTerms(query).map(broadenedTerms),params);
 }

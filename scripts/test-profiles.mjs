@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// Real central subprocesses, encrypted generated pixels, disposable dev/test profiles only.
+// Real central subprocesses, generated pixels, disposable dev/test profiles only.
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, mkdir, readdir, rm, stat, cp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { repository, profilePaths, loadProfile, deploymentEnvironment, nativeIdentity, stopNative, atomicJson, updateProfileConfiguration, setPublicUrl } from './profile-lib.mjs';
 import { command, cli, updateEnvironment, initializeFixture, request, note, capture, image } from './profile-fixtures.mjs';
@@ -33,8 +33,8 @@ try {
   assert.equal(dev.env.MOTE_LOG_MAX_MB, '16'); assert.equal(Object.hasOwn(dev.savedDocument.diagnostics, 'maxBytes'), false); assert.equal(test.env.MOTE_LOG_MAX_MB, '16');
   assert.equal(JSON.parse((await cli(home, 'dev', 'config')).stdout).diagnostics.logMaxMiB, 16);
   assert.equal(JSON.parse((await cli(home, 'test', 'config')).stdout).diagnostics.logMaxMiB, 16);
-  const hostile = { MOTE_PROFILE: 'prod', MOTE_ENV_FILE: '/missing/formal.env', MOTE_DATA_DIR: '/missing/formal-data', MOTE_TOKEN: 'synthetic-hostile-ambient-token', MOTE_MODEL: 'ambient-model-must-not-load', MOTE_MODEL_API_KEY: 'synthetic-ambient-key', MOTE_DEBUG: '1' };
-  const isolated = await cli(home, undefined, 'exec', ['--', process.execPath, '-e', "console.log(JSON.stringify({profile:process.env.MOTE_PROFILE,file:process.env.MOTE_CONFIG_FILE,model:process.env.MOTE_MODEL,key:process.env.MOTE_MODEL_API_KEY,debug:process.env.MOTE_DEBUG,url:process.env.MOTE_URL}))"], { env: hostile });
+  const hostile = { MOTE_DATABASE_URL: 'invalid-ambient-url', MOTE_PROFILE: 'prod', MOTE_ENV_FILE: '/missing/formal.env', MOTE_DATA_DIR: '/missing/formal-data', MOTE_TOKEN: 'synthetic-hostile-ambient-token', MOTE_MODEL: 'ambient-model-must-not-load', MOTE_MODEL_API_KEY: 'synthetic-ambient-key', MOTE_DEBUG: '1' };
+  const isolated = await cli(home, undefined, 'exec', ['--', process.execPath, '-e', "console.log(JSON.stringify({database:process.env.MOTE_DATABASE_URL,profile:process.env.MOTE_PROFILE,file:process.env.MOTE_CONFIG_FILE,model:process.env.MOTE_MODEL,key:process.env.MOTE_MODEL_API_KEY,debug:process.env.MOTE_DEBUG,url:process.env.MOTE_URL}))"], { env: hostile });
   assert.deepEqual(JSON.parse(isolated.stdout), { profile: 'dev', file: dev.configFile, url: dev.url });
   await cli(home, 'dev', 'init', [], { fail: true });
   await cli(join(directory, 'reserved'), 'dev', 'init', ['--port', '47832'], { fail: true });
@@ -123,14 +123,15 @@ try {
   }
   await cli(home, 'dev', 'backup', ['--out', join(directory, 'running-backup')], { fail: true });
   assert.equal((await request(dev, `/api/notes/${saved.id}`)).ocrText, saved.text);
-  console.info('[profiles] Two real central processes, independent tokens/vaults and encrypted image roundtrip passed');
+  console.info('[profiles] Two real central processes, independent tokens/vaults and original image roundtrip passed');
 
   await cli(home, 'dev', 'stop');
   const snapshot = join(directory, 'snapshot'); await cli(home, 'dev', 'backup', ['--out', snapshot]);
-  const entries = await readdir(snapshot); assert.deepEqual(entries.sort(), ['backup-manifest.json', 'files', 'mote.sqlite']);
+  const entries = await readdir(snapshot); assert.deepEqual(entries.sort(), ['backup-manifest.json', 'database.dump', 'files']);
   const manifest = JSON.parse(await readFile(join(snapshot, 'backup-manifest.json'), 'utf8'));
-  assert.ok(Object.hasOwn(manifest.checksums, 'mote.sqlite')); assert.ok(Object.keys(manifest.checksums).length >= 2, 'Backup includes the database and encrypted evidence; formal Material assets may add objects');
-  const blob = Object.keys(manifest.checksums).find(name => name.startsWith('files/objects/') && name.endsWith('/0.plain'));
+  assert.ok(Object.hasOwn(manifest.checksums, 'database.dump')); assert.ok(Object.keys(manifest.checksums).length >= 2, 'Backup includes the database and referenced evidence; formal Material assets may add objects');
+  const digest=createHash('sha256').update(image).digest('hex'),blob=`files/objects/${digest}/0.plain`;
+  assert.equal(manifest.checksums[blob],digest,'manifest covers the uploaded image');
   assert.deepEqual(await readFile(join(snapshot, blob)), image, 'Stored plain blob preserves original image bytes');
   const restored = await initializeFixture(restoreHome, 'test'); profiles.push(restored);
   // An unrelated central process's vault lock also prevents restore, even without our process.json.
@@ -142,9 +143,9 @@ try {
   await cli(restoreHome, 'test', 'stop');
   await cli(restoreHome, 'test', 'restore', ['--from', snapshot], { fail: true });
   const tampered = join(directory, 'tampered'); await cp(snapshot, tampered, { recursive: true }); await writeFile(join(tampered, blob), 'synthetic corruption');
-  const before = await readFile(join(restored.dataDir, 'mote.sqlite'));
-  await cli(restoreHome, 'test', 'restore', ['--from', tampered], { fail: true }); assert.deepEqual(await readFile(join(restored.dataDir, 'mote.sqlite')), before);
-  console.info('[profiles] Offline backup, SHA validation, vault lock, empty-only restore and encrypted blob recovery passed');
+  const before = await readFile(join(restored.dataDir, 'pgdata','global','pg_control'));
+  await cli(restoreHome, 'test', 'restore', ['--from', tampered], { fail: true }); assert.deepEqual(await readFile(join(restored.dataDir, 'pgdata','global','pg_control')), before);
+  console.info('[profiles] Offline backup, SHA validation, vault lock, empty-only restore and original blob recovery passed');
 
   // The release upgrade/rollback commands were retired with the update pipeline;
   // the native supervisor and PID identity journeys remain the live lifecycle checks.

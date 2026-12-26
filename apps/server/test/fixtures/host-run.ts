@@ -11,12 +11,12 @@ const identity=(runId:string):HostEvent['identity']=>({
   model:{modelId:'generated-model',modelRevision:1,profileId:'generated-profile',profileRevision:1,transport:'generated'},
 });
 
-export function hostUsage(input:Pick<QueryInput,'onHostRunEvent'>,usage:TokenUsage,runId=randomUUID()):string{
+export function hostUsage(input:Pick<QueryInput,'onHostRunEvent'>,usage:TokenUsage,runId:string=randomUUID()):string{
   input.onHostRunEvent?.({identity:identity(runId),attemptId:'generated-attempt',event:{type:'usage',usage}});
   return runId;
 }
 
-export function hostTerminal(input:Pick<QueryInput,'onHostRunEvent'>,kind:HostTerminal='completed',runId=randomUUID()):string{
+export function hostTerminal(input:Pick<QueryInput,'onHostRunEvent'>,kind:HostTerminal='completed',runId:string=randomUUID()):string{
   input.onHostRunEvent?.({identity:identity(runId),attemptId:'generated-attempt',event:{type:'attempt.terminal',terminal:kind==='failed'?{kind:'failed',reason:'provider_error'}:kind==='cancelled'?{kind:'cancelled',cause:'cancelled'}:kind==='yielded'?{kind:'yielded'}:{kind:'completed'}}});
   input.onHostRunEvent?.({identity:identity(runId),attemptId:'generated-attempt',event:{type:'run.terminal',terminal:kind==='completed'?{kind}
     :kind==='yielded'?{kind}

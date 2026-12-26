@@ -6,7 +6,7 @@ import type {TestContext} from 'node:test';
 import React, {act} from 'react';
 import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
-import {OAuth2Client} from 'google-auth-library';
+import {seedPublishedMemory} from '../../server/test/fixtures/generated-history.js';
 import {configureLocale, getLocale} from '@mote/shared/i18n';
 import {pageHash, type Activity, type QueryResult} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
@@ -66,7 +66,7 @@ export async function experienceApp(t: TestContext, options: ExperienceOptions =
                 const generated = options.query
                     ? await options.query(input, node)
                     : {answer: 'Generated answer', citations: [], trace: [], runId: randomUUID()};
-                return {runId: generated.runId ?? randomUUID(), ...generated};
+                return {...generated, runId: generated.runId ?? randomUUID()};
             },
             close: async () => {},
         },
@@ -120,7 +120,7 @@ export async function createNote(api: Api, text: string) {
     return id;
 }
 
-export function seedMemory(node: ExperienceNode, input: {id?: string; title: string; statement: string; noteId: string; status?: 'published' | 'proposed'; admission?: Record<string, unknown>}) {
+export async function seedMemory(node: ExperienceNode, input: {id?: string; title: string; statement: string; noteId: string; status?: 'published' | 'proposed'; admission?: Record<string, unknown>}) {
     const id = input.id ?? generatedId(), now = at();
     const value = {
         id, version: 1, domain: 'personal', tier: 'episode', kind: 'episodic',
@@ -129,8 +129,7 @@ export function seedMemory(node: ExperienceNode, input: {id?: string; title: str
         model: 'generated-experience-fixture', runId: 'generated-experience-fixture', fingerprint: 'a'.repeat(64),
         admission: input.admission ?? {layer: 'memory', reason: 'Generated onboarding observation', scope: 'Generated fixture', attribution: 'observed'},
     };
-    node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id, now, JSON.stringify(value));
-    node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id, input.noteId);
+    await seedPublishedMemory(node.store,value);
     return value;
 }
 
@@ -152,19 +151,19 @@ export function seedCard(node: ExperienceNode, input: {
     }, undefined, {kind: 'all'}, () => undefined);
 }
 
-export function seedCommitment(node: ExperienceNode, input: {
+export async function seedCommitment(node: ExperienceNode, input: {
     id?: string; title: string; noteId: string; quote: string; personMemoryId?: string;
     deadlineAt?: string | null; progress?: string; progressAt?: string;
 }) {
     const commitmentId = input.id ?? generatedId(), first = generatedId(), proof = {id: input.noteId, offset: 0, quote: input.quote};
-    node.featureServices.assistantCommitments.publish({
+    await node.featureServices.assistantCommitments.publish({
         commitmentId, eventId: first, kind: 'commitment', occurredAt: null,
         summary: 'Generated promise from a group conversation', evidence: [proof],
         evidenceDependencies: {version: 1, complete: true, ids: [input.noteId]},
         changes: {title: input.title, status: 'confirmed', deadline: {text: 'Generated due date', at: input.deadlineAt ?? null}, matterId: null, personMemoryId: input.personMemoryId ?? null},
     }, undefined, {kind: 'all'}, () => undefined);
     if (input.progress) {
-        node.featureServices.assistantCommitments.publish({
+        await node.featureServices.assistantCommitments.publish({
             commitmentId, eventId: generatedId(), kind: 'progress', occurredAt: input.progressAt ?? at(),
             summary: input.progress, evidence: [proof], evidenceDependencies: {version: 1, complete: true, ids: [input.noteId]},
             changes: {},
@@ -213,31 +212,7 @@ export function generatedNotion(t: TestContext) {
     return {fetch, configuration, secretName, secretValue, calls};
 }
 
-export type GeneratedGoogle = ReturnType<typeof generatedGoogle>;
-export function generatedGoogle() {
-    const calendar = {id: 'generated-calendar', summary: 'Generated calendar', timeZone: 'UTC', primary: true, accessRole: 'owner'};
-    const event = {id: 'generated-calendar-event', etag: 'generated-etag', summary: 'Generated planning event',
-        start: {dateTime: '2026-11-21T09:00:00Z'}, end: {dateTime: '2026-11-21T10:00:00Z'}, status: 'confirmed'};
-    const calls: string[] = [];
-    const oauth = new OAuth2Client({clientId: 'generated-client', clientSecret: 'generated-secret',
-        redirectUri: 'http://localhost/oauth/google/callback'});
-    oauth.getToken = (async () => ({tokens: {refresh_token: 'generated-refresh', access_token: 'generated-access',
-        scope: 'https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events.readonly'}})) as never;
-    oauth.getAccessToken = (async () => ({token: 'generated-access'})) as never;
-    const fetch = (async (input: string | URL | Request) => {
-        const url = new URL(String(input));
-        calls.push(url.pathname);
-        if (url.pathname.endsWith('/calendarList')) return Response.json({items: [calendar]});
-        if (url.pathname.endsWith('/events')) return Response.json({items: [event], nextSyncToken: 'generated-sync'});
-        throw new Error('Unexpected generated Google request: ' + url.pathname);
-    }) as typeof globalThis.fetch;
-    const dependencies = {oauthFactory: () => oauth, fetch};
-    const connectors = {
-        googleClientId: 'generated-client', googleClientSecret: 'generated-secret',
-        googleRedirectUri: 'http://localhost/oauth/google/callback',
-    };
-    return {dependencies, connectors, calls, calendar};
-}
+export {generatedGoogle,type GeneratedGoogle} from '../../server/test/fixtures/generated-google-calendar.js';
 
 type ShellProps = {api: Api; opened: string[]};
 function Shell({api, opened}: ShellProps) {
@@ -312,10 +287,10 @@ export async function mountExperience(t: TestContext, api: Api, hash = pageHash(
     await act(async () => root.render(React.createElement(Shell, {api, opened})));
     const tick = async () => {await act(async () => {await new Promise(resolve => w.setTimeout(resolve, 0)); await Promise.resolve();});};
     const settle = async (ms = 20) => {await act(async () => {await new Promise(resolve => w.setTimeout(resolve, ms));});};
-    const until = async (check: () => boolean, label: string, timeout = 10000) => {
+    const until = async (check: () => boolean | Promise<boolean>, label: string, timeout = 10000) => {
         const end = Date.now() + timeout;
         while (Date.now() < end) {
-            if (check()) return;
+            if (await check()) return;
             await settle(10);
         }
         throw new Error('Generated journey did not settle: ' + label);
@@ -352,6 +327,7 @@ export async function mountExperience(t: TestContext, api: Api, hash = pageHash(
         await fill(input, value);
     };
     const submit = async (form: HTMLFormElement) => {
+        if(form.matches('.chat-compose-form'))await until(() => Boolean(form.querySelector('.send-button:enabled')), 'chat ready for submission');
         await act(async () => {form.dispatchEvent(new w.Event('submit', {bubbles: true, cancelable: true}));});
     };
     return {root, d, w, opened, tick, settle, until, go, click, button, field, fill, submit, syncHash};

@@ -209,7 +209,7 @@ const connector = {
 
     const sourceId = id => 'notion-' + hash(id).slice(0, 24);
     const sourceName = item => ('Notion · ' + (text(item.title).trim() || (item.type === 'database' ? '数据库' : '页面'))).slice(0, 200);
-    const status = () => ({
+    const status = async () => ({
       ready: true,
       sdkVersion,
       configured: configured(),
@@ -218,18 +218,20 @@ const connector = {
       ...(doc.token?.workspaceName ? {workspace: doc.token.workspaceName} : {}),
       // Upstream workspace/integration identity, never a Mote account or token.
       ...(doc.token?.workspaceId ? {accountId: hash(JSON.stringify([doc.token.workspaceId, doc.token.botId ?? '']))} : doc.token?.connectedAt ? {connectionGeneration: hash(doc.token.connectedAt)} : {}),
-      selected: doc.selected.map(item => {
+      selected: await Promise.all(doc.selected.map(async item => {
+        const id = sourceId(item.id);
         let source;
-        try { source = ctx.sources.getSource(sourceId(item.id)); } catch { /* No source exists until selection. */ }
-        return {id: item.id, type: item.type, title: item.title ?? '', sourceId: sourceId(item.id), initialSync: source?.initialSync ?? 'all', ...(source?.status?.coverage ? {coverage: source.status.coverage} : {})};
-      }),
+        try { source = await ctx.sources.getSource(id); }
+        catch (error) { if (error?.code !== 'source_not_found') throw error; }
+        return {id: item.id, type: item.type, title: item.title ?? '', sourceId: id, initialSync: source?.initialSync ?? 'all', ...(source?.status?.coverage ? {coverage: source.status.coverage} : {})};
+      })),
       state: closed ? 'closed' : state,
       ...(code ? {code} : {}),
       ...(doc.lastSyncAt ? {lastSyncAt: doc.lastSyncAt} : {}),
     });
 
     const run = work => {
-      const task = sequence.catch(() => {}).then(() => {
+      const task = sequence.then(() => {
         if (closed) throw new NotionError('connector_closed', 503);
         return work();
       });
@@ -257,22 +259,22 @@ const connector = {
       docRevision = record.revision;
     };
 
-    const disableSelected = () => {
+    const disableSelected = async () => {
       for (const item of doc.selected) {
         try {
-          ctx.sources.update(sourceId(item.id), {enabled: false});
-        } catch { /* A missing historical source is already stopped. */ }
+          await ctx.sources.update(sourceId(item.id), {enabled: false});
+        } catch (error) { if (error?.code !== 'source_not_found') throw error; }
       }
     };
 
-    const ensureSources = (enableSelected = false) => {
+    const ensureSources = async (enableSelected = false) => {
       for (const item of doc.selected) {
         const id = sourceId(item.id);
-        ctx.sources.register({
+        const source = await ctx.sources.register({
           id, name: sourceName(item), kind: SOURCE_KIND, deviceId: DEVICE_ID,
           platform: 'import', retention: 'snapshot', enabled: true,
         });
-        ctx.sources.update(id, {name: sourceName(item), ...(enableSelected ? {enabled: true} : {})});
+        if (source.name !== sourceName(item) || enableSelected && !source.enabled) await ctx.sources.update(id, {name: sourceName(item), ...(enableSelected ? {enabled: true} : {})});
       }
     };
 
@@ -286,23 +288,33 @@ const connector = {
     });
     const scanPin = (item, source) => {
       const token = doc.token, selection = item.selection;
-      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0};
-      const current = () => {
+      const condition = {sourceId: source.id, syncScopeVersion: source.syncScopeVersion ?? 0,
+        ...(source.syncAccessVersion ? {syncAccessVersion: source.syncAccessVersion} : {})};
+      const check = () => {
         if (closed || doc.token !== token || !doc.selected.some(value => value.id === item.id && value.type === item.type && value.selection === selection)) throw new NotionError('notion_scope_changed', 409);
-        try { ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion); } catch { throw new NotionError('notion_scope_changed', 409); }
+      };
+      const current = async () => {
+        try {
+          check();
+          await ctx.sources.assertSyncScope(source.id, condition.syncScopeVersion, condition.syncAccessVersion);
+          check();
+        } catch (error) {
+          if (!['source_not_found', 'source_scope_changed'].includes(error?.code)) throw error;
+          throw new NotionError('notion_scope_changed', 409);
+        }
       };
       return {condition, current};
     };
     const saveScan = async (record, scan, pin) => {
-      pin.current();
+      await pin.current();
       if (Buffer.byteLength(JSON.stringify(scan)) > 60000) throw new NotionError('notion_traversal_limit', 413);
       const saved = await ctx.state.compareAndSet(record.key, record.revision || null, scan, pin.condition);
-      pin.current();
+      await pin.current();
       return {key: record.key, revision: saved.revision, scan};
     };
     const scanFor = async (item, source, pin) => {
       const key = SCAN_PREFIX + item.slot, record = await ctx.state.get(key);
-      pin.current();
+      await pin.current();
       const mode = source.initialSync ?? 'all';
       const scope = hash(JSON.stringify([doc.token?.workspaceId, doc.token?.botId, doc.token?.connectedAt, item.id, item.type, item.selection, mode, pin.condition.syncScopeVersion]));
       let scan = record?.value;
@@ -340,7 +352,11 @@ const connector = {
       timer = undefined;
       if (!initialized || closed || !configured() || !doc.token?.accessToken || !doc.selected.length) return;
       timer = setInterval(() => {
-        if (!closed && doc.token?.accessToken && doc.selected.length) void sync().catch(() => {});
+        if (!closed && doc.token?.accessToken && doc.selected.length) void sync().catch(() => {
+          // No HTTP caller observes scheduled work. Surface an unexpected
+          // lease or host failure even when no checkpoint could be opened.
+          if (!closed && !code) {state = 'error'; code = 'notion_sync_failed';}
+        });
       }, intervalMs);
       timer.unref?.();
     };
@@ -443,10 +459,11 @@ const connector = {
       position.cursor = cursor;
     };
 
-    const pageItem = async (item, scan, source, budget) => {
+    const pageItem = async (item, scan, source, budget, pin) => {
+      await pin.current();
       const page = await pageMetadata(item.id), modifiedAt = page.last_edited_time;
       if (Date.parse(modifiedAt) > Date.parse(scan.window.to)) return {done: true, partial: true};
-      const head = ctx.sources.getItem(source.id, item.id);
+      const head = await ctx.sources.getItem(source.id, item.id);
       if (scan.mode === 'new_only' && !head) {
         if (item.type === 'page') {
           if (!scan.pageBaseline) return {done: true, pageBaseline: modifiedAt};
@@ -480,6 +497,7 @@ const connector = {
         let response = cache.get(key);
         if (!response) {
           const query = new URLSearchParams({page_size: '100', ...(frame.cursor ? {start_cursor: frame.cursor} : {})});
+          await pin.current();
           response = await api('GET', '/v1/blocks/' + encodeURIComponent(frame.id) + '/children?' + query.toString());
           if (!Array.isArray(response?.results) || response.results.length > 100 || typeof response.has_more !== 'boolean' || response.has_more && !response.results.length) throw new NotionError('notion_response_invalid', 502);
           const identities = new Set();
@@ -532,6 +550,7 @@ const connector = {
         if (!response || frame.index < response.results.length || response.has_more) break;
         body.stack.pop();
       }
+      await pin.current();
       const confirmed = await pageMetadata(item.id);
       if (confirmed.last_edited_time !== modifiedAt) throw new NotionError('notion_page_changed', 409);
       const done = body.stack.length === 0, title = titleOf(page) || text(item.title) || 'Notion 页面', uri = pageUrl(page.url) ?? item.uri;
@@ -545,9 +564,10 @@ const connector = {
         done, partial: body.partial, ...(!done ? {body} : {})};
     };
 
-    const databaseItems = async (item, scan, source, budget) => {
+    const databaseItems = async (item, scan, source, budget, pin) => {
       const filters = [{timestamp: 'last_edited_time', last_edited_time: {on_or_before: scan.window.to}}];
       if (scan.window.from) filters.push({timestamp: 'last_edited_time', last_edited_time: {on_or_after: scan.window.from}});
+      await pin.current();
       const response = await api('POST', '/v1/databases/' + encodeURIComponent(item.id) + '/query', {
         page_size: MAX_DATABASE_ENTRIES, ...(scan.cursor ? {start_cursor: scan.cursor} : {}),
         sorts: [{timestamp: 'last_edited_time', direction: 'descending'}], filter: {and: filters},
@@ -565,11 +585,11 @@ const connector = {
       for (; index < response.results.length && budget.blocks > 0 && budget.text > 0; index++) {
         const row = response.results[index];
         if (!withinWindow(row, scan)) continue;
-        if (scan.mode === 'new_only' && !ctx.sources.getItem(source.id, row.id)) {
+        if (scan.mode === 'new_only' && !await ctx.sources.getItem(source.id, row.id)) {
           if (!validTime(row.created_time)) throw new NotionError('notion_response_invalid', 502);
           if (Date.parse(row.created_time) <= Date.parse(scan.baselineAt)) continue;
         }
-        const result = await pageItem({...row, type: 'database'}, next, source, budget);
+        const result = await pageItem({...row, type: 'database'}, next, source, budget, pin);
         if (result.entry) entries.push(result.entry);
         if (!result.done) {if (result.body) next.body = result.body;break;}
         delete next.body;
@@ -597,20 +617,20 @@ const connector = {
       code = undefined;
       let imported = 0, duplicates = 0, pages = 0, databases = 0, active;
       try {
-        ensureSources();
+        await ensureSources();
         for (const item of doc.selected) {
           if (closed) throw new NotionError('connector_closed', 503);
-          const id = sourceId(item.id), source = ctx.sources.getSource(id);
+          const id = sourceId(item.id), source = await ctx.sources.getSource(id);
           if (!source.enabled) continue;
           active = {id, pin: scanPin(item, source)};
           active.record = await scanFor(item, source, active.pin);
-          active.pin.current();
-          ctx.sources.reportStatus(id, {state: 'syncing', coverage: coverage(active.record.scan)}, active.pin.condition.syncScopeVersion);
+          await active.pin.current();
+          await ctx.sources.reportStatus(id, {state: 'syncing', coverage: coverage(active.record.scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);
           const budget = {blocks: MAX_BLOCKS, text: MAX_TEXT};
           let batch;
-          if (item.type === 'database') batch = await databaseItems(item, active.record.scan, source, budget);
+          if (item.type === 'database') batch = await databaseItems(item, active.record.scan, source, budget, active.pin);
           else {
-            const result = await pageItem(item, active.record.scan, source, budget), scan = {...active.record.scan,
+            const result = await pageItem(item, active.record.scan, source, budget, active.pin), scan = {...active.record.scan,
               processed: active.record.scan.processed + (result.done && result.entry ? 1 : 0),
               complete: result.done, contentPartial: Boolean(result.partial),
               ...(result.pageBaseline ? {pageBaseline: result.pageBaseline} : {}),
@@ -618,12 +638,12 @@ const connector = {
             if (result.body) scan.body = result.body; else delete scan.body;
             batch = {entries: result.entry ? [result.entry] : [], scan};
           }
-          active.pin.current();
+          await active.pin.current();
           if (item.type === 'database') databases++; else pages++;
           for (const entry of batch.entries) {
             if (closed) throw new NotionError('connector_closed', 503);
             const result = await ctx.sources.upsert(id, entry, active.pin.current);
-            active.pin.current();
+            await active.pin.current();
             result.duplicate ? duplicates++ : imported++;
           }
           // The entire bounded page commits before its continuation advances.
@@ -633,7 +653,7 @@ const connector = {
           if (closed) throw new NotionError('connector_closed', 503);
           active.record = await saveScan(active.record, scan, active.pin);
           if (closed) throw new NotionError('connector_closed', 503);
-          ctx.sources.reportStatus(id, {state: 'idle', lastSyncAt: now(), coverage: coverage(scan)}, active.pin.condition.syncScopeVersion);
+          await ctx.sources.reportStatus(id, {state: 'idle', lastSyncAt: now(), coverage: coverage(scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion);
           active = undefined;
         }
         doc.lastSyncAt = now();
@@ -641,10 +661,10 @@ const connector = {
         state = 'idle';
         return {imported, duplicates, pages, databases, selected: doc.selected.length};
       } catch (error) {
-        const stale = () => {if (!active) return false;try { active.pin.current();return false; } catch { return true; }};
+        const stale = async () => {if (!active) return false;try { await active.pin.current();return false; } catch (cause) { if (cause?.code === 'notion_scope_changed') return true; throw cause; }};
         const rejectStale = () => {state = 'idle';code = 'notion_scope_changed';throw new NotionError(code, 409);};
-        if (stale()) rejectStale();
-        const failure = error instanceof NotionError ? error : new NotionError('notion_sync_failed', 502);
+        if (await stale()) rejectStale();
+        const failure = error instanceof NotionError || error?.name === 'ConnectorError' ? error : new NotionError('notion_sync_failed', 502);
         state = [401, 403].includes(failure.statusCode) ? 'permission_required' : 'error';
         code = failure.code;
         if (!closed && active?.record) {
@@ -653,11 +673,11 @@ const connector = {
             scan = {...scan, processed: 0, complete: false, contentPartial: scan.contentPartial || code === 'notion_page_changed'};
             for (const key of ['cursor', 'rowIndex', 'pageHash', 'body', 'anchor', 'power', 'span']) delete scan[key];
           }
-          try { active.record = await saveScan(active.record, scan, active.pin); } catch { if (stale()) rejectStale(); }
-          if (stale()) rejectStale();
+          try { active.record = await saveScan(active.record, scan, active.pin); } catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
+          if (await stale()) rejectStale();
           // The host checks the pin inside the status transaction as well. A
           // failed old request cannot restore coverage for a newer owner range.
-          try { ctx.sources.reportStatus(active.id, {state, code, coverage: coverage(scan)}, active.pin.condition.syncScopeVersion); } catch { if (stale()) rejectStale(); }
+          try { await ctx.sources.reportStatus(active.id, {state, code, coverage: coverage(scan)}, active.pin.condition.syncScopeVersion, active.pin.condition.syncAccessVersion); } catch (writeError) { if (await stale()) rejectStale(); throw writeError; }
         }
         throw failure;
       }
@@ -704,7 +724,7 @@ const connector = {
         return run(async () => {
           const token = await tokenRequest(authorizationCode);
           if (closed) throw new NotionError('connector_closed', 503);
-          disableSelected();
+          await disableSelected();
           doc = {
             version: 1,
             token: {
@@ -745,36 +765,37 @@ const connector = {
           // an omitted policy preserves the existing caller's current strategy.
           for (const request of selection) if (request.initialSync !== undefined) {
             const item = chosen.find(value => value.id === request.id), id = sourceId(item.id);
-            ctx.sources.register({id, name: sourceName(item), kind: SOURCE_KIND, deviceId: DEVICE_ID, platform: 'import', retention: 'snapshot', enabled: false, initialSync: request.initialSync});
-            ctx.sources.update(id, {enabled: false, initialSync: request.initialSync});
+            await ctx.sources.register({id, name: sourceName(item), kind: SOURCE_KIND, deviceId: DEVICE_ID, platform: 'import', retention: 'snapshot', enabled: false, initialSync: request.initialSync});
+            await ctx.sources.update(id, {enabled: false, initialSync: request.initialSync});
           }
           const keep = new Set(chosen.map(item => item.id));
           for (const prior of doc.selected) {
             if (keep.has(prior.id)) continue;
             try {
-              ctx.sources.update(sourceId(prior.id), {enabled: false});
+              await ctx.sources.update(sourceId(prior.id), {enabled: false});
             } catch (error) {
               // Only an actually missing source is already stopped.
-              if (error?.statusCode !== 404) throw error;
+              if (error?.code !== 'source_not_found') throw error;
             }
           }
           const previous = doc;
           doc = {...doc, selected: chosen};
           try { await persist(); } catch (error) { doc = previous; throw error; }
-          ensureSources(true);
+          await ensureSources(true);
           for (const item of chosen) if (!retained.has(item.id)) {
-            ctx.sources.resetCoverage(sourceId(item.id));
+            await ctx.sources.resetCoverage(sourceId(item.id));
             const key = SCAN_PREFIX + item.slot, previous = await ctx.state.get(key);
             if (previous) await ctx.state.compareAndSet(key, previous.revision, null);
           }
           schedule();
-          return {status: status(), selected: status().selected};
+          const view = await status();
+          return {status: view, selected: view.selected};
         });
       },
       sync,
       disconnect() {
         return run(async () => {
-          disableSelected();
+          await disableSelected();
           doc = {version: 1, selected: []};
           await persist();
           pending.clear();
@@ -805,7 +826,7 @@ const connector = {
         timer = undefined;
         pending.clear();
         abort.abort();
-        await sequence.catch(() => {});
+        await sequence;
       },
     };
     return instance;

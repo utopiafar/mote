@@ -31,7 +31,7 @@ export interface SyncIngressOptions {
 }
 export interface SyncIngressDependencies {
   /** O(1) unified change-journal cursor shared by the perception/notification positions. */
-  readonly changeCursor:()=>number;
+  readonly changeCursor:()=>number|Promise<number>;
   readonly deferLayoutOutputs:()=>()=>void;
   readonly assets:AssetStore;
   /** Lightweight first-time source registration for `source_item` entries. */
@@ -46,7 +46,7 @@ export interface SyncRouteContext {
 }
 interface CollectorSync {
   readonly id:string;
-  assertSource(id:string,registration?:SyncSourceItem['source']):void;
+  assertSource(id:string,registration?:SyncSourceItem['source']):Promise<void>;
 }
 
 const sha256Hex=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -108,9 +108,9 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
     uploaded.add(key);
     if(uploaded.size>8192)uploaded.delete(uploaded.values().next().value!);
   }
-  function visibleBlob(hash:string,collector?:CollectorSync):Asset|undefined{
+  async function visibleBlob(hash:string,collector?:CollectorSync):Promise<Asset|undefined>{
     if(collector&&!uploaded.has(collector.id+':'+hash))return;
-    try{return assets.get(hash);}
+    try{return await assets.get(hash);}
     catch(error){if(error instanceof StoreError&&error.statusCode===404)return;throw error;}
   }
   const measure=async <T>(task:()=>Promise<T>|T,metrics?:(result:T)=>Record<string,unknown>):Promise<T>=>{
@@ -157,10 +157,10 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
       // lookup or write. The normal intake rechecks authority at commit.
       const registrations=new Map<string,NonNullable<SyncSourceItem['source']>>();
       for(const item of items){
-        if(item.kind==='capture'){checks.assertCapture(request,item);continue;}
+        if(item.kind==='capture'){await checks.assertCapture(request,item);continue;}
         if(!collector)continue;
         const declared=item.kind==='source_item'?item.source:undefined;
-        collector.assertSource(item.sourceId,declared??registrations.get(item.sourceId));
+        await collector.assertSource(item.sourceId,declared??registrations.get(item.sourceId));
         if(declared)registrations.set(item.sourceId,declared);
       }
       const results=new Map<number,{ack:SyncAck}|{fail:SyncFailedItem}>();
@@ -168,11 +168,11 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
       const fileJobs:{index:number;item:SyncFileItem;input:FileRevision;inline?:Buffer}[]=[];
       const sourceJobs:{index:number;item:SyncSourceItem}[]=[];
       const missing=new Set<string>();
-      const releases:(()=>void)[]=[];
+      const releases:(()=>Promise<void>)[]=[];
       const pinned=new Set<string>();
-      const pinBlob=(hash:string)=>{
+      const pinBlob=async(hash:string)=>{
         if(pinned.has(hash))return;
-        releases.push(assets.hold(hash));
+        releases.push(await assets.hold(hash));
         pinned.add(hash);
       };
       const seen=new Set<string>();
@@ -186,9 +186,9 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           if(item.kind==='capture'){
             const {blobSha256}=item;
             if(blobSha256){
-              const existing=visibleBlob(blobSha256,collector);
+              const existing=await visibleBlob(blobSha256,collector);
               if(!existing){missing.add(blobSha256);fail(index,item,409,'missing_blob');continue;}
-              pinBlob(blobSha256);
+              await pinBlob(blobSha256);
             }
             captures.push({input:item,index});
           }else if(item.kind==='file'){
@@ -198,9 +198,9 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
               if(bytes.length!==item.size){fail(index,item,422,'size_mismatch');continue;}
               inline=bytes;
             }else{
-              const existing=visibleBlob(item.blobSha256!,collector);
+              const existing=await visibleBlob(item.blobSha256!,collector);
               if(!existing){missing.add(item.blobSha256!);fail(index,item,409,'missing_blob');continue;}
-              pinBlob(item.blobSha256!);
+              await pinBlob(item.blobSha256!);
               if(existing.bytes!==item.size){fail(index,item,409,'size_mismatch');continue;}
             }
             const input:FileRevision={
@@ -226,9 +226,10 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
         for(const job of sourceJobs){
           const {index,item}=job;
           try{
-            if(item.source)sources.register({id:item.sourceId,...item.source},()=>{
+            if(item.source)await sources.register({id:item.sourceId,...item.source},async()=>{
               checks.assertCurrent(request);
-              collector?.assertSource(item.sourceId,item.source);
+              await collector?.assertSource(item.sourceId,item.source);
+              checks.assertCurrent(request);
             });
             const ack=await bound().withSource(request,item.sourceId,item.item,()=>bound().sourceIntake.sourceItem(item.sourceId,item.item,bound().captureCommit()));
             results.set(index,{ack:{id:ack.id,kind:'source_item',sourceId:ack.sourceId,externalId:ack.externalId,revision:ack.revision,duplicate:ack.duplicate}});
@@ -243,7 +244,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           try{
             const fileAck=(captureId:string)=>({id:captureId,captureId,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,objectId:input.sha256,sha256:input.sha256,sizeBytes:input.sizeBytes,duplicate:false});
             if(job.inline){
-              checks.assertOwnSource(request,input.sourceId);
+              await checks.assertOwnSource(request,input.sourceId);
               // The wire caps inline files at 2 MiB, below one asset part.
               signal.throwIfAborted();
               const admitted=await assets.putSmall(job.inline,undefined,undefined,signal);
@@ -259,7 +260,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           }
         }
       }finally{
-        for(const release of releases.splice(0))try{release();}catch{}
+        await Promise.all(releases.splice(0).map(release=>release()));
       }
       const acked:SyncAck[]=[],duplicates:SyncAck[]=[],failed:SyncFailedItem[]=[];
       for(let index=0;index<items.length;index++){
@@ -268,7 +269,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
         if('ack' in result){acked.push(result.ack);if(result.ack.duplicate)duplicates.push(result.ack);}
         else failed.push(result.fail);
       }
-      const cursor=collector?0:changeCursor();
+      const cursor=collector?0:await changeCursor();
       return {serverVersion:options.serverVersion,acked,duplicates,missingBlobs:[...missing],failed,cursors:{perception:cursor,notifications:cursor},lanUrls:lanUrls(hostApp!)};
     },result=>({acked:result.acked.length,failed:result.failed.length,items:result.acked.length+result.failed.length}));
   }
@@ -300,7 +301,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
     app.head('/api/sync/blobs/:sha256',async(req,reply)=>{
       const sha256=blobSha256Schema.parse((req.params as {sha256:string}).sha256);
       const {collector}=pin(req);
-      const existing=visibleBlob(sha256,collector);
+      const existing=await visibleBlob(sha256,collector);
       if(!existing)return reply.code(404).send();
       if(collector)return reply.code(200).send();
       return reply.header('Content-Length',existing.bytes).header('X-Mote-Blob-Sha256',existing.hash).code(200).send();
@@ -309,7 +310,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
       const sha256=blobSha256Schema.parse((req.params as {sha256:string}).sha256);
       const {request,signal,collector}=pin(req);
       if(!Buffer.isBuffer(req.body))throw new StoreError('Blob upload requires a binary body',415);
-      const existing=visibleBlob(sha256,collector);
+      const existing=await visibleBlob(sha256,collector);
       const bytes=req.body;
       const controller=new AbortController();
       const uploadSignal=AbortSignal.any([signal,controller.signal]);
@@ -325,17 +326,18 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           try{
             uploadSignal.throwIfAborted();
             bound().requests.assertCurrent(request);
-            assets.protectSyncUpload(sha256);
+            await assets.protectSyncUpload(sha256);
             if(collector)remember(collector.id+':'+sha256);
-            // Never disclose another credential's prior upload.
-            const duplicate=admitted.duplicate&&(!collector||!!existing);
-            return reply.code(duplicate?200:201).send({sha256,size:admitted.bytes,duplicate});
-          }finally{admitted.release();}
+          }finally{await admitted.release();}
+          // Finish the pin handoff before Fastify can deliver the receipt.
+          // Never disclose another credential's prior upload.
+          const duplicate=admitted.duplicate&&(!collector||!!existing);
+          return reply.code(duplicate?200:201).send({sha256,size:admitted.bytes,duplicate});
         }
         if(existing){
           if(bytes.length!==existing.bytes||sha256Hex(bytes)!==sha256)throw new StoreError('Blob checksum does not match the URL digest',400);
           bound().requests.assertCurrent(request);
-          assets.protectSyncUpload(sha256);
+          await assets.protectSyncUpload(sha256);
           return reply.code(200).send({sha256,size:existing.bytes,duplicate:true});
         }
         staging=stagingDirectory(assets);
@@ -351,10 +353,10 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
         try{
           uploadSignal.throwIfAborted();
           bound().requests.assertCurrent(request);
-          assets.protectSyncUpload(sha256);
+          await assets.protectSyncUpload(sha256);
           if(collector)remember(collector.id+':'+sha256);
-          return reply.code(201).send({sha256:admitted.hash,size:admitted.bytes,duplicate:false});
-        }finally{admitted.release();}
+        }finally{await admitted.release();}
+        return reply.code(201).send({sha256:admitted.hash,size:admitted.bytes,duplicate:false});
       }catch(error){
         if(error instanceof StoreError&&error.statusCode===409&&/checksum/i.test(error.message))throw new StoreError('Blob checksum does not match the URL digest',400);
         throw error;

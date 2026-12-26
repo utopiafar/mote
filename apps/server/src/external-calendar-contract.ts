@@ -18,7 +18,7 @@ export interface ExternalCalendarReceipt {
 }
 
 export interface ExternalCalendarPort {
-  target(connectionId:string):{calendarName:string;available:boolean};
+  target(connectionId:string):Promise<{calendarName:string;available:boolean}>;
   create(connectionId:string,input:ExternalCalendarCreate,signal:AbortSignal):Promise<ExternalCalendarReceipt>;
-  receipt(connectionId:string,requestId:string):ExternalCalendarReceipt;
+  receipt(connectionId:string,requestId:string):Promise<ExternalCalendarReceipt>;
 }

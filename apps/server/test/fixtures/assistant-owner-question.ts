@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import type {TestContext} from 'node:test';
+import type {InjectOptions} from 'fastify';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -12,9 +13,9 @@ import type {ConfigurationPlatformOptions} from '../../src/config.js';
 
 export const ownerAnswer='Generated A10 exact owner answer: use the first option.';
 const goal='Generated A10 task goal',original='Generated A10 original: the choice is still unknown.';
-export async function until(check:()=>boolean){
+export async function until(check:()=>boolean|Promise<boolean>){
  const end=Date.now()+10000;
- while(Date.now()<end){if(check())return;await new Promise(resolve=>setTimeout(resolve,10));}
+ while(Date.now()<end){if(await check())return;await new Promise(resolve=>setTimeout(resolve,10));}
  throw Error('Timed out waiting for generated assistant continuation');
 }
 
@@ -55,7 +56,7 @@ export async function assistantQuestionFixture(t:TestContext){
  };
  let node=await build();
  t.after(async()=>{release();await node.app.close();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));rmSync(dataDir,{recursive:true,force:true});});
- const api=(method:'GET'|'POST'|'PUT'|'DELETE',url:string,payload?:unknown)=>node.app.inject({method,url,headers,payload});
+ const api=(method:'GET'|'POST'|'PUT'|'DELETE',url:string,payload?:InjectOptions['payload'])=>node.app.inject({method,url,headers,payload});
  const note=async(text=original)=>{
   const id=randomUUID(),response=await api('POST','/api/notes',{id,deviceId:'generated-a10-device',deviceName:'Generated',platform:'android',capturedAt:'2026-11-01T00:00:00Z',text});
   assert.equal(response.statusCode,201,response.body);return id;
@@ -78,7 +79,7 @@ export async function assistantQuestionFixture(t:TestContext){
   assert.equal(response.statusCode,200,response.body);return response.json().items as OwnerQuestion[];
  };
  const question=async()=>{
-  await until(()=>Boolean(node.store.db.prepare("SELECT 1 FROM owner_questions WHERE json_extract(json,'$.operationId')=?").get('assistant.task:'+command.requestId)));
+  await until(async ()=>Boolean(await node.store.db.get("SELECT 1 FROM owner_questions WHERE (json#>>'{operationId}')=$1", ['assistant.task:'+command.requestId])));
   const [value]=await questions();assert.ok(value);return value;
  };
  const read=async(taskId:string)=>{

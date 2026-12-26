@@ -1,3 +1,4 @@
+import {asyncFlatMap} from './async-collections.js';
 import {formatEvidenceRef,queryScopeSchema,type QueryScope} from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
@@ -27,13 +28,13 @@ function contains(outer:QueryScope,inner:QueryScope){
 type PageOptions={limit?:number;cursor?:string};
 /** Select visible rows before choosing a public cursor. Domain cursors remain
  * unchanged, but must never identify an object filtered out of this request. */
-function visiblePage<T>(args:PageOptions,read:(args:PageOptions)=>{items:T[];nextCursor:string|null},visible:(item:T)=>boolean){
+async function visiblePage<T>(args:PageOptions,read:(args:PageOptions)=>Promise<{items:T[];nextCursor:string|null}>|{items:T[];nextCursor:string|null},visible:(item:T)=>boolean){
  const limit=args.limit??30,items:T[]=[];let cursor=args.cursor,boundary:PageOptions|undefined;
  for(;;){
-  const page=read({limit:100,cursor});
+  const page=await read({limit:100,cursor});
   for(let index=0;index<page.items.length;index++){
    const item=page.items[index];if(!visible(item))continue;
-   if(items.length===limit)return {items,nextCursor:read(boundary!).nextCursor};
+   if(items.length===limit)return {items,nextCursor:(await read(boundary!)).nextCursor};
    items.push(item);boundary={limit:index+1,cursor};
   }
   if(!page.nextCursor)return {items,nextCursor:null};cursor=page.nextCursor;
@@ -50,36 +51,38 @@ export function registerAssistantMatterRoutes(app:FastifyInstance,deps:{store:St
  commitments:AssistantCommitments;tasks:AssistantTasks;reader:EvidenceReader;cards:AssistantCards;owner:(request:FastifyRequest)=>void}){
  const {matters,routines,commitments,tasks,reader,owner}=deps,records=new TaskRecords(deps.store);
  const authority=(scope:QueryScope):MatterAuthority=>({
-  currentEvidence:ids=>reader.evidence(ids.map(id=>formatEvidenceRef('capture',id)),scope).flatMap(record=>{
+  currentEvidence:async ids=>await asyncFlatMap((await reader.evidence(ids.map(id=>formatEvidenceRef('capture',id)),scope)),async record=>{
    const item={id:record.id,title:record.windowTitle||record.appName||'',sourceId:record.provenance?.sourceId,deviceId:record.deviceId,at:record.capturedAt};
-   return !record.privacy?.excluded&&reader.memories.isCurrentEvidence(record.id)&&matterScopeContains(scope,item)&&reader.contextDependenciesAllowed([record.id],new EvidenceExposurePolicy())?[item]:[];
+   return !record.privacy?.excluded&&await reader.memories.isCurrentEvidence(record.id)&&matterScopeContains(scope,item)&&await reader.contextDependenciesAllowed([record.id],new EvidenceExposurePolicy())?[item]:[];
   }),
-  currentTask:id=>{try{tasks.get(id,scope);const task=records.get(id);return {id:task.id,state:task.state,revision:task.revision,updatedAt:task.updatedAt};}
+  currentTask:async id=>{try{await tasks.get(id,scope);const task=await records.get(id);return {id:task.id,state:task.state,revision:task.revision,updatedAt:task.updatedAt};}
    catch(error){if(error instanceof StoreError&&[403,404,409].includes(error.statusCode))return;throw error;}},
  });
  app.get('/api/assistant/matters',async(request,reply)=>{
   owner(request);const {scope:raw,...args}=querySchema.omit({matterId:true}).parse(request.query),scope=scopeValue(raw);
-  const value=empty(scope)?{items:[],nextCursor:null}:visiblePage(args,options=>matters.page(options),item=>contains(scope,item.scope));
+  const value=empty(scope)?{items:[],nextCursor:null}:await visiblePage(args,async options=>await matters.page(options),item=>contains(scope,item.scope));
   return sendConditionalJson(request,reply,value);
  });
  app.get('/api/assistant/matters/:id',async request=>{
   owner(request);const {scope:raw}=querySchema.pick({scope:true}).parse(request.query),scope=scopeValue(raw),id=idOf(request);
-  if(!contains(scope,matters.get(id).scope))throw new StoreError('Matter not found',404);
-  // Task readers require the exact original selection, not a broader page scope.
-  return matters.detail(id,authority(matters.get(id).scope));
+  const saved=await matters.get(id);
+  if(!contains(scope,saved.scope))throw new StoreError('Matter not found',404);
+  const detail=await matters.detail(id,authority(saved.scope));
+  if(detail.matter.revision!==saved.revision)throw new StoreError('Matter changed',409);
+  return detail;
  });
  app.post('/api/assistant/matter-commands',{bodyLimit:65536},async request=>{
   owner(request);
   const follow=followActivity.safeParse(request.body);
   if(follow.success){
    const {cardId,expectedRevision}=follow.data,scope:QueryScope={kind:'all'};
-   return deps.cards.followActivity(cardId,expectedRevision,id=>matters.get(id),card=>matters.command({
+   return deps.cards.followActivity(cardId,expectedRevision,async id=>await matters.get(id),async card=>await matters.command({
     type:'create',requestId:cardId,goal:card.title,scope,evidenceIds:[...new Set(card.evidence.map(quote=>quote.id))],
    },authority(scope)));
   }
   const command=matterCommandSchema.parse(request.body);
-  const scope=command.type==='create'?command.scope:command.type==='edit'&&command.scope?command.scope:matters.get(command.matterId).scope;
-  return matters.command(command,authority(scope));
+  const scope=command.type==='create'?command.scope:command.type==='edit'&&command.scope?command.scope:(await matters.get(command.matterId)).scope;
+  return await matters.command(command,authority(scope));
  });
  registerAssistantCommitmentList(app,commitments,owner);
  app.get('/api/assistant/commitments/:id',async request=>{
@@ -87,11 +90,11 @@ export function registerAssistantMatterRoutes(app:FastifyInstance,deps:{store:St
  });
  app.get('/api/assistant/routines',async(request,reply)=>{
   owner(request);const {scope:raw,matterId,...args}=querySchema.parse(request.query),scope=scopeValue(raw);
-  const value=empty(scope)?{items:[],nextCursor:null}:visiblePage(args,options=>routines.page(options),item=>contains(scope,item.scope)&&(!matterId||item.matterId===matterId));
+  const value=empty(scope)?{items:[],nextCursor:null}:await visiblePage(args,options=>routines.page(options),item=>contains(scope,item.scope)&&(!matterId||item.matterId===matterId));
   return sendConditionalJson(request,reply,value);
  });
  app.get('/api/assistant/routines/:id',async request=>{
-  owner(request);const {scope:raw}=querySchema.pick({scope:true}).parse(request.query),scope=scopeValue(raw),rule=routines.get(idOf(request));
+  owner(request);const {scope:raw}=querySchema.pick({scope:true}).parse(request.query),scope=scopeValue(raw),rule=await routines.get(idOf(request));
   if(!contains(scope,rule.scope))throw new StoreError('Routine not found',404);return rule;
  });
 }

@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -32,106 +33,110 @@ const stubPipeline=()=>({cancel:()=>{}});
 
 test('built-in memory binding control wires pause/resume/stop hooks, survives stop/restart, and fences quiesce',async t=>{
   const path=directory(t);
-  let store=new Store(path),executor=new ExecutionEngine(store),automation=new MemoryAutomation(store);
+  let store=await openTestStore(path),executor=new ExecutionEngine(store),automation=new MemoryAutomation(store);
+  await automation.initialize();
   new MemoryInputAuthorization(store,()=>true);
   const {lifecycle,resumeCalls,revokeCalls}=stubLifecycle();
   let current=createMemoryBindingControl({store,automation});
   current.attach({executor,pipeline:stubPipeline,lifecycle:()=>lifecycle});
-  t.after(async()=>{await current.close();if(store.db.isOpen){await executor.close();store.close();}});
+  t.after(async()=>{await current.close();await executor.close();await store.close();});
 
-  assert.throws(()=>current.port.view(),{statusCode:503});
-  current.prepare();
+  await assert.rejects(async ()=>await current.port.view(),{statusCode:503});
+  await current.prepare();
   current.start();
-  const view=current.port.view();
+  const view=await current.port.view();
   assert.equal(view.activePlan.id,'mote.builtin');
   assert.deepEqual(view.plans.map(plan=>plan.id),['mote.builtin']);
   assert.deepEqual(view.allowedActions,['pause','resume','stop']);
-  assert.equal(current.accepting(),true);
-  assert.equal(current.port.pendingTail(),0);
-  assert.equal(lifecycle.automaticAdmission?.('extraction'),true);
-  assert.equal(lifecycle.automaticAdmission?.('insights'),true);
+  assert.equal(await current.accepting(),true);
+  assert.equal(await current.port.pendingTail(),0);
+  assert.equal(await lifecycle.automaticAdmission?.('extraction'),true);
+  assert.equal(await lifecycle.automaticAdmission?.('insights'),true);
 
-  automation.command('pause',{operationId:randomUUID(),expectedRevision:automation.state().revision});
-  assert.equal(current.accepting(),false);
-  assert.equal(lifecycle.automaticAdmission?.('extraction'),false);
-  assert.equal(lifecycle.automaticAdmission?.('insights'),true);
+  await automation.command('pause',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision});
+  assert.equal(await current.accepting(),false);
+  assert.equal(await lifecycle.automaticAdmission?.('extraction'),false);
+  assert.equal(await lifecycle.automaticAdmission?.('insights'),true);
 
-  automation.command('resume',{operationId:randomUUID(),expectedRevision:automation.state().revision});
-  assert.equal(current.accepting(),true);
+  await automation.command('resume',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision});
+  assert.equal(await current.accepting(),true);
   assert.equal(resumeCalls(),1);
 
-  automation.command('stop',{operationId:randomUUID(),expectedRevision:automation.state().revision});
+  await automation.command('stop',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision});
   assert.equal(revokeCalls(),1);
-  assert.equal(current.accepting(),false);
+  assert.equal(await current.accepting(),false);
 
-  automation.command('resume',{operationId:randomUUID(),expectedRevision:automation.state().revision});
-  assert.equal(current.accepting(),true);
+  await automation.command('resume',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision});
+  assert.equal(await current.accepting(),true);
 
   current.quiesce('disabled');
-  assert.equal(current.accepting(),false);
-  assert.equal(current.port.view().activePlan.id,'mote.builtin','reads survive quiesce');
+  assert.equal(await current.accepting(),false);
+  assert.equal((await current.port.view()).activePlan.id,'mote.builtin','reads survive quiesce');
   await current.stop('disabled');
-  assert.throws(()=>current.port.view(),{statusCode:503});
+  await assert.rejects(async ()=>await current.port.view(),{statusCode:503});
   assert.equal(automation.onResume,undefined);
   assert.equal(automation.onStop,undefined);
 
   // Re-enable on the same profile without a process restart.
   current=createMemoryBindingControl({store,automation});
   current.attach({executor,pipeline:stubPipeline,lifecycle:()=>lifecycle});
-  current.prepare();current.start();
-  assert.equal(current.port.view().activePlan.id,'mote.builtin');
+  await current.prepare();current.start();
+  assert.equal((await current.port.view()).activePlan.id,'mote.builtin');
   await current.close();
 
   // Restart with the same profile; built-in view and automation state remain intact.
-  await executor.close();store.close();
-  store=new Store(path);executor=new ExecutionEngine(store);automation=new MemoryAutomation(store);
+  await executor.close();await store.close();
+  store=await openTestStore(path);executor=new ExecutionEngine(store);automation=new MemoryAutomation(store);
+  await automation.initialize();
   new MemoryInputAuthorization(store,()=>true);
   current=createMemoryBindingControl({store,automation});
   current.attach({executor,pipeline:stubPipeline,lifecycle:()=>lifecycle});
-  current.prepare();current.start();
-  assert.equal(current.port.view().activePlan.id,'mote.builtin');
-  assert.equal(current.port.view().admission.state,'enabled');
+  await current.prepare();current.start();
+  assert.equal((await current.port.view()).activePlan.id,'mote.builtin');
+  assert.equal((await current.port.view()).admission.state,'enabled');
   await current.close();
 });
 
 test('prepare idempotently retires a persisted legacy plan-switch barrier on upgraded vaults',async t=>{
   const path=directory(t);
-  let store=new Store(path),executor=new ExecutionEngine(store),automation=new MemoryAutomation(store);
+  let store=await openTestStore(path),executor=new ExecutionEngine(store),automation=new MemoryAutomation(store);
+  await automation.initialize();
   new MemoryInputAuthorization(store,()=>true);
   const holder=randomUUID();
-  automation.freeze(holder);
+  await automation.freeze(holder);
   // Even if a release fence record already exists, startup must still clear state.barrier.
-  store.db.prepare('INSERT OR IGNORE INTO memory_automation_fences VALUES(?,?,?)').run(holder,'release',Date.now());
-  assert.equal(automation.accepting(),false);
-  assert.equal(automation.view().state,'blocked');
-  assert.throws(()=>automation.command('pause',{operationId:randomUUID(),expectedRevision:automation.state().revision}),{statusCode:409});
+  await store.db.run("INSERT INTO memory_control_state(id,item_id,kind,revision,created_at,updated_at) VALUES($1,$2,'mem_auto_fence','release',now(),now())", ['maf:'+holder+':release',holder]);
+  assert.equal(await automation.accepting(),false);
+  assert.equal((await automation.view()).state,'blocked');
+  await assert.rejects(async ()=>await automation.command('pause',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision}),{statusCode:409});
 
   const {lifecycle}=stubLifecycle();
   let current=createMemoryBindingControl({store,automation});
   current.attach({executor,pipeline:stubPipeline,lifecycle:()=>lifecycle});
-  t.after(async()=>{await current.close();if(store.db.isOpen){await executor.close();store.close();}});
+  t.after(async()=>{await current.close();await executor.close();await store.close();});
 
-  current.prepare();
+  await current.prepare();
   current.start();
-  assert.equal(automation.state().barrier,undefined);
-  assert.equal(current.accepting(),true);
-  assert.equal(current.port.view().admission.state,'enabled');
+  assert.equal((await automation.state()).barrier,undefined);
+  assert.equal(await current.accepting(),true);
+  assert.equal((await current.port.view()).admission.state,'enabled');
 
   // Owner pause and resume work normally again.
-  automation.command('pause',{operationId:randomUUID(),expectedRevision:automation.state().revision});
-  assert.equal(current.accepting(),false);
-  automation.command('resume',{operationId:randomUUID(),expectedRevision:automation.state().revision});
-  assert.equal(current.accepting(),true);
-  const revisionAfterRecovery=automation.state().revision;
+  await automation.command('pause',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision});
+  assert.equal(await current.accepting(),false);
+  await automation.command('resume',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision});
+  assert.equal(await current.accepting(),true);
+  const revisionAfterRecovery=(await automation.state()).revision;
   await current.close();
 
   // Subsequent restart is a no-op without bumping revision.
-  await executor.close();store.close();
-  store=new Store(path);executor=new ExecutionEngine(store);automation=new MemoryAutomation(store);
+  await executor.close();await store.close();
+  store=await openTestStore(path);executor=new ExecutionEngine(store);automation=new MemoryAutomation(store);
+  await automation.initialize();
   current=createMemoryBindingControl({store,automation});
   current.attach({executor,pipeline:stubPipeline,lifecycle:()=>lifecycle});
-  current.prepare();current.start();
-  assert.equal(automation.state().revision,revisionAfterRecovery);
-  assert.equal(current.accepting(),true);
+  await current.prepare();current.start();
+  assert.equal((await automation.state()).revision,revisionAfterRecovery);
+  assert.equal(await current.accepting(),true);
   await current.close();
 });

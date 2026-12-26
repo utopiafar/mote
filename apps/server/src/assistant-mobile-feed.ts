@@ -1,4 +1,4 @@
-import type {DatabaseSync} from 'node:sqlite';
+import type {PgExecutor} from './pg-database.js';
 import type {FeedItem,FeedTrack} from '@mote/shared';
 import {MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD} from './mobile-layout-parsers/outputs.js';
 import {MATERIAL_ANCHOR_OWNER,MATERIAL_ANCHOR_ROLE,captureItemSql} from './unified-storage.js';
@@ -37,26 +37,26 @@ function hasContent(text:string,app:string|null){
 /** Only cited captures can set the track. A Material anchor points at its
  * precise block members. Other app samples, recall and previous card versions
  * can share the disclosure set without being evidence of this event. */
-export function mobileFeedDisposition(db:DatabaseSync,card:Card,visibleIds:readonly string[]):FeedDisposition{
+export async function mobileFeedDisposition(db:PgExecutor,card:Card,visibleIds:readonly string[]):Promise<FeedDisposition>{
  if(!card.evidence.length)return {track:'main'};
  const quoted=card.evidence.map(proof=>proof.id);
- const rows=db.prepare(`WITH proofs AS (SELECT DISTINCT value AS id FROM json_each(?)),
+ const rows=await db.all<Capture>(`WITH proofs AS (SELECT DISTINCT unnest($1::text[]) AS id),
   roots AS (SELECT id AS proof,id FROM proofs UNION ALL
-   SELECT p.id,l.target_id FROM proofs p CROSS JOIN evidence_links l
+   SELECT p.id,l.target_id FROM proofs p JOIN evidence_links l
     ON l.owner_type='${MATERIAL_ANCHOR_OWNER}' AND l.owner_id=p.id AND l.target_type='item' AND l.role='${MATERIAL_ANCHOR_ROLE}')
   SELECT r.proof,i.source_kind AS source,
-    coalesce(nullif(json_extract(i.payload_json,'$.appName'),''),json_extract(i.payload_json,'$.metadata.media.sessions[0].appName')) AS app,
-    substr(coalesce(nullif(json_extract(i.payload_json,'$.ocrText'),''),
-     json_extract(i.payload_json,'$.metadata.notification.bigText'),json_extract(i.payload_json,'$.metadata.notification.text'),
-     json_extract(i.payload_json,'$.metadata.notification.textLines[0]'),json_extract(i.payload_json,'$.metadata.media.sessions[0].title'),
+    coalesce(nullif(i.payload_json->>'appName',''),i.payload_json#>>'{metadata,media,sessions,0,appName}') AS app,
+    substr(coalesce(nullif(i.payload_json->>'ocrText',''),
+     i.payload_json#>>'{metadata,notification,bigText}',i.payload_json#>>'{metadata,notification,text}',
+     i.payload_json#>>'{metadata,notification,textLines,0}',i.payload_json#>>'{metadata,media,sessions,0,title}',
      o.content_text),1,2048) AS text,
-    json_extract(o.metadata_json,'$.fact.kind') AS fact
-  FROM roots r CROSS JOIN items i ON i.id=r.id
-  LEFT JOIN item_outputs o ON o.item_id=i.id AND o.kind='structured_fact' AND o.current=1
-   AND json_extract(o.metadata_json,'$.confidence')>=?
+    o.metadata_json#>>'{fact,kind}' AS fact
+  FROM roots r JOIN items i ON i.id=r.id
+  LEFT JOIN item_outputs o ON o.item_id=i.id AND o.kind='structured_fact' AND o.current
+   AND (o.metadata_json->>'confidence')::float8>=$2
   WHERE i.platform IN ('android','ios') AND i.source_kind IN ('activity','device_event','ui_page','screen','notification','media','message')
-   AND ${captureItemSql('i')} AND i.id IN (SELECT value FROM json_each(?))`)
-  .iterate(JSON.stringify(quoted),MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD,JSON.stringify(visibleIds)) as Iterable<Capture>;
+   AND ${captureItemSql('i')} AND i.id=ANY($3) ORDER BY array_position($1,r.proof),i.id,o.id`,
+   [quoted,MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD,visibleIds]);
  // Strongest citation comes first. An independently cited note, recording
  // or Coding session is still a main event even if a screen is also linked.
  let mobileFirst=false,primary:Capture|undefined;

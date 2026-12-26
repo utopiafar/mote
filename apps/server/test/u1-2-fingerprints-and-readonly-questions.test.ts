@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -120,36 +121,30 @@ test('member.anchorKey stays stable across owner identity/contact edits while ge
     };
   });
 
-  node.sources.register({id:'rec-src',name:'Recordings',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
+  await node.sources.register({id:'rec-src',name:'Recordings',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
   await node.sources.upsert('rec-src',{
     externalId:'call-1',revision:'1',observedAt:'2026-12-17T08:00:00Z',
     title:'陈明(13900139000)_20261217080000.mp3',kind:'message',layer:'original',
     text:'SPEAKER_00: 今天和陈明讨论了 Q4 发布节奏。',
   });
   while(await node.materialOrganizer.tick(50));
-  const mat=node.materials.get(materialId('rec-src','call-1'))!;
-  const anchorId=node.materials.evidenceIds(mat.ref)[0];
+  const mat=(await node.materials.get(materialId('rec-src','call-1')))!;
+  const anchorId=(await node.materials.evidenceIds(mat.ref))[0];
 
-  const job=node.memoryPipeline.create({evidenceIds:[anchorId]});
-  const firstBatch=node.memoryPipeline.get(job.id).batches[0];
-  const pipelineAny=node.memoryPipeline as unknown as {
-    storedJob(id:string):unknown;
-    batch(id:string):{chunks:unknown[]};
-    workMembers(job:unknown,batch:unknown,chunks:unknown[]):Array<{key:string;anchorKey:string}>;
-    generationContract(job:unknown,batch:unknown,chunks:unknown[]):string;
-  };
-  const storedJob=pipelineAny.storedJob(job.id);
-  const storedBatch=pipelineAny.batch(firstBatch.id);
-  const memberBefore=pipelineAny.workMembers(storedJob,storedBatch,storedBatch.chunks)[0]!;
+  const job=await node.memoryPipeline.create({evidenceIds:[anchorId]});
+  const firstBatch=(await node.memoryPipeline.get(job.id)).batches[0];
+  const storedJob=await node.memoryPipeline['storedJob'](job.id);
+  const storedBatch=await node.memoryPipeline['batch'](firstBatch.id);
+  const memberBefore=(await node.memoryPipeline['workMembers'](storedJob,storedBatch,storedBatch.chunks))[0]!;
   assert.equal(memberBefore.key,memberBefore.anchorKey);
-  const genBefore=pipelineAny.generationContract(storedJob,storedBatch,storedBatch.chunks);
+  const genBefore=await node.memoryPipeline['generationContract'](storedJob,storedBatch,storedBatch.chunks);
 
   // Adding an unrelated known person keeps BOTH anchorKey AND generationContract identical.
-  node.featureServices.ownerIdentity.update({
+  await node.featureServices.ownerIdentity.update({
     knownPeople:[{id:'p-unrelated',name:'无关同事王五',aliases:[],phoneNumbers:['13700001111'],relation:'同事'}],
   });
-  const memberUnrelated=pipelineAny.workMembers(storedJob,storedBatch,storedBatch.chunks)[0]!;
-  const genUnrelated=pipelineAny.generationContract(storedJob,storedBatch,storedBatch.chunks);
+  const memberUnrelated=(await node.memoryPipeline['workMembers'](storedJob,storedBatch,storedBatch.chunks))[0]!;
+  const genUnrelated=await node.memoryPipeline['generationContract'](storedJob,storedBatch,storedBatch.chunks);
   assert.equal(memberUnrelated.anchorKey,memberBefore.anchorKey);
   assert.equal(genUnrelated,genBefore,'unrelated knownPerson must not invalidate draftCacheKey');
 
@@ -163,41 +158,41 @@ test('member.anchorKey stays stable across owner identity/contact edits while ge
   assert.ok(observedDraftKeys[0]&&observedDraftKeys[0]!==memberBefore.anchorKey,'in-memory member exposes distinct draftCacheKey');
 
   // Persisted memory_batches rows must never contain draftCacheKey or ambientContext.
-  for(const row of node.store.db.prepare('SELECT json FROM memory_batches').all() as {json:string}[]){
+  for(const row of await node.store.db.all('SELECT json::text AS json FROM memory_batches') as {json:string}[]){
     assert.equal(row.json.includes('"draftCacheKey"'),false);
     assert.equal(row.json.includes('"ambientContext"'),false);
   }
 
   // Adding another unrelated known person between extract and review retry REUSES the cached extract draft.
-  node.featureServices.ownerIdentity.update({
+  await node.featureServices.ownerIdentity.update({
     knownPeople:[
       {id:'p-unrelated',name:'无关同事王五',aliases:[],phoneNumbers:['13700001111'],relation:'同事'},
       {id:'p-unrelated-2',name:'无关同事赵六',aliases:[],phoneNumbers:['13600002222'],relation:'同事'},
     ],
   });
-  assert.equal(pipelineAny.generationContract(storedJob,storedBatch,storedBatch.chunks),genBefore);
+  assert.equal(await node.memoryPipeline['generationContract'](storedJob,storedBatch,storedBatch.chunks),genBefore);
   const failedAgain=await node.memoryPipeline.retry(job.id);
   assert.equal(failedAgain.status,'failed');
   assert.equal(extractCalls,1,'unrelated knownPerson between extract and review must reuse cached draft');
   assert.equal(reviewCalls,2);
 
   // Adding a MATCHING known person invalidates generationContract while keeping anchorKey identical.
-  node.featureServices.ownerIdentity.update({
+  await node.featureServices.ownerIdentity.update({
     knownPeople:[
       {id:'p-unrelated',name:'无关同事王五',aliases:[],phoneNumbers:['13700001111'],relation:'同事'},
       {id:'p-chen',name:'陈明',aliases:[],phoneNumbers:['13900139000'],relation:'合伙人'},
     ],
   });
-  assert.equal(pipelineAny.workMembers(storedJob,storedBatch,storedBatch.chunks)[0]!.anchorKey,memberBefore.anchorKey);
-  const genMatched=pipelineAny.generationContract(storedJob,storedBatch,storedBatch.chunks);
+  assert.equal((await node.memoryPipeline['workMembers'](storedJob,storedBatch,storedBatch.chunks))[0]!.anchorKey,memberBefore.anchorKey);
+  const genMatched=await node.memoryPipeline['generationContract'](storedJob,storedBatch,storedBatch.chunks);
   assert.notEqual(genMatched,genBefore,'matching knownPerson must invalidate draftCacheKey');
 
   // Confirming OwnerIdentity between extract and review also invalidates generationContract,
   // keeps anchorKey intact, and forces a fresh extract with confirmed ambientContext.ownerIdentity.
   const res=await node.app.inject({method:'POST',url:'/api/owner-identity/confirm',headers,payload:{canonicalName:'林舟'}});
   assert.equal(res.statusCode,200,res.body);
-  assert.equal(pipelineAny.workMembers(storedJob,storedBatch,storedBatch.chunks)[0]!.anchorKey,memberBefore.anchorKey);
-  assert.notEqual(pipelineAny.generationContract(storedJob,storedBatch,storedBatch.chunks),genMatched);
+  assert.equal((await node.memoryPipeline['workMembers'](storedJob,storedBatch,storedBatch.chunks))[0]!.anchorKey,memberBefore.anchorKey);
+  assert.notEqual(await node.memoryPipeline['generationContract'](storedJob,storedBatch,storedBatch.chunks),genMatched);
 
   failReview=false;
   const completed=await node.memoryPipeline.retry(job.id);
@@ -215,15 +210,15 @@ test('member.anchorKey stays stable across owner identity/contact edits while ge
     text:'第二条独立原始记录。',
   });
   while(await node.materialOrganizer.tick(50));
-  const mat2=node.materials.get(materialId('rec-src','call-2'))!;
-  const anchorId2=node.materials.evidenceIds(mat2.ref)[0];
-  const jFwd=node.memoryPipeline.create({evidenceIds:[anchorId,anchorId2],contextTime:'2026-12-17T09:00:00Z'});
-  const jRev=node.memoryPipeline.create({evidenceIds:[anchorId2,anchorId],contextTime:'2026-12-17T09:00:00Z'});
-  const bFwd=pipelineAny.batch(node.memoryPipeline.get(jFwd.id).batches[0].id);
-  const bRev=pipelineAny.batch(node.memoryPipeline.get(jRev.id).batches[0].id);
+  const mat2=(await node.materials.get(materialId('rec-src','call-2')))!;
+  const anchorId2=(await node.materials.evidenceIds(mat2.ref))[0];
+  const jFwd=await node.memoryPipeline.create({evidenceIds:[anchorId,anchorId2],contextTime:'2026-12-17T09:00:00Z'});
+  const jRev=await node.memoryPipeline.create({evidenceIds:[anchorId2,anchorId],contextTime:'2026-12-17T09:00:00Z'});
+  const bFwd=await node.memoryPipeline['batch']((await node.memoryPipeline.get(jFwd.id)).batches[0].id);
+  const bRev=await node.memoryPipeline['batch']((await node.memoryPipeline.get(jRev.id)).batches[0].id);
   assert.equal(
-    pipelineAny.generationContract(pipelineAny.storedJob(jFwd.id),bFwd,bFwd.chunks),
-    pipelineAny.generationContract(pipelineAny.storedJob(jRev.id),bRev,bRev.chunks),
+    await node.memoryPipeline['generationContract'](await node.memoryPipeline['storedJob'](jFwd.id),bFwd,bFwd.chunks),
+    await node.memoryPipeline['generationContract'](await node.memoryPipeline['storedJob'](jRev.id),bRev,bRev.chunks),
     'reversed evidenceIds share the same generationContract',
   );
 });
@@ -261,7 +256,7 @@ test('pending owner question bound via anchorKey stays open across identity conf
       }),
     };
   });
-  node.sources.register({id:'rec-oq',name:'Rec OQ',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
+  await node.sources.register({id:'rec-oq',name:'Rec OQ',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
   await node.sources.upsert('rec-oq',{
     externalId:'call-oq',revision:'1',observedAt:'2026-12-17T08:00:00Z',
     title:'meeting-notes.txt',kind:'message',layer:'original',
@@ -269,8 +264,8 @@ test('pending owner question bound via anchorKey stays open across identity conf
     document:{contentRole:'transcript',recordedAt:'2026-12-17T08:00:00Z',timeBasis:'recorded'},
   });
   while(await node.materialOrganizer.tick(50));
-  const mat=node.materials.get(materialId('rec-oq','call-oq'))!;
-  const anchorId=node.materials.evidenceIds(mat.ref)[0];
+  const mat=(await node.materials.get(materialId('rec-oq','call-oq')))!;
+  const anchorId=(await node.materials.evidenceIds(mat.ref))[0];
   const jobRes=await node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:[anchorId],recipes:[{id:'mote.personal-memory',version:'5'}]}});
   assert.equal(jobRes.statusCode,202,jobRes.body);
   await node.memoryPipeline.run(jobRes.json().id);
@@ -284,30 +279,30 @@ test('pending owner question bound via anchorKey stays open across identity conf
   // Confirm owner identity and add a known person; pending question must remain open.
   const confirm=await node.app.inject({method:'POST',url:'/api/owner-identity/confirm',headers,payload:{canonicalName:'林舟'}});
   assert.equal(confirm.statusCode,200,confirm.body);
-  node.featureServices.ownerIdentity.update({
+  await node.featureServices.ownerIdentity.update({
     knownPeople:[{id:'p1',name:'陈明',aliases:[],phoneNumbers:['13900139000'],relation:'同事'}],
   });
   const afterRes=await node.app.inject({url:`/api/owner-questions/${qId}`,headers});
   assert.equal(afterRes.statusCode,200,afterRes.body);
   const after=afterRes.json() as {state:string};
   assert.equal(after.state,'open','confirming identity or adding contacts must not obsolete pending owner question');
-  const rawRow=node.store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(qId) as {json:string};
+  const rawRow=await node.store.db.get('SELECT json::text AS json FROM owner_questions WHERE id=$1', [qId]) as {json:string};
   assert.equal(rawRow.json.includes('"draftCacheKey"'),false);
   assert.equal(rawRow.json.includes('"ambientContext"'),false);
 });
 
 test('OwnerQuestions GET/list/page are strictly read-only and never call obsolete() or retire stored declarations',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-u1-2-oq-'));
-  const store=new Store(dir);
+  const store=await openTestStore(dir);
   const sources=new SourceStore(store);
   const materials=new MaterialStore(store);
-  sources.register({id:'gen',name:'Gen',kind:'custom',deviceId:'dev',platform:'import'});
+  await sources.register({id:'gen',name:'Gen',kind:'custom',deviceId:'dev',platform:'import'});
   const cap=await sources.upsert('gen',{
     externalId:'doc-1',revision:'1',observedAt:'2026-12-17T08:00:00Z',
     text:'Generated speaker line.',kind:'file',layer:'original',
   });
   const questions=new OwnerQuestions(store);
-  t.after(()=>{store.db.exec('PRAGMA query_only=OFF');store.close();rmSync(dir,{force:true,recursive:true});});
+  t.after(async ()=>{await store.close();rmSync(dir,{force:true,recursive:true});});
 
   let valid=true;
   const provider:OwnerQuestionProvider={
@@ -315,21 +310,21 @@ test('OwnerQuestions GET/list/page are strictly read-only and never call obsolet
     validate:()=>valid,
     answer:()=>({kind:'closed',outcome:'Done'}),
   };
-  const unregister=questions.register(provider);
-  const mat=materials.publish({
+  const unregister=await questions.register(provider);
+  const mat=await materials.publish({
     id:materialId('gen','doc-1'),kind:'mote.file',schemaVersion:1,title:'Doc',
     origin:{sourceId:'gen',externalId:'doc-1'},
     members:[{id:cap.id,kind:'capture',ref:'capture:'+cap.id}],
     blocks:[{id:'b1',kind:'text',format:'plain',text:'Generated speaker line.',memberIds:[cap.id]}],
     coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
   });
-  const q=questions.create(provider,{
+  const q=await questions.create(provider,{
     key:'anchor-1',operationId:'op:1',workId:'work:1',
     materialId:mat.id,materialRef:mat.ref,title:'Who spoke?',prompt:'Which speaker is you?',
     choices:[],evidence:[{id:cap.id,quote:'Generated speaker',offset:0}],dependencyIds:[cap.id],
     context:{secret:'keep-until-write'},
   });
-  materials.declareContext(mat.id,mat.revision,{id:q.id,question:'Who spoke?',answer:'The owner.'});
+  await materials.declareContext(mat.id,mat.revision,{id:q.id,question:'Who spoke?',answer:'The owner.'});
 
   const authority=new BackgroundModelAuthorization(store,()=>[]);
   const modelAuthHost=new ModelAuthorizationHost(authority,store,materials);
@@ -338,48 +333,50 @@ test('OwnerQuestions GET/list/page are strictly read-only and never call obsolet
   t.after(()=>app.close());
   registerOwnerQuestionRoutes(app,questions,{modelAuthorization:modelAuthHost,availableModelConnections:()=>[],credential:()=>false});
 
-  const rowBefore=store.db.prepare('SELECT json,updated_at FROM owner_questions WHERE id=?').get(q.id) as {json:string;updated_at:string};
-  const declCountBefore=Number((store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(mat.id) as {n:number}).n);
+  const rowBefore=await store.db.get('SELECT json,updated_at FROM owner_questions WHERE id=$1', [q.id]);
+  const declCountBefore=Number((await store.db.get("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=$1", [mat.id]) as {n:number}).n);
   assert.equal(declCountBefore,1);
 
-  // Flip provider validation to false, enable SQLite query_only=ON, and exercise all GET/read paths.
+  // Pin the GET/read paths to a PostgreSQL read-only transaction after validation fails.
   valid=false;
-  store.db.exec('PRAGMA query_only=ON');
-  const got=questions.get(q.id);
-  assert.equal(got.state,'superseded');
-  assert.equal(got.prompt,'');
-  const pagedOpen=questions.page({state:['open','deferred']});
-  assert.equal(pagedOpen.items.length,0);
-  const pagedAll=questions.page({});
-  assert.equal(pagedAll.items.length,1);
-  assert.equal(pagedAll.items[0]!.state,'superseded');
-  const httpList=await app.inject({url:'/api/owner-questions?state=open,deferred'});
-  assert.equal(httpList.statusCode,200);
-  assert.equal(httpList.json().items.length,0);
-  const httpGet=await app.inject({url:`/api/owner-questions/${q.id}`});
-  assert.equal(httpGet.statusCode,200);
-  assert.equal(httpGet.json().state,'superseded');
-  store.db.exec('PRAGMA query_only=OFF');
+  await store.db.transaction(async tx=>{
+    await tx.exec('SET TRANSACTION READ ONLY');
+    const got=await questions.get(q.id);
+    assert.equal(got.state,'superseded');
+    assert.equal(got.prompt,'');
+    const pagedOpen=await questions.page({state:['open','deferred']});
+    assert.equal(pagedOpen.items.length,0);
+    const pagedAll=await questions.page({});
+    assert.equal(pagedAll.items.length,1);
+    assert.equal(pagedAll.items[0]!.state,'superseded');
+    const httpList=await app.inject({url:'/api/owner-questions?state=open,deferred'});
+    assert.equal(httpList.statusCode,200);
+    assert.equal(httpList.json().items.length,0);
+    const httpGet=await app.inject({url:`/api/owner-questions/${q.id}`});
+    assert.equal(httpGet.statusCode,200);
+    assert.equal(httpGet.json().state,'superseded');
+  });
 
-  // Persisted SQLite row and associated declaration are 100% untouched after GET/list/page.
-  const rowAfter=store.db.prepare('SELECT json,updated_at FROM owner_questions WHERE id=?').get(q.id) as {json:string;updated_at:string};
-  const declCountAfter=Number((store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(mat.id) as {n:number}).n);
-  assert.deepEqual(rowAfter,rowBefore,'GET/page must not write obsolete to SQLite');
+  // Persisted PostgreSQL row and associated declaration are 100% untouched after GET/list/page.
+  const rowAfter=await store.db.get('SELECT json,updated_at FROM owner_questions WHERE id=$1', [q.id]);
+  const declCountAfter=Number((await store.db.get("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=$1", [mat.id]) as {n:number}).n);
+  assert.deepEqual(rowAfter,rowBefore,'GET/page must not write obsolete to PostgreSQL');
   assert.equal(declCountAfter,1,'GET/page must not remove context_annotations');
 
   // Also test replaced installationEpoch stays read-only on GET.
-  unregister();
-  questions.register({...provider,installationEpoch:'epoch-2',validate:()=>true});
-  store.db.exec('PRAGMA query_only=ON');
-  assert.equal(questions.get(q.id).state,'superseded');
-  store.db.exec('PRAGMA query_only=OFF');
-  assert.deepEqual(store.db.prepare('SELECT json,updated_at FROM owner_questions WHERE id=?').get(q.id),rowBefore);
+  await unregister();
+  await questions.register({...provider,installationEpoch:'epoch-2',validate:()=>true});
+  await store.db.transaction(async tx=>{
+    await tx.exec('SET TRANSACTION READ ONLY');
+    assert.equal((await questions.get(q.id)).state,'superseded');
+  });
+  assert.deepEqual(await store.db.get('SELECT json,updated_at FROM owner_questions WHERE id=$1', [q.id]),rowBefore);
 
   // Explicit write path (reply) still retires the obsolete question and rejects with 409.
   await assert.rejects(
     questions.reply(q.id,{requestId:randomUUID(),expectedRevision:q.revision,action:'unknown'}),
     /superseded/,
   );
-  const persistedAfterReply=JSON.parse(String((store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(q.id) as {json:string}).json)) as {state:string};
+  const persistedAfterReply=JSON.parse(String((await store.db.get('SELECT json::text AS json FROM owner_questions WHERE id=$1', [q.id]) as {json:string}).json)) as {state:string};
   assert.equal(persistedAfterReply.state,'superseded');
 });

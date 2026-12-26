@@ -1,3 +1,4 @@
+import {centralRequests} from './fixtures/central-requests.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';
@@ -159,7 +160,9 @@ test('real Central file projection reaches the existing reader from an isolated 
  const registered=await app.inject({method:'POST',url:'/api/sources',headers,payload:{...source,retention:'reference',createdAt:undefined,updatedAt:undefined}});assert.equal(registered.statusCode,200,registered.body);
  const ingested=await app.inject({method:'PUT',url:'/api/file-sync/v1/revisions',headers,payload:{sourceId:source.id,previousRevision:null,relativePath:'generated/report.txt',sizeBytes:24,item:{...projection().item,layer:'reference'}}});assert.equal(ingested.statusCode,200,ingested.body);
  const captureId=ingested.json().id,paths:string[]=[];
- const api={request:async(path:string,init?:RequestInit)=>{paths.push(path);const response=await app.inject({method:(init?.method??'GET') as any,url:path,headers,...(init?.body?{payload:JSON.parse(String(init.body))}:{})});if(response.statusCode>=400)throw new ApiError('Generated HTTP failure',response.statusCode);return response.json();}} as Api;
+ const {track,flush}=centralRequests();
+ const api={request:async(path:string,init?:RequestInit)=>{paths.push(path);const response=await track(path,app.inject({method:(init?.method??'GET') as any,url:path,headers,...(init?.body?{payload:JSON.parse(String(init.body))}:{})}));if(response.statusCode>=400)throw new ApiError('Generated HTTP failure',response.statusCode);return response.json();}} as Api;
  await act(async()=>root.render(React.createElement(FileDetail,{detailsTarget:d.getElementById('details'),api,id:captureId,onOpen:()=>{}})));
+ await flush();
  assert.ok(paths.includes('/api/files/'+captureId+'/view'));assert.match(d.querySelector('.file-status')!.textContent!,/generated-v2/);assert.match(d.querySelector('.file-status')!.textContent!,/仅保存引用/);assert.match(d.querySelector('.file-status')!.textContent!,/正文提取不可用/);assert.equal(button(d,'下载原件'),undefined);
 });

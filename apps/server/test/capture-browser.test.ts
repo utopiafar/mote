@@ -1,9 +1,10 @@
 import {captureLibraryVersion} from '../src/capture-library-version.js';
+import {withoutOwnerDescription} from '../src/context-annotations.js';
 import {fixtureCaptureRefs} from './fixtures/evidence-refs.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -14,10 +15,10 @@ import {materialId,type MaterialDraft} from '../src/materials.js';
 
 const owner='synthetic-owner-token-for-browser-tests';
 const auth=(token=owner)=>({authorization:`Bearer ${token}`,'x-mote-ingress-version':'2'});
-async function fixture(t:TestContext){
+async function fixture(t:TestContext,workers:{backgroundWorker?:boolean}={}){
   const dir=await mkdtemp(join(tmpdir(),'mote-capture-browser-'));
   const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:owner,tokenPath:join(dir,'token')},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:10_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
-  const value=await buildApp(config,{agent:{configured:false,query:async()=>{throw Error('No model calls in fixtures');},close:async()=>{}}});
+  const value=await buildApp(config,{...workers,agent:{configured:false,query:async()=>{throw Error('No model calls in fixtures');},close:async()=>{}}});
   t.after(async()=>{await value.app.close();await rm(dir,{recursive:true,force:true});});
   const image=await sharp({create:{width:960,height:640,channels:3,background:'#4e8060'}}).jpeg().toBuffer();
   const capture=(deviceId='phone')=>({id:randomUUID(),deviceId,deviceName:'Generated device',platform:'android',capturedAt:'2026-09-13T12:00:00.000Z',
@@ -32,7 +33,7 @@ async function fixture(t:TestContext){
 
 test('capture details declare native file storage for import sources without exposing foreign records',async t=>{
   const {app,files,sources,capture,paired,materialOrganizer}=await fixture(t);
-  sources.register({id:'generated-import',name:'Generated import',kind:'local-files',deviceId:'importer',platform:'import',retention:'archive'});
+  await sources.register({id:'generated-import',name:'Generated import',kind:'local-files',deviceId:'importer',platform:'import',retention:'archive'});
   const ack=await files.revision({sourceId:'generated-import',previousRevision:null,item:{externalId:'generated.wav',revision:'1',observedAt:'2026-09-13T12:00:00.000Z',title:'Generated recording',kind:'file',layer:'reference',text:'',mimeType:'audio/wav',deleted:false},relativePath:'generated.wav',sizeBytes:10},()=>{});
   await materialOrganizer.tick();
   const url=`/api/capture-browser/${ack.id}`;
@@ -51,18 +52,18 @@ test('scoped owner Memory and evidence views retain corrected formal quotes with
   const node=await fixture(t),{app,store,materials,memories,featureServices}=node,reader=featureServices.evidenceReader;
   node.materialOrganizer.tick=async()=>0;
   const externalId='generated-note',at='2026-09-13T12:00:00.000Z';
-  node.sources.register({id:'generated-materials',name:'Generated source',kind:'custom',deviceId:'generated-owner',platform:'import'});
+  await node.sources.register({id:'generated-materials',name:'Generated source',kind:'custom',deviceId:'generated-owner',platform:'import'});
   const {id}=await node.sources.upsert('generated-materials',{externalId,revision:'1',observedAt:at,title:'Generated original',kind:'message',layer:'snapshot',text:'Generated original',deleted:false});
   const draft:MaterialDraft={id:materialId('generated-materials',externalId),kind:'mote.note',schemaVersion:1,title:'Generated corrected material',origin:{sourceId:'generated-materials',externalId,deviceId:'generated-owner',firstAt:at,lastAt:at},blocks:[{id:'body',kind:'text',format:'plain',text:'Generated old claim',memberIds:['original'],evidenceContext:{observedAt:at,document:{timeBasis:'unknown',contentRole:'other'}}}],members:[{id:'original',kind:'capture',ref:'capture:'+id}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}};
-  const initial=materials.publish(draft),anchor=materials.evidence(materials.evidenceIds(initial.ref))[0];
+  const initial=await materials.publish(draft),anchor=(await materials.evidence(await materials.evidenceIds(initial.ref)))[0];
   const originalDetail=await app.inject({url:`/api/capture-browser/${id}`,headers:auth()});
   const anchorDetail=await app.inject({url:`/api/capture-browser/${anchor.id}`,headers:auth()});
   assert.equal(originalDetail.json().requiresMaterialForMemory,true);
   assert.equal(originalDetail.json().memoryMaterialRef,initial.ref,'trusted current source head maps raw original to published Material');
   assert.equal(anchorDetail.json().memoryMaterialRef,initial.ref,'formal anchor maps to its current Material');
-  const memory=memories.publish(memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated memory',statement:`Generated old claim [${anchor.id}]`,uncertainty:'Generated fixture',admission:{layer:'memory',reason:'Generated explicit claim',scope:'Generated fixture',attribution:'user'},evidenceIds:[anchor.id],evidence:[{id:anchor.id,quote:anchor.ocrText}]}]}),citations:[{id:anchor.id,capturedAt:at,appName:'Generated',excerpt:anchor.ocrText}],trace:[],runId:'generated'}),'fixture').items[0].id);
-  assert.equal(reader.evidence(fixtureCaptureRefs([anchor.id])).length,1);
-  materials.publish({...draft,blocks:[{...draft.blocks[0],text:'Generated new claim'}]},{expectedRevision:initial.revision});assert.equal(memories.get(memory.id).status,'stale');assert.deepEqual(reader.evidence(fixtureCaptureRefs([anchor.id])),[]);
+  const memory=await memories.publish((await memories.extract(await fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated memory',statement:`Generated old claim [${anchor.id}]`,uncertainty:'Generated fixture',admission:{layer:'memory',reason:'Generated explicit claim',scope:'Generated fixture',attribution:'user'},evidenceIds:[anchor.id],evidence:[{id:anchor.id,quote:anchor.ocrText}]}]}),citations:[{id:anchor.id,capturedAt:at,appName:'Generated',excerpt:anchor.ocrText}],trace:[],runId:'generated'}),'fixture')).items[0].id);
+  assert.equal((await reader.evidence(fixtureCaptureRefs([anchor.id]))).length,1);
+  await materials.publish({...draft,blocks:[{...draft.blocks[0],text:'Generated new claim'}]},{expectedRevision:initial.revision});assert.equal((await memories.get(memory.id)).status,'stale');assert.deepEqual(await reader.evidence(fixtureCaptureRefs([anchor.id])),[]);
   const scope=new URLSearchParams({deviceId:'generated-owner',after:'2026-09-13T00:00:00.000Z',before:'2026-09-14T00:00:00.000Z'});
   const list=await app.inject({url:'/api/memories?includeStale=true&'+scope,headers:auth()});assert.deepEqual(list.json().items.map((m:any)=>m.id),[memory.id]);
   assert.equal((await app.inject({url:`/api/memories/${memory.id}?${scope}`,headers:auth()})).json().status,'stale');
@@ -73,8 +74,8 @@ test('scoped owner Memory and evidence views retain corrected formal quotes with
     assert.equal((await app.inject({url:'/api/memories?includeStale=true&'+query,headers:auth()})).json().items.length,0);
     assert.equal((await app.inject({url:`/api/capture-browser/${anchor.id}?${query}`,headers:auth()})).statusCode,404);
   }
-  assert.equal(reader.memoryPage({...Object.fromEntries(scope),includeStale:true}).items.length,0,'default/model-facing scope does not widen to historical evidence');
-  store.delete(id);assert.equal((await app.inject({url:`/api/capture-browser/${anchor.id}`,headers:auth()})).statusCode,404,'removing originals still prevents archive disclosure');
+  assert.equal((await reader.memoryPage({...Object.fromEntries(scope),includeStale:true})).items.length,0,'default/model-facing scope does not widen to historical evidence');
+  await store.delete(id);assert.equal((await app.inject({url:`/api/capture-browser/${anchor.id}`,headers:auth()})).statusCode,404,'removing originals still prevents archive disclosure');
 });
 
 test('paired clients browse the full archive and preserve explicit view filters',async t=>{
@@ -102,13 +103,13 @@ test('deferred OCR is idempotent, searchable, preserves image and accepts origin
   const url=`/api/capture-browser/${record.id}/ocr`,payload={status:'completed',ocrText:'Generated charging backlog text 充电补识别'};
   const failed=await app.inject({method:'POST',url,headers,payload:{status:'failed',ocrText:''}});
   assert.equal(failed.statusCode,200);assert.equal(failed.json().ocr.status,'failed');
-  assert.deepEqual(store.image(record.id).bytes,image,'A failed OCR attempt must preserve the screenshot for retry');
+  assert.deepEqual((await store.image(record.id)).bytes,image,'A failed OCR attempt must preserve the screenshot for retry');
   const completed=await app.inject({method:'POST',url,headers,payload});assert.equal(completed.statusCode,200,completed.body);assert.equal(completed.json().id,record.id);
-  const revision=store.deletionRevision();
-  assert.equal((await app.inject({method:'POST',url,headers,payload})).json().duplicate,true);assert.equal(store.deletionRevision(),revision);
+  const revision=await store.deletionRevision();
+  assert.equal((await app.inject({method:'POST',url,headers,payload})).json().duplicate,true);assert.equal(await store.deletionRevision(),revision);
   assert.equal((await app.inject({method:'POST',url:'/api/captures',headers,payload:record})).statusCode,200,'Original event retry after lost acknowledgement must succeed');
   const detail=(await app.inject({url:`/api/capture-browser/${record.id}`,headers})).json();assert.equal(detail.ocrText,payload.ocrText);assert.equal(detail.ocr.status,'completed');
-  assert.equal(store.search({query:'补识别'}).length,1);assert.deepEqual(store.image(record.id).bytes,image);
+  assert.equal((await store.search({query:'补识别'})).length,1);assert.deepEqual((await store.image(record.id)).bytes,image);
   assert.equal((await app.inject({method:'POST',url,headers,payload:{...payload,ocrText:'Overwrite successful evidence'}})).statusCode,409);
   const archive=(await app.inject({url:'/api/export',headers:auth()})).json();
   const merged=await app.inject({method:'POST',url:'/api/import',headers:auth(),payload:archive});assert.equal(merged.statusCode,200,merged.body);assert.equal(merged.json().duplicates,1);
@@ -116,7 +117,7 @@ test('deferred OCR is idempotent, searchable, preserves image and accepts origin
   assert.equal((await restored.app.inject({method:'POST',url:'/api/import',headers:auth(),payload:archive})).statusCode,200);
   assert.equal((await restored.app.inject({method:'POST',url:'/api/captures',headers:auth(),payload:record})).statusCode,200,'Portable archive restore accepts unchanged pending delivery');
   assert.equal((await restored.app.inject({method:'POST',url:'/api/captures',headers:auth(),payload:{...record,appName:'Changed identity'}})).statusCode,409);
-  assert.equal(restored.store.evidence([record.id])[0].ocrText,payload.ocrText);
+  assert.equal((await restored.store.evidence([record.id]))[0].ocrText,payload.ocrText);
   assert.equal((await app.inject({url:'/api/capture-browser?ocrStatus=completed',headers})).json().totalCount,1);
   assert.equal((await app.inject({url:'/api/capture-browser?ocrStatus=pending',headers})).json().totalCount,0);
   await app.inject({method:'DELETE',url:`/api/captures/${record.id}`,headers:auth()});
@@ -163,15 +164,15 @@ test('generated Android system events upload with device scope, idempotency, sea
     assert.equal((await app.inject({method:'POST',url:'/api/captures',headers,payload})).statusCode,200);
     const detail=await app.inject({url:`/api/capture-browser/${payload.id}`,headers});assert.deepEqual(detail.json().metadata,payload.metadata);
   }
-  assert.equal(store.search({query:'2048'}).length,1);
+  assert.equal((await store.search({query:'2048'})).length,1);
   assert.equal((await app.inject({url:'/api/capture-browser?source=notification',headers})).json().totalCount,1);
   assert.equal((await app.inject({url:'/api/capture-browser?source=device_event',headers})).json().totalCount,1);
-  assert.equal(store.activity({}).totalDurationMs,0,'No inferred activity time from notifications or screen events');
+  assert.equal((await store.activity({})).totalDurationMs,0,'No inferred activity time from notifications or screen events');
   assert.equal((await app.inject({method:'POST',url:'/api/captures',headers,payload:{...notification,id:randomUUID(),deviceId:'foreign'}})).statusCode,201);
   const invalid=await app.inject({method:'POST',url:'/api/captures',headers,payload:{...notification,id:randomUUID(),privacy:{...base.privacy,collection:'activity'}}});assert.equal(invalid.statusCode,400);
   const exported=(await app.inject({url:'/api/export',headers:auth()})).json();
   const restored=await fixture(t);const imported=await restored.app.inject({method:'POST',url:'/api/import',headers:auth(),payload:exported});assert.equal(imported.statusCode,200,imported.body);
-  assert.deepEqual(restored.store.evidence([device.id])[0].metadata,device.metadata);
+  assert.deepEqual((await restored.store.evidence([device.id]))[0].metadata,device.metadata);
 });
 
 test('generated iOS Shortcuts notifications are stored once by content key and readable as shortcut records',async t=>{
@@ -186,7 +187,7 @@ test('generated iOS Shortcuts notifications are stored once by content key and r
   assert.equal(created.statusCode,201,created.body);assert.equal(created.json().duplicate,false);
   const repeated=await app.inject({method:'POST',url:'/api/captures',headers,payload:notification(randomUUID(),'2026-09-15T01:03:03.000Z')});
   assert.equal(repeated.statusCode,200,repeated.body);assert.equal(repeated.json().duplicate,true);assert.equal(repeated.json().id,first.id);
-  assert.equal(store.list({source:'notification'}).items.length,1,'identical content is one stored notification');
+  assert.equal((await store.list({source:'notification'})).items.length,1,'identical content is one stored notification');
   const listed=await app.inject({url:'/api/capture-browser?source=notification&after=2026-09-15T00:00:00Z&before=2026-09-16T00:00:00Z',headers});
   assert.equal(listed.statusCode,200,listed.body);assert.equal(listed.json().totalCount,1);
   assert.equal(listed.json().items[0].platform,'ios');assert.match(listed.json().items[0].textPreview,/Generated delivery/);assert.match(listed.json().items[0].textPreview,/Generated package arrived/);
@@ -200,20 +201,20 @@ test('generated iOS Shortcuts notifications are stored once by content key and r
   assert.equal(updated.statusCode,400,'iOS Shortcuts notifications only admit posted observations');
   const android=await paired('phone','android'),androidNotification=notification(randomUUID());
   assert.equal((await app.inject({method:'POST',url:'/api/captures',headers:auth(android.token),payload:{...androidNotification,deviceId:'phone',deviceName:'Generated phone',platform:'android',metadata:{...androidNotification.metadata,collector:{method:'notification_listener'}}}})).statusCode,201,'the same content digest on another platform is a separate observation');
-  assert.equal(store.list({source:'notification'}).items.length,2);
+  assert.equal((await store.list({source:'notification'})).items.length,2);
 });
 
 test('sync reconciliation is read-only, device-scoped and cannot acknowledge or resurrect records',async t=>{
   const {app,store,capture,paired}=await fixture(t),phone=await paired(),headers=auth(phone.token);
   const own=capture(),foreign=capture('other'),deleted=capture(),missing=randomUUID();
   for(const payload of [own,foreign,deleted])assert.equal((await app.inject({method:'POST',url:'/api/captures',headers:auth(),payload})).statusCode,201);
-  store.delete(deleted.id);
+  await store.delete(deleted.id);
   const url='/api/capture-browser/reconcile',payload={deviceId:'phone',ids:[own.id,foreign.id,deleted.id,missing]};
   assert.equal((await app.inject({method:'POST',url,payload})).statusCode,401);
   assert.equal((await app.inject({method:'POST',url,headers,payload:{...payload,deviceId:'other'}})).statusCode,200);
   const response=await app.inject({method:'POST',url,headers,payload});assert.equal(response.statusCode,200,response.body);
   assert.deepEqual(response.json().items,payload.ids.map((id,index)=>({id,state:index===0?'present':'unavailable'})));
-  assert.equal(store.evidence([deleted.id]).length,0);
+  assert.equal((await store.evidence([deleted.id])).length,0);
   assert.equal((await app.inject({method:'POST',url:'/api/captures',headers,payload:deleted})).statusCode,410,'Full replay cannot undo a central deletion');
   assert.equal((await app.inject({method:'POST',url:'/api/captures',headers,payload:own})).statusCode,200,'Lost acknowledgement safely replays the same event');
   assert.equal((await app.inject({method:'POST',url:'/api/captures',headers,payload:{...own,appName:'Changed content'}})).statusCode,409);
@@ -288,10 +289,30 @@ test('session members sharing a timestamp stay separate and pages do not include
   for(const id of ids){const page=(await app.inject({url:url+'&sessionId='+id,headers:auth()})).json();assert.deepEqual(page.items.map((r:any)=>r.id),[id]);}
 });
 
+test('one device page hydrates 100 distinct changes in two data queries and excludes foreign records',async t=>{
+ const {app,capture,paired,store}=await fixture(t,{backgroundWorker:false}),phone=await paired();
+ const records=Array.from({length:100},(_,i)=>({...capture(i%5?'phone':'other'),capturedAt:new Date(Date.UTC(2026,8,14,0,0,i)).toISOString()}));
+ const results=await store.ingestBatch(records);
+ assert.equal(results.length,100);
+ const queries=t.mock.method(store.db,'query');
+ const response=await app.inject({url:'/api/capture-browser/updates?deviceId=phone&limit=100',headers:auth(phone.token)});
+ assert.equal(response.statusCode,200);
+ const page=response.json();
+ assert.deepEqual(page.items.map((r:{id:string})=>r.id),records.filter(r=>r.deviceId==='phone').map(r=>r.id));
+ assert.equal(page.nextCursor,100);
+ const data=queries.mock.calls.filter(c=>/FROM changes WHERE seq>|FROM items i/.test(c.arguments[0]));
+ assert.equal(data.length,2);
+ assert.equal((data[1].arguments[1]![0] as string[]).length,100);
+ t.diagnostic('100 distinct upserts, '+data.length+' change and evidence queries, '+queries.mock.callCount()+' store queries including authorization');
+});
+
  test('derived update cursor is device scoped and paired clients share perception permissions',async t=>{
- const {app,capture,paired}=await fixture(t),phone=await paired(),own=capture(),other=capture('other');
+ const {app,capture,paired,store}=await fixture(t),phone=await paired(),own=capture(),other=capture('other');
  for(const payload of [own,other])assert.equal((await app.inject({method:'POST',url:'/api/captures',headers:auth(),payload})).statusCode,201);
+ const evidence=t.mock.method(store,'evidence');
  const response=await app.inject({url:'/api/capture-browser/updates?deviceId=phone&limit=20',headers:auth(phone.token)});
+ assert.equal(evidence.mock.callCount(),1);
+ assert.deepEqual(new Set(evidence.mock.calls[0].arguments[0]),new Set([own.id,other.id]));
  assert.equal(response.statusCode,200);const page=response.json();assert.deepEqual(page.items.map((i:any)=>i.id),[own.id]);assert(page.nextCursor>0);assert.equal(JSON.stringify(page).includes('imageBase64'),false);
  assert.equal((await app.inject({url:'/api/capture-browser/updates?deviceId=other',headers:auth(phone.token)})).statusCode,200);
  for(const method of ['GET','PUT'] as const){const a=await app.inject({method,url:'/api/perception',headers:auth(phone.token),...(method==='PUT'?{payload:{}}:{})}),b=await app.inject({method,url:'/api/perception',headers:auth(),...(method==='PUT'?{payload:{}}:{})});assert.equal(a.statusCode,b.statusCode);}
@@ -336,12 +357,12 @@ test('device library reads exact capture identities across pages without grantin
  const first=await app.inject({method:'POST',url:'/api/library/device-view',headers:auth(),payload:body});
  const changed=await app.inject({method:'POST',url:'/api/library/device-view',headers:auth(),payload:{...body,source:'note',cursor:first.json().nextCursor}});assert.equal(changed.statusCode,409);
  const notes=await app.inject({method:'POST',url:'/api/library/device-view',headers:auth(),payload:{...body,source:'note'}});assert.equal(notes.json().items.length,1);assert.deepEqual(notes.json().items[0].metadata.noteOrigin,records[2].metadata!.noteOrigin);
- const count=store.list().totalCount;
+ const count=(await store.list()).totalCount;
  const invitation=await app.inject({method:'POST',url:'/api/connections/collector-invitations',headers:auth(),payload:{serverUrl:'https://generated.invalid',label:'Generated collector'}});
  const redeemed=await app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.json().invitation.code,deviceId:'collector',deviceName:'Generated collector',platform:'android'}});
  const denied=await app.inject({method:'POST',url:'/api/library/device-view',headers:auth(redeemed.json().token),payload:body});assert.equal(denied.statusCode,403);
  assert.equal((await app.inject({method:'POST',url:'/api/library/device-view',payload:body})).statusCode,401);
- assert.equal(store.list().totalCount,count,'library reads never acknowledge or alter source records');
+ assert.equal((await store.list()).totalCount,count,'library reads never acknowledge or alter source records');
 });
 
 test('device library distinguishes append-only observation versions for the same capture ID',async t=>{
@@ -360,6 +381,16 @@ test('device library distinguishes append-only observation versions for the same
  await send(original);assert.equal((await read()).matches[0].observationCount,2);
 });
 
+
+test('Central and Android share the fixed original version examples',async()=>{
+ const examples=JSON.parse(await readFile(new URL('../../../packages/shared/test-fixtures/capture-library-versions.json',import.meta.url),'utf8'));
+ assert.equal(examples.length,14);
+ for(const {name,input,hash,version} of examples){
+  const before=structuredClone(input);
+  assert.equal(captureLibraryVersion(withoutOwnerDescription(input),hash),version,name);
+  assert.deepEqual(input,before,name);
+ }
+});
 
 test('library original digest agrees with Android golden and changes for metadata-only revisions',()=>{
  const value={id:'11111111-1111-4111-8111-111111111111',deviceId:'phone',deviceName:'Generated',platform:'android',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,source:'note',ocrText:'Generated </ original 🐾\n',metadata:{version:1,observedAt:'2026-10-01T00:00:00Z',state:{batteryPercent:50.5}}};

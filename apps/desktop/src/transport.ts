@@ -34,8 +34,8 @@ export async function uploadCapture(config: Config, event: CaptureEvent, image?:
   catch { throw new TransportFailure(moteText("中央确认格式无效；队列已保留"), 'RESPONSE', response.status); }
 }
 
-export async function heartbeat(config: Config, body: object, events?: EventJournal, signal?: AbortSignal): Promise<void> {
-  if (!connectionToken(config)) return;
+export async function heartbeat(config: Config, body: object, events?: EventJournal, signal?: AbortSignal): Promise<boolean> {
+  if (!connectionToken(config)) return false;
   try {
     const response = await fetch(`${validateServerUrl(config.serverUrl)}/api/devices/heartbeat`, {
       method: 'POST', headers: { 'Accept-Language': getLocale(), 'Authorization': `Bearer ${requireConnectionToken(config)}`, 'Content-Type': 'application/json' },
@@ -43,7 +43,8 @@ export async function heartbeat(config: Config, body: object, events?: EventJour
     });
     await response.body?.cancel().catch(() => undefined);
     if (!response.ok) void events?.record('HEARTBEAT', httpFailure(response.status), { httpStatus: response.status });
-  } catch (error) { const code = failureCode(error, 'HEARTBEAT'); void events?.record('HEARTBEAT', code === 'RESPONSE' ? 'NETWORK' : code, {errorName:safeErrorName(error)}); }
+    return response.ok;
+  } catch (error) { const code = failureCode(error, 'HEARTBEAT'); void events?.record('HEARTBEAT', code === 'RESPONSE' ? 'NETWORK' : code, {errorName:safeErrorName(error)}); return false; }
 }
 
 export async function uploadCaptureBatch(config: Config, entries: { event: CaptureEvent; image?: Buffer }[], signal?: AbortSignal, onBytes?: (bytes: number) => void, onReceipt?: (id: string, status: number) => void): Promise<Map<string, number>> {

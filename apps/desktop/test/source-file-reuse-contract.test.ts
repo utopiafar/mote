@@ -37,9 +37,9 @@ it('sends actual Mac manifests to Central and reuses an authorized archive witho
     expect(paths.filter(path=>path.includes('/parts/'))).toHaveLength(1);
     expect(paths.filter(path=>path.endsWith('/commit'))).toHaveLength(1);
     expect(acks).toHaveLength(1); // The second begin received Central's reuse ACK.
-    const records = scan.items.map(item=>node.sources.getItem(source.id,item.externalId)!);
+    const records = await Promise.all(scan.items.map(async item=>(await node.sources.getItem(source.id,item.externalId))!));
     expect(records[0].captureId).not.toBe(records[1].captureId);
-    for (const record of records) expect(Buffer.concat([...node.files.bytes(record.captureId)])).toEqual(bytes);
+    for (const record of records) expect(Buffer.concat(await Array.fromAsync(node.files.bytes(record.captureId)))).toEqual(bytes);
   } finally { await node.app.close(); }
 });
 
@@ -73,7 +73,7 @@ it('retries an attempted reference manifest before publishing a newer revision',
     expect(versions[1]).toEqual(versions[0]);
     expect(versions[2].item.revision).toBe(latest.revision);
     expect(versions[2].previousRevision).toBe(versions[0].item.revision);
-    expect(node.sources.getItem(source.id,latest.externalId)?.revision).toBe(latest.revision);
+    expect((await node.sources.getItem(source.id,latest.externalId))?.revision).toBe(latest.revision);
     expect(sync.status()).toMatchObject({pending:0,blocked:0});
   }finally{await node.app.close();}
 });

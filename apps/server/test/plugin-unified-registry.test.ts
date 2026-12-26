@@ -40,7 +40,6 @@ test('T2-3 all 5 official-plugins manifests validate, plugin-center has zero bun
   // 3. Verify the bundled connectors, insight plugins, Agent View and local processors
   //    register and toggle through the exact same unified MotePluginRegistration path in buildApp
   const dir = mkdtempSync(join(tmpdir(), 'mote-t2-3-unified-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const token = 'generated-t2-3-' + randomUUID();
   const headers = { authorization: 'Bearer ' + token };
   const config: ConfigurationPlatformOptions = {
@@ -62,7 +61,7 @@ test('T2-3 all 5 official-plugins manifests validate, plugin-center has zero bun
   };
   const node = await buildApp(config, { backgroundWorker: false });
   await node.app.ready();
-  t.after(() => node.app.close());
+  t.after(async () => { try { await node.app.close(); } finally { rmSync(dir, { recursive: true, force: true }); } });
 
   const builds = (await node.app.inject({ url: '/api/plugin-builds', headers })).json<PluginBuildView[]>();
   const byId = new Map(builds.map(b => [b.id, b]));
@@ -101,7 +100,7 @@ test('T2-3 all 5 official-plugins manifests validate, plugin-center has zero bun
       headers,
       payload: {
         operationId: randomUUID(),
-        expectedRevision: node.pluginCenter.revision(),
+        expectedRevision: await node.pluginCenter.revision(),
         selection: { packageId, version: '1.0.0', configurationRevision: 0 },
       },
     });

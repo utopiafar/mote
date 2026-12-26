@@ -11,8 +11,8 @@ import type {MemoryBindingControl} from './central-contracts.js';
 const builtinModules:MemoryModuleBinding[]=[['extract','Mote extraction'],['review','Mote independent review'],['integrate','Mote integration'],['repository','Mote repository'],['retrieval','Mote retrieval']].map(([stage,name])=>({stage:stage as MemoryModuleBinding['stage'],id:'mote.'+stage,name:name!,state:'verified'}));
 const builtinPlan:MemoryPlanView={id:'mote.builtin',name:'Mote',mode:'modules',modules:builtinModules,capabilities:[],available:true,allowedActions:[]};
 
-export function builtinMemoryBindingView(automation:Pick<MemoryAutomation,'view'>):MemoryBindingView {
-  const admission=automation.view();
+export async function builtinMemoryBindingView(automation:Pick<MemoryAutomation,'view'>):Promise<MemoryBindingView> {
+  const admission=await automation.view();
   return {
     revision:admission.revision,
     generation:1,
@@ -41,7 +41,7 @@ export interface MemoryBindingControlPlatform extends PluginLifecycle {
   readonly control:MemoryControl;
   readonly port:MemoryBindingControl;
   attach(runtime:MemoryBindingControlRuntime):void;
-  accepting():boolean;
+  accepting():Promise<boolean>;
   close():Promise<void>;
 }
 
@@ -50,7 +50,7 @@ const unavailable=()=>new StoreError('Memory binding control is unavailable',503
 export function createMemoryBindingControl(dependencies:MemoryBindingControlDependencies):MemoryBindingControlPlatform {
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'='created';
   let runtime:MemoryBindingControlRuntime|undefined,control:MemoryControl|undefined,closing:Promise<void>|undefined;
-  const accepting=()=>{
+  const accepting=async()=>{
     if(phase==='created')return dependencies.automation.accepting();
     return phase==='active'&&dependencies.automation.accepting();
   };
@@ -81,9 +81,9 @@ export function createMemoryBindingControl(dependencies:MemoryBindingControlDepe
       if(phase!=='created'||runtime)throw unavailable();
       runtime=value;
     },
-    prepare(){
+    async prepare(){
       if(phase!=='created'||!runtime)throw unavailable();
-      dependencies.automation.retireLegacyBarrier();
+      await dependencies.automation.retireLegacyBarrier();
       phase='prepared';
     },
     start(){

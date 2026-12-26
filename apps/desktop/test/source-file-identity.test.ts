@@ -1,3 +1,4 @@
+import '../../server/scripts/test-environment.mjs';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {link,lstat,mkdir,mkdtemp,readFile,realpath,rename,rm,symlink,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
@@ -188,7 +189,7 @@ it('withholds absences until a returned unverified root completes verification a
   const missing=await scanSourceFiles(selected,DEFAULT_SOURCE_OPTIONS,undefined,undefined,checkpoint(first));
   await rm(join(offline,'b.md'));await rename(offline,selected);
   const next=DirectoryCatalog.prototype.next;let cut=false;
-  const spy=vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(limit,excluded){
+  const spy=vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(this:DirectoryCatalog,limit,excluded){
     const batch=await next.call(this,limit,excluded);
     if(!cut && batch.candidates.length){cut=true;return {...batch,faulted:true};}
     return batch;
@@ -218,7 +219,7 @@ it('records only a metadata version in reference mode and never calls it a full 
 it.each(['replace','modify'] as const)('rejects a %s between enumeration and the first fstat',async change=>{
   const path=join(root,'a.md');await writeFile(path,'Generated original');
   const next=DirectoryCatalog.prototype.next;
-  vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(limit,excluded){
+  vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(this:DirectoryCatalog,limit,excluded){
     const batch=await next.call(this,limit,excluded);
     if(batch.candidates.length){if(change==='replace')await rename(path,join(root,'.old'));await writeFile(path,'Generated changed body');}
     return batch;
@@ -248,7 +249,7 @@ it('does not attach a failed replacement to the previous ID when the next scan r
   const first=await scanSourceFiles(root,DEFAULT_SOURCE_OPTIONS),old=first.items[0].externalId;
   await rename(path,join(root,'.old'));await writeFile(path,'Generated replacement');
   const next=DirectoryCatalog.prototype.next;
-  const spy=vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(limit,excluded){
+  const spy=vi.spyOn(DirectoryCatalog.prototype,'next').mockImplementation(async function(this:DirectoryCatalog,limit,excluded){
     const batch=await next.call(this,limit,excluded);
     if(batch.candidates.length){await rename(path,join(root,'.replacement'));await writeFile(path,'Generated final');}
     return batch;
@@ -318,8 +319,8 @@ it('reopens the same registry identity when Central requests snapshot input reco
     expect(queued.layer).toBe('snapshot');
     await sync.flush(source,request);
     expect(sync.status().pending).toBe(0);
-    const captureId=central.sources.getItem(source.id,queued.externalId)!.captureId!;
-    central.files.releaseSnapshotInput(captureId);
+    const captureId=(await central.sources.getItem(source.id,queued.externalId))!.captureId;
+    await central.files.releaseSnapshotInput(captureId);
     const recoveryPath='/api/file-sync/v1/recovery?sourceId='+source.id;
     const {items}=await request(recoveryPath,undefined,'GET') as {items:SnapshotRecovery[]};
     const {externalId,revision,observedAt}=queued;
@@ -337,8 +338,8 @@ it('reopens the same registry identity when Central requests snapshot input reco
     await sync.flush(source,request);
     expect(paths).toContain('/api/file-sync/v1/recovery/'+captureId+'/uploads');
     expect(sync.status().pending).toBe(0);
-    expect(central.sources.history(source.id,externalId).map(item=>item.captureId)).toEqual([captureId]);
-    expect(Buffer.concat([...central.files.processingBytes(captureId)]).toString()).toBe(bytes);
+    expect((await central.sources.history(source.id,externalId)).map(item=>item.captureId)).toEqual([captureId]);
+    expect(Buffer.concat(await Array.fromAsync(central.files.processingBytes(captureId))).toString()).toBe(bytes);
     expect(await request(recoveryPath,undefined,'GET')).toEqual({items:[]});
   }finally{await central.app.close();}
 });

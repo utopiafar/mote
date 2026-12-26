@@ -58,8 +58,8 @@ test('HTTP composed personal policy reads context, reviews over 32 selected cand
  const item={externalId:'generated-diary',observedAt:at,kind:'message',layer:'original',document:{contentRole:'authored',recordedAt:'2025-02-03T00:00:00Z',timeBasis:'recorded'}};
  const inserted=await api('PUT','/api/sources/generated-composition/items',{...item,revision:'1',text:original});assert.equal(inserted.statusCode,200,inserted.body);
  await node.materialOrganizer.tick();await node.sourcePipelines.tick();
- const material=node.materials.list({sourceId:'generated-composition'}).items[0];assert.ok(material);
- const ids=node.materials.input(material.ref,['source-body'])!.evidenceIds;
+ const material=(await node.materials.list({sourceId:'generated-composition'})).items[0];assert.ok(material);
+ const ids=(await node.materials.input(material.ref,['source-body']))!.evidenceIds;
  assert.equal(ids.length,1,'select only the formal source-body output');
  const started=await api('POST','/api/memory-jobs',{evidenceIds:ids,recipes:[{id:'mote.personal-memory',version:'5'}]});assert.equal(started.statusCode,202,started.body);
  const done=await node.memoryPipeline.run(started.json().id);assert.equal(done.status,'completed',JSON.stringify({spyFailures,batches:done.batches.map(batch=>({status:batch.status,error:batch.errorCode,validation:batch.validationFailures}))}));assert.equal(done.memoryCount,40);
@@ -67,7 +67,7 @@ test('HTTP composed personal policy reads context, reviews over 32 selected cand
  assert.ok(done.batches.every(batch=>batch.strategy?.workContract==='range-evaluation@1'&&!batch.supersededBy));
  const selected=done.batches.find(batch=>batch.memoryIds.length===40)!;assert.ok(selected);assert.equal(selected.coverage!.length,1,'context reads do not add coverage rows');
  const phases=calls.filter(call=>call.jobId===done.id&&call.contextRead);assert.deepEqual(phases.map(call=>call.phase),['extract','review']);
- for(const id of done.memoryIds){const memory=node.memories.get(id)!;assert.equal(memory.reviewReceipt?.decision,'independent');assert.notEqual(memory.reviewReceipt?.draftRunId,memory.reviewReceipt?.reviewRunId);assert.ok(memory.evidence!.some(span=>span.offset===3200&&span.quote===continuation));}
+ for(const id of done.memoryIds){const memory=(await node.memories.get(id))!;assert.equal(memory.reviewReceipt?.decision,'independent');assert.notEqual(memory.reviewReceipt?.draftRunId,memory.reviewReceipt?.reviewRunId);assert.ok(memory.evidence!.some(span=>span.offset===3200&&span.quote===continuation));}
  const before=calls.length;
  const changed=await api('PUT','/api/sources/generated-composition/items',{...item,revision:'2',text:'Generated replacement diary; the earlier choices are withdrawn.'});assert.equal(changed.statusCode,200,changed.body);
  const verify=async()=>{
@@ -75,7 +75,7 @@ test('HTTP composed personal policy reads context, reviews over 32 selected cand
   const page=await api('GET','/api/memory-jobs');assert.equal(page.statusCode,200,page.body);const summary=page.json().items.find((row:{id:string})=>row.id===done.id);assert.ok(summary);
   assert.equal(detail.status,'superseded');assert.equal(detail.failedBatches,0);assert.equal(detail.supersededBatches,detail.totalBatches);assert.equal(detail.completedBatches,0);
   assert.equal(summary.status,'superseded');assert.equal(summary.failedBatches,0);assert.equal(summary.supersededBatches,detail.supersededBatches);
-  assert.equal(node.memories.list({limit:100}).length,0);assert.equal(calls.length,before,'a source correction must not authorize fresh model work');
+  assert.equal((await node.memories.list({limit:100})).length,0);assert.equal(calls.length,before,'a source correction must not authorize fresh model work');
   return detail;
  };
  const invalidated=await verify();await node.app.close();await open();

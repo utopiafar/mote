@@ -10,7 +10,9 @@ import type { ClientPage, DesktopApi, Status } from './contracts';
 /** The renderer bridge names only channels declared by the build inventory;
  * plugin scopes and host primitives enforce sender, frame and capability. */
 const api: DesktopApi = {
-  initialAppearance: ipcRenderer.sendSync(hostChannels.appearanceInitial),
+  // Electron can preload an initial blank document before the local page.
+  initialAppearance: process.isMainFrame && location.protocol === 'file:'
+    ? ipcRenderer.sendSync(hostChannels.appearanceInitial) : null,
   setAppearance: preference => ipcRenderer.invoke(hostChannels.setAppearance,preference),
   onAppearance: callback => {
     const handler=(_event: Electron.IpcRendererEvent,value: DesktopApi['initialAppearance'])=>callback(value);
@@ -123,4 +125,4 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener(pushChannels.status, handler);
   },
 };
-contextBridge.exposeInMainWorld('mote', api);
+if (api.initialAppearance) contextBridge.exposeInMainWorld('mote', api);

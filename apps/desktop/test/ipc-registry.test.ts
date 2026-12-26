@@ -78,11 +78,40 @@ describe('IpcRegistry', () => {
 
     const quitting = host.requestQuit();
     expect(host.signal.aborted).toBe(true);
-    expect(fake.has('mote:dup')).toBe(false);
+    expect(host.requestQuit()).toBe(quitting);
+    expect(await fake.invoke('mote:dup', {senderId:7,frameIsMain:true,windowRole:'main'}))
+      .toEqual({ok:false,denial:'closing'});
     expect(() => host.handle({channel: 'mote:late'}, () => 'no')).toThrow(/shutting down/);
     releaseDrain();
     await quitting;
+    expect(fake.has('mote:dup')).toBe(false);
+    expect(fake.removed).toEqual(['mote:dup']);
     expect(order).toEqual(['drain-start', 'drain-end', 'dispose']);
+  });
+
+  it('keeps the closing fence until the last renderer and the durable drains both finish', async () => {
+    const fake = makeRouter(), host = new IpcRegistry(fake.router);
+    const view = {senderId:7,frameIsMain:true,windowRole:'main'} as const;
+    let calls = 0;
+    const read = Promise.withResolvers<string>(), closed = Promise.withResolvers<void>();
+    host.registerWindow(7,'main');
+    for (const channel of ['content-local','get-status','update-status']) {
+      host.handle({channel}, () => { calls++; return read.promise; });
+    }
+    host.onQuit(async () => { await closed.promise; host.unregisterWindow(7); });
+    const accepted = fake.invoke('content-local',view);
+    const quitting = host.requestQuit();
+    read.resolve('already accepted');
+    expect(await accepted).toEqual({ok:true,value:'already accepted'});
+    for (const channel of ['content-local','get-status','update-status']) {
+      expect(await fake.invoke(channel,view)).toEqual({ok:false,denial:'closing'});
+    }
+    expect(calls).toBe(1);
+    expect(fake.removed).toEqual([]);
+    closed.resolve();
+    await quitting;
+    expect(host.windows.size).toBe(0);
+    expect(fake.removed).toEqual(['content-local','get-status','update-status']);
   });
 
   it('electronIpcRouter unwraps ok envelopes and throws on denial', async () => {

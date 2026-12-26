@@ -27,9 +27,9 @@ test('QA1-01 J1 first day: add a collector, connect a calendar, start onboarding
             : answer('Generated onboarding answer'),
     });
     const note = await createNote(api, 'Generated first-day observation');
-    seedMemory(node, {title: 'Generated owner preference', statement: 'Generated first-day Memory', noteId: note});
-    seedCard(node, {kind: 'suggestion', title: 'Generated first-day idea', noteId: note});
-    seedCard(node, {kind: 'activity', title: 'Generated first-day activity', noteId: note, category: '工作', gist: 'Generated first-day feed'});
+    await seedMemory(node, {title: 'Generated owner preference', statement: 'Generated first-day Memory', noteId: note});
+    await seedCard(node, {kind: 'suggestion', title: 'Generated first-day idea', noteId: note});
+    await seedCard(node, {kind: 'activity', title: 'Generated first-day activity', noteId: note, category: '工作', gist: 'Generated first-day feed'});
     const invitationResponses: unknown[] = [];
     const request = api.request;
     api.request = (async (path: string, init?: RequestInit) => {
@@ -107,11 +107,11 @@ test('QA1-02 J2 every morning: land in chat, start one idea, ignore two, then re
     await settledTurn(api, brief.conversationId, brief.messageId);
     const note = await createNote(api, 'Generated idea evidence');
     const ideas = [
-        seedCard(node, {kind: 'suggestion', title: 'Generated first idea', noteId: note}),
-        seedCard(node, {kind: 'suggestion', title: 'Generated second idea', noteId: note}),
-        seedCard(node, {kind: 'suggestion', title: 'Generated third idea', noteId: note}),
+        await seedCard(node, {kind: 'suggestion', title: 'Generated first idea', noteId: note}),
+        await seedCard(node, {kind: 'suggestion', title: 'Generated second idea', noteId: note}),
+        await seedCard(node, {kind: 'suggestion', title: 'Generated third idea', noteId: note}),
     ];
-    seedCard(node, {kind: 'activity', title: 'Generated unread activity', noteId: note, gist: 'Generated unread gist'});
+    await seedCard(node, {kind: 'activity', title: 'Generated unread activity', noteId: note, gist: 'Generated unread gist'});
 
     const ui = await mountExperience(t, api, pageHash('chat'));
     await ui.until(() => Boolean(ui.d.querySelector('textarea[aria-label="向 Mote 提问"]')), 'chat landing page');
@@ -196,9 +196,9 @@ test('QA1-04 J4 follow a promise by person, hand it to Mote, then see the overdu
     });
     const promiseText = 'Generated group conversation promise';
     const note = await createNote(api, promiseText);
-    const person = seedMemory(node, {title: '周雨', statement: 'Generated person', noteId: note});
+    const person = await seedMemory(node, {title: '周雨', statement: 'Generated person', noteId: note});
     const deadline = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const commitment = seedCommitment(node, {
+    const commitment = await seedCommitment(node, {
         title: 'Generated design draft promise', noteId: note, quote: promiseText,
         personMemoryId: person.id, deadlineAt: deadline, progress: 'Generated progress from yesterday',
         progressAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
@@ -213,7 +213,7 @@ test('QA1-04 J4 follow a promise by person, hand it to Mote, then see the overdu
     await ui.click(ui.button('照做', row!));
     await ui.until(() => Boolean(row!.querySelector('.goals-follow')?.textContent?.includes('已交给 Mote')), 'follow handed to Mote');
 
-    const reminder = seedCard(node, {kind: 'activity', title: 'Generated overdue reminder', noteId: note, reminderReason: 'Generated deadline passed', category: '工作'});
+    const reminder = await seedCard(node, {kind: 'activity', title: 'Generated overdue reminder', noteId: note, reminderReason: 'Generated deadline passed', category: '工作'});
     await ui.click(ui.d.querySelector('[data-nav-item="feed"]')!);
     await ui.until(() => Boolean(ui.d.querySelector(`.feed-row[data-card-id="${reminder.id}"]`)), 'overdue reminder in Feed');
     await ui.click(ui.button('未读'));
@@ -231,13 +231,14 @@ test('QA1-05 J5 correct an understanding in chat, see the Memory update, and use
                 // The generated model records the corrected understanding as a
                 // new published interpretation; the exact correction UI is
                 // covered by the Memory page tests.
-                seedMemory(node, {title: '林舟', statement: 'Generated: 林舟是我的朋友。', noteId: correctionNote});
+                await seedMemory(node, {title: '林舟', statement: 'Generated: 林舟是我的朋友。', noteId: correctionNote});
                 corrected = true;
                 return answer('Generated correction saved');
             }
             if (input.question.includes('林舟')) {
-                const row = node.store.db.prepare("SELECT json FROM memories WHERE json_extract(json,'$.title')='林舟' AND json_extract(json,'$.status')='published' AND json_extract(json,'$.supersededBy') IS NULL ORDER BY rowid DESC LIMIT 1").get() as {json?: string} | undefined;
-                const statement = row?.json ? (JSON.parse(row.json) as {statement: string}).statement : 'Generated missing understanding';
+                const current = (await node.memories.list({order:'created',level:'detail'})).find(memory =>
+                    memory.title === '林舟' && memory.status === 'published' && !memory.supersededBy);
+                const statement = current && 'statement' in current ? current.statement : 'Generated missing understanding';
                 return answer('Generated understanding: ' + statement, {evidenceDependencies: {version: 1, complete: true, ids: [note]}});
             }
             return answer('Generated answer');
@@ -245,7 +246,7 @@ test('QA1-05 J5 correct an understanding in chat, see the Memory update, and use
     });
     const note = await createNote(api, 'Generated person evidence');
     const correctionNote = await createNote(api, 'Generated: 林舟是我的朋友。');
-    memoryId = seedMemory(node, {title: '林舟', statement: 'Generated: 林舟是同事。', noteId: note}).id;
+    memoryId = (await seedMemory(node, {title: '林舟', statement: 'Generated: 林舟是同事。', noteId: note})).id;
     const ui = await mountExperience(t, api, pageHash('chat'));
     await ui.until(() => Boolean(ui.d.querySelector('textarea[aria-label="向 Mote 提问"]')), 'chat landing page');
 
@@ -261,11 +262,10 @@ test('QA1-05 J5 correct an understanding in chat, see the Memory update, and use
     await ui.until(() => Boolean(ui.d.querySelector('.memory-page-row')), 'Memory page after correction');
     assert.match(ui.d.querySelector('.memory-page')!.textContent!, /Generated: 林舟是我的朋友。/);
 
-    // Owner-local chat identity is deletable; the follow-up starts a clean
-    // conversation instead of inheriting a stale evidence lineage.
-    node.store.db.prepare('DELETE FROM conversation_turns').run();
-    node.store.db.prepare('DELETE FROM conversations').run();
-    node.store.db.prepare("DELETE FROM runtime_state WHERE key='main-conversation-id'").run();
+    // Delete the conversation through Central to start a fresh evidence lineage.
+    const original = await node.conversations.main();
+    assert.equal((await node.conversations.delete(original.id)).deleted, 1);
+    assert.notEqual((await node.conversations.main()).id, original.id);
     resources(api).invalidate(key => key.startsWith('/api/conversations'));
     await ui.click(ui.d.querySelector('[data-nav-item="chat"]')!);
     await ui.until(() => Boolean(ui.d.querySelector('textarea[aria-label="向 Mote 提问"]')), 'chat after memory correction');
@@ -341,7 +341,7 @@ test('QA1-07 J7 add Notion: install from Skills, configure and connect it, then 
     // The injected API has no event stream. Refresh on the real worker's
     // acknowledgement, as the mounted application would on a plugin event.
     const refreshPlugins = () => act(async () => {resources(api).invalidate(key => key === '/api/plugins');});
-    await ui.until(() => node.pluginCenter.view().packages.some(pkg => pkg.name.includes('Notion') && pkg.state === 'installed'), 'package installation');
+    await ui.until(async () => (await node.pluginCenter.view()).packages.some(pkg => pkg.name.includes('Notion') && pkg.state === 'installed'), 'package installation');
     await refreshPlugins();
     await ui.until(() => [...ui.d.querySelectorAll('.provider-card')].some(card => card.textContent?.includes('Notion') && card.textContent?.includes('已安装')), 'installed Notion package in the plugin center', 20000);
 
@@ -396,11 +396,11 @@ test('QA1-07 J7 add Notion: install from Skills, configure and connect it, then 
         .find(button => button.textContent?.trim() === label);
     await ui.until(() => Boolean(instanceAction('核验能力')), 'Notion instance check action', 30000);
     await ui.click(instanceAction('核验能力')!);
-    await ui.until(() => node.pluginCenter.view().instances.some(item => item.observed === 'ready'), 'instance capability check');
+    await ui.until(async () => (await node.pluginCenter.view()).instances.some(item => item.observed === 'ready'), 'instance capability check');
     await refreshPlugins();
     await ui.until(() => {const action = instanceAction('启用'); return Boolean(action && !action.disabled);}, 'Notion instance checked and ready to enable', 30000);
     await ui.click(instanceAction('启用')!);
-    await ui.until(() => node.pluginCenter.view().instances.some(item => item.desired && item.observed === 'ready'), 'instance enablement');
+    await ui.until(async () => (await node.pluginCenter.view()).instances.some(item => item.desired && item.observed === 'ready'), 'instance enablement');
     await refreshPlugins();
     await ui.until(() => Boolean(instanceAction('停用')), 'Notion instance enabled', 30000);
 

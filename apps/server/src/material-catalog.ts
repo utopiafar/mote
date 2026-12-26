@@ -1,29 +1,12 @@
+import {formatEvidenceRef} from '@mote/shared';
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import type {LibraryTypeDescriptor,LibrarySourceFacet,LibraryMaterialType} from '@mote/shared';
 import type {Context} from '@deepseek-ai/cordis';
 import {z} from 'zod';
+import type {NoteReplacement} from './material-note-identity.js';
 import type {MaterialStore} from './materials.js';
+import {archiveSourceVisibleSql} from './file-access.js';
 import {StoreError} from './evidence-store.js';
-import type {DatabaseSync} from 'node:sqlite';
-import {installSchemaPlan,schemaObjectsExist,type SchemaInstallation,type SchemaObject} from './schema-installation.js';
-import {materialHeadsPrerequisite} from './unified-storage.js';
-
-const materialCatalogObjects=[
- {type:'index',name:'material_catalog_order'},
- {type:'index',name:'material_catalog_source_order'},
-] as const satisfies readonly SchemaObject[];
-export const materialCatalogSchemaInstallation={
- owner:'material-catalog',requires:[],prerequisites:[materialHeadsPrerequisite],install:materialCatalogSchema,
-} as const satisfies SchemaInstallation;
-function materialCatalogSchema(db:DatabaseSync){
- db.exec(`DROP TRIGGER IF EXISTS material_catalog_insert;
-        DROP TRIGGER IF EXISTS material_catalog_update;
-        DROP TRIGGER IF EXISTS material_catalog_delete;
-        DROP TABLE IF EXISTS material_catalog_generation;
-        CREATE INDEX IF NOT EXISTS material_catalog_order ON material_state(current,COALESCE(json_extract(metadata_json,'$.last_at'),json_extract(metadata_json,'$.first_at'),updated_at) DESC,item_id DESC) WHERE kind='material_head';
-        CREATE INDEX IF NOT EXISTS material_catalog_source_order ON material_state(current,strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(metadata_json,'$.last_at'),json_extract(metadata_json,'$.first_at'),updated_at)) DESC,item_id DESC) WHERE kind='material_head';`);
-}
-
 const anchor=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/).refine(value=>!value.includes('://')&&!value.startsWith('/'),'Presentation anchors cannot be URLs or paths');
 const descriptor=z.object({id:anchor,kind:anchor,schemaVersion:z.number().int().positive(),label:z.string().min(1).max(120),card:anchor.optional(),detail:anchor.optional(),panels:z.array(anchor).max(16).optional(),actions:z.array(anchor).max(16).optional()}).strict();
 /** Owned by materials. A missing renderer never removes stored history. */
@@ -45,12 +28,42 @@ export class MaterialCatalog {
   readonly registry=new MaterialCatalogRegistry();
   private secret=randomBytes(32);
   constructor(private materials:MaterialStore){}
-  generation(){
-    const db=this.materials.store.db;
-    if(!schemaObjectsExist(db,materialCatalogObjects))installSchemaPlan(db,[materialCatalogSchemaInstallation]);
-    const row=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(updated_at),'') u,COALESCE(SUM(CAST(json_extract(metadata_json,'$.sequence') AS INTEGER)),0) s,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) r,COALESCE(SUM(CAST(COALESCE(json_extract(metadata_json,'$.min_visible_sequence'),1) AS INTEGER)),0) v FROM material_state WHERE kind='material_head'").get() as {n:number;u:string;s:number;r:number;v:number};
-    return `${row.n}:${row.u}:${row.s}:${row.r}:${row.v}`;
+  async generation(){
+    const row=await this.materials.store.db.get<{generation:string}>(`SELECT concat_ws(':',count(*),
+        coalesce(extract(epoch from max(updated_at)),0),coalesce(sum((metadata_json->>'sequence')::bigint),0),
+        count(*) FILTER (WHERE NOT current),coalesce(sum(coalesce((metadata_json->>'min_visible_sequence')::bigint,1)),0)) AS generation
+        FROM material_state WHERE kind='material_head'`);
+    return row!.generation;
   }
+ async browseGeneration(){
+  const epoch=await this.materials.store.db.get<{version:string}>(`SELECT concat_ws(':',(SELECT COALESCE(MAX(seq),0) FROM changes),
+   count(*),max(updated_at),count(*) FILTER(WHERE enabled AND NOT excluded),
+   md5(jsonb_agg(jsonb_build_array(id,name) ORDER BY id)::text)) AS version FROM sources`);
+  return (await this.generation())+':'+epoch!.version;
+ }
+ // Only an exact, visible singleton note replacement can suppress its original.
+ async noteReplacements(ids:string[],materialIds:string[]=[]){
+  const result=new Map<string,NoteReplacement[]>();
+  if(!ids.length&&!materialIds.length)return result;
+  const rows=await this.materials.store.db.all<NoteReplacement>(`
+    SELECT h.item_id AS id,h.revision AS material_revision,m.target_id AS ref,m.metadata_json->>'source_revision' AS revision,b.metadata_json->>'anchor_id' AS anchor
+    FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision'
+    JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
+    LEFT JOIN material_state b ON m.metadata_json->>'source_revision' IS NULL AND b.kind='material_block'
+      AND b.item_id=h.item_id AND b.revision=h.revision AND b.metadata_json->>'block_id'='record'
+    WHERE h.kind='material_head' AND h.metadata_json->>'kind'='mote.note' AND h.current
+      AND (h.metadata_json->>'sequence')::bigint>=coalesce((h.metadata_json->>'min_visible_sequence')::bigint,1)
+      AND (r.metadata_json->>'member_count')::int=1
+      AND m.target_type='capture' AND (m.target_id=ANY($1::text[]) OR h.item_id=ANY($2::text[]))
+      AND r.metadata_json#>>'{manifest,coverage,state}'='complete'
+      AND ((m.metadata_json->>'source_revision' IS NOT NULL AND r.metadata_json#>>'{manifest,fidelity,state}'='lossless')
+        OR (b.metadata_json->>'anchor_id' IS NOT NULL AND r.metadata_json#>>'{manifest,fidelity,state}'='derived'))
+      AND r.metadata_json#>>'{manifest,retention,original}'='retained'`,[ids.map(id=>formatEvidenceRef('capture',id)),materialIds]);
+  for(const row of rows){
+    const values=result.get(row.ref)??[];values.push(row);result.set(row.ref,values);
+  }
+  return result;
+ }
   private seal(value:unknown){const payload=Buffer.from(JSON.stringify(value)).toString('base64url');return payload+'.'+createHmac('sha256',this.secret).update(payload).digest('base64url');}
   private open(cursor:string):{scope:string;generation:string;inner:string}{
     try{const [payload,signature,...extra]=cursor.split('.');if(extra.length||!payload||!signature)throw Error();
@@ -61,15 +74,33 @@ export class MaterialCatalog {
   }
   sealPosition(value:{scope:string;generation:string;inner:string}){return this.seal(value);}
   openPosition(cursor:string){return this.open(cursor);}
-  list(args:CatalogQuery,ownerIdentity:string){
-    const {cursor,...filter}=args,generation=this.generation();
+  private lastBrowseFacets?:{key:string;value:Awaited<ReturnType<MaterialCatalog['facets']>>};
+  async browseFacets(generation:string,ownerIdentity:string){
+    // One bounded entry. Never cache records, delivery decisions or an
+    // uncommitted view (a rolled-back generation may subsequently recur).
+    const key=hash([generation,ownerIdentity,this.registry.revision]);
+    if(this.materials.store.db.inTransaction)return this.facets();
+    if(this.lastBrowseFacets?.key===key)return structuredClone(this.lastBrowseFacets.value);
+    const value=await this.facets();
+    this.lastBrowseFacets={key,value};
+    return structuredClone(value);
+  }
+  async facets(){
+    // Metadata-only facets are bounded. Archived plugin labels fall back to stable source IDs.
+    const sources=await this.materials.store.db.all(`SELECT h.content_text id,COUNT(*) count,max(s.name) label
+      FROM material_state h LEFT JOIN sources s ON s.id=h.content_text WHERE h.kind='material_head' AND h.current
+      AND ${archiveSourceVisibleSql('h.content_text')}
+      AND (h.metadata_json->>'sequence')::int>=COALESCE((h.metadata_json->>'min_visible_sequence')::int,1)
+      GROUP BY h.content_text ORDER BY h.content_text LIMIT 201`);
+    const facets:LibrarySourceFacet[]=sources.slice(0,200).map(s=>({id:String(s.id),label:String(s.label??s.id).slice(0,120),count:Number(s.count)}));
+    return {...this.registry.describe(),sources:facets,sourcesTruncated:sources.length>200};
+  }
+  async list(args:CatalogQuery,ownerIdentity:string){
+    const {cursor,...filter}=args,generation=await this.generation();
     const scope=hash([ownerIdentity,{sourceId:filter.sourceId??null,kind:filter.kind??null,type:filter.type??null,deviceId:filter.deviceId??null,after:filter.after??null,before:filter.before??null,query:filter.query??null,limit:filter.limit??24},this.registry.revision]);
     const position=cursor?this.open(cursor):undefined;
     if(position&&(position.scope!==scope||position.generation!==generation))throw new StoreError('Library cursor changed; restart browsing',409);
-    const page=this.materials.list({...filter,limit:filter.limit??24,cursor:position?.inner,order:'source'});
-    // Metadata-only facets are bounded. Archived plugin labels fall back to stable source IDs.
-    const sources=this.materials.store.db.prepare(`SELECT h.content_text id,COUNT(*) count,json_extract(s.config_json,'$.name') label FROM material_state h LEFT JOIN sources s ON s.id=h.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL WHERE h.kind='material_head' AND h.current=1 AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) GROUP BY h.content_text ORDER BY h.content_text LIMIT 201`).all();
-    const facets:LibrarySourceFacet[]=sources.slice(0,200).map(s=>({id:String(s.id),label:String(s.label??s.id).slice(0,120),count:Number(s.count)}));
-    return {...this.registry.describe(),items:page.items,sources:facets,sourcesTruncated:sources.length>200,nextCursor:page.nextCursor?this.seal({scope,generation,inner:page.nextCursor}):null};
+    const page=await this.materials.list({...filter,limit:filter.limit??24,cursor:position?.inner,order:'source'});
+    return {...await this.facets(),items:page.items,nextCursor:page.nextCursor?this.seal({scope,generation,inner:page.nextCursor}):null};
   }
 }

@@ -62,7 +62,7 @@ function gateOriginalReads(files:any,control:{position:'start'|'end';gate:Promis
 }
 
 const defer=()=>{let resolve!:()=>void;const promise=new Promise<void>(r=>resolve=r);return{promise,resolve};};
-async function until(condition:()=>boolean,what:string){const deadline=Date.now()+10000;while(!condition()){assert.ok(Date.now()<deadline,'timed out waiting for '+what);await new Promise(r=>setTimeout(r,10));}}
+async function until(condition:()=>boolean|Promise<boolean>,what:string){const deadline=Date.now()+10000;while(!await condition()){assert.ok(Date.now()<deadline,'timed out waiting for '+what);await new Promise(r=>setTimeout(r,10));}}
 
 test('file thumbnail honors the content-route access contract and caches by original identity',async t=>{
   const {app,connections,files,headers}=await setup(t);
@@ -398,7 +398,7 @@ test('file thumbnails negotiate WebP, support ETag 304 with live access checks, 
     assert.equal(afterDelete.statusCode,404,'live access check must override 304 after deletion');
 
     // Deleting the capture immediately purges its persisted blob thumbnails from disk too.
-    secondRun.store.delete(capId);
+    await secondRun.store.delete(capId);
     assert.equal(readdirSync(cacheDir).length,0,'capture deletion must purge remaining capture thumbnails from disk');
   }finally{
     await secondRun.app.close();

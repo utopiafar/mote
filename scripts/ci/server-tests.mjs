@@ -12,7 +12,7 @@ const groups = {
   query: /^(?:query-|context-|scoped-query|citation|conversation|agent-view|indexer|vector|semantic-context)/,
   settings: /^(?:model-|connection|connector|plugin-|runtime-|update|notification|managed-calendar|calendar|feature-pack)/,
 };
-const foundational = /^(?:app|index|store|sqlite-database|materials|material-evidence|evidence-reader|memory|memory-pipeline|execution-engine|processing-runtime|provider-admission|file-processing|memory-strategies|sources|files|config|auth|authorization)\.[^.]+$/;
+const foundational = /^(?:app|index|store|pg-database|pg-runtime|pg-schema|ingest-pipeline|assets|materials|material-evidence|evidence-reader|memory|memory-pipeline|execution-engine|processing-runtime|provider-admission|file-processing|memory-strategies|sources|files|config|auth|authorization)\.[^.]+$/;
 export function serverGroups(paths) {
   const selected = new Set();
   for (const path of paths.filter(path => path.startsWith('apps/server/'))) {

@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -15,10 +16,10 @@ import {DEFAULT_LOG_RETENTION,type LogRetention} from '../src/log-retention-conf
 
 async function engineFixture(t:import('node:test').TestContext){
   const dir=mkdtempSync(join(tmpdir(),'mote-pr1-engine-'));
-  const store=new Store(dir);
+  const store=await openTestStore(dir);
   let now=1_700_000_000_000;
   const engine=new ExecutionEngine(store,()=>now);
-  t.after(async()=>{await engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
+  t.after(async()=>{await engine.close();await store.close();rmSync(dir,{recursive:true,force:true});});
   return {dir,store,engine,now:()=>now,advance:(ms:number)=>{now+=ms;}};
 }
 
@@ -58,15 +59,18 @@ test('shared dynamic runStep pool contention backs off without 1ms spin and wake
     commit:()=>{},
   });
 
-  const a=engine.enqueue('op:a','parent.pipeline',{},{id:'parent-a'});
-  const b=engine.enqueue('op:b','parent.summary',{},{id:'parent-b'});
+  const a=await engine.enqueue('op:a','parent.pipeline',{},{id:'parent-a'});
+  const b=await engine.enqueue('op:b','parent.summary',{},{id:'parent-b'});
   const drainingA=engine.drain([a]);
   await entered;
 
   // Trigger parent-b while file-work (limit 1) is held by parent-a.
   await engine.tick();
-  for(let i=0;i<10;i++)await new Promise<void>(r=>setImmediate(r));
-  const waitingB=engine.get(b)!;
+  await t.waitFor(async()=>{
+    assert.equal(summaryStarts,1);
+    assert.equal((await engine.get(b))?.state,'waiting');
+  });
+  const waitingB=(await engine.get(b))!;
   assert.equal(waitingB.state,'waiting');
   assert.equal(waitingB.attempts,0,'capacity wait must not consume execution attempts');
   assert.ok(waitingB.availableAt>=now()+10_000,'must use conservative fallback delay, never 1ms spin');
@@ -76,8 +80,8 @@ test('shared dynamic runStep pool contention backs off without 1ms spin and wake
   releaseHolder();
   await drainingA;
   await engine.drain([b]);
-  assert.equal(engine.get(a)?.state,'succeeded');
-  assert.equal(engine.get(b)?.state,'succeeded');
+  assert.equal((await engine.get(a))?.state,'succeeded');
+  assert.equal((await engine.get(b))?.state,'succeeded');
   assert.equal(summaryInnerRuns,1);
 });
 
@@ -85,19 +89,19 @@ test('startup recovery cancels ephemeral embedding.query.* steps and clears expi
   const {store,engine,now}=await engineFixture(t);
   const ops=new Operations(store);
   const ts=now();
-  store.db.prepare(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,optional,recovery_deadline,created_at,updated_at)
-    VALUES('emb-1','query:q1','embedding.query.emb-1','embedding.query','{}','running',1,1,0,?,?)`).run(ts,ts);
-  store.db.prepare(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,optional,recovery_deadline,created_at,updated_at)
-    VALUES('q-main','query:q1','query.main','query','{}','succeeded',1,0,0,?,?)`).run(ts,ts);
-  store.db.prepare(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,optional,recovery_deadline,created_at,updated_at)
-    VALUES('inactive-1','op:old','unregistered.kind','old','{}','waiting',0,0,?,?,?)`).run(ts-1000,ts-2000,ts-2000);
+  await store.db.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,optional,recovery_deadline,created_at,updated_at)
+    VALUES('emb-1','query:q1','embedding.query.emb-1','embedding.query','{}','running',true,true,0,$1,$2)`, [ts,ts]);
+  await store.db.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,optional,recovery_deadline,created_at,updated_at)
+    VALUES('q-main','query:q1','query.main','query','{}','succeeded',true,false,0,$1,$2)`, [ts,ts]);
+  await store.db.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,optional,recovery_deadline,created_at,updated_at)
+    VALUES('inactive-1','op:old','unregistered.kind','old','{}','waiting',false,false,$1,$2,$3)`, [ts-1000,ts-2000,ts-2000]);
 
   await engine.tick();
-  const emb=store.db.prepare('SELECT state,active FROM jobs WHERE id=?').get('emb-1') as {state:string;active:number};
+  const emb=await store.db.get('SELECT state,active FROM jobs WHERE id=$1', ['emb-1']) as {state:string;active:boolean};
   assert.equal(emb.state,'cancelled');
-  assert.equal(emb.active,0);
-  assert.equal(ops.detail('query:q1').operation.state,'succeeded','ephemeral embedding.query must not pin parent operation to waiting');
-  const inactive=store.db.prepare('SELECT recovery_deadline FROM jobs WHERE id=?').get('inactive-1') as {recovery_deadline:number};
+  assert.equal(emb.active,false);
+  assert.equal((await ops.detail('query:q1')).operation.state,'succeeded','ephemeral embedding.query must not pin parent operation to waiting');
+  const inactive=await store.db.get('SELECT recovery_deadline FROM jobs WHERE id=$1', ['inactive-1']) as {recovery_deadline:number};
   assert.equal(inactive.recovery_deadline,0,'expired inactive unregistered row must clear recovery_deadline');
 });
 
@@ -109,23 +113,20 @@ test('MemoryPhaseOutputs.reconcileOrphans deactivates orphaned waiting memory.ph
   const ts=now(),iso=new Date(ts).toISOString();
 
   // Seed a completed memory_job with an orphaned waiting memory.phase.* row (matching live vault failure mode).
-  store.db.prepare("INSERT INTO memory_jobs(id,created_at,json) VALUES(?,?,?)")
-    .run('job-done',iso,JSON.stringify({id:'job-done',status:'completed'}));
-  store.db.prepare("INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)")
-    .run('batch-done','job-done',0,JSON.stringify({id:'batch-done',status:'completed'}));
-  store.db.prepare(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,error,created_at,updated_at)
-    VALUES('batch-done','memory:job-done','memory.batch','memory.batch','{"jobId":"job-done","batchId":"batch-done"}','succeeded',1,NULL,?,?)`).run(ts,ts);
-  store.db.prepare(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,error,created_at,updated_at)
-    VALUES('memory-phase:orphan','memory:job-done','memory.phase.memory-phase:orphan','memory.phase',?,'waiting',1,'interrupted',?,?)`)
-    .run(JSON.stringify({jobId:'job-done',batchId:'batch-done',phase:'extract',inputHash:'h1',generation:'g1'}),ts,ts);
+  await store.db.run("INSERT INTO memory_jobs(id,created_at,json) VALUES($1,$2,$3)", ['job-done',iso,JSON.stringify({id:'job-done',status:'completed'})]);
+  await store.db.run("INSERT INTO memory_batches(id,job_id,idx,json) VALUES($1,$2,$3,$4)", ['batch-done','job-done',0,JSON.stringify({id:'batch-done',status:'completed'})]);
+  await store.db.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,error,created_at,updated_at)
+    VALUES('batch-done','memory:job-done','memory.batch','memory.batch','{"jobId":"job-done","batchId":"batch-done"}','succeeded',true,NULL,$1,$2)`, [ts,ts]);
+  await store.db.run(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,active,error,created_at,updated_at)
+    VALUES('memory-phase:orphan','memory:job-done','memory.phase.memory-phase:orphan','memory.phase',$1,'waiting',true,'interrupted',$2,$3)`, [JSON.stringify({jobId:'job-done',batchId:'batch-done',phase:'extract',inputHash:'h1',generation:'g1'}),ts,ts]);
 
-  assert.equal(ops.detail('memory:job-done').operation.state,'waiting','before reconcile orphan pins operation to waiting');
-  const retired=phaseOutputs.reconcileOrphans();
+  assert.equal((await ops.detail('memory:job-done')).operation.state,'waiting','before reconcile orphan pins operation to waiting');
+  const retired=await phaseOutputs.reconcileOrphans();
   assert.equal(retired,1);
-  assert.equal(ops.detail('memory:job-done').operation.state,'succeeded','after reconcile operation reflects completed state');
-  const row=store.db.prepare('SELECT state,active FROM jobs WHERE id=?').get('memory-phase:orphan') as {state:string;active:number};
+  assert.equal((await ops.detail('memory:job-done')).operation.state,'succeeded','after reconcile operation reflects completed state');
+  const row=await store.db.get('SELECT state,active FROM jobs WHERE id=$1', ['memory-phase:orphan']) as {state:string;active:boolean};
   assert.equal(row.state,'superseded');
-  assert.equal(row.active,0);
+  assert.equal(row.active,false);
 });
 
 test('DiagnosticLogStore coalesces same-segment appends and avoids rewriting retention-state.json when no file is deleted',async t=>{

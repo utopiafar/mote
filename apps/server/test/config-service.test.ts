@@ -27,7 +27,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Par
   return { service, directory, file: service.path };
 }
 async function edit(file: string, change: (document: ConfigDocument) => void) { const document = parse(await fs.readFile(file, 'utf8')) as ConfigDocument; change(document); await fs.writeFile(file, stringify(document)); }
-async function until(check: () => boolean) { for (let count = 0; count < 100; count++) { if (check()) return; await delay(25); } assert.fail('Configuration operation did not settle'); }
+async function until(check: () => boolean|Promise<boolean>) { for (let count = 0; count < 100; count++) { if (await check()) return; await delay(25); } assert.fail('Configuration operation did not settle'); }
 
 test('API and external edits share one revision, preserve secrets, and restart reads the same authoritative file', async t => {
   const { service, file } = await fixture(t);

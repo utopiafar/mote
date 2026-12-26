@@ -1,4 +1,5 @@
 /** Generated originals only. Real HTTP requests continue during final commit. */
+import '../apps/server/scripts/test-environment.mjs';
 import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';

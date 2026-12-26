@@ -21,7 +21,6 @@ import { createWorkHistoryWorkspacePlugin } from './ipc/work-history-workspace';
 import { createLocalStorageBackupPlugin } from './ipc/local-storage-backup';
 import { createSystemToolsPlugin } from './ipc/system-tools';
 import { createCapabilityPublisherPlugin } from './ipc/capability-publisher';
-import type { IpcMainInvokeEvent } from 'electron';
 import { DiagnosticsRecorder } from './diagnostics';
 import { githubFeedbackUrl } from '@mote/shared/feedback';
 import { readPowerState, recognizeInvitationQr, runHelper, readInstalledApplications } from './native';
@@ -212,6 +211,7 @@ function trayIcon(status: Status): Electron.NativeImage {
   return icon;
 }
 function updateUi(status: Status): void {
+  if (quitting) return;
   status = { ...includePreparedNote(status), operations: backgroundJobs.snapshot(), storage: storageStatus(), credentialStorage: developmentProfile ? 'json' : 'system', centralOffline: centralOffline(), environment: { profile: profile.name, defaultProfile: profile.defaultProfile, dataDirectory: profile.dataDirectory } };
   if (window && !window.isDestroyed()) window.webContents.send(pushChannels.status, status);
   if (quickNoteWindow && !quickNoteWindow.isDestroyed()) quickNoteWindow.webContents.send(pushChannels.status, status);
@@ -262,9 +262,10 @@ else {
   app.on('second-instance', showWindow);
   let ipcHost: IpcRegistry | undefined;
   app.on('before-quit', event => {
-    quitting = true; void events.record('APP', 'STOPPED'); capturePlugin?.shutdown(); assistantNotifications?.close();
     if (notesSettledForQuit) return;
     event.preventDefault();
+    if (quitting) return;
+    quitting = true; void events.record('APP', 'STOPPED'); capturePlugin?.shutdown(); assistantNotifications?.close();
     void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), collector?.settleCapture(), nativeDaemon?.close(), ipcHost?.requestQuit()]).then(() => activeQueue?.close().catch(() => undefined)).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
   });
   app.on('window-all-closed', () => { /* Tray keeps the collector and durable uploader alive. */ });
@@ -439,6 +440,7 @@ else {
     capturePlugin = createCapturePlugin({
       queue, settings: () => settings, helperPath, encryptedStorageAvailable,
       onChange: updateUi, status: clientStatus, diagnostics, events, sources: localSources,
+      onConnectionVerified: () => { retryCentralWindow?.(); },
       history: syncHistory, daemon: nativeDaemon, serialize,
       background: (channel, label, operation) => backgroundJobs.run(channel, label, operation),
       guard: () => { if (recoveryRequired) throw new Error(recoveryRequired); },
@@ -543,15 +545,25 @@ else {
     window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     const mainSenderId = window.webContents.id;
     host.registerWindow(mainSenderId, 'main');
-    window.once('closed', () => host.unregisterWindow(mainSenderId));
+    window.once('closed', () => { host.unregisterWindow(mainSenderId); window = undefined; });
+    // Use normal window closure so each document tears down its polls in
+    // beforeunload. Only these two windows own the local IPC preload.
+    for (const current of [() => window, () => quickNoteWindow]) {
+      host.onQuit(() => {
+        const sender = current();
+        if (!sender || sender.isDestroyed()) return;
+        return new Promise<void>(resolve => {
+          sender.once('closed', () => resolve());
+          sender.close();
+        });
+      });
+    }
     window.on('close', event => { if (!quitting) { event.preventDefault(); window?.hide(); } });
-    const trusted = (event: IpcMainInvokeEvent) => {
-      if (!([window,quickNoteWindow].some(owned=>owned && !owned.isDestroyed() && event.sender===owned.webContents && event.senderFrame===owned.webContents.mainFrame && event.senderFrame?.url===(owned===quickNoteWindow?pageUrl+'#quick-note':pageUrl)))) throw new Error(moteText("请求来源不受信任"));
-    };
     for (const mod of [notes, library, deviceSettings, workHistory, sourcesPlugin!, capturePlugin!, localStorageBackup, systemTools, capabilityPublisher]) {
       await mod.register({ host, pageUrl });
     }
     openQuickNote=async()=>{
+      if(quitting)return;
       if(quickNoteWindow&&!quickNoteWindow.isDestroyed()){quickNoteWindow.show();quickNoteWindow.focus();return;}
       const noteWindow=new BrowserWindow({width:580,height:466,useContentSize:true,minWidth:380,minHeight:420,title:moteText('记录'),backgroundColor:appearanceBackground(),webPreferences:{preload:join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,devTools:developmentProfile}});
       quickNoteWindow=noteWindow;
@@ -564,7 +576,13 @@ else {
       noteWindow.once('closed',()=>{host.unregisterWindow(noteSenderId);nativeTheme.removeListener('updated',appearance);if(quickNoteWindow===noteWindow)quickNoteWindow=undefined;});
       await noteWindow.loadURL(pageUrl+'#quick-note');
     };
-    ipcMain.on(hostChannels.appearanceInitial ,(event)=>{trusted(event);event.returnValue=appearanceState();});
+    ipcMain.on(hostChannels.appearanceInitial, event => {
+      const frame = event.senderFrame;
+      const trusted = [window, quickNoteWindow].some(owned => owned && !owned.isDestroyed() &&
+        event.sender === owned.webContents && frame === owned.webContents.mainFrame &&
+        frame.url === (owned === quickNoteWindow ? pageUrl + '#quick-note' : pageUrl));
+      event.returnValue = trusted ? appearanceState() : null;
+    });
     // Retain authored keys: a renderer locale change does not restart the main process.
     const operationLabels: Record<string, string> = {
       [hostChannels.installedApplications]: "正在读取应用列表",
@@ -704,7 +722,7 @@ else {
     });
     centralOffline = () => centralLoader.offline;
     loadCentralWindow = () => centralLoader.load();
-    retryCentralWindow = () => { if (centralLoader.offline) void centralLoader.load(); };
+    retryCentralWindow = () => { if (!quitting) void centralLoader.retry(); };
 
     installCentralNavigationGuards(centralContents, allowedCentralOrigin, url => shell.openExternal(url));
     installCentralSessionGuards(centralContents.session, allowedCentralOrigin);
@@ -726,7 +744,10 @@ else {
         senderId: event.sender.id, mainSenderId: centralSenderId,
         frameIsMain: event.senderFrame === event.sender.mainFrame, frameUrl: event.senderFrame?.url,
       }, allowedCentralOrigin(), centralWindowOfflineUrl)) return;
-      showClientPage(event.senderFrame?.url === centralWindowOfflineUrl ? 'connection' : 'capture-sync');
+      if (event.senderFrame?.url !== centralWindowOfflineUrl) return showClientPage('capture-sync');
+      void centralLoader.retry().then(() => {
+        if (!quitting && !centralContents.isDestroyed() && centralLoader.offline) showClientPage('connection');
+      });
     });
 
     await window.loadURL(pageUrl);

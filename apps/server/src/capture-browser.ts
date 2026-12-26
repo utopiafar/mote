@@ -33,9 +33,9 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
   const timeline=new CaptureTimeline(store);
   registerDeviceLibrary(app,context);
   const {thumbnails,release:releaseThumbnails}=acquireFileThumbnails(store.directory?join(store.directory,'cache','thumbnails'):undefined);
-  const ownRecord=(req:FastifyRequest)=>{
+  const ownRecord=async (req:FastifyRequest)=>{
     const id=z.string().uuid().parse((req.params as {id:string}).id);
-    const record=id?evidenceReader.archivedEvidence([formatEvidenceRef('capture',id)],navigationScopeSchema.parse(req.query))[0]:undefined,c=credential(req);
+    const record=id?(await evidenceReader.archivedEvidence([formatEvidenceRef('capture',id)],navigationScopeSchema.parse(req.query)))[0]:undefined,c=credential(req);
     if(c)connections.assertActive(c);
     // Missing and foreign IDs share a response so collectors cannot probe other devices.
     if(!record||(c&&record.deviceId!==c.deviceId))throw new ConnectionError('capture_not_found',404,moteText("采集记录不存在或已被清理。"));
@@ -44,7 +44,8 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
   app.post('/api/capture-browser/reconcile',{bodyLimit:16384},async req=>{
     const input=z.object({deviceId:z.string().min(1).max(128),ids:z.array(z.string().uuid()).max(100)}).strict().parse(req.body);
     const c=credential(req);if(c)connections.assertOwnDevice(c,input);
-    const records=new Map(store.evidence(input.ids).filter(record=>record.deviceId===input.deviceId).map(record=>[record.id,record]));
+    const records=new Map((await store.evidence(input.ids)).filter(record=>record.deviceId===input.deviceId).map(record=>[record.id,record]));
+    if(c)connections.assertActive(c);
     // Missing, deleted and foreign IDs are indistinguishable. Presence alone is never an upload ACK.
     return {checkedAt:new Date().toISOString(),items:input.ids.map(id=>({id,state:records.has(id)?'present':'unavailable'}))};
   });
@@ -52,9 +53,10 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
   app.get('/api/capture-browser/updates',async req=>{
     const q=z.object({cursor:z.coerce.number().int().min(0).default(0),deviceId:z.string().min(1).max(128),limit:z.coerce.number().int().min(1).max(100).default(100)}).strict().parse(req.query);
     const c=credential(req);if(c)connections.assertOwnDevice(c,q);
-    const changes=store.db.prepare('SELECT seq,id,operation FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(q.cursor,q.limit);
-    const items=changes.flatMap(change=>{if(change.operation!=='upsert')return [];const r=store.evidence([String(change.id)])[0];if(!r||r.deviceId!==q.deviceId||r.source!=='screen')return [];return [{id:r.id,ocr:r.ocr,textPreview:r.ocrText.slice(0,1000),textLength:r.ocrText.length,summary:r.summary?.slice(0,1000),perception:(r as unknown as Record<string,unknown>).perception,perceptionJobs:(r as unknown as Record<string,unknown>).perceptionJobs}];});
-    return {items,nextCursor:changes.at(-1)?.seq??q.cursor};
+    const changes=await store.updates(q.cursor,q.limit);
+    const items=changes.items.flatMap(({record:r})=>{if(!r||r.deviceId!==q.deviceId||r.source!=='screen')return [];return [{id:r.id,ocr:r.ocr,textPreview:r.ocrText.slice(0,1000),textLength:r.ocrText.length,summary:r.summary?.slice(0,1000),perception:'perception' in r?r.perception:undefined,perceptionJobs:'perceptionJobs' in r?r.perceptionJobs:undefined}];});
+    if(c)connections.assertActive(c);
+    return {items,nextCursor:changes.nextCursor};
   });
   app.get('/api/capture-browser',async req=>{
     const query=range.parse(req.query),c=credential(req);
@@ -63,13 +65,13 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
       if(query.deviceId&&query.deviceId!==c.deviceId)throw new ConnectionError('connection_scope_denied',403,moteText("只能读取本设备的采集记录。"));
       query.deviceId=c.deviceId;
     }
-    return store.previews(query);
+    const result=await store.previews(query);const current=credential(req);if(current)connections.assertActive(current);return result;
   });
   const timelineOwner=(req:FastifyRequest,query:TimelineRange)=>{
     const c=credential(req);if(c){connections.assertActive(c);if(!c.deviceId||query.deviceId&&query.deviceId!==c.deviceId)throw new ConnectionError('connection_scope_denied',403,moteText('只能读取本设备的采集记录。'));query.deviceId=c.deviceId;}return c?.id??'owner';
   };
-  app.get('/api/capture-browser/timeline',async req=>{const query=timelineRange.parse(req.query),identity=timelineOwner(req,query);return timeline.page(query,identity);});
-  app.get('/api/capture-browser/timeline/members',async req=>{const {group,...query}=timelineMemberRange.parse(req.query),identity=timelineOwner(req,query);return timeline.members(query,identity,group);});
+  app.get('/api/capture-browser/timeline',async req=>{const query=timelineRange.parse(req.query),identity=timelineOwner(req,query);const result=await timeline.page(query,identity);const current=credential(req);if(current)connections.assertActive(current);return result;});
+  app.get('/api/capture-browser/timeline/members',async req=>{const {group,...query}=timelineMemberRange.parse(req.query),identity=timelineOwner(req,query);const result=await timeline.members(query,identity,group);const current=credential(req);if(current)connections.assertActive(current);return result;});
   const galleryRange=z.object({after:z.string().datetime({offset:true}),before:z.string().datetime({offset:true}),
     deviceId:z.string().min(1).max(128).optional(),appId:z.string().max(300).optional(),
     limit:z.coerce.number().int().min(1).max(60).default(20),cursor:z.string().min(1).max(2048).optional(),
@@ -78,7 +80,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
     const query=galleryRange.parse(req.query),c=credential(req);
     if(c){connections.assertActive(c);if(query.deviceId&&query.deviceId!==c.deviceId)throw new ConnectionError('connection_scope_denied',403,moteText("只能读取本设备的采集记录。"));query.deviceId=c.deviceId;}
     if(mode==='album-images'&&query.appId===undefined)throw new StoreError('Album appId is required');
-    return store.gallery(query,mode==='albums');
+    const result=await store.gallery(query,mode==='albums');const current=credential(req);if(current)connections.assertActive(current);return result;
   });
   const sessionRange=z.object({after:z.string().datetime({offset:true}),before:z.string().datetime({offset:true}),deviceId:z.string().min(1).max(128).optional(),
     limit:z.coerce.number().int().min(1).max(60).default(20),cursor:z.string().min(1).max(2048).optional(),sessionId:z.string().uuid().optional(),
@@ -86,34 +88,37 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
   app.get('/api/capture-browser/sessions',async req=>{
     const query=sessionRange.parse(req.query),c=credential(req);
     if(c){connections.assertActive(c);if(query.deviceId&&query.deviceId!==c.deviceId)throw new ConnectionError('connection_scope_denied',403,moteText("只能读取本设备的采集记录。"));query.deviceId=c.deviceId;}
-    return store.sessions(query);
+    const result=await store.sessions(query);const current=credential(req);if(current)connections.assertActive(current);return result;
   });
-  const ownImage=(req:FastifyRequest)=>{
+  const ownImage=async (req:FastifyRequest)=>{
     const id=z.string().uuid().parse((req.params as {id:string}).id),c=credential(req);
     if(c)connections.assertActive(c);
-    const record=id?evidenceReader.imageReference(formatEvidenceRef('capture',id),navigationScopeSchema.strip().parse(req.query)):undefined;
+    const record=id?await evidenceReader.imageReference(formatEvidenceRef('capture',id),navigationScopeSchema.strip().parse(req.query)):undefined;
+    if(c)connections.assertActive(c);
     if(!record||(c&&record.deviceId!==c.deviceId))throw new ConnectionError('capture_not_found',404,moteText("采集记录不存在或已被清理。"));
     return record;
   };
   app.get('/api/capture-browser/:id',async req=>{
-    const record=ownRecord(req);
+    const record=await ownRecord(req);
     // Storage identity is authoritative; a native file can also come from an import source.
-    const file=store.db.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+record.id);
+    const file=await store.db.get("SELECT item_id AS capture_id FROM file_control_state WHERE id=$1 AND kind='file_version'",['fv:'+record.id]);
     const provenance=record.provenance;
     const requiresMaterialForMemory=Boolean(provenance?.sourceId&&provenance.externalId&&
       record.source!=='screen'&&record.source!=='ui_page'&&
-      store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(provenance.sourceId));
-    const memoryMaterialRef=evidenceReader.currentMemoryMaterialRef(record);
-    const {evidencePresentationSpans:_spans,...detailed}=evidenceReader.context([record])[0] as ReturnType<typeof evidenceReader.context>[number]&{evidencePresentationSpans?:unknown};
+      await store.db.get("SELECT 1 FROM sources WHERE id=$1 AND config_json->>'id' IS NOT NULL",[provenance.sourceId]));
+    const memoryMaterialRef=await evidenceReader.currentMemoryMaterialRef(record);
+    const {evidencePresentationSpans:_spans,...detailed}=(await evidenceReader.context([record]))[0] as Awaited<ReturnType<typeof evidenceReader.context>>[number]&{evidencePresentationSpans?:unknown};
     if(credential(req)&&detailed.attributionContext){
       const {ownerAccount:_account,itemAnnotations:_items,sourceContexts:_sources,...context}=detailed.attributionContext;
       detailed.attributionContext=context;
     }
-    return {...detailed,deletion:credential(req)?{available:false,kind:null}:deletion.capability(record.id),libraryVersion:storedCaptureLibraryVersion(store,record.id)??materialEvidenceLibraryVersion(store,detailed),fileArchive:file?{captureId:record.id}:undefined,
+    const result={...detailed,deletion:credential(req)?{available:false,kind:null}:await deletion.capability(record.id),libraryVersion:await storedCaptureLibraryVersion(store,record.id)??await materialEvidenceLibraryVersion(store,detailed),fileArchive:file?{captureId:record.id}:undefined,
       requiresMaterialForMemory,...(memoryMaterialRef?{memoryMaterialRef}:{})};
+    await ownRecord(req);
+    return result;
   });
   app.get('/api/capture-browser/:id/image',async(req,reply)=>{
-    const record=ownImage(req);
+    const record=await ownImage(req);
     const {thumbnail,deviceId,source}=z.object({...navigationScopeSchema.shape,thumbnail:z.enum(['1','true']).optional()}).strict().parse(req.query);
     if((deviceId && record.deviceId!==deviceId)||(source && record.source!==source))throw new ConnectionError('capture_not_found',404,moteText('采集记录不存在或已被清理。'));
     if(!record.blobHash)throw new StoreError('Capture has no image',404);
@@ -121,7 +126,8 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
       const etag=`"img-${record.blobHash.slice(0,24)}"`;
       reply.header('ETag',etag);
       if(etagMatches(req.headers['if-none-match'],etag))return reply.code(304).send();
-      const image=store.image(record.id);
+      const image=await store.image(record.id);
+      await ownImage(req);
       return reply.type(image.mime!).send(image.bytes);
     }
     const format=negotiateThumbnailFormat(req.headers.accept);
@@ -134,15 +140,15 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
     req.raw.once('aborted',abort);reply.raw.once('close',abort);
     try{
       let bytes:Buffer;
-      try{bytes=await thumbnails.get(cacheKey,async innerSignal=>renderCaptureThumbnail(store.image(record.id).bytes,format,innerSignal),controller.signal,()=>store.hasRetainedBlob(record.blobHash!));}
-      finally{if(!controller.signal.aborted)ownImage(req);} // Re-check access and retention after asynchronous image processing for live requesters.
+      try{bytes=await thumbnails.get(cacheKey,async innerSignal=>await renderCaptureThumbnail((await store.image(record.id)).bytes,format,innerSignal),controller.signal,async ()=>await store.hasRetainedBlob(record.blobHash!));}
+      finally{if(!controller.signal.aborted)await ownImage(req);} // Re-check access and retention after asynchronous image processing for live requesters.
       return reply.type(thumbnailContentType(format)).send(bytes);
     }finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
   });
   // 100,000 valid characters may expand to 600,000 bytes through JSON escaping.
   app.post('/api/capture-browser/:id/ocr',{bodyLimit:1024*1024},async req=>{
-    const record=ownRecord(req);
-    return store.completeOcr(record.id,update.parse(req.body));
+    const record=await ownRecord(req);
+    return await store.completeOcr(record.id,update.parse(req.body));
   });
   app.addHook('onClose',async()=>{releaseThumbnails();});
 }

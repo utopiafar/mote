@@ -55,7 +55,7 @@ function browser(url: string) {
   return { local, session, href: () => href, scrollY: () => scrollY, setScrollY: (value: number) => { scrollY = value; stubGlobal('scrollY', value); } };
 }
 
-function navigation(settings = { ...defaultConfig(), serverUrl: origin, token: owner }): CentralNavigation & { launchChrome: ReturnType<typeof mock.fn>; openDefault: ReturnType<typeof mock.fn> } {
+function navigation(settings:import('../src/contracts').Config = { ...defaultConfig(), serverUrl: origin, token: owner }): CentralNavigation & { launchChrome: ReturnType<typeof mock.fn>; openDefault: ReturnType<typeof mock.fn> } {
   return { settings: () => settings, authorizationGeneration: () => 0, browserLogin: () => undefined, ensureBrowserLogin: async () => {}, platform: 'darwin', launchChrome: mock.fn(async () => undefined), openDefault: mock.fn(async () => undefined) };
 }
 

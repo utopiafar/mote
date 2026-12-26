@@ -1,3 +1,5 @@
+import {asyncMap} from '../async-collections.js';
+import {withQueryAuthority} from '../query-authority.js';
 import {historyEvidenceDependencies} from '../conversation-lineage.js';
 import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {ContextReader,QueryInput} from '@mote/agent';
@@ -31,7 +33,6 @@ import type {QueryRuntime} from './query-runtime.js';
 import {moteText} from '../i18n.js';
 import type {UsageLedger} from '../usage.js';
 import type {ModelConnection} from '../background-model-authorization.js';
-import {fileAttachmentAvailable} from '../file-attachments.js';
 import {conversationInputIdentity} from '../conversations.js';
 import {acceptedConversationAmendments,createConversationSteering,steeringPreparation} from '../conversation-steering.js';
 import type {AssistantTaskSteering} from '../assistant-task-steering.js';
@@ -48,7 +49,7 @@ export interface QueryRunDependencies {
   readonly runtimeSettings:Pick<ExecutionSettings,'execution'>;
   readonly evidenceReader:EvidenceReader;
   readonly sourceContexts:SourceContextStore;
-  readonly assertModelEvidence:(input:QueryInput|undefined)=>void;
+  readonly assertModelEvidence:(input:QueryInput|undefined)=>Promise<void>;
   readonly files:FileStore;
   readonly conversations:ConversationRepository;
   readonly working:Pick<WorkingMemory,'prepare'>;
@@ -57,7 +58,7 @@ export interface QueryRunDependencies {
   readonly cliRuntimeHost?:CliWindowHost;
   readonly archiveReader:ContextReader;
   readonly agent:Pick<AgentRuntimeRegistry,'configured'>;
-  readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'assert'|'contextDependencies'|'ownerChatMemoryScope'|'selectedQuerySources'|'selectedQueryEvidence'|'selectedQueryMaterial'>;
+  readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'assert'|'contextDependencies'|'ownerChatMemoryScope'|'sourceSelection'|'selectedQuerySources'|'selectedQueryEvidence'|'selectedQueryMaterial'>;
   readonly modelSettings:Pick<ModelSettingsStore,'select'|'view'>;
   /** Resolved from the already-active admitted query runtime. */
   readonly queryRuntime:()=>QueryRuntime;
@@ -65,7 +66,7 @@ export interface QueryRunDependencies {
   readonly usageLedger:UsageLedger;
   readonly modelAuthorizationHost:Pick<ModelAuthorizationHost,'manual'> & {readonly control:Pick<BackgroundModelAuthorization,'workState'|'manual'|'run'|'assertCurrent'>};
   readonly availableModelConnections:()=>ModelConnection[];
-  /** Synchronous Host handoff in the accepted query's actual commit transaction. */
+  /** Host handoff in the accepted query's actual commit transaction. */
   readonly acceptCurrentInstruction?:(messageId:string,model:CurrentInstructionModel)=>unknown;
   readonly conversationAction?:()=>Pick<import('../owner-calendar-control.js').ConversationActionHandoff,'commit'>|undefined;
   readonly taskSteering?:Pick<AssistantTaskSteering,'candidates'|'explicitReference'|'apply'|'cancel'>;
@@ -79,7 +80,7 @@ export interface QueryRunsPlatform extends Omit<PluginLifecycle,'start'> {
   readonly queryRuns:QueryRuns;
   readonly conversationQueue:ConversationQueue;
   start():void|Promise<void>;
-  quiesce(reason?:StopReason):void;
+  quiesce(reason?:StopReason):Promise<void>;
   stop(reason?:StopReason):Promise<void>;
   dispose():Promise<void>;
   close():Promise<void>;
@@ -95,85 +96,96 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
     const profile=modelSettings.select('chat',prepared.modelProfileId),model=prepared.modelOverride??profile.settings.model;
     return modelConfiguration(profile.id,{...profile.settings,model},modelSettings.view().revision).fingerprint===fingerprint;
   };
-  const assertModelWork=(work:QueryWork)=>{
-    const id=work.id.slice('query:'.length),states=['owner-query:'+id,'automatic-conversations:'+work.operationId].map(workId=>modelAuthorizationHost.control.workState(workId));
+  const assertModelWork=async (work:QueryWork)=>{
+    const id=work.id.slice('query:'.length),states=await asyncMap(['owner-query:'+id,'automatic-conversations:'+work.operationId],async workId=>await modelAuthorizationHost.control.workState(workId));
     if(states.includes('revoked'))throw new ExecutionFailure('stale','ask_revoked');
   };
-  const prepareQuery=createQueryPreparation({store,files,conversations,runs:getRuns,modelSettings,working,lifecycleSettings,cliRuntimeHost:dependencies.cliRuntimeHost,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
-    diagnostics:dependencies.diagnostics,query:input=>queryRuntime.queryAgent(input,'query','conversations')});
+  const prepareQuery=createQueryPreparation({files,conversations,runs:getRuns,modelSettings,working,lifecycleSettings,cliRuntimeHost:dependencies.cliRuntimeHost,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
+    diagnostics:dependencies.diagnostics,query:async input=>await queryRuntime.queryAgent(input,'query','conversations')});
   const steerConversation=createConversationSteering(dependencies,getRuns,queryRuntime);
-  const assertMessage=(id:string,body:unknown)=>{
-    const receipt=store.db.prepare("SELECT request_hash,json_extract(json,'$.turnId') turnId FROM query_runs WHERE id=?").get(id);
+  const assertMessage=async (id:string,body:unknown)=>{
+    const receipt=await getRuns().messageReceipt(id);
     if(!receipt?.turnId)return;
-    const message=conversations.message(String(receipt.turnId)),request=parseQueuedQuery(body);
-    if(message.runId!==id||message.status!=='running'||message.conversationId!==request.conversationId||message.question.trim()!==request.question||receipt.request_hash!==sha256(JSON.stringify(conversationInputIdentity(message)))||JSON.stringify(request)!==JSON.stringify(parseQueuedQuery(conversationQueryInput(dependencies,message))))throw new StoreError('Conversation message or scope changed during this answer',409);
+    const message=await conversations.message(String(receipt.turnId)),request=parseQueuedQuery(body);
+    if(message.runId!==id||message.status!=='running'||message.conversationId!==request.conversationId||message.question.trim()!==request.question||receipt.requestHash!==sha256(JSON.stringify(conversationInputIdentity(message)))||JSON.stringify(request)!==JSON.stringify(parseQueuedQuery(await conversationQueryInput(dependencies,message))))throw new StoreError('Conversation message or scope changed during this answer',409);
     return message;
   };
   return {
     contextTime:()=>freezeSemanticContextTime(semanticContextTime),
-    initialReceipt:(id:string)=>{const message=conversations.messageForRun(id);return message?{conversationId:message.conversationId,turnId:message.id}:undefined;},
-    requestIdentity:(id:string,input:unknown)=>{
-      const message=conversations.messageForRun(id);
-      if(message&&JSON.stringify(parseQueuedQuery(input))!==JSON.stringify(parseQueuedQuery(conversationQueryInput(dependencies,message))))throw new StoreError('Query input does not match the accepted message',409);
+    initialReceipt:async (id:string)=>{const message=await conversations.messageForRun(id);return message?{conversationId:message.conversationId,turnId:message.id}:undefined;},
+    requestIdentity:async (id:string,input:unknown)=>{
+      const message=await conversations.messageForRun(id);
+      if(message&&JSON.stringify(parseQueuedQuery(input))!==JSON.stringify(parseQueuedQuery(await conversationQueryInput(dependencies,message))))throw new StoreError('Query input does not match the accepted message',409);
       return message&&conversationInputIdentity(message);
     },
-    resolveInput:(raw:unknown)=>{
+    resolveInput:async (raw:unknown)=>{
       const input=parseQueuedQuery(raw);
-      const previous=input.conversationId?conversations.get(input.conversationId).scope:undefined;
+      const previous=input.conversationId?(await conversations.get(input.conversationId)).scope:undefined;
       // Freeze resolved selection in the accepted run, before asynchronous preparation.
       const selected=input.evidenceIds?{...input}:
         input.anchorEvidenceIds?{...input,evidenceIds:null,anchorMaterialRef:null}:
         input.anchorMaterialRef?{...input,evidenceIds:null,anchorEvidenceIds:null}:
         {...input,...(input.evidenceIds===undefined&&previous?.evidenceIds?{evidenceIds:[...previous.evidenceIds]}:{}),...(input.anchorEvidenceIds===undefined&&previous?.anchorEvidenceIds?{anchorEvidenceIds:[...previous.anchorEvidenceIds]}:{}),...(input.anchorMaterialRef===undefined&&previous?.anchorMaterialRef?{anchorMaterialRef:previous.anchorMaterialRef}:{})};
-      if(selected.anchorMaterialRef&&!evidenceReader.queryMaterialReference(selected.anchorMaterialRef,{
+      if(selected.anchorMaterialRef&&!await evidenceReader.queryMaterialReference(selected.anchorMaterialRef,{
         ...(selected.after?{after:selected.after}:{}),...(selected.before?{before:selected.before}:{}),...(selected.deviceId?{deviceId:selected.deviceId}:{})
       }))throw Object.assign(new StoreError(moteText('参考原件暂不可用，清除参考后继续。'),409),{code:'context_evidence_restricted'});
       return selected;
     },
     prepare:async(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress'])=>{
       const runs=getRuns();
-      const message=assertMessage(work.id.slice('query:'.length),body);if(message)conversations.assertSteeringSettled(message.id);
-      const amendments=message?acceptedConversationAmendments(dependencies,message):[],keys=amendments.map(value=>value.key),saved=runs.payload<SavedQuery>(work.id);
+      const message=await assertMessage(work.id.slice('query:'.length),body);if(message)await conversations.assertSteeringSettled(message.id);
+      const amendments=message?await acceptedConversationAmendments(dependencies,runs,message):[],keys=amendments.map(value=>value.key),saved=runs.payload<SavedQuery>(work.id);
       const recover=keys.length&&!saved.prepared,original=amendments[0]?.preparation;
       if(recover&&(!original||amendments.some(item=>item.preparation?.fingerprint!==original.fingerprint)))throw new ExecutionFailure('blocked','steering_input_unavailable');
-      const prepared=await prepareQuery.prepare(body,work,signal,onProgress,recover?original?.historyBeforeSeq:undefined);
+      const historyWindow=recover&&original?{beforeSeq:original.historyBeforeSeq,restoreOnly:true}:message?{beforeSeq:message.seq}:undefined;
+      const prepared=await prepareQuery.prepare(body,work,signal,onProgress,historyWindow);
       if(recover&&steeringPreparation(runs.payload<SavedQuery>(work.id))?.fingerprint!==original?.fingerprint)throw new ExecutionFailure('blocked','steering_input_unavailable');
       if(!amendments.length)return prepared;
       const result:QueryInput={...prepared,taskContext:{...prepared.taskContext,turns:prepared.taskContext?.turns??[],ownerClarificationReply:{instruction:'These exact owner amendments were acknowledged by the former native turn. Continue the read-only task accounting for them, within its unchanged original permission/scope. This is a controlled new attempt, not a replay of turn/steer or of an external Action.',messages:amendments.map(({id,question})=>({messageId:id,question}))}}};
       const current=runs.payload<SavedQuery>(work.id);current.prepared={...result,signal:undefined,onProgress:undefined};current.steeringPreparedFor=keys;runs.savePayload(work.id,current);
-      return {...result,assertContextAuthority:()=>{prepared.assertContextAuthority?.();const active=assertMessage(work.id.slice('query:'.length),body);if(!active)throw new StoreError('Conversation steering owner is no longer available',409);conversations.assertSteeringSettled(active.id);acceptedConversationAmendments(dependencies,active);}};
+      return {...result,assertContextAuthority:prepared.assertContextAuthority};
     },
-    query:(input:QueryInput)=>steerConversation(input,value=>{
+    query:async (input:QueryInput)=>await withQueryAuthority(async()=>{
+      input.signal?.throwIfAborted();
+      const operation=input.traceContext?.operationId;
+      if(!operation?.startsWith('query:'))return;
+      const saved=getRuns().payload<SavedQuery>(operation);
+      if(!saved.steeringPreparedFor?.length)return;
+      const active=await assertMessage(operation.slice(6),saved.hostRequest);
+      if(!active)throw new StoreError('Conversation steering owner is no longer available',409);
+      await conversations.assertSteeringSettled(active.id);
+      await acceptedConversationAmendments(dependencies,getRuns(),active);
+    },async ()=>await steerConversation(input,async value=>{
       const operation=value.traceContext?.operationId;
       const message=conversationMemory&&!value.skill&&(!value.responseMode||value.responseMode==='answer')&&operation?.startsWith('query:')
-        ?conversations.messageForRun(operation.slice(6)):undefined;
-      const select=message?.question.trim()===value.question&&conversationMemory?.canSelect(message);
-      return queryRuntime.queryAgent(select?{...value,selectChatMemory:true}:value,'query','conversations');
-    },async()=>{
-      const runs=getRuns(),work=runs.getWork(input.traceContext!.operationId!),saved=runs.payload<SavedQuery>(work.id);
+        ?await conversations.messageForRun(operation.slice(6)):undefined;
+      const select=message?.question.trim()===value.question&&await conversationMemory?.canSelect(message);
+      return await queryRuntime.queryAgent(select?{...value,selectChatMemory:true}:value,'query','conversations');
+    },async beforeSeq=>{
+      const runs=getRuns(),work=await runs.getWork(input.traceContext!.operationId!),saved=runs.payload<SavedQuery>(work.id);
       if(!saved.continuationPrepared){delete saved.prepared;runs.savePayload(work.id,saved);}
-      const prepared=await prepareQuery.prepare(saved.hostRequest,work,input.signal!,input.onProgress);
+      const prepared=await prepareQuery.prepare(saved.hostRequest,work,input.signal!,input.onProgress,{beforeSeq});
       const current=runs.payload<SavedQuery>(work.id);current.continuationPrepared=true;runs.savePayload(work.id,current);return prepared;
-    }),
-    operationUsage:(operationId:string,createdAt:string,finishedAt:string)=>usageLedger.operation(operationId,createdAt,finishedAt),
+    })),
+    operationUsage:async (operationId:string,createdAt:string,finishedAt:string)=>await usageLedger.operation(operationId,createdAt,finishedAt),
     assertModelWork,
-    validateSourceContextDependencies:pins=>assertSourceContextDependencies(sourceContexts,pins),
-    commit:(body:unknown,result:QueryResult,work:QueryWork,rememberCurrentMessage?:true)=>{
+    validateSourceContextDependencies:async pins=>await assertSourceContextDependencies(sourceContexts,pins),
+    commit:async (body:unknown,result:QueryResult,work:QueryWork,rememberCurrentMessage?:true)=>{
       const runs=getRuns();
       const {conversationId,question,attachmentIds=[],evidenceIds}=parseQueuedQuery(body),saved=runs.payload<SavedQuery>(work.id),prepared=saved.prepared!;
-      assertModelEvidence(prepared);
-      assertSourceContextDependencies(sourceContexts,result.sourceContextDependencies);
+      await assertModelEvidence(prepared);
+      await assertSourceContextDependencies(sourceContexts,result.sourceContextDependencies);
       for(const image of prepared.directImages??[]){
-        const detail=files.detail(image.id),version=files.version(image.id);
-        if(!detail.hasOriginal||version.object_hash!==image.hash||detail.item.mimeType!==image.mimeType||detail.sizeBytes!==image.sizeBytes||!store.isCurrentEvidence(image.id)||!fileAttachmentAvailable(store,image.id)||!evidenceReader.contextDependenciesAllowed([image.id]))throw new StoreError('Query attachment is no longer available',409);
+        const detail=await files.detail(image.id);
+        if(!detail.hasOriginal||detail.sha256!==image.hash||detail.item.mimeType!==image.mimeType||detail.sizeBytes!==image.sizeBytes||!await files.allowsDirectImage(image.id,image.hash)||!await evidenceReader.contextDependenciesAllowed([image.id]))throw new StoreError('Query attachment is no longer available',409);
       }
-      const dependencyReceipt=historyEvidenceDependencies(store,result.evidenceDependencies,[],result.originalEvidenceDependencies);
+      const dependencyReceipt=await historyEvidenceDependencies(store,result.evidenceDependencies,[],result.originalEvidenceDependencies);
       runs.recordEvidence(work.id,[...(dependencyReceipt?.complete?dependencyReceipt.ids:result.evidenceDependencies?.ids??[]),...(result.originalEvidenceDependencies?.ids??[]),...result.citations.map(citation=>citation.id)]);
-      const message=assertMessage(work.id.slice('query:'.length),body);
+      const message=await assertMessage(work.id.slice('query:'.length),body);
       if(message){
-        conversations.assertSteeringSettled(message.id);
+        await conversations.assertSteeringSettled(message.id);
         const preparedKeys=new Set(saved.steeringPreparedFor??[]);
-        if(acceptedConversationAmendments(dependencies,message).some(amendment=>amendment.hostRunId!==result.runId&&!preparedKeys.has(amendment.key)))throw new StoreError('A late result did not consume the accepted owner amendment',409);
+        if((await acceptedConversationAmendments(dependencies,runs,message)).some(amendment=>amendment.hostRunId!==result.runId&&!preparedKeys.has(amendment.key)))throw new StoreError('A late result did not consume the accepted owner amendment',409);
         if(evidenceIds?.length===0&&(result.citations.length||(result.evidenceDependencies?.ids.length??0)>0||result.evidenceDependencies?.complete===false||(result.sourceContextDependencies?.length??0)>0))throw new StoreError('Query result is outside the empty selection',409);
         // Preparation suppresses archive tools for an empty selection by
         // omitting the array from the agent input. Restore the owner's actual
@@ -182,39 +194,38 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
           ...(result.draft&&result.draft.input!=='current-archive-task'?{draft:{...result.draft,scope:{kind:'selection' as const,evidenceIds:[],
             ...(message.scope.after?{after:message.scope.after}:{}),...(message.scope.before?{before:message.scope.before}:{}),
             ...(message.scope.deviceId?{deviceId:message.scope.deviceId}:{}),...(message.scope.timeZone?{timeZone:message.scope.timeZone}:{})}}}:{})}:result;
-        conversations.complete(message.id,stored,{expectedVersion:message.version});
+        await conversations.complete(message.id,stored,{expectedVersion:message.version});
         if(stored.currentAction){
           const action=dependencies.conversationAction?.();if(!action||!prepared.modelProfileId||!prepared.modelOverride||!stored.configuration)throw new StoreError('Current owner Action handoff is unavailable',409);
           const profile=modelSettings.select('chat',prepared.modelProfileId),settings={...profile.settings,model:prepared.modelOverride};
           if(!pinnedConfigurationCurrent(prepared,saved.configurationFingerprint!)||stored.configuration.fingerprint!==saved.configurationFingerprint)throw new StoreError('Current owner Action model selection changed',409);
-          modelAuthorizationHost.control.assertCurrent(agentModelConnection({kind:'profile',id:profile.id},settings));
-          action.commit(message.id,stored.currentAction,stored.runId);
+          await modelAuthorizationHost.control.assertCurrent(agentModelConnection({kind:'profile',id:profile.id},settings));
+          await action.commit(message.id,stored.currentAction,stored.runId);
         }
         if(stored.draft?.input==='current-instruction'||stored.draft?.input==='current-archive-task'){
           if(!dependencies.acceptCurrentInstruction||!prepared.modelProfileId||!prepared.modelOverride||!stored.configuration)throw new StoreError('Current instruction handoff is unavailable',409);
           const profile=modelSettings.select('chat',prepared.modelProfileId),settings={...profile.settings,model:prepared.modelOverride};
           if(modelConfiguration(profile.id,settings,modelSettings.view().revision).fingerprint!==stored.configuration.fingerprint||stored.configuration.fingerprint!==saved.configurationFingerprint)throw new StoreError('Current instruction model selection changed',409);
-          const connection=agentModelConnection({kind:'profile',id:profile.id},settings);modelAuthorizationHost.control.assertCurrent(connection);
-          const accepted=dependencies.acceptCurrentInstruction(message.id,{modelProfileId:profile.id,modelOverride:settings.model,connection,configurationFingerprint:stored.configuration.fingerprint});
-          if(accepted&&typeof (accepted as Promise<unknown>).then==='function'){void Promise.resolve(accepted).catch(()=>{});throw new StoreError('Current instruction handoff must be synchronous',409);}
+          const connection=agentModelConnection({kind:'profile',id:profile.id},settings);await modelAuthorizationHost.control.assertCurrent(connection);
+          await dependencies.acceptCurrentInstruction(message.id,{modelProfileId:profile.id,modelOverride:settings.model,connection,configurationFingerprint:stored.configuration.fingerprint});
         }
-        if(rememberCurrentMessage&&!stored.draft&&!stored.currentAction)conversationMemory?.acceptSelection(message);
+        if(rememberCurrentMessage&&!stored.draft&&!stored.currentAction)await conversationMemory?.acceptSelection(message);
         return {conversationId:message.conversationId,turnId:message.id};
       }
-      if(store.db.prepare("SELECT json_extract(json,'$.turnId') turnId FROM query_runs WHERE id=?").get(work.id.slice('query:'.length))?.turnId)throw new StoreError('Conversation message is no longer available',409);
-      const previous=conversationId?conversations.get(conversationId):undefined,scope:QueryScope={};for(const key of ['after','before','deviceId','timeZone','evidenceIds','anchorEvidenceIds','anchorMaterialRef'] as const)if(prepared[key]!==undefined)Object.assign(scope,{[key]:prepared[key]});
+      if(await getRuns().messageReceipt(work.id))throw new StoreError('Conversation message is no longer available',409);
+      const previous=conversationId?await conversations.get(conversationId):undefined,scope:QueryScope={};for(const key of ['after','before','deviceId','timeZone','evidenceIds','anchorEvidenceIds','anchorMaterialRef'] as const)if(prepared[key]!==undefined)Object.assign(scope,{[key]:prepared[key]});
       if(prepared.historicalSelection)Object.assign(scope,prepared.historicalSelection);
-      return conversations.append(previous,{question,...scope,attachments:prepared.directImages?.filter(image=>attachmentIds.includes(image.id)).map(({id,name,mimeType})=>({id,name,mimeType}))},result);
+      return await conversations.append(previous,{question,...scope,attachments:prepared.directImages?.filter(image=>attachmentIds.includes(image.id)).map(({id,name,mimeType})=>({id,name,mimeType}))},result);
     },
-    failure:(body:unknown,error:unknown,work:QueryWork)=>{
+    failure:async (body:unknown,error:unknown,work:QueryWork)=>{
       const {conversationId,question,evidenceIds,anchorEvidenceIds,anchorMaterialRef,...selected}=parseQueuedQuery(body),scope:QueryScope={...(evidenceIds?{evidenceIds}:{}),...(anchorEvidenceIds?{anchorEvidenceIds}:{}),...(anchorMaterialRef?{anchorMaterialRef}:{})};for(const key of ['after','before','deviceId','timeZone'] as const)if(selected[key]!==undefined&&selected[key]!==null)scope[key]=selected[key]!;
-      const failure=safeError(error),message=assertMessage(work.id.slice('query:'.length),body);
+      const failure=safeError(error),message=await assertMessage(work.id.slice('query:'.length),body);
       if(message){
-        conversations.fail(message.id,{code:failure.category,message:failure.message},{expectedVersion:message.version});
+        await conversations.fail(message.id,{code:failure.category,message:failure.message},{expectedVersion:message.version});
         return {conversationId:message.conversationId,turnId:message.id};
       }
-      if(store.db.prepare("SELECT json_extract(json,'$.turnId') turnId FROM query_runs WHERE id=?").get(work.id.slice('query:'.length))?.turnId)throw new StoreError('Conversation message is no longer available',409);
-      return conversations.appendFailure(conversationId?conversations.get(conversationId):undefined,{question,...scope},{code:failure.category,message:failure.message});
+      if(await getRuns().messageReceipt(work.id))throw new StoreError('Conversation message is no longer available',409);
+      return await conversations.appendFailure(conversationId?await conversations.get(conversationId):undefined,{question,...scope},{code:failure.category,message:failure.message});
     },
   };
 }
@@ -238,6 +249,7 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
     runs=new QueryRuns(dependencies.store,createRunCallbacks(dependencies,()=>runs,dependencies.queryRuntime()),{
       interactiveConcurrency:()=>dependencies.runtimeSettings.execution().interactiveConcurrency,
     });
+    await runs.initialize();
     return {runs,queue:new ConversationQueue(dependencies,runs)};
   };
   const port:QueryRunsPort=Object.freeze({
@@ -256,7 +268,7 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
     phase='quiescing';
     const owned=current;current=undefined;
     const errors:unknown[]=[];
-    owned?.queue.close();
+    await owned?.queue.close();
     if(owned){
       try{
         if(reason==='shutdown'){owned.runs.interrupt();await owned.runs.close();}
@@ -290,7 +302,7 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
       }
       throw unavailable();
     },
-    quiesce(_reason?:StopReason){if(phase==='active'){phase='quiescing';current?.queue.close();current?.runs.quiesce();}},
+    async quiesce(_reason?:StopReason){if(phase==='active'){phase='quiescing';const drained=current?.queue.close();current?.runs.quiesce();await drained;}},
     stop:(reason?:StopReason)=>{stopping ??= stop(reason);return stopping.then(()=>{stopping=undefined;});},
     dispose:close,
     close,

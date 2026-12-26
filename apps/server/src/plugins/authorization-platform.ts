@@ -73,7 +73,7 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
   const disposers:(()=>void)[]=[],pending=new Set<Promise<unknown>>();
   const requestRegistry=new WeakMap<object,RequestState>(),commitRegistry=new WeakMap<object,Admission>();
   const liveAdmissions=new Set<Admission>();
-  const liveRequests=new Map<RequestAuthority,RequestState>(),memoryRuns=new Set<{controller:AbortController;assert:()=>void}>();
+  const liveRequests=new Map<RequestAuthority,RequestState>(),memoryRuns=new Set<{controller:AbortController;assert:()=>Promise<void>}>();
   const context=new AsyncLocalStorage<Admission>();
   const loginAdmissions=new Map<string,LocalRateLimit>(),loginFailures=new Map<string,LocalRateLimit>();
   // Call only for the fixed, locally registered login/pairing route sets below.
@@ -89,7 +89,10 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     running();const found=request&&typeof request==='object'?requestRegistry.get(request):undefined;
     if(!found||!found.active)throw denied('connection_revoked',401);return found;
   };
-  function assertRequest(request:RequestAuthority){
+  function assertRequest(request:RequestAuthority,bind=true){
+    // Source, file and registration policies call this inside their write.
+    // Recheck the same request after any delayed projection flush.
+    if(bind)connections?.assertAtCommit(()=>{assertRequest(request,false);});
     const value=state(request);value.signal.throwIfAborted();
     if(value.credential)connections!.assertActive(value.credential);
     if(value.mcp){
@@ -118,18 +121,19 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
       const value=assertRequest(request);
       if(!owner(value)){if(value.mcp)throw denied();connections!.assertPlatform(value.credential!,platform);}
     },
-    assertOwnSource(request:RequestAuthority,sourceId:string){
+    async assertOwnSource(request:RequestAuthority,sourceId:string){
       const value=assertRequest(request);
       if(value.mcp){if(!value.mcp.write||!value.mcp.sourceIds.includes(sourceId)||!configuration()?.mcpWriteSourceIds?.includes(sourceId))throw denied('mcp_write_scope_denied');}
-      else if(!owner(value))connections!.assertOwnSource(value.credential!,sourceId);
+      else if(!owner(value))await connections!.assertOwnSource(value.credential!,sourceId);
+      assertRequest(request);
     },
-    assertCapture(request:RequestAuthority,input:CaptureInput){
+    async assertCapture(request:RequestAuthority,input:CaptureInput){
       const value=assertRequest(request);if(value.mcp)throw denied();
-      if(!owner(value))connections!.assertCapture(value.credential!,input);
-      assertExternalCaptures([input],owner(value));assertCaptureAttachments([input],repositories!.files,owner(value)?undefined:value.credential);
+      if(!owner(value))await connections!.assertCapture(value.credential!,input);
+      assertExternalCaptures([input],owner(value));await assertCaptureAttachments([input],repositories!.files,owner(value)?undefined:value.credential);
     },
   } satisfies RequestAuthorization;
-  function policy(request:RequestAuthority,target:Target){
+  async function policy(request:RequestAuthority,target:Target){
     const value=assertRequest(request),bound=value.bound;if(!bound)throw denied();
     const syncBatch=bound.route==='/api/sync/batch'&&bound.method==='POST';
     if(target.kind==='sync'){
@@ -139,44 +143,55 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     }else if(target.kind==='capture'||target.kind==='captures'){
       const routes=target.kind==='capture'?['/api/captures','/api/notes']:['/api/captures/batch','/api/captures/bundle'];
       if(bound.method!=='POST'||(!routes.includes(bound.route)&&!syncBatch))throw denied();
-      for(const input of target.kind==='capture'?[target.input]:target.input)requestChecks.assertCapture(request,input);
+      for(const input of target.kind==='capture'?[target.input]:target.input)await requestChecks.assertCapture(request,input);
     }else{
       const mcp=bound.route==='/mcp'&&target.kind==='source';
       if(!mcp&&!syncBatch&&(bound.method!==(target.kind==='source'?'PUT':'POST')||bound.route!==(target.kind==='source'?'/api/sources/:id/items':'/api/sources/:id/items/batch')||bound.params?.id!==target.sourceId))throw denied();
-      requestChecks.assertOwnSource(request,target.sourceId);
-      if(!repositories!.sources.getSource(target.sourceId).enabled)throw denied();
+      await requestChecks.assertOwnSource(request,target.sourceId);
+      if(!(await repositories!.sources.getSource(target.sourceId)).enabled)throw denied();
     }
+    assertRequest(request);
   }
   function admission(authority:CommitAuthority,actual?:Target){
     running();const value=authority&&typeof authority==='object'?commitRegistry.get(authority):undefined;
     if(!value||!value.active||context.getStore()!==value)throw denied('commit_authority_invalid');
     if(actual&&actual.kind!==value.target.kind)throw denied('commit_target_mismatch');
     if(actual&&(actual.kind==='source'||actual.kind==='sources')&&(value.target.kind==='source'||value.target.kind==='sources')&&actual.sourceId!==value.target.sourceId)throw denied('commit_target_mismatch');
-    policy(value.request,actual??value.target);return value;
+    return policy(value.request,actual??value.target).then(()=>{
+      if(!value.active||context.getStore()!==value)throw denied('commit_authority_invalid');
+    });
   }
   const commits={
     capture():CommitAuthority{
-      const value=context.getStore();if(!value?.active)throw denied('commit_authority_invalid');policy(value.request,value.target);
+      const value=context.getStore();if(!value?.active)throw denied('commit_authority_invalid');assertRequest(value.request);
       const reference:object={};commitRegistry.set(reference,value);return reference as CommitAuthority;
     },
-    assertCurrent(authority:CommitAuthority){admission(authority);},
+    assertCurrent(authority:CommitAuthority){return admission(authority);},
   } satisfies CommitAuthorization;
-  function withTarget<T>(request:RequestAuthority,target:Target,work:()=>Promise<T>):Promise<T>{
-    policy(request,target);const accepted:Admission={request,target,active:true};liveAdmissions.add(accepted);
+  async function withTarget<T>(request:RequestAuthority,target:Target,work:()=>Promise<T>):Promise<T>{
+    await policy(request,target);const accepted:Admission={request,target,active:true};liveAdmissions.add(accepted);
     return context.run(accepted,()=>{
-      try{return track(Promise.resolve(work()).then(value=>{policy(request,accepted.target);return value;}).finally(()=>{accepted.active=false;liveAdmissions.delete(accepted);}));}
+      try{return track(Promise.resolve(work()).then(async value=>{await policy(request,accepted.target);return value;}).finally(()=>{accepted.active=false;liveAdmissions.delete(accepted);}));}
       catch(error){accepted.active=false;liveAdmissions.delete(accepted);throw error;}
     });
   }
   const ingressRequired=()=>{if(!ingress)throw denied('authorization_unavailable',503);return ingress;};
+  function captureFence(authority:CommitAuthority){
+    const accepted=commitRegistry.get(authority);
+    if(!accepted?.active)throw denied('commit_authority_invalid');
+    return {signal:assertRequest(accepted.request).signal,assertCurrent:()=>{
+      if(!accepted.active)throw denied('commit_authority_invalid');
+      assertRequest(accepted.request);
+    }};
+  }
   const captures={
     async capture(input:CaptureInput,authority:CommitAuthority){
-      const actual=captureSchema.parse(input);admission(authority,{kind:'capture',input:actual});
-      return track(ingressRequired().capture(actual,()=>{admission(authority,{kind:'capture',input:actual});}));
+      const actual=captureSchema.parse(input);await admission(authority,{kind:'capture',input:actual});
+      return track(ingressRequired().capture(actual,()=>admission(authority,{kind:'capture',input:actual}),captureFence(authority)));
     },
     async captureSettled(inputs:CaptureInput[],authority:CommitAuthority){
-      const actual=inputs.map(input=>captureSchema.parse(input));admission(authority,{kind:'captures',input:actual});
-      return track(ingressRequired().captureSettled(actual,(start,end)=>{admission(authority,{kind:'captures',input:actual.slice(start,end)});}));
+      const actual=inputs.map(input=>captureSchema.parse(input));await admission(authority,{kind:'captures',input:actual});
+      return track(ingressRequired().captureSettled(actual,(start,end)=>admission(authority,{kind:'captures',input:actual.slice(start,end)}),captureFence(authority)));
     },
   } satisfies CaptureIntake;
   /** Only the trusted sync transport can supply schema-checked, visible
@@ -184,10 +199,10 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
   function captureSyncBatch(request:RequestAuthority,input:SyncCaptureItem[],signal:AbortSignal){
     return withTarget(request,{kind:'sync',input},()=>{
       const authority=commits.capture();
-      return ingressRequired().captureSettledBlobs(input,(start,end)=>{
-        admission(authority);
-        for(let i=start;i<end;i++)requestChecks.assertCapture(request,input[i]!);
-      },AbortSignal.any([assertRequest(request).signal,signal]));
+      return ingressRequired().captureSettledBlobs(input,async(start,end)=>{
+        await admission(authority);
+        for(let i=start;i<end;i++)await requestChecks.assertCapture(request,input[i]!);
+      },AbortSignal.any([assertRequest(request).signal,signal]),captureFence(authority).assertCurrent);
     });
   }
   /** One-round-trip file revision admission. The sync transport admits the
@@ -195,19 +210,19 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
    * fences the revision transaction exactly like a source item write. */
   const fileRevisions={
     async revision(input:unknown,authority:CommitAuthority,onCommit?:(id:string)=>unknown){
-      const actual=fileRevisionSchema.parse(input);admission(authority,{kind:'source',sourceId:actual.sourceId,input:actual});
-      return track(repositories!.files.revision(actual,()=>{admission(authority,{kind:'source',sourceId:actual.sourceId,input:actual});},onCommit));
+      const actual=fileRevisionSchema.parse(input);await admission(authority,{kind:'source',sourceId:actual.sourceId,input:actual});
+      return track(repositories!.files.revision(actual,()=>admission(authority,{kind:'source',sourceId:actual.sourceId,input:actual}),onCommit));
     },
   };
   const sources={
     async sourceItem(sourceId:string,input:unknown,authority:CommitAuthority){
-      const actual=sourceItemSchema.parse(input);admission(authority,{kind:'source',sourceId,input:actual});
-      return track(ingressRequired().sourceItem(sourceId,actual,()=>{admission(authority,{kind:'source',sourceId,input:actual});}));
+      const actual=sourceItemSchema.parse(input);await admission(authority,{kind:'source',sourceId,input:actual});
+      return track(ingressRequired().sourceItem(sourceId,actual,()=>admission(authority,{kind:'source',sourceId,input:actual})));
     },
     async sourceBatch(sourceId:string,inputs:unknown,authority:CommitAuthority){
       if(!Array.isArray(inputs))throw denied('invalid_source_batch',400);
-      const actual=inputs.map(input=>sourceItemSchema.parse(input));admission(authority,{kind:'sources',sourceId,input:actual});
-      return track(ingressRequired().sourceBatch(sourceId,actual,()=>{admission(authority,{kind:'sources',sourceId,input:actual});}));
+      const actual=inputs.map(input=>sourceItemSchema.parse(input));await admission(authority,{kind:'sources',sourceId,input:actual});
+      return track(ingressRequired().sourceBatch(sourceId,actual,()=>admission(authority,{kind:'sources',sourceId,input:actual})));
     },
   } satisfies SourceIntake;
   function bindRequest(input:BoundAuthorizationRequest):RequestAuthority{
@@ -344,25 +359,25 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     }});
     oauthRoutesInstalled=true;
   }
-  function refreshFences(){
+  async function refreshFences(){
     for(const [request,value] of liveRequests)try{
       assertRequest(request);
     }catch(error){value.controller.abort(error);}
-    for(const accepted of liveAdmissions)try{policy(accepted.request,accepted.target);}catch(error){requestRegistry.get(accepted.request)?.controller.abort(error);}
-    for(const run of memoryRuns)try{run.assert();}catch(error){run.controller.abort(error);}
-    control?.revalidateActive();
+    for(const accepted of liveAdmissions)try{await policy(accepted.request,accepted.target);}catch(error){requestRegistry.get(accepted.request)?.controller.abort(error);}
+    for(const run of memoryRuns)try{await run.assert();}catch(error){run.controller.abort(error);}
+    await control?.revalidateActive();
   }
-  function withMemoryGrant<T>(raw:unknown,jobId:string,work:(signal:AbortSignal,assertCurrent:()=>void)=>Promise<T>):Promise<T>{
+  async function withMemoryGrant<T>(raw:unknown,jobId:string,work:(signal:AbortSignal,assertCurrent:()=>Promise<void>)=>Promise<T>):Promise<T>{
     if(phase!=='active')throw denied('authorization_unavailable',503);
     const pin=automaticMemoryGrantSchema.parse(raw),inputs=repositories?.memoryInputs,memoryWork=repositories?.memoryWork;
     if(!inputs||!memoryWork||memoryWork.inputs!==inputs||!host||!control)throw denied('authorization_unavailable',503);
     const controller=new AbortController();
-    const assert=()=>{running();controller.signal.throwIfAborted();inputs.assertClaimed(pin,jobId);if(!memoryWork.authorized({id:jobId,automaticGrant:pin}))throw denied('memory_authorization_revoked',409);};assert();
+    const assert=async()=>{running();controller.signal.throwIfAborted();await inputs.assertClaimed(pin,jobId);if(!await memoryWork.authorized({id:jobId,automaticGrant:pin}))throw denied('memory_authorization_revoked',409);controller.signal.throwIfAborted();};await assert();
     const run={controller,assert};memoryRuns.add(run);
     // Each owner-selected recipe owns its trigger; retries retain that exact scope.
     return track(host.automatic(jobId,`memory:${pin.scope}`,[sourceModelIdentity(pin.sourceId,pin.inputKey)],async modelSignal=>{
-      const signal=AbortSignal.any([controller.signal,modelSignal]);assert();control!.assertDisclosure([{sourceId:pin.sourceId}]);
-      const result=await work(signal,assert);signal.throwIfAborted();assert();return result;
+      const signal=AbortSignal.any([controller.signal,modelSignal]);await assert();await control!.assertDisclosure([{sourceId:pin.sourceId}]);
+      const result=await work(signal,assert);signal.throwIfAborted();await assert();return result;
     },controller.signal).finally(()=>{memoryRuns.delete(run);}));
   }
   function stopNow(){
@@ -382,7 +397,7 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     })();return closing;
   }
   return Object.freeze({
-    async prepare(){if(phase!=='created')throw denied('authorization_unavailable',503);try{control=dependencies.vault.authorizationControlForAssembly(dependencies.availableModelConnections);controlPort=authorizationControlPort(control);phase='prepared';}catch(error){try{await close();}catch(cleanup){throw new AggregateError([error,cleanup],'Authorization preparation and cleanup failed',{cause:error});}throw error;}},
+    async prepare(){if(phase!=='created')throw denied('authorization_unavailable',503);try{control=dependencies.vault.authorizationControlForAssembly(dependencies.availableModelConnections);await control.view();controlPort=authorizationControlPort(control);phase='prepared';}catch(error){try{await close();}catch(cleanup){throw new AggregateError([error,cleanup],'Authorization preparation and cleanup failed',{cause:error});}throw error;}},
     bindRepositories(value:AuthorizationRepositories){
       if(phase!=='prepared')throw denied('authorization_unavailable',503);
       repositories=value;
@@ -392,10 +407,14 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
       ingress=bound.ingress;host=bound.host;connections=bound.connections;handoffs=bound.handoffs;
       hostPort=authorizationHostPort(host,controlPort!);connectionsPortValue=connectionsPort(connections);handoffsPortValue=handoffsPort(handoffs);
       connections.bindRoutes(connectionRoutes);
-      disposers.push(connections.onChange(refreshFences));
+      const refresh=()=>{void refreshFences().catch(error=>{
+        for(const run of memoryRuns)run.controller.abort(error);
+        if(phase==='active')process.emitWarning(error);
+      });};
+      disposers.push(connections.onChange(refresh));
       if(value.memoryInputs){
-        const inputs=value.memoryInputs,previous=inputs.onOriginalInput,observer:NonNullable<MemoryInputAuthorization['onOriginalInput']>=(input,automatic)=>{previous?.(input,automatic);host!.source(input,automatic);};
-        inputs.onOriginalInput=observer;disposers.push(()=>{if(inputs.onOriginalInput===observer)inputs.onOriginalInput=previous;});disposers.push(inputs.onInvalidated(refreshFences));
+        const inputs=value.memoryInputs,previous=inputs.onOriginalInput,observer:NonNullable<MemoryInputAuthorization['onOriginalInput']>=async(input,automatic)=>{await previous?.(input,automatic);await host!.source(input,automatic);};
+        inputs.onOriginalInput=observer;disposers.push(()=>{if(inputs.onOriginalInput===observer)inputs.onOriginalInput=previous;});disposers.push(inputs.onInvalidated(refresh));
       }
       phase='bound';
     },

@@ -18,7 +18,7 @@ for(const scenario of ['initial','retry-after-restart','changed-profile-retry','
   const selected=node.modelSettings.select('import');
   const connection=node.featureServices.availableModelConnections().find(value=>value.id===`profile:${selected.id}:${selected.settings.model}`);
   assert.ok(connection);
-  node.modelAuthorization.assertCurrent(connection);
+  await node.modelAuthorization.assertCurrent(connection);
   assert.equal(node.modelAuthorization.currentKind,'manual');
   assert.ok(node.modelAuthorization.ownerIntent(input.operationId!));
   if((scenario==='retry-after-restart'||scenario==='changed-profile-retry')&&calls===1)throw Error('Generated parser failure');
@@ -39,13 +39,13 @@ for(const scenario of ['initial','retry-after-restart','changed-profile-retry','
   id=(await node.imports.create(payload)).id;
   node.modelAuthorization.manual('unrelated-owner','manual',['import:other']);
   await node.modelAuthorization.run('unrelated-owner',()=>node.imports.prepare(id));
-  assert.equal(node.imports.get(id).status,'failed','a different owner operation cannot lend its authority to this import');
+  assert.equal((await node.imports.get(id)).status,'failed','a different owner operation cannot lend its authority to this import');
  }else{
   const created=await node.app.inject({method:'POST',url:'/api/imports',headers,payload});
   assert.equal(created.statusCode,202,created.body);id=created.json().id;
   await node.importServices.importTasks.get(id);
  }
- let job=node.imports.get(id);
+ let job=await node.imports.get(id);
  if(scenario!=='initial'){
   assert.equal(job.status,'failed');assert.match(job.error??'',scenario==='unbound-retry'?/owner authorization/:/Generated parser failure/);
   await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();
@@ -57,14 +57,14 @@ for(const scenario of ['initial','retry-after-restart','changed-profile-retry','
    assert.equal(deniedRetry.statusCode,401);
   }
   const retried=await node.app.inject({method:'POST',url:`/api/imports/${id}/retry`,headers});assert.equal(retried.statusCode,202,retried.body);
-  await node.importServices.importTasks.get(id);job=node.imports.get(id);
+  await node.importServices.importTasks.get(id);job=await node.imports.get(id);
  }
  assert.equal(job.status,'awaiting_confirmation',job.error);
  assert.equal(job.preview?.count,1);assert.equal(calls,scenario==='initial'?1:2);
  const confirmed=await node.app.inject({method:'POST',url:`/api/imports/${id}/confirm`,headers});assert.equal(confirmed.statusCode,202,confirmed.body);
- await node.importServices.importTasks.get(id);job=node.imports.get(id);
+ await node.importServices.importTasks.get(id);job=await node.imports.get(id);
  assert.equal(job.status,'completed');assert.equal(job.progress.imported,1);
- assert.equal(node.modelAuthorization.view().state,'off','a manual import must not switch on unrelated background work');
+ assert.equal((await node.modelAuthorization.view()).state,'off','a manual import must not switch on unrelated background work');
 });
 
 test('an explicitly retried import reports queued while another import is using the worker',async t=>{
@@ -80,13 +80,13 @@ test('an explicitly retried import reports queued while another import is using 
  }});await node.app.ready();t.after(async()=>{release();await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const headers={authorization:'Bearer '+config.privateCredential!.token};
  const create=async(text:string)=>{const response=await node.app.inject({method:'POST',url:'/api/imports',headers,payload:{files:[{name:'generated.custom',dataBase64:Buffer.from(text).toString('base64')}]}});assert.equal(response.statusCode,202);return response.json().id as string;};
- const target=await create('generated-target');await node.importServices.importTasks.get(target);assert.equal(node.imports.get(target).status,'failed');
+ const target=await create('generated-target');await node.importServices.importTasks.get(target);assert.equal((await node.imports.get(target)).status,'failed');
  const occupying=await create('generated-blocker');await blockerStarted;
  const retry=await node.app.inject({method:'POST',url:`/api/imports/${target}/retry`,headers});assert.equal(retry.statusCode,202);
- const deadline=Date.now()+5000;while(Date.now()<deadline){const step=node.store.db.prepare("SELECT state FROM jobs WHERE kind='imports.prepare' AND json_extract(input,'$.jobId')=?").get(target);if(step?.state==='waiting')break;await setTimeout(10);}
- const step=node.store.db.prepare("SELECT state FROM jobs WHERE kind='imports.prepare' AND json_extract(input,'$.jobId')=?").get(target);
- assert.equal(step?.state,'waiting');const queued=node.imports.get(target);
+ const deadline=Date.now()+5000;while(Date.now()<deadline){const step=await node.store.db.get("SELECT state FROM jobs WHERE kind='imports.prepare' AND (input#>>'{jobId}')=$1", [target]);if(step?.state==='waiting')break;await setTimeout(10);}
+ const step=await node.store.db.get("SELECT state FROM jobs WHERE kind='imports.prepare' AND (input#>>'{jobId}')=$1", [target]);
+ assert.equal(step?.state,'waiting');const queued=await node.imports.get(target);
  assert.equal(queued.status,'queued');assert.equal(queued.processingStatus,'archived');assert.equal(queued.error,undefined);
  release();await Promise.all([node.importServices.importTasks.get(occupying),node.importServices.importTasks.get(target)]);
- assert.equal(node.imports.get(target).status,'awaiting_confirmation');
+ assert.equal((await node.imports.get(target)).status,'awaiting_confirmation');
 });

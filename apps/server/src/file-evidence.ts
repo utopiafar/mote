@@ -9,32 +9,31 @@ export type BrowseFilePreview={captureId:string;hasOriginal:boolean;mimeType?:st
 
 /** Batch-read minimal file thumbnail eligibility for a bounded owner browse page,
  * enforcing the exact readableHistoricalFile + reader visibility checks as GET /api/files/:id. */
-export function browseFilePreviewMetadata(
+export async function browseFilePreviewMetadata(
   files:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>,
   reader:Pick<CaptureRead,'archivedEvidence'>&Partial<Pick<CaptureRead,'evidence'>>,
   captureIds:readonly string[],
-):Map<string,BrowseFilePreview> {
+):Promise<Map<string,BrowseFilePreview>> {
   const result=new Map<string,BrowseFilePreview>();
   const unique=[...new Set(captureIds)];
   if(!unique.length)return result;
-  const rows=files.store.db.prepare("SELECT v.item_id AS capture_id,NULLIF(v.content_text,'') AS object_hash,json_extract(v.metadata_json,'$.manifest.item.mimeType') mime_type FROM json_each(?) wanted CROSS JOIN file_control_state v ON v.id='fv:'||wanted.value AND v.kind='file_version'")
-    .all(JSON.stringify(unique)) as {capture_id:string;object_hash:string|null;mime_type:string|null}[];
+  const rows=await files.store.db.all("SELECT v.item_id AS capture_id,NULLIF(v.content_text,'') AS object_hash,v.metadata_json#>>'{manifest,item,mimeType}' mime_type FROM unnest($1::text[]) wanted(value) JOIN file_control_state v ON v.id='fv:'||wanted.value AND v.kind='file_version'",[unique]) as {capture_id:string;object_hash:string|null;mime_type:string|null}[];
   const eligible=new Map<string,{hasOriginal:boolean;mimeType?:string}>();
   const currentRefs:string[]=[];
   const historicalRefs:string[]=[];
   for(const row of rows){
-    if(!files.readableHistoricalFile(row.capture_id))continue;
+    if(!await files.readableHistoricalFile(row.capture_id))continue;
     eligible.set(row.capture_id,{hasOriginal:Boolean(row.object_hash),...(row.mime_type?{mimeType:row.mime_type}:{})});
     const ref=formatEvidenceRef('capture',row.capture_id);
-    if(files.readableFile(row.capture_id)===row.capture_id&&reader.evidence)currentRefs.push(ref);
+    if(await files.readableFile(row.capture_id)===row.capture_id&&reader.evidence)currentRefs.push(ref);
     else historicalRefs.push(ref);
   }
   const visible=new Set<string>();
   if(currentRefs.length&&reader.evidence){
-    for(const record of reader.evidence(currentRefs))visible.add(record.id);
+    for(const record of await reader.evidence(currentRefs))visible.add(record.id);
   }
   if(historicalRefs.length){
-    for(const record of reader.archivedEvidence(historicalRefs))visible.add(record.id);
+    for(const record of await reader.archivedEvidence(historicalRefs))visible.add(record.id);
   }
   for(const id of visible){
     const meta=eligible.get(id);
@@ -48,25 +47,37 @@ const rangeSchema=z.object({offset:z.number().int().min(0).max(10000000),length:
 /** Read authorized ranges from text interpreted and retained by Central. */
 export class FileEvidence {
  constructor(private sources:SourceStore){}
- private current(captureId:string){const capture=this.sources.store.evidence([captureId])[0];const p=capture?.provenance;
+ private async current(captureId:string){
+  const capture=(await this.sources.store.evidence([captureId]))[0];
+  if(!capture){
+   // A retained version can lose its grant while work is queued. Check
+   // only its identity and never return the retained text on this path.
+   const prior=(await this.sources.store.ownerArchiveEvidence([captureId],true))[0];
+   if(prior?.provenance?.document?.fileIndex)throw new StoreError('File version or permission changed',409);
+  }
+  const p=capture?.provenance;
   if(!p||p.deleted||!p.document?.fileIndex)throw new StoreError('File index not found',404);
-  const source=this.sources.getSource(p.sourceId),head=this.sources.getItem(p.sourceId,p.externalId);
-  const retained=this.sources.store.db.prepare("SELECT 1 FROM file_control_state h JOIN connector_sync_state s ON s.kind='source_head' AND s.item_id=h.revision AND s.revision=h.content_text JOIN file_control_state missing ON missing.id='fv:'||s.content_text AND missing.kind='file_version' AND json_extract(missing.metadata_json,'$.source_id')=h.revision AND json_extract(missing.metadata_json,'$.external_id')=h.content_text WHERE h.kind='file_head' AND h.item_id=? AND h.current=0 AND s.current=0").get(captureId);
+  const source=await this.sources.getSource(p.sourceId),head=await this.sources.getItem(p.sourceId,p.externalId);
+  const retained=await this.sources.store.db.get("SELECT 1 FROM file_control_state h JOIN connector_sync_state s ON s.kind='source_head' AND s.item_id=h.revision AND s.revision=h.content_text JOIN file_control_state missing ON missing.id='fv:'||s.content_text AND missing.kind='file_version' AND missing.metadata_json->>'source_id'=h.revision AND missing.metadata_json->>'external_id'=h.content_text WHERE h.kind='file_head' AND h.item_id=$1 AND NOT h.current AND NOT s.current",[captureId]);
   if(!source.enabled||source.retention==='reference'||head?.revision!==p.revision&&!retained||!p.document.fileIndex.allowRead)throw new StoreError('File version or permission changed',409);
   return {capture,p,index:p.document.fileIndex};
  }
  async read(id:string,offset:number,length:number){
-  rangeSchema.parse({offset,length});const {capture,p,index}=this.current(id);
+  rangeSchema.parse({offset,length});const {capture,p,index}=await this.current(id);
   if(index.mode==='catalog')return {status:'unavailable',reason:'catalog_only',location:p.uri};
-  const retained=this.sources.store.db.prepare("SELECT content_text AS object_hash FROM item_outputs WHERE id=? AND kind='file_snapshot_text'").get(`fst:${id}`);
+  const retained=await this.sources.store.db.get("SELECT content_text AS object_hash FROM item_outputs WHERE id=$1 AND kind='file_snapshot_text'",[`fst:${id}`]);
   if(!retained)return {status:'unavailable',reason:'central_text_unavailable',location:p.uri};
-  const text=this.sources.store.assets.read(String(retained.object_hash)).toString('utf8').slice(offset,offset+length);
+  const text=(await this.sources.store.assets.read(String(retained.object_hash))).toString('utf8').slice(offset,offset+length);
   const item={externalId:p.externalId+':excerpt:'+index.contentVersion+':'+offset+':'+length,revision:index.contentVersion,observedAt:capture.capturedAt,modifiedAt:p.modifiedAt,title:capture.windowTitle,text,kind:'file',layer:'snapshot',mimeType:'text/plain',document:{...p.document,fileIndex:{...index,coverage:'excerpt',status:'ready',offset,length:text.length,allowRead:false}}};
-  const saved=await this.sources.upsert(p.sourceId,item,()=>{this.current(id);},saved=>{
-   this.sources.store.db.prepare("INSERT OR IGNORE INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',?)").run(id,saved.id,new Date().toISOString());
+  const saved=await this.sources.upsert(p.sourceId,item,async ()=>{await this.current(id);},async saved=>{
+   await this.sources.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',$1,'item',$2,'file_evidence','{}',$3) ON CONFLICT DO NOTHING",[id,saved.id,new Date().toISOString()]);
   });
   // A queued source write may yield; revoke access to a late excerpt as well.
-  this.current(id);
-  return {status:'ready',record:this.sources.store.evidence([saved.id])[0]};
+  // Excerpts intentionally stay out of general search. The parent grant
+  // authorizes exactly the saved revision while this read is still current.
+  const record=(await this.sources.store.evidence([saved.id]))[0];
+  await this.current(id);
+  if(!record)throw new StoreError('File excerpt changed',409);
+  return {status:'ready',record};
  }
 }

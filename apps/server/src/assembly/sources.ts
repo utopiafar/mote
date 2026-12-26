@@ -21,7 +21,6 @@ import {createNotesSourceAssembly,notesFeature,type NotesCapture,type NotesFeatu
 import {filesFeature,type FilesFeatureDependencies} from '../features/files.js';
 import {captureFeature,type CaptureFeatureDependencies} from '../features/capture.js';
 import {sourcesFeature,type SourcesFeatureDependencies} from '../features/sources.js';
-import {MaterialNoteDeletion} from '../material-note-deletion.js';
 
 export interface SourcesAssemblyDependencies {
   readonly foundation:ServerFoundation;
@@ -50,12 +49,21 @@ export async function assembleSources(dependencies:SourcesAssemblyDependencies){
   routes.add('mote.coding',app=>mountCodingRoutes(app,{runtime:sourcePipelines,sources,store,isAvailable:()=>sourcePipelines.isAccepting()}));
   let filesForAccess:FileStore|undefined;
   const filesPlatform=createFilesSource({store,sources,archivedFiles:foundation.vault.archivedFiles,registerRoutes:registerFileRoutes,rawAccess:{
-    mayReadFileVersion:(_sourceId,id)=>{try{const current=filesForAccess;if(!current)return false;const version=current.version(id);return Boolean(version.object_hash&&store.evidence([id]).length&&fileAttachmentAvailable(store,id)&&store.db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(version.source_id,version.external_id)?.current!==0);}catch{return false;}},
+    mayReadFileVersion:async(sourceId,id)=>{
+      try{
+        const current=filesForAccess;
+        if(!current)return false;
+        const version=await current.version(id);
+        if(sourceId!==version.source_id||!version.object_hash||!(await store.evidence([id])).length||!await fileAttachmentAvailable(store,id))return false;
+        const head=await store.db.get<{current:boolean}>("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2",[sourceId,version.external_id]);
+        return head?.current!==false;
+      }catch{return false;}
+    },
     mayReadArchivedFile:()=>false,mayListSourceFiles:()=>false,mayListArchivedFiles:()=>false,
   }});
   resources.defer(()=>filesPlatform.close());
   await filesPlatform.prepare();
-  filesPlatform.start();
+  await filesPlatform.start();
   const filesAssembly=filesPlatform.assemblyForRoutes(),files=filesAssembly.files,fileEvidence=filesAssembly.evidence;
   const fileRawReader=filesAssembly.originalRead;
   filesForAccess=files;
@@ -73,7 +81,7 @@ export async function assembleSources(dependencies:SourcesAssemblyDependencies){
   resources.beforeClose(()=>closeSourcePlatforms({authorization:authorizationPlatform,capture:captureIntake,files:filesPlatform,source:sourceRuntime,execution:executionPlatform}));
   let notesWritable=true;
   resources.beforeClose(()=>{notesWritable=false;});
-  const notesSource=createNotesSourceAssembly(store,materials,{noteDeletion:new MaterialNoteDeletion(store,materials),canWrite:()=>notesWritable});
+  const notesSource=createNotesSourceAssembly(store,materials,{canWrite:()=>notesWritable});
   materialMemoryWork.inputs.onOriginalInput=(input,automatic)=>modelAuthorizationHost.source(input,automatic);
   return Object.freeze({sourceRuntimeStorage,sourcePipelines,sources,sourceControl,sourceIdentity,c10Authorization,captureOwner,capturePort:captureOwner.port,captureC04,filesPlatform,files,fileEvidence,fileRawReader,captureIntake,ingress,notesSource,modelAuthorizationHost,filesPlayback:filesAssembly.playback});
 }

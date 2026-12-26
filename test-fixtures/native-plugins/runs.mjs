@@ -1,3 +1,4 @@
+import '../../apps/server/scripts/test-environment.mjs';
 import {execFileSync} from 'node:child_process';
 import {mkdtempSync,mkdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';

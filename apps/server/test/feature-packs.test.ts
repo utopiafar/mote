@@ -22,7 +22,7 @@ import {createInsightSnapshot} from '../src/insight-snapshots.js';
 import {contextBundle} from '../src/context-bundle.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ConnectorManifest} from '../src/connectors/registry.js';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {setTimeout as delay} from 'node:timers/promises';
 test('context bundles continue past the former 300-stop instead of declaring the remaining sessions absent',async()=>{
   const sessions=Array.from({length:301},(_,index)=>({id:`mat_${String(index).padStart(64,'0')}`,ref:`material:mat_${String(index).padStart(64,'0')}@${'a'.repeat(64)}`,revision:'a'.repeat(64),kind:'mote.coding-session',title:`Generated session ${index}`,
     origin:{sourceId:'generated-coding',deviceId:'generated-device',projectKey:index===300?'generated-project':'other-project',sessionId:`session-${index}`,firstAt:'2026-09-24T01:00:00.000Z'},
@@ -64,10 +64,10 @@ test('small Coding upload flows through feature routes to pinned owner and real 
   const materials=(await call('/api/agent-view/materials')).json();assert.equal(materials.items.length,1);
   const material=materials.items[0];assert.equal(material.kind,'mote.coding-session');
   const scope={after:'2026-09-24T00:00:00.000Z',before:'2026-09-25T00:00:00.000Z'};
-  const snapshot=createInsightSnapshot(node.store,'generated-snapshot',scope,node.featureServices.evidenceReader);
+  const snapshot=await createInsightSnapshot(node.store,'generated-snapshot',scope,node.featureServices.evidenceReader);
   assert.equal(snapshot.coverage.materialRecords,1);assert.equal(snapshot.coverage.measured.observedDurationMs,0);assert.ok(!snapshot.coverage.limitations.includes('no_records_in_scope'));
-  const selection=node.featureServices.evidenceReader.memorySelection(scope);
-  assert.ok(selection.evidenceIds.length>0);assert.ok(selection.evidenceIds.every(id=>node.materials.isCurrentEvidence(id)));
+  const selection=await node.featureServices.evidenceReader.memorySelection(scope);
+  assert.ok(selection.evidenceIds.length>0);assert.ok((await Promise.all(selection.evidenceIds.map(async id=>await node.materials.isCurrentEvidence(id)))).every(Boolean));
   const bundle=await withFixtureOwnerModelWork(node,()=>contextBundle(node.featureServices.evidenceReader,node.featureServices.archiveReader,{maxCharacters:1000,projectKey:'generated-project'}));
   assert.equal(bundle.recentSessions.length,1);assert.ok(JSON.stringify(bundle).length<=1000);
   assert.equal((await withFixtureOwnerModelWork(node,()=>contextBundle(node.featureServices.evidenceReader,node.featureServices.archiveReader,{projectKey:'other-project'}))).recentSessions.length,0);
@@ -86,7 +86,7 @@ test('small Coding upload flows through feature routes to pinned owner and real 
   assert.equal((await call('/api/agent-view/catalog?path=%2Fetc')).statusCode,400);
   assert.equal((await call('/api/agent-view/material-read?ref='+encodeURIComponent('archive:raw-hidden'))).statusCode,400);
   await call('/api/sources/fixture-coding/items/batch','POST',{items:[event(3)]});await node.sourcePipelines.tick();
-  assert.notEqual(createInsightSnapshot(node.store,'next-snapshot',scope,node.featureServices.evidenceReader).scopeFingerprint,snapshot.scopeFingerprint);
+  assert.notEqual((await createInsightSnapshot(node.store,'next-snapshot',scope,node.featureServices.evidenceReader)).scopeFingerprint,snapshot.scopeFingerprint);
   assert.equal((await call('/api/agent-view/material-read?ref='+encodeURIComponent(material.ref))).statusCode,404,'old ref cannot regain Agent access');
   assert.equal((await call('/api/materials/'+material.id+'/read?revision='+material.revision)).statusCode,200,'owner can inspect retained revision');
   const captures=Array.from({length:500},()=>({id:randomUUID(),deviceId:'generated-bundle-device',deviceName:'Generated',platform:'macos',source:'activity',capturedAt:'2026-09-24T00:00:00.000Z',durationMs:0,appId:'fixture',appName:'Generated',privacy:{excluded:false,redacted:false,mode:'none',collection:'activity'}}));
@@ -123,23 +123,23 @@ test('Ask plugin stop cancels owned execution while feature disposal and Insight
  const node=await buildApp(config,{agent:{configured:true,close:async()=>{},query:async input=>{querySignal=input.signal;await held;return {answer:'Generated late answer',citations:[],trace:[],runId:randomUUID()};}},prepareImport:async input=>{importSignal=input.signal;entered();await held;throw Error('Generated late parser failure');}});
  t.after(async()=>{release();await node.app.close();rmSync(directory,{recursive:true,force:true});});await node.app.ready();
  const queryId=randomUUID(),insightId=randomUUID(),insights=node.insightRuns;let insightSignal:AbortSignal|undefined;
- await withFixtureOwnerModelWork(node,async()=>node.queryRuns.start(queryId,{question:'Generated disposal query'}));
- insights.start(insightId,{},async(_observe,signal)=>{insightSignal=signal;await held;return {runId:randomUUID(),answer:'Generated late report',citations:[],trace:[]};});
+ await withFixtureOwnerModelWork(node,async()=>await node.queryRuns.start(queryId,{question:'Generated disposal query'}));
+ await insights.start(insightId,{},async(_observe,signal)=>{insightSignal=signal;await held;return {runId:randomUUID(),answer:'Generated late report',citations:[],trace:[]};});
  const imported=await node.imports.create({files:[{name:'generated.txt',dataBase64:Buffer.from('Generated input').toString('base64')}],instruction:'Generate a preview',processing:'preview'});
  const preparing=node.imports.prepare(imported.id);await started;await new Promise(resolve=>setImmediate(resolve));
  await Promise.all(['mote.ask','mote.insights','mote.imports'].map(feature=>node.featureRoutes.dispose(feature)));
  // A feature route only revokes its HTTP contribution; the Ask plugin's durable receipt keeps running.
- assert.equal(querySignal?.aborted,false);assert.equal(node.queryRuns.get(queryId).status,'running');
+ assert.equal(querySignal?.aborted,false);assert.equal((await node.queryRuns.get(queryId)).status,'running');
  await Promise.all([node.queryRunServices.stop('disabled'),node.insightServices.stop('disabled'),node.importServices.stop('disabled')]);
  assert.equal(querySignal?.aborted,true);assert.equal(insightSignal?.aborted,true);assert.equal(importSignal?.aborted,true);
- assert.equal(node.queryRuns.get(queryId).status,'cancelled');assert.equal(insights.get(insightId).status,'cancelled');assert.equal(node.imports.get(imported.id).status,'cancelled');
- assert.throws(()=>node.queryRuns.start(randomUUID(),{question:'Generated closed query'}),{statusCode:503});
+ assert.equal((await node.queryRuns.get(queryId)).status,'cancelled');assert.equal((await insights.get(insightId)).status,'cancelled');assert.equal((await node.imports.get(imported.id)).status,'cancelled');
+ await assert.rejects(async ()=>await node.queryRuns.start(randomUUID(),{question:'Generated closed query'}),{statusCode:503});
  await assert.rejects(node.imports.prepare(imported.id),{statusCode:503});
  const headers={authorization:'Bearer '+config.privateCredential!.token};
  for(const path of ['/api/query-runs','/api/insight-runs','/api/imports'])assert.equal((await node.app.inject({url:path,headers})).statusCode,503);
  assert.equal((await node.app.inject({url:'/api/devices',headers})).statusCode,200,'unrelated feature remains live');
  release();await preparing;await new Promise(resolve=>setImmediate(resolve));
- assert.equal(node.store.insights().items.length,0);assert.equal(insights.get(insightId).status,'cancelled');assert.equal(node.imports.get(imported.id).status,'cancelled');
+ assert.equal((await node.store.insights()).items.length,0);assert.equal((await insights.get(insightId)).status,'cancelled');assert.equal((await node.imports.get(imported.id)).status,'cancelled');
 });
 
 test('Import scope cancels initial container expansion and removes late temporary output while retaining the original',async t=>{
@@ -154,11 +154,13 @@ test('Import scope cancels initial container expansion and removes late temporar
  const creating=node.imports.create({files:[{name:'generated.container',dataBase64:Buffer.from('Generated original container').toString('base64')}],processing:'preview'});
  const rejected=assert.rejects(creating,{name:'AbortError'});await started;
  await node.importServices.close();await rejected;
- assert.equal(signal?.aborted,true);assert.equal(node.imports.list()[0]?.status,'cancelled');
- assert.equal(node.imports.list()[0]?.archive.files,1,'the explicitly uploaded original stays archived');
- assert.equal(existsSync(output),false);release();await finished;await yieldTurn();
+ assert.equal(signal?.aborted,true);assert.equal((await node.imports.list())[0]?.status,'cancelled');
+ assert.equal((await node.imports.list())[0]?.archive.files,1,'the explicitly uploaded original stays archived');
+ assert.equal(existsSync(output),false);release();await finished;
+ // The container settles before its asynchronous recursive removal finishes.
+ for(const end=Date.now()+2000;existsSync(output)&&Date.now()<end;)await delay(5);
  assert.equal(existsSync(output),false,'temporary output from an ignored cancellation is swept after settlement');
- assert.equal(node.imports.list()[0]?.archive.files,1,'late container results cannot publish new archived files');
+ assert.equal((await node.imports.list())[0]?.archive.files,1,'late container results cannot publish new archived files');
 });
 
 test('Import scope disposes a running binary-upload worker and retains resumable acknowledged parts',async t=>{
@@ -174,8 +176,8 @@ test('Import scope disposes a running binary-upload worker and retains resumable
  const committing=node.app.inject({url:`/api/import-uploads/${begun.id}/commit`,method:'POST',headers});await started;
  await node.importServices.close();const response=await committing;
  assert.equal(signal?.aborted,true);assert.notEqual(response.statusCode,200);
- assert.equal(node.store.db.prepare("SELECT count(*) n FROM items WHERE kind='archived_file'").get()!.n,0);
- assert.equal(node.store.db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='asset_pin'").get()!.n,0);
+ assert.equal((await node.store.db.get("SELECT count(*) n FROM items WHERE kind='archived_file'"))!.n,0);
+ assert.equal((await node.store.db.get("SELECT count(*) n FROM file_control_state WHERE kind='asset_pin'"))!.n,0);
  const session=JSON.parse(readFileSync(join(directory,'import-uploads',`${begun.id}.session.json`),'utf8')) as {parts:Record<string,unknown>};
  assert.equal(Object.keys(session.parts).length,2);
  assert.equal(contentFileExists(join(directory,'import-uploads',begun.id,'0')),true);
@@ -199,12 +201,12 @@ test('feature close waits for work, retires capabilities last, and attempts ever
 });
 
 const startupConfig=(directory:string):ConfigurationPlatformOptions=>({path:(directory)+'/mote.yaml',privateCredential:{token:'generated-startup-token',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}});
-for(const boundary of ['connections','connector','feature','config-start'] as const)test(`startup reclaims acquired SQLite, plugins, and config after ${boundary} initialization fails`,async t=>{
+for(const boundary of ['connections','connector','feature','config-start'] as const)test(`startup reclaims the PostgreSQL pool, plugins, and config after ${boundary} initialization fails`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-startup-cleanup-')),config=startupConfig(directory),failure=Error('Generated '+boundary+' startup failure');
  t.after(()=>rmSync(directory,{recursive:true,force:true}));
  let closedStore:Store|undefined,closedPipelines=0,closedConfig=0,connectorManifests:ConnectorManifest[]|undefined;
  const storeClose=Store.prototype.close,pipelineClose=SourcePipelineRuntime.prototype.close,configClose=ConfigService.prototype.close;
- t.mock.method(Store.prototype,'close',function(this:Store){closedStore=this;return storeClose.call(this);});
+ t.mock.method(Store.prototype,'close',async function(this:Store){closedStore=this;return await storeClose.call(this);});
  t.mock.method(SourcePipelineRuntime.prototype,'close',function(this:SourcePipelineRuntime){closedPipelines++;return pipelineClose.call(this);});
  t.mock.method(ConfigService.prototype,'close',function(this:ConfigService){closedConfig++;return configClose.call(this);});
  if(boundary==='connections')t.mock.method(Connections.prototype,'init',async()=>{throw failure;});
@@ -222,7 +224,7 @@ for(const boundary of ['connections','connector','feature','config-start'] as co
    t.mock.method(ConfigService.prototype,'reload',async function(this:ConfigService){await reload.call(this);throw failure;});
  }
  await assert.rejects(buildApp(config,connectorManifests?{connectorManifests}:undefined),error=>{assert.match(String(error instanceof AggregateError?error.cause:error),/Generated .* startup failure/);return true;});
- assert.ok(closedStore);assert.throws(()=>closedStore!.db.prepare('SELECT 1').get(),/not open/);assert.ok(closedPipelines>0);assert.ok(closedConfig>0);
+ assert.ok(closedStore);await assert.rejects(async ()=>await closedStore!.db.get('SELECT 1'),/Cannot use a pool after calling end on the pool/);assert.ok(closedPipelines>0);assert.ok(closedConfig>0);
  if(boundary==='connector'){const module=await import(join(directory,'generated-failing-connector.mjs'));assert.deepEqual(module.events,['closed']);}
  // Reopen the same generated vault and diagnostics lock through the actual HTTP entrypoint.
  t.mock.restoreAll();const restarted=await buildApp(config);
@@ -234,19 +236,19 @@ test('startup preserves its cause and closes other resources after a disposer fa
  t.after(()=>rmSync(directory,{recursive:true,force:true}));
  t.mock.method(Connections.prototype,'init',async()=>{throw failure;});
  const close=Connections.prototype.close;t.mock.method(Connections.prototype,'close',async function(this:Connections){await close.call(this);throw cleanup;});
- let storeClosed=false;const storeClose=Store.prototype.close;t.mock.method(Store.prototype,'close',function(this:Store){storeClose.call(this);storeClosed=true;});
+ let storeClosed=false;const storeClose=Store.prototype.close;t.mock.method(Store.prototype,'close',async function(this:Store){await storeClose.call(this);storeClosed=true;});
  await assert.rejects(buildApp(startupConfig(directory)),(error:unknown)=>{assert.ok(error instanceof AggregateError);assert.equal(error.cause,failure);assert.equal(error.errors[0],failure);assert.ok(error.errors.slice(1).some(item=>item instanceof AggregateError&&item.errors.includes(cleanup)));return true;});
  assert.equal(storeClosed,true);
 });
 
 
-test('server shutdown reports disposer failures after closing SQLite and every remaining resource',async t=>{
+test('server shutdown reports disposer failures after closing the PostgreSQL pool and every remaining resource',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-shutdown-errors-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
  const node=await buildApp(startupConfig(directory));await node.app.ready();
  const close=node.connections.close.bind(node.connections),failure=Error('Generated close failure');
  t.mock.method(node.connections,'close',async()=>{await close();throw failure;});
  await assert.rejects(node.app.close(),(error:unknown)=>error instanceof AggregateError&&error.errors.includes(failure));
- assert.throws(()=>node.store.db.prepare('SELECT 1').get(),/not open/);assert.equal(existsSync(join(directory,'logs','central.lock')),false);
+ await assert.rejects(async ()=>await node.store.db.get('SELECT 1'),/Cannot use a pool after calling end on the pool/);assert.equal(existsSync(join(directory,'logs','central.lock')),false);
 });
 
 
@@ -264,29 +266,29 @@ for(const method of ['dispose','close'] as const)test(`feature host ${method} re
  assert.equal((await app.inject('/failing-scope')).statusCode,503);assert.equal(host.registry.inventory().capabilities.length,0);
 });
 
-test('app close reports an installed feature scope cleanup failure and still releases SQLite and diagnostics',async t=>{
+test('app close reports an installed feature scope cleanup failure and still releases the PostgreSQL pool and diagnostics',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-feature-cleanup-failure-')),failure=Error('Generated installed feature cleanup failure');
  t.after(()=>rmSync(directory,{recursive:true,force:true}));const node=await buildApp(startupConfig(directory));
  await node.featureRoutes.install({id:'fixture.app-close-failure',version:'1',mount:(child,scope)=>{scope.defer(()=>{throw failure;});child.get('/fixture-close',async()=>({ok:true}));}});
  assert.equal((await node.app.inject({url:'/fixture-close',headers:{authorization:'Bearer '+startupConfig(directory).token}})).statusCode,200);
  await assert.rejects(node.app.close(),error=>containsFailure(error,failure));
- assert.throws(()=>node.store.db.prepare('SELECT 1').get(),/not open/);assert.equal(existsSync(join(directory,'logs','central.lock')),false);
+ await assert.rejects(async ()=>await node.store.db.get('SELECT 1'),/Cannot use a pool after calling end on the pool/);assert.equal(existsSync(join(directory,'logs','central.lock')),false);
 });
 
 
 test('final app shutdown joins an issued file provider before retiring its plugins and Store',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-file-final-close-'));let entered!:()=>void,release!:()=>void,disposed=0;
  const started=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
- const node=await buildApp(startupConfig(directory),{transcriptionProvider:{transcribe:async()=>{entered();await held;assert.equal(disposed,0);assert.ok(node.store.db.prepare('SELECT 1').get());return {durationMs:1000,segments:[{startMs:0,endMs:1000,text:'Generated held host provider'}]};}}});
+ const node=await buildApp(startupConfig(directory),{transcriptionProvider:{transcribe:async()=>{entered();await held;assert.equal(disposed,0);assert.ok(await node.store.db.get('SELECT 1'));return {durationMs:1000,segments:[{startMs:0,endMs:1000,text:'Generated held host provider'}]};}}});
  t.after(async()=>{release();await node.app.close();rmSync(directory,{recursive:true,force:true});});
  await node.processing.runtime.ready;node.processing.runtime.context.effect(()=>()=>{disposed++;});
  const settings={...node.processing.currentSettings(),enabled:true,audioProcessor:'audio.http',endpoint:'http://127.0.0.1:9009/transcribe',summarize:false};
  await node.processing.save({revision:node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,node.processing.runtime.registry)});
- node.sources.register({id:'fixture-final-provider',name:'Generated provider',kind:'local-files',deviceId:'fixture',platform:'import',retention:'archive'});
+ await node.sources.register({id:'fixture-final-provider',name:'Generated provider',kind:'local-files',deviceId:'fixture',platform:'import',retention:'archive'});
  const bytes=Buffer.alloc(32044);bytes.write('RIFF');bytes.writeUInt32LE(bytes.length-8,4);bytes.write('WAVEfmt ',8);bytes.writeUInt32LE(16,16);bytes.writeUInt16LE(1,20);bytes.writeUInt16LE(1,22);bytes.writeUInt32LE(16000,24);bytes.writeUInt32LE(32000,28);bytes.writeUInt16LE(2,32);bytes.writeUInt16LE(16,34);bytes.write('data',36);bytes.writeUInt32LE(32000,40);
- const upload=node.files.begin({sourceId:'fixture-final-provider',item:{externalId:'generated.wav',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});node.files.part(upload.uploadId,0,bytes,()=>{});const receipt=await node.files.commit(upload.uploadId,()=>{});
- await node.app.ready();const running=node.featureServices.withMediaOwnerIntent(receipt.id,async()=>{node.processing.retry(receipt.id);await node.processing.tick();});await Promise.race([started,running.then(()=>assert.fail('Generated provider did not start: '+JSON.stringify(node.files.detail(receipt.id).job))) ]);
+ const upload=await node.files.begin({sourceId:'fixture-final-provider',item:{externalId:'generated.wav',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});await node.files.part(upload.uploadId,0,bytes,()=>{});const receipt=await node.files.commit(upload.uploadId,()=>{});
+ await node.app.ready();const running=node.featureServices.withMediaOwnerIntent(receipt.id,async()=>{await node.processing.retry(receipt.id);await node.processing.tick();});await Promise.race([started,running.then(async ()=>assert.fail('Generated provider did not start: '+JSON.stringify((await node.files.detail(receipt.id)).job))) ]);
  let closed=false;const closing=node.app.close();void closing.then(()=>closed=true);
- await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(closed,false);assert.equal(disposed,0);assert.ok(node.store.db.prepare('SELECT 1').get());
- release();await Promise.all([closing,running]);assert.equal(disposed,1);assert.throws(()=>node.store.db.prepare('SELECT 1').get(),/not open/);
+ await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(closed,false);assert.equal(disposed,0);assert.ok(await node.store.db.get('SELECT 1'));
+ release();await Promise.all([closing,running]);assert.equal(disposed,1);await assert.rejects(async ()=>await node.store.db.get('SELECT 1'),/Cannot use a pool after calling end on the pool/);
 });

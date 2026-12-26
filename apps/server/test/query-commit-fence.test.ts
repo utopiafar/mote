@@ -21,17 +21,17 @@ for(const outcome of ['answer','failure','uncooperative'] as const)test(`a secon
  assert.equal(cancelled.statusCode,200,cancelled.body);assert.equal(cancelled.json().status,'cancelled');
  if(outcome!=='uncooperative')release();
  const response=await Promise.race([request,new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(Error('Cancelled query did not settle')),2000);timer.unref();})]);
- assert.notEqual(response.statusCode,200);assert.equal(node.store.db.prepare('SELECT count(*) n FROM conversations').get()!.n,0);
+ assert.notEqual(response.statusCode,200);assert.equal((await node.store.db.get('SELECT count(*) n FROM conversations'))!.n,0);
  const run=(await node.app.inject({url:'/api/query-runs/'+operationId.slice(6),headers})).json();assert.equal(run.status,'cancelled');
  release();await node.app.close();
 });
 test('conversation result and query receipt roll back together when final receipt commit fails',async t=>{
  const root=mkdtempSync(join(tmpdir(),'mote-query-atomic-')),node=await buildApp(cfg(root),{agent:{configured:true,close:async()=>{},query:async()=>result()}});
  t.after(async()=>{await node.app.close();rmSync(root,{recursive:true,force:true});});
- node.store.db.exec("CREATE TRIGGER reject_query_receipt BEFORE UPDATE ON query_runs WHEN json_extract(NEW.json,'$.status')='completed' BEGIN SELECT RAISE(ABORT,'Generated final receipt failure'); END");
+ await node.store.db.exec("CREATE FUNCTION reject_query_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.json->>'status'='completed' THEN RAISE EXCEPTION 'Generated final receipt failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_query_receipt BEFORE UPDATE ON query_runs FOR EACH ROW EXECUTE FUNCTION reject_query_receipt();");
  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated rollback question'}});assert.notEqual(response.statusCode,200);
  const run=(await node.app.inject({url:'/api/query-runs',headers})).json().items[0];assert.equal(run.status,'failed');
- const conversation=node.conversations.get(run.conversationId);
+ const conversation=await node.conversations.get(run.conversationId);
  assert.equal(conversation.turns.length,1);assert.equal(conversation.turns[0].question,'Generated rollback question');
  assert.equal(conversation.turns[0].status,'failed');assert.equal(conversation.turns[0].result,undefined);
  assert.ok(!JSON.stringify(conversation).includes(result().answer));

@@ -17,7 +17,7 @@ export interface McpReadContext {
  context:Pick<ContextQuery,'readAsync'|'status'>;
  materials?:Pick<MaterialStore,'get'>;
  activity:Pick<Store,'activity'|'mediaActivity'>;
- assertFileCatalogSource(sourceId:string):void;
+ assertFileCatalogSource(sourceId:string):Promise<void>;
 }
 export interface McpWriteContext {
  sourceIds?:string[];
@@ -51,10 +51,10 @@ export function mcpContext(context:ConnectorContext):McpContext {
   reader:{queryPage:reader.queryPage.bind(reader),fileCatalog:reader.fileCatalog.bind(reader)},
   queryReader:currentGrantContext=>reader.agent({diagnostics,currentGrantContext,exposurePolicy:mcpExposurePolicy}),context:{readAsync:query.readAsync.bind(query),status:query.status.bind(query)},
   ...(materials?{materials:{get:materials.get.bind(materials)}}:{}),activity:{activity:store.activity.bind(store),mediaActivity:store.mediaActivity.bind(store)},
-  assertFileCatalogSource:sourceId=>{
-   const source=sources.getSource(sourceId),pipeline=sourcePipelines?.select(source);
-   if(source.kind==='coding-agent'||pipeline?.storage==='conversation')throw new ConnectorError('source_query_exposure_denied',403);
-   const routes=materialOrganizers?.sourceItemRecipes.routesForSourceId(sourceId);
+  assertFileCatalogSource:async sourceId=>{
+   const source=await sources.getSource(sourceId),pipeline=await sourcePipelines?.select(source);
+   if(!source.enabled||source.kind==='coding-agent'||pipeline?.storage==='conversation')throw new ConnectorError('source_query_exposure_denied',403);
+   const routes=await materialOrganizers?.sourceItemRecipes.routesForSourceId(sourceId);
    if(routes&&!routes.some(route=>route.audience==='query'&&route.readProjection==='capture'))throw new ConnectorError('source_query_exposure_denied',403);
   },
  };

@@ -1,5 +1,6 @@
 import type {PluginPackageView,PluginInstanceView} from '@mote/shared';
-import type {PluginManifest} from '../plugin-release.js';
+import type {PluginCrashLoopGuard} from './plugin-guardrails.js';
+import type {PluginManifest,ResolvedPluginRelease} from '../plugin-release.js';
 
 export interface PluginCommand {readonly operationId:string;readonly expectedRevision:number}
 /** An acknowledgement of a committed control intent, not proof of a remote effect. */
@@ -32,11 +33,29 @@ export interface BuildInstanceRecord {view:PluginInstanceView;configurationId?:s
 /** Intent and read capabilities supplied by the Vault owner. No database, Store
  * or namespace chooser is part of the control consumer's value. */
 export interface PluginControlStore {
-  revision():number;
-  bump():void;
-  command(kind:string,input:PluginCommand,revision:()=>number,apply:()=>void):boolean;
-  receipt(operationId:string):PluginCommandReceipt|undefined;
-  build(id:string):BuildInstance|undefined;
-  builds():BuildInstance[];
-  saveBuild(value:BuildInstance):void;
+  revision():Promise<number>;
+  bump():Promise<void>;
+  command(kind:string,input:PluginCommand,revision:()=>number|Promise<number>,apply:()=>void|Promise<void>):Promise<boolean>;
+  receipt(operationId:string):Promise<PluginCommandReceipt|undefined>;
+  build(id:string):Promise<BuildInstance|undefined>;
+  /** Trusted runtime-only selection guard. Returns committed snapshots for
+   * synchronous Cordis traps, never a database capability. */
+  observeBuild(id:string):Promise<()=>BuildInstance|undefined>;
+  builds():Promise<BuildInstance[]>;
+  saveBuild(value:BuildInstance):Promise<void>;
+}
+
+/** Trusted assembly only. Release previews, boot and publication are never
+ * part of the control port delegated to a connector or settings client. */
+export interface PluginControlRuntime extends PluginControlStore {
+  readonly boot:Pick<PluginCrashLoopGuard,'isDisabled'|'beginBoot'|'finishBoot'|'abortBoot'|'reset'|'state'>;
+  savePreview(value:ResolvedPluginRelease):Promise<void>;
+  preview(id:string):Promise<ResolvedPluginRelease>;
+  publishActivation(apply:()=>Promise<void>):Promise<void>;
+  onCommitted(effect:()=>void):void;
+}
+
+export function pluginControlPort(runtime:PluginControlStore):PluginControlStore {
+  const {revision,bump,command,receipt,build,observeBuild,builds,saveBuild}=runtime;
+  return Object.freeze({revision,bump,command,receipt,build,observeBuild,builds,saveBuild});
 }

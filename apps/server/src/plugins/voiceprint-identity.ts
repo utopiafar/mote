@@ -9,7 +9,7 @@ export const voiceprintIdentitySelection={
 } as const satisfies BuildSelection;
 
 export interface VoiceprintIdentityPort {
-  state():{enabled:boolean;profiles:number;ownerState:ReturnType<VoiceprintService['ownerAnchorStatus']>['state']};
+  state():Promise<{enabled:boolean;profiles:number;ownerState:Awaited<ReturnType<VoiceprintService['ownerAnchorStatus']>>['state']}>;
   readonly service:VoiceprintService;
 }
 
@@ -18,11 +18,12 @@ export interface VoiceprintIdentityPort {
 export function createVoiceprintIdentityPlugin(service:VoiceprintService){
   let active=true;
   const port:VoiceprintIdentityPort=Object.freeze({
-    state:()=>({
-      enabled:active&&service.isEnabled(),
-      profiles:service.listProfiles().length,
-      ownerState:service.ownerAnchorStatus().state,
-    }),
+    state:async()=>{
+      const profiles=(await service.listProfiles()).length;
+      const ownerState=(await service.ownerAnchorStatus()).state;
+      const enabled=await service.isEnabled();
+      return {enabled:active&&enabled,profiles,ownerState};
+    },
     service,
   });
 

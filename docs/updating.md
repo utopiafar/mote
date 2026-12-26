@@ -4,7 +4,7 @@ Central、macOS、Android独立更新。Android 可在应用内「应用更新�
 
 ## 格式与资料
 
-MVP维护一个当前格式：Central epoch 7，Mac/Android本机格式4；当前wire 1、Ingress 2、便携归档v2各自独立。不兼容时保留旧数据并拒绝打开，不自动转换、清空或卸载。未来长期使用需要保留资料的升级路径，见[开发入口](development.zh-CN.md#格式与升级的阶段)。
+MVP维护一个当前格式：Central epoch 8，Mac/Android本机格式4；当前wire 1、Ingress 2、便携归档v2各自独立。不兼容时保留旧数据并拒绝打开，不自动转换、清空或卸载。未来长期使用需要保留资料的升级路径，见[开发入口](development.zh-CN.md#格式与升级的阶段)。
 
 更新前保留完整一致性备份和单独的私有配置/密钥。普通HTTP资料导出不替代全库备份。旧格式使用匹配的程序和原目录；不要让新版本直接接管不兼容的旧库。
 

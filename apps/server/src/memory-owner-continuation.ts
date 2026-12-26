@@ -6,21 +6,21 @@ export type MemoryOwnerContinuationView={id:string;batches:{id:string;evidenceRa
 export type MemoryOwnerWorkView=MemoryOwnerContinuationView&{status:string};
 export type MemoryOwnerWorkScope={job:{id:string;modelProfileId?:string;modelOverride?:string;recipes?:MemoryStrategyRef[];contextTime:string;timeZone?:string;batchCharacters?:number};member:MemoryWorkMember;strategy?:MemoryRecipeBinding};
 export type MemoryOwnerContinuationRequest={evidenceIds:string[];evidenceRanges:EvidenceRange[];recipes?:MemoryStrategyRef[];contextTime:string;timeZone?:string;modelProfileId?:string;modelOverride?:string;originKey:string;batchCharacters?:number};
-export type MemoryOwnerQuestionHandler={create:(input:{job:{id:string};batchId:string;member:MemoryWorkMember;question:MemoryOwnerQuestion})=>string;pending:(jobId:string)=>boolean};
+export type MemoryOwnerQuestionHandler={create:(input:{job:{id:string};batchId:string;member:MemoryWorkMember;question:MemoryOwnerQuestion})=>string|Promise<string>;pending:(jobId:string)=>boolean|Promise<boolean>};
 
 export type MemoryOwnerScopeValidationRequest={jobId:string;batchId:string;key:string;fingerprint:string;materialRef?:string};
 
 /** The question provider can inspect and replace its own reviewed gap. It has
  * no automatic admission, retry, executor or provider-publication capability. */
 export interface MemoryOwnerContinuationPort {
-  read(jobId:string):MemoryOwnerWorkView;
-  scope(jobId:string,batchId:string,key:string):MemoryOwnerWorkScope;
-  validateScopes?:(requests:readonly MemoryOwnerScopeValidationRequest[])=>readonly boolean[];
-  assertCurrent(jobId:string,ref:string,ids:readonly string[]):void;
-  create(input:MemoryOwnerContinuationRequest):MemoryOwnerContinuationView;
-  link(jobId:string,batchId:string,continuation:MemoryOwnerContinuationView,memberKey:string):void;
-  closeGap(jobId:string,batchId:string,key:string,reason?:string):void;
-  wakeResolved(jobId:string,continuationJobId?:string):void;
-  dependencies(ids:readonly string[]):string[];
+  read(jobId:string):Promise<MemoryOwnerWorkView>;
+  scope(jobId:string,batchId:string,key:string):Promise<MemoryOwnerWorkScope>;
+  validateScopes?:(requests:readonly MemoryOwnerScopeValidationRequest[])=>Promise<readonly boolean[]>;
+  assertCurrent(jobId:string,ref:string,ids:readonly string[]):Promise<void>;
+  create(input:MemoryOwnerContinuationRequest):Promise<MemoryOwnerContinuationView>;
+  link(jobId:string,batchId:string,continuation:MemoryOwnerContinuationView,memberKey:string):Promise<void>;
+  closeGap(jobId:string,batchId:string,key:string,reason?:string):Promise<void>;
+  wakeResolved(jobId:string,continuationJobId?:string):Promise<void>;
+  dependencies(ids:readonly string[]):Promise<string[]>;
   setQuestions(handler?:MemoryOwnerQuestionHandler):void;
 }

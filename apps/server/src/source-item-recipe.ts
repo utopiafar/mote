@@ -57,9 +57,9 @@ export class SourceItemRecipeCatalog {
     }
     return this.registry.resolveRecipe(`mote.source-item.${sourceKind}`,SOURCE_ITEM_RECIPE_VERSION);
   }
-  resolveForSourceId(sourceId:string):SourceItemRecipePin {
+  async resolveForSourceId(sourceId:string):Promise<SourceItemRecipePin> {
     sourceIdSchema.parse(sourceId);
-    const row=this.store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as {json:string}|undefined;
+    const row=await this.store.db.get("SELECT config_json::text AS json FROM sources WHERE id=$1 AND (config_json#>>'{id}') IS NOT NULL",[sourceId]) as {json:string}|undefined;
     if(!row)throw Error('Source item recipe source is unavailable');
     const value=JSON.parse(row.json) as Record<string,unknown>;
     if(value.id!==sourceId)throw Error('Source item recipe source identity changed');
@@ -72,8 +72,8 @@ export class SourceItemRecipeCatalog {
       definitionFingerprint:installed.definitionFingerprint,configFingerprint,componentPins:installed.componentPins});
   }
   /** Exposure is an upper bound; partial Memory still requires a current named-artifact grant. */
-  routesForSourceId(sourceId:string):readonly RecipeExposureRoute[] {
-    const pin=this.resolveForSourceId(sourceId);
+  async routesForSourceId(sourceId:string):Promise<readonly RecipeExposureRoute[]> {
+    const pin=await this.resolveForSourceId(sourceId);
     return this.registry.resolveRecipe(pin.recipeId,pin.version).definition.exposure.routes;
   }
 }
