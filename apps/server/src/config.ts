@@ -241,8 +241,8 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
 }
 export function registerBuiltinDomains(service: ConfigService, privateOwnerToken?: string): void {
   for (const domain of configDocumentDomains()) service.register(domain);
-  service.setNormalizer((raw, previous) => {
-    const document = parseConfigDocument(serializeConfigDocument(raw as ConfigDocument));
+  service.setNormalizer((raw, previous, context) => {
+    const document = parseConfigDocumentWithOptions(serializeConfigDocument(raw as ConfigDocument), process.env, { stripRetiredDiskKeys: context?.fromDisk === true });
     const diagnostics = document.diagnostics as z.infer<typeof diagnosticsConfigSchema>;
     const before = previous?.diagnostics as z.infer<typeof diagnosticsConfigSchema> | undefined;
     // A live YAML activation needs the same persisted deadline as an API save.
@@ -267,7 +267,7 @@ export function validateResolvedConfigDocument(document: ConfigDocument, private
   if (connectors.mcpWriteToken && ownerTokens.includes(connectors.mcpWriteToken)) throw new ConfigError('connectors.mcpWriteToken');
 }
 
-function normalizedDocument(saved: Record<string, unknown>, resolved: Record<string, unknown>): ConfigDocument {
+function normalizedDocument(saved: Record<string, unknown>, resolved: Record<string, unknown>, options?: { stripRetiredDiskKeys?: boolean }): ConfigDocument {
   const root = z.object({ version: z.literal(1), revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).passthrough().safeParse(saved);
   if (!root.success) throw new ConfigError(root.error.issues[0]?.path.join('.') || 'configuration');
   const result: ConfigDocument = { ...root.data };
@@ -279,6 +279,20 @@ function normalizedDocument(saved: Record<string, unknown>, resolved: Record<str
     const rawStorage = resolved.storage as Record<string, unknown>;
     if (rawStorage.contentEncryptionEnabled === true) {
       throw new ConfigError('storage.contentEncryptionEnabled', LEGACY_ENCRYPTION_ERROR);
+    }
+  }
+  // Previous Epoch 8 releases persisted server.legacySynchronousQuery (default true)
+  // on any settings save. Strip only that released boolean field when reading from disk;
+  // never re-enable the retired route/option or accept non-boolean/unknown values.
+  if (options?.stripRetiredDiskKeys && resolved.server && typeof resolved.server === 'object' && !Array.isArray(resolved.server)) {
+    const rawServer = resolved.server as Record<string, unknown>;
+    if (typeof rawServer.legacySynchronousQuery === 'boolean') {
+      const { legacySynchronousQuery: _retired, ...cleanResolvedServer } = rawServer;
+      resolved = { ...resolved, server: cleanResolvedServer };
+      if (saved.server && typeof saved.server === 'object' && !Array.isArray(saved.server)) {
+        const { legacySynchronousQuery: _savedRetired, ...cleanSavedServer } = saved.server as Record<string, unknown>;
+        saved = { ...saved, server: cleanSavedServer };
+      }
     }
   }
   for (const domain of domains) {
@@ -302,13 +316,16 @@ function normalizedDocument(saved: Record<string, unknown>, resolved: Record<str
   if (!saved.capturePolicy || (typeof saved.capturePolicy === 'object' && !Array.isArray(saved.capturePolicy) && !Object.keys(saved.capturePolicy).length)) result.capturePolicy = {};
   return result;
 }
-export function parseConfigDocument(raw: string, env: NodeJS.ProcessEnv = process.env): ConfigDocument {
+function parseConfigDocumentWithOptions(raw: string, env: NodeJS.ProcessEnv = process.env, options?: { stripRetiredDiskKeys?: boolean }): ConfigDocument {
   let pair: ReturnType<typeof parseYaml>;
   try { pair = parseYaml(raw, env); } catch { throw new ConfigError('configuration'); }
-  return normalizedDocument(pair.savedDocument, pair.document);
+  return normalizedDocument(pair.savedDocument, pair.document, options);
+}
+export function parseConfigDocument(raw: string, env: NodeJS.ProcessEnv = process.env): ConfigDocument {
+  return parseConfigDocumentWithOptions(raw, env);
 }
 export function readConfigDocument(file: string, env: NodeJS.ProcessEnv = process.env): ConfigDocument {
-  try { const pair = readYaml(file, env); return normalizedDocument(pair.savedDocument, pair.document); }
+  try { const pair = readYaml(file, env); return normalizedDocument(pair.savedDocument, pair.document, { stripRetiredDiskKeys: true }); }
   catch (error) { if (error instanceof ConfigError) throw error; throw new ConfigError('MOTE_CONFIG_FILE'); }
 }
 export function resolveConfigDocument(document: ConfigDocument, env: NodeJS.ProcessEnv = process.env): ConfigDocument {

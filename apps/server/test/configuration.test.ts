@@ -14,6 +14,7 @@ import {ConfigService} from '../src/config-service.js';
 import {parse,stringify} from 'yaml';
 import {z} from 'zod';
 import {admitQueryRun,askQuery} from './helpers/query-run.js';
+import {testDatabaseUrl} from './helpers/pg-test-harness.js';
 
 const inactive: QueryAgent = { configured: false, query: async () => { throw Error('No model call belongs in configuration tests'); }, close: async () => {} };
 function fixture(directory:string) {
@@ -117,6 +118,8 @@ test('owner configuration uses the shared YAML for API edits, restart state, fil
   assert.equal((await app.inject({url:'/api/execution-settings',headers})).json().llmConcurrency,2);
   const raw=parse(await readFile(configService.path,'utf8'));assert.equal(raw.server.port,47833);assert.equal(raw.models.deployment.apiKey,config.initialDocument.models.deployment.apiKey);
   assert.equal((await update('server',{unknownSetting:'generated'},execution.json().revision)).statusCode,400);
+  assert.equal((await update('server',{legacySynchronousQuery:true},execution.json().revision)).statusCode,400);
+  assert.equal((await update('server',{legacySynchronousQuery:false},execution.json().revision)).statusCode,400);
   const reuse=await update('models',{embedding:{baseUrl:'https://replacement.example.invalid/v1'}},execution.json().revision);
   assert.equal(reuse.statusCode,409);assert.equal(reuse.json().error,'model_settings_credential_reuse');
   const deploymentReuse=await update('models',{deployment:{baseUrl:'https://replacement.example.invalid/v1'}},execution.json().revision);
@@ -202,4 +205,29 @@ test('owner model generations roll back when a later configuration publication f
   assert.equal(value(view.json(),'models','deployment.model'),'synthetic-model-name');assert.equal(value(view.json(),'models','deployment.model','saved'),'generated-rejected-candidate');
   assert.equal(view.json().lastError.code,'config_apply_failed');assert.equal(view.body.includes('generated-private-publication-fault'),false);
   assert.equal(parse(await readFile(source.path,'utf8')).models.deployment.model,'generated-rejected-candidate');
+});
+
+test('Epoch 8 mote.yaml with server.legacySynchronousQuery boots cleanly, keeps POST /api/query retired, rejects API writes, and drops the key on save',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'mote-configuration-epoch8-'));
+  const yamlPath=join(directory,'mote.yaml');
+  const token='synthetic-configuration-epoch8-owner-token';
+  await writeFile(yamlPath,stringify({
+    version:1,revision:2,
+    server:{host:'127.0.0.1',port:0,allowedOrigins:[],legacySynchronousQuery:true},
+    storage:{dataDir:directory,maxExportBytes:1_000_000},
+    execution:{insightIntervalHours:0},
+  }),{mode:0o600});
+  let node:Awaited<ReturnType<typeof buildApp>>|undefined;
+  t.after(async()=>{try{await node?.app.close();}finally{await rm(directory,{recursive:true,force:true});}});
+  node=await buildApp({path:yamlPath,privateCredential:{token,tokenPath:'fixture-only'}},{agent:inactive,backgroundWorker:false,databaseUrl:await testDatabaseUrl(directory)});
+  const headers={authorization:`Bearer ${token}`};
+  assert.equal((await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Retired sync query'}})).statusCode,404,'retired POST /api/query must never be restored');
+  const view=(await node.app.inject({url:'/api/configuration',headers})).json<ServerConfiguration>();
+  assert.equal(Object.hasOwn(view.domains.find(d=>d.id==='server')!.saved as object,'legacySynchronousQuery'),false);
+  assert.equal((await node.app.inject({method:'PUT',url:'/api/configuration/server',headers,payload:{revision:view.revision,value:{legacySynchronousQuery:true}}})).statusCode,400);
+  assert.equal((await node.app.inject({method:'PUT',url:'/api/configuration/server',headers,payload:{revision:view.revision,value:{legacySynchronousQuery:false}}})).statusCode,400);
+  const saved=await node.app.inject({method:'PUT',url:'/api/configuration/execution',headers,payload:{revision:view.revision,value:{llmConcurrency:5}}});
+  assert.equal(saved.statusCode,200,saved.body);
+  const diskText=await readFile(yamlPath,'utf8');
+  assert.equal(diskText.includes('legacySynchronousQuery'),false,'normal save drops the retired Epoch 8 key from disk');
 });

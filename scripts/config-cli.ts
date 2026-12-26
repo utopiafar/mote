@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { isConfigSecretPath, parseSavedConfigDocument, readConfigFile, serializeConfigDocument } from '@mote/shared/config-file';
-import { parseConfigDocument } from '../apps/server/src/config.js';
+import { parseConfigDocument, readConfigDocument } from '../apps/server/src/config.js';
 import { stringifyPreservingComments, type ConfigDocument } from '../apps/server/src/config-service.js';
 
 const ENV_REFERENCE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/;
@@ -121,8 +121,7 @@ function parseValueLiteral(raw: string): unknown {
 }
 
 export function configGet(filePath: string, keyPath: string, env: NodeJS.ProcessEnv = process.env): unknown {
-  const { raw } = readConfigFile(filePath);
-  const parsed = parseConfigDocument(raw, env);
+  const parsed = readConfigDocument(filePath, env);
   const parts = keyPath.split('.').filter(Boolean);
   if (!parts.length) return redactAtPath(parsed, []);
   const val = getAtPath(parsed, parts);
@@ -134,7 +133,7 @@ export function configValidate(filePath: string, env: NodeJS.ProcessEnv = proces
   const { raw } = file;
   const savedDocument = parseSavedConfigDocument(raw);
   checkSecrets(file, savedDocument);
-  const normalized = parseConfigDocument(raw, env);
+  const normalized = readConfigDocument(filePath, env);
   const domains = Object.keys(normalized).filter(k => k !== 'version' && k !== 'revision');
   return { valid: true, file: resolve(filePath), revision: Number(normalized.revision ?? 0), domains };
 }
@@ -159,6 +158,10 @@ export function configSet(
   const { raw: beforeText } = file;
   const currentSaved = parseSavedConfigDocument(beforeText);
   const candidate = structuredClone(currentSaved);
+  if (candidate.server && typeof candidate.server === 'object' && !Array.isArray(candidate.server)
+    && typeof (candidate.server as Record<string, unknown>).legacySynchronousQuery === 'boolean') {
+    delete (candidate.server as Record<string, unknown>).legacySynchronousQuery;
+  }
   setAtPath(candidate, parts, value);
   candidate.revision = Number(currentSaved.revision ?? 0) + 1;
 
