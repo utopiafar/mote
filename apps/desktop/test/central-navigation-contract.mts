@@ -1,10 +1,12 @@
 import { afterEach, test as it, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseMoteLink } from '@mote/shared';
 import { buildFixtureCentral } from './central-fixture.mjs';
+import { testDatabaseUrl } from '../../server/test/helpers/pg-test-harness.js';
 import { defaultConfig } from '../src/config';
 import { centralRoute, centralScope, pollBrowserLogin, prepareBrowserSession, showCentral, type CentralNavigation } from '../src/central-navigation';
 import { consumeLoginTicket } from '../../web/src/login-handoff';
@@ -12,7 +14,7 @@ import { createApi } from '../../web/src/api';
 import { clearSession, connectionStorageKey, readStoredSession } from '../../web/src/session';
 
 const origin = 'https://fixture.invalid';
-const owner = 'generated-navigation-owner-token-123456789';
+const ownerToken = () => 'generated-navigation-owner-' + randomUUID();
 const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
 function stubGlobal(key: string, value: unknown) {
   if (!savedGlobals.has(key)) savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
@@ -28,8 +30,20 @@ afterEach(() => {
 });
 
 async function fixture(serviceOrigin = origin) {
+  const owner = ownerToken();
   const directory = await mkdtemp(join(tmpdir(), 'mote-navigation-'));
-  const value = await buildFixtureCentral(directory, owner, { allowedOrigins: [serviceOrigin], maxExportBytes: 4 * 1024 * 1024 });
+  const removeDirectory = () => rm(directory, { recursive: true, force: true });
+  let value: Awaited<ReturnType<typeof buildFixtureCentral>>;
+  try {
+    // The harness shares one PostgreSQL cluster and binds a fresh database to each vault.
+    value = await buildFixtureCentral(directory, owner, {
+      databaseUrl: await testDatabaseUrl(directory),
+      allowedOrigins: [serviceOrigin], maxExportBytes: 4 * 1024 * 1024,
+    });
+  } catch (error) {
+    await removeDirectory();
+    throw error;
+  }
   const requests: { url: URL; init?: RequestInit }[] = [];
   const fetcher = async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input), serviceOrigin);
@@ -40,7 +54,10 @@ async function fixture(serviceOrigin = origin) {
     return new Response(response.body, { status: response.statusCode, headers: response.headers as Record<string, string> });
   };
   stubGlobal('fetch', fetcher);
-  return { ...value, requests, fetcher, close: async () => { await value.app.close(); await rm(directory, { recursive: true, force: true }); } };
+  return { ...value, owner, requests, fetcher, async close() {
+    try { await value.app.close(); }
+    finally { await removeDirectory(); }
+  } };
 }
 
 function browser(url: string) {
@@ -55,12 +72,13 @@ function browser(url: string) {
   return { local, session, href: () => href, scrollY: () => scrollY, setScrollY: (value: number) => { scrollY = value; stubGlobal('scrollY', value); } };
 }
 
-function navigation(settings:import('../src/contracts').Config = { ...defaultConfig(), serverUrl: origin, token: owner }): CentralNavigation & { launchChrome: ReturnType<typeof mock.fn>; openDefault: ReturnType<typeof mock.fn> } {
+function navigation(settings: import('../src/contracts').Config): CentralNavigation & { launchChrome: ReturnType<typeof mock.fn>; openDefault: ReturnType<typeof mock.fn> } {
   return { settings: () => settings, authorizationGeneration: () => 0, browserLogin: () => undefined, ensureBrowserLogin: async () => {}, platform: 'darwin', launchChrome: mock.fn(async () => undefined), openDefault: mock.fn(async () => undefined) };
 }
 
 it('carries the current desktop ticket into the real Web session consumer and rejects replay', async () => {
   const f = await fixture();
+  const { owner } = f;
   try {
     const grant = await f.connections.session(origin, 'Generated desktop', { deviceId: 'generated-mac', deviceName: 'Generated Mac', platform: 'macos' }, 86400000);
     const current: import('../src/contracts').Config = { ...defaultConfig(), serverUrl: origin, token: owner };
@@ -90,7 +108,7 @@ it('opens the canonical shared scope and route and restores that origin and read
   const f = await fixture();
   try {
     const grant = await f.connections.session(origin, 'Generated desktop', { deviceId: 'generated-scope-mac', deviceName: 'Generated Mac', platform: 'macos' }, 86400000);
-    const current: import('../src/contracts').Config = { ...defaultConfig(), serverUrl: origin + '/', token: owner };
+    const current: import('../src/contracts').Config = { ...defaultConfig(), serverUrl: origin + '/', token: f.owner };
     const entry = navigation(current);
     entry.settings = () => current;
     entry.ensureBrowserLogin = async () => { current.token = grant.token; current.authExpiresAt = grant.expiresAt; };
@@ -124,7 +142,7 @@ it('rejects expired tickets at the real exchange and discards a late exchange af
   mock.method(Date, 'now', () => now);
   const f = await fixture();
   try {
-    const entry = navigation({ ...defaultConfig(), serverUrl: origin, token: owner, authExpiresAt: Date.now() + 60_000 });
+    const entry = navigation({ ...defaultConfig(), serverUrl: origin, token: f.owner, authExpiresAt: Date.now() + 60_000 });
     await showCentral(entry, 'notes');
     const expiredUrl = entry.launchChrome.mock.calls[0].arguments[0] as string;
     now += 61_000;
@@ -132,7 +150,7 @@ it('rejects expired tickets at the real exchange and discards a late exchange af
     await assert.rejects(consumeLoginTicket(), /Login link expired/);
     assert.equal(readStoredSession(origin), null);
     now -= 61_000;
-    const longLived = navigation({ ...defaultConfig(), serverUrl: origin, token: owner, authExpiresAt: now + 600_000 });
+    const longLived = navigation({ ...defaultConfig(), serverUrl: origin, token: f.owner, authExpiresAt: now + 600_000 });
     await showCentral(longLived, 'notes');
     now += 61_000;
     browser(longLived.launchChrome.mock.calls[0].arguments[0] as string);
@@ -155,10 +173,13 @@ it('rejects expired tickets at the real exchange and discards a late exchange af
 });
 
 it('cannot exchange a desktop ticket at another Central origin or send that origin the bearer', async () => {
-  const f = await fixture(), other = await fixture('https://other.invalid');
+  const f = await fixture();
+  const { owner } = f;
+  let other: typeof f | undefined;
   try {
+    other = await fixture('https://other.invalid');
     stubGlobal('fetch', f.fetcher);
-    const entry = navigation();
+    const entry = navigation({ ...defaultConfig(), serverUrl: origin, token: owner });
     await showCentral(entry, 'notes');
     const url = entry.launchChrome.mock.calls[0].arguments[0] as string;
     const wrongOrigin = new URL(url); wrongOrigin.hostname = 'other.invalid';
@@ -179,13 +200,16 @@ it('cannot exchange a desktop ticket at another Central origin or send that orig
     assert.notEqual(session, owner);
     assert.equal(f.connections.authenticate('Bearer ' + session)?.scope, 'owner');
     assert.equal(other.connections.authenticate('Bearer ' + session), undefined);
-  } finally { await other.close(); await f.close(); }
+  } finally {
+    try { await other?.close(); }
+    finally { await f.close(); }
+  }
 });
 
 it('does not open another node when a ticket response arrives after the connection changes', async () => {
   const f = await fixture();
   try {
-    let current = { ...defaultConfig(), serverUrl: origin, token: owner };
+    let current = { ...defaultConfig(), serverUrl: origin, token: f.owner };
     const entry = navigation(current);
     entry.settings = () => current;
     const originalFetch = globalThis.fetch;
@@ -208,7 +232,7 @@ it('does not open another node when a ticket response arrives after the connecti
 });
 
 it('does not install an old owner credential after a delayed connection check changes nodes', async () => {
-  let current = { ...defaultConfig(), serverUrl: origin, token: owner }, generation = 0;
+  let current = { ...defaultConfig(), serverUrl: origin, token: ownerToken() }, generation = 0;
   let release!: () => void, started!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const requested = new Promise<void>(resolve => { started = resolve; });
@@ -242,7 +266,7 @@ it('never installs or acknowledges a late login grant after switching nodes', as
 it('does not launch a ticket after a connection changes away and back during the request', async () => {
   const f = await fixture();
   try {
-    const current = { ...defaultConfig(), serverUrl: origin, token: owner };
+    const current = { ...defaultConfig(), serverUrl: origin, token: f.owner };
     let generation = 0;
     const entry = navigation(current); entry.authorizationGeneration = () => generation;
     const originalFetch = globalThis.fetch;
@@ -291,7 +315,7 @@ it('does not launch a browser after ticket or session preparation failure and re
     const current = { ...defaultConfig(), serverUrl: origin, token: 'generated-invalid-token'.repeat(3) }, entry = navigation(current);
     await assert.rejects(showCentral(entry, 'notes'));
     assert.equal(entry.launchChrome.mock.calls.length, 0); assert.equal(entry.openDefault.mock.calls.length, 0);
-    current.token = owner;
+    current.token = f.owner;
     entry.ensureBrowserLogin = async () => { throw Error('Generated preparation failure'); };
     await assert.rejects(showCentral(entry, 'notes'), /Generated preparation failure/);
     assert.equal(entry.launchChrome.mock.calls.length, 0);
