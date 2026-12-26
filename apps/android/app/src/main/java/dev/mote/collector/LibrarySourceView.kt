@@ -171,7 +171,7 @@ internal class LibrarySourceView(private val activity: MoteActivity, private val
                 }.onFailure { error ->
                     readState.centralFailed(readEpoch, LibraryReadState.Stream.SOURCES,
                         LibraryReadState.centralFailure(error, CentralAccess.resolve(activity).client == null))
-                    val withdrawn = error is CentralFailure && (error.status in setOf(401, 403, 404, 409, 410) || error.code == "connection_revoked")
+                    val withdrawn = LibraryReadState.withdrawn(error)
                     if (!withdrawn && retained != null && current.client != null) {
                         projection = requireNotNull(retained)
                         retained = null

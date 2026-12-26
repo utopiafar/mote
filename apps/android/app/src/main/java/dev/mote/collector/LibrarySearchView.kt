@@ -10,7 +10,15 @@ import java.time.ZoneId
 internal class LibrarySearchView(private val activity: MoteActivity, private val changed: () -> Unit) {
     data class Capture(val item: JSONObject, val scope: String, val remote: Boolean)
     data class Original(val item: JSONObject, val scope: String, val remote: Boolean, val noteOriginal: JSONObject? = null)
-    private data class Criteria(val query: String, val category: String, val after: String, val before: String, val identity: Pair<String, Long>, val source: LibrarySourceFilter)
+    private data class Criteria(
+        val query: String, val category: String, val day: String, val location: String,
+        val identity: Pair<String, Long>, val source: LibrarySourceFilter,
+    ) {
+        // A refresh advances the upper bound without changing the selected filter.
+        private val date = day.takeIf(String::isNotBlank)?.let(LocalDate::parse)
+        val after = date?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toString() ?: "1970-01-01T00:00:00Z"
+        val before = (date?.plusDays(1)?.atStartOfDay(ZoneId.systemDefault())?.toInstant() ?: Instant.now().plusSeconds(1)).toString()
+    }
     private data class Cursor(var value: String? = null, var more: Boolean = true)
     private data class LocalPage(val captures: List<Capture>, val originals: List<Original>, val captureNext: String?, val sourceNext: Pair<String, String>?)
     private data class RemotePage(val captures: List<Capture>, val originals: List<Original>, val captureNext: String?, val materialNext: Map<String, String?>)
@@ -35,12 +43,39 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
 
     private var replaceLocal = false
     private var replaceRemote = false
+    val hasRemoteResults get() = remoteCaptures.isNotEmpty() || remoteOriginals.isNotEmpty()
+
+    private fun clearRemoteRows() {
+        remoteCaptures.clear()
+        remoteOriginals.clear()
+        replaceRemote = false
+    }
+
+    private fun stopRemote(withdrawn: Boolean, error: Throwable? = null) {
+        if (withdrawn) clearRemoteRows()
+        remoteCursor.value = null
+        remoteCursor.more = false
+        materialCursors.clear()
+        remoteNotice = when {
+            withdrawn -> MoteI18n.text("已失效")
+            error is java.io.IOException -> MoteI18n.text("已离线")
+            else -> MoteI18n.text("读取失败")
+        }
+    }
+
+    fun discardStaleAccess(selection: CentralAccess.Selection?): Boolean {
+        if (!hasRemoteResults) return false
+        if (selection?.client != null && criteria?.identity == (selection.server to selection.generation)) return false
+        stopRemote(withdrawn = true)
+        return true
+    }
+
     fun reset(query: String, category: String, day: String, location: String, source: LibrarySourceFilter, preserveVisible: Boolean = false) {
         generation++
         val selection = CentralAccess.resolve(activity)
-        val after = day.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: "1970-01-01T00:00:00Z"
-        val before = day.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: Instant.now().plusSeconds(1).toString()
-        criteria = Criteria(query.trim().take(500), category, after, before, selection.server to selection.generation, source)
+        val next = Criteria(query.trim().take(500), category, day, location, selection.server to selection.generation, source)
+        val keep = preserveVisible && criteria == next
+        criteria = next
         val readLocal = location != "central" && source.queryParameter() == null
         val readRemote = location != "local" && source != LibrarySourceFilter.Phone
         captureCursor.value = null; captureCursor.more = readLocal; sourceCursor = null; sourceMore = readLocal && source != LibrarySourceFilter.Phone
@@ -48,16 +83,16 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
         materialCursors.clear()
         val materialTypes = when (category) { "all" -> listOf(""); "records" -> listOf("note"); "images" -> listOf("image"); "files" -> listOf("document", "reference"); else -> emptyList() }
         if (selection.client != null && readRemote) materialTypes.forEach { materialCursors[it] = Cursor() }
-        replaceLocal = preserveVisible && readLocal
-        replaceRemote = preserveVisible && readRemote && selection.client != null
+        replaceLocal = keep && readLocal
+        replaceRemote = keep && readRemote && selection.client != null
         if (!replaceLocal) { localCaptures.clear(); localOriginals.clear() }
-        if (!replaceRemote) { remoteCaptures.clear(); remoteOriginals.clear() }
+        if (!replaceRemote) clearRemoteRows()
         localFailed = false
         remoteNotice = if (readRemote && selection.client == null && location == "central") MoteI18n.text("已离线") else null
         localPending = false; remotePending = false
         loadLocal(); loadRemote(); changed()
     }
-    fun clear() { generation++; criteria = null; localCaptures.clear(); localOriginals.clear(); remoteCaptures.clear(); remoteOriginals.clear(); localFailed = false; remoteNotice = null }
+    fun clear() { generation++; criteria = null; localCaptures.clear(); localOriginals.clear(); clearRemoteRows(); localFailed = false; remoteNotice = null }
     val loading get() = criteria != null && (localTask.busy || remoteTask.busy)
     val hasMore get() = criteria != null && (captureCursor.more || sourceMore || remoteCursor.more || materialCursors.values.any { it.more })
     fun more() { loadLocal(); loadRemote() }
@@ -111,6 +146,8 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
             } while (originals.isEmpty() && nextSource != null && generation == stamp)
             LocalPage(matches, originals, nextCapture, nextSource)
         }) { result ->
+            // A local page can finish after Central access changed, including during pagination.
+            if (hasRemoteResults) discardStaleAccess(CentralAccess.resolve(activity))
             if (stamp == generation && criteria == current) result.onSuccess { page ->
                 if (replaceLocal) { localCaptures.clear(); localOriginals.clear(); replaceLocal = false }
                 localCaptures.addAll(page.captures); localOriginals.addAll(page.originals)
@@ -129,8 +166,9 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
         val current = criteria ?: return
         if (!remoteCursor.more && materialCursors.values.none { it.more }) return
         if (remoteTask.busy) { remotePending = true; return }
-        val selection = CentralAccess.resolve(activity); val api = selection.client ?: return
-        if (current.identity != (selection.server to selection.generation)) { clear(); changed(); return }
+        val selection = CentralAccess.resolve(activity)
+        val api = selection.client
+        if (api == null || current.identity != (selection.server to selection.generation)) { clear(); changed(); return }
         val stamp = generation; val captureAt = remoteCursor.value; val readCaptures = remoteCursor.more
         val requestedMaterials = materialCursors.filterValues { it.more }.mapValues { it.value.value }
         remoteTask.start("", {}, {
@@ -168,25 +206,26 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
             RemotePage(matches, materials, nextCapture, positions)
         }) { result ->
             val selected = CentralAccess.resolve(activity)
-            if (stamp == generation && criteria == current && current.identity == (selected.server to selected.generation)) result.onSuccess { page ->
-                if (replaceRemote) { remoteCaptures.clear(); remoteOriginals.clear(); replaceRemote = false }
-                remoteCaptures.addAll(page.captures); remoteOriginals.addAll(page.originals)
-                if (readCaptures) { remoteCursor.value = page.captureNext; remoteCursor.more = page.captureNext != null }
-                page.materialNext.forEach { (type, next) -> materialCursors[type]?.let { it.value = next; it.more = next != null } }
+            val withdrawn = LibraryReadState.withdrawn(result.exceptionOrNull())
+            if (stamp != generation || criteria != current) {
+                // A queued refresh can still be showing the rows that this read lost access to.
+                if (withdrawn && replaceRemote && criteria == current) {
+                    clearRemoteRows()
+                    changed()
+                }
+            } else if (selected.client == null || current.identity != (selected.server to selected.generation)) {
+                clear()
                 changed()
-            }.onFailure { error ->
-                if (replaceRemote || error is CentralFailure && error.status in setOf(401, 403, 404, 409, 410)) {
-                    remoteCaptures.clear(); remoteOriginals.clear()
-                }
-                remoteCursor.more = false; materialCursors.values.forEach { it.more = false }
-                remoteNotice = when {
-                    error is CentralFailure && error.status in setOf(401, 403, 404, 409, 410) -> MoteI18n.text("已失效")
-                    error is java.io.IOException -> MoteI18n.text("已离线")
-                    else -> MoteI18n.text("读取失败")
-                }
+            } else {
+                result.onSuccess { page ->
+                    // Replace the previous snapshot only once the entire first page is readable.
+                    if (replaceRemote) clearRemoteRows()
+                    remoteCaptures.addAll(page.captures); remoteOriginals.addAll(page.originals)
+                    if (readCaptures) { remoteCursor.value = page.captureNext; remoteCursor.more = page.captureNext != null }
+                    page.materialNext.forEach { (type, next) -> materialCursors[type]?.let { it.value = next; it.more = next != null } }
+                }.onFailure { error -> stopRemote(withdrawn, error) }
                 changed()
             }
-            if (stamp == generation && current.identity != (selected.server to selected.generation)) { clear(); changed() }
             if (stamp != generation || remotePending) {
                 remotePending = false
                 loadRemote()

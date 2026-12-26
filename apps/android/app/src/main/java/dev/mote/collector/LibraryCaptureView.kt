@@ -145,6 +145,8 @@ internal class LibraryCaptureView(
     private fun retireBrowse() {
         stamp++
         refreshPending = false
+        projection.clear()
+        renderedRows.clear()
         sourceView.invalidate()
     }
 
@@ -170,6 +172,10 @@ internal class LibraryCaptureView(
     }
     private fun descendants(view: View): List<View> = listOf(view) + if (view is android.view.ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
     private fun resetFilter() { pages = 0; restorePages = 1; anchor = null; refresh() }
+    fun discardStaleSearchAccess(selection: CentralAccess.Selection?) {
+        if (scopedList() && searchView.discardStaleAccess(selection)) renderSearch()
+    }
+
     fun resume() {
         active = true
         sourceBar.resume()
@@ -179,6 +185,7 @@ internal class LibraryCaptureView(
             revisionPending || phoneRecent() -> refreshContent(preserveVisible = true)
             !incrementalScheduled && hasPendingRecords() -> waitForRecordsVisibility()
         }
+        discardStaleSearchAccess(current)
     }
     fun pause() {
         active = false
@@ -265,7 +272,7 @@ internal class LibraryCaptureView(
     }
     fun refresh() {
         sourceBar.resume()
-        refreshContent()
+        refreshContent(preserveVisible = scopedList())
     }
     private fun refreshContent(preserveVisible: Boolean = false) {
         val current = CentralAccess.resolve(activity)
@@ -373,7 +380,7 @@ internal class LibraryCaptureView(
                     }?.onFailure {
                         readState.centralFailed(readEpoch, LibraryReadState.Stream.CAPTURES,
                             LibraryReadState.centralFailure(it, CentralAccess.resolve(activity).client == null))
-                        if (it is CentralFailure && (it.status in setOf(401, 403, 404, 409, 410) || it.code == "connection_revoked")) {
+                        if (LibraryReadState.withdrawn(it)) {
                             deniedOrigin = selection.server; sourceView.clearRemote()
                             projection.clearCentral(selection.server); remoteCursor = null
                         }
@@ -450,7 +457,7 @@ internal class LibraryCaptureView(
                         readState.centralFailed(readEpoch, LibraryReadState.Stream.CAPTURES,
                             LibraryReadState.centralFailure(it, CentralAccess.resolve(activity).client == null))
                         projection.clearCentral(selection.server)
-                        if (it is CentralFailure && (it.status in setOf(401, 403, 404, 409, 410) || it.code == "connection_revoked")) {
+                        if (LibraryReadState.withdrawn(it)) {
                             deniedOrigin = selection.server; sourceView.clearRemote()
                             remoteCursor = null; remoteMore = false
                         }

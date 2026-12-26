@@ -512,6 +512,7 @@ class MainActivity : MoteActivity() {
         AssistantPlugin.observeAccess(this, selection)
         centralContent?.discardStaleAccess(selection)
         activityContent?.discardStaleAccess(selection)
+        libraryView?.discardStaleSearchAccess(selection)
         tabCentrals.values.forEach { it.discardStaleAccess(selection) }
         badgeEvents.observe(selection)
         val client = selection?.client
