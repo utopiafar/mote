@@ -83,7 +83,6 @@ export function createMemoryBindingControl(dependencies:MemoryBindingControlDepe
     },
     async prepare(){
       if(phase!=='created'||!runtime)throw unavailable();
-      await dependencies.automation.retireLegacyBarrier();
       phase='prepared';
     },
     start(){

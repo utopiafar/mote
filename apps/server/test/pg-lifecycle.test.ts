@@ -39,13 +39,8 @@ test('memory stop and resume serialize competing commands and publish local clea
   await assert.rejects(automation.command('pause',input),/identity conflict/);
   const resumes=await Promise.allSettled([1,2].map(()=>automation.command('resume',{expectedRevision:2,operationId:randomUUID()})));
   assert.equal(resumes.filter(x=>x.status==='fulfilled').length,1);
-  await automation.freeze(operationId);
-  assert.equal(await automation.accepting(),false);
-  await assert.rejects(automation.release(randomUUID()),/fence changed/);
-  await automation.release(operationId);
-  await automation.freeze(operationId);
   assert.equal(await automation.accepting(),true);
-  assert.equal((await automation.view()).revision,5);
+  assert.equal((await automation.view()).revision,3);
 });
 
 test('integration activation fences memory events independently of conversation increments',async t=>{

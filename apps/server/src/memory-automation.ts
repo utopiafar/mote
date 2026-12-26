@@ -8,7 +8,7 @@ type Awaitable<T>=T|Promise<T>;
 const initialState:MemoryAutomationState={revision:1,generation:1,desired:true};
 
 export const memoryControlCommandSchema=z.object({expectedRevision:z.number().int().positive(),operationId:z.string().uuid()}).strict();
-export type MemoryAutomationState={revision:number;generation:number;desired:boolean;cutoff?:number;barrier?:string;stopRequested?:boolean};
+export type MemoryAutomationState={revision:number;generation:number;desired:boolean;cutoff?:number;stopRequested?:boolean};
 export type MemoryAutomaticWorkCounts={queued:number;running:number;checkpointed:number;resultUnknown:number};
 
 /** New-input admission and existing-operation authority are intentionally
@@ -36,10 +36,10 @@ export class MemoryAutomation {
     // Serialize a newly accepted input with owner stop, including the receipt insert.
     if(this.store.db.inTransaction)await this.store.db.transaction(tx=>lockEvidence(tx,['memory:automation']));
     const state=await this.state();
-    return state.desired&&!state.barrier;
+    return state.desired;
   }
   async view(){const state=await this.state(),counts=await this.counts(),pending=counts.queued+counts.running+counts.checkpointed+counts.resultUnknown;
-    return {...state,...counts,state:state.barrier?'blocked' as const:state.desired?'enabled' as const:pending?(state.stopRequested?'stopping' as const:'draining' as const):'paused' as const,...(state.barrier?{blockedReason:'memory_cutover_barrier'}:{})};
+    return {...state,...counts,state:state.desired?'enabled' as const:pending?(state.stopRequested?'stopping' as const:'draining' as const):'paused' as const};
   }
   private async save(state:MemoryAutomationState){
     await this.store.db.run("UPDATE runtime_state SET value=$1,updated_at=now() WHERE key='memory-automation'",[JSON.stringify(state)]);
@@ -55,7 +55,6 @@ export class MemoryAutomation {
       }
       const state=await this.state();
       if(state.revision!==input.expectedRevision)throw new StoreError('Memory settings changed; refresh before applying',409);
-      if(state.barrier&&kind!=='stop')throw new StoreError('Finish or cancel the prepared switch before changing automatic admission',409);
       if(kind==='resume'){
         if(!state.desired){await this.onResume?.();state.desired=true;state.generation++;}
         delete state.stopRequested;
@@ -71,40 +70,6 @@ export class MemoryAutomation {
       await db.run(`INSERT INTO memory_control_state(id,item_id,kind,content_text,created_at,updated_at)
         VALUES($1,$2,'mem_ctrl_cmd',$3,$4,$4)`,[id,input.operationId,fingerprint,new Date(this.now())]);
       return this.view();
-    });
-  }
-  /** Durable fence commands are replayed by operation id. The first accepted
-   * freeze establishes ownership; the first accepted release clears only that
-   * same holder. Replays never change the revision or current holder, and a
-   * release cannot clear a different operation's freeze. */
-  private fence(kind:'freeze'|'release',operationId:string,recover=false){
-    if(!operationId)throw new StoreError('Memory switch operation identity is required',400);
-    return this.write(async()=>{
-      const state=await this.state();
-      const result=await this.store.db.run(`INSERT INTO memory_control_state(id,item_id,kind,revision,created_at,updated_at)
-        VALUES($1,$2,'mem_auto_fence',$3,$4,$4) ON CONFLICT(id) DO NOTHING`,['maf:'+operationId+':'+kind,operationId,kind,new Date(this.now())]);
-      // Recovery can encounter a durable release receipt with the same
-      // barrier still active. Complete that transition under the state lock.
-      if(!result.changes&&!(recover&&kind==='release'&&state.barrier===operationId))return;
-      if(kind==='freeze'){
-        if(state.barrier&&state.barrier!==operationId)throw new StoreError('Another Memory switch owns admission',409);
-        if(state.barrier===operationId)return;
-        state.barrier=operationId;
-      }else{
-        if(state.barrier!==operationId)throw new StoreError('Memory switch fence changed',409);
-        delete state.barrier;state.generation++;
-      }
-      state.revision++;await this.save(state);
-    });
-  }
-  freeze(operationId:string){return this.fence('freeze',operationId);}
-  release(operationId:string){return this.fence('release',operationId);}
-  retireLegacyBarrier(){
-    return this.write(async()=>{
-      const state=await this.state();
-      if(!state.barrier)return false;
-      await this.fence('release',state.barrier,true);
-      return true;
     });
   }
   touch(){return this.write(async()=>{const state=await this.state();state.revision++;await this.save(state);});}

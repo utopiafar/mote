@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {MemoryAutomation} from '../src/memory-automation.js';
+import {MEMORY_CONTROL_STATE_KINDS} from '../src/unified-storage.js';
 import {MemoryInputAuthorization} from '../src/memory-input-authorization.js';
 import {createMemoryBindingControl} from '../src/plugins/memory-binding-control.js';
 
@@ -97,46 +98,16 @@ test('built-in memory binding control wires pause/resume/stop hooks, survives st
   await current.close();
 });
 
-test('prepare idempotently retires a persisted legacy plan-switch barrier on upgraded vaults',async t=>{
+test('retired external-memory cutover barrier APIs and mem_auto_fence kind are removed',async t=>{
   const path=directory(t);
-  let store=await openTestStore(path),executor=new ExecutionEngine(store),automation=new MemoryAutomation(store);
+  const store=await openTestStore(path),automation=new MemoryAutomation(store);
+  t.after(async()=>{await store.close();});
   await automation.initialize();
-  new MemoryInputAuthorization(store,()=>true);
-  const holder=randomUUID();
-  await automation.freeze(holder);
-  // Even if a release fence record already exists, startup must still clear state.barrier.
-  await store.db.run("INSERT INTO memory_control_state(id,item_id,kind,revision,created_at,updated_at) VALUES($1,$2,'mem_auto_fence','release',now(),now())", ['maf:'+holder+':release',holder]);
-  assert.equal(await automation.accepting(),false);
-  assert.equal((await automation.view()).state,'blocked');
-  await assert.rejects(async ()=>await automation.command('pause',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision}),{statusCode:409});
-
-  const {lifecycle}=stubLifecycle();
-  let current=createMemoryBindingControl({store,automation});
-  current.attach({executor,pipeline:stubPipeline,lifecycle:()=>lifecycle});
-  t.after(async()=>{await current.close();await executor.close();await store.close();});
-
-  await current.prepare();
-  current.start();
-  assert.equal((await automation.state()).barrier,undefined);
-  assert.equal(await current.accepting(),true);
-  assert.equal((await current.port.view()).admission.state,'enabled');
-
-  // Owner pause and resume work normally again.
-  await automation.command('pause',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision});
-  assert.equal(await current.accepting(),false);
-  await automation.command('resume',{operationId:randomUUID(),expectedRevision:(await automation.state()).revision});
-  assert.equal(await current.accepting(),true);
-  const revisionAfterRecovery=(await automation.state()).revision;
-  await current.close();
-
-  // Subsequent restart is a no-op without bumping revision.
-  await executor.close();await store.close();
-  store=await openTestStore(path);executor=new ExecutionEngine(store);automation=new MemoryAutomation(store);
-  await automation.initialize();
-  current=createMemoryBindingControl({store,automation});
-  current.attach({executor,pipeline:stubPipeline,lifecycle:()=>lifecycle});
-  await current.prepare();current.start();
-  assert.equal((await automation.state()).revision,revisionAfterRecovery);
-  assert.equal(await current.accepting(),true);
-  await current.close();
+  assert.equal('freeze' in automation,false);
+  assert.equal('release' in automation,false);
+  assert.equal('retireLegacyBarrier' in automation,false);
+  assert.equal((MEMORY_CONTROL_STATE_KINDS as readonly string[]).includes('mem_auto_fence'),false);
+  const view=await automation.view();
+  assert.equal(view.state,'enabled');
+  assert.equal('blockedReason' in view,false);
 });

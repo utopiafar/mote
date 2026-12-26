@@ -82,8 +82,8 @@ test('the package exports a declarative outbound contract and no inbound or Memo
   assert.equal('connector' in module,false);
   assert.equal('backendPlugin' in module,false);
   assert.equal('createMemoryProvider' in module,false);
-  assert.throws(()=>outboundExportFromModule({outboundExport:{apiVersion:1,id:official.packageId,format:{extension:'js',frontmatter:'yaml',folder:'Mote'}}}),/host contract/);
-  assert.throws(()=>outboundExportFromModule({outboundExport:{apiVersion:1,id:official.packageId,format:{extension:'md',frontmatter:'yaml',folder:'../escape'}}}),/host contract/);
+  assert.throws(()=>outboundExportFromModule({name:'bad.ext',inject:['moteOutboundExport'],apply(ctx:{moteOutboundExport:{register:(v:unknown)=>void}}){ctx.moteOutboundExport.register({apiVersion:1,id:official.packageId,format:{extension:'js',frontmatter:'yaml',folder:'Mote'}});}}),/host contract/);
+  assert.throws(()=>outboundExportFromModule({name:'bad.folder',inject:['moteOutboundExport'],apply(ctx:{moteOutboundExport:{register:(v:unknown)=>void}}){ctx.moteOutboundExport.register({apiVersion:1,id:official.packageId,format:{extension:'md',frontmatter:'yaml',folder:'../escape'}});}}),/host contract/);
 });
 
 test('in-repository Markdown export resolves without GitHub, rejects wrong tags, installs without exporting, then follows its cursor',async t=>{

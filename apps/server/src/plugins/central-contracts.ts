@@ -131,9 +131,9 @@ export interface ConfigurationDomain<Value> {
 }
 export type UsageRecording = Pick<UsageLedger, 'start' | 'operation'>;
 export type PluginControlRead = Pick<PluginCenter, 'view' | 'instanceView'>;
-/** The memory control owner's durable pause/freeze admission. Callbacks that project local stop/resume
+/** The memory control owner's durable pause/resume/stop admission. Callbacks that project local stop/resume
  * work remain on the trusted assembly bridge, never this control port. */
-export type MemoryAdmission = Pick<MemoryAutomation, 'state' | 'view' | 'accepting' | 'command' | 'freeze' | 'release' | 'touch'>;
+export type MemoryAdmission = Pick<MemoryAutomation, 'state' | 'view' | 'accepting' | 'command' | 'touch'>;
 /** The built-in memory binding view and control projections. */
 export interface MemoryBindingControl {
   view(): Promise<MemoryBindingView>;

@@ -66,7 +66,6 @@ export const OUTBOUND_EXPORTS_KINDS=[
 
 export const MEMORY_CONTROL_STATE_KINDS=[
   'memory_recipe_setting',
-  'mem_auto_fence',
   'mem_ctrl_cmd',
   'mem_int_delivery',
   'mem_lifecycle_state',

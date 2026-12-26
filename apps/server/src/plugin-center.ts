@@ -637,8 +637,7 @@ export class PluginCenter {
         }
       }
       if(toolCaps.length&&probeResult){
-        if(!probeResult.isCordisPlugin)issues.push('Service package has no valid Cordis agent plugin export');
-        else if(!this.agentContext?.get('moteAgent'))issues.push('agent_context_unavailable');
+        if(!this.agentContext?.get('moteAgent'))issues.push('agent_context_unavailable');
         else capabilities.push(...toolCaps.map(id=>({id,state:'verified' as const,reason:'Cordis agent plugin verified; enablement mounts its tools and hooks onto moteAgent'})));
       }
     }
@@ -1151,24 +1150,6 @@ export class PluginCenter {
     record.revision++;
     if(record.desired)record.desired={...record.desired,configurationRevision:record.configurationRevision};
     await this.control.saveBuild(record);
-  }
-  /** One-time host-side migration helper: seeds initial plugin configuration
-   * only when the owner has not yet saved configuration for `id`. */
-  async seedBundledConfigurationIfUnset(id:string,patch:Readonly<Record<string,string|number|boolean>>):Promise<boolean>{
-    const record=await this.control.build(id);
-    const plugin=this.findPlugin(id,record?.desired,record);
-    if(!plugin||!record)return false;
-    if((record.configurationRevision??0)>0)return false;
-    const schema=this.pluginConfigurationSchema(plugin);
-    const allowed=new Set(schema.map(field=>field.id));
-    const filtered=Object.fromEntries(Object.entries(patch).filter(([key,value])=>allowed.has(key)&&value!==''));
-    if(!Object.keys(filtered).length)return false;
-    record.configuration={...(plugin.defaultConfiguration??{}),...filtered};
-    record.configurationRevision=1;
-    record.revision++;
-    if(record.desired)record.desired={...record.desired,configurationRevision:record.configurationRevision};
-    await this.control.saveBuild(record);
-    return true;
   }
   /** Persist and hot-apply declarative configuration for a registered plugin
    * using the same field validation rules and revision concurrency as external packages. */
