@@ -1,4 +1,5 @@
 import {selectMainConversation} from '../../server/test/fixtures/native-central.js';
+import {askQuery} from '../../server/test/helpers/query-run.js';
 import '../../server/scripts/test-environment.mjs';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -56,9 +57,8 @@ const stored=new Conversations(node.store);
 for(const kind of ['anchor','strict','plain']){
  const scope=kind==='anchor'?{anchorEvidenceIds:[evidenceIds[0]]}:kind==='strict'?{evidenceIds:[evidenceIds[1]]}:{};
  const {id}=await stored.create();
- const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Generated '+kind,...scope}});
- assert.equal(response.statusCode,200,response.body);
- assert.equal(response.json().conversationId,id);
+ const response=await askQuery(node.app,headers,{conversationId:id,question:'Generated '+kind,...scope});
+ assert.equal(response.conversationId,id);
  ids[kind]=id;
  readPaths.add(['','api','conversations',ids[kind]].join('/'));
  if(kind==='anchor')for(let i=1;i<21;i++)await node.conversations.append(await node.conversations.get(ids[kind]),{question:'Generated anchor older '+i,...scope},answer());

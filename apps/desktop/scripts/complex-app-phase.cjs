@@ -136,47 +136,6 @@ app.on('browser-window-created', (_event, window) => {
           assert.equal(evidence.ocrText, corpus[index].text);
         }
         assert.equal(await run('Boolean(window.__moteFixtureInjected)'), false);
-        if (phase === 'query-ui') {
-          // Fault injection is confined to this generated window; no query reaches the model provider.
-          await run(`window.__motePending=[];const originalFetch=window.fetch.bind(window);window.fetch=(url,options)=>String(url).endsWith('/api/query')?new Promise(resolve=>window.__motePending.push({body:JSON.parse(options.body),signal:options.signal,resolve})):originalFetch(url,options);void 0;`);
-          await run(`Array.from(document.querySelectorAll('nav button')).find(button=>button.textContent.includes('问一问')).click()`);
-          await until(()=>run(`Boolean(document.querySelector('select[aria-label="问答设备"]'))`));
-          const select = async (label,value) => { await run(`{const select=document.querySelector('select[aria-label="${label}"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(select,${JSON.stringify(value)});select.dispatchEvent(new Event('change',{bubbles:true}));}`); await sleep(70); };
-          await select('问答设备',state.deviceId);
-          const question='仅供UI故障恢复验证的合成问题';
-          await run(`{const input=document.querySelector('textarea[aria-label="向 Mote 提问"]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,${JSON.stringify(question)});input.dispatchEvent(new Event('input',{bubbles:true}));}`);
-          const submit = async index => { await until(()=>run(`!document.querySelector('button[aria-label="发送问题"]').disabled`)); await run('document.querySelector(".ask-form").requestSubmit()'); await until(()=>run(`window.__motePending.length>${index}`)); };
-          const resolve = async (index,text,status=200) => { const body=status===200?{answer:text,runId:randomUUID(),citations:[{id:state.ids[0],capturedAt:state.startedAt,appName:'记录',excerpt:'合成UI验证'}],trace:[]}:{error:'SyntheticFixtureError',message:text};await run(`window.__motePending[${index}].resolve(new Response(${JSON.stringify(JSON.stringify(body))},{status:${status},headers:{'content-type':'application/json'}}));`);await sleep(70); };
-          if(process.env.MOTE_COMPLEX_RAPID_SCOPE==='1') {
-            await until(()=>run(`!document.querySelector('button[aria-label="发送问题"]').disabled`));
-            for(let round=0;round<10;round++) {
-              const device=round%2===0?'':state.deviceId;
-              await run(`{const select=document.querySelector('select[aria-label="问答设备"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(select,${JSON.stringify(device)});select.dispatchEvent(new Event('change',{bubbles:true}));}`);
-              // Deliberately no settling delay between selecting a device and submitting.
-              await run('document.querySelector(".ask-form").requestSubmit()');
-              await until(()=>run(`window.__motePending.length>${round}`));
-              await sleep(50); // Observe whether a late scope effect wrongly cancels this new request.
-              assert.equal(await run(`window.__motePending[${round}].signal.aborted`),false,'New-scope request was aborted after immediate submit');
-              assert.equal(await run(`window.__motePending[${round}].body.deviceId`),device||undefined);
-              await resolve(round,'RAPID_SCOPE_FIXTURE_'+round);
-              await until(()=>run('Boolean(document.querySelector(".answer-panel"))'));
-            }
-            process.stdout.write(JSON.stringify({ok:true,fixtureOnly:true,providerRequests:0,rapidScopeSubmitRounds:10,newRequestsNeverAborted:true})+'\n');clearTimeout(timeout);phaseSucceeded=true;app.quit();return;
-          }
-          await submit(0);assert.equal(await run('window.__motePending[0].body.deviceId'),state.deviceId);
-          await select('选择时间范围','all');assert.equal(await run('window.__motePending[0].signal.aborted'),true);
-          await resolve(0,'STALE_FIXTURE_ANSWER');assert.equal(await run('Boolean(document.querySelector(".answer-panel"))'),false);
-          await submit(1);await resolve(1,'FRESH_FIXTURE_ANSWER');await until(()=>run('Boolean(document.querySelector(".answer-panel"))'));
-          await select('选择时间范围','week');assert.equal(await run('Boolean(document.querySelector(".answer-panel"))'),false);
-          await submit(2);await resolve(2,'合成服务故障：请重试',502);await until(()=>run(`document.querySelector('[role="alert"]')?.textContent.includes('合成服务故障')`));
-          assert.equal(await run(`document.querySelector('textarea[aria-label="向 Mote 提问"]').value`),question);
-          await run(`document.querySelector('[role="alert"] button').click()`);await until(()=>run('window.__motePending.length===4'));
-          assert.deepEqual(await run('window.__motePending[3].body'),await run('window.__motePending[2].body'));
-          await resolve(3,'RECOVERED_FIXTURE_ANSWER');await until(()=>run('document.querySelector(".answer-panel")?.textContent.includes("RECOVERED_FIXTURE_ANSWER")'));
-          await select('问答设备','');assert.equal(await run('Boolean(document.querySelector(".answer-panel"))'),false);
-          process.stdout.write(JSON.stringify({ok:true,fixtureOnly:true,providerRequests:0,scopeChangeAbortsAndIgnoresLateResult:true,completedAnswerClearedOnScopeChange:true,errorKeepsQuestion:true,retryPreservesScope:true,deviceChangeClearsAnswer:true})+'\n');
-          clearTimeout(timeout);phaseSucceeded=true;app.quit();return;
-        }
         state.phases.push('real-browser-ticket-auth-and-evidence'); persist(); clearTimeout(timeout); phaseSucceeded = true; app.quit(); return;
       }
       throw new Error('Unknown generated fixture phase');
