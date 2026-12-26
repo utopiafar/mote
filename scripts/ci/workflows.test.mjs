@@ -79,6 +79,27 @@ test('the component and integration jobs install FFmpeg before their ASR process
   }
 });
 
+test('macOS releases provision PostgreSQL and audio tools before the full desktop checks', () => {
+  const { steps } = workflow('release-desktop').jobs.package;
+  const verify = steps.findIndex(step => step.run === 'npm run check:desktop');
+  const packageApp = steps.findIndex(step => step.run === 'node scripts/release/mac-package.mjs');
+  assert.ok(verify > 0 && verify < packageApp);
+  const postgres = steps.find(step => step.run === 'bash scripts/ci/install-postgres.sh');
+  const audio = steps.find(step => step.run?.includes('brew install ffmpeg'));
+  for (const step of [postgres, audio]) {
+    assert.ok(step && steps.indexOf(step) < verify);
+    assert.equal(step.if, undefined);
+    assert.ok(!step['continue-on-error']);
+  }
+  assert.match(audio.run, /ffprobe -version/);
+  const installer = readFileSync('scripts/ci/install-postgres.sh', 'utf8');
+  assert.match(installer, /brew install postgresql@18 pgvector/);
+  assert.match(installer, /brew --prefix postgresql@18/);
+  assert.match(installer, /ON_ERROR_STOP=1.*CREATE EXTENSION pg_trgm; CREATE EXTENSION vector;/);
+  assert.match(installer, /MOTE_PG_BIN_DIR=.*>> "\$GITHUB_ENV"/);
+  assert.match(installer, />> "\$GITHUB_PATH"/);
+});
+
 test('tag-triggered release checks also avoid the broad server glob and manual performance/scale cases', () => {
   const release = workflow('release-central');
   assert.ok(release.on.push.tags.includes('central-v*'));
