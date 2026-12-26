@@ -104,7 +104,7 @@ test('failed answers remain visible and concurrent or deleted conversations cann
   let complete!:(result:ReturnType<typeof answer>)=>void,started!:()=>void;
   let hold=false,fail=false;
   const began=new Promise<void>(resolve=>{started=resolve;});
-  const {app,store}=await buildApp(config(dir),{agent:agent(async()=>{
+  const {app,store,queryRuns}=await buildApp(config(dir),{agent:agent(async()=>{
     if(fail)throw new Error('Generated provider failure');
     if(hold){started();return new Promise(resolve=>{complete=resolve;});}
     return answer();
@@ -120,9 +120,29 @@ test('failed answers remain visible and concurrent or deleted conversations cann
   await began;
   assert.equal((await admitQueryRun(app,headers,{conversationId:first.conversationId,question:'Concurrent followup'})).response.statusCode,409);
   await new Conversations(store).delete(first.conversationId);
+  assert.equal(queryRuns.isActive(pending.id),true,'in-flight run must still be draining before late answer settles');
+  const deletedBeforeLate=await app.inject({url:`/api/query-runs/${pending.id}`,headers});
+  assert.equal(deletedBeforeLate.statusCode,404,deletedBeforeLate.body);
+  assert.equal(deletedBeforeLate.json().error,'not_found');
   complete(answer('Must not resurrect deleted conversation'));
-  assert.equal((await waitQueryRun(app,headers,pending.id)).status,'failed');
-  assert.equal((await new Conversations(store).list()).items.length,1);
+  const deadline=Date.now()+10_000;
+  while(queryRuns.isActive(pending.id)){
+    assert.ok(Date.now()<deadline,'deleted conversation query run must finish draining after late answer');
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  const deletedRun=await app.inject({url:`/api/query-runs/${pending.id}`,headers});
+  assert.equal(deletedRun.statusCode,404,deletedRun.body);
+  assert.equal(deletedRun.json().error,'not_found');
+  const listedRuns=await app.inject({url:'/api/query-runs',headers});
+  assert.equal(listedRuns.statusCode,200,listedRuns.body);
+  assert.equal(listedRuns.json().items.some((item:{id?:string})=>item.id===pending.id),false);
+  const deletedConversation=await app.inject({url:`/api/conversations/${first.conversationId}`,headers});
+  assert.equal(deletedConversation.statusCode,404,deletedConversation.body);
+  assert.equal(deletedConversation.json().error,'not_found');
+  const listed=await new Conversations(store).list();
+  assert.equal(listed.items.length,1);
+  assert.equal(listed.items[0].id,failedList.items[0].id);
+  assert.doesNotMatch(JSON.stringify(listed),/Must not resurrect deleted conversation|Held followup/);
 });
 
 test('ordinary capture deletion preserves submitted history but fences in-flight answers; explicit erasure clears retained generations',async t=>{
