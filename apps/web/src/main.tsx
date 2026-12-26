@@ -39,7 +39,6 @@ import { GlobalRetrieval } from './plugins/search/GlobalRetrieval';
 import { WorkspaceMenu,WorkspaceSidebar } from './WorkspaceSidebar';
 import { NavStateContext,useNavStateRead } from './use-nav-state';
 import { pageLabels,readPage,routes,workspaceNavigation,type Page } from './navigation';
-import { redirectDeviceRoute } from './device-route';
 import { canonicalDestination,readWorkspaceRoute,workspaceHash } from './workspace-route';
 import { webViewPage } from './deep-link';
 import { isSettingsContext,WorkspaceNavigation } from './WorkspaceNavigation';
@@ -142,8 +141,6 @@ function App() {
         else history.replaceState(currentHistoryState.current, '', currentHash.current);
         return;
       }
-      const redirected=redirectDeviceRoute(location.hash);
-      if(redirected)history.replaceState(history.state,'',redirected);
       const next = readWorkspaceRoute(location.hash,readPage,collectionIds(),webViewPage);
       const prepared=preparedImport.current;
       if(next.page==='imports'&&readPage(currentHash.current)!=='imports'&&prepared?.api===apiRef.current&&prepared.origin.hash===currentHash.current)history.replaceState({...history.state,moteImportOrigin:prepared.origin.token},'',location.href);
@@ -587,8 +584,6 @@ function App() {
 
 document.documentElement.lang = getLocale();
 document.documentElement.dir = 'ltr';
-const initialRedirect=redirectDeviceRoute(location.hash);
-if(initialRedirect)history.replaceState(history.state,'',initialRedirect);
 let mounted = true;
 let root: ReturnType<typeof createRoot> | undefined;
 let closing: Promise<void> | undefined;

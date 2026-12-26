@@ -134,3 +134,15 @@ it('refuses ownerless pre-existing default storage without adopting or erasing r
  const profile=join(root,'ownerless'),queue=join(profile,'queue');await mkdir(join(queue,'events'),{recursive:true});const path=join(queue,'events','old.json');await writeFile(path,'Generated old record');
  const storage=new QueueStorage(profile,'default',event().deviceId);await expect(storage.open('')).rejects.toThrow('Unsupported desktop storage format');expect(await readFile(path,'utf8')).toBe('Generated old record');await expect(stat(join(queue,'.mote-storage.json'))).rejects.toMatchObject({code:'ENOENT'});
 });
+
+it('rejects a custom queue directory missing queue.sqlite even when a legacy events directory is present',async()=>{
+ const f=await fixture();
+ await f.queue.relocate(f.target,f.storage,f.commit,f.selected);
+ await f.queue.close();
+ await rm(join(f.target,QUEUE_DB_FILENAME));
+ await rm(join(f.target,`${QUEUE_DB_FILENAME}-wal`),{force:true});
+ await rm(join(f.target,`${QUEUE_DB_FILENAME}-shm`),{force:true});
+ await mkdir(join(f.target,'events'),{recursive:true});
+ const reopened=new QueueStorage(f.profile,'test',f.config.deviceId);
+ await expect(reopened.open(f.target)).rejects.toThrow('截图存储目录不完整');
+});

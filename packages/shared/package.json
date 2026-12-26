@@ -166,12 +166,6 @@
       "require": "./dist/plugin-descriptors.js",
       "default": "./dist/plugin-descriptors.js"
     },
-    "./plugin-native": {
-      "types": "./dist/plugin-native.d.ts",
-      "import": "./dist/plugin-native.js",
-      "require": "./dist/plugin-native.js",
-      "default": "./dist/plugin-native.js"
-    },
     "./plugin-view-lifetime": {
       "types": "./dist/plugin-view-lifetime.d.ts",
       "import": "./dist/plugin-view-lifetime.js",
@@ -327,9 +321,6 @@
       ],
       "plugin-descriptors": [
         "dist/plugin-descriptors.d.ts"
-      ],
-      "plugin-native": [
-        "dist/plugin-native.d.ts"
       ],
       "plugin-view-lifetime": [
         "dist/plugin-view-lifetime.d.ts"

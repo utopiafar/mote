@@ -25,7 +25,7 @@ function PluginCenterRoute({api,onPage}:Pick<PageProps,'api'|'onPage'>){
 }
 
 export const pluginCenterPage:PageEntry={
-  id:'extensions',route:pageRoutes.skills,aliases:['system/extensions'],label:moteText('插件与扩展'),section:'system',order:3,featureId:'mote.features',
+  id:'extensions',route:pageRoutes.skills,label:moteText('插件与扩展'),section:'system',order:3,featureId:'mote.features',
   preload:()=>{const loader=new URLSearchParams(window.location.hash.split('?')[1]??'').has('tab')?loadPluginCenter:loadSkillsPage;void loader().catch(()=>undefined);},
   render:({api,onPage})=><PluginCenterRoute api={api} onPage={onPage}/>,
 };

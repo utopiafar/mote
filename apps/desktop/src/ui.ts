@@ -630,7 +630,7 @@ function openCentral(page: string): void {
   if (!currentStatus?.config.serverUrl) { if (showPage('connection')) openConnectionSettings(document, { focusInput: true }); feedback(moteText("先连接你的中央，即可打开中央仓库。")); return; }
   void perform(() => desktopApi.openCentral(page));
 }
-byId('home-feature-guide').addEventListener('click', () => openCentral('guide'));
+byId('home-feature-guide').addEventListener('click', () => openCentral('ask'));
 const noteComposer=mountNoteComposer({
   busy:()=>busy,perform,
   dismiss:()=>showPage(navigation.backTarget),

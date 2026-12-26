@@ -10,7 +10,6 @@ import { deepLinkHash, formatEvidenceRef, pageHash, parseEvidenceRef, type PageR
 export const centralPageRoutes: Readonly<Record<string, PageRouteKey>> = {
   library: 'library', models: 'models', plugins: 'skills', sources: 'connections',
   lark: 'lark', actions: 'actions', ask: 'chat', activity: 'activity',
-  overview: 'chat', guide: 'chat',
 };
 
 export function validateCentralWorkId(value:unknown):string{
