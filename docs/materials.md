@@ -11,7 +11,7 @@ An upload receipt means that an input can be recovered. It does not mean that de
 | Material | Publish a stable logical document with immutable revisions, bounded blocks, member locators and explicit coverage/fidelity. |
 | Processing and interpretation | Preserve separately versioned OCR, transcripts, summaries, work records and other derived products, with their original support. |
 | Memory | Select useful attributed context through the current admission and publication contract. |
-| Indexes | Rebuildable FTS5 and optional vector projections of authorized current content. |
+| Indexes | Rebuildable PostgreSQL `pg_trgm`/lexical BM25 and optional `pgvector` projections of authorized current content. |
 
 `reference` sources contain locators without a body; queries do not open arbitrary URIs or wake offline devices. `snapshot` retains the received text; `original` identifies explicitly archived source text; `derived` identifies an external Agent's output. Offline sources leave unsynchronized changes unknown, while their retained Central copies remain usable.
 
@@ -53,6 +53,6 @@ Concrete schemas and routes live in [materials.ts](../apps/server/src/materials.
 
 Central uses PostgreSQL. AssetStore retains content-addressed originals under `files/objects/`. Source archives and import workspaces are distinct. Hash deduplication preserves each source's references and provenance. Physical object removal waits until no retained reference needs it. The current format and clean-start boundary are described in [content storage](content-storage.md).
 
-Deleting a Memory removes a derived result; deleting an original retires its dependent evidence and derived products. Deleting an entire import also removes its workspace and unshared assets. A backup/export is a separate copy with its own lifecycle. The direction is long-term retention without artificial storage quotas; current quota and acknowledgement cleanup differences are listed in the [architecture map](architecture.md#product-direction-and-implementation-gaps).
+Deleting a Memory removes a derived result; deleting an original retires its dependent evidence and derived products. Deleting an entire import also removes its workspace and unshared assets. A backup/export is a separate copy with its own lifecycle. Central, Mac and Android retain originals without lifetime storage quotas or age-based deletion; see [content storage](content-storage.md) and the [architecture map](architecture.md#product-direction-and-implementation-gaps) for remaining retention gaps.
 
 Use a stopped, checksummed full backup for operational recovery, preserving keys separately. It includes the database, assets and `source-archive/`. Portable JSON is a bounded interchange format, not a complete running-system backup, and rejects unsupported source-pipeline/image state. See [deployment](deployment.md) and [updating](updating.md). MVP accepts one current format; future upgrades must preserve data, and startup never silently wipes an old profile.

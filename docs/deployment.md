@@ -2,7 +2,7 @@
 
 中央节点包含 API、PostgreSQL 归档与索引、Agent 运行时和 Web 界面。采集 App 通过节点 URL 与令牌连接；中央可以独立部署在 Mac mini、Linux 服务器或 NAS。只部署中央不需要屏幕权限、端上 Qwen 权重、CMake 或 Android SDK。
 
-配置字段、默认值、数据的真实存放位置见 [服务端配置参考](server-configuration.md)。家中 Mac mini 或服务器没有公网入站端口时，可用 [Cloudflare Tunnel](cloudflare-tunnel.md) 提供 HTTPS 入口；已有公网服务器也可使用下文 Caddy。
+配置字段、默认值、数据的真实存放位置见 [服务端配置参考](server-configuration.md)。家中 Mac mini 或服务器没有公网入站端口时，可自行配置 HTTPS 反向代理或隧道指向中央节点的 loopback 地址；已有公网服务器也可使用下文内置 Caddy HTTPS。
 
 ## 环境与私有目录
 
@@ -27,6 +27,8 @@ CLI 清除继承的普通 `MOTE_*`、`COMPOSE_*` 参数，只用 `MOTE_CONFIG_FI
 安装 PostgreSQL 18 完整工具链（最低 17），含 `postgres`、`initdb`、`pg_ctl`、`pg_isready`、`pg_dump`、`pg_restore`、`psql` 以及 `pg_trgm`，使用向量扩展的库还需要 pgvector。将同一版本的工具放在 PATH 上或设置 `MOTE_PG_BIN_DIR` 指向其 bin 目录，使用普通用户。托管实例在 profile 内初始化，使用私有 Unix 套接字，无需启动系统服务。保留已有托管集群时，二进制主版本须与集群一致。
 
 需要外部 PostgreSQL 时，在停止的 profile 的 `profile.json` 中设置 `"databaseUrlEnv": "MOTE_CENTRAL_DATABASE_URL"`。通过私有运行环境提供该变量，指向已绑定的当前库或为新环境预建的独立空库。连接串须明确指定数据库名及唯一主机（本地可用 Unix 套接字目录），默认端口为 5432，不读取环境中的主机或端口。首次启动时将库与原件目录的 `files/.vault-id` 配对。已有内容但没有绑定、标识缺失或不匹配时拒绝打开。请核对原始目录和连接配置，勿手工复制或重建标识。启动、备份和恢复时都要提供。不要把连接串写进 YAML、命令参数或仓库。未配置此字段的 profile 默认使用托管实例。外部部署的离线校验仍需本地完整工具链和暂存空间，工具版本须能读取源库。远程连接须使用经验证的 TLS。
+
+<a id="native-environment-checks"></a>
 
 ### 本机环境检查
 
@@ -129,6 +131,8 @@ launchctl bootout "gui/$(id -u)/$LABEL"
 
 这是登录用户的 LaunchAgent，需要该用户登录；不是无人登录也运行的系统 LaunchDaemon。启用 FileVault 后的重启解锁也需要现场处理。plist 没有凭据，中央读取所选私有环境。launchd 自身 stdout/stderr 指向 `/dev/null`，中央输出保留在上述有上限日志；启动失败可用 `run` 和 `status` 检查。不要同时用 launchd 和手工 `start` 管理一个环境。
 
+<a id="linux--nas-docker"></a>
+
 ## Linux / NAS Docker
 
 Docker profile 使用本机 Docker Engine 或 Docker Desktop 及 Compose 2.30.0 以上版本。先构建所选镜像。运行 Central 的容器进程必须有可写的私有数据卷和非 root 身份，托管数据库不支持以 UID 0 初始化。请在启动前核对所选 Docker context。
@@ -142,14 +146,14 @@ node scripts/mote.mjs status --profile prod --home /srv/mote/profiles
 node scripts/mote.mjs stop --profile prod --home /srv/mote/profiles
 ```
 
-默认 Docker profile 选择 `core`，本地镜像标签为 `mote-central:<Central版本>-core`。`core` 包含 Central/Web、PostgreSQL 18 和 pgvector、Agent/DSH SDK、插件宿主和导入运行时；构建所用的 Python/C++ 工具链不会进入该运行镜像。OCR/ASR Python 环境、FFmpeg 和固定版本 Lark/DingTalk CLI 是可选资源，只安装在 `full`。两个目标共享同一 Central 层，均不包含模型权重。直接使用 `docker build` 时也默认 core；明确构建目标可用：
+默认 Docker profile 选择 `core`，本地镜像标签为 `mote-central:<Central版本>-core`。`core` 包含 Central/Web、PostgreSQL 18 和 pgvector、Agent SDK、插件宿主和导入运行时；构建所用的 Python/C++ 工具链不会进入该运行镜像。OCR/ASR Python 环境、FFmpeg 和固定版本 Lark/DingTalk CLI 是可选资源，只安装在 `full`。两个目标共享同一 Central 层，均不包含模型权重。直接使用 `docker build` 时也默认 core；明确构建目标可用：
 
 ```sh
 docker build --target core --tag mote-central:local-core .
 docker build --target full --tag mote-central:local-full .
 ```
 
-两个镜像都随附 Notion 只读、Slack 归档、飞书会话和 Markdown / Obsidian 导出的官方发布包文件。登录中央 Web 后，从「插件中心 → 官方目录」选择「预览并安装」，再确认「安装此版本」。中央直接从镜像内的文件解析并安装所选版本，无需从 GitHub 下载这些包。实例配置、启用与第三方授权在安装后单独完成。
+两个镜像都随附 Notion 只读、Slack 归档、飞书会话、Markdown / Obsidian 导出和本机 Qoder CLI 五个官方发布包文件。登录中央 Web 后，从「插件中心 → 官方目录」选择「预览并安装」，再确认「安装此版本」。中央直接从镜像内的文件解析并安装所选版本，无需从 GitHub 下载这些包。实例配置、启用与第三方授权在安装后单独完成。
 
 需要官方录音 CLI 或受管 OCR/ASR 环境时，初始化时显式选择 full；只选择 full 仍不启动媒体 worker：
 
@@ -169,7 +173,7 @@ CLI 将 profile 的父目录挂到中央容器 `/config`，主文件是 `/config
 
 镜像默认 Central 进程将 `HOME` 设为持久数据卷 `/data`，因此以 profile UID/GID 运行时，官方录音 CLI 的私有状态可写且跨容器重建保留。原生部署仍使用原来的 HOME，媒体 sidecar 的命令与环境不受影响。第三方 CLI 继续自行管理凭据；可携带资料备份不会收录 `.config`、`.dws` 等厂商 HOME 文件，完整数据卷副本则可能包含它们，必须按私有授权资料保护。
 
-复用旧 Docker 卷时，先在旧版本停止写入并完成离线备份、保留内容密钥与私有配置。旧镜像的 UID 1000 可能与新 profile 用户不一致。确认本 profile 数据/模型卷的所有使用者均已停止后，显式执行：
+复用同代 Docker 卷时，先在旧版本停止写入并完成离线备份、保留私有配置。旧镜像的 UID 1000 可能与新 profile 用户不一致。确认本 profile 数据/模型卷的所有使用者均已停止后，显式执行：
 
 ```sh
 node scripts/mote.mjs migrate-storage-owner --profile prod --home /srv/mote/profiles
@@ -195,7 +199,7 @@ TLS overlay 使用固定 Caddy 2.11.4 Alpine 镜像；与中央在独立 Compose
 
 ### 可选 FRP 边缘静态托管（加速 Web 首屏）
 
-通过公网 VPS + FRP 访问家中中央节点时，可将构建产物 `apps/web/dist/` 同步到 VPS，并使用仓库自带的 [deploy/Caddyfile.frp-edge](../deploy/Caddyfile.frp-edge) 由 VPS 直接提供 Web 静态资源（复用 Vite 预压缩的 `.br`/`.gz` 和 `/assets/*` 长期不可变缓存），仅把 `/api/*`、`/mcp`、`/.well-known/oauth-*`、`/plugin-pages/*`、`/oauth/*` 动态请求经 FRP 转发到内网中央节点：
+通过公网 VPS + FRP 访问家中中央节点时（仓库内置的 Docker Caddy 模板见 [deploy/Caddyfile](../deploy/Caddyfile)），可将构建产物 `apps/web/dist/` 同步到 VPS，并在 VPS 侧自建 Caddy/反向代理规则直接提供 Web 静态资源（复用 Vite 预压缩的 `.br`/`.gz` 和 `/assets/*` 长期不可变缓存），仅把 `/api/*`、`/mcp`、`/.well-known/oauth-*`、`/plugin-pages/*`、`/oauth/*` 动态请求经 FRP 转发到内网中央节点：
 
 - 每次升级中央节点时，同步更新 VPS 上的 `MOTE_WEB_DIST`（保持与 `build-info.json` / 中央版本一致）；缺失的旧 `/assets/*` 返回 `404` 而非 SPA HTML 回退。
 - `frpc` 侧建议开启多路复用（`transport.tcpMux = true`）；中央节点已原生对 `/api/*` 响应协商 `zstd` / `br` / `gzip` 压缩，且静态资源与图片已压缩，FRP 代理规则无需额外开启 `useCompression = true`，避免重复压缩带来的延迟开销。
@@ -245,4 +249,4 @@ node scripts/test-docker-images.mjs --variant core --image LOCAL_CORE_TAG
 node scripts/test-docker-images.mjs --variant full --image LOCAL_FULL_TAG
 ```
 
-脚本检查 Agent/导入依赖、PostgreSQL 重启、原生快照和 HTTP、默认资源选择和 full 的 worker 切换，离线读取镜像中的官方清单并加载入口，再用空数据卷验证 Plugin Center 的解析、安装与重启后的状态。该入口不构建镜像、不安装权重或执行模型推理，仅清理本次生成的 profile、容器和卷。Docker-only 入口可用 `node scripts/test-docker-deploy-cli.mjs --image LOCAL_CORE --cli LOCAL_DEPLOY_CLI` 按需验证；测试驱动使用 Node，但传给真实宿主入口的 PATH 只有 Docker 和必需系统工具，覆盖拒绝、锁、失败恢复、备份、升级和回滚，并核对测试前后的容器/卷清单。Docker/NAS权限、公网证书、系统服务和实际目标机器必须各自验证。已有历史通过数量不代表当前部署已验收，见[测试规范](testing.zh-CN.md)。
+脚本检查 Agent/导入依赖、PostgreSQL 重启、原生快照和 HTTP、默认资源选择和 full 的 worker 切换，离线读取镜像中的官方清单并加载入口，再用空数据卷验证 Plugin Center 的解析、安装与重启后的状态。该入口不构建镜像、不安装权重或执行模型推理，仅清理本次生成的 profile、容器和卷。Docker/NAS 权限、公网证书、系统服务和实际目标机器必须各自验证。已有历史通过数量不代表当前部署已验收，见 [测试规范](testing.md)。

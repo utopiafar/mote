@@ -4,7 +4,7 @@ Central、macOS、Android独立更新。Android 可在应用内「应用更新�
 
 ## 格式与资料
 
-MVP维护一个当前格式：Central epoch 8，Mac/Android本机格式4；当前wire 1、Ingress 2、便携归档v2各自独立。不兼容时保留旧数据并拒绝打开，不自动转换、清空或卸载。未来长期使用需要保留资料的升级路径，见[开发入口](development.zh-CN.md#格式与升级的阶段)。
+MVP 维护一个当前格式：Central epoch 8（PostgreSQL 18，最低 17），Mac/Android 本机格式 4；当前 wire 1、Ingress 2、便携归档 v2 各自独立。不兼容时保留旧数据并拒绝打开，不自动转换、清空或卸载。未来长期使用需要保留资料的升级路径，见 [开发入口](development.md#format-and-upgrade-stages)。
 
 更新前保留完整一致性备份和单独的私有配置/密钥。普通HTTP资料导出不替代全库备份。旧格式使用匹配的程序和原目录；不要让新版本直接接管不兼容的旧库。
 
@@ -26,16 +26,20 @@ npm run build:libs
 npm run build -w @mote/server -w @mote/web
 ```
 
-需要连接器运行时时再运行`npm run connectors:prepare`。CLI管理的同代profile沿用原home、YAML、数据目录/卷与密钥：
+需要连接器运行时时再运行 `npm run connectors:prepare`。同代更新与回退由管理员通过 CLI 显式停止、备份、切换构建/镜像并重启（`scripts/mote.mjs` 不提供自动 `upgrade`/`rollback` 子命令）：
 
 ```sh
-node scripts/mote.mjs upgrade --profile prod --home /srv/mote/profiles --release /srv/mote/releases/next
-# 需要恢复升级前资料时：
-node scripts/mote.mjs rollback --profile prod --home /srv/mote/profiles --restore-data
+# 1. 停止当前运行实例并完成离线一致性备份
+node scripts/mote.mjs stop --profile prod --home /srv/mote/profiles
+node scripts/mote.mjs backup --profile prod --home /srv/mote/profiles --out /srv/mote-backups/before-update
+
+# 2. 切换代码目录并构建（或构建/拉取新 Docker 镜像），确认 profile.json 中的 `release` 或 `image` 字段指向新版本后再启动
+node scripts/mote.mjs start --profile prod --home /srv/mote/profiles
+node scripts/mote.mjs status --profile prod --home /srv/mote/profiles
 ```
 
-CLI停止目标环境并创建一致性备份后切换；Docker先构建镜像，再用`upgrade --image IMAGE`。非CLI托管进程由其管理器停止和备份。配置升级不重置数据库，旧env/JSON配置需明确准备YAML。直接启动由`MOTE_CONFIG_FILE`或当前目录YAML选择配置，普通环境变量不覆盖。
+非 CLI 托管进程（如 launchd 或自建进程管理器）先由管理器停止并备份。配置升级不重置数据库，旧 env/JSON 配置需明确准备 YAML。直接启动由 `MOTE_CONFIG_FILE` 或当前目录 YAML 选择配置，普通环境变量不覆盖。
 
-同代回退恢复升级前快照，并另存新增资料。跨代回退恢复完整旧目录和匹配程序，不能让旧程序读新格式。备份不包含私钥与外部授权，密文资料需单独保留内容密钥。媒体运行时和模型单独管理，见[媒体配置](media-setup.md)。完整操作见[部署与回退](deployment.md#升级与回退)。
+同代回退时，先停止新版本，另建新的空 profile 目录并通过 `node scripts/mote.mjs restore --profile prod --home /srv/mote-rollback/profiles --from /srv/mote-backups/before-update` 恢复升级前备份（或切回旧版构建与原备份目录），避免在部分写入的目录中直接覆盖。跨代回退须恢复完整旧目录和匹配旧程序，不能让旧程序读新格式。离线备份不包含主机私钥与外部连接器授权（恢复后需重新配对设备和连接器）；若回退的是历史旧代加密资料，需另行保留当时对应的密钥。媒体运行时和模型单独管理，见 [媒体配置](media-setup.md)。完整操作见 [部署与回退](deployment.md#升级与回退)。
 
 下载完成不等于已安装；启动后核对程序版本、有效配置和待同步资料。验证按实际范围选择，历史构建或设备结果不冒充本次升级证据。

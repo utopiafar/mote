@@ -26,4 +26,4 @@
 
 公共RecordingConnector负责发现、信息、转写、媒体、关闭；平台适配器负责固定只读命令、响应与账号核验。它复用ConnectorRegistry、SourceStore、Asset/FileStore、ExecutionEngine、Material与Memory，不另建任务引擎或模型权限。新Provider通过manifest贡献接入；查询Agent不获得厂商CLI或授权写工具。
 
-实现入口：[recordings.ts](../apps/server/src/connectors/recordings.ts)、[lark-recordings.ts](../apps/server/src/connectors/lark-recordings.ts)、[dingtalk-recordings.ts](../apps/server/src/connectors/dingtalk-recordings.ts)。具体适配版本由代码和固定二进制决定；解码失败不视为空库。生成夹具、真实账号、物理录音笔、长期令牌刷新和模型质量分别提供证据，见[测试规范](testing.zh-CN.md)。
+实现入口：[recordings.ts](../apps/server/src/connectors/recordings.ts)、[lark-recordings.ts](../apps/server/src/connectors/lark-recordings.ts)、[dingtalk-recordings.ts](../apps/server/src/connectors/dingtalk-recordings.ts)。具体适配版本由代码和固定二进制决定；解码失败不视为空库。生成夹具、真实账号、物理录音笔、长期令牌刷新和模型质量分别提供证据，见 [测试规范](testing.md)。

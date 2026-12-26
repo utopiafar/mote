@@ -35,7 +35,7 @@ HTTP 单次输出预算 `maxTokens` 默认从 65,536 起，按所选供应商、
 
 所有者可用模型默认设置接口的 `memoryBudgetProfileId` 字段指定 Memory 请求预算预设。Central 仅对连接和模型设置一致的 HTTP 请求采用该预设的输出上限和上下文窗口，原有绑定继续用于授权和检查点。复核沿用已保存的提取结果与原文范围。字段可用 `null` 清除。
 
-遇到输出截断时，先核对失败请求的单次输出预算和模型结束原因。调整预算后，用原失败批次和原文范围验证，核对目标覆盖、独立复核和原文引文。采用例外档位时，以供应商能力和原批次的实际结果为依据。输入超出上下文窗口时，按原文范围的容量约束处理。输出超限的较短回答恢复与失败保留见[Agent说明](agent-runtime.md#runtime-roles)。
+遇到输出截断时，先核对失败请求的单次输出预算和模型结束原因。调整预算后，用原失败批次和原文范围验证，核对目标覆盖、独立复核和原文引文。采用例外档位时，以供应商能力和原批次的实际结果为依据。输入超出上下文窗口时，按原文范围的容量约束处理。输出超限与上下文溢出恢复见 [Agent 说明](agent-runtime.md#context-windows-and-overflow)。
 
 启用普通诊断的 Central 会为 OpenCode Go 的实际 HTTP 请求记录 `agent.opencode_request_usage`。每条记录包含请求标识、可用的上游请求标识，以及相关运行、尝试和 Memory 阶段。按同一个请求标识关联 `started` 和 `finished` 两条记录。请求中断时可用开始记录统计一次请求，计量字段按未知处理。标准 API token 计数与 OpenCode 报告的未缓存输入、缓存读写、输出和推理计数分开记录。Go 套餐扣量以 `allowanceUsd` 记录，取自供应商回执。缺失字段为 `null`。记录沿用本机日志保留规则，不含密钥、请求正文或模型回答。参考 [OpenCode 计量说明](https://opencode.ai/docs/console/api/inference/#cost)。
 

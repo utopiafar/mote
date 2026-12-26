@@ -146,7 +146,8 @@ The Web/embedded console includes a separate 随手记 page. Drafts and immutabl
 
 ## Read API
 
-- `GET /api/health` => `{ok,version,protocol:{min,max}}`. Product versions are independent of wire compatibility. Native connection checks send `X-Mote-Protocol-Version: 1`; `/api/connections/self` always returns `node.protocol`, and missing metadata is rejected. Storage epoch 7 is independent of wire protocol 1 and Ingress 2. See the [wire contract and compatibility fixtures](../protocol/README.md).
+- `GET /api/health` => `{ok,version,protocol:{min,max}}`. Product versions are independent of wire compatibility. Native connection checks send `X-Mote-Protocol-Version: 1`; `/api/connections/self` always returns `node.protocol`, and missing metadata is rejected. Storage epoch 8 is independent of wire protocol 1 and Ingress 2. See the [wire contract and compatibility fixtures](../protocol/README.md).
+- `GET /api/events` => authenticated foreground SSE (`text/event-stream`) pushing initial `ready` snapshot and debounced `revision` events for committed projection domains ([events-sse.ts](../apps/server/src/events-sse.ts)), retiring steady-state 30 s polling on Web and Android.
 - `GET /api/status` => `{agent:{configured,provider,model},storage:{bytes,captures,blobs},...}`
 - `GET /api/captures?limit=50&before=<ISO>&after=<ISO>&deviceId=<id>&source=<type>&appId=<exact-id>&collection=<content|activity>` => `{items,nextCursor}`. Items include `id,deviceId,deviceName,platform,capturedAt,durationMs,appId,appName,windowTitle,ocrText,source,mood?,privacy,blobHash,indexingStatus,summary?`.
 - `GET /api/captures/:id/image` authenticated image bytes.

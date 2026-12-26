@@ -55,4 +55,4 @@ Developer ID缺少材料时失败，不静默降为adhoc；adhoc不代表Apple�
 
 保留的签名更新代码信任内置[公钥](../release/release-public-key.pem)，要求单组件身份、准确标签、散列和RSA签名；换仓库不更换信任根。fork需建立自己的签名身份，未来轮换须有可信过渡版本；不能靠忽略签名、卸载或重置资料解决身份冲突。
 
-当前wire/Ingress能力由[协议](protocol.md)和[contract.json](../protocol/contract.json)声明，不能比较产品版本来猜兼容性。默认插件组合构建与干净启动是[手工验证](testing-runbook.md#manual-plugin-stage-and-release-journeys)，不自动签名或发布。
+当前 wire/Ingress 能力由 [协议](protocol.md) 和 [contract.json](../protocol/contract.json) 声明，不能比较产品版本来猜兼容性。默认插件组合构建与干净启动属于按需人工验证（见 [测试规范](testing.md) 与 [测试操作手册](testing-runbook.md)），不自动签名或发布。
