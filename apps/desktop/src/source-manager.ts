@@ -55,6 +55,7 @@ export class LocalSourceManager {
   private controller?: AbortController;
   private timer?: ReturnType<typeof setInterval>;
   private readonly watcher: FileWatcher;
+  private sourceSetup?: { ready: Promise<void>; force: boolean };
   private readonly dirtySources = new Set<string>();
   private readonly dirtyPathVersions = new Map<string, Map<string, number>>();
   private readonly sourceWakeVersions = new Map<string, number>();
@@ -92,9 +93,9 @@ export class LocalSourceManager {
     for(const source of this.sources)if(this.contexts.pending(source.id))this.markMetadataDirty(source.id);
     // Include paused sources when guarding a node change: they can still own durable pending bodies.
     for (const source of this.sources) { const engine = new SourceSync(join(this.directory, 'nodes', this.binding, source.id + '.json')); await engine.initialize();await engine.ensurePolicy(sourcePolicy(source),sourceScope(source)); this.engines.set(source.id, engine); if(source.syncContinuously===false){const completed=engine.oneTimeCompletedAt(sourcePolicy(source));if(completed)source.importCompletedAt=completed;} }
-    await this.refreshWatchers();
-    this.timer = setInterval(() => { void this.refreshWatchers(); void this.sync(false); }, 5000); this.timer.unref();
-    void this.sync(false);
+    await this.refreshAndSync();
+    if (this.stopped) return;
+    this.timer = setInterval(() => { if (!this.sourceSetup) void this.refreshAndSync(); }, 5000); this.timer.unref();
   }
   private contextOutbox(binding:string,deviceId:string):SourceContextOutbox {
     return new SourceContextOutbox(join(this.directory,'nodes',binding,'contexts.json'),id=>{
@@ -209,22 +210,27 @@ export class LocalSourceManager {
       typeof fields.path === 'string' ? s.path === fields.path :
       typeof fields.calendarId === 'string' ? s.calendarId === fields.calendarId : false
     ))) throw new Error(moteText("此来源已连接，在列表中修改"));
-    await this.interrupt();
     const source: LocalSource = { ...fields, ...options, id: 'local-' + randomUUID(), deviceId: this.connection.deviceId, platform: 'macos', enabled: true } as LocalSource;
     this.adapters.get(source.kind).validateConfiguration(source);
-    if(description)await this.contexts.stage(source.id,{expectedVersion:0,description});
-    this.sources.push(source); this.markMetadataDirty(source.id); await this.persist(); await this.refreshWatchers(); void this.sync(true); return source.id;
+    await this.refreshAndSync(async () => {
+      if (description) await this.contexts.stage(source.id, {expectedVersion: 0, description});
+      this.sources.push(source); this.markMetadataDirty(source.id);
+      await this.persist();
+    });
+    return source.id;
   }
   async update(id: string, input: unknown): Promise<void> {
     const source = this.sources.find(s => s.id === id); if (!source) throw new Error(moteText("来源不存在"));
     const value = input as SourceOptions & { enabled: boolean };
     const {description:_initialDescription,...options} = normalizeSourceOptions(value);if(!this.adapters.get(source.kind).allowsArchive&&options.retention==='archive')options.retention='snapshot'; if (typeof value.enabled !== 'boolean') throw new Error(moteText("启停选项无效"));
     this.adapters.get(source.kind).validateConfiguration({ ...source, ...options, enabled: value.enabled });
-    await this.interrupt();
-    if (sourcePolicy(source) !== sourcePolicy(options) || options.syncContinuously) delete source.importCompletedAt;
-    if(options.syncContinuously)await this.engines.get(id)?.resetOneTimeCompletion();
-    Object.assign(source, options, { enabled: value.enabled }); this.markMetadataDirty(id); this.states.delete(id);
-    await this.persist();await this.engines.get(id)?.ensurePolicy(sourcePolicy(source),sourceScope(source)); await this.refreshWatchers(); void this.sync(true);
+    await this.refreshAndSync(async () => {
+      if (sourcePolicy(source) !== sourcePolicy(options) || options.syncContinuously) delete source.importCompletedAt;
+      if (options.syncContinuously) await this.engines.get(id)?.resetOneTimeCompletion();
+      Object.assign(source, options, { enabled: value.enabled }); this.markMetadataDirty(id); this.states.delete(id);
+      await this.persist();
+      await this.engines.get(id)?.ensurePolicy(sourcePolicy(source), sourceScope(source));
+    });
   }
   async setSyncPaused(paused:boolean):Promise<void> {
     this.connection={...this.connection,syncPaused:paused};
@@ -252,15 +258,21 @@ export class LocalSourceManager {
   }
   async sync(force = true): Promise<void> {
     if (this.stopped || this.connectionHeld) return;
+    if (this.sourceSetup) {
+      // A manual request can upgrade a scan that has not started yet.
+      this.sourceSetup.force ||= force;
+      await this.sourceSetup.ready;
+      return this.sync(force);
+    }
     if (this.task) { if (force && !this.taskForced) this.forceRequested = true; return this.task; }
     const controller = new AbortController(); this.controller = controller; this.taskForced = force;
     this.forceRequested = false;
     this.task = this.run(force, controller.signal).finally(async () => {
-      const forceNext = this.forceRequested && !this.stopped && !this.connectionHeld && !controller.signal.aborted;
-      this.forceRequested = false; this.task = undefined; this.taskForced = false;
+      const forceNext = this.forceRequested, rerun = this.rerunRequested;
+      this.forceRequested = false; this.rerunRequested = false;
+      this.task = undefined; this.taskForced = false;
       if (this.controller === controller) this.controller = undefined;
-      if (forceNext) { this.rerunRequested = false; await this.sync(true); }
-      else if (this.rerunRequested && !this.stopped) { this.rerunRequested = false; await this.sync(false); }
+      if ((forceNext || rerun) && !controller.signal.aborted) await this.sync(forceNext);
     });
     return this.task;
   }
@@ -296,7 +308,6 @@ export class LocalSourceManager {
       if (!force && !this.dirtySources.has(source.id) && last?.state === 'error' && (last as SourceStatus & { attemptAt?: number }).attemptAt && Date.now() - (last as SourceStatus & { attemptAt: number }).attemptAt < Math.max(30000, source.intervalSeconds * 1000)) continue;
       const status: SourceStatus & { attemptAt: number } = { source, state: 'syncing', message: moteText("读取所选来源并同步"), pending: 0, items: 0, skipped: 0, ...last, attemptAt: Date.now() }; status.state = 'syncing'; status.degraded = undefined; this.states.set(source.id, status);
       const started = Date.now(); void this.events?.record('SOURCE', 'STARTED', {sourceId:source.id,sourceKind:source.kind});
-      const wakeVersion = this.sourceWakeVersions.get(source.id) ?? 0;
       let unqueuedScan: import('./source-types').SourceScan | undefined;
       let accessValidated = false;
       try {
@@ -305,8 +316,12 @@ export class LocalSourceManager {
         const adapter = this.adapters.get(source.kind);
         await engine.ensurePolicy(sourcePolicy(source),sourceScope(source));
         await engine.ensureAdapterVersion(adapter.version);
+        signal.throwIfAborted();
         // Stage locally even when offline; this same revision is retried after process restarts.
         const now = Date.now(); const scope = { start: new Date(now - 30 * 86400000).toISOString(), end: new Date(now + 90 * 86400000).toISOString() };
+        // Take both snapshots at the adapter boundary. A wake during engine
+        // setup is already represented in the paths this scan will check.
+        const wakeVersion = this.sourceWakeVersions.get(source.id) ?? 0;
         const priorityVersions = new Map(this.dirtyPathVersions.get(source.id) ?? []);
         const scan = await this.adapters.scan({ source, signal, checkpoint: adapter.checkpointMode === 'file' ? undefined : engine.checkpoint(), fileCheckpoint: engine.fileCheckpoint(), priorityPaths: [...priorityVersions.keys()], stateDirectory: this.directory, helperPath: this.helperPath, scope });
         unqueuedScan = scan; accessValidated = true;
@@ -400,7 +415,7 @@ export class LocalSourceManager {
     this.metadataDirty.delete(source.id); if (!this.metadataDirty.size) this.metadataDirtyAt = undefined; await this.persist();
   }
   private onFileWatchEvent(event: FileWatchEvent): void {
-    if (!this.sources.some(source => source.id === event.sourceId && source.enabled)) return;
+    if (this.stopped || !this.sources.some(source => source.id === event.sourceId && source.enabled && source.syncContinuously !== false)) return;
     this.dirtySources.add(event.sourceId);
     this.sourceWakeVersions.set(event.sourceId, (this.sourceWakeVersions.get(event.sourceId) ?? 0) + 1);
     // Some backends provide only a root or a relative basename for a watched
@@ -410,9 +425,25 @@ export class LocalSourceManager {
     paths.set(path, (paths.get(path) ?? 0) + 1); this.dirtyPathVersions.set(event.sourceId, paths);
     if (this.task) this.rerunRequested = true;
     void this.events?.record('SOURCE', 'SCHEDULER');
-    void this.sync(false);
+    if (!this.sourceSetup) void this.sync(false);
+  }
+  // Publish ownership before any target can call back. Startup and periodic
+  // checks schedule an ordinary scan. Source edits own a forced scan after
+  // persistence, policy changes and all watcher registrations have settled.
+  private async refreshAndSync(edit?: () => Promise<void>): Promise<void> {
+    const previous = this.sourceSetup;
+    const ready = (previous?.ready ?? Promise.resolve()).then(async () => {
+      if (edit) { await this.interrupt(); await edit(); }
+      await this.refreshWatchers();
+    });
+    const setup = { ready, force: edit !== undefined || previous?.force === true };
+    this.sourceSetup = setup;
+    try { await ready; }
+    finally { if (this.sourceSetup === setup) this.sourceSetup = undefined; }
+    if (!this.sourceSetup) void this.sync(setup.force);
   }
   private async refreshWatchers(): Promise<void> {
+    if (this.stopped) return;
     await this.watcher.setTargets(this.sources.filter(source => source.enabled && source.syncContinuously !== false && this.adapters.get(source.kind).watchesPath && source.path).map(source => ({ sourceId: source.id, path: source.path! })));
   }
   /** Managed by the collector's one sync decision across screenshots, notes and source versions. */
@@ -471,5 +502,5 @@ export class LocalSourceManager {
   private markMetadataDirty(id: string): void { if (!this.metadataDirty.size) this.metadataDirtyAt = new Date().toISOString(); this.metadataDirty.add(id); }
   private async persist(): Promise<void> { await atomicSourceJson(join(this.directory, 'sources.json'), { version: DESKTOP_STORAGE_VERSION, sources: this.sources, metadataDirty: [...this.metadataDirty], metadataDirtyAt: this.metadataDirtyAt }); }
   private async interrupt(): Promise<void> { this.controller?.abort(); this.uploadController?.abort(); this.contextController?.abort();await Promise.allSettled([this.task,this.uploadTask,this.contextTask]); }
-  async close(): Promise<void> { this.connectionEpoch++;this.stopped = true; if (this.timer) clearInterval(this.timer); this.watcher.close(); this.permissionController?.abort(); await Promise.allSettled([this.interrupt(), this.permissionTask]); }
+  async close(): Promise<void> { this.connectionEpoch++;this.stopped = true; if (this.timer) clearInterval(this.timer); this.watcher.close(); this.permissionController?.abort(); await Promise.allSettled([this.interrupt(), this.sourceSetup?.ready, this.permissionTask]); }
 }
