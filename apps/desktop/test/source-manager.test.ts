@@ -4,6 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LocalSourceManager } from '../src/source-manager';
+import type { FileWatcher, FileWatchEvent } from '../src/file-watcher';
 import { DEFAULT_SOURCE_OPTIONS, type SourceItem } from '../src/source-types';
 import { sourceAck } from './fixtures';
 import {builtInSourceAdapters, SourceAdapterRegistry, type SourceScanContext} from '../src/source-adapters';
@@ -93,6 +94,113 @@ it('disabling one source stops only its watcher and scans while the other source
   // An idempotent re-enable reconciles the same watcher set instead of adding another one.
   await app.update(first, {...firstSource, enabled: true});
   expect(targets()).toEqual([first, second]);
+});
+
+describe('watcher registration and sync', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  function create(adapters: SourceAdapterRegistry) {
+    const app = new LocalSourceManager(join(directory, 'startup-state'),
+      { serverUrl: '', deviceId: 'generated-device', syncMode: 'manual' }, '/unused', true, undefined, adapters);
+    managers.push(app);
+    const setTargets = vi.spyOn((app as any).watcher as FileWatcher, 'setTargets').mockResolvedValue(undefined);
+    const wake = (event: FileWatchEvent) => (app as any).onFileWatchEvent(event);
+    return { app, setTargets, wake };
+  }
+
+  it('joins a manual request and a watcher notification during restored source registration', async () => {
+    const root = join(directory, 'restored-root');
+    await mkdir(root);
+    const adapters = builtInSourceAdapters();
+    const { app: initial } = create(adapters);
+    await initial.initialize();
+    const sourceId = await initial.addFiles(root, DEFAULT_SOURCE_OPTIONS);
+    await initial.sync(true);
+    await initial.close();
+
+    const { app, setTargets, wake } = create(adapters);
+    const run = vi.spyOn(app as any, 'run'), scan = vi.spyOn(adapters, 'scan');
+    let manual!: Promise<void>;
+    setTargets.mockImplementationOnce(async targets => {
+      expect(targets).toEqual([{ sourceId, path: root }]);
+      wake({ sourceId, root, backend: 'fsevents', kind: 'change' });
+      manual = app.sync(true);
+      expect(run).not.toHaveBeenCalled();
+    });
+    await app.initialize();
+    await manual;
+    expect(run.mock.calls.map(([force]) => force)).toEqual([true]);
+    expect(scan).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ priorityPaths: [root] }));
+    expect(app.status()[0].scanComplete).toBe(true);
+  });
+
+  it('folds watcher startup notifications into the forced re-enable scan and keeps later changes', async () => {
+    const scans: { id: string; paths: string[] }[] = [];
+    let duringScan: (() => void) | undefined;
+    const adapters = new SourceAdapterRegistry().register({
+      kind: 'fixture.startup', version: 1, watchesPath: true, tracksDeletions: false, allowsArchive: false,
+      validateConfiguration() {},
+      async scan({ source, priorityPaths }) {
+        scans.push({ id: source.id, paths: priorityPaths });
+        duringScan?.();
+        return { version: 1, scan: { items: [], seen: [], complete: true, skipped: 0 } };
+      },
+    });
+    const { app, setTargets, wake } = create(adapters);
+    await app.initialize();
+    const add = (name: string) => app.addAdapterSource({ kind: 'fixture.startup', name, path: join(directory, name) }, DEFAULT_SOURCE_OPTIONS);
+    const first = await add('first'), second = await add('second');
+    await app.sync(true);
+    await app.update(first, { ...DEFAULT_SOURCE_OPTIONS, enabled: false });
+    await app.sync(true);
+    scans.length = 0;
+
+    const root = join(directory, 'first'), path = join(root, 'generated.txt');
+    const change: FileWatchEvent = { sourceId: first, root, path, backend: 'fsevents', kind: 'change' };
+    const run = vi.spyOn(app as any, 'run');
+    const registering = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
+    setTargets.mockClear().mockImplementationOnce(async () => {
+      // The helper and the recursive stream can both report before setTargets returns.
+      wake({ sourceId: first, root, backend: 'fsevents', kind: 'error' });
+      wake(change);
+      registering.resolve();
+      await ready.promise;
+    });
+    const enabling = app.update(first, { ...DEFAULT_SOURCE_OPTIONS, enabled: true });
+    await registering.promise;
+    const manual = app.sync(true);
+    try {
+      vi.advanceTimersByTime(5000); // A periodic tick cannot start a competing scan.
+      expect(setTargets).toHaveBeenCalledTimes(1);
+      expect(setTargets.mock.lastCall![0].map(target => target.sourceId)).toEqual([first, second]);
+      expect(run).not.toHaveBeenCalled();
+    } finally { ready.resolve(); }
+    await Promise.all([enabling, manual]);
+    expect(run.mock.calls.map(([force]) => force)).toEqual([true]);
+    expect(scans).toEqual([{ id: first, paths: [root, path] }, { id: second, paths: [] }]);
+
+    // An event during engine setup is already included in this adapter call.
+    scans.length = 0;
+    const engine = (app as any).engines.get(first) as SourceSync;
+    const ensureVersion = engine.ensureAdapterVersion.bind(engine);
+    vi.spyOn(engine, 'ensureAdapterVersion').mockImplementationOnce(async version => {
+      await ensureVersion(version);
+      wake(change);
+    });
+    await app.sync(true);
+    expect(scans).toEqual([{ id: first, paths: [path] }, { id: second, paths: [] }]);
+
+    // The same path arriving after the adapter has taken its snapshot needs
+    // another pass, even when the first scan reports complete.
+    scans.length = 0;
+    run.mockClear();
+    duringScan = () => { duringScan = undefined; wake(change); };
+    wake(change);
+    await app.sync(false);
+    expect(run.mock.calls.map(([force]) => force)).toEqual([false, false]);
+    expect(scans).toEqual([{ id: first, paths: [path] }, { id: first, paths: [path] }]);
+  });
 });
 
 it('shows a degraded file root without claiming the scan completed', async () => {
