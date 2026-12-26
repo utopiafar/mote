@@ -4,7 +4,7 @@
 
 ## 可扩展连接器
 
-中央内置 Google 日历、Gmail、飞书和 MCP 使用版本化 connector manifest。外部来源以插件包声明来源种类与能力，启动时注册 owner 路由、OAuth 回调及状态，关闭时释放后台任务；新增有界点分命名空间种类必须提供能力声明。`plugin-dev` 在私有开发 profile 中按 `mote-plugin.json` 安装仓库外插件包，主 YAML 不再接受代码模块列表。未安装适配器的已有来源可读，但不可继续同步。manifest 示例、资料身份、处理与安全边界见[接入与正式资料架构](materials.md)。
+中央随分发内置 Google 日历、Gmail、飞书与录音连接器，以及 MCP 宿主传输，使用版本化 connector manifest。外部来源以 `runtime: "service"` 插件包声明来源种类与能力，经由统一 Cordis 宿主与 `PluginCenter` 安装启用（官方参考包位于 `official-plugins/`，已移除旧版 `plugin-dev` CLI 与主 YAML 代码模块列表）；启用时注册 owner 路由、OAuth 回调及状态，停用时通过 `fiber.dispose()` 原子释放后台任务。未安装适配器的已有来源可读，但不可继续同步。插件打包与边界见 [插件中心](plugin-center.md) 和 [插件开发](plugin-development.md)，资料身份与处理见 [接入与正式资料架构](materials.md)。
 
 ## 来源与首次范围
 
@@ -18,7 +18,7 @@ Notion对每个所选数据库每轮最多枚举100条；页面正文和子块�
 
 首次同步可纳入已有对象，或以首次同步时间建立仅新增基线，并继续跟踪已接入资料的修订。所选对象或模式改变后，Host范围版本使旧扫描的迟到入库、游标及状态写回失效；已经归档的历史保留。正文修订改变会重新读取，旧游标不拼接到新修订。固定窗口是查询界限和观察时间，不代表Notion提供了历史快照。
 
-新写入的正文前缀可进入原有资料读取和检索链，来源与正式资料都标为部分覆盖，遍历完成后才可标完整。旧版本已生成的属性资料在轮到正常补读前保留原生成状态，整体来源覆盖仍为部分覆盖；切换代码不代表全库全文已立即补齐。未知块、嵌入媒体、未展开的子页面/子数据库、属性投影截断，以及超出32层祖先或60000字节继续状态的内容仍标为部分覆盖；剩余数量未知，不伪造全文长度。每轮归档会保存包含已读前缀的整项新版本，长页面的写入成本随前缀增长，仍受单次摄取32MiB及真实写入失败边界约束，失败保留部分覆盖；正文归档不设资料总量配额，插件继续状态的单值64KiB、命名空间1MiB上限仍保留。Slack和飞书会话的历史与线程回复均已支持有界持续分页；不能将卡片出现或本轮idle当作完整同步。当前差距见[架构地图](architecture.zh-CN.md)。
+新写入的正文前缀可进入原有资料读取和检索链，来源与正式资料都标为部分覆盖，遍历完成后才可标完整。旧版本已生成的属性资料在轮到正常补读前保留原生成状态，整体来源覆盖仍为部分覆盖；切换代码不代表全库全文已立即补齐。未知块、嵌入媒体、未展开的子页面/子数据库、属性投影截断，以及超出32层祖先或60000字节继续状态的内容仍标为部分覆盖；剩余数量未知，不伪造全文长度。每轮归档会保存包含已读前缀的整项新版本，长页面的写入成本随前缀增长，仍受单次摄取32MiB及真实写入失败边界约束，失败保留部分覆盖；正文归档不设资料总量配额，插件继续状态的单值64KiB、命名空间1MiB上限仍保留。Slack和飞书会话的历史与线程回复均已支持有界持续分页；不能将卡片出现或本轮idle当作完整同步。当前差距见 [架构地图](architecture.md)。
 
 
 ### 官方来源的连接与范围界面
@@ -169,7 +169,7 @@ reference 模式只调用 `resources/list` 获取选中资源的元数据，不�
 
 `npm run test:file -w @mote/server -- test/cloud-calendar-writes.test.ts` 还通过生产 manifest、正式连接器 host 与 Actions 目录/授权/派发链，使用临时生成 profile、受控 Google OAuth/API 和飞书 runner 验证云日历写入。覆盖读取与写出分离、目标日历和输入来源、撤权、停用/关闭/重启、账号变化及缺少事件身份时的未知回执。受控 gate 另覆盖写前检查等待期间的停用、目标/写授权撤回后恢复，以及已派发写入在取消后的未知回执；替身故意忽略取消以验证晚返回边界。
 
-`npm run test:file -w @mote/server -- test/connectors.test.ts` 使用临时资料库、真实 MCP SDK 客户端/服务端、本机合成 HTTP 服务，以及可控 Google OAuth/API fixture。覆盖读写凭据隔离、写范围、证据分页、恢复旧内容、reference 不读取正文、SSRF/重定向拒绝、PKCE/state 防重放、分页失败保留游标、410 重建、取消计划时间、跨夏令时全天日程和断开连接竞态。统一查询层的合成回归使用 `npm run test:file -w @mote/server -- test/context-query.test.ts`；本机 Codex Server 的真实外部 MCP 验收使用 `MOTE_TEST_CODEX_MODEL=... node --import tsx scripts/test-mcp-context-live.ts`。
+`npm run test:file -w @mote/server -- test/connectors.test.ts` 使用临时资料库、真实 MCP SDK 客户端/服务端、本机合成 HTTP 服务，以及可控 Google OAuth/API fixture。覆盖读写凭据隔离、写范围、证据分页、恢复旧内容、reference 不读取正文、SSRF/重定向拒绝、PKCE/state 防重放、分页失败保留游标、410 重建、取消计划时间、跨夏令时全天日程和断开连接竞态。统一查询层的合成回归使用 `npm run test:file -w @mote/server -- test/context-query.test.ts`。
 
 这证明协议与故障路径，不代表真实 Google 账号授权、某个外部聊天产品接入或真实网络同步已验收。真实 Google 测试需要用户的 OAuth 项目与账号授权；只有实际完成之后才应报告相应结果。模型生成的记忆质量另行评估，HTTP 成功不等于内容正确。
 

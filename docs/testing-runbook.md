@@ -75,39 +75,26 @@ Electron UI and desktop fixture entrypoints must load `scripts/fixture-backgroun
 ```sh
 # Generated-fixture regression for hidden windows, real input, animation frames, screenshots and window rebuilds
 npm run test:background-ui
-# Build the client, then run the real desktop UI and profile restart flows
-npm run test:ui -w @mote/desktop
+# Settings / Activity Electron UI checks and Desktop profile restart flows
+npm run test:settings-ui
+npm run test:activity-ui
 npm run test:profiles -w @mote/desktop
+npm run test:central -w @mote/desktop
 ```
 
-After building `@mote/web`, run `node_modules/.bin/electron apps/web/test/page-snapshots-browser.cjs library` (or use another name from `apps/web/test/page-fixtures/`) to capture four hidden-window screenshots and `report.json` under `.mote/page-snapshots/<fixture>/`.
-
-The cross-client comparison builds the clients and captures their nine destinations with generated data. It includes wide and phone Web layouts, the Mac main window, and the Mac capture and sync window. Open `.mote/cross-client/index.html` to review the screenshots. Pass the dedicated Android emulator's screenshots with `--android`, using the matching scene names such as `chat.png`, `library.png` and `capture-sync.png`. `packages/shared/test/ui-presentation.test.mjs` checks navigation names and icons.
-
-```sh
-npm run snapshots:cross-client
-npm run snapshots:cross-client -- --android /absolute/android-screens
-```
+`packages/shared/test/ui-presentation.test.mjs` checks navigation names and icons across clients.
 
 Hidden windows do not hide native file pickers, message boxes or the external browser. A background fixture therefore fails on an unexpected native dialog or `shell.openExternal`; uncaught exceptions, including startup failures before `ready`, print the error and exit non-zero instead of letting Electron show its own error window. Tests that need these operations provide an explicit generated response, or record the target URL, after loading the entry. The native Chrome sign-in fixture already intercepts `/usr/bin/open`; do not silently choose cancel or bypass authorization to make a test pass. The Library test profile `interactive-400` names a data and interaction scenario; it also hides windows by default.
 
 When you need to see the UI, set `MOTE_TEST_SHOW_UI=1` explicitly, for example:
 
 ```sh
-MOTE_TEST_SHOW_UI=1 npm run test:ui -w @mote/desktop
+MOTE_TEST_SHOW_UI=1 npm run test:background-ui
 ```
 
 The switch applies only to the test process: it shows fixture windows and allows native prompts, while existing generated dialog/browser responses keep their per-test behavior. Hidden mode cannot replace checks that must run in the foreground, such as native focus, menus and system authorization; use `MOTE_TEST_SHOW_UI=1` when foreground inspection is needed and report foreground-only checks separately when skipped.
 
 ## Android emulator
-
-插件开关的三端验收使用真实 Central、实际 Mac renderer/preload/IPC、Web 构建和 Android 原生插件页面。先构建 Web、Mac、Android debug 与 debugAndroidTest APK，将两份 APK 安装在本次任务创建的空白模拟器；指定串号后运行：
-
-```sh
-MOTE_TEST_ANDROID_SERIAL=emulator-5582 electron scripts/journeys/plugin-controls-clients.cjs
-```
-
-`ANDROID_HOME` 选择 adb，`PATH` 或 `MOTE_NODE_EXECUTABLE` 提供 Node 24+，另需 PostgreSQL 18 工具链。脚本只接受 `emulator-*` 串号。Android instrumentation 在修改前要求无账号、无采集和无待传数据；它验证手机关闭 Gmail 后 Web/Mac 自动更新、Web 开启后手机自动更新、Google Calendar 独立停止与恢复，以及 Activity 重建后的状态。Mac 必须通过真实设置行和短期登录票据进入插件中心。脚本启动独立的私有生成 Central 与 Mac profile，只拦截外部浏览器启动并加载到隐藏浏览器窗口；不接触个人 Central、原生采集权限或真实第三方账号。截图与回执位于忽略目录 `.mote/plugin-controls-clients`，并区分为 fixture 与 emulator 证据。
 
 Android instrumentation and ADB UI checks prefer the dedicated, windowless `mote_fixture_api35` emulator. Start it in another terminal (adjust the SDK path to your machine):
 
@@ -174,15 +161,6 @@ Quality cases distinguish original time from Memory publication, earlier and lat
 
 Existing Web tests cover catalog terms, unavailable capabilities, exact Library/task return links, draft/history navigation, recording status/date editing, long original paging and retained-run discovery. Use the affected cases in [Web tests](../apps/web/test) and [agent-view-pagination.test.ts](../apps/server/test/agent-view-pagination.test.ts). A guided fixture visit is not human usability research or a live-account result.
 
-For the generated native-keyboard recording-date case, build Central and select the needed timezone run:
-
-```sh
-TZ=Asia/Shanghai node_modules/.bin/electron apps/web/test/recording-date-browser.cjs
-TZ=UTC node_modules/.bin/electron apps/web/test/recording-date-browser.cjs
-```
-
-The fixture edits a four-digit year, preserves polling drafts and seconds, distinguishes clearing an optional end, saves/reopens the chosen range, and never starts real recording sync.
-
 ## Diagnostic retention
 
 Generated cases cover UTC rollover/channel budgets, shrinking limits without truncating survivors, shared Central/supervisor locking, interrupted publication and live/unknown locks, startup after recovery, original failure causes, changed cleanup previews, trace cache removal/deadlines, malformed/large UTF-8 pages and bounded stdout/stderr. Existing scale and correctness assertions remain in their tests.
@@ -193,22 +171,13 @@ Entries: [diagnostics](../apps/server/test/diagnostics.test.ts), [log store](../
 
 The [generated corpus](../apps/server/test/fixtures/lark-document-journeys.ts) contains diary, meeting, collection memo, revision, work report, study, retrospective, travel-plan and third-party manual cases. Preserve subjects, purposes, time, revision and plan/completion distinctions. Repeated links, pagination, interruption, scope narrowing, withdrawn access, partial failures and duplicate/restarted sync use the real HTTP/archive boundaries; raw material can remain useful without selected Memory.
 
-Ordinary transport tests use generated CLI replies. The separate real-model journey uses the normal owner API and only generated text:
+Ordinary transport tests use generated CLI replies:
 
 ```sh
 npm run test:file -w @mote/server -- 'test/lark*.test.ts'
-node --import tsx scripts/test-lark-document-journey-live.ts
 ```
 
-The [real-tenant runner](../scripts/test-lark-document-tenant-live.ts) is a further explicit opt-in, using the pinned real CLI and a newly created generated-only folder with diary, meeting, collection and project-revision. Its manifest stays outside Git with private permissions:
-
-```json
-{"version":1,"runLabel":"Mote合成验收-YYYYMMDD-<6hex>","folder":{"token":"generated-folder-token","url":"https://tenant/drive/folder/generated-folder-token"},"documents":[{"caseId":"diary","documentId":"generated-document-token","url":"https://tenant/docx/generated-document-token","title":"exact generated title","expectedText":"complete generated Markdown read back"}]}
-```
-
-Supply all four documents. Existing-login mode uses `MOTE_LARK_TENANT_MANIFEST` and `MOTE_LARK_TENANT_EXISTING_PROFILE=1` after checking `lark-cli auth status --verify` privately; it does not configure, log in or grant new scopes. For a new test login, use a private `MOTE_LARK_TENANT_CREDENTIALS` file with appId/secret/brand, omit existing-profile, and complete the runner's private auth-request/continueFile. After baseline-ready, revise only the generated project document and provide revision-continue with caseId and complete expectedText. Title/content and read allowlists reject personal or unrelated data.
-
-Raw account responses, identifiers, credentials, model output and auth links remain private. Only the privacy-filtered public-summary and actual covered/unverified stages are shareable. Existing-login coverage does not establish first-time OAuth.
+Real-tenant and live-model checks require explicit user confirmation under [testing](testing.md); never point tests at personal Lark accounts or unrelated folders.
 
 ## Recording context
 
@@ -218,8 +187,6 @@ Source-description cases preserve exact text, versioned clears, polling/error/co
 
 The first read shows loading; same-scope background refresh retains permitted DOM, empty-state text, drafts, focus and pagination. Time endpoints keep advancing while a provided logical selection key preserves display identity. Scope/account/filter changes, late results, cancellation, deleted versions and 401/403/404/410 cannot reuse or revive stale data. Shared subscriptions and the two audio model pollers avoid duplicate reads.
 
-Affected cases live in Web resource-cache/resource-lifecycle, read-state-closure, content/library/settings-background-refresh and archive-pagination-scope tests. `node_modules/.bin/electron apps/web/test/ask-loading-browser.cjs` runs the actual Web entry with generated replies and a private profile after a Central build. Current UI, model semantics, native permissions and deployed-instance results are separate.
+Affected cases live in Web resource-cache/resource-lifecycle, read-state-closure, content/library/settings-background-refresh and archive-pagination-scope tests (under `apps/web/test/`). Current UI, model semantics, native permissions and deployed-instance results are separate.
 
-Current Ask acceptance scripts use the durable query and conversation endpoints. To reproduce a frozen held-out Memory replay, use the revision and configuration recorded in its manifest. Those replay scripts exercise the synchronous Ask protocol.
-
-Agent protocol fixtures and explicit real-model command options: [runtime checks](testing-agent-runtimes.md).
+PostgreSQL storage invariants and server regression suites are cataloged in [PostgreSQL regression contracts](../apps/server/test/pg-regression-contracts.md).

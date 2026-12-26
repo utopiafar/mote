@@ -24,7 +24,7 @@ npm run dev
 
 Initialization selects no usable model and inherits no model key. Configure a model explicitly when AI is needed. Collection, browsing and ordinary interface development can start without a real model. Tunnel, Android SDK and Mac collection permissions are not default prerequisites.
 
-With Central built and a named Tunnel configured, `npm run up` runs Central and the tunnel; it does not build, start capture or create domain routes. Use `npm run desktop:dev` for the isolated Mac development app; see the [Mac guide](desktop.md) for build and permission requirements.
+Use `npm run desktop:dev` for the isolated Mac development app; see the [Mac guide](desktop.md) for build and permission requirements.
 
 ## TypeScript checks and builds
 
@@ -72,7 +72,8 @@ Keep wire and storage formats clean without speculative compatibility layers. Wh
 
 - Decide implementation, layout, and refactoring details independently.
 - Type checks build referenced libraries automatically. Use `npm run build:libs` when only library runtime outputs are needed; serialize builds that share an output directory.
-- For new `moteText` source strings, update all six target-language catalogs, then run `node scripts/sync-i18n.mjs` and `npm run check:i18n`.
+- For new `moteText` source strings, keep the `zh-CN` source keys and the `en` target catalogs under `packages/shared/i18n/en/` in sync, then run `npm run check:i18n`.
+- Run `npm run check:architecture` when touching storage, plugin, or domain boundaries, and `npm run check:config-example` when changing `ConfigService` schemas.
 
 ## Verification and delivery
 

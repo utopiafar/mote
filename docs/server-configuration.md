@@ -14,9 +14,9 @@ node scripts/mote.mjs config validate --profile dev
 MOTE_CONFIG_FILE=/absolute/private/mote.yaml npm start
 ```
 
-`config get|set|validate` 与 `ConfigService.persist()` 均保留 YAML 注释、通过 Zod 校验并以 `0o600` 原子写入；敏感字段（如 `audio.auxiliaryAsr.apiKey`）拒绝直接写入明文，仅允许 `${ENV_VAR}` 引用。音频设置（`audio`）与主人身份档案（`identity`）已收口至 `ConfigService`（旧版 3 张音频配置专用表自动迁移并删除）；`background-model-authorization` 因需事务触发器联动，暂保留在 SQLite `settings`（迁移至 v2 后落入 `runtime_state`）。
+`config get|set|validate` 与 `ConfigService.persist()` 均保留 YAML 注释、通过 Zod 校验并以 `0o600` 原子写入；敏感字段（如 `audio.auxiliaryAsr.apiKey`）拒绝直接写入明文，仅允许 `${ENV_VAR}` 引用。音频设置（`audio`）与主人身份档案（`identity`）均归入 `ConfigService` 统一管理；`background-model-authorization` 因需与任务及发布事务联动，持久化在中央 PostgreSQL 的 `runtime_state` 表（`key='background-model-authorization'`），不写入 `mote.yaml`。
 
-CLI默认选择dev。`config`离线读取并隐藏敏感字段，不启动服务或迁移。`profile.json`只保存发行与进程生命周期选择。安装和profile创建见[开发入口](development.zh-CN.md)、[部署](deployment.md)。
+CLI 默认选择 dev。`config` 离线读取并隐藏敏感字段，不启动服务或迁移。`profile.json` 只保存发行与进程生命周期选择。安装和 profile 创建见 [开发入口](development.md)、[部署](deployment.md)。
 
 ```yaml
 version: 1
@@ -50,7 +50,7 @@ storage:
 | `storage.dataDir` | 需要明确的数据搬迁；保存不移动数据 |
 | 其他`storage`启动参数 | 容量、保留周期及导出预算需重启 |
 
-完整字段、默认值和生效元数据以[配置注册](../apps/server/src/config.ts)和已认证配置视图为准。
+完整字段、默认值和生效元数据以 [配置注册](../apps/server/src/config.ts) 和已认证配置视图为准；变更配置 schema 时须同步更新根目录 [mote.example.yaml](../mote.example.yaml) 并通过 `npm run check:config-example`。
 
 ### 宿主登记的插件领域输入
 
@@ -68,7 +68,7 @@ revision是编辑版本，不是所有任务的内容版本。文件处理依实
 
 Memory策略、不可变版本、输入授权和检查点保留在领域数据库。提取与审核固定相关配置，变化可阻塞为`configuration_changed`；显式重试采用新配置并保留成功阶段。普通问答保留实际模型回执。修改模型或并发不能扩大既有读取范围。
 
-资源准备期间不发布候选权限；各领域同步切换运行快照与SQL有效投影。不可逆取消、重新排队和运行时退休在事务提交后执行。SQL有效配置由YAML重建，不是另一份配置来源；客户端隐私、队列与本机偏好由设备维护。
+资源准备期间不发布候选权限；各领域同步切换运行快照与 PostgreSQL 有效投影。不可逆取消、重新排队和运行时退休在事务提交后执行。数据库内的有效配置投影由 YAML 重建，不是另一份配置来源；客户端隐私、队列与本机偏好由设备维护。
 
 ## 常用边界
 
@@ -92,6 +92,6 @@ Central 不设资料总量配额，也不按天自动删除原件或资料。新
 
 ## 存储、秘密与升级
 
-托管 PostgreSQL 和原件在私有数据目录。外部数据库由 profile 的 `databaseUrlEnv` 指明环境变量名，连接串仅由运行环境提供；模型与运行配置在YAML，账户、插件实例、配对和撤销状态归各领域。Tunnel凭据保存在profile私有文件，仅交给Tunnel进程。在线配置API仅限所有者，包含私有路径，不作为可分享的支持包。
+托管 PostgreSQL 和原件在私有数据目录。外部数据库由 profile 的 `databaseUrlEnv` 指明环境变量名，连接串仅由运行环境提供；模型与运行配置在 YAML，账户、插件实例、配对和撤销状态归各领域。反向代理或隧道凭据保存在独立私有配置中，不混入普通归档导出。在线配置 API 仅限所有者，包含私有路径，不作为可分享的支持包。
 
-旧`mote.env`、`model-settings.json`、`file-processing.json`及SQLite运行配置不再作为权威来源，不自动删除或转换。配置升级不重置资料库。数据目录或同代恢复按[备份与部署](deployment.md)处理；SQLite活动WAL使用本地块存储。Docker的宿主profile和容器数据卷分别识别，挂载配置父目录以支持原子替换；权限检查失败不放宽保护。
+旧 `mote.env`、`model-settings.json`、`file-processing.json` 及旧版 SQLite 运行配置不再作为权威来源，不自动删除或转换。配置升级不重置资料库。数据目录或同代恢复按 [备份与部署](deployment.md) 处理；托管 PostgreSQL 数据目录（`pgdata`）与原件存储使用本地块存储或本地 Docker 卷，避免多实例共享网络文件系统。Docker 的宿主 profile 和容器数据卷分别识别，挂载配置父目录以支持原子替换；权限检查失败不放宽保护。

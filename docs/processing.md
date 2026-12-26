@@ -26,7 +26,7 @@ Original pixels, OCR text with geometry and visual interpretation are separate p
 
 Memory targets distinguish an actual selected image from optional interpretive context. If an image is a target, its complete bounded payload must reach the selected extractor and, when used, reviewer. Disabled disclosure, unsupported input or missing delivery blocks that target before a false assessment can publish. OCR-only selection assesses OCR, not pixels. Each stage retains its own image proof; extraction delivery does not prove reviewer delivery.
 
-An image context read may be omitted when unnecessary. No host rule forces every text job to reread images or every batch to call another model. Models and selected Memory implementations choose semantic review within the supported contract; current mandatory review remains an implementation difference described in [Memory](memory.md).
+An image context read may be omitted when unnecessary. No host rule forces every text job to reread images or every batch to call another model. Models and selected Memory recipes choose whether an extra independent review pass runs; see [Memory](memory.md#jobs-recipes-and-recovery).
 
 `GET /api/images/:id` reports independent readiness; `POST /api/images/:id/retry` retries selected failed work. Historical OCR uses a scoped preview/confirmation rather than an upgrade-time scan. Query images retain the existing `allowQueryImages` control. Local image understanding is an optional plugin, default off; enabling it does not switch the Ask or Memory model and never silently falls back to a cloud model.
 

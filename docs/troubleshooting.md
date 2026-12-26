@@ -19,7 +19,7 @@ HTTP响应的`X-Request-Id`由Central生成，错误JSON同时提供`requestId`�
 
 HTTP Provider单次期限是`modelRequestTimeoutMs`，Agent实际执行预算是`agentTimeoutMs`，不计名额等待；Codex单次请求期限不由Mote控制。模型设置见[模型服务](model-providers.md)。`timeout`表明明确超时，不能仅据此定位网络、推理或工具。`rate_limited`来自上游；`storage_full`是当前容量边界；版本冲突或删除应刷新实际对象状态。
 
-设备离线或旧的客户端上报不能证明Central没有新归档。Tunnel连接与Central健康分开检查：502、524、413可分别来自origin、代理等待或入口大小限制，见[Tunnel排错](cloudflare-tunnel.md#排错与入口限制)。
+设备离线或旧的客户端上报不能证明 Central 没有新归档。反向代理/隧道连接与 Central 本机健康需分开检查：HTTP 502、524、413 可分别来自源站不可达、上游代理超时或入口请求体限制。
 
 启动固定事件中的`data_directory_in_use`、`port_in_use`、`permission`分别指目录锁、端口和权限；配置错误提供字段名，不提供私有值。升级后旧网页无法加载延迟模块时刷新页面，并核对完整Web构建、代理缓存与运行目录。缺失的模块资产应返回 404，入口 HTML 只用于加载应用页面。
 
@@ -34,7 +34,7 @@ HTTP Provider单次期限是`modelRequestTimeoutMs`，Agent实际执行预算是
 | `retention.error/warn/info/debug/trace` | 30天128 MiB／14天64 MiB／7天256 MiB／2天128 MiB／1天1 GiB |
 | `traceExpiresAt` | 0；通过偏好开启时设置最多24小时的期限，重启不延长 |
 
-Central文件名为`central.<level>.<firstMillis>.<lastMillis>.<id>.ndjson`，监督进程用supervisor前缀。跨UTC日期或写满只分段；过期与预算清理删除整段。总预算含监督日志，低级别新事件不挤掉高级别已有记录，实际覆盖时间可能缩短。调小配置不截断旧文件；未知历史格式不自动读删。
+Central 当前按日分段文件名为 `central.<level>.YYYY-MM-DD.<seq>.ndjson`，监督进程用 `supervisor` 前缀（例如 `001`），同时兼容读取与按保留期清理历史旧格式 `<firstMillis>.<lastMillis>.<id>.ndjson`。跨 UTC 日期或写满时只追加新分段，不再使用 `retention-mutex.sqlite` 或 `retention.lock`；过期与预算清理删除整段。总预算含监督日志，低级别新事件不挤掉高级别已有记录，实际覆盖时间可能缩短。调小配置不截断旧文件；未知历史格式不自动读删。
 
 普通事件最多20 KiB，详细trace单条最多8 MiB且受分段预算约束。待写队列1024条，另有最多64条在写；磁盘故障或突发丢弃通过`droppedEvents/writeFailures`报告，不绕过业务校验。关闭记录不删除历史；删除/到期会清理对应缓存。
 

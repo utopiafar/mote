@@ -1,6 +1,6 @@
 # 飞书文档与日历（中央读取与授权日历行动）
 
-飞书文档与文件、截图和录音是同级上下文输入。中央使用固定版本的官方 CLI，在所有者明确选择的范围内发现文档、保存正文版本及可核验的活动线索。模型只读取已归档证据，不获得 shell 或任意飞书 API。产品决定、取代检查和未知边界见 [飞书上下文 ADR](connectors.md)。
+飞书文档与文件、截图和录音是同级上下文输入。中央使用固定版本的官方 CLI，在所有者明确选择的范围内发现文档、保存正文版本及可核验的活动线索。模型只读取已归档证据，不获得 shell 或任意飞书 API。连接器总览与外部来源共性边界见 [连接器](connectors.md)。
 
 ## 接入与首次同步
 
@@ -39,7 +39,7 @@
 
 ## 配置与凭据
 
-`connectors/lark.json` 保存范围、账号指纹和确认状态，目录 0700、文件 0600、原子写入；发现与待处理状态位于中央 SQLite。普通归档导出不包含连接器配置或外部凭据，迁移服务需重新配置和授权。
+`connectors/lark.json` 保存范围、账号指纹和确认状态，目录 0700、文件 0600、原子写入；发现、别名与待处理状态位于中央 PostgreSQL（`plugin_kv` 与 `connector_sync_state`）。普通归档导出不包含连接器配置或外部凭据，迁移服务需重新配置和授权。
 
 `LARKSUITE_CLI_CONFIG_DIR` 指向当前资料库专用配置，子进程清理继承的其他 Agent / Lark 身份环境变量。CLI 配置隔离不等于操作系统钥匙串隔离：macOS 官方 CLI 仍按系统账号、appId 和 userOpenId 存储凭据；Linux 使用指定数据目录。建议使用专用应用及服务系统账号。录音 Provider 仍保留其原有中央登录策略，本次不静默迁移凭据。
 
@@ -51,7 +51,7 @@
 | --- | --- |
 | GET /api/connectors/lark | 安全状态、当前任务及文档发现/失败状态，不执行 CLI |
 | POST /api/connectors/lark/check | 检测版本、应用及登录 |
-| POST /api/connectors/lark/install | 安装固定官方版本 |
+| POST /api/connectors/lark/install | 保留路由，固定返回 503 `lark_cli_deployment_required`（CLI 由部署期 `connectors-prepare` 预置，页面不在线下载安装） |
 | POST /api/connectors/lark/setup | 创建应用 |
 | POST /api/connectors/lark/configure | 保存已有应用，Secret 经 stdin |
 | POST /api/connectors/lark/login | 按能力发起用户只读授权；`{calendar:true}` 明确申请首次加载可选日历所需权限 |
@@ -70,6 +70,4 @@
 
 用户场景、系统状态矩阵和真实模型入口见 [飞书文档验收](testing-runbook.md#lark-document-fixtures)。实际结果与未验证项记录在带日期的验证报告。
 
-`npm run test:file -w @mote/server -- test/cloud-calendar-writes.test.ts` 使用生成的临时 profile 和受控 runner，从生产 manifest 经正式 host、Actions 目录与授权派发到日历执行并消费回执；覆盖来源/日历范围、撤权、停用/关闭/重启、账号变化及未知回执。忽略取消的受控 gate 另验证写前 status 等待期间的停用、日历/写授权撤回后恢复，以及已派发写入的未知晚回执。此结果不代表真实飞书账号写入已经验收。
-
-早期文档/日历实现曾以官方 CLI 1.0.57 验证安装、独立未登录配置、合成接口和 UI。0.0.76 的 CLI 1.0.85 真实账号验证仅覆盖妙记，不能作为当前文档发现、租户权限或打开行为验收。本轮生成响应与真实模型验证同样不能代替真实飞书账号及物理设备验证。
+`npm run test:file -w @mote/server -- test/cloud-calendar-writes.test.ts` 使用生成的临时 profile 和受控 runner，从生产 manifest 经正式 host、Actions 目录与授权派发到日历执行并消费回执；覆盖来源/日历范围、撤权、停用/关闭/重启、账号变化及未知回执。忽略取消的受控 gate 另验证写前 status 等待期间的停用、日历/写授权撤回后恢复，以及已派发写入的未知晚回执。合成 CLI 响应与模型夹具不能代替真实飞书租户账号、权限或物理设备验证。

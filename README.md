@@ -122,14 +122,14 @@ The implementation uses Electron/TypeScript with Swift helpers on macOS, Kotlin 
 
 ## Guides and support
 
-Detailed guides are currently primarily in Chinese. Both READMEs cover the same getting-started path.
+Detailed guides live under [docs/](docs/README.md) (mix of English and Chinese by topic).
 
 | I want to… | Guide |
 | --- | --- |
 | Deploy, back up, or update Central | [Deployment](docs/deployment.md) · [Updates](docs/updating.md) · [Server settings](docs/server-configuration.md) |
 | Set up collection on my devices | [macOS](docs/desktop.md) · [Android](docs/android.md) · [Collection and sync](docs/collection-and-sync.md) |
 | Bring in files, calendars, or other apps | [Sources and MCP](docs/connectors.md) · [Import and memory](docs/memory.md) · [Coding conversations](docs/coding-agent-memory.md) |
-| Understand memory and processing | [Memory lifecycle](docs/memory.md#jobs-recipes-and-recovery) · [Local OCR and transcription](docs/media-setup.md) |
+| Understand memory, processing, or plugins | [Memory lifecycle](docs/memory.md#jobs-recipes-and-recovery) · [Local OCR and transcription](docs/media-setup.md) · [Plugin Center](docs/plugin-center.md) · [Plugin development](docs/plugin-development.md) |
 | Diagnose a problem | [Troubleshooting](docs/troubleshooting.md) · [Documentation index](docs/README.md) |
 
 Formal support covers Central, macOS, and Android. iOS is an experimental collector outside the formal support matrix; Windows/Linux screen collection is not implemented. Mac DEV apps use ad-hoc signing and are not notarized. Android background behavior and battery use vary by device; fixture, emulator, physical-device, and live-model checks are documented separately.
