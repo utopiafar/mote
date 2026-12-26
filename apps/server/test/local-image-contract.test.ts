@@ -19,6 +19,7 @@ import {memoryImageGrants} from '../src/memory-image-grants.js';
 import {LOCAL_IMAGE_ERRORS,LOCAL_IMAGE_PROTOCOL,localImagePluginStateSchema,localImageRequestSchema,parseLocalImageResponse,type LocalImageSuccess} from '../src/local-image-contract.js';
 import {generatedLocalImages,startLocalImageFixtureWorker,type LocalImageFixture,type LocalImageWorkerFault} from './fixtures/local-image.js';
 import {setFixtureModelProcessing} from './fixtures/model-authorization.js';
+import {testDatabaseUrl} from './helpers/pg-test-harness.js';
 
 const generated=generatedLocalImages();
 type Node=Awaited<ReturnType<typeof buildApp>>;
@@ -58,7 +59,9 @@ async function fixture(t:import('node:test').TestContext,options:{authorize?:boo
   return {answer:JSON.stringify(result),citations:[],trace:[],runId:randomUUID()};
  }});
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-local-image-contract-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-configured-image',provider:'custom',protocol:'openai-completions',baseUrl:'https://generated.example.invalid/v1',apiKey:'',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
- node=await buildApp(config,{backgroundWorker:false,createModelAgent:factory});
+ const created=await buildApp(config,{backgroundWorker:false,databaseUrl:await testDatabaseUrl(directory),createModelAgent:factory});
+ if(t.signal.aborted){await created.app.close();throw t.signal.reason;}
+ node=created;
  const appNode=node,headers={authorization:`Bearer ${config.privateCredential!.token}`};
  const models=appNode.modelSettings.view();
  await appNode.modelSettings.updateDefaults({revision:models.revision,defaults:models.defaults,defaultModels:{file:'generated-configured-image',memory:'generated-memory-model',chat:'generated-chat-model'}});
