@@ -9,5 +9,8 @@ it('preserves the desktop → server → Web login contract', async () => {
   const { stdout } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--test', '--test-reporter=tap', fileURLToPath(new URL('./central-navigation-contract.mts', import.meta.url))], { timeout: 30_000, maxBuffer: 1024 * 1024 }).catch(error => {
     throw Error(`${error.message}\n${error.stdout ?? ''}\n${error.stderr ?? ''}`);
   });
+  expect(stdout).toMatch(/^1\.\.12$/m);
+  expect(stdout).toMatch(/^# tests 12$/m);
+  expect(stdout).toMatch(/^# pass 12$/m);
   expect(stdout).toContain('# fail 0');
 }, 35_000);

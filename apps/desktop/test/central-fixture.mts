@@ -13,6 +13,7 @@ const inactiveAgent: QueryAgent = {
 
 interface CentralFixtureOptions {
   agent?: QueryAgent;
+  databaseUrl?: string;
   allowedOrigins?: string[];
   maxExportBytes?: number;
   deployment?: { model: string; baseUrl: string; apiKey: string };
@@ -32,5 +33,5 @@ export async function buildFixtureCentral(directory: string, token: string, opti
     diagnostics: { level: 'silent', traceEnabled: false },
     ...(deployment ? { models: { deployment } } : {}),
   }), { mode: 0o600, flag: 'wx' });
-  return buildApp(configurationFromFile(path), { agent, backgroundWorker: false });
+  return buildApp(configurationFromFile(path), { agent, backgroundWorker: false, databaseUrl: options.databaseUrl });
 }
