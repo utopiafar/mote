@@ -8,6 +8,7 @@ import sharp from 'sharp';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {parseAnswer,type ContextReader} from '@mote/agent';
+import {askQuery,runQuery} from './helpers/query-run.js';
 
 test('an explicitly attached chat image is readable on demand and remains available to the dialogue',async t=>{
   const dataDir=mkdtempSync(join(tmpdir(),'mote-query-images-')),token='generated-image-owner-token';
@@ -32,12 +33,11 @@ test('an explicitly attached chat image is readable on demand and remains availa
   const upload=await node.files.begin(manifest,()=>{});await node.files.part(upload.uploadId,0,bytes,()=>{});
   const ack=await node.files.commit(upload.uploadId,()=>{});const attachmentId=ack.captureId;
   const headers={authorization:`Bearer ${token}`};
-  const first=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Inspect this generated image',attachmentIds:[attachmentId]}});
-  assert.equal(first.statusCode,200,first.body);const conversationId=first.json().conversationId;
+  const first=await askQuery(node.app,headers,{question:'Inspect this generated image',attachmentIds:[attachmentId]});
+  const conversationId=first.conversationId;
   const page=(await node.app.inject({url:`/api/conversations/${conversationId}`,headers})).json();
   assert.deepEqual(page.turns[0].attachments,[{id:attachmentId,name:'Generated image',mimeType:'image/png'}]);
-  const followup=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Look again',conversationId}});
-  assert.equal(followup.statusCode,200,followup.body);
+  await askQuery(node.app,headers,{question:'Look again',conversationId});
   assert.deepEqual(seen,[[attachmentId],[attachmentId]]);
 });
 
@@ -71,7 +71,7 @@ test('direct metadata grants never survive file or source deletion before a regi
   const manifest={sourceId:'generated-upload',item:{externalId:mode,revision:'1',observedAt:'2026-09-27T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length};
   const upload=await node.files.begin(manifest,()=>{});await node.files.part(upload.uploadId,0,bytes,()=>{});const ack=await node.files.commit(upload.uploadId,()=>{});
   revoke=async ()=>{if(mode==='file')await node.store.delete(ack.captureId);else await node.store.db.run("UPDATE connector_sync_state SET current=false WHERE kind='source_head' AND item_id=$1 AND revision=$2", ['generated-upload',mode]);};
-  await node.app.inject({method:'POST',url:'/api/query',headers:{authorization:'Bearer '+token},payload:{question:'Generated revocation',attachmentIds:[ack.captureId]}});
+  await runQuery(node.app,{authorization:'Bearer '+token},{question:'Generated revocation',attachmentIds:[ack.captureId]});
  }
  assert.equal(blocked,2);
 });

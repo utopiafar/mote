@@ -244,6 +244,7 @@ test('version, revision, strict fields, types and bounded values validate before
   for (const patch of [
     { version: 2 }, { revision: -1 }, { revision: Number.MAX_SAFE_INTEGER + 1 },
     { server: { port: 65536 } }, { server: { profile: '../prod' } }, { server: { privateTypo: 'synthetic-private' } },
+    { server: { legacySynchronousQuery: true } }, { server: { legacySynchronousQuery: false } },
     { diagnostics: { debug: 'synthetic-private' } }, { diagnostics: { level: 'verbose' } }, { diagnostics: { maxFiles: 1.5 } },
     { execution: { llmConcurrency: 65 } }, { execution: { interactiveConcurrency: 0 } }, { storage: { maxExportBytes: 0 } },
   ]) {
@@ -451,6 +452,8 @@ test('legacy contentEncryptionEnabled:true fails closed and retired configuratio
   );
   assert.equal(existsSync(vault), false);
   for (const [patch, expectedField] of [
+    [{ server: { legacySynchronousQuery: false } }, 'server'],
+    [{ server: { legacySynchronousQuery: true } }, 'server'],
     [{ storage: { dataDir: './vault', contentEncryptionEnabled: false } }, 'storage'],
     [{ storage: { dataDir: './vault', dataKey: 'synthetic-legacy-key' } }, 'storage'],
     [{ activity: {} }, 'configuration'],

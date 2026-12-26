@@ -14,6 +14,7 @@ import {assistantTaskRecordSchema} from '@mote/shared';
 import {TaskRecords} from '../src/task-records.js';
 import type {MatterAuthority} from '../src/assistant-matters.js';
 import {materialId} from '../src/materials.js';
+import {askQuery} from './helpers/query-run.js';
 
 const token='generated-task-journey-owner',headers={authorization:'Bearer '+token};
 const text='GENERATED BLUE ORCHID FILE EVIDENCE';
@@ -65,8 +66,7 @@ async function fixture(t:TestContext,contextWindow?:number){
   return fileId;
  };
  const draft=async(evidenceIds?:string[])=>{
-  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated initial question',...(evidenceIds?{evidenceIds}:{})}});assert.equal(response.statusCode,200,response.body);
-  const value=response.json();assert.ok(value.draft);return value;
+  const value=await askQuery(node.app,headers,{question:'Generated initial question',...(evidenceIds?{evidenceIds}:{})});assert.ok(value.draft);return value;
  };
  const command=(value:any)=>({conversationId:value.conversationId,turnId:value.turnId,requestId:value.draft.requestId,expectedRevision:value.draft.revision,capability:'assistant.task.start',goal:value.draft.goal,scope:value.draft.scope});
  const start=async(value:any)=>{const result=await node.app.inject({method:'POST',url:'/api/assistant/commands',headers,payload:command(value)});assert.equal(result.statusCode,200,result.body);return result.json();};

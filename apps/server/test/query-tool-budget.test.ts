@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {buildApp,type QueryAgent} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import {admitQueryRun,askQuery} from './helpers/query-run.js';
 
 const token='generated-tool-budget-token',headers={authorization:`Bearer ${token}`};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture-model',baseUrl:'https://synthetic.invalid',apiKey:'synthetic-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
@@ -21,8 +22,7 @@ test('interactive chat gets a bounded host tool budget instead of the full adapt
   const dir=mkdtempSync(join(tmpdir(),'mote-chat-tool-budget-')),seen:Array<{skill?:string;lane?:string;budget?:number}>=[];
   const {app}=await buildApp(config(dir),{agent:recorder(seen)});
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
-  const response=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated bounded question'}});
-  assert.equal(response.statusCode,200,response.body);
+  await askQuery(app,headers,{question:'Generated bounded question'});
   assert.equal(seen.length,1);
   assert.equal(seen[0]!.lane,'interactive');
   assert.equal(seen[0]!.budget,20,'one interactive question converges on a bounded budget');
@@ -53,7 +53,7 @@ test('a client cannot manufacture its own tool budget through query input',async
   const dir=mkdtempSync(join(tmpdir(),'mote-forged-tool-budget-')),seen:Array<{skill?:string;lane?:string;budget?:number}>=[];
   const {app}=await buildApp(config(dir),{agent:recorder(seen)});
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
-  const forged=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated forged budget',maxToolCalls:999}});
+  const {response:forged}=await admitQueryRun(app,headers,{question:'Generated forged budget',maxToolCalls:999});
   assert.equal(forged.statusCode,400,'the budget is host-owned, never request input');
   assert.equal(seen.length,0);
 });

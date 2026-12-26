@@ -83,7 +83,9 @@ test('late authority rejection rolls back a query participant and its publicatio
     }
   });
   await store.db.exec('CREATE TABLE synthetic_receipts(id text primary key)');
-  await assert.rejects(runs.perform(id,request),/revoked/);
+  await runs.start(id,request);
+  const settled=await runs.waitForSettlement(id);
+  assert.equal(settled.status,'failed');
   assert.equal((await runs.get(id)).status,'failed');
   assert.equal(published,false);
   assert.deepEqual(await store.db.all('SELECT * FROM synthetic_receipts'),[]);
@@ -122,7 +124,7 @@ test('Ask routes await accepted messages, scoped history, query lists and cancel
   const modelSettings={select:()=>({id:'generated',name:'Generated',settings:{...defaultModelDomain().deployment,model:'generated'}})};
   const deps={store,conversations,files,evidenceReader,modelAuthorizationHost:host,modelEvidenceAuthority,modelSettings,availableModelConnections:()=>[]};
   const queue=new ConversationQueue(deps,runs),app=Fastify();
-  registerQueryRunRoutes(app,{...deps,agent:{configured:true},conversationQueue:()=>queue,queryRuns:()=>runs,legacySynchronousQuery:false});
+  registerQueryRunRoutes(app,{...deps,agent:{configured:true},conversationQueue:()=>queue,queryRuns:()=>runs});
   try{
     queue.start();
     const conversationId=(await conversations.main()).id;
@@ -196,24 +198,29 @@ test('interactive query plugins prepare, settle and reopen a conversation with g
     runtimeSettings:{execution:()=>({llmConcurrency:1,interactiveConcurrency:1,memoryConcurrency:1})}});
   try{
     await platform.prepare();await platform.start();
-    const run=(id:string,question:string)=>host.manual("owner-query:"+id,[],()=>platform.port.perform(id,{question}));
+    const run=async(id:string,question:string)=>{await host.manual("owner-query:"+id,[],()=>platform.port.start(id,{question}));return await platform.queryRuns.waitForSettlement(id);};
     const first=await run(randomUUID(),request.question);
-    const chat=await conversations.get(first.conversationId);
+    assert.equal(first.status,'completed',JSON.stringify(first));
+    const chat=await conversations.get(first.conversationId!);
     assert.equal(chat.turns[0].result?.answer,result.answer);
     assert.equal(chat.turns[0].id,first.turnId);
     await platform.stop();
     await platform.start();
-    const queued=await platform.conversationQueue.admit({conversationId:first.conversationId,question:'Generated follow-up',
+    const queued=await platform.conversationQueue.admit({conversationId:first.conversationId!,question:'Generated follow-up',
       clientRequestId:randomUUID(),scope:{kind:'selection',evidenceIds:[]}});
     await t.waitFor(async()=>assert.equal((await conversations.message(queued.id)).status,'completed'),{timeout:5000});
     assert.equal((await platform.port.get(queued.id)).status,'completed');
     assert.deepEqual(calls,[request.question,'Generated follow-up']);
     const id=randomUUID();
-    await assert.rejects(run(id,'Generated withdrawn'),{code:'context_evidence_restricted'});
+    const withdrawn=await run(id,'Generated withdrawn');
+    assert.equal(withdrawn.status,'failed',JSON.stringify(withdrawn));
+    assert.equal(withdrawn.error?.code,'context_evidence_restricted');
     assert.equal((await platform.port.get(id)).status,'failed');
     assert.equal(calls.at(-1),'Generated withdrawn');
     const stale=randomUUID();
-    await assert.rejects(run(stale,'Generated source change'),{code:'source_context_changed'});
+    const staleRun=await run(stale,'Generated source change');
+    assert.equal(staleRun.status,'failed',JSON.stringify(staleRun));
+    assert.equal(staleRun.error?.code,'source_context_changed');
     assert.equal((await platform.port.get(stale)).status,'failed');
   }finally{
     await platform.close();await runtime.close();await modelSettings.close();await usageLedger.drain();

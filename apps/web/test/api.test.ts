@@ -38,7 +38,7 @@ test('proxy HTML failures preserve actionable status without rendering its body 
   const api = createApi({token:'synthetic'}, () => unauthorized++);
   for (const status of [413, 502, 524]) {
     const mock = t.mock.method(globalThis, 'fetch', async () => new Response('<html>PRIVATE_PROXY_BODY<script>untrusted()</script></html>', {status, headers:{'Content-Type':'text/html'}}));
-    await assert.rejects(api.request('/api/query'), error => {
+    await assert.rejects(api.request('/api/query-runs'), error => {
       assert.ok(error instanceof ApiError); assert.equal(error.status,status);
       assert.match(error.message,new RegExp(String(status))); assert.equal(error.message.includes('PRIVATE_PROXY_BODY'),false);
       return true;
@@ -78,7 +78,7 @@ test('model operations preserve resource waiting while ordinary requests keep a 
   t.mock.method(globalThis,'fetch',async(_url:unknown,init?:RequestInit)=>{signals.push(init!.signal!);return new Response('{}');});
   const api=createApi({token:'synthetic'});
   for(const path of ['/api/insights','/api/memories/extract']) await api.request(path,{method:'POST'});
-  await api.request('/api/insights'); await api.request('/api/captures',{method:'POST',body:'{}'}); await api.request('/api/query',{method:'POST'});
+  await api.request('/api/insights'); await api.request('/api/captures',{method:'POST',body:'{}'}); await api.request('/api/query-runs',{method:'POST'});
   assert.deepEqual(durations,[180000,180000,180000]);
   const controller=new AbortController();
   await api.request('/api/insights',{method:'POST',signal:controller.signal});

@@ -262,7 +262,7 @@ test('paired clients have the same archive, source and management permissions as
   for(const url of ['/api/status','/api/configuration','/api/captures','/api/notes','/api/devices','/api/activity','/api/export','/api/updates','/api/memories','/api/connections','/api/diagnostics','/api/support-bundle','/api/software-update',`/api/captures/${own.id}`,`/api/notes/${own.id}`,'/api/sources','/api/source-items?deviceId=owner-device','/api/sources/foreign/items','/api/sources/foreign/item?externalId=one','/api/sources/foreign/history?externalId=one']){
     const ownerReply=await app.inject({url,headers:headers()}),clientReply=await app.inject({url,headers:auth});assert.equal(clientReply.statusCode,ownerReply.statusCode,url);
   }
-  for(const url of ['/api/query','/api/import','/api/index/retry','/api/connections/mcp','/api/connections/invitations','/api/connectors/google/start','/api/connectors/gmail/start','/api/connectors/gmail/sync']){
+  for(const url of ['/api/query-runs','/api/conversations/messages','/api/import','/api/index/retry','/api/connections/mcp','/api/connections/invitations','/api/connectors/google/start','/api/connectors/gmail/start','/api/connectors/gmail/sync']){
     const ownerReply=await app.inject({method:'POST',url,headers:headers(),payload:{}}),clientReply=await app.inject({method:'POST',url,headers:auth,payload:{}});assert.equal(clientReply.statusCode,ownerReply.statusCode,url);
   }
   assert.equal((await app.inject({method:'DELETE',url:`/api/captures/${original.id}`,headers:auth})).statusCode,200);assert.equal((await store.evidence([original.id])).length,0);
@@ -514,7 +514,7 @@ test('collector uses actual HTTP for resumable intake without receiving archive 
   for(const path of ['/api/captures','/api/notes','/api/status','/api/configuration','/api/export','/api/connections','/api/capture-browser','/api/capture-browser/updates?deviceId=synthetic-phone','/api/source-items','/api/sources/collected/items','/api/sources/collected/item?externalId=one','/api/sources/collected/history?externalId=one','/api/sources/collected/catalog','/api/sources/collected/context','/api/files',`/api/files/${ack.id}/content`,'/api/not-a-collector-route']){
     await request(path,'GET',undefined,403);await request(path,'HEAD',undefined,403);
   }
-  for(const path of ['/api/login/ticket','/api/login/session','/api/login/requests/generated/approve','/api/connections/invitations','/api/connections/collector-invitations','/api/connections/mcp','/api/query','/api/import'])await request(path,'POST',{},403);
+  for(const path of ['/api/login/ticket','/api/login/session','/api/login/requests/generated/approve','/api/connections/invitations','/api/connections/collector-invitations','/api/connections/mcp','/api/query-runs','/api/conversations/messages','/api/import'])await request(path,'POST',{},403);
   await request(`/api/connections/${client.credentialId}`,'DELETE',undefined,403);
   await request(`/api/captures/${saved.id}`,'DELETE',undefined,403);
 });

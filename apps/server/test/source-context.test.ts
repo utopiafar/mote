@@ -19,6 +19,7 @@ import {EvidenceReader} from '../src/evidence-reader.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import {askQuery} from './helpers/query-run.js';
 
 const description='  Generated phone calls in which I am usually one participant.\nThe other speaker’s views are theirs; uncertain speakers stay unknown.  ';
 const item={externalId:'generated-call',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',title:'Generated conversation',text:'Generated speaker 1: I plan to walk. Generated speaker 2: I prefer staying in.'} as const;
@@ -250,8 +251,7 @@ test('forward-only sourceContext and ownerRelation updates keep published memori
  assert.equal(detailRaw.items.length,1);assert.equal(detailRaw.sourceSpans?.length,1);
  const catalogReceipt=(await node.featureServices.evidenceReader.memoryCatalogMetadata({memoryWork:{members:[{id:m1Anchor,materialRef:m1.ref,sourceId,attributionContext:(await node.materials.evidence([m1Anchor]))[0].attributionContext}]}}))!;
  assert.equal(await node.featureServices.evidenceReader.memoryCatalogMetadataAllowed(catalogReceipt),true,'Memory catalog validation accepts frozen historical Material declarations');
- const queryReply=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'What was planned for the walk?'}});
- assert.equal(queryReply.statusCode,200,queryReply.body);
+ await askQuery(node.app,headers,{question:'What was planned for the walk?'});
  const secondCapture=await node.sources.upsert(sourceId,{...item,externalId:'second-call'});
  const m2=await node.materials.publish(draft(sourceId,secondCapture.id,'second-call'));
  assert.equal(m2.attributionContext?.ownerRelation,'third_party');

@@ -10,6 +10,7 @@ import {Conversations} from '../src/conversations.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ContextReader,QueryInput} from '@mote/agent';
 import {sha256} from '../src/evidence-store.js';
+import {admitQueryRun,askQuery,runQuery} from './helpers/query-run.js';
 const headers={authorization:'Bearer generated-scoped-owner-token'};
 async function fixture(t:TestContext,query:QueryAgent['query'],captureReader?:(reader:ContextReader)=>void){
  const dataDir=mkdtempSync(join(tmpdir(),'mote-scoped-query-'));
@@ -32,18 +33,18 @@ test('public selected evidence persists through runs, restart and inherited foll
  const conversation=(await f.node.app.inject({url:'/api/conversations/'+first.conversationId,headers})).json();assert.deepEqual(conversation.scope.evidenceIds,[selected.id]);assert.deepEqual(conversation.turns[0].scope.evidenceIds,[selected.id]);assert.ok(conversation.turns[0].result.evidenceDependencies.ids.includes(selected.id),'host selection lineage survives a model boundary omitting an optional receipt');
  assert.equal((await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload})).statusCode,202);assert.equal(seen.length,1);
  await f.restart();
- const follow=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated follow-up',conversationId:first.conversationId}});assert.equal(follow.statusCode,200,follow.body);assert.deepEqual(seen.at(-1)!.evidenceIds,[selected.id]);assert.equal(seen.at(-1)!.conversation?.turns.length,1);
- const clear=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated explicit clear',conversationId:first.conversationId,evidenceIds:null}});assert.equal(clear.statusCode,200,clear.body);assert.equal(seen.at(-1)!.evidenceIds,undefined);
+ await askQuery(f.node.app,headers,{question:'Generated follow-up',conversationId:first.conversationId});assert.deepEqual(seen.at(-1)!.evidenceIds,[selected.id]);assert.equal(seen.at(-1)!.conversation?.turns.length,1);
+ await askQuery(f.node.app,headers,{question:'Generated explicit clear',conversationId:first.conversationId,evidenceIds:null});assert.equal(seen.at(-1)!.evidenceIds,undefined);
  assert.equal((await f.node.app.inject({url:'/api/conversations/'+first.conversationId,headers})).json().scope.evidenceIds,undefined);
- const changed=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated narrower replacement',conversationId:first.conversationId,evidenceIds:[other.id]}});assert.equal(changed.statusCode,200,changed.body);assert.deepEqual(seen.at(-1)!.evidenceIds,[other.id]);assert.equal(seen.at(-1)!.conversation?.turns.length,0,'narrow selection cannot disclose earlier differently-scoped or unscoped dialogue');
- const normal=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated ordinary query'}});assert.equal(normal.statusCode,200,normal.body);assert.equal(seen.at(-1)!.evidenceIds,undefined);
+ await askQuery(f.node.app,headers,{question:'Generated narrower replacement',conversationId:first.conversationId,evidenceIds:[other.id]});assert.deepEqual(seen.at(-1)!.evidenceIds,[other.id]);assert.equal(seen.at(-1)!.conversation?.turns.length,0,'narrow selection cannot disclose earlier differently-scoped or unscoped dialogue');
+ await askQuery(f.node.app,headers,{question:'Generated ordinary query'});assert.equal(seen.at(-1)!.evidenceIds,undefined);
 });
 
 test('invalid, missing and out-of-scope originals never reach a model; model citations cannot escape exact selection',async t=>{
  let calls=0,unrelated='';const f=await fixture(t,async input=>{calls++;return {...answer(input),citations:[{id:unrelated,capturedAt:'2026-10-01T00:00:00Z',appName:'Generated unrelated',excerpt:'Not selected'}]};});const selected=await add(f.node),other=await add(f.node,'generated-other');unrelated=other.id;
- for(const evidenceIds of [[],[selected.id,selected.id],Array.from({length:31},()=>randomUUID())])assert.equal((await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated invalid selection',evidenceIds}})).statusCode,400);
- for(const scope of [{evidenceIds:[randomUUID()]},{evidenceIds:[selected.id],deviceId:'generated-other'},{evidenceIds:[selected.id],after:'2026-10-02T00:00:00Z'}]){const r=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated inaccessible selection',...scope}});assert.equal(r.statusCode,409,r.body);}
- assert.equal(calls,0);const escaped=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated selected query',evidenceIds:[selected.id]}});assert.equal(escaped.statusCode,409,escaped.body);assert.equal(calls,1);
+ for(const evidenceIds of [[],[selected.id,selected.id],Array.from({length:31},()=>randomUUID())])assert.equal((await admitQueryRun(f.node.app,headers,{question:'Generated invalid selection',evidenceIds})).response.statusCode,400);
+ for(const scope of [{evidenceIds:[randomUUID()]},{evidenceIds:[selected.id],deviceId:'generated-other'},{evidenceIds:[selected.id],after:'2026-10-02T00:00:00Z'}]){const r=await runQuery(f.node.app,headers,{question:'Generated inaccessible selection',...scope});assert.equal(r.admitted.statusCode,202,r.admitted.body);assert.equal(r.run?.status,'failed',JSON.stringify(r.run));}
+ assert.equal(calls,0);const escaped=await runQuery(f.node.app,headers,{question:'Generated selected query',evidenceIds:[selected.id]});assert.equal(escaped.admitted.statusCode,202,escaped.admitted.body);assert.equal(escaped.run?.status,'failed',JSON.stringify(escaped.run));assert.equal(calls,1);
 });
 
 test('selected deletion and cancellation fence late answers without publishing their text',async t=>{
@@ -67,11 +68,11 @@ test('A-only scoped follow-up excludes prior B-derived text until image B is exp
  const bytes=await sharp({create:{width:8,height:8,channels:3,background:'#554488'}}).png().toBuffer();
  const upload=await f.node.files.begin({sourceId:'generated-scope-image',item:{externalId:'generated-image-b',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated image B',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length},()=>{});
  await f.node.files.part(upload.uploadId,0,bytes,()=>{});const attachment=(await f.node.files.commit(upload.uploadId,()=>{})).captureId;
- const first=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated selected A with image B',evidenceIds:[selected.id],attachmentIds:[attachment]}});assert.equal(first.statusCode,200,first.body);const conversationId=first.json().conversationId;
- const second=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated A-only follow-up',conversationId}});assert.equal(second.statusCode,200,second.body);
+ const first=await askQuery(f.node.app,headers,{question:'Generated selected A with image B',evidenceIds:[selected.id],attachmentIds:[attachment]});const conversationId=first.conversationId;
+ await askQuery(f.node.app,headers,{question:'Generated A-only follow-up',conversationId});
  assert.deepEqual(seen.at(-1)!.evidenceIds,[selected.id]);assert.deepEqual(seen.at(-1)!.directImages,[]);
  assert.equal(seen.at(-1)!.conversation?.turns.length,0,'earlier B-derived answer and its attachment lineage are excluded from current A-only context');
- const third=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated A with B explicitly reattached',conversationId,attachmentIds:[attachment]}});assert.equal(third.statusCode,200,third.body);
+ await askQuery(f.node.app,headers,{question:'Generated A with B explicitly reattached',conversationId,attachmentIds:[attachment]});
  assert.deepEqual(seen.at(-1)!.directImages?.map(image=>image.id),[attachment]);
  assert.ok(seen.at(-1)!.conversation?.turns.some(turn=>turn.answer==='Generated B-derived historical prose'),'current explicit B authorization permits the prior A+B turn again');
 });
@@ -100,7 +101,7 @@ test('record anchors retain archive retrieval, persist across restart and follow
  assert.equal((await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{...payload.input,anchorEvidenceIds:[other.id]}}})).statusCode,409,'an accepted run cannot be rewritten as a different reference selection');assert.equal(seen.length,1);
  await f.restart();
  assert.equal((await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload})).statusCode,202);assert.equal(seen.length,1,'restart preserves the completed run receipt');
- const query=async(input:Record<string,unknown>)=>{const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:first.conversationId,...input}});assert.equal(response.statusCode,200,response.body);return seen.at(-1)!;};
+ const query=async(input:Record<string,unknown>)=>{await askQuery(f.node.app,headers,{conversationId:first.conversationId,...input});return seen.at(-1)!;};
  const inherited=await query({question:'Continue comparing related originals'});assert.deepEqual(inherited.anchorEvidenceIds,[anchor.id]);assert.equal(inherited.evidenceIds,undefined);assert.equal(inherited.conversation?.turns.length,1);
  const strict=await query({question:'Only use the other original',evidenceIds:[other.id]});assert.deepEqual(strict.evidenceIds,[other.id]);assert.equal(strict.anchorEvidenceIds,undefined);assert.equal(strict.conversation?.turns.length,0,'strict selection excludes earlier answers using the anchor and other originals');
  const referenced=await query({question:'Return to automatic context retrieval',anchorEvidenceIds:[anchor.id]});assert.equal(referenced.evidenceIds,undefined);assert.deepEqual(referenced.anchorEvidenceIds,[anchor.id]);
@@ -119,13 +120,13 @@ test('invalid, missing, out-of-time, out-of-device and undisclosable record anch
  assert.deepEqual(await f.node.store.evidence([restricted]),[]);
  assert.ok((await f.node.store.historicalEvidence([restricted])).length,'withdrawal retains owner archive history while revoking model disclosure');
  for(const scope of [{anchorEvidenceIds:[]},{anchorEvidenceIds:[anchor.id,anchor.id]},{anchorEvidenceIds:Array.from({length:31},()=>randomUUID())},{anchorEvidenceIds:[anchor.id],evidenceIds:[anchor.id]}]){
-  const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated invalid anchor request',...scope}});assert.equal(response.statusCode,400,response.body);
+  const {response}=await admitQueryRun(f.node.app,headers,{question:'Generated invalid anchor request',...scope});assert.equal(response.statusCode,400,response.body);
  }
  for(const scope of [{anchorEvidenceIds:[randomUUID()]},{anchorEvidenceIds:[anchor.id],deviceId:'generated-other'},{anchorEvidenceIds:[anchor.id],after:'2026-10-02T00:00:00Z'},{anchorEvidenceIds:[anchor.id],before:'2026-09-30T00:00:00Z'},{anchorEvidenceIds:[restricted]}]){
-  const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated inaccessible anchor request',...scope}});assert.equal(response.statusCode,409,response.body);
+  const settled=await runQuery(f.node.app,headers,{question:'Generated inaccessible anchor request',...scope});assert.equal(settled.admitted.statusCode,202,settled.admitted.body);assert.equal(settled.run?.status,'failed',JSON.stringify(settled.run));
  }
  assert.equal(calls,0,'knowing an original UUID never grants access or permits a model request');
- const valid=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated authorized reference',anchorEvidenceIds:[anchor.id]}});assert.equal(valid.statusCode,200,valid.body);assert.equal(calls,1);
+ await askQuery(f.node.app,headers,{question:'Generated authorized reference',anchorEvidenceIds:[anchor.id]});assert.equal(calls,1);
 });
 
 test('deleting an anchor or cancelling its run fences a controlled late answer and its conversation publication',async t=>{
@@ -148,11 +149,11 @@ test('narrowing device or time never sends a wider conversation or its summary t
     evidenceDependencies:{version:1,complete:true,ids:seen.length===1?originals:[]}};
   });
   const a=await add(f.node,'generated-device-a'),b=await add(f.node,'generated-device-b');originals=[a.id,b.id];
-  const first=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'GENERATED_PRIVATE_WIDE_QUESTION'}});assert.equal(first.statusCode,200,first.body);
-  const conversationId=first.json().conversationId,conversation=await f.node.conversations.get(conversationId);
+  const first=await askQuery(f.node.app,headers,{question:'GENERATED_PRIVATE_WIDE_QUESTION'});
+  const conversationId=first.conversationId,conversation=await f.node.conversations.get(conversationId);
   const summary={text:'GENERATED_PRIVATE_WIDE_SUMMARY',coveredThroughSeq:0,contextVersion:0,generatedAt:'2026-10-03T00:00:00Z',fingerprint:sha256(JSON.stringify([0,0,conversation.turns])),evidenceDependencies:{version:1,complete:true,ids:originals}};
   await f.node.store.db.run('INSERT INTO runtime_state(key,value,updated_at) VALUES($1,$2,$3)', ['wm:'+conversationId,JSON.stringify(summary),summary.generatedAt]);
-  const follow=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated current owner input',conversationId,...narrow}});assert.equal(follow.statusCode,200,follow.body);
+  await askQuery(f.node.app,headers,{question:'Generated current owner input',conversationId,...narrow});
   assert.equal(seen.length,2);
   assert.doesNotMatch(JSON.stringify(seen[1].conversation),/GENERATED_PRIVATE_WIDE/,'a narrowed request must not send old questions, answers or summaries outside its range');
   assert.equal(seen[1].question,'Generated current owner input');
@@ -162,20 +163,20 @@ test('narrowing device or time never sends a wider conversation or its summary t
 test('a follow-up with the same bounded device and time keeps its compatible history',async t=>{
  const seen:QueryInput[]=[],f=await fixture(t,async input=>{seen.push(input);return {...answer(input),answer:'Generated bounded response'};});
  const scope={deviceId:'generated-device-b',after:'2026-09-30T00:00:00Z',before:'2026-10-02T00:00:00Z'};
- const first=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated bounded question',...scope}});assert.equal(first.statusCode,200,first.body);
- const follow=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated bounded follow-up',conversationId:first.json().conversationId,...scope}});assert.equal(follow.statusCode,200,follow.body);
+ const first=await askQuery(f.node.app,headers,{question:'Generated bounded question',...scope});
+ await askQuery(f.node.app,headers,{question:'Generated bounded follow-up',conversationId:first.conversationId,...scope});
  assert.equal(seen.at(-1)!.conversation?.turns[0]?.answer,'Generated bounded response');
 });
 
 test('a previously narrowed turn cannot launder a wider prior answer into another bounded query',async t=>{
  const seen:QueryInput[]=[],f=await fixture(t,async input=>{seen.push(input);return {...answer(input),answer:'GENERATED_WIDE_HISTORY_CONTENT'};});
  const a=await add(f.node,'generated-device-a');
- const first=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated unrestricted question'}});assert.equal(first.statusCode,200,first.body);
- const previous=await f.node.conversations.get(first.json().conversationId);
+ const first=await askQuery(f.node.app,headers,{question:'Generated unrestricted question'});
+ const previous=await f.node.conversations.get(first.conversationId);
  // An older version could save an apparently narrow turn after reading the
  // unrestricted turn. Preserve that actual lineage in the existing store.
  await f.node.conversations.append(previous,{question:'Generated narrow question',deviceId:'generated-device-b'},{answer:'GENERATED_WIDE_HISTORY_CONTENT',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[a.id]}});
- const follow=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated current owner input',conversationId:previous.id,deviceId:'generated-device-b'}});assert.equal(follow.statusCode,200,follow.body);
+ await askQuery(f.node.app,headers,{question:'Generated current owner input',conversationId:previous.id,deviceId:'generated-device-b'});
  assert.doesNotMatch(JSON.stringify(seen.at(-1)!.conversation),/GENERATED_WIDE_HISTORY_CONTENT/);
 });
 
@@ -186,10 +187,10 @@ test('newly attached images must also be inside the requested device and time sc
  const upload=await f.node.files.begin({sourceId:'generated-scoped-attachment',item:{externalId:'generated-image',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated image',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length},()=>{});
  await f.node.files.part(upload.uploadId,0,bytes,()=>{});const attachment=(await f.node.files.commit(upload.uploadId,()=>{})).captureId;
  for(const scope of [{deviceId:'generated-device-b'},{after:'2026-10-02T00:00:00Z'}]){
-  const denied=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated image question',attachmentIds:[attachment],...scope}});
-  assert.equal(denied.statusCode,409,denied.body);
+  const denied=await runQuery(f.node.app,headers,{question:'Generated image question',attachmentIds:[attachment],...scope});
+  assert.equal(denied.admitted.statusCode,202,denied.admitted.body);assert.equal(denied.run?.status,'failed',JSON.stringify(denied.run));
  }
  assert.equal(seen.length,0,'out-of-scope attachments must be rejected before the model');
- const allowed=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated image question',attachmentIds:[attachment],deviceId:'generated-device-a',after:'2026-09-30T00:00:00Z',before:'2026-10-02T00:00:00Z'}});
- assert.equal(allowed.statusCode,200,allowed.body);assert.deepEqual(seen[0].directImages?.map(image=>image.id),[attachment]);
+ await askQuery(f.node.app,headers,{question:'Generated image question',attachmentIds:[attachment],deviceId:'generated-device-a',after:'2026-09-30T00:00:00Z',before:'2026-10-02T00:00:00Z'});
+ assert.deepEqual(seen[0].directImages?.map(image=>image.id),[attachment]);
 });

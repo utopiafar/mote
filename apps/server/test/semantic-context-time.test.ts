@@ -21,6 +21,7 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ConfigService} from '../src/config-service.js';
 import {lifecycleSettingsSchema,defaultLifecycleSettings} from '../src/memory-configuration.js';
 import {hostRun} from './fixtures/host-run.js';
+import {admitQueryRun,askQuery,waitQueryRun} from './helpers/query-run.js';
 
 // Mechanical, independently generated text fixtures; all model calls are local stubs.
 const early='2001-01-02T03:04:05+08:00',later='2001-02-02T03:04:05+08:00',expiry='2001-03-01T00:00:00Z';
@@ -106,7 +107,7 @@ test('five stub calls share frozen generation/review/Ask times and preserve real
   assert.equal(integrated.reviewReceipt?.contextTime,later);assert.equal((await node.memories.get(oldId)).supersededAt,later);realTime((await node.memories.get(oldId)).updatedAt,start);
   assert.ok(ids(await node.memories.page({asOf:early})).includes(oldId));assert.ok(!ids(await node.memories.page({asOf:later})).includes(oldId));
   assert.ok(ids(await node.memories.page({asOf:later})).includes(timedId));assert.ok(!ids(await node.memories.page({})).includes(timedId));
-  semantic=later;const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated clock check'}});assert.equal(response.statusCode,200,response.body);
+  semantic=later;await askQuery(node.app,headers,{question:'Generated clock check'});
   assert.equal(samples,2);assert.deepEqual(calls.map(input=>input.contextTime),[early,early,later,later,later]);
   await node.app.close();
   const reopened=await Store.open(f.directory,{databaseUrl:''}),{db}=reopened;
@@ -126,9 +127,9 @@ test('simultaneous Ask sessions isolate default Memory and catalog times',{timeo
     assert.deepEqual(ids(await reader.memories!({asOf:early})),[timedId]);return empty();
   },()=>++sample===1?early:'2002-01-01T00:00:00Z');
   timedId=(await timedCard(node)).id;
-  const a=node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated historical'}});await first.promise;
-  const b=node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated later'}});await second.promise;
-  release.resolve();const results=await Promise.all([a,b]);for(const result of results)assert.equal(result.statusCode,200,result.body);
+  const a=await admitQueryRun(node.app,headers,{question:'Generated historical'});assert.equal(a.response.statusCode,202,a.response.body);await first.promise;
+  const b=await admitQueryRun(node.app,headers,{question:'Generated later'});assert.equal(b.response.statusCode,202,b.response.body);await second.promise;
+  release.resolve();const results=await Promise.all([waitQueryRun(node.app,headers,a.id),waitQueryRun(node.app,headers,b.id)]);for(const result of results)assert.equal(result.status,'completed',JSON.stringify(result));
   assert.deepEqual(seen,[early,'2002-01-01T00:00:00Z']);assert.equal(sample,2);
 });
 
@@ -143,18 +144,18 @@ test('Ask samples before model queuing and every working summary inherits the sa
   // empty lineage is explicit, as a real host receipt would record it.
   for(let i=0;i<5;i++)conversationId=(await conversations.append(conversationId?await conversations.get(conversationId):undefined,{question:'Generated prefix '+i},{...empty('X'.repeat(2000)),evidenceDependencies:{version:1,complete:true,ids:[]}})).conversationId;
   const settings=node.lifecycle.settings();await node.lifecycle.save({revision:node.configService.revision,settings:{...settings,contextCharacters:4000,summaryCharacters:1000}});
-  const compacted=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated follow-up',conversationId}});assert.equal(compacted.statusCode,200,compacted.body);
+  await askQuery(node.app,headers,{question:'Generated follow-up',conversationId});
   assert.ok(calls.some(input=>input.skill==='working-memory'));assert.ok(calls.every(input=>input.contextTime===early));assert.equal(samples,1);
-  const blocker=node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated blocker'}});await entered.promise;
-  semantic=later;const queued=node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated queued'}});await thirdSample.promise;
-  semantic='2002-01-01T00:00:00Z';release.resolve();for(const result of await Promise.all([blocker,queued]))assert.equal(result.statusCode,200,result.body);
+  const blocker=await admitQueryRun(node.app,headers,{question:'Generated blocker'});assert.equal(blocker.response.statusCode,202,blocker.response.body);await entered.promise;
+  semantic=later;const queued=await admitQueryRun(node.app,headers,{question:'Generated queued'});assert.equal(queued.response.statusCode,202,queued.response.body);await thirdSample.promise;
+  semantic='2002-01-01T00:00:00Z';release.resolve();for(const result of await Promise.all([waitQueryRun(node.app,headers,blocker.id),waitQueryRun(node.app,headers,queued.id)]))assert.equal(result.status,'completed',JSON.stringify(result));
   assert.equal(calls.find(input=>input.question==='Generated queued')?.contextTime,later);assert.equal(samples,3);
 });
 
 test('default host clock is real and HTTP bodies cannot inject semantic time',async t=>{
   const start=Date.now(),calls:QueryInput[]=[];const {node}=await appFixture(t,async input=>{calls.push(input);return empty();});
-  const rejected=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated',contextTime:early}});assert.equal(rejected.statusCode,400);assert.equal(calls.length,0);
-  const accepted=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated'}});assert.equal(accepted.statusCode,200,accepted.body);realTime(calls[0].contextTime,start);
+  const {response:rejected}=await admitQueryRun(node.app,headers,{question:'Generated',contextTime:early});assert.equal(rejected.statusCode,400);assert.equal(calls.length,0);
+  await askQuery(node.app,headers,{question:'Generated'});realTime(calls[0].contextTime,start);
   const denied=await node.app.inject({method:'POST',url:'/api/memory-integrations',headers,payload:{recipe:defaultMemoryIntegrationRecipe,memoryIds:[randomUUID()],contextTime:early}});assert.equal(denied.statusCode,400);
 });
 
@@ -162,7 +163,7 @@ test('invalid host times fail before model work or creation of a lifecycle windo
   let semantic='not-a-time',calls=0;const {node}=await appFixture(t,async()=>{calls++;return empty();},()=>semantic);
   for(const invalid of ['not-a-time','2001-01-01T00:00:00','2001-02-30T00:00:00Z','2001-01-01']){
     semantic=invalid;assert.throws(()=>freezeSemanticContextTime(()=>invalid));
-    const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated'}});assert.equal(response.statusCode,400,response.body);
+    const {response}=await admitQueryRun(node.app,headers,{question:'Generated'});assert.equal(response.statusCode,400,response.body);
     await assert.rejects(async ()=>await node.lifecycle.request('consolidation',[randomUUID()],'generated'));
     assert.equal((await node.lifecycle.view()).extensions.find(e=>e.id==='consolidation')!.active,undefined);
   }

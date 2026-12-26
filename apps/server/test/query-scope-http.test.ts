@@ -9,6 +9,7 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {memorySchema} from '../src/memory-schema.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
+import {runQuery} from './helpers/query-run.js';
 
 async function seedMemory(node:Awaited<ReturnType<typeof buildApp>>,title:string,ids:string[]){
  const records=await node.store.evidence(ids),id=randomUUID(),createdAt='2026-10-02T00:00:00Z';assert.equal(records.length,ids.length);
@@ -97,9 +98,10 @@ for(const restriction of ['device','time','withdrawal','source','source-device',
   return;
  }
  const scope=restriction==='device'?{deviceId:'generated-visible-device'}:{after:'2026-09-15T00:00:00Z'};
- const response=await api('POST','/api/query',{question:'Generated bounded query',...scope});
+ const settled=await runQuery(node.app,headers,{question:'Generated bounded query',...scope});
  if(fixtureFailure)throw fixtureFailure;
- assert.equal(response.statusCode,restriction==='withdrawal'?409:200,response.body);
+ assert.equal(settled.admitted.statusCode,202,settled.admitted.body);
+ assert.equal(settled.run?.status,restriction==='withdrawal'?'failed':'completed',JSON.stringify(settled.run));
 });
 
 test('time-scoped source pagination skips hidden rows without leaking their identities in cursors',async t=>{
@@ -125,7 +127,7 @@ test('time-scoped source pagination skips hidden rows without leaking their iden
   const created=await node.app.inject({method:'POST',url:'/api/sources',headers,payload:{id,name:visible?'Generated visible '+id:'GENERATED HIDDEN '+id,kind:'custom',deviceId:'generated-device',platform:'import'}});assert.equal(created.statusCode,200,created.body);
   const saved=await node.app.inject({method:'PUT',url:`/api/sources/${id}/items`,headers,payload:{externalId:'item',revision:'1',observedAt:visible?'2026-10-01T00:00:00Z':'2026-09-01T00:00:00Z',kind:'message',layer:'original',text:'Generated page item'}});assert.equal(saved.statusCode,200,saved.body);
  }
- const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated paged query',after:'2026-09-15T00:00:00Z'}});
+ const settled=await runQuery(node.app,headers,{question:'Generated paged query',after:'2026-09-15T00:00:00Z'});
  if(fixtureFailure)throw fixtureFailure;
- assert.equal(response.statusCode,200,response.body);
+ assert.equal(settled.run?.status,'completed',JSON.stringify(settled.run));
 });

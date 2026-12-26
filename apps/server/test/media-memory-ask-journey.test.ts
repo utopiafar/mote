@@ -237,7 +237,12 @@ test('generated audio and a 3 MiB image traverse default intake, independent Mem
   const job=await api('POST','/api/memory-jobs',{evidenceIds:pin.evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]});
   const done=await node!.memoryPipeline.run(job.id);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);selectedMemory=done.memoryIds[0];memories.push(selectedMemory);
   const saved=await node!.memories.get(selectedMemory);assert.equal(saved.status,'published');assert.equal(saved.evidence[0].id,selectedEvidence);
-  const answer=await api('POST','/api/query',{question:'Inspect the generated '+kind+' original and its retained Memory.',anchorMaterialRef:material.ref});
+  const askRunId=randomUUID();
+  await api('POST','/api/query-runs',{id:askRunId,input:{question:'Inspect the generated '+kind+' original and its retained Memory.',anchorMaterialRef:material.ref}});
+  const askSettled=await node!.queryRuns.waitForSettlement(askRunId);
+  assert.equal(askSettled.status,'completed',JSON.stringify(askSettled));
+  const askPage=await api('GET',`/api/conversations/${askSettled.conversationId}?anchor=${askSettled.turnId}`);
+  const answer=askPage.turns.find((item:any)=>item.id===askSettled.turnId).result;
   assert.equal(answer.citations[0].id,selectedEvidence);assert.ok(answer.evidenceDependencies.ids.includes(selectedEvidence));
   if(kind==='image'){assert.equal(vision.requests.length,1);assert.equal(saved.evidence[0].image!.original.sha256,sha256(imageBytes));assert.equal(answer.imageReadReceipts.length,1);}
  }

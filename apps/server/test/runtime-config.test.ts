@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {parse,stringify} from 'yaml';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import {admitQueryRun,askQuery,readQueryTurn,waitQueryRun} from './helpers/query-run.js';
 
 const token='synthetic-runtime-config-owner-token';
 const headers={authorization:`Bearer ${token}`};
@@ -142,13 +143,13 @@ test('a later domain application failure restores the old model generation and k
  profile.initialDocument!.models={deployment:{model:'original-model',baseUrl:'https://fixture.invalid/v1'}};
  const node=await buildApp(profile,{backgroundWorker:false,createModelAgent:async settings=>({configured:true,query:async input=>{if(input.question==='hold rollback'){started();await held;}return {answer:settings.model,citations:[],trace:[],runId:'synthetic-rollback-run'};},close:async()=>{closed.push(settings.model);}})});
  t.after(async()=>{release();await node.app.close();await rm(directory,{recursive:true,force:true});});
- const pending=node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'hold rollback'}});await began;
+ const pending=await admitQueryRun(node.app,headers,{question:'hold rollback'});assert.equal(pending.response.statusCode,202,pending.response.body);await began;
  node.configService.setHandler(connectorsConfigDomain,()=>({applyOrder:2000,apply:()=>{},publish:()=>{throw Error('Synthetic publication failure');},rollback:()=>{}}));
  const models=node.configService.saved<{deployment:Record<string,unknown>}>('models'),connectors=node.configService.saved<{syncIntervalMs:number}>('connectors');
  await assert.rejects(node.configService.updateMany({models:{...models,deployment:{...models.deployment,model:'candidate-model'}},connectors:{...connectors,syncIntervalMs:connectors.syncIntervalMs+60000}},node.configService.revision),{code:'config_apply_failed'});
  assert.equal(node.modelSettings.current().model,'original-model');assert.equal(node.configService.view().lastError?.code,'config_apply_failed');assert.equal(closed.includes('original-model'),false);
- assert.equal((await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'new after rollback'}})).json().answer,'original-model');
- release();assert.equal((await pending).json().answer,'original-model');await turn();assert.equal(closed.includes('candidate-model'),true);assert.equal(closed.includes('original-model'),false);
+ assert.equal((await askQuery(node.app,headers,{question:'new after rollback'})).answer,'original-model');
+ release();assert.equal((await readQueryTurn(node.app,headers,await waitQueryRun(node.app,headers,pending.id))).answer,'original-model');await turn();assert.equal(closed.includes('candidate-model'),true);assert.equal(closed.includes('original-model'),false);
 });
 
 test('an asynchronous plugin failure exposes no candidate model, admission limit or diagnostic trace policy',async t=>{
@@ -167,7 +168,7 @@ test('an asynchronous plugin failure exposes no candidate model, admission limit
  try{
   assert.equal(node.modelSettings.current().model,'committed-model');assert.equal(node.featureServices.llmGate.snapshot().limit,previous.llmConcurrency);assert.equal(node.diagnostics.snapshot().enabled,false);assert.equal(node.diagnostics.snapshot().agentTrace.enabled,false);
   node.diagnostics.agentTrace({type:'fixture.unpublished',payload:{prompt:'synthetic-speculative-trace'}},{});
-  assert.equal((await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'during candidate application'}})).json().answer,'committed-model');
+  assert.equal((await askQuery(node.app,headers,{question:'during candidate application'})).answer,'committed-model');
  }finally{finish();}
  await failed;
  assert.equal(node.modelSettings.current().model,'committed-model');assert.equal(node.featureServices.llmGate.snapshot().limit,previous.llmConcurrency);assert.equal(node.diagnostics.recent().some(event=>event.event==='agent.trace'),false);

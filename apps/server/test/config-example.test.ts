@@ -90,6 +90,11 @@ test('K1-06: the shipped example contains zero retired or silently stripped keys
     () => validateConfigExampleText(retiredExecution, 'synthetic.yaml'),
     (error: unknown) => error instanceof ConfigError && error.field === 'execution',
   );
+  const retiredServer = exampleText.replace(/^server:\n/m, 'server:\n  legacySynchronousQuery: false\n');
+  assert.throws(
+    () => validateConfigExampleText(retiredServer, 'synthetic.yaml'),
+    (error: unknown) => error instanceof ConfigError && error.field === 'server',
+  );
   const retiredDomain = `${exampleText}\nactivity: {}\n`;
   assert.throws(
     () => validateConfigExampleText(retiredDomain, 'synthetic.yaml'),

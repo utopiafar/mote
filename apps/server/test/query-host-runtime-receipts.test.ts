@@ -11,6 +11,7 @@ import {buildApp} from '../src/app.js';
 import {durableUsage} from './fixtures/usage-recovery.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {writeMessagesResponse} from '../../../scripts/fixtures/messages-provider.js';
+import {askQuery,runQuery} from './helpers/query-run.js';
 
 const token='generated-dsh-receipt-owner',headers={authorization:`Bearer ${token}`};
 const config=(dataDir:string,baseUrl:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-dsh-model',provider:'custom',protocol:'deepseek',baseUrl:baseUrl,apiKey:'generated-unused-key',allowUnauthenticatedLocal:false,agentTimeoutMs:20000,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}});
@@ -41,9 +42,8 @@ async function fixture(t:import('node:test').TestContext,handler:(res:ServerResp
 
 test('a completed DSH run writes one completed receipt',async t=>{
   const f=await fixture(t,response=>writeMessagesResponse(response,{stage:0,text:JSON.stringify({answer:'Generated DSH answer.',citationIds:[]})}));
-  const response=await f.post('/api/query',{question:'Generated DSH completion question'});
-  assert.equal(response.statusCode,200,response.body);
-  assert.equal(response.json().answer,'Generated DSH answer.');
+  const response=await askQuery(f.node.app,headers,{question:'Generated DSH completion question'});
+  assert.equal(response.answer,'Generated DSH answer.');
   const receipts=await f.receipts();
   assert.equal(receipts.length,1);
   assert.equal(receipts[0].status,'completed');
@@ -57,8 +57,7 @@ test('a real Host tool delivery is counted on the owner statistics page with dia
     else writeMessagesResponse(response,{stage:1,text:JSON.stringify({answer:'Generated DSH answer.',citationIds:[]})});
   });
   const day=new Date().toISOString().slice(0,10);
-  const response=await f.post('/api/query',{question:'Generated recorded tool round trip'});
-  assert.equal(response.statusCode,200,response.body);
+  await askQuery(f.node.app,headers,{question:'Generated recorded tool round trip'});
   const statistics=await f.get(`/api/usage-statistics?from=${day}&to=${day}&timeZone=UTC`);
   assert.equal(statistics.statusCode,200,statistics.body);
   assert.equal(statistics.json().total.toolCalls.value,1);
@@ -74,8 +73,9 @@ test('a failed DSH run writes one failed receipt',async t=>{
     response.writeHead(400,{'content-type':'application/json'});
     response.end(JSON.stringify({error:{type:'invalid_request_error',message:'Generated DSH failure'}}));
   });
-  const response=await f.post('/api/query',{question:'Generated DSH failure question'});
-  assert.notEqual(response.statusCode,200,response.body);
+  const settled=await runQuery(f.node.app,headers,{question:'Generated DSH failure question'});
+  assert.equal(settled.admitted.statusCode,202,settled.admitted.body);
+  assert.equal(settled.run?.status,'failed',JSON.stringify(settled.run));
   const receipts=await until(async ()=>{
     const rows=await f.receipts();
     return rows.length&&rows.every(row=>row.status!=='running')?rows:undefined;

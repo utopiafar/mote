@@ -13,6 +13,7 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {testModelConnection} from '../src/model-agent.js';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 import {TOPIC_CLASSIFICATION_INSTRUCTION} from '../src/automatic-topics.js';
+import {askQuery} from './helpers/query-run.js';
 
 const token='generated-official-consumers-owner',headers={authorization:`Bearer ${token}`};
 const probeId='7a8f56d1-45de-47b7-90bb-5e84d411c3d6';
@@ -113,10 +114,9 @@ test('the official Agent composition feeds Query, Memory, Insight, Actions, Prob
   await authorizeFixtureModels(node);
   const modeCount=(mode:string)=>fixture.requests.filter(body=>envelope(body).responseMode===mode).length;
 
-  const query=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated official query'}});
-  assert.equal(query.statusCode,200,query.body);
-  assert.equal(query.json().answer,'Generated answer');
-  assert.equal(query.json().runId===undefined,false);
+  const query=await askQuery(node.app,headers,{question:'Generated official query'});
+  assert.equal(query.answer,'Generated answer');
+  assert.equal(query.runId===undefined,false);
 
   const note=observation();
   await node.store.ingest({...note,id:randomUUID(),source:'note',appId:'generated.note',appName:'Generated note',metadata:{version:1,observedAt:note.capturedAt}});

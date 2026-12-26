@@ -8,6 +8,7 @@ import {setTimeout} from 'node:timers/promises';
 import {parseAnswer} from '@mote/agent';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import {askQuery,runQuery} from './helpers/query-run.js';
 
 test('HTTP-imported maximum notes remain readable through native Ask and current correction fences',async t=>{
   const dataDir=mkdtempSync(join(tmpdir(),'mote-query-import-context-')),token='generated-context-owner';
@@ -86,14 +87,14 @@ test('HTTP-imported maximum notes remain readable through native Ask and current
   await waitForImportTask();
   assert.equal((await node.imports.get(importId)).status,'completed');
   await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);
-  const answer=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Inspect generated diary context'}});
-  assert.equal(answer.statusCode,200,answer.body);assert.equal(verified,1);
+  await askQuery(node.app,headers,{question:'Inspect generated diary context'});
+  assert.equal(verified,1);
   phase='during';
-  const late=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Inspect generated diary context during correction'}});
-  assert.equal(late.statusCode,409,late.body);assert.equal(verified,2,'correction revokes an already-reading query');
+  const late=await runQuery(node.app,headers,{question:'Inspect generated diary context during correction'});
+  assert.equal(late.admitted.statusCode,202,late.admitted.body);assert.equal(late.run?.status,'failed',JSON.stringify(late.run));assert.equal(verified,2,'correction revokes an already-reading query');
   phase='current';
-  const current=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Inspect the corrected diary context'}});
-  assert.equal(current.statusCode,200,current.body);assert.equal(verified,3,'a new query reads the current correction and the original import note');
+  await askQuery(node.app,headers,{question:'Inspect the corrected diary context'});
+  assert.equal(verified,3,'a new query reads the current correction and the original import note');
 });
 
 test('metadata-only disclosure cannot publish after a Material owner correction and cannot grant original citations',async t=>{
@@ -110,5 +111,5 @@ test('metadata-only disclosure cannot publish after a Material owner correction 
   }finally{await bridge.close();}
  }})});t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
  await node.sources.register({id:'generated-metadata',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});await node.sources.upsert('generated-metadata',{externalId:'one',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated original diary.'});await node.materialOrganizer.tick();
- const result=await node.app.inject({method:'POST',url:'/api/query',headers:{authorization:'Bearer '+token},payload:{question:'Generated metadata inspection'}});assert.equal(result.statusCode,409,result.body);
+ const settled=await runQuery(node.app,{authorization:'Bearer '+token},{question:'Generated metadata inspection'});assert.equal(settled.admitted.statusCode,202,settled.admitted.body);assert.equal(settled.run?.status,'failed',JSON.stringify(settled.run));
 });

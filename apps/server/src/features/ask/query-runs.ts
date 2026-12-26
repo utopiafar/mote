@@ -1,6 +1,5 @@
 import {AgentNotConfiguredError} from '@mote/agent';
 import type {FastifyInstance} from 'fastify';
-import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {conversationMessageInputSchema} from '@mote/shared';
 import {StoreError} from '../../evidence-store.js';
@@ -22,7 +21,6 @@ export interface QueryRunRouteDependencies {
   readonly agent:Pick<AgentRuntimeRegistry,'configured'>;
   readonly conversations:Pick<ConversationRepository,'main'|'hasMessage'>;
   readonly conversationQueue:()=>ConversationQueue;
-  readonly legacySynchronousQuery:boolean;
 }
 
 /** Ask command receipts dispatch through the current plugin activation; a
@@ -36,15 +34,6 @@ export function registerQueryRunRoutes(app:FastifyInstance,dependencies:QueryRun
     const profile=dependencies.modelSettings.select('chat',input.modelProfileId);
     return [...dependencies.availableModelConnections(),agentModelConnection({kind:'profile',id:profile.id},{...profile.settings,model:input.modelOverride??profile.settings.model})];
   };
-  // Existing deployments can migrate independently from the product clients.
-  app.post('/api/query',async(req,reply)=>{
-    reply.header('Deprecation','@1795996800');
-    reply.header('Link','</api/query-runs>; rel="successor-version"');
-    if(!dependencies.legacySynchronousQuery)return reply.code(410).send({error:'legacy_query_retired',message:'Use POST /api/query-runs or POST /api/conversations/messages'});
-    if(!dependencies.agent.configured)throw new AgentNotConfiguredError();
-    const id=randomUUID(),input=queryWithAttachmentsSchema.parse(req.body);
-    return dependencies.modelAuthorizationHost.manual('owner-query:'+id,queryConnections(input),()=>queryRuns().perform(id,input));
-  });
   app.post('/api/query-runs/:id/cancel',async req=>queryRuns().cancel(z.object({id:z.string().uuid()}).parse(req.params).id));
   app.get('/api/query-runs',async()=>({items:await queryRuns().list()}));
   app.get('/api/query-runs/:id',async req=>queryRuns().get(z.object({id:z.string().uuid()}).parse(req.params).id));

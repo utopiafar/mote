@@ -13,6 +13,7 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {Conversations} from '../src/conversations.js';
 import {sha256} from '../src/evidence-store.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
+import {askQuery,runConversationMessage,runQuery} from './helpers/query-run.js';
 
 const token='generated-context-policy-token',headers={authorization:'Bearer '+token};
 const reply=(answer='Generated reply'):QueryResult=>({answer,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}});
@@ -39,20 +40,20 @@ async function fixture(t:TestContext){
 test('recording-derived dialogue and working compaction use either configured model',async t=>{
  const f=await fixture(t),id=await f.save();
  for(const modelProfileId of ['env:deployment','local']){
-  const response=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated followup',conversationId:id,modelProfileId}});
-  assert.equal(response.statusCode,200,response.body);assert.match(f.calls.at(-1)!.conversation!.turns[0].answer,/GENERATED_CONTEXT/);
+  await askQuery(f.node.app,headers,{question:'Generated followup',conversationId:id,modelProfileId});
+  assert.match(f.calls.at(-1)!.conversation!.turns[0].answer,/GENERATED_CONTEXT/);
  }
  const longId=await f.save('GENERATED_CONTEXT '.repeat(5000)),before=f.calls.length;
- const compact=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated long followup',conversationId:longId}});
- assert.equal(compact.statusCode,200,compact.body);const summaries=f.calls.slice(before).filter(call=>call.skill==='working-memory');
+ await askQuery(f.node.app,headers,{question:'Generated long followup',conversationId:longId});
+ const summaries=f.calls.slice(before).filter(call=>call.skill==='working-memory');
  assert.ok(summaries.length>1,'the actual long-answer span path ran');assert.ok(summaries.every(call=>call.contextEvidenceDependencies?.ids.includes(f.parent.id)));
  assert.ok((await f.node.working.get(await f.conversations.get(longId)))?.evidenceDependencies?.ids.includes(f.parent.id));
 });
 
 test('incomplete history fails closed and queued derived dialogue rechecks source revocation',async t=>{
  const f=await fixture(t),legacyId=await f.save('Generated unknown-lineage answer',false);
- const legacy=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated legacy followup',conversationId:legacyId}});
- assert.equal(legacy.statusCode,409,legacy.body);assert.equal(legacy.json().error,'context_lineage_incomplete');assert.match(legacy.json().message,/新建对话/);assert.equal(f.calls.length,0);
+ const legacy=await runQuery(f.node.app,headers,{question:'Generated legacy followup',conversationId:legacyId});
+ assert.equal(legacy.admitted.statusCode,202,legacy.admitted.body);assert.equal(legacy.run?.status,'failed',JSON.stringify(legacy.run));assert.equal(legacy.run?.error?.code,'context_lineage_incomplete');assert.match(legacy.run?.error?.message??'',/新建对话/);assert.equal(f.calls.length,0);
  const context=await f.node.working.context(await f.conversations.get(await f.save()),f.node.lifecycle.settings());
  const gate=f.node.featureServices.llmGate,limit=gate.snapshot().limit;
  let release!:()=>void,entered!:()=>void,n=0;const held=new Promise<void>(resolve=>release=resolve),full=new Promise<void>(resolve=>entered=resolve);
@@ -70,19 +71,20 @@ test('opening-memory originals enter saved answer lineage and fence even when th
  const original=(await f.node.memories.readEvidence([f.chunk]))[0];
  const memory=(await f.node.memories.extract(await fixtureMemoryResult(f.node.memories,{...reply(JSON.stringify({memories:[{title:'Generated memory',statement:`Generated decision [${f.chunk}]`,uncertainty:'Generated fixture',evidenceIds:[f.chunk]}]})),citations:[{id:f.chunk,capturedAt:original.capturedAt,appName:original.appName,excerpt:f.text}]}),'fixture')).items[0]!;
  await f.node.memories.publish(memory.id);
- const first=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated decision'}});assert.equal(first.statusCode,200,first.body);
- assert.ok(f.calls[0].openingMemories?.length);assert.equal(first.json().citations.length,0);assert.equal(first.json().evidenceDependencies.complete,true);assert.ok(first.json().evidenceDependencies.ids.includes(f.parent.id));
- const saved=await f.conversations.get(first.json().conversationId);assert.ok(saved.turns[0].result!.evidenceDependencies?.ids.includes(f.chunk));
+ const first=await askQuery(f.node.app,headers,{question:'Generated decision'});
+ assert.ok(f.calls[0].openingMemories?.length);assert.equal(first.citations.length,0);assert.equal(first.evidenceDependencies!.complete,true);assert.ok(first.evidenceDependencies!.ids.includes(f.parent.id));
+ const saved=await f.conversations.get(first.conversationId);assert.ok(saved.turns[0].result!.evidenceDependencies?.ids.includes(f.chunk));
  // An unrelated deletion is permitted because this answer has complete lineage.
  const unrelated=randomUUID();await f.node.store.ingest({id:unrelated,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-09-27T00:00:00Z',durationMs:0,ocrText:'Generated unrelated evidence'});
  f.respond=async()=>{await f.node.store.delete(unrelated);return reply();};
- const safe=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated unrelated deletion'}});assert.equal(safe.statusCode,200,safe.body);
+ await askQuery(f.node.app,headers,{question:'Generated unrelated deletion'});
  f.respond=async()=>{await f.node.store.delete(f.parent.id);return reply('Generated answer using removed opening lead');};
- const denied=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated removal overlap'}});assert.equal(denied.statusCode,409,denied.body);
- const failed=(await f.conversations.list()).items.find(item=>item.title==='Generated removal overlap')!;
- const removed=await f.conversations.get(failed.id);assert.ok(removed.turns.every(turn=>!turn.result),'answer derived from removed lead cannot commit');
+ const main=(await f.node.app.inject({url:'/api/conversations/main',headers})).json().id as string;
+ const denied=await runConversationMessage(f.node.app,headers,{conversationId:main,question:'Generated removal overlap'});
+ assert.equal(denied.admitted.statusCode,202,denied.admitted.body);assert.equal(denied.message.status,'failed',JSON.stringify(denied.message));
+ const removed=await f.conversations.get(main);assert.ok(removed.turns.every(turn=>!turn.result),'answer derived from removed lead cannot commit');
  assert.equal(removed.turns.length,1);assert.equal(removed.turns[0].status,'failed');assert.equal(removed.turns[0].question,'Generated removal overlap');
- const run=(await f.node.queryRuns.list()).find(run=>run.conversationId===failed.id)!;assert.equal(run.turnId,removed.turns[0].id,'the failed question and public receipt commit together');
+ const run=(await f.node.queryRuns.list()).find(run=>run.conversationId===main)!;assert.equal(run.turnId,removed.turns[0].id,'the failed question and public receipt commit together');
  assert.equal(run.status,'failed');assert.doesNotMatch(JSON.stringify(removed),/Generated answer using removed opening lead/);
 });
 

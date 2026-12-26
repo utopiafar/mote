@@ -24,13 +24,22 @@ for(const entry of ['ask','insight'] as const)test(`the real Central ${entry} en
  const blocker=gate.run(async()=>{entered.resolve();await held.promise;},undefined,undefined,entry==='ask'?'interactive':'background');await entered.promise;
  t.after(async()=>{held.resolve();await blocker;await node.app.close();rmSync(directory,{recursive:true,force:true});});
  t.mock.timers.enable({apis:['setTimeout']});
- const response=node.app.inject({method:'POST',url:entry==='ask'?'/api/query':'/api/insights',headers:{authorization:'Bearer '+token},payload:entry==='ask'?{question:'Generated queued question'}:{prompt:'Generated queued review'}});
+ const runId=randomUUID();
+ const response=node.app.inject({method:'POST',url:entry==='ask'?'/api/query-runs':'/api/insights',headers:{authorization:'Bearer '+token},payload:entry==='ask'?{id:runId,input:{question:'Generated queued question'}}:{prompt:'Generated queued review'}});
  const result=Promise.resolve(response);
+ if(entry==='ask'){const admitted=await result;assert.equal(admitted.statusCode,202,admitted.body);}
  for(const deadline=Date.now()+10000;gate.snapshot().waiting===0&&Date.now()<deadline;)await pollDelay(5);
  assert.equal(gate.snapshot().waiting,1);assert.equal(calls,0);
  t.mock.timers.tick(5001);await turn();assert.equal(gate.snapshot().waiting,1,'model capacity waiting is not task processing');assert.equal(calls,0);
- held.resolve();await blocker;const completed=await result;
- assert.equal(completed.statusCode,200,completed.body);assert.equal(calls,1);
+ held.resolve();await blocker;
+ if(entry==='ask'){
+  const settled=await node.queryRuns.waitForSettlement(runId);
+  assert.equal(settled.status,'completed',JSON.stringify(settled));
+ }else{
+  const completed=await result;
+  assert.equal(completed.statusCode,200,completed.body);
+ }
+ assert.equal(calls,1);
  assert.equal(entry==='ask'?(await node.queryRuns.list())[0].status:(await node.insightRuns.list())[0].status,'completed');
 });
 

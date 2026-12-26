@@ -10,6 +10,7 @@ import {Conversations} from '../src/conversations.js';
 import {ProviderFailure} from '@mote/shared';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {hostRun,hostTerminal,hostUsage} from './fixtures/host-run.js';
+import {admitQueryRun,waitQueryRun} from './helpers/query-run.js';
 const token='generated-query-owner-token',headers={authorization:`Bearer ${token}`};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture-model',baseUrl:'https://synthetic.invalid',apiKey:'synthetic-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}});
 test('background admission survives client departure, deduplicates and persists progress, result and usage',async t=>{
@@ -74,10 +75,11 @@ test('unrelated archive deletion does not fail a query, but deleting used eviden
     sub.after(async()=>{release();await app.close();rmSync(dir,{recursive:true,force:true});});
     const capture=()=>({id:randomUUID(),deviceId:'fixture',deviceName:'Generated device',platform:'macos',source:'activity' as const,appId:'fixture.app',appName:'Generated activity',capturedAt:'2026-09-20T00:00:30.000Z',durationMs:30000,privacy:{excluded:false,redacted:false,mode:'none' as const,collection:'activity' as const}});
     const used=capture(),other=capture();await store.ingest(used);await store.ingest(other);
-    const pending=app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated question'}});
+    const pending=await admitQueryRun(app,headers,{question:'Generated question'});
+    assert.equal(pending.response.statusCode,202,pending.response.body);
     await running;await store.delete(deleteUsed?used.id:other.id);release();
-    const response=await pending;
-    assert.equal(response.statusCode,deleteUsed?409:200,response.body);
+    const settled=await waitQueryRun(app,headers,pending.id);
+    assert.equal(settled.status,deleteUsed?'failed':'completed',JSON.stringify(settled));
   });
 });
 
@@ -261,8 +263,9 @@ test('a held retry deadline returns a fresh countdown without rewriting the row'
   t.after(async()=>{release();await app.close();rmSync(dir,{recursive:true,force:true});});
   assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated question'}}})).statusCode,202);
   await started;
-  const pending=app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Held waiter question'}}).then(response=>response);
-  const heldRunId=await waiterStarted;assert.notEqual(heldRunId,id);
+  const secondId=randomUUID();
+  assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id:secondId,input:{question:'Held waiter question'}}})).statusCode,202);
+  const heldRunId=await waiterStarted;assert.equal(heldRunId,secondId);assert.notEqual(heldRunId,id);
   release();
   assert.deepEqual(operations.sort(),['query:'+id,'query:'+heldRunId].sort());
   for(const runId of [id,heldRunId]){
@@ -284,7 +287,8 @@ test('a held retry deadline returns a fresh countdown without rewriting the row'
   const list=await app.inject({url:'/api/query-runs',headers});assert.equal(list.statusCode,200,list.body);
   assert.equal(await log.updates(),0,'detail and list issue zero updates while the deadline is held');
   assert.equal(await persistedRun(store,id),stable,'persisted bytes stay identical across clock ticks');
-  assert.equal(await persistedRun(store,heldRunId),stableWaiter,'the foreground waiter row also stays byte-identical');
-  await app.inject({method:'POST',url:`/api/query-runs/${heldRunId}/cancel`,headers});
-  const waiterResponse=await pending;assert.notEqual(waiterResponse.statusCode,200);
+  assert.equal(await persistedRun(store,heldRunId),stableWaiter,'the second waiter row also stays byte-identical');
+  const cancelled=await app.inject({method:'POST',url:`/api/query-runs/${heldRunId}/cancel`,headers});
+  assert.equal(cancelled.statusCode,200,cancelled.body);assert.equal(cancelled.json().status,'cancelled');
+  assert.equal((await waitQueryRun(app,headers,heldRunId)).status,'cancelled');
 });

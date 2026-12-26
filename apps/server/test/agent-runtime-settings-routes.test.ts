@@ -8,6 +8,7 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ModelAgentFactory} from '../src/model-agent.js';
 import type {AgentRuntimeSettingsView} from '../src/plugins/agent-runtime-settings-routes.js';
+import {admitQueryRun,askQuery,readQueryTurn,waitQueryRun} from './helpers/query-run.js';
 
 const owner='synthetic-agent-runtime-owner';
 const headers={authorization:`Bearer ${owner}`};
@@ -53,7 +54,8 @@ test('control route shows the published generation while an accepted durable que
   assert.equal(initial.configuration.domain?.status,'applied');
   assert.equal(initial.configuration.lastError,null);
 
-  const pending=node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'hold fixture'}});
+  const pending=await admitQueryRun(node.app,headers,{question:'hold fixture'});
+  assert.equal(pending.response.statusCode,202,pending.response.body);
   await began;
   assert.deepEqual(served,['original-fixture']);
   const heldStatus=await route();
@@ -74,12 +76,11 @@ test('control route shows the published generation while an accepted durable que
   for(const secret of ['synthetic-original-key','synthetic-next-key'])assert.equal(JSON.stringify(during).includes(secret),false);
 
   held.release();
-  const completed=await pending;
-  assert.equal(completed.statusCode,200,completed.body);
-  assert.equal(completed.json().answer,'original-fixture','the accepted run kept its fixed model version');
-  assert.equal(completed.json().modelSelection.model,'original-fixture');
-  assert.equal(completed.json().configuration.revision,initialView.revision,'the durable run kept the serialized configuration revision it admitted');
-  assert.ok(completed.json().configuration.fingerprint,'the registry consumed the exact receipt serialized by ConfigService preparation');
+  const completed=await readQueryTurn(node.app,headers,await waitQueryRun(node.app,headers,pending.id));
+  assert.equal(completed.answer,'original-fixture','the accepted run kept its fixed model version');
+  assert.equal(completed.modelSelection!.model,'original-fixture');
+  assert.equal(completed.configuration!.revision,initialView.revision,'the durable run kept the serialized configuration revision it admitted');
+  assert.ok(completed.configuration!.fingerprint,'the registry consumed the exact receipt serialized by ConfigService preparation');
   await flush();
   assert.deepEqual(closed,['original-fixture'],'the retired generation closes after its last lease is released');
 
@@ -90,10 +91,9 @@ test('control route shows the published generation while an accepted durable que
   assert.equal(after.runtime.releasedGenerations,1);
   assert.equal(after.runtime.closeErrors,0);
 
-  const next=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'next fixture'}});
-  assert.equal(next.statusCode,200,next.body);
-  assert.equal(next.json().answer,'next-fixture');
-  assert.equal(next.json().configuration.revision,initialView.revision+1);
+  const next=await askQuery(node.app,headers,{question:'next fixture'});
+  assert.equal(next.answer,'next-fixture');
+  assert.equal(next.configuration!.revision,initialView.revision+1);
 
   const beforeFailure=await route();
   const rejected=await node.app.inject({method:'PUT',url:'/api/model-settings',headers,payload:{revision:beforeFailure.revision,
@@ -108,5 +108,5 @@ test('control route shows the published generation while an accepted durable que
   assert.equal(failed.saved.settings.model,'next-fixture');
   assert.deepEqual(failed.configuration.lastError,{code:'config_prepare_failed',domain:'models'});
   assert.deepEqual(closed,['original-fixture','original-fixture'],'the failed update releases only its unactivated deployment candidate');
-  assert.equal((await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'after failure'}})).json().answer,'next-fixture');
+  assert.equal((await askQuery(node.app,headers,{question:'after failure'})).answer,'next-fixture');
 });

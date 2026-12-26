@@ -1,6 +1,6 @@
 import '../../../scripts/test-environment.mjs';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, writeFile, readFile, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -284,7 +284,19 @@ export async function replayDataset(directory, { runDirectory, liveModel = false
                 const question = { id: q.id, selection: q.selection, status: 'running', semanticVerdict: 'not-reviewed' };
                 report.questions.push(question);await save();
                 try {
-                    question.output = (await request('POST', '/api/query', { question: '本测试中的唯一 owner 是合成人物林照。' + q.question, after: null, before: null, deviceId: null, timeZone: persona.timeZone, ...(q.selection === 'reference' ? {anchorEvidenceIds: evidenceIds} : {evidenceIds}) })).json();
+                    const runId = randomUUID();
+                    await request('POST', '/api/query-runs', { id: runId, input: { question: '本测试中的唯一 owner 是合成人物林照。' + q.question, after: null, before: null, deviceId: null, timeZone: persona.timeZone, ...(q.selection === 'reference' ? { anchorEvidenceIds: evidenceIds } : { evidenceIds }) } }, 202);
+                    let settled;
+                    for (const deadline = Date.now() + 300_000; Date.now() < deadline;) {
+                        settled = (await request('GET', '/api/query-runs/' + runId, undefined, 200)).json();
+                        if (settled.status !== 'running') break;
+                        await pause(50);
+                    }
+                    assert.equal(settled?.status, 'completed', JSON.stringify(settled));
+                    const page = (await request('GET', `/api/conversations/${settled.conversationId}?anchor=${settled.turnId}`, undefined, 200)).json();
+                    const turn = page.turns.find(item => item.id === settled.turnId);
+                    assert.ok(turn?.result, JSON.stringify(page));
+                    question.output = { ...turn.result, conversationId: settled.conversationId, turnId: settled.turnId };
                     question.status = 'completed';
                 } catch (error) {question.status = 'failed';question.failure = error.message;throw error;}
                 finally {await save();}

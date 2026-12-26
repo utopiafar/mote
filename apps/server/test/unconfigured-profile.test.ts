@@ -11,6 +11,7 @@ import {configurationFromFile,modelsConfigDomain,readConfigDocument} from '../sr
 import {buildApp} from '../src/app.js';
 import {createModelAgent as productionCreateModelAgent,type ModelAgentFactory} from '../src/model-agent.js';
 import {appCleanup} from './fixtures/app-cleanup.js';
+import {admitQueryRun} from './helpers/query-run.js';
 
 type Counters={queries:number};
 
@@ -90,7 +91,7 @@ test('a generated unconfigured profile keeps the existing 503 model_not_configur
   const status=(await node.app.inject({url:'/api/status',headers})).json();
   assert.equal(status.agent.configured,false,'the existing unconfigured state feeds Ask');
   assert.equal(status.agent.model,null);
-  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated query against an unconfigured profile'}});
+  const {response}=await admitQueryRun(node.app,headers,{question:'Generated query against an unconfigured profile'});
   // Recorded before this change with the same models:{} configuration: 503/model_not_configured.
   assert.equal(response.statusCode,503,response.body);
   assert.equal(response.json().error,'model_not_configured');

@@ -16,6 +16,7 @@ import {FileAttachments} from '../src/file-attachments.js';
 import {createModelAgent} from '../src/model-agent.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ModelSettingsView} from '@mote/shared/models';
+import {runQuery} from './helpers/query-run.js';
 
 const mutations=['unchanged','deleted-original','owner-declaration','formal-input','after-admission'] as const;
 for(const adapter of ['http','codex'] as const)for(const mutation of mutations.filter(value=>adapter==='http'||value!=='after-admission'))test(`${adapter} Memory model transport revalidates a delivered seed after ${mutation}`,async t=>{
@@ -196,6 +197,7 @@ test('the Memory budget preset changes the actual HTTP allowance on the existing
   assert.equal(done.errorCode,'provider_authentication','existing authorization must permit the actual send');
   assert.equal(requests.at(-1),maxTokens);
  }
- await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated Chat question'}});
+ const settled=await runQuery(node.app,headers,{question:'Generated Chat question'});
+ assert.equal(settled.admitted.statusCode,202,settled.admitted.body);assert.equal(settled.run?.status,'failed',JSON.stringify(settled.run));
  assert.deepEqual(requests,[128000,16384,16384],'each profile uses its own maxTokens and contextWindow directly');
 });
