@@ -13,6 +13,7 @@ import {configurationBootstrap,registerBuiltinDomains,type ConfigurationPlatform
 import {ConfigService} from '../src/config-service.js';
 import {parse,stringify} from 'yaml';
 import {z} from 'zod';
+import {admitQueryRun,askQuery} from './helpers/query-run.js';
 
 const inactive: QueryAgent = { configured: false, query: async () => { throw Error('No model call belongs in configuration tests'); }, close: async () => {} };
 function fixture(directory:string) {
@@ -144,7 +145,7 @@ test('request bursts preserve authentication and configuration access without a 
   }
   assert.equal((await app.inject({ url: '/api/configuration', headers })).statusCode, 200);
   for (let i = 0; i < 12; i++) {
-    const response = await app.inject({ method: 'POST', url: '/api/query', headers, payload: { question: 'Generated unconfigured model request.' } });
+    const { response } = await admitQueryRun(app, headers, { question: 'Generated unconfigured model request.' });
     assert.equal(response.statusCode, 503);
     assert.equal(response.json().error, 'model_not_configured');
   }
@@ -191,12 +192,12 @@ test('owner model generations roll back when a later configuration publication f
   const node=await buildApp(source,{backgroundWorker:false,createModelAgent:async settings=>{created.push(settings.model);return {configured:true,query:async()=>({answer:settings.model,citations:[],trace:[],runId:'generated-publication'}),close:async()=>{closed.push(settings.model);}};}});
   t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
   await node.configService.registerPlugin({id:'s1-publish-fault',updatePaths:['enabled'],schema:z.object({enabled:z.boolean()}),defaultValue:{enabled:false},prepare:next=>({applyOrder:2000,apply(){},publish(){if(next.enabled)throw Error('generated-private-publication-fault');},rollback(){}})});
-  const headers={authorization:'Bearer '+source.privateCredential.token},query=()=>node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated publication rollback query'}});
-  assert.equal((await query()).json().answer,'synthetic-model-name');
+  const headers={authorization:'Bearer '+source.privateCredential.token},query=()=>askQuery(node.app,headers,{question:'Generated publication rollback query'});
+  assert.equal((await query()).answer,'synthetic-model-name');
   const document=parse(await readFile(source.path,'utf8'));document.models.deployment.model='generated-rejected-candidate';document.plugins.configuration['s1-publish-fault']={enabled:true};await writeFile(source.path,stringify(document),{mode:0o600});
   await assert.rejects(node.configService.reload(),{code:'config_apply_failed'});
   assert.ok(created.includes('generated-rejected-candidate'));assert.ok(closed.includes('generated-rejected-candidate'));assert.equal(closed.includes('synthetic-model-name'),false);
-  assert.equal(node.modelSettings.current().model,'synthetic-model-name');assert.equal((await query()).json().answer,'synthetic-model-name');
+  assert.equal(node.modelSettings.current().model,'synthetic-model-name');assert.equal((await query()).answer,'synthetic-model-name');
   const view=await node.app.inject({url:'/api/configuration',headers});assert.equal(view.statusCode,200,view.body);
   assert.equal(value(view.json(),'models','deployment.model'),'synthetic-model-name');assert.equal(value(view.json(),'models','deployment.model','saved'),'generated-rejected-candidate');
   assert.equal(view.json().lastError.code,'config_apply_failed');assert.equal(view.body.includes('generated-private-publication-fault'),false);

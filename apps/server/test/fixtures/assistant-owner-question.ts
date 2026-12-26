@@ -10,6 +10,7 @@ import type {AddressInfo} from 'node:net';
 import type {OwnerQuestion} from '@mote/shared';
 import {buildApp} from '../../src/app.js';
 import type {ConfigurationPlatformOptions} from '../../src/config.js';
+import {askQuery} from '../helpers/query-run.js';
 
 export const ownerAnswer='Generated A10 exact owner answer: use the first option.';
 const goal='Generated A10 task goal',original='Generated A10 original: the choice is still unknown.';
@@ -68,8 +69,8 @@ export async function assistantQuestionFixture(t:TestContext){
   assert.equal(item.statusCode,200,item.body);return item.json().id as string;
  };
  evidenceId=await note();
- const draft=await api('POST','/api/query',{question:'Generated A10 initial request',evidenceIds:[evidenceId]});
- assert.equal(draft.statusCode,200,draft.body);const turn=draft.json();assert.ok(turn.draft);
+ const turn=await askQuery(node.app,headers,{question:'Generated A10 initial request',evidenceIds:[evidenceId]});
+ assert.ok(turn.draft);
  const command={conversationId:turn.conversationId,turnId:turn.turnId,requestId:turn.draft.requestId,expectedRevision:turn.draft.revision,capability:'assistant.task.start',goal,scope:turn.draft.scope};
  const start=async()=>{
   const response=await api('POST','/api/assistant/commands',command);assert.equal(response.statusCode,200,response.body);return response.json().taskId as string;

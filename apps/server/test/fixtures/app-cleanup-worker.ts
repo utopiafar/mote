@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {access,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import type {LightMyRequestResponse} from 'fastify';
 import {buildApp} from '../../src/app.js';
 import type {ConfigurationPlatformOptions} from '../../src/config.js';
 import type {ModelAgentFactory} from '../../src/model-agent.js';
 import {appCleanup} from './app-cleanup.js';
+import {admitQueryRun,readQueryTurn,waitQueryRun} from '../helpers/query-run.js';
 
 const [directory,report]=process.argv.slice(2),closed:string[]=[];
 test('a generated assertion failure still closes the restarted app and its held query',async t=>{
@@ -28,13 +28,18 @@ test('a generated assertion failure still closes the restarted app and its held 
   };
   const original=await start('original');await original.app.ready();await original.app.close();
   const restarted=await start('restarted');
-  let pending:Promise<LightMyRequestResponse>;
+  const headers={authorization:`Bearer ${config.privateCredential!.token}`};
+  let runId='';
   cleanup.beforeClose(async()=>{
-    release();const response=await pending;assert.equal(response.statusCode,200,response.body);
-    assert.equal(response.json().answer,'Generated answer');
+    release();
+    const settled=await waitQueryRun(restarted.app,headers,runId);
+    const result=await readQueryTurn(restarted.app,headers,settled);
+    assert.equal(result.answer,'Generated answer');
     closed.push('query-settled');await writeFile(report,JSON.stringify(closed));
   });
-  pending=restarted.app.inject({method:'POST',url:'/api/query',headers:{authorization:`Bearer ${config.privateCredential!.token}`},payload:{question:'Generated held query'}});
+  const admitted=await admitQueryRun(restarted.app,headers,{question:'Generated held query'});
+  assert.equal(admitted.response.statusCode,202,admitted.response.body);
+  runId=admitted.id;
   await began;
   assert.fail('Generated cleanup regression assertion');
 });

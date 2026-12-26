@@ -714,9 +714,15 @@ console.log(JSON.stringify({type:'result',result:JSON.stringify({answer,citation
   assert.equal(defRes.status, 200);
 
   const queries=t.mock.method(node.agent,'query');
-  const chat=await api<{answer:string}>('POST','/api/query',{question:'合成问题'.repeat(1900)});
-  assert.equal(chat.status,200,JSON.stringify(chat.json));
-  assert.match(chat.json.answer,/Generated CLI answer/);
+  const chatRunId=randomUUID();
+  const chatAdmitted=await api<{id:string}>('POST','/api/query-runs',{id:chatRunId,input:{question:'合成问题'.repeat(1900)}});
+  assert.equal(chatAdmitted.status,202,JSON.stringify(chatAdmitted.json));
+  const chatSettled=await node.queryRuns.waitForSettlement(chatRunId);
+  assert.equal(chatSettled.status,'completed',JSON.stringify(chatSettled));
+  const chatPage=await api<{turns:Array<{id:string;result?:{answer:string}}>}>('GET',`/api/conversations/${chatSettled.conversationId}?anchor=${chatSettled.turnId}`);
+  assert.equal(chatPage.status,200,JSON.stringify(chatPage.json));
+  const chatTurn=chatPage.json.turns.find(item=>item.id===chatSettled.turnId);
+  assert.match(chatTurn?.result?.answer??'',/Generated CLI answer/);
   assert.equal(queries.mock.calls[0].arguments[0].modelBudget?.contextWindow,30_000);
   const ids=[randomUUID(),randomUUID()];
   for(const id of ids){

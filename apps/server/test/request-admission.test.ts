@@ -38,7 +38,6 @@ test('real HTTP capture bursts and foreground reads have no request quota; autho
 test('former per-route quotas never replace validation or model configuration errors',async t=>{
   const {app,headers}=await fixture(t);
   for(const [url,payload,status] of [
-    ['/api/query',{question:'Generated question'},503],
     ['/api/query-runs',{id:randomUUID(),input:{question:'Generated question'}},503],
     ['/api/imports',{},400],
     ['/api/model-settings/test',{},400],
