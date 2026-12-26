@@ -136,7 +136,7 @@ function mapRow(row: RawItemRow, includeText: boolean): ContextItemView {
     occurredAt: row.occurred_at.toISOString(),
     occurredEnd: row.occurred_end?.toISOString()??null,
     timeBasis: (row.time_basis as EventTimeBasis) || 'unknown',
-    timeSource: row.time_source || 'legacy',
+    timeSource: row.time_source || 'added_fallback',
     participants: row.participants_json,
     ownerRole: (row.owner_role as IngestOwnerRole) || 'unknown',
     title: row.title,

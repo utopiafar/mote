@@ -2,7 +2,7 @@ import {asyncMap,asyncFind,asyncSome,asyncFilter,asyncFlatMap} from './async-col
 import {modelPrompt} from './model-prompt.js';
 import {fileDiarizationOptionsSchema,queryScopeSchema,type FileDiarizationOptions,type FileRevision,type QueryScope} from '@mote/shared';
 import {invalidateRetiredFileEvidence} from './evidence-dependencies.js';
-import {fileSummaryInputFingerprint,fileSummaryInputFingerprintCurrent,fileSummaryTranscriptFingerprint,invalidateFileSummary} from './file-summary-lineage.js';
+import {fileSummaryInputFingerprint,fileSummaryTranscriptFingerprint,invalidateFileSummary} from './file-summary-lineage.js';
 import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import type {ModelSettings} from '@mote/shared/models';
@@ -943,9 +943,7 @@ export class FileProcessing {
     if(driftWatermark!==this.summaryDriftWatermark){
       for(const row of await this.files.store.db.all("SELECT item_id AS capture_id,metadata_json::text AS json FROM item_outputs WHERE kind='file_artifact' AND revision='summary' AND current=true")){
         const id=String(row.capture_id),parsed=JSON.parse(String(row.json)) as {inputFingerprint?:unknown;transcriptFingerprint?:unknown};
-        const transcriptChanged=typeof parsed.inputFingerprint!=='string'||(typeof parsed.transcriptFingerprint==='string'
-          ?parsed.transcriptFingerprint!==await fileSummaryTranscriptFingerprint(this.files,id)
-          :!await fileSummaryInputFingerprintCurrent(this.files,id,parsed.inputFingerprint));
+        const transcriptChanged=typeof parsed.inputFingerprint!=='string'||typeof parsed.transcriptFingerprint!=='string'||parsed.transcriptFingerprint!==await fileSummaryTranscriptFingerprint(this.files,id);
         if(transcriptChanged){
           if(await this.files.store.db.get("SELECT 1 FROM file_control_state WHERE id=$1 AND kind='file_semantic_withdrawal'",[`fsw:${id}`])){if((await this.files.store.db.run("UPDATE item_outputs SET current=false WHERE item_id=$1 AND kind='file_artifact' AND revision='summary' AND current=true",[id])).changes)await recordUpsertChange(this.files.store.db,id);}
           else await invalidateFileSummary(this.files.store,id);

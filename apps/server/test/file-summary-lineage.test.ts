@@ -71,10 +71,20 @@ test('changing a later page while the first page is held never publishes a mixed
   assert.equal(await f.store.db.get("SELECT 1 FROM item_outputs WHERE kind='file_artifact' AND revision='summary' AND metadata_json::text LIKE '%OBSOLETE_HELD_RESPONSE%'"),undefined);
 });
 
-test('restart retires legacy summaries without pinned input lineage before exposing current completion',async t=>{
-  const f=await fixture(t);await f.processing.tick();await f.store.db.run("UPDATE item_outputs SET metadata_json=(metadata_json #- '{inputFingerprint}') WHERE kind='file_artifact' AND revision='summary'");
+test('restart retires summaries missing pinned inputFingerprint or transcriptFingerprint before exposing completion',async t=>{
+  const f=await fixture(t);await f.processing.tick();
+  await f.store.db.run("UPDATE item_outputs SET metadata_json=(metadata_json #- '{inputFingerprint}') WHERE kind='file_artifact' AND revision='summary'");
   await f.processing.close();const restarted=new FileProcessing(testScope(t),f.files,undefined,async records=>({answer:'Generated replacement after restart',citations:records.map(record=>({id:record.id}))}));
-  try{await restarted.prepare();assert.equal((await f.files.detail(f.id)).artifacts.some((a:any)=>a.kind==='summary'),false);await restarted.tick();const current=(await f.files.detail(f.id)).artifacts.find((a:any)=>a.kind==='summary') as any;assert.equal(current.inputFingerprint,await fileSummaryInputFingerprint(f.files,f.id));}finally{await restarted.close();}
+  try{
+    await restarted.prepare();assert.equal((await f.files.detail(f.id)).artifacts.some((a:any)=>a.kind==='summary'),false);
+    await restarted.tick();const current=(await f.files.detail(f.id)).artifacts.find((a:any)=>a.kind==='summary') as any;assert.equal(current.inputFingerprint,await fileSummaryInputFingerprint(f.files,f.id));
+  }finally{await restarted.close();}
+  await f.store.db.run("UPDATE item_outputs SET metadata_json=(metadata_json #- '{transcriptFingerprint}') WHERE kind='file_artifact' AND revision='summary'");
+  const restarted2=new FileProcessing(testScope(t),f.files,undefined,async records=>({answer:'Generated replacement without legacy transcript fallback',citations:records.map(record=>({id:record.id}))}));
+  try{
+    await restarted2.prepare();assert.equal((await f.files.detail(f.id)).artifacts.some((a:any)=>a.kind==='summary'),false,'summaries without transcriptFingerprint must be retired rather than using legacy fallback');
+    await restarted2.tick();const regenerated=(await f.files.detail(f.id)).artifacts.find((a:any)=>a.kind==='summary') as any;assert.ok(regenerated.transcriptFingerprint);
+  }finally{await restarted2.close();}
 });
 
 

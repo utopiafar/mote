@@ -15,7 +15,6 @@ type ActivityJob=MemoryJob;
 type JobMeta={id:string;createdAt:string;updatedAt:string;status:string;importId:string|null;continuationOf:string|null;directSources:string[];rootId:string;effectiveImportId:string|null;effectiveSources:string[];ancestors:Array<[string,number]>};
 type MemoryGroupEntry={id:string;sources:string[];jobIds:string[];ancestors:Array<[string,string,number]>;createdAt:string;updatedAt:string};
 
-const legacySourceGroup=/^memory-sources:[\w-]+$/;
 const state=(value:string):WorkState=>({succeeded:'completed',completed:'completed',running:'running',importing:'running',preparing:'running',pausing:'running',waiting:'waiting',queued:'waiting',pending:'waiting',waiting_for_model:'needs_input',waiting_for_input:'needs_input',awaiting_confirmation:'needs_input',needs_configuration:'needs_input',blocked:'needs_input',paused:'needs_input',superseded:'superseded',stale:'stale',failed:'failed',unsupported:'failed',cancelled:'cancelled',skipped:'excluded'} as Record<string,WorkState>)[value]??'waiting';
 const terminal=new Set<WorkState>(['completed','excluded','cancelled','superseded']);
 const rankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'pausing' THEN 6 WHEN 'waiting_for_model' THEN 5 WHEN 'waiting_for_input' THEN 5 WHEN 'blocked' THEN 5 WHEN 'paused' THEN 5 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'succeeded' THEN 0 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'skipped' THEN -2 WHEN 'superseded' THEN -3 ELSE 2 END`;
@@ -487,11 +486,6 @@ export class ActivityProjection {
   * from a caller-supplied list of sources or expand a question to its whole source. */
  private async resolveMemoryGroup(id:string):Promise<Pick<MemoryGroupEntry,'jobIds'|'sources'>|undefined>{
   const groups=await this.memoryGroups();
-  if(legacySourceGroup.test(id)){
-   // Previously issued links embedded the complete sorted component.
-   return [...groups.values()].find(group=>group.sources.length>1&&
-    'memory-sources:'+Buffer.from(JSON.stringify(group.sources)).toString('base64url')===id);
-  }
   // Older questions used the operation ID itself. Both forms designate
   // the asking job and its continuations, which can span multiple groups.
   const root=/^memory(?:-family)?:(.+)$/.exec(id)?.[1];
@@ -834,8 +828,7 @@ export interface SubjectPipelineTrace {
 
 export function registerActivity(app:FastifyInstance,activity:ActivityProjection,isCollector:(request:FastifyRequest)=>boolean){
  const owner=(request:FastifyRequest)=>{if(isCollector(request))throw new StoreError('Owner access required',403);};
- // Only legacy multi-source links may use the host's full parameter allowance.
- const workParams=z.object({id:z.string().min(1).max(1024).refine(id=>id.length<=512||legacySourceGroup.test(id))});
+ const workParams=z.object({id:z.string().min(1).max(512)});
  app.get('/api/work-activity',async request=>{
   owner(request);
   const q=z.object({state:z.enum(['active','running','waiting','attention','completed']).optional(),kind:z.enum(['image','capture','file','workflow','memory','import','query','insight','embedding','material-index','recording-sync','material-organizer']).optional(),cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),limit:z.coerce.number().int().min(1).max(100).optional(),materialId:z.string().regex(/^mat_[a-f0-9]{64}$/).optional(),sourceId:z.string().min(1).max(128).optional(),subjectItemId:z.string().min(1).max(256).optional()}).strict().refine(value=>!value.materialId||!value.sourceId,'Choose one exact relationship scope').parse(request.query);

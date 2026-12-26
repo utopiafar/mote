@@ -107,11 +107,12 @@ test('a failed append suffix never replays the already persisted diagnostic pref
   assert.deepEqual(lines.map(line=>line.body).sort(),['Generated persisted prefix','Generated recovered suffix']);
 });
 
-test('init removes legacy lock artifacts and never creates retention-mutex.sqlite or retention.lock',async t=>{
+test('init never creates retention lock files and ignores retired 13-digit segment filenames and UUID selectors',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-clean-logs-'));
   t.after(()=>rm(directory,{recursive:true,force:true}));
-  await writeFile(join(directory,'retention.lock'),'');
-  await writeFile(join(directory,'retention-mutex.sqlite'),'');
+  const retiredUuid='11111111-1111-4111-8111-111111111111';
+  const retiredFile=`central.info.1700000000000.1700000001000.${retiredUuid}.ndjson`;
+  await writeFile(join(directory,retiredFile),'{"event":"retired"}\n');
   const store=new DiagnosticLogStore(directory,{minFreeBytes:0});
   await store.init();
   await store.append([{channel:'info',at:new Date().toISOString(),line:'{"event":"server.started"}\n'}]);
@@ -119,6 +120,9 @@ test('init removes legacy lock artifacts and never creates retention-mutex.sqlit
   await assert.rejects(lstat(join(directory,'retention-mutex.sqlite')),{code:'ENOENT'});
   await mkdir(join(directory,'sub'));
   assert.equal(store.files.length,1);
+  assert.equal(store.files.some(file=>file.name===retiredFile),false);
+  await assert.rejects(store.read(retiredFile,async()=>'x',()=>''),{statusCode:400});
+  await assert.rejects(store.read(retiredUuid,async()=>'x',()=>''),{statusCode:400});
 });
 
 test('a partial write invalidates the cached active segment and rotates instead of corrupting the next NDJSON record',async t=>{

@@ -58,13 +58,11 @@ export class OwnerQuestions {
  }
  private async row(id:string):Promise<Row>{const row=await this.store.db.get('SELECT id,identity,json::text AS json,updated_at FROM owner_questions WHERE id=$1',[id]) as Row|undefined;if(!row)throw new StoreError('Owner question not found',404);return row;}
  private decode(row:Row):{record:OwnerQuestionRecord;stored:StoredQuestion}{
-  const raw=JSON.parse(row.json) as StoredQuestion&{ignoredAt?:string;state:string};
-  const {private:encoded,installationEpoch:_epoch,ignoredAt:legacyIgnoredAt,...metadata}=raw;
+  const raw=JSON.parse(row.json) as StoredQuestion;
+  const {private:encoded,installationEpoch:_epoch,...metadata}=raw;
   const payload=encoded?parseStoredJson<PrivatePayload>(encoded):undefined;
-  const rawState=String(metadata.state);
-  const normalizedState:OwnerQuestion['state']=rawState==='obsolete'?'superseded':(rawState==='open'||rawState==='deferred')&&legacyIgnoredAt?'ignored':rawState as OwnerQuestion['state'];
-  const question=ownerQuestionSchema.parse({...metadata,state:normalizedState,title:payload?.title??'',prompt:payload?.prompt??'',evidence:payload?.evidence??[],choices:payload?.choices??[],messages:payload?.messages??[],...(payload?.reason!==undefined?{reason:payload.reason}:{}),...(payload?.outcome!==undefined?{outcome:payload.outcome}:{}),updatedAt:normalizedState==='superseded'?row.updated_at.toISOString():metadata.updatedAt});
-  return {record:{question,context:payload?.context},stored:{...raw,state:normalizedState}};
+  const question=ownerQuestionSchema.parse({...metadata,title:payload?.title??'',prompt:payload?.prompt??'',evidence:payload?.evidence??[],choices:payload?.choices??[],messages:payload?.messages??[],...(payload?.reason!==undefined?{reason:payload.reason}:{}),...(payload?.outcome!==undefined?{outcome:payload.outcome}:{}),updatedAt:metadata.state==='superseded'?row.updated_at.toISOString():metadata.updatedAt});
+  return {record:{question,context:payload?.context},stored:raw};
  }
  private encode(record:OwnerQuestionRecord,installationEpoch:string):string{
   const {title,prompt,reason,evidence,choices,messages,outcome,...metadata}=ownerQuestionSchema.parse(record.question);

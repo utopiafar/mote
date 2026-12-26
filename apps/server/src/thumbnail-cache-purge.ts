@@ -6,7 +6,6 @@ export type ThumbnailNamespace='b'|'a';
 const SELF_DESCRIBING_KEY=/^(b|a)-([a-f0-9]{64})-(?:[a-z0-9]+-)?(jpeg|webp)$/;
 const MANAGED_DISK_FILE=/^(b|a)-([a-f0-9]{64})-(?:[a-z0-9]+-)?(jpeg|webp)\.(plain|aes)$/;
 const MANAGED_TEMP_FILE=/^(b|a)-([a-f0-9]{64})-(?:[a-z0-9]+-)?(?:jpeg|webp)\.[a-f0-9-]{36}\.tmp$/;
-const LEGACY_OPAQUE_FILE=/^[a-f0-9]{64}\.(?:plain|aes)$/;
 const ANY_TEMP_FILE=/\.[a-f0-9-]{36}\.tmp$/;
 const STALE_TEMP_MS=60_000;
 
@@ -21,7 +20,7 @@ export function parseThumbnailKey(key:string):{namespace:ThumbnailNamespace;hash
 }
 
 export function isManagedThumbnailFilename(name:string):boolean{
-  return MANAGED_DISK_FILE.test(name)||LEGACY_OPAQUE_FILE.test(name);
+  return MANAGED_DISK_FILE.test(name);
 }
 
 export function registerThumbnailPurgeHook(directory:string,hook:ThumbnailPurgeHook):()=>void{
@@ -59,8 +58,6 @@ export function purgeThumbnailCache(directory:string,namespace:ThumbnailNamespac
       const managed=name.match(MANAGED_DISK_FILE);
       if(managed){
         if(managed[1]===namespace&&!liveHashes.has(managed[2]!))shouldRemove=true;
-      }else if(LEGACY_OPAQUE_FILE.test(name)){
-        shouldRemove=true;
       }else{
         const managedTmp=name.match(MANAGED_TEMP_FILE);
         if(managedTmp&&managedTmp[1]===namespace&&!liveHashes.has(managedTmp[2]!)){
