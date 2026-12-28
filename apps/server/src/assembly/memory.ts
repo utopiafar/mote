@@ -291,6 +291,7 @@ export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
       const active=()=>dependencies.topicsCanPublish();
       registerMemoryControlRoutes(app,{strategies:memoryStrategies,recipes:memoryRecipeSettings,integration:memoryIntegrationSettings,readable:()=>true,writable:active});
       memoryPhasePipeline.routes(app,{
+        assertOwner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);},
         lifecycle:()=>memoryLifecycleService.lifecycle,
         store,files,inputReader,memories,
         retryTopics:operationId=>memoryTopics.retry(operationId),

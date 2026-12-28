@@ -1,4 +1,4 @@
-import type {FastifyInstance} from 'fastify';
+import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {ProviderFailure,sourceContentTime,sourceIdSchema,type QueryResult} from '@mote/shared';
@@ -22,6 +22,7 @@ import {yieldTurn} from '../../event-loop-yield.js';
 
 export interface MemoryRuntimeRouteDependencies {
   readonly pipeline:()=>MemoryPipeline;
+  readonly assertOwner:(request:FastifyRequest)=>void;
   readonly lifecycle:()=>MemoryLifecycle;
   readonly store:Store;
   readonly files:FileStore;
@@ -240,7 +241,21 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
     });
     child.post('/api/memory-jobs/:id/retry',async(req,reply)=>{
       const pipeline=dependencies.pipeline(),id=jobId(req.params),operationId='memory:'+id;
-      const {target}=z.object({target:z.enum(['topics','provider-quota']).optional()}).parse(req.query);
+      const {target}=z.object({target:z.enum(['topics','provider-quota','attribution']).optional()}).parse(req.query);
+      if(target==='attribution'){
+        dependencies.assertOwner(req);
+        z.object({target:z.literal('attribution')}).strict().parse(req.query);
+        const command=z.object({questionId:z.string().uuid(),expectedRevision:z.number().int().positive().safe(),requestId:z.string().uuid()}).strict().parse(req.body);
+        const control=dependencies.modelAuthorizationHost.control;
+        const accepted=await pipeline.retryAttribution(id,command,async(parents,child)=>{
+          const authority=await control.stepAuthority(parents[0]);
+          if(!authority)throw new StoreError('Original Memory authorization unavailable',409);
+          for(const parent of parents.slice(1))if(await control.stepAuthority(parent)!==authority)
+            throw new StoreError('Memory reassessment cannot combine different authorities',409);
+          await control.inheritStep(parents[0],child);
+        });
+        return reply.code(202).send(accepted);
+      }
       const {modelProfileId,batchId}=z.object({modelProfileId:modelProfileIdSchema.optional(),batchId:z.string().uuid().optional()}).parse(req.body??{});
       const quotaOnly=target==='provider-quota';
       if(batchId&&(target!==undefined||modelProfileId!==undefined))throw new StoreError('A batch retry requires the current model profile',400);

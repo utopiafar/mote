@@ -1,4 +1,4 @@
-import {isSerializationOrDeadlock,pgFailureCode} from './pg-database.js';
+import {isSerializationOrDeadlock,pgFailureCode,type PgTransaction} from './pg-database.js';
 import {lockEvidence,PgParams} from './pg-evidence.js';
 import {asyncFlatMap} from './async-collections.js';
 import {ProviderFailure} from '@mote/shared';
@@ -35,6 +35,9 @@ export interface ExecutionHandler {
  signal?:AbortSignal;
  kind:string;pool:string;concurrency:()=>number;
  policy?:ExecutionPolicy;
+ /** Domain commands may withdraw waiting or running jobs. Acquire their
+  * locks before pinning the candidate or the publishing grant. */
+ claimLocks?:()=>readonly string[];
  validate:(step:ExecutionStep)=>MaybePromise<boolean>;
  validateGrant?:(step:ExecutionStep)=>MaybePromise<boolean>;
  resourceKeys?:(step:ExecutionStep)=>MaybePromise<string[]>;
@@ -828,6 +831,7 @@ export class JobQueue {
  private async executeWithinTurn(row:JobCandidate,handler:ExecutionHandler,entry:ActiveExecution){
   const {controller}=entry,signal=controller.signal,db=this.store.db,fence=randomUUID();
   const claim=await db.transaction(async tx=>{
+   if(handler.claimLocks)await lockEvidence(tx,handler.claimLocks());
    const current=await tx.get<Row>(`SELECT e.* FROM jobs e WHERE e.id=$1 AND e.pool=$2 AND e.kind=$3
      AND e.state='waiting' AND e.active AND e.available_at<=$4 AND ${dependenciesSatisfied}
      FOR UPDATE OF e SKIP LOCKED`,[row.id,row.pool,row.kind,this.now()]);
@@ -932,9 +936,10 @@ export class JobQueue {
   },LEASE_MS/3);
   heartbeat.unref();
   try{
-   const assertGrant=async(lock=false)=>{
-    if(!accepted||signal.aborted||!await this.isCurrentGrant(row.id,fence,lock))throw revoked();
-    if(lock)db.assertAtCommit(checkLocal);
+   const assertGrant=async(tx?:PgTransaction)=>{
+    if(tx&&handler.claimLocks)await lockEvidence(tx,handler.claimLocks());
+    if(!accepted||signal.aborted||!await this.isCurrentGrant(row.id,fence,Boolean(tx)))throw revoked();
+    if(tx)tx.assertAtCommit(checkLocal);
     if(!await handler.validate(step)||!((await handler.validateGrant?.(step))??true))throw new ExecutionFailure('stale','input_changed');
     await this.modelAuthority?.assertStep(step);
    };
@@ -949,8 +954,8 @@ export class JobQueue {
     // Make the full window visible to other workers before pinning the row.
     // Publication retains its own locked grant and final synchronous check.
     await renew();
-    return db.transaction(async()=>{
-     await assertGrant(true);
+    return db.transaction(async tx=>{
+     await assertGrant(tx);
      const value=this.modelAuthority?await this.modelAuthority.commitStep(step,write):await write();
      await assertGrant();
      return value;
@@ -975,7 +980,7 @@ export class JobQueue {
     signal.throwIfAborted();
     await renew();
     await db.transaction(async tx=>{
-     await assertGrant(true);
+     await assertGrant(tx);
      const commit=()=>this.continuation.run(assertContinuation,async()=>{
       await handler.commit(step,result);
       signal.throwIfAborted();

@@ -44,7 +44,7 @@ test('a replacement registration cannot revive a read issued to the disposed pro
   await host.dispose('mote.context');
   const descriptor={id:'agent:search',version:'1',surface:'agent' as const};
   const uninstall=host.registry.install({id:'mote.context',version:'1',components:[descriptor]});t.after(uninstall);
-  const unregister=host.registry.register('mote.context',descriptor,read);t.after(unregister);
+  const unregister=host.registry.register('mote.context',descriptor,{call:read,signal:new AbortController().signal});t.after(unregister);
   release([]);await refused;
 });
 
@@ -65,6 +65,23 @@ test('registered descriptors bind actual feature identity and stop an in-flight 
   const next=contextToolSnapshot(pinContextTools({question:'Generated next run'},host.reader));
   assert.ok(!next.entries.some(tool=>['search_context','timeline','evidence'].includes(tool.name)));
   release([]);
+});
+
+test('the paged range catalog is bounded and revoked with its Central evidence reader',async t=>{
+  const {pinContextTools,contextToolSnapshot}=await import('../../../packages/agent/dist/tool-contributions.js');
+  const root=new Context();t.after(()=>root.fiber.dispose());
+  const host=await installAgentReadTools(root,{search:async()=>[],timeline:async()=>({items:[],nextCursor:null}),evidence:async()=>[],activity:async()=>({}),devices:async()=>[]});
+  const input={question:'Generated bounded range',evidenceIds:[],evidenceReadRangeFormat:'paged' as const,
+    evidenceReadRanges:[{id:'11111111-1111-4111-8111-111111111111',offset:3,length:20}]};
+  const snapshot=()=>contextToolSnapshot(pinContextTools(input,host.reader));
+  const original=snapshot();
+  const pin=original.entries.find(tool=>tool.name==='context_evidence_catalog')!;
+  assert.ok(pin);
+  assert.ok(!contextToolSnapshot(pinContextTools({question:'Generated unbounded read'},host.reader)).entries
+    .some(tool=>tool.name==='context_evidence_catalog'));
+  await host.dispose('mote.context');
+  assert.throws(()=>original.assertActive(pin));
+  assert.ok(!snapshot().entries.some(tool=>['context_evidence','context_evidence_catalog'].includes(tool.name)));
 });
 
 test('registered descriptors from external owner use the same run registry and cannot forge an original receipt',async t=>{
@@ -90,8 +107,8 @@ test('the formal evidence factory feeds the actual Host sender and owner stop re
   await diagnostics.init();t.after(async()=>{for(const bridge of bridges)try{await bridge.close();}catch(error){if((error as {code?:string}).code!=='ERR_SERVER_NOT_RUNNING')throw error;}await root.fiber.dispose();await diagnostics.close();await store.close();rmSync(directory,{recursive:true,force:true});assert.equal(existsSync(directory),false);});
   const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(done=>{resolve=done;});return {promise,resolve};},completed=()=>({terminal:{kind:'completed' as const},candidate:{text:JSON.stringify({answer:'Generated factory answer',citationIds:[]})}});
   const id=randomUUID(),text='Generated scoped original 😀';await store.ingest({id,deviceId:'generated',deviceName:'Generated device',platform:'import',source:'note',capturedAt:'2026-11-01T01:00:00.000Z',durationMs:0,ocrText:text});
-  let material=await materials.publish({id:materialId('generated','item'),kind:'mote.note',schemaVersion:1,title:'Generated material',origin:{sourceId:'generated',externalId:'item',deviceId:'generated'},blocks:[{id:'body',kind:'text',format:'plain',text,memberIds:[id]}],members:[{id,kind:'capture',ref:'capture:'+id}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  material=await materials.declareContext(material.id,material.revision,{id:randomUUID(),question:'Generated private question',answer:'PRIVATE OWNER PROSE'});
+  const published=await materials.publish({id:materialId('generated','item'),kind:'mote.note',schemaVersion:1,title:'Generated material',origin:{sourceId:'generated',externalId:'item',deviceId:'generated'},blocks:[{id:'body',kind:'text',format:'plain',text,memberIds:[id]}],members:[{id,kind:'capture',ref:'capture:'+id}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
+  const material=await materials.declareContext(published.id,published.revision,{id:randomUUID(),question:'Generated private question',answer:'PRIVATE OWNER PROSE'});
   let factory!:ReturnType<typeof createEvidenceReaderForAssembly>,features!:Awaited<ReturnType<typeof installAgentReadTools>>;
   const owner=root.plugin(async(ctx:Context)=>{factory=createEvidenceReaderForAssembly({store,sources,materials});ctx.effect(()=>()=>factory.dispose());features=await installAgentReadTools(ctx,factory.agent({diagnostics}));});await owner;
   const input=pinContextTools({question:'Generated factory read',deviceId:'generated',hostContextToolMode:'all-native'},features.reader),bridge=await startBridge(features.reader,input);bridges.push(bridge);

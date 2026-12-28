@@ -1,0 +1,833 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import test,{type TestContext} from 'node:test';
+import type {OperationDetail,OwnerQuestion,QueryResult} from '@mote/shared';
+import {sha256,StoreError} from '../src/evidence-store.js';
+import {ExecutionFailure} from '../src/execution-engine.js';
+import {claimSchema,MemoryOutputValidationError} from '../src/memory.js';
+import type {MemoryJobDetail} from '../src/memory-pipeline.js';
+import {SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
+import {memoryReviewReceipt,reviewMemory} from '../src/memory-review.js';
+import type {Memory,MemoryReviewReceipt} from '../src/memory-schema.js';
+import {memoryTargetAnchor,readMemoryWorkCoverage} from '../src/memory-work-contract.js';
+import {at,autonomyFixture,dialogue,fact,observation,question,quote,range,type AutonomyFixture} from './fixtures/memory-autonomy.js';
+import {published} from './fixtures/memory-attribution-review.js';
+import {commands,historical,waiting} from './fixtures/memory-historical-wait.js';
+import {withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
+import {rejectPgWrites} from './fixtures/pg-writer.js';
+
+type Wait=ReturnType<typeof commands>&{job:MemoryJobDetail;a:{id:string}};
+const choice={id:'visitor',label:'Visiting technician',answer:'The visiting technician tested the amber lens.'};
+const proposal=(id:string)=>({...question(id).question,choices:[choice]});
+const report=(id:string)=>observation(id,quote,'An unidentified participant reported testing the amber lens.');
+
+// Direct fixture publication skips the organizer. Record whole-material readiness
+// after each commit, including the new revision published by an owner answer.
+async function topicReadyFixture(t:TestContext){
+  const f=await autonomyFixture(t),{materials,materialMemoryWork}=f.node;
+  t.after(materials.invalidation.subscribe('contentChanged',async ({materialIds=[]})=>{
+    for(const id of materialIds){
+      const material=await materials.get(id);
+      assert.ok(material);
+      if(material.origin.sourceId!==f.sourceId)continue;
+      await materialMemoryWork.observe(id,['material'],{inputKey:material.revision,change:'rebuild',automatic:false});
+      assert.ok(await materialMemoryWork.readyForMemory(material.ref),material.ref);
+    }
+  }));
+  return f;
+}
+
+async function settle(f:AutonomyFixture,id:string){
+  await f.node.memoryPipeline.run(id);
+  f.check();
+  return f.node.memoryPipeline.get(id);
+}
+
+async function ordinaryRetry(f:AutonomyFixture,id:string){
+  const accepted=await f.api('POST','/api/memory-jobs/'+id+'/retry',{});
+  assert.equal(accepted.statusCode,202,accepted.body);
+  return settle(f,id);
+}
+
+async function failCheckpoint(f:AutonomyFixture,id:string){
+  const restore=await rejectPgWrites(f.node.store,'memory_checkpoints');
+  try{
+    const job=await f.run(id);
+    assert.deepEqual([job.status,job.errorCode],['failed','memory_publication_failed']);
+    return job;
+  }finally{await restore();}
+}
+
+async function checkpointKeys(f:AutonomyFixture,id:string){
+  return (await f.node.store.db.all<{key:string}>(
+    'SELECT key FROM memory_checkpoints WHERE evidence_id=$1 ORDER BY key',[id])).map(r=>r.key);
+}
+
+// The operation includes child jobs and optional topic work, which can outlive
+// Memory's own completion promise. Wait only for dispatch to drain.
+async function operation(t:TestContext,f:AutonomyFixture,id:string){
+  let view:OperationDetail;
+  await t.waitFor(async()=>{
+    const response=await f.api('GET','/api/operations/'+encodeURIComponent('memory:'+id)+'?limit=100');
+    assert.equal(response.statusCode,200,response.body);
+    view=response.json<OperationDetail>();
+    assert.equal(view.nextCursor,null);
+    assert.equal(view.operation.counts.running+view.operation.counts.waiting,0);
+  },{timeout:10_000});
+  return view!;
+}
+const problems=(view:OperationDetail)=>view.steps.filter(step=>step.current&&
+  ['failed','blocked','running','waiting'].includes(step.state));
+
+test('E1 an exhausted attribution gap keeps its observations but requires ordinary retry',async t=>{
+  const f=await topicReadyFixture(t),a=await f.add('trial',dialogue),b=await f.add('weather','The storm ended at noon.');
+  const selected=await f.create([a,b]);
+  assert.equal(selected.batches.length,1);
+  const neutral=observation(a.id),peer=observation(b.id,b.text);
+  f.respond(turn=>{
+    const target=turn.members.findIndex(m=>m.id===a.id);
+    assert.ok(target>=0);
+    return {json:{memories:[neutral,peer],coverage:[{...question(a.id),key:memoryTargetAnchor(target),candidateIndexes:[0]}]}};
+  });
+  const partial=await f.run(selected.id);
+  assert.equal(f.calls.length,3,'one extraction and two bounded assessments');
+  assert.deepEqual(await f.questions(partial.id),[]);
+  assert.deepEqual(await f.checkpoints(),[b.id]);
+  const saved=await published(f);
+  assert.deepEqual(saved.map(m=>m.statement).sort(),[neutral.statement,peer.statement].sort());
+  assert.ok(saved.every(m=>m.reviewReceipt?.decision==='not_required'));
+  const view=await operation(t,f,partial.id);
+  const gap=partial.batches.find(batch=>batch.status==='failed'&&batch.coverage?.some(m=>m.id===a.id));
+  await f.restart();
+  const resumed=await f.node.memoryPipeline.get(partial.id);
+  assert.equal(f.calls.length,3,'restart alone cannot repeat the assessment');
+  f.respond(turn=>{
+    assert.deepEqual(turn.members.map(m=>m.id),[a.id]);
+    return {json:{memories:[neutral,report(a.id)]}};
+  });
+  const done=await ordinaryRetry(f,partial.id);
+  // Exercise the public retry even if the first run incorrectly claimed
+  // completion. A 202 that only retries topic classification cannot fill A.
+  assert.deepEqual({
+    status:partial.status,reason:partial.errorCode,afterRestart:resumed.status,
+    unfinished:gap?.evaluation?.incompleteTargets,attention:problems(view).map(step=>step.reason),
+    afterRetry:done.status,calls:f.calls.length,checkpoints:await f.checkpoints(),
+  },{
+    status:'failed',reason:'memory_evaluation_incomplete',afterRestart:'failed',
+    unfinished:1,attention:['memory_evaluation_incomplete'],
+    afterRetry:'completed',calls:4,checkpoints:[a.id,b.id].sort(),
+  });
+  assert.ok(['blocked','failed'].includes(view.operation.state));
+  assert.ok(gap?.coverage?.some(m=>m.id===a.id&&m.state==='incomplete'&&m.reason&&!m.question&&!m.questionId));
+  assert.equal((await operation(t,f,done.id)).operation.state,'succeeded');
+  assert.deepEqual(await f.questions(done.id),[]);
+  for(const prior of saved)assert.deepEqual(await f.node.memories.get(prior.id),prior);
+  const cards=await published(f);
+  assert.deepEqual(cards.map(m=>m.statement).sort(),[neutral.statement,peer.statement,report(a.id).statement].sort());
+  assert.deepEqual([...done.memoryIds].sort(),cards.map(m=>m.id).sort());
+  const completed=done.batches.flatMap(batch=>batch.coverage??[]).filter(m=>m.state==='checked');
+  for(const card of cards)assert.ok(completed.some(m=>m.id===card.evidenceIds[0]&&m.memoryIds.includes(card.id)));
+});
+
+function answer(f:AutonomyFixture,old:Wait,requestId:string){
+  return f.api('POST','/api/owner-questions/'+old.pending.id+'/reply',
+    {action:'answer',choiceId:choice.id,expectedRevision:old.pending.revision,requestId});
+}
+
+async function verifyAnswer(t:TestContext,f:AutonomyFixture,old:Wait,saved:OwnerQuestion,requestId:string){
+  assert.equal(saved.state,'answered');
+  assert.equal(saved.revision,old.pending.revision+1);
+  assert.deepEqual(saved.messages.filter(m=>m.role==='user').map(m=>m.text),[choice.answer]);
+  assert.ok(saved.continuationId&&saved.continuationId.startsWith('memory:'));
+  const child=await settle(f,saved.continuationId.slice('memory:'.length));
+  assert.equal(child.continuationOf,old.job.id);
+  assert.equal(child.status,'completed',child.errorCode);
+  assert.equal((await operation(t,f,child.id)).operation.state,'succeeded');
+  assert.equal(child.memoryCount,1);
+  const [revised]=child.evidenceIds;
+  assert.notEqual(revised,old.a.id);
+  assert.deepEqual(child.evidenceIds,[saved.evidence[0].id]);
+  assert.notEqual(saved.materialRef,old.pending.materialRef);
+  assert.deepEqual((await f.node.memories.get(child.memoryIds[0])).evidenceIds,[revised]);
+  const checked=old.job.batches.flatMap(b=>b.coverage?.filter(m=>m.state==='checked').map(m=>m.id)??[]);
+  assert.deepEqual(await f.checkpoints(),[...checked,revised].sort());
+  assert.deepEqual(await old.read(),saved);
+  const duplicate=await answer(f,old,requestId);
+  assert.equal(duplicate.statusCode,200,duplicate.body);
+  assert.deepEqual(duplicate.json(),saved);
+  const db=f.node.store.db;
+  assert.equal((await db.get('SELECT count(*) n FROM owner_question_replies WHERE question_id=$1',[old.pending.id]))!.n,1);
+  assert.equal((await db.get("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=$1",[saved.materialId]))!.n,1);
+  assert.deepEqual((await published(f)).map(m=>m.id).sort(),[...old.job.memoryIds,...child.memoryIds].sort());
+  const parent=await settle(f,old.job.id);
+  const source=old.job.batches.find(b=>b.coverage?.some(m=>m.questionId===old.pending.id))!;
+  const linked=parent.batches.find(b=>b.id===source.id)?.coverage?.find(m=>m.id===old.a.id);
+  assert.deepEqual(linked?.continuationBatchIds,[child.batches[0].id]);
+  const view=await operation(t,f,parent.id);
+  assert.ok(view.steps.some(step=>step.id===child.batches[0].id&&step.current&&step.state==='succeeded'));
+  return {parent,view,child};
+}
+
+function cleanParent(parent:MemoryJobDetail,view:OperationDetail){
+  assert.ok(['completed','superseded'].includes(parent.status),parent.status);
+  assert.ok(['succeeded','superseded'].includes(view.operation.state),view.operation.state);
+  assert.deepEqual(problems(view),[]);
+}
+
+function watchReplay(t:TestContext,f:AutonomyFixture,jobId:string,pickup:(id:string)=>Promise<void>){
+  const {db}=f.node.store,all=db.all.bind(db),transaction=db.transaction.bind(db);
+  const victims=new Set<unknown>();
+  // Hold the actual discovery result outside any transaction. The claim still
+  // has to acquire every lock itself, in whatever order the worker chooses.
+  const discovery=t.mock.method(db,'all',async (...args:Parameters<typeof all>)=>{
+    const rows=await all(...args);
+    if(!db.inTransaction&&args[1]?.[0]==='memory.batch'){
+      const row=rows.find(r=>r.operation_id==='memory:'+jobId&&r.kind==='memory.batch'&&r.state==='waiting');
+      if(row)await pickup(String(row.id));
+    }
+    return rows;
+  });
+  // The admission transaction may automatically retry a 40P01. Observe the
+  // original callback error on either side, preserving the real retry policy.
+  const monitor=t.mock.method(db,'transaction',(...[work,options]:Parameters<typeof transaction>)=>transaction(async tx=>{
+    try{return await work(tx);}
+    catch(error){
+      if(error instanceof Error&&'code' in error&&error.code==='40P01')victims.add(error);
+      throw error;
+    }
+  },options));
+  return {discovery,monitor,victims};
+}
+
+test('E2 an owner declaration racing a waiting replay claim has no PostgreSQL deadlock victim',async t=>{
+  const f=await topicReadyFixture(t),old=await waiting(t,f,'claim',{proposal});
+  const {store:{db},materials,memoryPipeline}=f.node,declare=materials.declareContext.bind(materials);
+  const release=Promise.withResolvers<void>();
+  let candidate:string|undefined,contended=false;
+  const {discovery,monitor,victims}=watchReplay(t,f,old.job.id,id=>{candidate=id;return release.promise;});
+  const declaration=t.mock.method(materials,'declareContext',async (...args:Parameters<typeof declare>)=>{
+    assert.equal(args[2].id,old.pending.id);
+    assert.ok(db.inTransaction);
+    release.resolve();
+    await t.waitFor(async()=>{
+      assert.ok(candidate&&memoryPipeline.engine.isActiveStep(candidate));
+      assert.ok(await db.get(`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND pid<>pg_backend_pid()
+        AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`));
+    },{timeout:10_000});
+    contended=true;
+    return declare(...args);
+  });
+  f.respond(turn=>({json:{memories:[observation(turn.members[0].id)]}}));
+  const requestId=randomUUID();
+  let response;
+  try{
+    const accepted=await old.retry();
+    assert.equal(accepted.statusCode,202,accepted.body);
+    await t.waitFor(()=>assert.ok(candidate),{timeout:10_000});
+    assert.notEqual(candidate,old.job.batches[0].id);
+    assert.equal((await memoryPipeline.engine.get(candidate!))?.state,'waiting');
+    response=await answer(f,old,requestId);
+  }finally{
+    release.resolve();
+    discovery.mock.restore();declaration.mock.restore();monitor.mock.restore();
+  }
+  assert.ok(contended,'the worker must actually wait on the answer transaction');
+  assert.deepEqual({http:response.statusCode,deadlocks:victims.size},{http:200,deadlocks:0},response.body);
+  const {parent,view}=await verifyAnswer(t,f,old,response.json<OwnerQuestion>(),requestId);
+  cleanParent(parent,view);
+  assert.equal(f.calls.length,1);
+  assert.ok(!f.calls.some(turn=>turn.members.some(m=>m.id===old.a.id)));
+});
+
+const violet='I inspected the violet filter.';
+async function twoPassages(f:AutonomyFixture,second=violet){
+  const morning=dialogue+' The technician recorded the room temperature before the test.\n';
+  const afternoon='SPEAKER_01: '+second+' The afternoon report includes a calibration reading and the final alignment check.';
+  const a=await f.add('shifts',morning+afternoon);
+  const selected=await f.create([a],[],undefined,256);
+  assert.deepEqual(selected.batches.map(b=>b.evidenceRanges),[
+    [{id:a.id,offset:0,length:morning.length}],[{id:a.id,offset:morning.length,length:afternoon.length}],
+  ]);
+  return {a,selected};
+}
+
+test('C1 retiring a queued replay cannot deadlock a genuine reply on another passage',async t=>{
+  const f=await topicReadyFixture(t),{a,selected}=await twoPassages(f);
+  const {job,questions}=await historical(t,f,selected,{question:m=>m.offset
+    ?question(a.id,violet,'Who inspected the violet filter?').question:proposal(a.id)});
+  assert.equal(questions.length,2);
+  const [other,replay]=[quote,violet].map(span=>({a,job,...commands(f,job.id,questions.find(q=>q.evidence[0].quote===span)!)}));
+  const {store:{db},memoryPipeline:{engine}}=f.node,cancel=engine.cancel.bind(engine);
+  const release=Promise.withResolvers<void>();
+  let candidate:string|undefined,retiring=false,contended=false;
+  const {discovery,monitor,victims}=watchReplay(t,f,job.id,id=>{candidate=id;return release.promise;});
+  // The unknown reply has committed. Hold its retirement transaction until
+  // PostgreSQL sees the independent reply waiting on this very backend.
+  const barrier=t.mock.method(engine,'cancel',async(...args:Parameters<typeof cancel>)=>{
+    if(args[0]===candidate&&args[2]==='memory_attribution_resolved'&&!retiring){
+      assert.ok(db.inTransaction);
+      retiring=true;
+      await t.waitFor(async()=>assert.ok(await db.get(`SELECT 1 FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid','advisory')
+        AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`)),{timeout:10_000});
+      contended=true;
+    }
+    return cancel(...args);
+  });
+  f.respond(({members:[m]})=>({json:{memories:m.offset?[]:[observation(m.id,quote,choice.answer)]}}));
+  let response;
+  try{
+    const accepted=await replay.retry();assert.equal(accepted.statusCode,202,accepted.body);
+    await t.waitFor(()=>assert.ok(candidate),{timeout:10_000});
+    assert.equal((await engine.get(candidate!))?.state,'waiting');
+    assert.deepEqual(await other.read(),other.pending);
+    [,response]=await Promise.all([replay.close('unknown'),(async()=>{
+      await t.waitFor(()=>assert.ok(retiring),{timeout:10_000});
+      assert.equal((await replay.read()).state,'closed');
+      return answer(f,other,randomUUID());
+    })()]);
+  }finally{
+    release.resolve();discovery.mock.restore();barrier.mock.restore();monitor.mock.restore();
+  }
+  assert.ok(contended,'the two reply paths must actually contend');
+  assert.deepEqual({http:response.statusCode,deadlocks:victims.size},{http:200,deadlocks:0});
+  const saved=response.json<OwnerQuestion>();
+  assert.equal(saved.state,'answered');assert.equal(saved.messages.at(-1)?.text,choice.answer);
+  assert.ok(saved.continuationId);assert.deepEqual(await other.read(),saved);
+  assert.equal((await f.node.materials.get(a.material.id))?.attributionContext?.itemAnnotations?.[0].note,choice.answer);
+  assert.ok(['cancelled','superseded'].includes((await engine.get(candidate!))!.state));
+  const child=await settle(f,saved.continuationId.slice('memory:'.length)),revised=saved.evidence[0].id;
+  assert.notEqual(revised,a.id);
+  assert.deepEqual([child.continuationOf,child.status,child.memoryCount],[job.id,'completed',1]);
+  assert.deepEqual(await f.checkpoints(),[revised,revised]);
+  assert.deepEqual(f.calls.flatMap(turn=>turn.members.map(m=>m.id)),[revised,revised]);
+  assert.deepEqual((await published(f)).map(card=>card.id),child.memoryIds);
+  cleanParent(await settle(f,job.id),await operation(t,f,job.id));
+});
+
+for(const action of ['unknown','ignore'] as const)test('C2 identical declaration prompts keep separate passages on '+action,async t=>{
+  const f=await autonomyFixture(t),second=action==='unknown'?violet:quote;
+  const {a,selected}=await twoPassages(f,second);
+  // The same wording can even recur at a different position in the transcript.
+  f.respond(({members:[m]})=>{
+    const row=question(a.id,m.offset?second:quote,'Do you want to claim this statement as your own?');
+    row.question.purpose='decision';
+    row.question.choices=[{id:'mine',declaration:'my_words'},{id:'theirs',declaration:'not_my_words'}];
+    return {json:{memories:[],coverage:[row]}};
+  });
+  const job=await f.run(selected.id),questions=await f.questions(job.id);
+  assert.equal(job.status,'waiting_for_input',job.errorCode);
+  const [first,next]=job.batches.map(b=>b.coverage![0].questionId);
+  const shown=commands(f,job.id,questions.find(q=>q.id===first)!);
+  assert.equal(shown.pending.evidence[0].quote,quote);
+  await shown.close(action);
+  const current=await settle(f,job.id);
+  assert.equal((await shown.read()).state,action==='unknown'?'closed':'ignored');
+  assert.deepEqual(current.batches.map(b=>b.coverage![0].state),['no_candidates','needs_owner_input']);
+  assert.deepEqual(await checkpointKeys(f,a.id),[job.authorizedChunks[0].key]);
+  assert.equal(current.status,'waiting_for_input');
+  assert.equal(questions.length,2);assert.notEqual(first,next);
+  const other=commands(f,job.id,questions.find(q=>q.id===next)!);
+  assert.equal(other.pending.prompt,shown.pending.prompt);
+  assert.deepEqual(other.pending.choices,shown.pending.choices);
+  assert.equal(other.pending.evidence[0].quote,second);
+  assert.deepEqual(await other.read(),other.pending);
+  await other.close('defer');assert.equal((await other.read()).state,'deferred');
+  assert.equal(f.calls.length,2);assert.deepEqual(await published(f),[]);
+});
+
+async function failedReplay(f:AutonomyFixture,old:Wait,failPhase=false){
+  const before=await f.checkpoints(),prior=await published(f),calls=f.calls.length;
+  f.respond(turn=>{
+    assert.deepEqual(turn.members.map(m=>m.id),[old.a.id]);
+    return {json:{memories:[report(old.a.id)]}};
+  });
+  const restore=await rejectPgWrites(f.node.store,failPhase?'memory_phase_drafts':'memory_checkpoints');
+  let job;
+  try{
+    const accepted=await old.retry();
+    assert.equal(accepted.statusCode,202,accepted.body);
+    job=await settle(f,old.job.id);
+  }finally{await restore();}
+  assert.equal(job.status,'waiting_for_input');
+  const added=job.batches.filter(b=>!old.job.batches.some(prior=>prior.id===b.id));
+  assert.equal(added.length,1);
+  const [failed]=added;
+  assert.deepEqual([failed.status,failed.errorCode],['failed',failPhase?'memory_phase_failed':'memory_publication_failed']);
+  assert.equal(failed.failureReceipt?.stepId,failed.id);
+  assert.equal(f.calls.length,calls+1);
+  assert.deepEqual(await old.read(),old.pending);
+  assert.deepEqual(await f.checkpoints(),before);
+  assert.deepEqual(await published(f),prior);
+  return failed;
+}
+
+// Script only the two generated model failures missing from the cohort.
+// Keep the sibling executions, failure receipts and successful publication real.
+async function withSiblings(t:TestContext,f:AutonomyFixture){
+  const a=await f.add('trial',dialogue);
+  const checked=await f.add('checked','Gauge calibrated.'.padEnd(256,'x'));
+  const invalid=await f.add('invalid','Window inspected.'.padEnd(256,'x'));
+  const failed=await f.add('failed','Lens replaced.'.padEnd(256,'x'));
+  const selected=await f.create([a,checked,invalid,failed],[],undefined,256);
+  assert.equal(selected.batches.length,4);
+  const phases=f.node.memoryPipeline['options'].phases,query=phases.query.bind(phases);
+  const model=t.mock.method(phases,'query',async (input:Parameters<typeof query>[0])=>{
+    if(input.evidenceIds[0]===invalid.id)throw new StoreError('Generated invalid model output',502);
+    if(input.evidenceIds[0]===failed.id)throw Error('Generated model failure');
+    return query(input);
+  });
+  f.respond(turn=>{
+    assert.deepEqual(turn.members.map(m=>m.id),[checked.id]);
+    return {json:{memories:[observation(checked.id,'Gauge calibrated.')]}};
+  });
+  const {job,questions}=await historical(t,f,selected,{question:m=>m.id===a.id?proposal(a.id):undefined})
+    .finally(()=>model.mock.restore());
+  assert.equal(questions.length,1);
+  assert.equal(job.memoryCount,1);
+  assert.deepEqual(await f.checkpoints(),[checked.id]);
+  assert.deepEqual(job.batches.filter(b=>b.status==='failed').map(b=>b.failureReceipt?.code).sort(),
+    ['invalid_model_output','model_failed']);
+  return {a,job,...commands(f,job.id,questions[0])};
+}
+
+test('E3a in-flight replay cannot publish late or leave the answered operation open',async t=>{
+  const f=await topicReadyFixture(t),old=await waiting(t,f,'in-flight',{proposal});
+  const release=Promise.withResolvers<void>(),requestId=randomUUID();
+  let entered=false,response;
+  f.respond(async turn=>{
+    const [target]=turn.members;
+    if(target.id!==old.a.id)return {json:{memories:[observation(target.id)]}};
+    entered=true;
+    await release.promise;
+    return {json:{memories:[report(old.a.id)]}};
+  });
+  try{
+    const accepted=await old.retry();
+    assert.equal(accepted.statusCode,202,accepted.body);
+    await t.waitFor(()=>assert.ok(entered),{timeout:10_000});
+    assert.deepEqual(await old.read(),old.pending);
+    response=await answer(f,old,requestId);
+    assert.equal(response.statusCode,200,response.body);
+  }finally{release.resolve();}
+  const {parent,view,child}=await verifyAnswer(t,f,old,response.json<OwnerQuestion>(),requestId);
+  cleanParent(parent,view);
+  assert.deepEqual(f.calls.map(turn=>turn.members.map(m=>m.id)),[[old.a.id],child.evidenceIds]);
+  await f.restart();
+  cleanParent(await f.node.memoryPipeline.get(parent.id),await operation(t,f,parent.id));
+  assert.deepEqual((await published(f)).map(m=>m.id),child.memoryIds);
+});
+
+for(const {scenario,siblings,failPhase} of [
+  {scenario:'E3b checkpoint rollback'},
+  {scenario:'E3c phase rollback',failPhase:true},
+  {scenario:'E3d checkpoint rollback with siblings',siblings:true},
+])test(scenario+' followed by a real answer retires only the obsolete failure',async t=>{
+  const f=await topicReadyFixture(t);
+  const old=siblings?await withSiblings(t,f):await waiting(t,f,'failed',{proposal});
+  const before=await operation(t,f,old.job.id),prior=await published(f);
+  const peers=old.job.batches.filter(b=>b.evidenceRanges.every(r=>r.id!==old.a.id));
+  const replay=await failedReplay(f,old,failPhase);
+  const failures=problems(await operation(t,f,old.job.id)).filter(step=>!before.steps.some(s=>s.id===step.id));
+  assert.ok(failures.some(step=>step.id===replay.id&&step.state==='failed'));
+  assert.equal(failures.some(step=>step.kind==='memory.extract'&&step.state==='failed'),Boolean(failPhase));
+  const receipts=await Promise.all(failures.map(step=>f.node.memoryPipeline.engine.failure(step.id)));
+  assert.deepEqual(receipts.map(receipt=>receipt?.stepId),failures.map(step=>step.id));
+  const calls=f.calls.length,requestId=randomUUID();
+  f.respond(turn=>{
+    assert.equal(turn.members.length,1);
+    assert.notEqual(turn.members[0].id,old.a.id);
+    return {json:{memories:[observation(turn.members[0].id)]}};
+  });
+  const response=await answer(f,old,requestId);
+  assert.equal(response.statusCode,200,response.body);
+  const saved=response.json<OwnerQuestion>();
+  const {parent,view,child}=await verifyAnswer(t,f,old,saved,requestId);
+  const inspect=async(job:MemoryJobDetail,view:OperationDetail)=>{
+    assert.equal((await old.read()).continuationId,'memory:'+child.id);
+    assert.ok(view.steps.some(step=>step.id===child.batches[0].id&&step.current&&step.state==='succeeded'));
+    for(const peer of peers){
+      assert.deepEqual(job.batches.find(b=>b.id===peer.id),peer);
+      assert.deepEqual(view.steps.find(s=>s.id===peer.id),before.steps.find(s=>s.id===peer.id));
+    }
+    for(const card of prior)assert.deepEqual(await f.node.memories.get(card.id),card);
+    assert.equal(job.failedBatches,old.job.failedBatches);
+    assert.deepEqual(problems(view),problems(before),'only earlier independent failures may remain current');
+    assert.equal(view.operation.counts.failed,before.operation.counts.failed);
+    assert.ok(!failures.some(step=>step.id===job.failureReceipt?.stepId));
+    assert.deepEqual(await Promise.all(failures.map(step=>f.node.memoryPipeline.engine.failure(step.id))),receipts,
+      'retain the historical batch and phase diagnoses');
+    if(siblings){
+      assert.equal(job.status,'failed');
+      assert.equal(view.operation.state,'failed');
+    }else cleanParent(job,view);
+    assert.equal(f.calls.length,calls+1);
+  };
+  await inspect(parent,view);
+  await f.restart();
+  await inspect(await f.node.memoryPipeline.get(old.job.id),await operation(t,f,old.job.id));
+});
+
+test('E4 a deferral before the first worker proposal read preserves private work and another replay',async t=>{
+  const f=await autonomyFixture(t),a=await f.add('first',dialogue),b=await f.add('second','Second trial. '+dialogue);
+  const workPackage={id:'generated-trials',goal:'Compare two trials',instruction:'Keep the records separate.'};
+  const selected=await withFixtureOwnerModelWork(f.node,()=>f.node.memoryPipeline.create({
+    workPackage,evidenceIds:[a.id,b.id],evidenceRanges:[range(a),range(b)],
+    recipes:[SINGLE_PASS_PERSONAL_RECIPE],contextTime:at,timeZone:'UTC',
+  }));
+  const {job,questions}=await historical(t,f,selected,{question:m=>proposal(m.id)});
+  assert.equal(questions.length,2);
+  const [first,other]=[a,b].map(record=>commands(f,job.id,questions.find(q=>q.materialRef===record.material.ref)!));
+  const handler=f.node.memoryPipeline['ownerQuestions'];
+  assert.ok(handler?.proposal);
+  const read=handler.proposal;
+  let reached=false;
+  const release=Promise.withResolvers<void>();
+  // Admission already validated the open revision in its own transaction.
+  // Suspend the next check before reading the question, with no model in flight.
+  handler.proposal=async scope=>{
+    if(!f.node.store.db.inTransaction&&scope.questionId===first.pending.id&&!reached){
+      reached=true;
+      await release.promise;
+    }
+    return read.call(handler,scope);
+  };
+  try{
+    const accepted=await first.retry();
+    assert.equal(accepted.statusCode,202,accepted.body);
+    await t.waitFor(()=>assert.ok(reached),{timeout:10_000});
+    await first.close('defer');
+  }finally{release.resolve();handler.proposal=read;}
+  const paused=await settle(f,job.id),deferred=await first.read();
+  assert.equal(deferred.state,'deferred');
+  assert.equal(deferred.revision,first.pending.revision+1);
+  assert.equal(deferred.messages.filter(m=>m.role==='user').length,1);
+  assert.equal(deferred.continuationId,undefined);
+  assert.deepEqual(await other.read(),other.pending);
+  assert.equal((await f.node.materials.get(a.material.id))?.ref,a.material.ref);
+  assert.deepEqual(await published(f),[]);
+  assert.deepEqual(await f.checkpoints(),[]);
+  assert.equal(f.calls.length,0);
+  const privateState=await f.node.store.db.get(
+    "SELECT coalesce((json->>'privateRetired')::boolean,false) retired FROM memory_jobs WHERE id=$1",[job.id]);
+
+  await f.restart();
+  assert.deepEqual(await first.read(),deferred);
+  assert.equal((await f.api('POST',first.path,{...first.command,requestId:randomUUID()})).statusCode,409);
+  f.respond(turn=>{
+    assert.deepEqual(turn.members.map(m=>m.id),[b.id]);
+    if(!turn.results.length&&turn.toolNames.includes('context_evidence_catalog'))
+      return {tool:'context_evidence_catalog',args:{offset:0,length:8}};
+    return {json:{memories:[observation(b.id)]}};
+  });
+  const accepted=await other.retry();
+  assert.deepEqual({
+    status:paused.status,workPackage:paused.workPackage,retired:privateState?.retired,
+    evidenceChanged:paused.batches.some(batch=>batch.errorCode==='evidence_changed'),other:accepted.statusCode,
+  },{status:'waiting_for_input',workPackage,retired:false,evidenceChanged:false,other:202});
+  const partial=await settle(f,job.id);
+  assert.equal(partial.status,'waiting_for_input');
+  assert.deepEqual(await first.read(),deferred);
+  assert.equal((await other.read()).state,'superseded');
+  assert.deepEqual(await f.checkpoints(),[b.id]);
+  assert.deepEqual((await published(f)).map(m=>m.evidenceIds),[[b.id]]);
+  await commands(f,job.id,deferred).close('unknown');
+  assert.equal((await settle(f,job.id)).status,'completed');
+  assert.equal((await operation(t,f,job.id)).operation.state,'succeeded');
+  assert.deepEqual(await f.checkpoints(),[a.id,b.id].sort());
+});
+
+// Inspect the actual successful phase before final publication can prune it.
+// The reader checks both the durable input hash and the output digest.
+async function extraction(f:AutonomyFixture,batchId:string){
+  const [row,...rest]=await f.node.store.db.all<{id:string;input:{generation:string;inputHash:string}}>(
+    `SELECT id,input FROM jobs WHERE active AND state='succeeded' AND input->>'batchId'=$1
+      AND input->>'phase'='extract' AND kind LIKE 'memory.phase.%'`,[batchId]);
+  assert.ok(row);
+  assert.equal(rest.length,0);
+  const saved=await f.node.memoryPipeline['phaseOutputs'].read<{
+    result:QueryResult;rawDraft:QueryResult;reviewReceipt:MemoryReviewReceipt;draftKey:string;
+  }>(row.id,row.input.inputHash);
+  assert.ok(saved?.rawDraft);
+  assert.equal(saved.reviewReceipt.decision,'not_required');
+  assert.equal(saved.reviewReceipt.draftRunId,saved.result.runId);
+  assert.equal(saved.reviewReceipt.resultHash,sha256(saved.result.answer));
+  return {...row,...saved};
+}
+
+test('E5a a new replay command after checkpoint rollback reuses the successful extraction and both command receipts',async t=>{
+  const f=await autonomyFixture(t);
+  const old=await waiting(t,f,'checkpoint',{memories:id=>[observation(id)]});
+  const [prior]=await published(f),[parent]=old.job.batches;
+  assert.ok(prior.reviewReceipt);
+  const failed=await failedReplay(f,old),saved=await extraction(f,failed.id);
+  assert.equal(failed.attempts,1);
+  await f.restart();
+  assert.equal((await old.retry()).statusCode,202);
+  assert.deepEqual(await old.read(),old.pending);
+  assert.deepEqual(await extraction(f,failed.id),saved);
+  const fresh={...old.command,requestId:randomUUID()};
+  const accepted=await f.api('POST',old.path,fresh);
+  assert.equal(accepted.statusCode,202,accepted.body);
+  const done=await settle(f,old.job.id);
+  assert.equal(done.status,'completed',done.errorCode);
+  assert.equal((await operation(t,f,done.id)).operation.state,'succeeded');
+  assert.equal(done.batches.length,2);
+  const original=done.batches.find(b=>b.id===parent.id)!,child=done.batches.find(b=>b.id===failed.id)!;
+  assert.deepEqual(original.reviewReceipt,parent.reviewReceipt);
+  assert.deepEqual(await f.node.memories.get(prior.id),prior);
+  assert.deepEqual(await f.checkpoints(),[old.a.id]);
+  assert.equal((await old.read()).state,'superseded');
+  assert.equal(done.memoryCount,2);
+  assert.deepEqual([...original.coverage![0].memoryIds].sort(),[...done.memoryIds].sort());
+  const added=await f.node.memories.get(child.memoryIds[0]);
+  assert.equal(added.statement,report(old.a.id).statement);
+  await f.restart();
+  for(const command of [old.command,fresh]){
+    assert.equal((await f.api('POST',old.path,command)).statusCode,202);
+    assert.equal((await f.api('POST',old.path,{...command,expectedRevision:command.expectedRevision+1})).statusCode,409);
+  }
+  const persisted=await f.node.memoryPipeline.get(done.id);
+  assert.deepEqual(persisted.memoryIds,done.memoryIds);
+  assert.deepEqual(persisted.batches.map(b=>b.reviewReceipt),[parent.reviewReceipt,child.reviewReceipt]);
+  assert.deepEqual({calls:f.calls.length,attempts:child.attempts,run:added.runId,receipt:child.reviewReceipt},
+    {calls:1,attempts:failed.attempts,run:saved.result.runId,receipt:saved.reviewReceipt});
+  assert.deepEqual(added.reviewReceipt,saved.reviewReceipt);
+});
+
+// Simulate only the pre-upgrade host's acceptance of an unproven owner
+// claim. This result must stop in private phase storage, before publication.
+async function legacyOwnerClaim(t:TestContext,f:AutonomyFixture,selected:MemoryJobDetail){
+  const [batch]=selected.batches,[{id}]=batch.evidenceRanges;
+  const phases=f.node.memoryPipeline['phaseOutputs'],run=phases.run.bind(phases);
+  const claim={...observation(id,quote,'The owner tested the amber lens.'),
+    admission:{...observation(id).admission,layer:'memory',attribution:'user'}};
+  const [record]=await f.node.memories.readCurrentEvidence([id]);
+  const rawDraft:QueryResult={runId:randomUUID(),answer:JSON.stringify({memories:[claim]}),trace:[],
+    citations:[{id,capturedAt:record.capturedAt,appName:record.appName,excerpt:''}]};
+  const result=await reviewMemory({question:'Generated pre-upgrade extraction',skill:'memory-strategy',
+    responseMode:'memory-extraction',contextTime:at,evidenceIds:[id],evidenceRanges:batch.evidenceRanges,
+    validateOutput:async value=>{
+      claimSchema.parse(JSON.parse(value.answer).memories[0]);
+      assert.equal(readMemoryWorkCoverage(value,batch.coverage!,()=>record.ocrText).coverage[0].state,'checked');
+      return undefined;
+    },
+  },rawDraft,async()=>{throw Error('Direct recipe');},{strategy:null,recipe:batch.strategy,deletions:f.node.memories.deletions});
+  const reviewReceipt=memoryReviewReceipt(result)!;
+  const legacy=t.mock.method(phases,'run',async (options:Parameters<typeof run>[0])=>{
+    assert.equal(options.batchId,batch.id);
+    assert.equal(options.phase,'extract');
+    const job=await f.node.memoryPipeline.get(selected.id);
+    const draftKey=sha256(JSON.stringify(['memory-extraction-draft@3',options.generation,job.skillVersion,job.configuration!.fingerprint,[],[]]));
+    await run({...options,execute:async()=>({result,rawDraft,draftKey,reviewReceipt,draftOrigin:'mote'})});
+    throw new ExecutionFailure('permanent','memory_publication_failed');
+  });
+  try{return await f.run(selected.id);}
+  finally{legacy.mock.restore();}
+}
+
+// Reproduce the pre-E memory-generation@4 tuple for a single text target
+// with no context, artifacts or owner declaration. Only setup uses the old
+// host configuration. The retry runs after a clean application restart.
+async function legacyPublication(t:TestContext,f:AutonomyFixture,unsafe:boolean){
+  const a=unsafe?await f.add('legacy',dialogue):await f.add('legacy',fact,'authored');
+  const selected=await f.create([a]);
+  const pipeline=f.node.memoryPipeline,batch=await pipeline['batch'](selected.batches[0].id);
+  const {byChunk}=await pipeline['resolveGeneration'](selected,batch,batch.chunks);
+  const binding=batch.strategy!;
+  const generation=sha256(JSON.stringify(['memory-generation@4',binding.workContract,
+    binding.extract.id,binding.extract.version.split('.')[0],[...byChunk.values()].sort()]));
+  const provider=pipeline['ownerQuestions'];
+  assert.ok(provider);
+  f.respond(()=>({json:{memories:[observation(a.id)]}}));
+  pipeline.setOwnerQuestionHandler(undefined);
+  let failed;
+  try{failed=unsafe?await legacyOwnerClaim(t,f,selected):await failCheckpoint(f,selected.id);}
+  finally{pipeline.setOwnerQuestionHandler(provider);}
+  assert.equal(failed.errorCode,'memory_publication_failed');
+  assert.equal(failed.batches[0].generationContract,generation);
+  const saved=await extraction(f,batch.id);
+  const draftKey=sha256(JSON.stringify(['memory-extraction-draft@3',generation,failed.skillVersion,failed.configuration!.fingerprint,[],[]]));
+  assert.equal(saved.input.generation,generation);
+  assert.equal(saved.draftKey,draftKey);
+  assert.equal(saved.input.inputHash,sha256(JSON.stringify(['memory-direct-extraction@1',draftKey,saved.reviewReceipt.deletionSnapshot])));
+  assert.deepEqual(await published(f),[]);
+  assert.deepEqual(await f.checkpoints(),[]);
+  assert.equal(f.calls.length,unsafe?0:1);
+  await f.restart();
+  return {a,failed,saved};
+}
+
+for(const unsafe of [false,true])test(unsafe?
+  'E5c pre-upgrade owner attribution from a speaker label must never migrate as proof':
+  'E5b an unchanged pre-upgrade neutral observation can resume publication after current validation',async t=>{
+  const f=await autonomyFixture(t),{a,failed,saved}=await legacyPublication(t,f,unsafe);
+  const neutral=observation(a.id),before=f.calls.length;
+  const validate=()=>f.node.memories.extract(saved.result,'generated-autonomy',{validateOnly:true,
+    profile:'personal',workContract:'range-evaluation@1',evidenceRanges:[range(a)]});
+  if(unsafe)await assert.rejects(validate,error=>error instanceof MemoryOutputValidationError&&
+    error.code==='scope'&&error.details.problem==='ambiguous_attribution');
+  else await validate();
+  f.respond(turn=>{
+    assert.deepEqual(turn.members.map(m=>m.id),[a.id]);
+    assert.ok(!turn.wire.includes('The owner tested the amber lens.'));
+    return {json:{memories:[neutral]}};
+  });
+  const done=await ordinaryRetry(f,failed.id);
+  assert.equal(done.status,'completed',done.errorCode);
+  assert.equal((await operation(t,f,done.id)).operation.state,'succeeded');
+  assert.deepEqual(await f.checkpoints(),[a.id]);
+  assert.deepEqual(await f.questions(done.id),[]);
+  const cards=await published(f);
+  assert.deepEqual(cards.map(m=>[m.statement,m.admission.attribution,m.admission.layer]),
+    [[neutral.statement,'observed','observation']]);
+  assert.equal((await f.node.store.db.get('SELECT count(*) n FROM memories'))!.n,1);
+  assert.ok(cards[0].reviewReceipt?.resultHash);
+  if(unsafe){
+    assert.equal(f.calls.length-before,1,'an unsupported legacy claim requires current assessment');
+    assert.notEqual(cards[0].runId,saved.result.runId);
+    assert.notEqual(cards[0].reviewReceipt?.resultHash,saved.reviewReceipt.resultHash);
+  }else{
+    assert.equal(f.calls.length-before,0,'unchanged neutral proof can be revalidated locally');
+    assert.equal(cards[0].runId,saved.result.runId);
+    assert.deepEqual(cards[0].reviewReceipt,saved.reviewReceipt);
+  }
+});
+
+const first='The K7 indicator flashed twice.';
+const passage=(id:string,quote:string,offset:number,statement:string)=>({
+  ...observation(id,quote,statement),evidence:[{id,quote,offset}],
+});
+
+async function priorLog(t:TestContext,f:AutonomyFixture,second:string){
+  const a=await f.add('log',first+' '+second,'authored');
+  const original=passage(a.id,first,0,first);
+  f.respond(()=>({json:{memories:[original]}}));
+  // A strict prefix gives the prior publication its own genuine checkpoint.
+  const job=await f.run((await f.create([{id:a.id,text:first}])).id);
+  assert.equal(job.status,'completed',job.errorCode);
+  assert.equal((await operation(t,f,job.id)).operation.state,'succeeded');
+  const prior=await f.node.memories.get(job.memoryIds[0]);
+  assert.ok(prior.reviewReceipt?.resultHash);
+  assert.deepEqual(prior.evidence.map(e=>[e.quote,e.offset]),[[first,0]]);
+  const correct=async()=>{
+    const response=await f.api('POST','/api/memories/'+prior.id+'/correct',{version:prior.version,
+      title:'Morning run',statement:'The morning indicator flashed once. The log was wrong.'});
+    assert.equal(response.statusCode,200,response.body);
+    const kept=await f.node.memories.get(response.json().id);
+    assert.equal(kept.correction?.memoryId,prior.id);
+    assert.equal((await f.node.memories.get(prior.id)).supersededBy,kept.id);
+    return kept;
+  };
+  return {a,prior,original,correct,checkpoints:()=>checkpointKeys(f,a.id),oldKey:job.authorizedChunks[0].key};
+}
+
+async function priorObservation(t:TestContext,f:AutonomyFixture,second:string){
+  const {a,prior,original,correct,checkpoints,oldKey}=await priorLog(t,f,second);
+  const selected=await f.create([a]);
+  assert.deepEqual(selected.batches.map(b=>b.evidenceRanges),[[range(a)]]);
+  const newKey=selected.authorizedChunks[0].key;
+  assert.notEqual(oldKey,newKey);
+  assert.deepEqual(await checkpoints(),[oldKey]);
+  const verify=async(done:MemoryJobDetail,kept:Memory,expected:ReturnType<typeof passage>)=>{
+    assert.equal(done.status,'completed',done.errorCode);
+    assert.equal((await operation(t,f,done.id)).operation.state,'succeeded');
+    assert.deepEqual(await checkpoints(),[oldKey,newKey].sort());
+    assert.deepEqual(await f.node.memories.get(kept.id),kept);
+    const history=await f.node.memories.get(prior.id);
+    assert.equal(history.supersededBy,kept.id);
+    assert.deepEqual(history.reviewReceipt,prior.reviewReceipt);
+    const cards=await published(f);
+    assert.deepEqual(cards.map(m=>m.statement).sort(),[kept.statement,expected.statement].sort());
+    const independent=cards.find(m=>m.id!==kept.id)!;
+    assert.deepEqual(independent.evidence.map(({id,quote,offset})=>({id,quote,offset})),expected.evidence);
+    assert.deepEqual(done.memoryIds,[independent.id]);
+    assert.deepEqual(done.batches[0].coverage?.map(m=>[m.state,m.memoryIds]),[['checked',[independent.id]]]);
+    assert.ok(independent.reviewReceipt?.resultHash);
+    assert.deepEqual(done.batches[0].reviewReceipt,independent.reviewReceipt);
+    assert.equal((await f.node.store.db.get('SELECT count(*) n FROM memories'))!.n,3);
+    return independent;
+  };
+  return {a,selected,original,correct,verify,checkpoints,oldKey};
+}
+
+test('E6 a correction after durable extraction cannot poison ordinary publication retry',async t=>{
+  const f=await autonomyFixture(t),second='The afternoon run used a spare indicator.';
+  const old=await priorObservation(t,f,second);
+  const independent=passage(old.a.id,second,first.length+1,second);
+  f.respond(()=>({json:{memories:[old.original,independent]}}));
+  // The ordinary job has a durable, reviewed two-candidate extraction. The
+  // owner's only intervening action is to correct the first candidate's proof.
+  const failed=await failCheckpoint(f,old.selected.id),saved=await extraction(f,failed.batches[0].id);
+  assert.deepEqual(JSON.parse(saved.result.answer).memories.map((m:Memory)=>m.statement),
+    [old.original.statement,independent.statement]);
+  assert.equal(f.calls.length,2);
+  const kept=await old.correct();
+  assert.deepEqual(await published(f),[kept]);
+  assert.deepEqual(await old.checkpoints(),[old.oldKey]);
+  await f.restart();
+  const done=await ordinaryRetry(f,failed.id);
+  const card=await old.verify(done,kept,independent);
+  assert.equal(f.calls.length,2,'recheck the saved raw draft without regenerating it');
+  assert.equal(card.runId,saved.result.runId);
+  assert.notEqual(card.reviewReceipt?.resultHash,saved.reviewReceipt.resultHash);
+});
+
+for(const offset of [null,undefined])test('C3 correction retry resolves a disjoint unique quote with '+(offset===null?'null':'omitted')+' offset',async t=>{
+  const f=await autonomyFixture(t),second='The afternoon run used a spare indicator.';
+  const old=await priorObservation(t,f,second),id=old.a.id;
+  const independent=passage(id,second,first.length+1,second);
+  f.respond(()=>({json:{memories:[old.original,{...independent,evidence:[{id,quote:second,offset}]}]}}));
+  const failed=await failCheckpoint(f,old.selected.id),saved=await extraction(f,failed.batches[0].id);
+  const draft=JSON.parse(saved.result.answer);
+  assert.equal(draft.coverage,undefined);
+  assert.equal(draft.memories[1].evidence[0].offset,offset);
+  const kept=await old.correct();
+  await f.restart();
+  const card=await old.verify(await ordinaryRetry(f,failed.id),kept,independent);
+  assert.equal(f.calls.length,2);assert.equal(card.runId,saved.result.runId);
+  assert.notEqual(card.reviewReceipt?.resultHash,saved.reviewReceipt.resultHash);
+});
+
+for(const indexed of [false,true])test('C4 correction retry accounts for disjoint targets sharing one ID '+(indexed?'with':'without')+' indexes',async t=>{
+  const f=await autonomyFixture(t),second='Afternoon repeat. '+first;
+  const old=await priorLog(t,f,second),{a}=old;
+  // Include the separator so the first target differs from the prior checkpoint.
+  const start=first.length+1,ranges=[{id:a.id,offset:0,length:start},{id:a.id,offset:start,length:second.length}];
+  const selected=await withFixtureOwnerModelWork(f.node,()=>f.node.memoryPipeline.create({
+    evidenceIds:[a.id],evidenceRanges:ranges,recipes:[SINGLE_PASS_PERSONAL_RECIPE],contextTime:at,timeZone:'UTC',
+  }));
+  assert.deepEqual(selected.batches.map(b=>b.evidenceRanges),[ranges]);
+  const repeated=passage(a.id,first,a.text.lastIndexOf(first),'Two flashes were recorded in the afternoon.');
+  const coverage=ranges.map((_,i)=>({key:memoryTargetAnchor(i),state:'checked',...(indexed?{candidateIndexes:[i]}:{})}));
+  f.respond(()=>({json:{memories:[old.original,repeated],coverage}}));
+  const failed=await failCheckpoint(f,selected.id),saved=await extraction(f,failed.batches[0].id);
+  const draft=JSON.parse(saved.result.answer);
+  assert.deepEqual(draft.coverage,coverage.map((row,i)=>({...row,key:selected.batches[0].coverage![i].key})));
+  assert.deepEqual(draft.memories.map((m:Memory)=>m.evidence),[old.original.evidence,repeated.evidence]);
+  const kept=await old.correct();
+  assert.deepEqual(await old.checkpoints(),[old.oldKey]);
+  await f.restart();
+  const done=await ordinaryRetry(f,failed.id);
+  assert.equal(done.status,'completed',done.errorCode);
+  assert.equal(f.calls.length,2);assert.equal(done.memoryIds.length,1);
+  const card=await f.node.memories.get(done.memoryIds[0]);
+  assert.deepEqual(done.batches[0].coverage?.map(m=>[m.offset,m.state,m.memoryIds]),
+    [[0,'no_candidates',[]],[start,'checked',[card.id]]]);
+  assert.deepEqual(card.evidence.map(({id,quote,offset})=>({id,quote,offset})),repeated.evidence);
+  assert.equal(card.statement,repeated.statement);assert.equal(card.runId,saved.result.runId);
+  assert.deepEqual((await published(f)).map(m=>m.id).sort(),[kept.id,card.id].sort());
+  assert.deepEqual(await old.checkpoints(),[old.oldKey,...selected.authorizedChunks.map(c=>c.key)].sort());
+});
+
+test('E7 explicit disjoint offsets preserve repeated wording while the corrected occurrence stays suppressed',async t=>{
+  const f=await autonomyFixture(t),second='Afternoon repeat. '+first;
+  const old=await priorObservation(t,f,second),kept=await old.correct();
+  const repeated=passage(old.a.id,first,old.a.text.lastIndexOf(first),'Two flashes were recorded in the afternoon.');
+  const overlap=passage(old.a.id,'flashed twice.',first.indexOf('flashed'),'The morning log reported two flashes.');
+  assert.ok(repeated.evidence[0].offset>=first.length);
+  f.respond(()=>({json:{memories:[old.original,overlap,repeated],
+    coverage:[{key:'T01',state:'checked',candidateIndexes:[0,1,2]}]}}));
+  const done=await f.run(old.selected.id);
+  await old.verify(done,kept,repeated);
+  assert.equal(f.calls.length,2);
+});

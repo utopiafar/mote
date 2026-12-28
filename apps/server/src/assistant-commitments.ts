@@ -1,3 +1,4 @@
+import {unresolvedOwnerSpeech} from './memory-attribution-proof.js';
 import {asyncEvery,asyncSome,asyncMap} from './async-collections.js';
 import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import {z} from 'zod';
@@ -46,6 +47,12 @@ export const commitmentProposalSchema=z.object({...common,kind:z.enum(['commitme
 export const commitmentCorrectionSchema=z.object({...common,targetEventId:uuid}).strict().refine(value=>Object.keys(value.changes).length>0,{message:'A correction needs a changed field'});
 export type CommitmentProposal=z.infer<typeof commitmentProposalSchema>;
 export type CommitmentCorrection=z.infer<typeof commitmentCorrectionSchema>;
+// Match the timeline projection. A direction change can transfer an existing
+// obligation without a status event. Omitting direction preserves its party.
+export function establishesOwnerCommitment(event:Pick<CommitmentProposal,'direction'|'changes'>,prior?:Commitment){
+ const direction=event.direction??prior?.direction??'mine';
+ return direction==='mine'&&(!prior||prior.direction!==direction||event.changes.status==='confirmed');
+}
 type Body=((CommitmentProposal&{origin:'proposal'})|(CommitmentCorrection&{origin:'owner'}))&{historicalEvidenceIds?:string[]};
 type Row={seq:number;id:string;cursor_key:string;revision:number;created_at:string;updated_at:string};
 type EventRow={seq:number;event_id:string;commitment_id:string;target_event_id:string|null;request_hash:string;stale:boolean;private_json:string|null;created_at:string};
@@ -123,11 +130,12 @@ export class AssistantCommitments {
   return true;
  }
  private async assertValid(ids:readonly string[],scope:QueryScope,historicalIds:readonly string[]=[]){if(!await this.valid(ids,scope,historicalIds))throw new StoreError('Commitment evidence or scope changed',409);}
- private async referenceIds(value:z.infer<typeof changes>,scope:QueryScope):Promise<string[]>{
+ private async referenceIds(value:z.infer<typeof changes>,scope:QueryScope,proposal=false):Promise<string[]>{
   const ids:string[]=[];
   if(value.personMemoryId){
    let memory:Awaited<ReturnType<EvidenceReader['memories']['get']>>;
    try{memory=await this.reader.memories.get(value.personMemoryId);}catch{throw new StoreError('Linked Memory is unavailable',409);}
+   if(proposal&&memory.admission.attribution==='inferred')throw new StoreError('A tentative attribution cannot establish a commitment',409);
    await this.reader.assertMemoryReadable([memory]);
    ids.push(memory.id,...memory.evidenceIds);
   }
@@ -225,9 +233,10 @@ export class AssistantCommitments {
    const prior=await this.event(input.eventId);
    if(prior){if(prior.commitment_id!==input.commitmentId||prior.request_hash!==hash||!await this.visible(prior,scope))throw new StoreError('Commitment event was reused or retired',409);return await this.view(await this.row(input.commitmentId),scope);}
    const existing=await this.store.db.get(`SELECT ${headColumns} FROM assistant_commitments WHERE id=$1`,[input.commitmentId]) as Row|undefined;
+   let current:Commitment|undefined;
    if(existing){
     if(!Number.isSafeInteger(expectedRevision)||existing.revision!==expectedRevision)throw new StoreError('Commitment changed; reload before continuing',409);
-    await this.view(existing,scope);
+    current=await this.view(existing,scope);
     if(origin==='proposal'&&(input as CommitmentProposal).kind==='commitment')throw new StoreError('Commitment already exists',409);
     if(origin==='proposal')await this.assertCorrectionsRead(input.commitmentId,input.changes,await taskEvidenceIds(this.store,dependencies),pins);
    }else if(expectedRevision!==undefined||origin!=='proposal'||(input as CommitmentProposal).kind!=='commitment')throw new StoreError('Commitment not found',404);
@@ -239,12 +248,15 @@ export class AssistantCommitments {
     historical.push(...(original.historicalEvidenceIds??[]).filter(id=>!historical.includes(id)));
     if(original.origin!=='proposal'||original.kind==='reminder'&&Object.keys(input.changes).length)throw new StoreError('A reminder cannot change commitment facts',409);
    }
-   const ids=await taskEvidenceIds(this.store,{version:1,complete:true,ids:[...dependencies.ids,...await this.referenceIds(input.changes,scope),...(target?await this.ids(target.event_id):[])]});
+   const ids=await taskEvidenceIds(this.store,{version:1,complete:true,ids:[...dependencies.ids,...await this.referenceIds(input.changes,scope,origin==='proposal'),...(target?await this.ids(target.event_id):[])]});
    await this.assertValid(ids,scope,historical);
    if(!await this.referencesCurrent(input.changes,ids,scope,historical))throw new StoreError('Commitment reference is unavailable',409);
    await assertSourceContextDependencies(this.reader.sources.contexts,pins);
    if(!await this.contextInScope(pins,ids,scope))throw new StoreError('Commitment context is outside the selected scope',409);
    await this.assertProof(input);
+   if(origin==='proposal'&&establishesOwnerCommitment(input as CommitmentProposal,current)&&
+     await unresolvedOwnerSpeech(this.reader.memories,input.evidence))
+    throw new StoreError('Ambiguous speech cannot establish an owner commitment',409);
    if(typeof assertCurrent!=='function')throw new StoreError('Commitment publication requires current-state validation',409);
    await assertCurrent(ids.filter(id=>!historical.includes(id)));
    await this.assertValid(ids,scope,historical);await assertSourceContextDependencies(this.reader.sources.contexts,pins);await this.assertProof(input);

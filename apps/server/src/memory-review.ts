@@ -7,11 +7,24 @@ import type {MemoryDeletions} from './plugins/memory-deletions.js';
 import {defaultMemoryReviewStrategy} from './memory-integration-policy.js';
 import {memoryRecipeBindingSchema,memoryReviewStrategySchema,memoryStrategyPin,memoryCandidateOutputContract,type MemoryRecipeBinding,type MemoryWorkContract,type MemoryReviewStrategy} from './memory-strategy-contract.js';
 import {validationFeedback,type MemoryOutputValidationCode} from './memory-validation.js';
-import {memoryReadRanges} from './memory-read-context.js';
+import {attributionInstruction,attributionPolicyVersion} from './memory-attribution.js';
+import {memoryDisclosures,memoryReadRanges} from './memory-read-context.js';
 import {MEMORY_VISUAL_EVIDENCE_CONTRACT,hasMemoryImageProof,memoryImageReadReceipts} from './memory-image-proof.js';
 
 const receipts=new WeakMap<QueryResult,MemoryReviewReceipt>();
 export function memoryReviewReceipt(result:QueryResult){return receipts.get(result);}
+/** A correction can arrive after review but before the publication transaction
+ * commits. Reapply the host filter to the approved subset only. Reopening the
+ * raw draft here could restore candidates rejected by an independent review. */
+export async function recheckMemoryReview(input:QueryInput,result:QueryResult,receipt:MemoryReviewReceipt,deletions:MemoryDeletions){
+  if(receipt.resultHash!==sha256(result.answer)||receipt.deletionSnapshot!==await deletions.snapshot())return;
+  const filtered=await deletions.review(input,result);
+  if(filtered.answer===result.answer||receipt.deletionSnapshot!==await deletions.snapshot())return;
+  // Model provenance and the prior phase output remain immutable. The new
+  // publication receipt covers only the surviving candidates and their links.
+  receipts.set(filtered,{...receipt,resultHash:sha256(filtered.answer),checkedAt:new Date().toISOString()});
+  return filtered;
+}
 /** Set only by the host that invoked the native engine, never by captured content. */
 export type MemoryDraftOrigin='mote'|'native-engine';
 export type MemoryReviewInput=QueryInput&{memoryReviewQuestion?:string;memoryReviewRepair?:string;resumeReviewFromExtraction?:true};
@@ -36,8 +49,9 @@ export function memoryReviewQuestion(input:MemoryReviewInput,strategy?:MemoryRev
   const workPackage=Boolean(input.taskContext?.memoryWork),contract=(input.taskContext?.memoryWork as {workContract?:MemoryWorkContract}|undefined)?.workContract;
   const task=input.memoryReviewQuestion??input.question,taskQuestion=task.startsWith(MEMORY_ADMISSION_PROMPT)?task.slice(MEMORY_ADMISSION_PROMPT.length):task;
   const repair=input.memoryReviewRepair;
+  const personal=(input.taskContext?.memoryWork as {attributionPolicy?:string}|undefined)?.attributionPolicy===attributionPolicyVersion;
   return (strategy?strategy.policy+'\n'+memoryCandidateOutputContract(contract)+(taskInstructions?'\n'+taskInstructions:''):
-    MEMORY_ADMISSION_PROMPT+'\n'+taskQuestion+'\n'+defaultMemoryReviewStrategy.policy.slice(MEMORY_ADMISSION_PROMPT.length+1))+(workPackage?'\nIndependently inspect every listed target range in full and verify each member coverage decision, including all no_candidates entries. Verify the quality and usefulness of the selected set; deliberate selection is permitted and is not incomplete evaluation. Do not infer completeness from candidate count. Explicit unread/truncated or unassessed target ranges require incomplete with a concrete reason. Apply the batch-local coverage contract in taskContext.memoryWork. The overall package goal does not authorize other ranges or require this call to complete the whole original. Verify owner questions and their exact source quotes as well as independently supported candidates in the same range. A named participant or conversational role does not establish owner identity, and diarization labels may mix speakers. Use needs_context only for specific useful additional authorized evidence; use needs_owner_input with a concrete minimal question when a meaningful result requires an owner fact unavailable from the evidence. Preserve completed uncertainty or useful observed context when no question is needed. Consult supplied prior inspection outcomes and never recommend unchanged reading to infer a missing owner association. An empty candidate array still requires this independent review.':'')+(repair?'\nHost review repair: '+repair:'');
+    MEMORY_ADMISSION_PROMPT+'\n'+taskQuestion+'\n'+defaultMemoryReviewStrategy.policy.slice(MEMORY_ADMISSION_PROMPT.length+1))+(workPackage?'\nIndependently inspect every listed target range in full and verify each member coverage decision, including all no_candidates entries. Verify the quality and usefulness of the selected set; deliberate selection is permitted and is not incomplete evaluation. Do not infer completeness from candidate count. Explicit unread/truncated or unassessed target ranges require incomplete with a concrete reason. Apply the batch-local coverage contract in taskContext.memoryWork. The overall package goal does not authorize other ranges or require this call to complete the whole original. Verify owner questions and their exact source quotes as well as independently supported candidates in the same range. A named participant or conversational role does not establish owner identity, and diarization labels may mix speakers. Use needs_context only for specific useful additional authorized evidence; use needs_owner_input with a concrete minimal question when a meaningful result requires an owner fact unavailable from the evidence. Preserve completed uncertainty or useful observed context when no question is needed. Consult supplied prior inspection outcomes and never recommend unchanged reading to infer a missing owner association. An empty candidate array still requires this independent review.':'')+(personal?attributionInstruction:'')+(repair?'\nHost review repair: '+repair:'');
 }
 
 /** Apply the pinned recipe's semantic review decision. Both paths keep host
@@ -117,7 +131,7 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   const question=memoryReviewQuestion(input,strategy,options?.taskInstructions);
   const contextReading=contextPagesRequired&&!readContextOnDemand?'\nThe extractor\'s additional original page ranges do not form a valid initial evidence scope for this review. This review starts with the original target seeds and retains the same context read grant. Use context_evidence to read the necessary original pages before retaining claims that rely on them. Quoted text in the untrusted draft and the extractor\'s reading do not establish that this reviewer read those originals. Only originals actually delivered in this review support its citations; additional context does not add targets or complete other coverage. If necessary context cannot be inspected, preserve the specific uncertainty or omit unsupported claims without inventing absence.':'';
   const compactReview=Boolean(memoryReviewSupportsEdits(input)&&!native&&value.memories.length&&!draftImages.length);
-  const request:QueryInput={...input,...(modelSessionId?{modelSessionId:modelSessionId+':review'}:{}),
+  const request:QueryInput={...input,...memoryDisclosures(input,draft),...(modelSessionId?{modelSessionId:modelSessionId+':review'}:{}),
     ...(compactReview?{memoryReviewDraft:{answer:draft.answer,citationIds:draft.citations.map(citation=>citation.id)}}:{}),traceContext:{...traceContext,phase:'review'},taskContext:{turns:[],...input.taskContext,untrustedMemoryDraft:draftImages.length?{...value,imageViews:draftImages}:value},question:question+contextReading+memoryReviewRequestSuffix(input,{readBackground:contextPagesRequired&&readContextOnDemand,compact:compactReview})+(draftImages.length||input.processingImages?.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:'')};
   const withExtractionContext=extractionPages.length?{
     ...request,evidenceIds:[...new Set([...(request.evidenceIds??[]),...extractionPages.map(page=>page.id)])],

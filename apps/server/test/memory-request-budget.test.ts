@@ -387,11 +387,12 @@ test('owner retry reopens a timed-out review against its saved bounded scope bef
 
 test('808 generated recording segments retain every exact range and bounded read grant across independent review and restart',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-request-budget-'));
- const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-budget-owner',tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,memoryConcurrency:3},models:{deployment:{model:'gpt-6.1-terra',provider:'codex',protocol:'codex-app-server',reasoningEffort:'auto',maxTokens:65536,modelRequestTimeoutMs:null,agentTimeoutMs:null,apiKey:'',allowUnauthenticatedLocal:false},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
+ const memoryConcurrency=3;
+ const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-budget-owner',tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,memoryConcurrency},models:{deployment:{model:'gpt-6.1-terra',provider:'codex',protocol:'codex-app-server',reasoningEffort:'auto',maxTokens:65536,modelRequestTimeoutMs:null,agentTimeoutMs:null,apiKey:'',allowUnauthenticatedLocal:false},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
  const calls:{phase:string;targets:string[];readIds:string[];tokens:number}[]=[];
  const failures:unknown[]=[];
- let holdReview=true,enteredReview!:()=>void;
- const reviewEntered=new Promise<void>(resolve=>enteredReview=resolve);
+ let holdReviews=true;
+ const heldReviews=new Set<string>(),reviewsReady=Promise.withResolvers<void>();
  const overrides:NonNullable<Parameters<typeof buildApp>[1]>={backgroundWorker:false,createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async input=>{
   const bridge=await startBridge(reader,input);
   try{
@@ -403,7 +404,18 @@ test('808 generated recording segments retain every exact range and bounded read
    const members=(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members;
    const allowedIds=new Set(input.evidenceReadRanges!.map(range=>range.id));
    for(const pin of input.processingMaterialInputs??[])assert.ok(pin.evidenceIds.every(id=>allowedIds.has(id)),'the frozen Material identity grants only this call\'s bounded original IDs, including any optional image locators');
-   if(holdReview&&input.traceContext!.phase==='review'){enteredReview();return await new Promise<never>((_,reject)=>input.signal!.addEventListener('abort',()=>reject(input.signal!.reason),{once:true}));}
+   // Independent review starts after its extraction commits. Hold every batch
+   // slot so shutdown cannot catch a sibling between calls.push and commit.
+   if(holdReviews&&input.traceContext?.phase==='review'){
+    const {batchId}=input.traceContext,signal=input.signal!;
+    assert.ok(batchId);
+    signal.throwIfAborted();
+    return await new Promise<never>((_,reject)=>{
+     signal.addEventListener('abort',()=>{heldReviews.delete(batchId);reject(signal.reason);},{once:true});
+     heldReviews.add(batchId);
+     if(heldReviews.size===memoryConcurrency)reviewsReady.resolve();
+    });
+   }
    const omitted=selected.find(id=>!input.evidenceReadRanges!.some(range=>range.id===id));
    if(omitted){const denied=await fetch(bridge.url+'/context_evidence',{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify({id:omitted,offset:0,length:1})});assert.equal(denied.status,400,'an omitted optional context range acquires no read authority in this call');assert.equal(bridge.records.has(omitted),false);}
    calls.push({phase:input.traceContext!.phase!,targets:members.map(member=>member.id),readIds:input.evidenceReadRanges!.map(range=>range.id),tokens});
@@ -427,9 +439,11 @@ test('808 generated recording segments retain every exact range and bounded read
  const accepted=await node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:selected,recipes:[{id:'mote.personal-memory',version:'5'}]}});
  assert.equal(accepted.statusCode,202,accepted.body);
  assert.equal(accepted.json().inputPlans.total,1,'the original Material retains one real input plan across transport partitions');
- const first=node.memoryPipeline.run(accepted.json().id);await reviewEntered;
+ const first=node.memoryPipeline.run(accepted.json().id);await reviewsReady.promise;
  const frozen=(await node.memoryPipeline.get(accepted.json().id)).batches.map(batch=>batch.evidenceRanges);
- holdReview=false;await node.app.close();await first;
+ assert.equal(heldReviews.size,memoryConcurrency,'every batch slot must still be in review at shutdown');
+ assert.equal(calls.length,heldReviews.size,'only the extractions for the held reviews may precede shutdown');
+ await node.app.close();await first;holdReviews=false;
  node=await buildApp(config,overrides);await node.app.ready();
  const done=await node.memoryPipeline.run(accepted.json().id);
  assert.equal(done.status,'completed',JSON.stringify({status:done.status,batches:done.batches.map(batch=>({status:batch.status,errorCode:batch.errorCode}))}));

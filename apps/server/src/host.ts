@@ -9,7 +9,6 @@ import {registerAssistantMatterRoutes} from './assistant-matter-routes.js';
 import {AssistantCards} from './assistant-cards.js';
 import {AssistantFollowup} from './assistant-followup.js';
 import {ContextRecallService} from './context-recall.js';
-import {listShadowedCaptureIds} from './cross-source-dedup.js';
 import {OwnerIdentityService,registerOwnerIdentityRoutes} from './owner-identity.js';
 import {IDENTITY_REPROCESS_CANDIDATES_PER_BATCH,IDENTITY_REPROCESS_ORIGIN_PREFIX,scanIdentityReprocessCandidates} from './owner-identity-reprocess.js';
 import {registerContextAnnotationRoutes} from './context-annotations.js';
@@ -584,21 +583,21 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   late.ambientContext=ambientContext;
   resources.defer(invalidation.subscribe('identityUpdated',async({profile})=>{
     if(!profile.confirmed)return;
-    const shadowed=configService.current(assistantConfigDomain).dedupCrossSourceContent?await listShadowedCaptureIds(store):new Set<string>();
+    const names=[profile.canonicalName,...profile.aliases.filter(alias=>alias.length>=2)].filter(Boolean);
+    if(!names.length)return;
     await ownerQuestions.resolveWhere(async question=>{
-      if(question.provider.id!=='mote.memory-owner-question')return false;
-      let mat:Awaited<ReturnType<typeof materials.get>>|undefined;
-      if(question.materialId){try{mat=await materials.get(question.materialId);}catch{mat=undefined;}}
-      const callCtx=mat?ownerIdentity.resolveCallContext(mat.title):undefined;
-      if(callCtx?.ownerAlwaysPresent)return true;
-      const text=`${question.title}\n${question.prompt}\n${question.reason??''}`;
-      if(profile.canonicalName&&text.includes(profile.canonicalName))return true;
-      if(profile.aliases.some(alias=>alias.length>=2&&text.includes(alias)))return true;
-      if(profile.rules.personalRecordingMonologueIsOwner&&mat&&(mat.title.includes('录音')||mat.origin.sourceId.includes('recordings'))&&!callCtx){
-        return /(?:是不是你|是否是您|是否本人|为你本人|说话人|发言人|哪一位是你|主讲人)/.test(text);
-      }
-      if(shadowed.size>0&&question.evidence.length>0&&question.evidence.every(e=>shadowed.has(e.id)))return true;
-      return false;
+      // Reviewed proposals use a family work link, including historical ones
+      // without a purpose. A profile update cannot answer those or a follow-up.
+      if(question.provider.id!=='mote.memory-owner-question'||question.workId.startsWith('memory-family:')||
+         question.continuationId||question.messages.some(message=>message.role==='user'))return false;
+      if(!names.some(name=>question.title.includes(name)))return false;
+      // Standalone Ideas questions can quote a whole passage.
+      if(!question.operationId.startsWith('memory:'))return !question.materialRef&&!question.choices.length&&
+        question.evidence.some(span=>names.some(name=>span.quote.includes(name)));
+      // A direct name check quotes the name itself. Its title can use an alias.
+      if(question.workId!==question.operationId||question.evidence.length!==1||
+         !ownerIdentity.matchesOwnerName(question.evidence[0]?.quote))return false;
+      return !await memoryPipeline.hasOwnerQuestionWork(question.id);
     },'auto_resolved_by_identity');
   }));
   const resolveAssistantTimeZone=async()=>resolveDefaultTimeZone({devices:await store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone});

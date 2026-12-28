@@ -64,8 +64,8 @@ export function createMemoryOwnerContinuations(pipeline:MemoryPipeline):MemoryOw
   };
   const continuations:MemoryOwnerContinuationPort={
     read:view,
-    scope:async(jobId,batchId,key)=>{
-      const {job,member,strategy}=await pipeline.ownerQuestionScope(jobId,batchId,key),{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters}=job;
+    scope:async(jobId,batchId,key,replay)=>{
+      const {job,member,strategy}=await pipeline.ownerQuestionScope(jobId,batchId,key,replay),{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters}=job;
       return {job:{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters},member,strategy};
     },
     validateScopes:requests=>pipeline.validateOwnerQuestionScopes(requests),

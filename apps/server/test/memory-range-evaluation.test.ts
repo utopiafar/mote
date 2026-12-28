@@ -397,7 +397,7 @@ for(const disposition of ['no_candidates','needs_context','needs_owner_input'] a
     assert.ok(repair,'reassessment must use the existing independent-review repair budget');assert.ok(input.question.includes(repair));
     assert.deepEqual(input.evidenceRanges,calls[0].evidenceRanges,'repair cannot widen the target or pixel scope');
     assert.deepEqual((input.taskContext!.untrustedMemoryDraft as {memories:unknown[]}).memories,value.memories,'the same six supported candidates remain available for independent review');
-    if(disposition==='needs_owner_input')row.question={prompt:'Can you supply a textual caption for this attachment if it records something you want remembered?',choices:[],evidence:[{id:link.id,quote:texts[7]}]};
+    if(disposition==='needs_owner_input')row.question={purpose:'decision',prompt:'Do you want to supply a textual caption for this attachment for future use?',choices:[],evidence:[{id:link.id,quote:texts[7]}]};
    }
    return {...output,answer:JSON.stringify(value),evidenceReadRanges:bridge.deliveredRanges,evidenceDependencies:bridge.evidenceDependencies};
   }catch(error){failures.push(error);throw error;}finally{await bridge.close();}

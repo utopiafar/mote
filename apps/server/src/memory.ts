@@ -1,3 +1,4 @@
+import {overstatesAttribution,personalProofIssue} from './memory-attribution-proof.js';
 import {asyncEvery,asyncFilter,asyncFlatMap,asyncMap,asyncSome} from './async-collections.js';
 import {memoryRangeEvaluationCoverageSchema,assertMemoryWorkAnswerSize} from './memory-work-contract.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
@@ -108,14 +109,16 @@ const memoryOverviewProjectionSql=`jsonb_build_object('id',id,'revision',fingerp
   'eventTime',json->'eventTime',
   'validFrom',json->'validFrom',
   'validUntil',json->'validUntil',
-  'correction',json->'correction')`;
+  'correction',json->'correction') ||
+  CASE WHEN json#>>'{admission,attribution}'='inferred' AND json#>>'{admission,layer}'='observation'
+    THEN jsonb_build_object('uncertainty',json->'uncertainty') ELSE '{}'::jsonb END`;
 type OverviewRow={id:string;created_at:Date;sort_at:number;json:Pick<Memory,'id'|'title'|'admission'|'domain'|'status'|'version'|'tier'|'kind'|'coding'|'scopeRefs'|'supersededBy'>&{revision:string;evidenceCount:number};context_priority:Memory['contextPriority']};
 const memoryCursorSchema=z.object({sortAt:z.number().int(),at:z.string().datetime({offset:true}),id:z.string().uuid()}).strict();
 function encodeMemoryCursor(row:Pick<OverviewRow,'id'|'created_at'|'sort_at'>,order:'created'|'event'='event'){
   return Buffer.from(JSON.stringify({...(order==='created'?{}:{sortAt:row.sort_at}),at:row.created_at.toISOString(),id:row.id})).toString('base64url');
 }
 
-export type MemoryExtractOptions={workContract?:MemoryWorkContract;timeZone?:string;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void|Promise<void>};
+export type MemoryExtractOptions={replayMemoryIds?:string[];workContract?:MemoryWorkContract;timeZone?:string;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void|Promise<void>};
 export interface MemoryPageOptions {
   includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];
   projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;
@@ -223,6 +226,16 @@ export class MemoryStore {
       WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND owner_id=ANY($1) ORDER BY owner_id,target_id`,[selected]);
     for(const row of rows)parents.get(row.anchor_id)?.add(row.evidence_id);
     return new Map([...parents].map(([id,values])=>[id,[...values]]));
+  }
+  /** Match only an inference that this answer was actually shown. Never
+   * supply the card text to the model as part of validation feedback. */
+  async answerNeedsQualification(ids:readonly string[],answer:string,question:string){
+    if(!ids.length)return false;
+    const cards=await this.store.db.all<Pick<Memory,'statement'|'admission'|'evidence'>>(`SELECT
+      json->>'statement' statement,json->'admission' admission,json->'evidence' evidence
+      FROM memories WHERE id=ANY($1) AND json#>>'{admission,layer}'='observation'
+      AND json#>>'{admission,attribution}'='inferred'`,[ids]);
+    return cards.some(card=>overstatesAttribution(card,answer,question));
   }
   async cursorFor(id:string,order:'created'|'event'='event'){
     const row=await this.store.db.get<Pick<OverviewRow,'id'|'created_at'|'sort_at'>>('SELECT id,created_at,sort_at FROM memories WHERE id=$1',[id]);
@@ -515,6 +528,10 @@ export class MemoryStore {
           const missingId=ids.find(id=>!spans.some(span=>span.id===id));
           if(missingId)throw new MemoryOutputValidationError('missing_quote','Every memory evidence ID needs a matching quote',{candidateIndex,evidenceId:missingId});
         }else for(const id of ids){const ranges=options.evidenceRanges?.filter(range=>range.id===id);if(ranges?.length)for(const range of ranges)evidence.push(reference(records.get(id)!,{offset:range.offset,length:range.length}));else evidence.push(reference(records.get(id)!));}
+        if(domain==='personal'&&!firstQuoteFailure){
+          const issue=await personalProofIssue(this,{...m,admission:m.admission,evidence},records,options.evidenceRanges);
+          if(issue)throw new MemoryOutputValidationError('scope',issue,{candidateIndex,problem:'ambiguous_attribution'});
+        }
         for(const relation of m.relations??[]){
           const target=await this.get(relation.memoryId);
           if(target.status==='stale'||target.supersededBy||target.fingerprint!==relation.fingerprint||target.version!==relation.version||await asyncSome(target.evidenceIds,async id=>!await this.isCurrentEvidence(id)))throw new StoreError('Related memory changed during extraction',409);
@@ -543,7 +560,19 @@ export class MemoryStore {
       if(!options.validateOnly&&receipt?.resultHash&&receipt.resultHash!==sha256(result.answer))throw new StoreError('Memory review result changed before commit',409);
       if(!options.validateOnly&&await this.deletions.snapshot()!==(receipt?.deletionSnapshot??await this.deletions.snapshot()) )throw new StoreError('Memory deletion policy changed before commit',409);
       if(!options.validateOnly&&await this.store.db.get('SELECT 1 FROM memory_deletions LIMIT 1')&&!receipt?.deletionSnapshot)throw new StoreError('Memory requires current deletion review before commit',409);
+      const linked=options.replayMemoryIds?.length?[...(await this.getMany(options.replayMemoryIds,{includeHistory:true,status:'published'})).values()]:[];
+      const proofKey=(spans:MemoryEvidence[])=>JSON.stringify(spans.map(e=>[e.id,e.contentHash,e.offset,e.length]).sort());
+      if(await this.deletions.correctedClaims(claims).then(matches=>matches.size))
+        throw new StoreError('Owner correction changed the reviewed claims',409);
       for(const m of claims){
+        // Replay is additive. A revised explanation of the same statement
+        // on the same proof must reuse the linked publication in this slot.
+        if(options.replayMemoryIds){
+          const previous=[...linked,...items].find(card=>card.domain===m.domain&&card.statement===m.statement&&
+            card.admission.layer===m.admission.layer&&card.admission.attribution===m.admission.attribution&&
+            proofKey(card.evidence)===proofKey(m.evidence));
+          if(previous){items.push(previous);continue;}
+        }
         const parents=m.relatedMemoryIds??[];
         if(options.tier==='consolidated'){
           for(const id of parents){const parent=await this.get(id);if(parent.status==='stale'||parent.supersededBy||parent.domain!==m.domain||!parent.evidenceIds.some(e=>m.evidenceIds.includes(e)))throw new MemoryOutputValidationError('scope','Each current parent must contribute original evidence');}
@@ -569,6 +598,12 @@ export class MemoryStore {
     const m=await this.get(id);if(version!==undefined&&version!==m.version)throw new StoreError('Memory changed; refresh before activation',409);
     if(m.status==='stale'||m.supersededBy||await asyncSome(m.evidenceIds,async e=>!await this.isCurrentEvidence(e)))throw new StoreError('Evidence has changed; extract again before publishing',409);
     if(m.status==='published')return m;
+    if(m.domain==='personal'){
+      if((await this.deletions.correctedClaims([m])).size)throw new StoreError('An owner correction supersedes this proof',409);
+      const records=new Map((await this.readCurrentEvidence(m.evidenceIds)).map(record=>[record.id,record]));
+      const issue=await personalProofIssue(this,m,records);
+      if(issue)throw new StoreError(issue,409);
+    }
     if(await this.store.db.get('SELECT 1 FROM memory_deletions LIMIT 1')&&m.reviewReceipt?.deletionSnapshot!==await this.deletions.snapshot())throw new StoreError('Memory requires current deletion review before activation',409);
     if(m.relations?.length&&version===undefined)throw new StoreError('A reviewed memory version is required before applying relationships',409);
 
@@ -588,7 +623,10 @@ export class MemoryStore {
     const text=input.statement;const capture=noteCapture({client:'web',id:noteId,deviceId:'mote-owner-review',deviceName:'Mote owner review',platform:'import',capturedAt:now,text,metadata:{version:1,observedAt:now,collector:{method:'manual'},memoryCorrection:{memoryId:id,domain:original.domain,scopeRefs:original.scopeRefs??[],...(original.coding?{coding:{...original.coding,validation:'user_confirmed'}}:{})}}});
     let saved:Memory|undefined;
     const apply=async (persist=true)=>{
-      if(persist)await this.store.db.get('SELECT id FROM memories WHERE id=$1 FOR UPDATE',[id]);
+      if(persist){
+        await this.store.db.transaction(tx=>lockEvidence(tx,['memory:ledger']));
+        await this.store.db.get('SELECT id FROM memories WHERE id=$1 FOR UPDATE',[id]);
+      }
       const current=await this.get(id);if(current.version!==input.version||current.supersededBy)throw new StoreError('Memory changed while saving correction',409);
       const evidence=(await this.readEvidence([noteId]))[0];if(!evidence)throw new StoreError('Correction evidence unavailable',409);
       saved={id:memoryId,version:1,contextPriority:input.contextPriority===undefined?original.contextPriority:input.contextPriority??undefined,domain:original.domain,scopeRefs:original.scopeRefs,coding:original.coding?{...original.coding,validation:'user_confirmed'}:undefined,tier:original.tier,kind:original.kind,eventTime:original.eventTime,title:input.title,statement:input.statement+' ['+noteId+']',uncertainty:input.uncertainty,validFrom:input.validFrom??now,validUntil:input.validUntil,evidenceIds:[noteId],evidence:[reference(evidence,{offset:0,length:text.length,quote:text})],createdAt:now,status:'published',model:'owner',runId:'owner-correction:'+noteId,skillVersion:'owner-correction@1',admission:{layer:original.admission.layer,reason:'Explicit owner correction',scope:original.admission.scope,attribution:'user'},fingerprint:sha256(JSON.stringify([id,current.fingerprint,input,noteId])),relations:[{kind:'supersedes',memoryId:id,fingerprint:current.fingerprint,version:current.version}],correction:{memoryId:id,fingerprint:current.fingerprint,noteId}};

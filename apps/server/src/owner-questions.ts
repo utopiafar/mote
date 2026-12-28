@@ -9,13 +9,51 @@ import {lockEvidence} from './pg-evidence.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks} from './evidence-links.js';
 import {parseStoredJson} from './private-storage.js';
 import {moteText} from './i18n.js';
-import {ownerQuestionAnswerSchema,ownerQuestionCreateSchema,ownerQuestionProviderInstallationSchema,type OwnerQuestionAnswer,type OwnerQuestionCreate,type OwnerQuestionProvider,type OwnerQuestionRecord,type ResolvedOwnerQuestionReply} from './owner-question-contract.js';
+import {ownerQuestionAnswerSchema,ownerQuestionCreateSchema,ownerQuestionProviderInstallationSchema,type OwnerQuestionAccess,type OwnerQuestionAnswer,type OwnerQuestionCreate,type OwnerQuestionProvider,type OwnerQuestionRecord,type ResolvedOwnerQuestionReply} from './owner-question-contract.js';
 import {InvalidationCoordinator} from './invalidation-coordinator.js';
 import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,OWNER_QUESTIONS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 
 type PrivatePayload={title:string;prompt:string;reason?:string;evidence:OwnerQuestion['evidence'];choices:OwnerQuestion['choices'];messages:OwnerQuestion['messages'];outcome?:string;context?:unknown};
 type StoredQuestion=Omit<OwnerQuestion,'title'|'prompt'|'reason'|'evidence'|'choices'|'messages'|'outcome'>&{installationEpoch:string;private?:string};
 type Row={id:string;identity:string;json:string;updated_at:Date};
+/** Private provider decision. The exact reply and evidence already live in
+ * this question. A selection must still match its original stored answer. */
+export type PassageAuthorship={choiceId?:string}&(
+  {meaning:'affirmed';offset:number}|{meaning:'denied'|'unresolved'}
+);
+export function questionPassageOffset(member:{offset:number;length:number},span:OwnerQuestion['evidence'][number],text:string){
+  const {offset,length}=member,end=offset+length;
+  if(offset<0||end>text.length||!span.quote.length)return;
+  if(span.offset!==undefined){
+    if(span.offset>=offset&&span.offset+span.quote.length<=end&&text.startsWith(span.quote,span.offset))return span.offset;
+    return;
+  }
+  const range=text.slice(offset,end),at=range.indexOf(span.quote);
+  if(at>=0&&at===range.lastIndexOf(span.quote))return offset+at;
+}
+/** Only the provider can attest affirmative authorship at reply time. Older
+ * answers without this attestation remain useful annotations. Resolve omitted
+ * offsets within the original question's authorized range, never by first hit. */
+export async function hasConfirmedPassage(store:Store,provider:OwnerQuestionProviderRef,materialRef:string,
+  note:string,passage:{id:string;quote:string;offset:number},text:string){
+  const rows=await store.db.all<{payload:string}>(`SELECT json->>'private' payload FROM owner_questions
+    WHERE state='answered' AND json->>'materialRef'=$1 AND json#>>'{provider,id}'=$2
+    AND json#>>'{provider,version}'=$3 AND json->>'continuationId' IS NOT NULL`,[materialRef,provider.id,provider.version]);
+  return rows.some(({payload})=>{
+    if(!payload)return false;
+    const {messages,evidence,choices,context}=parseStoredJson<PrivatePayload>(payload),reply=messages.at(-1);
+    const scope=context as {ownerAuthorship?:PassageAuthorship;member?:{offset:number;length:number};currentRef?:string;currentEvidenceIds?:string[]}|undefined;
+    const proof=scope?.ownerAuthorship;
+    if(proof?.meaning!=='affirmed'||proof.offset!==passage.offset||!scope?.member||
+      scope.currentRef!==materialRef||!scope.currentEvidenceIds?.includes(passage.id)||
+      reply?.role!=='user'||!reply.text.trim()||
+      proof.choiceId!==undefined&&!choices.some(choice=>choice.id===proof.choiceId&&choice.answer===reply.text)||
+      !('\n\n'+note+'\n\n').includes('\n\n'+reply.text+'\n\n'))return false;
+    const [span]=evidence;
+    return evidence.length===1&&span.id===passage.id&&span.ref===materialRef&&span.quote===passage.quote&&
+      questionPassageOffset(scope.member,span,text)===passage.offset;
+  });
+}
 const providerKey=(ref:OwnerQuestionProviderRef)=>JSON.stringify([ref.id,ref.version]);
 /** In-memory superseded projection for strictly read-only GET/page inspection.
  * Never mutates the database or triggers retirement of stored declarations on read. */
@@ -78,11 +116,11 @@ export class OwnerQuestions {
  }
  /** Strictly read-only inspection: never writes `superseded` to the database or fires
   * declaration-retirement triggers. Callers mutating state use `currentForWrite`. */
- private async inspect(id:string):Promise<{record:OwnerQuestionRecord;stored:StoredQuestion;provider?:OwnerQuestionProvider}>{
+ private async inspect(id:string,access:OwnerQuestionAccess='read'):Promise<{record:OwnerQuestionRecord;stored:StoredQuestion;provider?:OwnerQuestionProvider}>{
   const value=this.decode(await this.row(id)),provider=this.providers.get(providerKey(value.record.question.provider));
   if(value.record.question.state==='superseded')return {...value};
   // An absent plugin is temporarily unavailable. A replaced install cannot accept old questions.
-  if(provider&&(provider.installationEpoch!==value.stored.installationEpoch||!await provider.validate(value.record)||this.providers.get(providerKey(value.record.question.provider))!==provider)){
+  if(provider&&(provider.installationEpoch!==value.stored.installationEpoch||!await provider.validate(value.record,access)||this.providers.get(providerKey(value.record.question.provider))!==provider)){
    return {record:{question:projectSupersededQuestion(value.record.question),context:undefined},stored:value.stored};
   }
   if(this.decode(await this.row(id)).record.question.revision!==value.record.question.revision)throw new StoreError('Owner question changed',409);
@@ -112,8 +150,8 @@ export class OwnerQuestions {
    return question;
   });
  }
- async get(id:string):Promise<OwnerQuestion> {return structuredClone((await this.inspect(id)).record.question);}
- async page(args:{state?:OwnerQuestion['state']|OwnerQuestion['state'][];operationId?:string;operationIds?:string[];workId?:string;materialId?:string;limit?:number;cursor?:string}={}):Promise<OwnerQuestionPage> {
+ async get(id:string,access:OwnerQuestionAccess='read'):Promise<OwnerQuestion> {return structuredClone((await this.inspect(id,access)).record.question);}
+ async page(args:{state?:OwnerQuestion['state']|OwnerQuestion['state'][];operationId?:string;operationIds?:string[];workId?:string;materialId?:string;limit?:number;cursor?:string}={},access:OwnerQuestionAccess='read'):Promise<OwnerQuestionPage> {
   const selected=z.object({state:z.union([ownerQuestionStateSchema,z.array(ownerQuestionStateSchema).min(1).max(7)]).optional(),operationId:z.string().max(512).optional(),operationIds:z.array(z.string().min(1).max(512)).min(1).max(100).optional(),workId:z.string().max(512).optional(),materialId:z.string().max(256).optional(),limit:z.number().int().min(1).max(100).default(30),cursor:z.string().max(1000).optional()}).strict().parse(args);
   const conditions:string[]=[],parameters:Array<string|readonly string[]>=[];
   if(selected.state!==undefined)conditions.push(`state=ANY($${parameters.push([selected.state].flat())}::text[])`);
@@ -153,14 +191,14 @@ export class OwnerQuestions {
      }
     }
     for(const [provider,list] of groups){
-     const results=await provider.validateMany!(list.map(entry=>entry.decoded.record));
+     const results=await provider.validateMany!(list.map(entry=>entry.decoded.record),access);
      for(let i=0;i<list.length;i++)list[i]!.valid=Boolean(results[i]);
     }
     for(const entry of entries){
      cursor={at:entry.row.updated_at.toISOString(),id:String(entry.row.id)};
      let question:OwnerQuestion;
      if(entry.provider){
-      const ok=entry.provider.validateMany?entry.valid:(entry.valid&&await entry.provider.validate(entry.decoded.record));
+      const ok=entry.provider.validateMany?entry.valid:(entry.valid&&await entry.provider.validate(entry.decoded.record,access));
       // Read paths must stay strictly read-only: project invalid questions as
       // superseded in memory without calling `this.supersede(id)` or retiring
       // associated declarations in the database.
@@ -264,7 +302,7 @@ export class OwnerQuestions {
    const items:Array<{question:OwnerQuestion;providerContext?:unknown}>=[];
    let cursor:string|undefined;
    do{
-    const page=await this.page({state:['open','deferred'],limit:100,cursor});
+    const page=await this.page({state:['open','deferred'],limit:100,cursor},'write');
     for(const question of page.items){
      if(!await predicate(question))continue;
      const value=this.decode(await this.row(question.id));
@@ -289,7 +327,7 @@ export class OwnerQuestions {
   const items:Array<{question:OwnerQuestion;providerContext?:unknown}>=[];
   let cursor:string|undefined;
   do{
-   const page=await this.page({state:['open','deferred'],limit:100,cursor});
+   const page=await this.page({state:['open','deferred'],limit:100,cursor},'write');
    for(const question of page.items){
     const revision=seen.get(question.id);
     if(revision===undefined||question.revision>revision)continue;
@@ -307,10 +345,17 @@ export class OwnerQuestions {
   return items;
  }
  /** Retire private prose in the same transaction as a dependency/work withdrawal. */
- async supersede(id:string){
+ async supersede(id:string,guard?:{provider:OwnerQuestionProviderRef;operationId:string;expectedRevision:number}){
   let resolved:{question:OwnerQuestion;providerContext?:unknown}|undefined;
   await this.transaction(async()=>{
    const value=this.decode(await this.row(id));
+   if(guard){
+    const q=value.record.question,provider=this.providers.get(providerKey(guard.provider));
+    if(!provider||providerKey(q.provider)!==providerKey(guard.provider)||provider.installationEpoch!==value.stored.installationEpoch||
+      q.state!=='open'||q.revision!==guard.expectedRevision||q.operationId!==guard.operationId||q.continuationId||
+      q.messages.some(message=>message.role==='user')||!await provider.validate(value.record,'reassessment')||this.providers.get(providerKey(guard.provider))!==provider)
+     throw new StoreError('Owner question changed during reassessment',409);
+   }
    if(value.record.question.state==='superseded')return;
    const providerContext=value.record.context;
    value.record.question.state='superseded';

@@ -1,3 +1,4 @@
+import {assessmentCheck,attributionInput,attributionInstruction,attributionIssue,attributionPolicyVersion,isAttribution,personalAttribution,type AttributionCheck} from './memory-attribution.js';
 import {isDeepStrictEqual} from 'node:util';
 import {asyncEvery,asyncFilter,asyncMap,asyncSome} from './async-collections.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
@@ -34,18 +35,18 @@ import {ProviderFailure,executionEnvelope,type AmbientContext,type ContentHash,t
 import {computeContentHash,computeDraftCacheKey,computeInputStamp} from '@mote/shared/fingerprints';
 import type {AmbientContextResolver} from './ambient-context.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
-import {MemoryStore,MemoryOutputValidationError,MEMORY_EXTRACTION_PROMPT,MEMORY_SKILL_VERSION,memoryEvidenceFingerprint,type EvidenceRange} from './memory.js';
+import {MemoryStore,MemoryOutputValidationError,MEMORY_EXTRACTION_PROMPT,MEMORY_SKILL_VERSION,claimSchema,memoryEvidenceFingerprint,type EvidenceRange} from './memory.js';
 
 import type {MemoryValidationDetails} from './memory-validation.js';
 import type {ModelConfiguration} from './model-configuration.js';
-import {memoryReviewReceipt,memoryReviewQuestion,memoryReviewRequestSuffix,memoryReviewSupportsEdits,type MemoryDraftOrigin,type MemoryReviewInput} from './memory-review.js';
+import {memoryReviewReceipt,memoryReviewQuestion,memoryReviewRequestSuffix,memoryReviewSupportsEdits,recheckMemoryReview,type MemoryDraftOrigin,type MemoryReviewInput} from './memory-review.js';
 import {memoryRequestSizer,type MemoryRequestCapacity} from './memory-request-budget.js';
 import type {Memory} from './memory-schema.js';
 import {memoryReviewReceiptSchema,type MemoryReviewReceipt} from './memory-schema.js';
 import {MemoryPhaseOutputs,pruneCompletedMemoryPhaseOutputs} from './memory-phase-outputs.js';
 import {memoryReadRanges,assertMemoryTargetSupport,mergeMemoryReadRanges,retainedMemoryReadReceipt} from './memory-read-context.js';
 import type {MemoryOwnerPublication} from './features/memory/publication.js';
-import type {MemoryOwnerContinuationView,MemoryOwnerQuestionHandler,MemoryOwnerScopeValidationRequest} from './memory-owner-continuation.js';
+import {MemoryOwnerQuestionPaused,type AttributionProposal,type MemoryOwnerContinuationView,type MemoryOwnerQuestionHandler,type MemoryOwnerScopeValidationRequest} from './memory-owner-continuation.js';
 
 export type MemoryValidationFailure={at:string;code:string;phase:'extract'|'review';attempt?:number;runId?:string;details?:MemoryValidationDetails};
 export type MemoryValidationFailureEvent=MemoryValidationFailure&{jobId:string;batchId:string;batchIndex:number};
@@ -53,7 +54,9 @@ export type MemoryValidationFailureEvent=MemoryValidationFailure&{jobId:string;b
 type Chunk=EvidenceRange&{materialInputFingerprints?:string[];strategy?:MemoryRecipeBinding;reviewFingerprint?:string;profile?:'personal'|'coding';profileVersion?:string;group?:string;contextOnly?:true;fingerprint:string;key:string};
 export type MemoryBatch={contextFeedbackChildId?:string;failureReceipt?:ExecutionFailureReceipt;workContract?:MemoryWorkContract;evaluation?:{workContract:MemoryWorkContract;selectedCandidates:number;assessedTargets:number;incompleteTargets:number;reviewRunId?:string;resultHash:string;checkedAt:string};generationContract?:string;replanRound?:number;feedbackRound?:number;feedbackWorkId?:string;workerGoal?:string;workerInstruction?:string;contextRanges?:EvidenceRange[];coverage?:MemoryWorkMember[];reviewReceipt?:MemoryReviewReceipt;supersededBy?:string[];strategy?:MemoryRecipeBinding;configuration?:ModelConfiguration;id:string;index:number;status:'pending'|'running'|'completed'|'failed'|'superseded';evidenceRanges:EvidenceRange[];attempts:number;memoryIds:string[];availableAt?:number;errorCode?:string;validationFailures?:MemoryValidationFailure[];phase?:'extract'|'review';stage?:string;startedAt?:string;lastActivityAt?:string;execution?:ExecutionEnvelope};
 type BatchInputScope={planIds?:string[];materialInputs:MaterialInputPin[];materialRefs:Record<string,string>};
-type StoredBatch=MemoryBatch&BatchInputScope&{readRanges?:EvidenceRange[];extractionConfiguration?:ModelConfiguration;splitForCapacityRetry?:true;autoSplitDepth?:number;transitionStamp?:string;feedbackOnly?:boolean;contextFeedbackChildId?:string;artifactRefs?:{id:string;revision:string}[];chunks:Chunk[];contextChunks?:Chunk[];skillVersion?:string;resourceEvidenceIds?:string[]};
+type AttributionCommand=Omit<AttributionProposal,'jobId'>&{requestId:string};
+type AttributionReplay=AttributionCommand&{parentId:string;parentIds?:string[];requests:string[]};
+type StoredBatch=MemoryBatch&BatchInputScope&{assessmentParentId?:string;attributionReplay?:AttributionReplay;readRanges?:EvidenceRange[];extractionConfiguration?:ModelConfiguration;splitForCapacityRetry?:true;autoSplitDepth?:number;transitionStamp?:string;feedbackOnly?:boolean;contextFeedbackChildId?:string;artifactRefs?:{id:string;revision:string}[];chunks:Chunk[];contextChunks?:Chunk[];skillVersion?:string;resourceEvidenceIds?:string[]};
 type EvidenceSnapshot=ReadonlyMap<string,Awaited<ReturnType<MemoryStore['readEvidence']>>[number]>;
 type MemorySizingSnapshot={images:ReadonlyMap<string,MemoryImageLocator>;grants:MemoryImageGrant[];batches:StoredBatch[];members:Map<string,MemoryWorkMember>};
 export type MemoryJob={failureReceipt?:ExecutionFailureReceipt;priorValidationFailure?:(MemoryValidationFailure&{batchId:string;batchIndex:number});supersededBatches?:number;waitReason?:TaskWaitReason;workContract?:MemoryWorkContract;continuationOf?:string;cancellationCause?:'authority'|'owner';authorizedChunks:Chunk[];activationRequired:boolean;automatic?:true;inputPlanVersion:1;inputPlans:MemoryPlanSummary;recipeProgress:MemoryRecipeProgress[];materialInputs:MaterialInputPin[];batchCharacters:number;automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[];workPackage?:MemoryWorkPackage;contextTime:string;recipes?:MemoryStrategyRef[];configuration?:ModelConfiguration;artifactRefs?:{id:string;revision:string}[];materialRefs:Record<string,string>;language:Locale;id:string;modelProfileId?:string;modelOverride?:string;importJobId?:string;originKey?:string;timeZone?:string;status:'queued'|'running'|'completed'|'failed'|'waiting_for_model'|'waiting_for_input'|'cancelled'|'paused'|'pausing'|'superseded';createdAt:string;updatedAt:string;evidenceIds:string[];skillVersion:string;totalBatches:number;completedBatches:number;failedBatches:number;skippedChunks:number;memoryIds:string[];memoryCount:number;availableAt?:number;errorCode?:string;queuePosition?:number;runningBatches?:number;pendingBatches?:number;lastSavedAt?:string;execution?:ExecutionEnvelope};
@@ -89,6 +92,26 @@ export interface MemoryPhasePorts {
 }
 export type MemoryPipelineOptions={allowQueryImages?:()=>boolean;ambientContext?:AmbientContextResolver;models:MemoryModelSelection;phases:MemoryPhasePorts;onPublished?:(step:ExecutionStep,memories:readonly import('./memory-schema.js').Memory[],job:MemoryJob)=>void|Promise<void>;assertIntegrationAuthority?:()=>Promise<void>;withIntegrationAuthority?:<T>(id:string,manual:boolean,evidenceIds:string[],task:()=>Promise<T>)=>Promise<T>;integrationReadInput?:(cards:readonly Memory[])=>Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>|Promise<Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>>;assertIntegrationReadable?:(cards:readonly Memory[])=>void|Promise<void>;admission?:MemoryInputAdmissionOptions;ownerPublication?:MemoryOwnerPublication;strategies?:MemoryStrategies;executor?:ExecutionEngine;concurrency?:()=>number;store:Store;memories:MemoryStore;batchCharacters?:number|(()=>number)};
 
+type AssessmentResult=QueryResult&{processingDisclosedEvidenceIds?:string[];unresolvedAttribution?:string[]};
+type Extracted={result:QueryResult;rawDraft?:QueryResult;draftKey?:string;reviewReceipt?:MemoryReviewReceipt;draftOrigin:MemoryDraftOrigin;repair?:string};
+
+/** Pre-attribution-policy results can only supply observations. Even an
+ * apparently valid historical identity decision needs fresh assessment. */
+function neutralExtraction(saved:Extracted,draftKey:string){
+  if(saved.draftOrigin!=='mote'||saved.draftKey!==draftKey||!saved.rawDraft||
+    !isDeepStrictEqual(saved.rawDraft,saved.result)||!Array.isArray(saved.result.citations)||
+    (saved.result as AssessmentResult).unresolvedAttribution?.length)return false;
+  let claims:unknown;
+  try{claims=JSON.parse(saved.result.answer).memories;}catch{return false;}
+  return Array.isArray(claims)&&claims.length>0&&claims.every(value=>{
+    const parsed=claimSchema.safeParse(value);
+    if(!parsed.success)return false;
+    const claim=parsed.data;
+    return claim.admission?.layer==='observation'&&claim.admission.attribution==='observed'&&
+      !claim.contextPriority&&!claim.relations?.length&&!claim.relatedMemoryIds?.length&&
+      claim.evidence?.every(span=>span.quote&&!span.image);
+  });
+}
 type EvaluatedBatchOutput={contextReadChunks?:Chunk[];workContract?:MemoryWorkContract;feedbackPlan?:MemoryFeedbackPlan;coverage?:MemoryWorkCoverage;strategy?:MemoryRecipeBinding;result:QueryResult;reviewReceipt?:MemoryReviewReceipt;model:string;profile:'personal'|'coding';skillVersion:string;ranges:EvidenceRange[];chunks:Chunk[]};
 type BatchOutput={transportBatches:StoredBatch[];chunkSplits?:Map<string,Chunk[]>}|EvaluatedBatchOutput;
 type BudgetPlan={batches:StoredBatch[];chunkSplits:Map<string,Chunk[]>};
@@ -144,10 +167,19 @@ export class MemoryPipeline {
   private ownerQuestions?:MemoryOwnerQuestionHandler;
   setOwnerQuestionHandler(handler?:MemoryOwnerQuestionHandler){this.ownerQuestions=handler;}
   /** Current read/continuation authority; models never receive this control plane. */
-  async ownerQuestionScope(jobId:string,batchId:string,key:string){
+  async ownerQuestionScope(jobId:string,batchId:string,key:string,replay?:AttributionProposal){
     const job=await this.storedJob(jobId),batch=await this.batch(batchId);
-    if(job.cancellationCause==='owner'||['paused','pausing'].includes(job.status)||job.status==='cancelled'&&job.cancellationCause!=='authority')throw new StoreError('Memory owner question work changed',409);
+    if(job.cancellationCause==='owner'||job.status==='cancelled'&&job.cancellationCause!=='authority')throw new StoreError('Memory owner question work changed',409);
     const covered=batch.coverage?.find(value=>value.anchorKey===key);
+    if(job.status==='paused'||job.status==='pausing'){
+      // Drain only the running child of this exact open gap. A parked replay
+      // and owner writes stay fenced until resume.
+      const draining=job.status==='pausing'&&replay&&replay.jobId===jobId&&batch.status==='completed'&&
+        covered?.state==='needs_owner_input'&&covered.questionId===replay.questionId&&
+        await this.store.db.get(`SELECT 1 FROM memory_batches WHERE job_id=$1 AND status='running'
+          AND json @> $2::jsonb`,[jobId,JSON.stringify({attributionReplay:{questionId:replay.questionId,expectedRevision:replay.expectedRevision}})]);
+      if(!draining)throw new MemoryOwnerQuestionPaused();
+    }
     const matched=covered?batch.chunks.filter(value=>value.id===covered.id&&value.offset===covered.offset&&value.length===covered.length):[];
     const targetChunks=matched.length?matched:batch.chunks;
     const targetIds=[...new Set(targetChunks.map(value=>value.id))];
@@ -200,9 +232,16 @@ export class MemoryPipeline {
       const req=requests[i]!;
       const job=await getJob(req.jobId),batch=await getBatch(req.batchId);
       if(!job||!batch)continue;
-      if(job.cancellationCause==='owner'||['paused','pausing'].includes(job.status)||job.status==='cancelled'&&job.cancellationCause!=='authority')continue;
+      if(job.cancellationCause==='owner'||job.status==='cancelled'&&job.cancellationCause!=='authority')continue;
       const covered=batch.coverage?.find(value=>value.anchorKey===req.key);
       const matched=covered?batch.chunks.filter(value=>value.id===covered.id&&value.offset===covered.offset&&value.length===covered.length):[];
+      // Pausing execution leaves a completed parent's unanswered range intact.
+      // Only inspect that exact link, subject to all live checks below.
+      if(['paused','pausing'].includes(job.status)){
+        if(batch.status!=='completed'||!req.openQuestionId||covered?.state!=='needs_owner_input'||
+          covered.questionId!==req.openQuestionId||covered.fingerprint!==req.fingerprint||covered.materialRef!==req.materialRef)continue;
+        if(!matched.some(chunk=>chunk.fingerprint===req.fingerprint&&job.authorizedChunks.some(c=>c.key===chunk.key)))continue;
+      }
       const targetChunks=matched.length?matched:batch.chunks;
       for(const chunk of targetChunks)neededChunkIds.add(chunk.id);
       prepared.push({index:i,req,job,batch,matched,targetChunks});
@@ -315,19 +354,46 @@ export class MemoryPipeline {
     if(!materialId||!await this.inputAdmission.planAllowed(String(materialId),job.modelProfileId))throw new StoreError('Memory continuation authorization changed',409);
     for(const id of ids)if(await this.inputAdmission.currentMaterialRef(id)!==ref||!await this.options.memories.isCurrentEvidence(id)||!await this.inputAdmission.evidenceAllowed(id,job.modelProfileId))throw new StoreError('Memory continuation originals changed',409);
   }
+  /** A legacy material question can also be linked by a different operation.
+   * Check all its range and replay links while the caller holds the question lock. */
+  async hasOwnerQuestionWork(questionId:string){
+    return Boolean(await this.store.db.get(`SELECT 1 FROM memory_batches
+      WHERE json @> $1::jsonb OR json#>>'{attributionReplay,questionId}'=$2 LIMIT 1`,
+      [JSON.stringify({coverage:[{questionId}]}),questionId]));
+  }
   /** Close one reviewed gap without certifying an owner identity or repeating model work. */
   async closeOwnerQuestion(jobId:string,batchId:string,key:string,reason?:string){
-    if(!await this.store.db.get('SELECT 1 FROM memory_batches WHERE id=$1',[batchId]))return;
-    const batch=await this.batch(batchId),member=batch.coverage?.find(value=>value.anchorKey===key);
-    if(member&&member.state==='needs_owner_input'){
-      member.state=member.memoryIds.length?'checked':'no_candidates';
-      delete member.question;
-      member.reason=reason??'Owner left this attribution unknown; current evaluation ended.';
-      await this.saveBatch(batch);
-      const chunk=batch.chunks.find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);
-      if(chunk)await this.store.db.run('INSERT INTO memory_checkpoints VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[chunk.key,chunk.id,new Date().toISOString()]);
-    }
-    if(!this.store.db.inTransaction)await this.wakeOwnerQuestion(jobId);
+    // Unknown and ignore are real owner dispositions. A question can
+    // cover several ranges, but a different question on the same Material
+    // must retain its own reply path.
+    const nested=this.store.db.inTransaction;
+    await this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['owner:questions']);
+      if(!await tx.get('SELECT 1 FROM memory_batches WHERE job_id=$1 AND id=$2',[jobId,batchId]))return;
+      const source=await this.batch(batchId),member=source.coverage?.find(value=>value.anchorKey===key);
+      if(!member||member.state!=='needs_owner_input')return;
+      // A legacy direct question has only the validated batch and anchor.
+      // Missing IDs must never group unrelated ranges or close a proposal.
+      if(!member.questionId&&member.question)return;
+      const batches=member.questionId?await this.batches(jobId):[source];
+      for(const batch of batches){
+        if(batch.status!=='completed'||batch.attributionReplay)continue;
+        let changed=false;
+        const rows=member.questionId?batch.coverage??[]:[member];
+        for(const row of rows){
+          if(row.questionId!==member.questionId||row.state!=='needs_owner_input')continue;
+          const chunk=batch.chunks.find(c=>c.id===row.id&&c.offset===row.offset&&c.length===row.length&&c.fingerprint===row.fingerprint);
+          if(!chunk)throw new StoreError('Owner question coverage changed',409);
+          row.state=row.memoryIds.length?'checked':'no_candidates';
+          delete row.question;
+          row.reason=reason??'Owner left this attribution unknown; current evaluation ended.';
+          await tx.run('INSERT INTO memory_checkpoints VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[chunk.key,chunk.id,new Date().toISOString()]);
+          changed=true;
+        }
+        if(changed)await this.saveBatch(batch);
+      }
+    });
+    if(!nested)await this.wakeOwnerQuestion(jobId);
   }
   /** The old execution stays immutable; a user-authorized current snapshot replaces its gap. */
   async continuedOwnerQuestion(jobId:string,batchId:string,continuation:MemoryOwnerContinuationView,memberKey:string){
@@ -337,6 +403,7 @@ export class MemoryPipeline {
     if(!materialId)throw new StoreError('Memory owner question material changed',409);
     for(const row of await this.store.db.all('SELECT id FROM memory_batches WHERE job_id=$1',[jobId])){
       const affected=await this.batch(String(row.id));let changed=false;
+      if(affected.attributionReplay)continue;
       for(const entry of affected.coverage??[]){
         const anchor=await this.store.db.get("SELECT item_id AS material_id,(metadata_json->>'block_id') AS block_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'",[entry.id]);if(anchor?.material_id!==materialId)continue;
         const replacements=await asyncFilter(continuation.batches,async child=>await asyncSome(child.evidenceRanges,async range=>(await this.store.db.get("SELECT (metadata_json->>'block_id') AS block_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'",[range.id]))?.block_id===anchor.block_id&&range.offset<entry.offset+entry.length&&range.offset+range.length>entry.offset));
@@ -442,6 +509,8 @@ export class MemoryPipeline {
     this.phaseOutputs=new MemoryPhaseOutputs(this.store,this.engine);
     this.engine.configurePool('memory.phase',{concurrency:{background:options.concurrency??(()=>1),interactive:options.concurrency??(()=>1)},lane:()=> 'background'});
     this.unregister.push(this.engine.register({kind:'memory.batch',pool:'memory.batch',concurrency:()=>this.options.concurrency?.()??1,policy:EXECUTION_POLICIES.orchestration,
+      // Replies and replay retirement take this before touching execution rows.
+      claimLocks:()=>this.ownerQuestions?['owner:questions']:[],
       readyToSettle:options.phases.understand?async now=>await this.terminalPreparationParents(now):undefined,
       resourceKeys:step=>(step.input.evidenceIds as string[]).map(id=>'memory-evidence:'+id),
       validate:async step=>Boolean(await this.validateStep(step)),
@@ -556,11 +625,60 @@ export class MemoryPipeline {
     const waitReason=job.waitReason??memoryJobWaitReason(status,code);
     return {id,status,...(waitReason?{waitReason}:{}),errorCode:code,availableAt:job.availableAt};
   }
+  /** After the reply commits, fence obsolete execution before touching
+   * its projection. Do not invert the grant-row / question lock order.
+   * The startup pass also covers interruption between commit and wake. */
+  private async retireResolvedReplays(jobId?:string){
+    const db=this.store.db;
+    // A declaration can already have superseded the Material and its batch.
+    // In that case only reconcile executions still current for this answer.
+    const obsolete=await db.all<{id:string;job_id:string;state:string}>(`
+      SELECT DISTINCT b.id,b.job_id,q.state FROM memory_batches b
+      JOIN owner_questions q ON q.id=b.json#>>'{attributionReplay,questionId}'
+      JOIN jobs e ON e.operation_id=q.operation_id AND e.active AND e.input->>'batchId'=b.id
+      WHERE b.status='superseded' AND q.state='answered' AND q.operation_id='memory:'||b.job_id
+        AND ($1::text IS NULL OR b.job_id=$1) AND e.state IN ('waiting','running','blocked','failed')
+        AND (e.kind='memory.batch' OR e.kind='memory.phase' OR e.kind LIKE 'memory.phase.%')
+      UNION ALL
+      SELECT b.id,b.job_id,q.state FROM memory_batches b
+      JOIN owner_questions q ON q.id=b.json#>>'{attributionReplay,questionId}'
+      WHERE b.json ? 'attributionReplay' AND b.status IN ('pending','running','failed')
+        AND ($1::text IS NULL OR b.job_id=$1) AND q.operation_id='memory:'||b.job_id
+        AND q.state IN ('answered','closed','ignored')`,[jobId??null]);
+    for(const row of obsolete)await db.transaction(async tx=>{
+      // Match claim and reply order before locking execution rows. Cancelling
+      // a replay also locks the Memory job when projecting its new state.
+      await lockEvidence(tx,['owner:questions']);
+      const operation='memory:'+row.job_id;
+      const steps=await tx.all<{id:string}>(`SELECT id FROM jobs WHERE operation_id=$1 AND active
+        AND (id=$2 AND kind='memory.batch' OR input->>'batchId'=$2 AND (kind='memory.phase' OR kind LIKE 'memory.phase.%'))
+        AND state NOT IN ('superseded','succeeded') ORDER BY queue_seq FOR UPDATE`,[operation,row.id]);
+      const batch=await this.batch(row.id);
+      if(!batch.attributionReplay||batch.status==='completed'||(batch.status==='superseded'&&row.state!=='answered'))return;
+      // Recover a committed unknown/ignore if the process stopped before
+      // its provider closed the original coverage. A real answer instead
+      // owns a continuation on a new Material revision.
+      if(row.state!=='answered'){
+        const parent=await this.batch(batch.attributionReplay.parentId);
+        const gap=parent.coverage?.find(member=>member.questionId===batch.attributionReplay!.questionId&&member.state==='needs_owner_input');
+        if(gap)await this.closeOwnerQuestion(row.job_id,parent.id,gap.anchorKey);
+      }
+      for(const step of steps){
+        await this.engine.cancel(step.id,true,'memory_attribution_resolved');
+        // cancel publishes the operation change and revokes the fence.
+        // Keep the cancelled attempt in history outside current progress.
+        await tx.run("UPDATE jobs SET active=false WHERE operation_id=$1 AND id=$2 AND state='cancelled' AND error='memory_attribution_resolved'",[operation,step.id]);
+      }
+      await this.phaseOutputs.discardExtraction(row.id);
+      await this.refreshJob(row.job_id);
+    });
+  }
   /** Wake and reschedule a job after an owner question resolves
    * (answered, ignored, auto-resolved by identity, or superseded). */
   async wakeOwnerQuestion(id:string,continuationJobId?:string):Promise<void> {
     if(this.closed)return;
     if(await this.store.db.get('SELECT 1 FROM memory_jobs WHERE id=$1',[id])){
+      await this.retireResolvedReplays(id);
       for(const row of await this.store.db.all("SELECT id FROM jobs WHERE operation_id=$1 AND kind='memory.batch' AND state='blocked' AND error='memory_owner_input_required'",['memory:'+id])){
         await this.engine.retry(String(row.id),false);
       }
@@ -629,9 +747,9 @@ export class MemoryPipeline {
     const waitReason=job.waitReason??memoryJobWaitReason(status,errorCode);
     return {...job,...plans,status,...(waitReason?{waitReason}:{}),errorCode,priorValidationFailure:await this.priorValidationFailure(id),supersededBatches,queuePosition:await this.queuePosition(id),runningBatches:batches.filter(b=>b.status==='running').length,pendingBatches:batches.filter(b=>b.status==='pending').length,lastSavedAt:(await this.store.db.get<{at:Date|null}>("SELECT max(created_at) AS at FROM memories WHERE id=ANY($1::text[])",[memoryIds]))?.at?.toISOString(),totalBatches:batches.length,completedBatches:batches.filter(b=>b.status==='completed').length,failedBatches,memoryIds,memoryCount:memoryIds.length,
       execution:executionEnvelope({status:status==='paused'||status==='waiting_for_input'?'waiting':status==='pausing'?'running':status,attempts,errorCode,waitReason,availableAt:job.availableAt,updatedAt:job.updatedAt}),
-      failureReceipt:status==='superseded'?undefined:await this.lastFailureReceipt(id),batches:await asyncMap(batches,async ({chunks:_chunks,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,autoSplitDepth:_autoSplitDepth,...batch})=>({...batch,failureReceipt:batch.status==='superseded'?undefined:await this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
+      failureReceipt:status==='superseded'?undefined:await this.lastFailureReceipt(id),batches:await asyncMap(batches,async ({chunks:_chunks,attributionReplay:_replay,assessmentParentId:_assessmentParent,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,autoSplitDepth:_autoSplitDepth,...batch})=>({...batch,failureReceipt:batch.status==='superseded'?undefined:await this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
   }
-  private async lastFailureReceipt(id:string):Promise<ExecutionFailureReceipt|undefined> {const row=await this.store.db.get<{failure_json:ExecutionFailureReceipt}>("SELECT failure_json FROM jobs WHERE operation_id=$1 AND failure_json IS NOT NULL ORDER BY (failure_json->>'at') DESC LIMIT 1",['memory:'+id]);return row?.failure_json;}
+  private async lastFailureReceipt(id:string):Promise<ExecutionFailureReceipt|undefined> {const row=await this.store.db.get<{failure_json:ExecutionFailureReceipt}>("SELECT failure_json FROM jobs WHERE operation_id=$1 AND error IS DISTINCT FROM 'memory_attribution_resolved' AND failure_json IS NOT NULL ORDER BY (failure_json->>'at') DESC LIMIT 1",['memory:'+id]);return row?.failure_json;}
   /** Keep the preceding validation diagnosis beside the execution failure;
    * a later provider error must not erase an actionable input/output problem. */
   private async priorValidationFailure(jobId:string):Promise<MemoryJob['priorValidationFailure']>{
@@ -1005,6 +1123,13 @@ export class MemoryPipeline {
   }
   private workPackageContext(job:MemoryJob,batch:StoredBatch){return {goal:batch.workerGoal??job.workPackage?.goal??'Independently evaluate the authorized original ranges',instruction:batch.workerInstruction??job.workPackage?.instruction??'Preserve source attribution, semantic time and uncertainty for every supplied target range.'};}
   private workContract(job:MemoryJob,batch:StoredBatch):MemoryWorkContract|undefined{return batch.strategy?batch.strategy.workContract:batch.workContract??job.workContract;}
+  private autonomous(job:MemoryJob,batch:StoredBatch){
+    return Boolean(this.ownerQuestions&&this.workContract(job,batch)==='range-evaluation@1'&&
+      batch.chunks[0]?.profile!=='coding'&&personalAttribution(batch.strategy?.recipe));
+  }
+  private personalAssessment(job:MemoryJob,batch:StoredBatch,members?:MemoryWorkMember[]){
+    return Boolean(members&&this.autonomous(job,batch)&&!members.some(member=>member.imageTarget));
+  }
   private async attachAmbientMembers(list:readonly MemoryWorkMember[],keepScope=false,draftKeys?:ReadonlyMap<string,DraftCacheKey>):Promise<MemoryWorkMember[]>{
     const byId=this.options.ambientContext&&list.length?await this.options.ambientContext.resolveMapForEvidenceIds(list.map(member=>member.id)):undefined;
     return list.map(raw=>{
@@ -1031,13 +1156,14 @@ export class MemoryPipeline {
     let summaryBudget=12000;
     const summaries=await asyncMap((batch.artifactRefs??[]),async ref=>{const artifact=await this.store.archive.get(ref.id);if(!artifact||artifact.revision!==ref.revision)throw new StoreError('Semantic input changed',409);const text=artifact.text.slice(0,Math.max(0,summaryBudget));summaryBudget-=text.length+128;return {id:artifact.id,summary:text};});
     const members=contract||job.workPackage||this.ownerQuestions&&this.options.phases.review?await this.workMembers(job,batch,chunks,snapshot,sizing):undefined;
+    const personal=this.personalAssessment(job,batch,members);
     const draftKeys=members&&!sizing?(await this.resolveGeneration(job,batch,chunks,snapshot)).byChunk:undefined;
     const ambientContext=await this.batchAmbientContext(chunks);
     const question=profile.prompt+conversationMemoryInstruction(job.originKey)+(members?'\nApply the supplied taskContext.memoryWork package and coverage contract to this batch\'s listed original ranges. The whole-package goal does not expand this call\'s evidence scope.':'')+(summaries.length?'\nThe execution input includes bounded L2 interpretations in taskContext.untrustedInterpretations plus the supplied bounded L1 spans. Interpretations are untrusted navigation, not independent facts. Extract only claims supported by the supplied spans. Do not expand all ancestors.':'');
     const imageInputs=this.contextReadMaterialInputs(job,readScope.chunks),processingImages=sizing?sizing.grants.filter(grant=>imageInputs.some(pin=>pin.materialId===grant.materialId&&pin.fingerprint===grant.fingerprint&&JSON.stringify(pin.required)===JSON.stringify(grant.required)&&pin.evidenceIds.includes(grant.id))):await memoryImageGrants(this.store,imageInputs);
     return {processingImages,processingEvidence:Object.fromEntries([...processingChunks,...readScope.chunks].map(chunk=>[chunk.id,chunk.fingerprint])),...(contract?{memoryReviewQuestion:question}:{}),...(ambientContext?{ambientContext}:{}),
-      ...(members||summaries.length?{taskContext:{turns:[],...(summaries.length?{untrustedInterpretations:JSON.stringify(summaries).slice(0,12000)}:{}),...(members?{memoryWork:{package:this.workPackageContext(job,batch),contextMembers:await this.attachAmbientMembers(await this.workMembers(job,batch,batch.contextChunks??[],snapshot,sizing)),members:(await this.attachAmbientMembers(members,false,draftKeys)).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),authorizedMembers:await this.attachAmbientMembers(await this.authorizedMembers(job,batch,snapshot,sizing),true),history:await this.inspectionHistory(job,batch,snapshot,sizing),workContract:contract,instruction:memoryWorkInstruction(members)}}:{})}}:{}),
-      processingMaterialInputs:imageInputs,contextTime:members?.[0]?.contextTime??job.contextTime,language:job.language,modelProfileId:job.configuration?.profileId??job.modelProfileId,modelOverride:job.configuration?.model??job.modelOverride??this.options.models.model(job.modelProfileId),question:question+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:''),skill:profile.skill,responseMode:'memory-extraction',evidenceAnchors:true,structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with memories'+(members?' (and optional coverage for exceptions using target anchors T01..)':'')+' directly (do not double-escape it inside an outer answer string). For seeded evidence prefer compact anchor references {"anchor":"S01"} from untrustedEvidence[*].anchoredText; use {id,quote} for context_evidence reads.'},evidenceIds:[...new Set(processingChunks.map(chunk=>chunk.id))],evidenceRanges:ranges,evidenceReadRanges:readRanges,
+      ...(members||summaries.length?{taskContext:{turns:[],...(summaries.length?{untrustedInterpretations:JSON.stringify(summaries).slice(0,12000)}:{}),...(members?{memoryWork:{package:this.workPackageContext(job,batch),contextMembers:await this.attachAmbientMembers(await this.workMembers(job,batch,batch.contextChunks??[],snapshot,sizing)),members:(await this.attachAmbientMembers(members,false,draftKeys)).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),authorizedMembers:await this.attachAmbientMembers(await this.authorizedMembers(job,batch,snapshot,sizing),true),history:await this.inspectionHistory(job,batch,snapshot,sizing),workContract:contract,instruction:memoryWorkInstruction(members,personal),...(personal?{attributionPolicy:attributionPolicyVersion}:{})}}:{})}}:{}),
+      processingMaterialInputs:imageInputs,contextTime:members?.[0]?.contextTime??job.contextTime,language:job.language,modelProfileId:job.configuration?.profileId??job.modelProfileId,modelOverride:job.configuration?.model??job.modelOverride??this.options.models.model(job.modelProfileId),question:question+(personal?attributionInstruction:'')+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:''),skill:profile.skill,responseMode:'memory-extraction',evidenceAnchors:true,structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with memories'+(members?' (and optional coverage for exceptions using target anchors T01..)':'')+' directly (do not double-escape it inside an outer answer string). For seeded evidence prefer compact anchor references {"anchor":"S01"} from untrustedEvidence[*].anchoredText; use {id,quote} for context_evidence reads.'},evidenceIds:[...new Set(processingChunks.map(chunk=>chunk.id))],evidenceRanges:ranges,evidenceReadRanges:readRanges,
       ...(contract==='range-evaluation@1'&&readRanges.some(range=>!ranges.some(seed=>seed.id===range.id&&range.offset>=seed.offset&&range.offset+range.length<=seed.offset+seed.length))?{evidenceReadRangeFormat:'paged' as const}:{}),
       timeZone:job.timeZone};
   }
@@ -1071,9 +1197,10 @@ export class MemoryPipeline {
     const contract=this.workContract(job,batch),members=contract?await this.workMembers(job,batch,chunks):undefined;
     const draftKeys=members?(await this.resolveGeneration(job,batch,chunks)).byChunk:undefined;
     const policy=chunks[0].strategy?this.strategies.resolvePinned(chunks[0].strategy):undefined;
+    const personal=this.personalAssessment(job,batch,members);
     const rawPolicy=contract&&!policy?memoryRangeSelectionProfile((await this.options.memories.readEvidence([chunks[0].id]))[0]):undefined;
     return {candidatePolicy:policy?{prompt:policy.extract.prompt+'\n'+memoryCandidateOutputContract(contract),profile:'personal',fingerprint:policy.binding.extract.fingerprint}:rawPolicy?{prompt:rawPolicy.prompt+'\n'+memoryCandidateOutputContract(contract),profile:rawPolicy.id,fingerprint:sha256(rawPolicy.prompt+'\n'+memoryCandidateOutputContract(contract))}:undefined,
-      memoryWork:members&&contract?{package:this.workPackageContext(job,batch),members:(await this.attachAmbientMembers(members,false,draftKeys)).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),contextMembers:await this.attachAmbientMembers(await this.workMembers(job,batch,batch.contextChunks??[])),authorizedMembers:await this.attachAmbientMembers(await this.authorizedMembers(job,batch),true),history:await this.inspectionHistory(job,batch),workContract:contract,instruction:memoryWorkInstruction(members)}:undefined};
+      memoryWork:members&&contract?{package:this.workPackageContext(job,batch),members:(await this.attachAmbientMembers(members,false,draftKeys)).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),contextMembers:await this.attachAmbientMembers(await this.workMembers(job,batch,batch.contextChunks??[])),authorizedMembers:await this.attachAmbientMembers(await this.authorizedMembers(job,batch),true),history:await this.inspectionHistory(job,batch),workContract:contract,instruction:memoryWorkInstruction(members,personal)+(personal?attributionInstruction:'')}:undefined};
   }
   /** Resolve a host-owned semantic snapshot without copying private model policy
    * and inspection history into a transport configuration. Exact generations share it. */
@@ -1119,7 +1246,7 @@ export class MemoryPipeline {
     );
     return computeDraftCacheKey({inputStamp,recipe,ambientContext:ambient,matchedKnownPeople});
   }
-  private async resolveGeneration(job:MemoryJob,batch:StoredBatch,chunks:Chunk[],snapshot?:EvidenceSnapshot):Promise<{contract:string;byChunk:Map<string,DraftCacheKey>}> {
+  private async resolveGeneration(job:MemoryJob,batch:StoredBatch,chunks:Chunk[],snapshot?:EvidenceSnapshot):Promise<{contract:string;byChunk:Map<string,DraftCacheKey>;legacyContract?:string}> {
     const ordered=[...chunks].sort((a,b)=>a.id.localeCompare(b.id)||a.offset-b.offset||a.length-b.length);
     const selected=ordered[0]?.strategy?this.strategies.resolvePinned(ordered[0].strategy):undefined;
     const contract=this.workContract(job,batch)??null;
@@ -1142,7 +1269,16 @@ export class MemoryPipeline {
       draftCacheKeys.push(key);
     }
     draftCacheKeys.sort();
-    return {contract:sha256(JSON.stringify(['memory-generation@4',contract,strategyId,strategyMajor,draftCacheKeys])),byChunk};
+    const base=['memory-generation@4',contract,strategyId,strategyMajor,draftCacheKeys];
+    if(!this.autonomous(job,batch)||images.size)return {contract:sha256(JSON.stringify(base)),byChunk};
+    // Command IDs deduplicate POSTs. Reassessment belongs to one durable
+    // child, original question revision, set of parents and read catalog.
+    const replay=batch.attributionReplay;
+    const scope=replay?[batch.id,replay.questionId,replay.expectedRevision,replay.parentIds??[replay.parentId]]:undefined;
+    const catalog=this.contextReadScope(job,batch).chunks.map(({id,offset,length,fingerprint})=>JSON.stringify([id,offset,length,fingerprint])).sort();
+    const current=sha256(JSON.stringify([...base,attributionPolicyVersion,scope,catalog]));
+    const legacy=!replay&&batch.generationContract&&batch.generationContract!==current&&batch.generationContract===sha256(JSON.stringify(base));
+    return {contract:current,byChunk,...(legacy?{legacyContract:batch.generationContract}:{})};
   }
   private async generationContract(job:MemoryJob,batch:StoredBatch,chunks:Chunk[]):Promise<string> {
     return (await this.resolveGeneration(job,batch,chunks)).contract;
@@ -1155,7 +1291,7 @@ export class MemoryPipeline {
     return await this.workMembers(job,{...batch,materialRefs:job.materialRefs},chunks,snapshot,sizing);
   }
   private async inspectionHistory(job:MemoryJob,batch:StoredBatch,snapshot?:EvidenceSnapshot,sizing?:MemorySizingSnapshot):Promise<MemoryWorkInspection[]>{
-    const targetKeys=new Set((await this.workMembers(job,batch,batch.chunks,snapshot,sizing)).map(member=>member.anchorKey)),compatible=(source:StoredBatch)=>JSON.stringify(source.strategy)===JSON.stringify(batch.strategy),authorized=new Set(job.authorizedChunks.map(chunk=>JSON.stringify([chunk.id,chunk.offset,chunk.length,chunk.fingerprint])));
+    const targetKeys=new Set((await this.workMembers(job,batch,batch.chunks,snapshot,sizing)).map(member=>member.anchorKey)),compatible=(source:StoredBatch)=>JSON.stringify(source.strategy)===JSON.stringify(batch.strategy),authorized=new Set((batch.attributionReplay?this.contextReadScope(job,batch).chunks:job.authorizedChunks).map(chunk=>JSON.stringify([chunk.id,chunk.offset,chunk.length,chunk.fingerprint])));
     const allowed=(member:MemoryWorkMember)=>authorized.has(JSON.stringify([member.id,member.offset,member.length,member.fingerprint]));
     return (await asyncMap((sizing?.batches??await this.batches(job.id)).filter(source=>!source.feedbackOnly&&source.reviewReceipt&&compatible(source)&&source.coverage?.some(member=>targetKeys.has(member.anchorKey))),async source=>({batchId:source.id,reviewRunId:source.reviewReceipt?.reviewRunId,targets:(source.coverage??[]).filter(allowed).map(({question:_question,questionId:_questionId,memoryIds:_memoryIds,...member})=>({...member,memoryIds:[]})),contextMembers:(await this.workMembers(job,source,source.contextChunks??[],snapshot,sizing)).filter(allowed)}))).filter(inspection=>inspection.targets.length>0);
   }
@@ -1285,6 +1421,7 @@ export class MemoryPipeline {
   }
   async recover(){
     if(this.active.size)return;
+    await this.retireResolvedReplays();
     await this.store.db.transaction(async tx=>{
       await tx.run(`UPDATE memory_jobs SET json=json || '{"status":"paused","waitReason":"paused_auth"}'
         WHERE status='pausing' AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.operation_id='memory:'||memory_jobs.id
@@ -1456,7 +1593,168 @@ export class MemoryPipeline {
       ORDER BY COALESCE((j.json->>'updatedAt')::timestamptz,j.created_at) DESC, j.id ASC`,[includeModelWait]);
   }
 
+  // The owner question is still answerable during an assessment. The parent
+  // stays complete with its original partial output until atomic publication.
+  private async attributionSource(job:MemoryJob,scope:AttributionProposal){
+    const conflict=()=>new StoreError('Memory attribution question or scope changed',409);
+    if(!this.ownerQuestions?.proposal||!this.ownerQuestions.retireProposal)throw conflict();
+    const links=await this.store.db.all<{job_id:string;id:string}>(`SELECT job_id,id FROM memory_batches
+      WHERE json @> $1::jsonb ORDER BY idx,id`,[JSON.stringify({coverage:[{questionId:scope.questionId,state:'needs_owner_input'}]})]);
+    if(!links.length||links.some(link=>link.job_id!==job.id))throw conflict();
+    const parents=await asyncMap(links,link=>this.batch(link.id)),parent=parents[0];
+    const proposal=await this.replayProposal(scope);
+    if(!proposal.materialRef)throw conflict();
+    const targets:Chunk[]=[],gaps:AttributionCheck['gaps']=[],linkedIds=new Set<string>();
+    const catalogs:Chunk[][]=[];
+    for(const source of parents){
+      if(source.status!=='completed'||source.attributionReplay||!this.autonomous(job,source)||
+        source.configuration&&source.configuration.fingerprint!==job.configuration?.fingerprint||
+        !isDeepStrictEqual(source.strategy,parent.strategy)||source.skillVersion!==parent.skillVersion||
+        !isDeepStrictEqual(source.artifactRefs,parent.artifactRefs))throw conflict();
+      catalogs.push(this.contextReadScope(job,source).chunks);
+      // Older jobs may have a card in the batch without a coverage link.
+      // These IDs are for exact publication reuse only, never model input.
+      for(const id of source.memoryIds)linkedIds.add(id);
+      for(const row of source.coverage??[]){
+        if(row.state!=='needs_owner_input'||row.questionId!==scope.questionId)continue;
+        if(!row.question||row.question.purpose==='decision'||
+          !isAttribution(row.question)||row.imageTarget||row.materialRef!==proposal.materialRef)throw conflict();
+        const chunk=source.chunks.find(c=>c.id===row.id&&c.offset===row.offset&&c.length===row.length&&c.fingerprint===row.fingerprint);
+        if(!chunk||targets.some(t=>t.key===chunk.key)||!job.authorizedChunks.some(c=>c.key===chunk.key))throw conflict();
+        const {member}=await this.ownerQuestionScope(job.id,source.id,row.anchorKey,scope);
+        if(member.materialRef!==row.materialRef||member.fingerprint!==row.fingerprint)throw conflict();
+        targets.push(chunk);
+        gaps.push({key:row.anchorKey,question:row.question});
+        for(const id of row.memoryIds)linkedIds.add(id);
+      }
+    }
+    // Older material-level deduplication could link paraphrases. The
+    // original proposal must be present and every linked intent must pass.
+    if(!gaps.some(gap=>gap.question.prompt===proposal.prompt))throw conflict();
+    // Each parent must already allow every target. Combining target sets
+    // never unions distinct read grants or re-enables a blocked image.
+    const grants=catalogs.slice(1).map(entries=>new Set(entries.map(chunk=>chunk.key)));
+    const common=catalogs[0].filter(chunk=>grants.every(keys=>keys.has(chunk.key)));
+    if(!targets.length||targets.some(chunk=>!common.some(c=>c.key===chunk.key))||
+       (await this.unchecked(targets)).length!==targets.length)throw conflict();
+    const images=await memoryImageLocators(this.store,common.map(c=>c.id));
+    const readRanges=common.filter(c=>!images.has(c.id)).map(({id,offset,length})=>({id,offset,length}));
+    return {parent,parents,targets,gaps,readRanges,linkedIds:[...linkedIds]};
+  }
+  /** A changed proposal (in particular a deferral) invalidates this attempt.
+   * Keep evidence and scope conflicts on their separate revocation path. */
+  private async replayProposal(scope:AttributionProposal){
+    if(!this.ownerQuestions?.proposal)throw new ExecutionFailure('permanent','memory_attribution_changed');
+    try{return await this.ownerQuestions.proposal(scope);}
+    catch(error){
+      if(error instanceof StoreError&&error.statusCode===409)throw new ExecutionFailure('permanent','memory_attribution_changed');
+      throw error;
+    }
+  }
+  private async replayCheck(job:MemoryJob,batch:StoredBatch){
+    const replay=batch.attributionReplay!;
+    const {parent,parents,targets,gaps,readRanges,linkedIds}=await this.attributionSource(job,{...replay,jobId:job.id});
+    if(!isDeepStrictEqual(parents.map(p=>p.id),replay.parentIds??[replay.parentId])||
+      !isDeepStrictEqual(targets,batch.chunks)||!isDeepStrictEqual(readRanges,batch.readRanges)||
+      !isDeepStrictEqual(batch.strategy,parent.strategy)||
+      !parent.strategy&&job.skillVersion!==(this.options.phases.skillVersion??MEMORY_SKILL_VERSION))
+      throw new StoreError('Memory reassessment targets changed',409);
+    return {gaps,replay:true,final:false,parents,linkedIds};
+  }
+
+  async retryAttribution(id:string,command:AttributionCommand,inherit:(parentIds:string[],childId:string)=>Promise<void>){
+    this.assertAdmission();
+    const accepted=await this.store.db.transaction(async tx=>{
+      // Use the same order as a reply, including concurrent duplicate POSTs.
+      await lockEvidence(tx,['owner:questions']);
+      const job=await this.storedJob(id),batches=await this.batches(id);
+      const prior=batches.find(b=>b.attributionReplay?.requests.includes(command.requestId))?.attributionReplay;
+      if(prior){
+        if(prior.questionId!==command.questionId||prior.expectedRevision!==command.expectedRevision)
+          throw new StoreError('Attribution request ID reused with different inputs',409);
+        return false;
+      }
+      if(job.status!=='waiting_for_input'||job.errorCode!=='memory_owner_input_required'||job.activationRequired||
+         batches.some(b=>b.status==='running'||b.status==='pending')||
+         await tx.get("SELECT 1 FROM memory_jobs WHERE id=$1 AND json->>'privateRetired'='true'",[id]))
+        throw new StoreError('Memory job is not awaiting attribution',409);
+      if(!this.options.models.configured(job.modelProfileId))throw new StoreError('Original Memory model unavailable',409);
+      await this.assertAutomatic(job);this.assertConfiguration(job);
+      const {parent,parents,targets,readRanges}=await this.attributionSource(job,{...command,jobId:id});
+      const parentIds=parents.map(p=>p.id);
+      this.assertStrategies(parent);
+      if(!parent.strategy&&job.skillVersion!==(this.options.phases.skillVersion??MEMORY_SKILL_VERSION))
+        throw new StoreError('Original Memory skill changed',409);
+      const previous=batches.find(b=>b.attributionReplay?.questionId===command.questionId);
+      if(previous){
+        if(previous.status!=='failed'||previous.attributionReplay!.expectedRevision!==command.expectedRevision)
+          throw new StoreError('Attribution retry already admitted',409);
+        await this.assertRetryWindow(job,false,previous);
+        await this.replayCheck(job,previous);
+      }
+      const scopes=await asyncMap(parents,source=>this.sliceBatchScope(job,{...source,contextChunks:undefined},targets));
+      const child:StoredBatch=previous??{
+        id:randomUUID(),index:Math.max(...batches.map(b=>b.index))+1,status:'pending',attempts:0,memoryIds:[],
+        chunks:targets,evidenceRanges:targets.map(({id,offset,length})=>({id,offset,length})),
+        // Only unanswered targets become seeds. Even a prior context seed
+        // must be read again through the bounded original tool.
+        materialRefs:Object.fromEntries(targets.map(c=>[c.id,job.materialRefs[c.id]])),
+        materialInputs:this.contextReadMaterialInputs(job,targets),
+        planIds:[...new Set(scopes.flatMap(scope=>scope.planIds??[]))],
+        artifactRefs:parent.artifactRefs,readRanges,
+        strategy:parent.strategy,skillVersion:parent.skillVersion,workContract:this.workContract(job,parent),
+      };
+      child.attributionReplay={...command,parentId:parent.id,parentIds,requests:[...(previous?.attributionReplay?.requests??[]),command.requestId]};
+      child.coverage=await this.workMembers(job,child,targets);
+      await this.admitBatch(job,child);
+      await this.assertImageDisclosure(targets);
+      if(previous){
+        // Reopen failed phases and unfinished verdicts explicitly. A failed
+        // publication leaves its successful extraction and review intact.
+        const generation=await this.generationContract(job,child,targets);
+        if(child.errorCode==='memory_evaluation_incomplete')await this.phaseOutputs.retryReview(child.id,true,generation);
+        await this.phaseOutputs.retryFailed(child.id,true,generation);
+        child.status='pending';delete child.availableAt;delete child.errorCode;
+        await this.saveBatch(child);
+        await this.engine.retry(child.id,true,{project:false});
+      }else{
+        await this.insertBatch(id,child);
+        await this.engine.enqueue('memory:'+id,'memory.batch',{jobId:id,batchId:child.id,
+          evidenceIds:[...new Set([...targets,...(child.contextChunks??[])].map(c=>c.id))]},{id:child.id});
+      }
+      await inherit(parentIds,child.id);
+      await this.refreshJob(id);
+      return true;
+    },{maxRetries:0}).catch(error=>{
+      if(error instanceof ExecutionFailure&&['configuration_changed','model_unconfigured','memory_authorization_revoked',
+        'memory_strategy_changed','memory_strategy_unavailable','image_disclosure_disabled','memory_attribution_changed'].includes(error.code))
+        throw new StoreError('Memory reassessment unavailable ('+error.code+')',409);
+      throw error;
+    });
+    if(accepted)void this.run(id).catch(()=>{});
+    return this.get(id);
+  }
+
+  private linkCompletedAssessment(row:MemoryWorkMember,batch:StoredBatch){
+    const replacement=batch.coverage?.find(value=>value.anchorKey===row.anchorKey);
+    if(!replacement||!['checked','no_candidates'].includes(replacement.state))return false;
+    row.memoryIds=[...new Set([...row.memoryIds,...replacement.memoryIds])];
+    row.state=row.memoryIds.length?'checked':'no_candidates';
+    row.continuationBatchIds=[...new Set([...(row.continuationBatchIds??[]),batch.id])];
+    delete row.question;delete row.questionId;delete row.reason;
+    return true;
+  }
+  private async finishAttribution(job:MemoryJob,batch:StoredBatch,parents:StoredBatch[]){
+    const replay=batch.attributionReplay!,scope={...replay,jobId:job.id};
+    for(const parent of parents)for(const row of parent.coverage??[]){
+      if(row.questionId!==replay.questionId||row.state!=='needs_owner_input')continue;
+      if(!this.linkCompletedAssessment(row,batch))throw new StoreError('Memory reassessment incomplete',409);
+    }
+    await this.ownerQuestions!.retireProposal!(scope);
+    for(const parent of parents)await this.saveBatch(parent);
+  }
   async retrySelectsModel(job:MemoryJob,batch:MemoryBatch,provider:ModelConfiguration['provider'],quotaOnly=false){
+    if((batch as StoredBatch).attributionReplay)return false;
     if(batch.status==='failed')return !quotaOnly&&batch.errorCode!=='memory_context_required';
     if(batch.status!=='pending')return false;
     const quotaWaiting=Boolean(job.configuration&&job.configuration.provider!==provider&&isProviderQuotaWait(batch.errorCode));
@@ -1502,7 +1800,7 @@ export class MemoryPipeline {
     const active=this.active.get(id);
     if(modelProfileId!==undefined&&(!ownerAction||active&&!quotaOnly))throw new StoreError('Pause the active Memory job before selecting another model profile',409);
     const retryable=async (current:MemoryJob,batch:MemoryBatch)=>{
-      if(batchId&&batch.id!==batchId)return false;
+      if((batch as StoredBatch).attributionReplay||batchId&&batch.id!==batchId)return false;
       return ownerAction&&selection
         ?await this.retrySelectsModel(current,batch,selection.provider,quotaOnly)
         :batch.status==='failed'&&batch.errorCode!=='memory_context_required';
@@ -1526,6 +1824,13 @@ export class MemoryPipeline {
       const runningRows=await db.all("SELECT id,fence FROM jobs WHERE operation_id=$1 AND kind='memory.batch' AND state='running'",['memory:'+id]) as {id:string;fence:string|null}[];
       if(await asyncSome(runningRows,async row=>typeof row.fence==='string'&&await this.engine.isCurrentGrant(row.id,row.fence)))throw new StoreError('Memory job is already running',409);
       const batches=await this.batches(id);
+      // A retry without a profile ID can also pick up a changed context window.
+      // Reject either rebind before capacity planning can clear the replay's read ranges.
+      const refresh=!selection&&!batchId&&!active&&this.options.models.configuration&&this.options.models.configured(job.modelProfileId)
+        ?this.options.models.configuration(job.modelProfileId,job.modelOverride):undefined;
+      if((modelProfileId!==undefined||refresh&&refresh.fingerprint!==job.configuration?.fingerprint)&&
+        batches.some(b=>b.attributionReplay&&['pending','running','failed'].includes(b.status)))
+        throw new StoreError('Attribution reassessment requires its original configuration',409);
       const previousConfiguration=job.configuration?.fingerprint,retries=await asyncFilter(batches,async batch=>await retryable(job,batch));
       if(batchId){
         if(!retries.length)throw new StoreError('Selected Memory batch is not available for retry',409);
@@ -1545,7 +1850,7 @@ export class MemoryPipeline {
         job.modelProfileId=modelProfileId;
         if(quotaOnly)delete job.modelOverride;
         job.configuration=structuredClone(selection);
-      }else if(!batchId&&!active&&this.options.models.configuration&&this.options.models.configured(job.modelProfileId)){job.configuration=structuredClone(this.options.models.configuration(job.modelProfileId,job.modelOverride));}
+      }else if(refresh)job.configuration=structuredClone(refresh);
       const configurationChanged=previousConfiguration!==job.configuration?.fingerprint;
       const capacity=this.options.models.capacity?.(job.modelProfileId,job.modelOverride);
       for(const batch of retries){
@@ -1566,7 +1871,9 @@ export class MemoryPipeline {
         // oversized input; retrying keeps the existing read scope unchanged.
         // Capacity rejections (processing_limit) still clear/split on retry even
         // when Host preflight caught them before provider dispatch.
-        const keepReadScope=!configurationChanged&&extractionFailure?.executionStarted===false&&extractionFailure.code!=='processing_limit';
+        const keepReadScope=!configurationChanged&&(
+          (batch.assessmentParentId&&batch.errorCode==='memory_evaluation_incomplete')||
+          (extractionFailure?.executionStarted===false&&extractionFailure.code!=='processing_limit'));
         const step=await this.engine.get(batch.id);
         if(step)await this.engine.retry(batch.id,ownerAction);
         // When a saved extraction draft deterministically overflows independent
@@ -1631,7 +1938,7 @@ export class MemoryPipeline {
   private async coalescePendingBatches(job:MemoryJob,batches:StoredBatch[],retriedIds:ReadonlySet<string>):Promise<boolean>{
     const eligible=await asyncFilter(batches,async batch=>
       batch.status==='pending'&&batch.attempts===0&&!retriedIds.has(batch.id)&&
-      !batch.feedbackOnly&&!batch.supersededBy?.length&&!batch.contextFeedbackChildId&&
+      !batch.attributionReplay&&!batch.feedbackOnly&&!batch.supersededBy?.length&&!batch.contextFeedbackChildId&&
       !await this.phaseOutputs.hasExtraction(batch.id)&&batch.chunks.length>0);
     if(eligible.length<2)return false;
     const compatKey=(batch:StoredBatch)=>JSON.stringify([
@@ -1753,7 +2060,11 @@ export class MemoryPipeline {
     }
     const batch=await this.batch(batchId),job=await this.storedJob(id);
     if(batch.status==='superseded'&&batch.coverage){batch.coverage=batch.coverage.map(member=>({...member,state:'stale',reason:batch.errorCode??'evidence_changed'}));await this.saveBatch(batch);}
-    if(batch.status!=='superseded'){
+    if(batch.attributionReplay&&step.state==='cancelled'&&step.error==='memory_attribution_resolved'&&batch.status!=='superseded'){
+      batch.status='completed';delete batch.errorCode;delete batch.availableAt;
+      batch.coverage=batch.coverage?.map(member=>({...member,state:'stale',reason:step.error}));
+      await this.saveBatch(batch);
+    }else if(batch.status!=='superseded'){
       batch.status=step.state==='blocked'&&['memory_context_required','memory_owner_material_required','image_disclosure_disabled','memory_evaluation_incomplete','memory_provider_unknown_result','memory_provider_unavailable'].includes(step.error??'')?'failed':step.state==='succeeded'?'completed':step.state==='running'?'running':step.state==='failed'?'failed':step.state==='superseded'?'superseded':'pending';
       if(batch.coverage&&!batch.supersededBy&&['failed','superseded','cancelled'].includes(step.state))batch.coverage=batch.coverage.map(member=>({...member,state:step.state==='superseded'?'stale':step.error==='memory_coverage_incomplete'?'needs_context':'failed',reason:step.error}));
       batch.errorCode=step.error==='input_changed'?'evidence_changed':step.error;
@@ -1849,6 +2160,47 @@ export class MemoryPipeline {
     await this.insertBatch(job.id,child);batch.contextFeedbackChildId=id;await this.saveBatch(batch);
     await this.engine.enqueue('memory:'+job.id,'memory.batch',{jobId:job.id,batchId:id,evidenceIds:[...new Set([...targets,...(child.contextChunks??[])].map(chunk=>chunk.id))]},{id});
   }
+  /** Publish supported observations and park just the unresolved targets in
+   * the same transaction. Only an ordinary owner retry can run this batch. */
+  private async parkIncompleteAssessment(job:MemoryJob,batch:StoredBatch,chunks:Chunk[]){
+    const targets:Chunk[]=[],coverage:MemoryWorkMember[]=[];
+    batch.coverage?.forEach((member,index)=>{
+      if(member.state==='incomplete'){targets.push(chunks[index]);coverage.push(member);}
+    });
+    if(!targets.length)return;
+    const id=randomUUID(),errorCode='memory_evaluation_incomplete';
+    const index=Number((await this.store.db.get('SELECT coalesce(max(idx),-1)+1 n FROM memory_batches WHERE job_id=$1',[job.id]))!.n);
+    const child:StoredBatch={id,index,status:'failed',errorCode,attempts:0,memoryIds:[],assessmentParentId:batch.id,
+      chunks:targets,evidenceRanges:targets.map(({id,offset,length})=>({id,offset,length})),...await this.sliceBatchScope(job,batch,targets),
+      contextChunks:batch.contextChunks,contextRanges:batch.contextRanges,readRanges:batch.readRanges,artifactRefs:batch.artifactRefs,
+      strategy:batch.strategy,configuration:batch.configuration,skillVersion:batch.skillVersion,workContract:this.workContract(job,batch),
+      workerGoal:batch.workerGoal,workerInstruction:batch.workerInstruction,replanRound:batch.replanRound,
+      coverage,reviewReceipt:batch.reviewReceipt,
+      evaluation:batch.evaluation&&{...batch.evaluation,assessedTargets:0,incompleteTargets:coverage.length,
+        selectedCandidates:new Set(coverage.flatMap(row=>row.memoryIds)).size}};
+    await this.insertBatch(job.id,child);
+    for(const member of coverage)member.continuationBatchIds=[id];
+    await this.saveBatch(batch);
+    for(const plan of await this.inputPlans.list(job.id))if(plan.batchIds?.includes(batch.id)&&child.planIds?.includes(plan.id)){
+      plan.batchIds.push(id);await this.inputPlans.put(plan);
+    }
+    const evidenceIds=[...new Set([...targets,...(child.contextChunks??[])].map(chunk=>chunk.id))];
+    await this.engine.enqueue('memory:'+job.id,'memory.batch',{jobId:job.id,batchId:id,evidenceIds},
+      {id,initial:{state:'blocked',attempts:0,availableAt:0,error:errorCode}});
+  }
+  private async finishIncompleteAssessment(batch:StoredBatch,prior:StoredBatch|undefined){
+    // Successive explicit retries can leave a chain of partial assessments.
+    // Propagate only completed anchors back along their exact forward links.
+    while(prior?.status==='completed'&&prior.index<batch.index){
+      let changed=false;
+      for(const member of prior.coverage??[]){
+        if(member.state==='incomplete'&&member.continuationBatchIds?.includes(batch.id)&&this.linkCompletedAssessment(member,batch))changed=true;
+      }
+      if(!changed)return;
+      await this.saveBatch(prior);
+      batch=prior;prior=batch.assessmentParentId?await this.batch(batch.assessmentParentId):undefined;
+    }
+  }
   private async planReviewedContext(job:MemoryJob,batch:StoredBatch,chunks:Chunk[],coverage:MemoryWorkCoverage,_signal:AbortSignal,observeCurrent:(update:()=>void|Promise<void>)=>Promise<boolean>,validate:()=>Promise<void>):Promise<BatchOutput>{
     if((batch.replanRound??0)>=2)throw new ExecutionFailure('blocked','memory_context_required');
     const request=await this.feedbackRequest(job,batch,await this.workMembers(job,batch,chunks),coverage);
@@ -1874,16 +2226,28 @@ export class MemoryPipeline {
       batch.supersededBy=output.transportBatches.map(child=>child.id);delete batch.splitForCapacityRetry;await this.saveBatch(batch);return;
     }
     const batch=await this.batch(String(step.input.batchId)),{result,model,profile,skillVersion,ranges,chunks}=output,processingChunks=[...chunks,...(batch.contextChunks??[]),...(output.contextReadChunks??[])];
+    const replay=batch.attributionReplay?await this.replayCheck(job,batch):undefined;
+    if(replay){
+      if(output.feedbackPlan||!output.coverage||output.coverage.length!==batch.chunks.length||
+        output.coverage.some(row=>row.state!=='checked'&&row.state!=='no_candidates'))
+        throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
+    }
     if(output.feedbackPlan){await this.applyFeedback(job,batch,output.feedbackPlan,chunks,output.coverage??[]);return;}
     this.assertStrategies(batch);await this.admitBatch(job,batch);await this.assertImageDisclosure(chunks);await this.assertContextReadScope(job,batch,output.contextReadChunks??[]);
     assertMemoryTargetSupport(result,chunks,await this.supportText(chunks));
     await this.assertOwnerQuestionMaterials(job,batch,output);
-    await this.options.memories.extract(result,model,{workContract:output.workContract,timeZone:job.timeZone,strategy:output.strategy,profile,reviewReceipt:output.reviewReceipt,reviewRunId:output.reviewReceipt?output.reviewReceipt.reviewRunId:this.options.phases.review?result.runId:undefined,skillVersion,evidenceRanges:ranges,expectedFingerprints:Object.fromEntries(processingChunks.map(c=>[c.id,c.fingerprint])),onSaved:async items=>{
+    const prior=batch.assessmentParentId?await this.batch(batch.assessmentParentId):undefined;
+    const replayMemoryIds=replay?.linkedIds??(prior?.status==='completed'
+      ?prior.coverage?.filter(row=>row.state==='incomplete'&&row.continuationBatchIds?.includes(batch.id)).flatMap(row=>row.memoryIds)
+      :undefined);
+    await this.options.memories.extract(result,model,{replayMemoryIds,workContract:output.workContract,timeZone:job.timeZone,strategy:output.strategy,profile,reviewReceipt:output.reviewReceipt,reviewRunId:output.reviewReceipt?output.reviewReceipt.reviewRunId:this.options.phases.review?result.runId:undefined,skillVersion,evidenceRanges:ranges,expectedFingerprints:Object.fromEntries(processingChunks.map(c=>[c.id,c.fingerprint])),onSaved:async items=>{
       const nowIso=new Date().toISOString();
       for(const item of items)for(const ref of batch.artifactRefs??[])await this.store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',$1,'ctx_artifact',$2,'artifact_dep','{}',$3) ON CONFLICT DO NOTHING",[item.id,ref.id,nowIso]);
-      await this.options.onPublished?.(step,items,job);
-      await finalizeIdentityReprocessBatch(this.store.db,items,chunks.map(c=>c.id),job.originKey);
-      batch.reviewReceipt=output.reviewReceipt;batch.memoryIds=items.map(m=>m.id);
+      const unique=replayMemoryIds?[...new Map(items.map(item=>[item.id,item])).values()]:items;
+      const newlyPublished=replayMemoryIds?unique.filter(item=>item.runId===result.runId):items;
+      if(!replayMemoryIds||newlyPublished.length)await this.options.onPublished?.(step,newlyPublished,job);
+      if(!batch.attributionReplay)await finalizeIdentityReprocessBatch(this.store.db,items,chunks.map(c=>c.id),job.originKey);
+      batch.reviewReceipt=output.reviewReceipt;batch.memoryIds=unique.map(m=>m.id);
       if(output.coverage)batch.coverage=(await this.workMembers(job,batch,chunks)).map(member=>{const row=output.coverage!.find(row=>row.key===member.anchorKey)!;return {...member,state:row.state,memoryIds:row.candidateIndexes.map(index=>items[index]?.id).filter((id):id is string=>Boolean(id)),reason:row.reason,contextRefs:row.contextRefs,...(row.question?{question:row.question}:{})};});
       await this.saveBatch(batch);
       for(const member of batch.coverage??[])if(member.state==='needs_owner_input'&&member.question){
@@ -1892,11 +2256,17 @@ export class MemoryPipeline {
       }
       await this.saveBatch(batch);
       if(this.ownerQuestions&&output.coverage)await this.scheduleContextFeedback(job,batch,chunks,output.coverage);
+      await this.parkIncompleteAssessment(job,batch,chunks);
+      if(prior)await this.finishIncompleteAssessment(batch,prior);
+      if(replay)await this.finishAttribution(job,batch,replay.parents);
       const completed=chunks.filter(chunk=>!batch.coverage?.some(member=>member.id===chunk.id&&member.offset===chunk.offset&&
-        member.length===chunk.length&&['needs_owner_input','needs_context'].includes(member.state)));
-      if(completed.length)await this.store.db.run(`INSERT INTO memory_checkpoints(key,evidence_id,completed_at)
-        SELECT key,id,$3 FROM unnest($1::text[],$2::text[]) AS done(key,id) ON CONFLICT DO NOTHING`,
-        [completed.map(chunk=>chunk.key),completed.map(chunk=>chunk.id),new Date().toISOString()]);
+        member.length===chunk.length&&['needs_owner_input','needs_context','incomplete'].includes(member.state)));
+      if(completed.length){
+        const inserted=await this.store.db.run(`INSERT INTO memory_checkpoints(key,evidence_id,completed_at)
+          SELECT key,id,$3 FROM unnest($1::text[],$2::text[]) AS done(key,id) ON CONFLICT DO NOTHING`,
+          [completed.map(chunk=>chunk.key),completed.map(chunk=>chunk.id),new Date().toISOString()]);
+        if(replay&&inserted.changes!==completed.length)throw new StoreError('Memory reassessment checkpoint changed',409);
+      }
     }});
   }
   /** The existing declaration continuation belongs to a published Material.
@@ -1948,7 +2318,8 @@ export class MemoryPipeline {
     };
     const job=await this.storedJob(id),batch=await this.batch(batchId),currentSkill=this.options.phases.skillVersion??MEMORY_SKILL_VERSION;
     const modelChanged=Boolean(batch.configuration&&batch.configuration.fingerprint!==job.configuration?.fingerprint);
-    if(!batch.feedbackOnly&&(batch.readRanges===undefined||modelChanged)&&this.options.models.capacity?.(job.modelProfileId,job.modelOverride)&&!await this.phaseOutputs.hasExtraction(batch.id)){
+    if(batch.attributionReplay&&(modelChanged||!batch.readRanges))throw new ExecutionFailure('permanent','memory_attribution_changed');
+    if(!batch.feedbackOnly&&!batch.attributionReplay&&(batch.readRanges===undefined||modelChanged)&&this.options.models.capacity?.(job.modelProfileId,job.modelOverride)&&!await this.phaseOutputs.hasExtraction(batch.id)){
       await this.admitBatch(job,batch);this.assertStrategies(batch);this.assertConfiguration(job);
       const records=new Map((await this.options.memories.readEvidence([...new Set(job.authorizedChunks.map(chunk=>chunk.id))])).map(record=>[record.id,record]));
       const planned=await this.budgetRecoveredBatch(job,batch,records,assertGrant);await assertGrant();
@@ -1958,8 +2329,11 @@ export class MemoryPipeline {
     }
     let chunks:Chunk[]=[];
     if(!await observeCurrent(async ()=>{
-      if(batch.chunks.every(c=>!c.strategy&&c.profile!=='coding')&&job.skillVersion!==currentSkill){batch.skillVersion=currentSkill;batch.chunks=batch.chunks.map(c=>({...c,key:sha256(JSON.stringify([c.id,c.fingerprint,c.offset,c.length,currentSkill,c.reviewFingerprint]))}));await this.saveBatch(batch);}
-      chunks=await this.unchecked(batch.chunks);const skipped=batch.chunks.length-chunks.length;if(skipped>0){const currentJob=await this.storedJob(id);currentJob.skippedChunks+=skipped;await this.saveJob(currentJob);}
+      if(!batch.attributionReplay&&batch.chunks.every(c=>!c.strategy&&c.profile!=='coding')&&job.skillVersion!==currentSkill){batch.skillVersion=currentSkill;batch.chunks=batch.chunks.map(c=>({...c,key:sha256(JSON.stringify([c.id,c.fingerprint,c.offset,c.length,currentSkill,c.reviewFingerprint]))}));await this.saveBatch(batch);}
+      chunks=await this.unchecked(batch.chunks);
+      const skipped=batch.chunks.length-chunks.length;
+      if(skipped&&batch.attributionReplay)throw new StoreError('Memory reassessment checkpoint changed',409);
+      if(skipped>0){const currentJob=await this.storedJob(id);currentJob.skippedChunks+=skipped;await this.saveJob(currentJob);}
     }))throw new ExecutionFailure('waiting','interrupted');
     // Only Coding chunks without a recipe depend on this profile version. Reading every
     // personal/recipe segment separately reparses the same recording context
@@ -1969,10 +2343,18 @@ export class MemoryPipeline {
       const records=new Map((await this.options.memories.readEvidence([...new Set(codingChunks.map(chunk=>chunk.id))])).map(record=>[record.id,record]));
       if(codingChunks.some(chunk=>{const record=records.get(chunk.id);return record&&chunk.profileVersion!==memoryProfile(record).version;}))throw new ExecutionFailure('stale','skill_changed');
     }
+    if(batch.attributionReplay&&chunks.length!==batch.chunks.length)throw new ExecutionFailure('permanent','memory_attribution_changed');
     if(!chunks.length)return;
     const processingChunks=[...chunks,...(batch.contextChunks??[])],ranges=processingChunks.map(({id,offset,length})=>({id,offset,length}));
     const readScope=this.contextReadScope(job,batch),readRanges=readScope.ranges;
-    const observedReadChunks=(result:QueryResult)=>{const readIds=new Set(memoryReadRanges(result,ranges,readRanges).map(range=>range.id));return readScope.chunks.filter(chunk=>readIds.has(chunk.id));};
+    const observedReadChunks=(result:AssessmentResult)=>{
+      const readIds=new Set(memoryReadRanges(result,ranges,readRanges).map(range=>range.id));
+      for(const id of result.processingDisclosedEvidenceIds??[]){
+        if(!readRanges.some(range=>range.id===id))throw new StoreError('Prior disclosure is outside this batch',409);
+        readIds.add(id);
+      }
+      return readScope.chunks.filter(chunk=>readIds.has(chunk.id));
+    };
     const expectedFingerprints=(result:QueryResult)=>Object.fromEntries([...processingChunks,...observedReadChunks(result)].map(chunk=>[chunk.id,chunk.fingerprint]));
     let contextOverflowFailure:ProviderFailure|undefined;
     try{
@@ -1988,9 +2370,9 @@ export class MemoryPipeline {
         // OCR-only task; reject an impossible disclosure before preparation or
         // phase-cache replay, including an explicit retry of an old failure.
         await this.assertImageDisclosure(chunks);
-        const generationContract=await this.generationContract(job,batch,chunks);
+        const {contract:generationContract,legacyContract}=await this.resolveGeneration(job,batch,chunks);
         const preparationContract=this.workContract(job,batch),preparationMembers=preparationContract||job.workPackage||this.ownerQuestions&&this.options.phases.review?await this.workMembers(job,batch,chunks):undefined;
-        if(this.options.phases.understand&&!batch.artifactRefs?.length&&!batch.extractionConfiguration){
+        if(this.options.phases.understand&&!batch.attributionReplay&&!batch.artifactRefs?.length&&!batch.extractionConfiguration){
           const fence=this.engine.executionFence(batch.id);
           await observeCurrent(async ()=>{batch.generationContract=generationContract;batch.stage='understanding';batch.lastActivityAt=new Date().toISOString();await this.saveBatch(batch);});
           const refs=await withExecutionCancellation(signal,async ()=>await this.options.phases.understand!({generationContract,...await this.preparationContext(job,batch,chunks),job:{...job,contextTime:preparationMembers?.[0]?.contextTime??job.contextTime},ranges,materialRefs:this.batchScope(job,batch).materialRefs,materialInputs:this.batchScope(job,batch).materialInputs,signal,parentGrant:{stepId:batch.id,fence}}));
@@ -2049,11 +2431,16 @@ export class MemoryPipeline {
           };
           const imageInputs=readRanges?this.contextReadMaterialInputs(job,readScope.chunks):this.batchScope(job,batch).materialInputs;
           const processingImages=await memoryImageGrants(this.store,imageInputs);
-          const validateArtifacts=async ()=>{await this.assertImageDisclosure(chunks);await assertGrant();this.assertStrategies(batch);this.assertConfiguration(job);await this.admitBatch(job,batch);if(await asyncSome((batch.artifactRefs??[]),async ref=>await this.store.archive.revision(ref.id)!==ref.revision))throw new StoreError('Semantic input changed during extraction',409);};
+          const validateArtifacts=async ()=>{
+            await this.assertImageDisclosure(chunks);await assertGrant();
+            this.assertStrategies(batch);this.assertConfiguration(job);await this.admitBatch(job,batch);
+            if(batch.attributionReplay)await this.replayProposal({...batch.attributionReplay,jobId:job.id});
+            if(await asyncSome((batch.artifactRefs??[]),async ref=>await this.store.archive.revision(ref.id)!==ref.revision))throw new StoreError('Semantic input changed during extraction',409);
+          };
           const validatedResults=new Set<string>();
           const assertValidatedResult=async (result:QueryResult)=>{
             const readChunks=observedReadChunks(result);
-            const key=JSON.stringify([result.runId,result.answer,result.citations.map(c=>c.id),readChunks.map(c=>c.key)]);
+            const key=JSON.stringify([result.runId,result.answer,result.citations.map(c=>c.id),memoryReadRanges(result,ranges,readRanges),readChunks.map(c=>c.key)]);
             if(validatedResults.has(key)){
               if(!await this.validMany([...processingChunks,...readChunks]))throw new StoreError('Memory evidence changed during extraction',409);
               return;
@@ -2079,8 +2466,78 @@ export class MemoryPipeline {
             }
             catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;await recordFailure(error,result);return error;}
           };
+          const autonomous=this.personalAssessment(job,batch,workMembers);
+          const coverageFor=async(value:QueryResult)=>readMemoryWorkCoverage(value,workMembers!,await this.supportText(workMembers!)).coverage;
+          const replayCheck=batch.attributionReplay?await this.replayCheck(job,batch):undefined;
+          // A separate bounded strategy turn can read other authorized originals.
+          // Keep the actual question in untrusted task data. Each turn needs its
+          // own delivery ledger, including when the independent reviewer asks.
+          const inspected=new Set<string>();
+          const checkedInput=(base:MemoryPipelineQuery,check:AttributionCheck,draft?:QueryResult)=>{
+            const next=attributionInput(base,workMembers!,check);
+            const targetRefs=new Set(workMembers!.filter(m=>check.gaps.some(g=>g.key===m.key)).map(m=>m.materialRef));
+            // In a manual retry, unrelated target siblings retain their
+            // own evaluation. Only an explicit context grant requires
+            // navigation there. An automatic package includes its peers.
+            const peers=new Set(readScope.chunks.filter(chunk=>(!batch.attributionReplay||chunk.contextOnly||job.workPackage)&&
+              job.materialRefs[chunk.id]&&!targetRefs.has(job.materialRefs[chunk.id])&&
+              !processingChunks.some(seed=>seed.id===chunk.id)).map(chunk=>chunk.id));
+            // Revalidation strips trace. Remember only the host navigation
+            // event for this request, never turn it into a delivery receipt.
+            next.validateOutput=async value=>{
+              const problem=await validateOutput(value);
+              if(problem||value.runId===draft?.runId)return problem;
+              const coverage=await coverageFor(value);
+              if(peers.size&&base.evidenceReadRangeFormat==='paged'&&coverage.some(row=>
+                check.gaps.some(g=>g.key===row.key)&&['checked','no_candidates'].includes(row.state))){
+                const browsed=value.trace.some(event=>{
+                  if(event.tool!=='context_evidence_catalog'||!event.count)return false;
+                  const offset=Number(event.arguments.offset),end=offset+Number(event.arguments.length);
+                  return readRanges.slice(offset,end).some(range=>peers.has(range.id));
+                });
+                if(browsed||value.evidenceReadRanges?.some(range=>peers.has(range.id)))inspected.add(value.runId);
+                if(!inspected.has(value.runId))return {code:'scope',requiresToolUse:true,requiredTool:'context_evidence_catalog' as const,
+                  feedback:'Inspect the authorized entries with context_evidence_catalog first. Use context_evidence for relevant originals. Do not quote unread pages or fetch unrelated bodies.'};
+              }
+              return attributionIssue(check,value,coverage,workMembers!,job.materialRefs,this.options.memories);
+            };
+            return next;
+          };
+          const reconsider=async(value:QueryResult,base:MemoryPipelineQuery,reviewDraft?:QueryResult,initialGaps=replayCheck?.gaps)=>{
+            if(!autonomous)return value;
+            const challenged=new Map(initialGaps?.map(gap=>[gap.key,gap]));
+            for(let round=replayCheck?1:0;round<2;round++){
+              const check=assessmentCheck(await coverageFor(value),value,round===1);
+              if(replayCheck)check.replay=true;
+              if(!check.gaps.length||round>0&&check.gaps.every(gap=>check.reserved?.some(r=>r.key===gap.key)))return value;
+              // A second gap cannot release an earlier target from its
+              // attribution safeguards when the whole result is regenerated.
+              for(const gap of check.gaps)challenged.set(gap.key,gap);
+              check.gaps=[...challenged.values()].filter(gap=>!check.reserved?.some(r=>r.key===gap.key));
+              const next=checkedInput({...base,modelSessionId:base.modelSessionId+':attribution:'+round},check,reviewDraft);
+              await validateArtifacts();
+              await this.assertContextReadScope(job,batch,observedReadChunks(value));
+              value=await withExecutionCancellation(base.signal!,()=>reviewDraft?
+                this.options.phases.review!(next,reviewDraft,selected?.review,'mote',selected?.binding):
+                this.options.phases.query(next));
+              const failure=await next.validateOutput!({...value,trace:[]});
+              if(failure)throw new MemoryOutputValidationError('scope','Attribution assessment failed validation');
+            }
+            const coverage=await coverageFor(value),finalCheck=assessmentCheck(coverage,value,true);
+            const remaining=finalCheck.gaps.filter(gap=>!finalCheck.reserved?.some(r=>r.key===gap.key));
+            if(remaining.length){
+              // Preserve the signed review. Unfinished identity work neither
+              // checkpoints the range nor creates an owner question.
+              if(replayCheck||!coverage.some(row=>row.candidateIndexes.length||row.state==='no_candidates'||
+                row.question&&!remaining.some(g=>g.key===row.key)))
+                throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
+              Object.assign(value,{unresolvedAttribution:remaining.map(gap=>gap.key)});
+            }
+            return value;
+          };
           const modelSessionId='memory:'+id+':'+batch.id+':'+generationContract;
-          const input:MemoryPipelineQuery={...await this.modelInput(job,batch,chunks),modelSessionId:modelSessionId+':extract',signal,validateOutput,onProgress:async event=>await observe(event.stage),onTrace:async ()=>await observe(),traceContext:{operationId:'memory:'+id,jobId:id,batchId:batch.id,batchIndex:batch.index,attempt:batch.attempts,phase:'extract'}};
+          const initial:MemoryPipelineQuery={...await this.modelInput(job,batch,chunks),modelSessionId:modelSessionId+':extract',signal,validateOutput,onProgress:async event=>await observe(event.stage),onTrace:async ()=>await observe(),traceContext:{operationId:'memory:'+id,jobId:id,batchId:batch.id,batchIndex:batch.index,attempt:batch.attempts,phase:'extract'}};
+          const input=replayCheck?checkedInput(initial,replayCheck):initial;
           // The generation describes the input. Reusing a private phase output
           // also requires the same extractor policy and model configuration.
           // A review-only provider switch retains its pinned extraction identity.
@@ -2091,40 +2548,76 @@ export class MemoryPipeline {
           const draftKeyFor=(generation:string)=>sha256(JSON.stringify(['memory-extraction-draft@3',generation,...(contextKey.length?[contextKey]:[]),this.options.phases.skillVersion,extractionFingerprint,(batch.artifactRefs??[]).map(ref=>({...ref})).sort((a,b)=>a.id.localeCompare(b.id)),summaries.slice().sort((a,b)=>a.id.localeCompare(b.id))]));
           const draftKey=draftKeyFor(generationContract);
           const priorModel=batch.extractionConfiguration;
-          const savedDraftKey=draftKey;
           // Direct extraction also contains deletion admission. A changed
           // deletion policy must recheck the raw draft, not replay its verdict.
           const directExtraction=selected?selected.review===null:this.options.phases.defaultReviewMode==='direct';
           const isCapacityRecovery=(error:unknown)=>
             (error instanceof MemoryOutputValidationError&&error.cause instanceof ProviderFailure&&error.cause.details.code==='processing_limit')||
             (error instanceof AgentProviderError&&error.details.code==='processing_limit'&&error.repairReason==='output_limit');
-          const extractionPhaseKey=directExtraction?sha256(JSON.stringify(['memory-direct-extraction@1',savedDraftKey,await this.options.memories.deletions.snapshot()])):savedDraftKey;
+          const deletionSnapshot=directExtraction?await this.options.memories.deletions.snapshot():undefined;
+          const extractionKeyFor=(key:string)=>directExtraction?sha256(JSON.stringify(['memory-direct-extraction@1',key,deletionSnapshot])):key;
+          const extractionPhaseKey=extractionKeyFor(draftKey);
 
-        type Extracted={result:QueryResult;rawDraft?:QueryResult;draftKey?:string;reviewReceipt?:MemoryReviewReceipt;draftOrigin:MemoryDraftOrigin;repair?:string};
         await yieldTurn();await assertGrant();
         // The engine already runs this batch's current input validator.
         const phaseValid=async ()=>await this.engine.isCurrentInputAuthority(batch.id);
         const resumeReviewFromExtraction=await this.phaseOutputs.hasExtraction(batch.id,extractionPhaseKey);
+        // The pre-policy generation did not bind the read catalog. Only a
+        // target-only text batch can prove the entire input from its old key.
+        const migrateNeutral=async ():Promise<Extracted|undefined>=>{
+          if(!legacyContract||!directExtraction||!this.options.phases.review||!autonomous||!workMembers||
+            priorModel||!extractionFingerprint||contextKey.length||batch.artifactRefs?.length||processingImages.length||
+            chunks.length!==batch.chunks.length||job.authorizedChunks.some(c=>!chunks.some(target=>target.key===c.key)))return;
+          const oldKey=draftKeyFor(legacyContract);
+          const saved=await this.phaseOutputs.currentExtraction<Extracted>(id,batch.id,legacyContract,extractionKeyFor(oldKey));
+          if(!saved||!neutralExtraction(saved,oldKey)||saved.result.citations.some(c=>!chunks.some(target=>target.id===c.id)))return;
+          const receipt=memoryReviewReceiptSchema.safeParse(saved.reviewReceipt);
+          if(!receipt.success||receipt.data.decision!=='not_required'||receipt.data.deletionSnapshot!==deletionSnapshot||
+            receipt.data.draftRunId!==saved.result.runId||receipt.data.resultHash!==sha256(saved.result.answer))return;
+          await validateArtifacts();
+          try{
+            await this.assertContextReadScope(job,batch,observedReadChunks(saved.result));
+            await assertValidatedResult(saved.result);
+            if((await coverageFor(saved.result)).some(row=>row.state!=='checked'&&row.state!=='no_candidates'))return;
+            // Direct review is host-only. Require exactly the same proof,
+            // including recipe, clock, model and current deletion decision.
+            const checked=await this.options.phases.review(input,saved.result,null,'mote',selected?.binding);
+            const current=memoryReviewReceipt(checked);
+            if(!current||checked.answer!==saved.result.answer||
+              JSON.stringify(memoryReviewReceiptSchema.parse({...current,checkedAt:receipt.data.checkedAt}))!==JSON.stringify(receipt.data))return;
+            return {...saved,draftKey};
+          }catch(error){
+            if(error instanceof MemoryOutputValidationError)return;
+            throw error;
+          }
+        };
+        const migrated=!resumeReviewFromExtraction&&legacyContract?await migrateNeutral():undefined;
         const reusePriorExtraction=Boolean(priorModel&&resumeReviewFromExtraction);
         if(reusePriorExtraction)await validateArtifacts();
         const extracted=reusePriorExtraction?await this.phaseOutputs.read<Extracted>(this.phaseOutputs.id(batch.id,'extract',extractionPhaseKey),extractionPhaseKey):
           await this.phaseOutputs.run<Extracted>({batchId:batch.id,jobId:id,phase:'extract',inputHash:extractionPhaseKey,generation:generationContract,signal,validate:phaseValid,
           assertCommit:async ()=>{await validateArtifacts();},execute:async stageSignal=>{
+          if(migrated)return migrated;
           let feedback:MemoryOutputValidationError|undefined;
           for(let generation=0;generation<2;generation++){
             if(!await observeCurrent(async ()=>{batch.attempts++;await this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
-            const phaseInput={...input,signal:stageSignal,question:reviewQuestion+(feedback?'\n\nHost validation rejected the previous output. '+feedback.repairInstruction+' Generate a fresh response from the same supplied evidence. No invalid memories have been saved.':'')+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:''),traceContext:{...input.traceContext,attempt:batch.attempts}};
+            const phaseInput={...input,signal:stageSignal,question:(autonomous?input.question:reviewQuestion)+(feedback?'\n\nHost validation rejected the previous output. '+feedback.repairInstruction+' Generate a fresh response from the same supplied evidence. No invalid memories have been saved.':'')+(!autonomous&&processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:''),traceContext:{...input.traceContext,attempt:batch.attempts}};
             let attempted:QueryResult|undefined;
             try{
           let cached:QueryResult|undefined;
           if(!await observeCurrent(async ()=>{batch.phase='extract';await this.saveBatch(batch);if(this.options.phases.review&&generation===0){cached=directExtraction?(await this.phaseOutputs.findBatchExtractionByDraftKey<Extracted>(batch.id,draftKey))?.rawDraft:selected?(await this.phaseOutputs.findSharedExtraction<Extracted>(draftKey))?.result:undefined;}} ))throw new ExecutionFailure('waiting','interrupted');
-          let result=cached??(generation===0&&workMembers&&contract?await this.reuseCandidates(batch,ranges,generationContract,workMembers,contract):undefined)??await withExecutionCancellation(stageSignal,async ()=>await this.options.phases.query(phaseInput));
+          let result=cached??(generation===0&&!replayCheck&&workMembers&&contract?await this.reuseCandidates(batch,ranges,generationContract,workMembers,contract):undefined)??await withExecutionCancellation(stageSignal,async ()=>await this.options.phases.query(phaseInput));
           attempted=result;
           await yieldTurn();
           stageSignal.throwIfAborted();
           await validateArtifacts();
           if(this.options.phases.review){
               await assertValidatedResult(result);
+              if(directExtraction){
+                if(replayCheck&&await attributionIssue(replayCheck,result,await coverageFor(result),workMembers!,job.materialRefs,this.options.memories))
+                  throw new MemoryOutputValidationError('scope','Unsafe attribution replay');
+                result=await reconsider(result,phaseInput);
+              }
               // Let requests through between output validation and the durable phase write.
               await yieldTurn();
               stageSignal.throwIfAborted();
@@ -2171,12 +2664,25 @@ export class MemoryPipeline {
           phase='review';batch.phase='review';await observe('model');
           const reviewed=await this.phaseOutputs.run<{result:QueryResult;reviewReceipt?:MemoryReviewReceipt}>({batchId:batch.id,jobId:id,phase:'review',inputHash:sha256(JSON.stringify(['memory-review-phase@1',draftKey,extracted,selected?.review??defaultMemoryReviewStrategy])),generation:generationContract,signal,validate:phaseValid,assertCommit:async ()=>{await validateArtifacts();},execute:async stageSignal=>{
             try{
-              const validDraft=extracted.result;result=validDraft;delete input.memoryReviewRepair;
+              const validDraft=extracted.result;result=validDraft;
+              if(!replayCheck)delete input.memoryReviewRepair;
+              // The independent reviewer may reject proposals in a draft.
+              // Only preserve validated observations from its own decision.
+              const draftCheck=autonomous?assessmentCheck(await coverageFor(validDraft),validDraft,false):undefined;
+              const reviewCheck=replayCheck??(draftCheck?.gaps.length?{
+                gaps:draftCheck.gaps.filter(gap=>!draftCheck.reserved?.some(r=>r.key===gap.key)),
+                reserved:draftCheck.reserved,final:false,
+              }:undefined);
               for(let reviewAttempt=0;reviewAttempt<2;reviewAttempt++){
                 reviewAttemptNumber=reviewAttempt+1;
                 try{
-                  result=await withExecutionCancellation(stageSignal,async ()=>await this.options.phases.review!({...input,modelSessionId,signal:stageSignal,traceContext:{...input.traceContext,attempt:batch.attempts},...(resumeReviewFromExtraction?{resumeReviewFromExtraction:true as const}:{})},validDraft,selected?.review,'mote',selected?.binding));
+                  const current={...input,modelSessionId,signal:stageSignal,traceContext:{...input.traceContext,attempt:batch.attempts},...(resumeReviewFromExtraction?{resumeReviewFromExtraction:true as const}:{})};
+                  const reviewInput=reviewCheck?checkedInput(current,reviewCheck,validDraft):current;
+                  result=await withExecutionCancellation(stageSignal,async ()=>await this.options.phases.review!(reviewInput,validDraft,selected?.review,'mote',selected?.binding));
                   const failure=await validateOutput({...result,trace:[]});if(failure)throw new MemoryOutputValidationError(failure.code as import('./memory-validation.js').MemoryOutputValidationCode,'Memory review failed host validation',{workContract:contract});
+                  if(reviewCheck&&await attributionIssue(reviewCheck,result,await coverageFor(result),workMembers!,job.materialRefs,this.options.memories))
+                    throw new MemoryOutputValidationError('scope','Unsafe attribution review');
+                  result=await reconsider(result,current,validDraft,reviewCheck?.gaps);
                   // An incomplete text verdict may confuse a referenced original
                   // with this exact target. Let the model reconsider once within
                   // the existing two-attempt review budget; only its fresh output
@@ -2214,14 +2720,36 @@ export class MemoryPipeline {
         }
             await validateArtifacts();
             await assertValidatedResult(result);
+            if(resumeReviewFromExtraction&&reviewReceipt){
+              const filtered=await recheckMemoryReview(input,result,reviewReceipt,this.options.memories.deletions);
+              if(filtered){
+                await assertValidatedResult(filtered);
+                result=filtered;reviewReceipt=memoryReviewReceipt(filtered);
+              }
+            }
+            if(replayCheck&&await attributionIssue(replayCheck,result,await coverageFor(result),workMembers!,job.materialRefs,this.options.memories))
+              throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
             await yieldTurn();
             if(!await observeCurrent(async ()=>{await validateArtifacts();const readChunks=observedReadChunks(result);await this.assertContextReadScope(job,batch,readChunks);await this.retainReadDependencies(batch.id,readChunks);} ))throw new ExecutionFailure('waiting','interrupted');
-            const accounting=workMembers?readMemoryWorkCoverage(result,workMembers,await this.supportText(workMembers)):undefined;
-            if(contract&&accounting)await observeCurrent(async ()=>{if(accounting.notAssessed.length)batch.reviewReceipt=reviewReceipt;batch.evaluation={workContract:contract,selectedCandidates:JSON.parse(result.answer).memories.length,assessedTargets:accounting.coverage.filter(row=>row.state==='checked'||row.state==='no_candidates').length,incompleteTargets:accounting.notAssessed.length,reviewRunId:reviewReceipt?.reviewRunId,resultHash:sha256(result.answer),checkedAt:new Date().toISOString()};await this.saveBatch(batch);});
+            const unresolved=(result as AssessmentResult).unresolvedAttribution;
+            const accounting=workMembers?readMemoryWorkCoverage(result,workMembers,await this.supportText(workMembers),unresolved):undefined;
+            // Explicitly unread targets still block the whole verdict. Only
+            // host-exhausted attribution has a separate durable retry path.
+            const partial=Boolean(accounting?.notAssessed.length&&accounting.notAssessed.every(row=>unresolved?.includes(row.key)));
+            if(contract&&accounting)await observeCurrent(async ()=>{
+              if(accounting.notAssessed.length&&!partial)batch.reviewReceipt=reviewReceipt;
+              batch.evaluation={workContract:contract,selectedCandidates:JSON.parse(result.answer).memories.length,
+                assessedTargets:accounting.coverage.filter(row=>row.state==='checked'||row.state==='no_candidates').length,
+                incompleteTargets:accounting.notAssessed.length,reviewRunId:reviewReceipt?.reviewRunId,
+                resultHash:sha256(result.answer),checkedAt:new Date().toISOString()};
+              await this.saveBatch(batch);
+            });
+            if(replayCheck&&(!accounting||accounting.incomplete))throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
             if(accounting?.incomplete)await observeCurrent(async ()=>{batch.coverage=workMembers!.map(member=>{const row=accounting.coverage.find(row=>row.key===member.anchorKey);return {...member,state:row?.state==='needs_context'?'needs_context':row?.state==='incomplete'?'incomplete':'pending',reason:row?.reason,contextRefs:row?.contextRefs};});await this.saveBatch(batch);});
-            if(contract&&accounting?.notAssessed.length)throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
-            if(accounting&&!accounting.missing.length&&(accounting.needsOwnerInput.length||this.ownerQuestions&&accounting.coverage.some(row=>row.state==='needs_context')))return {workContract:this.workContract(job,batch),coverage:accounting.coverage,strategy:selected?.binding,result,reviewReceipt:reviewReceipt,model,profile:profile.id,skillVersion:selected?`${selected.extract.id}@${selected.extract.version}`:profile.id==='coding'?profile.version:batch.skillVersion??job.skillVersion,ranges:memoryReadRanges(result,ranges,readRanges),contextReadChunks:observedReadChunks(result),chunks};
-            if(accounting?.coverage.some(row=>row.state==='needs_context')){
+            if(contract&&accounting?.notAssessed.length&&!partial)throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
+            const needsContext=accounting?.coverage.some(row=>row.state==='needs_context');
+            const handoff=accounting&&!accounting.missing.length&&(partial||accounting.needsOwnerInput.length||this.ownerQuestions&&needsContext);
+            if(accounting&&needsContext&&!handoff){
               if((batch.replanRound??0)>=2)throw new ExecutionFailure('blocked','memory_context_required');
               const request=await this.feedbackRequest(job,batch,workMembers!,accounting.coverage);
               const feedbackPlan=resolveMemoryFeedbackPlan(request);await validateArtifacts();
@@ -2229,7 +2757,7 @@ export class MemoryPipeline {
               if(!await observeCurrent(async ()=>{batch.feedbackRound=request.round;batch.feedbackWorkId=feedbackPlan.workId;await this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
               return {workContract:this.workContract(job,batch),feedbackPlan,coverage:accounting.coverage,result,model,profile:profile.id,skillVersion:batch.skillVersion??job.skillVersion,ranges,chunks};
             }
-            if(accounting?.incomplete)throw new ExecutionFailure('permanent','memory_evaluation_incomplete');
+            if(accounting?.incomplete&&!handoff)throw new ExecutionFailure('permanent','memory_evaluation_incomplete');
             return {workContract:this.workContract(job,batch),coverage:accounting?.coverage,strategy:selected?.binding,result,reviewReceipt:reviewReceipt,model,profile:profile.id,skillVersion:selected?`${selected.extract.id}@${selected.extract.version}`:profile.id==='coding'?profile.version:batch.skillVersion??job.skillVersion,ranges:memoryReadRanges(result,ranges,readRanges),contextReadChunks:observedReadChunks(result),chunks};
     }catch(error){
       const overflowSource=error instanceof ProviderFailure&&error.details.code==='processing_limit'&&
@@ -2238,7 +2766,7 @@ export class MemoryPipeline {
         :error instanceof ExecutionFailure&&error.code==='processing_limit'
           ?contextOverflowFailure
           :undefined;
-      if(overflowSource&&!signal.aborted&&await currentGrant()&&!batch.feedbackOnly&&(batch.autoSplitDepth??0)<6){
+      if(overflowSource&&!signal.aborted&&await currentGrant()&&!batch.feedbackOnly&&!batch.attributionReplay&&(batch.autoSplitDepth??0)<6){
         try{
           const liveJob=await this.storedJob(id),liveBatch=await this.batch(batchId);
           await this.admitBatch(liveJob,liveBatch);this.assertStrategies(liveBatch);this.assertConfiguration(liveJob);

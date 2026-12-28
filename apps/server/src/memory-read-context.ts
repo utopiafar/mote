@@ -6,6 +6,16 @@ import {hasMemoryImageProof,memoryImageReadReceipts} from './memory-image-proof.
 export type MemoryReadRange={id:string;offset:number;length:number};
 type ReadResult=QueryResult&Pick<AgentAnswer,'evidenceReadRanges'>;
 
+/** Processing authority follows excerpts through the next model request.
+ * Read only host result receipts here. An input's evidenceReadRanges is a
+ * grant, not a disclosure, and previous reads never become new quotes. */
+export function memoryDisclosures(input:object,prior?:QueryResult){
+ const carried=(value:object)=>(value as {processingDisclosedEvidenceIds?:string[]}).processingDisclosedEvidenceIds??[];
+ const ids=new Set([...carried(input),...(prior?carried(prior):[])]);
+ for(const page of (prior as ReadResult|undefined)?.evidenceReadRanges??[])ids.add(page.id);
+ return ids.size?{processingDisclosedEvidenceIds:[...ids]}:{};
+}
+
 /** Runtime metadata, never parsed from the model's JSON answer. Only supplied
  * seeds and successfully disclosed original pages acquire quote authority. */
 export function memoryReadRanges(result:QueryResult,seeds:readonly MemoryReadRange[],grant?:readonly MemoryReadRange[]):MemoryReadRange[]{

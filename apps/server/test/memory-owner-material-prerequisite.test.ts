@@ -29,7 +29,7 @@ async function fixture(t:TestContext){
       review:async(input,draft)=>reviewMemory(input,draft,async reviewInput=>{
         reviewCalls++;assert.equal(reviewInput.traceContext?.phase,'review');
         const members=(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members,record=(await memories.readEvidence([originalId]))[0];
-        return {runId:randomUUID(),answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'needs_owner_input',candidateIndexes:[],question:{prompt:'Are you the speaker describing the generated telescope?',choices:[],reason:'The generated original does not establish owner correspondence.',evidence:[{id:member.id,quote:record.ocrText}]}})),...fixtureMemoryCapacity(input)}),citations:[{id:originalId,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[]};
+        return {runId:randomUUID(),answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'needs_owner_input',candidateIndexes:[],question:{purpose:'decision',prompt:'Which telescope should be kept for the next session?',choices:[],reason:'The owner must choose the equipment.',evidence:[{id:member.id,quote:record.ocrText}]}})),...fixtureMemoryCapacity(input)}),citations:[{id:originalId,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[]};
       })}});
     questions=new OwnerQuestions(store);
     disposeQuestions=await installMemoryOwnerQuestions({questions,continuations:createMemoryOwnerContinuations(pipeline),materials:new MaterialStore(store),store,query:async()=>{throw Error('No owner question or reply can be created without its published Material');}});
