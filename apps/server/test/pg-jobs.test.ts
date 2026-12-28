@@ -199,6 +199,64 @@ test('a foreground admission consumes the wake already scheduled before it start
   assert.equal(calls.mock.callCount(),1);
 });
 
+for(const elapsed of [0,9000])test(`a 22s grant publication succeeds when started ${elapsed}ms into the lease`,async t=>{
+  const {db,start,advance}=await setup(t);
+  let calls=0;
+  const queue=start({execute:async(_step,_signal,grant)=>{
+    calls++;
+    advance(elapsed);
+    // The publication locks its own lease row. A heartbeat on another
+    // connection cannot advance the lease until this transaction ends.
+    await grant.commit(async()=>{
+      await db.run("INSERT INTO runtime_state(key,value) VALUES ('generated-topic','published')");
+      advance(22000);
+    });
+  }});
+  const id=await queue.enqueue('op','work',{});
+  await queue.tick();
+  queue.quiesce();
+  assert.equal((await queue.get(id))?.state,'succeeded');
+  assert.equal((await db.get("SELECT value FROM runtime_state WHERE key='generated-topic'"))?.value,'published');
+  assert.equal(calls,1);
+});
+
+test('a code on an ordinary exception cannot impersonate a PostgreSQL failure',async t=>{
+  const {start}=await setup(t);
+  const queue=start({commit:()=>{throw Object.assign(new Error('generated SQL canary'),{code:'40P01'});}});
+  const id=await queue.enqueue('op','work',{});
+  await queue.tick();
+  const receipt=await queue.failure(id);
+  assert.ok(receipt);assert.equal(receipt.state,'failed');assert.equal(receipt.causeCode,undefined);
+  assert.doesNotMatch(JSON.stringify(receipt),/generated SQL canary/);
+});
+
+test('a heartbeat queued behind a row lock cannot revive an expired grant',async t=>{
+  const {db,start,advance}=await setup(t);
+  t.mock.timers.enable({apis:['setInterval']});
+  const entered=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+  const queue=start({
+    execute:async()=>{entered.resolve();await resume.promise;},
+    commit:async()=>{await db.run("INSERT INTO runtime_state(key,value) VALUES ('expired-topic','published')");},
+  });
+  const id=await queue.enqueue('op','work',{}),running=queue.tick();
+  const outside=AsyncLocalStorage.snapshot();
+  try{
+    await entered.promise;
+    await db.transaction(async tx=>{
+      await tx.get('SELECT id FROM jobs WHERE id=$1 FOR UPDATE',[id]);
+      advance(10000);
+      outside(()=>t.mock.timers.tick(10000));
+      await t.waitFor(async()=>assert.ok(await tx.get(`SELECT 1 FROM pg_locks
+        WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`)),{timeout:5000});
+      advance(21000);
+    });
+    // Serialize behind the queued renewal before the original worker returns.
+    await db.get('SELECT id FROM jobs WHERE id=$1 FOR UPDATE',[id]);
+  }finally{resume.resolve();await running;queue.quiesce();}
+  assert.equal(await db.get("SELECT value FROM runtime_state WHERE key='expired-topic'"),undefined);
+  assert.notEqual((await queue.get(id))?.state,'succeeded');
+});
+
 for(const stage of ['intermediate','terminal'])for(const loss of ['abort','expire']){
  test(stage+' publication rejects '+loss+' during staged writes',async t=>{
   const {db,start,advance}=await setup(t);

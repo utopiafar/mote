@@ -7,11 +7,17 @@ export async function publishOperations(db:PgDatabase,ids:readonly string[],quer
   const unique=[...new Set(ids)];
   if(!unique.length)return;
   if(!db.inTransaction)return db.transaction(()=>publishOperations(db,unique,query));
+  // A Memory write can still link dependent jobs later in this transaction.
+  // Allocate in request order after all operation-tree edits, before COMMIT.
+  db.beforeCommit(tx=>appendChanges(tx,unique),'journal');
+  await bumpProjectionRevision(db,query?QUERY_REVISION:OPERATIONS_REVISION);
+}
+
+async function appendChanges(db:PgDatabase,unique:string[]){
   const last=await allocateSequence(db,'operation_changes',unique.length);
   await db.run(`INSERT INTO operation_changes(seq,operation_id)
       SELECT $1::bigint+n,id FROM unnest($2::text[]) WITH ORDINALITY row(id,n)`,[last-unique.length,unique]);
   if(last>capacity)await db.run('DELETE FROM operation_changes WHERE seq<=$1',[last-capacity]);
-  await bumpProjectionRevision(db,query?QUERY_REVISION:OPERATIONS_REVISION);
 }
 
 export async function currentOperationChangeCursor({db}:{db:PgDatabase}){

@@ -10,7 +10,8 @@ import type {ModelAgentIdentity} from './model-agent.js';
 import {fileConfiguration,processorContract,processorSettingsFingerprint} from './file-configuration.js';
 import {fileExtractionInput,readFileExtractionCache} from './file-extraction-cache.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
+import {ExecutionEngine,ExecutionFailure,type ExecutionGrant,type ExecutionStep} from './execution-engine.js';
+import {failureContext} from './execution-failures.js';
 import {EXECUTION_POLICIES,type ExecutionPolicy} from './execution-policy.js';
 import {ProcessorAdmission,PROCESSOR_BUSY_RECHECK_MS} from './processor-admission.js';
 import { moteText } from './i18n.js';
@@ -24,7 +25,7 @@ import type {HostScope} from './runtime-scope.js';
 import {FileStore} from './files.js';
 import {StoreError,sha256,type EvidenceStore} from './evidence-store.js';
 import {FileProcessorRuntime,isLoopback,mediaModelConnection,type FileProcessor,type TranscriptionProvider,type ProcessorInput,type MediaRequestIdentity} from './file-processors.js';
-import {MediaExecutionCalls,readMediaExecutionFact,eraseMediaExecutionFact,type MediaExecutionCall,type MediaStage} from './plugins/media-execution-facts.js';
+import {MediaExecutionCalls,isMediaInterruption,readMediaExecutionFact,eraseMediaExecutionFact,type MediaExecutionCall,type MediaStage} from './plugins/media-execution-facts.js';
 import {MEDIA_CATALOG,mediaModelIdentities,type MediaAssets} from './media-assets.js';
 import type {MediaPreparation} from './media-preparation.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
@@ -59,6 +60,9 @@ type Saved={revision:string;settings:FileProcessingSettings;policy:FilePolicy};
 type Job={capture_id:string;state:string;stage:string;attempts:number;summary_state:string;policy_json:string|null;reuse_allowed:number};
 const FJ_COLS="item_id AS capture_id,revision AS state,(metadata_json#>>'{stage}') AS stage,CAST(COALESCE((metadata_json#>>'{attempts}'),'0') AS BIGINT) AS attempts,CAST(COALESCE((metadata_json#>>'{available_at}'),'0') AS BIGINT) AS available_at,(metadata_json#>>'{error}') AS error,(metadata_json#>>'{config_revision}') AS config_revision,content_text AS summary_state,(metadata_json#>>'{policy_json}') AS policy_json,current AS auto_eligible,CAST(COALESCE((metadata_json#>>'{reuse_allowed}'),'1') AS INTEGER) AS reuse_allowed";
 type Step={fingerprint:string;state:string;artifact_id:string|null;attempts:number};
+type InvokeProcessor=(processor:FileProcessor,input:ProcessorInput)=>Promise<unknown>;
+type ProcessorTask<T>=(signal:AbortSignal,request:MediaRequestIdentity|undefined,invoke:InvokeProcessor)=>Promise<T>;
+const invokeProcessor:InvokeProcessor=(processor,input)=>processor.process(input);
 type MaintenanceAccess=(ids:readonly string[],scope:QueryScope)=>void|Promise<void>;
 type MaintenancePreview={revision:string;expires:number;scope:QueryScope;items:{id:string;fingerprint:string;requiresOriginal:boolean}[]};
 const transcriptCoverage=(transcript:Transcript)=>transcript.extraction
@@ -133,7 +137,9 @@ export type SummarizeFiles=(records:ContextRecord[],signal?:AbortSignal)=>Promis
 export class FileProcessing {
   imageControl?:Pick<import('./image-processing.js').ImageProcessing,'owns'|'settings'|'prepare'|'tick'|'retry'|'cancel'|'cancellation'|'configurationChanged'|'mediaCallCurrent'>;
   onHotwordCaptured?:(entry:{term:string;alias?:string})=>void|Promise<void>;
-  private saved:Saved;private readonly media:MediaRuntimeSettings;readonly engine:ExecutionEngine;private owned:boolean;private execution=new AsyncLocalStorage<{step:ExecutionStep;signal:AbortSignal}>();private abort=new AbortController();private stopping=false;
+  private saved:Saved;private readonly media:MediaRuntimeSettings;readonly engine:ExecutionEngine;private owned:boolean;
+  private execution=new AsyncLocalStorage<{step:ExecutionStep;signal:AbortSignal;grant:ExecutionGrant;failedPublication?:string}>();
+  private abort=new AbortController();private stopping=false;
   private activeProcessorCalls=new Set<string>();private manualCancellation=false;
   private processorWaitMap=new Map<string,{resource_key:string;capture_id:string;token:string;state:'running'|'unknown'}>();
   private readonly processorAdmission:ProcessorAdmission;
@@ -178,10 +184,10 @@ export class FileProcessing {
       resourceKeys:async step=>{const hash=phase==='pipeline'&&(await files.store.db.get("SELECT NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id=$1 AND kind='file_version'",[fileVersionId(String(step.input.captureId))]))?.object_hash;return hash?['file-extraction:'+sha256(JSON.stringify([hash,step.input.revision]))]:[];},
       validate:async step=>await this.validStep(step,phase),
       admit:async step=>await this.admit(String(step.input.captureId),phase),
-      execute:async (step,signal)=>{const run=async ()=>{
+      execute:async (step,signal,grant)=>{const run=async ()=>{
         const id=String(step.input.captureId),{processorId,applied,effective}=await this.executionSettings(id,phase),processor=this.runtime.registry.get(processorId);
         const connection=phase==='pipeline'?this.mediaConnection(processor,applied,effective):undefined;
-        const execute=async(authorizedSignal:AbortSignal):Promise<unknown>=>await this.execution.run({step,signal:authorizedSignal},async ()=>phase==='pipeline'?await this.runFile(step,authorizedSignal):await this.runSummary(step,authorizedSignal));
+        const execute=async(authorizedSignal:AbortSignal):Promise<unknown>=>await this.execution.run({step,signal:authorizedSignal,grant},async ()=>phase==='pipeline'?await this.runFile(step,authorizedSignal):await this.runSummary(step,authorizedSignal));
         return phase==='summary'||connection?await this.runModelStage({operationId:step.operationId,captureId:id,stage:phase==='summary'?'file-summary':processorId==='image.http'?'ocr':'asr',connection,ownerIntentId:await this.modelIntent(id,phase)},signal,execute):await execute(signal);
       };return await this.trackPhysical(this.options.diagnostics?this.options.diagnostics.run(randomUUID(),run):run());},
       commit:async (step,result)=>{if(phase==='summary'){const id=String(step.input.captureId);await this.saveArtifact(id,'summary',result,String(step.input.revision));await this.invalidate(id);}},
@@ -463,9 +469,13 @@ export class FileProcessing {
       this.assertOpen();await input.assert();await this.mediaCalls.begin({requestId:token,resourceKey,captureId:String(input.step.input.captureId),step:input.step,generation:input.generation,configuration:sha256(JSON.stringify(address)),stage:input.stage});
     },onExecutionFacts:async supported=>{if(!this.stopping&&!this.closing)await this.mediaCalls.support(token,supported);}};
   }
-  /** Called only inside the engine's successful artifact transaction. */
-  async completeMediaStep(stepId:string){
-    for(const call of (await this.mediaCalls.pending()).filter(call=>call.stepId===stepId&&call.state==='issued')){
+  /** Release the wait only with a durable outcome. A failed publication
+   * requires proof that this exact physical request already returned. */
+  async completeMediaStep(stepId:string,returned?:{token:string;attempt:number}){
+    const calls=returned?[await this.mediaCalls.get(returned.token)]:await this.mediaCalls.pending();
+    for(const call of calls){
+      if(!call||call.stepId!==stepId||call.state!=='issued')continue;
+      if(returned&&(call.requestId!==returned.token||call.issuedAttempt!==returned.attempt))continue;
       await this.mediaCalls.cleanup(call.requestId);
       this.files.store.db.afterCommit(()=>this.deleteProcessorWaitByToken(call.requestId));
     }
@@ -486,30 +496,60 @@ export class FileProcessing {
     if(image&&await image.owns(call.captureId))return await image.mediaCallCurrent(call);
     return await this.exists(call.captureId,call.generation);
   }
-  /** A local media worker restart proves the prior recognizer is gone. Its
-   * retained fact is enough to safely replay the same input, unlike a merely
-   * lost response whose old process may still be running. */
-  private async recoverMediaCall(call:MediaExecutionCall){
-    if(call.stage==='ocr'||this.stopping||this.closing||this.activeProcessorCalls.has(call.requestId))return;
-    const current=await this.mediaCalls.get(call.requestId),fact=current?.fact;
-    if(!current||!fact)return;
-    const succeeded=fact.state==='succeeded',interrupted=fact.state==='unknown'&&['worker_restarted','receipt_unavailable'].includes(fact.outcome??'');
-    if(!succeeded&&!interrupted)return;
+  /** Retiring an interrupted request and retrying its child are separate
+   * decisions. Only the current generation can receive a retry. */
+  private async recoverMediaCall(pending:MediaExecutionCall){
+    const {requestId,captureId}=pending;
+    if(pending.stage==='ocr'||pending.state!=='issued'||!pending.fact||this.stopping||this.closing||this.activeProcessorCalls.has(requestId))return;
     const db=this.files.store.db;
     return await db.transaction(async tx=>{
-      await lockEvidence(tx,['media:receipt:'+call.requestId]);
-      const wait=this.hasProcessorWaitByToken(call.requestId),step=await this.engine.get(call.stepId),job=await db.get("SELECT revision AS state,(metadata_json#>>'{error}') AS error FROM pipeline_work_queue WHERE id=$1 AND kind='file_job'",[fileJobId(call.captureId)]) as {state:string;error:string|null}|undefined;
+      await lockEvidence(tx,['file:retry:'+captureId,'media:receipt:'+requestId]);
+      const call=await this.mediaCalls.lockIssued(requestId),fact=call?.fact;
+      if(call?.state!=='issued'||call.requestId!==requestId||call.captureId!==captureId||call.stage!==pending.stage||
+        !fact||fact.requestId!==requestId||(fact.stage!==undefined&&fact.stage!==call.stage)||
+        call.stepId!==pending.stepId||call.issuedAttempt!==pending.issuedAttempt||!this.hasProcessorWaitByToken(requestId))return;
+      const succeeded=fact.state==='succeeded',interrupted=isMediaInterruption(fact);
+      if(call.processorOutcome==='returned'||!succeeded&&!interrupted)return;
+      // Publication can already hold the child before it takes the receipt.
+      // Skip busy rows and recheck the entire decision on the next pass.
+      const job=await tx.get<{
+        active:boolean;child_state:string;child_error:string|null;attempts:number;failed_at:string;
+        pipeline:Record<string,unknown>;unknown_wait:boolean|null;state:string;error:string|null;
+      }>(`
+        SELECT s.active,s.state AS child_state,s.error AS child_error,s.attempts,s.updated_at::text AS failed_at,
+          parent.input AS pipeline,
+          parent.state='blocked' AND parent.error='processor_response_unknown' AS unknown_wait,
+          p.revision AS state,p.metadata_json->>'error' AS error
+        FROM jobs s JOIN pipeline_work_queue p ON p.item_id=s.input->>'captureId' AND p.id=$1 AND p.kind='file_job' AND p.current
+        JOIN jobs parent ON parent.operation_id=s.operation_id AND parent.slot=s.slot AND parent.kind='files.pipeline'
+          AND parent.active AND parent.input->>'captureId'=p.item_id
+        WHERE s.id=$2 AND s.slot='file-pipeline' AND s.input=$3 AND s.state IN ('waiting','blocked','failed')
+          AND ((s.active AND s.generation=parent.generation) OR (NOT s.active AND s.generation<>parent.generation))
+        FOR UPDATE SKIP LOCKED`,[fileJobId(captureId),call.stepId,JSON.stringify(call.input)]);
       // Only an issued-call block may be released here. Configuration, model
       // authorization and capability waits keep their own explicit owners.
       const issuedCallError=job?.error===null||['processor_response_unknown','processor_still_running','processor_not_configured','interrupted'].includes(String(job?.error));
-      if(!wait||!step||!job||!issuedCallError||['running','succeeded','cancelled','superseded'].includes(step.state)||['succeeded','cancelled','superseded'].includes(String(job.state))){return;}
-      tx.afterCommit(()=>this.deleteProcessorWaitByToken(call.requestId));
-      await this.mediaCalls.settle(call.requestId);await this.mediaCalls.cleanup(call.requestId);
-      // An unknown worker fact cannot be erased remotely. Drop the local
-      // ledger row so it is not probed forever; the consumed request ID stays
-      // reserved by the worker and is never reused.
-      if(interrupted)await this.mediaCalls.erased(call.requestId);
-      await this.engine.retry(call.stepId,false);
+      if(!job||!issuedCallError||['succeeded','cancelled','superseded'].includes(job.state))return;
+      // Shutdown refunds exactly one interrupted lease. Membership can change
+      // later without changing which attempt issued the physical request.
+      const refunded=job.child_state==='waiting'&&job.child_error==='interrupted'&&job.attempts===call.issuedAttempt-1;
+      if(!refunded&&job.attempts!==call.issuedAttempt)return;
+      const lost=job.child_state==='blocked'&&job.child_error==='processor_response_unknown';
+      const timeout=job.child_state==='failed'&&job.child_error==='step_failed'&&call.processorOutcome==='timeout';
+      if(!job.active||job.child_state==='failed'){
+        if(!interrupted||!(refunded||lost||timeout)||!job.unknown_wait||job.state!=='blocked'||job.error!=='processor_response_unknown')return;
+      }
+      if((job.active&&job.pipeline.revision!==call.generation)||!await this.validInput(job.pipeline,'pipeline'))return;
+      // Settlement never edits a child. Blocked/refunded work resumes through
+      // normal admission. Pin a failed timeout to the failure, since settings
+      // can still change before a current grant selects this exact child.
+      await this.mediaCalls.settle(requestId,timeout?job.failed_at:undefined);
+      if(!timeout){
+        await this.mediaCalls.cleanup(requestId);
+        if(interrupted)await this.mediaCalls.erased(requestId);
+      }
+      tx.afterCommit(()=>this.deleteProcessorWaitByToken(requestId));
+      if(!job.active)return;
       const errFilter="((metadata_json#>>'{error}') IS NULL OR (metadata_json#>>'{error}') IN ('processor_response_unknown','processor_still_running','processor_not_configured','interrupted'))";
       if((await db.run(`UPDATE pipeline_work_queue SET revision='waiting',metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job' AND revision IN ('blocked','failed') AND ${errFilter}`,[new Date().toISOString(),fileJobId(call.captureId)])).changes)await recordUpsertChange(db,call.captureId);
       else await db.run(`UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job' AND revision='waiting' AND ${errFilter}`,[new Date().toISOString(),fileJobId(call.captureId)]);
@@ -546,10 +586,7 @@ export class FileProcessing {
       if(await eraseMediaExecutionFact(transport)){this.abort.signal.throwIfAborted();await this.mediaCalls.erased(call.requestId);}return;
     }
     const fact=await readMediaExecutionFact(transport);this.abort.signal.throwIfAborted();if(!fact||!await this.mediaCalls.observe(call.requestId,fact))return;
-    // Audio execution has no side effect beyond the derived artifact, so a
-    // worker restart or an already-successful fact safely releases the same
-    // input for a fresh request instead of leaving an unknown wait forever.
-    const recovered=await this.recoverMediaCall((await this.mediaCalls.get(call.requestId))!);if(recovered){await this.enqueue(recovered,'pipeline');return;}
+    const recovered=await this.recoverMediaCall({...call,fact});if(recovered){await this.enqueue(recovered,'pipeline');return;}
     if(!['failed','succeeded'].includes(fact.state))return;
     const db=this.files.store.db;
     return await db.transaction(async tx=>{
@@ -561,9 +598,13 @@ export class FileProcessing {
       // A successful publish, owner retry, cancellation or erasure owns
       // release of this durable receipt. A probe can never replace the body.
       if(call.stage==='ocr'&&fact.state==='succeeded'&&wait&&step?.state!=='cancelled'&&step?.state!=='succeeded')return;
+      const terminal=step&&['succeeded','failed','cancelled','superseded'].includes(step.state);
+      // A refund or a change of generation cannot turn a returned processor
+      // result into an unanswered request, even on the terminal probe path.
+      if(current.processorOutcome==='returned'&&wait&&!terminal)return;
       const valid=this.currentMediaAddress(call)&&await this.mediaCallCurrent(call);
       this.abort.signal.throwIfAborted();
-      if(!wait||!valid||step&&['succeeded','failed','cancelled','superseded'].includes(step.state)){
+      if(!wait||!valid||terminal){
         // Terminal physical proof can release only the owned wait/cleanup. It
         // cannot restore cancelled inputs or a missing body to publication.
         await this.mediaCalls.cleanup(call.requestId);tx.afterCommit(()=>this.deleteProcessorWaitByToken(call.requestId));
@@ -612,7 +653,7 @@ export class FileProcessing {
     await this.files.releaseSnapshotInput(id);this.log('file.cancelled',id,{operation:'file_process'});return {state:'cancelled',...await this.cancellation(id)};
   }
   /** Publication is cancelled immediately; an issued processor may still finish remotely. */
-  private async waitForProcessor<T>(id:string,execute:(signal:AbortSignal,request?:MediaRequestIdentity)=>Promise<T>,preserveCancellation=false,timeoutMs:number|null=this.saved.settings.timeoutMs,media?:{step:ExecutionStep;generation:string;endpoint:string;apiKey:string;stage:MediaStage;assert:()=>void|Promise<void>}):Promise<T>{return await this.trackPhysical((async()=>{
+  private async waitForProcessor<T>(id:string,execute:ProcessorTask<T>,preserveCancellation=false,timeoutMs:number|null=this.saved.settings.timeoutMs,media?:{step:ExecutionStep;generation:string;endpoint:string;apiKey:string;stage:MediaStage;assert:()=>void|Promise<void>;returned:(token:string)=>void}):Promise<T>{return await this.trackPhysical((async()=>{
     this.assertOpen();
     const active=this.execution.getStore();active?.signal.throwIfAborted();
     const phase=active?.step.kind==='files.summary'?'summary':'pipeline',key=await this.workerKey(id,phase);
@@ -624,15 +665,46 @@ export class FileProcessing {
     active?.signal.addEventListener('abort',forward,{once:true});
     // Model admission can wait indefinitely; the Agent budgets admitted model
     // work. Only concrete processor transports use the configured file timeout.
-    const signal=AbortSignal.any([this.abort.signal,revoked.signal,...(timeoutMs===null?[]:[AbortSignal.timeout(timeoutMs)])]);
+    const deadline=timeoutMs===null?undefined:AbortSignal.timeout(timeoutMs);
+    const signal=AbortSignal.any([this.abort.signal,revoked.signal,...(deadline?[deadline]:[])]);
     const clear=()=>{const cur=this.processorWaitMap.get(key);if(!this.stopping&&cur?.token===token)this.processorWaitMap.delete(key);};
     const unknown=()=>{const cur=this.processorWaitMap.get(key);if(!this.stopping&&cur?.token===token)cur.state='unknown';};
     signal.addEventListener('abort',unknown,{once:true});
     if(signal.aborted)unknown();
     const request=media?await this.requestForMedia(token,key,media):undefined;
-    try{const result=await execute(signal,request);this.assertOpen();if(!await this.mediaCalls.get(token))clear();return result;}
+    let received=false;
+    // A model grant is checked again after the processor resolves. A deadline
+    // in that check can deny publication but cannot undo the physical return.
+    const invoke:InvokeProcessor=async (processor,input)=>{
+      if(!request||!media||media.stage==='ocr')return invokeProcessor(processor,input);
+      let body:unknown;
+      try{body=await invokeProcessor(processor,input);}
+      catch(error){
+        this.assertOpen();
+        if(deadline?.aborted&&signal.reason===deadline.reason&&input.signal.reason===deadline.reason&&
+          (error===deadline.reason||error instanceof Error&&error.name==='AbortError'))
+          await this.mediaCalls.recordProcessorOutcome(token,'timeout');
+        throw error;
+      }
+      this.assertOpen();
+      received=true;
+      media.returned(token);
+      await this.mediaCalls.recordProcessorOutcome(token,'returned');
+      return body;
+    };
+    try{
+      const result=await execute(signal,request,invoke);this.assertOpen();
+      if(request&&media?.stage==='ocr'&&!signal.aborted)media.returned(token);
+      if(!await this.mediaCalls.get(token))clear();
+      return result;
+    }
     catch(error){
       this.assertOpen();
+      if(received){
+        // Some adapters can finish without issuing a tracked HTTP request.
+        if(!await this.mediaCalls.get(token))clear();
+        throw error;
+      }
       if(error instanceof FunasrWorkerFailure&&error.response.execution!=='unknown'){
         clear();if(await this.mediaCalls.get(token)){await this.mediaCalls.cleanup(token);if(error.response.execution==='not_started')await this.mediaCalls.erased(token);}
         throw error;
@@ -692,6 +764,12 @@ export class FileProcessing {
       if(!reuseMatchingSteps){await db.run("DELETE FROM item_outputs WHERE kind='file_summary_page' AND item_id=$1",[id]);if(!intentChanged)for(const row of await db.all("SELECT id FROM jobs WHERE operation_id=$1 AND slot='file-summary' AND active=true AND kind LIKE 'file-step.%'",['file:'+id]))await this.engine.retry(String(row.id),true);}
     }
     else {const nowIso=new Date().toISOString();if(stage==='transcribe')await db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('policy_json',null,'config_revision',null,'reuse_allowed',$1::int),updated_at=$2 WHERE id=$3 AND kind='file_job'",[Number(reuseMatchingSteps&&!retired),nowIso,fileJobId(id)]);this.membershipVersion++;const prevRetryState=(await db.get("SELECT revision AS state FROM pipeline_work_queue WHERE id=$1 AND kind='file_job'",[fileJobId(id)]))?.state;await db.run("UPDATE pipeline_work_queue SET revision='waiting',current=true,metadata_json=metadata_json||jsonb_build_object('attempts',0,'available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job'",[nowIso,fileJobId(id)]);if(prevRetryState&&prevRetryState!=='waiting')await recordUpsertChange(db,id);if(!reuseMatchingSteps||retired)await db.run("DELETE FROM pipeline_work_queue WHERE kind='file_step' AND item_id=$1 AND ($2 OR revision!='extract')",[id,stage==='transcribe']);}
+    // A scoped owner reprocess seeds fresh jobs from the step projection.
+    // Reuse the checkpoints, but don't seed a new job with a failed job's
+    // spent budget. Automatic recovery and old job receipts are unchanged.
+    if(intentChanged&&stage==='transcribe'&&reuseMatchingSteps&&!retired)
+      await db.run(`UPDATE pipeline_work_queue SET metadata_json=metadata_json||'{"attempts":0}'::jsonb
+        WHERE kind='file_step' AND item_id=$1 AND content_text='failed'`,[id]);
     // Maintenance may need the original snapshot again. Only resupply can
     // wake its pipeline, otherwise a live retry overwrites the blocked state.
     if(waitForInput)return;
@@ -960,9 +1038,20 @@ export class FileProcessing {
     for(const row of await this.files.store.db.all("SELECT DISTINCT p.id FROM jobs p JOIN jobs child ON child.operation_id=p.operation_id AND child.active=true WHERE p.active=true AND p.kind='files.pipeline' AND p.state='waiting' AND child.kind LIKE 'file-step.%' AND child.state='failed' AND child.error='recovery_window_exhausted'")){
       const parent=await this.engine.get(String(row.id));if(parent&&await this.validStep(parent,'pipeline'))await this.engine.fail(parent.id,'recovery_window_exhausted');
     }
-    // A confirmed response can release a newer configuration that waited behind it.
-    // Unknown calls retain their row, and user-cancelled jobs never match this transition.
-    for(const row of await this.files.store.db.all("SELECT item_id AS capture_id,revision AS state FROM pipeline_work_queue WHERE kind='file_job' AND (metadata_json#>>'{error}') IN ('processor_still_running','processor_response_unknown') AND (revision='blocked' OR content_text='blocked')"))if(!(await this.processorWaits(String(row.capture_id))).length){await this.files.store.db.run("UPDATE pipeline_work_queue SET revision=CASE WHEN revision='blocked' THEN 'waiting' ELSE revision END,content_text=CASE WHEN content_text='blocked' THEN 'waiting' ELSE content_text END,metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job'",[new Date().toISOString(),fileJobId(String(row.capture_id))]);if(row.state==='blocked')await recordUpsertChange(this.files.store.db,String(row.capture_id));}
+    // A settled request can release a newer configuration. Recheck the
+    // observed block after looking up waits so a new owner decision wins.
+    for(const row of await this.files.store.db.all(`SELECT item_id AS capture_id,revision AS state,content_text AS summary_state,metadata_json->>'error' AS error
+      FROM pipeline_work_queue WHERE kind='file_job' AND metadata_json->>'error' IN ('processor_still_running','processor_response_unknown')
+        AND (revision='blocked' OR content_text='blocked')`)){
+      const id=String(row.capture_id);
+      if((await this.processorWaits(id)).length)continue;
+      const released=await this.files.store.db.run(`UPDATE pipeline_work_queue SET revision=CASE WHEN revision='blocked' THEN 'waiting' ELSE revision END,
+        content_text=CASE WHEN content_text='blocked' THEN 'waiting' ELSE content_text END,
+        metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1
+        WHERE id=$2 AND kind='file_job' AND revision=$3 AND content_text=$4 AND metadata_json->>'error'=$5`,
+        [new Date().toISOString(),fileJobId(id),row.state,row.summary_state,row.error]);
+      if(released.changes&&row.state==='blocked')await recordUpsertChange(this.files.store.db,id);
+    }
     const ordered=orderFileJobsDualLane(await asyncFilter((await selectDualLaneFileJobs(this.files.store.db,Date.now())),async job=>{
       if(await this.imageControl?.owns(job.captureId))return false;
       if(await isCaptureShadowed(this.files.store,job.captureId)){
@@ -1049,7 +1138,7 @@ export class FileProcessing {
     }
     return artifactId;
   }
-  private async step(id:string,name:string,processor:string,version:string,key:unknown,revision:string,execute:(signal:AbortSignal,request?:MediaRequestIdentity)=>Promise<unknown>,save:(value:unknown)=>Promise<string>,reuseByContent=false,issuedCall=true,callPolicy:ExecutionPolicy=EXECUTION_POLICIES.localProcessing){
+  private async step(id:string,name:string,processor:string,version:string,key:unknown,revision:string,execute:ProcessorTask<unknown>,save:(value:unknown)=>Promise<string>,reuseByContent=false,issuedCall=true,callPolicy:ExecutionPolicy=EXECUTION_POLICIES.localProcessing){
     this.assertOpen();
     const installationEpoch=this.runtime.registry.epochs.get(processor),stageKey=processor+'@'+version,stageEpoch=this.runtime.recipes.epochs.get(stageKey);
     const db=this.files.store.db,fingerprint=sha256(JSON.stringify(key)),rawOld=await db.get("SELECT content_text AS state,metadata_json::text metadata_json FROM pipeline_work_queue WHERE id=$1 AND kind='file_step'",[`fstp:${id}:${name}`]) as {state:string;metadata_json:string}|undefined;
@@ -1081,26 +1170,50 @@ export class FileProcessing {
     const settings=(await this.executionSettings(id,'pipeline')).effective;
     const extractionInput=name==='extract'?await fileExtractionInput(this.files,id):undefined;
     const extractionCurrent=async ()=>name!=='extract'||Boolean(extractionInput)&&isDeepStrictEqual(extractionInput,await fileExtractionInput(this.files,id));
-    let reused=false;
+    const stage:MediaStage=descriptor?.stage==='diarize'?'diarize':descriptor?.serviceKind==='image'?'ocr':'transcribe';
+    const managed=descriptor?.managedModel==='dialogue'||['audio.http','audio.local-dialogue','audio.diarize','image.http'].includes(processor);
+    let reused=false,returned:{token:string;attempt:number}|undefined;
     const endpoint=descriptor&&(descriptor.serviceKind==='asr'||descriptor.stage==='diarize')&&isLoopback(settings.endpoint)?settings.endpoint:undefined;
     const stepId=sha256(JSON.stringify(['file-step',id,name,fingerprint,...(await this.modelIntent(id,'pipeline')?[await this.modelIntent(id,'pipeline')]:[])])),started=performance.now(),requestId=this.options.diagnostics?.requestId()??randomUUID(),timeoutMs=callPolicy===EXECUTION_POLICIES.modelCall?null:this.saved.settings.timeoutMs;
     const nowIso=new Date().toISOString(),retainedArtifactId=old&&old.fingerprint===fingerprint&&cached?old.artifact_id:null;
     await db.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'file_step',$3,'waiting',$4,true,$5,$6)
       ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,[`fstp:${id}:${name}`,id,name,JSON.stringify({processor,version,fingerprint,state:old?.state??'waiting',attempts:old?.attempts??0,artifact_id:retainedArtifactId,error:null,updated_at:nowIso}),nowIso,nowIso]);
     return await this.engine.runStep({id:stepId,operationId:'file:'+id,kind:'file-step',pool:'file-work',input:{captureId:id,name,fingerprint,...(await this.modelIntent(id,'pipeline')?{ownerIntentId:await this.modelIntent(id,'pipeline')}:{})},generation:{slot:'file-pipeline',version:await this.modelGeneration(id,'pipeline',revision)},signal:active.signal,policy:issuedCall?callPolicy:EXECUTION_POLICIES.deterministic,...(endpoint?{resourceKeys:[this.processorAdmission.resourceKey(endpoint)],admit:()=>{const preparing=this.preparationWait(descriptor!,endpoint);if(preparing)return preparing;try{this.processorAdmission.check(endpoint);}catch(error){if(error instanceof ProviderFailure)return new ExecutionFailure('waiting',error.details.code,error.details.retryAfterMs);throw error;}}}:{}),classify:error=>error instanceof StoreError&&error.statusCode===409?new ExecutionFailure('blocked','processor_not_configured'):error instanceof StoreError&&error.statusCode===413?new ExecutionFailure('permanent','processing_limit'):error instanceof StoreError&&error.statusCode===422?new ExecutionFailure('permanent','unsupported_format'):new ExecutionFailure('permanent','step_failed'),timeoutMs,cached:Boolean(cached),initialAttempts:old?.fingerprint===fingerprint?old.attempts:0,validate:async ()=>await this.exists(id,revision)&&await extractionCurrent(),
+      onFailedReplay:async child=>{
+        if(!managed||stage==='ocr'||child.error!=='step_failed')return;
+        // The parent grant pins its own row, authorization and inputs. Lock
+        // the rebound child next, then consume the settlement with the retry.
+        await active.grant.commit(async ()=>{
+          active.signal.throwIfAborted();
+          db.assertAtCommit(()=>active.signal.throwIfAborted());
+          const target=await db.get<{failed_at:string}>(`
+            SELECT s.updated_at::text AS failed_at FROM jobs s
+            JOIN jobs parent ON parent.operation_id=s.operation_id AND parent.slot=s.slot AND parent.generation=s.generation
+            WHERE parent.id=$1 AND parent.active AND parent.state='running' AND parent.kind='files.pipeline'
+              AND s.id=$2 AND s.active AND s.slot='file-pipeline' AND s.input=$3
+              AND s.state='failed' AND s.error='step_failed' AND s.attempts=$4
+            FOR UPDATE OF s`,[active.step.id,child.id,JSON.stringify(child.input),child.attempts]);
+          if(target&&await extractionCurrent()&&await this.mediaCalls.consumeTimeout(child,stage,target.failed_at))
+            await this.engine.retry(child.id,false);
+        });
+      },
       // A queued stage can be dispatched by another job's completion. Retain
       // this file program's scope, including its own cancellation signal.
       execute:async signal=>await this.execution.run(active,async()=>{
+        returned=undefined;
         // Lookup stays inside the existing authorized execution. The engine
         // validates again before publishing the new origin's own artifact.
         const cachedOutput=reuseByContent&&name==='extract'?await readFileExtractionCache(this.files,id,fingerprint,processor,version,defaultFileOutput(descriptor!),this.runtime.outputs,Boolean(descriptor?.output)):undefined;
         reused=Boolean(cachedOutput);this.log(reused?'file.cached':'file.step.started',id,{operation:name as Operation,requestId},'debug');if(cachedOutput)return cachedOutput.value;
         const current=(await this.engine.get(stepId))!,fence=this.engine.executionFence(stepId);
-        const stage:MediaStage=descriptor?.stage==='diarize'?'diarize':descriptor?.serviceKind==='image'?'ocr':'transcribe';
-        const managed=descriptor?.managedModel==='dialogue'||['audio.http','audio.local-dialogue','audio.diarize','image.http'].includes(processor);
         const url=managed?new URL(stage==='ocr'?settings.imageEndpoint||this.media.ocrEndpoint:settings.endpoint||this.media.asrEndpoint):undefined;if(stage==='diarize'&&url)url.pathname=url.pathname.replace(/\/transcribe\/?$/,'/diarize');
-        const media=url?{step:current,generation:revision,endpoint:url.toString(),apiKey:settings.apiKey??'',stage,assert:async ()=>{signal.throwIfAborted();if(!await this.exists(id,revision)||!await this.engine.isCurrentGrant(stepId,fence))throw new ExecutionFailure('stale','input_changed');}}:undefined;
-        const run=async ()=>issuedCall?await this.waitForProcessor(id,execute,descriptor?.awaitResponseOnCancel!==true,timeoutMs,media):await this.trackPhysical(execute(signal));return endpoint?await this.processorAdmission.run(endpoint,run):await run();
+        const media=url?{step:current,generation:revision,endpoint:url.toString(),apiKey:settings.apiKey??'',stage,
+          returned:(token:string)=>{if(stage!=='ocr'||!signal.aborted)returned={token,attempt:current.attempts};},
+          assert:async ()=>{signal.throwIfAborted();if(!await this.exists(id,revision)||!await this.engine.isCurrentGrant(stepId,fence))throw new ExecutionFailure('stale','input_changed');}}:undefined;
+        const run=async ()=>issuedCall
+          ?this.waitForProcessor(id,execute,descriptor?.awaitResponseOnCancel!==true,timeoutMs,media)
+          :this.trackPhysical(execute(signal,undefined,invokeProcessor));
+        return endpoint?await this.processorAdmission.run(endpoint,run):await run();
       }),
       commit:async value=>{
         if(!await extractionCurrent())throw new ExecutionFailure('stale','input_changed');
@@ -1114,7 +1227,22 @@ export class FileProcessing {
         this.log('file.step.completed',id,{operation:name as Operation,requestId,durationMs:performance.now()-started});
       },
       read:async ()=>{if(!await extractionCurrent())return;const row=await db.get("SELECT (metadata_json#>>'{artifact_id}') AS artifact_id FROM pipeline_work_queue WHERE id=$1 AND kind='file_step' AND (metadata_json#>>'{fingerprint}')=$2",[`fstp:${id}:${name}`,fingerprint]);return await validCachedArtifact(row?.artifact_id?String(row.artifact_id):undefined);},
-      project:async step=>{if(!await this.exists(id,revision))return;const ts=new Date().toISOString();await db.run("UPDATE pipeline_work_queue SET content_text=$1,metadata_json=metadata_json||jsonb_build_object('state',$2::text,'attempts',$3::int,'error',$4::text,'updated_at',$5::text),updated_at=$6 WHERE id=$7 AND kind='file_step' AND (metadata_json#>>'{fingerprint}')=$8",[step.state,step.state,step.attempts,step.error??null,ts,ts,`fstp:${id}:${name}`,fingerprint]);if(step.state==='running')await db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('stage',$1::text),updated_at=$2 WHERE id=$3 AND kind='file_job'",[name,ts,fileJobId(id)]);if(step.state==='failed')this.log('file.step.failed',id,{operation:name as Operation,requestId,category:step.error??'step_failed',durationMs:performance.now()-started},'error');},
+      project:async step=>{
+        if(!await this.exists(id,revision))return;
+        const ts=new Date().toISOString();
+        await db.run("UPDATE pipeline_work_queue SET content_text=$1,metadata_json=metadata_json||jsonb_build_object('state',$2::text,'attempts',$3::int,'error',$4::text,'updated_at',$5::text),updated_at=$6 WHERE id=$7 AND kind='file_step' AND (metadata_json#>>'{fingerprint}')=$8",[step.state,step.state,step.attempts,step.error??null,ts,ts,`fstp:${id}:${name}`,fingerprint]);
+        if(step.state==='running')await db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('stage',$1::text),updated_at=$2 WHERE id=$3 AND kind='file_job'",[name,ts,fileJobId(id)]);
+        if(step.state==='failed'){
+          const response=returned;
+          if(response&&response.attempt===step.attempts){
+            // The same cleanup write may have aborted artifact publication.
+            // Roll back only cleanup and its wait-release hook on failure.
+            try{await db.transaction(()=>this.completeMediaStep(step.id,response));}
+            catch{db.afterCommit(()=>{active.failedPublication=step.id;});}
+          }
+          this.log('file.step.failed',id,{operation:name as Operation,requestId,category:step.error??'step_failed',durationMs:performance.now()-started},'error');
+        }
+      },
     });
   }
   private async executionSettings(id:string,phase:'pipeline'|'summary'){
@@ -1197,9 +1325,9 @@ export class FileProcessing {
           builtin:async operation=>{
             this.assertOpen();signal.throwIfAborted();
             if(operation==='extract')return await this.step(id,stage.name,processor.id,processor.version,[await fileExtractionInput(this.files,id),processor.id,processor.version,stage.stage,defaultFileOutput(processor),processorSettingsFingerprint(processor,effective,parameters),this.modelVersion(processor,effective),...(mime.startsWith('audio/')?[budget]:[])],revision,
-              async (processorSignal,request)=>{
-                const connection=this.mediaConnection(processor,applied,effective),invoke=async (authorizedSignal:AbortSignal,assertCurrent:()=>void|Promise<void>)=>await processor.process({...input,signal:authorizedSignal,request,authorizeModel:assertCurrent,readOriginal:()=>this.guardedOriginal(id,authorizedSignal,assertCurrent)});
-                const raw=await(connection?await this.runModelStage({operationId:step.operationId,captureId:id,stage:processor.id==='image.http'?'ocr':'asr',connection,ownerIntentId:await this.modelIntent(id,'pipeline')},processorSignal,invoke):await processor.process({...input,signal:processorSignal,request})),decoded=decodeOutput(raw);
+              async (processorSignal,request,callProcessor)=>{
+                const connection=this.mediaConnection(processor,applied,effective),invoke=async (authorizedSignal:AbortSignal,assertCurrent:()=>void|Promise<void>)=>await callProcessor(processor,{...input,signal:authorizedSignal,request,authorizeModel:assertCurrent,readOriginal:()=>this.guardedOriginal(id,authorizedSignal,assertCurrent)});
+                const raw=await(connection?await this.runModelStage({operationId:step.operationId,captureId:id,stage:processor.id==='image.http'?'ocr':'asr',connection,ownerIntentId:await this.modelIntent(id,'pipeline')},processorSignal,invoke):await callProcessor(processor,{...input,signal:processorSignal,request})),decoded=decodeOutput(raw);
                 if(mime.startsWith('audio/')&&decoded.transcript.durationMs>budget)throw new StoreError('Audio budget exceeded',413);
                 return processor.output?raw:decoded.transcript;
               },async value=>{
@@ -1227,7 +1355,7 @@ export class FileProcessing {
               if(recognition&&(recognition.status!=='succeeded'||recognition.operation!=='recognize'))throw new StoreError('Complete recognition checkpoint required',409);
               const checkpoint=recognition?.status==='succeeded'?recognition.checkpoint:undefined;
               return await this.step(id,stage.name,diarizer.id,diarizer.version,[file.sha256,diarizer.id,diarizer.version,stage.stage,processorSettingsFingerprint(diarizer,effective,{speakerCount:settings.speakerCount,speakerMin:settings.speakerMin,speakerMax:settings.speakerMax}),this.modelVersion(diarizer,effective),...(checkpoint?[extractId,checkpoint.sha256]:[])],revision,
-                async (processorSignal,request)=>await this.runModelStage({operationId:step.operationId,captureId:id,stage:'diarization',connection:this.mediaConnection(diarizer,applied,effective),ownerIntentId:await this.modelIntent(id,'pipeline')},processorSignal,async (authorizedSignal,assertCurrent)=>await diarizer.process({...input,recognition:checkpoint,signal:authorizedSignal,request,authorizeModel:assertCurrent,readOriginal:()=>this.guardedOriginal(id,authorizedSignal,assertCurrent),maxAudioMs:Math.min(budget,Math.ceil(raw.durationMs)+1000)})),async value=>{
+                async (processorSignal,request,callProcessor)=>await this.runModelStage({operationId:step.operationId,captureId:id,stage:'diarization',connection:this.mediaConnection(diarizer,applied,effective),ownerIntentId:await this.modelIntent(id,'pipeline')},processorSignal,async (authorizedSignal,assertCurrent)=>await callProcessor(diarizer,{...input,recognition:checkpoint,signal:authorizedSignal,request,authorizeModel:assertCurrent,readOriginal:()=>this.guardedOriginal(id,authorizedSignal,assertCurrent),maxAudioMs:Math.min(budget,Math.ceil(raw.durationMs)+1000)})),async value=>{
                   const response=native?parseFunasrResponse(value):undefined;
                   if(response&&(response.status!=='succeeded'||response.operation!=='diarize'||response.checkpoint.sha256!==checkpoint?.sha256))throw new StoreError('Diarization changed its persisted recognition checkpoint',502);
                   const data=response?.status==='succeeded'&&response.operation==='diarize'?projectFunasrDiarization(parseFunasrArchive(response.checkpoint),response.diarization):diarizationSchema.parse(value);
@@ -1338,7 +1466,16 @@ export class FileProcessing {
         await this.files.releaseSnapshotInput(id);
       }
       this.log('file.completed',id,{operation:'file_process',durationMs:performance.now()-started,attempt:job.attempts+1});
-    }catch(error){this.assertOpen();const cancelled=!await this.exists(id,revision);if((await this.cancellation(id)).wait==='unknown'&&!cancelled)throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}
+    }catch(error){
+      this.assertOpen();
+      // An outstanding cleanup still gates retry, but the parent can report
+      // the confirmed child failure without misclassifying a lost response.
+      const cancelled=!await this.exists(id,revision);
+      const failed=this.execution.getStore()?.failedPublication;
+      if((await this.cancellation(id)).wait==='unknown'&&!cancelled&&(!failed||failureContext(error).causeStepId!==failed))
+        throw new ExecutionFailure('blocked','processor_response_unknown');
+      throw error;
+    }
   }
   private async runSummary(step:ExecutionStep,signal:AbortSignal){
     const id=String(step.input.captureId),{revision,settings,effective,processorId}=await this.executionSettings(id,'summary');

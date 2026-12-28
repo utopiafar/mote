@@ -17,7 +17,7 @@ import {Readable} from 'node:stream';
 import {isDeepStrictEqual} from 'node:util';
 import {fileRevisionSchema,fileViewSchema,sourceItemSchema,FILE_MAX_BYTES,FILE_PART_BYTES,FILE_PART_RECEIPTS,executionEnvelope,transcriptSchema,type FilePolicy,type FileCoverage,type SourceItem,type Transcript,type FileRevision,type CaptureRecord,type ArchivedFile,type FileProcessingJobView,type ExecutionEnvelope,fileEvidenceSchema} from '@mote/shared';
 import {selectFilePolicy} from './file-policy.js';
-import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
+import {fileChunkTimes,writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import type {ContextRecord,ContextRange} from '@mote/agent';
 
 import {EvidenceStore as Store,StoreError,sha256,type Range} from './evidence-store.js';
@@ -478,7 +478,7 @@ export class FileStore {
   }
   private chunkRecord(c:Chunk,attributions:Awaited<ReturnType<typeof readFileSpeakerAttributions>>,record:CaptureRecord,v:Version):CaptureRecord & ContextRecord{
     const metadata=JSON.parse(c.metadata??'{}'),attribution=metadata.speaker?attributions[metadata.speaker]:undefined;
-    return {...record,id:c.id,capturedAt:record.capturedAt,deviceId:record.deviceId,appName:record.appName,windowTitle:record.windowTitle,sourceType:'file',ocrText:(metadata.speaker?`[${metadata.speaker}] `:'')+c.text,durationMs:0,provenance:{...record.provenance!,layer:'derived'},fileEvidence:fileEvidenceSchema.parse({captureId:c.capture_id,revision:v.revision,artifactId:c.artifact_id,chunkId:c.id,...metadata,...(attribution?{speakerAttribution:attribution}:{}),...(c.start_ms===null?{}:{startMs:c.start_ms,endMs:c.end_ms})})};
+    return {...record,id:c.id,capturedAt:record.capturedAt,deviceId:record.deviceId,appName:record.appName,windowTitle:record.windowTitle,sourceType:'file',ocrText:(metadata.speaker?`[${metadata.speaker}] `:'')+c.text,durationMs:0,provenance:{...record.provenance!,layer:'derived'},fileEvidence:fileEvidenceSchema.parse({captureId:c.capture_id,revision:v.revision,artifactId:c.artifact_id,chunkId:c.id,...metadata,...(attribution?{speakerAttribution:attribution}:{}),...(c.start_ms===null?{}:fileChunkTimes(c,metadata))})};
   }
   async evidence(ids:readonly string[],metadataOnly=false,ownerArchive=false){
     const rows=await this.store.db.all<Chunk>(`SELECT ${this.columns(metadataOnly)} ${this.chunkScope({},new PgParams(),ownerArchive)} AND c.id=ANY($1)`,[ids],

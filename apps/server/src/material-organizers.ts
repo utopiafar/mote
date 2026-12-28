@@ -17,6 +17,7 @@ import {CaptureRawReader,captureRawRef} from './capture-raw-reader.js';
 import {SourceItemRecipeCatalog,type SourceItemRecipePin} from './source-item-recipe.js';
 import type {MaterialMemoryWork} from './material-memory-work.js';
 import {readFileSpeakerAttributions} from './file-speaker-attribution.js';
+import {fileChunkTimes} from './file-transcript-chunks.js';
 import {fileAttachmentAvailable,fileAttachmentChildren,fileAttachmentParent,fileAttachmentVersions} from './file-attachments.js';
 import {imageMaterialProjection,type ImageMaterialProjection} from './image-materials.js';
 import {mediaActivity} from './media-activity.js';
@@ -248,7 +249,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
       chunks:chunkRows.map(row=>{
         const metadata=JSON.parse(row.metadata??'{}'),speaker=typeof metadata.speaker==='string'?metadata.speaker:undefined;
         const speakerAttribution=speaker?confirmations.get(row.artifact_id)?.[speaker]:undefined;
-        return {id:row.id,text:row.text,startMs:row.start_ms,endMs:row.end_ms,kind:row.kind,
+        return {id:row.id,text:row.text,...fileChunkTimes(row,metadata),kind:row.kind,
           speaker,speakerAttribution,uncertain:typeof metadata.uncertain==='boolean'?metadata.uncertain:undefined,
           overlap:typeof metadata.overlap==='boolean'?metadata.overlap:undefined,
           transcription:metadata.transcription===undefined?undefined:transcriptionEvidenceSchema.parse(metadata.transcription),

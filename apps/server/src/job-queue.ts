@@ -1,4 +1,4 @@
-import {isSerializationOrDeadlock} from './pg-database.js';
+import {isSerializationOrDeadlock,pgFailureCode} from './pg-database.js';
 import {lockEvidence,PgParams} from './pg-evidence.js';
 import {asyncFlatMap} from './async-collections.js';
 import {ProviderFailure} from '@mote/shared';
@@ -50,7 +50,11 @@ export interface ExecutionHandler {
  failureContext?:(step:ExecutionStep)=>MaybePromise<FailureContext>;
 }
 
-type ProgramStep<T>=OperationMembership&{id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;signal:AbortSignal;validate:()=>MaybePromise<boolean>;resourceKeys?:string[];admit?:()=>MaybePromise<ExecutionFailure|undefined>;execute:(signal:AbortSignal)=>Promise<unknown>;commit:(result:unknown)=>MaybePromise<void>;read:()=>MaybePromise<T|undefined>;project:(step:ExecutionStep)=>MaybePromise<void>;cached?:boolean;missingDurableResultCode?:string;initialAttempts?:number;policy?:ExecutionPolicy;timeoutMs?:number|null;maxAttempts?:number;maxRecoveryWindowMs?:number|null;classify?:(error:unknown)=>ExecutionFailure};
+type ProgramStep<T>=OperationMembership&{
+ // After membership is bound, the owning program can settle durable recovery
+ // evidence under its parent grant. Failed steps have no default retry.
+ onFailedReplay?:(step:ExecutionStep)=>Promise<void>;
+ id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;signal:AbortSignal;validate:()=>MaybePromise<boolean>;resourceKeys?:string[];admit?:()=>MaybePromise<ExecutionFailure|undefined>;execute:(signal:AbortSignal)=>Promise<unknown>;commit:(result:unknown)=>MaybePromise<void>;read:()=>MaybePromise<T|undefined>;project:(step:ExecutionStep)=>MaybePromise<void>;cached?:boolean;missingDurableResultCode?:string;initialAttempts?:number;policy?:ExecutionPolicy;timeoutMs?:number|null;maxAttempts?:number;maxRecoveryWindowMs?:number|null;classify?:(error:unknown)=>ExecutionFailure};
 type Row=JobCandidate&{created_at:number;fence:string|null;lease_until:number;recovery_deadline?:number;
  depends_on?:string[];failure_json?:string|null;payload_json?:string|null;slot?:string;generation?:string;
  active:boolean;optional?:boolean;ancestors_json:{op:string;opt?:number}[]};
@@ -377,6 +381,8 @@ export class JobQueue {
  private async retainFailure(step:ExecutionStep,state:ExecutionState,failure:ExecutionFailure,error?:unknown){
   let hostContext:FailureContext={};try{hostContext=await this.handlers.get(step.kind)?.failureContext?.(step)??{};}catch{/* ignore */}
   try{
+   const sqlState=pgFailureCode(error);
+   if(sqlState)hostContext={causeCode:sqlState,...hostContext};
    const context={...hostContext,...failureContext(error)},receipt:ExecutionFailureReceipt={...safeFailureContext(context),stepId:step.id,operationId:step.operationId,kind:step.kind,state,category:failure.category,code:/^[a-z][a-z0-9_.:-]{0,99}$/.test(failure.code)?failure.code:'execution_failed',attempt:step.attempts,at:new Date(this.now()).toISOString(),...(error instanceof ProviderFailure&&error.details.executionStarted===false?{executionStarted:false as const}:{}),...(error instanceof ProviderFailure&&error.details.admissionWaiting===true?{admissionWaiting:true as const}:{}),...(state==='waiting'&&step.availableAt>0?{availableAt:step.availableAt}:{})};
    // Optional diagnostics must not abort the fenced state transition or
    // dispatch the failed operation again. Isolate the write in a savepoint.
@@ -904,18 +910,31 @@ export class JobQueue {
   const deadline=timeout===null?undefined:setTimeout(()=>controller.abort(new DOMException('The operation was aborted due to timeout','TimeoutError')),timeout);deadline?.unref();
   let accepted=true,terminalProjection=false,dispatched=false;
   const revoked=()=>new ExecutionFailure('stale','grant_revoked');
+  const checkLocal=()=>{if(!accepted||signal.aborted||handler.signal?.aborted)throw revoked();};
   const renew=async()=>{
-   const now=this.now();
-   const result=await db.run(`UPDATE jobs SET lease_until=$4 WHERE id=$1 AND fence=$2 AND state='running'
+   checkLocal();
+   await db.transaction(async tx=>{
+    // The row may be pinned by a concurrent publication. Check the fence
+    // and the old deadline after acquiring it and again just before COMMIT.
+    if(!await this.isCurrentGrant(row.id,fence,true))throw revoked();
+    tx.assertAtCommit(checkLocal);
+    const now=this.now();
+    const result=await tx.run(`UPDATE jobs SET lease_until=$4 WHERE id=$1 AND fence=$2 AND state='running'
       AND active AND lease_until>$3`,[row.id,fence,now,now+LEASE_MS]);
-   if(!result.changes&&accepted)controller.abort(revoked());
+    if(!result.changes)throw revoked();
+   },{maxRetries:0});
   };
-  const heartbeat=setInterval(()=>{void renew().catch(error=>controller.abort(error));},LEASE_MS/3);
+  let renewing=false;
+  const heartbeat=setInterval(()=>{
+   if(renewing)return;
+   renewing=true;
+   void renew().catch(error=>{if(accepted)controller.abort(error);}).finally(()=>{renewing=false;});
+  },LEASE_MS/3);
   heartbeat.unref();
   try{
    const assertGrant=async(lock=false)=>{
     if(!accepted||signal.aborted||!await this.isCurrentGrant(row.id,fence,lock))throw revoked();
-    if(lock)db.assertAtCommit(()=>{if(!accepted||signal.aborted||handler.signal?.aborted)throw revoked();});
+    if(lock)db.assertAtCommit(checkLocal);
     if(!await handler.validate(step)||!((await handler.validateGrant?.(step))??true))throw new ExecutionFailure('stale','input_changed');
     await this.modelAuthority?.assertStep(step);
    };
@@ -925,8 +944,11 @@ export class JobQueue {
     if(!await handler.validate(step))throw new ExecutionFailure('stale','input_changed');
     await this.modelAuthority?.assertStep(step);
    };
-   const grant:ExecutionGrant=Object.freeze({assert:()=>assertGrant(),commit:<T>(write:()=>MaybePromise<T>)=>{
+   const grant:ExecutionGrant=Object.freeze({assert:()=>assertGrant(),commit:async<T>(write:()=>MaybePromise<T>)=>{
     if(db.inTransaction)throw new Error('Execution grant commit requires its own transaction');
+    // Make the full window visible to other workers before pinning the row.
+    // Publication retains its own locked grant and final synchronous check.
+    await renew();
     return db.transaction(async()=>{
      await assertGrant(true);
      const value=this.modelAuthority?await this.modelAuthority.commitStep(step,write):await write();
@@ -951,6 +973,7 @@ export class JobQueue {
     const result=await withExecutionCancellation(signal,()=>this.currentClaim.run({id:row.id,fence},()=>
      this.continuation.run(assertContinuation,()=>execute(authorized))));
     signal.throwIfAborted();
+    await renew();
     await db.transaction(async tx=>{
      await assertGrant(true);
      const commit=()=>this.continuation.run(assertContinuation,async()=>{
@@ -1039,6 +1062,10 @@ export class JobQueue {
     options.signal.throwIfAborted();
    }
    const current=(await this.get(options.id))!;
+   if(current.state==='failed'&&options.onFailedReplay){
+    await options.onFailedReplay(current);
+    options.signal.throwIfAborted();
+   }
    if(current.state==='succeeded'&&options.missingDurableResultCode&&await options.read()===undefined)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
    if(current.state==='blocked'||current.state==='succeeded'&&await options.read()===undefined||current.state==='superseded'&&(current.error==='superseded'||current.error==='orphaned'))await this.retry(options.id,false);
    await this.drain([options.id]);options.signal.throwIfAborted();

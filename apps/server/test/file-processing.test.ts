@@ -1,6 +1,9 @@
 import {checkOldEpochRefusal,assertNativeSearchIndexes} from './helpers/pg-catalog.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
+import {rejectPgWrites} from './fixtures/pg-writer.js';
 import {testScope} from './fixtures/plugin-scope.js';
+import {z} from 'zod';
+import {fileEvidenceSchema,fileViewSchema} from '@mote/shared';
 import {decodeSourceText} from '@mote/shared';
 const formalValue=(record:{ocrText:string}):any=>decodeSourceText('speech-text-v2',record.ocrText)??{text:record.ocrText};
 import {fixtureCaptureRefs} from './fixtures/evidence-refs.js';
@@ -9,6 +12,7 @@ import {fixtureFilePolicy} from './fixtures/file-policy.js';
 import {ServerDiagnostics} from '../src/diagnostics.js';
 import {test} from 'node:test';
 import {randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -74,7 +78,7 @@ async function fixture(t:any,options:any={}){
     process:input=>provider.transcribe({body:input.readOriginal(),sizeBytes:input.file.sizeBytes,mimeType:input.file.mimeType,settings:input.settings,localOnly:true,maxAudioMs:input.maxAudioMs,signal:input.signal,request:input.request,authorizeModel:input.authorizeModel})}));
   ctx.effect(()=>{const dispose=ctx.moteFileProcessors.register({id:'fixture.diarize',name:'Synthetic diarizer',version:'1',stage:'diarize',localOnly:true,mediaTypes:['audio/'],async process(input){diaryCalls++;if(options.failFirst&&diaryCalls===1)throw Error('generated failure');return options.diarize?options.diarize(input):options.diarization??diary;}});return()=>{disposed=true;dispose();};});}};
  const diagnostics=new ServerDiagnostics({directory:join(dir,'logs'),debug:true});await diagnostics.init();
- const instances:FileProcessing[]=[];const createProcessing=(executor?:ExecutionEngine)=>{const instance=new FileProcessing(testScope(t),files,provider,async()=>{summaries++;throw Error('Unexpected cloud summary');},{executor,plugins:[plugin],analyze:options.analyze,diagnostics,configuration:instances.at(-1)?.configurationSnapshot(),...(options.modelAuthority?{modelAuthority:options.modelAuthority}:{})});instances.push(instance);return instance;};const processing=createProcessing();
+ const instances:FileProcessing[]=[];const createProcessing=(executor?:ExecutionEngine)=>{const instance=new FileProcessing(testScope(t),files,provider,async()=>{summaries++;throw Error('Unexpected cloud summary');},{executor,plugins:[plugin],media:options.media,analyze:options.analyze,diagnostics,configuration:instances.at(-1)?.configurationSnapshot(),...(options.modelAuthority?{modelAuthority:options.modelAuthority}:{})});instances.push(instance);return instance;};const processing=createProcessing();
  await processing.runtime.ready;await processing.initializeConfiguration();
  await processing.update({revision:processing.view().revision,settings:{...processing.view().settings,enabled:true,audioProcessor:'fixture.dialogue',diarizationProcessor:'fixture.diarize',speakerCount:2,summarize:false,...options.settings},policy:fixtureFilePolicy({...processing.view().settings,enabled:true,audioProcessor:'fixture.dialogue',diarizationProcessor:'fixture.diarize',speakerCount:2,summarize:false,...options.settings},processing.runtime.registry)});
  t.after(async()=>{for(const instance of instances)await instance.close();await diagnostics.close();await store.close();rmSync(dir,{recursive:true,force:true});});
@@ -181,6 +185,685 @@ test('a local meeting recording uploads one audio revision into the existing cen
  assert.match((await f.files.chunks(ack.id)).map(chunk=>chunk.ocrText).join(' '),/扣迪斯/);
  assert.equal((await f.sources.getSource('mac-meeting')).kind,'local-meeting-recording');
 });
+
+for(const timing of ['integer','fractional segment','fractional word'] as const)test(`audio publication retains ${timing} timing in searchable dialogue`,async t=>{
+ const startMs=timing==='integer'?10:10.0625,endMs=timing==='integer'?800:800.9375;
+ const segment={startMs,endMs,text:'Generated passage'};
+ const transcript=transcriptSchema.parse({durationMs:3000,segments:[
+  timing==='fractional word'?{...segment,startMs:0,endMs:1000,words:[segment]}:segment,
+ ]});
+ const f=await fixture(t,{transcribe:async()=>transcript});
+ await f.processing.tick();
+ const detail=await f.files.detail(f.id);
+ assert.equal(detail.job?.state,'succeeded');
+ const rawArtifact=detail.artifacts.find(a=>a.kind==='transcript');
+ assert.ok(rawArtifact);
+ assert.deepEqual((await f.processing.artifact(rawArtifact.id)).transcript.segments,transcript.segments);
+ const chunks=await f.files.chunks(f.id);
+ assert.deepEqual(chunks.map(c=>[c.fileEvidence?.startMs,c.fileEvidence?.endMs]),[[startMs,endMs]]);
+ assert.equal(chunks[0].ocrText,'[SPEAKER_0] Generated passage');
+ assert.deepEqual((await f.files.search({query:'passage'})).map(c=>c.id),[chunks[0].id]);
+ await f.processing.tick();
+ assert.equal(f.counts().asrCalls,1);
+ assert.equal(f.counts().diaryCalls,1);
+});
+
+// Freeze the fields decoded by already-installed MoteCentral OriginalFilePage
+// (Models.swift). Unknown sibling keys are ignored by that Decodable model.
+const installedOriginalFilePage=z.object({
+ items:z.array(z.object({ocrText:z.string(),fileEvidence:z.object({
+  artifactId:z.string().nullish(),startMs:z.number().int().nullish(),speaker:z.string().nullish(),
+  speakerAttribution:z.object({name:z.string().nullish()}).nullish(),
+ }).nullish()})),
+ nextOffset:z.number().int().nullish(),
+});
+
+async function audioWireFixture(t:import('node:test').TestContext,transcript:Transcript,align=false){
+ const f=await fixture(t,{settings:align?{}:{audioProcessor:'audio.http'},transcribe:async()=>transcript});
+ await f.processing.tick();
+ assert.equal((await f.files.detail(f.id)).job?.state,'succeeded');
+ assert.equal(f.counts().diaryCalls,align?1:0);
+ const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js');
+ const app=Fastify();t.after(()=>app.close());
+ const reader=new EvidenceReader(f.store,f.sources,f.files);t.after(()=>reader.dispose());
+ registerFileRoutes(app,f.files,f.processing,{} as any,async()=>{},()=>undefined,reader,undefined,async(_id,task)=>task(),async(_ids,task)=>task());
+ const get=async(url:string)=>{
+  const response=await app.inject({method:'GET',url});
+  assert.equal(response.statusCode,200);
+  return JSON.parse(response.body);
+ };
+ return {f,app,reader,get};
+}
+
+const fractionalWord={startMs:10.0625,endMs:800.9375,text:'Generated placement'};
+const alignedWireTranscript=transcriptSchema.parse({durationMs:3000,segments:[
+ {startMs:0,endMs:1000,text:fractionalWord.text,words:[fractionalWord]},
+]});
+const integerWireSegments=[
+ {startMs:0,endMs:0,untimed:true as const,text:'Generated untimed'},
+ {startMs:0,endMs:8,text:'Generated zero'},
+ {startMs:9,endMs:10,text:'Generated integer'},
+];
+
+for(const scenario of ['integer and absent','aligned fractional word','fractional end only','mixed paginated'] as const)
+test(`installed iOS chunks wire accepts ${scenario} timing without losing precision`,async t=>{
+ const align=scenario==='aligned fractional word';
+ const segments:Transcript['segments']=align?[fractionalWord]:scenario==='integer and absent'?integerWireSegments:
+  scenario==='fractional end only'?[{startMs:10,endMs:800.9375,text:'Generated endpoint'}]:[
+   ...integerWireSegments,fractionalWord,{startMs:999.9375,endMs:1000,text:'Generated second boundary'},
+   ...Array.from({length:95},(_,i)=>({startMs:1000+10*i,endMs:1001+10*i,text:'Generated integer '+i})),
+   {startMs:2100.0625,endMs:2100.5,text:'Generated short interval'},
+  ];
+ const notice={kind:'window_timing',startMs:10.125,endMs:10.875};
+ const {f,get}=await audioWireFixture(t,align?alignedWireTranscript:transcriptSchema.parse({durationMs:3000,segments,
+  ...(scenario==='fractional end only'?{transcription:{automatic:true,notices:[notice]}}:{})}),align);
+ const pages=[await get('/api/files/'+f.id+'/chunks?offset=0')];
+ if(segments.length>100){
+  assert.equal(pages[0].nextOffset,100);
+  pages.push(await get('/api/files/'+f.id+'/chunks?offset='+pages[0].nextOffset));
+ }
+ assert.equal(pages.at(-1).nextOffset,null);
+ assert.deepEqual(pages.map(p=>p.items.length),segments.length>100?[100,1]:[segments.length]);
+ const rows=pages.flatMap(p=>p.items);
+ const chunks=await f.files.preferredChunks(f.id);
+ assert.equal(chunks.length,segments.length);
+ for(const [i,s] of segments.entries()){
+  const c=chunks[i];
+  assert.deepEqual([c.fileEvidence?.startMs,c.fileEvidence?.endMs],s.untimed?[undefined,undefined]:[s.startMs,s.endMs]);
+  assert.ok(rows[i].id===c.id&&rows[i].ocrText===c.ocrText&&rows[i].fileEvidence?.chunkId===c.id);
+ }
+ assert.deepEqual(pages.map(p=>installedOriginalFilePage.safeParse(p).success),pages.map(()=>true),'every complete page must decode with the installed integer-only reader');
+ for(const [i,s] of segments.entries()){
+  const {fileEvidence:e,exactFileTiming}=rows[i];
+  assert.ok(fileEvidenceSchema.safeParse(e).success);
+  if(scenario==='fractional end only')assert.deepEqual(e.transcription?.notices,[notice]);
+  assert.equal(Object.hasOwn(e,'startMs'),!s.untimed);
+  assert.equal(Object.hasOwn(e,'endMs'),!s.untimed);
+  const whole=s.untimed?[undefined,undefined]:[Math.floor(s.startMs),Math.floor(s.endMs)];
+  assert.deepEqual([e.startMs,e.endMs],whole);
+  const fractional=!s.untimed&&(!Number.isInteger(s.startMs)||!Number.isInteger(s.endMs));
+  assert.deepEqual(exactFileTiming,fractional?{startMs:s.startMs,endMs:s.endMs}:undefined);
+  if(align)assert.equal(e.speaker,'SPEAKER_0');
+ }
+});
+
+test('fractional evidence wire retains exact searchable timing across capture, memory and material reads',async t=>{
+ const {f,app,reader,get}=await audioWireFixture(t,alignedWireTranscript,true);
+ const {registerEvidenceRoutes}=await import('../src/evidence-routes.js'),{registerCaptureBrowser}=await import('../src/capture-browser.js');
+ const {Connections}=await import('../src/connections.js'),{registerSourceMaterialView}=await import('../src/source-material-view.js');
+ const materials=new MaterialStore(f.store),organizers=new MaterialOrganizerRuntime(f.store,materials);
+ registerEvidenceRoutes(app,reader);
+ registerCaptureBrowser(app,{store:f.store,evidenceReader:reader,connections:new Connections(f.store,f.sources),credential:()=>undefined,
+  deletion:{capability:async()=>({available:false,kind:null}),delete:async()=>{throw Error('Unexpected deletion');}}});
+ registerSourceMaterialView(app,materials);
+ try{
+  while(await organizers.tick(100));
+  const material=await materials.get(materialId('phone','fixture.wav'));assert.ok(material);
+  const hits=await f.files.search({query:'placement'});assert.equal(hits.length,1);
+  const [hit]=hits;
+  const exact=(interval:{startMs?:number;endMs?:number})=>assert.deepEqual([interval.startMs,interval.endMs],[10.0625,800.9375]);
+  const evidence=(record:{id:string;fileEvidence?:unknown})=>{
+   assert.ok(record.id===hit.id);
+   const parsed=fileEvidenceSchema.safeParse(record.fileEvidence);assert.ok(parsed.success);
+   assert.ok(parsed.data.chunkId===hit.id);exact(parsed.data);
+  };
+  evidence(hit);
+  evidence((await f.files.evidence([hit.id]))[0]);
+  evidence((await reader.chunks({id:fixtureCaptureRefs([f.id])[0]}))[0]);
+  const memories=reader.memories;
+  const result=await fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated timing',
+   statement:'Generated speech ['+hit.id+']',uncertainty:'Fixture',evidenceIds:[hit.id]}]}),
+   citations:[{id:hit.id,capturedAt:hit.capturedAt,appName:hit.appName,excerpt:hit.ocrText}],trace:[],runId:randomUUID()});
+  const memory=(await memories.extract(result,'fixture')).items[0];
+  await memories.publish(memory.id);
+  const original=fileViewSchema.safeParse(await get('/api/files/'+f.id+'/view'));
+  assert.ok(original.success&&original.data.captureId===f.id&&original.data.canOpenOriginal);
+  evidence(await get('/api/captures/'+hit.id));
+  const browser=await get('/api/capture-browser/'+hit.id);
+  assert.equal(browser.durationMs,0);evidence(browser);
+  const proof=(await get('/api/memories/'+memory.id)).evidence[0];
+  assert.deepEqual([proof.offset,proof.length],[0,hit.ocrText.length]);evidence(proof);
+  evidence((await get('/api/memories/'+memory.id+'/evidence')).items[0]);
+  const view=await get('/api/materials/'+material.id+'/source-view?revision='+material.revision);
+  const item=view.items.find((row:{locator?:{chunkId?:string}})=>row.locator?.chunkId===hit.id);
+  assert.ok(item);exact(item);exact(item.locator);
+ }finally{await organizers.close();}
+});
+
+test('a returned local ASR body followed by a failed chunk write is a publication failure, with ordinary retry',async t=>{
+ let returned=0;
+ const f=await fixture(t,{settings:{localWorkerApiKey:'generated-local-worker-token'},transcribe:async(input:any)=>{
+  await input.request.onRequest();
+  await input.request.onExecutionFacts(false);
+  returned++;
+  return raw;
+ }});
+ const restore=await rejectPgWrites(f.store,'item_chunks');
+ try{await f.processing.tick();}finally{await restore();}
+ assert.equal(returned,1);
+ const detail=await f.files.detail(f.id);
+ assert.equal(detail.steps.find(step=>step.step==='extract')?.state,'failed');
+ assert.equal(detail.artifacts.length,0);
+ assert.equal(detail.job?.state,'failed');
+ assert.equal((await f.processing.cancellation(f.id)).wait,null);
+ const [parent]=(await f.processing.engine.list({operationId:'file:'+f.id,kind:'files.pipeline'})).items;
+ assert.equal(parent.state,'failed');
+ assert.equal(parent.attempts,1);
+ await f.processing.tick();
+ assert.equal(f.counts().asrCalls,1,'a successful worker response must not trigger automatic redispatch after a local write failure');
+ await f.processing.retry(f.id);
+ await f.processing.tick();
+ assert.equal((await f.files.detail(f.id)).job?.state,'succeeded');
+ assert.equal(f.counts().asrCalls,2);
+});
+
+async function outstandingLocalAsr(t:import('node:test').TestContext,returned:boolean){
+ // A later persisted fact enables probes. Keep even those requests inside
+ // the fixture, independent of any installed worker.
+ const worker=createServer((_req,res)=>{res.writeHead(404);res.end();});
+ await new Promise<void>(resolve=>worker.listen(0,'127.0.0.1',resolve));
+ t.after(()=>{worker.closeAllConnections();worker.close();});
+ const address=worker.address();assert.ok(address&&typeof address!=='string');
+ let restore:Awaited<ReturnType<typeof rejectPgWrites>>|undefined;
+ const f=await fixture(t,{media:{asrEndpoint:'http://127.0.0.1:'+address.port+'/transcribe'},
+  settings:{localWorkerApiKey:'generated-local-worker-token'},transcribe:async(input:any)=>{
+   await input.request.onRequest();
+   await input.request.onExecutionFacts(false);
+   if(!restore){
+    // Both issuance and capability detection must already be durable.
+    restore=await rejectPgWrites(f.store,'file_control_state','UPDATE','media_execution_call');
+    if(!returned)throw new TypeError('generated lost response');
+   }
+   return raw;
+  }});
+ try{await f.processing.tick();}finally{await restore?.();}
+ assert.ok(restore,'the fault must start after issuance');
+ const calls=await f.processing.mediaCalls.pending();
+ assert.equal(calls.length,1);
+ const [call]=calls;
+ assert.deepEqual([call.state,call.stage,call.issuedAttempt,call.supported],['issued','transcribe',1,0]);
+ assert.equal((await f.processing.cancellation(f.id)).wait,'unknown');
+ assert.equal((await f.files.detail(f.id)).artifacts.length,0);
+ assert.equal(f.counts().asrCalls,1);
+ return {f,call};
+}
+
+for(const returned of [true,false])test(`outstanding ASR wait preserves ${returned?'failed publication when cleanup fails':'a genuinely ambiguous request'} across restart`,async t=>{
+ const {f,call}=await outstandingLocalAsr(t,returned);
+ const state=returned?'failed':'blocked',code=returned?'step_failed':'processor_response_unknown';
+ const check=async(processing:FileProcessing)=>{
+  const step=await processing.engine.get(call.stepId),receipt=await processing.engine.failure(call.stepId);
+  assert.deepEqual([step?.state,step?.error,step?.attempts],[state,code,1]);
+  assert.deepEqual([receipt?.state,receipt?.category,receipt?.code,receipt?.attempt],[state,returned?'permanent':'blocked',code,1]);
+  assert.ok(receipt&&receipt.stepId===call.stepId&&receipt.at);
+  const extract=(await f.files.detail(f.id)).steps.find(step=>step.step==='extract');
+  assert.deepEqual([extract?.state,extract?.attempts],[state,1]);
+  assert.equal((await processing.mediaCalls.get(call.requestId))?.state,'issued');
+  assert.equal((await processing.cancellation(f.id)).wait,'unknown');
+  await assert.rejects(processing.retry(f.id),{statusCode:409});
+  assert.equal(f.counts().asrCalls,1);
+  assert.equal(f.counts().diaryCalls,0);
+  return receipt.at;
+ };
+ const failedAt=await check(f.processing);
+ await f.processing.tick();assert.equal(await check(f.processing),failedAt);
+ await f.processing.close();
+ const resumed=f.createProcessing();await resumed.initializeConfiguration();
+ assert.equal(await check(resumed),failedAt);
+ await resumed.tick();assert.equal(await check(resumed),failedAt);
+});
+
+for(const outcome of ['completed','worker_restarted','receipt_unavailable','ambiguous then completed'] as const)
+test(`late ASR fact after lease recovery with an outstanding wait (${outcome})`,async t=>{
+ const returned=outcome!=='ambiguous then completed';
+ const {f,call}=await outstandingLocalAsr(t,returned);
+ await f.processing.close();
+ // Cross the old lease using the queue clock. A rolled-back failure would
+ // now look like interrupted work and have its only charged attempt refunded.
+ const engine=new ExecutionEngine(f.store,()=>Date.now()+60_000),resumed=f.createProcessing(engine);
+ t.after(()=>engine.close());
+ await resumed.initializeConfiguration();
+ assert.equal((await resumed.cancellation(f.id)).wait,'unknown');
+ await engine.tick();
+ assert.equal((await resumed.cancellation(f.id)).wait,'unknown');
+ assert.equal(f.counts().asrCalls,1);
+ const now=Date.now(),base={version:1,requestId:call.requestId} as const;
+ const worker={...base,incarnation:randomUUID(),stage:'transcribe',acceptedAt:now-2000} as const;
+ assert.equal(await resumed.mediaCalls.observe(call.requestId,
+  outcome==='receipt_unavailable'?{...base,state:'unknown',outcome}:
+  outcome==='worker_restarted'?{...worker,state:'unknown',outcome}:
+  {...worker,state:'succeeded',startedAt:now-1500,finishedAt:now-1000,outcome:'completed'}),true);
+ await resumed.prepare();await resumed.tick();await resumed.tick();
+ if(!returned){
+  assert.equal(f.counts().asrCalls,2,'a proved completion can recover a genuinely lost response');
+  assert.equal((await resumed.cancellation(f.id)).wait,null);
+  assert.equal((await f.files.detail(f.id)).job?.state,'succeeded');
+  return;
+ }
+ assert.equal(f.counts().asrCalls,1,'worker facts must not resend a returned body');
+ assert.equal(f.counts().diaryCalls,0);
+ assert.equal((await f.files.detail(f.id)).artifacts.length,0);
+ const step=await engine.get(call.stepId),receipt=await engine.failure(call.stepId);
+ assert.deepEqual([step?.state,step?.attempts,receipt?.state,receipt?.code,receipt?.attempt],['failed',1,'failed','step_failed',1]);
+});
+
+async function unansweredAsr(t:import('node:test').TestContext,mode:'disconnect'|'timeout'){
+ const received=Promise.withResolvers<void>(),posts:{requestId:unknown;budget:number}[]=[];
+ const worker=createServer((req,res)=>{
+  req.resume();
+  if(req.method!=='POST'||req.url!=='/transcribe'){res.writeHead(404);res.end();return;}
+  req.on('end',()=>{
+   posts.push({requestId:req.headers['x-mote-request-id'],budget:Number(req.headers['x-mote-max-audio-ms'])});
+   if(posts.length===1){
+    received.resolve();
+    if(mode==='disconnect')res.destroy();
+    return; // The timeout case sends no headers or body before the client aborts.
+   }
+   res.writeHead(200,{'Content-Type':'application/json','X-Mote-Execution':'local'});
+   res.end(JSON.stringify(raw));
+  });
+ });
+ await new Promise<void>(resolve=>worker.listen(0,'127.0.0.1',resolve));
+ t.after(()=>{worker.closeAllConnections();worker.close();});
+ const address=worker.address();assert.ok(address&&typeof address!=='string');
+ const provider=new HttpTranscriptionProvider();
+ let transport:AbortSignal|undefined;
+ const f=await fixture(t,{media:{asrEndpoint:'http://127.0.0.1:'+address.port+'/transcribe'},
+  settings:{localWorkerApiKey:'generated-local-worker-token',...(mode==='timeout'?{timeoutMs:1000}:{})},
+  transcribe:(input:Parameters<HttpTranscriptionProvider['transcribe']>[0])=>{
+   transport??=input.signal;
+   return provider.transcribe(input);
+  }});
+ const running=f.processing.tick();
+ try{
+  await Promise.race([received.promise,running.then(()=>{throw Error('Expected an issued HTTP upload');})]);
+  if(mode==='timeout'){
+   // Hold only the projection row on another connection. The real queue
+   // deadline must reach publication, and the transport must finish unwinding
+   // before the parent classifies the child failure.
+   await f.store.db.transaction(async tx=>{
+    const row=await tx.get("SELECT content_text AS state FROM pipeline_work_queue WHERE kind='file_step' AND item_id=$1 AND revision='extract' FOR UPDATE",[f.id]);
+    assert.equal(row?.state,'running');
+    await t.waitFor(async()=>{
+     assert.ok(await tx.get('SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))'));
+     assert.equal((await f.processing.cancellation(f.id)).wait,'unknown');
+    },{timeout:5000});
+    assert.equal(transport?.reason?.name,'TimeoutError');
+   });
+  }
+ }finally{await running;}
+ assert.equal(posts.length,1);
+ assert.equal(transport?.aborted,mode==='timeout');
+ const {processing:p,id}=f,calls=await p.mediaCalls.pending();
+ assert.equal(calls.length,1);
+ const [call]=calls;
+ assert.ok(posts[0].requestId===call.requestId);
+ assert.deepEqual([call.state,call.stage,call.issuedAttempt,!!call.fact],['issued','transcribe',1,false]);
+ const operations=new Operations(f.store),steps=async()=>(await operations.detail('file:'+id)).steps;
+ const initial=await steps(),parent=initial.find(s=>s.kind==='files.pipeline'&&s.current);
+ assert.ok(parent&&initial.some(s=>s.id===call.stepId&&s.current));
+ const failure=await p.engine.failure(call.stepId),pipeline=await p.engine.failure(parent.id);
+ const expected=mode==='timeout'?['failed','step_failed',1]:['blocked','processor_response_unknown',1];
+ assert.deepEqual([failure?.state,failure?.code,failure?.attempt],expected);
+ assert.deepEqual([parent.state,parent.reason],['blocked','processor_response_unknown']);
+ assert.deepEqual([pipeline?.state,pipeline?.code],['blocked','processor_response_unknown']);
+ const checkChild=async(current:boolean)=>{
+  const child=(await steps()).find(s=>s.id===call.stepId);
+  assert.deepEqual([child?.state,child?.reason,child?.attempts,child?.current],[...expected,current]);
+  assert.ok(isDeepStrictEqual(await p.engine.failure(call.stepId),failure),'the issued attempt retains its receipt');
+ };
+ await checkChild(true);
+ const checkHeld=async()=>{
+  assert.equal((await p.mediaCalls.get(call.requestId))?.state,'issued');
+  assert.equal((await p.cancellation(id)).wait,'unknown');
+  await assert.rejects(p.retry(id),{statusCode:409});
+  assert.deepEqual([posts.length,f.counts().asrCalls,f.counts().diaryCalls,(await f.files.detail(id)).artifacts.length],[1,1,0,0]);
+ };
+ const checkRecovered=async(budget:number)=>{
+  assert.equal((await p.cancellation(id)).wait,null,'proof must release the outstanding wait');
+  assert.ok(!(await p.mediaCalls.pending()).some(c=>c.requestId===call.requestId),'the original receipt must be retired');
+  assert.deepEqual(posts.map(post=>post.budget),[120*60000,budget*60000]);
+  assert.ok(posts[1].requestId&&posts[1].requestId!==call.requestId);
+  const detail=await f.files.detail(id);
+  assert.equal(detail.job?.state,'succeeded');
+  assert.deepEqual([f.counts().asrCalls,f.counts().diaryCalls,detail.artifacts.filter(a=>a.kind==='transcript').length],[2,1,1]);
+ };
+ return {f,call,parent,steps,checkChild,checkHeld,checkRecovered};
+}
+
+const interruptionProofs=['worker_restarted','receipt_unavailable'] as const;
+async function interruptIssuedAsr(p:FileProcessing,requestId:string,proof:typeof interruptionProofs[number]){
+ const fact={version:1,requestId,state:'unknown',outcome:proof} as const;
+ assert.equal(await p.mediaCalls.observe(requestId,proof==='receipt_unavailable'?fact:
+  {...fact,stage:'transcribe',incarnation:randomUUID(),acceptedAt:Date.now()}),true);
+ assert.equal((await p.mediaCalls.get(requestId))?.fact?.outcome,proof);
+ await p.prepare();await p.tick();await p.tick();
+}
+
+for(const proof of ['no proof',...interruptionProofs] as const){
+ test(`obsolete ASR generation leaves its historical child untouched (${proof})`,async t=>{
+  const {f,call,parent,steps,checkChild,checkHeld,checkRecovered}=await unansweredAsr(t,'disconnect');
+  const p=f.processing,next=p.configurationSnapshot();
+  assert.equal(next.settings.maxAudioMinutes,120);
+  next.settings.maxAudioMinutes=121;
+  await p.update({revision:p.view().revision,...next});
+  assert.ok(isDeepStrictEqual(p.configurationSnapshot(),next),'only the audio limit changes');
+  await p.tick();await p.tick();
+  const blocked=await steps(),replacement=blocked.find(s=>s.kind==='files.pipeline'&&s.current);
+  assert.ok(blocked.some(s=>s.id===parent.id&&!s.current&&s.state==='cancelled'));
+  assert.ok(replacement&&replacement.id!==parent.id);
+  assert.deepEqual([replacement.state,replacement.reason,replacement.attempts],['blocked','processor_response_unknown',0]);
+  await checkChild(false);await checkHeld();
+  if(proof==='no proof')return;
+  await interruptIssuedAsr(p,call.requestId,proof);
+  await checkChild(false);
+  const final=await steps(),prior=final.find(s=>s.id===parent.id);
+  assert.deepEqual([prior?.current,prior?.state],[false,'cancelled']);
+  await checkRecovered(121);
+  assert.ok(final.some(s=>s.id===replacement.id&&s.current&&s.state==='succeeded'));
+  const extract=(await p.engine.list({operationId:'file:'+f.id})).items.filter(s=>s.input.name==='extract');
+  assert.equal(extract.length,2);
+  const fresh=extract.find(s=>s.id!==call.stepId);
+  assert.ok(fresh&&final.some(s=>s.id===fresh.id&&s.current&&s.state==='succeeded'&&s.attempts===1));
+ });
+
+ test(`timed out ASR child retains its charged attempt during recovery (${proof})`,async t=>{
+  const {f,call,parent,steps,checkChild,checkHeld,checkRecovered}=await unansweredAsr(t,'timeout');
+  const p=f.processing;
+  await p.tick();await checkChild(true);await checkHeld();
+  if(proof==='no proof')return;
+  await interruptIssuedAsr(p,call.requestId,proof);
+  await checkRecovered(120);
+  const current=await steps(),extract=current.find(s=>s.id===call.stepId);
+  assert.deepEqual([extract?.current,extract?.state,extract?.attempts],[true,'succeeded',2]);
+  assert.ok(current.some(s=>s.id===parent.id&&s.current&&s.state==='succeeded'));
+ });
+}
+
+for(const proof of interruptionProofs)test(`confirmed ASR publication failure stays terminal on interruption proof (${proof})`,async t=>{
+ const {f,call}=await outstandingLocalAsr(t,true),p=f.processing;
+ const [parent]=(await p.engine.list({operationId:'file:'+f.id,kind:'files.pipeline'})).items;
+ const receipt=await p.engine.failure(call.stepId),pipeline=await p.engine.failure(parent.id);
+ assert.deepEqual([receipt?.state,receipt?.code,receipt?.attempt],['failed','step_failed',1]);
+ assert.deepEqual([parent.state,parent.error],['failed','step_failed']);
+ assert.deepEqual([pipeline?.state,pipeline?.code],['failed','step_failed']);
+ await interruptIssuedAsr(p,call.requestId,proof);
+ assert.ok(isDeepStrictEqual(await p.engine.failure(call.stepId),receipt));
+ assert.ok(isDeepStrictEqual(await p.engine.failure(parent.id),pipeline));
+ for(const id of [call.stepId,parent.id]){
+  const step=await p.engine.get(id);
+  assert.deepEqual([step?.state,step?.error,step?.attempts],['failed','step_failed',1]);
+ }
+ assert.deepEqual([f.counts().asrCalls,f.counts().diaryCalls,(await f.files.detail(f.id)).artifacts.length],[1,0,0]);
+});
+
+// Exercise the built-in HTTP processor with a real upload. Status probes never
+// supply proof on their own. Only the selected fact is observed by each case.
+async function recoveryAsrWorker(t:import('node:test').TestContext,answerFirst:boolean){
+ const uploaded=Promise.withResolvers<void>();
+ const posts:{requestId:unknown;budget:number;timeout:number;complete:boolean}[]=[];
+ const server=createServer((req,res)=>{
+  if(req.method!=='POST'||req.url!=='/transcribe'){req.resume();res.writeHead(404).end();return;}
+  const post={requestId:req.headers['x-mote-request-id'],budget:Number(req.headers['x-mote-max-audio-ms']),
+   timeout:Number(req.headers['x-mote-processing-timeout-ms']),complete:false};
+  posts.push(post);
+  const parts:Buffer[]=[];
+  req.on('data',part=>parts.push(part));
+  req.on('end',()=>{
+   post.complete=Buffer.concat(parts).equals(wave);
+   if(post===posts[0]){
+    uploaded.resolve();
+    if(!answerFirst)return;
+   }
+   res.writeHead(200,{'Content-Type':'application/json','X-Mote-Execution':'local','X-Mote-Receipt-Id':String(post.requestId)});
+   res.end(JSON.stringify(raw));
+  });
+ });
+ await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+ t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+ const address=server.address();assert.ok(address&&typeof address!=='string');
+ const issued=async(p:FileProcessing,running:Promise<unknown>)=>{
+  await Promise.race([uploaded.promise,running.then(()=>assert.fail('expected an issued HTTP upload'))]);
+  assert.equal(posts.length,1);assert.ok(posts[0].complete);
+  const calls=await p.mediaCalls.pending();assert.equal(calls.length,1);
+  const [call]=calls;
+  assert.ok(call.requestId===posts[0].requestId);
+  assert.deepEqual([call.stage,call.state,call.issuedAttempt,!!call.fact],['transcribe','issued',1,false]);
+  return call;
+ };
+ return {endpoint:'http://127.0.0.1:'+address.port+'/transcribe',port:address.port,posts,issued};
+}
+
+async function refundedAsr(t:import('node:test').TestContext){
+ const worker=await recoveryAsrWorker(t,false),provider=new HttpTranscriptionProvider();
+ const f=await fixture(t,{settings:{audioProcessor:'audio.http',endpoint:worker.endpoint,apiKey:'generated-asr-key'},
+  media:{asrEndpoint:worker.endpoint},transcribe:provider.transcribe.bind(provider)});
+ const {processing:first,id,files}=f,operations=new Operations(f.store),steps=async()=>(await operations.detail('file:'+id)).steps;
+ const running=first.tick();
+ const call=await worker.issued(first,running);
+ const live=await steps(),original=live.find(s=>s.current&&s.kind==='files.pipeline');
+ assert.ok(original&&live.some(s=>s.id===call.stepId&&s.current&&s.state==='running'&&s.attempts===1));
+ // Shutdown interrupts the real in-flight request and refunds its local attempt.
+ await first.settle();await running;
+ const p=f.createProcessing();await p.initializeConfiguration();
+ const receipt=await p.engine.failure(call.stepId);
+ assert.deepEqual([receipt?.state,receipt?.code,receipt?.attempt],['waiting','interrupted',0]);
+ const checkRefund=async(current:boolean)=>{
+  const child=(await steps()).find(s=>s.id===call.stepId);
+  assert.deepEqual([child?.current,child?.state,child?.reason,child?.attempts],[current,'waiting','interrupted',0]);
+  assert.ok(isDeepStrictEqual(await p.engine.failure(call.stepId),receipt),'keep the historical refund unchanged');
+ };
+ await checkRefund(true);
+ return {worker,p,id,files,steps,original,call,checkRefund};
+}
+
+test('refunded ASR issuance recovers under the original configuration',async t=>{
+ const {worker,p,id,files,steps,original,call,checkRefund}=await refundedAsr(t);
+ await p.tick();await checkRefund(true);
+ assert.equal((await p.cancellation(id)).wait,'unknown');assert.equal(worker.posts.length,1);
+ await assert.rejects(p.retry(id),{statusCode:409});
+ await interruptIssuedAsr(p,call.requestId,'receipt_unavailable');
+ assert.equal((await p.cancellation(id)).wait,null);
+ const final=await steps();
+ assert.ok(final.some(s=>s.id===original.id&&s.current&&s.state==='succeeded'));
+ assert.ok(final.some(s=>s.id===call.stepId&&s.current&&s.state==='succeeded'&&s.attempts===1));
+ assert.deepEqual(worker.posts.map(post=>post.budget),[120*60000,120*60000]);
+ assert.ok(worker.posts[1].complete&&worker.posts[1].requestId&&worker.posts[1].requestId!==call.requestId);
+ assert.equal((await files.detail(id)).artifacts.filter(a=>a.kind==='transcript').length,1);
+});
+
+for(const proof of ['no proof',...interruptionProofs] as const)
+test(`refunded ASR issuance after restart and a new audio limit (${proof})`,async t=>{
+ const {worker,p,id,files,steps,original,call,checkRefund}=await refundedAsr(t);
+ const next=p.configurationSnapshot();assert.equal(next.settings.maxAudioMinutes,120);
+ next.settings.maxAudioMinutes=121;
+ await p.update({revision:p.view().revision,...next});
+ assert.ok(isDeepStrictEqual(p.configurationSnapshot(),next));
+ await p.tick();await p.tick();
+ await checkRefund(false);
+ const blocked=await steps(),replacement=blocked.find(s=>s.current&&s.kind==='files.pipeline');
+ assert.ok(blocked.some(s=>s.id===original.id&&!s.current&&s.state==='cancelled'));
+ assert.ok(replacement&&replacement.id!==original.id);
+ assert.deepEqual([replacement.state,replacement.reason,replacement.attempts],['blocked','processor_response_unknown',0]);
+ assert.equal((await p.mediaCalls.get(call.requestId))?.state,'issued');
+ assert.equal((await p.cancellation(id)).wait,'unknown');
+ await assert.rejects(p.retry(id),{statusCode:409});
+ assert.equal(worker.posts.length,1);assert.equal((await files.detail(id)).artifacts.length,0);
+ if(proof==='no proof')return;
+ await interruptIssuedAsr(p,call.requestId,proof);
+ await checkRefund(false);
+ assert.equal((await p.cancellation(id)).wait,null,'interruption proof must retire the refunded historical issuance');
+ assert.ok(!(await p.mediaCalls.pending()).some(c=>c.requestId===call.requestId));
+ const final=await steps(),extracts=(await p.engine.list({operationId:'file:'+id})).items.filter(s=>s.input.name==='extract');
+ assert.equal(extracts.length,2);
+ const fresh=extracts.find(s=>s.id!==call.stepId);
+ assert.ok(fresh&&final.some(s=>s.id===fresh.id&&s.current&&s.state==='succeeded'&&s.attempts===1));
+ assert.ok(final.some(s=>s.id===replacement.id&&s.current&&s.state==='succeeded'));
+ assert.ok(final.some(s=>s.id===original.id&&!s.current&&s.state==='cancelled'));
+ assert.deepEqual(worker.posts.map(post=>post.budget),[120*60000,121*60000]);
+ assert.ok(worker.posts[1].complete&&worker.posts[1].requestId&&worker.posts[1].requestId!==call.requestId);
+ assert.equal((await files.detail(id)).artifacts.filter(a=>a.kind==='transcript').length,1);
+});
+
+async function authorizedAsrFailure(t:import('node:test').TestContext,mode:'unanswered'|'authorization'|'cleanup'){
+ const reply=mode!=='unanswered';
+ const worker=await recoveryAsrWorker(t,reply),dir=mkdtempSync(join(tmpdir(),'mote-asr-deadline-'));
+ const key='generated-asr-key',entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+ const node=await buildApp({path:join(dir,'mote.yaml'),initialDocument:{version:1,revision:0,storage:{dataDir:join(dir,'data')},
+  audio:{refinement:{mode:'off'}},media:{asrEndpoint:worker.endpoint,asrPort:worker.port,workerToken:key,modelDirectory:join(dir,'models')}},
+  privateCredential:{token:'generated-asr-owner',tokenPath:join(dir,'owner-token')}},{backgroundWorker:false});
+ t.after(async()=>{release.resolve();try{await node.app.close();}finally{rmSync(dir,{recursive:true,force:true});}});
+ await node.app.ready();
+ const {processing:p,files,store,modelAuthorization:control}=node;
+ const settings={...p.currentSettings(),enabled:true,audioProcessor:'audio.http',endpoint:worker.endpoint,apiKey:key,timeoutMs:1000,summarize:false};
+ await p.save({revision:p.view().revision,settings,policy:fixtureFilePolicy(settings,p.runtime.registry)});
+ await authorizeFixtureModels(node);
+ await node.sources.register({id:'audio',name:'Generated audio',kind:'local-files',deviceId:'generated',platform:'import',retention:'archive'});
+ const upload=await files.begin({sourceId:'audio',sizeBytes:wave.length,sha256:sha256(wave),item:{externalId:'generated.wav',
+  title:'Generated audio',revision:'1',observedAt:new Date().toISOString(),kind:'file',layer:'original',mimeType:'audio/wav',text:'',deleted:false}},()=>{});
+ await files.part(upload.uploadId,0,wave,()=>{});
+ const {id}=await files.commit(upload.uploadId,()=>{});
+ const processor=p.runtime.registry.get('audio.http'),processAudio=processor.process.bind(processor),check=control.assertCurrent.bind(control);
+ // Observe the actual processor return, including HTTP decoding. Delay only
+ // the next check of the ASR connection. Every authorization check still runs.
+ let transport:AbortSignal|undefined,returned=false,held=false,checked=false;
+ t.mock.method(processor,'process',async (input:Parameters<typeof processAudio>[0])=>{
+  transport??=input.signal;
+  const body=await processAudio(input);
+  if(input.signal===transport)returned=!transport.aborted&&isDeepStrictEqual(body,raw);
+  return body;
+ });
+ t.mock.method(control,'assertCurrent',async (...args:Parameters<typeof check>)=>{
+  await check(...args);
+  if(args[0]?.id!=='media:asr-api:audio.http')return;
+  if(!transport)checked=true;
+  if(reply&&returned&&!held&&!transport?.aborted){held=true;entered.resolve();await release.promise;}
+ });
+ const running=p.tick();
+ let marked=false;
+ const first=async()=>{
+  const call=await worker.issued(p,running);
+  if(mode==='cleanup'){
+   // Both issuance and receipt support were recorded before the fault.
+   await Promise.race([entered.promise,running.then(()=>assert.fail('expected the post-response check'))]);
+   assert.ok(checked&&returned&&held);
+   assert.equal((await p.mediaCalls.get(call.requestId))?.supported,1);
+   const restore=await rejectPgWrites(store,'file_control_state','UPDATE','media_execution_call');
+   try{assert.equal(transport?.aborted,false);release.resolve();await running;}finally{await restore();}
+   return call;
+  }
+  await store.db.transaction(async tx=>{
+   const row=await tx.get("SELECT content_text AS state FROM pipeline_work_queue WHERE kind='file_step' AND item_id=$1 AND revision='extract' FOR UPDATE",[id]);
+   assert.equal(row?.state,'running');
+   // Both deadlines are real. Keep the parent from observing the child until
+   // the queue is projecting failure and the physical callback has unwound.
+   await t.waitFor(async()=>{
+    assert.ok(await tx.get('SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))'));
+    assert.equal(transport?.reason?.name,'TimeoutError');
+   },{timeout:5000});
+   assert.deepEqual([checked,returned,held],[true,reply,reply],'only a decoded response enters the delayed authority check');
+   release.resolve();
+   await t.waitFor(async()=>{assert.notEqual((await p.cancellation(id)).wait,'running');},{timeout:5000});
+   marked=Boolean(await tx.get(`SELECT 1 FROM file_control_state WHERE kind='media_execution_call' AND id=$1
+     AND metadata_json->'transport_timed_out'='true'::jsonb`,['mec:'+call.requestId]));
+  });
+  return call;
+ };
+ const call=await first().finally(async()=>{release.resolve();await running;});
+ const operations=new Operations(store),steps=async()=>(await operations.detail('file:'+id)).steps;
+ const initial=await steps(),parent=initial.find(s=>s.current&&s.kind==='files.pipeline');
+ assert.ok(parent&&initial.some(s=>s.current&&s.id===call.stepId&&s.state==='failed'&&s.attempts===1));
+ const receipt=await p.engine.failure(call.stepId);
+ assert.deepEqual([receipt?.state,receipt?.code,receipt?.attempt],['failed','step_failed',1]);
+ assert.equal(worker.posts.length,1);assert.equal((await files.detail(id)).artifacts.length,0);
+ if(!reply){
+  assert.deepEqual([parent.state,parent.reason],['blocked','processor_response_unknown']);
+  assert.equal((await p.mediaCalls.get(call.requestId))?.state,'issued');
+  assert.equal((await p.cancellation(id)).wait,'unknown');
+  await assert.rejects(p.retry(id),{statusCode:409});
+ }
+ return {p,id,files,call,receipt,parent,steps,marked,posts:worker.posts};
+}
+
+for(const scenario of ['no proof',...interruptionProofs,'confirmed publication failure'] as const)
+test(`timeout-only ASR change preserves the extraction identity (${scenario})`,async t=>{
+  const confirmed=scenario==='confirmed publication failure';
+  const {p,id,files,call,parent,receipt,steps,posts}=await authorizedAsrFailure(t,confirmed?'cleanup':'unanswered');
+  if(confirmed)assert.deepEqual([parent.state,parent.reason,parent.attempts],['failed','step_failed',1]);
+  const next=p.configurationSnapshot();assert.equal(next.settings.timeoutMs,1000);
+  next.settings.timeoutMs=2000;
+  await p.save({revision:p.view().revision,...next});
+  assert.ok(isDeepStrictEqual(p.configurationSnapshot(),next),'only the transport limit changes');
+  await p.tick();await p.tick();
+  const blocked=await steps(),replacement=blocked.find(s=>s.current&&s.kind==='files.pipeline');
+  assert.ok(replacement&&replacement.id!==parent.id);
+  assert.deepEqual([replacement.state,replacement.reason,replacement.attempts],['blocked','processor_response_unknown',0]);
+  assert.ok(blocked.some(s=>s.id===parent.id&&!s.current&&s.state==='cancelled'));
+  assert.ok(blocked.some(s=>s.id===call.stepId&&!s.current&&s.state==='failed'&&s.attempts===1));
+  assert.ok(isDeepStrictEqual(await p.engine.failure(call.stepId),receipt));
+  assert.equal((await p.mediaCalls.get(call.requestId))?.state,'issued');
+  assert.equal((await p.cancellation(id)).wait,'unknown');await assert.rejects(p.retry(id),{statusCode:409});
+  assert.deepEqual(posts.map(post=>post.timeout),[1000]);assert.equal((await files.detail(id)).artifacts.length,0);
+  if(scenario==='no proof')return;
+  await interruptIssuedAsr(p,call.requestId,confirmed?'receipt_unavailable':scenario);
+  if(confirmed){
+   assert.equal(posts.length,1,'rebinding must not authorize an unrelated publication failure');
+   assert.ok(isDeepStrictEqual(await p.engine.failure(call.stepId),receipt));
+   assert.ok((await steps()).some(s=>s.id===call.stepId&&s.state==='failed'&&s.attempts===1));
+   assert.equal((await files.detail(id)).artifacts.length,0);
+   return;
+  }
+  assert.equal((await p.cancellation(id)).wait,null);
+  assert.ok(!(await p.mediaCalls.pending()).some(c=>c.requestId===call.requestId));
+  const final=await steps(),extracts=(await p.engine.list({operationId:'file:'+id})).items.filter(s=>s.input.name==='extract');
+  assert.equal(extracts.length,1);
+  assert.ok(extracts[0].id===call.stepId&&isDeepStrictEqual(extracts[0].input,call.input));
+  assert.ok(final.some(s=>s.id===call.stepId&&s.current),'the replacement binds the same extraction');
+  assert.deepEqual(posts.map(post=>post.timeout),[1000,2000],'the rebound child must issue once under the new deadline');
+  assert.ok(posts[1].complete&&posts[1].requestId&&posts[1].requestId!==call.requestId);
+  assert.deepEqual([extracts[0].state,extracts[0].attempts],['succeeded',2]);
+  assert.ok(final.some(s=>s.id===replacement.id&&s.current&&s.state==='succeeded'));
+  assert.ok(final.some(s=>s.id===parent.id&&!s.current&&s.state==='cancelled'));
+  assert.equal((await files.detail(id)).artifacts.filter(a=>a.kind==='transcript').length,1);
+});
+
+for(const proof of ['no proof',...interruptionProofs] as const){
+ test(`post-response ASR authorization delay keeps the returned body terminal (${proof})`,async t=>{
+  const {p,id,files,call,parent,receipt,steps,marked,posts}=await authorizedAsrFailure(t,'authorization');
+  if(proof!=='no proof')await interruptIssuedAsr(p,call.requestId,proof);
+  await p.tick();await p.tick();
+  assert.equal(posts.length,1,'a post-response authority deadline must never redispatch the returned upload');
+  assert.equal(marked,false,'a returned body cannot be durable evidence of a transport timeout');
+  assert.ok(isDeepStrictEqual(await p.engine.failure(call.stepId),receipt));
+  const final=await steps();
+  for(const stepId of [parent.id,call.stepId]){
+   const step=final.find(s=>s.id===stepId);
+   assert.deepEqual([step?.current,step?.state,step?.reason,step?.attempts],[true,'failed','step_failed',1]);
+  }
+  assert.equal((await files.detail(id)).artifacts.length,0,'expired authority cannot publish the late result');
+ });
+
+ test(`unanswered authorized ASR upload requires interruption proof (${proof})`,async t=>{
+  const {p,id,files,call,parent,receipt,steps,posts}=await authorizedAsrFailure(t,'unanswered');
+  if(proof==='no proof'){
+   await p.tick();await p.tick();
+   assert.equal((await p.mediaCalls.get(call.requestId))?.state,'issued');
+   assert.equal((await p.cancellation(id)).wait,'unknown');await assert.rejects(p.retry(id),{statusCode:409});
+   assert.ok(isDeepStrictEqual(await p.engine.failure(call.stepId),receipt));
+   assert.equal(posts.length,1);assert.equal((await files.detail(id)).artifacts.length,0);
+   return;
+  }
+  await interruptIssuedAsr(p,call.requestId,proof);
+  assert.equal((await p.cancellation(id)).wait,null);
+  assert.ok(!(await p.mediaCalls.pending()).some(c=>c.requestId===call.requestId));
+  assert.deepEqual(posts.map(post=>post.timeout),[1000,1000]);
+  assert.ok(posts[1].complete&&posts[1].requestId&&posts[1].requestId!==call.requestId);
+  const final=await steps();
+  assert.ok(final.some(s=>s.id===call.stepId&&s.current&&s.state==='succeeded'&&s.attempts===2));
+  assert.ok(final.some(s=>s.id===parent.id&&s.current&&s.state==='succeeded'));
+  assert.equal((await files.detail(id)).artifacts.filter(a=>a.kind==='transcript').length,1);
+ });
+}
 
 test('actual Cordis registration and disposal; local pipeline checkpoints resume without repeating ASR',async t=>{
  const f=await fixture(t,{failFirst:true});await f.processing.tick();assert.equal((await f.files.detail(f.id)).job.state,'failed');assert.equal((await f.processing.cancellation(f.id)).wait,'unknown');assert.equal((await f.files.detail(f.id)).artifacts.filter((a:any)=>a.kind==='transcript').length,1);
@@ -1187,6 +1870,22 @@ async function nativeFunasrFixture(t:any,options:{authorize?:boolean;cleanup?:bo
  }};
 }
 const importedTurnPrompt=(await import('../src/file-dialogue.js')).TURN_GROUP_PROMPT;
+
+test('scoped reprocess after restart retries failed alignment without repeating either media call',async t=>{
+ const f=await nativeFunasrFixture(t),held=f.hold(),id=await f.upload(),running=f.node.processing.tick();
+ await Promise.race([held.started,running.then(()=>assert.fail('Expected diarization after extraction'))]);
+ const restore=await rejectPgWrites(f.node.store,'item_chunks');
+ try{held.release();await running;}finally{await restore();}
+ const before=await f.node.files.detail(id),align=before.steps.find(step=>step.step==='align');
+ assert.equal(before.job.state,'failed');assert.equal(align?.state,'failed');assert.equal(align?.attempts,1);
+ const checkpoints=before.artifacts.filter(a=>a.kind==='transcript'||a.kind==='diarization');
+ assert.equal(checkpoints.length,2);
+ await f.restart();await f.reprocess(id);await f.settle(id);
+ const after=await f.node.files.detail(id);
+ assert.equal(after.job.state,'succeeded');assert.equal(after.steps.find(step=>step.step==='align')?.state,'succeeded');
+ for(const checkpoint of checkpoints)assert.ok(after.artifacts.some(a=>a.id===checkpoint.id));
+ assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:0});
+});
 
 test('public upload uses the current FunASR recipe, persists raw bytes before CAM and exposes exact shared sentence attribution',async t=>{
  const f=await nativeFunasrFixture(t,{cleanup:true}),id=await f.upload();await f.node.processing.tick();
