@@ -847,7 +847,12 @@ export async function createContextToolSession(
         if(!produced.length&&!progressOnly&&!hostEmptyChanges)state().completeLineage=false;
         const materialPage=tool==='material_read'?produced.find(read=>read.operation==='materialRead')?.value as {text?:unknown}|undefined:undefined;
         const traceArguments=materialPage?{ref:args.ref,offset:Number(args.offset??0),length:Number(args.length??4000),...(args.includeWorkRecords===true?{includeWorkRecords:true}:{})}:{...args,...scope};
-        const count=tool==='material_catalog'&&data&&typeof data==='object'&&Array.isArray((data as {items?:unknown}).items)?(data as {items:unknown[]}).items.length:Array.isArray(data)?data.length:data===undefined?0:1;
+        // Catalog locators count as navigation only. They never enter the original delivery ledger.
+        const count=tool==='context_evidence_catalog'
+          ? (Array.isArray(publicResult.ranges)?publicResult.ranges.length:0)
+          : tool==='material_catalog'&&data&&typeof data==='object'&&Array.isArray((data as {items?:unknown}).items)
+            ? (data as {items:unknown[]}).items.length
+            : Array.isArray(data)?data.length:data===undefined?0:1;
         state().deliveredCharacters+=serialized.length;state().trace.push({tool,arguments:traceArguments,count,...(materialPage?{materialPage:{requestedLength:Number(args.length??4000),returnedLength:String(materialPage.text??'').length}}:{}),...(tool==='attribution_context'&&data&&typeof data==='object'?{attributionPage:{contextFingerprint:String((data as {contextFingerprint?:unknown}).contextFingerprint),offset:Number((data as {offset?:unknown}).offset),total:Number((data as {total?:unknown}).total),requestedLength:Number(args.length??8000),returnedLength:String((data as {text?:unknown}).text??'').length}}:{})});
         reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:state().trace.at(-1)!.count});
         return {status:200,value:publicResult,serialized};

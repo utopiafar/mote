@@ -282,6 +282,46 @@ test('a context limit during output repair preserves the rejected output and tra
   }
 });
 
+for (const {tool, input, issue, candidate, forbidden} of [
+  {
+    tool: 'context_evidence_catalog',
+    input: {skill: 'memory-extraction', responseMode: 'memory-extraction', evidenceIds: [id], evidenceRanges: [{id, offset: 0, length: 9}],
+      evidenceReadRangeFormat: 'paged', evidenceReadRanges: [{id: unread, offset: 0, length: 12}]},
+    issue: {code: 'scope', feedback: 'Inspect the authorized entries with context_evidence_catalog first. Use context_evidence for relevant originals. Do not quote unread pages or fetch unrelated bodies.'},
+    candidate: {memories: []}, forbidden: /read_image|\bimages?\b|\bpixels?\b/i,
+  },
+  {
+    tool: 'read_image',
+    input: {responseMode: 'other', hostToolSelection: ['read_image'], directImages: [{id, name: 'Generated pixel', mimeType: 'image/png', hash: 'a'.repeat(64), sizeBytes: 1}]},
+    issue: {code: 'image_pixels_not_inspected', feedback: 'Generated pixels missing'},
+    candidate: {text: 'Generated interpretation'}, forbidden: /context_evidence/,
+  },
+]) test(`bare output repair requires ${tool} without automatic reads`, async () => {
+  const prompts = [], reads = [];
+  const loadedTools = [{...tools[0], name: tool}];
+  const format = 'Return one bare JSON object.';
+  // Keep omitting the required call so each repair is independent of tool result accounting.
+  const reply = () => outcome(JSON.stringify(candidate));
+  const f = fixture({
+    loadedTools,
+    input: {...input, structuredAnswer: {allowBare: true, instructions: format},
+      validateOutput: () => ({...issue, requiresToolUse: true}), onHostToolAttempt: event => reads.push(event.tool)},
+    run: async () => reply(),
+    repair: async request => { prompts.push(JSON.parse(request.prompt)); return reply(); },
+  });
+  f.deps.tools.definitions = loadedTools;
+  await assert.rejects((await f.create()).execute(), {reason: 'host_validation', requiresToolUse: true});
+  assert.deepEqual(reads, []);
+  assert.equal(prompts.length, 3);
+  for (const prompt of prompts) {
+    assert.equal(prompt.format, format);
+    assert.ok(prompt.validationError.includes(issue.feedback));
+    assert.doesNotMatch(prompt.instruction, forbidden);
+    assert.ok(prompt.instruction.includes(tool), `the repair instruction must name ${tool}`);
+    assert.doesNotMatch(prompt.instruction, /citationIds|do not call (?:more )?tools/i);
+  }
+});
+
 test('every pixel-required validation repair, including the third, still requires read_image', async () => {
   const prompts = [], traces = [];
   const f = fixture({input: {onTrace: event => traces.push(event), validateOutput: () => ({code: 'image_pixels_not_inspected', feedback: 'Generated pixels missing', requiresToolUse: true})},

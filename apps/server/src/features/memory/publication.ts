@@ -5,6 +5,7 @@ import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {scopeFields,validRange} from '../../query-scope.js';
 import {modelProfileIdSchema,type ModelSettingsStore} from '../../model-settings.js';
+import {attributionInstruction} from '../../memory-attribution.js';
 import {MEMORY_CONTEXT_PRIORITY_CONTRACT} from '../../memory-strategy-contract.js';
 import {MemoryOutputValidationError,MEMORY_EXTRACTION_PROMPT,memoryEvidenceFingerprint,type MemoryStore} from '../../memory.js';
 import type {Memory} from '../../memory-schema.js';
@@ -87,7 +88,7 @@ export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:Memo
         if(!selected.evidenceIds.length)throw new StoreError('No processed evidence in this range',409);
         const records=await dependencies.memories.readEvidence(selected.evidenceIds),expectedFingerprints=Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)]));
         const evidenceRanges=records.map(record=>({id:record.id,offset:0,length:record.ocrText.length}));
-        const question=MEMORY_EXTRACTION_PROMPT+'\n'+MEMORY_CONTEXT_PRIORITY_CONTRACT+(review?'':'\nThis direct extraction publishes host-validated memories without an additional independent semantic review. Assess admission, attribution, and uncertainty in this call.');
+        const question=MEMORY_EXTRACTION_PROMPT+'\n'+MEMORY_CONTEXT_PRIORITY_CONTRACT+attributionInstruction+(review?'':'\nThis direct extraction publishes host-validated memories without an additional independent semantic review. Assess admission, attribution, and uncertainty in this call.');
         const input:QueryInput={...scope,evidenceRanges,evidenceIds:selected.evidenceIds,modelProfileId:profile.id,modelOverride:profile.settings.model,skill:'memory-extraction',responseMode:'memory-extraction',question};
         const validatedAnswers=new Set<string>();
         input.validateOutput=async result=>{
@@ -95,7 +96,7 @@ export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:Memo
           try{
             await pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
             if(!validatedAnswers.has(key)){
-              await dependencies.memories.extract(result,profile.settings.model,{validateOnly:true,expectedFingerprints});
+              await dependencies.memories.extract(result,profile.settings.model,{validateOnly:true,expectedFingerprints,evidenceRanges});
               validatedAnswers.add(key);
             }
           }catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}
@@ -103,7 +104,7 @@ export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:Memo
         const draft=await dependencies.query(input);
         await pipeline.inputs.assert(draft.citations.map(c=>c.id),profile.id);
         const result=await dependencies.reviewExtraction(input,draft,review?undefined:null,'mote');
-        const options={expectedFingerprints,reviewRunId:memoryReviewReceipt(result)?.reviewRunId,reviewReceipt:memoryReviewReceipt(result)};
+        const options={expectedFingerprints,evidenceRanges,reviewRunId:memoryReviewReceipt(result)?.reviewRunId,reviewReceipt:memoryReviewReceipt(result)};
         await pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
         return await pipeline.inputs.withCurrent(result.citations.map(c=>c.id),async ()=>await dependencies.memories.extract(result,profile.settings.model,options),profile.id);
       };

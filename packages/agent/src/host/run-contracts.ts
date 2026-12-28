@@ -1,5 +1,5 @@
 import type {CallContext, Cancellation, PluginFailure, PluginScope, ServiceBinding, ServiceContract, ServiceLease} from '@mote/shared/plugin-contracts';
-import type {QueryInput} from '../query-contracts.js';
+import type {HostOutputIssue, QueryInput} from '../query-contracts.js';
 import type {ContextRecord} from '../context-contracts.js';
 import type {AgentAnswer, AgentResponseReason} from '../types.js';
 import type {
@@ -45,7 +45,7 @@ export interface HostOutputInput {
 }
 export type HostOutputDecision =
   | {readonly kind: 'accepted'; readonly result: AgentAnswer}
-  | {readonly kind: 'rejected'; readonly reason: AgentResponseReason; readonly feedback: string; readonly requiresToolUse?: boolean; readonly memoryRepair?: import('./memory-output-edits.js').MemoryRepairScope};
+  | ({readonly kind: 'rejected'; readonly reason: AgentResponseReason} & Readonly<Pick<HostOutputIssue, 'feedback' | 'requiresToolUse' | 'requiredTool' | 'memoryRepair'>>);
 
 /** Trusted restart-replaceable Host foundation, not a RuntimeProvider capability.
  * Owns parseAnswer -> restoreMemoryCoverageKeys -> domain validation and Host result construction.

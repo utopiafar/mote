@@ -295,8 +295,9 @@ export class ContextQuery {
       }
       const parsed=parseEvidenceRef(ref);if(!parsed){missing.push(ref);continue;}
       if(parsed.kind==='memory'){
-        const memory=await this.memory.memoryAsync(ref,scope,false,exposure);if(!memory){missing.push(ref);continue;}const text=`${memory.title}\n\n${memory.statement}\n\nUncertainty: ${memory.uncertainty}`;
-        result.push({ref:formatEvidenceRef('memory',memory.id),id:memory.id,kind:'memory',...readText(text),title:memory.title,evidenceRefs:(memory.evidenceIds as string[]).map(id=>formatEvidenceRef('capture',id)),status:memory.status,applicability:memory.coding?.applicability??memory.admission?.scope});continue;
+        const memory=await this.memory.memoryAsync(ref,scope,false,exposure);if(!memory){missing.push(ref);continue;}const qualifier=attributionQualifier(memory);
+        const text=qualifier+memory.title+'\n\n'+memory.statement+(qualifier?'':'\n\nUncertainty: '+memory.uncertainty);
+        result.push({ref:formatEvidenceRef('memory',memory.id),id:memory.id,kind:'memory',...readText(text),...(qualifier?{admission:memory.admission,uncertainty:memory.uncertainty}:{}),title:memory.title,evidenceRefs:(memory.evidenceIds as string[]).map(id=>formatEvidenceRef('capture',id)),status:memory.status,applicability:memory.coding?.applicability??memory.admission?.scope});continue;
       }
       const record=(await this.captures.evidence([ref],scope))[0];if(!record){missing.push(ref);continue;}
       const text=record.ocrText||record.windowTitle||'';
@@ -367,9 +368,15 @@ export class ContextQuery {
   }
 }
 
+function attributionQualifier(memory:Partial<Memory>){
+  const admission=memory.admission;
+  if(admission?.layer!=='observation'||admission.attribution!=='inferred')return '';
+  return 'Tentative inference ('+admission.scope+'). '+(memory.uncertainty?memory.uncertainty+' ':'');
+}
+
 export function cardFromMemory(memory:Pick<Memory,'id'|'title'|'status'|'createdAt'|'evidenceIds'>&Partial<Memory>):ContextCard {
   const scope=memory.scopeRefs?.[0],capturedAt=memory.createdAt;
-  return {ref:formatEvidenceRef('memory',memory.id),id:memory.id,kind:'memory',title:memory.title,snippet:memory.statement?.slice(0,DEFAULT_SNIPPET)??'',matchReasons:['published memory','evidence-linked'],origin:{source:'memory',deviceId:scope?.deviceId??'memory',appName:'Mote memory',capturedAt,receivedAt:capturedAt,...(scope??{})},evidenceRefs:(memory.evidenceIds as string[]).map(id=>formatEvidenceRef('capture',id)),status:memory.status,applicability:memory.coding?.applicability??memory.admission?.scope};
+  return {ref:formatEvidenceRef('memory',memory.id),id:memory.id,kind:'memory',title:memory.title,snippet:(attributionQualifier(memory)+(memory.statement??'')).slice(0,DEFAULT_SNIPPET),matchReasons:['published memory','evidence-linked'],origin:{source:'memory',deviceId:scope?.deviceId??'memory',appName:'Mote memory',capturedAt,receivedAt:capturedAt,...(scope??{})},evidenceRefs:(memory.evidenceIds as string[]).map(id=>formatEvidenceRef('capture',id)),status:memory.status,applicability:memory.coding?.applicability??memory.admission?.scope};
 }
 
 /** Overview projections expose their Memory ref without disclosing original IDs. */

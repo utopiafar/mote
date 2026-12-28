@@ -45,6 +45,15 @@ export class MemoryPhaseOutputs {
  }
  id(batchId:string,phase:'extract'|'review',inputHash:string){return 'memory-phase:'+sha256([batchId,phase,inputHash].join(':'));}
  async hasExtraction(batchId:string,inputHash?:string){return Boolean(await this.store.db.get("SELECT 1 FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1 AND revision='extract' AND ($2::text IS NULL OR content_text=$3) LIMIT 1",[batchId,inputHash??null,inputHash??null]));}
+ /** A migration may only inspect the current successful extraction for
+  * this batch and this exact old input, never an extraction from a peer. */
+ async currentExtraction<T>(jobId:string,batchId:string,generation:string,inputHash:string){
+  const id=this.id(batchId,'extract',inputHash);
+  if(!await this.store.db.get(`SELECT 1 FROM jobs WHERE id=$1 AND operation_id=$2 AND active AND state='succeeded'
+    AND input->>'batchId'=$3 AND input->>'phase'='extract' AND input->>'generation'=$4 AND input->>'inputHash'=$5`,
+    [id,'memory:'+jobId,batchId,generation,inputHash]))return;
+  return this.read<T>(id,inputHash);
+ }
  async findSharedExtraction<T>(inputHash:string):Promise<T|undefined>{
   for(const row of await this.store.db.all(`SELECT p.metadata_json::text AS json FROM memory_phase_drafts p
    JOIN memory_batches b ON b.id=p.item_id JOIN memory_jobs j ON j.id=b.job_id

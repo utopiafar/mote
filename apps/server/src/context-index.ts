@@ -19,10 +19,11 @@ export type OverviewProviders={
  captureAccess?:SessionEpisodeAccess;
 };
 
-type MemoryOverviewItem={id:string;title?:string;layer?:string;domain?:string;eventAt?:string;createdAt?:string;admission?:{layer?:string}};
+type MemoryOverviewItem={id:string;title?:string;layer?:string;domain?:string;eventAt?:string;createdAt?:string;uncertainty?:string;admission?:{layer?:string;attribution?:string;scope?:string}};
 function overviewRecentItems(items:unknown[]){
  return (items as MemoryOverviewItem[]).map(item=>({
   id:item.id,title:item.title,layer:item.admission?.layer??item.layer??'memory',
+  ...(item.admission?.layer==='observation'&&item.admission.attribution==='inferred'?{admission:item.admission,uncertainty:item.uncertainty}:{}),
   ...(item.domain?{domain:item.domain}:{}),
   ...(item.eventAt?{eventAt:item.eventAt}:item.createdAt?{eventAt:item.createdAt}:{}),
  }));

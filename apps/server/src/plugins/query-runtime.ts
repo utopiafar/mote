@@ -72,7 +72,7 @@ export interface QueryRuntimeDependencies {
   readonly cliRuntimeHost?:CliWindowHost;
   readonly agent:Pick<AgentRuntimeRegistry,'configured'|'query'>;
   readonly observabilityAssembly:Pick<ObservabilityAssembly,'admittedUsage'>;
-  readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'contextDependencies'|'sourceContextDependencies'|'ownerChatMemoryScope'|'assertOwnerChatMemoryBodies'|'pinProcessingEvidence'|'selectedQuerySources'>;
+  readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'contextDependencies'|'sourceContextDependencies'|'ownerChatMemoryScope'|'assertOwnerChatMemoryBodies'|'answerNeedsQualification'|'pinProcessingEvidence'|'selectedQuerySources'>;
   readonly assertModelEvidence:(input:QueryInput|undefined)=>Promise<void>;
   readonly sourceContexts:SourceContextStore;
   readonly conversations:Pick<Conversations,'assertHistoryContext'|'historyOriginalDependencies'|'message'|'messageForRun'>;
@@ -200,7 +200,11 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     // wall-clock deadline here would charge host resource-gate waiting again.
     const deadline=agentDeadline(input.signal,null),taskSignal=deadline.signal;
     let disclosedSourcePins=sourceContextDependencies(input);
-    const disclosedProcessingIds:string[]=[],processingIds=new Set<string>(),originalIds=new Set([...(input.directImages?.map(image=>image.id)??[]),...(input.executionLane==='interactive'?[...(input.evidenceIds??[]),...(input.anchorEvidenceIds??[])]:[])]);let originalReceiptObserved=false;
+    // Drafts can carry excerpts across model sessions. Keep the processing
+    // fence across sends without seeding the new session's quote receipts.
+    const carried=(input as QueryInput&{processingDisclosedEvidenceIds?:string[]}).processingDisclosedEvidenceIds;
+    const disclosedProcessingIds=input.responseMode==='memory-extraction'?[...new Set(carried)]:[];
+    const processingIds=new Set(disclosedProcessingIds),originalIds=new Set([...(input.directImages?.map(image=>image.id)??[]),...(input.executionLane==='interactive'?[...(input.evidenceIds??[]),...(input.anchorEvidenceIds??[])]:[])]);let originalReceiptObserved=false;
     // Confirmed body/image delivery is a separate role from derived Memory
     // ancestry. It can never borrow a card's released-original allowance.
     const assertOriginalDeliveries=async()=>{if(originalIds.size)await assertModelEvidence({question:'',...((input as ReaderQueryScope).sourceIds!==undefined?{sourceIds:(input as ReaderQueryScope).sourceIds}:{}),contextEvidenceDependencies:{version:1,complete:true,ids:[...originalIds]}});};
@@ -278,6 +282,13 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     };
     if(moduleId==='conversations'&&observed.executionLane==='interactive'&&observed.traceContext?.operationId?.startsWith('query:')&&(!observed.responseMode||observed.responseMode==='answer')){
       const operationId=observed.traceContext.operationId,previous=observed.onRuntimeControl;
+      observed.validateOutput=async answer=>{
+        const issue=await input.validateOutput?.(answer);
+        if(issue)return issue;
+        const exposed=[...new Set([...memoryPins.keys(),...(answer.evidenceDependencies?.ids??[])])];
+        if(await dependencies.modelEvidenceAuthority.answerNeedsQualification(exposed,answer.answer,input.question))
+          return {code:'scope',feedback:'The retrieved attribution is tentative. Describe the possible match with its uncertainty and scope, or leave the speaker unknown. Do not state an inferred identity as fact.'};
+      };
       observed.onRuntimeControl=control=>{
         const release=controls.register(operationId,control,async()=>{observed.signal?.throwIfAborted();await modelAuthorization.assertCurrent();await validateDisclosures();await assertModelEvidence(observed);});
         let other:(()=>void)|void;try{other=previous?.(control);}catch(error){release();throw error;}
@@ -352,7 +363,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
           else answerResult.answer=moteText('要整理哪些资料？');
         }else draft=assistantDrafts.issue({goal:proposal.goal,scope:draftScope,...(current&&proposal.input==='current-instruction'?{currentInstruction:{requestId:currentInstructionRequestId(message)}}:{})});
       }catch{/* A malformed proposal cannot fail a valid answer. */}
-      return {...answerResult,originalEvidenceDependencies,...(draft?{draft}:{}),...(currentAction?{currentAction}:{}),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourcePins.length?{sourceContextDependencies:sourcePins}:{}),configuration,...(completedUsage?{usage:completedUsage}:{}),
+      return {...answerResult,...(input.responseMode==='memory-extraction'?{processingDisclosedEvidenceIds:disclosedProcessingIds}:{}),originalEvidenceDependencies,...(draft?{draft}:{}),...(currentAction?{currentAction}:{}),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourcePins.length?{sourceContextDependencies:sourcePins}:{}),configuration,...(completedUsage?{usage:completedUsage}:{}),
         ...(input.selectChatMemory&&rememberCurrentMessage===true?{rememberCurrentMessage}:{}),
       };
     }).catch(async error=>{

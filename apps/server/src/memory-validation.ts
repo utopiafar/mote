@@ -312,6 +312,7 @@ function candidateEvidenceLimitAffectsCoverage(code:MemoryOutputValidationCode,d
   /^memories\[\d+\]\.(?:evidenceIds|evidence)$/.test(details.fieldPath??'');
 }
 export function memoryValidationInstruction(code:MemoryOutputValidationCode,details:MemoryValidationDetails,complete=true){
+ if(code==='scope'&&details.problem==='ambiguous_attribution')return 'Separate independent facts as neutral observations. Ambiguous or quoted speech cannot establish an owner claim, instruction or relationship. A tentative speaker match requires an inferred observation with exact quotes from independent, relevant primary originals, narrow scope and explicit uncertainty both in the statement and uncertainty field. Omit unsupported matches and keep conflicting accounts neutral. Return the complete corrected result.';
  if(details.quoteIssues?.length){
   const locations=details.quoteIssues.map(issue=>'memories['+issue.candidateIndex+'].evidence['+issue.spanIndex+'] ('+issue.code+')');
   const guidance=[...new Set(details.quoteIssues.map(issue=>issue.code))].map(issue=>validationFeedback[issue]).join(' ');

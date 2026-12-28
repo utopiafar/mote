@@ -8,13 +8,17 @@ import {sourceContentTime,sourceIdSchema,type CaptureRecord,type QueryResult} fr
 import {StoreError,sha256} from '../evidence-store.js';
 
 import {memoryRelationSchema,type Memory} from '../memory-schema.js';
+import {reportsEventOnly} from '../memory-attribution-proof.js';
+import {locateMemoryQuote} from '../memory-validation.js';
+import {memoryReadRanges,type MemoryReadRange} from '../memory-read-context.js';
+import {memoryWorkSupport,type MemoryWorkMember} from '../memory-work-contract.js';
 import {hiddenMemoryOriginal,releasedMemoryOriginal} from '../memory-original-retention.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,insertEvidenceLink} from '../evidence-links.js';
 import {invalidateMemoryDescendants,retireMemoryProducts} from '../memory-evidence-revocation.js';
 
-export const memoryDeletionSchema=z.object({id:z.string().uuid(),memoryId:z.string().uuid(),title:z.string(),statement:z.string(),uncertainty:z.string(),deletedAt:z.string().datetime({offset:true}),originKeys:z.array(z.string().regex(/^(bytes|event|source):[a-f0-9]{64}$/)).min(1).max(60000),lineageKeys:z.array(z.string().regex(/^source:[a-f0-9]{64}$/)).max(20000),originalTexts:z.array(z.string().max(12000)).max(100),dependencies:z.array(z.string().uuid()).min(1).max(20000),derivationSourceIds:z.array(sourceIdSchema).max(40000),sourceLineageComplete:z.boolean()}).strict();
+export const memoryDeletionSchema=z.object({tentativeObservation:z.literal(true).optional(),id:z.string().uuid(),memoryId:z.string().uuid(),title:z.string(),statement:z.string(),uncertainty:z.string(),deletedAt:z.string().datetime({offset:true}),originKeys:z.array(z.string().regex(/^(bytes|event|source):[a-f0-9]{64}$/)).min(1).max(60000),lineageKeys:z.array(z.string().regex(/^source:[a-f0-9]{64}$/)).max(20000),originalTexts:z.array(z.string().max(12000)).max(100),dependencies:z.array(z.string().uuid()).min(1).max(20000),derivationSourceIds:z.array(sourceIdSchema).max(40000),sourceLineageComplete:z.boolean()}).strict();
 type Rejection=z.infer<typeof memoryDeletionSchema>;
-type Candidate={title:string;statement:string;uncertainty:string;evidenceIds?:string[];evidence?:{id:string;quote?:string;image?:{originalSha256:string;viewId:string}}[]};
+type Candidate={admission?:Memory['admission'];contextPriority?:string;relations?:unknown[];title:string;statement:string;uncertainty:string;evidenceIds?:string[];evidence?:{id:string;quote?:string;offset?:number|null;image?:unknown}[]};
 /** Canonical original reads stay a host port; the ledger never reaches through
  * a domain feature bag or constructs its own storage reader. */
 export interface MemoryDeletionRecordPort {read(ids:readonly string[]):Promise<CaptureRecord[]>;}
@@ -188,12 +192,80 @@ export class MemoryDeletions {
     const routedEvidence=await this.deletionEvidenceIds(memory);
     const dependencies=[...new Set(await asyncFlatMap(routedEvidence,async id=>await this.origins(id)))];
     const value:Rejection={id:randomUUID(),memoryId:memory.id,title:memory.title,statement:memory.statement,uncertainty:memory.uncertainty,deletedAt:new Date().toISOString(),originKeys:[...new Set(await asyncFlatMap(routedEvidence,async id=>await this.keys(id)))],lineageKeys:[...new Set(await asyncFlatMap(routedEvidence,async id=>await this.lineage(id)))],originalTexts:[...new Set(await asyncFlatMap((memory.evidence??[]),async e=>e.quote&&!await releasedMemoryOriginal(this.store,e.id)&&!await hiddenMemoryOriginal(this.store,e.id)?[e.quote]:[]))],dependencies,derivationSourceIds:await this.sourceIds([...routedEvidence,...dependencies]),sourceLineageComplete:true};
+    if(memory.domain==='personal'&&memory.admission.layer==='observation'&&memory.admission.attribution==='inferred'&&
+      memory.evidenceIds.length>1&&!memory.correction&&!memory.relations?.length&&
+      memory.evidence.every(e=>e.quote&&value.originalTexts.includes(e.quote)))value.tentativeObservation=true;
     if(!value.originKeys.length)throw new StoreError('Deletion evidence identity is unavailable',409);
     memoryDeletionSchema.parse(value);
     const json=JSON.stringify(value),rows=await asyncMap(dependencies,async id=>[value.id,id,JSON.stringify({originKeys:await this.keys(id),lineageKeys:await this.lineage(id)})] as const);
     await this.store.db.run('INSERT INTO memory_deletions(id,json) VALUES($1,$2)',[value.id,json]);
     for(const [deletionId,evidenceId,metadataJson] of rows)await insertEvidenceLink(this.store.db,EVIDENCE_LINK_OWNER.memoryDeletion,deletionId,EVIDENCE_LINK_TARGET.item,evidenceId,EVIDENCE_LINK_ROLE.evidence,metadataJson,value.deletedAt,{ignore:false});
     });
+  }
+  /** Owner corrections override the old proof across recipes and model
+   * rewordings. A disjoint quote remains independently assessable. */
+  async correctedClaims<T extends Candidate>(candidates:readonly T[],delivered:readonly MemoryReadRange[]=[]){
+    const rejected=new Set<T>();
+    const ids=[...new Set(candidates.flatMap(m=>m.evidence?.map(span=>span.id)??[]))];
+    if(!ids.length)return rejected;
+    const rows=await this.store.db.all<{json:Memory}>(`SELECT prior.json FROM memories prior
+      JOIN memories correction ON correction.id=prior.json->>'supersededBy'
+        AND correction.json#>>'{correction,memoryId}'=prior.id
+        AND correction.json#>>'{correction,fingerprint}'=prior.fingerprint
+      WHERE prior.domain='personal' AND prior.json->'evidenceIds' ?| $1::text[]`,[ids]);
+    if(!rows.length)return rejected;
+    // Review receives model quotes before publication has filled in offsets.
+    // Resolve those on the same delivered ranges. Never infer overlap from
+    // document IDs or from identical wording at two different positions.
+    const affected=new Set(rows.flatMap(({json})=>json.evidenceIds));
+    const originals=new Map((await this.read(ids.filter(id=>affected.has(id)))).map(r=>[r.id,r.ocrText]));
+    for(const candidate of candidates)for(const span of candidate.evidence??[]){
+      if(!affected.has(span.id))continue;
+      const text=originals.get(span.id),ranges=delivered.filter(range=>range.id===span.id);
+      const position=text&&span.quote?locateMemoryQuote(text,span.quote,span.offset??undefined,span.quote.length,
+        ranges.length?ranges:[{offset:0,length:text.length}]):undefined;
+      for(const {json:prior} of rows)for(const old of prior.evidence){
+        if(old.id!==span.id)continue;
+        if(position&&'offset' in position&&old.offset!==undefined&&old.quote){
+          const end=position.offset+position.length,oldEnd=old.offset+old.quote.length;
+          if(end<=old.offset||oldEnd<=position.offset)continue;
+          // Only a separately supported event can reuse the corrected
+          // utterance. Changing the attribution label alone is insufficient.
+          if(prior.admission.layer==='observation'&&prior.admission.attribution==='inferred'&&
+            candidate.admission?.layer==='observation'&&candidate.admission.attribution==='observed'&&
+            !candidate.contextPriority&&!candidate.relations?.length&&candidate.evidence?.length===1&&
+            position.offset>=old.offset&&end<=oldEnd&&reportsEventOnly(prior,old,candidate,position.quote))continue;
+        }
+        rejected.add(candidate);
+      }
+    }
+    return rejected;
+  }
+  // An owner deleting a tentative match rejects the association. Only a
+  // verbatim neutral observation on an unambiguous, separate span of the
+  // unchanged original qualifies for this narrow exception. Old, redacted,
+  // ambiguous and single-source tombstones retain full origin suppression.
+  private async independentObservation(candidate:Candidate,deletion:Rejection){
+    if(!deletion.tentativeObservation||!deletion.originalTexts.length||candidate.admission?.layer!=='observation'||
+      candidate.admission.attribution!=='observed'||candidate.contextPriority||candidate.relations?.length||
+      candidate.evidence?.length!==1)return false;
+    const [{id,quote}]=candidate.evidence;
+    if(!quote||!(await this.keys(id)).some(key=>deletion.originKeys.includes(key)))return false;
+    const plain=(text:string)=>text.replace(/\[[0-9a-f-]{36}\]/giu,'').replace(/[\p{P}\s]+/gu,'');
+    if(!plain(quote)||plain(candidate.statement)!==plain(quote)||plain(candidate.statement)===plain(deletion.statement))return false;
+    const [record]=await this.read([id]);
+    if(!record)return false;
+    const text=record.ocrText,offset=text.indexOf(quote);
+    if(offset<0||text.lastIndexOf(quote)!==offset)return false;
+    let matched=false;
+    for(const prior of deletion.originalTexts){
+      if(!prior)continue;
+      const first=text.indexOf(prior);
+      if(first===-1)continue;
+      matched=true;
+      if(first!==text.lastIndexOf(prior)||first<offset+quote.length&&offset<first+prior.length)return false;
+    }
+    return matched;
   }
   /** Deterministic deletion tombstone check (no extra LLM judge). Rejects
    * regenerated candidates that rely solely on already-deleted original evidence,
@@ -206,29 +278,45 @@ export class MemoryDeletions {
     const candidateEvidenceIds=(candidate:Candidate)=>Array.isArray(candidate.evidenceIds)&&candidate.evidenceIds.length
       ?candidate.evidenceIds
       :[...new Set((candidate.evidence??[]).map(item=>item.id).filter((id):id is string=>typeof id==='string'&&id.length>0))];
-    const kept:Candidate[]=[];
+    const kept:Candidate[]=[],corrected=await this.correctedClaims(value.memories,
+      memoryReadRanges(result,input.evidenceRanges??[],input.evidenceReadRanges));
     for(const candidate of value.memories){
+      if(corrected.has(candidate))continue;
+      if(!rejections.length){kept.push(candidate);continue;}
       let rejected=false;
       const evidenceIds=candidateEvidenceIds(candidate);
       const keys=new Map(await asyncMap(evidenceIds,async id=>[id,await this.keys(id)])),lineage=new Map(await asyncMap(evidenceIds,async id=>[id,await this.lineage(id)]));
       for(const deletion of rejections){
         input.signal?.throwIfAborted();
         if(!evidenceIds.some(id=>keys.get(id)!.some(key=>deletion.originKeys.includes(key))||lineage.get(id)!.some(key=>deletion.lineageKeys.includes(key))))continue;
+        if(deletion.tentativeObservation){
+          if(await this.independentObservation(candidate,deletion))continue;
+          rejected=true;break;
+        }
         const newEvidenceIds=await asyncFilter(evidenceIds,async id=>{const values=keys.get(id)!;if(!values.length||values.some(key=>deletion.originKeys.includes(key)))return false;if(!lineage.get(id)!.some(key=>deletion.lineageKeys.includes(key)))return true;const oldTexts=[...deletion.originalTexts,...(await this.read(deletion.dependencies)).map(r=>r.ocrText)];return candidate.evidence?.some(e=>e.id===id&&typeof e.quote==='string'&&!oldTexts.some(text=>text.includes(e.quote!)))??false;});
         if(!newEvidenceIds.length){rejected=true;break;}
       }
       if(!rejected)kept.push(candidate);
     }
+    const coverage=(value as typeof value&{coverage?:{key:string;state:string;candidateIndexes?:number[]|null}[]}).coverage;
+    const members=(input.taskContext?.memoryWork as {members?:MemoryWorkMember[]}|undefined)?.members;
+    let supportsTarget:((key:string)=>boolean)|undefined;
+    if(members?.length&&kept.length&&kept.length!==value.memories.length&&
+       coverage?.some(row=>row.state==='checked'&&row.candidateIndexes==null)){
+      const ids=[...new Set(members.map(member=>member.id))];
+      const texts=new Map((await this.read(ids)).map(record=>[record.id,record.ocrText]));
+      const {memberLookup,hasExactSupport}=memoryWorkSupport(result,members,id=>texts.get(id));
+      supportsTarget=key=>{
+        const member=memberLookup.get(key);
+        return !!member&&kept.some(candidate=>hasExactSupport(candidate,member));
+      };
+    }
     if(await this.snapshot()!==snapshot)throw new StoreError('Memory deletion policy changed during review',409);
-    const coverage=(value as typeof value&{coverage?:{key?:string;state:string;candidateIndexes?:number[]}[]}).coverage;
-    const members=(input.taskContext?.memoryWork as {members?:{key:string;id:string}[]}|undefined)?.members;
-    const memberIdByKey=new Map((members??[]).map(member=>[member.key,member.id]));
     const indexes=new Map(kept.map((candidate,index)=>[candidate,index]));
     const mapped=coverage?.map(row=>{
       if(!Array.isArray(row.candidateIndexes)){
         if(row.state!=='checked'||kept.length===value.memories.length)return row;
-        const memberId=typeof row.key==='string'?memberIdByKey.get(row.key):undefined;
-        const stillSupported=memberId?kept.some(candidate=>candidateEvidenceIds(candidate).includes(memberId)):kept.length>0;
+        const stillSupported=supportsTarget?.(row.key)??(kept.length>0);
         return {...row,state:stillSupported?row.state:'no_candidates'};
       }
       const candidateIndexes=row.candidateIndexes.flatMap(index=>{const mapped=indexes.get(value.memories[index]);return mapped===undefined?[]:[mapped];});

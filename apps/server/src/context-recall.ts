@@ -30,6 +30,7 @@ export interface RecalledMemoryItem {
   readonly version:number;
   readonly fingerprint:string;
   readonly layer:'memory'|'observation';
+  readonly admission:import('./memory-schema.js').Memory['admission'];
   readonly title:string;
   readonly statement:string;
   readonly uncertainty?:string;
@@ -188,7 +189,7 @@ export class ContextRecallService {
             id:item.id,
             version:item.version,
             fingerprint:item.fingerprint,
-            layer:item.admission.layer,
+            layer:item.admission.layer,admission:item.admission,
             title:item.title,
             statement:item.statement,
             ...(item.uncertainty?{uncertainty:item.uncertainty}:{}),

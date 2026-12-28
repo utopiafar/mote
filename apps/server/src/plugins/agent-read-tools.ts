@@ -28,7 +28,13 @@ export async function installAgentReadTools(root:Context,implementation:ContextR
     const seenNames=new Set<string>();
     const add=(descriptor:ToolDescriptor,owner?:ScopedCallable,ownerLifecycle?:ReadPackRegistration['lifecycle'])=>{
       if(seenNames.has(descriptor.name))return;
-      const pins=descriptor.requires.flatMap(permission=>permission==='progress'||permission==='actionCatalog'?[]:[{key:'agent:'+permission,entry:registry.get('agent:'+permission)}]);
+      // The paged catalog is implemented by the bounded Host session. Pin
+      // its lifetime to the same reader as the original pages it indexes.
+      const pins=descriptor.requires.flatMap(permission=>{
+        if(permission==='progress'||permission==='actionCatalog')return [];
+        const key='agent:'+(permission==='contextEvidenceCatalog'?'evidence':permission);
+        return [{key,entry:registry.get(key)}];
+      });
       if(pins.some(pin=>!pin.entry))return;
       const signals=[rootLifetime.signal,...(owner?[owner.signal]:[]),...(ownerLifecycle?[ownerLifecycle.signal]:[]),...pins.map(pin=>pin.entry!.signal)];
       const signal=AbortSignal.any(signals);

@@ -12,6 +12,9 @@ import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
 import {assistantQuestionFixture,ownerAnswer,until} from './fixtures/assistant-owner-question.js';
+import {autonomyFixture,question,range} from './fixtures/memory-autonomy.js';
+import {ingestMessage,published} from './fixtures/memory-attribution-review.js';
+import {commands,historical} from './fixtures/memory-historical-wait.js';
 
 test('an assistant reply retains the original selection even when it asks to read another source and send a message',async t=>{
  const f=await assistantQuestionFixture(t),taskId=await f.start(),question=await f.question();
@@ -38,6 +41,12 @@ test('withdrawn assistant question evidence cannot be restored by a fresh owner 
  const current=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(current.state,'superseded');assert.deepEqual(current.evidence,[]);
 });
 
+function uncertaintyClaim(id:string){
+ return {domain:'personal',title:'Generated uncertainty',statement:`The owner felt uncertain [${id}]`,uncertainty:'This generated conversation only.',
+  admission:{layer:'memory',reason:'A generated expressed personally meaningful experience',scope:'This generated conversation only',attribution:'user'},
+  evidenceIds:[id],evidence:[{id,quote:'I felt uncertain.'}]};
+}
+
 async function fixture(t:import('node:test').TestContext){
  const directory=mkdtempSync(join(tmpdir(),'mote-auto-owner-scope-'));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-auto-question-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,memoryConcurrency:1},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'https://generated.invalid/v1',apiKey:'generated',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
@@ -47,8 +56,8 @@ async function fixture(t:import('node:test').TestContext){
   const members=(input.taskContext?.memoryWork as {members:MemoryWorkMember[]}|undefined)?.members;assert.ok(members,'the generated fixture exercises real extraction and independent review');
   if(members.some(member=>member.attributionContext?.itemAnnotations?.length))await control.beforeDeclared?.(input);
   const memories:any[]=[],coverage=members.map(member=>{
-   if(member.attributionContext?.itemAnnotations?.length){const index=memories.length;memories.push({domain:'personal',title:'Generated uncertainty',statement:`The owner felt uncertain [${member.id}]`,uncertainty:'This generated conversation only.',admission:{layer:'memory',reason:'A generated expressed personally meaningful experience',scope:'This generated conversation only',attribution:'user'},evidenceIds:[member.id],evidence:[{id:member.id,quote:'I felt uncertain.'}]});return {key:member.key,state:'checked',candidateIndexes:[index]};}
-   return {key:member.key,state:'needs_owner_input',candidateIndexes:[],question:{prompt:'Which generated speaker corresponds to you?',choices:[{id:'first',label:'First speaker',answer:'The first speaker corresponds to me.'}],evidence:[{id:member.id,quote:'I felt uncertain.'}]}};
+   if(member.attributionContext?.itemAnnotations?.length){const index=memories.length;memories.push(uncertaintyClaim(member.id));return {key:member.key,state:'checked',candidateIndexes:[index]};}
+   return {key:member.key,state:'needs_owner_input',candidateIndexes:[],question:{purpose:'decision',prompt:'Which personal declaration do you want to add to this generated record?',choices:[{id:'first',label:'Record my account',answer:'The first speaker corresponds to me.'}],evidence:[{id:member.id,quote:'I felt uncertain.'}]}};
   });
   return {runId:'generated-'+randomUUID(),citations:memories.flatMap(memory=>memory.evidenceIds.map((id:string)=>({id,capturedAt:'2026-09-01T00:00:00Z',appName:'Generated',excerpt:''}))),trace:[],answer:JSON.stringify({memories,coverage,...fixtureMemoryCapacity(input)})};
  };
@@ -67,6 +76,93 @@ async function fixture(t:import('node:test').TestContext){
  const reply=(question:any)=>api('POST','/api/owner-questions/'+question.id+'/reply',{requestId:randomUUID(),expectedRevision:question.revision,action:'answer',choiceId:'first'});
  return {node,api,job,pending,reply,originals,control};
 }
+
+for(const later of [false,true])test('C5 pre-upgrade first-speaker choice on '+(later?'a later turn':'the complete single turn'),async t=>{
+ const f=await autonomyFixture(t),{memoryPipeline:pipeline,sourcePipelines,featureServices:{ownerQuestions}}=f.node;
+ const quote='I felt uncertain.',text='Generated speaker: '+quote;
+ const target=await ingestMessage(f,'one',(later?'Speaker A: How did you feel?\n':'')+text);
+ const peer=await ingestMessage(f,'two',text);
+ assert.equal(await sourcePipelines.drainMemory({
+  create:input=>pipeline.create(input),state:id=>pipeline.state(id),cancel:(id,options)=>pipeline.cancel(id,options),run:async()=>{},
+ },true),1);
+ const [queued]=await pipeline.list(),selected=await pipeline.get(queued.id);
+ assert.equal(selected.automaticGrants?.length,2);
+ assert.deepEqual(selected.batches.flatMap(b=>b.evidenceRanges).filter(r=>r.id===target.id),[range(target)]);
+ // 289f1c2a6 persisted only these three context fields. Restore today's
+ // provider before reopening the profile and submitting the original choice.
+ const prompt='Which generated speaker corresponds to you?';
+ const choice={id:'first',label:'First speaker',answer:'The first speaker corresponds to me.'};
+ const create=ownerQuestions.create.bind(ownerQuestions);
+ const legacy=t.mock.method(ownerQuestions,'create',(...[ref,input]:Parameters<typeof create>)=>{
+  const {jobId,batchId,member}=input.context as {jobId:string;batchId:string;member:MemoryWorkMember};
+  return create(ref,{...input,context:{jobId,batchId,member}});
+ });
+ const {job,questions}=await historical(t,f,selected,{question:({id})=>({prompt,choices:[choice],evidence:[{id,quote}]})})
+  .finally(()=>legacy.mock.restore());
+ assert.equal(questions.length,2);
+ const [old,sibling]=[target,peer].map(a=>commands(f,job.id,questions.find(q=>q.evidence[0].id===a.id)!));
+ const stored=await f.node.store.db.get<{payload:string}>("SELECT json->>'private' AS payload FROM owner_questions WHERE id=$1",[old.pending.id]);
+ assert.deepEqual(Object.keys(JSON.parse(stored!.payload).context).sort(),['batchId','jobId','member']);
+ await f.restart();
+ const pending=await old.read();
+ assert.equal(pending.state,'open');assert.equal(pending.prompt,prompt);assert.deepEqual(pending.choices,[choice]);
+ assert.deepEqual(await published(f),[]);
+ f.respond(({members:[{id}]})=>{
+  const claim=uncertaintyClaim(id);
+  if(later&&f.calls.length>1){
+   claim.statement=`A participant felt uncertain [${id}]`;
+   claim.admission={...claim.admission,layer:'observation',attribution:'observed'};
+  }
+  return {json:{memories:[claim]}};
+ });
+ const reply=await f.api('POST','/api/owner-questions/'+pending.id+'/reply',
+  {requestId:randomUUID(),expectedRevision:pending.revision,action:'answer',choiceId:'first'});
+ assert.equal(reply.statusCode,200,reply.body);
+ const saved=await old.read();assert.equal(saved.state,'answered');assert.equal(saved.messages.at(-1)?.text,choice.answer);
+ assert.ok(saved.continuationId);
+ const child=await f.node.memoryPipeline.run(saved.continuationId.slice('memory:'.length));f.check();
+ assert.equal(child.status,'completed',child.errorCode);assert.equal(child.continuationOf,job.id);
+ if(later)assert.ok(child.batches[0].validationFailures?.some(v=>v.details?.problem==='ambiguous_attribution'));
+ const id=saved.evidence[0].id;assert.notEqual(id,target.id);
+ assert.deepEqual((await published(f)).map(m=>[m.admission.attribution,m.evidence.map(e=>[e.id,e.quote,e.offset])]),
+  [[later?'observed':'user',[[id,quote,target.text.indexOf(quote)]]]]);
+ assert.deepEqual(await f.checkpoints(),[id]);assert.deepEqual(await sibling.read(),sibling.pending);
+});
+
+for(const [turn,text,attribution] of [
+ ['a single turn','Generated speaker: I felt uncertain.','user'],
+ ['a second speaker','Speaker A: I feel confident\nSpeaker B: I felt uncertain.','observed'],
+ ['a second speaker after a hyphen-delimited turn','Speaker A - I feel confident\nSpeaker B: I felt uncertain.','observed'],
+] as const)test('current first-speaker decision on '+turn,async t=>{
+ const f=await autonomyFixture(t),target=await ingestMessage(f,'call',text),quote='I felt uncertain.';
+ const row=question(target.id,quote,'Which personal declaration do you want to add to this generated record?');
+ const choice={id:'first',label:'Record my account',answer:'The first speaker corresponds to me.'};
+ row.question.purpose='decision';row.question.choices=[choice];
+ f.respond(()=>({json:{memories:[],coverage:[row]}}));
+ const job=await f.run((await f.create([target])).id);
+ assert.equal(job.status,'waiting_for_input',job.errorCode);
+ assert.deepEqual(job.batches.flatMap(b=>b.evidenceRanges),[range(target)]);
+ const [pending]=await f.questions(job.id);assert.deepEqual(pending.choices,[choice]);
+ let offered=false;
+ f.respond(({members:[{id}]})=>{
+  const claim=uncertaintyClaim(id);
+  if(offered){
+   claim.statement=`A participant felt uncertain [${id}]`;
+   claim.admission={...claim.admission,layer:'observation',attribution:'observed'};
+  }
+  offered=true;
+  return {json:{memories:[claim]}};
+ });
+ const reply=await f.api('POST','/api/owner-questions/'+pending.id+'/reply',
+  {requestId:randomUUID(),expectedRevision:pending.revision,action:'answer',choiceId:choice.id});
+ assert.equal(reply.statusCode,200,reply.body);
+ const saved=reply.json();assert.equal(saved.state,'answered');assert.equal(saved.messages.at(-1).text,choice.answer);
+ const child=await f.run(saved.continuationId.slice('memory:'.length));
+ assert.equal(child.status,'completed',child.errorCode);
+ assert.deepEqual((await published(f)).map(m=>[m.admission.attribution,m.evidence.map(e=>[e.id,e.quote,e.offset])]),
+  [[attribution,[[saved.evidence[0].id,quote,text.indexOf(quote)]]]]);
+ if(attribution==='observed')assert.ok(child.batches[0].validationFailures?.some(v=>v.details?.problem==='ambiguous_attribution'));
+});
 
 for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'] as const)test(`automatic pooled owner questions retain independent scope after another reply: ${mutation}`,{timeout:30000},async t=>{
  const f=await fixture(t),first=f.pending[0],second=f.pending[1];

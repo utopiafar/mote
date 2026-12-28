@@ -115,6 +115,9 @@ test('ContextRecallService Stage-1 recalls BOTH memory and observation layer mem
 
   const recalledIds=new Set(recalled.memories.map(m=>m.id));
   assert.ok(recalledIds.has(obsPublished.id),'must recall observation-layer memories matched via alias');
+  const observation=recalled.memories.find(m=>m.id===obsPublished.id)!;
+  assert.deepEqual(observation.admission,obsPublished.admission);
+  assert.equal(observation.uncertainty,obsPublished.uncertainty);
   assert.ok(recalledIds.has(memPublished.id),'must recall memory-layer memories');
   assert.ok(recalled.matchedCardIds.includes(openCard.id),'must recall matching open cards for lifecycle updates');
   assert.equal(recalled.stage2MaxToolCalls,3);

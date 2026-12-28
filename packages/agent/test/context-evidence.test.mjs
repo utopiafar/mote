@@ -44,8 +44,14 @@ test('legacy bounded sessions retain initial evidence tools and cannot inspect a
 
 test('paged original range grants expose exact locators without a citation receipt',async t=>{
  const outsideId='44444444-4444-4444-8444-444444444444';
- const input=bounds({evidenceReadRanges:grants,evidenceReadRangeFormat:'paged'});
- const bridge=await startBridge(reader([record,continuation,{...continuation,id:outsideId}]),input,12);t.after(()=>bridge.close());
+ const completed=[];
+ const input=bounds({evidenceReadRanges:grants,evidenceReadRangeFormat:'paged',onProgress:event=>{
+  if(event.tool==='context_evidence_catalog'&&event.phase==='completed')completed.push(event.count);
+ }});
+ const source=reader([record,continuation,{...continuation,id:outsideId}]),read=source.evidence,reads=[];
+ source.evidence=async args=>{reads.push(args.ids);return read(args);};
+ const bridge=await startBridge(source,input,12);t.after(()=>bridge.close());
+ const pinnedReads=reads.length;
  const envelope=buildContextEnvelope(input,bridge.seedEvidence);
  assert.deepEqual(taskTools(input),['evidence','context_evidence','context_evidence_catalog']);
  assert.equal(envelope.authorizedContextRanges.count,2);
@@ -57,11 +63,28 @@ test('paged original range grants expose exact locators without a citation recei
  assert.equal(second.status,200);assert.deepEqual(second.body.ranges,[[continuationId,0,continuation.ocrText.length]]);assert.equal(second.body.nextOffset,null);
  assert.deepEqual(bridge.deliveredRanges,[target]);
  assert.equal(bridge.records.has(continuationId),false);
+ const cite=()=>parseAnswer(JSON.stringify({answer:`Generated claim [${continuationId}]`,citationIds:[continuationId]}),bridge.records);
+ assert.throws(cite,{reason:'unretrieved_citation'});
+
+ const both=await send(bridge,'context_evidence_catalog',{offset:0,length:8});
+ assert.equal(both.status,200);assert.deepEqual(both.body.ranges,[...first.body.ranges,...second.body.ranges]);
+ const empty=await send(bridge,'context_evidence_catalog',{offset:grants.length,length:8});
+ assert.equal(empty.status,200);assert.deepEqual(empty.body.ranges,[]);assert.equal(empty.body.nextOffset,null);
+ assert.equal(reads.length,pinnedReads,'catalog navigation must not re-read originals after the Host pins the grant');
+ for(const page of [first,second,both,empty])assert.equal(JSON.stringify(page.body).includes(continuation.ocrText),false);
+ assert.deepEqual(bridge.deliveredRanges,[target]);
+ assert.throws(cite,{reason:'unretrieved_citation'});
+
  assert.equal((await send(bridge,'context_evidence_catalog',{offset:0,length:101})).status,400);
  assert.equal((await send(bridge,'context_evidence',{id:outsideId,offset:0,length:1})).status,400);
  const original=await send(bridge,'context_evidence',{id:continuationId,offset:0,length:12000});
  assert.equal(original.status,200);assert.equal(original.body.data[0].ocrText,continuation.ocrText);
  assert.deepEqual(bridge.deliveredRanges,[target,grants[1]]);
+ assert.deepEqual(reads.slice(pinnedReads),[[continuationId]]);
+ assert.equal(cite().citations[0].id,continuationId);
+ const counts=bridge.trace.filter(event=>event.tool==='context_evidence_catalog').map(event=>event.count);
+ assert.deepEqual(counts,[1,1,2,0],'each catalog trace counts the ranges returned on that page');
+ assert.deepEqual(completed,counts,'catalog progress must match the trace');
 });
 
 test('a persisted capability manifest cannot resume across an actual contract change',async()=>{

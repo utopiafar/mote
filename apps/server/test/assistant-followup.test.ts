@@ -1410,7 +1410,8 @@ test('published cards and goals bind only their own cited lineage and survive un
   assert.ok(context.cards.some(item=>item.id===unrelatedCardId),'prior open card stays visible as deduplication context');
   const planProof=evidence(context,planQuote),topicProof=evidence(context,topicQuote),progressProof=evidence(context,progressQuote);
   return {
-   ...answer([],[{commitmentId:null,kind:'commitment',occurredAt:null,summary:'Owner will ship the generated migration checklist.',changes:{title:'Ship migration checklist'},direction:'mine',evidence:[planProof]}]),
+   // The recording's speaker label cannot assign this pending promise to the owner.
+   ...answer([],[{commitmentId:null,kind:'commitment',occurredAt:null,summary:'A participant will ship the generated migration checklist.',changes:{title:'Ship migration checklist'},direction:'theirs',evidence:[planProof]}]),
    recordingItems:[
     {action:'new',kind:'plan',matterId:matter.id,title:'Ship migration checklist',body:'Recorded personal plan to ship the checklist.',dueText:'Friday',evidence:planProof},
     {action:'new',kind:'topic',matterId:matter.id,title:'Decide on dry run',body:'Open question from the recording.',evidence:topicProof},

@@ -173,6 +173,8 @@
   "我也不知道，结束这次追问": "I don't know either; end this clarification",
   "归属仍然未知，本次评估已结束；原始资料继续保留。": "Attribution remains unknown. This evaluation has ended; the original material is preserved.",
   "回答已保存到这份资料。相关范围将重新提取并独立复核。": "Your answer was saved for this material. Its affected ranges will be extracted and independently reviewed again.",
+  "这句话是我说的。": "I said this.",
+  "这句话不是我说的。": "I did not say this.",
   "连接记录已达到存储上限，联系节点管理员。": "Connection storage limit reached. Contact the node owner.",
   "仅在已知范围时填写；与准确人数互斥": "Fill in only for a known range; cannot be combined with an exact count",
   "个人": "Personal",

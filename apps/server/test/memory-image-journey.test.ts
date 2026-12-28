@@ -232,6 +232,30 @@ test('selected OCR plus an original locator waits for image permission without s
  assert.deepEqual(done.evidenceIds.sort(),[...f.pin.evidenceIds].sort(),'every selected OCR and image target remains frozen');
 });
 
+test('attribution replay leaves six image disclosure waits blocked before model admission',async t=>{
+ const f=await fixture(t,{ocr:'text',denied:true,deferJob:true});
+ const blocked=[];
+ for(let i=0;i<6;i++){
+  const job=await f.node.memoryPipeline.run(await f.startMemory());
+  assert.equal(job.errorCode,'image_disclosure_disabled');
+  blocked.push(job);
+ }
+ assert.equal(new Set(blocked.map(job=>job.id)).size,6);
+ for(const job of blocked){
+  const response=await f.node.app.inject({method:'POST',url:'/api/memory-jobs/'+job.id+'/retry?target=attribution',
+   headers:{authorization:'Bearer generated-memory-image-owner'},payload:{questionId:randomUUID(),expectedRevision:1,requestId:randomUUID()}});
+  assert.equal(response.statusCode,409,response.body);
+ }
+ await f.restart();
+ for(const job of blocked){
+  const current=await f.node.memoryPipeline.get(job.id);
+  assert.equal(current.status,'waiting_for_input');assert.equal(current.errorCode,'image_disclosure_disabled');
+  assert.deepEqual(current.memoryIds,[]);assert.deepEqual(current.materialInputs,job.materialInputs);
+  assert.deepEqual(current.batches.map(b=>[b.id,b.attempts]),job.batches.map(b=>[b.id,b.attempts]));
+ }
+ assert.equal(f.inputs.length,0);assert.equal(f.node.perception.settings().allowQueryImages,false);
+});
+
 test('an OCR target with a context-only original locator completes without disclosing pixels',async t=>{
  const f=await fixture(t,{ocr:'text',denied:true,deferJob:true}),text=(await f.node.materials.input(f.material.ref,['extracted-text']))!,original=(await f.node.materials.input(f.material.ref,['image-original']))!;
  const range=async (id:string)=>({id,offset:0,length:(await f.node.memories.readEvidence([id]))[0].ocrText.length});

@@ -171,7 +171,7 @@ test('an owner reply rolled back inside its real reply transaction leaves no tra
   const topic=fixtureTopicResult(input);if(topic)return topic;
   const plan=await fixtureMemoryPlan(input);if(plan)return plan;
   const members=(input.taskContext?.memoryWork as {members:MemoryWorkMember[]}|undefined)?.members;
-  if(members)return {runId:'generated-'+randomUUID(),answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'needs_owner_input',candidateIndexes:[],question:{prompt:'Which generated speaker corresponds to you?',choices:[{id:'first',label:'First speaker',answer:'The first speaker corresponds to me.'}],evidence:[{id:member.id,quote:'I felt pressured at work.'}]}})),...fixtureMemoryCapacity(input)}),citations:[],trace:[]};
+  if(members)return {runId:'generated-'+randomUUID(),answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'needs_owner_input',candidateIndexes:[],question:{purpose:'decision',prompt:'Which personal declaration do you want to add to this generated record?',choices:[{id:'first',label:'Record my account',answer:'The first speaker corresponds to me.'}],evidence:[{id:member.id,quote:'I felt pressured at work.'}]}})),...fixtureMemoryCapacity(input)}),citations:[],trace:[]};
   return {runId:'generated-'+randomUUID(),answer:'{"memories":[]}',citations:[],trace:[]};
  };
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:generate},createModelAgent:async()=>({configured:true,close:async()=>{},query:generate})});
@@ -219,7 +219,7 @@ test('overlapping owner replies preserve the first committed batch transition wh
   if(input.taskContext?.ownerClarificationReply){await new Promise<void>(resolve=>answers.push(resolve));return {runId:'generated-'+randomUUID(),answer:'{"disposition":"resolved"}',citations:[],trace:[]};}
   const plan=await fixtureMemoryPlan(input);if(plan)return plan;
   const members=(input.taskContext?.memoryWork as {members:MemoryWorkMember[]}|undefined)?.members;
-  if(members)return {runId:'generated-'+randomUUID(),answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'needs_owner_input',candidateIndexes:[],question:{prompt:'Which generated speaker corresponds to you?',choices:[],evidence:[{id:member.id,quote:'I felt pressured at work.'}]}})),...fixtureMemoryCapacity(input)}),citations:[],trace:[]};
+  if(members)return {runId:'generated-'+randomUUID(),answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'needs_owner_input',candidateIndexes:[],question:{purpose:'decision',prompt:'Which personal declaration do you want to add to this generated record?',choices:[],evidence:[{id:member.id,quote:'I felt pressured at work.'}]}})),...fixtureMemoryCapacity(input)}),citations:[],trace:[]};
   return {runId:'generated-'+randomUUID(),answer:'{"memories":[]}',citations:[],trace:[]};
  };
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:generate},createModelAgent:async()=>({configured:true,close:async()=>{},query:generate})});

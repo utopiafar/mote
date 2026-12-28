@@ -776,6 +776,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(!await this.memoryDeclarationsCurrent(card.evidence,batch?.declarations))return false;
     if(ownerArchive)return await asyncEvery(ids,async id=>(await this.readEvidence([formatEvidenceRef('capture',id)],scope,true)).length===1||await retained(id));
     const allowPausedSource=exposure[ownerChatMemory]===true&&(batch?.paused??await this.memorySourceRevokedIds([memoryId])).has(memoryId);
+    // A derived identity hypothesis cannot survive a correction or borrow
+    // owner chat's retained-card exception for a revoked source.
+    if(card.admission.layer==='observation'&&card.admission.attribution==='inferred'&&(allowPausedSource||card.supersededBy))return false;
     const readableFile=async (id:string)=>allowPausedSource?await this.files?.retainedMemoryFile(id):await this.files?.readableFile(id);
     const currentEvidence=async (id:string)=>{
       const current=batch?.current.get(id)??await this.memories.isCurrentEvidence(id);

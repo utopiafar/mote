@@ -16,6 +16,10 @@ export function hostOutputPolicy(input: QueryInput): HostOutputInput['policy'] {
     ...(input.validateOutput ? {validateOutput: async (answer: AgentAnswer) => {
       const issue = await input.validateOutput!(answer);
       if (issue) reportTrace(input, {type: 'validation.host_rejected', runId: answer.runId, stage: 'validating', status: 'rejected', payload: {code: issue.code, feedback: issue.feedback}});
+      // Older paged scope validators only supplied the boolean. Never infer a tool from feedback text.
+      if (issue?.requiresToolUse === true && !issue.requiredTool && issue.code === 'scope' && input.evidenceReadRangeFormat === 'paged' && input.evidenceReadRanges?.length) {
+        return {...issue, requiredTool: 'context_evidence_catalog' as const};
+      }
       return issue;
     }} : {}),
   };
@@ -77,7 +81,8 @@ async function decide(evaluate: () => Promise<AgentAnswer>): Promise<HostOutputD
   try { return {kind: 'accepted', result: await evaluate()}; }
   catch (error) {
     if (!(error instanceof AgentResponseError)) throw error;
-    return {kind: 'rejected', reason: error.reason, feedback: error.message, ...(error.requiresToolUse ? {requiresToolUse: true} : {}), ...(error.memoryRepair ? {memoryRepair: error.memoryRepair} : {})};
+    return {kind: 'rejected', reason: error.reason, feedback: error.message, ...(error.requiresToolUse ? {requiresToolUse: true} : {}),
+      ...(error.requiredTool ? {requiredTool: error.requiredTool} : {}), ...(error.memoryRepair ? {memoryRepair: error.memoryRepair} : {})};
   }
 }
 

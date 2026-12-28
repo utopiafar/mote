@@ -13,14 +13,17 @@ export const ownerQuestionAnswerSchema=z.discriminatedUnion('kind',[
 ]);
 export type OwnerQuestionAnswer=z.infer<typeof ownerQuestionAnswerSchema>;
 export type OwnerQuestionRecord={question:OwnerQuestion;context:unknown};
+/** Reassessment validates an existing proposal for its worker. Owner replies
+ * and dispositions always require write access. */
+export type OwnerQuestionAccess='read'|'write'|'reassessment';
 export type ResolvedOwnerQuestionReply=OwnerQuestionReply&{answer?:string};
 export type OwnerQuestionProvider={
  id:string;version:string;
  /** Durable installation identity. Reinstalling an adapter must use a new epoch. */
  installationEpoch:string;
- validate:(record:OwnerQuestionRecord)=>boolean|Promise<boolean>;
- /** Optional batch validation for paged reads; returns booleans aligned with records. */
- validateMany?:(records:readonly OwnerQuestionRecord[])=>readonly boolean[]|Promise<readonly boolean[]>;
+ validate:(record:OwnerQuestionRecord,access?:OwnerQuestionAccess)=>boolean|Promise<boolean>;
+ /** Optional batch validation for pages, including bulk resolutions. */
+ validateMany?:(records:readonly OwnerQuestionRecord[],access?:OwnerQuestionAccess)=>readonly boolean[]|Promise<readonly boolean[]>;
  /** Read-only preparation, including optional model interpretation. No external effects. */
  answer:(record:OwnerQuestionRecord,reply:ResolvedOwnerQuestionReply)=>OwnerQuestionAnswer|Promise<OwnerQuestionAnswer>;
  /** Optional provider writes run inside the host's fenced transaction. */

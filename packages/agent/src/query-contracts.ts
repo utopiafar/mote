@@ -166,6 +166,8 @@ export interface HostOutputIssue {
   code:string;
   feedback:string;
   requiresToolUse?:boolean;
+  /** Host-selected read required before retrying. This grants no tool or evidence access. */
+  requiredTool?:'context_evidence_catalog'|'read_image';
   memoryRepair?:import('./host/memory-output-edits.js').MemoryRepairScope;
 }
 
