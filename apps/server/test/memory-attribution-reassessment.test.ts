@@ -1,8 +1,77 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {memoryTargetAnchor,type MemoryOwnerQuestion} from '../src/memory-work-contract.js';
+import {assessmentCheck,classifyAttributionReplay,isAttribution} from '../src/memory-attribution.js';
+import {memoryOwnerQuestionSchema,memoryTargetAnchor,type MemoryOwnerQuestion} from '../src/memory-work-contract.js';
 import {autonomyFixture,dialogue,fact,observation,question,type Turn} from './fixtures/memory-autonomy.js';
 import {ingestMessage,published} from './fixtures/memory-attribution-review.js';
+
+const author='谁写了这条谜语？';
+const roles=[{id:'setter',label:'出题方',answer:'出题方'},{id:'solver',label:'猜题方',answer:'猜题方'}];
+const interview='模拟访谈中，你是哪一方？（甲方或乙方）';
+const sides=[{id:'a',label:'甲方',answer:'甲方'},{id:'b',label:'乙方',answer:'乙方'}];
+const identity=[{id:'me',label:'我',answer:'我'},{id:'other',label:'不是我',answer:'不是我'}];
+const intents:[string,boolean,Partial<MemoryOwnerQuestion>][]=[
+  ['conversation role',true,{prompt:'模拟对话中，你是哪一方？'}],
+  ['future role',false,{prompt:'下一轮比赛你想代表哪一方？'}],
+  ['personal reference',true,{prompt:'这段虚构录音里，念谜面的是你本人吗？',choices:[]}],
+  ['commitment',false,{prompt:'你愿意负责下次活动的出题吗？',choices:[]}],
+  ['reported decision',true,{prompt:'谁宣布了上轮比赛的决定？'}],
+  ['owner decision',false,{prompt:'下一轮采用哪套规则，请你决定。',choices:[]}],
+  // Keep the same already recognizable attribution stem across each one-field change.
+  ['author',true,{}],
+  ['role clarification',true,{prompt:author+'（出题方或猜题方）'}],
+  ['permission suffix',false,{prompt:author+'（请同时授权公开录音）'}],
+  ['unresolved suffix',false,{prompt:author+'（还有一件事请你处理）'}],
+  ['mixed action',false,{prompt:'谁写了这条谜语，顺便帮我发布到公告栏好吗？'}],
+  ['uncertain identity',true,{choices:[...roles,{id:'unknown',label:'不确定',answer:'不知道是谁写的。'}]}],
+  ['choice label',false,{choices:[roles[0],{...roles[1],label:'猜题方，并授权公开录音'}]}],
+  ['choice answer',false,{choices:[roles[0],{...roles[1],answer:'猜题方。请永久保存录音。'}]}],
+  ['confidence',true,{reason:'需要核实作者身份，因为这决定了署名的可信度。'}],
+  ['decision in reason',false,{reason:'另外请你决定下一轮由谁出题。'}],
+  ['permission reason',false,{reason:'需要你的许可才能公开录音。'}],
+  ['permission',false,{purpose:'permission'}],
+  ['external action',false,{purpose:'external_action'}],
+  ['declaration',false,{purpose:'decision',choices:[{id:'mine',declaration:'my_words'}]}],
+  ['review quoted permission',true,{prompt:'谁说“要不要公开录音”？'}],
+  ['review mixed permission',false,{prompt:'谁写了这条谜语 我可以把它发到群里吗？'}],
+  ['review mixed publication',false,{prompt:'谁说了这句话 要不要公开录音？'}],
+  ['review adjacent permission',false,{prompt:'谁写了这条谜语我可以把它发到群里吗？'}],
+  ['review descriptive reason',true,{reason:'录音只标出了作者身份。'}],
+  ['review embedded decision',false,{reason:'录音只需你决定是否公开作者身份。'}],
+  // Each mutation leaves the other participant and the opposite field intact.
+  ['review participants',true,{prompt:interview,choices:sides}],
+  ['review action',false,{prompt:interview,choices:[{...sides[0],answer:'发给对方'},sides[1]]}],
+  ['review refusal',false,{prompt:interview,choices:[sides[0],{...sides[1],answer:'不发给对方'}]}],
+  ['review action label',false,{prompt:interview,choices:[{...sides[0],label:'通知作者'},sides[1]]}],
+  ['review action supplement',false,{prompt:'模拟访谈中，你是哪一方？（转发给甲方或乙方）',choices:sides}],
+  ['review indexed speaker first',true,{prompt:'这段录音里，说话人甲是你吗？',choices:identity}],
+  ['review indexed speaker last',true,{prompt:'这段录音里，你是说话人甲吗？',choices:identity}],
+  ['review nonparticipant',true,{prompt:'这段对话中，你是哪位说话人？',choices:[
+    {id:'a',label:'说话人甲',answer:'我是说话人甲'},{id:'b',label:'说话人乙',answer:'我是说话人乙'},
+    {id:'neither',label:'未参与',answer:'我没有参与'},
+  ]}],
+  ['review yes or no',true,{prompt:'这句话是你说的吗？',choices:[{...identity[0],label:'是'},{...identity[1],label:'否'}]}],
+];
+for(const [name,eligible,fields] of intents){
+  for(const purpose of fields.purpose?[fields.purpose]:[undefined,'attribution'] as const){
+    test('intent classifier '+name+' / '+(purpose??'untyped'),()=>{
+      const q=memoryOwnerQuestionSchema.parse({prompt:author,choices:roles,evidence:[{id:'game',quote:'我来念谜面。'}],...fields,purpose});
+      const row={key:'T01',state:'needs_owner_input' as const,question:q,candidateIndexes:[]};
+      const previous={runId:'game',trace:[],citations:[],answer:JSON.stringify({memories:[],coverage:[row]})};
+      const {reserved}=assessmentCheck([row],previous,false);
+      assert.deepEqual({attribution:isAttribution(q),reserved},
+        {attribution:eligible,reserved:eligible?[]:[{key:row.key,question:q}]});
+    });
+  }
+}
+
+test('intent classifier review operator checks the submitted answer on either side of a shared link',()=>{
+  const q=memoryOwnerQuestionSchema.parse({prompt:interview,choices:sides,evidence:[{id:'interview',quote:'我来提问。'}]});
+  const refusal={...q,choices:[sides[0],{...sides[1],answer:'不发给对方'}]};
+  const classify=(presented:MemoryOwnerQuestion,second:MemoryOwnerQuestion)=>
+    classifyAttributionReplay(presented,[{question:q},{question:second}]).attributionOnly;
+  assert.deepEqual([classify(q,q),classify(refusal,q),classify(q,refusal)],[true,false,false]);
+});
 
 type Reassessment={
   priorCandidates:{evidence:{quote:string}[]}[];

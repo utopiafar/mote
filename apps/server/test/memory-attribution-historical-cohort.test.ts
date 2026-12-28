@@ -70,9 +70,10 @@ async function intake(f:AutonomyFixture,key:string,blocks:string[]){
   await node.materialMemoryWork.observe(material.id,['source-body'],{inputKey:original,change:'source'});
 }
 
-type History={blocks?:string[];grants?:number;ask?:string;shared?:boolean;unlinked?:boolean;failSiblings?:boolean};
+type History={blocks?:string[];grants?:number;ask?:string;shared?:boolean;unlinked?:boolean;failSiblings?:boolean;
+  intent?:{choices:OwnerQuestion['choices'];reasons:string[];presentedReason?:string}};
 
-async function historical(t:TestContext,{blocks=[dialogue],grants=1,ask=prompt,shared,unlinked,failSiblings}:History={}){
+async function historical(t:TestContext,{blocks=[dialogue],grants=1,ask=prompt,shared,unlinked,failSiblings,intent}:History={}){
   const f=await autonomyFixture(t),{node}=f,pipeline=node.memoryPipeline;
   await intake(f,'trial',blocks);
   for(let i=1;i<grants;i++)await intake(f,'peer-'+i,[log+' Entry '+i+'.']);
@@ -123,7 +124,10 @@ async function historical(t:TestContext,{blocks=[dialogue],grants=1,ask=prompt,s
     const coverage=batch.coverage!.filter(trial).map(member=>{
       const row=question(member.id,trial(member)!.quote,ask);
       row.key=member.key;
-      if(ask!==prompt)row.question.reason='This choice requires an explicit owner response.';
+      if(intent){
+        row.question.choices=intent.choices;
+        row.question.reason=intent.reasons[targets.findIndex(r=>coordinate(r)===coordinate(member))];
+      }else if(ask!==prompt)row.question.reason='This choice requires an explicit owner response.';
       return row;
     });
     if(!coverage.length)return run.call(this,options);
@@ -145,9 +149,14 @@ async function historical(t:TestContext,{blocks=[dialogue],grants=1,ask=prompt,s
       return {result,reviewReceipt:memoryReviewReceipt(result),draftOrigin:'mote'};
     }});
   });
+  // A legacy proposal can carry a separate reason from the linked coverage.
+  // Only vary its text at creation. Restore the real provider before retry.
+  const {ownerQuestions}=node.featureServices,create=ownerQuestions.create.bind(ownerQuestions);
+  const presentation=intent?.presentedReason?t.mock.method(ownerQuestions,'create',(...[ref,input]:Parameters<typeof create>)=>
+    create(ref,{...input,reason:intent.presentedReason})):undefined;
   // Only completed non-question ranges would checkpoint in the failure case.
   const restore=failSiblings?await rejectPgWrites(node.store,'memory_checkpoints'):undefined;
-  try{await pipeline.run(queued.id);}finally{phase.mock.restore();await restore?.();}
+  try{await pipeline.run(queued.id);}finally{phase.mock.restore();presentation?.mock.restore();await restore?.();}
   f.check();
   const job=await detail(f,queued.id),prior=await published(f);
   const checked=failSiblings?[]:evidence.filter(r=>!trial(r)).map(r=>r.id).sort();
@@ -278,6 +287,78 @@ async function replay(old:Wait,{priorCards=old.prior,additions=old.targets.lengt
   }
   return done;
 }
+
+const speaker='谁说自己测试了琥珀色镜片？';
+const confidence='身份只影响发言归属的可信度。';
+const interview='模拟访谈中，你是哪一方？（甲方或乙方）';
+const parties=[{id:'a',label:'甲方',answer:'甲方'},{id:'b',label:'乙方',answer:'乙方'}];
+for(const [name,ask,accept,options] of [
+  ['role clarification','模拟访谈中，你是哪一方？（测试方或采访方）',true],
+  ['speaker',speaker,true],
+  ['mixed action','谁说自己测试了琥珀色镜片，顺便帮我发布录音好吗？',false],
+  ['permission suffix',speaker+'（请同时授权公开录音）',false],
+  ['linked decision',speaker,false],
+  ['presented permission',speaker,false],
+  ['stale revision',speaker,false],
+  ['deferred',speaker,false],
+  ['missing grant',speaker,false],
+  ['review mixed publication','谁说了这句话 要不要公开录音？',false],
+  ['review embedded decision',speaker,false],
+  ['review participants',interview,true,parties],
+  ['review forwarding or refusal',interview,false,[
+    {...parties[0],answer:'发给对方'},{...parties[1],answer:'不发给对方'},
+  ]],
+  ['review indexed speaker','这段录音里，说话人甲是你吗？',true,[
+    {id:'me',label:'我',answer:'我'},{id:'other',label:'不是我',answer:'不是我'},
+  ]],
+] as const)test('intent replay '+name,async t=>{
+  // The host shares one untyped question for matching prompts and choices.
+  // The second reason can still ask for a decision invisible in the first.
+  const choices=options?[...options]:[{id:'tester',label:'测试方',answer:'测试方'},{id:'interviewer',label:'采访方',answer:'采访方'}];
+  const reasons=[confidence,name==='linked decision'?'另外请你决定下一轮用哪种镜片。':confidence];
+  if(name==='review embedded decision')reasons[1]='录音只需你决定是否公开作者身份。';
+  const presentedReason=name==='presented permission'?'需要你授权才能公开录音。':undefined;
+  const old=await historical(t,{blocks:[dialogue,second,log],ask,intent:{choices,reasons,presentedReason}});
+  const {f,job,pending,command}=old;
+  assert.deepEqual(gaps(job).map(m=>m.question?.reason),reasons);
+  assert.equal(pending.reason,presentedReason??confidence);
+  assert.deepEqual(pending.choices,choices);
+  assert.equal(old.checked.length,1,'one previously checkpointed range outside the retry');
+  f.respond(turn=>{
+    assert.ok(turn.wire.includes(ask));
+    assert.deepEqual(turn.seeds.map(s=>s.id).sort(),old.targets.map(r=>r.id).sort());
+    return {json:{memories:turn.members.map(r=>additional(r.id,old.trial(r)!.quote))}};
+  });
+  if(name==='stale revision')command.expectedRevision++;
+  if(name==='deferred'){
+    const response=await f.api('POST','/api/owner-questions/'+pending.id+'/reply',{
+      action:'defer',expectedRevision:pending.revision,requestId:randomUUID(),
+    });
+    assert.equal(response.statusCode,200,response.body);
+    assert.equal(response.json().state,'deferred');
+    command.expectedRevision=response.json().revision;
+  }
+  if(name==='missing grant')await f.node.materialMemoryWork.inputs.forgetSource(f.sourceId);
+  const grants=()=>f.node.store.db.all('SELECT * FROM memory_input_authorizations ORDER BY source_id,input_key,scope');
+  const before=await grants();
+  assert.equal(await f.node.materialMemoryWork.authorized(job),name!=='missing grant');
+  if(accept)await replay(old);
+  else{
+    const visible=await old.read();
+    const denied=await old.post();
+    assert.equal(denied.statusCode,409,denied.body);
+    assert.equal(f.calls.length,old.before);
+    assert.deepEqual(await old.read(),visible);
+    assert.deepEqual(await detail(f,job.id),job);
+    assert.deepEqual(await published(f),old.prior);
+    assert.deepEqual(await f.checkpoints(),old.checked);
+  }
+  assert.deepEqual(await grants(),before);
+  for(const table of ['owner_question_replies','context_annotations','action_proposals','voiceprint_profiles']){
+    assert.equal((await f.node.store.db.get('SELECT count(*) n FROM '+table))!.n,
+      table==='owner_question_replies'&&name==='deferred'?1:0,table);
+  }
+});
 
 for(const grants of [1,2,3,8])test(`historical canary with ${grants} automatic grant${grants===1?'':'s'} keeps prior publications and targets only the open range`,async t=>{
   const old=await historical(t,{grants,unlinked:grants===2});

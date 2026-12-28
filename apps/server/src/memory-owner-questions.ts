@@ -208,7 +208,7 @@ export async function installMemoryOwnerQuestions({questions,continuations,mater
    if(q.provider.id!==provider.id||q.provider.version!==provider.version||q.operationId!=='memory:'+jobId||
      q.state!=='open'||q.revision!==expectedRevision||q.messages.some(message=>message.role==='user')||q.continuationId)
     throw new StoreError('Memory question changed',409);
-   return {materialRef:q.materialRef,prompt:q.prompt};
+   return {materialRef:q.materialRef,prompt:q.prompt,choices:q.choices,reason:q.reason};
   },
   retireProposal:({jobId,questionId,expectedRevision})=>questions.supersede(questionId,{
    operationId:'memory:'+jobId,provider,expectedRevision,

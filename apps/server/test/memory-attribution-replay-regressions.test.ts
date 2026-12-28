@@ -536,6 +536,105 @@ test('E4 a deferral before the first worker proposal read preserves private work
   assert.deepEqual(await f.checkpoints(),[a.id,b.id].sort());
 });
 
+// Reproduce @2's generation tuple and prompt-only proposal view during
+// setup. Keep the actual persisted question, read catalog, grants, phase
+// writes and command handling. Remove both overrides before reopening.
+async function withV2<T>(f:AutonomyFixture,setup:(keys:ReadonlyMap<string,string>)=>Promise<T>){
+  const p=f.node.memoryPipeline,resolve=p['resolveGeneration'],handler=p['ownerQuestions'];
+  assert.ok(handler?.proposal);
+  const read=handler.proposal,keys=new Map<string,string>();
+  handler.proposal=async scope=>{
+    const {materialRef,prompt}=await read.call(handler,scope);
+    return {materialRef,prompt,choices:[]};
+  };
+  p['resolveGeneration']=async (...args:Parameters<typeof resolve>)=>{
+    const [job,batch]=args,{byChunk}=await resolve.call(p,...args);
+    assert.ok(batch.strategy);
+    const {workContract,extract}=batch.strategy,replay=batch.attributionReplay;
+    const scope=replay?[batch.id,replay.questionId,replay.expectedRevision,replay.parentIds??[replay.parentId]]:undefined;
+    const catalog=p['contextReadScope'](job,batch).chunks.map(c=>JSON.stringify([c.id,c.offset,c.length,c.fingerprint])).sort();
+    const contract=sha256(JSON.stringify(['memory-generation@4',workContract,extract.id,extract.version.split('.')[0],
+      [...byChunk.values()].sort(),'personal-attribution@2',scope,catalog]));
+    keys.set(batch.id,contract);
+    return {contract,byChunk};
+  };
+  try{return await setup(keys);}
+  finally{p['resolveGeneration']=resolve;handler.proposal=read;}
+}
+
+// @2 could admit a displayed permission that was missing from the linked
+// question. Preserve the exact stored proposal and revision across restart.
+const permissionReason='需要你授权才能公开录音。';
+function displayPermission(t:TestContext,f:AutonomyFixture,materialRef?:string){
+  const service=f.node.featureServices.ownerQuestions,create=service.create.bind(service);
+  return t.mock.method(service,'create',(...[ref,input]:Parameters<typeof create>)=>
+    create(ref,!materialRef||input.materialRef===materialRef?{...input,reason:permissionReason}:input));
+}
+
+for(const protectedProposal of [false,true])test('intent upgrade queued @2 replay '+
+  (protectedProposal?'preserves private work and sibling retry on refusal':'processes only the still eligible target'),async t=>{
+  const f=await autonomyFixture(t),a=await f.add('first',dialogue),b=await f.add('second','Second trial. '+dialogue);
+  const workPackage={id:'paired-trials',goal:'Compare the trials',instruction:'Keep the two speakers separate.'};
+  const {job,first,other,child}=await withV2(f,async keys=>{
+    const p=f.node.memoryPipeline;
+    const selected=await withFixtureOwnerModelWork(f.node,()=>p.create({
+      workPackage,evidenceIds:[a.id,b.id],evidenceRanges:[range(a),range(b)],
+      recipes:[SINGLE_PASS_PERSONAL_RECIPE],contextTime:at,timeZone:'UTC',
+    }));
+    const shown=protectedProposal?displayPermission(t,f,a.material.ref):undefined;
+    const {job,questions}=await historical(t,f,selected,{question:m=>question(m.id).question})
+      .finally(()=>shown?.mock.restore());
+    assert.equal(questions.length,2);
+    const [first,other]=[a,b].map(r=>commands(f,job.id,questions.find(q=>q.materialRef===r.material.ref)!));
+    assert.equal(first.pending.reason===permissionReason,protectedProposal);
+    // Only suppress the detached worker start after the real POST commits.
+    const parked=t.mock.method(p,'run',(id:string)=>p.get(id));
+    const accepted=await first.retry().finally(()=>parked.mock.restore());
+    assert.equal(accepted.statusCode,202,accepted.body);
+    const pending=(await p.get(job.id)).batches.filter(batch=>batch.status==='pending');
+    assert.equal(pending.length,1);
+    const child=await p['batch'](pending[0].id);
+    assert.ok(child.attributionReplay&&keys.has(child.attributionReplay.parentId));
+    assert.deepEqual(child.attributionReplay.requests,[first.command.requestId]);
+    assert.equal(child.attributionReplay.questionId,first.pending.id);
+    assert.equal(child.attributionReplay.expectedRevision,first.pending.revision);
+    assert.deepEqual(child.evidenceRanges,[range(a)]);
+    assert.equal(child.attempts,0);
+    return {job,first,other,child};
+  });
+  const target=protectedProposal?b:a;
+  f.respond(turn=>{
+    assert.deepEqual(turn.members.map(m=>m.id),[target.id]);
+    if(!turn.results.length&&turn.toolNames.includes('context_evidence_catalog'))
+      return {tool:'context_evidence_catalog',args:{offset:0,length:8}};
+    return {json:{memories:[observation(target.id)]}};
+  });
+  await f.restart();
+  const held=await settle(f,job.id);
+  const stopped=held.batches.find(batch=>batch.id===child.id)!;
+  if(protectedProposal){
+    assert.equal(f.calls.length,0);
+    assert.deepEqual(await f.checkpoints(),[]);
+    assert.deepEqual(await published(f),[]);
+    const retired=await f.node.store.db.get(
+      "SELECT coalesce((json->>'privateRetired')::boolean,false) retired FROM memory_jobs WHERE id=$1",[job.id]);
+    const accepted=await other.retry();
+    assert.deepEqual({reason:stopped.errorCode,retired:retired?.retired,work:held.workPackage,sibling:accepted.statusCode},
+      {reason:'memory_attribution_changed',retired:false,work:workPackage,sibling:202});
+  }else assert.equal(stopped.status,'completed',stopped.errorCode);
+  const done=protectedProposal?await settle(f,job.id):held;
+  assert.equal(done.status,'waiting_for_input');
+  assert.deepEqual(done.authorizedChunks,job.authorizedChunks);
+  for(const parent of job.batches)
+    assert.deepEqual(done.batches.find(batch=>batch.id===parent.id)?.reviewReceipt,parent.reviewReceipt);
+  const [open,assessed]=protectedProposal?[first,other]:[other,first];
+  assert.deepEqual(await open.read(),open.pending);
+  assert.equal((await assessed.read()).state,'superseded');
+  assert.deepEqual(await f.checkpoints(),[target.id]);
+  assert.deepEqual((await published(f)).map(m=>m.evidenceIds),[[target.id]]);
+  assert.equal((await f.node.store.db.get('SELECT count(*) n FROM owner_question_replies'))!.n,0);
+});
+
 // Inspect the actual successful phase before final publication can prune it.
 // The reader checks both the durable input hash and the output digest.
 async function extraction(f:AutonomyFixture,batchId:string){
@@ -553,6 +652,77 @@ async function extraction(f:AutonomyFixture,batchId:string){
   assert.equal(saved.reviewReceipt.resultHash,sha256(saved.result.answer));
   return {...row,...saved};
 }
+
+for(const protectedProposal of [false,true])test('intent upgrade recovery @2 replay '+
+  (protectedProposal?'rechecks displayed permission before reuse':'retains the neutral phase and both command receipts'),async t=>{
+  const f=await autonomyFixture(t);
+  const {old,failed,saved}=await withV2(f,async keys=>{
+    const shown=protectedProposal?displayPermission(t,f):undefined;
+    const old=await waiting(t,f,'rollback',{memories:id=>[observation(id)]}).finally(()=>shown?.mock.restore());
+    assert.equal(old.pending.reason===permissionReason,protectedProposal);
+    const failed=await failedReplay(f,old),saved=await extraction(f,failed.id);
+    assert.equal(saved.input.generation,keys.get(failed.id));
+    return {old,failed,saved};
+  });
+  const [prior]=await published(f);
+  assert.ok(prior.reviewReceipt);
+  assert.equal(f.calls.length,1);
+  await f.restart();
+  assert.equal((await old.retry()).statusCode,202,'the original request is already recorded');
+  assert.deepEqual(await extraction(f,failed.id),saved);
+  assert.deepEqual(await old.read(),old.pending);
+  const fresh={...old.command,requestId:randomUUID()};
+  const response=await f.api('POST',old.path,fresh);
+  assert.equal(response.statusCode,protectedProposal?409:202,response.body);
+  if(protectedProposal){
+    assert.deepEqual(await old.read(),old.pending);
+    assert.deepEqual(await extraction(f,failed.id),saved);
+    assert.deepEqual(await published(f),[prior]);
+    assert.deepEqual(await f.checkpoints(),[]);
+    assert.equal(f.calls.length,1);
+    return;
+  }
+  const done=await settle(f,old.job.id),child=done.batches.find(b=>b.id===failed.id)!;
+  assert.equal(done.status,'completed',done.errorCode);
+  assert.equal((await old.read()).state,'superseded');
+  assert.deepEqual(await f.checkpoints(),[old.a.id]);
+  assert.deepEqual(await f.node.memories.get(prior.id),prior);
+  assert.equal(done.memoryCount,2);
+  const added=await f.node.memories.get(child.memoryIds[0]);
+  assert.equal(added.statement,report(old.a.id).statement);
+  await f.restart();
+  for(const command of [old.command,fresh]){
+    assert.equal((await f.api('POST',old.path,command)).statusCode,202);
+    assert.equal((await f.api('POST',old.path,{...command,expectedRevision:command.expectedRevision+1})).statusCode,409);
+  }
+  const persisted=await f.node.memoryPipeline.get(done.id);
+  assert.deepEqual(persisted.memoryIds,done.memoryIds);
+  assert.deepEqual([f.calls.length,child.attempts,added.runId],[1,failed.attempts,saved.result.runId]);
+  assert.deepEqual(persisted.batches.map(b=>b.reviewReceipt),[old.job.batches[0].reviewReceipt,saved.reviewReceipt]);
+  assert.deepEqual(added.reviewReceipt,saved.reviewReceipt);
+});
+
+test('intent upgrade recovery @2 ordinary publication reuses the validated neutral receipt',async t=>{
+  const f=await autonomyFixture(t),a=await f.add('ordinary',fact,'authored');
+  f.respond(()=>({json:{memories:[observation(a.id)]}}));
+  const {failed,saved}=await withV2(f,async keys=>{
+    const failed=await failCheckpoint(f,(await f.create([a])).id);
+    const saved=await extraction(f,failed.batches[0].id);
+    assert.equal(saved.input.generation,keys.get(failed.batches[0].id));
+    return {failed,saved};
+  });
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(await published(f),[]);
+  assert.deepEqual(await f.checkpoints(),[]);
+  await f.restart();
+  assert.deepEqual(await extraction(f,failed.batches[0].id),saved);
+  const done=await ordinaryRetry(f,failed.id);
+  assert.equal(done.status,'completed',done.errorCode);
+  assert.deepEqual(await f.checkpoints(),[a.id]);
+  const cards=await published(f);
+  assert.deepEqual(cards.map(c=>c.statement),[observation(a.id).statement]);
+  assert.deepEqual([f.calls.length,cards[0].runId,cards[0].reviewReceipt],[1,saved.result.runId,saved.reviewReceipt]);
+});
 
 test('E5a a new replay command after checkpoint rollback reuses the successful extraction and both command receipts',async t=>{
   const f=await autonomyFixture(t);

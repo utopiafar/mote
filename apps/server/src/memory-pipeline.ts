@@ -1,4 +1,4 @@
-import {assessmentCheck,attributionInput,attributionInstruction,attributionIssue,attributionPolicyVersion,isAttribution,personalAttribution,type AttributionCheck} from './memory-attribution.js';
+import {assessmentCheck,attributionInput,attributionInstruction,attributionIssue,attributionPolicyVersion,classifyAttributionReplay,personalAttribution,type AttributionCheck} from './memory-attribution.js';
 import {isDeepStrictEqual} from 'node:util';
 import {asyncEvery,asyncFilter,asyncMap,asyncSome} from './async-collections.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
@@ -1617,26 +1617,26 @@ export class MemoryPipeline {
       for(const id of source.memoryIds)linkedIds.add(id);
       for(const row of source.coverage??[]){
         if(row.state!=='needs_owner_input'||row.questionId!==scope.questionId)continue;
-        if(!row.question||row.question.purpose==='decision'||
-          !isAttribution(row.question)||row.imageTarget||row.materialRef!==proposal.materialRef)throw conflict();
+        if(!row.question||row.imageTarget||row.materialRef!==proposal.materialRef)throw conflict();
         const chunk=source.chunks.find(c=>c.id===row.id&&c.offset===row.offset&&c.length===row.length&&c.fingerprint===row.fingerprint);
         if(!chunk||targets.some(t=>t.key===chunk.key)||!job.authorizedChunks.some(c=>c.key===chunk.key))throw conflict();
         const {member}=await this.ownerQuestionScope(job.id,source.id,row.anchorKey,scope);
         if(member.materialRef!==row.materialRef||member.fingerprint!==row.fingerprint)throw conflict();
         targets.push(chunk);
-        gaps.push({key:row.anchorKey,question:row.question});
+        gaps.push({key:row.anchorKey,question:row.question,reason:row.reason});
         for(const id of row.memoryIds)linkedIds.add(id);
       }
     }
-    // Older material-level deduplication could link paraphrases. The
-    // original proposal must be present and every linked intent must pass.
-    if(!gaps.some(gap=>gap.question.prompt===proposal.prompt))throw conflict();
     // Each parent must already allow every target. Combining target sets
     // never unions distinct read grants or re-enables a blocked image.
     const grants=catalogs.slice(1).map(entries=>new Set(entries.map(chunk=>chunk.key)));
     const common=catalogs[0].filter(chunk=>grants.every(keys=>keys.has(chunk.key)));
     if(!targets.length||targets.some(chunk=>!common.some(c=>c.key===chunk.key))||
        (await this.unchecked(targets)).length!==targets.length)throw conflict();
+    // Losing intent eligibility invalidates this attempt alone. Admission
+    // maps this to 409 and a queued worker keeps the parent evidence live.
+    if(!classifyAttributionReplay(proposal,gaps).attributionOnly)
+      throw new ExecutionFailure('permanent','memory_attribution_changed');
     const images=await memoryImageLocators(this.store,common.map(c=>c.id));
     const readRanges=common.filter(c=>!images.has(c.id)).map(({id,offset,length})=>({id,offset,length}));
     return {parent,parents,targets,gaps,readRanges,linkedIds:[...linkedIds]};
@@ -2654,10 +2654,22 @@ export class MemoryPipeline {
         if(reusePriorExtraction)await this.assertContextReadScope(job,batch,observedReadChunks(extracted.result));
         input.question=reviewQuestion+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:'');
         let result=extracted.result,reviewReceipt:MemoryReviewReceipt|undefined;
+        // A saved review skips the model callback. Rebuild the current
+        // question checks from its input and apply them to the final result
+        // as well. The reviewer can still reject unvalidated draft claims.
+        const draft=directExtraction?(resumeReviewFromExtraction?extracted.rawDraft:undefined):extracted.result;
+        const draftCheck=!replayCheck&&autonomous&&this.options.phases.review&&draft
+          ?assessmentCheck(await coverageFor(draft),draft,false):undefined;
+        const reviewCheck=replayCheck??(draftCheck&&(draftCheck.gaps.length||draftCheck.reserved?.length)?{
+          gaps:draftCheck.gaps.filter(gap=>!draftCheck.reserved?.some(r=>r.key===gap.key)),
+          reserved:draftCheck.reserved,final:false,
+        }:undefined);
         if(this.options.phases.review&&directExtraction){
           reviewReceipt=memoryReviewReceiptSchema.parse(extracted.reviewReceipt);
           const expectedPolicy=selected?'recipe-selected-review@1':'direct-extraction@1';
-          if(reviewReceipt.decision!=='not_required'||reviewReceipt.policy!==expectedPolicy||reviewReceipt.resultHash!==sha256(result.answer))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
+          if(reviewReceipt.decision!=='not_required'||reviewReceipt.policy!==expectedPolicy||
+            reviewReceipt.draftRunId!==result.runId||reviewReceipt.resultHash!==sha256(result.answer))
+            throw new ExecutionFailure('permanent','memory_phase_output_invalid');
         }else if(this.options.phases.review){
           await yieldTurn();await assertGrant();
           if(await this.generationContract(job,batch,chunks)!==generationContract)throw new ExecutionFailure('waiting','ambient_context_changed',0);
@@ -2666,13 +2678,6 @@ export class MemoryPipeline {
             try{
               const validDraft=extracted.result;result=validDraft;
               if(!replayCheck)delete input.memoryReviewRepair;
-              // The independent reviewer may reject proposals in a draft.
-              // Only preserve validated observations from its own decision.
-              const draftCheck=autonomous?assessmentCheck(await coverageFor(validDraft),validDraft,false):undefined;
-              const reviewCheck=replayCheck??(draftCheck?.gaps.length?{
-                gaps:draftCheck.gaps.filter(gap=>!draftCheck.reserved?.some(r=>r.key===gap.key)),
-                reserved:draftCheck.reserved,final:false,
-              }:undefined);
               for(let reviewAttempt=0;reviewAttempt<2;reviewAttempt++){
                 reviewAttemptNumber=reviewAttempt+1;
                 try{
@@ -2727,7 +2732,7 @@ export class MemoryPipeline {
                 result=filtered;reviewReceipt=memoryReviewReceipt(filtered);
               }
             }
-            if(replayCheck&&await attributionIssue(replayCheck,result,await coverageFor(result),workMembers!,job.materialRefs,this.options.memories))
+            if(reviewCheck&&await attributionIssue(reviewCheck,result,await coverageFor(result),workMembers!,job.materialRefs,this.options.memories))
               throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
             await yieldTurn();
             if(!await observeCurrent(async ()=>{await validateArtifacts();const readChunks=observedReadChunks(result);await this.assertContextReadScope(job,batch,readChunks);await this.retainReadDependencies(batch.id,readChunks);} ))throw new ExecutionFailure('waiting','interrupted');

@@ -14,7 +14,7 @@ const origin=(record:CaptureRecord)=>record.provenance?.uri?.split('#')[0]??reco
 const label=/(?:^|[\s[(])(?:speaker|participant|voice|说话人|发言人|讲话人)[ _-]*(?:[\dA-Z]+|[一二三四五六七八九十甲乙丙丁])?\s*(?:[\])]|[：:])/iu;
 const quoted=/“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|(?<!\p{L})'[^'\n]*'(?!\p{L})/gu;
 const firstPerson=/^\s*(?:I\b|我)/iu;
-export const outsideQuotations=(text:string)=>text.replace(quoted,' ');
+export const outsideQuotations=(text:string,placeholder=' ')=>text.replace(quoted,placeholder);
 
 // Only after an explicit self-identification by position. The label locates
 // the turn, it never supplies the identity. Require the whole utterance.
