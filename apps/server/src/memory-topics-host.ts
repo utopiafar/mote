@@ -1,4 +1,3 @@
-import {asyncMap,asyncEvery} from './async-collections.js';
 import {withQueryAuthority} from './query-authority.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {z} from 'zod';
@@ -51,15 +50,33 @@ export class MemoryTopicsHost {
    execute:async(step,signal,grant)=>{
     const input=step.input as unknown as Input,admissionId=control.currentId;
     if(!admissionId)throw new ExecutionFailure('blocked','topic_admission_missing');
-    const assert=async ()=>{await grant.assert();if(!await this.current(step))throw new ExecutionFailure('stale','topic_input_changed');await control.assertCurrent({id:input.selection.connection.id,fingerprint:input.selection.connection.fingerprint});const memories=await asyncMap(input.memories,async saved=>await options.memories.get(saved.id));await options.assertReadable(memories);await host.assertEvidence(memories.flatMap(memory=>memory.evidenceIds));};
+    const assert=async ()=>{
+     await grant.assert();
+     if(!await this.current(step))throw new ExecutionFailure('stale','topic_input_changed');
+     await control.assertCurrent({id:input.selection.connection.id,fingerprint:input.selection.connection.fingerprint});
+     const memories=await this.pinned(input);
+     await options.assertReadable(memories);
+     await host.assertEvidence(memories.flatMap(memory=>memory.evidenceIds));
+    };
     await assert();return await this.context.run({input,assert},async ()=>await topics.classify({operationId:step.id,classifierId,memoryIds:input.memories.map(memory=>memory.id)},{admissionId,signal,assertCurrent:assert,commit:async write=>await grant.commit(write)}));
    },commit:()=>{},classify:error=>error instanceof ExecutionFailure?error:error instanceof AgentTimeoutError?
     new ExecutionFailure('transient','provider_timeout'):new ExecutionFailure('blocked','topic_classification_failed'),
   }));
  }
+ private async pinned(input:Input){
+  const cards=await this.options.memories.getMany(input.memories.map(saved=>saved.id),{includeHistory:true,status:'published'});
+  return input.memories.map(saved=>{
+   const card=cards.get(saved.id);
+   if(!card||card.id!==saved.id||card.status!=='published'||card.supersededBy||card.version!==saved.version||
+      card.fingerprint!==saved.fingerprint||memoryBodyDigest(card)!==saved.digest)throw new ExecutionFailure('stale','topic_input_changed');
+   return card;
+  });
+ }
  private async current(step:ExecutionStep){
   try{const input=step.input as unknown as Input,selected=this.options.select(input.selection.profileId,input.selection.model);
-   return selected.profileId===input.selection.profileId&&selected.model===input.selection.model&&selected.connection.id===input.selection.connection.id&&selected.connection.fingerprint===input.selection.connection.fingerprint&&await asyncEvery(input.memories,async saved=>{const current=pin(await this.options.memories.get(saved.id));return current.id===saved.id&&current.version===saved.version&&current.fingerprint===saved.fingerprint&&current.digest===saved.digest;});
+   if(selected.profileId!==input.selection.profileId||selected.model!==input.selection.model||selected.connection.id!==input.selection.connection.id||selected.connection.fingerprint!==input.selection.connection.fingerprint)return false;
+   await this.pinned(input);
+   return true;
   }catch{return false;}
  }
  async enqueue(parent:ExecutionStep,memories:readonly Memory[],profileId?:string,model?:string){

@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {AgentResponseError,AgentTimeoutError,parseAnswer,validateHostOutput} from '@mote/agent';
 import {buildApp} from '../src/app.js';
+import {lockEvidence} from '../src/pg-evidence.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {TOPIC_CLASSIFICATION_INSTRUCTION} from '../src/automatic-topics.js';
 import {planGeneratedMemory,generatedMemoryOutput} from './fixtures/memory-planning.js';
@@ -14,6 +15,7 @@ async function fixture(t:TestContext){
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  let holdMemoryReview=false,interruptible=false,calls=0,checkTopicValidation=false,validatedTopics=0,hold:Promise<void>|undefined,entered:()=>void=()=>{},release:()=>void=()=>{};
  const topicFailures:Error[]=[];
+ let phaseCalls=0;
  const dependencies:NonNullable<Parameters<typeof buildApp>[1]>={backgroundWorker:false,createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async input=>{
   if(input.question.startsWith(TOPIC_CLASSIFICATION_INSTRUCTION)){
    calls++;const records=JSON.parse(input.question.slice(TOPIC_CLASSIFICATION_INSTRUCTION.length+1));entered();
@@ -39,6 +41,7 @@ async function fixture(t:TestContext){
    return answer;
   }
   if(await planGeneratedMemory(input))return {answer:'Generated plan submitted.',citations:[],trace:[],runId:randomUUID()};
+  if(input.traceContext?.phase==='extract'||input.traceContext?.phase==='review')phaseCalls++;
   if(holdMemoryReview&&input.traceContext?.phase==='review'){entered();await hold;}
   const records=await reader.evidence({ids:input.evidenceIds??[]}),record=records.find(record=>record.ocrText.includes('quiet mornings'));assert.ok(record);
   const candidate={domain:'personal',title:'Generated focus',statement:`The generated owner prefers quiet mornings [${record.id}]`,uncertainty:'Generated fixture only',admission:{layer:'memory',reason:'Explicit generated preference',scope:'Generated fixture',attribution:'user'},evidenceIds:[record.id],evidence:[{id:record.id,quote:'I prefer quiet mornings.'}]};
@@ -52,6 +55,7 @@ async function fixture(t:TestContext){
  return {get node(){return node;},headers,command,get calls(){return calls;},get validatedTopics(){return validatedTopics;},checkTopicValidation(){checkTopicValidation=true;},failNextTopic(error:Error){topicFailures.push(error);},hold(canInterrupt=false,memoryReview=false){interruptible=canInterrupt;holdMemoryReview=memoryReview;let notify!:()=>void;const started=new Promise<void>(resolve=>notify=resolve);entered=notify;hold=new Promise<void>(resolve=>release=resolve);return {started,release};},
  async intake(){await node.sources.upsert('generated-topics',{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),kind:'message',layer:'original',text:'I prefer quiet mornings.'});await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);await node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}',to_jsonb(0)) WHERE kind='material_memory_request'");await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);const job=(await node.memoryPipeline.list())[0];assert.ok(job);return node.memoryPipeline.run(job.id);},
  async settle(){for(let i=0;i<10;i++){await node.executor.tick();const ids=(await node.store.db.all("SELECT id FROM jobs WHERE kind='memory.topics'")).map(row=>String(row.id));await node.executor.drain(ids);if((await Promise.all(ids.map(async id=>!['running','waiting'].includes((await node.executor.get(id))!.state)))).every(Boolean))break;}},
+ get phaseCalls(){return phaseCalls;},
  async restart(){await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();},
  };
 }
@@ -67,6 +71,55 @@ test('actual fresh Memory publication schedules durable topics under its origina
  assert.match((await f.node.app.inject({url:'/api/context-trees',headers:f.headers})).body,/Generated quiet work/);
 });
 
+test('Memory publication leaves the operation journal available while waiting to link topics',async t=>{
+ const f=await fixture(t);await f.command('on');
+ const review=f.hold(false,true);
+ let finished=false;
+ const publication=f.intake().finally(()=>{finished=true;});
+ await review.started;
+ // A concurrent membership writer takes the tree first and needs the journal
+ // to finish. Probe its second lock without provoking a random deadlock victim.
+ const journal=await f.node.store.db.transaction(async tx=>{
+  await lockEvidence(tx,['operation-tree']);
+  review.release();
+  await t.waitFor(async()=>assert.ok(finished||await tx.get(`SELECT 1 FROM pg_locks
+    WHERE locktype='advisory' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`)),{timeout:5000});
+  return tx.get("SELECT name FROM change_sequences WHERE name='operation_changes' FOR UPDATE SKIP LOCKED");
+ },{maxRetries:0});
+ const job=await publication;await f.settle();
+ assert.equal(job.status,'completed');
+ assert.equal(job.memoryIds.length,1);
+ assert.equal(f.calls,1);
+ assert.ok(journal,'the Memory transaction held the operation journal while waiting for the operation tree');
+});
+
+test('scoped Memory retry after a publication conflict reuses saved phases and publishes once',async t=>{
+ const f=await fixture(t);await f.command('on');
+ const {memories,store}=f.node,extract=memories.extract.bind(memories);
+ let writes=0;
+ t.mock.method(memories,'extract',async (...args:Parameters<typeof extract>)=>{
+  const result=await extract(...args);
+  if(args[2]?.onSaved){
+   writes++;
+   await store.db.exec("DO $$ BEGIN RAISE EXCEPTION 'generated SQL canary' USING ERRCODE='40P01'; END $$");
+  }
+  return result;
+ });
+ const failed=await f.intake(),[batch]=failed.batches,phases=f.phaseCalls;
+ assert.equal(writes,1);assert.ok(phases>0);assert.equal(f.calls,0);
+ assert.equal(batch.status,'failed');assert.equal(batch.errorCode,'memory_publication_failed');
+ assert.equal(batch.failureReceipt?.causeCode,'40P01');
+ assert.doesNotMatch(JSON.stringify(batch.failureReceipt),/generated SQL canary/);
+ assert.equal((await memories.list()).length,0);
+ await f.restart();
+ const response=await f.node.app.inject({method:'POST',url:'/api/memory-jobs/'+failed.id+'/retry',headers:f.headers,payload:{batchId:batch.id}});
+ assert.equal(response.statusCode,202);
+ await t.waitFor(async()=>assert.equal((await f.node.memoryPipeline.get(failed.id)).status,'completed'),{timeout:5000});
+ await f.settle();
+ assert.equal(f.phaseCalls,phases);assert.equal(f.calls,1);
+ assert.equal((await f.node.memories.list()).length,1);
+});
+
 test('bare and wrapped topic output reach Agent validation before a corrected classification publishes',async t=>{
  const f=await fixture(t);f.checkTopicValidation();await f.command('on');
  const done=await f.intake();assert.equal(done.status,'completed');await f.settle();
@@ -75,6 +128,22 @@ test('bare and wrapped topic output reach Agent validation before a corrected cl
  assert.equal((await f.node.store.db.get("SELECT count(*) n FROM pipeline_work_queue WHERE kind='topic_batch'"))!.n,1);
  assert.ok((await f.node.memories.list()).length>0,'topic validation preserves published Memory');
  assert.match((await f.node.app.inject({url:'/api/context-trees',headers:f.headers})).body,/Generated quiet work/);
+});
+
+for(const typed of [true,false])test(`topic failure receipt distinguishes ${typed?'typed host validation':'untyped failure'} without storing prose`,async t=>{
+ const f=await fixture(t),detail='host_validation generated diagnostic canary';
+ f.failNextTopic(typed?new AgentResponseError(detail,'host_validation'):new Error(detail));
+ await f.command('on');
+ const job=await f.intake();await f.settle();
+ assert.equal(job.status,'completed');
+ const [step]=(await f.node.executor.list({operationId:'memory:'+job.id,kind:'memory.topics'})).items;
+ assert.equal(step.state,'blocked');
+ const receipt=await f.node.executor.failure(step.id);
+ assert.ok(receipt);
+ assert.equal(receipt.code,'topic_classification_failed');
+ assert.doesNotMatch(JSON.stringify(receipt),/diagnostic canary/);
+ assert.equal(receipt.causeCode,typed?'host_validation':undefined);
+ assert.equal(f.calls,1);
 });
 
 test('a topic model timeout retries within the original admission and only publishes once',async t=>{

@@ -9,6 +9,13 @@ import {visibleCaptureSql} from './file-access.js';
 
 type ChunkRow={id:string;text:string;start_ms:number|null;end_ms:number|null;metadata:string};
 
+// The legacy BIGINT offsets order chunks by whole millisecond, then seq.
+// Exact sub-millisecond intervals travel with the immutable chunk metadata,
+// which participates in reuse identity and is preserved by text corrections.
+export function fileChunkTimes(row:Pick<ChunkRow,'start_ms'|'end_ms'>,metadata:{startMs?:number;endMs?:number}){
+  return {startMs:metadata.startMs??row.start_ms,endMs:metadata.endMs??row.end_ms};
+}
+
 function noticesBySegment(transcript:Transcript){
   const result=new Map<number,NonNullable<TranscriptionEvidence['notices']>>();
   const segments=transcript.segments;
@@ -51,10 +58,12 @@ export async function writeFileTranscriptChunks(store:Store,captureId:string,art
     const original=correction?rows[ordinal]:undefined;
     const {speaker,uncertain,overlap,documentLocation,imageLocation}=segment;
     const untimed=!correction&&(segment.untimed||reuse.kind==='text'||reuse.kind==='image-text');
-    const start=original?original.start_ms:untimed?null:segment.startMs,end=original?original.end_ms:untimed?null:segment.endMs;
+    const start=original?original.start_ms:untimed?null:Math.floor(segment.startMs);
+    const end=original?original.end_ms:untimed?null:Math.floor(segment.endMs);
+    const exact=!untimed&&(start!==segment.startMs||end!==segment.endMs)?{startMs:segment.startMs,endMs:segment.endMs}:undefined;
     // A confirmed text edit cannot change location or speaker metadata.
     const transcription=!untimed&&transcript.transcription?{automatic:transcript.transcription.automatic,notices:notices.get(ordinal)}:undefined;
-    const metadataObj=original?JSON.parse(original.metadata):{speaker,uncertain,overlap,documentLocation,imageLocation,transcription};
+    const metadataObj=original?JSON.parse(original.metadata):{speaker,uncertain,overlap,documentLocation,imageLocation,transcription,...exact};
     const metadata=JSON.stringify(metadataObj);
     const existing=prior.get(identity(segment.text,start,end,metadata))?.shift();
     if(existing)moves.push({id:existing,seq:ordinal});

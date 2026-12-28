@@ -1,6 +1,6 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {setTimeout as delay} from 'node:timers/promises';
-import {Client, Pool, TypeOverrides, escapeIdentifier, types, type PoolClient, type PoolConfig} from 'pg';
+import {Client, DatabaseError, Pool, TypeOverrides, escapeIdentifier, types, type PoolClient, type PoolConfig} from 'pg';
 import {StoreError} from './store-error.js';
 
 export type PgPoolConfig = PoolConfig;
@@ -32,6 +32,10 @@ export function isUniqueViolation(error: unknown) { return code(error) === '2350
 export function isForeignKeyViolation(error: unknown) { return code(error) === '23503'; }
 export function isSerializationOrDeadlock(error: unknown) {
   return code(error) === '40001' || code(error) === '40P01';
+}
+/** Only expose known SQLSTATEs. Driver details can include input values. */
+export function pgFailureCode(error:unknown){
+  if(error instanceof DatabaseError&&(isSerializationOrDeadlock(error)||error.code==='22P02'))return error.code;
 }
 export function normalizePgError(cause: unknown) {
   return code(cause) === '53100' ? new StoreError('PostgreSQL storage is full', 507, {cause}) : cause;
@@ -85,6 +89,7 @@ export abstract class PgExecutor {
 class Frame {
   readonly hooks: Hook[] = [];
   readonly flush = new Set<(db:PgDatabase)=>Promise<void>>();
+  readonly journals = new Set<(db:PgDatabase)=>Promise<void>>();
   readonly projections = new Set<(db:PgDatabase)=>Promise<void>>();
   commitChecks?: Set<CommitCheck>;
   readonly staged = new Map<object,Map<unknown,unknown>>();
@@ -239,13 +244,13 @@ export class PgDatabase extends PgExecutor {
     });
   }
 
-  /** Both commands and publishers lock domain state before projection rows,
-   * regardless of which savepoint first requested a revision. */
-  beforeCommit(write:(db:PgDatabase)=>Promise<void>,phase:'domain'|'projection'='domain'){
+  /** Finish domain writes and authority rechecks before taking the journal
+   * sequence, then lock projection rows last, including across savepoints. */
+  beforeCommit(write:(db:PgDatabase)=>Promise<void>,phase:'domain'|'journal'|'projection'='domain'){
     const frame=this.context.getStore();
     if(!frame)throw Error('No active transaction');
     frame.assertActive();
-    (phase==='projection'?frame.projections:frame.flush).add(write);
+    (phase==='projection'?frame.projections:phase==='journal'?frame.journals:frame.flush).add(write);
   }
 
   /** Bind a synchronous authority check to the current write, including
@@ -317,6 +322,7 @@ export class PgDatabase extends PgExecutor {
         parent.staged.set(owner,merged);
       }
       for(const write of child.flush)parent.flush.add(write);
+      for(const write of child.journals)parent.journals.add(write);
       for(const write of child.projections)parent.projections.add(write);
       if (child.commitChecks) {
         const checks = parent.commitChecks ??= new Set();
@@ -342,6 +348,7 @@ export class PgDatabase extends PgExecutor {
       const value = await this.invoke(frame, async tx=>{
         const result=await fn(tx);
         for(const write of frame.flush)await write(this);
+        for(const write of frame.journals)await write(this);
         for(const write of frame.projections)await write(this);
         return result;
       });

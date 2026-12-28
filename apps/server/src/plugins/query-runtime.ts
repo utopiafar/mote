@@ -4,7 +4,7 @@ import {modelPrompt} from '../model-prompt.js';
 import {randomUUID} from 'node:crypto';
 import {ConversationRuntimeControls} from '../conversation-runtime-controls.js';
 import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
-import {AgentNotConfiguredError,AgentTimeoutError,AgentYieldError,createHostReportFiles,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type QueryInput} from '@mote/agent';
+import {AgentNotConfiguredError,AgentResponseError,AgentTimeoutError,AgentYieldError,createHostReportFiles,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type QueryInput} from '@mote/agent';
 import {ProviderFailure,errorDiagnostics,type InsightSnapshot,type QueryResult} from '@mote/shared';
 import type {QueryScope as ReaderQueryScope} from '../query-scope.js';
 import type {AgentRunFinalizer,ModelQueryInput,QueryRunLease} from '../query-agent.js';
@@ -373,9 +373,12 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       const wait=error instanceof ProviderFailure&&(error.details.admissionWaiting===true||error.details.category==='transient'&&error.details.code==='rate_limited')?{code:error.details.code,retryAfterMs:error.details.retryAfterMs}:error instanceof ExecutionFailure&&error.category==='waiting'?{code:error.code,retryAfterMs:error.retryAfterMs}:undefined;
       const accounting=runViolation();
       if(accounting)throw accounting;
-      retainFailureContext(error,{runId:failureRunId,phase:input.traceContext?.phase,jobId:input.traceContext?.jobId,batchId:input.traceContext?.batchId,
-        ...(error instanceof ProviderFailure?{causeCode:errorDiagnostics(error).code}:{})});
       const failure=safeError(error,{includeUpstreamRequestId:true});
+      // Only the typed exception and the diagnostic allowlist establish a
+      // response cause. Never retain model feedback or arbitrary error text.
+      retainFailureContext(error,{runId:failureRunId,phase:input.traceContext?.phase,jobId:input.traceContext?.jobId,batchId:input.traceContext?.batchId,
+        ...(error instanceof ProviderFailure?{causeCode:errorDiagnostics(error).code}:
+          error instanceof AgentResponseError&&failure.category==='agent_response'?{causeCode:failure.reason}:{})});
       trace(wait?{type:'query.waiting',runId:failureRunId,status:'waiting',payload:wait}:{type:'query.failed',runId:failureRunId,status:'failed',
         payload:{category:failure.category,reason:failure.reason,diagnostic:failure.diagnostic}});throw error;
     }),result=>({citations:result.citations.length,toolCalls:result.trace.length,activeQueries:activeQueries.size}),

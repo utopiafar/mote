@@ -256,7 +256,7 @@ export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   let memoryTopics!:MemoryTopicsHost;
   try{
     memoryTopics=new MemoryTopicsHost({store,memories,executor,control:modelAuthorization,host:modelAuthorizationHost,topics:automaticTopics,
-      assertReadable:cards=>memoryRead.assertMemoryReadable(cards),
+      assertReadable:cards=>automaticTopics.assertReadable(cards),
       select:(profileId,model)=>{const selected=modelSettings.select('memory',profileId),settings={...selected.settings,...(model?{model}:{})};return {profileId:selected.id,model:settings.model,connection:agentModelConnection({kind:'profile',id:selected.id},settings)};},query});
     await contextTrees.flush();
   }catch(error){

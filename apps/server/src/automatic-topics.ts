@@ -90,8 +90,19 @@ export class AutomaticTopics {
     }
     await this.assertInputs(result);return result;
   }
+  async assertReadable(memories:readonly Memory[]){
+    // A fenced publish pins its own lease row. Batch the exact lineage
+    // proofs within each check, never across the write or a model send.
+    if(!this.store.db.inTransaction||!this.reader.topicInputs)return this.reader.assertMemoryReadable(memories);
+    const visible=await this.reader.topicInputs([memories.map(memory=>memory.id)]);
+    for(const memory of memories){
+      const card=visible.get(memory.id);
+      if(!card||card.status!=='published'||card.supersededBy||!equal(dependency(card),dependency(memory)))
+        throw new StoreError('Topic input changed',409);
+    }
+  }
   private async assertInputs(memories:readonly Memory[]){
-    await this.reader.assertMemoryReadable(memories);
+    await this.assertReadable(memories);
     for(const memory of memories){
       const current=await this.reader.memories.get(memory.id);
       if(current.status!=='published'||current.supersededBy||!equal(dependency(current),dependency(memory)))throw new StoreError('Topic input changed',409);

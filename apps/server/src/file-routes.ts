@@ -5,7 +5,7 @@ import {navigationScopeSchema} from './context-navigation.js';
 import type {ServerDiagnostics,Operation} from './diagnostics.js';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
-import {FILE_PART_BYTES,SYNC_BLOB_MAX_BYTES,formatEvidenceRef,fileDiarizationOptionsSchema,type FileRevision} from '@mote/shared';
+import {FILE_PART_BYTES,SYNC_BLOB_MAX_BYTES,formatEvidenceRef,fileDiarizationOptionsSchema,fileEvidenceSchema,type FileRevision} from '@mote/shared';
 import {FileStore} from './files.js';
 import {FILE_THUMBNAIL_MAX_ORIGINAL_BYTES,FILE_THUMBNAIL_TYPES,acquireFileThumbnails,appendVaryHeader,etagMatches,negotiateThumbnailFormat,readAll,renderFileThumbnail,thumbnailContentType,thumbnailEtag} from './file-thumbnails.js';
 import {join} from 'node:path';
@@ -64,7 +64,23 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
   app.get('/api/files',async req=>{const q=z.object({...navigationScopeSchema.shape,mimePrefix:z.enum(['audio/','text/','image/']).optional(),query:z.string().max(2000).optional(),cursor:z.string().max(1024).optional(),limit:z.coerce.number().int().min(1).max(100).optional()}).strict().parse(req.query);if(q.sourceId)await authorize(req,q.sourceId);const bound=device(req);if(bound&&q.deviceId&&q.deviceId!==bound)throw new StoreError('File not found',404);return await files.list({...q,...(bound?{deviceId:bound}:{})});});
   app.get('/api/files/:id',async req=>{const detail=await file(req);const result={...detail,processingPolicy:await processing.explain(detail.captureId,{sourceId:detail.sourceId,mimeType:detail.item.mimeType,hasOriginal:detail.hasOriginal}),cancellation:await processing.cancellation(detail.captureId)};await fileAccess(req);return result;});
   app.get('/api/files/:id/view',async req=>{navigationScopeSchema.parse(req.query);const {id:currentId}=await fileAccess(req);const result=await files.fileView(currentId);await fileAccess(req);return result;});
-  app.get('/api/files/:id/chunks',async req=>{const {id:currentId}=await fileAccess(req);const q=z.object({...navigationScopeSchema.shape,offset:z.coerce.number().int().min(0).default(0)}).strict().parse(req.query);const items=await files.chunks(currentId,q.offset);await fileAccess(req);return {items,nextOffset:items.length===100?q.offset+100:null};});
+  app.get('/api/files/:id/chunks',async req=>{
+    const {id:currentId}=await fileAccess(req);
+    const q=z.object({...navigationScopeSchema.shape,offset:z.coerce.number().int().min(0).default(0)}).strict().parse(req.query);
+    const chunks=await files.chunks(currentId,q.offset);
+    await fileAccess(req);
+    // Installed iOS readers decode whole milliseconds. Keep exact intervals
+    // beside the strict evidence object, only on this compatibility route.
+    const items=chunks.map(chunk=>{
+      const evidence=fileEvidenceSchema.parse(chunk.fileEvidence);
+      const {startMs,endMs}=evidence;
+      const start=startMs===undefined?undefined:Math.floor(startMs);
+      const end=endMs===undefined?undefined:Math.floor(endMs);
+      if(start===startMs&&end===endMs)return chunk;
+      return {...chunk,fileEvidence:{...evidence,startMs:start,endMs:end},exactFileTiming:{startMs,endMs}};
+    });
+    return {items,nextOffset:items.length===100?q.offset+100:null};
+  });
   app.post('/api/files/:id/playback',async(req,reply)=>{
     const {id:currentId,version}=await fileAccess(req);
     const sourceId=version.source_id,issued=grants.issue(currentId,sourceId,async()=>{
