@@ -136,26 +136,31 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
     const retryJob=async (
       pipeline:MemoryPipeline,
       job:Awaited<ReturnType<MemoryPipeline['get']>>,
-      options:{modelProfileId?:string;selectedProvider?:string;quotaOnly:boolean;batchId?:string},
+      options:{modelProfileId?:string;selectedProvider?:string;quotaOnly:boolean;modelWaitOnly?:boolean},
     )=>{
       const id=job.id,operationId='memory:'+id,control=dependencies.modelAuthorizationHost.control;
       const batches=new Map(job.batches.map(batch=>[batch.id,batch]));
       return await control.manualCommand('owner-memory-retry:'+randomUUID(),[operationId],dependencies.availableModelConnections(),async ()=>{
-        for(const step of await pipeline.engine.retryableMemorySteps(operationId)){
+        const steps=await pipeline.engine.retryableMemorySteps(operationId);
+        // An exact retry clears the phase error before the parent can park.
+        // Identify parked parents first so renewal is independent of row order.
+        const parkedParents=new Set(steps.filter(step=>step.kind==='memory.batch'&&step.state==='waiting'&&
+          step.error==='background_model_authorization_required').map(step=>step.id));
+        for(const step of steps){
           const parent=step.kind==='memory.batch';
           const batch=batches.get(parent?step.id:String(step.input.batchId??''));
-          if(options.batchId&&batch?.id!==options.batchId)continue;
           const currentPhase=(step.kind==='memory.phase'||step.kind.startsWith('memory.phase.'))&&batch?.generationContract!==undefined&&step.input.generation===batch.generationContract;
           const selectingModel=(parent||currentPhase)&&batch&&options.selectedProvider!==undefined&&await pipeline.retrySelectsModel(job,batch,options.selectedProvider,options.quotaOnly);
-          if(options.quotaOnly&&!selectingModel)continue;
-          if(!await control.stepAuthority(step.id)){await control.bindCurrentStep(step);continue;}
-          const waitingForAuthority=(parent||currentPhase)&&batch?.status==='pending'&&batch.errorCode==='background_model_authorization_required'&&
-            step.state==='waiting'&&step.error==='background_model_authorization_required';
           const waitingForModel=(parent||currentPhase)&&job.status==='waiting_for_model'&&
             ['configuration_changed','model_unconfigured'].includes(job.errorCode??'')&&step.state==='blocked';
-          if(selectingModel||waitingForAuthority||waitingForModel||options.batchId&&(parent||currentPhase))await control.renewOwnerRetryAuthority(step);
+          if(options.quotaOnly&&!selectingModel)continue;
+          if(options.modelWaitOnly&&!waitingForModel)continue;
+          if(!await control.stepAuthority(step.id)){await control.bindCurrentStep(step);continue;}
+          const waitingForAuthority=batch?.status==='pending'&&batch.errorCode==='background_model_authorization_required'&&
+            parkedParents.has(batch.id)&&(parent||currentPhase&&step.state==='waiting'&&(step.error===undefined||step.error===batch.errorCode));
+          if(selectingModel||waitingForAuthority||waitingForModel)await control.renewOwnerRetryAuthority(step);
         }
-        return await pipeline.acceptRetry(id,true,options.modelProfileId,{quotaOnly:options.quotaOnly,batchId:options.batchId});
+        return await pipeline.acceptRetry(id,true,options.modelProfileId,{quotaOnly:options.quotaOnly});
       });
     };
     child.post('/api/memory-jobs/retry-failed',{bodyLimit:8192},async(req,reply)=>{
@@ -217,8 +222,11 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
           continue;
         }
         try{
-          // Strictly same-model retry (no modelProfileId escalation).
-          const accepted=await retryJob(pipeline,job,{quotaOnly:false});
+          // Retrying failed work preserves its authority. Only an explicit
+          // model-wait selection can renew blocked steps through bulk retry.
+          const accepted=isRetryableModelWait
+            ?await retryJob(pipeline,job,{quotaOnly:false,modelWaitOnly:true})
+            :await pipeline.acceptRetry(job.id,true);
           void accepted.completion.catch(()=>{});
           jobIds.push(job.id);
         }catch(error){
@@ -258,7 +266,10 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       }
       const {modelProfileId,batchId}=z.object({modelProfileId:modelProfileIdSchema.optional(),batchId:z.string().uuid().optional()}).parse(req.body??{});
       const quotaOnly=target==='provider-quota';
-      if(batchId&&(target!==undefined||modelProfileId!==undefined))throw new StoreError('A batch retry requires the current model profile',400);
+      if(batchId){
+        dependencies.assertOwner(req);
+        if(target!==undefined||modelProfileId!==undefined)throw new StoreError('A batch retry requires the current model profile',400);
+      }
       if(quotaOnly&&modelProfileId===undefined)throw new StoreError('Select a replacement model profile for quota-waiting Memory work',400);
       const job=await pipeline.get(id);
       if(job.status==='superseded')throw new StoreError('Superseded memory job cannot be retried',409);
@@ -269,10 +280,19 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
         await dependencies.retryTopics(operationId);
         return reply.code(202).send(job);
       }
+      if(batchId){
+        const step=await pipeline.engine.get(batchId);
+        if(step?.kind!=='memory.batch'||step.operationId!==operationId||step.input.jobId!==id||step.input.batchId!==batchId)
+          throw new StoreError('Selected Memory batch is not available for retry',409);
+        // Resolve the original authority without renewing it. The executor
+        // applies current exclusions and the switch to the batch and reset phases.
+        if(!await dependencies.modelAuthorizationHost.control.stepAuthority(batchId))
+          throw new StoreError('Original Memory authorization unavailable',409);
+        const accepted=await pipeline.acceptRetry(id,true,undefined,{batchId});
+        void accepted.completion.catch(()=>{});return reply.code(202).send(accepted.job);
+      }
       const selectedProvider=modelProfileId===undefined?undefined:dependencies.modelSettings.select('memory',modelProfileId).settings.provider;
-      // The retry can select a different model. Renew the owner grant for the
-      // exact batch being retried, and for a parked phase of its current generation.
-      const accepted=await retryJob(pipeline,job,{modelProfileId,selectedProvider,quotaOnly,batchId});
+      const accepted=await retryJob(pipeline,job,{modelProfileId,selectedProvider,quotaOnly});
       void accepted.completion.catch(()=>{});return reply.code(202).send(accepted.job);
     });
   });
