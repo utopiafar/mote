@@ -5,6 +5,7 @@ import {recordingMemoryRecipe} from '../src/connectors/recording-memory.js';
 import {RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
 import {askQuery} from './helpers/query-run.js';
+import {ingestMessage} from './fixtures/memory-attribution-review.js';
 import {at,autonomyFixture,dialogue,fact,observation,prompt,question,quote,range,type AutonomyFixture} from './fixtures/memory-autonomy.js';
 
 const ask=(id:string)=>({json:{memories:[],coverage:[question(id)]}});
@@ -18,6 +19,56 @@ async function noDeclaration(f:AutonomyFixture){
     assert.equal((await f.node.store.db.get('SELECT count(*) n FROM '+table))!.n,0,table);
   }
 }
+
+const splitRoles=[{id:'a',label:'甲方',answer:'甲方'},{id:'b',label:'乙方',answer:'乙方'}];
+const interview='模拟访谈中，你是哪一方？（甲方或乙方）';
+for(const [name,ask,purpose,open,choices] of [
+  ['role clarification','模拟对话中，你是哪一方？（出题方或猜题方）',undefined,false],
+  ['permission','模拟对话中，你是哪一方？（请同时授权公开录音）',undefined,true],
+  ['owner decision','下一轮比赛你想代表哪一方？','decision',true],
+  ['author','谁写了这条谜语？','attribution',false],
+  ['mixed action','谁写了这条谜语，顺便帮我发布到公告栏好吗？','attribution',true],
+  ['review mixed permission','谁写了这条谜语 我可以把它发到群里吗？',undefined,true],
+  ['review adjacent permission','谁写了这条谜语我可以把它发到群里吗？','attribution',true],
+  ['review participants',interview,undefined,false,splitRoles],
+  ['review refusal',interview,undefined,true,[splitRoles[0],{...splitRoles[1],answer:'不发给对方'}]],
+  ['review yes or no','这句话是你说的吗？','attribution',false,[
+    {id:'yes',label:'是',answer:'我'},{id:'no',label:'否',answer:'不是我'},
+  ]],
+] as const)test('intent fresh default E '+name,async t=>{
+  const f=await autonomyFixture(t),{node}=f,span='我来念自己写的谜语。';
+  const {id,material}=await ingestMessage(f,'riddle','出题方：'+span+'\n猜题方：我猜是月亮。');
+  const row=question(id,span,ask);
+  row.question.purpose=purpose;
+  row.question.reason='录音只标出了双方的角色。';
+  row.question.choices=choices?[...choices]:[{id:'setter',label:'出题方',answer:'出题方'},{id:'solver',label:'猜题方',answer:'猜题方'}];
+  // Try to drop the question on reassessment. Restore it if the host demands a repair.
+  let dropped=false;
+  f.respond(turn=>{
+    const {memoryWork}=turn.task as {memoryWork:{untrustedAttribution?:{questions:{prompt:string}[]}}};
+    if(!memoryWork.untrustedAttribution||dropped)return {json:{memories:[],coverage:[row]}};
+    dropped=true;
+    assert.deepEqual(memoryWork.untrustedAttribution.questions.map(q=>q.prompt),[ask]);
+    assert.deepEqual(turn.seeds.map(seed=>seed.id),[id]);
+    return {json:{memories:[],coverage:[{key:row.key,state:'no_candidates'}]}};
+  });
+  assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true),1);
+  const [queued]=await node.memoryPipeline.list();
+  const job=await node.memoryPipeline.run(queued.id);f.check();
+  assert.deepEqual(job.recipes,[SINGLE_PASS_PERSONAL_RECIPE]);
+  assert.equal(job.automaticGrants?.length,1);
+  assert.equal(job.batches[0].reviewReceipt?.decision,'not_required');
+  assert.equal(job.status,open?'waiting_for_input':'completed',job.errorCode);
+  if(!open)assert.ok(dropped,'the extractor must actually reassess the proposed question');
+  const pending=await f.questions(job.id);
+  assert.deepEqual(pending.map(q=>[q.state,q.prompt,q.reason,q.choices,q.evidence]),
+    open?[['open',ask,row.question.reason,row.question.choices,[{id,quote:span,ref:material.ref}]]]:[]);
+  assert.deepEqual(job.batches.flatMap(b=>b.coverage??[]).map(m=>[m.id,m.state,m.questionId]),
+    [[id,open?'needs_owner_input':'no_candidates',pending[0]?.id]]);
+  assert.equal(job.memoryCount,0);
+  assert.deepEqual(await f.checkpoints(),open?[]:[id]);
+  await noDeclaration(f);
+});
 
 // This control also exercises the same adapter and quote validation on the base
 // revision, independently of the new handling of clarification requests.

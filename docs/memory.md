@@ -47,6 +47,20 @@ Ready-input packages use capacity packing through [memory-pipeline.ts](../apps/s
 
 The existing shared owner-question service retains versioned questions and responses. Obsolete source, binding or authorization state retires a question. An answer can support a continuation; it cannot certify identity or publish a draft by itself. This service should support necessary clarification without interrupting every uncertain background interpretation.
 
+### Read-only attribution review after an upgrade
+
+Use the classifier from the deployed server build with the full, authorized `GET /api/owner-questions/:id` response as `proposal` and its `GET /api/memory-jobs/:id` detail as `job`. Keep both in memory. Include every linked waiting member across batches, even when prompts differ.
+
+```js
+import { classifyAttributionReplay } from './apps/server/dist/memory-attribution.js'
+
+const linked = job.batches.flatMap(batch => batch.coverage ?? [])
+  .filter(row => row.state === 'needs_owner_input' && row.questionId === proposal.id)
+const { presented, members, matched, attributionOnly } = classifyAttributionReplay(proposal, linked)
+```
+
+Record only the dispositions. `members` follows input order and `matched` requires an exact prompt match on at least one link. Leave incomplete, ambiguous or mixed cases pending. A true `attributionOnly` describes intent alone. Independently verify the complete link set, operation, provider, open revision, deferrals and replies, material freshness, strategy, original grants, common scope and checkpoints. Evidence and publication checks still apply. Never probe by submitting a retry or an answer.
+
 ## Query and disclosure
 
 `EvidenceReader` is shared by Web, MCP and the Agent bridge. It does not remember prior authorization; every read applies current credentials, source/device/time scope, privacy and deletion state. Context navigation refs describe a query, not a grant. Reconstructing one still checks the original anchor, and a deleted anchor cannot silently resolve to a newer head.
