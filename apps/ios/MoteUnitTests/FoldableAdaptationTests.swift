@@ -385,11 +385,12 @@ final class FoldableAdaptationTests: XCTestCase {
         host.pump()
 
         let afterSwitchB = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
-        XCTAssertEqual(ObjectIdentifier(afterSwitchB), initialID, "Switching plugin route should reuse the WKWebView")
+        XCTAssertNotEqual(ObjectIdentifier(afterSwitchB), initialID, "Switching to a different plugin destination must isolate WKWebView identity so history is clean")
         XCTAssertTrue(
             host.waitUntil { afterSwitchB.url?.absoluteString.contains("#/plugins/ledger") == true },
             "Switching plugin page in split-pane must load the new URL instead of staying on \(afterSwitchB.url?.absoluteString ?? "nil")"
         )
+        XCTAssertFalse(afterSwitchB.canGoBack, "Plugin B must start with clean backForwardList (not polluted with Plugin A)")
 
         // Direct switch from Plugin B (mobile) -> 中央工作台 (shell)
         box.route = "#/chat"
@@ -398,7 +399,7 @@ final class FoldableAdaptationTests: XCTestCase {
         host.pump()
 
         let afterSwitchShell = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
-        XCTAssertEqual(ObjectIdentifier(afterSwitchShell), initialID, "Switching mobile -> shell should reuse the WKWebView")
+        XCTAssertNotEqual(ObjectIdentifier(afterSwitchShell), ObjectIdentifier(afterSwitchB), "Switching mobile -> shell must isolate WKWebView identity so history is clean")
         XCTAssertTrue(
             host.waitUntil {
                 afterSwitchShell.url?.absoluteString.contains("embed=shell") == true
@@ -406,6 +407,310 @@ final class FoldableAdaptationTests: XCTestCase {
             },
             "Switching to shell workbench must reload with embed=shell#/chat, got: \(afterSwitchShell.url?.absoluteString ?? "nil")"
         )
+        XCTAssertFalse(afterSwitchShell.canGoBack, "Shell workbench must start with clean backForwardList (not polluted with Plugin B)")
+    }
+
+    // MARK: - BACK15 P1: Explicit destination switches isolate history & exit cleanly via onBack without stale closures
+
+    func testBack15DestinationSwitchesIsolateHistoryAndExitCleanlyOnBack() throws {
+        let server = try LoopbackHTMLServer()
+        defer { server.stop() }
+
+        let service = "dev.mote.ios.back15-dest.\(UUID().uuidString)"
+        setenv("MOTE_TEST_CONNECTION_SERVICE", service, 1)
+        defer { unsetenv("MOTE_TEST_CONNECTION_SERVICE") }
+
+        let store = try MoteStorage.connectionStore()
+        try store.save(StoredConnection(
+            serverUrl: server.origin,
+            token: "back15-token",
+            credentialId: "back15-cred",
+            scope: "owner",
+            deviceId: "back15-dev",
+            deviceName: "Back15 Test",
+            connectedAt: Date()
+        ))
+        defer { try? store.clear() }
+
+        var backLog: [String] = []
+        let box = CentralWebRouteBox(
+            route: "#/plugins/climate",
+            title: "气候地图",
+            embedMode: "mobile",
+            onBack: { backLog.append("v1") }
+        )
+        let host = HostedView(
+            rootView: CentralWebRouteHarness(box: box),
+            size: CGSize(width: 951, height: 669),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular
+        )
+        defer { host.tearDown() }
+
+        let webViewA = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        let idA = ObjectIdentifier(webViewA)
+        XCTAssertTrue(
+            host.waitUntil(timeout: 5.0) {
+                webViewA.url?.absoluteString.contains("#/plugins/climate") == true
+                    && Self.evalString("document.readyState", in: webViewA, host: host) == "complete"
+            },
+            "Plugin A did not finish loading"
+        )
+
+        // 1. Explicit sidebar destination switch: Plugin A -> Plugin B
+        box.route = "#/plugins/ledger"
+        box.title = "消费账本"
+        box.embedMode = "mobile"
+        host.pump()
+
+        let webViewB = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        let idB = ObjectIdentifier(webViewB)
+        XCTAssertNotEqual(idB, idA, "Switching Plugin A -> Plugin B must create a clean WKWebView identity")
+        XCTAssertTrue(
+            host.waitUntil(timeout: 5.0) {
+                webViewB.url?.absoluteString.contains("#/plugins/ledger") == true
+                    && Self.evalString("document.readyState", in: webViewB, host: host) == "complete"
+            },
+            "Plugin B did not finish loading"
+        )
+        XCTAssertFalse(webViewB.canGoBack, "Plugin B must not inherit Plugin A in backForwardList")
+        XCTAssertEqual(Self.evalInt("window.history.length", in: webViewB, host: host), 1, "Plugin B history.length must be 1")
+
+        // Back on Plugin B at root must invoke onBack cleanly and NOT navigate back to Plugin A
+        Self.triggerGoBack(in: webViewB, host: host)
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { backLog.count == 1 }, "Back at Plugin B root must invoke onBack instead of loading Plugin A")
+        XCTAssertEqual(backLog, ["v1"])
+        XCTAssertTrue(webViewB.url?.absoluteString.contains("#/plugins/ledger") == true, "Plugin B must not revert to Plugin A")
+
+        // 2. Explicit sidebar destination switch: Plugin B (mobile) -> 中央工作台 (shell)
+        box.route = "#/chat"
+        box.title = "中央工作台"
+        box.embedMode = "shell"
+        host.pump()
+
+        let webViewShell = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        let idShell = ObjectIdentifier(webViewShell)
+        XCTAssertNotEqual(idShell, idB, "Switching mobile -> shell must create a clean WKWebView identity")
+        XCTAssertTrue(
+            host.waitUntil(timeout: 5.0) {
+                webViewShell.url?.absoluteString.contains("embed=shell") == true
+                    && webViewShell.url?.absoluteString.contains("#/chat") == true
+                    && Self.evalString("document.readyState", in: webViewShell, host: host) == "complete"
+            },
+            "Shell workbench did not finish loading"
+        )
+        XCTAssertFalse(webViewShell.canGoBack, "Shell workbench must not inherit Plugin B in backForwardList")
+        XCTAssertEqual(Self.evalInt("window.history.length", in: webViewShell, host: host), 1, "Shell history.length must be 1")
+
+        // Back at shell root must invoke onBack cleanly without loading Plugin B inside 中央工作台
+        Self.triggerGoBack(in: webViewShell, host: host)
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { backLog.count == 2 }, "Back at shell root must invoke onBack instead of loading Plugin B")
+        XCTAssertEqual(backLog, ["v1", "v1"])
+        XCTAssertTrue(webViewShell.url?.absoluteString.contains("#/chat") == true, "Shell must not load prior plugin on back")
+
+        // 3. Ordinary in-page history + overlay inside the same destination must unwind step-by-step then exit via LATEST onBack closure!
+        _ = Self.evalString("window.location.hash = '#/library'; 'ok'", in: webViewShell, host: host)
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { webViewShell.url?.absoluteString.contains("#/library") == true })
+        _ = Self.evalString("window.location.hash = '#/materials/1'; window.__overlayOpen = true; window.__moteHandleBack = function(){ if (window.__overlayOpen) { window.__overlayOpen = false; return true; } return false; }; 'ok'", in: webViewShell, host: host)
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { webViewShell.url?.absoluteString.contains("#/materials/1") == true })
+
+        // Step 1: closes overlay only
+        Self.triggerGoBack(in: webViewShell, host: host)
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { Self.evalString("String(window.__overlayOpen)", in: webViewShell, host: host) == "false" })
+        XCTAssertEqual(backLog.count, 2, "Closing in-page overlay must not call native onBack")
+        XCTAssertTrue(webViewShell.url?.absoluteString.contains("#/materials/1") == true, "Closing overlay must stay on reader route")
+
+        // Step 2: unwinds reader -> library via WKWebView.goBack()
+        Self.triggerGoBack(in: webViewShell, host: host)
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { webViewShell.url?.absoluteString.contains("#/library") == true }, "Back from reader should return to #/library")
+        XCTAssertEqual(backLog.count, 2, "Navigating in-page history must not call native onBack")
+
+        // Step 3: unwinds library -> chat via WKWebView.goBack()
+        Self.triggerGoBack(in: webViewShell, host: host)
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { webViewShell.url?.absoluteString.contains("#/chat") == true }, "Back from library should return to #/chat")
+        XCTAssertEqual(backLog.count, 2, "Navigating in-page history back to root must not call native onBack")
+
+        // Swap onBack closure without changing destination to prove zero stale closures!
+        box.onBack = { backLog.append("v2") }
+        host.pump()
+
+        // Step 4: at root (canGoBack == false), must call LATEST onBack closure ("v2")
+        XCTAssertFalse(webViewShell.canGoBack, "After unwinding in-page history to root, canGoBack must be false")
+        Self.triggerGoBack(in: webViewShell, host: host)
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { backLog.count == 3 }, "Back at root after unwinding in-page history must invoke onBack")
+        XCTAssertEqual(backLog, ["v1", "v1", "v2"], "Native back must invoke the latest onBack closure (no stale closure)")
+    }
+
+    // MARK: - BACK15 P1 + Medium 1: Same destination preserves WKWebView, draft, scroll, route, and history across resize/rotation/theme
+
+    func testBack15SameDestinationPreservesWebViewDraftScrollAndRouteAcrossResizeRotationAndTheme() throws {
+        let server = try LoopbackHTMLServer()
+        defer { server.stop() }
+
+        let service = "dev.mote.ios.back15-same.\(UUID().uuidString)"
+        setenv("MOTE_TEST_CONNECTION_SERVICE", service, 1)
+        defer { unsetenv("MOTE_TEST_CONNECTION_SERVICE") }
+
+        let store = try MoteStorage.connectionStore()
+        try store.save(StoredConnection(
+            serverUrl: server.origin,
+            token: "back15-same-token",
+            credentialId: "back15-same-cred",
+            scope: "owner",
+            deviceId: "back15-same-dev",
+            deviceName: "Back15 Same Test",
+            connectedAt: Date()
+        ))
+        defer { try? store.clear() }
+
+        let box = CentralWebRouteBox(route: "#/chat", title: "中央工作台", embedMode: "shell", colorScheme: .light)
+        let host = HostedView(
+            rootView: CentralWebRouteHarness(box: box),
+            size: CGSize(width: 402, height: 874),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular
+        )
+        defer { host.tearDown() }
+
+        let webView = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        let initialID = ObjectIdentifier(webView)
+        XCTAssertTrue(
+            host.waitUntil(timeout: 5.0) {
+                webView.url?.absoluteString.contains("#/chat") == true
+                    && Self.evalString("document.readyState", in: webView, host: host) == "complete"
+            },
+            "Initial shell page did not finish loading"
+        )
+
+        // Mutate in-page route, unsaved draft, and scroll offset
+        _ = Self.evalString(
+            "window.location.hash = '#/library'; document.getElementById('draft').value = 'BACK15-草稿保持'; window.scrollTo(0, 320); 'ok'",
+            in: webView,
+            host: host
+        )
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { webView.url?.absoluteString.contains("#/library") == true })
+        let historyBefore = Self.evalInt("window.history.length", in: webView, host: host)
+
+        // 1. Live rotation & fold resize transitions on the same destination
+        host.resize(to: CGSize(width: 874, height: 402), horizontalSizeClass: .compact, verticalSizeClass: .compact)
+        host.resize(to: CGSize(width: 951, height: 669), horizontalSizeClass: .regular, verticalSizeClass: .regular)
+        host.resize(to: CGSize(width: 402, height: 874), horizontalSizeClass: .compact, verticalSizeClass: .regular)
+
+        let afterResize = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        XCTAssertEqual(ObjectIdentifier(afterResize), initialID, "Resize/rotation on same destination must keep exact WKWebView instance")
+        XCTAssertEqual(Self.evalString("document.getElementById('draft').value", in: afterResize, host: host), "BACK15-草稿保持")
+        XCTAssertGreaterThanOrEqual(Self.evalInt("Math.round(window.scrollY)", in: afterResize, host: host), 200)
+
+        // 2. Live Dark/Light system appearance toggle on the same destination must NOT reload URL or wipe draft/scroll/route!
+        box.colorScheme = .dark
+        host.pump()
+        XCTAssertTrue(
+            host.waitUntil(timeout: 3.0) {
+                Self.evalString("document.documentElement.dataset.colorScheme", in: afterResize, host: host) == "dark"
+            },
+            "Toggling system appearance to dark must update documentElement.dataset.colorScheme in place"
+        )
+        let afterDark = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        XCTAssertEqual(ObjectIdentifier(afterDark), initialID, "Theme toggle must keep exact WKWebView instance")
+        XCTAssertEqual(Self.evalString("window.location.hash", in: afterDark, host: host), "#/library", "Theme toggle must not reload back to initial #/chat route")
+        XCTAssertEqual(Self.evalString("document.getElementById('draft').value", in: afterDark, host: host), "BACK15-草稿保持", "Theme toggle must preserve unsaved draft")
+        XCTAssertGreaterThanOrEqual(Self.evalInt("Math.round(window.scrollY)", in: afterDark, host: host), 200, "Theme toggle must preserve scroll offset")
+        XCTAssertEqual(Self.evalString("sessionStorage.getItem('mote.embed.theme')", in: afterDark, host: host), "dark", "Theme toggle must sync sessionStorage['mote.embed.theme']")
+        XCTAssertEqual(Self.evalInt("window.history.length", in: afterDark, host: host), historyBefore, "Theme toggle must not push a new history entry")
+
+        // Flip back to light
+        box.colorScheme = .light
+        host.pump()
+        XCTAssertTrue(
+            host.waitUntil(timeout: 3.0) {
+                Self.evalString("document.documentElement.dataset.colorScheme", in: afterDark, host: host) == "light"
+            },
+            "Toggling system appearance back to light must update dataset.colorScheme in place"
+        )
+        XCTAssertEqual(Self.evalString("sessionStorage.getItem('mote.embed.theme')", in: afterDark, host: host), "light")
+        XCTAssertEqual(Self.evalString("document.getElementById('draft').value", in: afterDark, host: host), "BACK15-草稿保持")
+        XCTAssertEqual(Self.evalInt("window.history.length", in: afterDark, host: host), historyBefore)
+    }
+
+    // MARK: - BACK15 Medium 4: Compact landscape leading rail background bleeds seamlessly into leading/vertical safe area
+
+    func testBack15CompactLandscapeLeadingRailBleedsIntoSafeArea() throws {
+        let service = "dev.mote.ios.back15-rail.\(UUID().uuidString)"
+        setenv("MOTE_TEST_CONNECTION_SERVICE", service, 1)
+        defer { unsetenv("MOTE_TEST_CONNECTION_SERVICE") }
+
+        let store = try MoteStorage.connectionStore()
+        try store.save(StoredConnection(
+            serverUrl: "http://127.0.0.1:18499",
+            token: "rail-token",
+            credentialId: "rail-cred",
+            scope: "owner",
+            deviceId: "rail-dev",
+            deviceName: "Rail Test",
+            connectedAt: Date()
+        ))
+        defer { try? store.clear() }
+
+        let landscapeSafe = UIEdgeInsets(top: 0, left: 59, bottom: 21, right: 59)
+        let host = HostedView(
+            rootView: CentralWebShellView(route: "#/chat", title: "中央工作台", embedMode: "shell", onBack: {})
+                .environment(\.colorScheme, .light),
+            size: CGSize(width: 874, height: 402),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .compact,
+            safeAreaInsets: landscapeSafe
+        )
+        defer { host.tearDown() }
+
+        let image = host.snapshot()
+        // Rail sits at x in [59, 107); leading notch safe area sits at x in [0, 59); bottom home-indicator safe area at y=392.
+        let railSurface = try XCTUnwrap(image.pixelRGBA(at: CGPoint(x: 82, y: 180)))
+        let leadingSafe = try XCTUnwrap(image.pixelRGBA(at: CGPoint(x: 20, y: 180)))
+        let bottomSafeUnderRail = try XCTUnwrap(image.pixelRGBA(at: CGPoint(x: 82, y: 392)))
+        XCTAssertLessThan(
+            leadingSafe.distance(to: railSurface), 0.005,
+            "Compact landscape leading rail surface must bleed into leading notch safe area (rail=\(railSurface), leadingSafe=\(leadingSafe))"
+        )
+        XCTAssertLessThan(
+            bottomSafeUnderRail.distance(to: railSurface), 0.005,
+            "Compact landscape leading rail surface must bleed into bottom safe area (rail=\(railSurface), bottomSafe=\(bottomSafeUnderRail))"
+        )
+    }
+
+    // MARK: - BACK15 Medium 2: QRScanner preview updates video rotation angle on 180-degree landscape flip without bounds change
+
+    func testBack15QRScannerUpdatesOrientationOn180DegreeLandscapeFlip() throws {
+        var simulatedOrientation: UIInterfaceOrientation = .landscapeLeft
+        let preview = QRScanner.Preview(frame: CGRect(x: 0, y: 0, width: 874, height: 402))
+        preview.orientationProvider = { simulatedOrientation }
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map(UIWindow.init(windowScene:)) ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 874, height: 402))
+        window.frame = CGRect(x: 0, y: 0, width: 874, height: 402)
+        window.addSubview(preview)
+        window.makeKeyAndVisible()
+        defer {
+            preview.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        XCTAssertEqual(preview.lastAppliedRotationAngle, 180, "Initial landscapeLeft should apply 180°")
+
+        // Simulate a direct 180° flip (.landscapeLeft -> .landscapeRight) where frame bounds stay 874x402.
+        simulatedOrientation = .landscapeRight
+        NotificationCenter.default.post(name: UIDevice.orientationDidChangeNotification, object: UIDevice.current)
+        let deadline = Date().addingTimeInterval(2.0)
+        while preview.lastAppliedRotationAngle != 0, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertEqual(preview.lastAppliedRotationAngle, 0, "180° landscape flip must update video rotation angle from 180° to 0° without bounds change")
+
+        // Verify detaching stops observing cleanly without crashing
+        preview.removeFromSuperview()
+        simulatedOrientation = .landscapeLeft
+        NotificationCenter.default.post(name: UIDevice.orientationDidChangeNotification, object: UIDevice.current)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(preview.lastAppliedRotationAngle, 0, "Detached QR preview must stop observing orientation notifications")
     }
 
     // MARK: - Review Finding 6: Bottom sheets extend surfaceRaised through Face-ID bottom safe area
@@ -648,6 +953,30 @@ final class FoldableAdaptationTests: XCTestCase {
         return model
     }
 
+    private static func evalString(_ js: String, in webView: WKWebView, host: HostedView) -> String {
+        var done = false
+        var output = ""
+        webView.evaluateJavaScript(js) { result, _ in
+            if let str = result as? String {
+                output = str
+            } else if let num = result as? NSNumber {
+                output = num.stringValue
+            }
+            done = true
+        }
+        _ = host.waitUntil(timeout: 3.0) { done }
+        return output
+    }
+
+    private static func evalInt(_ js: String, in webView: WKWebView, host: HostedView) -> Int {
+        Int(evalString(js, in: webView, host: host)) ?? -1
+    }
+
+    private static func triggerGoBack(in webView: WKWebView, host: HostedView) {
+        _ = evalString("window.moteNative && window.moteNative.goBack(); 'ok'", in: webView, host: host)
+        host.pump()
+    }
+
     private static func validInvitationJSON() -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -699,7 +1028,18 @@ private final class LoopbackHTMLServer: @unchecked Sendable {
     private static func handle(_ connection: NWConnection, queue: DispatchQueue) {
         connection.start(queue: queue)
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { _, _, _, _ in
-            let body = "<!doctype html><html><body>Mote Loopback Stub</body></html>"
+            let body = """
+            <!doctype html><html><head><meta name="theme-color" content="#f7f5f1"><script>
+            (function(){
+              var p = new URLSearchParams(location.search.slice(1));
+              var t = p.get('theme');
+              if (t === 'light' || t === 'dark') {
+                document.documentElement.dataset.colorScheme = t;
+                try { sessionStorage.setItem('mote.embed.theme', t); } catch(_) {}
+              }
+            })();
+            </script></head><body><input id="draft" type="text" value="" /><div style="height:2400px">Mote Loopback Stub</div></body></html>
+            """
             let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
             connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
                 connection.cancel()
@@ -714,11 +1054,21 @@ private final class CentralWebRouteBox {
     var route: String
     var title: String
     var embedMode: String
+    var colorScheme: ColorScheme
+    var onBack: @MainActor () -> Void
 
-    init(route: String, title: String, embedMode: String) {
+    init(
+        route: String,
+        title: String,
+        embedMode: String,
+        colorScheme: ColorScheme = .light,
+        onBack: @escaping @MainActor () -> Void = {}
+    ) {
         self.route = route
         self.title = title
         self.embedMode = embedMode
+        self.colorScheme = colorScheme
+        self.onBack = onBack
     }
 }
 
@@ -730,8 +1080,9 @@ private struct CentralWebRouteHarness: View {
             route: box.route,
             title: box.title,
             embedMode: box.embedMode,
-            onBack: {}
+            onBack: box.onBack
         )
+        .environment(\.colorScheme, box.colorScheme)
     }
 }
 

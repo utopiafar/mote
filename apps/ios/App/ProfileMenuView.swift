@@ -113,6 +113,7 @@ struct ProfileMenuView: View {
                 onBack: { screen = .menu },
                 onOpenConnection: onOpenConnection
             )
+            .id(CentralWebShellView.destinationIdentity(route: route, embedMode: embedMode))
         }
     }
 

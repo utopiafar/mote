@@ -49,6 +49,7 @@ struct QRScanner: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: Preview, coordinator: ()) {
+        uiView.stopObservingOrientation()
         uiView.startTask?.cancel()
         uiView.engine?.stop()
     }
@@ -56,6 +57,10 @@ struct QRScanner: UIViewRepresentable {
     final class Preview: UIView {
         var engine: CameraEngine?
         var startTask: Task<Void, Never>?
+        var orientationProvider: (() -> UIInterfaceOrientation)?
+        private(set) var lastAppliedRotationAngle: CGFloat = 90
+        nonisolated(unsafe) private var orientationObserver: NSObjectProtocol?
+        private var generatingDeviceOrientations = false
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
 
@@ -67,9 +72,20 @@ struct QRScanner: UIViewRepresentable {
 
         required init?(coder: NSCoder) { nil }
 
+        deinit {
+            if let observer = orientationObserver {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            updateVideoOrientation()
+            if window != nil {
+                startObservingOrientation()
+                updateVideoOrientation()
+            } else {
+                stopObservingOrientation()
+            }
         }
 
         override func layoutSubviews() {
@@ -77,10 +93,43 @@ struct QRScanner: UIViewRepresentable {
             updateVideoOrientation()
         }
 
+        func startObservingOrientation() {
+            guard orientationObserver == nil else { return }
+            if !generatingDeviceOrientations {
+                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+                generatingDeviceOrientations = true
+            }
+            orientationObserver = NotificationCenter.default.addObserver(
+                forName: UIDevice.orientationDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.updateVideoOrientation()
+                    // Scene interface orientation may commit one turn after UIDevice posts.
+                    DispatchQueue.main.async { [weak self] in
+                        self?.updateVideoOrientation()
+                    }
+                }
+            }
+        }
+
+        func stopObservingOrientation() {
+            if let observer = orientationObserver {
+                NotificationCenter.default.removeObserver(observer)
+                orientationObserver = nil
+            }
+            if generatingDeviceOrientations {
+                UIDevice.current.endGeneratingDeviceOrientationNotifications()
+                generatingDeviceOrientations = false
+            }
+        }
+
         func updateVideoOrientation() {
-            guard let connection = previewLayer.connection else { return }
-            let orientation = window?.windowScene?.interfaceOrientation ?? .portrait
+            let orientation = orientationProvider?() ?? window?.windowScene?.interfaceOrientation ?? .portrait
             let angle = Self.rotationAngle(for: orientation)
+            lastAppliedRotationAngle = angle
+            guard let connection = previewLayer.connection else { return }
             if connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle {
                 connection.videoRotationAngle = angle
             }
