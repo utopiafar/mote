@@ -9,7 +9,10 @@ export type MemoryOwnerWorkScope={job:{id:string;modelProfileId?:string;modelOve
 export type MemoryOwnerContinuationRequest={evidenceIds:string[];evidenceRanges:EvidenceRange[];recipes?:MemoryStrategyRef[];contextTime:string;timeZone?:string;modelProfileId?:string;modelOverride?:string;originKey:string;batchCharacters?:number};
 export type AttributionProposal={jobId:string;questionId:string;expectedRevision:number};
 export type MemoryOwnerQuestionHandler={
-  proposal?:(scope:AttributionProposal)=>Promise<Pick<MemoryOwnerQuestion,'prompt'|'choices'|'reason'>&{materialRef?:string}>;
+  proposal?:(scope:AttributionProposal)=>Promise<Pick<MemoryOwnerQuestion,'prompt'|'choices'|'reason'|'purpose'>&{
+    materialRef?:string;evidence?:import('@mote/shared').OwnerQuestion['evidence'];
+    origin?:{batchId:string;anchorKey:string;question?:MemoryOwnerQuestion;reason?:string};
+  }>;
   retireProposal?:(scope:AttributionProposal)=>Promise<void>;
   create:(input:{job:{id:string};batchId:string;member:MemoryWorkMember;question:MemoryOwnerQuestion})=>string|Promise<string>;pending:(jobId:string)=>boolean|Promise<boolean>};
 

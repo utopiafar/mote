@@ -188,6 +188,8 @@ export interface QueryHooks {
    * `requiresToolUse` marks a rejection that cannot be repaired by rewriting the answer alone: the model must call
    * the required read-only tool (for example read_image) again before returning the product. */
   validateOutput?: (answer: AgentAnswer) => Promise<HostOutputIssue|undefined> | HostOutputIssue | undefined;
+  /** A host workflow may reserve fewer corrections when this is already a follow-up turn. */
+  maxOutputRepairs?: 0 | 1 | 2;
   /** A validated extraction used by independent Memory review for compact edits. */
   memoryReviewDraft?: import('./host/memory-output-edits.js').MemoryReviewDraft;
   /** Host-only live fact for repair prompts. While true, even an output-limit repair must allow the read-only

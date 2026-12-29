@@ -4,6 +4,7 @@ import {RANGE_SELECTION_PERSONAL_RECIPE} from '../src/memory-range-selection-pol
 import {askQuery} from './helpers/query-run.js';
 import {autonomyFixture,dialogue,fact,observation,quote,range,type AutonomyFixture} from './fixtures/memory-autonomy.js';
 import {ingestMessage,possible,published,questionOnly,roster,scope,supported,tentative,uncertainty} from './fixtures/memory-attribution-review.js';
+import {assessment,checked} from './fixtures/memory-semantic.js';
 
 const english={
   dialogue,quote,roster,scope,uncertainty,tentative,title:'K7 lens test',
@@ -67,6 +68,9 @@ for(const [source,question,draft,action] of [
 
 const agreement='The K7 bench register lists the visiting technician as the amber lens tester.';
 const disagreement='The visiting technician was absent from K7. A substitute tested the amber lens.';
+const trialAssessment=(candidate:ReturnType<typeof observation>)=>({json:{
+  memories:[candidate],coverage:[checked('T01',[0])],attributionAssessments:[assessment('T01','attribution_only')],
+}});
 for(const [account,conflict] of [[agreement,false],[disagreement,true]] as const){
   for(const cite of [false,true]){
     test('Q5 '+(conflict?'conflicting':'agreeing')+' account, '+(cite?'read and cited':'read only'),async t=>{
@@ -81,7 +85,7 @@ for(const [account,conflict] of [[agreement,false],[disagreement,true]] as const
         if(!asked){asked=true;return questionOnly(a.id);}
         for(const peer of [b,c])if(!turn.results.some(page=>page.includes(peer.text)))return {tool:'context_evidence',args:range(peer)};
         const candidate=proposed?neutral:match;proposed=true;
-        return {json:{memories:[candidate]}};
+        return trialAssessment(candidate);
       });
       const job=await f.run((await f.create([a],[b,c])).id);
       assert.ok(proposed);assert.equal(job.status,'completed',job.errorCode);
@@ -96,7 +100,7 @@ for(const [samePassage,subject] of [[true,'the event in the corrected passage'],
   test('Q6 correcting the K7 speaker preserves '+subject,async t=>{
     const f=await autonomyFixture(t);
     const second='I checked the blue filter at D3.',shift='Only the night operator checked the blue filter at D3.';
-    const {a,b,card}=await supported(f,(key,text,role)=>f.add(key,text+'\n'+(role==='authored'?shift:'Speaker B: '+second),role));
+    const {a,b,card}=await supported(f,trialAssessment,(key,text,role)=>f.add(key,text+'\n'+(role==='authored'?shift:'Speaker B: '+second),role));
     const ownerUncertainty='I do not know who spoke.';
     const change=await f.api('POST','/api/memories/'+card.id+'/correct',{version:card.version,title:'K7 attendance',
       statement:'The visiting technician was absent.',uncertainty:ownerUncertainty});

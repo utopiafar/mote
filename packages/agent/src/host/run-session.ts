@@ -102,6 +102,10 @@ export function outputRepairPrompt(input: QueryInput, error: AgentResponseError,
   });
 }
 
+function outputRepairLimit({maxOutputRepairs}: QueryInput) {
+  return maxOutputRepairs === 0 || maxOutputRepairs === 1 || maxOutputRepairs === 2 ? maxOutputRepairs : MAX_OUTPUT_REPAIRS;
+}
+
 /** Shared engine-independent output/repair loop. The caller owns one unchanged
  * active budget and same runtime handle, including all correction requests. */
 export async function resolveHostOutput(options: {
@@ -119,6 +123,7 @@ export async function resolveHostOutput(options: {
   let repairBase: ReturnType<typeof prepareMemoryRepair>;
   let patchError: string|undefined;
   let lastFullCandidate: string|undefined;
+  const repairLimit = outputRepairLimit(options.input);
   for (let repair = 0;; repair++) {
     let outcome: RuntimeOutcome;
     try {
@@ -211,7 +216,7 @@ export async function resolveHostOutput(options: {
       }
     }
     reportTrace(options.input, {runId: options.runId, type: 'validation.failed', stage: 'validating', phase: 'completed', step: repair + 1, status: 'rejected', payload: {reason: error.reason}});
-    if (error.reason === 'tools_unverified' || error.reason === 'tool_failure' || repair >= MAX_OUTPUT_REPAIRS) throw error;
+    if (error.reason === 'tools_unverified' || error.reason === 'tool_failure' || repair >= repairLimit) throw error;
     options.assertCurrent();
     rejected = error;
   }
@@ -249,7 +254,7 @@ export interface HostSessionAssembly {
 
 /** Host-only owner. No registry, configuration transaction or product commit. */
 class ManagedHostRunSession implements HostRunSession {
-  readonly repairLimit = MAX_OUTPUT_REPAIRS;
+  get repairLimit() { return outputRepairLimit(this.dependencies.input); }
   repairs = 0;
   readonly port: HostRunPort;
   private controller = new AbortController();

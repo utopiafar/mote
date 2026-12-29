@@ -3,8 +3,10 @@ import {randomUUID} from 'node:crypto';
 import test,{type TestContext} from 'node:test';
 import {materialId} from '../src/materials.js';
 import {SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
+import {memoryTargetAnchor} from '../src/memory-work-contract.js';
 import {at,autonomyFixture,dialogue,fact,observation,prompt,question,quote,range,type AutonomyFixture} from './fixtures/memory-autonomy.js';
 import {commands,historical,waiting} from './fixtures/memory-historical-wait.js';
+import {assessment,checked} from './fixtures/memory-semantic.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
 import {roster} from './fixtures/memory-attribution-review.js';
 
@@ -128,7 +130,9 @@ async function replay(f:AutonomyFixture,old:Awaited<ReturnType<typeof seed>>){
       if(old.authored)candidate.admission.attribution='third_party';
       return {...candidate,evidence:[{id:m.id,quote:old.span,offset:m.offset+old.text(m).indexOf(old.span)}]};
     });
-    return {json:{memories}};
+    const targets=old.targets.map((_,i)=>memoryTargetAnchor(i));
+    return {json:{memories,coverage:targets.map((key,i)=>checked(key,[i])),
+      attributionAssessments:[...targets.map(key=>assessment(key,'attribution_only')),assessment('presented','attribution_only')]}};
   });
   const response=await old.retry();
   if(response.statusCode===409){
@@ -232,7 +236,9 @@ test('R9 same-operation replay is atomic across parents even on publication fail
   const old=await seed(t,f,shapes[50]);
   assert.equal(old.targets.length,2);
   const restore=await rejectPgWrites(f.node.store,'memory_checkpoints');
-  f.respond(turn=>({json:{memories:turn.members.map(m=>observation(m.id,quote,'A participant reported testing a lens.'))}}));
+  f.respond(turn=>({json:{memories:turn.members.map(m=>observation(m.id,quote,'A participant reported testing a lens.')),
+    coverage:[checked('T01',[0]),checked('T02',[1])],
+    attributionAssessments:[assessment('T01','attribution_only'),assessment('T02','attribution_only'),assessment('presented','attribution_only')]}}));
   try{
     const result=await old.retry();assert.equal(result.statusCode,202,result.body);
     const done=await f.node.memoryPipeline.run(old.job.id);f.check();

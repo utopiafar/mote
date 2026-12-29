@@ -7,7 +7,7 @@ import type {QueryInput} from '@mote/agent';
 import {sourceContentTime,sourceIdSchema,type CaptureRecord,type QueryResult} from '@mote/shared';
 import {StoreError,sha256} from '../evidence-store.js';
 
-import {memoryRelationSchema,type Memory} from '../memory-schema.js';
+import {memoryRelationSchema,memorySchema,type Memory} from '../memory-schema.js';
 import {reportsEventOnly} from '../memory-attribution-proof.js';
 import {locateMemoryQuote} from '../memory-validation.js';
 import {memoryReadRanges,type MemoryReadRange} from '../memory-read-context.js';
@@ -146,7 +146,7 @@ export class MemoryDeletions {
       if(visited.has(current.id))return;
       if(depth>256||visited.size>=1000)throw new StoreError('Memory deletion lineage is too deep',409);
       path.add(current.id);
-      const evidence=z.array(z.string().uuid()).min(1).max(30).safeParse(current.evidenceIds);
+      const evidence=memorySchema.shape.evidenceIds.safeParse(current.evidenceIds);
       if(!evidence.success)throw new StoreError('Memory deletion lineage has invalid original evidence',409);
       for(const id of evidence.data){
         if(current.id!==memory.id&&!(await this.keys(id)).length)throw new StoreError('Memory deletion lineage original is unavailable',409);

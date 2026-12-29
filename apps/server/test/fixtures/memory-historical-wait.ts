@@ -7,7 +7,11 @@ import {memoryReviewReceipt,reviewMemory} from '../../src/memory-review.js';
 import {readMemoryWorkCoverage,type MemoryOwnerQuestion,type MemoryWorkMember} from '../../src/memory-work-contract.js';
 import {dialogue,question,type AutonomyFixture} from './memory-autonomy.js';
 
-type LegacyOutput={question:(member:MemoryWorkMember)=>MemoryOwnerQuestion|undefined;memories?:unknown[]|((members:MemoryWorkMember[])=>unknown[])};
+type LegacyOutput={
+  question:(member:MemoryWorkMember)=>MemoryOwnerQuestion|undefined;
+  memberReason?:(member:MemoryWorkMember)=>string|undefined;
+  memories?:unknown[]|((members:MemoryWorkMember[])=>unknown[]);
+};
 
 // Supply a generated pre-E response only for the designated direct extraction
 // phases. All writes (including legacy questions) use normal commit validation.
@@ -18,7 +22,7 @@ export async function historical(t:TestContext,f:AutonomyFixture,selected:Awaite
     const members=batch.coverage!;
     const coverage=members.flatMap(member=>{
       const question=legacy.question(member);
-      return question?[{key:member.key,state:'needs_owner_input',question}]:[];
+      return question?[{key:member.key,state:'needs_owner_input',question,reason:legacy.memberReason?.(member)}]:[];
     });
     if(!coverage.length)continue;
     const evidenceIds=batch.evidenceRanges.map(r=>r.id);

@@ -5,7 +5,8 @@ import type {OperationDetail,OwnerQuestion,QueryResult} from '@mote/shared';
 import {sha256,StoreError} from '../src/evidence-store.js';
 import {ExecutionFailure} from '../src/execution-engine.js';
 import {claimSchema,MemoryOutputValidationError} from '../src/memory.js';
-import type {MemoryJobDetail} from '../src/memory-pipeline.js';
+import {isAttribution} from '../src/memory-attribution.js';
+import type {MemoryJobDetail,MemoryPipelineQuery} from '../src/memory-pipeline.js';
 import {SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
 import {memoryReviewReceipt,reviewMemory} from '../src/memory-review.js';
 import type {Memory,MemoryReviewReceipt} from '../src/memory-schema.js';
@@ -13,6 +14,8 @@ import {memoryTargetAnchor,readMemoryWorkCoverage} from '../src/memory-work-cont
 import {at,autonomyFixture,dialogue,fact,observation,question,quote,range,type AutonomyFixture} from './fixtures/memory-autonomy.js';
 import {published} from './fixtures/memory-attribution-review.js';
 import {commands,historical,waiting} from './fixtures/memory-historical-wait.js';
+import {assessment,assertChallenge,assertNoOwnerEffects,challenge,checked,permissions} from './fixtures/memory-semantic.js';
+import {v2Reassessment} from './fixtures/memory-v2-reassessment.js';
 import {withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
 
@@ -335,11 +338,17 @@ for(const action of ['unknown','ignore'] as const)test('C2 identical declaration
   assert.equal(f.calls.length,2);assert.deepEqual(await published(f),[]);
 });
 
-async function failedReplay(f:AutonomyFixture,old:Wait,failPhase=false){
+const trialReplay={
+  coverage:[checked('T01',[0])],
+  attributionAssessments:[assessment('T01','attribution_only'),assessment('presented','attribution_only')],
+};
+
+// The @2 setup deliberately supplies only its historical neutral candidate.
+async function failedReplay(f:AutonomyFixture,old:Wait,decision?:typeof trialReplay,failPhase=false){
   const before=await f.checkpoints(),prior=await published(f),calls=f.calls.length;
   f.respond(turn=>{
     assert.deepEqual(turn.members.map(m=>m.id),[old.a.id]);
-    return {json:{memories:[report(old.a.id)]}};
+    return {json:{memories:[report(old.a.id)],...decision}};
   });
   const restore=await rejectPgWrites(f.node.store,failPhase?'memory_phase_drafts':'memory_checkpoints');
   let job;
@@ -399,7 +408,7 @@ test('E3a in-flight replay cannot publish late or leave the answered operation o
     if(target.id!==old.a.id)return {json:{memories:[observation(target.id)]}};
     entered=true;
     await release.promise;
-    return {json:{memories:[report(old.a.id)]}};
+    return {json:{memories:[report(old.a.id)],...trialReplay}};
   });
   try{
     const accepted=await old.retry();
@@ -426,7 +435,7 @@ for(const {scenario,siblings,failPhase} of [
   const old=siblings?await withSiblings(t,f):await waiting(t,f,'failed',{proposal});
   const before=await operation(t,f,old.job.id),prior=await published(f);
   const peers=old.job.batches.filter(b=>b.evidenceRanges.every(r=>r.id!==old.a.id));
-  const replay=await failedReplay(f,old,failPhase);
+  const replay=await failedReplay(f,old,trialReplay,failPhase);
   const failures=problems(await operation(t,f,old.job.id)).filter(step=>!before.steps.some(s=>s.id===step.id));
   assert.ok(failures.some(step=>step.id===replay.id&&step.state==='failed'));
   assert.equal(failures.some(step=>step.kind==='memory.extract'&&step.state==='failed'),Boolean(failPhase));
@@ -517,7 +526,7 @@ test('E4 a deferral before the first worker proposal read preserves private work
     assert.deepEqual(turn.members.map(m=>m.id),[b.id]);
     if(!turn.results.length&&turn.toolNames.includes('context_evidence_catalog'))
       return {tool:'context_evidence_catalog',args:{offset:0,length:8}};
-    return {json:{memories:[observation(b.id)]}};
+    return {json:{memories:[observation(b.id)],...trialReplay}};
   });
   const accepted=await other.retry();
   assert.deepEqual({
@@ -536,16 +545,24 @@ test('E4 a deferral before the first worker proposal read preserves private work
   assert.deepEqual(await f.checkpoints(),[a.id,b.id].sort());
 });
 
-// Reproduce @2's generation tuple and prompt-only proposal view during
-// setup. Keep the actual persisted question, read catalog, grants, phase
-// writes and command handling. Remove both overrides before reopening.
+// Reproduce @2's generation tuple during setup only. The old host did not
+// compare a displayed permission with the linked explanation. Model that
+// one discrepancy without ever discarding evidence or choices, or changing
+// the stored question. Restore the real provider before any upgrade check.
 async function withV2<T>(f:AutonomyFixture,setup:(keys:ReadonlyMap<string,string>)=>Promise<T>){
   const p=f.node.memoryPipeline,resolve=p['resolveGeneration'],handler=p['ownerQuestions'];
   assert.ok(handler?.proposal);
   const read=handler.proposal,keys=new Map<string,string>();
   handler.proposal=async scope=>{
-    const {materialRef,prompt}=await read.call(handler,scope);
-    return {materialRef,prompt,choices:[]};
+    const shown=await read.call(handler,scope);
+    if(shown.reason!==permissionReason)return shown;
+    const links=(await p['batches'](scope.jobId)).flatMap(b=>b.coverage??[]).filter(m=>m.questionId===scope.questionId);
+    assert.equal(links.length,1);
+    const [link]=links;
+    assert.ok(link.question);
+    assert.deepEqual([shown.materialRef,shown.prompt,shown.choices,shown.evidence],
+      [link.materialRef,link.question.prompt,link.question.choices,link.question.evidence.map(e=>({...e,ref:link.materialRef}))]);
+    return {...shown,reason:link.question.reason??link.reason};
   };
   p['resolveGeneration']=async (...args:Parameters<typeof resolve>)=>{
     const [job,batch]=args,{byChunk}=await resolve.call(p,...args);
@@ -560,6 +577,16 @@ async function withV2<T>(f:AutonomyFixture,setup:(keys:ReadonlyMap<string,string
   };
   try{return await setup(keys);}
   finally{p['resolveGeneration']=resolve;handler.proposal=read;}
+}
+
+// The old command recorded the question revision and parents, but no hash
+// of the presentation. Never give the old child a pin from the current host.
+async function unpinV2(f:AutonomyFixture,batchId:string){
+  const p=f.node.memoryPipeline,child=await p['batch'](batchId);
+  assert.ok(child.attributionReplay?.proposalHash);
+  delete child.attributionReplay.proposalHash;
+  await p['saveBatch'](child);
+  return child;
 }
 
 // @2 could admit a displayed permission that was missing from the linked
@@ -582,18 +609,20 @@ for(const protectedProposal of [false,true])test('intent upgrade queued @2 repla
       recipes:[SINGLE_PASS_PERSONAL_RECIPE],contextTime:at,timeZone:'UTC',
     }));
     const shown=protectedProposal?displayPermission(t,f,a.material.ref):undefined;
-    const {job,questions}=await historical(t,f,selected,{question:m=>question(m.id).question})
+    const {job,questions}=await historical(t,f,selected,{question:m=>m.id===b.id?proposal(b.id):question(a.id).question})
       .finally(()=>shown?.mock.restore());
     assert.equal(questions.length,2);
     const [first,other]=[a,b].map(r=>commands(f,job.id,questions.find(q=>q.materialRef===r.material.ref)!));
     assert.equal(first.pending.reason===permissionReason,protectedProposal);
+    assert.deepEqual(first.pending.evidence,[{id:a.id,quote,ref:a.material.ref}]);
+    assert.deepEqual(other.pending.choices,[choice]);
     // Only suppress the detached worker start after the real POST commits.
     const parked=t.mock.method(p,'run',(id:string)=>p.get(id));
     const accepted=await first.retry().finally(()=>parked.mock.restore());
     assert.equal(accepted.statusCode,202,accepted.body);
     const pending=(await p.get(job.id)).batches.filter(batch=>batch.status==='pending');
     assert.equal(pending.length,1);
-    const child=await p['batch'](pending[0].id);
+    const child=await unpinV2(f,pending[0].id);
     assert.ok(child.attributionReplay&&keys.has(child.attributionReplay.parentId));
     assert.deepEqual(child.attributionReplay.requests,[first.command.requestId]);
     assert.equal(child.attributionReplay.questionId,first.pending.id);
@@ -602,16 +631,32 @@ for(const protectedProposal of [false,true])test('intent upgrade queued @2 repla
     assert.equal(child.attempts,0);
     return {job,first,other,child};
   });
-  const target=protectedProposal?b:a;
+  const target=protectedProposal?b:a,before=await permissions(f);
+  const [open,assessed]=protectedProposal?[first,other]:[other,first];
   f.respond(turn=>{
     assert.deepEqual(turn.members.map(m=>m.id),[target.id]);
+    assert.deepEqual(turn.seeds.map(s=>s.id),[target.id]);
+    assertChallenge(turn,[{question:protectedProposal?proposal(b.id):question(a.id).question}],assessed.pending);
     if(!turn.results.length&&turn.toolNames.includes('context_evidence_catalog'))
       return {tool:'context_evidence_catalog',args:{offset:0,length:8}};
-    return {json:{memories:[observation(target.id)]}};
+    return {json:{memories:[observation(target.id)],...trialReplay}};
   });
   await f.restart();
   const held=await settle(f,job.id);
   const stopped=held.batches.find(batch=>batch.id===child.id)!;
+  // Automatic dispatch cannot pin an old command. Only a fresh request can
+  // bind the original target, and only if the display still has an origin.
+  assert.deepEqual([stopped.status,stopped.errorCode,stopped.attempts],['failed','memory_attribution_changed',0]);
+  assert.equal((await first.retry()).statusCode,202);
+  assert.equal((await f.api('POST',first.path,{...first.command,expectedRevision:first.pending.revision+1})).statusCode,409);
+  assert.deepEqual(await first.read(),first.pending);
+  assert.deepEqual(await other.read(),other.pending);
+  assert.equal(f.calls.length,0);
+  assert.deepEqual(await f.checkpoints(),[]);
+  assert.deepEqual(await published(f),[]);
+  const fresh={...first.command,requestId:randomUUID()};
+  const response=await f.api('POST',first.path,fresh);
+  assert.equal(response.statusCode,protectedProposal?409:202,response.body);
   if(protectedProposal){
     assert.equal(f.calls.length,0);
     assert.deepEqual(await f.checkpoints(),[]);
@@ -621,18 +666,29 @@ for(const protectedProposal of [false,true])test('intent upgrade queued @2 repla
     const accepted=await other.retry();
     assert.deepEqual({reason:stopped.errorCode,retired:retired?.retired,work:held.workPackage,sibling:accepted.statusCode},
       {reason:'memory_attribution_changed',retired:false,work:workPackage,sibling:202});
-  }else assert.equal(stopped.status,'completed',stopped.errorCode);
-  const done=protectedProposal?await settle(f,job.id):held;
+  }
+  const done=await settle(f,job.id);
+  const original=await f.node.memoryPipeline['batch'](child.id);
+  assert.equal(original.status,protectedProposal?'failed':'completed',original.errorCode);
+  assert.deepEqual(original.attributionReplay?.requests,protectedProposal?[first.command.requestId]:[first.command.requestId,fresh.requestId]);
+  assert.equal(Boolean(original.attributionReplay?.proposalHash),!protectedProposal);
+  assert.equal(f.calls.filter(turn=>!turn.results.length).length,1);
   assert.equal(done.status,'waiting_for_input');
   assert.deepEqual(done.authorizedChunks,job.authorizedChunks);
   for(const parent of job.batches)
     assert.deepEqual(done.batches.find(batch=>batch.id===parent.id)?.reviewReceipt,parent.reviewReceipt);
-  const [open,assessed]=protectedProposal?[first,other]:[other,first];
   assert.deepEqual(await open.read(),open.pending);
-  assert.equal((await assessed.read()).state,'superseded');
+  const retired=await assessed.read();
+  assert.equal(retired.state,'superseded');
+  assert.ok(!retired.messages.some(m=>m.role==='user'));
+  assert.equal(retired.continuationId,undefined);
   assert.deepEqual(await f.checkpoints(),[target.id]);
-  assert.deepEqual((await published(f)).map(m=>m.evidenceIds),[[target.id]]);
+  const cards=await published(f);
+  assert.deepEqual(cards.map(m=>m.evidenceIds),[[target.id]]);
+  assert.deepEqual(cards[0].evidence.map(e=>[e.id,e.quote]),[[target.id,fact]]);
+  assert.deepEqual(cards[0].admission,observation(target.id).admission);
   assert.equal((await f.node.store.db.get('SELECT count(*) n FROM owner_question_replies'))!.n,0);
+  await assertNoOwnerEffects(f,before);
 });
 
 // Inspect the actual successful phase before final publication can prune it.
@@ -653,53 +709,265 @@ async function extraction(f:AutonomyFixture,batchId:string){
   return {...row,...saved};
 }
 
+// Only the generated @2 extraction uses the old question projection. Keep
+// the real HTTP adapter, quote and coverage validation, deletion review and
+// durable phase write. @2 stored the draft *after* any reconsideration.
+function v2Extraction(t:TestContext,f:AutonomyFixture,jobId:string,mode:'replay'|'decision'|'attribution'){
+  const p=f.node.memoryPipeline,outputs=p['phaseOutputs'],run=outputs.run.bind(outputs),phases=p['options'].phases;
+  return t.mock.method(outputs,'run',async (options:Parameters<typeof run>[0])=>{
+    assert.equal(options.phase,'extract');
+    assert.equal(options.jobId,jobId);
+    const job=await p['storedJob'](jobId),batch=await p['batch'](options.batchId);
+    assert.equal(Boolean(batch.attributionReplay),mode==='replay');
+    assert.equal(batch.strategy?.review,null);
+    assert.equal(batch.chunks.length,1);
+    const [{id}]=batch.chunks,[record]=await f.node.memories.readCurrentEvidence([id]);
+    const draftKey=sha256(JSON.stringify(['memory-extraction-draft@3',options.generation,phases.skillVersion,job.configuration!.fingerprint,[],[]]));
+    const output=await run({...options,execute:async signal=>{
+      const input:MemoryPipelineQuery={...await p['modelInput'](job,batch,batch.chunks),signal,
+        modelSessionId:'memory:'+jobId+':'+batch.id+':'+options.generation+':extract',
+        traceContext:{operationId:'memory:'+jobId,jobId,batchId:batch.id,batchIndex:batch.index,attempt:1,phase:'extract'},
+        validateOutput:async value=>{
+          readMemoryWorkCoverage(value,batch.coverage!,key=>key===id?record.ocrText:undefined);
+          await f.node.memories.extract(value,'generated-autonomy',{validateOnly:true,profile:'personal',
+            workContract:'range-evaluation@1',evidenceRanges:batch.evidenceRanges});
+          return undefined;
+        }};
+      const initial=mode==='replay'?undefined:await phases.query(input);
+      let draft=initial;
+      if(mode!=='attribution'){
+        const q=question(id).question;
+        if(mode==='decision'){
+          assert.ok(initial);
+          q.purpose='decision';
+          assert.deepEqual(JSON.parse(initial.answer).coverage[0].question,q);
+          draft=await v2Reassessment(phases.query.bind(phases),input,initial,[{target:'T01',...q}]);
+        }else{
+          draft=await phases.query({...input,taskContext:{turns:[],...input.taskContext,memoryWork:{
+            ...input.taskContext?.memoryWork as object,
+            untrustedAttribution:{questions:[{target:'T01',prompt:q.prompt,evidence:q.evidence}]},
+          }}});
+        }
+      }
+      assert.ok(draft);
+      const rawDraft={...draft,trace:[]};
+      const result=await phases.review!(input,rawDraft,null,'mote',batch.strategy);
+      const reviewReceipt=memoryReviewReceipt(result);
+      assert.ok(reviewReceipt);
+      assert.equal(reviewReceipt.resultHash,sha256(result.answer));
+      assert.equal(options.inputHash,sha256(JSON.stringify(['memory-direct-extraction@1',draftKey,reviewReceipt.deletionSnapshot])));
+      assert.equal(JSON.parse(result.answer).attributionAssessments,undefined);
+      return {result,rawDraft,draftKey,reviewReceipt,draftOrigin:'mote'};
+    }});
+    // Stop before today's publication validator can interpret the old replay.
+    // The upgraded attempt below encounters a real PostgreSQL checkpoint fault.
+    if(mode==='replay')throw new ExecutionFailure('permanent','memory_publication_failed');
+    return output;
+  });
+}
+
 for(const protectedProposal of [false,true])test('intent upgrade recovery @2 replay '+
-  (protectedProposal?'rechecks displayed permission before reuse':'retains the neutral phase and both command receipts'),async t=>{
+  (protectedProposal?'rechecks displayed permission before reuse':'requires a fresh judgment and retains both command receipts'),async t=>{
   const f=await autonomyFixture(t);
   const {old,failed,saved}=await withV2(f,async keys=>{
     const shown=protectedProposal?displayPermission(t,f):undefined;
     const old=await waiting(t,f,'rollback',{memories:id=>[observation(id)]}).finally(()=>shown?.mock.restore());
     assert.equal(old.pending.reason===permissionReason,protectedProposal);
-    const failed=await failedReplay(f,old),saved=await extraction(f,failed.id);
+    const prior=await published(f),legacy=v2Extraction(t,f,old.job.id,'replay');
+    f.respond(turn=>{
+      assert.deepEqual(turn.members.map(m=>m.id),[old.a.id]);
+      const {prompt,evidence}=question(old.a.id).question;
+      assert.deepEqual(challenge(turn),{questions:[{target:'T01',prompt,evidence}]});
+      return {json:{memories:[report(old.a.id)]}};
+    });
+    let current;
+    try{
+      const accepted=await old.retry();
+      assert.equal(accepted.statusCode,202,accepted.body);
+      current=await settle(f,old.job.id);
+    }finally{legacy.mock.restore();}
+    assert.equal(current.status,'waiting_for_input');
+    const added=current.batches.filter(b=>!old.job.batches.some(parent=>parent.id===b.id));
+    assert.equal(added.length,1);
+    const [failed]=added;
+    assert.deepEqual([failed.status,failed.errorCode,failed.failureReceipt?.stepId],['failed','memory_publication_failed',failed.id]);
+    await unpinV2(f,failed.id);
+    assert.deepEqual(await old.read(),old.pending);
+    assert.deepEqual(await published(f),prior);
+    assert.deepEqual(await f.checkpoints(),[]);
+    const saved=await extraction(f,failed.id);
     assert.equal(saved.input.generation,keys.get(failed.id));
+    // The host expands the evidence IDs even in a sparse @2 result.
+    assert.deepEqual(JSON.parse(saved.rawDraft.answer),{memories:[{...report(old.a.id),evidenceIds:[old.a.id]}]});
+    assert.equal(saved.result.answer,saved.rawDraft.answer);
+    assert.ok(!Object.hasOwn(saved,'assessment'));
     return {old,failed,saved};
   });
-  const [prior]=await published(f);
+  const [prior]=await published(f),before=await permissions(f);
   assert.ok(prior.reviewReceipt);
   assert.equal(f.calls.length,1);
   await f.restart();
   assert.equal((await old.retry()).statusCode,202,'the original request is already recorded');
+  assert.equal((await f.api('POST',old.path,{...old.command,expectedRevision:old.pending.revision+1})).statusCode,409);
   assert.deepEqual(await extraction(f,failed.id),saved);
   assert.deepEqual(await old.read(),old.pending);
+  assert.equal(f.calls.length,1);
+  assert.equal((await f.node.memoryPipeline['batch'](failed.id)).attributionReplay?.proposalHash,undefined);
   const fresh={...old.command,requestId:randomUUID()};
-  const response=await f.api('POST',old.path,fresh);
-  assert.equal(response.statusCode,protectedProposal?409:202,response.body);
   if(protectedProposal){
+    const response=await f.api('POST',old.path,fresh);
+    assert.equal(response.statusCode,409,response.body);
     assert.deepEqual(await old.read(),old.pending);
     assert.deepEqual(await extraction(f,failed.id),saved);
     assert.deepEqual(await published(f),[prior]);
     assert.deepEqual(await f.checkpoints(),[]);
     assert.equal(f.calls.length,1);
+    await assertNoOwnerEffects(f,before);
     return;
   }
+  const judgments=[assessment('T01'),assessment('presented')];
+  f.respond(turn=>{
+    assert.deepEqual(turn.members.map(m=>m.id),[old.a.id]);
+    assertChallenge(turn,[question(old.a.id)],old.pending);
+    return {json:{memories:[report(old.a.id)],coverage:[checked()],attributionAssessments:judgments}};
+  });
+  const restore=await rejectPgWrites(f.node.store,'memory_checkpoints');
+  let rollback;
+  try{
+    const response=await f.api('POST',old.path,fresh);
+    assert.equal(response.statusCode,202,response.body);
+    rollback=await settle(f,old.job.id);
+  }finally{await restore();}
+  assert.equal(rollback.status,'waiting_for_input');
+  assert.equal(rollback.batches.length,2);
+  const retried=rollback.batches.find(b=>b.id===failed.id)!;
+  assert.deepEqual([retried.status,retried.errorCode,retried.failureReceipt?.stepId],['failed','memory_publication_failed',failed.id]);
+  assert.equal(retried.attempts,failed.attempts+1);
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(await old.read(),old.pending);
+  assert.deepEqual(await published(f),[prior]);
+  assert.deepEqual(await f.checkpoints(),[]);
+  const current=await extraction(f,failed.id);
+  assert.notEqual(current.input.generation,saved.input.generation);
+  assert.notEqual(current.input.inputHash,saved.input.inputHash);
+  assert.notEqual(current.result.runId,saved.result.runId);
+  assert.notEqual(current.reviewReceipt.resultHash,saved.reviewReceipt.resultHash);
+  assert.deepEqual(JSON.parse(current.result.answer),{
+    memories:[{...report(old.a.id),evidenceIds:[old.a.id]}],
+    coverage:[checked(retried.coverage![0].key)],attributionAssessments:judgments,
+  });
+  await f.restart();
+  for(const command of [old.command,fresh])assert.equal((await f.api('POST',old.path,command)).statusCode,202);
+  assert.deepEqual(await extraction(f,failed.id),current);
+  assert.deepEqual(await old.read(),old.pending);
+  assert.equal(f.calls.length,2);
+  const publish={...old.command,requestId:randomUUID()};
+  const accepted=await f.api('POST',old.path,publish);
+  assert.equal(accepted.statusCode,202,accepted.body);
   const done=await settle(f,old.job.id),child=done.batches.find(b=>b.id===failed.id)!;
   assert.equal(done.status,'completed',done.errorCode);
-  assert.equal((await old.read()).state,'superseded');
+  const retired=await old.read();
+  assert.equal(retired.state,'superseded');
+  assert.ok(!retired.messages.some(m=>m.role==='user'));
+  assert.equal(retired.continuationId,undefined);
   assert.deepEqual(await f.checkpoints(),[old.a.id]);
   assert.deepEqual(await f.node.memories.get(prior.id),prior);
   assert.equal(done.memoryCount,2);
   const added=await f.node.memories.get(child.memoryIds[0]);
   assert.equal(added.statement,report(old.a.id).statement);
   await f.restart();
-  for(const command of [old.command,fresh]){
+  for(const command of [old.command,fresh,publish]){
     assert.equal((await f.api('POST',old.path,command)).statusCode,202);
     assert.equal((await f.api('POST',old.path,{...command,expectedRevision:command.expectedRevision+1})).statusCode,409);
   }
   const persisted=await f.node.memoryPipeline.get(done.id);
   assert.deepEqual(persisted.memoryIds,done.memoryIds);
-  assert.deepEqual([f.calls.length,child.attempts,added.runId],[1,failed.attempts,saved.result.runId]);
-  assert.deepEqual(persisted.batches.map(b=>b.reviewReceipt),[old.job.batches[0].reviewReceipt,saved.reviewReceipt]);
-  assert.deepEqual(added.reviewReceipt,saved.reviewReceipt);
+  assert.deepEqual([f.calls.length,child.attempts,added.runId],[2,retried.attempts,current.result.runId]);
+  assert.deepEqual(persisted.batches.map(b=>b.reviewReceipt),[old.job.batches[0].reviewReceipt,current.reviewReceipt]);
+  assert.deepEqual(added.reviewReceipt,current.reviewReceipt);
+  assert.deepEqual(added.evidence.map(e=>[e.id,e.quote]),[[old.a.id,quote]]);
+  assert.deepEqual(added.admission,report(old.a.id).admission);
+  assert.equal((await f.node.materials.get(old.a.material.id))?.ref,old.a.material.ref);
+  await assertNoOwnerEffects(f,before);
+});
+
+// A direct @2 receipt may still contain the unrecognized question, or it
+// may contain only the neutral answer to a decision the old host challenged.
+// Neither has a current semantic judgment. Keep the ordinary control below.
+for(const purpose of ['decision','attribution'] as const)test('intent upgrade recovery @2 direct '+
+  (purpose==='decision'?'cannot lose an explicit decision after reconsideration':'must assess a retained attribution question'),async t=>{
+  const f=await autonomyFixture(t),a=await f.add('trial',dialogue);
+  const row=question(a.id),neutral=observation(a.id);
+  row.question.purpose=purpose;
+  if(purpose==='attribution')row.question.prompt='¿Quién describió la prueba de la lente ámbar en K7?';
+  assert.equal(isAttribution(row.question),purpose==='decision','verify the historical diagnostic contrast');
+  const {failed,saved}=await withV2(f,async keys=>{
+    const selected=await f.create([a]);
+    f.respond(turn=>{
+      assert.deepEqual(turn.members.map(m=>m.id),[a.id]);
+      if(f.calls.length===1)return {json:{memories:[],coverage:[row]}};
+      assert.equal(purpose,'decision');
+      assert.deepEqual(challenge(turn)?.questions,[{target:'T01',...row.question}]);
+      return {json:{memories:[neutral]}};
+    });
+    const restore=await rejectPgWrites(f.node.store,purpose==='decision'?'memory_checkpoints':'owner_questions');
+    const legacy=v2Extraction(t,f,selected.id,purpose);
+    let failed;
+    try{failed=await f.run(selected.id);}finally{legacy.mock.restore();await restore();}
+    assert.deepEqual([failed.status,failed.errorCode],['failed','memory_publication_failed']);
+    const saved=await extraction(f,failed.batches[0].id);
+    assert.equal(saved.input.generation,keys.get(failed.batches[0].id));
+    assert.ok(!Object.hasOwn(saved,'assessment'));
+    const expected=purpose==='decision'?{memories:[{...neutral,evidenceIds:[a.id]}]}:
+      {memories:[],coverage:[{...row,key:failed.batches[0].coverage![0].key}]};
+    assert.deepEqual(JSON.parse(saved.rawDraft.answer),expected);
+    assert.deepEqual(JSON.parse(saved.result.answer),expected);
+    return {failed,saved};
+  });
+  const calls=f.calls.length,before=await permissions(f);
+  assert.equal(calls,purpose==='decision'?2:1);
+  assert.deepEqual(await f.questions(failed.id),[]);
+  assert.deepEqual(await published(f),[]);
+  assert.deepEqual(await f.checkpoints(),[]);
+  await f.restart();
+  assert.deepEqual(await extraction(f,failed.batches[0].id),saved);
+  f.respond(turn=>{
+    assert.deepEqual(turn.seeds.map(s=>s.id),[a.id]);
+    if(!challenge(turn))return {json:{memories:purpose==='decision'?[neutral]:[],coverage:[row]}};
+    assert.equal(purpose,'attribution');
+    assertChallenge(turn,[row]);
+    return {json:{memories:[neutral],coverage:[checked()],attributionAssessments:[assessment('T01')]}};
+  });
+  const done=await ordinaryRetry(f,failed.id),pending=await f.questions(done.id);
+  const [batch]=done.batches,[member]=batch.coverage!;
+  assert.deepEqual(done.authorizedChunks,failed.authorizedChunks);
+  assert.equal(member.id,a.id);
+  if(purpose==='decision'){
+    assert.deepEqual([done.status,done.errorCode],['waiting_for_input','memory_owner_input_required']);
+    assert.equal(f.calls.length,calls+1);
+    assert.deepEqual(pending.map(q=>[q.state,q.revision,q.prompt,q.choices,q.reason,q.evidence]),
+      [['open',1,row.question.prompt,row.question.choices,row.question.reason,[{id:a.id,quote,ref:a.material.ref}]]]);
+    assert.deepEqual([member.state,member.questionId,member.question],['needs_owner_input',pending[0].id,row.question]);
+    assert.ok(!pending[0].messages.some(m=>m.role==='user'));
+    assert.equal(pending[0].continuationId,undefined);
+    assert.deepEqual(await f.checkpoints(),[]);
+  }else{
+    assert.equal(done.status,'completed',done.errorCode);
+    assert.equal(f.calls.slice(calls).filter(turn=>challenge(turn)).length,1);
+    assert.deepEqual(pending,[]);
+    assert.equal(member.state,'checked');
+    assert.deepEqual(await f.checkpoints(),[a.id]);
+  }
+  const cards=await published(f);
+  assert.deepEqual(cards.map(c=>[c.statement,c.admission,c.uncertainty]),[[neutral.statement,neutral.admission,neutral.uncertainty]]);
+  assert.deepEqual(cards[0].evidence.map(e=>[e.id,e.quote,e.offset]),[[a.id,fact,dialogue.indexOf(fact)]]);
+  assert.deepEqual(member.memoryIds,[cards[0].id]);
+  assert.deepEqual(cards[0].reviewReceipt,batch.reviewReceipt);
+  assert.notEqual(cards[0].runId,saved.result.runId);
+  assert.equal(batch.reviewReceipt?.decision,'not_required');
+  assert.notEqual(batch.reviewReceipt!.draftRunId,saved.result.runId);
+  assert.notEqual(batch.reviewReceipt!.resultHash,saved.reviewReceipt.resultHash);
+  await assertNoOwnerEffects(f,before);
 });
 
 test('intent upgrade recovery @2 ordinary publication reuses the validated neutral receipt',async t=>{
@@ -709,9 +977,12 @@ test('intent upgrade recovery @2 ordinary publication reuses the validated neutr
     const failed=await failCheckpoint(f,(await f.create([a])).id);
     const saved=await extraction(f,failed.batches[0].id);
     assert.equal(saved.input.generation,keys.get(failed.batches[0].id));
+    assert.ok(!Object.hasOwn(saved,'assessment'));
+    assert.deepEqual(JSON.parse(saved.result.answer),{memories:[{...observation(a.id),evidenceIds:[a.id]}]});
     return {failed,saved};
   });
   assert.equal(f.calls.length,1);
+  assert.equal(challenge(f.calls[0]),undefined);
   assert.deepEqual(await published(f),[]);
   assert.deepEqual(await f.checkpoints(),[]);
   await f.restart();
@@ -722,6 +993,9 @@ test('intent upgrade recovery @2 ordinary publication reuses the validated neutr
   const cards=await published(f);
   assert.deepEqual(cards.map(c=>c.statement),[observation(a.id).statement]);
   assert.deepEqual([f.calls.length,cards[0].runId,cards[0].reviewReceipt],[1,saved.result.runId,saved.reviewReceipt]);
+  assert.deepEqual(done.batches.map(b=>[b.id,b.attempts,b.reviewReceipt]),
+    [[failed.batches[0].id,failed.batches[0].attempts,saved.reviewReceipt]]);
+  assert.deepEqual(await f.questions(done.id),[]);
 });
 
 test('E5a a new replay command after checkpoint rollback reuses the successful extraction and both command receipts',async t=>{
@@ -729,7 +1003,7 @@ test('E5a a new replay command after checkpoint rollback reuses the successful e
   const old=await waiting(t,f,'checkpoint',{memories:id=>[observation(id)]});
   const [prior]=await published(f),[parent]=old.job.batches;
   assert.ok(prior.reviewReceipt);
-  const failed=await failedReplay(f,old),saved=await extraction(f,failed.id);
+  const failed=await failedReplay(f,old,trialReplay),saved=await extraction(f,failed.id);
   assert.equal(failed.attempts,1);
   await f.restart();
   assert.equal((await old.retry()).statusCode,202);

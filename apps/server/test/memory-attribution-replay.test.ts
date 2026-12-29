@@ -6,6 +6,7 @@ import {MemoryPhaseOutputs} from '../src/memory-phase-outputs.js';
 import {memoryReviewReceipt,reviewMemory} from '../src/memory-review.js';
 import {readMemoryWorkCoverage} from '../src/memory-work-contract.js';
 import {autonomyFixture,dialogue,observation,prompt,question,quote,type AutonomyFixture} from './fixtures/memory-autonomy.js';
+import {assessment,checked} from './fixtures/memory-semantic.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
 
 // Supply a historical direct phase output at the existing durable phase
@@ -67,6 +68,10 @@ async function historicalWait(t:TestContext,f:AutonomyFixture,partial=false,fail
 }
 
 const additional=(id:string)=>observation(id,quote,'A participant reported testing the amber lens at station K7.');
+const trialReplay=(id:string,partial=false)=>({json:{
+  memories:[...(partial?[observation(id)]:[]),additional(id)],coverage:[checked('T01',partial?[0,1]:[0])],
+  attributionAssessments:[assessment('T01','attribution_only'),assessment('presented','attribution_only')],
+}});
 const cardIds=async(f:AutonomyFixture)=>(await f.node.memories.list({layer:'all',status:'published'})).map(card=>card.id).sort();
 
 test('ordinary retry still cannot consume an unanswered historical question',async t=>{
@@ -84,7 +89,7 @@ for(const partial of [false,true])test('scoped replay is idempotent across concu
   f.respond(turn=>{
     assert.deepEqual(turn.members.map(member=>member.id),[old.target.id],'a completed sibling must never become a target');
     assert.ok(turn.wire.includes(prompt));
-    return {json:{memories:[...(partial?[observation(old.target.id)]:[]),additional(old.target.id)]}};
+    return trialReplay(old.target.id,partial);
   });
   const both=await Promise.all([old.retry(),old.retry()]);
   for(const accepted of both){
@@ -125,7 +130,7 @@ test('replay leaves an unrelated failed publication visible and untouched',async
   f.respond(turn=>{
     assert.deepEqual(turn.members.map(m=>m.id),[old.target.id]);
     assert.deepEqual(turn.seeds.map(m=>m.id),[old.target.id]);
-    return {json:{memories:[additional(old.target.id)]}};
+    return trialReplay(old.target.id);
   });
   const accepted=await old.retry();assert.equal(accepted.statusCode,202,accepted.body);
   const done=await f.node.memoryPipeline.run(old.job.id);f.check();
@@ -148,7 +153,7 @@ test('withdrawal of the original while replay is in flight prevents late publica
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   f.respond(async()=>{
     entered.resolve();await release.promise;
-    return {json:{memories:[additional(old.target.id)]}};
+    return trialReplay(old.target.id);
   });
   try{
     const accepted=await old.retry();assert.equal(accepted.statusCode,202,accepted.body);
@@ -212,7 +217,7 @@ for(const action of ['answer','defer'] as const)test('an owner '+(action==='answ
   f.respond(async turn=>{
     if(turn.members[0].id!==old.target.id)return {json:{memories:[]}}; // owner-authorized revised original
     entered.resolve();await release.promise;
-    return {json:{memories:[additional(old.target.id)]}};
+    return trialReplay(old.target.id);
   });
   // Deferring changes only the question. Evidence freshness alone cannot
   // fence a late model response in that case.
@@ -245,7 +250,7 @@ for(const action of ['answer','defer'] as const)test('an owner '+(action==='answ
 
 test('failure at the replay checkpoint rolls back publication and question retirement together',async t=>{
   const f=await autonomyFixture(t),old=await historicalWait(t,f,true);
-  f.respond(()=>({json:{memories:[additional(old.target.id)]}}));
+  f.respond(()=>trialReplay(old.target.id));
   const restore=await rejectPgWrites(f.node.store,'memory_checkpoints');
   try{
     const accepted=await old.retry();assert.equal(accepted.statusCode,202,accepted.body);

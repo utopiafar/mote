@@ -7,6 +7,7 @@ import {RANGE_SELECTION_PERSONAL_RECIPE} from '../src/memory-range-selection-pol
 import {agentModelConnection} from '../src/model-authorization-host.js';
 import {autonomyFixture,dialogue,fact,observation,question,quote,range,type AutonomyFixture} from './fixtures/memory-autonomy.js';
 import {ingestMessage,possible,published,roster,supported,uncertainty} from './fixtures/memory-attribution-review.js';
+import {assessment,checked} from './fixtures/memory-semantic.js';
 
 async function manualCall(f:AutonomyFixture){
   const a=await ingestMessage(f,'call',dialogue);
@@ -94,6 +95,10 @@ test('R1 manual extraction cannot supersede a supported claim with an inferred s
   assert.deepEqual((await published(f)).map(c=>c.id),[prior.id]);
 });
 
+const trialAssessment=(candidate:ReturnType<typeof observation>)=>({json:{
+  memories:[candidate],coverage:[checked('T01',[0])],attributionAssessments:[assessment('T01','attribution_only')],
+}});
+
 // A and C stay current. B's old quote can reach a subsequent provider request
 // only via the previous assessment, never via the new request's seeds or C.
 for(const mutation of ['unchanged','replace','withdraw after commit'] as const){
@@ -119,7 +124,7 @@ for(const mutation of ['unchanged','replace','withdraw after commit'] as const){
       }
       assert.ok(turn.results.some(page=>page.includes(c.text)));
       continued=true;
-      return {json:{memories:[observation(a.id)]}};
+      return trialAssessment(observation(a.id));
     });
     const job=await f.run((await f.create([a],[b,c])).id);
     assert.ok(!first,'a previous assessment must actually have received B');
@@ -163,7 +168,7 @@ test('R2 prior disclosure is insufficient to quote B in a fresh assessment witho
     if(!borrowed)borrowed=true;
     else if(!turn.results.some(page=>page.includes(roster)))return {tool:'context_evidence',args:range(b)};
     else reread=true;
-    return {json:{memories:[possible(a.id,b.id)]}};
+    return trialAssessment(possible(a.id,b.id));
   });
   const job=await f.run((await f.create([a],[b,c])).id);
   assert.equal(job.status,'completed',job.errorCode);
@@ -176,7 +181,7 @@ const summary='Pay for the K7 amber lens replacement';
 const all={kind:'all'} as const;
 
 async function readableMatch(f:AutonomyFixture){
-  const {card}=await supported(f,(key,text,contentRole)=>ingestMessage(f,key,text,{contentRole}));
+  const {card}=await supported(f,trialAssessment,(key,text,contentRole)=>ingestMessage(f,key,text,{contentRole}));
   await f.node.featureServices.evidenceReader.assertMemoryReadable([card]);
   return card;
 }

@@ -1,9 +1,10 @@
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
-import {fileIndexSchema,fileEvidenceSchema,memoryScopeRefSchema,attributionContextSchema,imageViewSchema} from '@mote/shared';
+import {fileIndexSchema,fileEvidenceSchema,MAX_MEMORY_EVIDENCE_REFERENCES,memoryScopeRefsSchema,attributionContextSchema,imageViewSchema} from '@mote/shared';
 import {memoryRecipeBindingSchema,memoryStrategyPinSchema,memoryIntegrationBindingSchema} from './memory-strategy-contract.js';
 
 const timestamp=z.string().max(64).datetime({offset:true});
+export const memoryEvidenceIdsSchema=z.array(z.string().uuid()).max(MAX_MEMORY_EVIDENCE_REFERENCES);
 export const memoryEvidenceSchema=z.object({
   id:z.string().uuid(),deviceId:z.string().max(200).optional(),sourceId:z.string().max(128).optional(),externalId:z.string().max(1000).optional(),revision:z.string().max(200).optional(),
   capturedAt:timestamp,receivedAt:timestamp,recordedAt:timestamp.optional(),occurredAt:timestamp.optional(),inferredAt:timestamp.optional(),
@@ -56,10 +57,10 @@ export const memorySchema=z.object({
   version:z.number().int().positive(),relations:z.array(memoryRelationSchema).max(20).optional(),supersededBy:z.string().uuid().optional(),supersededAt:timestamp.optional(),
   correction:z.object({memoryId:z.string().uuid(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),noteId:z.string().uuid()}).strict().optional(),
   domain:z.enum(['personal','coding']),coding:codingMemorySchema.optional(),
-  scopeRefs:z.array(memoryScopeRefSchema).max(30).optional(),
+  scopeRefs:memoryScopeRefsSchema.optional(),
   admission:memoryAdmissionSchema,contextPriority:z.literal('standing').optional(),reviewRunId:z.string().max(200).optional(),reviewReceipt:memoryReviewReceiptSchema.optional(),
   id:z.string().uuid(),tier:z.enum(['episode','consolidated']),kind:z.enum(['episodic','semantic','procedural']),relatedMemoryIds:z.array(z.string().uuid()).max(50).optional(),eventTime:memoryEventTimeSchema.optional(),validFrom:timestamp.optional(),validUntil:timestamp.optional(),title:z.string(),statement:z.string(),uncertainty:z.string(),
-  evidenceIds:z.array(z.string().uuid()).min(1).max(30),evidence:z.array(memoryEvidenceSchema).max(100),
+  evidenceIds:memoryEvidenceIdsSchema.min(1),evidence:z.array(memoryEvidenceSchema).max(100),
   createdAt:timestamp,updatedAt:timestamp.optional(),status:z.enum(['proposed','published','stale']),
   staleReason:z.enum(['evidence_changed','restored_archive','memory_deleted']).optional(),model:z.string().max(200),runId:z.string().max(200),
   skillVersion:z.string().max(200).optional(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),
