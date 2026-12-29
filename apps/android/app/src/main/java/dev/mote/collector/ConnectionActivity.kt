@@ -203,16 +203,6 @@ class ConnectionActivity : MoteActivity() {
         val choices = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL; isBaselineAligned = false }
         choices.addView(scan, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = moteDp(8) })
         choices.addView(choose, LinearLayout.LayoutParams(0, -2, 1f)); inviteLeft.addView(choices)
-        inviteLeft.addView(View(this).apply { MoteUi.backgroundColor(this, NativeColorRole.DIVIDER) }, LinearLayout.LayoutParams(-1, moteDp(1)).apply { topMargin = moteDp(20) })
-        inviteLeft.addView(MoteUi.action(Button(this).apply {
-            text = MoteI18n.text("还没有自己的 Mote？")
-            setOnClickListener { if (!working && !task.busy) startActivity(Intent(this@ConnectionActivity, StartUsingActivity::class.java).putExtra("firstUse", intent.getBooleanExtra("firstUse", false))) }
-        }, MoteUi.ButtonRole.TEXT))
-        inviteLeft.addView(MoteUi.action(Button(this).apply {
-            text = MoteI18n.text("连接管理与设备信息")
-            setOnClickListener { if (!working && !task.busy) advanced.visibility = if (advanced.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
-        }, MoteUi.ButtonRole.TEXT))
-        inviteLeft.addView(advanced)
 
         inviteText(inviteRight, MoteI18n.text("或粘贴邀请"), 11f).apply { MoteUi.textColor(this, NativeColorRole.MUTED); setPadding(0, moteDp(12), 0, moteDp(10)) }
         MoteUi.field(input); inviteRight.addView(input, LinearLayout.LayoutParams(-1, moteDp(130)))
@@ -225,6 +215,16 @@ class ConnectionActivity : MoteActivity() {
         invitationForm = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; isFocusableInTouchMode = true
             addView(AdaptiveTwoPaneLayout(this@ConnectionActivity, inviteLeft, inviteRight, minPaneDp = 280, primaryWeight = 0.48f, maxTotalWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP), LinearLayout.LayoutParams(-1, -2))
+            addView(View(this@ConnectionActivity).apply { MoteUi.backgroundColor(this, NativeColorRole.DIVIDER) }, LinearLayout.LayoutParams(-1, moteDp(1)).apply { topMargin = moteDp(20) })
+            addView(MoteUi.action(Button(this@ConnectionActivity).apply {
+                text = MoteI18n.text("还没有自己的 Mote？")
+                setOnClickListener { if (!working && !task.busy) startActivity(Intent(this@ConnectionActivity, StartUsingActivity::class.java).putExtra("firstUse", intent.getBooleanExtra("firstUse", false))) }
+            }, MoteUi.ButtonRole.TEXT))
+            addView(MoteUi.action(Button(this@ConnectionActivity).apply {
+                text = MoteI18n.text("连接管理与设备信息")
+                setOnClickListener { if (!working && !task.busy) advanced.visibility = if (advanced.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+            }, MoteUi.ButtonRole.TEXT))
+            addView(advanced)
         }
         reviewForm = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; isFocusableInTouchMode = true; visibility = View.GONE }
         val reviewLeft = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }

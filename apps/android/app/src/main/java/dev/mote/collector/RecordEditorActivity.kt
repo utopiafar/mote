@@ -149,6 +149,21 @@ open class RecordEditorActivity : MoteActivity() {
         primaryPane.addView(field, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(20); rightMargin = moteDp(20) })
         status = TextView(this).apply { MoteUi.type(this, NativeFontRole.SUPPORT); MoteUi.textColor(this, NativeColorRole.MUTED) }
         primaryPane.addView(status, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(20); rightMargin = moteDp(20); topMargin = moteDp(10) })
+        describeToggle = TextView(this).apply {
+            tag = "record-describe-toggle"
+            text = MoteI18n.text("资料说明"); contentDescription = MoteI18n.text("资料说明")
+            MoteUi.type(this, NativeFontRole.SUPPORT, medium = true); MoteUi.textColor(this, NativeColorRole.ACCENT)
+            val icon = getDrawable(MoteGlyph.PLUS.drawable)!!.mutate().apply { setTint(NativeColorRole.ACCENT.color()); setBounds(0, 0, moteDp(16), moteDp(16)) }
+            setCompoundDrawablesRelative(icon, null, null, null); compoundDrawablePadding = moteDp(6)
+            NativePresentationStyles.bind(this, "record-describe-icon") { view ->
+                (view as TextView).compoundDrawablesRelative.firstOrNull()?.setTint(NativeColorRole.ACCENT.color())
+            }
+            minHeight = moteDp(48); gravity = Gravity.CENTER_VERTICAL; isFocusable = true; visibility = View.GONE
+            background = MoteUi.clickable(this@RecordEditorActivity, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTAINER, false)
+            setPadding(moteDp(4), 0, moteDp(8), 0)
+            setOnClickListener { describeExpanded = true; renderDescribe() }
+        }
+        primaryPane.addView(describeToggle, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(20); rightMargin = moteDp(20); topMargin = moteDp(8) })
 
         attachmentsView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         companionPane = LinearLayout(this).apply {
@@ -208,20 +223,6 @@ open class RecordEditorActivity : MoteActivity() {
                 minLines = 2; minHeight = moteDp(76); minimumHeight = minHeight
                 setPadding(moteDp(12), moteDp(10), moteDp(12), moteDp(10))
             } }
-        }
-        describeToggle = TextView(this).apply {
-            tag = "record-describe-toggle"
-            text = MoteI18n.text("资料说明"); contentDescription = MoteI18n.text("资料说明")
-            MoteUi.type(this, NativeFontRole.SUPPORT, medium = true); MoteUi.textColor(this, NativeColorRole.ACCENT)
-            val icon = getDrawable(MoteGlyph.PLUS.drawable)!!.mutate().apply { setTint(NativeColorRole.ACCENT.color()); setBounds(0, 0, moteDp(16), moteDp(16)) }
-            setCompoundDrawablesRelative(icon, null, null, null); compoundDrawablePadding = moteDp(6)
-            NativePresentationStyles.bind(this, "record-describe-icon") { view ->
-                (view as TextView).compoundDrawablesRelative.firstOrNull()?.setTint(NativeColorRole.ACCENT.color())
-            }
-            minHeight = moteDp(48); gravity = Gravity.CENTER_VERTICAL; isFocusable = true
-            background = MoteUi.clickable(this@RecordEditorActivity, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTAINER, false)
-            setPadding(moteDp(4), 0, moteDp(8), 0)
-            setOnClickListener { describeExpanded = true; renderDescribe() }
         }
         description.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -284,14 +285,26 @@ open class RecordEditorActivity : MoteActivity() {
     }
     private fun renderDescribe() {
         val expanded = describeExpanded
-        attachmentsView.removeView(describeToggle); attachmentsView.removeView(description)
-        attachmentsView.addView(describeToggle, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(if (attachmentsView.childCount == 0) 0 else 10) })
-        attachmentsView.addView(description, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(if (attachmentsView.childCount == 1) 0 else 10) })
+        val alreadyLast = description.parent === attachmentsView &&
+            attachmentsView.childCount > 0 &&
+            attachmentsView.getChildAt(attachmentsView.childCount - 1) === description
+        val siblingCount = if (alreadyLast) attachmentsView.childCount - 1 else attachmentsView.childCount
+        val expectedMargin = moteDp(if (siblingCount == 0) 0 else 10)
+        if (!alreadyLast) {
+            (description.parent as? android.view.ViewGroup)?.removeView(description)
+            attachmentsView.addView(description, LinearLayout.LayoutParams(-1, -2).apply { topMargin = expectedMargin })
+        } else {
+            val lp = description.layoutParams as? LinearLayout.LayoutParams
+            if (lp != null && lp.topMargin != expectedMargin) {
+                lp.topMargin = expectedMargin
+                description.layoutParams = lp
+            }
+        }
         val recording = RecordingSession.snapshot().active
         describeToggle.visibility = if (!recording && !expanded && hasContent()) View.VISIBLE else View.GONE
         description.visibility = if (!recording && expanded) View.VISIBLE else View.GONE
         if (::companionPane.isInitialized) {
-            val hasCompanion = attachments.length() > 0 || notes.pendingMedia().length() > 0 || describeToggle.visibility == View.VISIBLE || description.visibility == View.VISIBLE
+            val hasCompanion = attachments.length() > 0 || notes.pendingMedia().length() > 0 || description.visibility == View.VISIBLE
             companionPane.visibility = if (hasCompanion) View.VISIBLE else View.GONE
         }
     }
@@ -354,9 +367,19 @@ open class RecordEditorActivity : MoteActivity() {
         out.putBoolean("saveAfterRecording", saveAfterRecording)
         out.putBoolean("describeExpanded", describeExpanded)
         if (::contentScroll.isInitialized) out.putInt("editorScrollY", contentScroll.scrollY)
-        if (ready && ::field.isInitialized) out.putString("editorDraftText", field.text.toString())
-        if (ready && ::description.isInitialized) out.putString("editorDraftDesc", description.text.toString())
+        if (ready && ::field.isInitialized && ::description.isInitialized) {
+            val draftText = field.text.toString()
+            val draftDesc = description.text.toString()
+            if (draftText.length + draftDesc.length <= MAX_BUNDLE_DRAFT_CHARS) {
+                out.putString("editorDraftText", draftText)
+                out.putString("editorDraftDesc", draftDesc)
+            }
+        }
         super.onSaveInstanceState(out)
+    }
+
+    companion object {
+        private const val MAX_BUNDLE_DRAFT_CHARS = 8_192
     }
 
     @Deprecated("Native in-memory configuration retention")

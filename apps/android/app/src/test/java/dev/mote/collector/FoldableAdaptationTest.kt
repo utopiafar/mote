@@ -8,12 +8,18 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Insets
 import android.graphics.Rect
+import android.os.Bundle
 import android.os.Looper
+import android.os.Parcel
 import android.view.DisplayCutout
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.webkit.WebBackForwardList
+import android.webkit.WebHistoryItem
+import android.webkit.WebView
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -26,15 +32,19 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowWebView
 import java.time.Duration
+import java.util.function.Consumer
 
 /**
  * TDD & regression contract for foldable, multi-size, cutout, IME, and state-retention
  * adaptation across Mote's native Android surfaces.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(application = MoteApplication::class, shadows = [AssistantHostApplicationShadow::class, AssistantHostSecretBoxShadow::class], sdk = [35])
+@Config(application = MoteApplication::class, shadows = [AssistantHostApplicationShadow::class, AssistantHostSecretBoxShadow::class, FoldableRestoringWebViewShadow::class], sdk = [35])
 @LooperMode(LooperMode.Mode.PAUSED)
 class FoldableAdaptationTest {
     private val app get() = RuntimeEnvironment.getApplication() as MoteApplication
@@ -63,6 +73,8 @@ class FoldableAdaptationTest {
 
     @org.junit.After fun tearDown() {
         AdaptiveWindowMetrics.testFoldingFeaturesProvider = null
+        androidx.window.extensions.WindowExtensionsProvider.testExtensions = null
+        FoldableRestoringWebViewShadow.fakeRestoredUrl = null
         main.idle()
         transport?.close()
         transport = null
@@ -944,5 +956,638 @@ class FoldableAdaptationTest {
         shell.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
         shell.layout(0, 0, width, height)
         assertEquals("Modest 63px status bar keeps exact 63px inset", 63, column.top + header.top + topAction.top)
+    }
+
+    // --- Independent Review Regressions (REVIEW6: Blocking Findings 1-3 + Android Medium 1-7) ---
+
+    @Config(qualifiers = "w680dp-h900dp-390dpi", sdk = [35])
+    @Test fun moteTabBarHandlesRepeatRailSidebarBottomBarTransitionsWithBadgeDot() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val tabs = MoteTabBar(activity) {}
+        tabs.render(catalog().daily(), NavBadges(ideas = 2, connections = true), "ideas")
+        tabs.configureManage(catalog().manage())
+
+        val sequence = listOf(
+            NavigationChromeMode.RAIL,
+            NavigationChromeMode.SIDEBAR,
+            NavigationChromeMode.RAIL,
+            NavigationChromeMode.BOTTOM_BAR,
+            NavigationChromeMode.RAIL,
+            NavigationChromeMode.SIDEBAR,
+            NavigationChromeMode.BOTTOM_BAR,
+            NavigationChromeMode.RAIL,
+        )
+        for (mode in sequence) {
+            tabs.setNavigationChromeMode(mode)
+            val width = when (mode) {
+                NavigationChromeMode.BOTTOM_BAR -> activity.moteDp(443)
+                NavigationChromeMode.RAIL -> activity.moteDp(80)
+                NavigationChromeMode.SIDEBAR -> activity.moteDp(208)
+            }
+            val height = if (mode == NavigationChromeMode.BOTTOM_BAR) activity.moteDp(64) else activity.moteDp(800)
+            tabs.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+            )
+            tabs.layout(0, 0, width, height)
+            assertTrue("Selection preserved in $mode", tabs.findViewWithTag<View>("local-tab:ideas")!!.isSelected)
+            if (mode != NavigationChromeMode.BOTTOM_BAR) {
+                assertNotNull("Leading chrome keeps rail-m-action in $mode", tabs.findViewWithTag<View>("rail-m-action"))
+            }
+        }
+    }
+
+    @Test fun observeFoldingFeaturesProxySupportsHashMapRegistrationAndCleanRemoval() {
+        class FakeFoldingFeature(
+            private val bounds: Rect,
+            private val type: Int,
+            private val state: Int,
+        ) {
+            @Suppress("unused") fun getBounds(): Rect = bounds
+            @Suppress("unused") fun getType(): Int = type
+            @Suppress("unused") fun getState(): Int = state
+        }
+
+        class FakeWindowLayoutInfo(private val features: List<Any>) {
+            @Suppress("unused") fun getDisplayFeatures(): List<Any> = features
+        }
+
+        class FakeWindowLayoutComponent {
+            val listeners = HashMap<Consumer<Any>, android.content.Context>()
+            val listenerSet = HashSet<Consumer<Any>>()
+
+            @Suppress("unused")
+            fun addWindowLayoutInfoListener(context: android.content.Context, consumer: Consumer<Any>) {
+                listeners[consumer] = context
+                listenerSet.add(consumer)
+            }
+
+            @Suppress("unused")
+            fun removeWindowLayoutInfoListener(consumer: Consumer<Any>) {
+                listeners.remove(consumer)
+                listenerSet.remove(consumer)
+            }
+
+            fun emit(info: Any) {
+                listeners.keys.toList().forEach { it.accept(info) }
+            }
+        }
+
+        val fakeComponent = FakeWindowLayoutComponent()
+        androidx.window.extensions.WindowExtensionsProvider.testExtensions = object {
+            @Suppress("unused") fun getWindowLayoutComponent(): Any = fakeComponent
+        }
+
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val received = mutableListOf<List<FoldingFeatureInfo>>()
+        val handle = AdaptiveWindowMetrics.observeFoldingFeatures(activity) { received += it }
+        try {
+            assertEquals(
+                "Proxy listener must register cleanly in HashMap/HashSet-backed OEM WindowLayoutComponent",
+                1,
+                fakeComponent.listeners.size,
+            )
+            assertEquals(1, fakeComponent.listenerSet.size)
+            val proxy = fakeComponent.listeners.keys.single()
+            assertTrue("Proxy equals(self) must be true", proxy == proxy)
+            assertFalse("Proxy equals(other) must be false", proxy == Any())
+            assertNotNull("Proxy toString() must be non-null", proxy.toString())
+
+            val hingeRect = Rect(1030, 0, 1046, 2152)
+            fakeComponent.emit(FakeWindowLayoutInfo(listOf(FakeFoldingFeature(hingeRect, type = 1, state = 2))))
+            main.idle()
+
+            assertEquals("Emitted WindowLayoutInfo must invoke callback", 1, received.size)
+            assertEquals(1, received.single().size)
+            assertEquals(hingeRect, received.single().single().bounds)
+            assertEquals(HingeOrientation.VERTICAL, received.single().single().orientation)
+            assertTrue(received.single().single().isSeparating)
+        } finally {
+            handle.close()
+        }
+        assertTrue(
+            "Closing observation handle must unregister proxy via equals()/hashCode() without leaking Activity",
+            fakeComponent.listeners.isEmpty() && fakeComponent.listenerSet.isEmpty(),
+        )
+    }
+
+    @Config(qualifiers = "w851dp-h882dp-390dpi", sdk = [35])
+    @Test fun adaptiveContainersConvergeHingeGeometryAfterWindowLeftShift() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val windowW = activity.resources.displayMetrics.widthPixels
+            val windowH = activity.resources.displayMetrics.heightPixels
+            val hingeLeft = windowW / 2 - 8
+            val hingeRight = windowW / 2 + 8
+            AdaptiveWindowMetrics.testFoldingFeaturesProvider = {
+                listOf(
+                    FoldingFeatureInfo(
+                        bounds = Rect(hingeLeft, 0, hingeRight, windowH),
+                        orientation = HingeOrientation.VERTICAL,
+                        isSeparating = true,
+                        occludes = true,
+                    )
+                )
+            }
+
+            // 1. AdaptiveTwoPaneLayout shifted right by a 200px leading container:
+            //    first ViewRootImpl traversal measures while windowLeft=0, then layouts at left=200.
+            val hostTwoPane = FrameLayout(activity).apply { setPadding(200, 0, 0, 0) }
+            val leftPane = View(activity)
+            val rightPane = View(activity)
+            val twoPane = AdaptiveTwoPaneLayout(activity, leftPane, rightPane, minPaneDp = 280)
+            hostTwoPane.addView(twoPane, FrameLayout.LayoutParams(-1, -1))
+            activity.setContentView(hostTwoPane)
+            main.idle()
+
+            val leftLoc = IntArray(2).also { leftPane.getLocationInWindow(it) }
+            val rightLoc = IntArray(2).also { rightPane.getLocationInWindow(it) }
+            assertEquals(LinearLayout.HORIZONTAL, twoPane.orientation)
+            assertTrue(
+                "Shifted AdaptiveTwoPaneLayout primary pane right (${leftLoc[0] + leftPane.width}) must stay left of hinge ($hingeLeft)",
+                leftLoc[0] + leftPane.width <= hingeLeft,
+            )
+            assertTrue(
+                "Shifted AdaptiveTwoPaneLayout secondary pane left (${rightLoc[0]}) must stay right of hinge ($hingeRight)",
+                rightLoc[0] >= hingeRight,
+            )
+
+            // 2. AdaptiveContentFrame transitioning from shifted left=500 -> left=0 must re-measure child width so it never clips past window right
+            val frameHost = FrameLayout(activity).apply { setPadding(500, 0, 0, 0) }
+            val frameChild = View(activity).apply { layoutParams = FrameLayout.LayoutParams(-1, 200) }
+            val frame = AdaptiveContentFrame(activity, maxWidthDp = 680, avoidVerticalHinge = true).apply {
+                addView(frameChild)
+            }
+            frameHost.addView(frame, FrameLayout.LayoutParams(-1, -1))
+            activity.setContentView(frameHost)
+            main.idle()
+            frameHost.setPadding(0, 0, 0, 0)
+            main.idle()
+
+            val frameChildLoc = IntArray(2).also { frameChild.getLocationInWindow(it) }
+            assertTrue(
+                "AdaptiveContentFrame child left (${frameChildLoc[0]}) must stay right of hinge ($hingeRight)",
+                frameChildLoc[0] >= hingeRight,
+            )
+            assertTrue(
+                "AdaptiveContentFrame child right (${frameChildLoc[0] + frameChild.width}) must not clip past window edge ($windowW)",
+                frameChildLoc[0] + frameChild.width <= windowW,
+            )
+
+            // 3. AdaptiveScrollView transitioning from shifted left=500 -> left=0 must likewise re-measure child width cleanly
+            val scrollHost = FrameLayout(activity).apply { setPadding(500, 0, 0, 0) }
+            val scrollChild = View(activity).apply { layoutParams = FrameLayout.LayoutParams(-1, 200) }
+            val scrollView = AdaptiveScrollView(activity, maxContentWidthDp = 680, avoidVerticalHinge = true).apply {
+                addView(scrollChild)
+            }
+            scrollHost.addView(scrollView, FrameLayout.LayoutParams(-1, -1))
+            activity.setContentView(scrollHost)
+            main.idle()
+            scrollHost.setPadding(0, 0, 0, 0)
+            main.idle()
+
+            val scrollChildLoc = IntArray(2).also { scrollChild.getLocationInWindow(it) }
+            assertTrue(
+                "AdaptiveScrollView child left (${scrollChildLoc[0]}) must stay right of hinge ($hingeRight)",
+                scrollChildLoc[0] >= hingeRight,
+            )
+            assertTrue(
+                "AdaptiveScrollView child right (${scrollChildLoc[0] + scrollChild.width}) must not clip past window edge ($windowW)",
+                scrollChildLoc[0] + scrollChild.width <= windowW,
+            )
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Config(qualifiers = "w882dp-h851dp-390dpi", sdk = [35])
+    @Test fun nestedNativeAppShellYieldsTabletopHingeToOuterIme() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val width = 2152
+            val height = 2076
+            val hingeTop = 1030
+            val hingeBottom = 1046
+            AdaptiveWindowMetrics.testFoldingFeaturesProvider = {
+                listOf(
+                    FoldingFeatureInfo(
+                        bounds = Rect(0, hingeTop, width, hingeBottom),
+                        orientation = HingeOrientation.HORIZONTAL,
+                        isSeparating = true,
+                        occludes = true,
+                    )
+                )
+            }
+
+            val outer = NativeAppShell(activity).apply { moteInsets() }
+            val inner = NativeAppShell(activity)
+            val innerContent = View(activity)
+            val innerFooter = View(activity).apply {
+                minimumHeight = activity.moteDp(64)
+                layoutParams = LinearLayout.LayoutParams(-1, activity.moteDp(64))
+            }
+            inner.content(innerContent)
+            inner.footer(innerFooter)
+            outer.content(inner)
+            activity.setContentView(outer)
+
+            // IME leaves 1476px (> hingeBottom + 120dp), which would still trigger tabletop split if inner shell ignored outer IME
+            val imeHeight = 600
+            outer.dispatchApplyWindowInsets(
+                WindowInsets.Builder()
+                    .setInsets(WindowInsets.Type.systemBars(), Insets.of(0, 0, 0, 0))
+                    .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, imeHeight))
+                    .build()
+            )
+            outer.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+            )
+            outer.layout(0, 0, width, height)
+
+            val innerSpacer = inner.findViewWithTag<View>("shell-tabletop-hinge-spacer")!!
+            assertEquals(
+                "Nested NativeAppShell must collapse tabletop hinge spacer when outer shell has IME open",
+                View.GONE,
+                innerSpacer.visibility,
+            )
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Config(qualifiers = "w882dp-h851dp-390dpi", sdk = [35])
+    @Test fun tabletopShellMeasuresHeaderAgainstColumnWidthExcludingLeadingSidebar() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val width = 2152
+            val height = 2076
+            val hingeTop = 1030
+            val hingeBottom = 1046
+            AdaptiveWindowMetrics.testFoldingFeaturesProvider = {
+                listOf(
+                    FoldingFeatureInfo(
+                        bounds = Rect(0, hingeTop, width, hingeBottom),
+                        orientation = HingeOrientation.HORIZONTAL,
+                        isSeparating = true,
+                        occludes = true,
+                    )
+                )
+            }
+
+            val sidebarShell = NativeAppShell(activity).apply { moteInsets() }
+            val tabs = MoteTabBar(activity) {}
+            tabs.render(catalog().daily(), NavBadges(), "chat")
+            val sidebarWidthPx = activity.moteDp(AdaptiveWindowState.SIDEBAR_WIDTH_DP)
+            val expectedColumnWidth = width - sidebarWidthPx
+            var observedHeaderMeasureWidth = -1
+            val wrappingHeader = object : View(activity) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val w = MeasureSpec.getSize(widthMeasureSpec)
+                    if (observedHeaderMeasureWidth < 0) observedHeaderMeasureWidth = w
+                    val h = if (w <= expectedColumnWidth + 8) 240 else 100
+                    setMeasuredDimension(w, h)
+                }
+            }
+            val body = View(activity)
+            val footer = View(activity).apply {
+                minimumHeight = activity.moteDp(64)
+                layoutParams = LinearLayout.LayoutParams(-1, activity.moteDp(64))
+            }
+            sidebarShell.header(wrappingHeader)
+            sidebarShell.content(body)
+            sidebarShell.footer(footer)
+            sidebarShell.navigation(tabs)
+            activity.setContentView(sidebarShell)
+            sidebarShell.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+            )
+            sidebarShell.layout(0, 0, width, height)
+
+            val bodyLoc = IntArray(2).also { body.getLocationInWindow(it) }
+            assertTrue(
+                "Tabletop header must be measured against column width (<= ${expectedColumnWidth + 8}px), not full shell ($observedHeaderMeasureWidth px)",
+                observedHeaderMeasureWidth <= expectedColumnWidth + 8,
+            )
+            assertTrue(
+                "Body bottom (${bodyLoc[1] + body.height}) must not cross horizontal hinge ($hingeTop) when header wraps in sidebar column",
+                bodyLoc[1] + body.height <= hingeTop,
+            )
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Config(qualifiers = "w340dp-h780dp-420dpi", sdk = [35])
+    @Test fun centralContentHeaderUpdatesCompactOrientationAcrossLiveFoldAndUnfold() {
+        val origin = "http://127.0.0.1:48080"
+        Settings(app).saveConnection(
+            server = origin,
+            token = "synthetic-fold-token-0123456789abcdef",
+            deviceName = "Narrow Cover Fold",
+            debugHttp = true,
+        )
+        val controller = Robolectric.buildActivity(MainActivity::class.java, Intent(app, MainActivity::class.java).putExtra("page", "ASK")).setup()
+        try {
+            val activity = controller.get()
+            await("CentralContent header mounted") {
+                activity.window.decorView.findViewWithTag<LinearLayout>("central-header") != null &&
+                    activity.window.decorView.findViewWithTag<View>("manage-m-action") != null
+            }
+            val header = activity.window.decorView.findViewWithTag<LinearLayout>("central-header")!!
+            val manageAction = activity.window.decorView.findViewWithTag<View>("manage-m-action")!!
+            assertEquals("Narrow 340dp cover screen starts in stacked compact header", LinearLayout.VERTICAL, header.orientation)
+            assertEquals(View.VISIBLE, manageAction.visibility)
+
+            // Live unfold to wide 851x882dp inner display -> header must switch to single-row HORIZONTAL
+            val unfolded = Configuration(activity.resources.configuration).apply {
+                screenWidthDp = 851
+                screenHeightDp = 882
+                smallestScreenWidthDp = 851
+                fontScale = 1.0f
+                orientation = Configuration.ORIENTATION_LANDSCAPE
+            }
+            activity.onConfigurationChanged(unfolded)
+            main.idle()
+
+            assertEquals("Unfolded 851dp display must update CentralContent header to HORIZONTAL", LinearLayout.HORIZONTAL, header.orientation)
+            assertEquals("Unfolded SIDEBAR hides duplicate manage-m-action", View.GONE, manageAction.visibility)
+
+            // Live refold back to narrow 340dp cover screen -> header must return to VERTICAL and restore manage-m-action
+            val refolded = Configuration(activity.resources.configuration).apply {
+                screenWidthDp = 340
+                screenHeightDp = 780
+                smallestScreenWidthDp = 340
+                fontScale = 1.0f
+                orientation = Configuration.ORIENTATION_PORTRAIT
+            }
+            activity.onConfigurationChanged(refolded)
+            main.idle()
+
+            assertEquals("Refolded 340dp cover screen must restore compact VERTICAL header", LinearLayout.VERTICAL, header.orientation)
+            assertEquals("Refolded bottom-bar restores manage-m-action", View.VISIBLE, manageAction.visibility)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Config(qualifiers = "w411dp-h914dp-420dpi", sdk = [35])
+    @Test fun connectionActivityKeepsPasteInvitationAboveSecondaryDisclosuresOnCompactPhone() {
+        val controller = Robolectric.buildActivity(ConnectionActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            await("connection form rendered") {
+                activity.window.decorView.findViewWithTag<View>("connection-advanced") != null
+            }
+            val decor = activity.window.decorView
+            val width = activity.moteDp(411)
+            val height = activity.moteDp(914)
+            decor.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            decor.layout(0, 0, width, height)
+
+            val pasteLabel = allViews(decor).filterIsInstance<TextView>().first { it.text.toString() == MoteI18n.text("或粘贴邀请") }
+            val noMoteBtn = allViews(decor).filterIsInstance<TextView>().first { it.text.toString() == MoteI18n.text("还没有自己的 Mote？") }
+            val advancedBtn = allViews(decor).filterIsInstance<TextView>().first { it.text.toString() == MoteI18n.text("连接管理与设备信息") }
+
+            val pasteLoc = IntArray(2).also { pasteLabel.getLocationInWindow(it) }
+            val noMoteLoc = IntArray(2).also { noMoteBtn.getLocationInWindow(it) }
+            val advancedLoc = IntArray(2).also { advancedBtn.getLocationInWindow(it) }
+
+            assertTrue(
+                "On compact phone, primary '或粘贴邀请' (top=${pasteLoc[1]}) must appear ABOVE '还没有自己的 Mote？' (top=${noMoteLoc[1]})",
+                pasteLoc[1] < noMoteLoc[1],
+            )
+            assertTrue(
+                "On compact phone, primary '或粘贴邀请' (top=${pasteLoc[1]}) must appear ABOVE '连接管理与设备信息' (top=${advancedLoc[1]})",
+                pasteLoc[1] < advancedLoc[1],
+            )
+
+            // Expanding advanced disclosure must not push primary paste label below it
+            advancedBtn.performClick()
+            decor.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            decor.layout(0, 0, width, height)
+            val advancedPanel = decor.findViewWithTag<View>("connection-advanced")!!
+            val pasteAfter = IntArray(2).also { pasteLabel.getLocationInWindow(it) }
+            val panelAfter = IntArray(2).also { advancedPanel.getLocationInWindow(it) }
+            assertEquals(View.VISIBLE, advancedPanel.visibility)
+            assertTrue(
+                "Primary paste invitation (top=${pasteAfter[1]}) must remain above expanded advanced panel (top=${panelAfter[1]})",
+                pasteAfter[1] < panelAfter[1],
+            )
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Config(qualifiers = "w851dp-h882dp-390dpi", sdk = [35])
+    @Test fun recordEditorFirstKeystrokeDoesNotJumpToTwoPaneUntilCompanionContentExists() {
+        val controller = Robolectric.buildActivity(RecordEditorActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            await("record editor ready") {
+                allViews(activity.window.decorView).filterIsInstance<EditText>().any { it.isEnabled && it.tag == null }
+            }
+            val decor = activity.window.decorView
+            val width = activity.moteDp(851)
+            val height = activity.moteDp(882)
+            fun layoutEditor() {
+                decor.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                decor.layout(0, 0, width, height)
+            }
+
+            layoutEditor()
+            val noteField = allViews(decor).filterIsInstance<EditText>().first { it.tag == null }
+            val twoPane = allViews(decor).filterIsInstance<AdaptiveTwoPaneLayout>().single()
+            val initialLeft = IntArray(2).also { noteField.getLocationInWindow(it) }[0]
+            val initialWidth = noteField.width
+            assertEquals("Empty unfolded editor starts in centered single-pane", LinearLayout.VERTICAL, twoPane.orientation)
+
+            // Type first character -> describeToggle appears, but editor MUST NOT jump to two-pane
+            noteField.setText("a")
+            layoutEditor()
+            val toggle = decor.findViewWithTag<View>("record-describe-toggle")!!
+            assertEquals("Describe toggle appears once note has content", View.VISIBLE, toggle.visibility)
+            assertEquals("Typing first character must NOT flip editor into two-pane", LinearLayout.VERTICAL, twoPane.orientation)
+            val afterFirstCharLeft = IntArray(2).also { noteField.getLocationInWindow(it) }[0]
+            assertEquals("Typing first character must not shift note field horizontally", initialLeft, afterFirstCharLeft)
+            assertEquals("Typing first character must not shrink note field width", initialWidth, noteField.width)
+
+            // Explicitly expanding Description smoothly enters two-pane on unfolded display
+            toggle.performClick()
+            layoutEditor()
+            val descField = decor.findViewWithTag<EditText>("record-description")!!
+            assertEquals(View.VISIBLE, descField.visibility)
+            assertEquals("Expanding Description engages unfolded two-pane layout", LinearLayout.HORIZONTAL, twoPane.orientation)
+            // Typing into Description must NOT detach the EditText and drop focus back to the main field
+            descField.requestFocus()
+            assertTrue("Description field acquires focus", descField.hasFocus())
+            descField.setText("C")
+            assertTrue("Typing into Description must preserve focus without detaching EditText", descField.hasFocus())
+            descField.append("ompanion")
+            assertEquals("Companion", descField.text.toString())
+            assertTrue("Continued typing in Description preserves focus", descField.hasFocus())
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Config(qualifiers = "w443dp-h994dp-390dpi", sdk = [35])
+    @Test fun recordEditorBoundsSavedInstanceStateBundleForLargeDraftWhilePreservingFullText() {
+        val controller = Robolectric.buildActivity(RecordEditorActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            await("record editor ready") {
+                allViews(activity.window.decorView).filterIsInstance<EditText>().any { it.isEnabled && it.tag == null }
+            }
+            val noteField = allViews(activity.window.decorView).filterIsInstance<EditText>().first { it.tag == null }
+            val largeBody = "A".repeat(60_000)
+            val largeDesc = "D".repeat(10_000)
+            noteField.setText(largeBody)
+            activity.window.decorView.findViewWithTag<View>("record-describe-toggle")!!.performClick()
+            val descField = activity.window.decorView.findViewWithTag<EditText>("record-description")!!
+            descField.setText(largeDesc)
+
+            val saved = Bundle()
+            controller.saveInstanceState(saved)
+            val parcel = Parcel.obtain()
+            val bundleBytes = try {
+                saved.writeToParcel(parcel, 0)
+                parcel.dataSize()
+            } finally {
+                parcel.recycle()
+            }
+            assertTrue(
+                "onSaveInstanceState Bundle must stay strictly bounded (< 32KB) for 70k-char draft to avoid TransactionTooLargeException, actual=$bundleBytes bytes",
+                bundleBytes < 32_768,
+            )
+
+            // Full 60k body + 10k description must still survive Activity recreation cleanly
+            controller.recreate()
+            await("recreated record editor ready") {
+                allViews(controller.get().window.decorView).filterIsInstance<EditText>().any { it.isEnabled && it.tag == null }
+            }
+            val restoredBody = allViews(controller.get().window.decorView).filterIsInstance<EditText>().first { it.tag == null }.text.toString()
+            val restoredDesc = controller.get().window.decorView.findViewWithTag<EditText>("record-description")!!.text.toString()
+            assertEquals("Full 60k draft body must survive recreation", largeBody.length, restoredBody.length)
+            assertEquals("Full 10k description must survive recreation", largeDesc.length, restoredDesc.length)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Config(qualifiers = "w851dp-h882dp-390dpi", sdk = [35])
+    @Test fun multiWindowTopBarCornerCutoutUsesViewWidthRatherThanFullDisplayWidth() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val shell = NativeAppShell(activity).apply { moteInsets(topBar = true) }
+        val header = View(activity).apply {
+            minimumHeight = activity.moteDp(48)
+            layoutParams = LinearLayout.LayoutParams(-1, activity.moteDp(48))
+        }
+        shell.header(header)
+        shell.content(View(activity))
+
+        // Full display is ~2076px wide, but split-screen multi-window gives this app only 900px width.
+        val multiWindowW = 900
+        val multiWindowH = 1800
+        shell.measure(
+            View.MeasureSpec.makeMeasureSpec(multiWindowW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(multiWindowH, View.MeasureSpec.EXACTLY),
+        )
+        shell.layout(0, 0, multiWindowW, multiWindowH)
+
+        // Cutout at x=[700..820] is in the trailing quarter of the 900px split-screen window (820 > 675),
+        // even though it looks centered against the full 2076px displayMetrics.widthPixels.
+        val cutoutTop = 128
+        val barsTop = 72
+        val splitCornerCutout = DisplayCutout(
+            Insets.of(0, cutoutTop, 0, 0),
+            null,
+            Rect(700, 0, 820, cutoutTop),
+            null,
+            null,
+        )
+        shell.dispatchApplyWindowInsets(
+            WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.systemBars(), Insets.of(0, barsTop, 0, 48))
+                .setInsets(WindowInsets.Type.displayCutout(), Insets.of(0, cutoutTop, 0, 0))
+                .setDisplayCutout(splitCornerCutout)
+                .build()
+        )
+        shell.measure(
+            View.MeasureSpec.makeMeasureSpec(multiWindowW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(multiWindowH, View.MeasureSpec.EXACTLY),
+        )
+        shell.layout(0, 0, multiWindowW, multiWindowH)
+
+        val column = header.parent as View
+        assertTrue(
+            "Split-screen multi-window top bar must clear corner cutout ($cutoutTop px) using view.width, actual top=${column.top + header.top}",
+            column.top + header.top >= cutoutTop,
+        )
+    }
+
+    @Config(qualifiers = "w443dp-h994dp-390dpi", sdk = [35])
+    @Test fun centralPluginWebActivityRejectsForeignOriginRestoredFromWebViewHistory() {
+        val origin = "http://127.0.0.1:48080"
+        Settings(app).saveConnection(
+            server = origin,
+            token = "synthetic-fold-token-0123456789abcdef",
+            deviceName = "Web Restore Guard",
+            debugHttp = true,
+        )
+        val current = CentralAccess.resolve(app)
+        val savedState = Bundle().apply {
+            putBundle("webViewState", Bundle().apply { putString("synthetic", "history") })
+            putString("webBoundServer", current.server)
+            putLong("webBoundGeneration", current.generation)
+            putString("webCurrentUrl", "$origin/?embed=mobile#/plugins")
+        }
+        val intent = Intent(app, CentralPluginWebActivity::class.java)
+            .putExtra("route", "#/plugins")
+            .putExtra("title", "Synthetic Plugin")
+            .putExtra("ready_url", "$origin/?embed=mobile#/plugins")
+
+        FoldableRestoringWebViewShadow.fakeRestoredUrl = "https://evil.example/phish"
+        val controller = Robolectric.buildActivity(CentralPluginWebActivity::class.java, intent).setup(savedState)
+        try {
+            main.idle()
+            val webView = allViews(controller.get().window.decorView).filterIsInstance<WebView>().single()
+            val finalUrl = webView.url ?: shadowOf(webView).lastLoadedUrl
+            assertNotNull("WebView must have a safe URL loaded", finalUrl)
+            assertFalse(
+                "Foreign-origin URL restored from WebView state must be rejected and cleared",
+                finalUrl!!.startsWith("https://evil.example"),
+            )
+            assertTrue(
+                "After rejecting foreign restored URL, WebView must reload bound Central origin ($finalUrl)",
+                finalUrl.startsWith(origin),
+            )
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+}
+
+@Implements(WebView::class)
+class FoldableRestoringWebViewShadow : ShadowWebView() {
+    companion object {
+        @Volatile var fakeRestoredUrl: String? = null
+    }
+
+    @Implementation
+    override fun restoreState(inState: Bundle): WebBackForwardList? {
+        val url = fakeRestoredUrl ?: return super.restoreState(inState)
+        loadUrl(url)
+        return object : WebBackForwardList() {
+            override fun getCurrentItem(): WebHistoryItem? = null
+            override fun getCurrentIndex(): Int = 0
+            override fun getItemAtIndex(index: Int): WebHistoryItem? = null
+            override fun getSize(): Int = 1
+            override fun clone(): WebBackForwardList = this
+        }
     }
 }

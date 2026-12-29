@@ -124,12 +124,28 @@ class CentralPluginWebActivity : MoteActivity() {
         boundGeneration = savedGen
         val restored = webView?.restoreState(webBundle)
         val savedUrl = savedInstanceState.getString(STATE_CURRENT_URL).orEmpty()
-        if (savedUrl.isNotBlank()) lastLoadedUrl = savedUrl
-        if (restored == null && savedUrl.isNotBlank() && CentralWebOriginGuard.isAllowedSameOrigin(savedUrl, boundServer)) {
+        if (restored != null) {
+            val restoredUrl = webView?.url.orEmpty()
+            if (restoredUrl.isNotBlank() && !CentralWebOriginGuard.isAllowedSameOrigin(restoredUrl, boundServer)) {
+                webView?.stopLoading()
+                webView?.loadUrl("about:blank")
+                webView?.clearHistory()
+                clearWebSession()
+                return false
+            }
+            if (restoredUrl.isNotBlank()) {
+                lastLoadedUrl = restoredUrl
+            } else if (savedUrl.isNotBlank() && CentralWebOriginGuard.isAllowedSameOrigin(savedUrl, boundServer)) {
+                lastLoadedUrl = savedUrl
+            }
+            return true
+        }
+        if (savedUrl.isNotBlank() && CentralWebOriginGuard.isAllowedSameOrigin(savedUrl, boundServer)) {
+            lastLoadedUrl = savedUrl
             webView?.loadUrl(savedUrl)
             return true
         }
-        return restored != null
+        return false
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

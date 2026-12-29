@@ -341,14 +341,22 @@ internal object AdaptiveWindowMetrics {
             val removeMethod = runCatching {
                 layoutComponent.javaClass.getMethod("removeWindowLayoutInfoListener", consumerInterface)
             }.getOrNull()
-            val proxy = Proxy.newProxyInstance(consumerInterface.classLoader, arrayOf(consumerInterface)) { _, method, args ->
-                if (method.name == "accept" && !args.isNullOrEmpty()) {
-                    val features = parseWindowLayoutInfo(args[0])
-                    activity.runOnUiThread {
-                        if (!activity.isFinishing && !activity.isDestroyed) onFeatures(features)
+            val proxy = Proxy.newProxyInstance(consumerInterface.classLoader, arrayOf(consumerInterface)) { proxyInstance, method, args ->
+                when (method.name) {
+                    "equals" -> args?.firstOrNull() === proxyInstance
+                    "hashCode" -> System.identityHashCode(proxyInstance)
+                    "toString" -> "WindowLayoutInfoConsumerProxy"
+                    "accept" -> {
+                        if (!args.isNullOrEmpty()) {
+                            val features = parseWindowLayoutInfo(args[0])
+                            activity.runOnUiThread {
+                                if (!activity.isFinishing && !activity.isDestroyed) onFeatures(features)
+                            }
+                        }
+                        null
                     }
+                    else -> null
                 }
-                null
             }
             addMethod.invoke(layoutComponent, activity, proxy)
             AutoCloseable { runCatching { removeMethod?.invoke(layoutComponent, proxy) } }
@@ -439,6 +447,8 @@ internal class AdaptiveContentFrame(
     private val avoidVerticalHinge: Boolean = true,
 ) : FrameLayout(context), AdaptiveLayoutAware {
     private var state: AdaptiveWindowState = AdaptiveWindowMetrics.current(context)
+    private var measuredWindowLeft = Int.MIN_VALUE
+    private var hingeRelayoutPosted = false
 
     override fun onAdaptiveWindowChanged(state: AdaptiveWindowState) {
         if (this.state == state) return
@@ -446,7 +456,17 @@ internal class AdaptiveContentFrame(
         requestLayout()
     }
 
+    private fun verticalHingeRightStart(activeState: AdaptiveWindowState, windowLeft: Int, availableW: Int): Int? {
+        if (!avoidVerticalHinge) return null
+        val hinge = activeState.separatingHinge?.takeIf { it.orientation == HingeOrientation.VERTICAL } ?: return null
+        val containerLeft = windowLeft + paddingLeft
+        if (hinge.bounds.right <= containerLeft || hinge.bounds.left >= containerLeft + availableW) return null
+        val localRight = hinge.bounds.right - containerLeft + activeState.dpToPx(AdaptiveWindowState.HINGE_BREATHING_DP)
+        return if (availableW - localRight >= activeState.dpToPx(280)) localRight else null
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        hingeRelayoutPosted = false
         val availableW = MeasureSpec.getSize(widthMeasureSpec)
         val modeW = MeasureSpec.getMode(widthMeasureSpec)
         if (availableW <= 0 || modeW == MeasureSpec.UNSPECIFIED) {
@@ -455,13 +475,12 @@ internal class AdaptiveContentFrame(
         }
         val activeState = (AdaptiveWindowMetrics.findActivity(context) as? MoteActivity)?.currentAdaptiveWindowState() ?: state
         val windowLeft = IntArray(2).also { getLocationInWindow(it) }[0]
+        measuredWindowLeft = windowLeft
         val innerW = (availableW - paddingLeft - paddingRight).coerceAtLeast(0)
         val maxPx = if (activeState.isWide) minOf(innerW, activeState.dpToPx(maxWidthDp)) else innerW
-        val hinge = if (avoidVerticalHinge) activeState.separatingHinge?.takeIf { it.orientation == HingeOrientation.VERTICAL } else null
-        val targetChildW = if (hinge != null) {
-            val localRight = hinge.bounds.right - windowLeft - paddingLeft
-            val rightSpace = (innerW - localRight - activeState.dpToPx(AdaptiveWindowState.HINGE_BREATHING_DP)).coerceAtLeast(0)
-            if (rightSpace >= activeState.dpToPx(280)) minOf(rightSpace, maxPx) else maxPx
+        val hingeRightStart = verticalHingeRightStart(activeState, windowLeft, innerW)
+        val targetChildW = if (hingeRightStart != null) {
+            minOf((innerW - hingeRightStart).coerceAtLeast(0), maxPx)
         } else maxPx
 
         var maxChildH = 0
@@ -483,11 +502,7 @@ internal class AdaptiveContentFrame(
         val availableW = right - left - paddingLeft - paddingRight
         val activeState = (AdaptiveWindowMetrics.findActivity(context) as? MoteActivity)?.currentAdaptiveWindowState() ?: state
         val windowLeft = IntArray(2).also { getLocationInWindow(it) }[0]
-        val hinge = if (avoidVerticalHinge) activeState.separatingHinge?.takeIf { it.orientation == HingeOrientation.VERTICAL } else null
-        val hingeRightPaneStart = hinge?.let {
-            val localRight = it.bounds.right - windowLeft - paddingLeft + activeState.dpToPx(AdaptiveWindowState.HINGE_BREATHING_DP)
-            if (availableW - localRight >= activeState.dpToPx(280)) localRight else null
-        }
+        val hingeRightPaneStart = verticalHingeRightStart(activeState, windowLeft, availableW)
         for (i in 0 until childCount) {
             val child = getChildAt(i)
             if (child.visibility == GONE) continue
@@ -502,6 +517,15 @@ internal class AdaptiveContentFrame(
             }
             val childTop = paddingTop + lp.topMargin
             child.layout(childLeft, childTop, childLeft + childW, childTop + childH)
+        }
+        if (avoidVerticalHinge && activeState.separatingHinge?.orientation == HingeOrientation.VERTICAL &&
+            measuredWindowLeft != Int.MIN_VALUE && windowLeft != measuredWindowLeft && !hingeRelayoutPosted
+        ) {
+            hingeRelayoutPosted = true
+            post {
+                hingeRelayoutPosted = false
+                requestLayout()
+            }
         }
     }
 }
@@ -523,6 +547,9 @@ internal class AdaptiveTwoPaneLayout(
     private var lastTwoPane: Boolean? = null
     private var lastSplit: HorizontalPaneSplit? = null
     private var lastWindowWidthPx = -1
+    private var lastWindowLeftPx = Int.MIN_VALUE
+    private var measuredWindowLeft = Int.MIN_VALUE
+    private var hingeRelayoutPosted = false
 
     init {
         orientation = VERTICAL
@@ -535,15 +562,18 @@ internal class AdaptiveTwoPaneLayout(
 
     override fun onAdaptiveWindowChanged(state: AdaptiveWindowState) {
         lastWindowWidthPx = -1
+        lastWindowLeftPx = Int.MIN_VALUE
         requestLayout()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        hingeRelayoutPosted = false
         val availableW = (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(0)
         val activeState = (AdaptiveWindowMetrics.findActivity(context) as? MoteActivity)?.currentAdaptiveWindowState()
             ?: AdaptiveWindowMetrics.current(context)
         val secondaryShown = secondary.visibility != GONE
         val windowLeft = IntArray(2).also { getLocationInWindow(it) }[0]
+        measuredWindowLeft = windowLeft
         val split = if (secondaryShown) {
             activeState.horizontalTwoPaneSplit(
                 availableWidthPx = availableW,
@@ -554,13 +584,30 @@ internal class AdaptiveTwoPaneLayout(
             )
         } else null
         val twoPane = split != null
-        if (twoPane != lastTwoPane || split != lastSplit || availableW != lastWindowWidthPx) {
+        if (twoPane != lastTwoPane || split != lastSplit || availableW != lastWindowWidthPx || windowLeft != lastWindowLeftPx) {
             lastTwoPane = twoPane
             lastSplit = split
             lastWindowWidthPx = availableW
+            lastWindowLeftPx = windowLeft
             applyStructure(split, availableW, activeState)
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        if (secondary.visibility == GONE) return
+        val activeState = (AdaptiveWindowMetrics.findActivity(context) as? MoteActivity)?.currentAdaptiveWindowState()
+            ?: AdaptiveWindowMetrics.current(context)
+        if (activeState.separatingHinge?.orientation != HingeOrientation.VERTICAL) return
+        val actualWindowLeft = IntArray(2).also { getLocationInWindow(it) }[0]
+        if (measuredWindowLeft != Int.MIN_VALUE && actualWindowLeft != measuredWindowLeft && !hingeRelayoutPosted) {
+            hingeRelayoutPosted = true
+            post {
+                hingeRelayoutPosted = false
+                requestLayout()
+            }
+        }
     }
 
     private fun applyStructure(split: HorizontalPaneSplit?, availableW: Int, state: AdaptiveWindowState) {
@@ -596,6 +643,8 @@ internal class AdaptiveScrollView(
     var avoidVerticalHinge: Boolean = true,
 ) : android.widget.ScrollView(context), AdaptiveLayoutAware {
     private var state: AdaptiveWindowState = AdaptiveWindowMetrics.current(context)
+    private var measuredWindowLeft = Int.MIN_VALUE
+    private var hingeRelayoutPosted = false
 
     override fun onAdaptiveWindowChanged(state: AdaptiveWindowState) {
         if (this.state == state) return
@@ -607,7 +656,17 @@ internal class AdaptiveScrollView(
         (AdaptiveWindowMetrics.findActivity(context) as? MoteActivity)?.currentAdaptiveWindowState()
             ?: AdaptiveWindowMetrics.current(context)
 
+    private fun verticalHingeRightStart(current: AdaptiveWindowState, windowLeft: Int, availableW: Int): Int? {
+        if (!avoidVerticalHinge) return null
+        val hinge = current.separatingHinge?.takeIf { it.orientation == HingeOrientation.VERTICAL } ?: return null
+        val containerLeft = windowLeft + paddingLeft
+        if (hinge.bounds.right <= containerLeft || hinge.bounds.left >= containerLeft + availableW) return null
+        val localRight = hinge.bounds.right - containerLeft + current.dpToPx(AdaptiveWindowState.HINGE_BREATHING_DP)
+        return if (availableW - localRight >= current.dpToPx(280)) localRight else null
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        hingeRelayoutPosted = false
         val availableW = MeasureSpec.getSize(widthMeasureSpec)
         val modeW = MeasureSpec.getMode(widthMeasureSpec)
         val current = activeState()
@@ -619,11 +678,10 @@ internal class AdaptiveScrollView(
         val innerW = (availableW - paddingLeft - paddingRight).coerceAtLeast(0)
         val maxPx = minOf(innerW, current.dpToPx(maxContentWidthDp))
         val windowLeft = IntArray(2).also { getLocationInWindow(it) }[0]
-        val hinge = if (avoidVerticalHinge) current.separatingHinge?.takeIf { it.orientation == HingeOrientation.VERTICAL } else null
-        val targetW = if (hinge != null) {
-            val localRight = hinge.bounds.right - windowLeft - paddingLeft + current.dpToPx(AdaptiveWindowState.HINGE_BREATHING_DP)
-            val rightSpace = (innerW - localRight).coerceAtLeast(0)
-            if (rightSpace >= current.dpToPx(280)) minOf(rightSpace, maxPx) else maxPx
+        measuredWindowLeft = windowLeft
+        val hingeRightStart = verticalHingeRightStart(current, windowLeft, innerW)
+        val targetW = if (hingeRightStart != null) {
+            minOf((innerW - hingeRightStart).coerceAtLeast(0), maxPx)
         } else maxPx
 
         // Measure the single ScrollView child constrained to targetW while letting ScrollView handle vertical sizing.
@@ -646,20 +704,26 @@ internal class AdaptiveScrollView(
         val child = getChildAt(0)
         if (child.visibility == GONE) return
         val availableW = (r - l - paddingLeft - paddingRight).coerceAtLeast(0)
-        val childW = child.measuredWidth
-        if (childW >= availableW) return
         val windowLeft = IntArray(2).also { getLocationInWindow(it) }[0]
-        val hinge = if (avoidVerticalHinge) current.separatingHinge?.takeIf { it.orientation == HingeOrientation.VERTICAL } else null
-        val hingeRightStart = hinge?.let {
-            val localRight = it.bounds.right - windowLeft - paddingLeft + current.dpToPx(AdaptiveWindowState.HINGE_BREATHING_DP)
-            if (availableW - localRight >= current.dpToPx(280)) localRight else null
+        val childW = child.measuredWidth
+        if (childW < availableW) {
+            val hingeRightStart = verticalHingeRightStart(current, windowLeft, availableW)
+            val childLeft = if (hingeRightStart != null) {
+                val paneW = (availableW - hingeRightStart).coerceAtLeast(childW)
+                paddingLeft + hingeRightStart + ((paneW - childW) / 2).coerceAtLeast(0)
+            } else {
+                paddingLeft + ((availableW - childW) / 2).coerceAtLeast(0)
+            }
+            child.layout(childLeft, child.top, childLeft + childW, child.bottom)
         }
-        val childLeft = if (hingeRightStart != null) {
-            val paneW = (availableW - hingeRightStart).coerceAtLeast(childW)
-            paddingLeft + hingeRightStart + ((paneW - childW) / 2).coerceAtLeast(0)
-        } else {
-            paddingLeft + ((availableW - childW) / 2).coerceAtLeast(0)
+        if (avoidVerticalHinge && current.separatingHinge?.orientation == HingeOrientation.VERTICAL &&
+            measuredWindowLeft != Int.MIN_VALUE && windowLeft != measuredWindowLeft && !hingeRelayoutPosted
+        ) {
+            hingeRelayoutPosted = true
+            post {
+                hingeRelayoutPosted = false
+                requestLayout()
+            }
         }
-        child.layout(childLeft, child.top, childLeft + childW, child.bottom)
     }
 }

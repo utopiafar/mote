@@ -26,7 +26,7 @@ fun View.moteInsets(topBar: Boolean = false) {
             val cornerTopCutout = insets.displayCutout?.boundingRectTop?.let { rect ->
                 if (rect.isEmpty) false
                 else {
-                    val winW = view.resources.displayMetrics.widthPixels
+                    val winW = view.width.takeIf { it > 0 } ?: view.resources.displayMetrics.widthPixels
                     winW > 0 && (rect.left < winW / 4 || rect.right > (winW * 3) / 4)
                 }
             } ?: false

@@ -380,7 +380,8 @@ class MainActivity : MoteActivity() {
     private fun installManageAction(central: CentralContent) {
         val header = central.root.findViewWithTag<View>("central-header") as? LinearLayout ?: return
         if (header.findViewWithTag<View>("manage-m-action") != null) return
-        val target = if (header.orientation == LinearLayout.VERTICAL) header.getChildAt(header.childCount - 1) as? LinearLayout ?: header else header
+        val target = header.findViewWithTag<View>("central-header-actions") as? LinearLayout
+            ?: if (header.orientation == LinearLayout.VERTICAL) header.getChildAt(header.childCount - 1) as? LinearLayout ?: header else header
         target.addView(manageAction("manage-m-action"), LinearLayout.LayoutParams(dp(48), dp(48)))
         central.updateAdaptiveChrome(currentAdaptiveWindowState())
     }

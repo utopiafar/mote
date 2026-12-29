@@ -1,7 +1,9 @@
 package dev.mote.collector
 
 import android.app.Activity
+import android.os.Build
 import android.view.View
+import android.view.WindowInsets
 import android.widget.LinearLayout
 
 /** The shell owns the inset, the navigation owns its surface and internal spacing. */
@@ -147,7 +149,29 @@ internal class NativeAppShell(private val activity: Activity) : LinearLayout(act
         }
     }
 
-    fun keyboard(inset: Int) { keyboardInset = inset; applyKeyboard() }
+    fun keyboard(inset: Int) {
+        val changed = keyboardInset != inset
+        keyboardInset = inset
+        applyKeyboard()
+        if (changed) requestLayout()
+    }
+
+    private fun effectiveKeyboardInset(): Int {
+        var effective = keyboardInset
+        var ancestor = parent
+        while (ancestor is View) {
+            if (ancestor is NativeAppShell) effective = maxOf(effective, ancestor.keyboardInset)
+            ancestor = ancestor.parent
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            rootWindowInsets?.let { ins ->
+                if (ins.isVisible(WindowInsets.Type.ime())) {
+                    effective = maxOf(effective, ins.getInsets(WindowInsets.Type.ime()).bottom)
+                }
+            }
+        }
+        return effective
+    }
 
     private fun applyKeyboard() {
         val leading = leadingRail()
@@ -188,6 +212,7 @@ internal class NativeAppShell(private val activity: Activity) : LinearLayout(act
             val windowLeft = IntArray(2).also { getLocationInWindow(it) }[0]
             current.bookShellSplit(availableW, windowLeft)
         } else null
+        var columnAvailableW = (availableW - paddingLeft - paddingRight).coerceAtLeast(0)
         if (leading != null && bookSplit != null) {
             val navDesired = if (renderedMode == NavigationChromeMode.SIDEBAR) {
                 current.dpToPx(AdaptiveWindowState.SIDEBAR_WIDTH_DP) + barLeft
@@ -199,10 +224,19 @@ internal class NativeAppShell(private val activity: Activity) : LinearLayout(act
             leading.layoutParams = (leading.layoutParams as LayoutParams).apply { width = navW; height = LayoutParams.MATCH_PARENT }
             bookHingeSpacer.visibility = if (spacerW > 0) VISIBLE else GONE
             bookHingeSpacer.layoutParams = (bookHingeSpacer.layoutParams as LayoutParams).apply { width = spacerW; height = LayoutParams.MATCH_PARENT }
+            columnAvailableW = (availableW - paddingLeft - paddingRight - navW - spacerW).coerceAtLeast(0)
         } else {
             if (leading != null && leading.layoutParams is LayoutParams) {
                 val lp = leading.layoutParams as LayoutParams
                 if (lp.width != LayoutParams.WRAP_CONTENT) lp.width = LayoutParams.WRAP_CONTENT
+                val navW = leading.measuredWidth.takeIf { it > 0 } ?: (
+                    (if (renderedMode == NavigationChromeMode.SIDEBAR) {
+                        current.dpToPx(AdaptiveWindowState.SIDEBAR_WIDTH_DP)
+                    } else {
+                        current.dpToPx(AdaptiveWindowState.RAIL_WIDTH_DP)
+                    }) + barLeft
+                )
+                columnAvailableW = (availableW - paddingLeft - paddingRight - navW).coerceAtLeast(0)
             }
             if (bookHingeSpacer.visibility != GONE) bookHingeSpacer.visibility = GONE
         }
@@ -212,10 +246,11 @@ internal class NativeAppShell(private val activity: Activity) : LinearLayout(act
         //    hinge and place the footer cleanly below the hinge.
         val hasFooter = footerViews.any { it.visibility == VISIBLE }
         val content = contentView
-        val tabletopSplit = if (hasFooter && content != null && availableH > 0 && keyboardInset == 0) {
+        val imeInset = effectiveKeyboardInset()
+        val tabletopSplit = if (hasFooter && content != null && availableH > 0 && imeInset == 0) {
             val windowTop = IntArray(2).also { getLocationInWindow(it) }[1] + paddingTop + column.paddingTop
             val usableH = (availableH - paddingTop - paddingBottom - column.paddingTop - column.paddingBottom).coerceAtLeast(0)
-            current.tabletopSplit(usableH, windowTop, keyboardInset)
+            current.tabletopSplit(usableH, windowTop, imeInset)
         } else null
 
         if (tabletopSplit != null && content != null) {
@@ -225,7 +260,7 @@ internal class NativeAppShell(private val activity: Activity) : LinearLayout(act
                 val child = column.getChildAt(i)
                 if (child.visibility == GONE) continue
                 child.measure(
-                    MeasureSpec.makeMeasureSpec((availableW - paddingLeft - paddingRight).coerceAtLeast(0), MeasureSpec.AT_MOST),
+                    MeasureSpec.makeMeasureSpec(columnAvailableW, MeasureSpec.AT_MOST),
                     MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
                 )
                 headersH += child.measuredHeight

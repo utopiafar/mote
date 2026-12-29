@@ -133,6 +133,9 @@ internal class CentralContent(
     val root: LinearLayout
     private lateinit var backButton: ImageButton
     private lateinit var headerBar: LinearLayout
+    private lateinit var headerHeading: LinearLayout
+    private lateinit var headerActions: LinearLayout
+    private var headerCompact: Boolean? = null
     private lateinit var headerDivider: View
     val isDestroyed get() = activity.isDestroyed
     val isFinishing get() = activity.isFinishing
@@ -290,14 +293,14 @@ internal class CentralContent(
         downloadGeneration = state?.getLong("downloadGeneration") ?: -1L
         val shell = NativeAppShell(activity)
         root = shell
-        val compactHeader = resources.configuration.screenWidthDp < 360 || resources.configuration.fontScale > 1.2f
         val header = LinearLayout(this).apply {
-            orientation = if (compactHeader) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL; tag = "central-header"; setPadding(moteDp(12), 0, moteDp(12), 0)
         }
         headerBar = header
-        val heading = if (compactHeader) LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL } else header
-        val actions = if (compactHeader) LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL } else header
+        val heading = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; tag = "central-header-actions" }
+        headerHeading = heading
+        headerActions = actions
         backButton = MoteComponents.iconButton(this, MoteGlyph.BACK, "返回上级") {
             if (!back()) { if (openLocalPage != null) localPage("OVERVIEW") else activity.finish() }
         }
@@ -311,7 +314,7 @@ internal class CentralContent(
                 isFocusable = true; minHeight = moteDp(MoteTheme.controlHeight); background = MoteUi.clickable(this@CentralContent, if (tonal) MoteTheme.surface else Color.TRANSPARENT, MoteUi.actionRadius, outline = tonal, strokeColor = MoteUi.controlBorder)
                 setOnClickListener { action() }
             }
-            actions.addView(item, (if (compactHeader) LinearLayout.LayoutParams(0, -2, 1f) else LinearLayout.LayoutParams(moteDp(56), -2)).apply { marginStart = moteDp(4) })
+            actions.addView(item, LinearLayout.LayoutParams(moteDp(56), -2).apply { marginStart = moteDp(4) })
             return item
         }
         addAction = headerAction("记下", "记下", tonal = true) { activity.openRecordEditor() }
@@ -320,10 +323,9 @@ internal class CentralContent(
         memoryFilterAction = MoteComponents.iconButton(this, MoteGlyph.SLIDERS, "筛选") { memoryFilter?.invoke() }.apply { tag = "memory-filter" }
         actions.addView(memoryFilterAction, LinearLayout.LayoutParams(moteDp(48), moteDp(48)))
         header.minimumHeight = moteDp(if (page == "memories") 56 else 66)
-        if (compactHeader) {
-            header.addView(heading, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(6) })
-            header.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(6) })
-        }
+        header.addView(heading)
+        header.addView(actions)
+        applyAdaptiveHeader()
         shell.header(AdaptiveContentFrame(activity, maxWidthDp = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
             addView(header, FrameLayout.LayoutParams(-1, -2))
         })
@@ -640,7 +642,33 @@ internal class CentralContent(
         return Triple(text, start, end)
     }
 
+    private fun applyAdaptiveHeader(state: AdaptiveWindowState? = null) {
+        val widthDp = state?.widthDp ?: resources.configuration.screenWidthDp
+        val compact = widthDp < 360 || resources.configuration.fontScale > 1.2f
+        if (headerCompact == compact) return
+        headerCompact = compact
+        headerBar.orientation = if (compact) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        headerHeading.layoutParams = if (compact) {
+            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(6) }
+        } else {
+            LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        headerActions.layoutParams = if (compact) {
+            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(6) }
+        } else {
+            LinearLayout.LayoutParams(-2, -2)
+        }
+        for (action in listOf(addAction, settingsAction, moreAction)) {
+            action.layoutParams = (if (compact) {
+                LinearLayout.LayoutParams(0, -2, 1f)
+            } else {
+                LinearLayout.LayoutParams(moteDp(56), -2)
+            }).apply { marginStart = moteDp(4) }
+        }
+    }
+
     internal fun updateAdaptiveChrome(state: AdaptiveWindowState) {
+        applyAdaptiveHeader(state)
         val leadingNavActive = state.navigationMode != NavigationChromeMode.BOTTOM_BAR && openLocalPage != null
         headerBar.findViewWithTag<View>("manage-m-action")?.visibility = if (leadingNavActive) View.GONE else View.VISIBLE
         if (root is NativeAppShell) root.onAdaptiveWindowChanged(state)
