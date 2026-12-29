@@ -4,11 +4,12 @@ import SwiftUI
 struct RecordingPanel: View {
     @ObservedObject var recording: RecordingController
     let collapse: () -> Void
+    @Environment(\.moteAdaptiveLayout) private var layout
 
     private let heights: [CGFloat] = [8, 14, 22, 12, 30, 18, 26, 34, 20, 12, 24, 36, 28, 16, 10, 22, 30, 14, 26, 18, 12, 8, 6, 6, 6, 6, 6, 6, 6, 6]
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: layout.isCompactHeight ? 10 : 16) {
             if recording.state.interrupted {
                 HStack(spacing: 10) {
                     MoteIcon(.pause, size: 20)
@@ -30,7 +31,7 @@ struct RecordingPanel: View {
             }
             HStack(spacing: 16) {
                 Text(recordingDuration(recording.elapsed))
-                    .font(.system(size: 34, weight: .semibold))
+                    .font(.system(size: layout.isCompactHeight ? 28 : 34, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(MoteDesignTokens.ink.color)
                     .frame(width: 104, alignment: .leading)
@@ -43,7 +44,7 @@ struct RecordingPanel: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 40)
+                .frame(height: layout.isCompactHeight ? 32 : 40)
                 .clipped()
                 .accessibilityHidden(true)
             }
@@ -53,7 +54,7 @@ struct RecordingPanel: View {
                 Button { recording.stop() } label: {
                     MoteIcon(.stop, size: 24)
                         .foregroundStyle(MoteDesignTokens.primaryInk.color)
-                        .frame(width: 64, height: 64)
+                        .frame(width: layout.isCompactHeight ? 54 : 64, height: layout.isCompactHeight ? 54 : 64)
                         .background(MoteDesignTokens.primaryBackground.color, in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -71,12 +72,13 @@ struct RecordingPanel: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(recording.isPaused ? "继续录音" : "暂停录音")
             }
-            .frame(height: 64)
+            .frame(height: layout.isCompactHeight ? 54 : 64)
         }
         .padding(.horizontal, 20)
-        .padding(.top, 18)
-        .padding(.bottom, 30)
-        .background(MoteDesignTokens.surface.color)
+        .padding(.top, layout.isCompactHeight ? 12 : 18)
+        .padding(.bottom, layout.isCompactHeight ? 10 : 16)
+        .moteReadableColumn(maxWidth: layout.readingMaxWidth)
+        .background(MoteDesignTokens.surface.color.ignoresSafeArea(edges: .bottom))
         .overlay(alignment: .top) {
             Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
         }

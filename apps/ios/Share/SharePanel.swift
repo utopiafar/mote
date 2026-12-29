@@ -104,22 +104,16 @@ struct SharePanelView: View {
                 .padding(.top, 6)
                 .padding(.bottom, 2)
             header
-            VStack(alignment: .leading, spacing: 12) {
-                previews
-                noteField
-                descriptionControls
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(MoteFont.secondary)
-                        .foregroundStyle(MoteDesignTokens.danger.color)
-                        .accessibilityIdentifier("mote-share-error")
+            ViewThatFits(in: .vertical) {
+                panelFields
+                ScrollView {
+                    panelFields
                 }
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            Color.clear
-                .frame(height: 44)
         }
+        .frame(maxWidth: 560)
         .background(MoteDesignTokens.surfaceRaised.color)
         .clipShape(UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24))
         .overlay {
@@ -128,6 +122,24 @@ struct SharePanelView: View {
                     .clipShape(UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24))
             }
         }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var panelFields: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            previews
+            noteField
+            descriptionControls
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(MoteFont.secondary)
+                    .foregroundStyle(MoteDesignTokens.danger.color)
+                    .accessibilityIdentifier("mote-share-error")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 24)
     }
 
     private var header: some View {

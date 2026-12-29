@@ -60,7 +60,8 @@ struct SettingsScreen: View {
             if let notice {
                 MoteToast(title: notice)
                     .padding(.horizontal, MoteMetrics.pageMargin)
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 20)
+                    .moteReadableColumn(maxWidth: 560)
                     .frame(maxHeight: .infinity, alignment: .bottom)
                     .transition(.opacity)
             }
@@ -149,7 +150,8 @@ private struct SettingsList: View {
                     .padding(.horizontal, MoteMetrics.pageMargin)
                     .padding(.top, 24)
                 }
-                .padding(.bottom, 34)
+                .moteReadableColumn(maxWidth: 680)
+                .padding(.bottom, 20)
             }
             .scrollIndicators(.hidden)
         }
@@ -257,7 +259,8 @@ private struct ConnectionDeviceView: View {
                     .padding(.horizontal, MoteMetrics.pageMargin)
                     .padding(.top, 24)
                 }
-                .padding(.bottom, 34)
+                .moteReadableColumn(maxWidth: 680)
+                .padding(.bottom, 20)
             }
             .scrollIndicators(.hidden)
         }

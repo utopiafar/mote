@@ -104,6 +104,8 @@ private struct CentralWebViewRepresentable: UIViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.allowsBackForwardNavigationGestures = true
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -298,14 +300,14 @@ struct CentralWebShellView: View {
                         .font(MoteFont.title)
                         .foregroundStyle(MoteDesignTokens.ink.color)
                     if let onOpenConnection {
-                        Button("连接 Mote", action: onOpenConnection)
-                            .font(MoteFont.smallAction)
+                        MoteCapsuleButton("连接 Mote", style: .primary, action: onOpenConnection)
                     }
                 }
+                .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(MoteDesignTokens.background.color)
+        .background(MoteDesignTokens.background.color.ignoresSafeArea())
     }
 
     private func presentShare(title: String?, text: String?, url: String?) {
@@ -317,6 +319,11 @@ struct CentralWebShellView: View {
         var top = root
         while let presented = top.presentedViewController { top = presented }
         let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = top.view
+            popover.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
         top.present(sheet, animated: true)
     }
 }

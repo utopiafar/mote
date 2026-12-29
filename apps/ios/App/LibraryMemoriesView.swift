@@ -105,34 +105,33 @@ struct LibraryMemoriesView: View {
     }
 
     private var libraryScreen: some View {
-        ZStack {
-            MoteDesignTokens.background.color
-                .ignoresSafeArea()
+        MoteAdaptiveScreen { layout in
+            ZStack {
+                MoteDesignTokens.background.color
+                    .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                topBar
-                title
-                controls
-                content
-            }
-            .padding(.top, 54)
-            .padding(.bottom, 34)
+                VStack(spacing: 0) {
+                    topBar(layout)
+                    title(layout)
+                    controls(layout)
+                    content(layout)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-            if model.filterPresented {
-                filterLayer.transition(.opacity).zIndex(1)
-            }
-            if model.datePickerPresented {
-                dateLayer.transition(.opacity).zIndex(2)
+                if model.filterPresented {
+                    filterLayer(layout).transition(.opacity).zIndex(1)
+                }
+                if model.datePickerPresented {
+                    dateLayer(layout).transition(.opacity).zIndex(2)
+                }
             }
         }
-        .ignoresSafeArea(.container, edges: .vertical)
-        .statusBarHidden()
         .task {
             await model.reloadCurrent()
         }
     }
 
-    private var topBar: some View {
+    private func topBar(_ layout: MoteAdaptiveLayout) -> some View {
         HStack(spacing: 0) {
             MoteIconButton(icon: .back, label: "返回", action: onBack)
             Spacer(minLength: 0)
@@ -144,9 +143,10 @@ struct LibraryMemoriesView: View {
         }
         .padding(.horizontal, 6)
         .frame(height: 44)
+        .moteReadableColumn(maxWidth: layout.usesWideColumn ? layout.readingMaxWidth + 24 : .infinity)
     }
 
-    private var title: some View {
+    private func title(_ layout: MoteAdaptiveLayout) -> some View {
         Text("资料与记忆")
             .font(MoteFont.title)
             .tracking(-0.55)
@@ -154,21 +154,24 @@ struct LibraryMemoriesView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 2)
             .padding(.horizontal, 20)
+            .moteReadableColumn(maxWidth: layout.readingMaxWidth)
     }
 
-    private var controls: some View {
-        VStack(spacing: 5) {
+    private func controls(_ layout: MoteAdaptiveLayout) -> some View {
+        let stack = layout.usesWideColumn
+            ? AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+            : AnyLayout(VStackLayout(spacing: 5))
+        return stack {
             MoteSegmentedControl(options: [LibraryMemoriesModel.Tab.library.title, LibraryMemoriesModel.Tab.memories.title],
                                  selection: tabSelection)
-                // The component keeps a 44pt target around a 34pt pill. The
-                // canvas puts the pill 5pt higher; pull the drawing up without
-                // shrinking the target and let the 5pt band form the gap.
-                .padding(.top, -4)
+                .frame(maxWidth: layout.usesWideColumn ? 220 : .infinity)
+                .padding(.top, layout.usesWideColumn ? 0 : -4)
                 .accessibilityIdentifier("library-primary-views")
             searchField
         }
         .padding(.horizontal, MoteMetrics.pageMargin)
-        .padding(.top, 14)
+        .padding(.top, layout.isCompactHeight ? 8 : 14)
+        .moteReadableColumn(maxWidth: layout.readingMaxWidth)
     }
 
     private var tabSelection: Binding<String> {
@@ -275,7 +278,7 @@ struct LibraryMemoriesView: View {
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(_ layout: MoteAdaptiveLayout) -> some View {
         if !model.connected {
             stateMessage("连接 Mote 后查看资料与记忆。", action: onConnect)
         } else if model.tab == .library, let error = model.libraryError {
@@ -288,9 +291,9 @@ struct LibraryMemoriesView: View {
         } else if currentRowsEmpty {
             emptyState
         } else if model.tab == .library {
-            libraryList
+            libraryList(layout)
         } else {
-            memoryList
+            memoryList(layout)
         }
     }
 
@@ -351,7 +354,7 @@ struct LibraryMemoriesView: View {
         .padding(.top, 40)
     }
 
-    private var libraryList: some View {
+    private func libraryList(_ layout: MoteAdaptiveLayout) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(LibraryBrowsePresentation.groups(model.libraryRows)) { group in
@@ -369,12 +372,14 @@ struct LibraryMemoriesView: View {
                     .padding(.horizontal, MoteMetrics.pageMargin)
                 }
             }
-            .padding(.bottom, 12)
+            .moteReadableColumn(maxWidth: layout.readingMaxWidth)
+            .padding(.bottom, 16)
         }
         .scrollIndicators(.hidden)
+        .scrollDismissesKeyboard(.interactively)
     }
 
-    private var memoryList: some View {
+    private func memoryList(_ layout: MoteAdaptiveLayout) -> some View {
         ScrollView {
             MoteGroup {
                 ForEach(Array(model.memoryRows.enumerated()), id: \.element.id) { index, row in
@@ -382,10 +387,12 @@ struct LibraryMemoriesView: View {
                 }
             }
             .padding(.horizontal, MoteMetrics.pageMargin)
+            .moteReadableColumn(maxWidth: layout.readingMaxWidth)
             .padding(.top, 16)
-            .padding(.bottom, 12)
+            .padding(.bottom, 16)
         }
         .scrollIndicators(.hidden)
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func libraryRow(_ row: LibraryBrowseRow, divided: Bool) -> some View {
@@ -474,7 +481,7 @@ struct LibraryMemoriesView: View {
         }
     }
 
-    private var filterLayer: some View {
+    private func filterLayer(_ layout: MoteAdaptiveLayout) -> some View {
         ZStack(alignment: .bottom) {
             scrim.onTapGesture { dismissFilter() }
             MoteBottomSheet {
@@ -491,13 +498,16 @@ struct LibraryMemoriesView: View {
                 .padding(.trailing, 4)
                 .frame(height: 44)
 
-                if model.tab == .library {
-                    libraryFilters
-                } else {
-                    memoryFilters
+                MoteSheetBody(maxHeight: layout.sheetMaxHeight - 64) {
+                    VStack(spacing: 0) {
+                        if model.tab == .library {
+                            libraryFilters
+                        } else {
+                            memoryFilters
+                        }
+                    }
+                    .padding(.bottom, 16)
                 }
-
-                Color.clear.frame(height: 40)
             }
         }
     }
@@ -634,7 +644,7 @@ struct LibraryMemoriesView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private var dateLayer: some View {
+    private func dateLayer(_ layout: MoteAdaptiveLayout) -> some View {
         ZStack(alignment: .bottom) {
             scrim.onTapGesture {
                 withAnimation(reduceMotion ? nil : MoteMotion.settle(MoteMotion.exit)) { model.datePickerPresented = false }
@@ -653,27 +663,31 @@ struct LibraryMemoriesView: View {
                 .padding(.trailing, 4)
                 .frame(height: 44)
 
-                DatePicker("", selection: $pendingDate, displayedComponents: .date)
-                    .datePickerStyle(.graphical)
-                    .labelsHidden()
-                    .tint(MoteDesignTokens.accent.color)
-                    .environment(\.locale, Locale(identifier: "zh_CN"))
-                    .padding(.horizontal, 16)
+                MoteSheetBody(maxHeight: layout.sheetMaxHeight - 64) {
+                    VStack(spacing: 12) {
+                        DatePicker("", selection: $pendingDate, displayedComponents: .date)
+                            .datePickerStyle(.graphical)
+                            .labelsHidden()
+                            .tint(MoteDesignTokens.accent.color)
+                            .environment(\.locale, Locale(identifier: "zh_CN"))
+                            .padding(.horizontal, 16)
 
-                HStack(spacing: 12) {
-                    Button("全部日期") {
-                        applyReviewDay(nil)
-                    }
-                    .font(MoteFont.action)
-                    .foregroundStyle(MoteDesignTokens.ink.color)
-                    .frame(minHeight: 44)
-                    Spacer(minLength: 0)
-                    MoteCapsuleButton("完成", style: .primary) {
-                        applyReviewDay(pendingDate)
+                        HStack(spacing: 12) {
+                            Button("全部日期") {
+                                applyReviewDay(nil)
+                            }
+                            .font(MoteFont.action)
+                            .foregroundStyle(MoteDesignTokens.ink.color)
+                            .frame(minHeight: 44)
+                            Spacer(minLength: 0)
+                            MoteCapsuleButton("完成", style: .primary) {
+                                applyReviewDay(pendingDate)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 16)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 40)
             }
         }
     }

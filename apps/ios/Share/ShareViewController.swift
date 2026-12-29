@@ -5,10 +5,16 @@ import MoteCentral
 final class ShareViewController: UIViewController {
     private let model = ShareModel()
 
+    private var preferredSheetWidth: CGFloat {
+        let candidate = view.window?.bounds.width ?? view.bounds.width
+        let resolved = candidate > 0 ? candidate : 393
+        return min(resolved, 560)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
-        preferredContentSize = CGSize(width: UIScreen.main.bounds.width, height: 335)
+        preferredContentSize = CGSize(width: preferredSheetWidth, height: 335)
         model.onFinish = { [weak self] in
             self?.extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
         }
@@ -17,7 +23,7 @@ final class ShareViewController: UIViewController {
         }, onHeight: { [weak self] height in
             guard let self, abs(self.preferredContentSize.height - height) > 0.5 else { return }
             DispatchQueue.main.async {
-                self.preferredContentSize = CGSize(width: UIScreen.main.bounds.width, height: height)
+                self.preferredContentSize = CGSize(width: self.preferredSheetWidth, height: height)
             }
         })
         let host = UIHostingController(rootView: flow)

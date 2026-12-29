@@ -21,17 +21,16 @@ struct ConnectionView: View {
     private enum ConnectionState { case ready, connecting, failed }
 
     var body: some View {
-        ZStack {
-            MoteDesignTokens.background.color.ignoresSafeArea()
-            switch screen {
-            case .start: startScreen
-            case .scan: scanScreen
-            case .confirm: confirmationScreen
+        MoteAdaptiveScreen { layout in
+            ZStack {
+                MoteDesignTokens.background.color.ignoresSafeArea()
+                switch screen {
+                case .start: startScreen(layout)
+                case .scan: scanScreen(layout)
+                case .confirm: confirmationScreen(layout)
+                }
             }
         }
-        .ignoresSafeArea(.container)
-        .statusBarHidden()
-        .persistentSystemOverlays(.hidden)
         .onAppear(perform: prepare)
         .fileImporter(isPresented: $isImporting, allowedContentTypes: [.json, .plainText, .data]) { result in
             if case .success(let url) = result { importInvitation(url) }
@@ -41,57 +40,79 @@ struct ConnectionView: View {
         }
     }
 
-    private var startScreen: some View {
-        VStack(spacing: 0) {
-            Color.clear.frame(height: 54)
+    private func startScreen(_ layout: MoteAdaptiveLayout) -> some View {
+        let contentLayout = layout.usesTwoPaneLayout
+            ? AnyLayout(HStackLayout(alignment: .center, spacing: 36))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: layout.isCompactHeight ? 18 : 28))
+
+        return VStack(spacing: 0) {
             HStack {
                 MoteIconButton(icon: .back, label: "返回") { dismiss() }
                 Spacer()
             }
-            .padding(.leading, 6)
+            .padding(.horizontal, 6)
             .frame(height: 44)
-            VStack(alignment: .leading, spacing: 18) {
-                MoteMark(size: 40)
-                    .frame(width: 52, height: 52)
-                    .background(MoteDesignTokens.surface.color, in: RoundedRectangle(cornerRadius: MoteDesignTokens.Dimens.radiusContainer, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: MoteDesignTokens.Dimens.radiusContainer, style: .continuous)
-                            .strokeBorder(MoteDesignTokens.hair.color, lineWidth: MoteDesignTokens.Dimens.borderWidth)
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    if !layout.isCompactHeight && !layout.usesTwoPaneLayout {
+                        Spacer(minLength: 24)
                     }
-                Text("连接你的 Mote")
-                    .font(.system(size: 26, weight: .semibold))
-                    .tracking(-0.65)
-                    .foregroundStyle(MoteDesignTokens.ink.color)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, 48)
-            Spacer(minLength: 20)
-            if let notice {
-                warning(notice).padding(.bottom, 14)
-            }
-            VStack(spacing: 10) {
-                MoteCapsuleButton("扫描二维码", icon: .qr, style: .primary, fullWidth: true) { screen = .scan }
-                MoteCapsuleButton("粘贴邀请", fullWidth: true) { pasteInvitation() }
-                MoteCapsuleButton("选择邀请文件", fullWidth: true) { isImporting = true }
-                Button {
-                    if let url = URL(string: "https://github.com/utopiafar/mote/blob/main/docs/agent-install.md") { openURL(url) }
-                } label: {
-                    Text("还没有自己的 Mote？")
-                        .font(MoteFont.action)
-                        .foregroundStyle(MoteDesignTokens.muted.color)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
+                    contentLayout {
+                        VStack(alignment: .leading, spacing: 18) {
+                            MoteMark(size: 40)
+                                .frame(width: 52, height: 52)
+                                .background(MoteDesignTokens.surface.color, in: RoundedRectangle(cornerRadius: MoteDesignTokens.Dimens.radiusContainer, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: MoteDesignTokens.Dimens.radiusContainer, style: .continuous)
+                                        .strokeBorder(MoteDesignTokens.hair.color, lineWidth: MoteDesignTokens.Dimens.borderWidth)
+                                }
+                            Text("连接你的 Mote")
+                                .font(.system(size: 26, weight: .semibold))
+                                .tracking(-0.65)
+                                .foregroundStyle(MoteDesignTokens.ink.color)
+                        }
+                        .frame(maxWidth: layout.usesTwoPaneLayout ? 300 : .infinity, alignment: .leading)
+                        .padding(.horizontal, layout.usesTwoPaneLayout ? 0 : 4)
+                        .padding(.top, layout.usesTwoPaneLayout || layout.isCompactHeight ? 8 : 24)
+
+                        if !layout.usesTwoPaneLayout && !layout.isCompactHeight {
+                            Spacer(minLength: 24)
+                        }
+
+                        VStack(spacing: 10) {
+                            if let notice {
+                                warning(notice, horizontalPadding: 0).padding(.bottom, 4)
+                            }
+                            MoteCapsuleButton("扫描二维码", icon: .qr, style: .primary, fullWidth: true) { screen = .scan }
+                            MoteCapsuleButton("粘贴邀请", fullWidth: true) { pasteInvitation() }
+                            MoteCapsuleButton("选择邀请文件", fullWidth: true) { isImporting = true }
+                            Button {
+                                if let url = URL(string: "https://github.com/utopiafar/mote/blob/main/docs/agent-install.md") { openURL(url) }
+                            } label: {
+                                Text("还没有自己的 Mote？")
+                                    .font(MoteFont.action)
+                                    .foregroundStyle(MoteDesignTokens.muted.color)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .frame(maxWidth: layout.usesTwoPaneLayout ? 400 : layout.formMaxWidth)
+                    }
+                    .frame(maxWidth: layout.usesTwoPaneLayout ? 760 : layout.formMaxWidth)
+                    .frame(maxWidth: .infinity, minHeight: max(0, layout.size.height - 88), alignment: layout.usesTwoPaneLayout ? .center : .bottom)
+                    .padding(.horizontal, layout.pageMargin)
+                    .padding(.bottom, 16)
                 }
-                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 30)
+            .scrollIndicators(.hidden)
         }
     }
 
-    private var scanScreen: some View {
-        ZStack {
+    private func scanScreen(_ layout: MoteAdaptiveLayout) -> some View {
+        let cutout = layout.scanFrameSize
+        return ZStack {
             Color(red: 20 / 255, green: 19 / 255, blue: 18 / 255).ignoresSafeArea()
             QRScanner { text in acceptInvitation(text) }
                 .ignoresSafeArea()
@@ -99,15 +120,14 @@ struct ConnectionView: View {
                 ZStack {
                     Color.black.opacity(0.35)
                     RoundedRectangle(cornerRadius: 20)
-                        .frame(width: 236, height: 236)
-                        .position(x: geometry.size.width / 2, y: geometry.size.height / 2 - 8)
+                        .frame(width: cutout, height: cutout)
+                        .position(x: geometry.size.width / 2, y: geometry.size.height / 2 - (layout.isCompactHeight ? 4 : 8))
                         .blendMode(.destinationOut)
                 }
                 .compositingGroup()
             }
             .ignoresSafeArea().allowsHitTesting(false)
             VStack(spacing: 0) {
-                Color.clear.frame(height: 54)
                 HStack {
                     Button { screen = .start } label: {
                         MoteIcon(.close, size: 24).foregroundStyle(.white).frame(width: 44, height: 44)
@@ -116,30 +136,31 @@ struct ConnectionView: View {
                     Spacer()
                 }
                 .padding(.leading, 6)
-                Spacer()
+                .frame(height: 44)
+                Spacer(minLength: 8)
                 RoundedRectangle(cornerRadius: 20)
                     .strokeBorder(.white.opacity(0.9), lineWidth: 2)
-                    .frame(width: 236, height: 236)
+                    .frame(width: cutout, height: cutout)
                     .accessibilityHidden(true)
                 Text("将二维码放入取景框")
                     .font(MoteFont.body).foregroundStyle(.white)
-                    .padding(.top, 22)
-                Spacer()
+                    .padding(.top, layout.isCompactHeight ? 10 : 20)
+                Spacer(minLength: 8)
                 Button { pasteInvitation() } label: {
                     Text("粘贴邀请").font(MoteFont.action).foregroundStyle(.white)
                         .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }
                     .buttonStyle(.plain)
                     .overlay(Capsule().strokeBorder(.white.opacity(0.4), lineWidth: 1))
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 30)
+                    .frame(maxWidth: min(420, layout.formMaxWidth))
+                    .padding(.horizontal, layout.pageMargin)
+                    .padding(.bottom, 16)
             }
         }
     }
 
-    private var confirmationScreen: some View {
+    private func confirmationScreen(_ layout: MoteAdaptiveLayout) -> some View {
         VStack(spacing: 0) {
-            Color.clear.frame(height: 54)
             HStack(spacing: 6) {
                 Button {
                     guard connectionState != .connecting else { return }
@@ -160,63 +181,79 @@ struct ConnectionView: View {
                 Color.clear.frame(width: 60, height: 44)
             }
             .padding(.horizontal, 16)
-            MoteGroup {
-                HStack(spacing: 12) {
-                    MoteMark()
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(centralAddress).font(MoteFont.body).foregroundStyle(MoteDesignTokens.ink.color)
-                            .lineLimit(1)
-                        Text("本人设备").font(MoteFont.secondary).foregroundStyle(MoteDesignTokens.muted.color)
+            .frame(height: 44)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    MoteGroup {
+                        HStack(spacing: 12) {
+                            MoteMark()
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(centralAddress).font(MoteFont.body).foregroundStyle(MoteDesignTokens.ink.color)
+                                    .lineLimit(1)
+                                Text("本人设备").font(MoteFont.secondary).foregroundStyle(MoteDesignTokens.muted.color)
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 64)
                     }
-                    Spacer()
+                    .padding(.top, 16)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("设备名称").font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(MoteDesignTokens.muted.color).padding(.leading, 2)
+                        TextField("我的 iPhone", text: $deviceName)
+                            .font(MoteFont.body).foregroundStyle(MoteDesignTokens.ink.color)
+                            .padding(.horizontal, 12).frame(height: 44)
+                            .background(MoteDesignTokens.surface.color, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(MoteDesignTokens.controlBorder.color, lineWidth: 1))
+                            .accessibilityLabel("设备名称")
+                            .focused($editingDeviceName)
+                            .submitLabel(.done)
+                            .onSubmit { editingDeviceName = false }
+                            .disabled(connectionState == .connecting)
+                    }
+                    .padding(.top, 20)
+
+                    MoteGroup {
+                        HStack {
+                            Text("连接后发送").foregroundStyle(MoteDesignTokens.ink.color)
+                            Spacer()
+                            Text(pendingCount.map { "\($0) 条记录" } ?? "暂时无法读取")
+                                .foregroundStyle(MoteDesignTokens.muted.color)
+                        }
+                        .font(MoteFont.body).padding(.horizontal, 14).frame(minHeight: 44)
+                    }
+                    .padding(.top, 20)
                 }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 64)
+                .padding(.horizontal, layout.pageMargin)
+                .padding(.bottom, 16)
+                .moteReadableColumn(maxWidth: layout.formMaxWidth)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 18)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("设备名称").font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(MoteDesignTokens.muted.color).padding(.leading, 2)
-                TextField("我的 iPhone", text: $deviceName)
-                    .font(MoteFont.body).foregroundStyle(MoteDesignTokens.ink.color)
-                    .padding(.horizontal, 12).frame(height: 44)
-                    .background(MoteDesignTokens.surface.color, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(MoteDesignTokens.controlBorder.color, lineWidth: 1))
-                    .accessibilityLabel("设备名称")
-                    .focused($editingDeviceName)
-                    .submitLabel(.done)
-                    .onSubmit { editingDeviceName = false }
-                    .disabled(connectionState == .connecting)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 22)
-            MoteGroup {
-                HStack {
-                    Text("连接后发送").foregroundStyle(MoteDesignTokens.ink.color)
-                    Spacer()
-                    Text(pendingCount.map { "\($0) 条记录" } ?? "暂时无法读取")
-                        .foregroundStyle(MoteDesignTokens.muted.color)
+            .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 12) {
+                if connectionState == .failed {
+                    warning(notice ?? "连接未完成", horizontalPadding: 0)
                 }
-                .font(MoteFont.body).padding(.horizontal, 14).frame(minHeight: 44)
+                MoteCapsuleButton(connectionLabel, style: .primary, fullWidth: true) { connect() }
+                    .compositingGroup()
+                    .opacity(connectionState == .connecting ? 0.55 : 1)
+                    .disabled(connectionState != .connecting && pendingCount == nil)
+                    .allowsHitTesting(connectionState != .connecting)
+                    .accessibilityRepresentation {
+                        Button(connectionLabel) { connect() }
+                            .disabled(connectionState == .connecting || pendingCount == nil)
+                    }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 22)
-            Spacer(minLength: 20)
-            if connectionState == .failed {
-                warning(notice ?? "连接未完成").padding(.bottom, 14)
-            }
-            MoteCapsuleButton(connectionLabel, style: .primary, fullWidth: true) { connect() }
-                .compositingGroup()
-                .opacity(connectionState == .connecting ? 0.55 : 1)
-                .disabled(connectionState != .connecting && pendingCount == nil)
-                .allowsHitTesting(connectionState != .connecting)
-                .accessibilityRepresentation {
-                    Button(connectionLabel) { connect() }
-                        .disabled(connectionState == .connecting || pendingCount == nil)
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 30)
+            .padding(.horizontal, layout.pageMargin)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+            .moteReadableColumn(maxWidth: layout.formMaxWidth)
+            .background(MoteDesignTokens.background.color)
         }
     }
 
@@ -234,12 +271,12 @@ struct ConnectionView: View {
         }
     }
 
-    private func warning(_ text: String) -> some View {
+    private func warning(_ text: String, horizontalPadding: CGFloat = 16) -> some View {
         Text(text).font(MoteFont.body).foregroundStyle(MoteDesignTokens.ink.color)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .padding(.leading, 16).padding(.trailing, 8)
             .background(MoteDesignTokens.warningTint.color, in: Capsule())
-            .padding(.horizontal, 16)
+            .padding(.horizontal, horizontalPadding)
             .accessibilityAddTraits(.isStaticText)
     }
 

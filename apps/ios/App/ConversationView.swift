@@ -19,37 +19,47 @@ struct ConversationView: View {
 
     @State private var sentInitial = false
     @State private var saveTurn: ConversationTurn?
-    @State private var keyboardHeight: CGFloat = 0
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBar
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if model.loading {
-                        MoteLoading("正在读取对话…")
-                            .padding(.top, 8)
+        MoteAdaptiveScreen { layout in
+            VStack(spacing: 0) {
+                topBar(layout)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if model.loading {
+                            MoteLoading("正在读取对话…")
+                                .padding(.top, 8)
+                        }
+                        ForEach(model.turns, id: \.id) { turn in
+                            questionBubble(turn.question, layout: layout)
+                            turnBody(turn, cards: newCitationsByTurn[turn.id] ?? [])
+                        }
+                        if model.busy, let question = model.inFlightQuestion {
+                            questionBubble(question, layout: layout)
+                            runningAnswer
+                        }
                     }
-                    ForEach(model.turns, id: \.id) { turn in
-                        questionBubble(turn.question)
-                        turnBody(turn, cards: newCitationsByTurn[turn.id] ?? [])
-                    }
-                    if model.busy, let question = model.inFlightQuestion {
-                        questionBubble(question)
-                        runningAnswer
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+                    .padding(.bottom, 12)
+                    .moteReadableColumn(maxWidth: layout.readingMaxWidth)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20)
-                .padding(.top, 10)
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
             }
-            .scrollIndicators(.hidden)
-            .scrollDismissesKeyboard(.interactively)
+            .background(MoteDesignTokens.background.color.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom, spacing: 0) { dock(layout) }
+            .overlay(alignment: .bottom) {
+                if let turn = model.detailTurn {
+                    detailsSheet(turn, layout: layout)
+                } else if let turn = saveTurn, let result = turn.result {
+                    saveAnswerSheet(turn: turn, answer: result.answer, layout: layout)
+                }
+            }
         }
-        .background(MoteDesignTokens.background.color)
-        .statusBarHidden()
-        .safeAreaInset(edge: .bottom, spacing: 0) { dock }
         .task {
             await model.open()
             if !sentInitial, let initialQuestion, !initialQuestion.isEmpty {
@@ -68,20 +78,6 @@ struct ConversationView: View {
         } message: {
             Text(model.turnFailure ?? "")
         }
-        .overlay(alignment: .bottom) {
-            if let turn = model.detailTurn {
-                detailsSheet(turn)
-            } else if let turn = saveTurn, let result = turn.result {
-                saveAnswerSheet(turn: turn, answer: result.answer)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
-            guard let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-            keyboardHeight = max(0, UIScreen.main.bounds.maxY - frame.minY)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            keyboardHeight = 0
-        }
     }
 
     private var unavailableBinding: Binding<Bool> {
@@ -94,7 +90,7 @@ struct ConversationView: View {
 
     // MARK: - Top bar
 
-    private var topBar: some View {
+    private func topBar(_ layout: MoteAdaptiveLayout) -> some View {
         HStack(spacing: 0) {
             MoteIconButton(icon: .back, label: "返回", action: onBack)
                 .accessibilityIdentifier("conversation-back")
@@ -102,11 +98,12 @@ struct ConversationView: View {
         }
         .padding(.horizontal, 6)
         .frame(height: MoteMetrics.touchTarget)
+        .moteReadableColumn(maxWidth: layout.usesWideColumn ? layout.readingMaxWidth + 24 : .infinity)
     }
 
     // MARK: - Thread
 
-    private func questionBubble(_ question: String) -> some View {
+    private func questionBubble(_ question: String, layout: MoteAdaptiveLayout) -> some View {
         Text(question)
             .font(MoteFont.body)
             .foregroundStyle(MoteDesignTokens.ink.color)
@@ -121,7 +118,7 @@ struct ConversationView: View {
                 RoundedRectangle(cornerRadius: MoteDesignTokens.Dimens.radiusBubble, style: .continuous)
                     .strokeBorder(MoteDesignTokens.hair.color, lineWidth: 1)
             }
-            .frame(maxWidth: 304, alignment: .trailing)
+            .frame(maxWidth: layout.conversationBubbleMaxWidth, alignment: .trailing)
             .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
@@ -186,7 +183,7 @@ struct ConversationView: View {
             if let slice = Self.slice(attributed, text: display.text, from: cursor, to: span.start) {
                 output = output + Text(slice)
             }
-            output = output + Text(Image(uiImage: CitationChip.image(number: span.number, colorScheme: colorScheme)))
+            output = output + Text(Image(uiImage: CitationChip.image(number: span.number, colorScheme: colorScheme, displayScale: displayScale)))
                 .baselineOffset(-4)
             // Keep closing punctuation bound to the chip so a CJK line never
             // starts with the punctuation alone.
@@ -322,14 +319,14 @@ struct ConversationView: View {
             .foregroundStyle(model.runningTextIsStatusOnly
                              ? MoteDesignTokens.muted.color
                              : MoteDesignTokens.ink.color)
-        + Text(Image(uiImage: AnswerCaret.image(colorScheme: colorScheme)))
+        + Text(Image(uiImage: AnswerCaret.image(colorScheme: colorScheme, displayScale: displayScale)))
             .baselineOffset(-2))
             .lineSpacing(7)
     }
 
     // MARK: - Save-as-record sheet
 
-    private func saveAnswerSheet(turn: ConversationTurn, answer: String) -> some View {
+    private func saveAnswerSheet(turn: ConversationTurn, answer: String, layout: MoteAdaptiveLayout) -> some View {
         ZStack(alignment: .bottom) {
             ShareScrim()
                 .contentShape(Rectangle())
@@ -347,77 +344,78 @@ struct ConversationView: View {
                     save: saveAnswerRecord,
                     onClose: { saveTurn = nil }
                 )
-                .padding(.bottom, keyboardHeight)
+                .frame(maxWidth: layout.usesWideColumn ? layout.sheetMaxWidth : .infinity)
+                .frame(maxHeight: layout.sheetMaxHeight, alignment: .bottom)
             }
         }
-        .ignoresSafeArea()
     }
 
     // MARK: - Details sheet
 
-    private func detailsSheet(_ turn: ConversationTurn) -> some View {
+    private func detailsSheet(_ turn: ConversationTurn, layout: MoteAdaptiveLayout) -> some View {
         ZStack(alignment: .bottom) {
             Color.black.opacity(0.25)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture { model.dismissDetails() }
             MoteBottomSheet {
-                VStack(spacing: 12) {
-                    HStack {
-                        Text("本轮详情")
-                            .font(MoteFont.section)
-                            .foregroundStyle(MoteDesignTokens.ink.color)
-                        Spacer()
-                        MoteIconButton(icon: .close, label: "关闭", style: .muted) { model.dismissDetails() }
-                    }
-                    .padding(.leading, 20)
-                    .padding(.trailing, 6)
-                    if let result = turn.result {
-                        MoteGroup {
-                            ForEach(Array(ConversationPresentation.turnDetails(answer: result).enumerated()),
-                                    id: \.offset) { index, fact in
-                                MoteRow(title: fact.0, topDivider: index > 0) {
-                                    Text(fact.1)
-                                        .font(MoteFont.body)
-                                        .foregroundStyle(MoteDesignTokens.muted.color)
-                                        .lineLimit(1)
-                                }
-                            }
+                MoteSheetBody(maxHeight: layout.sheetMaxHeight) {
+                    VStack(spacing: 12) {
+                        HStack {
+                            Text("本轮详情")
+                                .font(MoteFont.section)
+                                .foregroundStyle(MoteDesignTokens.ink.color)
+                            Spacer()
+                            MoteIconButton(icon: .close, label: "关闭", style: .muted) { model.dismissDetails() }
                         }
-                        .padding(.horizontal, MoteMetrics.pageMargin)
-                        let citations = result.citations
-                        if !citations.isEmpty {
+                        .padding(.leading, 20)
+                        .padding(.trailing, 6)
+                        if let result = turn.result {
                             MoteGroup {
-                                ForEach(Array(citations.enumerated()), id: \.element.id) { index, citation in
-                                    MoteRow(title: ConversationPresentation.citationName(citation),
-                                            subtitle: ConversationPresentation.citationSubtitle(citation, now: now, calendar: calendar),
-                                            topDivider: index > 0,
-                                            action: {
-                                                model.dismissDetails()
-                                                Task { await model.openCitation(turn: turn, citation: citation) }
-                                            })
+                                ForEach(Array(ConversationPresentation.turnDetails(answer: result).enumerated()),
+                                        id: \.offset) { index, fact in
+                                    MoteRow(title: fact.0, topDivider: index > 0) {
+                                        Text(fact.1)
+                                            .font(MoteFont.body)
+                                            .foregroundStyle(MoteDesignTokens.muted.color)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                             .padding(.horizontal, MoteMetrics.pageMargin)
-                        } else {
-                            Text("没有档案引用")
-                                .font(MoteFont.secondary)
-                                .foregroundStyle(MoteDesignTokens.muted.color)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 20)
+                            let citations = result.citations
+                            if !citations.isEmpty {
+                                MoteGroup {
+                                    ForEach(Array(citations.enumerated()), id: \.element.id) { index, citation in
+                                        MoteRow(title: ConversationPresentation.citationName(citation),
+                                                subtitle: ConversationPresentation.citationSubtitle(citation, now: now, calendar: calendar),
+                                                topDivider: index > 0,
+                                                action: {
+                                                    model.dismissDetails()
+                                                    Task { await model.openCitation(turn: turn, citation: citation) }
+                                                })
+                                    }
+                                }
+                                .padding(.horizontal, MoteMetrics.pageMargin)
+                            } else {
+                                Text("没有档案引用")
+                                    .font(MoteFont.secondary)
+                                    .foregroundStyle(MoteDesignTokens.muted.color)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 20)
+                            }
                         }
                     }
+                    .padding(.top, 8)
+                    .padding(.bottom, 20)
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 40)
             }
         }
-        .ignoresSafeArea()
     }
 
     // MARK: - Dock
 
-    private var dock: some View {
+    private func dock(_ layout: MoteAdaptiveLayout) -> some View {
         VStack(spacing: 10) {
             if model.offline {
                 offlineNotice
@@ -430,6 +428,7 @@ struct ConversationView: View {
         .padding(.top, 8)
         .padding(.horizontal, MoteMetrics.pageMargin)
         .padding(.bottom, 8)
+        .moteReadableColumn(maxWidth: layout.readingMaxWidth)
         .background(MoteDesignTokens.background.color)
     }
 

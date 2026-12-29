@@ -78,7 +78,8 @@ struct SourceDetailView: View {
                     .padding(.horizontal, MoteMetrics.pageMargin)
                     .padding(.top, 40)
                 }
-                .padding(.bottom, 34)
+                .moteReadableColumn(maxWidth: 680)
+                .padding(.bottom, 20)
             }
             .scrollIndicators(.hidden)
         }
@@ -95,93 +96,105 @@ struct ShortcutSetupView: View {
     var body: some View {
         VStack(spacing: 0) {
             SourceBackBar(action: onBack)
-            Text(presentation.title)
-                .font(MoteFont.title)
-                .tracking(-0.55)
-                .foregroundStyle(MoteDesignTokens.ink.color)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20)
-                .padding(.bottom, 18)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(presentation.title)
+                        .font(MoteFont.title)
+                        .tracking(-0.55)
+                        .foregroundStyle(MoteDesignTokens.ink.color)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 18)
 
-            MoteGroup {
-                ForEach(presentation.steps) { step in
-                    HStack(spacing: 12) {
-                        Text("\(step.number)")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(MoteDesignTokens.muted.color)
-                            .frame(width: 22, height: 22)
-                            .background(MoteDesignTokens.surfaceSunken.color, in: Circle())
-                        Text(step.title)
-                            .font(MoteFont.body)
-                            .foregroundStyle(MoteDesignTokens.ink.color)
-                        Spacer(minLength: 0)
-                        if step.isMoteAction {
-                            MoteMark(size: 22)
+                    MoteGroup {
+                        ForEach(presentation.steps) { step in
+                            HStack(spacing: 12) {
+                                Text("\(step.number)")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(MoteDesignTokens.muted.color)
+                                    .frame(width: 22, height: 22)
+                                    .background(MoteDesignTokens.surfaceSunken.color, in: Circle())
+                                Text(step.title)
+                                    .font(MoteFont.body)
+                                    .foregroundStyle(MoteDesignTokens.ink.color)
+                                Spacer(minLength: 0)
+                                if step.isMoteAction {
+                                    MoteMark(size: 22)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 52)
+                            .overlay(alignment: .top) {
+                                if step.number > 1 {
+                                    Rectangle()
+                                        .fill(MoteDesignTokens.hair.color)
+                                        .frame(height: MoteDesignTokens.Dimens.borderWidth)
+                                }
+                            }
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 52)
-                    .overlay(alignment: .top) {
-                        if step.number > 1 {
-                            Rectangle()
-                                .fill(MoteDesignTokens.hair.color)
-                                .frame(height: MoteDesignTokens.Dimens.borderWidth)
+                    .padding(.horizontal, MoteMetrics.pageMargin)
+
+                    if presentation.phase == .waiting {
+                        MoteGroup {
+                            HStack(spacing: 12) {
+                                Circle()
+                                    .fill(MoteDesignTokens.muted.color)
+                                    .frame(width: 8, height: 8)
+                                Text(presentation.waitingText)
+                                    .font(MoteFont.body)
+                                    .foregroundStyle(MoteDesignTokens.ink.color)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .accessibilityElement(children: .combine)
                         }
+                        .padding(.horizontal, MoteMetrics.pageMargin)
+                        .padding(.top, 24)
+                    } else if presentation.phase == .enabled, let item = presentation.latestItem {
+                        MoteGroup {
+                            HStack(spacing: 12) {
+                                MoteIcon(.check, size: 20)
+                                    .foregroundStyle(MoteDesignTokens.success.color)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.title)
+                                        .font(MoteFont.body.weight(.medium))
+                                        .foregroundStyle(MoteDesignTokens.ink.color)
+                                    Text(presentation.receivedText ?? "")
+                                        .font(MoteFont.secondary)
+                                        .foregroundStyle(MoteDesignTokens.muted.color)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .accessibilityElement(children: .combine)
+                        }
+                        .padding(.horizontal, MoteMetrics.pageMargin)
+                        .padding(.top, 24)
                     }
                 }
+                .moteReadableColumn(maxWidth: 680)
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, MoteMetrics.pageMargin)
-
-            if presentation.phase == .waiting {
-                MoteGroup {
-                    HStack(spacing: 12) {
-                        Circle()
-                            .fill(MoteDesignTokens.muted.color)
-                            .frame(width: 8, height: 8)
-                        Text(presentation.waitingText)
-                            .font(MoteFont.body)
-                            .foregroundStyle(MoteDesignTokens.ink.color)
-                        Spacer(minLength: 0)
+            .scrollIndicators(.hidden)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if presentation.showsDoneButton || presentation.showsOpenButton {
+                Group {
+                    if presentation.showsDoneButton {
+                        MoteCapsuleButton("完成", style: .primary, fullWidth: true, action: onDone)
+                    } else if presentation.showsOpenButton {
+                        ShortcutOpenButton(isSecondary: presentation.phase == .waiting, action: onOpenShortcuts)
                     }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 44)
-                    .accessibilityElement(children: .combine)
                 }
                 .padding(.horizontal, MoteMetrics.pageMargin)
-                .padding(.top, 24)
-            } else if presentation.phase == .enabled, let item = presentation.latestItem {
-                MoteGroup {
-                    HStack(spacing: 12) {
-                        MoteIcon(.check, size: 20)
-                            .foregroundStyle(MoteDesignTokens.success.color)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(item.title)
-                                .font(MoteFont.body.weight(.medium))
-                                .foregroundStyle(MoteDesignTokens.ink.color)
-                            Text(presentation.receivedText ?? "")
-                                .font(MoteFont.secondary)
-                                .foregroundStyle(MoteDesignTokens.muted.color)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .accessibilityElement(children: .combine)
-                }
-                .padding(.horizontal, MoteMetrics.pageMargin)
-                .padding(.top, 24)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .moteReadableColumn(maxWidth: 540)
+                .background(MoteDesignTokens.background.color)
             }
-
-            Spacer(minLength: 24)
-            Group {
-                if presentation.showsDoneButton {
-                    MoteCapsuleButton("完成", style: .primary, fullWidth: true, action: onDone)
-                } else if presentation.showsOpenButton {
-                    ShortcutOpenButton(isSecondary: presentation.phase == .waiting, action: onOpenShortcuts)
-                }
-            }
-            .padding(.horizontal, MoteMetrics.pageMargin)
-            Color.clear.frame(height: 34)
         }
         .background(MoteDesignTokens.background.color.ignoresSafeArea())
     }

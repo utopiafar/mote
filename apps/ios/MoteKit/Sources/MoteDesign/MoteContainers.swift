@@ -295,8 +295,34 @@ public struct MoteBadge: View {
     }
 }
 
+/// Hugs content height when it fits within `maxHeight`, and switches to a
+/// vertical `ScrollView` automatically on short/landscape screens.
+public struct MoteSheetBody<Content: View>: View {
+    private let maxHeight: CGFloat
+    private let content: Content
+
+    public init(maxHeight: CGFloat, @ViewBuilder content: () -> Content) {
+        self.maxHeight = maxHeight
+        self.content = content()
+    }
+
+    public var body: some View {
+        ViewThatFits(in: .vertical) {
+            content
+            ScrollView {
+                content
+            }
+            .scrollIndicators(.hidden)
+        }
+        .frame(maxHeight: maxHeight)
+    }
+}
+
 /// A bottom sheet surface with only the top corners rounded.
+/// On wide/unfolded scenes it centers within a comfortable sheet width rather
+/// than stretching edge-to-edge across the entire display.
 public struct MoteBottomSheet<Content: View>: View {
+    @Environment(\.moteAdaptiveLayout) private var layout
     private let content: Content
 
     public init(@ViewBuilder content: () -> Content) {
@@ -312,7 +338,7 @@ public struct MoteBottomSheet<Content: View>: View {
                 .padding(.bottom, 8)
             content
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: layout.usesWideColumn ? layout.sheetMaxWidth : .infinity)
         .background(MoteDesignTokens.surfaceRaised.color)
         .clipShape(
             UnevenRoundedRectangle(
@@ -320,6 +346,16 @@ public struct MoteBottomSheet<Content: View>: View {
                 topTrailingRadius: MoteMetrics.sheetRadius
             )
         )
+        .overlay {
+            if layout.usesWideColumn {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: MoteMetrics.sheetRadius,
+                    topTrailingRadius: MoteMetrics.sheetRadius
+                )
+                .strokeBorder(MoteDesignTokens.hair.color, lineWidth: MoteDesignTokens.Dimens.borderWidth)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .bottom)
         .accessibilityElement(children: .contain)
     }
 }

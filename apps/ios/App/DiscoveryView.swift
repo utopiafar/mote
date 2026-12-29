@@ -60,14 +60,11 @@ struct DiscoveryHistoryView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 2)
                     .padding(.horizontal, 20)
+                    .moteReadableColumn(maxWidth: 680)
                 content
             }
-            .padding(.top, 54)
-            .padding(.bottom, 34)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .ignoresSafeArea(.container, edges: .vertical)
-        .statusBarHidden()
         .task { await model.load() }
     }
 
@@ -156,7 +153,8 @@ struct DiscoveryHistoryView: View {
                     .padding(.top, 14)
                 }
             }
-            .padding(.bottom, 12)
+            .moteReadableColumn(maxWidth: 680)
+            .padding(.bottom, 16)
         }
         .scrollIndicators(.hidden)
     }
@@ -217,12 +215,8 @@ struct InsightDetailView: View {
                 topBar
                 content
             }
-            .padding(.top, 54)
-            .padding(.bottom, 34)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .ignoresSafeArea(.container, edges: .vertical)
-        .statusBarHidden()
         .task { await model.load() }
     }
 
@@ -282,9 +276,10 @@ struct InsightDetailView: View {
                             }
                         }
                         .padding(.horizontal, MoteMetrics.pageMargin)
-                        .padding(.bottom, 12)
+                        .padding(.bottom, 16)
                     }
                 }
+                .moteReadableColumn(maxWidth: 680)
             }
             .scrollIndicators(.hidden)
         } else if model.loading {

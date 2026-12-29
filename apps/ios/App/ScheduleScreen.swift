@@ -46,10 +46,12 @@ struct ScheduleScreen: View {
                     if tab == "日程" { calendarContent } else { todoContent }
                 }
                 .padding(.horizontal, MoteMetrics.pageMargin)
+                .moteReadableColumn(maxWidth: 680)
                 .padding(.top, 12)
-                .padding(.bottom, 32)
+                .padding(.bottom, 24)
             }
             .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
         }
         .background(MoteDesignTokens.background.color.ignoresSafeArea())
         .task { await model.refresh() }

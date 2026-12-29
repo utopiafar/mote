@@ -57,8 +57,9 @@ struct DiagnosticsSettingsView: View {
                 if !message.isEmpty { Section { Text(message).accessibilityIdentifier("runtime-log-message") } }
             }
             .scrollContentBackground(.hidden)
+            .moteReadableColumn(maxWidth: 720, alignment: .center)
         }
-        .background(MoteDesignTokens.background.color)
+        .background(MoteDesignTokens.background.color.ignoresSafeArea())
         .onAppear { readPolicy() }
         .fileExporter(isPresented: $exporting, document: document, contentType: .plainText, defaultFilename: "mote.log") { result in
             if case .failure = result { message = "日志导出失败，请重试。" }
