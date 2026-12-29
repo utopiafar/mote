@@ -31,6 +31,8 @@ class SourcesActivity : MoteActivity() {
     private var sourceKind: String? = null
     private var renderedSignature: String? = null
     private var localOffset = 0
+    private var savedScrollY = 0
+    private var pageScroll: ScrollView? = null
     private val localPageSize = 20
     private val worker = Executors.newSingleThreadExecutor()
     private val task by lazy { UiTask(this, worker, ownsExecutor = false) }
@@ -65,14 +67,20 @@ class SourcesActivity : MoteActivity() {
         detailSourceId = intent.getStringExtra("detailSourceId")
         sourceKind = intent.getStringExtra("kind")?.takeIf { it in setOf("local-files", "local-calendar", MediaAlbumSources.KIND) }
         localOffset = savedInstanceState?.getInt("localOffset") ?: 0
+        savedScrollY = savedInstanceState?.getInt("scrollY", 0) ?: 0
         val overviewPage = detailSourceId == null && sourceKind == null
-        val content = moteDetailPage(title = MoteI18n.text(when {
-            detailSourceId != null -> "来源详情"
-            sourceKind == "local-files" -> "同步文件夹"
-            sourceKind == MediaAlbumSources.KIND -> "截屏与相册"
-            sourceKind == "local-calendar" -> "本机日历"
-            else -> ""
-        }))
+        val content = moteDetailPage(
+            title = MoteI18n.text(when {
+                detailSourceId != null -> "来源详情"
+                sourceKind == "local-files" -> "同步文件夹"
+                sourceKind == MediaAlbumSources.KIND -> "截屏与相册"
+                sourceKind == "local-calendar" -> "本机日历"
+                else -> ""
+            }),
+            maxWidthDp = if (overviewPage) AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP else AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP,
+            avoidVerticalHinge = !overviewPage,
+        )
+        pageScroll = content.parent as? ScrollView
         content.setPadding(moteDp(16), moteDp(if (overviewPage) 0 else MoteTheme.spaceItem), moteDp(16), moteDp(MoteTheme.spaceGroup))
         operationStatusView = SecondaryUi.text(content, "", muted = true).apply { visibility = View.GONE; accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE }
         list = SecondaryUi.column(content)
@@ -92,7 +100,11 @@ class SourcesActivity : MoteActivity() {
     @Deprecated("Native in-memory configuration retention") override fun onRetainNonConfigurationInstance(): Any? = editingSource?.let { source ->
         Draft(source, draftControls.mapValues { (_, view) -> when (view) { is CheckBox -> view.isChecked.toString(); is Spinner -> view.selectedItemPosition.toString(); is EditText -> view.text.toString(); else -> "" } }, editingNewSource)
     }
-    override fun onSaveInstanceState(state: Bundle) { state.putInt("localOffset", localOffset); super.onSaveInstanceState(state) }
+    override fun onSaveInstanceState(state: Bundle) {
+        state.putInt("localOffset", localOffset)
+        pageScroll?.let { state.putInt("scrollY", it.scrollY) }
+        super.onSaveInstanceState(state)
+    }
     override fun onResume() {
         super.onResume()
         handler.post(refresh)
@@ -162,6 +174,11 @@ class SourcesActivity : MoteActivity() {
                     list.removeAllViews()
                     if (value == null) SecondaryUi.text(list, MoteI18n.text("来源配置不可读；保留应用数据，检查存储状态"))
                     else showOverview(value)
+                    if (savedScrollY > 0) {
+                        val y = savedScrollY
+                        savedScrollY = 0
+                        pageScroll?.post { pageScroll?.scrollTo(0, y) }
+                    }
                 } else {
                     val signature = rows!!.getOrNull()?.joinToString { row -> row.source.json().toString() + row.summary + row.presentationStatus + row.local.joinToString() + row.localTotal + row.contextConflict }
                     if (signature != null && signature == renderedSignature) return@runOnUiThread
@@ -274,8 +291,10 @@ class SourcesActivity : MoteActivity() {
             setLineSpacing(0f, 1.25f)
             setPadding(moteDp(4), moteDp(2), moteDp(4), 0)
         }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(16) })
+        val leftPane = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rightPane = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         // Variant A: surface live 4-stage sync status, always-accessible Sync Now, and Queue & History at the top.
-        list.addView(PhoneSyncUi.syncOverviewCard(
+        leftPane.addView(PhoneSyncUi.syncOverviewCard(
             context = this,
             state = overview.phoneSync,
             syncBusy = task.busy,
@@ -305,7 +324,7 @@ class SourcesActivity : MoteActivity() {
             .apply { tag = "sources-send-toggle" }
         addTo(switchGroup, MoteComponents.row(this, MoteGlyph.SEND, MoteI18n.text("发送"),
             trailing = sendSwitch, verticalPaddingDp = 0, iconSizeDp = 20).apply { tag = "sources-send" }, false)
-        list.addView(switchGroup, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(24) })
+        leftPane.addView(switchGroup, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(24) })
         val sourcesGroup = MoteComponents.group(this)
         overview.rows.forEachIndexed { index, row ->
             val trailing = row.actionLabel?.let { label -> MoteComponents.smallButton(this, label) { handleSourceRow(row) } }
@@ -324,7 +343,7 @@ class SourcesActivity : MoteActivity() {
             titleColor = NativeColorRole.ACCENT, iconColor = NativeColorRole.ACCENT, chevron = false, iconSizeDp = 20) {
             showAddSheet(overview.rows.map { it.kind }.toSet())
         }.apply { tag = "sources-add" }, overview.rows.isEmpty())
-        list.addView(sourcesGroup, LinearLayout.LayoutParams(-1, -2))
+        rightPane.addView(sourcesGroup, LinearLayout.LayoutParams(-1, -2))
         val configGroup = MoteComponents.group(this)
         addTo(configGroup, MoteComponents.row(this, MoteGlyph.SLIDERS, MoteI18n.text("采集引擎与独立来源"),
             subtitle = overview.config.engineSummary, iconSizeDp = 20) { openMoteLocalPage("CAPTURE_ENGINE") }
@@ -340,7 +359,7 @@ class SourcesActivity : MoteActivity() {
             subtitleColor = if (overview.config.permissionsWarn) NativeColorRole.WARNING else NativeColorRole.MUTED,
             iconSizeDp = 20) { openMoteLocalPage("PERMISSIONS") }
             .apply { tag = "sources-config-permissions" }, false)
-        list.addView(configGroup, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(24) })
+        rightPane.addView(configGroup, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(24) })
         val sendGroup = MoteComponents.group(this)
         sendGroup.addView(MoteComponents.row(this, MoteGlyph.SEND, overview.send.host, subtitle = overview.send.text,
             subtitleColor = if (overview.send.warn) NativeColorRole.WARNING else NativeColorRole.MUTED, iconSizeDp = 20,
@@ -351,7 +370,7 @@ class SourcesActivity : MoteActivity() {
         sendGroup.addView(MoteComponents.divider(this))
         sendGroup.addView(MoteComponents.row(this, MoteGlyph.PAUSE, MoteI18n.text("暂停发送"),
             iconSizeDp = 20, trailing = MoteComponents.switch(this, overview.sendPaused, MoteI18n.text("暂停发送")) { changeSendPause(it) }))
-        list.addView(sendGroup, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(24) })
+        leftPane.addView(sendGroup, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(24) })
         val storageGroup = MoteComponents.group(this)
         storageGroup.addView(MoteComponents.row(this, MoteGlyph.DISK, MoteI18n.text("本机存储"),
             value = overview.storageText.takeIf(String::isNotBlank), valueFont = NativeFontRole.BODY, iconSizeDp = 20) { openMoteLocalPage("STORAGE") })
@@ -361,7 +380,15 @@ class SourcesActivity : MoteActivity() {
             trailing = MoteComponents.icon(this, MoteGlyph.EXTERNAL, NativeColorRole.MUTED, 16)) {
             startActivity(Intent(this, CentralActivity::class.java).putExtra("page", "settings"))
         }.apply { tag = "sources-central-settings" })
-        list.addView(storageGroup, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(24) })
+        rightPane.addView(storageGroup, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(24) })
+        list.addView(AdaptiveTwoPaneLayout(
+            context = this,
+            primary = leftPane,
+            secondary = rightPane,
+            minPaneDp = 300,
+            primaryWeight = 0.48f,
+            maxTotalWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP,
+        ), LinearLayout.LayoutParams(-1, -2))
     }
 
     private fun glyphFor(kind: CaptureSyncPresentation.SourceKind) = when (kind) {
@@ -547,24 +574,25 @@ class SourcesActivity : MoteActivity() {
                 sheetDialog.dismiss(); openAddKind(kind)
             }.apply { tag = "add-source:${kind.name}" })
         }
-        sheet.addView(kindsGroup, LinearLayout.LayoutParams(-1, -2).apply {
+        sheet.addView(ScrollView(this).apply {
+            isFillViewport = false
+            addView(kindsGroup, FrameLayout.LayoutParams(-1, -2))
+        }, LinearLayout.LayoutParams(-1, -2).apply {
             // The system navigation area supplies the remaining bottom spacing.
             setMargins(moteDp(16), moteDp(8), moteDp(16), moteDp(8))
         })
         sheetDialog.setContentView(sheet)
+        val dim = if (MoteAppearance.dark()) 0.55f else 0.30f
+        AdaptiveSheets.applyWindow(this, sheetDialog, dimAmount = dim, secure = true)
         sheetDialog.window?.let { window ->
-            window.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
-            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             NativePresentationStyles.bind(sheet, "sources-add-window") {
                 @Suppress("DEPRECATION")
                 window.navigationBarColor = NativeColorRole.SURFACE_RAISED.color()
-                window.attributes = window.attributes.apply {
-                    gravity = Gravity.BOTTOM; width = WindowManager.LayoutParams.MATCH_PARENT
-                    dimAmount = if (MoteAppearance.dark()) 0.55f else 0.30f
-                }
+                AdaptiveSheets.applyWindow(this, sheetDialog, dimAmount = if (MoteAppearance.dark()) 0.55f else 0.30f, secure = true)
             }
         }
         sheetDialog.show()
+        AdaptiveSheets.applyWindow(this, sheetDialog, dimAmount = dim, secure = true)
     }
 
     private fun glyphFor(kind: CaptureSyncPresentation.AddKind) = when (kind) {

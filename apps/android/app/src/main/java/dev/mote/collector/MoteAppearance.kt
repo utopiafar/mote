@@ -35,10 +35,13 @@ internal object MoteAppearance {
         }
     }
     fun refresh() { NativeUiPacks.registry.colorScheme(if (dark()) "dark" else "light") }
-    fun wrap(context: Context): Context {
-        val configuration = Configuration(context.resources.configuration)
+    internal fun applyNightMode(configuration: Configuration) {
         configuration.uiMode = (configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
             if (dark()) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+    }
+    fun wrap(context: Context): Context {
+        val configuration = Configuration(context.resources.configuration)
+        applyNightMode(configuration)
         return context.createConfigurationContext(configuration)
     }
 }

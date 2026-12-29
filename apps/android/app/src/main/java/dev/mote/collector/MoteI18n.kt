@@ -68,10 +68,13 @@ object MoteI18n {
         selected = value
         context.systemEntries().create()
     }
-    fun wrap(context: Context): Context {
-        val config = Configuration(context.resources.configuration)
+    internal fun applyLocale(config: Configuration) {
         config.setLocale(locale())
         config.setLayoutDirection(Locale.ENGLISH)
+    }
+    fun wrap(context: Context): Context {
+        val config = Configuration(context.resources.configuration)
+        applyLocale(config)
         return context.createConfigurationContext(config)
     }
     fun text(source: String, vararg values: Any?): String {
@@ -178,8 +181,22 @@ open class MoteActivity : Activity() {
     private var displayedUiRevision = -1L
     private var uiResumed = false
     private var stopUiObservation: (() -> Unit)? = null
+    private var stopFoldingObservation: AutoCloseable? = null
+    private var latestFoldingFeatures: List<FoldingFeatureInfo> = emptyList()
+    private var latestAdaptiveState: AdaptiveWindowState? = null
     private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    override fun attachBaseContext(newBase: Context) { super.attachBaseContext(MoteAppearance.wrap(MoteI18n.wrap(newBase))) }
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(newBase)
+        // Apply a single sparse override (locale + layoutDirection + night mode) so display
+        // dimensions, orientation, and density stay live across fold/unfold/resize transitions.
+        applyOverrideConfiguration(Configuration().apply {
+            MoteI18n.applyLocale(this)
+            MoteAppearance.applyNightMode(this)
+        })
+    }
+    internal fun currentAdaptiveWindowState(): AdaptiveWindowState =
+        latestAdaptiveState ?: AdaptiveWindowMetrics.current(this, resources.configuration, latestFoldingFeatures).also { latestAdaptiveState = it }
+    internal open fun onAdaptiveWindowChanged(state: AdaptiveWindowState) = Unit
     /** Panel windows use a translucent theme so they ride over the screen that opened them. */
     protected open fun sheetWindow(): Boolean = false
     private fun themeFor(light: Boolean) = when {
@@ -192,21 +209,52 @@ open class MoteActivity : Activity() {
         displayedUiRevision = NativeUiPacks.registry.revision
         setTheme(themeFor(lightSurface()))
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
         stopUiObservation = NativeUiPacks.registry.observe { uiHandler.post { applyUiRevision() } }
         window.decorView.layoutDirection = android.view.View.LAYOUT_DIRECTION_LTR
+        latestAdaptiveState = AdaptiveWindowMetrics.current(this, resources.configuration, latestFoldingFeatures)
         applyWindowPresentation()
+    }
+    override fun onStart() {
+        super.onStart()
+        stopFoldingObservation?.close()
+        stopFoldingObservation = AdaptiveWindowMetrics.observeFoldingFeatures(this) { features ->
+            if (features != latestFoldingFeatures) {
+                latestFoldingFeatures = features
+                dispatchAdaptiveWindowState(resources.configuration)
+            }
+        }
+    }
+    override fun onStop() {
+        stopFoldingObservation?.close()
+        stopFoldingObservation = null
+        super.onStop()
     }
     protected fun lightSurface(): Boolean {
         val color = MoteTheme.background
         return (android.graphics.Color.red(color) * 299 + android.graphics.Color.green(color) * 587 + android.graphics.Color.blue(color) * 114) >= 128000
     }
-    private fun applyWindowPresentation() {
+    private fun applyWindowPresentation(sourceConfig: Configuration = resources.configuration) {
         val light = lightSurface()
-        val appearanceConfig = Configuration(resources.configuration)
+        val appearanceConfig = Configuration(sourceConfig)
         appearanceConfig.uiMode = (appearanceConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
             if (light) Configuration.UI_MODE_NIGHT_NO else Configuration.UI_MODE_NIGHT_YES
+        val metrics = android.util.DisplayMetrics().apply {
+            setTo(resources.displayMetrics)
+            if (appearanceConfig.densityDpi != Configuration.DENSITY_DPI_UNDEFINED && appearanceConfig.densityDpi > 0 && densityDpi != appearanceConfig.densityDpi) {
+                densityDpi = appearanceConfig.densityDpi
+                density = appearanceConfig.densityDpi / 160f
+                val fontScale = appearanceConfig.fontScale.takeIf { it > 0f } ?: 1f
+                @Suppress("DEPRECATION")
+                scaledDensity = density * fontScale
+            }
+        }
         @Suppress("DEPRECATION")
-        resources.updateConfiguration(appearanceConfig, resources.displayMetrics)
+        resources.updateConfiguration(appearanceConfig, metrics)
         setTheme(themeFor(light))
         val chrome = if (sheetWindow()) android.graphics.Color.TRANSPARENT else MoteTheme.background
         window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(chrome))
@@ -221,6 +269,13 @@ open class MoteActivity : Activity() {
             @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = if (light) android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0
         }
+    }
+    internal fun dispatchAdaptiveWindowState(config: Configuration = resources.configuration) {
+        val state = AdaptiveWindowMetrics.current(this, config, latestFoldingFeatures)
+        latestAdaptiveState = state
+        onAdaptiveWindowChanged(state)
+        window?.decorView?.let { AdaptiveWindowMetrics.dispatch(it, state) }
+        AdaptiveSheets.refreshOwned(this, state)
     }
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
         if (event.action == android.view.MotionEvent.ACTION_DOWN) {
@@ -240,10 +295,12 @@ open class MoteActivity : Activity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         MoteAppearance.refresh()
-        // Handle uiMode in place: editors, open sheets and navigation keep their identity.
-        applyWindowPresentation()
+        // Handle uiMode and foldable/window-size changes in place without dropping drafts, scroll, or WebViews.
+        applyWindowPresentation(newConfig)
+        dispatchAdaptiveWindowState(newConfig)
         NativePresentationStyles.refreshOwnedWindows(this)
         MoteDialogBuilder.refreshOwned(this)
+        window?.decorView?.requestApplyInsets()
     }
     override fun onResume() {
         super.onResume()
@@ -260,5 +317,5 @@ open class MoteActivity : Activity() {
         }
     }
     override fun onPause() { uiResumed = false; super.onPause() }
-    override fun onDestroy() { stopUiObservation?.invoke(); uiHandler.removeCallbacksAndMessages(null); super.onDestroy() }
+    override fun onDestroy() { stopFoldingObservation?.close(); stopFoldingObservation = null; stopUiObservation?.invoke(); uiHandler.removeCallbacksAndMessages(null); super.onDestroy() }
 }

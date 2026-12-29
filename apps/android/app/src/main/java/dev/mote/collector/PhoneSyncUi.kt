@@ -413,15 +413,9 @@ internal object PhoneSyncUi {
             worker.shutdown()
         }
         dialog.setContentView(sheet)
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            setDimAmount(0.32f)
-            setGravity(Gravity.BOTTOM)
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
-        }
+        AdaptiveSheets.applyWindow(activity, dialog)
         dialog.show()
-        dialog.window?.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+        AdaptiveSheets.applyWindow(activity, dialog)
         refreshNow()
         handler.postDelayed(ticker, 1500)
         return dialog

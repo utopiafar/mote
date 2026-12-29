@@ -40,6 +40,8 @@ open class RecordEditorActivity : MoteActivity() {
     private lateinit var describeToggle: TextView
     private lateinit var status: TextView
     private lateinit var attachmentsView: LinearLayout
+    private lateinit var contentScroll: AdaptiveScrollView
+    private lateinit var companionPane: LinearLayout
     private lateinit var save: Button
     private lateinit var clearButton: Button
     private lateinit var microphone: ImageButton
@@ -77,6 +79,20 @@ open class RecordEditorActivity : MoteActivity() {
     @Volatile private var clearedSnapshot: JSONObject? = null
     private var ready = false
     private var describeExpanded = false
+    private var pendingScrollY = 0
+    private data class RetainedEditorState(
+        val text: String,
+        val description: String,
+        val fieldSelStart: Int,
+        val fieldSelEnd: Int,
+        val descSelStart: Int,
+        val descSelEnd: Int,
+        val focusDescription: Boolean,
+        val describeExpanded: Boolean,
+        val undoArmed: Boolean,
+        val clearedSnapshot: JSONObject?,
+    )
+    private var retainedEditorState: RetainedEditorState? = null
     private lateinit var notes: NotesEditor
     private val io get() = notes.io
     private lateinit var task: UiTask
@@ -94,6 +110,13 @@ open class RecordEditorActivity : MoteActivity() {
             ?: (this is MicrophoneRecordEditorActivity && intent.getStringExtra("startMedia") == "audio")
         permissionRequested = state?.getBoolean("recordingPermissionRequested") ?: false
         saveAfterRecording = state?.getBoolean("saveAfterRecording") ?: false
+        describeExpanded = state?.getBoolean("describeExpanded") ?: false
+        pendingScrollY = state?.getInt("editorScrollY", 0) ?: 0
+        retainedEditorState = (lastNonConfigurationInstance as? RetainedEditorState)?.also {
+            describeExpanded = it.describeExpanded
+            undoArmed = it.undoArmed
+            clearedSnapshot = it.clearedSnapshot
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         task = UiTask(this, io, ownsExecutor = false)
         attachmentTask = UiTask(this, io, ownsExecutor = false)
@@ -109,9 +132,11 @@ open class RecordEditorActivity : MoteActivity() {
         MoteUi.type(save, 13, medium = true)
         NativePresentationStyles.bind(save, "record-save") { (it as Button).apply { minWidth = moteDp(58); minimumWidth = minWidth; minHeight = moteDp(40); minimumHeight = minHeight; setPadding(moteDp(14), 0, moteDp(14), 0) } }
         header.addView(save, LinearLayout.LayoutParams(-2, -2).apply { marginStart = moteDp(6) })
-        root.header(header)
+        root.header(AdaptiveContentFrame(this, maxWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
+            addView(header, FrameLayout.LayoutParams(-1, -2))
+        })
 
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, moteDp(6), 0, moteDp(16)) }
+        val primaryPane = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, moteDp(6), 0, moteDp(16)) }
         field = EditText(this).apply {
             hint = MoteI18n.text("记录"); contentDescription = MoteI18n.text("正在想什么")
             gravity = Gravity.TOP; inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -121,17 +146,40 @@ open class RecordEditorActivity : MoteActivity() {
                 lineHeight = (textSize * 1.65f).toInt(); setPadding(0, 0, 0, 0)
             } }
         }
-        body.addView(field, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(20); rightMargin = moteDp(20) })
-        attachmentsView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(attachmentsView, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(16); rightMargin = moteDp(16); topMargin = moteDp(16) })
+        primaryPane.addView(field, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(20); rightMargin = moteDp(20) })
         status = TextView(this).apply { MoteUi.type(this, NativeFontRole.SUPPORT); MoteUi.textColor(this, NativeColorRole.MUTED) }
-        body.addView(status, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(20); rightMargin = moteDp(20); topMargin = moteDp(10) })
-        root.content(ScrollView(this).apply { isFillViewport = true; addView(body) })
+        primaryPane.addView(status, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(20); rightMargin = moteDp(20); topMargin = moteDp(10) })
+
+        attachmentsView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        companionPane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(moteDp(16), moteDp(6), moteDp(16), moteDp(16))
+            addView(attachmentsView, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(10) })
+        }
+        val panes = AdaptiveTwoPaneLayout(
+            context = this,
+            primary = primaryPane,
+            secondary = companionPane,
+            minPaneDp = 300,
+            primaryWeight = 0.56f,
+            maxTotalWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP,
+        )
+        contentScroll = AdaptiveScrollView(
+            context = this,
+            maxContentWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP,
+            avoidVerticalHinge = false,
+        ).apply {
+            isFillViewport = true
+            addView(panes, FrameLayout.LayoutParams(-1, -2))
+        }
+        root.content(contentScroll)
 
         val footer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         undoToast = MoteComponents.toast(this, MoteI18n.text("已清空"), MoteI18n.text("撤销")) { undoClear() }
-        footer.addView(undoToast, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(16); rightMargin = moteDp(16); bottomMargin = moteDp(12) })
-        undoToast.visibility = View.GONE
+        footer.addView(AdaptiveContentFrame(this, maxWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
+            addView(undoToast, FrameLayout.LayoutParams(-1, -2).apply { leftMargin = moteDp(16); rightMargin = moteDp(16); bottomMargin = moteDp(12) })
+        })
+        undoToast.visibility = if (undoArmed && clearedSnapshot != null) View.VISIBLE else View.GONE
         val tools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; isBaselineAligned = false; setPadding(moteDp(8), moteDp(4), moteDp(8), moteDp(4)) }; recordingTools = tools
         fun tool(glyph: MoteGlyph, label: String, run: () -> Unit): ImageButton =
             MoteComponents.iconButton(this, glyph, label, MoteIconButtonStyle.PLAIN).also { button ->
@@ -143,9 +191,13 @@ open class RecordEditorActivity : MoteActivity() {
         microphone = tool(MoteGlyph.MIC, MoteI18n.text("录音")) { pendingRecordingStart = true; maybeStartRecording() }
         tool(MoteGlyph.FILE, MoteI18n.text("文件")) { pick("*/*", 12) }
         footer.addView(View(this).apply { MoteUi.backgroundColor(this, NativeColorRole.HAIR); layoutParams = LinearLayout.LayoutParams(-1, moteDp(MoteTheme.borderWidth)) })
-        footer.addView(tools)
+        footer.addView(AdaptiveContentFrame(this, maxWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
+            addView(tools, FrameLayout.LayoutParams(-1, -2))
+        })
         recordingPanel = createRecordingPanel()
-        footer.addView(recordingPanel)
+        footer.addView(AdaptiveContentFrame(this, maxWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
+            addView(recordingPanel, FrameLayout.LayoutParams(-1, -2))
+        })
         root.footer(footer)
         setContentView(root)
 
@@ -188,7 +240,30 @@ open class RecordEditorActivity : MoteActivity() {
         }) { outcome -> outcome.onSuccess { (draft, recoveryFailed) ->
             recordingRecoveryBlocked = recoveryFailed
             if (recoveryFailed) status.text = MoteI18n.text("本机存储恢复失败")
-            attachments = draft.getJSONArray("attachments"); origin = draft.getJSONObject("origin"); originPresentation = draft.optJSONObject("originPresentation"); field.setText(draft.getString("text")); description.setText(draft.optString("description")); ready = true; enabled(!attachmentTask.busy); renderAttachments()
+            attachments = draft.getJSONArray("attachments"); origin = draft.getJSONObject("origin"); originPresentation = draft.optJSONObject("originPresentation")
+            val retained = retainedEditorState
+            retainedEditorState = null
+            val restoredText = retained?.text ?: state?.getString("editorDraftText") ?: draft.getString("text")
+            val restoredDesc = retained?.description ?: state?.getString("editorDraftDesc") ?: draft.optString("description")
+            if (restoredDesc.isNotBlank()) describeExpanded = true
+            field.setText(restoredText); description.setText(restoredDesc)
+            if (retained != null) {
+                val fLen = field.length()
+                if (retained.fieldSelStart >= 0 && retained.fieldSelEnd >= 0) {
+                    field.setSelection(retained.fieldSelStart.coerceIn(0, fLen), retained.fieldSelEnd.coerceIn(0, fLen))
+                }
+                val dLen = description.length()
+                if (retained.descSelStart >= 0 && retained.descSelEnd >= 0) {
+                    description.setSelection(retained.descSelStart.coerceIn(0, dLen), retained.descSelEnd.coerceIn(0, dLen))
+                }
+                if (retained.focusDescription && describeExpanded) description.requestFocus()
+            }
+            ready = true; enabled(!attachmentTask.busy); renderAttachments()
+            if (pendingScrollY > 0) {
+                val y = pendingScrollY
+                pendingScrollY = 0
+                contentScroll.post { contentScroll.scrollTo(0, y) }
+            }
             if (cameraResultReady) stageCamera() else if (state == null) recoverPendingMedia()
             // Home and launcher quick records add media to the same draft; saving remains an explicit tap.
             if (state == null && !attachmentTask.busy) when (intent.getStringExtra("startMedia")) {
@@ -215,6 +290,10 @@ open class RecordEditorActivity : MoteActivity() {
         val recording = RecordingSession.snapshot().active
         describeToggle.visibility = if (!recording && !expanded && hasContent()) View.VISIBLE else View.GONE
         description.visibility = if (!recording && expanded) View.VISIBLE else View.GONE
+        if (::companionPane.isInitialized) {
+            val hasCompanion = attachments.length() > 0 || notes.pendingMedia().length() > 0 || describeToggle.visibility == View.VISIBLE || description.visibility == View.VISIBLE
+            companionPane.visibility = if (hasCompanion) View.VISIBLE else View.GONE
+        }
     }
     private fun canSubmit(): Boolean {
         val phase = RecordingSession.snapshot().phase
@@ -273,8 +352,28 @@ open class RecordEditorActivity : MoteActivity() {
         out.putBoolean("cameraResultReady", cameraResultReady)
         out.putBoolean("pendingRecordingStart", pendingRecordingStart); out.putBoolean("recordingPermissionRequested", permissionRequested)
         out.putBoolean("saveAfterRecording", saveAfterRecording)
+        out.putBoolean("describeExpanded", describeExpanded)
+        if (::contentScroll.isInitialized) out.putInt("editorScrollY", contentScroll.scrollY)
+        if (ready && ::field.isInitialized) out.putString("editorDraftText", field.text.toString())
+        if (ready && ::description.isInitialized) out.putString("editorDraftDesc", description.text.toString())
         super.onSaveInstanceState(out)
     }
+
+    @Deprecated("Native in-memory configuration retention")
+    override fun onRetainNonConfigurationInstance(): Any? = if (ready && ::field.isInitialized && ::description.isInitialized) {
+        RetainedEditorState(
+            text = field.text.toString(),
+            description = description.text.toString(),
+            fieldSelStart = field.selectionStart,
+            fieldSelEnd = field.selectionEnd,
+            descSelStart = description.selectionStart,
+            descSelEnd = description.selectionEnd,
+            focusDescription = description.hasFocus(),
+            describeExpanded = describeExpanded,
+            undoArmed = undoArmed,
+            clearedSnapshot = clearedSnapshot,
+        )
+    } else retainedEditorState
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
         if (requestCode == 22) permissionRequested = false

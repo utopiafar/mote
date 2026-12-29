@@ -71,6 +71,9 @@ class CaptureRecordsActivity : MoteActivity() {
     private var restoreReaderScroll: Int? = null
     private var citationExcerpt: String? = null
     private var citationScrolled = false
+    private lateinit var filtersRow: LinearLayout
+    private lateinit var sourceSpinner: Spinner
+    private lateinit var kindsSpinner: Spinner
     private lateinit var readerActions: LinearLayout
     private lateinit var readerDock: LinearLayout
     private var readerSheet: android.app.Dialog? = null
@@ -93,32 +96,31 @@ class CaptureRecordsActivity : MoteActivity() {
         body = if (intent.getBooleanExtra("directReader",false)) moteDetailPageContent(title = MoteI18n.text("采集记录"), headerAction = readerActions, onBack = { navigateBack() }) { page ->
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                addView(ScrollView(this@CaptureRecordsActivity).apply { isFillViewport = true; addView(page) }, LinearLayout.LayoutParams(-1, 0, 1f))
-                addView(readerDock, LinearLayout.LayoutParams(-1, -2))
+                addView(AdaptiveScrollView(this@CaptureRecordsActivity, maxContentWidthDp = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP).apply { isFillViewport = true; addView(page) }, LinearLayout.LayoutParams(-1, 0, 1f))
+                addView(AdaptiveContentFrame(this@CaptureRecordsActivity, maxWidthDp = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP).apply { addView(readerDock, FrameLayout.LayoutParams(-1, -2)) }, LinearLayout.LayoutParams(-1, -2))
             }
         }.also { (readerActions.layoutParams as? android.view.ViewGroup.MarginLayoutParams)?.marginEnd = moteDp(6) }
         else moteDetailPage(title = MoteI18n.text("采集记录")) { navigateBack() }
         recordHeading = window.decorView.findViewWithTag("detail-title")
-        val compactFilters = resources.configuration.screenWidthDp < 360 || resources.configuration.fontScale > 1.2f
-        val filters = LinearLayout(this).apply { orientation = if (compactFilters) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL }
-        body.addView(filters, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(MoteTheme.spaceInline) })
-        val source = Spinner(this).apply {
+        val compactFilters = currentAdaptiveWindowState().widthDp < 360 || resources.configuration.fontScale > 1.2f
+        filtersRow = LinearLayout(this)
+        body.addView(filtersRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(MoteTheme.spaceInline) })
+        sourceSpinner = Spinner(this).apply {
             adapter = MoteUi.choiceAdapter(this@CaptureRecordsActivity, listOf(MoteI18n.text("本机记录"), MoteI18n.text("中央归档")))
             setSelection(if (central) 1 else 0)
-        }; filters.addView(source, (if (compactFilters) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(0, -2, 1f)).apply {
-            if (compactFilters) bottomMargin = moteDp(MoteTheme.spaceInline) else marginEnd = moteDp(MoteTheme.spaceInline)
-        })
-        source.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        }; filtersRow.addView(sourceSpinner)
+        sourceSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (central != (position == 1)) { central = position == 1; reload() }
             }
         }
-        val kinds = Spinner(this).apply {
+        kindsSpinner = Spinner(this).apply {
             adapter = MoteUi.choiceAdapter(this@CaptureRecordsActivity, listOf(MoteI18n.text("截图"), MoteI18n.text("媒体播放状态"), MoteI18n.text("通知事件"), MoteI18n.text("设备事件"), MoteI18n.text("记录"), MoteI18n.text("应用活动"), MoteI18n.text("页面内容采集")))
             setSelection(recordSources.indexOf(recordSource))
-        }; filters.addView(kinds, if (compactFilters) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(0, -2, 1f))
-        kinds.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        }; filtersRow.addView(kindsSpinner)
+        applyAdaptiveFilters(compactFilters)
+        kindsSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 val chosen = recordSources[position]
@@ -183,6 +185,20 @@ class CaptureRecordsActivity : MoteActivity() {
             else savedInstanceState.getString("readerId")?.let { ReaderRequest(it, savedInstanceState.getBoolean("readerRemote"), savedInstanceState.getString("readerVersion")) }
         reader?.let { detail(it.id, it.remote, null, generation, it.version) }
     }
+    private fun applyAdaptiveFilters(compact: Boolean) {
+        if (!::filtersRow.isInitialized) return
+        filtersRow.orientation = if (compact) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        sourceSpinner.layoutParams = (if (compact) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(0, -2, 1f)).apply {
+            if (compact) bottomMargin = moteDp(MoteTheme.spaceInline) else marginEnd = moteDp(MoteTheme.spaceInline)
+        }
+        kindsSpinner.layoutParams = if (compact) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(0, -2, 1f)
+    }
+
+    internal override fun onAdaptiveWindowChanged(state: AdaptiveWindowState) {
+        super.onAdaptiveWindowChanged(state)
+        applyAdaptiveFilters(state.widthDp < 360 || resources.configuration.fontScale > 1.2f)
+    }
+
     private fun updateRecordHeading() {
         val title = when (recordSource) {
             "note" -> "记录"

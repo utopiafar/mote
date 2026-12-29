@@ -42,6 +42,7 @@ class CaptureStatusActivity : MoteActivity() {
     private lateinit var sendButton: View
     private lateinit var all: Button
     private lateinit var more: Button
+    private var sheetPanel: LinearLayout? = null
     private var moreMenu: android.widget.PopupWindow? = null
     private var facts: CaptureOverview.Facts? = null
     private var working = false
@@ -71,10 +72,24 @@ class CaptureStatusActivity : MoteActivity() {
             setOnClickListener { leave() }
         }, FrameLayout.LayoutParams(-1, -1))
         val sheet = MoteComponents.sheet(this).apply { tag = "capture-status-panel"; accessibilityPaneTitle = MoteI18n.text("采集状态") }
-        root.addView(sheet, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        sheetPanel = sheet
+        root.addView(sheet, sheetLayoutParams(currentAdaptiveWindowState()))
         root.setOnApplyWindowInsetsListener { _, insets ->
-            @Suppress("DEPRECATION")
-            val bottom = if (android.os.Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.systemBars()).bottom else insets.systemWindowInsetBottom
+            val (left, top, right, bottom) = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(WindowInsets.Type.systemBars())
+                val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+                intArrayOf(maxOf(bars.left, cutout.left), maxOf(bars.top, cutout.top), maxOf(bars.right, cutout.right), maxOf(bars.bottom, cutout.bottom))
+            } else {
+                val cutout = insets.displayCutout
+                @Suppress("DEPRECATION")
+                intArrayOf(
+                    maxOf(insets.systemWindowInsetLeft, cutout?.safeInsetLeft ?: 0),
+                    maxOf(insets.systemWindowInsetTop, cutout?.safeInsetTop ?: 0),
+                    maxOf(insets.systemWindowInsetRight, cutout?.safeInsetRight ?: 0),
+                    maxOf(insets.systemWindowInsetBottom, cutout?.safeInsetBottom ?: 0),
+                )
+            }
+            root.setPadding(left, top, right, 0)
             sheet.setPadding(0, 0, 0, bottom + moteDp(8))
             insets
         }
@@ -87,6 +102,7 @@ class CaptureStatusActivity : MoteActivity() {
         }, LinearLayout.LayoutParams(0, -2, 1f))
         bar.addView(MoteComponents.iconButton(this, MoteGlyph.CLOSE, description = MoteI18n.text("关闭"), style = MoteIconButtonStyle.MUTED) { leave() })
         sheet.addView(bar)
+        val sheetBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val group = MoteComponents.group(this)
         fun add(row: PanelRow) {
             if (group.childCount > 0) group.addView(MoteComponents.divider(this))
@@ -129,7 +145,7 @@ class CaptureStatusActivity : MoteActivity() {
         send.trailing.addView(sendButton)
         add(send)
 
-        sheet.addView(group, LinearLayout.LayoutParams(-1, -2).apply { setMargins(moteDp(16), moteDp(4), moteDp(16), 0) })
+        sheetBody.addView(group, LinearLayout.LayoutParams(-1, -2).apply { setMargins(moteDp(16), moteDp(4), moteDp(16), 0) })
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false
         }
@@ -137,10 +153,23 @@ class CaptureStatusActivity : MoteActivity() {
         actions.addView(all, LinearLayout.LayoutParams(0, -2, 1f))
         more = MoteComponents.button(this, MoteI18n.text("更多"), MoteUi.ButtonRole.TEXT) { showMore() }.apply { tag = "capture-status-more" }
         actions.addView(more, LinearLayout.LayoutParams(-2, -2).apply { marginStart = moteDp(8) })
-        sheet.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { setMargins(moteDp(16), moteDp(16), moteDp(16), 0) })
+        sheetBody.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { setMargins(moteDp(16), moteDp(16), moteDp(16), 0) })
+        val scroll = android.widget.ScrollView(this).apply {
+            isFillViewport = false
+            addView(sheetBody, FrameLayout.LayoutParams(-1, -2))
+        }
+        sheet.addView(scroll, LinearLayout.LayoutParams(-1, -2))
         setContentView(root)
         MoteUi.styleTree(root)
         if (android.os.Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { leave() }
+    }
+
+    private fun sheetLayoutParams(state: AdaptiveWindowState): FrameLayout.LayoutParams =
+        FrameLayout.LayoutParams(state.sheetMaxWidthPx(), -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+
+    internal override fun onAdaptiveWindowChanged(state: AdaptiveWindowState) {
+        super.onAdaptiveWindowChanged(state)
+        sheetPanel?.layoutParams = sheetLayoutParams(state)
     }
     override fun onResume() { super.onResume(); handler.post(refresh) }
     override fun onPause() { handler.removeCallbacks(refresh); super.onPause() }

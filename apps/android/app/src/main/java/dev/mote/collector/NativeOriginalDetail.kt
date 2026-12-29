@@ -312,17 +312,14 @@ internal object NativeOriginalDetail {
     }
 
     private fun present(activity: Activity, dialog: Dialog, sheet: View, secure: Boolean) {
-        dialog.setContentView(sheet)
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
-            setGravity(Gravity.BOTTOM)
-            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            if (secure) addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            attributes = attributes.apply { dimAmount = 0.32f }
+        val scroll = ScrollView(activity).apply {
+            isFillViewport = false
+            addView(sheet, android.widget.FrameLayout.LayoutParams(-1, -2))
         }
+        dialog.setContentView(scroll)
+        AdaptiveSheets.applyWindow(activity, dialog, secure = secure)
         dialog.show()
-        dialog.window?.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+        AdaptiveSheets.applyWindow(activity, dialog, secure = secure)
         MoteUi.styleTree(dialog.window?.decorView ?: sheet)
     }
 

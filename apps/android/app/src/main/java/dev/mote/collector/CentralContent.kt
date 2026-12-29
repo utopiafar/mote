@@ -156,6 +156,10 @@ internal class CentralContent(
     private lateinit var collectionBar: LinearLayout
     private lateinit var composer: LinearLayout
     private var localChatOrigin: String? = null
+    private var pendingLocalChatDraft: String? = state?.getString("localChatDraft")
+    private var pendingLocalChatSelStart: Int = state?.getInt("localChatSelStart", -1) ?: -1
+    private var pendingLocalChatSelEnd: Int = state?.getInt("localChatSelEnd", -1) ?: -1
+    private var pendingBodyScrollY: Int = state?.getInt("centralBodyScrollY", -1) ?: -1
     private var speechOrigin = state?.getString("chatSpeechOrigin")
     private var speechGeneration = state?.getLong("chatSpeechGeneration", -1L) ?: -1L
     private var speechText: String? = null
@@ -320,7 +324,9 @@ internal class CentralContent(
             header.addView(heading, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(6) })
             header.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(6) })
         }
-        shell.header(header)
+        shell.header(AdaptiveContentFrame(activity, maxWidthDp = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
+            addView(header, FrameLayout.LayoutParams(-1, -2))
+        })
         headerDivider = View(this).apply { MoteUi.backgroundColor(this, NativeColorRole.DIVIDER); layoutParams = LinearLayout.LayoutParams(-1,moteDp(1));if(embeddedActions)visibility=View.GONE }
         shell.header(headerDivider)
         busyLine = android.widget.FrameLayout(this).apply { tag = "central-busy"; layoutParams = LinearLayout.LayoutParams(-1, moteDp(2)).apply { topMargin = -moteDp(2) } }
@@ -333,7 +339,9 @@ internal class CentralContent(
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }; shell.header(status)
         collectionBar = LinearLayout(this).apply { tag = "central-collection-scope"; orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(moteDp(16), 0, moteDp(16), moteDp(8)) }
-        shell.header(collectionBar)
+        shell.header(AdaptiveContentFrame(activity, maxWidthDp = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
+            addView(collectionBar, FrameLayout.LayoutParams(-1, -2))
+        })
         body = LinearLayout(this).apply { tag = "central-body"; orientation = LinearLayout.VERTICAL; setPadding(moteDp(16), moteDp(12), moteDp(16), moteDp(24)) }
         scroll.addView(body)
         pull.setOnRefreshListener(::manualRefresh)
@@ -560,6 +568,14 @@ internal class CentralContent(
         readerImages.shutdown()
     }
     fun saveState(state: Bundle) {
+        if (page == "ask" && client == null) {
+            composer.findViewWithTag<EditText>("ask-input")?.let { field ->
+                state.putString("localChatDraft", field.text.toString())
+                state.putInt("localChatSelStart", field.selectionStart)
+                state.putInt("localChatSelEnd", field.selectionEnd)
+            }
+        }
+        state.putInt("centralBodyScrollY", scroll.scrollY)
         state.putLong("browserDurationMs", browserDurationMs)
         state.putString("browserLoginId", browserLoginId); state.putString("browserVerifier", browserVerifier); state.putLong("browserGeneration", browserGeneration)
         state.putString("centralPage", page); state.putString("pickerOrigin", pickerOrigin); state.putBoolean("pickerChat", pickerChat)
@@ -614,10 +630,31 @@ internal class CentralContent(
     }
     internal fun hostActivity(): MoteActivity = activity
     internal fun assistantRouteScreen(): CentralScreens = checkNotNull(screens)
+    internal fun consumeLocalChatDraft(): Triple<String, Int, Int>? {
+        val text = pendingLocalChatDraft ?: return null
+        val start = pendingLocalChatSelStart
+        val end = pendingLocalChatSelEnd
+        pendingLocalChatDraft = null
+        pendingLocalChatSelStart = -1
+        pendingLocalChatSelEnd = -1
+        return Triple(text, start, end)
+    }
+
+    internal fun updateAdaptiveChrome(state: AdaptiveWindowState) {
+        val sidebarActive = state.navigationMode == NavigationChromeMode.SIDEBAR && openLocalPage != null
+        headerBar.findViewWithTag<View>("manage-m-action")?.visibility = if (sidebarActive) View.GONE else View.VISIBLE
+        if (root is NativeAppShell) root.onAdaptiveWindowChanged(state)
+    }
+
     internal fun askComposer(): LinearLayout {
         localChatOrigin = null
         composer.removeAllViews(); composer.visibility = View.VISIBLE
-        return LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(moteDp(16),moteDp(8),moteDp(16),moteDp(12)) }.also(composer::addView)
+        val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(moteDp(16), moteDp(8), moteDp(16), moteDp(12)) }
+        val frame = AdaptiveContentFrame(activity, maxWidthDp = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
+            addView(inner, FrameLayout.LayoutParams(-1, -2))
+        }
+        composer.addView(frame, LinearLayout.LayoutParams(-1, -2))
+        return inner
     }
     internal fun hideAskComposer() { composer.visibility = View.GONE }
     /** A reader's picture loads beside the page's own work, so a slow image never holds the next page back.
@@ -743,6 +780,11 @@ internal class CentralContent(
                 connectionButton("连接").tag = "chat-connect"
                 CentralScreens.showLocalChat(this, server)
                 localChatOrigin = server
+                if (pendingBodyScrollY > 0) {
+                    val savedY = pendingBodyScrollY
+                    pendingBodyScrollY = -1
+                    restoreContentScroll(savedY)
+                }
             }
             server.isBlank() -> disconnected()
             else -> login()

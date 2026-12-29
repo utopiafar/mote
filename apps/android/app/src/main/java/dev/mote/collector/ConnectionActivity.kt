@@ -30,6 +30,10 @@ class ConnectionActivity : MoteActivity() {
     private lateinit var reviewName: EditText
     private lateinit var inviteNotice: TextView
     private lateinit var pendingCountView: TextView
+    private var advancedPanel: LinearLayout? = null
+    private var pageScroll: ScrollView? = null
+    private var savedAdvancedExpanded = false
+    private var savedScrollY = 0
     private var parsed: ConnectionInvitation? = null
     private data class PickerSelection(val stamp: String, val requestCode: Int)
     private class RetainedPicker(val selection: PickerSelection?, val result: Pair<Int, String>?, val input: String, val name: String, val debugHttp: Boolean, val reviewing: Boolean)
@@ -74,6 +78,8 @@ class ConnectionActivity : MoteActivity() {
             val request = savedInstanceState.getInt(SELECTION_REQUEST)
             if (stamp.matches(Regex("[a-f0-9]{64}")) && request in 1..2) selection = PickerSelection(stamp, request)
         }
+        savedAdvancedExpanded = savedInstanceState?.getBoolean("advancedExpanded") ?: false
+        savedScrollY = savedInstanceState?.getInt("scrollY", 0) ?: 0
         (lastNonConfigurationInstance as? RetainedPicker)?.let { retained -> retainedEditor = retained; selection = retained.selection; pendingPicker = retained.result }
         val loading = moteDetailPage(title = MoteI18n.text("连接你的 Mote")); val label = TextView(this); loading.addView(label)
         task.start(MoteI18n.text("正在读取已保存连接…"), MoteComponents.progress(label), {
@@ -85,7 +91,13 @@ class ConnectionActivity : MoteActivity() {
     }
     private fun buildUi(initial: AdministrationConnection.Initial) {
         val config = initial.config
-        val root = moteDetailPage(title = MoteI18n.text("连接你的 Mote"),onBack = ::navigateBack)
+        val root = moteDetailPage(
+            title = MoteI18n.text("连接你的 Mote"),
+            maxWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP,
+            avoidVerticalHinge = false,
+            onBack = ::navigateBack,
+        )
+        pageScroll = root.parent as? ScrollView
         fun text(value: String, size: Float = MoteTheme.fontBody.toFloat()) = TextView(this).apply { text = value; MoteUi.type(this, size.toInt()); setPadding(0, moteDp(MoteTheme.spaceInline), 0, moteDp(MoteTheme.spaceInline)) }.also(root::addView)
         fun button(label: String, primary: Boolean = false, action: () -> Unit) = MoteUi.button(Button(this).apply { text = label; setOnClickListener { if (!working && !task.busy) runCatching(action).onFailure { showFailure(it) } } }, primary).also(root::addView)
         text(MoteI18n.text("先在中央网页生成一次性邀请。扫码、选择 JSON 文件或粘贴邀请后，核对节点再确认连接；不会自动开始截图。邀请有效期 10 分钟，勿分享。"))
@@ -167,13 +179,19 @@ class ConnectionActivity : MoteActivity() {
         }
         status = text(MoteI18n.text("{0}\n状态记录时间：{1}", message(initial.status), initial.statusAt.takeIf { it > 0 }?.let { Instant.ofEpochMilli(it) } ?: MoteI18n.text("未测试")))
         // The invitation path is primary; all existing identity/recovery tools stay in a disclosure.
-        val advanced = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; tag = "connection-advanced" }
+        val advanced = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = if (savedAdvancedExpanded) View.VISIBLE else View.GONE; tag = "connection-advanced" }
+        advancedPanel = advanced
         val primaryViews = setOf(scan,choose,input,inspect,preview,confirmAction,status)
         val old = (0 until root.childCount).map(root::getChildAt)
         root.removeAllViews(); old.filter { it !in primaryViews }.forEach(advanced::addView)
         root.setPadding(moteDp(20),moteDp(28),moteDp(20),moteDp(28))
-        text(MoteI18n.text("把记录接到一起"),22f).apply { MoteUi.type(this,NativeFontRole.TITLE_MOBILE); MoteUi.textColor(this,NativeColorRole.INK) }
-        text(MoteI18n.text("在中央工作台的「设备」里获取连接邀请。"),13f).apply { MoteUi.textColor(this,NativeColorRole.MUTED); setPadding(0,moteDp(6),0,moteDp(24)) }
+        val inviteLeft = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val inviteRight = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun inviteText(parent: LinearLayout, value: String, size: Float) = TextView(this).apply {
+            text = value; MoteUi.type(this, size.toInt()); setPadding(0, moteDp(MoteTheme.spaceInline), 0, moteDp(MoteTheme.spaceInline))
+        }.also(parent::addView)
+        inviteText(inviteLeft, MoteI18n.text("把记录接到一起"), 22f).apply { MoteUi.type(this, NativeFontRole.TITLE_MOBILE); MoteUi.textColor(this, NativeColorRole.INK) }
+        inviteText(inviteLeft, MoteI18n.text("在中央工作台的「设备」里获取连接邀请。"), 13f).apply { MoteUi.textColor(this, NativeColorRole.MUTED); setPadding(0, moteDp(6), 0, moteDp(24)) }
         inviteNotice = TextView(this).apply {
             visibility = View.GONE
             text = ConnectionPresentation.invalidInvitation
@@ -181,34 +199,44 @@ class ConnectionActivity : MoteActivity() {
             MoteUi.textColor(this, NativeColorRole.INK)
             setPadding(moteDp(16), moteDp(12), moteDp(16), moteDp(12))
         }
-        root.addView(inviteNotice, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(14) })
+        inviteLeft.addView(inviteNotice, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(14) })
         val choices = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL; isBaselineAligned = false }
-        choices.addView(scan,LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd = moteDp(8) })
-        choices.addView(choose,LinearLayout.LayoutParams(0,-2,1f)); root.addView(choices)
-        text(MoteI18n.text("或粘贴邀请"),11f).apply { MoteUi.textColor(this,NativeColorRole.MUTED); setPadding(0,moteDp(24),0,moteDp(10)) }
-        MoteUi.field(input); root.addView(input,LinearLayout.LayoutParams(-1,moteDp(130)))
-        val actions = SecondaryUi.actions(root).apply { setPadding(0,moteDp(12),0,moteDp(20)) }
-        actions.addView(inspect,android.view.ViewGroup.MarginLayoutParams(-2,-2))
-        actions.addView(MoteUi.action(Button(this).apply { text = MoteI18n.text("稍后连接"); setOnClickListener { if (!working && !task.busy) finish() } },MoteUi.ButtonRole.TEXT),android.view.ViewGroup.MarginLayoutParams(-2,-2).apply { marginStart = moteDp(8) })
+        choices.addView(scan, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = moteDp(8) })
+        choices.addView(choose, LinearLayout.LayoutParams(0, -2, 1f)); inviteLeft.addView(choices)
+        inviteLeft.addView(View(this).apply { MoteUi.backgroundColor(this, NativeColorRole.DIVIDER) }, LinearLayout.LayoutParams(-1, moteDp(1)).apply { topMargin = moteDp(20) })
+        inviteLeft.addView(MoteUi.action(Button(this).apply {
+            text = MoteI18n.text("还没有自己的 Mote？")
+            setOnClickListener { if (!working && !task.busy) startActivity(Intent(this@ConnectionActivity, StartUsingActivity::class.java).putExtra("firstUse", intent.getBooleanExtra("firstUse", false))) }
+        }, MoteUi.ButtonRole.TEXT))
+        inviteLeft.addView(MoteUi.action(Button(this).apply {
+            text = MoteI18n.text("连接管理与设备信息")
+            setOnClickListener { if (!working && !task.busy) advanced.visibility = if (advanced.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+        }, MoteUi.ButtonRole.TEXT))
+        inviteLeft.addView(advanced)
+
+        inviteText(inviteRight, MoteI18n.text("或粘贴邀请"), 11f).apply { MoteUi.textColor(this, NativeColorRole.MUTED); setPadding(0, moteDp(12), 0, moteDp(10)) }
+        MoteUi.field(input); inviteRight.addView(input, LinearLayout.LayoutParams(-1, moteDp(130)))
+        val actions = SecondaryUi.actions(inviteRight).apply { setPadding(0, moteDp(12), 0, moteDp(20)) }
+        actions.addView(inspect, android.view.ViewGroup.MarginLayoutParams(-2, -2))
+        actions.addView(MoteUi.action(Button(this).apply { text = MoteI18n.text("稍后连接"); setOnClickListener { if (!working && !task.busy) finish() } }, MoteUi.ButtonRole.TEXT), android.view.ViewGroup.MarginLayoutParams(-2, -2).apply { marginStart = moteDp(8) })
         preview.visibility = View.GONE; confirmAction.visibility = View.GONE
-        root.addView(preview); root.addView(confirmAction); root.addView(status)
         if (initial.status == "unchecked" && !config.hasSyncConnection()) status.text = ""
-        root.addView(View(this).apply { MoteUi.backgroundColor(this,NativeColorRole.DIVIDER) },LinearLayout.LayoutParams(-1,moteDp(1)))
-        MoteUi.action(button(MoteI18n.text("还没有自己的 Mote？")) { startActivity(Intent(this,StartUsingActivity::class.java).putExtra("firstUse",intent.getBooleanExtra("firstUse",false))) },MoteUi.ButtonRole.TEXT)
-        MoteUi.action(button(MoteI18n.text("连接管理与设备信息")) { advanced.visibility = if (advanced.visibility == View.VISIBLE) View.GONE else View.VISIBLE },MoteUi.ButtonRole.TEXT)
-        root.addView(advanced)
-        val entryViews = (0 until root.childCount).map(root::getChildAt).filter { it !in setOf(preview,confirmAction,status) }
-        root.removeAllViews()
-        invitationForm = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; isFocusableInTouchMode = true; entryViews.forEach(::addView) }
+
+        invitationForm = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; isFocusableInTouchMode = true
+            addView(AdaptiveTwoPaneLayout(this@ConnectionActivity, inviteLeft, inviteRight, minPaneDp = 280, primaryWeight = 0.48f, maxTotalWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP), LinearLayout.LayoutParams(-1, -2))
+        }
         reviewForm = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; isFocusableInTouchMode = true; visibility = View.GONE }
-        fun reviewText(value: String, role: NativeFontRole) = TextView(this).apply { text = value; MoteUi.type(this,role); MoteUi.textColor(this,if (role == NativeFontRole.SUPPORT) NativeColorRole.MUTED else NativeColorRole.INK); setPadding(0,moteDp(8),0,moteDp(12)) }.also(reviewForm::addView)
-        reviewText(MoteI18n.text("核对连接"),NativeFontRole.META)
-        reviewText(MoteI18n.text("这是你的 Mote 吗？"),NativeFontRole.TITLE_MOBILE)
-        preview.background = MoteUi.shape(this); preview.setPadding(moteDp(20),moteDp(20),moteDp(20),moteDp(20)); reviewForm.addView(preview)
-        reviewText(ConnectionPresentation.selfDevice, NativeFontRole.SUPPORT)
-        reviewText(MoteI18n.text("设备名称"),NativeFontRole.SUPPORT)
+        val reviewLeft = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val reviewRight = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun reviewText(parent: LinearLayout, value: String, role: NativeFontRole) = TextView(this).apply { text = value; MoteUi.type(this, role); MoteUi.textColor(this, if (role == NativeFontRole.SUPPORT) NativeColorRole.MUTED else NativeColorRole.INK); setPadding(0, moteDp(8), 0, moteDp(12)) }.also(parent::addView)
+        reviewText(reviewLeft, MoteI18n.text("核对连接"), NativeFontRole.META)
+        reviewText(reviewLeft, MoteI18n.text("这是你的 Mote 吗？"), NativeFontRole.TITLE_MOBILE)
+        preview.background = MoteUi.shape(this); preview.setPadding(moteDp(20), moteDp(20), moteDp(20), moteDp(20)); reviewLeft.addView(preview)
+        reviewText(reviewLeft, ConnectionPresentation.selfDevice, NativeFontRole.SUPPORT)
+        reviewText(reviewRight, MoteI18n.text("设备名称"), NativeFontRole.SUPPORT)
         reviewName = MoteUi.field(EditText(this).apply { isSingleLine = true; isSaveEnabled = false; filters = arrayOf(android.text.InputFilter.LengthFilter(128)); contentDescription = MoteI18n.text("设备名称") })
-        reviewForm.addView(reviewName)
+        reviewRight.addView(reviewName)
         val pendingRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL; setPadding(0, moteDp(8), 0, moteDp(12)) }
         pendingRow.addView(TextView(this).apply {
             text = ConnectionPresentation.pendingSend
@@ -221,13 +249,14 @@ class ConnectionActivity : MoteActivity() {
             MoteUi.textColor(this, NativeColorRole.MUTED)
         }
         pendingRow.addView(pendingCountView)
-        reviewForm.addView(pendingRow)
-        reviewText(MoteI18n.text("这台设备将可以访问你的全部资料和设置。\n新保存的记录将按当前发送设置同步到这里。"),NativeFontRole.SUPPORT)
-        val consent = reviewText(MoteI18n.text("将使用已有设备 ID 和当前采集设置，不会清空设置、队列或模型。首次连接会把尚未绑定的本机资料绑定到此节点；已绑定其他节点的待同步资料不能改投。"),NativeFontRole.SUPPORT)
+        reviewRight.addView(pendingRow)
+        reviewText(reviewRight, MoteI18n.text("这台设备将可以访问你的全部资料和设置。\n新保存的记录将按当前发送设置同步到这里。"), NativeFontRole.SUPPORT)
+        val consent = reviewText(reviewRight, MoteI18n.text("将使用已有设备 ID 和当前采集设置，不会清空设置、队列或模型。首次连接会把尚未绑定的本机资料绑定到此节点；已绑定其他节点的待同步资料不能改投。"), NativeFontRole.SUPPORT)
         consent.textSize = 11f
-        val reviewActions = SecondaryUi.actions(reviewForm)
-        reviewActions.addView(confirmAction,android.view.ViewGroup.MarginLayoutParams(-2,-2))
-        reviewActions.addView(MoteUi.action(Button(this).apply { text = MoteI18n.text("返回修改"); setOnClickListener { if (!working && !task.busy) showInvitation() } },MoteUi.ButtonRole.SECONDARY),android.view.ViewGroup.MarginLayoutParams(-2,-2).apply { marginStart = moteDp(8) })
+        val reviewActions = SecondaryUi.actions(reviewRight)
+        reviewActions.addView(confirmAction, android.view.ViewGroup.MarginLayoutParams(-2, -2))
+        reviewActions.addView(MoteUi.action(Button(this).apply { text = MoteI18n.text("返回修改"); setOnClickListener { if (!working && !task.busy) showInvitation() } }, MoteUi.ButtonRole.SECONDARY), android.view.ViewGroup.MarginLayoutParams(-2, -2).apply { marginStart = moteDp(8) })
+        reviewForm.addView(AdaptiveTwoPaneLayout(this, reviewLeft, reviewRight, minPaneDp = 280, primaryWeight = 0.48f, maxTotalWidthDp = AdaptiveWindowState.WIDE_OVERVIEW_MAX_WIDTH_DP), LinearLayout.LayoutParams(-1, -2))
         root.addView(invitationForm); root.addView(reviewForm); root.addView(status)
         MoteUi.styleTree(root)
         retainedEditor?.let { retained ->
@@ -235,6 +264,11 @@ class ConnectionActivity : MoteActivity() {
             if (retained.reviewing) runCatching { parseInput() }.onFailure(::showFailure)
         }
             ?: intent.dataString?.let { raw -> if (raw.length <= ConnectionInvitation.MAX_BYTES * 2) input.setText(raw) else showInvalidInvitation() }
+        if (savedScrollY > 0) {
+            val y = savedScrollY
+            savedScrollY = 0
+            pageScroll?.post { pageScroll?.scrollTo(0, y) }
+        }
     }
     private fun parseInput(): ConnectionInvitation {
         parsed = null; confirmAction.visibility = View.GONE; preview.visibility = View.VISIBLE; preview.text = MoteI18n.text("还没有解析有效邀请。")
@@ -382,6 +416,8 @@ class ConnectionActivity : MoteActivity() {
     }
     override fun onSaveInstanceState(outState: Bundle) {
         selection?.let { outState.putString(SELECTION_STAMP, it.stamp); outState.putInt(SELECTION_REQUEST, it.requestCode) }
+        outState.putBoolean("advancedExpanded", advancedPanel?.visibility == View.VISIBLE)
+        pageScroll?.let { outState.putInt("scrollY", it.scrollY) }
         super.onSaveInstanceState(outState)
     }
     @Deprecated("Native in-memory configuration retention")
