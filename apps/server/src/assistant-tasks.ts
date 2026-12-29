@@ -119,7 +119,8 @@ export class AssistantTasks implements BatchProductProjection {
   const frozen=await this.draft(task);
   if(frozen.instruction?.archive&&(await this.archivePins(id))?.evidenceIds.length===0)
    return {task,goal:frozen.request.goal,scope:frozen.request.scope,origin:{conversationId:frozen.conversationId,turnId:frozen.turnId}};
-  return {task,goal:frozen.request.goal,scope:frozen.request.scope,batchId:await this.currentBatch(task.operationId),...(frozen.conversationId?{origin:{conversationId:frozen.conversationId,turnId:frozen.turnId}}:{})};
+  return {task,goal:frozen.request.goal,scope:frozen.request.scope,batchId:await this.currentBatch(task.operationId),...(frozen.conversationId?{origin:{conversationId:frozen.conversationId,turnId:frozen.turnId}}:{}),
+   ...(frozen.instruction?{model:{modelProfileId:frozen.instruction.modelProfileId,modelOverride:frozen.instruction.modelOverride}}:{})};
  }
  private async currentBatch(operationId:string){return (await this.store.db.get("SELECT id FROM task_records WHERE operation_id=$1 AND kind='batch' ORDER BY task_seq DESC LIMIT 1",[operationId]))?.id as string|undefined;}
  private async continueSteering(work:AssistantTaskSteeringWork,message:ConversationMessage){

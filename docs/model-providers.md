@@ -22,7 +22,7 @@
 
 | 协议 | 适配 |
 | --- | --- |
-| `codex-app-server` | 系统安装的 Codex CLI（App Server 模式）与 Central 系统用户的 Codex 文件登录 |
+| `codex-app-server` | Central 上的 Codex CLI，可选择独立的 ChatGPT 订阅登录或已有的本机 Codex 登录 |
 | `deepseek` | 原生Messages适配 |
 | `openai-completions`、`openai-responses` | 对应HTTP消息、流式与工具格式 |
 | `anthropic-messages`、`google-generative-ai` | 对应原生消息与工具协议 |
@@ -39,11 +39,23 @@ HTTP 单次输出预算 `maxTokens` 默认从 65,536 起，按所选供应商、
 
 OpenCode Go 的 Memory 提取和独立复核使用各自的会话标识。同一授权范围和输入版本内的同一阶段重试沿用该阶段标识。两个阶段可以复用相同的原文前缀，实际命中以逐请求缓存读量为准。参考 [DeepSeek 前缀缓存](https://api-docs.deepseek.com/guides/kv_cache/) 和 [OpenCode Go 会话标识](https://opencode.ai/docs/console/go/#where-can-i-use-it)。
 
-Codex 需要运行 Central 的系统用户有可访问的 `codex` CLI 与文件登录，见[原生部署](deployment.md#安装与启动)。`models.codex.executable/home`只由宿主配置提供，修改需重启。每次请求使用独立进程和临时home，不继承私人MCP、插件、hooks或历史会话。查询只开放Mote上下文工具，导入使用独立可写临时工作区。
+### ChatGPT 订阅与本机 Codex
+
+**仅限个人在自己的 Central 上使用。** [OpenAI 的 App Server 认证说明](https://developers.openai.com/codex/app-server/#auth-endpoints)禁止将此登录方式用于商业服务或托管服务。远程操作个人 Central 时请使用 HTTPS 和强访问令牌。
+
+1. 在 Central 上安装支持设备代码登录的 Codex CLI，必要时在 ChatGPT 安全设置或工作区启用[设备代码登录](https://developers.openai.com/codex/auth/)。在模型设置中新建连接，选择「OpenAI · ChatGPT 订阅」，点击「登录 ChatGPT」。
+2. 在自己的浏览器打开 OpenAI 验证页面，输入本次验证码。切勿分享验证码。可随时取消，Central 最多等待 10 分钟。看到「已登录」后选择模型并保存。登录和读取目录不发起推理，测试连接和实际任务会使用 ChatGPT 额度。
+3. 所有 `openai-chatgpt` 连接共用此登录，包括部署连接和副本。删除连接会保留登录。换号时先在任一订阅连接中选择「退出登录」。这会中止正在使用该登录的任务并清除本机登录，不能保证撤销远端授权。
+
+Codex 自行在 `storage.dataDir/.mote-chatgpt/account` 管理和刷新凭据。保护该目录及其备份，不要提交、同步或复用为个人 CLI 目录。目录读取、测试、查询和导入均须由 Codex 确认 ChatGPT 登录，失败时不会改用 API Key。
+
+「OpenAI」仍走 API Key 计费。「本机 Codex」沿用已有的文件登录和临时 Codex 目录。两种 Codex 连接共用宿主配置的 `models.codex.executable`，只有本机连接使用 `models.codex.home`，修改宿主配置需重启。查询只开放 Mote 上下文工具，导入使用独立可写临时工作区。见[原生部署](deployment.md#安装与启动)。
 
 Codex单次模型请求期限由上游管理，Mote的Agent总预算仍可为空；HTTP输出token设置不传给Codex。推理档位和Standard/Fast按当前目录选择，不静默替换；Fast返回档位不匹配会失败。Host未配置窗口时使用272000 token保守预算，并受目录实际窗口和输出预留约束；真正超限保留失败，不裁剪原始目标。能力取决于所用CLI和模型，连接测试仅证明本次调用。
 
 ## 所有者接口
+
+在 `/api/model-settings/chatgpt` 下，`POST /login` 通过 App Server 的 `account/login/start` 发起 `chatgptDeviceCode`，仅此次响应包含验证码。匹配完成通知后再用 `account/read` 核验。`GET /account` 仅返回状态及可用的套餐类型。`POST /login/cancel` 取消待处理登录，`POST /logout` 退出此独立账号。登录状态独立于模型草稿和配置文件。
 
 设置接口只允许所有者身份，不缓存或回显凭据。主要入口为`GET/PUT/DELETE /api/model-settings`、`POST /api/model-settings/test`、`PUT /api/model-settings/defaults`，预设使用`PUT/DELETE /api/model-settings/profiles/:id`，其`test/copy`为POST，`models`可GET已保存目录或POST草稿。写入携带revision；复制携带新id、name及`includeCredentials`。默认分配是`chat/memory/insight/import/file`，独立模型覆盖在`defaultModels`。
 

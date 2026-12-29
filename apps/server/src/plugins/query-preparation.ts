@@ -4,7 +4,7 @@ import type {QueryResult} from '@mote/shared';
 import {StoreError} from '../evidence-store.js';
 import type {FileStore} from '../files.js';
 import type {Conversations} from '../conversations.js';
-import type {QueryRuns,QueryWork} from '../query-runs.js';
+import type {QueryLogin,QueryRuns,QueryWork} from '../query-runs.js';
 import {historyTokens,type WorkingMemory} from '../working-memory.js';
 import type {LifecycleSettings} from '../memory-lifecycle.js';
 import type {ModelSettingsStore} from '../model-settings.js';
@@ -19,7 +19,7 @@ import {parseQueuedQuery,insightSchema} from '../query-request.js';
 import {hasTimeOrDeviceScope,scopedHistoryTurns,type QueryScope} from '../query-scope.js';
 import type {createModelEvidenceAuthority} from '../model-evidence-authority.js';
 
-export type SavedQuery={hostRequest:unknown;language?:QueryInput['language'];prepared?:QueryInput;configurationFingerprint?:string;historyBeforeSeq?:number;steeringPreparedFor?:string[];continuationPrepared?:boolean;queryCapabilitySnapshot?:QueryInput['contextCapabilitySnapshot']};
+export type SavedQuery={hostRequest:unknown;language?:QueryInput['language'];prepared?:QueryInput;login?:QueryLogin;configurationFingerprint?:string;historyBeforeSeq?:number;steeringPreparedFor?:string[];continuationPrepared?:boolean;queryCapabilitySnapshot?:QueryInput['contextCapabilitySnapshot']};
 export interface QueryPreparationDependencies {
   diagnostics?:Pick<ServerDiagnostics,'record'>;
   files:Pick<FileStore,'detail'|'allowsDirectImage'>;
@@ -32,6 +32,7 @@ export interface QueryPreparationDependencies {
   archiveReader:ContextReader;
   memoryReader:Pick<EvidenceReader,'memoryPageAsync'|'ownerChatMemoryPage'>;
   configured:()=>boolean;
+  loginSignal:(provider:string)=>AbortSignal|undefined;
   authority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'assert'|'contextDependencies'|'ownerChatMemoryScope'|'sourceSelection'|'selectedQueryEvidence'|'selectedQueryMaterial'>;
   query:(input:QueryInput)=>Promise<QueryResult>;
 }
@@ -49,6 +50,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     signal.throwIfAborted();if(!configured())throw new AgentNotConfiguredError();
     const runStore=runs(),token=runStore.currentToken(work.id)??'';
     const saved=runStore.payload<SavedQuery>(work.id);
+    saved.login?.signal.throwIfAborted();
     if(saved.prepared){
       // An accepted run keeps the model identity pinned by its first
       // preparation. An ordinary model-settings switch affects only new runs;
@@ -57,6 +59,10 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
       await assertModelEvidence(saved.prepared);return {...saved.prepared,signal,onProgress};
     }
     const {conversationId,question,modelProfileId,modelOverride,sourceIds:requestedSources,evidenceIds:selectedIds,anchorEvidenceIds:anchorIds,anchorMaterialRef,attachmentIds=[],...selected}=parseQueuedQuery(body);
+    const profile=modelSettings.select('chat',modelProfileId),model=modelOverride??profile.settings.model,contextTime=work.scope.contextTime!;
+    // Preparation and continuations cannot acquire a different login.
+    const login=dependencies.loginSignal(profile.settings.provider);
+    if(saved.login?.signal!==login)throw new AgentNotConfiguredError();
     const selection=requestedSources===undefined?undefined:await authority.sourceSelection(requestedSources);
     const sourceIds=selection?.ids;
     const previous=conversationId?await conversations.get(conversationId,historyWindow?.beforeSeq):undefined;
@@ -86,7 +92,6 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     if(scope.evidenceIds)scope.evidenceIds=scope.evidenceIds.filter(id=>!retired.has(id));
     if(scope.anchorEvidenceIds)scope.anchorEvidenceIds=scope.anchorEvidenceIds.filter(id=>!retired.has(id));
     const selectedRecords=await selectedQueryEvidence({question,...scope,executionLane:'interactive'});
-    const profile=modelSettings.select('chat',modelProfileId),model=modelOverride??profile.settings.model,contextTime=work.scope.contextTime!;
     if((bounded||sourceIds!==undefined)&&attachmentIds.length){
       const visible=new Set((await selectedQueryEvidence({question,...scope,evidenceIds:attachmentIds,executionLane:'interactive'})).map(record=>record.id));
       if(attachmentIds.some(id=>!visible.has(id)))throw new StoreError('Query attachment is outside the selected scope',409);
@@ -157,6 +162,8 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     // Empty product selections must still answer the owner's text, but cannot
     // expose archive tools or seed the agent's nonempty extraction session.
     const prepared:QueryInput={traceContext:{operationId:work.operationId},language:saved.language??'zh-CN',executionLane:'interactive',streamMarkdown:true,question,modelBudget,...preparedScope,...(toolSelection?{hostToolSelection:toolSelection}:{}),...(historicalSelection?{historicalSelection}:{}),...(historicalSelection?.evidenceIds&&scope.evidenceIds?.length===0?{hostRetrieval:'none' as const}:{}),...(selectedRecords.length?{processingEvidence:Object.fromEntries(selectedRecords.map(record=>[record.id,memoryEvidenceFingerprint(record)]))}:{}),contextTime,modelProfileId:profile.id,modelOverride:model,directImages,openingMemories:opening.leads,openingStandingIndex:opening.standingIndex,contextEvidenceDependencies:{...opening.evidenceDependencies,ids:[...new Set([...opening.evidenceDependencies.ids,...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[])])]},...(conversation?{conversation}:{})};
+    // QueryRuns supplies its own execution signal after preparation.
+    if(login)prepared.assertContextAuthority=()=>login.throwIfAborted();
     await runStore.commitPreparation(work.id,token,signal,()=>assertModelEvidence(prepared),()=>{
       runStore.recordEvidence(work.id,[...opening.leads.map(memory=>memory.id),...(opening.standingIndex?.entries.map(entry=>entry.id)??[]),...(conversation?.historyContext?.evidenceDependencies.ids??conversation?.evidenceDependencies?.ids??[]),...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[]),...directImages.map(image=>image.id)]);
       runStore.savePayload(work.id,{...saved,prepared,...(historyBeforeSeq===undefined?{}:{historyBeforeSeq}),configurationFingerprint:modelConfiguration(profile.id,{...profile.settings,model},modelSettings.view().revision).fingerprint});

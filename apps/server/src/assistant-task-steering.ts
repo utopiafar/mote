@@ -14,7 +14,7 @@ import type {TaskRecord} from './task-records.js';
 import {BATCH_CONTEXT_MAX_BYTES} from './batch-processing.js';
 
 export type AssistantTaskSteeringAuthority={workState(id:string):Promise<'missing'|'current'|'revoked'>;isCurrentGrant(id:string,fence:string):Promise<boolean>;abortLocal(id:string):void};
-export type AssistantTaskSteeringWork={task:TaskRecord;goal:string;scope:QueryScope;batchId?:string;origin?:{conversationId:string;turnId:string}};
+export type AssistantTaskSteeringWork={task:TaskRecord;goal:string;scope:QueryScope;batchId?:string;origin?:{conversationId:string;turnId:string};model?:TaskSteeringReference['model']};
 export type AssistantTaskSteeringOwner={work(id:string):Promise<AssistantTaskSteeringWork>;forOperation(id:string):Promise<TaskRecord|undefined>;result(id:string):Promise<QueryResult|undefined>;continue(work:AssistantTaskSteeringWork,message:ConversationMessage):Promise<string>};
 export type AssistantTaskModelSelection={modelProfileId:string;modelOverride:string;configurationFingerprint:string;assertCurrent():void|Promise<void>};
 export type AssistantTaskModelSelector=(pin?:{profileId:string;model:string})=>AssistantTaskModelSelection;
@@ -51,7 +51,10 @@ export class AssistantTaskSteering {
   const work=await this.owner.work(taskId),pin=await this.runtimePin(taskId);
   if(work.origin?.conversationId!==conversationId||!work.batchId||!pin||!['waiting','running','blocked'].includes(work.task.state)||
    !isDeepStrictEqual(scope,work.scope)||pin.input_hash!==await this.inputHash(taskId))throw new StoreError('Task cannot receive a supplement',409);
-  return {targetTaskId:taskId,targetOperationId:work.task.operationId,targetRevision:work.task.revision,targetBatchId:work.batchId,taskInputHash:pin.input_hash};
+  // A current instruction already owns a model before its first batch runs.
+  // Other queued tasks wait for the executor's selection in apply().
+  const model=pin.profile_id&&pin.model_id?{modelProfileId:pin.profile_id,modelOverride:pin.model_id}:work.model;
+  return {targetTaskId:taskId,targetOperationId:work.task.operationId,targetRevision:work.task.revision,targetBatchId:work.batchId,taskInputHash:pin.input_hash,...(model?{model}:{})};
  }
  async candidates(message:ConversationMessage,input:QueryInput,configurationFingerprint?:string){
   return await asyncFlatMap((await this.store.db.all("SELECT id FROM task_records WHERE kind='assistant.task' AND state IN ('waiting','running','blocked') ORDER BY created_at,id")),async row=>{

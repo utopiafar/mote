@@ -2,7 +2,7 @@ import {asyncMap} from '../async-collections.js';
 import {withQueryAuthority} from '../query-authority.js';
 import {historyEvidenceDependencies} from '../conversation-lineage.js';
 import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
-import type {ContextReader,QueryInput} from '@mote/agent';
+import {AgentNotConfiguredError,type ContextReader,type QueryInput} from '@mote/agent';
 import type {CliWindowHost} from '../query-model-budget.js';
 import type {QueryResult} from '@mote/shared';
 import {QueryRuns,type QueryWork} from '../query-runs.js';
@@ -57,7 +57,7 @@ export interface QueryRunDependencies {
   readonly lifecycleSettings:()=>LifecycleSettings;
   readonly cliRuntimeHost?:CliWindowHost;
   readonly archiveReader:ContextReader;
-  readonly agent:Pick<AgentRuntimeRegistry,'configured'>;
+  readonly agent:Pick<AgentRuntimeRegistry,'configured'> & Partial<Pick<AgentRuntimeRegistry,'login'|'loginSignal'>>;
   readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'assert'|'contextDependencies'|'ownerChatMemoryScope'|'sourceSelection'|'selectedQuerySources'|'selectedQueryEvidence'|'selectedQueryMaterial'>;
   readonly modelSettings:Pick<ModelSettingsStore,'select'|'view'>;
   /** Resolved from the already-active admitted query runtime. */
@@ -101,6 +101,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
     if(states.includes('revoked'))throw new ExecutionFailure('stale','ask_revoked');
   };
   const prepareQuery=createQueryPreparation({files,conversations,runs:getRuns,modelSettings,working,lifecycleSettings,cliRuntimeHost:dependencies.cliRuntimeHost,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
+    loginSignal:provider=>agent.loginSignal?.(provider),
     diagnostics:dependencies.diagnostics,query:async input=>await queryRuntime.queryAgent(input,'query','conversations')});
   const steerConversation=createConversationSteering(dependencies,getRuns,queryRuntime);
   const assertMessage=async (id:string,body:unknown)=>{
@@ -111,6 +112,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
     return message;
   };
   return {
+    login:profileId=>agent.login?.(modelSettings.select('chat',profileId).settings.provider),
     contextTime:()=>freezeSemanticContextTime(semanticContextTime),
     initialReceipt:async (id:string)=>{const message=await conversations.messageForRun(id);return message?{conversationId:message.conversationId,turnId:message.id}:undefined;},
     requestIdentity:async (id:string,input:unknown)=>{
@@ -134,7 +136,17 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
     prepare:async(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress'])=>{
       const runs=getRuns();
       const message=await assertMessage(work.id.slice('query:'.length),body);if(message)await conversations.assertSteeringSettled(message.id);
-      const amendments=message?await acceptedConversationAmendments(dependencies,runs,message):[],keys=amendments.map(value=>value.key),saved=runs.payload<SavedQuery>(work.id);
+      const saved=runs.payload<SavedQuery>(work.id);
+      // A durable message can predate this runner, including on restart.
+      if(message&&message.loginGeneration!==saved.login?.generation)throw new AgentNotConfiguredError();
+      if(message?.supplementTask&&!message.supplementTask.model){
+        // A task awaiting its first selection has no model to prepare. Only
+        // its steering receipt can proceed, under the task's execution grant.
+        const prepared:QueryInput={question:message.question,traceContext:{operationId:work.operationId},executionLane:'interactive',hostToolSelection:[]};
+        await runs.commitPreparation(work.id,runs.currentToken(work.id)??'',signal,()=>assertModelEvidence(prepared),()=>runs.savePayload(work.id,{...saved,prepared}));
+        return {...prepared,signal,onProgress};
+      }
+      const amendments=message?await acceptedConversationAmendments(dependencies,runs,message):[],keys=amendments.map(value=>value.key);
       const recover=keys.length&&!saved.prepared,original=amendments[0]?.preparation;
       if(recover&&(!original||amendments.some(item=>item.preparation?.fingerprint!==original.fingerprint)))throw new ExecutionFailure('blocked','steering_input_unavailable');
       const historyWindow=recover&&original?{beforeSeq:original.historyBeforeSeq,restoreOnly:true}:message?{beforeSeq:message.seq}:undefined;

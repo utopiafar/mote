@@ -2,9 +2,10 @@ import {randomUUID} from 'node:crypto';
 import {yieldTurn as yieldEventLoop} from './event-loop-yield.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {AgentNotConfiguredError,AgentYieldError,type AgentOptions,type ContextReader,type QueryInput} from '@mote/agent';
-import {DEPLOYMENT_MODEL_PROFILE_ID,type ModelProfile,type ModelSettings} from '@mote/shared/models';
+import {CHATGPT_PROVIDER,DEPLOYMENT_MODEL_PROFILE_ID,type ModelProfile,type ModelSettings} from '@mote/shared/models';
 import type {QueryResult} from '@mote/shared';
 import type {BackgroundModelAuthorization,ModelConnection} from './background-model-authorization.js';
+import type {ChatgptAccount} from './chatgpt-account.js';
 import type {ExecutionLane} from './concurrency.js';
 import {moteText} from './i18n.js';
 import {createModelAgent,type ModelAgentFactory,type ModelAgentIdentity} from './model-agent.js';
@@ -20,6 +21,7 @@ import type {UsageStatistics} from './usage-statistics.js';
 export interface AgentRuntimeRegistryDependencies {
   readonly agentContext?:AgentOptions['ctx'];
   readonly codex:AgentOptions['codex'];
+  readonly chatgpt?:Pick<ChatgptAccount,'login'>;
   readonly cliRuntimeHost?:Pick<PluginCliRuntimeHost,'resolve'>;
   /** Trusted build adapter only; settings never choose executable code. */
   readonly createModelAgent?:ModelAgentFactory;
@@ -177,6 +179,20 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
   private closeTask?:Promise<void>;
   constructor(private readonly dependencies:AgentRuntimeRegistryDependencies,onCloseError?:(error?:unknown)=>void){super(onCloseError);}
 
+  /** Snapshot one owner generation, including its revocation signal. */
+  login(provider:string) {
+    if(provider!==CHATGPT_PROVIDER.id)return;
+    const login=this.dependencies.chatgpt?.login;
+    if(!login)throw new AgentNotConfiguredError();
+    return login;
+  }
+
+  loginSignal(provider:string) {
+    const signal=this.login(provider)?.signal;
+    signal?.throwIfAborted();
+    return signal;
+  }
+
   private assertOpen(){if(this.shuttingDown||this.isClosed)throw new StoreError('Agent runtime registry is closed',503);}
 
   status():AgentRuntimeRegistryStatus {
@@ -286,6 +302,8 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
     };
     const execute=async(input:QueryInput,lease?:QueryRunLease):Promise<QueryResult>=>{
         assertOpen();if(!inner.configured)throw new AgentNotConfiguredError();
+        const login=this.loginSignal(settings.provider);
+        if(login)input.signal=input.signal?AbortSignal.any([input.signal,login]):login;
         const connection=agentModelConnection(identity,settings);await d.authorization.assertCurrent(connection);
         d.assertPurpose(input);await d.assertEvidenceAsync(input);assertOpen();
         input=await d.pinEvidence(input);input.signal?.throwIfAborted();d.admission.check(settings);
@@ -311,7 +329,7 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
             assertOpen();await d.authorization.assertCurrent(connection);await d.assertEvidence(input);d.agentStarted();
             return d.modelContext.run(input,()=>this.cliTiming.run(cliTiming,()=>inner.query(input,lease)));
           }));
-          assertOpen();await d.authorization.assertCurrent(connection);status='completed';return result;
+          assertOpen();await d.authorization.assertCurrent(connection);login?.throwIfAborted();status='completed';return result;
         }catch(error){if(error instanceof AgentYieldError)status='yielded';throw error;}
         finally{
           d.recordTiming(input,{lane,queueWaitMs,...(cliTiming.observed?{cliGateWaitMs:cliTiming.cliGateWaitMs}:{}),durationMs:performance.now()-admittedAt,status});
@@ -334,7 +352,7 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
   }
 
   private async createModelRegistry(profiles:ModelProfile[],reader:ContextReader,initial:QueryAgent|undefined,defaultProfileId:string):Promise<QueryAgent>{
-    const agents=new Map<string,QueryAgent>(),create=this.factory,prepareAdapter=this.prepareAdapter.bind(this);
+    const agents=new Map<string,QueryAgent>(),create=this.factory,prepareAdapter=this.prepareAdapter.bind(this),registry=this;
     try {
       for(const profile of profiles)agents.set(profile.id,profile.id===defaultProfileId&&initial?initial:await create(profile.settings,reader,undefined,{kind:'profile',id:profile.id}));
     } catch(error) {await Promise.allSettled([...agents.values()].map(agent=>agent.close()));throw error;}
@@ -346,10 +364,12 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
         if(!agent||!profile||!agent.configured)throw new AgentNotConfiguredError();
         const {modelProfileId:_,modelOverride,...request}=input;
         const model=modelOverride??profile.settings.model;
+        const login=model!==profile.settings.model?registry.loginSignal(profile.settings.provider):undefined;
         const temporary=model!==profile.settings.model
           ?await prepareAdapter({...profile.settings,model},reader,{kind:'profile',id:profile.id})
           :undefined;
         try {
+          login?.throwIfAborted();
           const result=await (temporary??agent).query(request,lease);
           return {...result,modelSelection:{profileId:id,profileName:profile.name,provider:profile.settings.provider,model}};
         } finally {await temporary?.close();}

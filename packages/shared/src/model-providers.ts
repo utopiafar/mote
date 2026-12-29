@@ -34,6 +34,27 @@ export interface ModelProviderPreset {
   allowUnauthenticatedLocal?: boolean;
 }
 
+export const CHATGPT_PROVIDER = {
+  id: 'openai-chatgpt',
+  get name() { return moteText("OpenAI · ChatGPT 订阅"); },
+  group: 'international',
+  protocol: 'codex-app-server',
+  baseUrl: '',
+  get description() { return moteText("通过 Central 上的 Codex 使用 ChatGPT 额度。所有订阅连接共用此登录。"); },
+  docsUrl: 'https://developers.openai.com/codex/auth/',
+  reasoningEffort: 'auto',
+} as const satisfies ModelProviderPreset;
+
+/** Only a new sign-in may return the short-lived challenge. */
+export type DeviceLoginStatus =
+  | {status: 'signed_out' | 'pending' | 'failed' | 'expired' | 'unavailable'}
+  | {status: 'connected'; planType?: string};
+export interface DeviceLoginChallenge {
+  status: 'pending';
+  verificationUrl: string;
+  userCode: string;
+}
+
 const openCodeGoRoot = 'https://opencode.ai/inference/go';
 export const OPENCODE_GO_PROVIDER = {
   id: 'opencode-go',
@@ -148,6 +169,7 @@ export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
   { id: 'spark', get name() { return moteText("讯飞 / 星火"); }, group: 'china', protocol: 'openai-completions', baseUrl: 'https://spark-api-open.xf-yun.com/x2', get description() { return moteText("填写 HTTP APIPassword，按版本核对地址和模型 ID。"); }, docsUrl: 'https://www.xfyun.cn/doc/spark/X1http.html', reasoningEffort: 'auto' },
   { id: 'stepfun', get name() { return moteText("阶跃星辰 / StepFun"); }, group: 'china', protocol: 'openai-completions', baseUrl: 'https://api.stepfun.com/v1', get description() { return moteText("使用开放平台 API key；Step Plan 套餐需改为 https://api.stepfun.com/step_plan/v1 并选择套餐可用模型。"); }, docsUrl: 'https://platform.stepfun.com/docs/zh/api-reference/chat/chat-completion-create', reasoningEffort: 'auto' },
   { id: 'openai', name: 'OpenAI', group: 'international', protocol: 'openai-responses', baseUrl: 'https://api.openai.com/v1', get description() { return moteText("默认使用 Responses；也可切换 Chat Completions。填写账户可用的模型 ID。"); }, docsUrl: 'https://developers.openai.com/api/docs/guides/text', reasoningEffort: 'auto' },
+  CHATGPT_PROVIDER,
   { id: 'anthropic', name: 'Anthropic / Claude', group: 'international', protocol: 'anthropic-messages', baseUrl: 'https://api.anthropic.com', get description() { return moteText("使用原生 Messages 与工具调用，凭据为 Claude API key。"); }, docsUrl: 'https://platform.claude.com/docs/en/api/overview', reasoningEffort: 'auto' },
   { id: 'gemini', name: 'Google / Gemini', group: 'international', protocol: 'google-generative-ai', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', get description() { return moteText("Gemini API key。模型须支持工具调用，保留思考签名。"); }, docsUrl: 'https://ai.google.dev/gemini-api/docs/function-calling', reasoningEffort: 'auto' },
   { id: 'azure-openai', name: 'Azure OpenAI / Foundry', group: 'international', protocol: 'openai-completions', baseUrl: '', get description() { return moteText("填 Azure 资源地址和部署名称，密钥经 api-key 请求头发送。"); }, docsUrl: 'https://learn.microsoft.com/en-us/azure/foundry/openai/latest', reasoningEffort: 'auto' },

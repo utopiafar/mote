@@ -68,7 +68,7 @@ npm run connectors:prepare
 node scripts/mote.mjs init --profile prod --home "$HOME/Library/Application Support/MoteCentral/profiles"
 ```
 
-如果本节点要用 Codex App Server，确保运行 Central 的系统用户可调用已安装的 `codex` CLI 并已完成登录（必要时通过 `models.codex.executable` 或 `MOTE_CODEX_BIN` 指定可执行文件路径），再在模型设置页测试连接。
+使用 Codex App Server 时，确保 Central 的系统用户可调用 `codex` CLI，必要时通过 `models.codex.executable` 或 `MOTE_CODEX_BIN` 指定路径。「本机 Codex」需要已登录的 CLI。个人使用也可在[模型设置](model-providers.md#chatgpt-订阅与本机-codex)中单独登录 ChatGPT，禁止用于商业或托管服务。
 
 编辑该环境的 `mote.yaml` 设置部署参数，然后启动。模型服务也可以启动后在 Web“系统管理 → 模型”中保存并立即应用，见[模型服务配置](model-providers.md)：
 

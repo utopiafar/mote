@@ -8,7 +8,7 @@ import type {ModelProfile} from '@mote/shared/models';
 import {runtimeService, type ModelSelection, type ResolvedRuntimeProfile} from './contracts.js';
 
 /** Host-only launch values. Never accepted in RuntimeProfile, a public command or a receipt. */
-export interface TrustedRuntimeLaunch {readonly executable?: string; readonly home?: string}
+export interface TrustedRuntimeLaunch {readonly executable?: string; readonly home?: string; readonly chatgptHome?: string}
 export interface RuntimeProfileConfiguration {
   readonly assembly: RuntimeProfile['assembly'];
   readonly allowedHostCapabilities: RuntimeProfile['allowedHostCapabilities'];

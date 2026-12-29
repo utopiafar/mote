@@ -70,7 +70,7 @@ export interface QueryRuntimeDependencies {
   readonly executor:Pick<ExecutionEngine,'get'>;
   readonly modelSettings:Pick<ModelSettingsStore,'select'|'view'>;
   readonly cliRuntimeHost?:CliWindowHost;
-  readonly agent:Pick<AgentRuntimeRegistry,'configured'|'query'>;
+  readonly agent:Pick<AgentRuntimeRegistry,'configured'|'query'> & Partial<Pick<AgentRuntimeRegistry,'loginSignal'>>;
   readonly observabilityAssembly:Pick<ObservabilityAssembly,'admittedUsage'>;
   readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'contextDependencies'|'sourceContextDependencies'|'ownerChatMemoryScope'|'assertOwnerChatMemoryBodies'|'answerNeedsQualification'|'pinProcessingEvidence'|'selectedQuerySources'>;
   readonly assertModelEvidence:(input:QueryInput|undefined)=>Promise<void>;
@@ -151,6 +151,8 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     const feature=input.responseMode==='memory-extraction'||input.skill==='memory-extraction'||input.skill==='coding-memory'||moduleId==='memories'?'memory':input.skill==='personal-insight'?'insight':'chat';
     if(input.maxToolCalls===undefined&&feature==='chat'&&input.executionLane!=='background')input={...input,maxToolCalls:INTERACTIVE_CHAT_TOOL_CALLS};
     const profile=modelSettings.select(feature,input.modelProfileId);
+    const login=agent.loginSignal?.(profile.settings.provider);
+    if(login)input={...input,signal:input.signal?AbortSignal.any([input.signal,login]):login};
     const resolvedModel=input.modelOverride??profile.settings.model;
     if(!input.modelBudget&&(moduleId==='conversations'||profile.settings.protocol==='cli-plugin')){
       const taskKind=feature==='chat'&&input.executionLane==='background'?'followup':feature;

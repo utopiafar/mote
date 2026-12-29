@@ -1,12 +1,12 @@
 import {isDeepStrictEqual} from 'node:util';
 import { moteText } from './i18n.js';
-import {providerModels,codexModels,ModelCatalogError,type CatalogModel} from './model-catalog.js';
+import {providerModels,codexModels,chatgptModels,ModelCatalogError,type CatalogModel} from './model-catalog.js';
 import { ConfigService, ConfigServiceError, type ConfigDomainReference, type PreparedConfigChange } from './config-service.js';
 import { z } from 'zod';
-import { validateModelOptions } from '@mote/agent';
+import { validateModelOptions, type AgentOptions } from '@mote/agent';
 import {
   DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_MODEL_MAX_TOKENS, DEFAULT_MODEL_REQUEST_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS, MAX_MODEL_REQUEST_TIMEOUT_MS, MODEL_PROTOCOLS, MODEL_REASONING_EFFORTS, CODEX_SERVICE_TIERS, MODEL_FEATURES, isLocalCliProtocol, modelProvider, DEPLOYMENT_MODEL_PROFILE_ID, DEFAULT_MODEL_PROFILE_ID,
-  type CliRuntimeOption, type ModelProfile, type ModelFeature, type ModelFeatureDefaults,
+  CHATGPT_PROVIDER, type CliRuntimeOption, type ModelProfile, type ModelFeature, type ModelFeatureDefaults,
   type ModelSettings, type ModelSettingsInput, type ModelSettingsView, type ModelTestResult,
 } from '@mote/shared/models';
 
@@ -130,7 +130,7 @@ export interface ModelSettingsStoreOptions {
   configService: ConfigService;
   prepare(settings: ModelSettings, profiles: ModelProfile[], defaultProfileId:string, previousSettings?:ModelSettings): Promise<PreparedModelSettings>;
   probe(settings: ModelSettings): Promise<ModelTestResult>;
-  codex?: {executable?:string;home?:string};
+  codex?: AgentOptions['codex'];
   cliRuntimes?: () => CliRuntimeOption[];
   cliModels?: (instanceId: string) => Promise<{items: CatalogModel[]}>;
 }
@@ -316,6 +316,7 @@ export class ModelSettingsStore {
   }
 
   private catalogFor(settings: ModelSettings): Promise<{items: CatalogModel[]}> {
+    if (settings.provider === CHATGPT_PROVIDER.id) return chatgptModels(this.options.codex);
     if (settings.protocol === 'codex-app-server') return codexModels(undefined, this.options.codex);
     if (settings.protocol === 'cli-plugin') {
       if (!settings.pluginInstanceId || !this.options.cliModels) return Promise.reject(new ModelCatalogError());

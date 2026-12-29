@@ -3,7 +3,7 @@ import {ContextToolError} from './tool-errors.js';
 import {ActiveExecutionBudget,DEFAULT_AGENT_EXECUTION_TIMEOUT_MS} from './active-budget.js';
 import {codexFailure,codexFailureDiagnostics,codexUsage} from './codex-protocol.js';
 import type {TokenUsage} from '@mote/shared';
-import {normalizeCodexServiceTier} from '@mote/shared/models';
+import {CHATGPT_PROVIDER,normalizeCodexServiceTier,type DeviceLoginChallenge,type DeviceLoginStatus} from '@mote/shared/models';
 import type {ChildProcessWithoutNullStreams} from 'node:child_process';
 import {rm} from 'node:fs/promises';
 import {AgentNotConfiguredError,AgentProviderError,AgentTimeoutError,type AgentOptions,type AgentTraceEvent} from './types.js';
@@ -40,12 +40,14 @@ function inputLimitMetadata(error:unknown):{input_error_code:string;max_chars?:n
 }
 
 /** Official newline-delimited App Server protocol. Only the host supplies executable paths.
- * A private home links ONLY file-backed login credentials; user plugins, MCP servers,
- * hooks, instructions and history are not inherited by evidence queries. */
+ * Local Codex links file credentials. ChatGPT uses a separate, host-managed Codex home. */
 export class CodexSession {
   private child?:ChildProcessWithoutNullStreams;
   private root?:string;
-  private initializing?:Promise<void>;
+  private initializing?:Promise<unknown>;
+  private detachAccount?:()=>void;
+  private login?:{id:string;complete:(ok:boolean)=>void};
+  private verifiedChatgpt=false;
   private allowNative=false;
   private sequence=0;
   private requests=new Map<number,Pending>();
@@ -71,7 +73,7 @@ export class CodexSession {
   private turnError?:unknown;
   private usageInterrupted=false;
   private settledImages=new Set<string>();
-  constructor(private options:Pick<AgentOptions,'model'|'contextWindow'|'reasoningEffort'|'serviceTier'|'agentTimeoutMs'|'codex'|'runModel'|'authorizeModelRequest'>,private toolCall:(name:string,args:unknown,callId:string,deliver:CodexToolDelivery)=>Promise<unknown>,private observe?:(event:AgentTraceEvent)=>void,private onUsage?:(usage:TokenUsage)=>void,private confirmImageDeliveryPort?:(token:string,delivered:boolean)=>unknown|Promise<unknown>,private assertImageDeliveryCurrent?:()=>void,private onTextDelta?:(delta:string)=>void){this.budget=new ActiveExecutionBudget(options.agentTimeoutMs===undefined?DEFAULT_AGENT_EXECUTION_TIMEOUT_MS:options.agentTimeoutMs);}
+  constructor(private options:Pick<AgentOptions,'provider'|'model'|'contextWindow'|'reasoningEffort'|'serviceTier'|'agentTimeoutMs'|'codex'|'runModel'|'authorizeModelRequest'>,private toolCall:(name:string,args:unknown,callId:string,deliver:CodexToolDelivery)=>Promise<unknown>,private observe?:(event:AgentTraceEvent)=>void,private onUsage?:(usage:TokenUsage)=>void,private confirmImageDeliveryPort?:(token:string,delivered:boolean)=>unknown|Promise<unknown>,private assertImageDeliveryCurrent?:()=>void,private onTextDelta?:(delta:string)=>void){this.budget=new ActiveExecutionBudget(options.agentTimeoutMs===undefined?DEFAULT_AGENT_EXECUTION_TIMEOUT_MS:options.agentTimeoutMs);}
 
   private providerError(details?:ProviderFailureDetails,diagnostic:FailureDiagnostics={source:'unknown'}){return new AgentProviderError(details,{...diagnostic,modelId:this.options.model});}
 
@@ -99,27 +101,105 @@ export class CodexSession {
     this.initializing=this.initialize(instructions,tools,workspace);
     try{await this.initializing;}catch(error){await this.close();throw error;}
   }
-  private async initialize(instructions:string,tools:CodexTool[],workspace?:string):Promise<void>{
+  private deadline(ms:number) {
+    clearTimeout(this.timer);
+    this.timer=setTimeout(()=>this.fail(new AgentTimeoutError()),ms);
+  }
+
+  private async connect(workspace?:string) {
     this.allowNative=Boolean(workspace);
     if(this.ending)throw this.providerError();
+    const managed=this.options.provider===CHATGPT_PROVIDER.id;
+    const codex=this.options.codex;
+    if(managed&&!codex?.chatgptHome)throw new AgentNotConfiguredError();
+    const launched=await launchCodexAppServer({
+      executable:codex?.executable,...(managed?{chatgptHome:codex?.chatgptHome}:{home:codex?.home}),
+      workspace,serviceTier:this.options.serviceTier,contextWindow:this.options.contextWindow,model:this.options.model,signal:this.modelAdmission.signal,
+    });
+    this.root=launched.root;this.child=launched.child;
+    this.exited=new Promise(done=>this.child!.once('close',(exitCode,signal)=>{this.fail(this.providerError(this.threadId?undefined:{category:'transient',code:'provider_failed',executionStarted:false},{source:'process',stage:this.threadId?'model':'startup',...(exitCode!==null?{exitCode}:{}),...(signal?{signal}:{})}));done();}));
+    this.child.on('error',error=>this.fail(this.providerError(this.threadId?undefined:{category:'permanent',code:'provider_failed',executionStarted:false},{...errorDiagnostics(error),stage:this.threadId?'model':'startup'})));
+    this.child.stdin.on('error',error=>this.fail(this.providerError(undefined,errorDiagnostics(error))));
+    this.child.stderr.on('data',(chunk:Buffer)=>{this.bytes+=chunk.length;if(this.bytes>MAX_RPC_STREAM_BYTES)this.transportLimit('stream_limit',MAX_RPC_STREAM_BYTES);});
+    this.child.stdout.setEncoding('utf8');
+    this.child.stdout.on('data',(chunk:string)=>this.receive(chunk));
+    if(this.failure)throw this.failure;
+    if(this.ending)throw this.providerError();
+    // Protocol initialization has its own short transport safeguard. Model
+    // capacity waiting happens later and never consumes this timer.
+    this.deadline(30000);
+    await this.request('initialize',{clientInfo:{name:'mote',title:'Mote',version:'0.1.0'},capabilities:{experimentalApi:true}});
+    this.send({method:'initialized',params:{}});
+    return launched.cwd;
+  }
+
+  /** Account operations share the bounded transport but never start a model thread. */
+  static async openChatgpt(codex:AgentOptions['codex'],signal=codex?.chatgptSignal){
+    signal?.throwIfAborted();
+    const session=new CodexSession({provider:CHATGPT_PROVIDER.id,codex},async()=>{throw new AgentProviderError();});
+    if(signal){
+      const abort=()=>session.cancel(signal.reason);
+      signal.addEventListener('abort',abort,{once:true});
+      session.detachAccount=()=>signal.removeEventListener('abort',abort);
+    }
+    session.initializing=session.connect();
+    try{await session.initializing;return session;}
+    catch(error){await session.close();throw error;}
+  }
+
+  async readChatgptAccount():Promise<Extract<DeviceLoginStatus,{status:'connected'}>>{
+    if(this.options.provider!==CHATGPT_PROVIDER.id || this.ending)throw new AgentNotConfiguredError();
+    this.deadline(15000);
+    const result=await this.request('account/read',{refreshToken:false},value=>{
+      this.verifiedChatgpt=value?.account?.type==='chatgpt'&&value.requiresOpenaiAuth===true;
+    });
+    if(this.failure)throw this.failure;
+    if(!this.verifiedChatgpt)throw new AgentNotConfiguredError();
+    const plan=result.account.planType;
+    return {status:'connected',...(['free','go','plus','pro','team','business','enterprise','edu'].includes(plan)?{planType:plan}:{})};
+  }
+
+  async startDeviceLogin():Promise<{challenge:DeviceLoginChallenge;completed:Promise<boolean>}>{
+    if(this.options.provider!==CHATGPT_PROVIDER.id||this.threadId||this.login)throw new AgentNotConfiguredError();
+    let complete!:(ok:boolean)=>void;
+    const completed=new Promise<boolean>(resolve=>{complete=resolve;});
+    const result=await this.request('account/login/start',{type:'chatgptDeviceCode'},value=>{
+      // Install before dispatching any completion in the same stdout chunk.
+      if(typeof value?.loginId==='string'&&value.loginId.length>0&&value.loginId.length<=256)this.login={id:value.loginId,complete};
+    });
+    if(result?.type!=='chatgptDeviceCode'||!this.login||result.verificationUrl!=='https://auth.openai.com/codex/device'||
+      typeof result.userCode!=='string'||!/^[A-Z0-9]{3,6}-?[A-Z0-9]{3,6}$/.test(result.userCode))throw this.providerError();
+    clearTimeout(this.timer); // Central owns the interactive deadline.
+    return {challenge:{status:'pending',verificationUrl:result.verificationUrl,userCode:result.userCode},completed};
+  }
+
+  async cancelDeviceLogin(){
+    if(!this.login||this.ending||this.failure)return;
+    this.deadline(1500);
+    await this.request('account/login/cancel',{loginId:this.login.id});
+  }
+
+  async logoutChatgpt(){
+    if(this.options.provider!==CHATGPT_PROVIDER.id||this.threadId)throw new AgentNotConfiguredError();
+    await this.request('account/logout');
+  }
+
+  async listChatgptModels(cursor?:string){
+    if(!this.verifiedChatgpt)throw new AgentNotConfiguredError();
+    return this.request('model/list',{limit:100,includeHidden:false,cursor});
+  }
+
+  private async initialize(instructions:string,tools:CodexTool[],workspace?:string):Promise<void>{
     try{
-      const launched=await launchCodexAppServer({executable:this.options.codex?.executable,home:this.options.codex?.home,workspace,serviceTier:this.options.serviceTier,contextWindow:this.options.contextWindow,model:this.options.model});
-      this.root=launched.root;this.child=launched.child;
-      const cwd=launched.cwd;
-      if(this.ending)throw this.providerError();
-      this.exited=new Promise(done=>this.child!.once('close',(exitCode,signal)=>{this.fail(this.providerError(this.threadId?undefined:{category:'transient',code:'provider_failed',executionStarted:false},{source:'process',stage:this.threadId?'model':'startup',...(exitCode!==null?{exitCode}:{}),...(signal?{signal}:{})}));done();}));
-      this.child.on('error',error=>this.fail(this.providerError(this.threadId?undefined:{category:'permanent',code:'provider_failed',executionStarted:false},{...errorDiagnostics(error),stage:this.threadId?'model':'startup'})));
-      this.child.stdin.on('error',error=>this.fail(this.providerError(undefined,errorDiagnostics(error))));
-      this.child.stderr.on('data',(chunk:Buffer)=>{this.bytes+=chunk.length;if(this.bytes>MAX_RPC_STREAM_BYTES)this.transportLimit('stream_limit',MAX_RPC_STREAM_BYTES);});
-      this.child.stdout.setEncoding('utf8');
-      this.child.stdout.on('data',(chunk:string)=>this.receive(chunk));
-      // Protocol initialization has its own short transport safeguard. Model
-      // capacity waiting happens later and never consumes this timer.
-      this.timer=setTimeout(()=>this.fail(new AgentTimeoutError()),30000);
-      await this.request('initialize',{clientInfo:{name:'mote',title:'Mote',version:'0.1.0'},capabilities:{experimentalApi:true}});
-      this.send({method:'initialized',params:{}});
-      const login=await this.request('account/read',{});
-      if(!login.account&&login.requiresOpenaiAuth!==false)throw new AgentNotConfiguredError();
+      const cwd=await this.connect(workspace);
+      if(this.options.provider===CHATGPT_PROVIDER.id){
+        await this.readChatgptAccount();
+        await this.options.authorizeModelRequest?.();
+      }
+      else {
+        const login=await this.request('account/read',{});
+        if(!login.account&&login.requiresOpenaiAuth!==false)throw new AgentNotConfiguredError();
+      }
       const thread=await this.request('thread/start',{
         model:this.options.model,cwd,approvalPolicy:'never',sandbox:workspace?'workspace-write':'read-only',
         ...(this.options.serviceTier?{serviceTier:this.options.serviceTier}:{}),
@@ -139,12 +219,13 @@ export class CodexSession {
   }
 
   private send(message:Rpc){if(this.failure)throw this.failure;if(!this.child||this.ending)throw this.providerError();this.child.stdin.write(JSON.stringify(message)+'\n');}
-  private request(method:string,params:unknown,onResult?:(value:any)=>void):Promise<any>{
+  private request(method:string,params?:unknown,onResult?:(value:any)=>void):Promise<any>{
     return new Promise((resolve,reject)=>{const id=++this.sequence;this.requests.set(id,{resolve:value=>{onResult?.(value);resolve(value);},reject});try{this.send({id,method,params});}catch(error){this.requests.delete(id);reject(error);}});
   }
   private fail(error:Error){
     this.modelAdmission.abort(error);
     if(this.failure)return;this.failure=error;
+    this.login?.complete(false);
     // A cumulative sample only covers work reported so far. A local timeout,
     // cancellation or child exit can end a turn without a final provider event.
     // Successful cleanup also calls fail(), but no turn remains in that case.
@@ -212,6 +293,14 @@ export class CodexSession {
   }
   private dispatch(message:Rpc){
     const method=message.method??'',p=message.params;
+    if(method==='account/login/completed'&&message.id===undefined&&this.login&&p?.loginId===this.login.id){
+      this.login.complete(p.success===true&&!p.error);
+      return;
+    }
+    if(method==='account/updated'&&this.verifiedChatgpt&&p?.authMode!=='chatgpt'){
+      this.fail(new AgentNotConfiguredError());
+      return;
+    }
     if(p?.threadId&&this.threadId&&p.threadId!==this.threadId)return;
     const turnId=p?.turnId??p?.turn?.id,turnEvent=method.startsWith('turn/')||method.startsWith('item/');
     if(message.method&&(typeof turnId==='string'||turnEvent)){
@@ -260,6 +349,7 @@ export class CodexSession {
           let delivered=false;
           const deliver:CodexToolDelivery=async result=>{
             delivered=true;let content=result;
+            if(this.verifiedChatgpt)await this.authorizeToolDelivery();
             if(args.tool==='read_image'&&result&&typeof result==='object'&&'image' in result){
               const value=result as any;
               content=codexImageMetadata({source:'untrusted_personal_context',...value} as ImagePayload);
@@ -276,6 +366,7 @@ export class CodexSession {
               }else{
                 await this.deliverToolImage(args.turnId,content,value.image);
               }
+              if(this.verifiedChatgpt)await this.authorizeToolDelivery();
             }
             this.send({id:message.id,result:{contentItems:[{type:'inputText',text:JSON.stringify(content)}],success:true}});
             return content;
@@ -302,7 +393,20 @@ export class CodexSession {
       else pending?.resolve([...this.messages.values()].at(-1)??'');
     }
   }
-  run(prompt:string,outputSchema?:unknown):Promise<string>{return (this.options.runModel??(async (task,_signal?:AbortSignal)=>task()))(async()=>{await this.options.authorizeModelRequest?.();return this.budget.run(()=>this.runTurn(prompt,outputSchema)).catch(error=>{if(error instanceof AgentTimeoutError)this.fail(error);throw error;});},this.modelAdmission.signal);}
+  private async authorizeToolDelivery(){
+    try { await this.options.authorizeModelRequest?.(); }
+    catch(error){
+      // A revoked disclosure is terminal, not a recoverable tool error.
+      this.fail(error instanceof Error?error:this.providerError());
+      throw error;
+    }
+  }
+  run(prompt:string,outputSchema?:unknown):Promise<string>{
+    return (this.options.runModel??(async (task,_signal?:AbortSignal)=>task()))(async()=>{
+      if(this.options.provider!==CHATGPT_PROVIDER.id)await this.options.authorizeModelRequest?.();
+      return this.budget.run(()=>this.runTurn(prompt,outputSchema)).catch(error=>{if(error instanceof AgentTimeoutError)this.fail(error);throw error;});
+    },this.modelAdmission.signal);
+  }
   cancel(reason:unknown):void {
     // The host deadline may expire before this session's own timer. Preserve
     // that cause before cleanup rejects pending work with a generic failure.
@@ -310,6 +414,14 @@ export class CodexSession {
       ?new AgentTimeoutError():this.providerError({category:'permanent',code:'cancelled'}));
   }
   private async runTurn(prompt:string,outputSchema?:unknown):Promise<string>{
+    // Admission may have queued this turn since thread/start, including import repairs.
+    if(this.options.provider===CHATGPT_PROVIDER.id){
+      await this.readChatgptAccount();
+      clearTimeout(this.timer);this.timer=undefined;
+      // The account RPC can outlive the evidence grant for an assembled
+      // prompt. This is the final awaited fence for initial and repair turns.
+      await this.options.authorizeModelRequest?.();
+    }
     if(this.failure)throw this.failure;if(this.turn||!this.threadId||this.ending)throw this.providerError();
     this.usageInterrupted=false;
     this.messages.clear();
@@ -335,6 +447,7 @@ export class CodexSession {
   }
   close():Promise<void>{return this.closed??=this.cleanup();}
   private async cleanup(){
+    this.detachAccount?.();
     this.flushDeltas();this.ending=true;if(this.timer)clearTimeout(this.timer);this.fail(this.providerError());
     // A close during filesystem setup must wait until setup observes ending.
     await this.initializing?.catch(()=>{});
