@@ -115,7 +115,7 @@ export interface HostRunSession {
   readonly evidence: HostEvidenceSnapshot;
   /** Number of model-authored corrections already requested, between zero and repairLimit. */
   readonly repairs: number;
-  readonly repairLimit: typeof HOST_MAX_OUTPUT_REPAIRS;
+  readonly repairLimit: typeof HOST_MAX_OUTPUT_REPAIRS | NonNullable<QueryInput['maxOutputRepairs']>;
   /** Reject unverified tools/tool failure/cancelled/failed/yielded terminals as successful answers.
    * output_limit rejects the candidate but may request a shorter model-authored repair in the same session.
    * On success run the final fence after awaited validation and construct receipts from the Host ledger. */

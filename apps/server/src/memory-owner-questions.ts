@@ -3,7 +3,7 @@ import {moteText} from './i18n.js';
 import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
-import type {OwnerQuestionAccess,OwnerQuestionRecord,OwnerQuestionAnswer} from './owner-question-contract.js';
+import type {OwnerQuestionAccess,OwnerQuestionProvider,OwnerQuestionRecord,OwnerQuestionAnswer} from './owner-question-contract.js';
 import {MaterialStore,parseMaterialRef} from './materials.js';
 import {MemoryOwnerQuestionPaused,type MemoryOwnerContinuationPort,type MemoryOwnerScopeValidationRequest} from './memory-owner-continuation.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
@@ -97,6 +97,11 @@ export async function installMemoryOwnerQuestions({questions,continuations,mater
  const validateOne=async(record:OwnerQuestionRecord,access:OwnerQuestionAccess)=>{
   try{
    const scope=context(record);
+   // Public choices render declarations as ordinary labels. Keep the
+   // provider's original protected intent even if a linked row has drifted.
+   if(access==='reassessment'&&(scope.declarations?.length||
+     [scope.purpose,scope.member.question?.purpose].some(p=>p!=null&&p!=='attribution')||
+     scope.member.question?.choices?.some(choice=>'declaration' in choice)))return false;
    if(scope.continuationId){
     const material=scope.currentRef&&await materials.get(parseMaterialRef(scope.currentRef).id);
     if(!material||material.ref!==scope.currentRef||!material.attributionContext?.itemAnnotations?.some(entry=>entry.targetId===material.id))return false;
@@ -138,7 +143,7 @@ export async function installMemoryOwnerQuestions({questions,continuations,mater
   }
   return results;
  });
- const unregister=await questions.register({...provider,installationEpoch:'mote.memory-owner-question@1',validate,validateMany,
+ const installed:OwnerQuestionProvider={...provider,installationEpoch:'mote.memory-owner-question@1',validate,validateMany,
   answer:async(record,reply):Promise<OwnerQuestionAnswer>=>{
    if(reply.action==='unknown')return {kind:'closed',outcome:moteText('归属仍然未知，本次评估已结束；原始资料继续保留。')};
    if(reply.choiceId)return {kind:'continued',continuationId:'prepared'};
@@ -191,7 +196,8 @@ export async function installMemoryOwnerQuestions({questions,continuations,mater
    const direct=prior.strategy?.review===null;
    return {kind:'continued',continuationId:'memory:'+raw.id,outcome:direct?moteText('回答已保存到这份资料。相关范围将重新提取并校验。'):moteText('回答已保存到这份资料。相关范围将重新提取并独立复核。')};
   }
- });
+ };
+ const unregister=await questions.register(installed);
  const findActiveQuestion=async (filter:Omit<Parameters<typeof questions.page>[0],'limit'|'cursor'>,matches:(q:OwnerQuestionRecord['question'])=>boolean=()=>true)=>{
   let cursor:string|undefined;
   do{
@@ -204,11 +210,14 @@ export async function installMemoryOwnerQuestions({questions,continuations,mater
  };
  continuations.setQuestions({
   proposal:async({jobId,questionId,expectedRevision})=>{
-   const q=await questions.get(questionId,'reassessment');
-   if(q.provider.id!==provider.id||q.provider.version!==provider.version||q.operationId!=='memory:'+jobId||
+   const record=await questions.getForReassessment(questionId,installed);
+   const q=record.question,scope=context(record);
+   if(scope.jobId!==jobId||scope.continuationId||q.provider.id!==provider.id||q.provider.version!==provider.version||q.operationId!=='memory:'+jobId||
      q.state!=='open'||q.revision!==expectedRevision||q.messages.some(message=>message.role==='user')||q.continuationId)
     throw new StoreError('Memory question changed',409);
-   return {materialRef:q.materialRef,prompt:q.prompt,choices:q.choices,reason:q.reason};
+   return {materialRef:q.materialRef,prompt:q.prompt,choices:q.choices,reason:q.reason,evidence:q.evidence,
+    purpose:scope.purpose??scope.member.question?.purpose,
+    origin:{batchId:scope.batchId,anchorKey:scope.member.anchorKey,question:scope.member.question,reason:scope.member.reason}};
   },
   retireProposal:({jobId,questionId,expectedRevision})=>questions.supersede(questionId,{
    operationId:'memory:'+jobId,provider,expectedRevision,

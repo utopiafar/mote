@@ -45,6 +45,19 @@ export class MemoryPhaseOutputs {
  }
  id(batchId:string,phase:'extract'|'review',inputHash:string){return 'memory-phase:'+sha256([batchId,phase,inputHash].join(':'));}
  async hasExtraction(batchId:string,inputHash?:string){return Boolean(await this.store.db.get("SELECT 1 FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1 AND revision='extract' AND ($2::text IS NULL OR content_text=$3) LIMIT 1",[batchId,inputHash??null,inputHash??null]));}
+ /** Only the successful slot for the current assessment pins its read budget.
+  * Previous revisions can retain their own private outputs through a retry. */
+ private async activeExtractionSlot(jobId:string,batchId:string){
+  return this.store.db.get<{id:string;input_hash:string}>(`SELECT d.id,d.content_text AS input_hash FROM jobs j
+    JOIN memory_phase_drafts d ON d.id='mpo:'||j.id AND d.content_text=(j.input->>'inputHash')
+    WHERE j.operation_id=$1 AND j.active AND j.state='succeeded'
+      AND j.input->>'batchId'=$2 AND j.input->>'phase'='extract'
+      AND d.kind='memory_phase_output' AND d.revision='extract' AND d.item_id=$2`,
+    ['memory:'+jobId,batchId]);
+ }
+ async activeExtractionId(jobId:string,batchId:string){
+  return (await this.activeExtractionSlot(jobId,batchId))?.id;
+ }
  /** A migration may only inspect the current successful extraction for
   * this batch and this exact old input, never an extraction from a peer. */
  async currentExtraction<T>(jobId:string,batchId:string,generation:string,inputHash:string){
@@ -133,8 +146,16 @@ export class MemoryPhaseOutputs {
   }
   return latest;
  }
- /** Discard a saved extraction output when its independent review deterministically
-  * overflows model context before dispatch, so retry can repartition the batch. */
+ /** Repartition only the draft whose independent review overflowed. */
+ async discardActiveExtraction<T>(jobId:string,batchId:string,review?:{generation:string;matches:(draftKey:string,draft:T)=>boolean}){
+  const slot=await this.activeExtractionSlot(jobId,batchId);
+  if(!slot)return false;
+  if(review){
+   const draft=await this.currentExtraction<T>(jobId,batchId,review.generation,slot.input_hash);
+   if(draft===undefined||!review.matches(slot.input_hash,draft))return false;
+  }
+  return (await this.store.db.run("DELETE FROM memory_phase_drafts WHERE id=$1",[slot.id])).changes===1;
+ }
  async discardExtraction(batchId:string){
   await this.store.db.run("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1 AND revision='extract'",[batchId]);
  }

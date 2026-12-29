@@ -130,7 +130,10 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   // Keep one authoritative policy and the complete task without duplicating it.
   const question=memoryReviewQuestion(input,strategy,options?.taskInstructions);
   const contextReading=contextPagesRequired&&!readContextOnDemand?'\nThe extractor\'s additional original page ranges do not form a valid initial evidence scope for this review. This review starts with the original target seeds and retains the same context read grant. Use context_evidence to read the necessary original pages before retaining claims that rely on them. Quoted text in the untrusted draft and the extractor\'s reading do not establish that this reviewer read those originals. Only originals actually delivered in this review support its citations; additional context does not add targets or complete other coverage. If necessary context cannot be inspected, preserve the specific uncertainty or omit unsupported claims without inventing absence.':'';
-  const compactReview=Boolean(memoryReviewSupportsEdits(input)&&!native&&value.memories.length&&!draftImages.length);
+  // A compact edit can inherit arbitrary draft fields. The deciding
+  // reviewer must supply its own complete assessments and coverage.
+  const challenged=(input.taskContext?.memoryWork as {untrustedAttribution?:unknown}|undefined)?.untrustedAttribution;
+  const compactReview=Boolean(!challenged&&memoryReviewSupportsEdits(input)&&!native&&value.memories.length&&!draftImages.length);
   const request:QueryInput={...input,...memoryDisclosures(input,draft),...(modelSessionId?{modelSessionId:modelSessionId+':review'}:{}),
     ...(compactReview?{memoryReviewDraft:{answer:draft.answer,citationIds:draft.citations.map(citation=>citation.id)}}:{}),traceContext:{...traceContext,phase:'review'},taskContext:{turns:[],...input.taskContext,untrustedMemoryDraft:draftImages.length?{...value,imageViews:draftImages}:value},question:question+contextReading+memoryReviewRequestSuffix(input,{readBackground:contextPagesRequired&&readContextOnDemand,compact:compactReview})+(draftImages.length||input.processingImages?.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:'')};
   const withExtractionContext=extractionPages.length?{

@@ -47,19 +47,31 @@ Ready-input packages use capacity packing through [memory-pipeline.ts](../apps/s
 
 The existing shared owner-question service retains versioned questions and responses. Obsolete source, binding or authorization state retires a question. An answer can support a continuation; it cannot certify identity or publish a draft by itself. This service should support necessary clarification without interrupting every uncertain background interpretation.
 
+### Attribution assessment
+
+The recipe's deciding agent interprets a structurally complete untyped or attribution question in context. An ordinary successful extraction keeps its usual number of calls. Explicit decisions, permissions, external actions and personal declarations stay with the owner. They cannot be removed by assessing another target.
+
+The agent receives proposals in `memoryWork.untrustedAttribution`. Each entry includes the target, prompt, supplied purpose, ordered choices, evidence and explanation. The question's own explanation takes precedence over the member's explanation. The input preserves both the source and any separate member text. Replay supplies the displayed proposal separately from every waiting link. This material carries no authority.
+
+The deciding result must include exactly one `attributionAssessments` entry per challenged target and one additional `presented` entry on replay. Each entry has a `target` and a `disposition`. Only unanimous `attribution_only` can close a replay. Each challenged target also requires explicit, verified `checked` or `no_candidates` coverage. An empty list of memories or missing coverage cannot close a question. An `owner_decision`, `permission`, `external_action`, `mixed` or `unclear` result keeps the question open.
+
+Independent observations can remain neutral. Tentative inference still requires distinct authorized originals, exact support, uncertainty and narrow scope. An assessment cannot supply an owner reply, establish authorship, authorize a tool or change a grant. Publication rechecks the question and links, current originals, common scope, permissions and checkpoints in the same transaction. A retry can reuse a current validated assessment after rollback. Earlier replay outputs without the required judgments cannot supply one. Unrelated ordinary extraction receipts keep their original identity.
+
 ### Read-only attribution review after an upgrade
 
-Use the classifier from the deployed server build with the full, authorized `GET /api/owner-questions/:id` response as `proposal` and its `GET /api/memory-jobs/:id` detail as `job`. Keep both in memory. Include every linked waiting member across batches, even when prompts differ.
+Use the candidate server build on an authorized, immutable snapshot. Keep the displayed question as `proposal` and the complete memory job as `job` in memory. Order batches by index and then ID, keeping coverage order within each batch. Include every waiting link for the question, even when multiple links look alike.
 
 ```js
-import { classifyAttributionReplay } from './apps/server/dist/memory-attribution.js'
+import { classifyAttributionAssessment } from './apps/server/dist/memory-attribution.js'
 
 const linked = job.batches.flatMap(batch => batch.coverage ?? [])
   .filter(row => row.state === 'needs_owner_input' && row.questionId === proposal.id)
-const { presented, members, matched, attributionOnly } = classifyAttributionReplay(proposal, linked)
+const { presented, members, matched, disposition } = classifyAttributionAssessment(proposal, linked)
 ```
 
-Record only the dispositions. `members` follows input order and `matched` requires an exact prompt match on at least one link. Leave incomplete, ambiguous or mixed cases pending. A true `attributionOnly` describes intent alone. Independently verify the complete link set, operation, provider, open revision, deferrals and replies, material freshness, strategy, original grants, common scope and checkpoints. Evidence and publication checks still apply. Never probe by submitting a retry or an answer.
+`members` follows input order. `matched` requires one origin with the exact prompt, ordered choice IDs, labels and submitted answers or declarations, and effective explanation. Preserve absent fields. A free response has an explicit empty choices array. Purpose is checked separately on both sides. Malformed or missing inputs are `ineligible`. Any explicit owner protection in a complete group yields `owner_required`. Otherwise a matching origin is necessary for `assess`.
+
+The function checks structure only. Compare the pinned baseline's `classifyAttributionReplay(...).attributionOnly` on the same inputs and report only aggregate transitions. Independently verify the complete link set, operation, provider, open unanswered revision, material freshness, strategy, original grants, common scope and checkpoints. Stop on drift or unexplained exclusions. Never probe by submitting a retry or an answer. See the [older assertion inventory](memory-attribution-assertions.md) for the behavioral protections to retain when updating fixtures.
 
 ## Query and disclosure
 

@@ -1,0 +1,19 @@
+# Attribution assessment and older test assertions
+
+This inventory records compatibility issues identified by reading the older tests under `apps/server/test`. It does not report test outcomes. The semantic change leaves the tests and their adapters untouched. Run the original suites and investigate each failure individually.
+
+## Assertions tied to the previous policy
+
+| Location | Previous assumption | Behavior to retain when revising the test |
+| --- | --- | --- |
+| `memory-attribution-choices.test.ts` lines 40–48 and `memory-attribution-reassessment.test.ts` lines 55–75 | Phrase recognition, `isAttribution`, `reserved` and `attributionOnly` decide the same thing. | Keep the wording, polarity and answer-only contrasts. Check structure, explicit owner protections and the matching origin separately. Have the deciding agent interpret each variant. Verify the actual owner path. The old exported heuristics remain diagnostic only. |
+| `memory-attribution-choices.test.ts` lines 51–89, `memory-attribution-historical-cohort.test.ts` lines 291–361, `memory-context-autonomy.test.ts` lines 23–71 and reassessment Q8 | Untyped text alone can require refusal before a call, or an empty answer can remove the question. | Preserve pre-call refusal for protected, unauthorized, stale or unmatched replay. For eligible language, require an explicit judgment on every proposal. Verify the open question, exact choices, explanations, evidence and links for mixed or owner outcomes. Check that no reply, grant or side effect was manufactured. |
+| `memory-attribution-evidence.test.ts` line 156, R5 | A past-tense quote may override a question explicitly marked as a decision. | Keep the explicit decision pending. Verify recovery of independent neutral observations with exact evidence. Also exercise equivalent untyped and attribution proposals through assessment. |
+| `memory-attribution-replay-regressions.test.ts` line 82, E1 | Repeating a question without a verdict counts as two assessments and permits partial publication. | Keep an omission case that cannot publish a challenged answer. Exercise partial progress and scoped retry separately with a validated independent result and an explicitly incomplete target. Preserve the checks for no false checkpoint, restart, retry scope and duplicate publication. |
+| `memory-attribution-replay-regressions.test.ts` lines 539–728 | A prompt-only historical provider view suffices for current replay, and a previous-generation neutral replay can suffice without new judgments. | Keep the legacy setup isolated. Require evidence, choices and effective reason for the current origin. Preserve idempotent command receipts, protected display refusal, sibling progress and ordinary neutral extraction reuse. Require a new assessment for an unassessed replay. Reuse the exact current receipt after a publication rollback. |
+
+## Scripted agent responses
+
+Review the success paths in `memory-context-autonomy` and the `memory-attribution-` suites for admission, cohort, historical cohort, evidence, lifecycle, reassessment, recovery, replay and replay regressions. Some scripted responses return only memories or sparse coverage. In Q7, `answerFromRequest` also assumes an explicit permission belongs to the list for assessment. Preserve that permission from `ownerRequired`, including the complete presentation and both independent accounts.
+
+When updating these fixtures, supply explicit coverage and dispositions in each **deciding** response, including the separate `presented` row on replay. Keep the initial draft, deliberate omissions, invalid answers and ordinary sparse responses intact. Never synthesize verdicts in `fixtures/memory-attribution-review.ts` or any common adapter. Preserve the assertions on actual delivery, inference limits, image and model authority, concurrency, revocation, correction, deletion, checkpoint atomicity and recovery.

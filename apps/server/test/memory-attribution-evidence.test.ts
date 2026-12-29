@@ -7,6 +7,12 @@ import {memoryTargetAnchor} from '../src/memory-work-contract.js';
 import {askQuery} from './helpers/query-run.js';
 import {at,autonomyFixture,dialogue,fact,observation,prompt,question,quote,range,type AutonomyFixture,type Turn} from './fixtures/memory-autonomy.js';
 import {ingestMessage,possible,published,questionOnly,roster,scope,supported,tentative,uncertainty} from './fixtures/memory-attribution-review.js';
+import {commands} from './fixtures/memory-historical-wait.js';
+import {assessment,assertChallenge,assertNoOwnerEffects,challenge,checked,permissions} from './fixtures/memory-semantic.js';
+
+const trialAssessment=(candidate:ReturnType<typeof observation>)=>({json:{
+  memories:[candidate],coverage:[checked('T01',[0])],attributionAssessments:[assessment('T01','attribution_only')],
+}});
 
 const catalog={tool:'context_evidence_catalog',args:{offset:0,length:8}};
 const otherSource='generated-shifts';
@@ -39,7 +45,7 @@ for(const grant of ['selected','skipped inspection','unselected'] as const){
       if(turn.members.every(m=>m.offset>0))return {json:{memories:[]}};
       if(!asked){asked=true;return questionOnly(a.id);}
       if(grant==='skipped inspection'&&!early){
-        early=true;return {json:{memories:[observation(a.id)]}};
+        early=true;return trialAssessment(observation(a.id));
       }
       if(!turn.results.length){
         assert.ok(!turn.wire.includes(roster));
@@ -51,7 +57,7 @@ for(const grant of ['selected','skipped inspection','unselected'] as const){
       if(turn.results.length===1){tried=true;return {tool:'context_evidence',args:range(b)};}
       read=turn.results[1].includes(roster);
       assert.equal(read,granted);
-      return {json:{memories:[read?possible(a.id,b.id):observation(a.id)]}};
+      return trialAssessment(read?possible(a.id,b.id):observation(a.id));
     });
     const current=await ownerJob(grant==='unselected'?[a.id]:[a.id,b.id]);
     assert.notEqual(current.id,old.id);
@@ -114,7 +120,7 @@ for(const blocked of ['disabled','excluded','revised','deleted'] as const){
         if(turn.toolNames.includes('context_evidence'))return {tool:'context_evidence',args:range(old)};
       }
       assert.ok(turn.results.every(page=>!page.includes(roster)));
-      return {json:{memories:[observation(a.id)]}};
+      return trialAssessment(observation(a.id));
     });
     const done=await drain(a.id);
     assert.notEqual(done.id,first.id);assert.ok(asked&&inspected);
@@ -143,7 +149,7 @@ for(const recipe of [SINGLE_PASS_DAILY_RECIPE,RANGE_SELECTION_DAILY_RECIPE]){
     f.respond(turn=>{
       if(recipe===RANGE_SELECTION_DAILY_RECIPE&&!turn.draft)return {json:{memories:[]}};
       if(!asked){asked=true;return questionOnly(a.id);}
-      return {json:{memories:[observation(a.id)]}};
+      return trialAssessment(observation(a.id));
     });
     const job=await f.run((await f.create([a],[],recipe)).id);
     assert.ok(asked);assert.equal(job.status,'completed',job.errorCode);
@@ -153,14 +159,57 @@ for(const recipe of [SINGLE_PASS_DAILY_RECIPE,RANGE_SELECTION_DAILY_RECIPE]){
   });
 }
 
-test('R5 an ordinary speaker identification mislabeled as a decision still gets a neutral assessment',async t=>{
+// An explicit decision stays with the owner even if the exact quote contains
+// the same past-tense verb. A separate fact can publish alongside that wait.
+for(const [purpose,withFact] of [
+  ['decision',false],['decision',true],[undefined,false],['attribution',false],
+] as const)test('R5 speaker identification / '+(purpose??'untyped')+(withFact?' with independent fact':''),async t=>{
   const f=await autonomyFixture(t),a=await f.add('trial',dialogue);
-  const row=question(a.id);row.question.purpose='decision';
-  f.respond(()=>f.calls.length===1?{json:{memories:[],coverage:[row]}}:{json:{memories:[observation(a.id)]}});
-  const job=await f.run((await f.create([a])).id);
-  assert.equal(job.status,'completed',job.errorCode);
-  assert.deepEqual(await f.questions(job.id),[]);
-  assert.deepEqual((await published(f)).map(c=>c.statement),[observation(a.id).statement]);
+  const row=question(a.id),neutral=observation(a.id);
+  if(purpose)row.question.purpose=purpose;
+  const selected=await f.create([a]),before=await permissions(f);
+  f.respond(turn=>{
+    if(f.calls.length===1){
+      assert.equal(challenge(turn),undefined);
+      return {json:{memories:withFact?[neutral]:[],coverage:[row]}};
+    }
+    assert.notEqual(purpose,'decision');
+    assertChallenge(turn,[row]);
+    return {json:{memories:[neutral],coverage:[checked()],attributionAssessments:[assessment('T01')]}};
+  });
+  const job=await f.run(selected.id),pending=await f.questions(job.id);
+  const [member]=job.batches[0].coverage!;
+  assert.equal(member.id,a.id);
+  if(purpose==='decision'){
+    assert.equal(job.status,'waiting_for_input',job.errorCode);
+    assert.equal(job.errorCode,'memory_owner_input_required');
+    assert.deepEqual(pending.map(q=>[q.state,q.revision,q.prompt,q.reason,q.choices,q.evidence]),
+      [['open',1,prompt,row.question.reason,[],[{id:a.id,quote,ref:a.material.ref}]]]);
+    assert.deepEqual([member.state,member.questionId,member.question],['needs_owner_input',pending[0].id,row.question]);
+    assert.ok(pending[0].messages.every(m=>m.role==='assistant'));
+    assert.equal(pending[0].continuationId,undefined);
+    const owner=commands(f,job.id,pending[0]);
+    assert.equal((await owner.retry()).statusCode,409);
+    assert.deepEqual(await owner.read(),pending[0]);
+    assert.equal(f.calls.length,1);
+    assert.deepEqual(await f.checkpoints(),[]);
+  }else{
+    assert.equal(f.calls.length,2);
+    assert.equal(job.status,'completed',job.errorCode);
+    assert.deepEqual(pending,[]);
+    assert.deepEqual([member.state,member.questionId,member.question],['checked',undefined,undefined]);
+    assert.deepEqual(await f.checkpoints(),[a.id]);
+  }
+  const cards=await published(f);
+  assert.deepEqual(cards.map(c=>c.statement),purpose==='decision'&&!withFact?[]:[neutral.statement]);
+  assert.deepEqual(member.memoryIds,cards.map(c=>c.id));
+  for(const card of cards){
+    assert.deepEqual([card.admission,card.uncertainty],[neutral.admission,neutral.uncertainty]);
+    assert.deepEqual(card.evidence.map(e=>[e.id,e.quote,e.offset]),[[a.id,fact,dialogue.indexOf(fact)]]);
+    assert.ok(card.evidence[0].revision&&card.evidence[0].contentHash);
+  }
+  assert.equal((await f.node.materials.get(a.material.id))?.ref,a.material.ref);
+  await assertNoOwnerEffects(f,before);
 });
 
 const permission='Do you authorize sharing the private draft with the editor?';
@@ -186,7 +235,11 @@ for(const mode of ['both retained','collapsed','permission swapped','repeated ga
       const ask=rowFor(turn,c.id,c.text,mode==='permission swapped'&&f.calls.length===2?
         'May I delete the private draft permanently?':permission,'permission');
       const disputed=mode==='collapsed'&&f.calls.length===2?[oneSide]:[indoor,outdoor];
-      return {json:{memories:[...disputed,independent],coverage:f.calls.length===1||mode==='repeated gap'?[need,ask]:[ask]}};
+      const memories=[...disputed,independent];
+      if(f.calls.length===1||mode==='repeated gap')return {json:{memories,coverage:[need,ask]}};
+      const other=memoryTargetAnchor(turn.members.findIndex(m=>m.id===b.id));
+      return {json:{memories,coverage:[checked(need.key,disputed.map((_,i)=>i)),checked(other,[disputed.length]),ask],
+        attributionAssessments:[assessment(need.key,'attribution_only')]}};
     });
     const job=await f.run((await f.create([a,b,c])).id);
     assert.ok(f.calls.length>=2&&f.calls.length<=4);
@@ -228,10 +281,10 @@ for(const caseName of ['independent','export','irrelevant','contrary'] as const)
     f.respond(turn=>{
       if(f.calls.length===1)return questionOnly(a.id);
       for(const peer of peers)if(!turn.results.some(page=>page.includes(peer.text)))return {tool:'context_evidence',args:range(peer)};
-      if(attempted)return {json:{memories:[neutral]}};
+      if(attempted)return trialAssessment(neutral);
       attempted=true;
       // In the contrary case the model cherry-picks B despite receiving C.
-      return {json:{memories:[proposal]}};
+      return trialAssessment(proposal);
     });
     const job=await f.run((await f.create([a],peers)).id);
     assert.ok(attempted);
@@ -255,7 +308,7 @@ function qualified(item:unknown){
 }
 for(const surface of ['overview','listing','offset'] as const){
   test('R7 a discovered inference stays qualified on '+surface,async t=>{
-    const f=await autonomyFixture(t),{card}=await supported(f);
+    const f=await autonomyFixture(t),{card}=await supported(f,trialAssessment);
     const reader=f.node.featureServices.evidenceReader;
     if(surface==='overview'){
       const page=await reader.agent({diagnostics:f.node.diagnostics}).catalog!({path:'/context/overview'});
@@ -281,7 +334,7 @@ for(const surface of ['overview','listing','offset'] as const){
 }
 
 test('R7 Ask cannot turn a discovered observation into a definite identity when the model drops the qualifier',async t=>{
-  const f=await autonomyFixture(t),{card}=await supported(f);
+  const f=await autonomyFixture(t),{card}=await supported(f,trialAssessment);
   const categorical='The visiting technician definitely tested the K7 lens.';
   let tried=false;
   f.respond(turn=>{
@@ -303,7 +356,7 @@ test('R7 Ask cannot turn a discovered observation into a definite identity when 
 
 for(const action of ['correct','delete'] as const){
   test((action==='correct'?'R7':'R10')+' '+action+' survives restart and re-extraction while another span remains usable',async t=>{
-    const f=await autonomyFixture(t),{a,b,card}=await supported(f);
+    const f=await autonomyFixture(t),{a,b,card}=await supported(f,trialAssessment);
     const url='/api/memories/'+card.id;
     const changed=action==='correct'?await f.api('POST',url+'/correct',{version:card.version,
       title:'K7 correction',statement:'The visiting technician was absent. The speaker remains unknown.'}):await f.api('DELETE',url);

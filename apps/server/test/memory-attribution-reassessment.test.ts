@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {assessmentCheck,classifyAttributionReplay,isAttribution} from '../src/memory-attribution.js';
+import {assessmentCheck,classifyAttributionAssessment,classifyAttributionReplay,isAttribution} from '../src/memory-attribution.js';
 import {memoryOwnerQuestionSchema,memoryTargetAnchor,type MemoryOwnerQuestion} from '../src/memory-work-contract.js';
 import {autonomyFixture,dialogue,fact,observation,question,type Turn} from './fixtures/memory-autonomy.js';
 import {ingestMessage,published} from './fixtures/memory-attribution-review.js';
+import {assessment,checked} from './fixtures/memory-semantic.js';
 
 const author='谁写了这条谜语？';
 const roles=[{id:'setter',label:'出题方',answer:'出题方'},{id:'solver',label:'猜题方',answer:'猜题方'}];
@@ -52,15 +53,30 @@ const intents:[string,boolean,Partial<MemoryOwnerQuestion>][]=[
   ]}],
   ['review yes or no',true,{prompt:'这句话是你说的吗？',choices:[{...identity[0],label:'是'},{...identity[1],label:'否'}]}],
 ];
-for(const [name,eligible,fields] of intents){
+for(const [name,diagnostic,fields] of intents){
   for(const purpose of fields.purpose?[fields.purpose]:[undefined,'attribution'] as const){
     test('intent classifier '+name+' / '+(purpose??'untyped'),()=>{
       const q=memoryOwnerQuestionSchema.parse({prompt:author,choices:roles,evidence:[{id:'game',quote:'我来念谜面。'}],...fields,purpose});
       const row={key:'T01',state:'needs_owner_input' as const,question:q,candidateIndexes:[]};
       const previous={runId:'game',trace:[],citations:[],answer:JSON.stringify({memories:[],coverage:[row]})};
-      const {reserved}=assessmentCheck([row],previous,false);
-      assert.deepEqual({attribution:isAttribution(q),reserved},
-        {attribution:eligible,reserved:eligible?[]:[{key:row.key,question:q}]});
+      assert.equal(isAttribution(q),diagnostic);
+      assert.equal(classifyAttributionReplay(q,[row]).attributionOnly,diagnostic);
+
+      const protectedPurpose=purpose==='permission'||purpose==='external_action'||purpose==='decision';
+      const gate=protectedPurpose?'owner_required':'assess';
+      const {gaps,reserved}=assessmentCheck([row],previous,false);
+      const link={key:row.key,question:q};
+      assert.deepEqual(gaps,protectedPurpose?[]:[link]);
+      assert.deepEqual(reserved,protectedPurpose?[link]:[]);
+      assert.deepEqual(classifyAttributionAssessment(q,[row]),
+        {presented:gate,members:[gate],matched:true,disposition:gate});
+      if(protectedPurpose){
+        // A public display may omit purpose. A declaration still protects
+        // the presentation itself, and a protected link always vetoes.
+        const shown={...q,purpose:undefined};
+        assert.deepEqual(classifyAttributionAssessment(shown,[row]),
+          {presented:name==='declaration'?'owner_required':'assess',members:['owner_required'],matched:true,disposition:'owner_required'});
+      }
     });
   }
 }
@@ -71,26 +87,32 @@ test('intent classifier review operator checks the submitted answer on either si
   const classify=(presented:MemoryOwnerQuestion,second:MemoryOwnerQuestion)=>
     classifyAttributionReplay(presented,[{question:q},{question:second}]).attributionOnly;
   assert.deepEqual([classify(q,q),classify(refusal,q),classify(q,refusal)],[true,false,false]);
+  const linked=[{question:q},{question:q}];
+  assert.deepEqual(classifyAttributionAssessment(refusal,linked),
+    {presented:'assess',members:['assess','assess'],matched:false,disposition:'ineligible'});
+  assert.deepEqual(classifyAttributionAssessment(q,[{question:q},{question:refusal}]),
+    {presented:'assess',members:['assess','assess'],matched:true,disposition:'assess'});
 });
 
+type Proposal=MemoryOwnerQuestion&{target:string;reasonSource:'question'|'member'|'none';memberReason?:string};
 type Reassessment={
-  priorCandidates:{evidence:{quote:string}[]}[];
-  questions:({target:string}&Partial<MemoryOwnerQuestion>)[];
+  priorCandidates:ReturnType<typeof observation>[];
+  questions:Proposal[];
+  ownerRequired:Proposal[];
 };
 function reassessment(turn:Turn){
   return (turn.task as {memoryWork:{untrustedAttribution?:Reassessment}}).memoryWork.untrustedAttribution;
 }
 
-// A new session can copy only what it was shown. Fill in a missing title
-// from the quotation and offer free text when no choices were supplied.
+// Q7 has one speaker challenge. Copy both accounts and the protected
+// permission from the new session's input, including its original reasons.
 function answerFromRequest(input:Reassessment){
-  const memories=input.priorCandidates.map(candidate=>({
-    domain:'personal',title:candidate.evidence[0].quote,...candidate,
-  }));
-  const coverage=input.questions.filter(q=>q.purpose==='permission').map(({target,...q})=>({
-    key:target,state:'needs_owner_input',question:{choices:[],reason:'The draft is private.',...q},
-  }));
-  return {json:{memories,coverage}};
+  const [speaker]=input.questions;
+  const [{target,reason,reasonSource,memberReason,...permission}]=input.ownerRequired;
+  const keep={key:target,state:'needs_owner_input',reason:memberReason,
+    question:{...permission,reason:reasonSource==='question'?reason:undefined}};
+  return {json:{memories:input.priorCandidates,coverage:[checked(speaker.target,[0,1]),keep],
+    attributionAssessments:[assessment(speaker.target,'attribution_only')]}};
 }
 
 for(const variant of ['new titles','permission details','matching defaults']){
@@ -153,7 +175,10 @@ for(const [language,purpose,prompt,quote,statement] of [
     // If asked to repair a lost owner choice, it can also restore the row.
     let dropped=false;
     f.respond(turn=>{
-      const omit=Boolean(reassessment(turn))&&!dropped;dropped||=omit;
+      const input=reassessment(turn);
+      const omit=Boolean(input)&&!dropped;dropped||=omit;
+      if(input&&!owner)return {json:{memories:[report],coverage:omit?[]:[checked(row.key,[0])],
+        attributionAssessments:[assessment(row.key,'attribution_only')]}};
       return {json:{memories:[report],coverage:omit?[]:[row]}};
     });
     const job=await f.run((await f.create([a])).id);

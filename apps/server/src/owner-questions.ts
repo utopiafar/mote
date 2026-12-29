@@ -151,6 +151,13 @@ export class OwnerQuestions {
   });
  }
  async get(id:string,access:OwnerQuestionAccess='read'):Promise<OwnerQuestion> {return structuredClone((await this.inspect(id,access)).record.question);}
+ /** The installed provider alone can recover its own private provenance.
+  * Use the same read-only validation and revision fence as public inspection. */
+ async getForReassessment(id:string,installed:OwnerQuestionProvider):Promise<OwnerQuestionRecord>{
+  const {record,provider}=await this.inspect(id,'reassessment');
+  if(!provider||provider!==installed||record.question.state!=='open')throw new StoreError('Owner question changed',409);
+  return structuredClone(record);
+ }
  async page(args:{state?:OwnerQuestion['state']|OwnerQuestion['state'][];operationId?:string;operationIds?:string[];workId?:string;materialId?:string;limit?:number;cursor?:string}={},access:OwnerQuestionAccess='read'):Promise<OwnerQuestionPage> {
   const selected=z.object({state:z.union([ownerQuestionStateSchema,z.array(ownerQuestionStateSchema).min(1).max(7)]).optional(),operationId:z.string().max(512).optional(),operationIds:z.array(z.string().min(1).max(512)).min(1).max(100).optional(),workId:z.string().max(512).optional(),materialId:z.string().max(256).optional(),limit:z.number().int().min(1).max(100).default(30),cursor:z.string().max(1000).optional()}).strict().parse(args);
   const conditions:string[]=[],parameters:Array<string|readonly string[]>=[];

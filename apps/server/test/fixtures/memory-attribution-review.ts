@@ -39,7 +39,7 @@ type AddOriginal=(key:string,text:string,role?:'transcript'|'authored')=>Promise
 
 // No preloaded card, synthetic read receipt or direct database insertion.
 // B is a read-only peer and cannot receive a checkpoint for A's assessment.
-export async function supported(f:AutonomyFixture,add:AddOriginal=f.add){
+export async function supported(f:AutonomyFixture,decide:(match:ReturnType<typeof possible>)=>{json:unknown},add:AddOriginal=f.add){
   const a=await add('call',dialogue),b=await add('shift',roster,'authored');
   let asked=false,read=false;
   f.respond(turn=>{
@@ -47,7 +47,7 @@ export async function supported(f:AutonomyFixture,add:AddOriginal=f.add){
     if(!turn.results.length)return {tool:'context_evidence',args:range(b)};
     assert.ok(turn.results.some(page=>page.includes(roster)));
     read=true;
-    return {json:{memories:[possible(a.id,b.id)]}};
+    return decide(possible(a.id,b.id));
   });
   const job=await f.run((await f.create([a],[b])).id);
   assert.equal(job.status,'completed',job.errorCode);

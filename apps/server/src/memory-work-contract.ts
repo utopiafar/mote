@@ -76,6 +76,12 @@ export function memoryWorkSupport(result:QueryResult,members:readonly MemoryWork
  }
  return {memberLookup,originalText,hasExactSupport};
 }
+export function questionSpanInRange(span:MemoryOwnerQuestion['evidence'][number],member:Pick<MemoryWorkMember,'id'|'offset'|'length'>,text?:string){
+ return span.id===member.id&&typeof text==='string'&&(span.offset!==undefined
+  ?span.offset>=member.offset&&span.offset+span.quote.length<=member.offset+member.length&&text.slice(span.offset,span.offset+span.quote.length)===span.quote
+  :text.slice(member.offset,member.offset+member.length).includes(span.quote));
+}
+
 /** The model reports semantics and exceptions; the host resolves short anchors and derives normal target accounting. */
 export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMember[],readText?:(id:string)=>string|undefined,unresolvedAttribution?:readonly string[]){
  assertMemoryWorkAnswerSize(result.answer);
@@ -127,8 +133,7 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
   if(row.question)for(const span of row.question.evidence){
    if(span.id!==member.id)throw new MemoryOutputValidationError('coverage','Owner question evidence must belong to its target member',{workContract:'range-evaluation@1'});
    if(!readText)continue;
-   const text=originalText(span.id),inRange=typeof text==='string'&&(span.offset!==undefined?span.offset>=member.offset&&span.offset+span.quote.length<=member.offset+member.length&&text.slice(span.offset,span.offset+span.quote.length)===span.quote:text.slice(member.offset,member.offset+member.length).includes(span.quote));
-   if(!inRange)throw new MemoryOutputValidationError('quote_not_found','Owner question requires an exact quote within its target range');
+   if(!questionSpanInRange(span,member,originalText(span.id)))throw new MemoryOutputValidationError('quote_not_found','Owner question requires an exact quote within its target range');
   }
   if(rawRow.candidateIndexes!==undefined){
    for(const [position,index] of row.candidateIndexes.entries()){

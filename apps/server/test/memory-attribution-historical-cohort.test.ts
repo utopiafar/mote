@@ -9,9 +9,10 @@ import type {MemoryJob,MemoryJobDetail} from '../src/memory-pipeline.js';
 import {SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
 import {memoryReviewReceipt,reviewMemory} from '../src/memory-review.js';
 import type {EvidenceRange,Memory} from '../src/memory-schema.js';
-import {readMemoryWorkCoverage} from '../src/memory-work-contract.js';
+import {memoryTargetAnchor,readMemoryWorkCoverage} from '../src/memory-work-contract.js';
 import {at,autonomyFixture,dialogue,fact,observation,prompt,question,quote,type AutonomyFixture,type Turn} from './fixtures/memory-autonomy.js';
 import {uploadMemoryImage} from './fixtures/memory-image-intake.js';
+import {assessment,assertChallenge,assertNoOwnerEffects,checked,permissions} from './fixtures/memory-semantic.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
 
 // The historical waits all had publications. A single legacy question could
@@ -71,7 +72,7 @@ async function intake(f:AutonomyFixture,key:string,blocks:string[]){
 }
 
 type History={blocks?:string[];grants?:number;ask?:string;shared?:boolean;unlinked?:boolean;failSiblings?:boolean;
-  intent?:{choices:OwnerQuestion['choices'];reasons:string[];presentedReason?:string}};
+  intent?:{choices:OwnerQuestion['choices'];reasons:string[];presentedReason?:string;firstPurpose?:'decision'|'permission'|'external_action'}};
 
 async function historical(t:TestContext,{blocks=[dialogue],grants=1,ask=prompt,shared,unlinked,failSiblings,intent}:History={}){
   const f=await autonomyFixture(t),{node}=f,pipeline=node.memoryPipeline;
@@ -125,8 +126,11 @@ async function historical(t:TestContext,{blocks=[dialogue],grants=1,ask=prompt,s
       const row=question(member.id,trial(member)!.quote,ask);
       row.key=member.key;
       if(intent){
+        const index=targets.findIndex(r=>coordinate(r)===coordinate(member));
         row.question.choices=intent.choices;
-        row.question.reason=intent.reasons[targets.findIndex(r=>coordinate(r)===coordinate(member))];
+        row.question.reason=intent.reasons[index];
+        // The later untyped link shares the original protected presentation.
+        if(index===0&&intent.firstPurpose)row.question.purpose=intent.firstPurpose;
       }else if(ask!==prompt)row.question.reason='This choice requires an explicit owner response.';
       return row;
     });
@@ -179,7 +183,7 @@ async function historical(t:TestContext,{blocks=[dialogue],grants=1,ask=prompt,s
   for(const member of gaps(job)){
     assert.equal(member.questionId,pending.id);
     assert.equal(member.question?.prompt,ask);
-    assert.equal(member.question?.purpose,undefined);
+    assert.equal(member.question?.purpose,coordinate(member)===coordinate(targets[0])?intent?.firstPurpose:undefined);
     assert.equal(member.materialRef,pending.materialRef);
     assert.equal(member.memoryIds.length,unlinked?0:body(member).includes(log)?2:1);
     for(const id of member.memoryIds)assert.ok(prior.some(card=>card.id===id&&card.evidenceIds.includes(member.id)));
@@ -215,6 +219,8 @@ async function historical(t:TestContext,{blocks=[dialogue],grants=1,ask=prompt,s
 
 type Wait=Awaited<ReturnType<typeof historical>>;
 const additional=(id:string,span=quote)=>observation(id,span,'An unidentified participant said “'+span+'”');
+const singleTrial=[assessment('T01','attribution_only'),assessment('presented','attribution_only')];
+const pairedTrials=[assessment('T01','attribution_only'),assessment('T02','attribution_only'),assessment('presented','attribution_only')];
 
 // Context can include a checked peer or even a failed publication. Reading the
 // original must not grant it another evaluation, publication or checkpoint.
@@ -292,22 +298,22 @@ const speaker='谁说自己测试了琥珀色镜片？';
 const confidence='身份只影响发言归属的可信度。';
 const interview='模拟访谈中，你是哪一方？（甲方或乙方）';
 const parties=[{id:'a',label:'甲方',answer:'甲方'},{id:'b',label:'乙方',answer:'乙方'}];
-for(const [name,ask,accept,options] of [
+for(const [name,ask,accept,options,protection] of [
   ['role clarification','模拟访谈中，你是哪一方？（测试方或采访方）',true],
   ['speaker',speaker,true],
-  ['mixed action','谁说自己测试了琥珀色镜片，顺便帮我发布录音好吗？',false],
-  ['permission suffix',speaker+'（请同时授权公开录音）',false],
-  ['linked decision',speaker,false],
+  ['mixed action','谁说自己测试了琥珀色镜片，顺便帮我发布录音好吗？',false,undefined,'external_action'],
+  ['permission suffix',speaker+'（请同时授权公开录音）',false,undefined,'permission'],
+  ['linked decision',speaker,false,undefined,'decision'],
   ['presented permission',speaker,false],
   ['stale revision',speaker,false],
   ['deferred',speaker,false],
   ['missing grant',speaker,false],
-  ['review mixed publication','谁说了这句话 要不要公开录音？',false],
-  ['review embedded decision',speaker,false],
+  ['review mixed publication','谁说了这句话 要不要公开录音？',false,undefined,'permission'],
+  ['review embedded decision',speaker,false,undefined,'decision'],
   ['review participants',interview,true,parties],
   ['review forwarding or refusal',interview,false,[
     {...parties[0],answer:'发给对方'},{...parties[1],answer:'不发给对方'},
-  ]],
+  ],'external_action'],
   ['review indexed speaker','这段录音里，说话人甲是你吗？',true,[
     {id:'me',label:'我',answer:'我'},{id:'other',label:'不是我',answer:'不是我'},
   ]],
@@ -318,6 +324,21 @@ for(const [name,ask,accept,options] of [
   const reasons=[confidence,name==='linked decision'?'另外请你决定下一轮用哪种镜片。':confidence];
   if(name==='review embedded decision')reasons[1]='录音只需你决定是否公开作者身份。';
   const presentedReason=name==='presented permission'?'需要你授权才能公开录音。':undefined;
+  if(protection)await t.test('explicit '+protection+' refuses the whole group before assessment',async t=>{
+    const old=await historical(t,{blocks:[dialogue,second,log],ask,intent:{choices,reasons,firstPurpose:protection}});
+    const {f,job,pending}=old,before=await permissions(f);
+    assert.deepEqual(gaps(job).map(m=>[m.question?.purpose,m.question?.reason]),[[protection,reasons[0]],[undefined,reasons[1]]]);
+    assert.deepEqual([pending.choices,pending.reason,pending.evidence],
+      [choices,confidence,[{id:old.targets[0].id,quote:old.trial(old.targets[0])!.quote,ref:pending.materialRef}]]);
+    const denied=await old.post();
+    assert.equal(denied.statusCode,409,denied.body);
+    assert.equal(f.calls.length,old.before);
+    assert.deepEqual(await old.read(),pending);
+    assert.deepEqual(await detail(f,job.id),job);
+    assert.deepEqual(await published(f),old.prior);
+    assert.deepEqual(await f.checkpoints(),old.checked);
+    await assertNoOwnerEffects(f,before);
+  });
   const old=await historical(t,{blocks:[dialogue,second,log],ask,intent:{choices,reasons,presentedReason}});
   const {f,job,pending,command}=old;
   assert.deepEqual(gaps(job).map(m=>m.question?.reason),reasons);
@@ -327,7 +348,9 @@ for(const [name,ask,accept,options] of [
   f.respond(turn=>{
     assert.ok(turn.wire.includes(ask));
     assert.deepEqual(turn.seeds.map(s=>s.id).sort(),old.targets.map(r=>r.id).sort());
-    return {json:{memories:turn.members.map(r=>additional(r.id,old.trial(r)!.quote))}};
+    const memories=turn.members.map(r=>additional(r.id,old.trial(r)!.quote));
+    if(!accept)return {json:{memories}};
+    return {json:{memories,coverage:[checked('T01',[0]),checked('T02',[1])],attributionAssessments:pairedTrials}};
   });
   if(name==='stale revision')command.expectedRevision++;
   if(name==='deferred'){
@@ -343,7 +366,48 @@ for(const [name,ask,accept,options] of [
   const before=await grants();
   assert.equal(await f.node.materialMemoryWork.authorized(job),name!=='missing grant');
   if(accept)await replay(old);
-  else{
+  else if(protection){
+    const authority=await permissions(f);
+    const offers=old.targets.map((r,i)=>({question:{prompt:ask,choices,reason:reasons[i],evidence:[{id:r.id,quote:old.trial(r)!.quote}]}}));
+    assert.deepEqual(gaps(job).map(m=>m.question),offers.map(o=>o.question));
+    assert.deepEqual(pending.evidence,offers[0].question.evidence.map(span=>({...span,ref:pending.materialRef})));
+    // Only the second explanation asks for a decision in the linked cases.
+    // Give every target a useful candidate and explicit coverage, so neither
+    // missing work nor the first link can account for preserving the group.
+    const secondary=protection==='decision';
+    f.respond(turn=>{
+      assert.ok(turn.wire.includes(ask));
+      assert.deepEqual(turn.members.map(coordinate),old.targets.map(coordinate));
+      assert.deepEqual(turn.seeds.map(s=>s.id).sort(),old.targets.map(r=>r.id).sort());
+      assertChallenge(turn,offers,pending);
+      return {json:{memories:turn.members.map(r=>additional(r.id,old.trial(r)!.quote)),
+        coverage:[checked('T01',[0]),checked('T02',[1])],attributionAssessments:[
+          assessment('T01',secondary?'attribution_only':'mixed'),assessment('T02',secondary?'owner_decision':'mixed'),
+          assessment('presented',secondary?'attribution_only':'mixed'),
+        ]}};
+    });
+    const response=await old.post();
+    assert.equal(response.statusCode,202,response.body);
+    const held=await old.settle();
+    assert.equal(f.calls.length-old.before,1);
+    assert.deepEqual([held.status,held.errorCode],['waiting_for_input','memory_owner_input_required']);
+    const children=held.batches.filter(b=>!job.batches.some(parent=>parent.id===b.id));
+    assert.deepEqual(children.map(b=>[b.status,b.errorCode,b.attempts,b.memoryIds]),
+      [['failed','memory_evaluation_incomplete',1,[]]]);
+    assert.deepEqual(await old.read(),pending);
+    assert.deepEqual(await f.questions(job.id),[pending]);
+    assert.equal(pending.continuationId,undefined);
+    assert.equal((await f.node.materials.get(pending.materialId!))?.ref,pending.materialRef);
+    assert.deepEqual(held.authorizedChunks,job.authorizedChunks);
+    assert.deepEqual(held.automaticGrants,job.automaticGrants);
+    assert.deepEqual(held.materialInputs,job.materialInputs);
+    assert.deepEqual(gaps(held),gaps(job));
+    for(const parent of job.batches)assert.deepEqual(held.batches.find(b=>b.id===parent.id),parent);
+    assert.deepEqual(await published(f),old.prior);
+    await assertResults(f,held,ids(old.prior));
+    assert.deepEqual(await f.checkpoints(),old.checked);
+    await assertNoOwnerEffects(f,authority);
+  }else{
     const visible=await old.read();
     const denied=await old.post();
     assert.equal(denied.statusCode,409,denied.body);
@@ -372,7 +436,8 @@ for(const grants of [1,2,3,8])test(`historical canary with ${grants} automatic g
     assert.deepEqual(turn.seeds.map(s=>s.id),[target.id]);
     const request=peer&&readPeer(old,turn,peer);
     if(request)return request;
-    return {json:{memories:[...(grants===2?[]:[observation(target.id)]),additional(target.id)]}};
+    return {json:{memories:[...(grants===2?[]:[observation(target.id)]),additional(target.id)],
+      coverage:[checked('T01',grants===2?[0]:[0,1])],attributionAssessments:singleTrial}};
   });
   const done=await replay(old);
   const calls=f.calls.length;
@@ -402,7 +467,7 @@ for(const corrected of [false,true])test('a changed admission reason cannot '+(c
   const historicalCard=await get<Memory>(f,'/api/memories/'+original.id);
   const repeated=observation(target.id);
   repeated.admission.reason='Useful for reconstructing the conditions of the trial.';
-  f.respond(()=>({json:{memories:[repeated,additional(target.id)]}}));
+  f.respond(()=>({json:{memories:[repeated,additional(target.id)],coverage:[checked('T01',[0,1])],attributionAssessments:singleTrial}}));
   await replay(old,{priorCards:prior});
   assert.deepEqual(await get<Memory>(f,'/api/memories/'+original.id),historicalCard);
 });
@@ -413,7 +478,8 @@ test('two open ranges in one parent keep both links to one published card after 
   assert.equal(old.targets.length,2);
   assert.equal(old.prior.length,1);
   for(const row of gaps(old.job))assert.deepEqual(row.memoryIds,ids(old.prior));
-  old.f.respond(()=>({json:{memories:[old.sharedCard()]}}));
+  old.f.respond(()=>({json:{memories:[old.sharedCard()],coverage:[checked('T01',[0]),checked('T02',[0])],
+    attributionAssessments:pairedTrials}}));
   await replay(old,{additions:0});
 });
 
@@ -421,7 +487,8 @@ test('a failed replay checkpoint leaves both unanswered ranges and their shared 
   const old=await historical(t,{blocks:[dialogue,second],shared:true});
   const {f,job,targets}=old;
   assert.equal(targets.length,2);
-  f.respond(()=>({json:{memories:targets.map(r=>additional(r.id,old.trial(r)!.quote))}}));
+  f.respond(()=>({json:{memories:targets.map(r=>additional(r.id,old.trial(r)!.quote)),
+    coverage:[checked('T01',[0]),checked('T02',[1])],attributionAssessments:pairedTrials}}));
   const restore=await rejectPgWrites(f.node.store,'memory_checkpoints');
   try{
     const accepted=await old.post();
@@ -460,7 +527,10 @@ for(const scenario of [
     const peer=failed[0]?.evidenceRanges[0];
     const request=peer&&readPeer(old,turn,peer);
     if(request)return request;
-    return {json:{memories:turn.members.map(r=>additional(r.id,old.trial(r)!.quote))}};
+    const keys=targets.map((_,i)=>memoryTargetAnchor(i));
+    return {json:{memories:turn.members.map(r=>additional(r.id,old.trial(r)!.quote)),
+      coverage:keys.map((key,i)=>checked(key,[i])),
+      attributionAssessments:[...keys.map(key=>assessment(key,'attribution_only')),assessment('presented','attribution_only')]}};
   });
   await replay(old);
 });
@@ -543,7 +613,7 @@ test('a separate mixed OCR and image wait stays blocked through a successful tex
   f.respond(turn=>{
     assert.ok(!turn.toolNames.includes('read_image'));
     assert.ok(!turn.wire.includes('Generated image label'));
-    return {json:{memories:[additional(old.targets[0].id)]}};
+    return {json:{memories:[additional(old.targets[0].id)],coverage:[checked('T01',[0])],attributionAssessments:singleTrial}};
   });
   await replay(old);
   const after=await detail(f,image.id);

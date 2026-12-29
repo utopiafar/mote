@@ -315,8 +315,9 @@ export async function scanIdentityReprocessCandidates(
       }
     }
     if(!currentEvidence.size)continue;
-    const evList=[...currentEvidence].sort();
-    if(evList.every(id=>completedMarks.has(id)||inFlightEvidence.has(id)))continue;
+    // A second explicit request must not clear a completed sibling's checkpoints.
+    const evList=[...currentEvidence].filter(id=>!completedMarks.has(id)&&!inFlightEvidence.has(id)).sort();
+    if(!evList.length)continue;
 
     // Criterion 1 & 2 on existing active memories.
     for(const mem of group.memories){
@@ -422,44 +423,62 @@ export async function scanIdentityReprocessCandidates(
 export async function finalizeIdentityReprocessBatch(
   db:PgDatabase,
   newMemories:readonly {id:string;evidenceIds:readonly string[]}[],
-  batchEvidenceIds:readonly string[],
+  completedEvidenceIds:readonly string[],
   originKey:string|undefined,
+  outstanding:ReadonlySet<string>=new Set(),
 ):Promise<string[]>{
   const fingerprint=parseIdentityReprocessFingerprint(originKey);
-  if(!fingerprint)return [];
+  if(!fingerprint||!completedEvidenceIds.length)return [];
 
   const completedKeys=new Set<string>();
-  const scopeEvidenceIds=new Set<string>(batchEvidenceIds);
+  const scopeEvidenceIds=new Set<string>(completedEvidenceIds);
   const scopeMaterialIds=new Set<string>();
   const mat=async (evId:string)=>await db.get<{material_id:string}>("SELECT item_id AS material_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'",[evId]);
 
-  for(const evId of batchEvidenceIds){
+  for(const evId of completedEvidenceIds){
     completedKeys.add(evId);
     completedKeys.add(`evidence:${evId}`);
     const matRow=await mat(evId) as {material_id?:string}|undefined;
-    if(matRow?.material_id){
-      const mid=String(matRow.material_id);
-      scopeMaterialIds.add(mid);
+    if(matRow?.material_id)scopeMaterialIds.add(matRow.material_id);
+  }
+  if(scopeMaterialIds.size){
+    const prior=await parseMarks(db,fingerprint);
+    const anchors=await db.all<{id:string;material_id:string;current:boolean}>(
+      "SELECT content_text AS id,item_id AS material_id,current FROM material_state WHERE kind='material_evidence' AND item_id=ANY($1::text[])",[[...scopeMaterialIds]]);
+    for(const anchor of anchors){
+      if(anchor.current&&!scopeEvidenceIds.has(anchor.id)&&(outstanding.has(anchor.id)||!prior.has(anchor.id)))scopeMaterialIds.delete(anchor.material_id);
+    }
+    for(const mid of scopeMaterialIds){
       completedKeys.add(mid);
       completedKeys.add(`material:${mid}`);
     }
-  }
-  if(scopeMaterialIds.size){
-    for(const row of await db.all("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id=ANY($1::text[])",[[...scopeMaterialIds]]) as {id:string}[]){
-      scopeEvidenceIds.add(String(row.id));
-    }
+    // Material fallback can reach an older revision only after every current
+    // block is done. Current sibling blocks have their own exact replacements.
+    for(const anchor of anchors)if(!anchor.current&&scopeMaterialIds.has(anchor.material_id))scopeEvidenceIds.add(anchor.id);
   }
 
   const supersededIds:string[]=[];
-  if(newMemories.length){
-    const newIdSet=new Set(newMemories.map(m=>m.id));
+  // A previous publication in this operation may have supplied the replacement
+  // for an earlier window of the same original. Never replace those cards.
+  const publications=new Map(newMemories.map(memory=>[memory.id,memory.evidenceIds]));
+  for(const row of await db.all<{id:string;evidence:string[]}>(`
+    SELECT m.id,m.json->'evidenceIds' AS evidence FROM memory_jobs j
+    JOIN memory_batches b ON b.job_id=j.id
+    CROSS JOIN LATERAL jsonb_array_elements_text(b.json->'memoryIds') saved(id)
+    JOIN memories m ON m.id=saved.id
+    WHERE j.origin_key=$1 AND jsonb_array_length(b.json->'memoryIds')>0
+      AND m.status='published' AND m.superseded_by IS NULL`,[originKey])){
+    publications.set(row.id,row.evidence);
+  }
+  if(publications.size){
     const replacementByEvidence=new Map<string,string>();
-    for(const mem of newMemories){
-      for(const evId of mem.evidenceIds){
-        if(!replacementByEvidence.has(evId))replacementByEvidence.set(evId,mem.id);
+    for(const [id,evidence] of publications){
+      for(const evId of evidence){
+        if(!scopeEvidenceIds.has(evId))continue;
+        if(!replacementByEvidence.has(evId))replacementByEvidence.set(evId,id);
         const matRow=await mat(evId) as {material_id?:string}|undefined;
-        if(matRow?.material_id&&!replacementByEvidence.has(`mat:${matRow.material_id}`)){
-          replacementByEvidence.set(`mat:${matRow.material_id}`,mem.id);
+        if(matRow?.material_id&&scopeMaterialIds.has(matRow.material_id)&&!replacementByEvidence.has(`mat:${matRow.material_id}`)){
+          replacementByEvidence.set(`mat:${matRow.material_id}`,id);
         }
       }
     }
@@ -473,9 +492,11 @@ export async function finalizeIdentityReprocessBatch(
 
     const updatedRows:Array<{id:string;tier:string|null}>=[];
     for(const row of candidates){
-      if(newIdSet.has(row.id))continue;
+      if(publications.has(row.id))continue;
       let target:ParsedMemory;
       try{target=JSON.parse(row.json) as ParsedMemory;}catch{continue;}
+      // A shared card can be the only remaining preview entry for a gap.
+      if(target.evidenceIds?.some(id=>outstanding.has(id)))continue;
       // Find a replacement memory covering the same evidence or material.
       let replacementId:string|undefined;
       for(const evId of target.evidenceIds??[]){

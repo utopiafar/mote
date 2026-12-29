@@ -10,7 +10,7 @@ import {PgParams,lockEvidence,substringPattern} from './pg-evidence.js';
 import {z} from 'zod';
 import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {validateInlineCitations,SOURCE_TIME_INSTRUCTIONS,skillCatalog,type QueryInput} from '@mote/agent';
-import {attributionContextSchema,fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
+import {MAX_MEMORY_EVIDENCE_REFERENCES,attributionContextSchema,fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
 import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.js';
@@ -18,7 +18,7 @@ import type {FileStore} from './files.js';
 import {insertMemoryRow,updateMemoryRowJson} from './memory-storage-schema.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,insertEvidenceLink} from './evidence-links.js';
 import {invalidateMemoryDescendants,retireMemoryProducts} from './memory-evidence-revocation.js';
-import {CODING_MEMORY_CONTRACT,codingMemorySchema,memorySchema,memoryAdmissionSchema,memoryRelationSchema,memoryReviewReceiptSchema,type Memory,type MemoryEvidence,type EvidenceRange,type MemoryReviewReceipt} from './memory-schema.js';
+import {CODING_MEMORY_CONTRACT,codingMemorySchema,memoryEvidenceIdsSchema,memorySchema,memoryAdmissionSchema,memoryRelationSchema,memoryReviewReceiptSchema,type Memory,type MemoryEvidence,type EvidenceRange,type MemoryReviewReceipt} from './memory-schema.js';
 import {memoryImageReadReceipts,memoryImageSelectorSchema} from './memory-image-proof.js';
 import {memoryImageInterpretation,memoryImageLocator} from './memory-image-grants.js';
 export type {Memory,MemoryEvidence,EvidenceRange} from './memory-schema.js';
@@ -29,7 +29,7 @@ const spanSchema=withAuthorityKeyGuard(spanObject).superRefine((value,context)=>
   if(value.image?value.quote!==undefined||value.offset!==undefined||value.length!==undefined:!value.quote)context.addIssue({code:'custom',message:'Evidence requires either an exact text quote or a delivered image view'});
 });
 const nullToEmptyString=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?'':value,schema);
-const claimObject=z.object({domain:optionalNullish(z.enum(['personal','coding'])),relations:optionalNullish(z.array(memoryRelationSchema).max(20)),admission:optionalNullish(withAuthorityKeyGuard(memoryAdmissionSchema)),contextPriority:optionalNullish(z.literal('standing')),relatedMemoryIds:optionalNullish(z.array(z.string().uuid()).max(50)),coding:optionalNullish(withAuthorityKeyGuard(codingMemorySchema)),kind:optionalNullish(z.enum(['episodic','semantic','procedural'])),eventTime:tolerantModelEventTimeSchema(),validFrom:tolerantModelDatetimeSchema(),validUntil:tolerantModelDatetimeSchema(),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:nullToEmptyString(z.string().default('')),evidenceIds:optionalNullish(z.array(z.string().uuid()).max(64)),evidence:optionalNullish(z.array(spanSchema).min(1).max(64))});
+const claimObject=z.object({domain:optionalNullish(z.enum(['personal','coding'])),relations:optionalNullish(z.array(memoryRelationSchema).max(20)),admission:optionalNullish(withAuthorityKeyGuard(memoryAdmissionSchema)),contextPriority:optionalNullish(z.literal('standing')),relatedMemoryIds:optionalNullish(z.array(z.string().uuid()).max(50)),coding:optionalNullish(withAuthorityKeyGuard(codingMemorySchema)),kind:optionalNullish(z.enum(['episodic','semantic','procedural'])),eventTime:tolerantModelEventTimeSchema(),validFrom:tolerantModelDatetimeSchema(),validUntil:tolerantModelDatetimeSchema(),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:nullToEmptyString(z.string().default('')),evidenceIds:optionalNullish(memoryEvidenceIdsSchema),evidence:optionalNullish(z.array(spanSchema).min(1).max(MAX_MEMORY_EVIDENCE_REFERENCES))});
 export const claimSchema=withAuthorityKeyGuard(claimObject,['applicability']);
 export {type MemoryOutputValidationCode,type MemoryValidationDetails} from './memory-validation.js';
 import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,normalizeModelDatetime,normalizeModelEventTime,tolerantModelDatetimeSchema,tolerantModelEventTimeSchema,validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemorySchemaIssue,type MemoryValidationDetails} from './memory-validation.js';
@@ -118,7 +118,10 @@ function encodeMemoryCursor(row:Pick<OverviewRow,'id'|'created_at'|'sort_at'>,or
   return Buffer.from(JSON.stringify({...(order==='created'?{}:{sortAt:row.sort_at}),at:row.created_at.toISOString(),id:row.id})).toString('base64url');
 }
 
-export type MemoryExtractOptions={replayMemoryIds?:string[];workContract?:MemoryWorkContract;timeZone?:string;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void|Promise<void>};
+export type MemoryExtractOptions={
+  /** Host selection over the complete, unchanged reviewed answer. */
+  unassessedRanges?:readonly EvidenceRange[];
+  replayMemoryIds?:string[];workContract?:MemoryWorkContract;timeZone?:string;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[],candidateIndexes:number[])=>void|Promise<void>};
 export interface MemoryPageOptions {
   includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];
   projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;
@@ -548,6 +551,21 @@ export class MemoryStore {
         if(omittedQuoteIssues)firstQuoteFailure.details.omittedQuoteIssues=omittedQuoteIssues;
         throw firstQuoteFailure;
       }
+      // Preflight the same card we will write, including host-derived references
+      // and scopes. Keep model text and private provenance out of diagnostics.
+      const cards=claims.map((m,candidateIndex)=>{
+        const fingerprint=sha256(JSON.stringify([...(options.integration?[options.integration]:[]),...(options.strategy?[options.strategy]:[]),options.tier??'episode',m.admission??null,...(m.contextPriority?[m.contextPriority]:[]),m.coding??null,...(m.eventTime?[m.eventTime]:[]),...(m.relations?.length||m.validFrom||m.validUntil?[m.relations??null,m.validFrom??null,m.validUntil??null]:[]),m.statement,[...m.evidenceIds].sort(),m.evidence.map(e=>[e.id,e.contentHash,e.offset,e.length,...(e.image?[e.image]:[])])]));
+        const value:Memory={...m,integration:options.integration,strategy:options.strategy,version:1,id:randomUUID(),tier:options.tier??'episode',kind:m.kind??'episodic',relatedMemoryIds:m.relatedMemoryIds,reviewRunId:options.reviewRunId,reviewReceipt:options.reviewReceipt,createdAt:now,status:'proposed',model:options.reviewReceipt?.model??result.usage?.model??model,runId:result.runId,skillVersion:options.skillVersion??MEMORY_SKILL_VERSION,fingerprint};
+        const checked=memorySchema.safeParse(value);
+        if(!checked.success){
+          const issue=checked.error.issues[0];
+          throw new MemoryOutputValidationError('schema','Memory does not satisfy the persisted card schema',{
+            candidateIndex,workContract:options.workContract,fieldPath:validationLocation(['memories',candidateIndex,...issue.path]),
+            problem:validationProblem(issue),...(issue.code==='too_big'&&issue.type==='array'&&typeof issue.maximum==='number'?{maxItems:issue.maximum}:{}),
+          });
+        }
+        return checked.data;
+      });
       if(options.validateOnly){return {items:[] as Memory[],runId:result.runId};}
       const receipt=options.reviewReceipt?memoryReviewReceiptSchema.parse(options.reviewReceipt):undefined;
       if(receipt?.decision==='not_required'&&(
@@ -564,7 +582,15 @@ export class MemoryStore {
       const proofKey=(spans:MemoryEvidence[])=>JSON.stringify(spans.map(e=>[e.id,e.contentHash,e.offset,e.length]).sort());
       if(await this.deletions.correctedClaims(claims).then(matches=>matches.size))
         throw new StoreError('Owner correction changed the reviewed claims',409);
-      for(const m of claims){
+      // Use resolved offsets, including for quotes with no model-supplied offset.
+      // Withhold the entire claim if any span touches an unassessed window.
+      const candidateIndexes:number[]=[],gaps=options.unassessedRanges;
+      for(const [index,value] of cards.entries()){
+        if(gaps&&value.evidence.some(span=>gaps.some(range=>span.id===range.id&&(
+          span.offset===undefined||span.length===undefined||
+          span.offset<range.offset+range.length&&range.offset<span.offset+span.length))))continue;
+        candidateIndexes.push(index);
+        const m=claims[index];
         // Replay is additive. A revised explanation of the same statement
         // on the same proof must reuse the linked publication in this slot.
         if(options.replayMemoryIds){
@@ -578,16 +604,14 @@ export class MemoryStore {
           for(const id of parents){const parent=await this.get(id);if(parent.status==='stale'||parent.supersededBy||parent.domain!==m.domain||!parent.evidenceIds.some(e=>m.evidenceIds.includes(e)))throw new MemoryOutputValidationError('scope','Each current parent must contribute original evidence');}
           if(await asyncSome(parents,async id=>(await this.get(id)).statement===m.statement))throw new MemoryOutputValidationError('schema','Consolidation must add value, not copy an input');
         }
-        const fingerprint=sha256(JSON.stringify([...(options.integration?[options.integration]:[]),...(options.strategy?[options.strategy]:[]),options.tier??'episode',m.admission??null,...(m.contextPriority?[m.contextPriority]:[]),m.coding??null,...(m.eventTime?[m.eventTime]:[]),...(m.relations?.length||m.validFrom||m.validUntil?[m.relations??null,m.validFrom??null,m.validUntil??null]:[]),m.statement,[...m.evidenceIds].sort(),m.evidence.map(e=>[e.id,e.contentHash,e.offset,e.length,...(e.image?[e.image]:[])])]));
-        const duplicate=await this.store.db.get("SELECT json FROM memories WHERE fingerprint=$1 AND status<>'stale' FOR UPDATE",[fingerprint]);
+        const duplicate=await this.store.db.get("SELECT json FROM memories WHERE fingerprint=$1 AND status<>'stale' FOR UPDATE",[value.fingerprint]);
         if(duplicate){const existing=memorySchema.parse(duplicate.json);if(existing.status==='proposed'&&publish){existing.reviewReceipt=receipt;existing.reviewRunId=receipt!.reviewRunId;const upd=await updateMemoryRowJson(this.store.db,existing.id,existing,existing.createdAt);if(upd.changes>0)await retireMemoryProducts(this.store.db,[existing.id]);items.push(await this.publish(existing.id,existing.version,now));}else items.push(existing);continue;}
-        const value:Memory={...m,integration:options.integration,strategy:options.strategy,version:1,id:randomUUID(),tier:options.tier??'episode',kind:m.kind??'episodic',relatedMemoryIds:m.relatedMemoryIds,reviewRunId:options.reviewRunId,reviewReceipt:options.reviewReceipt,createdAt:now,status:'proposed',model:options.reviewReceipt?.model??result.usage?.model??model,runId:result.runId,skillVersion:options.skillVersion??MEMORY_SKILL_VERSION,fingerprint};
         await insertMemoryRow(this.store.db,value.id,now,value);
         await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
         await addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memory,value.id,EVIDENCE_LINK_TARGET.item,[...new Set(await asyncFlatMap(value.evidenceIds,async id=>await this.dependencyIds(id)))],EVIDENCE_LINK_ROLE.evidence,{ignore:true,createdAt:now});
         items.push(publish?await this.publish(value.id,value.version,now):value);
       }
-      await options.onSaved?.(items);
+      await options.onSaved?.(items,candidateIndexes);
       return {items,runId:result.runId};
     });
   }
@@ -632,7 +656,7 @@ export class MemoryStore {
       saved={id:memoryId,version:1,contextPriority:input.contextPriority===undefined?original.contextPriority:input.contextPriority??undefined,domain:original.domain,scopeRefs:original.scopeRefs,coding:original.coding?{...original.coding,validation:'user_confirmed'}:undefined,tier:original.tier,kind:original.kind,eventTime:original.eventTime,title:input.title,statement:input.statement+' ['+noteId+']',uncertainty:input.uncertainty,validFrom:input.validFrom??now,validUntil:input.validUntil,evidenceIds:[noteId],evidence:[reference(evidence,{offset:0,length:text.length,quote:text})],createdAt:now,status:'published',model:'owner',runId:'owner-correction:'+noteId,skillVersion:'owner-correction@1',admission:{layer:original.admission.layer,reason:'Explicit owner correction',scope:original.admission.scope,attribution:'user'},fingerprint:sha256(JSON.stringify([id,current.fingerprint,input,noteId])),relations:[{kind:'supersedes',memoryId:id,fingerprint:current.fingerprint,version:current.version}],correction:{memoryId:id,fingerprint:current.fingerprint,noteId}};
       current.supersededBy=memoryId;current.supersededAt=saved.validFrom;current.version=current.version+1;current.updatedAt=now;
       if(persist){
-        await insertMemoryRow(this.store.db,memoryId,now,saved);
+        await insertMemoryRow(this.store.db,memoryId,now,memorySchema.parse(saved));
         await insertEvidenceLink(this.store.db,EVIDENCE_LINK_OWNER.memory,memoryId,EVIDENCE_LINK_TARGET.item,noteId,EVIDENCE_LINK_ROLE.evidence,'{}',now,{ignore:true});
         const upd=await updateMemoryRowJson(this.store.db,id,current,current.createdAt);
         if(upd.changes>0)await retireMemoryProducts(this.store.db,[id]);

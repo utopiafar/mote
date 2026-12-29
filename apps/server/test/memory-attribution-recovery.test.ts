@@ -7,6 +7,7 @@ import {memoryImageGrants} from '../src/memory-image-grants.js';
 import {at,autonomyFixture,dialogue,fact,observation,prompt,question,quote,range,type AutonomyFixture} from './fixtures/memory-autonomy.js';
 import {possible,published,roster,supported} from './fixtures/memory-attribution-review.js';
 import {commands,historical,waiting} from './fixtures/memory-historical-wait.js';
+import {assessment,checked} from './fixtures/memory-semantic.js';
 import {uploadMemoryImage} from './fixtures/memory-image-intake.js';
 import {withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
@@ -45,6 +46,8 @@ for(const legacy of [false,true])for(const purpose of ['permission','decision','
   });
 }
 
+const trialReplay=[assessment('T01','attribution_only'),assessment('presented','attribution_only')];
+
 for(const corrected of [false,true]){
   test('R8 reason drift cannot duplicate a '+(corrected?'corrected':'published')+' claim in partial replay',async t=>{
     const f=await autonomyFixture(t);
@@ -59,7 +62,8 @@ for(const corrected of [false,true]){
     }
     const duplicate=observation(old.a.id);
     duplicate.admission.reason='Different explanation of the same trial conditions';
-    f.respond(()=>({json:{memories:[duplicate,additional(old.a.id)]}}));
+    f.respond(()=>({json:{memories:[duplicate,additional(old.a.id)],coverage:[checked('T01',[0,1])],
+      attributionAssessments:trialReplay}}));
     const retry=await old.retry();assert.equal(retry.statusCode,202,retry.body);
     const done=await f.node.memoryPipeline.run(old.job.id);f.check();
     assert.equal(done.status,'completed',done.errorCode);
@@ -90,7 +94,7 @@ for(const kind of ['attribution','decision'] as const){
     if(kind==='attribution'){
       f.respond(turn=>{
         assert.deepEqual(turn.members.map(m=>[m.id,m.offset,m.length]),[[a.id,0,256]]);
-        return {json:{memories:[observation(a.id)]}};
+        return {json:{memories:[observation(a.id)],coverage:[checked('T01',[0])],attributionAssessments:trialReplay}};
       });
       const response=await first.retry();assert.equal(response.statusCode,202,response.body);
       await f.node.memoryPipeline.run(job.id);f.check();
@@ -176,7 +180,7 @@ test('R9 scoped text replay beside a failed publication and a blocked image touc
     assert.deepEqual(turn.members.map(m=>m.id),[a.id]);
     assert.deepEqual(turn.seeds.map(s=>s.id),[a.id]);
     assert.ok(!turn.toolNames.includes('read_image')&&!turn.wire.includes('data:image/'));
-    return {json:{memories:[observation(a.id)]}};
+    return {json:{memories:[observation(a.id)],coverage:[checked('T01',[0])],attributionAssessments:trialReplay}};
   });
   const response=await old.retry();assert.equal(response.statusCode,202,response.body);
   const done=await f.node.memoryPipeline.run(job.id);f.check();
@@ -194,7 +198,9 @@ test('R9 scoped text replay beside a failed publication and a blocked image touc
 });
 
 test('R10 scoped replay after deletion preserves an independent span and suppresses the deleted match',async t=>{
-  const f=await autonomyFixture(t),{a,b,card}=await supported(f);
+  const f=await autonomyFixture(t),{a,b,card}=await supported(f,match=>({json:{
+    memories:[match],coverage:[checked('T01',[0])],attributionAssessments:[assessment('T01','attribution_only')],
+  }}));
   const target={id:a.id,text:a.text.slice(0,-1)};
   const {job,questions}=await historical(t,f,await f.create([target],[b]),{question:()=>question(a.id).question});
   const old=commands(f,job.id,questions[0]);
@@ -205,7 +211,7 @@ test('R10 scoped replay after deletion preserves an independent span and suppres
   f.respond(turn=>{
     if(!turn.results.length)return {tool:'context_evidence',args:range(b)};
     assert.ok(turn.results[0].includes(roster));offered=true;
-    return {json:{memories:[possible(a.id,b.id),neutral]}};
+    return {json:{memories:[possible(a.id,b.id),neutral],coverage:[checked('T01',[0,1])],attributionAssessments:trialReplay}};
   });
   const retry=await old.retry();assert.equal(retry.statusCode,202,retry.body);
   const done=await f.node.memoryPipeline.run(job.id);f.check();
@@ -221,7 +227,7 @@ test('R8 a fully assessed explicit attribution can legitimately yield no candida
   const f=await autonomyFixture(t),old=await waiting(t,f,'empty',{proposal:id=>({...question(id).question,purpose:'attribution'})});
   f.respond(turn=>{
     assert.ok(turn.wire.includes(prompt));
-    return {json:{memories:[],coverage:[{key:'T01',state:'no_candidates',candidateIndexes:[]}]}};
+    return {json:{memories:[],coverage:[{key:'T01',state:'no_candidates',candidateIndexes:[]}],attributionAssessments:trialReplay}};
   });
   const result=await old.retry();assert.equal(result.statusCode,202,result.body);
   const done=await f.node.memoryPipeline.run(old.job.id);f.check();

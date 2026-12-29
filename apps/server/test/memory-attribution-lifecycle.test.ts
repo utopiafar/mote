@@ -5,6 +5,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {autonomyFixture,dialogue,observation,prompt,question,quote,type AutonomyFixture} from './fixtures/memory-autonomy.js';
 import {published} from './fixtures/memory-attribution-review.js';
 import {commands,historical,waiting} from './fixtures/memory-historical-wait.js';
+import {assessment,checked} from './fixtures/memory-semantic.js';
 import {rejectPgWrites} from './fixtures/pg-writer.js';
 
 async function reached(gate:Promise<void>){
@@ -13,12 +14,17 @@ async function reached(gate:Promise<void>){
   try{await Promise.race([gate,timed.promise]);}finally{clearTimeout(timer);}
 }
 
+const trialReplay=(id:string)=>({json:{
+  memories:[observation(id)],coverage:[checked('T01',[0])],
+  attributionAssessments:[assessment('T01','attribution_only'),assessment('presented','attribution_only')],
+}});
+
 test('R8 simultaneous different request keys leave exactly one admitted child and cannot impersonate an owner',async t=>{
   const f=await autonomyFixture(t,{memoryConcurrency:2}),old=await waiting(t,f);
   const unauthenticated=await f.node.app.inject({method:'POST',url:old.path,payload:old.command});
   assert.ok([401,403].includes(unauthenticated.statusCode),unauthenticated.body);
   const start=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  f.respond(async()=>{start.resolve();await release.promise;return {json:{memories:[observation(old.a.id)]}};});
+  f.respond(async()=>{start.resolve();await release.promise;return trialReplay(old.a.id);});
   try{
     const response=await old.retry();assert.equal(response.statusCode,202,response.body);
     await reached(start.promise);
@@ -44,7 +50,7 @@ test('R11 ordinary question publication and replay commit on two workers without
   f.respond(async turn=>{
     if(turn.members[0].id===old.a.id){
       start.resolve();await release.promise;
-      return {json:{memories:[observation(old.a.id)]}};
+      return trialReplay(old.a.id);
     }
     assert.equal(turn.members[0].id,ordinary.id);
     return {json:{memories:[],coverage:[permission]}};
@@ -58,7 +64,7 @@ test('R11 ordinary question publication and replay commit on two workers without
     const [result,model,options]=args;
     const save=options?.onSaved;
     if(!save||!result.answer.includes(ordinary.id))return extract(...args);
-    return extract(result,model,{...options,onSaved:async items=>{
+    return extract(result,model,{...options,onSaved:async (items,candidateIndexes)=>{
       assert.ok(f.node.store.db.inTransaction);entered=true;
       release.resolve();
       const end=Date.now()+10_000;
@@ -69,7 +75,7 @@ test('R11 ordinary question publication and replay commit on two workers without
         if(waiting){contended=true;break;}
         await delay(10);
       }
-      await save(items);
+      await save(items,candidateIndexes);
     }});
   });
   let jobs;
@@ -115,7 +121,7 @@ for(const action of ['unknown','ignore'] as const)for(const timing of ['in fligh
       assert.deepEqual(turn.members.map(m=>m.id),[old.a.id]);
       start.resolve();
       if(timing==='in flight')await release.promise;
-      return {json:{memories:[observation(old.a.id)]}};
+      return trialReplay(old.a.id);
     });
     const restore=timing==='in flight'?undefined:await rejectPgWrites(f.node.store,'memory_checkpoints');
     try{
@@ -166,7 +172,7 @@ test('C6 pausing an in-flight replay and resuming finishes the unchanged proposa
   f.respond(async turn=>{
     assert.ok(turn.wire.includes(old.pending.prompt));
     started.resolve();await release.promise;
-    return {json:{memories:[observation(old.a.id)]}};
+    return trialReplay(old.a.id);
   });
   try{
     const accepted=await old.retry();assert.equal(accepted.statusCode,202,accepted.body);
