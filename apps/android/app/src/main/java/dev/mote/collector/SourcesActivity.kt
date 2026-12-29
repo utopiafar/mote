@@ -365,8 +365,8 @@ class SourcesActivity : MoteActivity() {
             subtitleColor = if (overview.send.warn) NativeColorRole.WARNING else NativeColorRole.MUTED, iconSizeDp = 20,
             trailing = overview.send.actionLabel?.let { label -> MoteComponents.smallButton(this, label) { sendAction(overview.send) } }))
         sendGroup.addView(MoteComponents.divider(this))
-        sendGroup.addView(MoteComponents.row(this, MoteGlyph.CLOCK, MoteI18n.text("发送方式"), value = overview.sendMethod,
-            valueFont = NativeFontRole.BODY, iconSizeDp = 20) { showSendMethod() })
+        sendGroup.addView(MoteComponents.row(this, MoteGlyph.CLOCK, MoteI18n.text("发送方式"), subtitle = overview.sendMethod,
+            iconSizeDp = 20) { showSendMethod() })
         sendGroup.addView(MoteComponents.divider(this))
         sendGroup.addView(MoteComponents.row(this, MoteGlyph.PAUSE, MoteI18n.text("暂停发送"),
             iconSizeDp = 20, trailing = MoteComponents.switch(this, overview.sendPaused, MoteI18n.text("暂停发送")) { changeSendPause(it) }))

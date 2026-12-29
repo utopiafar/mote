@@ -728,4 +728,221 @@ class FoldableAdaptationTest {
             controller.pause().stop().destroy()
         }
     }
+
+    // --- Connected QA Defect Regressions (FIX5: Defects B, C, D) ---
+
+    @Config(qualifiers = "w851dp-h882dp-390dpi", sdk = [35])
+    @Test fun sourcesOverviewSendingModeTitleIsUncrushedOnFoldedAndUnfoldedTwoPane() {
+        val previousLang = MoteI18n.preference()
+        MoteI18n.select(app, "en")
+        val controller = Robolectric.buildActivity(SourcesActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val expectedTitle = MoteI18n.text("发送方式")
+            await("SourcesActivity overview rendered") {
+                allViews(activity.window.decorView).filterIsInstance<TextView>().any { it.text.toString() == expectedTitle }
+            }
+            val decor = activity.window.decorView
+            // 1. Unfolded two-pane (851x882dp -> left pane ~381dp)
+            val unfoldedW = activity.moteDp(851)
+            val unfoldedH = activity.moteDp(882)
+            decor.measure(View.MeasureSpec.makeMeasureSpec(unfoldedW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(unfoldedH, View.MeasureSpec.EXACTLY))
+            decor.layout(0, 0, unfoldedW, unfoldedH)
+            val titleUnfolded = allViews(decor).filterIsInstance<TextView>().first { it.text.toString() == expectedTitle }
+            val rowUnfolded = (titleUnfolded.parent as View).parent as View
+            val methodSummaryText = CaptureSyncPresentation.sendMethodLabel(Settings(app).read().syncMode, Settings(app).read().networkPolicy)
+            val summaryUnfolded = allViews(rowUnfolded).filterIsInstance<TextView>().first { it.text.toString() == methodSummaryText }
+            assertSame(
+                "Long sending-mode summary must stack as subtitle in the same vertical column as '$expectedTitle' so it never crushes the title horizontally",
+                titleUnfolded.parent,
+                summaryUnfolded.parent,
+            )
+            assertTrue(
+                "Unfolded two-pane '$expectedTitle' must keep full text-column width (${titleUnfolded.width}px >= ${(rowUnfolded.width * 0.60f).toInt()}px)",
+                titleUnfolded.width >= (rowUnfolded.width * 0.60f).toInt(),
+            )
+            assertTrue(
+                "Unfolded two-pane '$expectedTitle' must not wrap into vertical letters (lines=${titleUnfolded.lineCount})",
+                titleUnfolded.lineCount <= 2,
+            )
+            assertTrue(
+                "Unfolded two-pane '$expectedTitle' row must stay compact (height=${rowUnfolded.height}px <= ${activity.moteDp(130)}px)",
+                rowUnfolded.height <= activity.moteDp(130),
+            )
+
+            // 2. Folded outer cover screen (443x994dp)
+            val foldedConfig = Configuration(activity.resources.configuration).apply {
+                screenWidthDp = 443
+                screenHeightDp = 994
+                smallestScreenWidthDp = 443
+                orientation = Configuration.ORIENTATION_PORTRAIT
+            }
+            activity.onConfigurationChanged(foldedConfig)
+            val foldedW = activity.moteDp(443)
+            val foldedH = activity.moteDp(994)
+            decor.measure(View.MeasureSpec.makeMeasureSpec(foldedW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(foldedH, View.MeasureSpec.EXACTLY))
+            decor.layout(0, 0, foldedW, foldedH)
+            val titleFolded = allViews(decor).filterIsInstance<TextView>().first { it.text.toString() == expectedTitle }
+            val rowFolded = (titleFolded.parent as View).parent as View
+            val summaryFolded = allViews(rowFolded).filterIsInstance<TextView>().first { it.text.toString() == methodSummaryText }
+            assertSame(
+                "Folded outer sending-mode summary must stack below '$expectedTitle'",
+                titleFolded.parent,
+                summaryFolded.parent,
+            )
+            assertTrue(
+                "Folded outer '$expectedTitle' must keep full text-column width (${titleFolded.width}px >= ${(rowFolded.width * 0.60f).toInt()}px)",
+                titleFolded.width >= (rowFolded.width * 0.60f).toInt(),
+            )
+            assertTrue(
+                "Folded outer '$expectedTitle' must not wrap into vertical letters (lines=${titleFolded.lineCount})",
+                titleFolded.lineCount <= 2,
+            )
+            assertTrue(
+                "Folded outer '$expectedTitle' row must stay compact (height=${rowFolded.height}px <= ${activity.moteDp(130)}px)",
+                rowFolded.height <= activity.moteDp(130),
+            )
+        } finally {
+            controller.pause().stop().destroy()
+            MoteI18n.select(app, previousLang)
+        }
+    }
+
+    @Config(qualifiers = "w443dp-h994dp-390dpi", sdk = [35])
+    @Test fun connectedCentralContentHidesManageActionInLandscapeRailMode() {
+        val origin = "http://127.0.0.1:48080"
+        val settings = Settings(app)
+        settings.saveConnection(
+            server = origin,
+            token = "synthetic-fold-token-0123456789abcdef",
+            deviceName = "Fold Rail Test",
+            debugHttp = true,
+        )
+        val controller = Robolectric.buildActivity(MainActivity::class.java, Intent(app, MainActivity::class.java).putExtra("page", "ASK")).setup()
+        try {
+            val activity = controller.get()
+            await("connected CentralContent manage-m-action mounted") {
+                activity.window.decorView.findViewWithTag<View>("manage-m-action") != null
+            }
+            val manageAction = activity.window.decorView.findViewWithTag<View>("manage-m-action")!!
+            assertEquals("Compact portrait bottom-bar keeps CentralContent manage-m-action visible", View.VISIBLE, manageAction.visibility)
+
+            // Rotate outer display to landscape (994x443dp -> short height RAIL mode)
+            val landscapeRail = Configuration(activity.resources.configuration).apply {
+                screenWidthDp = 994
+                screenHeightDp = 443
+                smallestScreenWidthDp = 443
+                orientation = Configuration.ORIENTATION_LANDSCAPE
+            }
+            activity.onConfigurationChanged(landscapeRail)
+            main.idle()
+
+            assertEquals(NavigationChromeMode.RAIL, activity.currentAdaptiveWindowState().navigationMode)
+            assertNotNull("Leading rail hosts rail-m-action", activity.window.decorView.findViewWithTag<View>("rail-m-action"))
+            assertEquals(
+                "Connected CentralContent must hide duplicate manage-m-action when leading RAIL is active",
+                View.GONE,
+                manageAction.visibility,
+            )
+
+            // Live unfold from landscape RAIL -> landscape SIDEBAR -> back to RAIL -> BOTTOM_BAR -> RAIL
+            // (guards against brandDot re-parenting crash on repeat RAIL <-> SIDEBAR <-> BOTTOM_BAR transitions).
+            val unfoldedLandscape = Configuration(activity.resources.configuration).apply {
+                screenWidthDp = 882
+                screenHeightDp = 851
+                smallestScreenWidthDp = 851
+                orientation = Configuration.ORIENTATION_LANDSCAPE
+            }
+            activity.onConfigurationChanged(unfoldedLandscape)
+            main.idle()
+            assertEquals(NavigationChromeMode.SIDEBAR, activity.currentAdaptiveWindowState().navigationMode)
+            assertEquals("Connected CentralContent hides manage-m-action in SIDEBAR", View.GONE, manageAction.visibility)
+
+            activity.onConfigurationChanged(landscapeRail)
+            main.idle()
+            assertEquals(NavigationChromeMode.RAIL, activity.currentAdaptiveWindowState().navigationMode)
+            assertEquals("Connected CentralContent hides manage-m-action returning to RAIL", View.GONE, manageAction.visibility)
+
+            // Rotate back to compact portrait -> bottom bar restores manage-m-action
+            val portrait = Configuration(activity.resources.configuration).apply {
+                screenWidthDp = 443
+                screenHeightDp = 994
+                smallestScreenWidthDp = 443
+                orientation = Configuration.ORIENTATION_PORTRAIT
+            }
+            activity.onConfigurationChanged(portrait)
+            main.idle()
+            assertEquals(NavigationChromeMode.BOTTOM_BAR, activity.currentAdaptiveWindowState().navigationMode)
+            assertEquals("Compact portrait restores manage-m-action", View.VISIBLE, manageAction.visibility)
+
+            // Repeat rotate back to landscape RAIL again
+            activity.onConfigurationChanged(landscapeRail)
+            main.idle()
+            assertEquals(NavigationChromeMode.RAIL, activity.currentAdaptiveWindowState().navigationMode)
+            assertEquals("Repeat RAIL keeps manage-m-action hidden without crash", View.GONE, manageAction.visibility)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Config(qualifiers = "w443dp-h994dp-390dpi", sdk = [35])
+    @Test fun topBarInsetsClearTallCoverDisplayStatusBarWithoutBlockingControlCenter() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val shell = NativeAppShell(activity).apply { moteInsets(topBar = true) }
+        val actionHeight = activity.moteDp(48)
+        val topAction = View(activity).apply {
+            minimumHeight = actionHeight
+            layoutParams = LinearLayout.LayoutParams(actionHeight, actionHeight)
+        }
+        val header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            minimumHeight = actionHeight
+            addView(topAction)
+        }
+        shell.header(header)
+        shell.content(View(activity))
+
+        // Pixel 9 Pro Fold outer cover display: 1080x2424 @ 390dpi, tall 152px status bar + centered cutout
+        val width = 1080
+        val height = 2424
+        val statusBarHeight = 152
+        val centeredCutout = DisplayCutout(
+            Insets.of(0, statusBarHeight, 0, 0),
+            null,
+            Rect(486, 0, 594, statusBarHeight),
+            null,
+            null,
+        )
+        shell.dispatchApplyWindowInsets(
+            WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.systemBars(), Insets.of(0, statusBarHeight, 0, 58))
+                .setInsets(WindowInsets.Type.displayCutout(), Insets.of(0, statusBarHeight, 0, 0))
+                .setDisplayCutout(centeredCutout)
+                .build()
+        )
+        shell.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+        shell.layout(0, 0, width, height)
+
+        val column = header.parent as View
+        val controlTop = column.top + header.top + topAction.top
+        val controlCenterY = controlTop + topAction.height / 2
+        assertTrue(
+            "Top-bar action top ($controlTop px) must clear tall cover status bar ($statusBarHeight px)",
+            controlTop >= statusBarHeight,
+        )
+        assertTrue(
+            "Top-bar action center Y ($controlCenterY px) must sit below status bar ($statusBarHeight px)",
+            controlCenterY > statusBarHeight,
+        )
+
+        // Healthy control: compact phone with modest 63px status bar keeps 63px (no excess top padding)
+        shell.dispatchApplyWindowInsets(
+            WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.systemBars(), Insets.of(0, 63, 0, 48))
+                .build()
+        )
+        shell.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+        shell.layout(0, 0, width, height)
+        assertEquals("Modest 63px status bar keeps exact 63px inset", 63, column.top + header.top + topAction.top)
+    }
 }

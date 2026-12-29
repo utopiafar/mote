@@ -265,9 +265,12 @@ internal class MoteTabBar(private val activity: Activity, private val onSelect: 
     }
 
     private fun applyChromeStructure(initial: Boolean) {
-        // Detach row & railScroll cleanly without destroying TabView instances.
+        // Detach persistent views cleanly (including brandDot inside RAIL's markWrap) before re-parenting.
         (row.parent as? ViewGroup)?.removeView(row)
         (railScroll.parent as? ViewGroup)?.removeView(railScroll)
+        (brandDot.parent as? ViewGroup)?.removeView(brandDot)
+        (brandHeader.parent as? ViewGroup)?.removeView(brandHeader)
+        (manageSection.parent as? ViewGroup)?.removeView(manageSection)
         railColumn.removeAllViews()
         brandHeader.removeAllViews()
         removeAllViews()

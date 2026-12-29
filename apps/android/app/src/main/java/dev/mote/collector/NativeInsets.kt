@@ -31,8 +31,11 @@ fun View.moteInsets(topBar: Boolean = false) {
                 }
             } ?: false
             val topInset = if (topBar) {
-                val capped = TabFrame.topBarTop(safeTop, resources.displayMetrics.density)
-                if (cornerTopCutout) maxOf(capped, cutout.top) else capped
+                // Keep interactive top-bar controls strictly below the system status bar so SystemUI
+                // never intercepts center taps (e.g. Pixel Fold's 152px cover status bar), while also
+                // clearing corner camera cutouts on wide inner displays.
+                val baseTop = maxOf(bars.top, TabFrame.topBarTop(safeTop, resources.displayMetrics.density))
+                if (cornerTopCutout) maxOf(baseTop, cutout.top) else baseTop
             } else safeTop
             val shell = view as? NativeAppShell
             if (shell != null) {
@@ -48,7 +51,8 @@ fun View.moteInsets(topBar: Boolean = false) {
             @Suppress("DEPRECATION") val safeTop = maxOf(insets.systemWindowInsetTop, cutout?.safeInsetTop ?: 0)
             @Suppress("DEPRECATION") val safeRight = maxOf(insets.systemWindowInsetRight, cutout?.safeInsetRight ?: 0)
             @Suppress("DEPRECATION") val safeBottom = maxOf(insets.systemWindowInsetBottom, cutout?.safeInsetBottom ?: 0)
-            val topInset = if (topBar) TabFrame.topBarTop(safeTop, resources.displayMetrics.density) else safeTop
+            @Suppress("DEPRECATION")
+            val topInset = if (topBar) maxOf(insets.systemWindowInsetTop, TabFrame.topBarTop(safeTop, resources.displayMetrics.density)) else safeTop
             view.setPadding(left + safeLeft, top + topInset, right + safeRight, bottom + safeBottom)
         }; insets
     }

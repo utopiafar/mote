@@ -641,8 +641,8 @@ internal class CentralContent(
     }
 
     internal fun updateAdaptiveChrome(state: AdaptiveWindowState) {
-        val sidebarActive = state.navigationMode == NavigationChromeMode.SIDEBAR && openLocalPage != null
-        headerBar.findViewWithTag<View>("manage-m-action")?.visibility = if (sidebarActive) View.GONE else View.VISIBLE
+        val leadingNavActive = state.navigationMode != NavigationChromeMode.BOTTOM_BAR && openLocalPage != null
+        headerBar.findViewWithTag<View>("manage-m-action")?.visibility = if (leadingNavActive) View.GONE else View.VISIBLE
         if (root is NativeAppShell) root.onAdaptiveWindowChanged(state)
     }
 
