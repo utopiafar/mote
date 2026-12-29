@@ -2192,9 +2192,9 @@ h1[tabindex="-1"]:focus,h2[tabindex="-1"]:focus,h3[tabindex="-1"]:focus { outlin
 @media (min-width:761px) {
   :root[data-embed="mobile"] .app-shell[data-navigation] > .main .content:not(:has(> .chat-page)) { padding:max(16px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) max(32px,env(safe-area-inset-bottom)) max(24px,env(safe-area-inset-left)) !important; }
   :root[data-embed="mobile"] .evidence-reader-backdrop { padding:max(20px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) 0 max(24px,env(safe-area-inset-left)); }
-  :root[data-embed="mobile"] .workspace-list { top:14px; max-height:calc(100dvh - 28px); }
+  :where(:root[data-embed="mobile"]) .workspace-list { top:14px; max-height:calc(100dvh - 28px); }
   :root[data-embed="shell"] .app-shell[data-navigation] .topbar { padding-top:max(10px,env(safe-area-inset-top)); padding-right:max(34px,env(safe-area-inset-right)); }
-  :root[data-embed="shell"] .evidence-reader-backdrop { top:calc(61px + max(0px,env(safe-area-inset-top) - 10px)); }
+  :root[data-embed="shell"] .evidence-reader-backdrop { top:calc(61px + max(0px,env(safe-area-inset-top) - 10px)); padding-right:max(42px,env(safe-area-inset-right)); }
 }
 @media (max-width:760px) {
   :root[data-embed="shell"] .app-shell[data-navigation] .topbar { padding:max(12px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 12px max(16px,env(safe-area-inset-left)); gap:12px; }

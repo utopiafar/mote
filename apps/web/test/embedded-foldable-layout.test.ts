@@ -43,6 +43,28 @@ function mediaBlocks(css: string, queryPattern: RegExp): string {
   return out.join('\n');
 }
 
+/** Computes CSS Selectors Level 4 specificity (a, b, c) for a single selector, treating :where(...) as (0, 0, 0). */
+function selectorSpecificity(selector: string): [number, number, number] {
+  let stripped = selector.trim();
+  while (/:where\([^()]*\)/.test(stripped)) stripped = stripped.replace(/:where\([^()]*\)/g, '');
+  stripped = stripped.replace(/:(?:is|not|has)\(([^()]*)\)/g, ' $1 ');
+  const ids = (stripped.match(/#[A-Za-z_-][\w-]*/g) ?? []).length;
+  const withoutIds = stripped.replace(/#[A-Za-z_-][\w-]*/g, '');
+  const attrs = (withoutIds.match(/\[[^\]]+\]/g) ?? []).length;
+  const classes = (withoutIds.replace(/\[[^\]]+\]/g, '').match(/\.[A-Za-z_-][\w-]*/g) ?? []).length;
+  const pseudoClasses = (withoutIds.replace(/\[[^\]]+\]/g, '').match(/(?<!:):[A-Za-z_-][\w-]*/g) ?? []).length;
+  const types = (withoutIds
+    .replace(/\[[^\]]+\]/g, ' ')
+    .replace(/\.[A-Za-z_-][\w-]*/g, ' ')
+    .replace(/:{1,2}[A-Za-z_-][\w-]*/g, ' ')
+    .match(/\b[A-Za-z][A-Za-z0-9-]*/g) ?? []).length;
+  return [ids, attrs + classes + pseudoClasses, types];
+}
+
+function compareSpecificity(a: [number, number, number], b: [number, number, number]): number {
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+
 /** Asserts that `css` declares an exact selector rule whose body matches `bodyPattern`. */
 function assertCssRule(css: string, selector: string, bodyPattern: RegExp, label?: string) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
@@ -71,6 +93,10 @@ async function mountShell(
   const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root"></div></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
+  });
+  Object.defineProperty(dom.window, 'matchMedia', {
+    value: () => ({ matches: false, media: '', addEventListener() {}, removeEventListener() {} }),
+    configurable: true,
   });
   const d = dom.window.document;
   if (opts.embed) d.documentElement.dataset.embed = opts.embed;
@@ -274,7 +300,7 @@ test('W2: EvidenceReader fills embed=mobile viewport without top/left gaps, hono
   assertCssRule(
     mediaBlocks(styles, /^min-width:\s*761px$/),
     shellBackdropSel,
-    /top:\s*calc\(61px \+ max\(0px,\s*env\(safe-area-inset-top\) - 10px\)\)/,
+    /top:\s*calc\(61px \+ max\(0px,\s*env\(safe-area-inset-top\) - 10px\)\);[\s\S]*padding-right:\s*max\(42px,\s*env\(safe-area-inset-right\)\)/,
   );
   assertCssRule(
     mediaBlocks(styles, /^max-width:\s*760px$/),
@@ -410,6 +436,27 @@ test('W3b: Conversations ResizeObserver observes .chat-viewport vertical shrink 
   clientHeight = 220;
   await act(async () => { observed.get(viewport)!(); });
   assert.equal(viewport.scrollTop, 180, 'must not yank reader away from earlier turns when scrolled up');
+
+  // Case 3: Repeat transitions (IME close -> fold narrow re-wrap -> IME open/close -> scroll back to bottom -> IME open)
+  let scrollHeight = 1400;
+  Object.defineProperty(viewport, 'scrollHeight', { get: () => scrollHeight, configurable: true });
+  // Stay scrolled up across IME close & unfold unwrap
+  clientHeight = 340;
+  await act(async () => { observed.get(viewport)!(); });
+  assert.equal(viewport.scrollTop, 180, 'IME close must keep scrolled-up reading position');
+  scrollHeight = 1300;
+  await act(async () => { observed.get(thread)!(); });
+  assert.equal(viewport.scrollTop, 180, 'unfold unwrap must keep scrolled-up reading position');
+  // Return to bottom, then fold/re-wrap and reopen IME repeatedly
+  viewport.scrollTop = 960;
+  await act(async () => { viewport.dispatchEvent(new f.w.Event('scroll')); });
+  scrollHeight = 1650;
+  clientHeight = 340;
+  await act(async () => { observed.get(thread)!(); observed.get(viewport)!(); });
+  assert.equal(viewport.scrollTop, 1650, 'returning to bottom re-enables pinning on fold re-wrap');
+  clientHeight = 180;
+  await act(async () => { observed.get(viewport)!(); });
+  assert.equal(viewport.scrollTop, 1650, 'second IME open still pins latest turn at bottom');
 });
 
 test('Fold overflow & short-height dialogs: shell topbar, insight plugin rows, sticky filters, and dvh modal bounds', async t => {
@@ -429,7 +476,7 @@ test('Fold overflow & short-height dialogs: shell topbar, insight plugin rows, s
   // dvh bounds for short / IME-open viewports
   assertCssRule(workspace, '.recording-dialog', /max-height:\s*88dvh/);
   assertCssRule(styles, '.workspace-list', /max-height:\s*calc\(100dvh - 130px\)/);
-  assertCssRule(wide761, ':root[data-embed="mobile"] .workspace-list', /top:\s*14px;\s*max-height:\s*calc\(100dvh - 28px\)/);
+  assertCssRule(wide761, ':where(:root[data-embed="mobile"]) .workspace-list', /top:\s*14px;\s*max-height:\s*calc\(100dvh - 28px\)/);
   assertCssRule(mediaBlocks(styles, /^min-width:\s*1000px$/), '.evidence-modal', /height:\s*calc\(100dvh - 32px\)/);
   assertCssRule(styles, '.note-composer-actions .note-more-content', /max-height:\s*55dvh/);
 
@@ -489,7 +536,7 @@ test('Defect A: workspace rail scrolls vertically without clipping on short land
 
   const shell = await mountShell(t, {
     embed: 'shell',
-    page: 'ask',
+    page: 'search',
     groups: fullGroups,
     content: React.createElement('section', { className: 'conversation-layout chat-page' }),
   });
@@ -547,4 +594,71 @@ test('Defect A: workspace rail scrolls vertically without clipping on short land
   shell.el('.app-shell').setAttribute('data-navigation', 'top');
   assert.equal(nav.matches(navSel), false);
   assert.equal(nav.matches(topNavSel), true);
+
+  // Accessible controls & keyboard Escape recovery on WorkspaceMenu + active landmark integrity
+  assert.ok(nav.getAttribute('aria-label'), 'rail nav must keep an accessible landmark label');
+  for (const btn of nav.querySelectorAll<HTMLButtonElement>('button[data-nav-item]')) {
+    assert.equal(btn.type, 'button');
+    assert.ok(btn.getAttribute('aria-label'), `rail button ${btn.dataset.navItem} must have aria-label`);
+  }
+  assert.equal(nav.querySelectorAll('button[aria-current="page"]').length, 1);
+  const mobileMenu = shell.el('.shell-mobile-menu') as HTMLDetailsElement;
+  const summary = shell.el('.shell-mobile-menu > summary') as HTMLElement;
+  mobileMenu.open = true;
+  await act(async () => {
+    mobileMenu.dispatchEvent(new shell.d.defaultView!.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  assert.equal(mobileMenu.open, false, 'Escape closes open mobile navigation menu');
+  assert.equal(shell.d.activeElement, summary, 'Escape returns keyboard focus to menu summary trigger');
+});
+
+test('Review #7: embed=mobile .workspace-list rule stays lower specificity than .final-* lists so max-height:none wins on unfolded viewports', async t => {
+  const styles = readSrc('styles.css');
+  const workspace = readSrc('workspace.css');
+  const wide761 = mediaBlocks(styles, /^min-width:\s*761px$/);
+
+  // Extract the actual embed=mobile .workspace-list selector declared in styles.css @media (min-width: 761px)
+  const mobileListMatch = wide761.match(/([^{};]*data-embed="mobile"[^{};]*\.workspace-list)\s*\{([^}]*)\}/);
+  assert.ok(mobileListMatch, 'styles.css @media (min-width:761px) must define an embed=mobile .workspace-list rule');
+  const mobileListSelector = mobileListMatch[1]!.trim();
+  assert.match(mobileListMatch[2]!, /top:\s*14px;\s*max-height:\s*calc\(100dvh - 28px\)/);
+
+  // Cascade precedence: embed=mobile rule must match base .workspace-list (0,1,0) and yield to every .final-* page list (0,2,0)
+  const baseSpec = selectorSpecificity('.workspace-list');
+  const mobileSpec = selectorSpecificity(mobileListSelector);
+  assert.ok(compareSpecificity(mobileSpec, baseSpec) >= 0, `${mobileListSelector} must still override base .workspace-list`);
+
+  for (const finalPageClass of ['final-imports', 'final-memories', 'final-insights'] as const) {
+    const finalSel = `.${finalPageClass} .workspace-list`;
+    assertCssRule(workspace, finalSel, /position:\s*static;[\s\S]*max-height:\s*none|max-height:\s*none;[\s\S]*position:\s*static/);
+    const finalSpec = selectorSpecificity(finalSel);
+    assert.ok(
+      compareSpecificity(mobileSpec, finalSpec) < 0,
+      `${mobileListSelector} (${mobileSpec.join(',')}) must have strictly lower specificity than ${finalSel} (${finalSpec.join(',')}) so max-height:none wins`,
+    );
+  }
+
+  // Real DOM selector matching across Memories/Imports/Insights and generic sticky list + embed mode toggles
+  const mounted = await mountShell(t, {
+    embed: 'mobile',
+    page: 'memory',
+    content: React.createElement(
+      React.Fragment,
+      null,
+      React.createElement('section', { className: 'memories-page final-memories' }, React.createElement('aside', { className: 'workspace-list' }), React.createElement('details', { className: 'memory-developer-tools' })),
+      React.createElement('section', { className: 'imports-page final-imports' }, React.createElement('aside', { className: 'workspace-list import-queue-list' })),
+      React.createElement('section', { className: 'insights-page final-insights' }, React.createElement('aside', { className: 'workspace-list' })),
+      React.createElement('aside', { className: 'workspace-list generic-list' }),
+    ),
+  });
+  const genericList = mounted.el('.generic-list');
+  assert.equal(genericList.matches(mobileListSelector), true);
+  assert.equal(mounted.el('.final-memories .workspace-list').matches('.final-memories .workspace-list'), true);
+  assert.equal(mounted.el('.final-imports .workspace-list').matches('.final-imports .workspace-list'), true);
+  assert.equal(mounted.el('.final-insights .workspace-list').matches('.final-insights .workspace-list'), true);
+
+  mounted.d.documentElement.dataset.embed = 'shell';
+  assert.equal(genericList.matches(mobileListSelector), false);
+  delete mounted.d.documentElement.dataset.embed;
+  assert.equal(genericList.matches(mobileListSelector), false);
 });
