@@ -109,4 +109,30 @@ final class MoteAdaptiveLayoutTests: XCTestCase {
         XCTAssertEqual(ipadMiniLandscape.widthClass, .expanded)
         XCTAssertTrue(ipadMiniLandscape.usesTwoPaneLayout)
     }
+
+    func testKeyboardIgnoredSceneSizePreservesTwoPaneWhileHonoringWindowResize() {
+        // Software keyboard shrinks content height from 669 -> 310 on Duo unfolded landscape (951pt wide)
+        let duoWithKeyboard = MoteAdaptiveScreen<EmptyView>.resolveSceneSize(
+            contentSize: CGSize(width: 951, height: 310),
+            keyboardIgnoredSceneSize: CGSize(width: 951, height: 669)
+        )
+        XCTAssertEqual(duoWithKeyboard, CGSize(width: 951, height: 669))
+        let duoLayout = MoteAdaptiveLayout(size: duoWithKeyboard, horizontalSizeClass: .regular, verticalSizeClass: .regular)
+        XCTAssertTrue(duoLayout.usesTwoPaneLayout)
+
+        // Genuine window height reduction (without keyboard) updates both proxies
+        let shallowWindow = MoteAdaptiveScreen<EmptyView>.resolveSceneSize(
+            contentSize: CGSize(width: 951, height: 420),
+            keyboardIgnoredSceneSize: CGSize(width: 951, height: 420)
+        )
+        XCTAssertEqual(shallowWindow, CGSize(width: 951, height: 420))
+        XCTAssertFalse(MoteAdaptiveLayout(size: shallowWindow).usesTwoPaneLayout)
+
+        // Width change during live rotation/fold immediately adopts new content size
+        let rotated = MoteAdaptiveScreen<EmptyView>.resolveSceneSize(
+            contentSize: CGSize(width: 466, height: 678),
+            keyboardIgnoredSceneSize: CGSize(width: 951, height: 669)
+        )
+        XCTAssertEqual(rotated, CGSize(width: 466, height: 678))
+    }
 }

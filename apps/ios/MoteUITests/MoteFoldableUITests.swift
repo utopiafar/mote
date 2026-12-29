@@ -280,6 +280,67 @@ final class MoteFoldableUITests: XCTestCase {
         askApp.terminate()
     }
 
+    func testReviewFinding5WideSidebarSurvivesKeyboardOpenAndRepeatTransitionsInLandscape() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-MoteAppearance", "light"]
+        app.launchEnvironment = [
+            "MOTE_TEST_CONNECTION_SERVICE": "dev.mote.ios.review5.\(UUID().uuidString)",
+            "MOTE_TEST_RESET_SEND_QUEUE": "1",
+        ]
+        app.launch()
+
+        XCTAssertTrue(app.buttons["我的 Mote"].waitForExistence(timeout: 15))
+        app.buttons["我的 Mote"].tap()
+        XCTAssertTrue(app.buttons["menu-library"].waitForExistence(timeout: 10))
+        app.buttons["menu-library"].tap()
+
+        let search = app.textFields["library-search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitForLayoutSettle()
+
+        let window = app.windows.firstMatch.frame
+        if window.width >= 600 && window.height >= 500 {
+            let sidebar = app.buttons["menu-library"]
+            XCTAssertTrue(sidebar.exists, "Wide landscape ProfileMenu must show sidebar before keyboard opens")
+            let initialSidebarMaxX = sidebar.frame.maxX
+            XCTAssertLessThanOrEqual(initialSidebarMaxX, search.frame.minX + 8)
+
+            // Focus search to raise the real iOS software keyboard (~370pt on iPad mini landscape)
+            search.tap()
+            waitForLayoutSettle()
+            if app.buttons["Continue"].exists {
+                app.buttons["Continue"].tap()
+                waitForLayoutSettle()
+            }
+            search.typeText("暖气")
+            waitForLayoutSettle()
+
+            XCTAssertTrue(app.keyboards.firstMatch.exists, "Software keyboard should be visible")
+            XCTAssertTrue(
+                sidebar.exists && sidebar.frame.width > 0,
+                "Opening software keyboard in wide landscape must NOT collapse ProfileMenu sidebar"
+            )
+            XCTAssertLessThanOrEqual(
+                sidebar.frame.maxX, search.frame.minX + 8,
+                "Sidebar must remain beside library detail pane while keyboard is open (sidebar.maxX=\(sidebar.frame.maxX), search.minX=\(search.frame.minX))"
+            )
+            XCTAssertEqual(search.value as? String, "暖气", "Typed search text must stay intact while keyboard is open")
+            attach("review5-wide-sidebar-with-keyboard-landscape")
+
+            // Repeat portrait <-> landscape transition while draft query is present
+            XCUIDevice.shared.orientation = .portrait
+            waitForLayoutSettle()
+            XCTAssertEqual(search.value as? String, "暖气")
+            XCUIDevice.shared.orientation = .landscapeLeft
+            waitForLayoutSettle()
+            XCTAssertEqual(search.value as? String, "暖气")
+            XCTAssertTrue(sidebar.exists, "Sidebar must stay present after repeat rotation")
+        }
+        app.terminate()
+    }
+
     // MARK: - Helpers
 
     private func setHingeIfAvailable(angle: CGFloat) {

@@ -15,6 +15,7 @@ struct ConnectionView: View {
     @State private var pendingCount: Int?
     @State private var connectionState: ConnectionState = .ready
     @State private var connected = false
+    @State private var scanCutoutRect: CGRect = .zero
     @FocusState private var editingDeviceName: Bool
 
     private enum Screen { case start, scan, confirm }
@@ -117,11 +118,16 @@ struct ConnectionView: View {
             QRScanner { text in acceptInvitation(text) }
                 .ignoresSafeArea()
             GeometryReader { geometry in
+                let maskFrame = geometry.frame(in: .global)
+                let targetX = scanCutoutRect.width > 0 ? scanCutoutRect.midX - maskFrame.minX : geometry.size.width / 2
+                let targetY = scanCutoutRect.width > 0 ? scanCutoutRect.midY - maskFrame.minY : geometry.size.height / 2
+                let targetW = scanCutoutRect.width > 0 ? scanCutoutRect.width : cutout
+                let targetH = scanCutoutRect.height > 0 ? scanCutoutRect.height : cutout
                 ZStack {
                     Color.black.opacity(0.35)
                     RoundedRectangle(cornerRadius: 20)
-                        .frame(width: cutout, height: cutout)
-                        .position(x: geometry.size.width / 2, y: geometry.size.height / 2 - (layout.isCompactHeight ? 4 : 8))
+                        .frame(width: targetW, height: targetH)
+                        .position(x: targetX, y: targetY)
                         .blendMode(.destinationOut)
                 }
                 .compositingGroup()
@@ -141,6 +147,11 @@ struct ConnectionView: View {
                 RoundedRectangle(cornerRadius: 20)
                     .strokeBorder(.white.opacity(0.9), lineWidth: 2)
                     .frame(width: cutout, height: cutout)
+                    .onGeometryChange(for: CGRect.self) { proxy in
+                        proxy.frame(in: .global)
+                    } action: { newRect in
+                        scanCutoutRect = newRect
+                    }
                     .accessibilityHidden(true)
                 Text("将二维码放入取景框")
                     .font(MoteFont.body).foregroundStyle(.white)

@@ -329,6 +329,13 @@ public struct MoteBottomSheet<Content: View>: View {
         self.content = content()
     }
 
+    private var sheetShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: MoteMetrics.sheetRadius,
+            topTrailingRadius: MoteMetrics.sheetRadius
+        )
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             Capsule()
@@ -339,20 +346,16 @@ public struct MoteBottomSheet<Content: View>: View {
             content
         }
         .frame(maxWidth: layout.usesWideColumn ? layout.sheetMaxWidth : .infinity)
-        .background(MoteDesignTokens.surfaceRaised.color)
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: MoteMetrics.sheetRadius,
-                topTrailingRadius: MoteMetrics.sheetRadius
-            )
+        .background(
+            sheetShape
+                .fill(MoteDesignTokens.surfaceRaised.color)
+                .ignoresSafeArea(edges: .bottom)
         )
         .overlay {
             if layout.usesWideColumn {
-                UnevenRoundedRectangle(
-                    topLeadingRadius: MoteMetrics.sheetRadius,
-                    topTrailingRadius: MoteMetrics.sheetRadius
-                )
-                .strokeBorder(MoteDesignTokens.hair.color, lineWidth: MoteDesignTokens.Dimens.borderWidth)
+                sheetShape
+                    .strokeBorder(MoteDesignTokens.hair.color, lineWidth: MoteDesignTokens.Dimens.borderWidth)
+                    .ignoresSafeArea(edges: .bottom)
             }
         }
         .frame(maxWidth: .infinity, alignment: .bottom)

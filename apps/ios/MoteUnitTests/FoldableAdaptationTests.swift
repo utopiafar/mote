@@ -2,6 +2,7 @@ import MoteCentral
 import MoteCore
 import MoteDesign
 import MoteStorage
+import Network
 import SwiftUI
 import UIKit
 import WebKit
@@ -339,6 +340,279 @@ final class FoldableAdaptationTests: XCTestCase {
         )
     }
 
+    // MARK: - Review Finding 4: Switching CentralWeb route in wide split-pane reloads WKWebView URL
+
+    func testReviewFinding4SwitchingCentralWebRouteInSplitPaneReloadsWebViewURL() throws {
+        let server = try LoopbackHTMLServer()
+        defer { server.stop() }
+
+        let service = "dev.mote.ios.review4.\(UUID().uuidString)"
+        setenv("MOTE_TEST_CONNECTION_SERVICE", service, 1)
+        defer { unsetenv("MOTE_TEST_CONNECTION_SERVICE") }
+
+        let store = try MoteStorage.connectionStore()
+        try store.save(StoredConnection(
+            serverUrl: server.origin,
+            token: "review4-token",
+            credentialId: "review4-cred",
+            scope: "owner",
+            deviceId: "review4-dev",
+            deviceName: "Review4 Test",
+            connectedAt: Date()
+        ))
+        defer { try? store.clear() }
+
+        let box = CentralWebRouteBox(route: "#/plugins/climate", title: "气候地图", embedMode: "mobile")
+        let host = HostedView(
+            rootView: CentralWebRouteHarness(box: box),
+            size: CGSize(width: 951, height: 669),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular
+        )
+        defer { host.tearDown() }
+
+        let webView = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        let initialID = ObjectIdentifier(webView)
+        XCTAssertTrue(
+            host.waitUntil { webView.url?.absoluteString.contains("#/plugins/climate") == true },
+            "Initial WKWebView URL should point to climate plugin, got: \(webView.url?.absoluteString ?? "nil")"
+        )
+
+        // Direct split-pane switch from Plugin A -> Plugin B (without tearing down CentralWebShellView)
+        box.route = "#/plugins/ledger"
+        box.title = "消费账本"
+        box.embedMode = "mobile"
+        host.pump()
+
+        let afterSwitchB = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        XCTAssertEqual(ObjectIdentifier(afterSwitchB), initialID, "Switching plugin route should reuse the WKWebView")
+        XCTAssertTrue(
+            host.waitUntil { afterSwitchB.url?.absoluteString.contains("#/plugins/ledger") == true },
+            "Switching plugin page in split-pane must load the new URL instead of staying on \(afterSwitchB.url?.absoluteString ?? "nil")"
+        )
+
+        // Direct switch from Plugin B (mobile) -> 中央工作台 (shell)
+        box.route = "#/chat"
+        box.title = "中央工作台"
+        box.embedMode = "shell"
+        host.pump()
+
+        let afterSwitchShell = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        XCTAssertEqual(ObjectIdentifier(afterSwitchShell), initialID, "Switching mobile -> shell should reuse the WKWebView")
+        XCTAssertTrue(
+            host.waitUntil {
+                afterSwitchShell.url?.absoluteString.contains("embed=shell") == true
+                    && afterSwitchShell.url?.absoluteString.contains("#/chat") == true
+            },
+            "Switching to shell workbench must reload with embed=shell#/chat, got: \(afterSwitchShell.url?.absoluteString ?? "nil")"
+        )
+    }
+
+    // MARK: - Review Finding 6: Bottom sheets extend surfaceRaised through Face-ID bottom safe area
+
+    func testReviewFinding6BottomSheetBackgroundExtendsThroughFaceIDBottomSafeArea() throws {
+        let safeInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+        let sheetRoot = ZStack(alignment: .bottom) {
+            Color.black.opacity(0.6).ignoresSafeArea()
+            MoteBottomSheet {
+                Text("筛选条件")
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 180)
+            }
+        }
+        .environment(\.colorScheme, .light)
+
+        let sheetHost = HostedView(
+            rootView: sheetRoot,
+            size: CGSize(width: 402, height: 874),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular,
+            safeAreaInsets: safeInsets
+        )
+        defer { sheetHost.tearDown() }
+
+        let sheetImage = sheetHost.snapshot()
+        let scrimColor = try XCTUnwrap(sheetImage.pixelRGBA(at: CGPoint(x: 201, y: 120)))
+        let bodyColor = try XCTUnwrap(sheetImage.pixelRGBA(at: CGPoint(x: 201, y: 760)))
+        let bottomSafeColor = try XCTUnwrap(sheetImage.pixelRGBA(at: CGPoint(x: 201, y: 860)))
+
+        XCTAssertGreaterThan(bodyColor.distance(to: scrimColor), 0.15, "Sanity: sheet body must contrast with dark scrim")
+        XCTAssertLessThan(
+            bottomSafeColor.distance(to: bodyColor), 0.05,
+            "MoteBottomSheet must bleed its surfaceRaised background into the 34pt Face-ID bottom safe area (body=\(bodyColor), bottomSafe=\(bottomSafeColor), scrim=\(scrimColor))"
+        )
+
+        // Also check SharePanelView under Face-ID bottom safe area
+        let shareRoot = ZStack(alignment: .bottom) {
+            Color.black.opacity(0.6).ignoresSafeArea()
+            SharePanelView(
+                content: SharePanelContent(quote: "测试引用"),
+                note: .constant(""),
+                descriptionText: .constant(""),
+                isDescriptionExpanded: .constant(false),
+                saved: false,
+                errorMessage: nil,
+                saveEnabled: true,
+                onCancel: {},
+                onSave: {}
+            )
+        }
+        .environment(\.colorScheme, .light)
+
+        let shareHost = HostedView(
+            rootView: shareRoot,
+            size: CGSize(width: 402, height: 874),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular,
+            safeAreaInsets: safeInsets
+        )
+        defer { shareHost.tearDown() }
+
+        let shareImage = shareHost.snapshot()
+        let shareBody = try XCTUnwrap(shareImage.pixelRGBA(at: CGPoint(x: 201, y: 740)))
+        let shareBottomSafe = try XCTUnwrap(shareImage.pixelRGBA(at: CGPoint(x: 201, y: 860)))
+        XCTAssertLessThan(
+            shareBottomSafe.distance(to: shareBody), 0.05,
+            "SharePanelView must bleed surfaceRaised through Face-ID bottom safe area (body=\(shareBody), bottomSafe=\(shareBottomSafe))"
+        )
+    }
+
+    // MARK: - Connected QA Gate: CentralWebShell native back must not overlap WKWebView or steal landscape IME height
+
+    func testConnectedGateCentralWebShellBackButtonDoesNotOverlapWebViewAcrossOrientations() throws {
+        let service = "dev.mote.ios.webshell-gate.\(UUID().uuidString)"
+        setenv("MOTE_TEST_CONNECTION_SERVICE", service, 1)
+        defer { unsetenv("MOTE_TEST_CONNECTION_SERVICE") }
+
+        let store = try MoteStorage.connectionStore()
+        try store.save(StoredConnection(
+            serverUrl: "http://127.0.0.1:18499",
+            token: "gate-token",
+            credentialId: "gate-cred",
+            scope: "owner",
+            deviceId: "gate-dev",
+            deviceName: "Gate Test",
+            connectedAt: Date()
+        ))
+        defer { try? store.clear() }
+
+        let portraitSafe = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+        let host = HostedView(
+            rootView: CentralWebShellView(route: "#/chat", title: "中央工作台", embedMode: "shell", onBack: {}),
+            size: CGSize(width: 402, height: 874),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular,
+            safeAreaInsets: portraitSafe
+        )
+        defer { host.tearDown() }
+
+        let webViewPortrait = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        let initialID = ObjectIdentifier(webViewPortrait)
+        let portraitFrame = host.frameInWindow(webViewPortrait)
+        let effectivePortraitSafeTop = host.effectiveSafeAreaInsets.top
+        XCTAssertGreaterThanOrEqual(
+            portraitFrame.minY, effectivePortraitSafeTop + 43,
+            "In portrait shell mode, WKWebView must start below a non-overlapping 44pt native bar so '<' never overlaps WebView nav (minY=\(portraitFrame.minY), effectiveSafeTop=\(effectivePortraitSafeTop))"
+        )
+
+        // Transition live to compact phone landscape (874x402): native back must sit in a leading rail so ZERO vertical height is stolen!
+        let landscapeSafe = UIEdgeInsets(top: 0, left: 59, bottom: 21, right: 59)
+        host.resize(
+            to: CGSize(width: 874, height: 402),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .compact,
+            safeAreaInsets: landscapeSafe
+        )
+        let webViewLand = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        XCTAssertEqual(ObjectIdentifier(webViewLand), initialID, "Rotating CentralWebShellView to landscape must preserve exact WKWebView instance")
+        let landFrame = host.frameInWindow(webViewLand)
+        let effectiveLandSafe = host.effectiveSafeAreaInsets
+        XCTAssertGreaterThanOrEqual(
+            landFrame.minX, effectiveLandSafe.left + 44,
+            "In compact landscape shell mode, WKWebView must sit beside a leading native rail so '<' does not overlap WebView nav (minX=\(landFrame.minX), effectiveSafeLeft=\(effectiveLandSafe.left))"
+        )
+        XCTAssertLessThanOrEqual(
+            landFrame.minY, effectiveLandSafe.top + 2,
+            "In compact landscape shell mode, native chrome must NOT stack a top bar that steals scarce vertical height for landscape IME (minY=\(landFrame.minY), effectiveSafeTop=\(effectiveLandSafe.top))"
+        )
+
+        // Transition live to unfolded wide landscape (951x669) and back to portrait: repeat transition continuity!
+        host.resize(
+            to: CGSize(width: 951, height: 669),
+            horizontalSizeClass: .regular,
+            verticalSizeClass: .regular,
+            safeAreaInsets: UIEdgeInsets(top: 24, left: 0, bottom: 20, right: 0)
+        )
+        let webViewWide = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        XCTAssertEqual(ObjectIdentifier(webViewWide), initialID, "Unfolding CentralWebShellView must preserve WKWebView instance")
+        let wideFrame = host.frameInWindow(webViewWide)
+        let effectiveWideSafeTop = host.effectiveSafeAreaInsets.top
+        XCTAssertGreaterThanOrEqual(
+            wideFrame.minY, effectiveWideSafeTop + 43,
+            "In wide unfolded shell mode, WKWebView must sit below native top bar so '<' never overlaps sidebar 'm.' (minY=\(wideFrame.minY), effectiveSafeTop=\(effectiveWideSafeTop))"
+        )
+
+        host.resize(
+            to: CGSize(width: 402, height: 874),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular,
+            safeAreaInsets: portraitSafe
+        )
+        let webViewRefold = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        XCTAssertEqual(ObjectIdentifier(webViewRefold), initialID, "Repeat refold must preserve WKWebView instance")
+    }
+
+    // MARK: - iOS Medium 1: QR Scanner cutout mask aligns with stroke border under asymmetric safe areas
+
+    func testMedium1ScanViewfinderMaskAlignsWithStrokeBorderUnderAsymmetricSafeArea() throws {
+        setenv("MOTE_TEST_STATE", "scan", 1)
+        defer { unsetenv("MOTE_TEST_STATE") }
+
+        let asymmetricSafe = UIEdgeInsets(top: 80, left: 0, bottom: 10, right: 0)
+        let host = HostedView(
+            rootView: ConnectionView(),
+            size: CGSize(width: 402, height: 874),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular,
+            safeAreaInsets: asymmetricSafe
+        )
+        defer { host.tearDown() }
+
+        let image = host.snapshot()
+        // Scan vertical midline x=201 to locate the top and bottom white border lines (brightness > 0.75)
+        var whiteRows: [Int] = []
+        for y in 120..<760 {
+            if let px = image.pixelRGBA(at: CGPoint(x: 201, y: CGFloat(y))),
+               px.r > 0.75 && px.g > 0.75 && px.b > 0.75 {
+                whiteRows.append(y)
+            }
+        }
+        let topBorderY = try XCTUnwrap(whiteRows.first, "Could not locate white viewfinder top border")
+        let bottomBorderY = try XCTUnwrap(whiteRows.last, "Could not locate white viewfinder bottom border")
+
+        // Pixel 8pt INSIDE the white top border must be un-dimmed (brighter than pixel 8pt OUTSIDE above top border),
+        // AND pixel 8pt INSIDE the white bottom border must be un-dimmed (brighter than pixel 8pt OUTSIDE below bottom border).
+        let outsideTop = try XCTUnwrap(image.pixelRGBA(at: CGPoint(x: 201, y: CGFloat(topBorderY - 8))))
+        let insideTop = try XCTUnwrap(image.pixelRGBA(at: CGPoint(x: 201, y: CGFloat(topBorderY + 8))))
+        let insideBottom = try XCTUnwrap(image.pixelRGBA(at: CGPoint(x: 201, y: CGFloat(bottomBorderY - 8))))
+        let outsideBottom = try XCTUnwrap(image.pixelRGBA(at: CGPoint(x: 201, y: CGFloat(bottomBorderY + 8))))
+
+        XCTAssertGreaterThan(
+            insideTop.r - outsideTop.r, 0.01,
+            "Scan mask top cutout is misaligned with white border at y=\(topBorderY) (insideTop=\(insideTop), outsideTop=\(outsideTop))"
+        )
+        XCTAssertGreaterThan(
+            insideBottom.r - outsideBottom.r, 0.01,
+            "Scan mask bottom cutout is misaligned with white border at y=\(bottomBorderY) (insideBottom=\(insideBottom), outsideBottom=\(outsideBottom))"
+        )
+
+        // Verify landscape & portrait QR scanner preview rotation angles
+        XCTAssertEqual(QRScanner.Preview.rotationAngle(for: .portrait), 90)
+        XCTAssertEqual(QRScanner.Preview.rotationAngle(for: .portraitUpsideDown), 270)
+        XCTAssertEqual(QRScanner.Preview.rotationAngle(for: .landscapeLeft), 180)
+        XCTAssertEqual(QRScanner.Preview.rotationAngle(for: .landscapeRight), 0)
+    }
+
     // MARK: - Helpers
 
     private func sampleHomePresentation() -> HomePresentation {
@@ -390,6 +664,119 @@ final class FoldableAdaptationTests: XCTestCase {
     }
 }
 
+private final class LoopbackHTMLServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "dev.mote.ios.loopback-html")
+    let port: UInt16
+    var origin: String { "http://127.0.0.1:\(port)" }
+
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let nwListener = try NWListener(using: params)
+        listener = nwListener
+        let ready = DispatchSemaphore(value: 0)
+        nwListener.stateUpdateHandler = { state in
+            if case .ready = state { ready.signal() }
+            if case .failed = state { ready.signal() }
+        }
+        nwListener.newConnectionHandler = { connection in
+            Self.handle(connection, queue: DispatchQueue(label: "dev.mote.ios.loopback-html.conn"))
+        }
+        nwListener.start(queue: queue)
+        _ = ready.wait(timeout: .now() + 5)
+        guard let boundPort = nwListener.port?.rawValue else {
+            nwListener.cancel()
+            throw NSError(domain: "LoopbackHTMLServer", code: 1)
+        }
+        port = boundPort
+    }
+
+    func stop() {
+        listener.cancel()
+    }
+
+    private static func handle(_ connection: NWConnection, queue: DispatchQueue) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { _, _, _, _ in
+            let body = "<!doctype html><html><body>Mote Loopback Stub</body></html>"
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
+    }
+}
+
+@MainActor
+@Observable
+private final class CentralWebRouteBox {
+    var route: String
+    var title: String
+    var embedMode: String
+
+    init(route: String, title: String, embedMode: String) {
+        self.route = route
+        self.title = title
+        self.embedMode = embedMode
+    }
+}
+
+private struct CentralWebRouteHarness: View {
+    var box: CentralWebRouteBox
+
+    var body: some View {
+        CentralWebShellView(
+            route: box.route,
+            title: box.title,
+            embedMode: box.embedMode,
+            onBack: {}
+        )
+    }
+}
+
+private struct RGBAColor: CustomStringConvertible {
+    let r: CGFloat
+    let g: CGFloat
+    let b: CGFloat
+    let a: CGFloat
+
+    var description: String {
+        String(format: "rgba(%.3f,%.3f,%.3f,%.3f)", r, g, b, a)
+    }
+
+    func distance(to other: RGBAColor) -> CGFloat {
+        abs(r - other.r) + abs(g - other.g) + abs(b - other.b)
+    }
+}
+
+private extension UIImage {
+    func pixelRGBA(at point: CGPoint) -> RGBAColor? {
+        guard let cgImage else { return nil }
+        let px = Int(round(point.x * scale))
+        let py = Int(round(point.y * scale))
+        guard px >= 0, py >= 0, px < cgImage.width, py < cgImage.height else { return nil }
+        var data = [UInt8](repeating: 0, count: 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &data,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.draw(cgImage, in: CGRect(x: -px, y: -(cgImage.height - 1 - py), width: cgImage.width, height: cgImage.height))
+        return RGBAColor(
+            r: CGFloat(data[0]) / 255.0,
+            g: CGFloat(data[1]) / 255.0,
+            b: CGFloat(data[2]) / 255.0,
+            a: CGFloat(data[3]) / 255.0
+        )
+    }
+}
+
 @MainActor
 private final class HostedView {
     private let window: UIWindow
@@ -400,7 +787,8 @@ private final class HostedView {
         rootView: V,
         size: CGSize,
         horizontalSizeClass: UserInterfaceSizeClass,
-        verticalSizeClass: UserInterfaceSizeClass
+        verticalSizeClass: UserInterfaceSizeClass,
+        safeAreaInsets: UIEdgeInsets? = nil
     ) {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         if let scene {
@@ -412,7 +800,14 @@ private final class HostedView {
         container = UIViewController()
         container.view.frame = CGRect(origin: .zero, size: size)
         let hosting = UIHostingController(rootView: rootView)
-        hosting.safeAreaRegions = []
+        if let safeAreaInsets {
+            // Reset window's inherited simulator safe area by clearing hosting regions? No: keep safeAreaRegions
+            // and apply explicit additionalSafeAreaInsets relative to window so Face-ID insets are deterministic.
+            hosting.safeAreaRegions = .all
+            container.additionalSafeAreaInsets = safeAreaInsets
+        } else {
+            hosting.safeAreaRegions = []
+        }
         controller = hosting
         container.addChild(hosting)
         hosting.view.frame = container.view.bounds
@@ -428,13 +823,44 @@ private final class HostedView {
     func resize(
         to size: CGSize,
         horizontalSizeClass: UserInterfaceSizeClass,
-        verticalSizeClass: UserInterfaceSizeClass
+        verticalSizeClass: UserInterfaceSizeClass,
+        safeAreaInsets: UIEdgeInsets? = nil
     ) {
         window.frame = CGRect(origin: .zero, size: size)
         container.view.frame = CGRect(origin: .zero, size: size)
         controller.view.frame = CGRect(origin: .zero, size: size)
+        if let safeAreaInsets {
+            container.additionalSafeAreaInsets = safeAreaInsets
+        }
         applyTraits(horizontalSizeClass: horizontalSizeClass, verticalSizeClass: verticalSizeClass)
         pumpLayout()
+    }
+
+    func pump() {
+        pumpLayout()
+    }
+
+    func waitUntil(timeout: TimeInterval = 2.0, condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        return condition()
+    }
+
+    var effectiveSafeAreaInsets: UIEdgeInsets {
+        controller.view.safeAreaInsets
+    }
+
+    func snapshot() -> UIImage {
+        pumpLayout()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: window.bounds.size, format: format)
+        return renderer.image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
     }
 
     func tearDown() {

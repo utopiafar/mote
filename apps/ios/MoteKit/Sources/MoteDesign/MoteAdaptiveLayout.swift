@@ -124,9 +124,13 @@ public extension EnvironmentValues {
 
 /// Full-screen adaptive root wrapper that measures the live scene bounds synchronously
 /// and injects `MoteAdaptiveLayout` into the SwiftUI environment.
+/// Scene height ignores the software keyboard so focusing a text input on unfolded
+/// landscape or tablet displays never collapses two-pane layouts while preserving
+/// native keyboard avoidance for child content.
 public struct MoteAdaptiveScreen<Content: View>: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var sceneSize: CGSize = .zero
     private let content: (MoteAdaptiveLayout) -> Content
 
     public init(@ViewBuilder content: @escaping (MoteAdaptiveLayout) -> Content) {
@@ -134,16 +138,43 @@ public struct MoteAdaptiveScreen<Content: View>: View {
     }
 
     public var body: some View {
-        GeometryReader { proxy in
-            let layout = MoteAdaptiveLayout(
-                size: proxy.size,
-                horizontalSizeClass: horizontalSizeClass,
-                verticalSizeClass: verticalSizeClass
-            )
-            content(layout)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .environment(\.moteAdaptiveLayout, layout)
+        ZStack {
+            GeometryReader { sceneProxy in
+                Color.clear
+                    .onAppear { sceneSize = sceneProxy.size }
+                    .onChange(of: sceneProxy.size) { _, newSize in
+                        sceneSize = newSize
+                    }
+            }
+            .ignoresSafeArea(.keyboard)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            GeometryReader { contentProxy in
+                let resolvedSize = Self.resolveSceneSize(
+                    contentSize: contentProxy.size,
+                    keyboardIgnoredSceneSize: sceneSize
+                )
+                let layout = MoteAdaptiveLayout(
+                    size: resolvedSize,
+                    horizontalSizeClass: horizontalSizeClass,
+                    verticalSizeClass: verticalSizeClass
+                )
+                content(layout)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environment(\.moteAdaptiveLayout, layout)
+            }
         }
+    }
+
+    public static func resolveSceneSize(contentSize: CGSize, keyboardIgnoredSceneSize: CGSize) -> CGSize {
+        guard keyboardIgnoredSceneSize.width > 0, keyboardIgnoredSceneSize.height > 0 else {
+            return contentSize
+        }
+        if abs(keyboardIgnoredSceneSize.width - contentSize.width) < 1 {
+            return CGSize(width: contentSize.width, height: keyboardIgnoredSceneSize.height)
+        }
+        return contentSize
     }
 }
 

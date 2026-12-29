@@ -527,12 +527,13 @@ private struct MemoryCorrectionSheet: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(MoteDesignTokens.surfaceRaised.color)
-        .clipShape(
+        .background(
             UnevenRoundedRectangle(
                 topLeadingRadius: MoteMetrics.sheetRadius,
                 topTrailingRadius: MoteMetrics.sheetRadius
             )
+            .fill(MoteDesignTokens.surfaceRaised.color)
+            .ignoresSafeArea(edges: .bottom)
         )
         .sheet(item: $editing) { field in
             validityEditor(field)

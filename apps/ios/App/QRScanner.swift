@@ -33,12 +33,20 @@ struct QRScanner: UIViewRepresentable {
             } else {
                 allowed = status == .authorized
             }
-            if allowed && !Task.isCancelled { engine.start() }
+            if allowed && !Task.isCancelled {
+                engine.start { [weak view] in
+                    Task { @MainActor in
+                        view?.updateVideoOrientation()
+                    }
+                }
+            }
         }
         return view
     }
 
-    func updateUIView(_ uiView: Preview, context: Context) {}
+    func updateUIView(_ uiView: Preview, context: Context) {
+        uiView.updateVideoOrientation()
+    }
 
     static func dismantleUIView(_ uiView: Preview, coordinator: ()) {
         uiView.startTask?.cancel()
@@ -50,12 +58,43 @@ struct QRScanner: UIViewRepresentable {
         var startTask: Task<Void, Never>?
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+
         override init(frame: CGRect) {
             super.init(frame: frame)
             previewLayer.backgroundColor = UIColor(red: 20 / 255, green: 19 / 255, blue: 18 / 255, alpha: 1).cgColor
             previewLayer.videoGravity = .resizeAspectFill
         }
+
         required init?(coder: NSCoder) { nil }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            updateVideoOrientation()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            updateVideoOrientation()
+        }
+
+        func updateVideoOrientation() {
+            guard let connection = previewLayer.connection else { return }
+            let orientation = window?.windowScene?.interfaceOrientation ?? .portrait
+            let angle = Self.rotationAngle(for: orientation)
+            if connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle {
+                connection.videoRotationAngle = angle
+            }
+        }
+
+        static func rotationAngle(for orientation: UIInterfaceOrientation) -> CGFloat {
+            switch orientation {
+            case .portrait: 90
+            case .portraitUpsideDown: 270
+            case .landscapeLeft: 180
+            case .landscapeRight: 0
+            default: 90
+            }
+        }
     }
 }
 
@@ -69,7 +108,7 @@ final class CameraEngine: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unc
         self.onCode = onCode
     }
 
-    func start() {
+    func start(onConfigured: (@Sendable () -> Void)? = nil) {
         queue.async { [self] in
             guard let device = AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { return }
@@ -82,6 +121,7 @@ final class CameraEngine: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unc
             output.metadataObjectTypes = [.qr]
             session.commitConfiguration()
             session.startRunning()
+            onConfigured?()
         }
     }
 

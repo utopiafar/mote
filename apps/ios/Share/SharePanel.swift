@@ -114,12 +114,14 @@ struct SharePanelView: View {
             }
         }
         .frame(maxWidth: 560)
-        .background(MoteDesignTokens.surfaceRaised.color)
-        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24))
+        .background(
+            UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24)
+                .fill(MoteDesignTokens.surfaceRaised.color)
+                .ignoresSafeArea(edges: .bottom)
+        )
         .overlay {
             if saved {
                 doneOverlay
-                    .clipShape(UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24))
             }
         }
         .frame(maxWidth: .infinity)
@@ -365,7 +367,11 @@ struct SharePanelView: View {
                 .foregroundStyle(MoteDesignTokens.ink.color)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(MoteDesignTokens.surfaceRaised.color)
+        .background(
+            UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24)
+                .fill(MoteDesignTokens.surfaceRaised.color)
+                .ignoresSafeArea(edges: .bottom)
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("mote-share-done")
     }

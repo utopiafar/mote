@@ -110,12 +110,22 @@ private struct CentralWebViewRepresentable: UIViewRepresentable {
         webView.backgroundColor = .clear
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         holder.webView = webView
+        context.coordinator.lastLoadedURL = url
         webView.load(URLRequest(url: url))
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         holder.webView = webView
+        context.coordinator.serverUrl = serverUrl
+        context.coordinator.onGoBack = onGoBack
+        context.coordinator.onStartRecording = onStartRecording
+        context.coordinator.onShare = onShare
+        context.coordinator.onError = onError
+        if context.coordinator.lastLoadedURL != url {
+            context.coordinator.lastLoadedURL = url
+            webView.load(URLRequest(url: url))
+        }
     }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
@@ -124,11 +134,12 @@ private struct CentralWebViewRepresentable: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        private let serverUrl: String
-        private let onGoBack: @MainActor () -> Void
-        private let onStartRecording: (@MainActor () -> Void)?
-        private let onShare: @MainActor (String?, String?, String?) -> Void
-        private let onError: @MainActor (String?) -> Void
+        var serverUrl: String
+        var lastLoadedURL: URL?
+        var onGoBack: @MainActor () -> Void
+        var onStartRecording: (@MainActor () -> Void)?
+        var onShare: @MainActor (String?, String?, String?) -> Void
+        var onError: @MainActor (String?) -> Void
 
         init(
             serverUrl: String,
@@ -221,29 +232,7 @@ struct CentralWebShellView: View {
         let connection = (try? MoteStorage.connectionStore().read()) ?? nil
         let bundledRoot = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "mote-web")?
             .deletingLastPathComponent()
-        VStack(spacing: 0) {
-            if embedMode == "mobile" || connection == nil {
-                HStack(spacing: 8) {
-                    MoteIconButton(icon: .back, label: "返回") {
-                        holder.handleBack(orDismiss: onBack)
-                    }
-                    Text(title)
-                        .font(MoteFont.body.weight(.semibold))
-                        .foregroundStyle(MoteDesignTokens.ink.color)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    if connection != nil {
-                        MoteIconButton(icon: .refresh, label: "刷新") {
-                            errorMessage = nil
-                            holder.reload()
-                        }
-                    }
-                }
-                .padding(.horizontal, 6)
-                .frame(height: 44)
-                .background(MoteDesignTokens.surface.color)
-            }
-
+        MoteAdaptiveScreen { layout in
             if let connection,
                let targetURL = CentralWebRouteGuard.buildShellURL(
                    serverUrl: connection.serverUrl,
@@ -263,51 +252,121 @@ struct CentralWebShellView: View {
                     policyRevision: policyRev > 0 ? policyRev : nil
                 )
                 let js = CentralWebBridgeScript.makeBootstrapJS(auth: auth, captureStatus: status)
+                let useLeadingRail = embedMode == "shell" && layout.isCompactHeight
+                let chromeLayout = useLeadingRail
+                    ? AnyLayout(HStackLayout(spacing: 0))
+                    : AnyLayout(VStackLayout(spacing: 0))
 
-                ZStack(alignment: .top) {
-                    CentralWebViewRepresentable(
-                        url: targetURL,
-                        serverUrl: connection.serverUrl,
-                        bootstrapJS: js,
-                        bundledRoot: bundledRoot,
-                        holder: holder,
-                        onGoBack: { holder.handleBack(orDismiss: onBack) },
-                        onStartRecording: onStartRecording,
-                        onShare: { title, text, url in presentShare(title: title, text: text, url: url) },
-                        onError: { errorMessage = $0 }
-                    )
-                    if let errorMessage {
-                        MoteNotice(tone: .warning, icon: .alert, title: errorMessage, actionTitle: "重试") {
-                            self.errorMessage = nil
-                            holder.reload()
+                chromeLayout {
+                    connectedChrome(useLeadingRail: useLeadingRail)
+
+                    ZStack(alignment: .top) {
+                        CentralWebViewRepresentable(
+                            url: targetURL,
+                            serverUrl: connection.serverUrl,
+                            bootstrapJS: js,
+                            bundledRoot: bundledRoot,
+                            holder: holder,
+                            onGoBack: { holder.handleBack(orDismiss: onBack) },
+                            onStartRecording: onStartRecording,
+                            onShare: { title, text, url in presentShare(title: title, text: text, url: url) },
+                            onError: { errorMessage = $0 }
+                        )
+                        if let errorMessage {
+                            MoteNotice(tone: .warning, icon: .alert, title: errorMessage, actionTitle: "重试") {
+                                self.errorMessage = nil
+                                holder.reload()
+                            }
+                            .padding(MoteMetrics.pageMargin)
                         }
-                        .padding(MoteMetrics.pageMargin)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .overlay(alignment: .topLeading) {
-                    if embedMode == "shell" {
+                .background(MoteDesignTokens.background.color.ignoresSafeArea())
+            } else {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
                         MoteIconButton(icon: .back, label: "返回") {
                             holder.handleBack(orDismiss: onBack)
                         }
-                        .padding(.leading, 4)
-                        .padding(.top, 2)
+                        Text(title)
+                            .font(MoteFont.body.weight(.semibold))
+                            .foregroundStyle(MoteDesignTokens.ink.color)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
                     }
-                }
-            } else {
-                VStack(spacing: 12) {
-                    MoteMark()
-                    Text("尚未连接中央")
-                        .font(MoteFont.title)
-                        .foregroundStyle(MoteDesignTokens.ink.color)
-                    if let onOpenConnection {
-                        MoteCapsuleButton("连接 Mote", style: .primary, action: onOpenConnection)
+                    .padding(.horizontal, 6)
+                    .frame(height: 44)
+                    .background(MoteDesignTokens.surface.color)
+
+                    VStack(spacing: 12) {
+                        MoteMark()
+                        Text("尚未连接中央")
+                            .font(MoteFont.title)
+                            .foregroundStyle(MoteDesignTokens.ink.color)
+                        if let onOpenConnection {
+                            MoteCapsuleButton("连接 Mote", style: .primary, action: onOpenConnection)
+                        }
                     }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .padding(24)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(MoteDesignTokens.background.color.ignoresSafeArea())
             }
         }
-        .background(MoteDesignTokens.background.color.ignoresSafeArea())
+    }
+
+    @ViewBuilder
+    private func connectedChrome(useLeadingRail: Bool) -> some View {
+        if useLeadingRail {
+            // In compact-height phone landscape, place native navigation in a slim leading rail
+            // so the back control never overlaps WebView navigation and steals zero vertical height
+            // from the WebView when the software keyboard is open.
+            HStack(spacing: 0) {
+                VStack(spacing: 4) {
+                    MoteIconButton(icon: .back, label: "返回") {
+                        holder.handleBack(orDismiss: onBack)
+                    }
+                    MoteIconButton(icon: .refresh, label: "刷新") {
+                        errorMessage = nil
+                        holder.reload()
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 4)
+                .frame(width: 48)
+                .frame(maxHeight: .infinity)
+                .background(MoteDesignTokens.surface.color)
+
+                Rectangle()
+                    .fill(MoteDesignTokens.hair.color)
+                    .frame(width: MoteDesignTokens.Dimens.borderWidth)
+            }
+        } else {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    MoteIconButton(icon: .back, label: "返回") {
+                        holder.handleBack(orDismiss: onBack)
+                    }
+                    Text(title)
+                        .font(MoteFont.body.weight(.semibold))
+                        .foregroundStyle(MoteDesignTokens.ink.color)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    MoteIconButton(icon: .refresh, label: "刷新") {
+                        errorMessage = nil
+                        holder.reload()
+                    }
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 44)
+                .background(MoteDesignTokens.surface.color)
+
+                Rectangle()
+                    .fill(MoteDesignTokens.hair.color)
+                    .frame(height: MoteDesignTokens.Dimens.borderWidth)
+            }
+        }
     }
 
     private func presentShare(title: String?, text: String?, url: String?) {
