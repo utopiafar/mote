@@ -140,11 +140,12 @@ export function TimeAllocationPage({ api }: { api: Api }) {
     <div className="page-shell time-plugin-page">
       <style>{`
         .time-plugin-page { max-width: 1080px; margin: 0 auto; padding: 24px 20px 64px; display: flex; flex-direction: column; gap: 18px; }
+        :root[data-embed="mobile"] .time-plugin-page { padding: 0 0 24px; }
         .ta-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
         .ta-head h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 8px; }
         .ta-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-        .ta-controls input, .ta-row select { padding: 6px 10px; border-radius: var(--mote-radius-control, 8px); border: 1px solid var(--mote-control-border, #e2e8f0); background: var(--mote-surface, #fff); color: inherit; }
-        .ta-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+        .ta-controls input, .ta-row select { padding: 6px 10px; min-width: 0; max-width: 100%; border-radius: var(--mote-radius-control, 8px); border: 1px solid var(--mote-control-border, #e2e8f0); background: var(--mote-surface, #fff); color: inherit; }
+        .ta-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 12px; }
         .ta-card { padding: 14px 16px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); }
         .ta-card small { color: var(--mote-muted, #64748b); display: block; margin-bottom: 4px; }
         .ta-card strong { font-size: 20px; }
@@ -152,7 +153,9 @@ export function TimeAllocationPage({ api }: { api: Api }) {
         .ta-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; font-size: 13px; }
         .ta-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
         .ta-list { display: flex; flex-direction: column; gap: 10px; }
-        .ta-row { padding: 12px 14px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+        .ta-row { padding: 12px 14px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+        .ta-row > div:first-child { min-width: 0; flex: 1 1 180px; overflow-wrap: anywhere; }
+        .ta-row > div:last-child { flex-wrap: wrap; max-width: 100%; }
       `}</style>
 
       <header className="ta-head">

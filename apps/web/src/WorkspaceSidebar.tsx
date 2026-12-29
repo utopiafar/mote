@@ -213,10 +213,16 @@ const sidebarStyles=`
   html:has(.app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar) {
     --workspace-rail-width: 72px;
   }
+  :root[data-embed="shell"]:has(.app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar) {
+    --workspace-rail-width: calc(72px + env(safe-area-inset-left));
+  }
   .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar {
     width: var(--workspace-rail-width);
     padding: 16px 6px;
     gap: 16px;
+  }
+  :root[data-embed="shell"] .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar {
+    padding: max(16px, env(safe-area-inset-top)) 6px max(16px, env(safe-area-inset-bottom)) calc(6px + env(safe-area-inset-left));
   }
   .app-shell[data-navigation]:not([data-navigation=top]):has(> .workspace-sidebar) > .main {
     width: calc(100% - var(--workspace-rail-width));

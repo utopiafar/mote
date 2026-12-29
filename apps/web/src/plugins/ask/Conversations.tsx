@@ -371,6 +371,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
     const observer = new ResizeObserver(() => {
       if (!target && scrollToBottom.current) container.scrollTop = container.scrollHeight;
     });
+    observer.observe(container);
     observer.observe(container.firstElementChild);
     return () => observer.disconnect();
   }, [target]);

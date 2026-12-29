@@ -63,6 +63,8 @@
 .sp-negative { background: var(--mote-danger-tint); }
 .sp-warm { color: var(--mote-warning); }
 .sp-filters { position: sticky; top: 62px; z-index: 4; background: var(--mote-background); padding: 8px 0; }
+:root[data-embed="mobile"] .spending-plugin-page { padding: 0 0 24px; }
+:root[data-embed="mobile"] .sp-filters { top: 0; }
 .sp-filters .sp-tonal { border-radius: var(--mote-radius-pill); }
 
 .sp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-gap); }

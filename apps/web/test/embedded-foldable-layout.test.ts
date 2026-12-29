@@ -1,0 +1,463 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { JSDOM } from 'jsdom';
+import { configureLocale } from '@mote/shared/i18n';
+import { PresentationSurface } from '../src/presentation';
+import { WorkspaceMenu, WorkspaceSidebar } from '../src/WorkspaceSidebar';
+import type { WorkspaceNavItem } from '../src/navigation';
+import { TimeAllocationPage } from '../src/plugins/time-allocation/TimeAllocationPage';
+import { BrowsingFootprintPage } from '../src/plugins/browsing-footprint/BrowsingFootprintPage';
+import { ClimateMapPage } from '../src/plugins/climate-map/ClimateMapPage';
+import type { Api } from '../src/api';
+import { at, chatDom, chatId, chatPath, generatedApi, turnId } from './fixtures/chat-dom';
+
+configureLocale(() => 'zh-CN');
+
+const srcDir = resolve(fileURLToPath(new URL('../src', import.meta.url)));
+const readSrc = (rel: string) => readFileSync(resolve(srcDir, rel), 'utf8');
+
+/** Extracts the balanced bodies of all `@media (<query>) { ... }` blocks matching `queryPattern`. */
+function mediaBlocks(css: string, queryPattern: RegExp): string {
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const out: string[] = [];
+  const re = /@media\s*([^{]+)\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(clean))) {
+    const query = m[1]!.trim().replace(/^\(|\)$/g, '').trim();
+    if (!queryPattern.test(query)) continue;
+    let i = m.index + m[0].length;
+    let depth = 1;
+    const start = i;
+    while (i < clean.length && depth > 0) {
+      if (clean[i] === '{') depth++;
+      else if (clean[i] === '}') depth--;
+      i++;
+    }
+    out.push(clean.slice(start, i - 1));
+  }
+  return out.join('\n');
+}
+
+/** Asserts that `css` declares an exact selector rule whose body matches `bodyPattern`. */
+function assertCssRule(css: string, selector: string, bodyPattern: RegExp, label?: string) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+  const re = new RegExp(`(?:^|[},;\\s])${escaped}\\s*\\{([^}]*)\\}`, 'gm');
+  const matches = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(re)];
+  assert.ok(matches.length > 0, `${label ?? selector}: rule not found`);
+  assert.ok(
+    matches.some(m => bodyPattern.test(m[1]!)),
+    `${label ?? selector}: unexpected declaration body`,
+  );
+}
+
+let activeUnmount: (() => Promise<void>) | null = null;
+
+async function mountShell(
+  t: TestContext,
+  opts: {
+    embed?: 'mobile' | 'shell';
+    page: string;
+    content: React.ReactNode;
+    withEvidenceReader?: boolean;
+  },
+) {
+  if (activeUnmount) await activeUnmount();
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root"></div></body></html>', {
+    url: 'http://localhost/',
+    pretendToBeVisual: true,
+  });
+  const d = dom.window.document;
+  if (opts.embed) d.documentElement.dataset.embed = opts.embed;
+  const globals = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: dom.window,
+    document: d,
+    HTMLElement: dom.window.HTMLElement,
+    localStorage: dom.window.localStorage,
+    sessionStorage: dom.window.sessionStorage,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })) {
+    globals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+  const root = createRoot(d.querySelector('#root')!);
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    if (activeUnmount === close) activeUnmount = null;
+    await act(async () => root.unmount());
+    for (const [key, value] of globals) {
+      if (value) Object.defineProperty(globalThis, key, value);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    dom.window.close();
+  };
+  activeUnmount = close;
+  t.after(close);
+
+  const mobileEmbed = opts.embed === 'mobile';
+  const navGroups: { daily: WorkspaceNavItem[]; manage: WorkspaceNavItem[] } = { daily: [], manage: [] };
+  const dummyApi = { request: async () => ({}) } as unknown as Api;
+
+  await act(async () => {
+    root.render(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(
+          PresentationSurface,
+          {
+            navigation: () =>
+              !mobileEmbed
+                ? React.createElement(WorkspaceSidebar, { groups: navGroups, page: opts.page as never, onPage: () => {}, api: dummyApi })
+                : null,
+            toolbar: !mobileEmbed
+              ? React.createElement(
+                  'header',
+                  { className: 'topbar' },
+                  React.createElement(WorkspaceMenu, {
+                    groups: navGroups,
+                    page: opts.page as never,
+                    onPage: () => true,
+                    pageLabel: 'Mote',
+                    api: dummyApi,
+                  }),
+                  React.createElement('span', { className: 'breadcrumb' }, React.createElement('strong', null, 'Mote')),
+                  React.createElement(
+                    'div',
+                    { className: 'topbar-actions' },
+                    React.createElement('div', { className: 'global-retrieval' }, React.createElement('input', { type: 'search', 'aria-label': '搜索' })),
+                    React.createElement('button', { type: 'button', className: 'button quick-note' }, '记录'),
+                  ),
+                )
+              : null,
+            footer: null,
+          },
+          React.createElement(
+            'div',
+            { 'data-page': opts.page, 'data-session': 'ready', className: 'content' },
+            React.createElement('div', { className: 'workspace-tools' }, React.createElement('div', { className: 'workspace-range' })),
+            opts.content,
+          ),
+        ),
+        opts.withEvidenceReader
+          ? React.createElement(
+              'div',
+              { className: 'modal-backdrop evidence-reader-backdrop' },
+              React.createElement(
+                'section',
+                { className: 'modal evidence-modal evidence-reader' },
+                React.createElement('div', { className: 'evidence-dock' }, React.createElement('a', { className: 'evidence-ask' }, 'Ask')),
+              ),
+            )
+          : null,
+      ),
+    );
+  });
+
+  const inlineCss = () => [...d.querySelectorAll('style')].map(el => el.textContent ?? '').join('\n');
+  const el = (selector: string) => {
+    const node = d.querySelector(selector);
+    assert.ok(node, `Missing rendered element: ${selector}`);
+    return node;
+  };
+  return { d, el, inlineCss };
+}
+
+test('Control: desktop and standard mobile (no data-embed) keep existing layout rules and never match embedded overrides', async t => {
+  const styles = readSrc('styles.css');
+  const workspace = readSrc('workspace.css');
+  const chat = readSrc('chat-page.css');
+
+  // Existing desktop & standard mobile rules stay intact
+  assertCssRule(workspace, '.app-shell[data-navigation] .content[data-page=archive]', /padding:\s*34px 42px 70px/);
+  assertCssRule(mediaBlocks(workspace, /^max-width:\s*560px$/), '.app-shell[data-navigation] .content[data-page=archive]', /padding:\s*27px 20px 60px/);
+  assertCssRule(styles, '.evidence-reader-backdrop', /top:\s*61px;[\s\S]*left:\s*var\(--mote-sidebar-width\)/);
+  assertCssRule(mediaBlocks(styles, /^max-width:\s*760px$/), '.evidence-reader-backdrop', /left:\s*0;\s*top:\s*65px/);
+  assertCssRule(styles, '.connect-modal', /width:\s*min\(440px,\s*100%\)/);
+  assertCssRule(mediaBlocks(styles, /^max-width:\s*760px$/), '.connect-modal', /width:\s*min\(425px,\s*100%\)/);
+  assertCssRule(chat, '.chat-page.conversation-layout', /height:\s*max\(380px,\s*calc\(100dvh - 61px\)\)/);
+  assertCssRule(mediaBlocks(chat, /^max-width:\s*760px$/), '.chat-page.conversation-layout', /height:\s*max\(350px,\s*calc\(100dvh - 65px\)\)/);
+  assertCssRule(chat, '.chat-page .chat-compose-form textarea', /var\(--mote-font-body\)/, 'desktop fine-pointer textarea keeps body token');
+  assertCssRule(chat, '.chat-composer-area', /padding-block:\s*10px max\(24px,\s*env\(safe-area-inset-bottom\)\)/);
+
+  // Real non-embedded DOM never matches embedded selectors
+  const normal = await mountShell(t, {
+    page: 'ask',
+    withEvidenceReader: true,
+    content: React.createElement('section', { className: 'conversation-layout chat-page' }),
+  });
+  assert.equal(normal.el('.content').matches(':root[data-embed="mobile"] .app-shell[data-navigation] > .main .content:not(:has(> .chat-page))'), false);
+  assert.equal(normal.el('.evidence-reader-backdrop').matches(':root[data-embed="mobile"] .evidence-reader-backdrop'), false);
+  assert.equal(normal.el('.chat-page').matches(':root[data-embed] .chat-page.conversation-layout'), false);
+  assert.equal(normal.d.documentElement.matches(':root[data-embed="shell"]:has(.app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar)'), false);
+});
+
+test('W1: embed=mobile targets real PresentationSurface portal outlet, overrides !important gutters, and prevents double padding', async t => {
+  const styles = readSrc('styles.css');
+  const spendingCss = readSrc('plugins/spending-ledger/spending-ledger.css');
+
+  // Dead pre-fix selectors must not return
+  assert.doesNotMatch(styles, /:root\[data-embed="mobile"\]\s*\.app-shell\s*\{\s*grid-template-columns:/);
+  assert.doesNotMatch(styles, /:root\[data-embed="mobile"\]\s*\.app-shell\s*>\s*\.main\s*>\s*\.content\b/);
+
+  // Real selector contracts (using max() so host pre-padded env==0 never double-pads)
+  const mainSel = ':root[data-embed="mobile"] .app-shell[data-navigation] > .main';
+  const contentSel = ':root[data-embed="mobile"] .app-shell[data-navigation] > .main .content:not(:has(> .chat-page))';
+  assertCssRule(styles, mainSel, /width:\s*100%;\s*margin-left:\s*0/);
+  assertCssRule(
+    styles,
+    contentSel,
+    /padding:\s*max\(14px,\s*env\(safe-area-inset-top\)\)\s+max\(16px,\s*env\(safe-area-inset-right\)\)\s+max\(28px,\s*env\(safe-area-inset-bottom\)\)\s+max\(16px,\s*env\(safe-area-inset-left\)\)\s*!important;\s*max-width:\s*100%\s*!important/,
+  );
+  assertCssRule(
+    mediaBlocks(styles, /^min-width:\s*761px$/),
+    contentSel,
+    /padding:\s*max\(16px,\s*env\(safe-area-inset-top\)\)\s+max\(24px,\s*env\(safe-area-inset-right\)\)\s+max\(32px,\s*env\(safe-area-inset-bottom\)\)\s+max\(24px,\s*env\(safe-area-inset-left\)\)\s*!important/,
+  );
+  assertCssRule(spendingCss, ':root[data-embed="mobile"] .spending-plugin-page', /padding:\s*0 0 24px/);
+
+  // Verify selectors against actual rendered PresentationSurface portal DOM
+  const ext = await mountShell(t, { embed: 'mobile', page: 'extensions', content: React.createElement('div', null, 'extensions') });
+  assert.equal(ext.d.querySelector('.app-shell > .main > .content'), null, 'PresentationSurface wraps .content inside .presentation-content-outlet > div');
+  assert.ok(ext.d.querySelector('.app-shell > .main > .presentation-content-outlet > div > .content'));
+  assert.equal(ext.el('.main').matches(mainSel), true);
+  assert.equal(ext.el('.content').matches(contentSel), true);
+
+  // Chat .content[data-page="ask"]:has(> .chat-page) must remain excluded so padding:0 !important stays intact
+  const chat = await mountShell(t, {
+    embed: 'mobile',
+    page: 'ask',
+    content: React.createElement('section', { className: 'conversation-layout chat-page' }),
+  });
+  assert.equal(chat.el('.content').matches(contentSel), false);
+  assert.equal(chat.el('.content').matches('.content[data-page="ask"]:has(> .chat-page)'), true);
+
+  // Real TimeAllocationPage & BrowsingFootprintPage remove inner horizontal/top double padding in embed=mobile
+  const pendingApi = { request: async () => new Promise(() => {}), raw: async () => new Promise(() => {}) } as unknown as Api;
+  const ta = await mountShell(t, { embed: 'mobile', page: 'timeAllocation', content: React.createElement(TimeAllocationPage, { api: pendingApi }) });
+  assertCssRule(ta.inlineCss(), ':root[data-embed="mobile"] .time-plugin-page', /padding:\s*0 0 24px/);
+  assert.equal(ta.el('.time-plugin-page').matches(':root[data-embed="mobile"] .time-plugin-page'), true);
+
+  const bf = await mountShell(t, {
+    embed: 'mobile',
+    page: 'browsingFootprint',
+    content: React.createElement(BrowsingFootprintPage, { api: pendingApi, onOpen: () => {} }),
+  });
+  assertCssRule(bf.inlineCss(), ':root[data-embed="mobile"] .insight-plugin-page', /padding:\s*0 0 24px/);
+  assert.equal(bf.el('.insight-plugin-page').matches(':root[data-embed="mobile"] .insight-plugin-page'), true);
+});
+
+test('W2: EvidenceReader fills embed=mobile viewport without top/left gaps, honors dock safe-area, and tracks embed=shell rail/topbar insets', async t => {
+  const styles = readSrc('styles.css');
+  const mobileBackdropSel = ':root[data-embed="mobile"] .evidence-reader-backdrop';
+  const shellBackdropSel = ':root[data-embed="shell"] .evidence-reader-backdrop';
+
+  assertCssRule(
+    styles,
+    mobileBackdropSel,
+    /top:\s*0;\s*left:\s*0;\s*padding:\s*max\(16px,\s*env\(safe-area-inset-top\)\)\s+max\(16px,\s*env\(safe-area-inset-right\)\)\s+0\s+max\(16px,\s*env\(safe-area-inset-left\)\)/,
+  );
+  assertCssRule(
+    mediaBlocks(styles, /^min-width:\s*761px$/),
+    mobileBackdropSel,
+    /padding:\s*max\(20px,\s*env\(safe-area-inset-top\)\)\s+max\(24px,\s*env\(safe-area-inset-right\)\)\s+0\s+max\(24px,\s*env\(safe-area-inset-left\)\)/,
+  );
+  assertCssRule(styles, '.evidence-dock', /padding:\s*12px 0 max\(16px,\s*env\(safe-area-inset-bottom\)\)/);
+  assertCssRule(
+    mediaBlocks(styles, /^min-width:\s*761px$/),
+    shellBackdropSel,
+    /top:\s*calc\(61px \+ max\(0px,\s*env\(safe-area-inset-top\) - 10px\)\)/,
+  );
+  assertCssRule(
+    mediaBlocks(styles, /^max-width:\s*760px$/),
+    shellBackdropSel,
+    /top:\s*calc\(65px \+ max\(0px,\s*env\(safe-area-inset-top\) - 12px\)\)/,
+  );
+
+  const mobile = await mountShell(t, { embed: 'mobile', page: 'archive', withEvidenceReader: true, content: React.createElement('div') });
+  assert.equal(mobile.d.querySelector('.workspace-sidebar'), null);
+  assert.equal(mobile.d.querySelector('.topbar'), null);
+  assert.equal(mobile.el('.evidence-reader-backdrop').matches(mobileBackdropSel), true);
+  assert.equal(mobile.el('.evidence-reader-backdrop').matches(shellBackdropSel), false);
+
+  const shell = await mountShell(t, { embed: 'shell', page: 'archive', withEvidenceReader: true, content: React.createElement('div') });
+  assert.equal(shell.el('.evidence-reader-backdrop').matches(shellBackdropSel), true);
+  const railVarSel = ':root[data-embed="shell"]:has(.app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar)';
+  const railPadSel = ':root[data-embed="shell"] .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar';
+  const sidebarWide = mediaBlocks(shell.inlineCss(), /^min-width:\s*761px$/);
+  assertCssRule(sidebarWide, railVarSel, /--workspace-rail-width:\s*calc\(72px \+ env\(safe-area-inset-left\)\)/);
+  assertCssRule(
+    sidebarWide,
+    railPadSel,
+    /padding:\s*max\(16px,\s*env\(safe-area-inset-top\)\)\s+6px\s+max\(16px,\s*env\(safe-area-inset-bottom\)\)\s+calc\(6px \+ env\(safe-area-inset-left\)\)/,
+  );
+  assert.equal(shell.d.documentElement.matches(railVarSel), true);
+  assert.equal(shell.el('.workspace-sidebar').matches(railPadSel), true);
+});
+
+test('W3a: embedded chat replaces fixed 350/380px height floor with flex height chain and keeps short-height/touch ergonomics', async t => {
+  const chat = readSrc('chat-page.css');
+
+  // Embedded override must appear after @media (max-width: 760px) floor rule and never clip .main dropdowns
+  const mobileFloorIdx = chat.indexOf('height: max(350px, calc(100dvh - 65px))');
+  const embedFlexIdx = chat.indexOf(':root[data-embed] .chat-page.conversation-layout');
+  assert.ok(mobileFloorIdx >= 0 && embedFlexIdx > mobileFloorIdx, 'embedded flex height must override mobile floor');
+
+  const shellSel = ':root[data-embed] .app-shell[data-navigation]:has(.chat-page)';
+  const mainSel = ':root[data-embed] .app-shell[data-navigation]:has(.chat-page) > .main';
+  const topbarSel = ':root[data-embed] .app-shell[data-navigation]:has(.chat-page) > .main > .topbar';
+  const nonChatSel = ':root[data-embed] .app-shell[data-navigation]:has(.chat-page) .content[data-page="ask"]:has(> .chat-page) > :not(.chat-page)';
+  const chatSel = ':root[data-embed] .chat-page.conversation-layout';
+
+  assertCssRule(chat, shellSel, /height:\s*100dvh;\s*min-height:\s*0/);
+  assertCssRule(chat, mainSel, /height:\s*100%;\s*min-height:\s*0/);
+  assert.doesNotMatch(
+    chat.match(/:root\[data-embed\] \.app-shell\[data-navigation\]:has\(\.chat-page\) > \.main\s*\{([^}]*)\}/)?.[1] ?? '',
+    /overflow\s*:\s*hidden/,
+    '.main must not clip .shell-mobile-menu dropdown',
+  );
+  assertCssRule(chat, topbarSel, /flex:\s*none/);
+  assertCssRule(chat, nonChatSel, /flex:\s*none/);
+  assertCssRule(chat, chatSel, /height:\s*auto;\s*flex:\s*1;\s*min-height:\s*0/);
+  assertCssRule(chat, '.chat-add-panel', /max-height:\s*calc\(100dvh - 120px\);[\s\S]*overflow-y:\s*auto/);
+  assertCssRule(mediaBlocks(chat, /^pointer:\s*coarse$/), '.chat-page .chat-compose-form textarea', /font-size:\s*16px/);
+
+  const shortHeight = mediaBlocks(chat, /^max-height:\s*480px$/);
+  assertCssRule(shortHeight, ':root[data-embed] .chat-header', /min-height:\s*38px/);
+  assertCssRule(shortHeight, ':root[data-embed] .chat-page .chat-thread', /padding-block:\s*10px 8px/);
+  assertCssRule(shortHeight, ':root[data-embed] .chat-composer-area', /padding-block:\s*6px max\(8px,\s*env\(safe-area-inset-bottom\)\)/);
+  assertCssRule(shortHeight, ':root[data-embed] .chat-page .chat-compose-form textarea', /max-height:\s*min\(96px,\s*24dvh\)/);
+
+  // Verify selectors match real rendered DOM in both embed=mobile and embed=shell
+  for (const embed of ['mobile', 'shell'] as const) {
+    const mounted = await mountShell(t, {
+      embed,
+      page: 'ask',
+      content: React.createElement('section', { className: 'conversation-layout chat-page' }),
+    });
+    assert.equal(mounted.el('.app-shell').matches(shellSel), true);
+    assert.equal(mounted.el('.main').matches(mainSel), true);
+    assert.equal(mounted.el('.presentation-content-outlet').matches(':root[data-embed] .app-shell[data-navigation]:has(.chat-page) .presentation-content-outlet'), true);
+    assert.equal(mounted.el('.presentation-content-outlet > div').matches(':root[data-embed] .app-shell[data-navigation]:has(.chat-page) .presentation-content-outlet > div'), true);
+    assert.equal(mounted.el('.content').matches(':root[data-embed] .app-shell[data-navigation]:has(.chat-page) .content[data-page="ask"]:has(> .chat-page)'), true);
+    assert.equal(mounted.el('.workspace-tools').matches(nonChatSel), true);
+    assert.equal(mounted.el('.chat-page').matches(chatSel), true);
+    if (embed === 'shell') assert.equal(mounted.el('.topbar').matches(topbarSel), true);
+  }
+});
+
+test('W3b: Conversations ResizeObserver observes .chat-viewport vertical shrink (IME open) and preserves mid-thread scroll when scrolled up', async t => {
+  const observed = new Map<Element, () => void>();
+  const prevRO = globalThis.ResizeObserver;
+  class FakeResizeObserver {
+    private cb: ResizeObserverCallback;
+    constructor(cb: ResizeObserverCallback) { this.cb = cb; }
+    observe(target: Element) { observed.set(target, () => this.cb([], this as unknown as ResizeObserver)); }
+    unobserve(target: Element) { observed.delete(target); }
+    disconnect() { observed.clear(); }
+  }
+  globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
+  t.after(() => { globalThis.ResizeObserver = prevRO; });
+
+  const f = await chatDom(t);
+  const api = generatedApi(path => {
+    if (path === '/api/conversations/main') return { id: chatId, title: '主对话', updatedAt: at };
+    if (path === chatPath()) {
+      return {
+        id: chatId,
+        title: '主对话',
+        updatedAt: at,
+        turns: [{ id: turnId, question: '今天日程', answer: '下午三点开会', createdAt: at, status: 'completed' }],
+      };
+    }
+    if (path === '/api/assistant/tasks') return { items: [] };
+    if (path === '/api/assistant/questions/open') return { items: [] };
+    if (path === '/api/models') return { profiles: [], defaultProfileId: null };
+    if (path === '/api/onboarding/status') return { active: false };
+    return {};
+  });
+  await f.render(api);
+  await f.waitFor(() => f.d.querySelector('article.chat-message'), 'chat message renders');
+
+  const viewport = f.element<HTMLElement>('.chat-viewport');
+  const thread = f.element<HTMLElement>('.chat-thread');
+  assert.ok(observed.has(thread), 'should observe .chat-thread growth');
+  assert.ok(observed.has(viewport), 'should observe .chat-viewport shrink when IME opens or device folds');
+
+  let clientHeight = 600;
+  Object.defineProperty(viewport, 'scrollHeight', { value: 1400, configurable: true });
+  Object.defineProperty(viewport, 'clientHeight', { get: () => clientHeight, configurable: true });
+
+  // Case 1: At bottom (scrollToBottom=true), IME shrinks viewport 600 -> 220
+  viewport.scrollTop = 800;
+  await act(async () => { viewport.dispatchEvent(new f.w.Event('scroll')); });
+  clientHeight = 220;
+  await act(async () => { observed.get(viewport)!(); });
+  assert.equal(viewport.scrollTop, 1400, 'should keep latest turn pinned at bottom after IME shrinks .chat-viewport');
+
+  // Case 2: Scrolled up reading older messages (scrollToBottom=false), IME shrinks viewport
+  clientHeight = 600;
+  viewport.scrollTop = 180;
+  await act(async () => { viewport.dispatchEvent(new f.w.Event('scroll')); });
+  clientHeight = 220;
+  await act(async () => { observed.get(viewport)!(); });
+  assert.equal(viewport.scrollTop, 180, 'must not yank reader away from earlier turns when scrolled up');
+});
+
+test('Fold overflow & short-height dialogs: shell topbar, insight plugin rows, sticky filters, and dvh modal bounds', async t => {
+  const styles = readSrc('styles.css');
+  const workspace = readSrc('workspace.css');
+  const spendingCss = readSrc('plugins/spending-ledger/spending-ledger.css');
+
+  // embed=shell narrow cover (<=380px) & portrait unfolded (<=760px) fluid topbar
+  const narrow760 = mediaBlocks(styles, /^max-width:\s*760px$/);
+  const narrow380 = mediaBlocks(styles, /^max-width:\s*380px$/);
+  const wide761 = mediaBlocks(styles, /^min-width:\s*761px$/);
+  assertCssRule(narrow760, ':root[data-embed="shell"] .app-shell[data-navigation] .topbar-actions', /flex:\s*1 1 auto;\s*width:\s*auto;\s*max-width:\s*420px;\s*min-width:\s*0/);
+  assertCssRule(narrow760, ':root[data-embed="shell"] .app-shell[data-navigation] .global-retrieval', /flex:\s*1 1 0;\s*width:\s*auto;\s*min-width:\s*0/);
+  assertCssRule(narrow380, ':root[data-embed="shell"] .app-shell[data-navigation] .topbar', /padding-inline:\s*max\(12px,\s*env\(safe-area-inset-left\)\)\s+max\(12px,\s*env\(safe-area-inset-right\)\);\s*gap:\s*8px/);
+  assertCssRule(spendingCss, ':root[data-embed="mobile"] .sp-filters', /top:\s*0/);
+
+  // dvh bounds for short / IME-open viewports
+  assertCssRule(workspace, '.recording-dialog', /max-height:\s*88dvh/);
+  assertCssRule(styles, '.workspace-list', /max-height:\s*calc\(100dvh - 130px\)/);
+  assertCssRule(wide761, ':root[data-embed="mobile"] .workspace-list', /top:\s*14px;\s*max-height:\s*calc\(100dvh - 28px\)/);
+  assertCssRule(mediaBlocks(styles, /^min-width:\s*1000px$/), '.evidence-modal', /height:\s*calc\(100dvh - 32px\)/);
+  assertCssRule(styles, '.note-composer-actions .note-more-content', /max-height:\s*55dvh/);
+
+  // Verify embed=shell topbar selectors match rendered DOM
+  const shell = await mountShell(t, { embed: 'shell', page: 'archive', content: React.createElement('div') });
+  assert.equal(shell.el('.topbar-actions').matches(':root[data-embed="shell"] .app-shell[data-navigation] .topbar-actions'), true);
+  assert.equal(shell.el('.global-retrieval').matches(':root[data-embed="shell"] .app-shell[data-navigation] .global-retrieval'), true);
+
+  // Real TimeAllocationPage, BrowsingFootprintPage, and ClimateMapPage inline style contracts
+  const pendingApi = { request: async () => new Promise(() => {}), raw: async () => new Promise(() => {}) } as unknown as Api;
+  const ta = await mountShell(t, { embed: 'mobile', page: 'timeAllocation', content: React.createElement(TimeAllocationPage, { api: pendingApi }) });
+  assertCssRule(ta.inlineCss(), '.ta-row', /flex-wrap:\s*wrap/);
+  assertCssRule(ta.inlineCss(), '.ta-controls input, .ta-row select', /min-width:\s*0;\s*max-width:\s*100%/);
+  assertCssRule(ta.inlineCss(), '.ta-cards', /minmax\(min\(180px,\s*100%\),\s*1fr\)/);
+
+  const bf = await mountShell(t, {
+    embed: 'mobile',
+    page: 'browsingFootprint',
+    content: React.createElement(BrowsingFootprintPage, { api: pendingApi, onOpen: () => {} }),
+  });
+  assertCssRule(bf.inlineCss(), '.ip-row', /flex-wrap:\s*wrap/);
+  assertCssRule(bf.inlineCss(), '.ip-row-main', /overflow-wrap:\s*anywhere/);
+  assertCssRule(bf.inlineCss(), '.ip-controls input[type="date"]', /min-width:\s*0;\s*max-width:\s*100%/);
+  assertCssRule(bf.inlineCss(), '.ip-cards', /minmax\(min\(180px,\s*100%\),\s*1fr\)/);
+
+  const cm = await mountShell(t, {
+    embed: 'mobile',
+    page: 'climateMap',
+    content: React.createElement(ClimateMapPage, { api: pendingApi, onOpen: () => {} }),
+  });
+  assertCssRule(cm.inlineCss(), '.cm-modal', /max-height:\s*calc\(100dvh - 32px\);[\s\S]*overflow-y:\s*auto/);
+});
