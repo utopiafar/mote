@@ -136,6 +136,9 @@ private struct CentralWebViewRepresentable: UIViewRepresentable {
         context.coordinator.onError = onError
         if context.coordinator.appliedDark != isDark {
             context.coordinator.appliedDark = isDark
+            if !context.coordinator.didFinishInitialNavigation {
+                context.coordinator.pendingThemeSyncAfterLoad = true
+            }
             context.coordinator.applyTheme(isDark, to: webView)
         }
     }
@@ -153,6 +156,8 @@ private struct CentralWebViewRepresentable: UIViewRepresentable {
         var serverUrl: String
         var appliedDark: Bool
         var initialURLDark: Bool
+        var didFinishInitialNavigation = false
+        var pendingThemeSyncAfterLoad = false
         var onGoBack: @MainActor () -> Void
         var onStartRecording: (@MainActor () -> Void)?
         var onShare: @MainActor (String?, String?, String?) -> Void
@@ -191,6 +196,7 @@ private struct CentralWebViewRepresentable: UIViewRepresentable {
               }
               var m = document.querySelector('meta[name="theme-color"]');
               if (m) m.content = bg;
+              try { window.dispatchEvent(new CustomEvent('mote:embed-theme', { detail: { scheme: s } })); } catch(_) {}
             })('\(scheme)', '\(bg)');
             """
             webView.evaluateJavaScript(js, completionHandler: nil)
@@ -243,7 +249,9 @@ private struct CentralWebViewRepresentable: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             onError(nil)
-            if appliedDark != initialURLDark {
+            didFinishInitialNavigation = true
+            if pendingThemeSyncAfterLoad || appliedDark != initialURLDark {
+                pendingThemeSyncAfterLoad = false
                 applyTheme(appliedDark, to: webView)
             }
         }

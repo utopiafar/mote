@@ -577,9 +577,9 @@ final class FoldableAdaptationTests: XCTestCase {
         XCTAssertTrue(
             host.waitUntil(timeout: 5.0) {
                 webView.url?.absoluteString.contains("#/chat") == true
-                    && Self.evalString("document.readyState", in: webView, host: host) == "complete"
+                    && Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-background').trim()", in: webView, host: host) == "#f7f5f1"
             },
-            "Initial shell page did not finish loading"
+            "Initial shell page did not finish applying light inline tokens"
         )
 
         // Mutate in-page route, unsaved draft, and scroll offset
@@ -630,6 +630,187 @@ final class FoldableAdaptationTests: XCTestCase {
         XCTAssertEqual(Self.evalString("sessionStorage.getItem('mote.embed.theme')", in: afterDark, host: host), "light")
         XCTAssertEqual(Self.evalString("document.getElementById('draft').value", in: afterDark, host: host), "BACK15-草稿保持")
         XCTAssertEqual(Self.evalInt("window.history.length", in: afterDark, host: host), historyBefore)
+    }
+
+    // MARK: - THEME20: Live theme sync dispatches mote:embed-theme, updates inline --mote-* tokens, and survives mid-load race
+
+    func testTheme20LiveThemeSyncDispatchesEmbedThemeEventUpdatesInlineTokensAndSurvivesMidLoadRace() throws {
+        let server = try LoopbackHTMLServer()
+        defer { server.stop() }
+
+        let service = "dev.mote.ios.theme20.\(UUID().uuidString)"
+        setenv("MOTE_TEST_CONNECTION_SERVICE", service, 1)
+        defer { unsetenv("MOTE_TEST_CONNECTION_SERVICE") }
+
+        let store = try MoteStorage.connectionStore()
+        try store.save(StoredConnection(
+            serverUrl: server.origin,
+            token: "theme20-token",
+            credentialId: "theme20-cred",
+            scope: "owner",
+            deviceId: "theme20-dev",
+            deviceName: "Theme20 Test",
+            connectedAt: Date()
+        ))
+        defer { try? store.clear() }
+
+        // Part A: Live light -> dark -> light on real WKWebView with inline --mote-* tokens & mote:embed-theme listener
+        let box = CentralWebRouteBox(route: "#/chat", title: "中央工作台", embedMode: "shell", colorScheme: .light)
+        let host = HostedView(
+            rootView: CentralWebRouteHarness(box: box),
+            size: CGSize(width: 402, height: 874),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular
+        )
+        defer { host.tearDown() }
+
+        let webView = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        let initialID = ObjectIdentifier(webView)
+        XCTAssertTrue(
+            host.waitUntil(timeout: 5.0) {
+                webView.url?.absoluteString.contains("#/chat") == true
+                    && Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-background').trim()", in: webView, host: host) == "#f7f5f1"
+            },
+            "Initial shell page did not finish applying light inline tokens"
+        )
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-background').trim()", in: webView, host: host),
+            "#f7f5f1"
+        )
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-ink').trim()", in: webView, host: host),
+            "#2d2a26"
+        )
+
+        _ = Self.evalString(
+            "window.location.hash = '#/library'; document.getElementById('draft').value = 'THEME20-草稿'; window.scrollTo(0, 300); 'ok'",
+            in: webView,
+            host: host
+        )
+        XCTAssertTrue(host.waitUntil(timeout: 3.0) { webView.url?.absoluteString.contains("#/library") == true })
+
+        // Flip Light -> Dark
+        box.colorScheme = .dark
+        host.pump()
+        XCTAssertTrue(
+            host.waitUntil(timeout: 3.0) {
+                Self.evalString("(window.__themeEvents || []).join(',')", in: webView, host: host) == "dark"
+            },
+            "applyTheme must dispatch CustomEvent('mote:embed-theme', { detail: { scheme: 'dark' } }), got events: '\(Self.evalString("(window.__themeEvents || []).join(',')", in: webView, host: host))'"
+        )
+        let afterDark = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        XCTAssertEqual(ObjectIdentifier(afterDark), initialID, "Light -> Dark must preserve exact WKWebView identity")
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-background').trim()", in: afterDark, host: host),
+            "#1c1b1a",
+            "Inline --mote-background must switch to dark palette when mote:embed-theme fires"
+        )
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-surface').trim()", in: afterDark, host: host),
+            "#262422",
+            "Inline --mote-surface must switch to dark palette when mote:embed-theme fires"
+        )
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-ink').trim()", in: afterDark, host: host),
+            "#edeae4",
+            "Inline --mote-ink must switch to dark palette when mote:embed-theme fires"
+        )
+        XCTAssertEqual(Self.evalString("document.getElementById('draft').value", in: afterDark, host: host), "THEME20-草稿")
+        XCTAssertEqual(Self.evalString("window.location.hash", in: afterDark, host: host), "#/library")
+        XCTAssertGreaterThanOrEqual(Self.evalInt("Math.round(window.scrollY)", in: afterDark, host: host), 200)
+
+        // Flip Dark -> Light
+        box.colorScheme = .light
+        host.pump()
+        XCTAssertTrue(
+            host.waitUntil(timeout: 3.0) {
+                Self.evalString("(window.__themeEvents || []).join(',')", in: afterDark, host: host) == "dark,light"
+            },
+            "applyTheme must dispatch CustomEvent('mote:embed-theme', { detail: { scheme: 'light' } }), got events: '\(Self.evalString("(window.__themeEvents || []).join(',')", in: afterDark, host: host))'"
+        )
+        let afterLight = try XCTUnwrap(host.firstDescendant(ofType: WKWebView.self))
+        XCTAssertEqual(ObjectIdentifier(afterLight), initialID, "Dark -> Light must preserve exact WKWebView identity")
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-background').trim()", in: afterLight, host: host),
+            "#f7f5f1"
+        )
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-surface').trim()", in: afterLight, host: host),
+            "#fffdfa"
+        )
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-ink').trim()", in: afterLight, host: host),
+            "#2d2a26"
+        )
+        XCTAssertEqual(Self.evalString("document.getElementById('draft').value", in: afterLight, host: host), "THEME20-草稿")
+
+        // Part B: Mid-load transition race (light -> dark AND light -> dark -> light while HTTP response is delayed)
+        let slowServer = try LoopbackHTMLServer(responseDelay: 0.65)
+        defer { slowServer.stop() }
+        try store.save(StoredConnection(
+            serverUrl: slowServer.origin,
+            token: "theme20-slow-token",
+            credentialId: "theme20-slow-cred",
+            scope: "owner",
+            deviceId: "theme20-slow-dev",
+            deviceName: "Theme20 Slow Test",
+            connectedAt: Date()
+        ))
+
+        let raceBox1 = CentralWebRouteBox(route: "#/chat", title: "中央工作台", embedMode: "shell", colorScheme: .light)
+        let raceHost1 = HostedView(
+            rootView: CentralWebRouteHarness(box: raceBox1),
+            size: CGSize(width: 402, height: 874),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular
+        )
+        defer { raceHost1.tearDown() }
+        // Immediately flip light -> dark before the 350ms HTTP response finishes!
+        raceBox1.colorScheme = .dark
+        raceHost1.pump()
+        let raceWebView1 = try XCTUnwrap(raceHost1.firstDescendant(ofType: WKWebView.self))
+        XCTAssertTrue(
+            raceHost1.waitUntil(timeout: 5.0) {
+                Self.evalString("document.readyState", in: raceWebView1, host: raceHost1) == "complete"
+                    && Self.evalString("(window.__themeEvents || []).slice(-1)[0] || ''", in: raceWebView1, host: raceHost1) == "dark"
+            },
+            "Mid-load light->dark race must dispatch mote:embed-theme('dark') after didFinish"
+        )
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-background').trim()", in: raceWebView1, host: raceHost1),
+            "#1c1b1a"
+        )
+
+        // Mid-load bounce race: start light -> flip dark -> flip back to light BEFORE response finishes!
+        let raceBox2 = CentralWebRouteBox(route: "#/chat", title: "中央工作台", embedMode: "shell", colorScheme: .light)
+        let raceHost2 = HostedView(
+            rootView: CentralWebRouteHarness(box: raceBox2),
+            size: CGSize(width: 402, height: 874),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular
+        )
+        defer { raceHost2.tearDown() }
+        raceBox2.colorScheme = .dark
+        raceBox2.colorScheme = .light
+        raceHost2.pump()
+        // Trigger explicit intermediate state so updateUIView observes dark then light before load completes
+        raceBox2.colorScheme = .dark
+        raceHost2.pump()
+        raceBox2.colorScheme = .light
+        raceHost2.pump()
+        let raceWebView2 = try XCTUnwrap(raceHost2.firstDescendant(ofType: WKWebView.self))
+        XCTAssertTrue(
+            raceHost2.waitUntil(timeout: 5.0) {
+                Self.evalString("document.readyState", in: raceWebView2, host: raceHost2) == "complete"
+                    && Self.evalString("(window.__themeEvents || []).slice(-1)[0] || ''", in: raceWebView2, host: raceHost2) == "light"
+            },
+            "Mid-load light->dark->light race must still dispatch latest scheme ('light') after didFinish"
+        )
+        XCTAssertEqual(Self.evalString("sessionStorage.getItem('mote.embed.theme')", in: raceWebView2, host: raceHost2), "light")
+        XCTAssertEqual(
+            Self.evalString("getComputedStyle(document.documentElement).getPropertyValue('--mote-background').trim()", in: raceWebView2, host: raceHost2),
+            "#f7f5f1"
+        )
     }
 
     // MARK: - BACK15 Medium 4: Compact landscape leading rail background bleeds seamlessly into leading/vertical safe area
@@ -999,7 +1180,7 @@ private final class LoopbackHTMLServer: @unchecked Sendable {
     let port: UInt16
     var origin: String { "http://127.0.0.1:\(port)" }
 
-    init() throws {
+    init(responseDelay: TimeInterval = 0) throws {
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
         let nwListener = try NWListener(using: params)
@@ -1010,7 +1191,7 @@ private final class LoopbackHTMLServer: @unchecked Sendable {
             if case .failed = state { ready.signal() }
         }
         nwListener.newConnectionHandler = { connection in
-            Self.handle(connection, queue: DispatchQueue(label: "dev.mote.ios.loopback-html.conn"))
+            Self.handle(connection, delay: responseDelay, queue: DispatchQueue(label: "dev.mote.ios.loopback-html.conn"))
         }
         nwListener.start(queue: queue)
         _ = ready.wait(timeout: .now() + 5)
@@ -1025,25 +1206,50 @@ private final class LoopbackHTMLServer: @unchecked Sendable {
         listener.cancel()
     }
 
-    private static func handle(_ connection: NWConnection, queue: DispatchQueue) {
+    private static func handle(_ connection: NWConnection, delay: TimeInterval, queue: DispatchQueue) {
         connection.start(queue: queue)
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { _, _, _, _ in
             let body = """
             <!doctype html><html><head><meta name="theme-color" content="#f7f5f1"><script>
             (function(){
+              var palettes = {
+                light: { background: '#f7f5f1', surface: '#fffdfa', ink: '#2d2a26' },
+                dark: { background: '#1c1b1a', surface: '#262422', ink: '#edeae4' }
+              };
+              function applyTokens(scheme) {
+                var p = palettes[scheme === 'dark' ? 'dark' : 'light'];
+                var r = document.documentElement;
+                r.dataset.colorScheme = scheme === 'dark' ? 'dark' : 'light';
+                r.style.setProperty('--mote-background', p.background);
+                r.style.setProperty('--mote-surface', p.surface);
+                r.style.setProperty('--mote-ink', p.ink);
+              }
               var p = new URLSearchParams(location.search.slice(1));
               var t = p.get('theme');
-              if (t === 'light' || t === 'dark') {
-                document.documentElement.dataset.colorScheme = t;
-                try { sessionStorage.setItem('mote.embed.theme', t); } catch(_) {}
-              }
+              var initial = (t === 'light' || t === 'dark') ? t : 'light';
+              try { sessionStorage.setItem('mote.embed.theme', initial); } catch(_) {}
+              applyTokens(initial);
+              window.__themeEvents = [];
+              window.addEventListener('mote:embed-theme', function(ev) {
+                var s = ev && ev.detail && (ev.detail.scheme === 'dark' || ev.detail.scheme === 'light') ? ev.detail.scheme : null;
+                if (!s) return;
+                window.__themeEvents.push(s);
+                applyTokens(s);
+              });
             })();
             </script></head><body><input id="draft" type="text" value="" /><div style="height:2400px">Mote Loopback Stub</div></body></html>
             """
             let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
-                connection.cancel()
-            })
+            let sendNow = {
+                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+            }
+            if delay > 0 {
+                queue.asyncAfter(deadline: .now() + delay, execute: sendNow)
+            } else {
+                sendNow()
+            }
         }
     }
 }
