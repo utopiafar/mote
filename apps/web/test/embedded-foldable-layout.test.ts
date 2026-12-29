@@ -98,6 +98,7 @@ async function mountShell(
     value: () => ({ matches: false, media: '', addEventListener() {}, removeEventListener() {} }),
     configurable: true,
   });
+  Object.assign(dom.window.HTMLElement.prototype, { attachEvent() {}, detachEvent() {} });
   const d = dom.window.document;
   if (opts.embed) d.documentElement.dataset.embed = opts.embed;
   const globals = new Map<string, PropertyDescriptor | undefined>();
@@ -189,8 +190,8 @@ async function mountShell(
   });
 
   const inlineCss = () => [...d.querySelectorAll('style')].map(el => el.textContent ?? '').join('\n');
-  const el = (selector: string) => {
-    const node = d.querySelector(selector);
+  const el = <T extends Element = Element>(selector: string): T => {
+    const node = d.querySelector<T>(selector);
     assert.ok(node, `Missing rendered element: ${selector}`);
     return node;
   };
@@ -661,4 +662,321 @@ test('Review #7: embed=mobile .workspace-list rule stays lower specificity than 
   assert.equal(genericList.matches(mobileListSelector), false);
   delete mounted.d.documentElement.dataset.embed;
   assert.equal(genericList.matches(mobileListSelector), false);
+});
+
+test('Defect 2 (CSS + DOM + Controls): compact embedded chat IME collapses stacked headers at <=220px, fits composer/send at 110px, and keeps ordinary/wide/non-embedded views unchanged', async t => {
+  const chat = readSrc('chat-page.css');
+
+  // Compact IME rules must appear after @media (max-height: 480px) so they override short-height defaults
+  const short480Idx = chat.indexOf('@media (max-height: 480px)');
+  const compact220Idx = chat.indexOf('@media (max-height: 220px)');
+  assert.ok(short480Idx >= 0 && compact220Idx > short480Idx, 'compact IME @media (max-height: 220px) must follow @media (max-height: 480px)');
+
+  const compactMedia = mediaBlocks(chat, /^max-height:\s*220px$/);
+  assert.ok(compactMedia.length > 0, 'chat-page.css must define @media (max-height: 220px) for compact embedded IME');
+
+  const topbarHideSel = ':root[data-embed] .app-shell[data-navigation]:has(.chat-page) > .main > .topbar:not(:focus-within):not(:has(.shell-mobile-menu[open]))';
+  const headerHideSel = ':root[data-embed] .chat-page.conversation-layout > .chat-header:not(:focus-within):not(:has(.conversation-dialog-backdrop:not([hidden])))';
+  const bannerHideSel = ':root[data-embed] .app-shell[data-navigation]:has(.chat-page) .content[data-page="ask"]:has(> .chat-page) > :is(.offline-banner, .notice):not(:focus-within)';
+
+  // Both layout-resize (@media max-height: 220px) and visualViewport-driven ([data-chat-compact-ime="true"]) collapse stacked chrome
+  assert.ok(compactMedia.includes(topbarHideSel), 'compact @media must collapse unfocused shell .topbar');
+  assert.ok(compactMedia.includes(headerHideSel), 'compact @media must collapse unfocused .chat-header');
+  assert.ok(compactMedia.includes(bannerHideSel), 'compact @media must collapse unfocused sibling banners above chat');
+  assert.match(compactMedia, /display:\s*none/, 'compact @media must hide stacked headers');
+  assert.doesNotMatch(compactMedia, /\.chat-viewport\s*\{[^}]*display:\s*none/, 'must never hide .chat-viewport with display:none (would reset scrollTop)');
+
+  assertCssRule(
+    chat,
+    ':root[data-embed][data-chat-compact-ime="true"] .app-shell[data-navigation]:has(.chat-page)',
+    /height:\s*var\(--mote-chat-viewport-height,\s*100dvh\)/,
+    'visualViewport compact IME shell height',
+  );
+  assert.ok(
+    chat.includes(`:root[data-embed][data-chat-compact-ime="true"] .app-shell[data-navigation]:has(.chat-page) > .main > .topbar:not(:focus-within):not(:has(.shell-mobile-menu[open]))`),
+    'attribute-driven compact IME must also collapse .topbar for visualViewport-only hosts',
+  );
+  assert.ok(
+    chat.includes(`:root[data-embed][data-chat-compact-ime="true"] .chat-page.conversation-layout > .chat-header:not(:focus-within):not(:has(.conversation-dialog-backdrop:not([hidden])))`),
+    'attribute-driven compact IME must also collapse .chat-header for visualViewport-only hosts',
+  );
+
+  // Composer & full 36px send button must fit strictly within 110px (overriding coarse-pointer 48px min-height on summary/.text-button)
+  assertCssRule(compactMedia, ':root[data-embed] .chat-page .chat-thread', /padding-block:\s*4px/);
+  assertCssRule(
+    compactMedia,
+    ':root[data-embed] .chat-composer-area',
+    /flex:\s*none;[\s\S]*padding-block:\s*3px max\(3px,\s*env\(safe-area-inset-bottom\)\)/,
+  );
+  assertCssRule(compactMedia, ':root[data-embed] .chat-page .chat-compose-form', /padding:\s*3px 6px/);
+  assertCssRule(
+    compactMedia,
+    ':root[data-embed] .chat-page .chat-compose-form .chat-add > summary',
+    /width:\s*36px;[\s\S]*height:\s*36px;[\s\S]*min-height:\s*36px/,
+  );
+  assertCssRule(
+    compactMedia,
+    ':root[data-embed] .chat-page .chat-compose-form textarea',
+    /min-height:\s*36px;[\s\S]*max-height:\s*clamp\(36px,\s*calc\(var\(--mote-chat-viewport-height,\s*100dvh\) - 56px\),\s*68px\);[\s\S]*overflow-y:\s*auto/,
+  );
+  assertCssRule(
+    compactMedia,
+    ':root[data-embed] .chat-page .chat-compose-form .send-button',
+    /flex:\s*0 0 36px;[\s\S]*width:\s*36px;[\s\S]*height:\s*36px;[\s\S]*min-height:\s*36px/,
+  );
+  assertCssRule(compactMedia, ':root[data-embed] .chat-composer-area :is(.chat-error, .filter-bar) .text-button', /min-height:\s*22px/);
+
+  // Verify real mounted DOM selector behavior across focus, blur (iOS WebKit send tap), search/dialog preservation, and controls
+  const chatMarkup = React.createElement(
+    'section',
+    { className: 'conversation-layout chat-page' },
+    React.createElement(
+      'header',
+      { className: 'chat-header' },
+      React.createElement('h1', null, '聊天'),
+      React.createElement('button', { type: 'button', className: 'icon-button chat-search-toggle' }, '搜'),
+      React.createElement('div', { hidden: true, className: 'conversation-dialog-backdrop' }),
+    ),
+    React.createElement('div', { className: 'chat-viewport' }, React.createElement('div', { className: 'conversation-messages chat-thread' })),
+    React.createElement(
+      'div',
+      { className: 'chat-composer-area' },
+      React.createElement(
+        'footer',
+        { className: 'conversation-compose chat-dock' },
+        React.createElement(
+          'form',
+          { className: 'ask-form chat-compose-form' },
+          React.createElement(
+            'div',
+            { className: 'chat-compose-row' },
+            React.createElement('details', { className: 'chat-add' }, React.createElement('summary', { className: 'icon-button' }, '+')),
+            React.createElement('textarea', { 'aria-label': '向 Mote 提问' }),
+            React.createElement('button', { type: 'submit', className: 'send-button', 'aria-label': '发送' }, '↑'),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  // Embedded shell chat: composer focused -> both headers collapse; WebKit send-tap blur -> headers stay collapsed
+  const shellChat = await mountShell(t, { embed: 'shell', page: 'ask', content: chatMarkup });
+  const topbar = shellChat.el('.topbar');
+  const chatHeader = shellChat.el('.chat-header');
+  const textarea = shellChat.el<HTMLTextAreaElement>('.chat-compose-form textarea');
+  const globalSearch = shellChat.el<HTMLInputElement>('.global-retrieval input');
+  const mobileMenu = shellChat.el<HTMLDetailsElement>('.shell-mobile-menu');
+  const chatDialog = shellChat.el<HTMLElement>('.conversation-dialog-backdrop');
+
+  textarea.focus();
+  assert.equal(topbar.matches(topbarHideSel), true, 'focused composer collapses .topbar in compact embedded IME');
+  assert.equal(chatHeader.matches(headerHideSel), true, 'focused composer collapses .chat-header in compact embedded IME');
+
+  textarea.blur();
+  assert.equal(topbar.matches(topbarHideSel), true, 'blur on iOS send-button touchstart must not bounce .topbar back before click');
+  assert.equal(chatHeader.matches(headerHideSel), true, 'blur on iOS send-button touchstart must not bounce .chat-header back before click');
+
+  // Focusing .topbar search or opening mobile menu preserves .topbar; opening ChatSearch dialog preserves .chat-header
+  globalSearch.focus();
+  assert.equal(topbar.matches(topbarHideSel), false, 'focused global search inside .topbar must stay visible');
+  assert.equal(chatHeader.matches(headerHideSel), true, '.chat-header still yields while .topbar search is focused');
+  textarea.focus();
+  mobileMenu.open = true;
+  assert.equal(topbar.matches(topbarHideSel), false, 'open .shell-mobile-menu must keep .topbar visible');
+  mobileMenu.open = false;
+  chatDialog.hidden = false;
+  assert.equal(chatHeader.matches(headerHideSel), false, 'open ChatSearch dialog inside .chat-header must stay mounted and visible');
+  chatDialog.hidden = true;
+
+  // Embedded mobile chat (no .topbar) also collapses .chat-header
+  const mobileChat = await mountShell(t, { embed: 'mobile', page: 'ask', content: chatMarkup });
+  assert.equal(mobileChat.el('.chat-header').matches(headerHideSel), true, 'embed=mobile collapses .chat-header in compact IME');
+
+  // Control: embedded non-chat page (Library/Archive) never collapses .topbar
+  const shellArchive = await mountShell(t, { embed: 'shell', page: 'archive', content: React.createElement('div', null, 'library') });
+  assert.equal(shellArchive.el('.topbar').matches(topbarHideSel), false, 'non-chat embedded pages keep .topbar untouched');
+
+  // Control: non-embedded desktop/standard mobile chat never matches embedded compact IME selectors
+  const standardChat = await mountShell(t, { page: 'ask', content: chatMarkup });
+  assert.equal(standardChat.el('.topbar').matches(topbarHideSel), false, 'non-embedded chat never collapses .topbar');
+  assert.equal(standardChat.el('.chat-header').matches(headerHideSel), false, 'non-embedded chat never collapses .chat-header');
+});
+
+test('Defect 2 (Runtime Continuity + Controls): Conversations toggles compact embedded IME at 110px, keeps draft/focus/scroll/send intact, restores chrome on dismiss, and leaves portrait/wide/non-embedded views unchanged', async t => {
+  const observed = new Map<Element, () => void>();
+  const prevRO = globalThis.ResizeObserver;
+  class FakeResizeObserver {
+    private cb: ResizeObserverCallback;
+    constructor(cb: ResizeObserverCallback) { this.cb = cb; }
+    observe(target: Element) { observed.set(target, () => this.cb([], this as unknown as ResizeObserver)); }
+    unobserve(target: Element) { observed.delete(target); }
+    disconnect() { observed.clear(); }
+  }
+  globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
+  t.after(() => { globalThis.ResizeObserver = prevRO; });
+
+  const f = await chatDom(t);
+  f.d.documentElement.dataset.embed = 'shell';
+
+  let innerHeight = 420;
+  let scrollY = 0;
+  Object.defineProperty(f.w, 'innerHeight', { get: () => innerHeight, configurable: true });
+  Object.defineProperty(f.w, 'scrollY', { get: () => scrollY, configurable: true });
+  Object.defineProperty(f.w, 'scrollTo', {
+    value: (_x: number | ScrollToOptions, y?: number) => {
+      scrollY = typeof _x === 'object' ? (_x.top ?? 0) : (y ?? 0);
+    },
+    configurable: true,
+  });
+
+  const vv = new f.w.EventTarget() as EventTarget & { height: number; scale: number };
+  vv.height = 420;
+  vv.scale = 1;
+  Object.defineProperty(f.w, 'visualViewport', { value: vv, configurable: true });
+
+  const sentBodies: Array<{ question?: string }> = [];
+  const api = generatedApi((path, init) => {
+    if (path === '/api/conversations/main') return { id: chatId, title: '主对话', updatedAt: at };
+    if (path === chatPath()) {
+      return {
+        id: chatId,
+        title: '主对话',
+        updatedAt: at,
+        revision: 1,
+        scope: {},
+        turns: [{ id: turnId, question: '今天日程', answer: '下午三点开会', createdAt: at, status: 'completed' }],
+      };
+    }
+    if (path === '/api/conversations/messages' && init.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as { conversationId?: string; clientRequestId?: string; question?: string };
+      sentBodies.push(body);
+      return {
+        id: '10000000-0000-4000-8000-000000000099',
+        conversationId: body.conversationId ?? chatId,
+        clientRequestId: body.clientRequestId ?? 'req-1',
+        seq: 2,
+        question: body.question ?? '',
+        scope: { kind: 'all' },
+        status: 'accepted',
+        revision: 2,
+        createdAt: at,
+      };
+    }
+    if (path === chatPath() + '/assistant-tasks') return { items: [] };
+    if (path === '/api/assistant/questions/open') return { items: [] };
+    if (path === '/api/models') return { profiles: [], defaultProfileId: null };
+    if (path === '/api/onboarding/status') return { active: false };
+    return {};
+  });
+
+  await f.render(api);
+  await f.waitFor(() => f.d.querySelector('article.chat-message'), 'chat message renders');
+
+  const rootEl = f.d.documentElement;
+  const textarea = f.element<HTMLTextAreaElement>('.chat-compose-form textarea');
+  const sendBtn = f.element<HTMLButtonElement>('.chat-compose-form .send-button');
+  const viewport = f.element<HTMLElement>('.chat-viewport');
+
+  // Control: ordinary phone portrait with keyboard (420px) stays in normal mode
+  assert.equal(rootEl.dataset.chatCompactIme, undefined, 'portrait keyboard (420px) must not enter compact IME mode');
+
+  // Control: wide landscape with keyboard (iPad mini 284px) stays in normal mode
+  innerHeight = 284;
+  vv.height = 284;
+  await act(async () => { f.w.dispatchEvent(new f.w.Event('resize')); });
+  assert.equal(rootEl.dataset.chatCompactIme, undefined, 'wide iPad mini landscape keyboard (284px) must not enter compact IME mode');
+
+  // Control: phone landscape without keyboard (381px) stays in normal mode
+  innerHeight = 381;
+  vv.height = 381;
+  await act(async () => { f.w.dispatchEvent(new f.w.Event('resize')); });
+  assert.equal(rootEl.dataset.chatCompactIme, undefined, 'landscape without keyboard (381px) must not enter compact IME mode');
+
+  // Focus composer, type draft, and establish scrolled-up reading position
+  await f.field('.chat-compose-form textarea', 'iOS折叠QA实测草稿-110px');
+  assert.equal(f.d.activeElement, textarea);
+  let clientHeight = 260;
+  Object.defineProperty(viewport, 'scrollHeight', { value: 1400, configurable: true });
+  Object.defineProperty(viewport, 'clientHeight', { get: () => clientHeight, configurable: true });
+  viewport.scrollTop = 180;
+  await act(async () => { viewport.dispatchEvent(new f.w.Event('scroll')); });
+
+  // Enter iPhone 17 landscape + keyboard (110px layout height) with transient outer window scroll drift
+  scrollY = 44;
+  innerHeight = 110;
+  vv.height = 110;
+  await act(async () => { f.w.dispatchEvent(new f.w.Event('resize')); });
+  assert.equal(rootEl.dataset.chatCompactIme, 'true', '110px embedded viewport must activate compact IME mode');
+  assert.equal(rootEl.style.getPropertyValue('--mote-chat-viewport-height'), '', 'layout-resized 110px uses 100dvh directly');
+  assert.equal(scrollY, 0, 'transient outer window scrollY drift is reset to keep composer inside 110px viewport');
+  assert.equal(f.element<HTMLTextAreaElement>('.chat-compose-form textarea'), textarea, 'textarea DOM node must never remount');
+  assert.equal(f.d.activeElement, textarea, 'composer focus must survive transition to 110px');
+  assert.equal(textarea.value, 'iOS折叠QA实测草稿-110px', 'draft must survive transition to 110px');
+
+  // Even if .chat-viewport briefly collapses to 0px and fires scroll, scrolled-up position must stay intact
+  clientHeight = 0;
+  await act(async () => {
+    viewport.dispatchEvent(new f.w.Event('scroll'));
+    observed.get(viewport)?.();
+  });
+  assert.equal(viewport.scrollTop, 180, 'collapsed 0px viewport must preserve scrolled-up scrollTop');
+
+  // Dismiss keyboard (110px -> 381px): chrome restores while preserving draft and scroll position
+  innerHeight = 381;
+  vv.height = 381;
+  clientHeight = 260;
+  await act(async () => {
+    f.w.dispatchEvent(new f.w.Event('resize'));
+    observed.get(viewport)?.();
+  });
+  assert.equal(rootEl.dataset.chatCompactIme, undefined, 'dismissing keyboard (381px) must restore chrome');
+  assert.equal(textarea.value, 'iOS折叠QA实测草稿-110px', 'draft must survive keyboard dismiss');
+  assert.equal(viewport.scrollTop, 180, 'mid-thread scroll position must survive keyboard dismiss');
+
+  // Return to bottom pinning, then test visualViewport-only shrink (381px layout / 110px visualViewport)
+  viewport.scrollTop = 1140;
+  await act(async () => { viewport.dispatchEvent(new f.w.Event('scroll')); });
+  vv.height = 110;
+  vv.scale = 1;
+  clientHeight = 56;
+  await act(async () => {
+    vv.dispatchEvent(new f.w.Event('resize'));
+    observed.get(viewport)?.();
+  });
+  assert.equal(rootEl.dataset.chatCompactIme, 'true', 'visualViewport-only 110px shrink must activate compact IME mode');
+  assert.equal(rootEl.style.getPropertyValue('--mote-chat-viewport-height'), '110px', 'visualViewport-only shrink sets exact visible height');
+  assert.equal(viewport.scrollTop, 1400, 'pinned-at-bottom thread stays pinned after compact IME shrink');
+
+  // Pinch-zoom must NOT falsely trigger compact IME
+  vv.height = 180;
+  vv.scale = 2.1;
+  await act(async () => { vv.dispatchEvent(new f.w.Event('resize')); });
+  assert.equal(rootEl.dataset.chatCompactIme, undefined, 'pinch-zoomed visualViewport must not trigger compact IME');
+  assert.equal(rootEl.style.getPropertyValue('--mote-chat-viewport-height'), '', 'pinch-zoom clears viewport height override');
+
+  // Re-enter 110px compact IME and send draft even after iOS-style blur before click
+  innerHeight = 110;
+  vv.height = 110;
+  vv.scale = 1;
+  await act(async () => { f.w.dispatchEvent(new f.w.Event('resize')); });
+  assert.equal(sendBtn.disabled, false, 'send button must be enabled with non-empty draft');
+  textarea.blur();
+  assert.equal(rootEl.dataset.chatCompactIme, 'true', 'compact IME remains active during send tap blur');
+  await act(async () => { sendBtn.click(); });
+  await f.waitFor(() => sentBodies.length === 1, 'send submits draft from 110px compact IME');
+  assert.equal(sentBodies[0]?.question, 'iOS折叠QA实测草稿-110px');
+
+  // Unmounting cleans up documentElement compact IME state
+  await act(async () => { f.root.render(null); });
+  assert.equal(rootEl.dataset.chatCompactIme, undefined, 'unmounting Chat must clear data-chat-compact-ime');
+  assert.equal(rootEl.style.getPropertyValue('--mote-chat-viewport-height'), '', 'unmounting Chat must clear --mote-chat-viewport-height');
+
+  // Control: non-embedded Chat (no data-embed) never toggles compact IME even at 110px
+  delete rootEl.dataset.embed;
+  innerHeight = 110;
+  vv.height = 110;
+  await f.render(api);
+  await act(async () => { f.w.dispatchEvent(new f.w.Event('resize')); });
+  assert.equal(rootEl.dataset.chatCompactIme, undefined, 'non-embedded Chat must never set data-chat-compact-ime');
+  assert.equal(rootEl.style.getPropertyValue('--mote-chat-viewport-height'), '', 'non-embedded Chat must never set --mote-chat-viewport-height');
 });
