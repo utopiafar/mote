@@ -280,7 +280,7 @@ final class MoteFoldableUITests: XCTestCase {
         askApp.terminate()
     }
 
-    func testReviewFinding5WideSidebarSurvivesKeyboardOpenAndRepeatTransitionsInLandscape() {
+    func testReviewFinding5WideSidebarSurvivesKeyboardOpenAndRepeatTransitionsInLandscape() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-MoteAppearance", "light"]
         app.launchEnvironment = [
@@ -288,6 +288,7 @@ final class MoteFoldableUITests: XCTestCase {
             "MOTE_TEST_RESET_SEND_QUEUE": "1",
         ]
         app.launch()
+        defer { app.terminate() }
 
         XCTAssertTrue(app.buttons["我的 Mote"].waitForExistence(timeout: 15))
         app.buttons["我的 Mote"].tap()
@@ -297,51 +298,127 @@ final class MoteFoldableUITests: XCTestCase {
         let search = app.textFields["library-search"]
         XCTAssertTrue(search.waitForExistence(timeout: 10))
 
-        XCUIDevice.shared.orientation = .landscapeLeft
-        waitForLayoutSettle()
+        let isHingeDevice = hasHingeDevice
+        let wideOrientation: UIDeviceOrientation
+        let alternateOrientation: UIDeviceOrientation
 
-        let window = app.windows.firstMatch.frame
-        if window.width >= 600 && window.height >= 500 {
-            let sidebar = app.buttons["menu-library"]
-            XCTAssertTrue(sidebar.exists, "Wide landscape ProfileMenu must show sidebar before keyboard opens")
-            let initialSidebarMaxX = sidebar.frame.maxX
-            XCTAssertLessThanOrEqual(initialSidebarMaxX, search.frame.minX + 8)
-
-            // Focus search to raise the real iOS software keyboard (~370pt on iPad mini landscape)
-            search.tap()
-            waitForLayoutSettle()
-            if app.buttons["Continue"].exists {
-                app.buttons["Continue"].tap()
-                waitForLayoutSettle()
-            }
-            search.typeText("暖气")
-            waitForLayoutSettle()
-
-            XCTAssertTrue(app.keyboards.firstMatch.exists, "Software keyboard should be visible")
-            XCTAssertTrue(
-                sidebar.exists && sidebar.frame.width > 0,
-                "Opening software keyboard in wide landscape must NOT collapse ProfileMenu sidebar"
-            )
-            XCTAssertLessThanOrEqual(
-                sidebar.frame.maxX, search.frame.minX + 8,
-                "Sidebar must remain beside library detail pane while keyboard is open (sidebar.maxX=\(sidebar.frame.maxX), search.minX=\(search.frame.minX))"
-            )
-            XCTAssertEqual(search.value as? String, "暖气", "Typed search text must stay intact while keyboard is open")
-            attach("review5-wide-sidebar-with-keyboard-landscape")
-
-            // Repeat portrait <-> landscape transition while draft query is present
+        if isHingeDevice {
+            // Deliberately unfold hinge-enabled devices (e.g. iPhone Duo: natural unfolded portrait is 951x669)
+            // and pick the natural wide landscape-aspect orientation instead of rotating the folded outer display.
+            setHingeIfAvailable(angle: .pi)
             XCUIDevice.shared.orientation = .portrait
             waitForLayoutSettle()
-            XCTAssertEqual(search.value as? String, "暖气")
+            let unfoldedPortrait = app.windows.firstMatch.frame
+            if unfoldedPortrait.width >= 600 && unfoldedPortrait.height >= 500 && unfoldedPortrait.width >= unfoldedPortrait.height {
+                wideOrientation = .portrait
+                alternateOrientation = .landscapeLeft
+            } else {
+                XCUIDevice.shared.orientation = .landscapeLeft
+                waitForLayoutSettle()
+                wideOrientation = .landscapeLeft
+                alternateOrientation = .portrait
+            }
+        } else {
             XCUIDevice.shared.orientation = .landscapeLeft
             waitForLayoutSettle()
-            XCTAssertEqual(search.value as? String, "暖气")
-            XCTAssertTrue(sidebar.exists, "Sidebar must stay present after repeat rotation")
+            wideOrientation = .landscapeLeft
+            alternateOrientation = .portrait
         }
-        app.terminate()
+
+        let window = app.windows.firstMatch.frame
+        NSLog(
+            "FINDING5_WIDE_ENTRY: isHinge=%d orientation=%ld window=(%.1fx%.1f)",
+            isHingeDevice ? 1 : 0,
+            wideOrientation.rawValue,
+            window.width,
+            window.height
+        )
+        let isWideTwoPane = window.width >= 600 && window.height >= 500
+        if isHingeDevice {
+            XCTAssertTrue(
+                isWideTwoPane && window.width >= window.height,
+                "Hinge-enabled device must enter wide landscape two-pane geometry after unfolding instead of silently skipping Finding 5 (got \(Int(window.width))x\(Int(window.height)))"
+            )
+        } else if !isWideTwoPane {
+            throw XCTSkip("Compact non-hinge device (\(Int(window.width))x\(Int(window.height))) cannot enter wide two-pane layout; Finding 5 wide sidebar check runs on unfolded hinge devices and wide iPads")
+        }
+
+        let sidebar = app.buttons["menu-library"]
+        XCTAssertTrue(sidebar.exists, "Wide landscape ProfileMenu must show sidebar before keyboard opens")
+        let initialSidebarMaxX = sidebar.frame.maxX
+        XCTAssertLessThanOrEqual(initialSidebarMaxX, search.frame.minX + 8)
+
+        // Focus search to raise the real iOS software keyboard (~370pt on iPad mini / unfolded Duo)
+        search.tap()
+        waitForLayoutSettle()
+        for label in ["Continue", "继续"] {
+            if app.buttons[label].exists {
+                app.buttons[label].tap()
+                waitForLayoutSettle()
+            }
+        }
+        search.typeText("暖气")
+        waitForLayoutSettle()
+
+        XCTAssertTrue(app.keyboards.firstMatch.exists, "Software keyboard should be visible")
+        XCTAssertTrue(
+            sidebar.exists && sidebar.frame.width > 0,
+            "Opening software keyboard in wide landscape must NOT collapse ProfileMenu sidebar"
+        )
+        XCTAssertLessThanOrEqual(
+            sidebar.frame.maxX, search.frame.minX + 8,
+            "Sidebar must remain beside library detail pane while keyboard is open (sidebar.maxX=\(sidebar.frame.maxX), search.minX=\(search.frame.minX))"
+        )
+        XCTAssertEqual(search.value as? String, "暖气", "Typed search text must stay intact while keyboard is open")
+        NSLog(
+            "FINDING5_WIDE_KB_VERIFIED: isHinge=%d window=(%.1fx%.1f) sidebar=(%.1f,%.1f,%.1f,%.1f) search=(%.1f,%.1f,%.1f,%.1f) kbExists=%d",
+            isHingeDevice ? 1 : 0,
+            window.width,
+            window.height,
+            sidebar.frame.minX,
+            sidebar.frame.minY,
+            sidebar.frame.width,
+            sidebar.frame.height,
+            search.frame.minX,
+            search.frame.minY,
+            search.frame.width,
+            search.frame.height,
+            app.keyboards.firstMatch.exists ? 1 : 0
+        )
+        attach("review5-wide-sidebar-with-keyboard-landscape")
+
+        // Repeat orientation transition while draft query is present
+        XCUIDevice.shared.orientation = alternateOrientation
+        waitForLayoutSettle()
+        XCTAssertEqual(search.value as? String, "暖气")
+        XCUIDevice.shared.orientation = wideOrientation
+        waitForLayoutSettle()
+        XCTAssertEqual(search.value as? String, "暖气")
+        XCTAssertTrue(sidebar.exists && sidebar.frame.width > 0, "Sidebar must stay present after repeat rotation")
+
+        if isHingeDevice {
+            // Also verify live hinge refold -> re-unfold preserves query and restores wide sidebar
+            setHingeIfAvailable(angle: 0)
+            waitForLayoutSettle()
+            XCTAssertEqual(search.value as? String, "暖气", "Search query must survive live hinge refold")
+            setHingeIfAvailable(angle: .pi)
+            waitForLayoutSettle()
+            XCTAssertEqual(search.value as? String, "暖气", "Search query must survive live hinge re-unfold")
+            XCTAssertTrue(sidebar.exists && sidebar.frame.width > 0, "Sidebar must restore after live hinge re-unfold")
+            XCTAssertLessThanOrEqual(sidebar.frame.maxX, search.frame.minX + 8)
+            NSLog("FINDING5_HINGE_CYCLE_VERIFIED: query='暖气' sidebarWidth=%.1f", sidebar.frame.width)
+        }
     }
 
     // MARK: - Helpers
+
+    private var hasHingeDevice: Bool {
+        #if compiler(>=6.3)
+        return XCUIDevice.shared.hinge != nil
+        #else
+        return false
+        #endif
+    }
 
     private func setHingeIfAvailable(angle: CGFloat) {
         #if compiler(>=6.3)
