@@ -218,11 +218,16 @@ const sidebarStyles=`
   }
   .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar {
     width: var(--workspace-rail-width);
+    max-height: 100dvh;
     padding: 16px 6px;
     gap: 16px;
+    overflow: hidden;
   }
   :root[data-embed="shell"] .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar {
     padding: max(16px, env(safe-area-inset-top)) 6px max(16px, env(safe-area-inset-bottom)) calc(6px + env(safe-area-inset-left));
+  }
+  .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar > .brand {
+    flex: none;
   }
   .app-shell[data-navigation]:not([data-navigation=top]):has(> .workspace-sidebar) > .main {
     width: calc(100% - var(--workspace-rail-width));
@@ -231,16 +236,29 @@ const sidebarStyles=`
   html:has(.app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar) .evidence-reader-backdrop {
     left: var(--workspace-rail-width);
   }
-  .app-shell[data-navigation] .workspace-sidebar > nav {
-    flex: 1;
+  .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar > nav {
+    flex: 1 1 0;
+    min-height: 0;
     gap: 16px;
     width: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior-y: contain;
+    scrollbar-width: thin;
+  }
+  .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar > nav > [data-nav-group] {
+    flex: none;
+  }
+  .app-shell[data-navigation=top] > .workspace-sidebar > nav {
+    flex: 1;
+    gap: 16px;
     overflow: visible;
   }
   .workspace-sidebar [data-nav-group=manage] {
     margin-top: auto;
   }
   .app-shell[data-navigation] .workspace-sidebar nav button[data-nav-item] {
+    flex: none;
     flex-direction: column;
     justify-content: center;
     min-height: 54px;
@@ -250,6 +268,9 @@ const sidebarStyles=`
     font-size: var(--mote-font-meta);
     line-height: 1.2;
     text-align: center;
+  }
+  .app-shell[data-navigation] .workspace-sidebar nav button[data-nav-item]:focus-visible {
+    outline-offset: -3px;
   }
   .app-shell[data-navigation] .workspace-sidebar button[data-nav-item][aria-current=page] {
     background: var(--mote-sidebar-tint);
@@ -277,6 +298,30 @@ const sidebarStyles=`
   .app-shell[data-navigation=top] .workspace-sidebar [data-nav-group] {
     flex-direction: row;
     margin: 0;
+  }
+}
+@media (min-width: 761px) and (max-height: 600px) {
+  .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar {
+    padding: 8px 6px;
+    gap: 8px;
+  }
+  :root[data-embed="shell"] .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar {
+    padding: max(8px, env(safe-area-inset-top)) 6px max(8px, env(safe-area-inset-bottom)) calc(6px + env(safe-area-inset-left));
+  }
+  .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar .brand .mote-mark {
+    width: 24px;
+    height: 24px;
+  }
+  .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar > nav {
+    gap: 8px;
+  }
+  .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar [data-nav-group] {
+    gap: 2px;
+  }
+  .app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar nav button[data-nav-item] {
+    min-height: 48px;
+    gap: 2px;
+    padding: 4px 1px;
   }
 }
 `;

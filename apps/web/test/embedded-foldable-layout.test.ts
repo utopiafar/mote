@@ -64,6 +64,7 @@ async function mountShell(
     page: string;
     content: React.ReactNode;
     withEvidenceReader?: boolean;
+    groups?: { daily: WorkspaceNavItem[]; manage: WorkspaceNavItem[] };
   },
 ) {
   if (activeUnmount) await activeUnmount();
@@ -102,7 +103,7 @@ async function mountShell(
   t.after(close);
 
   const mobileEmbed = opts.embed === 'mobile';
-  const navGroups: { daily: WorkspaceNavItem[]; manage: WorkspaceNavItem[] } = { daily: [], manage: [] };
+  const navGroups: { daily: WorkspaceNavItem[]; manage: WorkspaceNavItem[] } = opts.groups ?? { daily: [], manage: [] };
   const dummyApi = { request: async () => ({}) } as unknown as Api;
 
   await act(async () => {
@@ -460,4 +461,90 @@ test('Fold overflow & short-height dialogs: shell topbar, insight plugin rows, s
     content: React.createElement(ClimateMapPage, { api: pendingApi, onOpen: () => {} }),
   });
   assertCssRule(cm.inlineCss(), '.cm-modal', /max-height:\s*calc\(100dvh - 32px\);[\s\S]*overflow-y:\s*auto/);
+});
+
+test('Defect A: workspace rail scrolls vertically without clipping on short landscape/IME viewports while preserving tap targets and menus', async t => {
+  const navItem = (id: WorkspaceNavItem['id'], label: string, icon: WorkspaceNavItem['icon'], group: 'daily' | 'manage', page: string): WorkspaceNavItem => ({
+    id,
+    label,
+    icon,
+    group,
+    page,
+    packageId: 'core',
+  });
+  const fullGroups = {
+    daily: [
+      navItem('chat', '对话', 'message-circle', 'daily', 'ask'),
+      navItem('feed', '动态', 'newspaper', 'daily', 'feed'),
+      navItem('ideas', '灵感', 'lightbulb', 'daily', 'ideas'),
+      navItem('tasks', '待办', 'square-check', 'daily', 'tasks'),
+      navItem('library', '资料库', 'layout-grid', 'daily', 'archive'),
+    ],
+    manage: [
+      navItem('memory', '记忆', 'brain', 'manage', 'memory'),
+      navItem('connections', '连接', 'plug', 'manage', 'connections'),
+      navItem('settings', '设置', 'sliders-horizontal', 'manage', 'settings'),
+    ],
+  };
+
+  const shell = await mountShell(t, {
+    embed: 'shell',
+    page: 'ask',
+    groups: fullGroups,
+    content: React.createElement('section', { className: 'conversation-layout chat-page' }),
+  });
+  const css = shell.inlineCss();
+  const wide = mediaBlocks(css, /^min-width:\s*761px$/);
+  const shortWide = mediaBlocks(css, /^min-width:\s*761px\)\s+and\s+\(max-height:\s*600px$/);
+
+  const railSel = '.app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar';
+  const brandSel = '.app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar > .brand';
+  const navSel = '.app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar > nav';
+  const groupSel = '.app-shell[data-navigation]:not([data-navigation=top]) > .workspace-sidebar > nav > [data-nav-group]';
+  const itemSel = '.app-shell[data-navigation] .workspace-sidebar nav button[data-nav-item]';
+  const topNavSel = '.app-shell[data-navigation=top] > .workspace-sidebar > nav';
+
+  // Wide rail stays bounded to viewport height, never clips nav items with overflow:visible, and scrolls <nav> vertically
+  assertCssRule(wide, railSel, /max-height:\s*100dvh;[\s\S]*overflow:\s*hidden/);
+  assertCssRule(wide, brandSel, /flex:\s*none/);
+  assertCssRule(wide, navSel, /flex:\s*1 1 0;[\s\S]*min-height:\s*0;[\s\S]*overflow-y:\s*auto;[\s\S]*overflow-x:\s*hidden;[\s\S]*overscroll-behavior-y:\s*contain/);
+  assert.doesNotMatch(
+    wide.match(/\.app-shell\[data-navigation\]:not\(\[data-navigation=top\]\)\s*>\s*\.workspace-sidebar\s*>\s*nav\s*\{([^}]*)\}/)?.[1] ?? '',
+    /overflow\s*:\s*visible/,
+    'vertical rail nav must not override overflow to visible',
+  );
+  assertCssRule(wide, groupSel, /flex:\s*none/);
+  assertCssRule(wide, itemSel, /flex:\s*none;[\s\S]*min-height:\s*54px/);
+  assertCssRule(wide, `${itemSel}:focus-visible`, /outline-offset:\s*-3px/);
+  assertCssRule(wide, '.workspace-sidebar [data-nav-group=manage]', /margin-top:\s*auto/);
+  assertCssRule(wide, topNavSel, /overflow:\s*visible/);
+
+  // Short-height landscape & IME viewports (<= 600px) tighten spacing while keeping >= 48px tap targets
+  assertCssRule(shortWide, railSel, /padding:\s*8px 6px;\s*gap:\s*8px/);
+  assertCssRule(
+    shortWide,
+    `:root[data-embed="shell"] ${railSel}`,
+    /padding:\s*max\(8px,\s*env\(safe-area-inset-top\)\)\s+6px\s+max\(8px,\s*env\(safe-area-inset-bottom\)\)\s+calc\(6px \+ env\(safe-area-inset-left\)\)/,
+  );
+  assertCssRule(shortWide, `${railSel} .brand .mote-mark`, /width:\s*24px;\s*height:\s*24px/);
+  assertCssRule(shortWide, navSel, /gap:\s*8px/);
+  assertCssRule(shortWide, `${railSel} [data-nav-group]`, /gap:\s*2px/);
+  assertCssRule(shortWide, `${railSel} nav button[data-nav-item]`, /min-height:\s*48px;[\s\S]*gap:\s*2px;[\s\S]*padding:\s*4px 1px/);
+
+  // All 8 built-in rail items render inside the scrollable <nav> and match the rail selectors; top nav & mobile menu stay unaffected
+  const nav = shell.el('.workspace-sidebar > nav');
+  const renderedIds = [...nav.querySelectorAll('button[data-nav-item]')].map(btn => btn.getAttribute('data-nav-item'));
+  assert.deepEqual(renderedIds, ['chat', 'feed', 'ideas', 'tasks', 'library', 'memory', 'connections', 'settings']);
+  assert.equal(shell.el('.workspace-sidebar').matches(railSel), true);
+  assert.equal(shell.el('.workspace-sidebar > .brand').matches(brandSel), true);
+  assert.equal(nav.matches(navSel), true);
+  assert.equal(shell.el('.workspace-sidebar > nav > [data-nav-group="daily"]').matches(groupSel), true);
+  assert.equal(shell.el('.workspace-sidebar > nav > [data-nav-group="manage"]').matches(groupSel), true);
+  assert.equal(shell.el('.workspace-sidebar nav button[data-nav-item="settings"]').matches(`${railSel} nav button[data-nav-item]`), true);
+  assert.equal(shell.el('.shell-mobile-menu button[data-nav-item="settings"]').matches(itemSel), false);
+
+  // Switching to data-navigation="top" opts out of vertical rail scroll rules and keeps top nav intact
+  shell.el('.app-shell').setAttribute('data-navigation', 'top');
+  assert.equal(nav.matches(navSel), false);
+  assert.equal(nav.matches(topNavSel), true);
 });
