@@ -126,3 +126,227 @@ test('a removed contributed pack notice re-resolves on a locale change', async t
   await act(async () => host.refresh());
   assert.match(dom.window.document.querySelector('.presentation-notice')?.textContent ?? '', /Studio/);
 });
+
+test('embedded PresentationSurface syncs mote:embed-theme in place for built-in and custom themes without remount/focus/scroll loss and cleans up on unmount', async t => {
+  const dom = new JSDOM('<!doctype html><html><head><meta name="theme-color" content="#f7f5f1"></head><body><div id="root"></div></body></html>', {
+    url: 'http://localhost/?embed=shell#/chat',
+    pretendToBeVisual: true,
+  });
+  const d = dom.window.document;
+  const rootEl = d.documentElement;
+  rootEl.dataset.embed = 'shell';
+  dom.window.sessionStorage.setItem('mote.embed.theme', 'light');
+  const previous = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: dom.window,
+    document: d,
+    HTMLElement: dom.window.HTMLElement,
+    sessionStorage: dom.window.sessionStorage,
+    CustomEvent: dom.window.CustomEvent,
+    Event: dom.window.Event,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })) {
+    previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  let scrollCalls = 0;
+  dom.window.scrollTo = () => { scrollCalls++; };
+  Object.assign(dom.window.HTMLElement.prototype, { attachEvent() {}, detachEvent() {} });
+
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(d.getElementById('root')!);
+  const host = new UiPresentationHost<WebShellRenderer>({
+    theme: linearUiTheme,
+    layout: { ...defaultUiLayout, implementation: WorkspaceShell },
+  });
+  const customDualTheme = {
+    ...linearUiTheme,
+    id: 'fixture.custom-dual',
+    tokens: { ...linearUiTheme.tokens, background: '#f1f5f9', surface: '#ffffff', ink: '#0f172a', accent: '#0ea5e9' },
+    schemes: {
+      light: { ...linearUiTheme.schemes!.light, background: '#f1f5f9', surface: '#ffffff', ink: '#0f172a', accent: '#0ea5e9' },
+      dark: { ...linearUiTheme.schemes!.dark, background: '#0b1120', surface: '#111c33', ink: '#e2e8f0', accent: '#38bdf8' },
+    },
+  };
+  const removeCustom = host.registerTheme(customDualTheme);
+
+  let starts = 0, stops = 0;
+  function StatefulPane() {
+    const [text, setText] = useState('Generated embedded draft');
+    useEffect(() => { starts++; return () => { stops++; }; }, []);
+    return React.createElement(
+      'div',
+      { className: 'pane-scroll' },
+      React.createElement('textarea', { value: text, onChange: event => setText(event.target.value), 'aria-label': 'Draft' }),
+    );
+  }
+
+  let unmounted = false;
+  const unmount = async () => {
+    if (unmounted) return;
+    unmounted = true;
+    await act(async () => root.unmount());
+  };
+  t.after(async () => {
+    await unmount();
+    removeCustom();
+    for (const [key, value] of previous) {
+      if (value) Object.defineProperty(globalThis, key, value);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    dom.window.close();
+  });
+
+  await act(async () => root.render(
+    React.createElement(PresentationSurface, { host, navigation: () => null, toolbar: null, footer: null }, React.createElement(StatefulPane)),
+  ));
+
+  const pane = d.querySelector<HTMLElement>('.pane-scroll')!;
+  const field = d.querySelector<HTMLTextAreaElement>('textarea')!;
+  const meta = d.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!;
+  field.focus();
+  field.setSelectionRange(3, 9);
+  pane.scrollTop = 240;
+
+  const computed = (prop: string) => dom.window.getComputedStyle(rootEl).getPropertyValue(prop).trim();
+  const assertBuiltIn = (scheme: 'light' | 'dark') => {
+    const expected = linearUiTheme.schemes![scheme];
+    for (const [key, value] of Object.entries(expected)) {
+      assert.equal(computed(`--mote-${key}`), value, `computed --mote-${key} for ${scheme}`);
+    }
+    assert.equal(rootEl.dataset.colorScheme, scheme);
+    assert.equal(rootEl.style.colorScheme, scheme);
+    assert.equal(meta.content, expected.background);
+  };
+
+  // Initial light palette applied from embed theme
+  assertBuiltIn('light');
+
+  // Native switches Light -> Dark via shared mote:embed-theme CustomEvent contract
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.CustomEvent('mote:embed-theme', { detail: { scheme: 'dark' } }));
+  });
+  assertBuiltIn('dark');
+  assert.equal(dom.window.sessionStorage.getItem('mote.embed.theme'), 'dark');
+  assert.equal(d.querySelector('textarea'), field, 'theme sync must not remount mounted draft subtree');
+  assert.equal(field.value, 'Generated embedded draft');
+  assert.equal(field.selectionStart, 3);
+  assert.equal(field.selectionEnd, 9);
+  assert.equal(d.activeElement, field, 'theme sync must preserve focus');
+  assert.equal(pane.scrollTop, 240, 'theme sync must preserve container scrollTop');
+  assert.equal(scrollCalls, 0, 'theme scheme sync must not reset window scroll');
+  assert.equal(starts, 1);
+  assert.equal(stops, 0);
+
+  // Invalid / malformed payloads must be ignored
+  for (const invalid of [
+    new dom.window.Event('mote:embed-theme'),
+    new dom.window.CustomEvent('mote:embed-theme', { detail: null }),
+    new dom.window.CustomEvent('mote:embed-theme', { detail: 'light' }),
+    new dom.window.CustomEvent('mote:embed-theme', { detail: { scheme: 'auto' } }),
+    new dom.window.CustomEvent('mote:embed-theme', { detail: { scheme: 'LIGHT' } }),
+    new dom.window.CustomEvent('mote:embed-theme', { detail: { scheme: '' } }),
+  ]) {
+    await act(async () => { dom.window.dispatchEvent(invalid); });
+  }
+  assertBuiltIn('dark');
+  assert.equal(dom.window.sessionStorage.getItem('mote.embed.theme'), 'dark');
+
+  // Switch to custom dual-scheme theme pack and verify active custom palette (not hardcoded colors)
+  await act(async () => host.activate({ theme: customDualTheme, layout: defaultUiLayout }));
+  assert.equal(computed('--mote-background'), '#0b1120');
+  assert.equal(computed('--mote-surface'), '#111c33');
+  assert.equal(computed('--mote-ink'), '#e2e8f0');
+  assert.equal(computed('--mote-accent'), '#38bdf8');
+  assert.equal(meta.content, '#0b1120');
+
+  // Native flips Dark -> Light on custom theme
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.CustomEvent('mote:embed-theme', { detail: { scheme: 'light' } }));
+  });
+  assert.equal(computed('--mote-background'), '#f1f5f9');
+  assert.equal(computed('--mote-surface'), '#ffffff');
+  assert.equal(computed('--mote-ink'), '#0f172a');
+  assert.equal(computed('--mote-accent'), '#0ea5e9');
+  assert.equal(meta.content, '#f1f5f9');
+  assert.equal(rootEl.dataset.colorScheme, 'light');
+
+  // Re-dispatching same scheme reapplies custom theme even if host touched root.style.backgroundColor
+  rootEl.style.backgroundColor = '#f7f5f1';
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.CustomEvent('mote:embed-theme', { detail: { scheme: 'light' } }));
+  });
+  assert.equal(computed('--mote-background'), '#f1f5f9');
+  assert.equal(rootEl.style.backgroundColor, 'rgb(241, 245, 249)');
+  assert.equal(d.querySelector('textarea'), field);
+  assert.equal(pane.scrollTop, 240);
+  assert.equal(starts, 1);
+  assert.equal(stops, 0);
+
+  // Unmount removes listener cleanly
+  await unmount();
+  dom.window.sessionStorage.setItem('mote.embed.theme', 'light');
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.CustomEvent('mote:embed-theme', { detail: { scheme: 'dark' } }));
+  });
+  assert.equal(dom.window.sessionStorage.getItem('mote.embed.theme'), 'light', 'unmounted PresentationSurface must remove mote:embed-theme listener');
+});
+
+test('non-embedded browser PresentationSurface ignores mote:embed-theme and follows webAppearance', async t => {
+  const dom = new JSDOM('<!doctype html><html><head><meta name="theme-color" content="#f7f5f1"></head><body><div id="root"></div></body></html>', {
+    url: 'http://localhost/',
+    pretendToBeVisual: true,
+  });
+  const d = dom.window.document;
+  const rootEl = d.documentElement;
+  const previous = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries({
+    window: dom.window,
+    document: d,
+    HTMLElement: dom.window.HTMLElement,
+    sessionStorage: dom.window.sessionStorage,
+    CustomEvent: dom.window.CustomEvent,
+    Event: dom.window.Event,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })) {
+    previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  dom.window.scrollTo = () => {};
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(d.getElementById('root')!);
+  const host = new UiPresentationHost<WebShellRenderer>({
+    theme: linearUiTheme,
+    layout: { ...defaultUiLayout, implementation: WorkspaceShell },
+  });
+  t.after(async () => {
+    await act(async () => { webAppearance.select('auto'); root.unmount(); });
+    for (const [key, value] of previous) {
+      if (value) Object.defineProperty(globalThis, key, value);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    dom.window.close();
+  });
+
+  await act(async () => {
+    webAppearance.select('light');
+    root.render(React.createElement(PresentationSurface, { host, navigation: () => null, toolbar: null, footer: null }, React.createElement('p', null, 'Browser page')));
+  });
+
+  const computed = (prop: string) => dom.window.getComputedStyle(rootEl).getPropertyValue(prop).trim();
+  assert.equal(computed('--mote-background'), linearUiTheme.schemes!.light.background);
+  assert.equal(rootEl.dataset.colorScheme, 'light');
+
+  // Normal browser ignores mote:embed-theme
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.CustomEvent('mote:embed-theme', { detail: { scheme: 'dark' } }));
+  });
+  assert.equal(computed('--mote-background'), linearUiTheme.schemes!.light.background);
+  assert.equal(rootEl.dataset.colorScheme, 'light');
+  assert.equal(dom.window.sessionStorage.getItem('mote.embed.theme'), null);
+
+  // Normal browser appearance toggle continues working
+  await act(async () => { webAppearance.select('dark'); });
+  assert.equal(computed('--mote-background'), linearUiTheme.schemes!.dark.background);
+  assert.equal(rootEl.dataset.colorScheme, 'dark');
+});
