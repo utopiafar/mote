@@ -3,6 +3,7 @@ import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {AgentOptions} from '@mote/agent';
 import {z} from 'zod';
 import {AgentRuntimeRegistry,type AgentRuntimeRegistryDependencies} from '../agent-runtime-registry.js';
+import {ChatgptAccount} from '../chatgpt-account.js';
 import type {ProviderConcurrencyGates} from '../concurrency.js';
 import {modelsConfigDomain,type ConfigurationBootstrap} from '../config.js';
 import {resolve} from 'node:path';
@@ -39,7 +40,7 @@ export interface AgentRuntimeRouteDependencies {
 export interface AgentRuntimeServicesDependencies {
   readonly bootstrap:ConfigurationBootstrap;
   readonly diagnostics:ServerDiagnostics;
-  readonly registry:Omit<AgentRuntimeRegistryDependencies,'codex'>;
+  readonly registry:Omit<AgentRuntimeRegistryDependencies,'codex'|'chatgpt'>;
   readonly llmGate:ProviderConcurrencyGates;
   readonly onCloseError:(error?:unknown)=>void;
   readonly routes:AgentRuntimeRouteDependencies;
@@ -87,9 +88,10 @@ function checkModelCredentialReuse(saved:ModelDomain,patch:Record<string,unknown
 export function createAgentRuntimeServices(dependencies:AgentRuntimeServicesDependencies):AgentRuntimeServices {
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'|'disposed'='created';
   let runtime:AgentRuntimeRegistry|undefined,codex:NonNullable<AgentOptions['codex']>|undefined,closing:Promise<void>|undefined;
+  let chatgpt:ChatgptAccount|undefined;
   const mounted=new WeakSet<FastifyInstance>();
   const opened=()=>{if(!runtime)throw unavailable();return runtime;};
-  const closeRuntime=async()=>{const owned=runtime;runtime=undefined;if(owned)await owned.close();};
+  const closeRuntime=async()=>{const owned=runtime;runtime=undefined;try{await chatgpt?.close();}finally{await owned?.close();}};
   const close=()=>closing??=(async()=>{
     const errors:unknown[]=[];
     phase='disposed';
@@ -99,12 +101,19 @@ export function createAgentRuntimeServices(dependencies:AgentRuntimeServicesDepe
   return Object.freeze({
     get agent(){return opened();},
     get codex(){if(!codex)throw unavailable();return codex;},
-    prepare(){
+    async prepare(){
       if(phase!=='created')throw unavailable();
       const settings=dependencies.routes.configService.current(modelsConfigDomain).codex;
-      codex={executable:settings.executable,home:settings.home?resolve(dependencies.bootstrap.baseDir,settings.home):undefined};
+      const managed={executable:settings.executable,chatgptHome:resolve(dependencies.bootstrap.dataDir,'.mote-chatgpt','account')};
+      const account=new ChatgptAccount(managed);
+      chatgpt=account;
+      if(!await account.prepare()){
+        dependencies.diagnostics.record('agent.chatgpt_cleanup_failed',{category:'configuration'},'warn');
+      }
+      codex={...managed,home:settings.home?resolve(dependencies.bootstrap.baseDir,settings.home):undefined,
+        get chatgptSignal(){return account.signal;}};
       try{
-        runtime=new AgentRuntimeRegistry({...dependencies.registry,codex},dependencies.onCloseError);
+        runtime=new AgentRuntimeRegistry({...dependencies.registry,codex,chatgpt:account},dependencies.onCloseError);
       }catch(error){codex=undefined;throw error;}
       phase='prepared';
     },
@@ -134,7 +143,7 @@ export function createAgentRuntimeServices(dependencies:AgentRuntimeServicesDepe
           if(phase==='active'||phase==='quiescing'&&request.method==='GET')return;
           return reply.code(503).send({error:'feature_unavailable'});
         });
-        registerModelSettingsRoutes(child,modelSettings,codex);
+        registerModelSettingsRoutes(child,modelSettings,codex,chatgpt);
         registerAgentRuntimeSettingsRoutes(child,{agent:opened(),modelSettings,configService:routes.configService});
         const configurationView=()=>serverConfiguration(bootstrap,routes.configService);
         child.get('/api/configuration',async(request,reply)=>sendConditionalJson(request,reply,configurationView()));

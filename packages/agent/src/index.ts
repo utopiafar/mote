@@ -41,7 +41,7 @@ export {
 export {SYSTEM_PROMPT, SOURCE_TIME_INSTRUCTIONS, ATTRIBUTION_CONTEXT_INSTRUCTIONS, systemInstructions} from './instructions.js';
 export {createHttpConversation, contextToolPayload, type HttpRunnerOptions, type HttpToolCall} from './models/http-runner.js';
 export {CodexSession} from './codex-session.js';
-export {codexContextCapacity} from './runtime/codex/launch.js';
+export {codexContextCapacity,clearPendingCodexHomes,createPendingCodexHome,managedCodexHomeExists,managedCodexLoginGeneration,ownsManagedCodexHome} from './runtime/codex/launch.js';
 export {
   CLI_RUNTIME_DRIVER_API_VERSION,
   resolveCliPluginContextWindow,

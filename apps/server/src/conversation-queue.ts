@@ -20,7 +20,7 @@ type QueueDependencies=Pick<QueryRunDependencies,'store'|'evidenceReader'|'model
 export async function conversationQueryInput(dependencies:QueueDependencies,message:ConversationMessage){
   // Explicit supplements go to the Task's existing execution grant. The
   // message's query receipt has no archive input or semantic routing call.
-  if(message.supplementTask)return {conversationId:message.conversationId,question:message.question,evidenceIds:[],anchorEvidenceIds:null,anchorMaterialRef:null};
+  if(message.supplementTask)return {conversationId:message.conversationId,question:message.question,...message.supplementTask.model,evidenceIds:[],anchorEvidenceIds:null,anchorMaterialRef:null};
   const {store,evidenceReader}=dependencies,{kind,sourceIds,anchorEvidenceIds,anchorMaterialRef,evidenceIds,...range}=message.scope;
   let ids=evidenceIds&&[...new Set(evidenceIds)];
   if(kind==='selection'&&sourceIds!==undefined){
@@ -97,11 +97,19 @@ export class ConversationQueue {
       // MIME description that could survive withdrawal of the original.
       return {id,name:'',mimeType:''};
     });
-    const profile=modelSettings.select('chat',input.modelProfileId),connections=[...this.dependencies.availableModelConnections(),agentModelConnection({kind:'profile',id:profile.id},{...profile.settings,model:input.modelOverride??profile.settings.model})];
+    // This turn can wait in the product queue before QueryRuns sees it.
+    const admission=(model?:Pick<ConversationMessageInput,'modelProfileId'|'modelOverride'>)=>{
+      if(!model)return {connections:[],loginGeneration:undefined};
+      const profile=modelSettings.select('chat',model.modelProfileId);
+      const connection=agentModelConnection({kind:'profile',id:profile.id},{...profile.settings,model:model.modelOverride??profile.settings.model});
+      return {connections:input.supplementTaskId?[connection]:[...this.dependencies.availableModelConnections(),connection],loginGeneration:this.runs.captureLogin(profile.id)?.generation};
+    };
+    const chat=input.supplementTaskId?undefined:admission(input);
     const message=await conversations.changeTurns(async()=>{
-      const supplementTask=input.supplementTaskId&&await this.dependencies.taskSteering?.explicitReference(input.supplementTaskId,input.conversationId,input.scope);
+      const supplementTask=input.supplementTaskId?await this.dependencies.taskSteering?.explicitReference(input.supplementTaskId,input.conversationId,input.scope):undefined;
       if(input.supplementTaskId&&!supplementTask)throw new StoreError('Task cannot receive a supplement',409);
-      let saved=await conversations.receive({conversationId:input.conversationId,clientRequestId:input.clientRequestId,question:input.question,...scope,...(input.modelProfileId?{modelProfileId:input.modelProfileId}:{}),...(input.modelOverride?{modelOverride:input.modelOverride}:{}),...(attachments.length?{attachments}:{}),...(supplementTask?{supplementTask}:{})});
+      const {connections,loginGeneration}=chat??admission(supplementTask?.model);
+      let saved=await conversations.receive({conversationId:input.conversationId,clientRequestId:input.clientRequestId,question:input.question,loginGeneration,...scope,...(input.modelProfileId?{modelProfileId:input.modelProfileId}:{}),...(input.modelOverride?{modelOverride:input.modelOverride}:{}),...(attachments.length?{attachments}:{}),...(supplementTask?{supplementTask}:{})});
       // This owner command and its manual model authority commit together. A
       // restart can resume it without inventing automatic permission.
       modelAuthorizationHost.control.manual('owner-query:'+saved.id,'manual',[],connections);
@@ -153,7 +161,7 @@ export class ConversationQueue {
       const status=await this.runs.status(id);
       if(status===undefined||status==='running'&&!this.runs.isActive(id)){
         const input=await conversationQueryInput(this.dependencies,message);
-        await modelAuthorizationHost.control.run('owner-query:'+id,async()=>{if(this.closed)return;await this.runs.start(id,input);});
+        await modelAuthorizationHost.control.run('owner-query:'+id,async()=>{if(this.closed)return;await this.runs.start(id,input,{},message.supplementTask);});
         if(this.closed)return;
       }
       const settled=await this.runs.waitForSettlement(id);if(this.closed)return;

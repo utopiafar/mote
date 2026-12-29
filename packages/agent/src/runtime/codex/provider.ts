@@ -1,6 +1,8 @@
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {isDeepStrictEqual} from 'node:util';
 import type {Cancellation} from '@mote/shared/plugin-contracts';
 import {ProviderFailure,errorDiagnostics} from '@mote/shared';
+import {CHATGPT_PROVIDER} from '@mote/shared/models';
 import {AgentNotConfiguredError, AgentProviderError, AgentResponseError, AgentTimeoutError, type AgentOptions} from '../../types.js';
 import {AgentYieldError} from '../../host-controls.js';
 import {ContextToolError} from '../../tool-errors.js';
@@ -11,7 +13,7 @@ import {runtimeService,RuntimeSteeringUnavailable, type HostRunPort, type ModelL
 import type {ResolvedRunSelection, RuntimeProfileConfiguration} from '../profile.js';
 
 export const CODEX_RUNTIME_ID = 'mote.runtime.codex';
-export type CodexModelAdapter = Pick<AgentOptions, 'model' | 'contextWindow' | 'reasoningEffort' | 'serviceTier' | 'authorizeModelRequest'>;
+export type CodexModelAdapter = Pick<AgentOptions, 'provider' | 'model' | 'contextWindow' | 'reasoningEffort' | 'serviceTier' | 'authorizeModelRequest'>;
 
 export class CodexProfileError extends Error {
   constructor(readonly code: 'codex_profile_invalid') {
@@ -36,7 +38,9 @@ function validatePreparation(profile: ResolvedRuntimeProfile<RuntimeProfileConfi
   const assembly = configuration.assembly, launch = configuration.launch;
   if (!assembly || !Array.isArray(assembly.packages) || !Array.isArray(assembly.hooks) || assembly.packages.length || assembly.hooks.length || assembly.factory ||
       !Array.isArray(configuration.allowedHostCapabilities) || configuration.allowedHostCapabilities.some(capability => !['tools', 'images', 'hostDelegation'].includes(capability)) ||
-      !launch || typeof launch !== 'object' || Array.isArray(launch) || Object.keys(launch).some(key => key !== 'executable' && key !== 'home') ||
+      !launch || typeof launch !== 'object' || Array.isArray(launch) || Object.keys(launch).some(key => key !== 'executable' && key !== 'home' && key !== 'chatgptHome') ||
+      (model.value.provider === CHATGPT_PROVIDER.id) !== (launch.chatgptHome !== undefined) ||
+      launch.chatgptHome !== undefined && (typeof launch.chatgptHome !== 'string' || !launch.chatgptHome.trim() || launch.home !== undefined) ||
       launch.executable !== undefined && (typeof launch.executable !== 'string' || !launch.executable.trim()) ||
       launch.home !== undefined && (typeof launch.home !== 'string' || !launch.home.trim())) invalidProfile();
 }
@@ -96,7 +100,17 @@ export function createCodexRuntimeProvider() {
             throw error;
           }
         };
-        const session = new CodexSession({model: model.value.model, contextWindow: model.value.contextWindow, reasoningEffort: model.value.reasoningEffort, serviceTier: model.value.serviceTier, agentTimeoutMs: null, codex: profile.configuration.launch, authorizeModelRequest: model.value.authorizeModelRequest},
+        // Steering can arrive from a different request, and tool replies from
+        // a child stream. Recheck the original run's live evidence and grants.
+        const authorize = model.value.authorizeModelRequest;
+        const authorizeModelRequest = model.value.provider === CHATGPT_PROVIDER.id
+          ? AsyncLocalStorage.bind(async () => {
+              await authorize?.();
+              host.assertCurrent();
+              model.assertCurrent();
+            })
+          : authorize;
+        const session = new CodexSession({provider: model.value.provider, model: model.value.model, contextWindow: model.value.contextWindow, reasoningEffort: model.value.reasoningEffort, serviceTier: model.value.serviceTier, agentTimeoutMs: null, codex: profile.configuration.launch, authorizeModelRequest},
           deliver, event => host.observe?.(event), usage => { if (active) host.emit({type: 'usage', usage}, active); }, undefined, undefined, delta => { if (active && delta) { try { host.emit({type: 'text.delta', delta}, active); } catch { /* settled attempt */ } } });
         const closeResources = () => closed ??= (async () => {
           released = true;

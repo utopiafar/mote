@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import type {AsyncLocalStorage} from 'node:async_hooks';
 import {AgentNotConfiguredError,createImportAgent,type AgentOptions,type ImportAgentInput,type ImportCapability} from '@mote/agent';
-import type {ModelSettings} from '@mote/shared/models';
+import {CHATGPT_PROVIDER,type ModelSettings} from '@mote/shared/models';
 import type {ServerDiagnostics} from './diagnostics.js';
 import type {AgentRuntimeRegistry} from './agent-runtime-registry.js';
 import type {AdmittedUsageMeter} from './assembly/processing.js';
@@ -60,22 +60,23 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
       ?(settings.pluginInstanceId?dependencies.cliRuntimeHost?.resolve(settings.pluginInstanceId):undefined)
       :undefined;
     if(settings.protocol==='cli-plugin'&&!cliResolved)throw new AgentNotConfiguredError();
+    const binding=settings.provider===CHATGPT_PROVIDER.id?dependencies.codex?.chatgptSignal:cliResolved?.binding.signal;
+    if(settings.provider===CHATGPT_PROVIDER.id&&!binding)throw new AgentNotConfiguredError();
+    const effectiveSignal=binding&&input.signal?AbortSignal.any([binding,input.signal]):binding??input.signal;
+    effectiveSignal?.throwIfAborted();
     const prepared=await prepareImportInput(input);
     if(closed)throw new StoreError('Import host is closed',503);
-    input.signal?.throwIfAborted();
     const lease=dependencies.modelAuthorization.capture(connection);
     await lease();
+    effectiveSignal?.throwIfAborted();
     const operationId=input.operationId??'import:'+randomUUID();
     const meter=dependencies.admittedUsage(settings.provider,settings.model,'document-import',{agentId:'document-import',moduleId:'imports',skillId:'document-import',operationId});
     let runtime:ImportCapability|undefined;
-    const effectiveSignal=cliResolved?.binding.signal
-      ?(input.signal?AbortSignal.any([input.signal,cliResolved.binding.signal]):cliResolved.binding.signal)
-      :input.signal;
     const abort=()=>{void runtime?.close();};
     effectiveSignal?.addEventListener('abort',abort,{once:true});
     try{
       runtime=createCapability({...settings,...(dependencies.agentContext?{ctx:dependencies.agentContext}:{}),codex:dependencies.codex,...(cliResolved?{cliRuntime:cliResolved.binding}:{}),runModel:dependencies.runModelFor(settings,connection),
-        authorizeModelRequest:async()=>{await lease();await dependencies.authorizeModelRequest();await lease();}});
+        authorizeModelRequest:async()=>{await lease();await dependencies.authorizeModelRequest();await lease();effectiveSignal?.throwIfAborted();}});
       active.add(runtime);
       const {signal:_signal,operationId:_operationId,...preparedRequest}=prepared;
       const request:ImportAgentInput={...preparedRequest,modelSessionId:operationId,
@@ -86,7 +87,7 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
         ()=>cliResolved?cliResolved.gate.run(runImport,effectiveSignal,operationId,'background'):runImport()));
       // A late preview from a cancelled or revoked preparation cannot become
       // the next Host-validated candidate.
-      effectiveSignal?.throwIfAborted();await lease();await meter.completed();
+      effectiveSignal?.throwIfAborted();await lease();await meter.completed();effectiveSignal?.throwIfAborted();
       return result;
     }catch(error){await meter.failed(error);throw error;}
     finally{

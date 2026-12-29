@@ -2,7 +2,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {Context, Service, type Plugin} from '@deepseek-ai/cordis';
 import type {ScopeIdentity, ServiceContract} from '@mote/shared/plugin-contracts';
-import {DEFAULT_MODEL_MAX_TOKENS, type ModelProfile} from '@mote/shared/models';
+import {CHATGPT_PROVIDER, DEFAULT_MODEL_MAX_TOKENS, type ModelProfile} from '@mote/shared/models';
 import type {RuntimeHostCapability} from '@mote/shared/agent-runtimes';
 import {ActiveExecutionBudget, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS} from './active-budget.js';
 import {AgentYieldError} from './host-controls.js';
@@ -151,6 +151,7 @@ function httpAdapter(options: AgentOptions): HttpModelAdapter {
 
 function codexAdapter(options: AgentOptions): CodexModelAdapter {
   return {
+    provider: options.provider,
     model: options.model,
     contextWindow: options.contextWindow,
     reasoningEffort: options.reasoningEffort,
@@ -160,7 +161,8 @@ function codexAdapter(options: AgentOptions): CodexModelAdapter {
 }
 
 function codexLaunch(options: AgentOptions): TrustedRuntimeLaunch | undefined {
-  const launch = Object.fromEntries(Object.entries({executable: options.codex?.executable, home: options.codex?.home}).filter(([, value]) => value !== undefined));
+  const account = options.provider === CHATGPT_PROVIDER.id ? {chatgptHome: options.codex?.chatgptHome} : {home: options.codex?.home};
+  const launch = Object.fromEntries(Object.entries({executable: options.codex?.executable, ...account}).filter(([, value]) => value !== undefined));
   return Object.keys(launch).length ? launch as TrustedRuntimeLaunch : undefined;
 }
 

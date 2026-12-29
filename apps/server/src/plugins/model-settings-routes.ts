@@ -3,7 +3,26 @@ import {z} from 'zod';
 import {codexModels} from '../model-catalog.js';
 import {modelProfileIdSchema,type ModelSettingsStore} from '../model-settings.js';
 import {sendConditionalJson} from '../http-etag.js';
-export function registerModelSettingsRoutes(app:FastifyInstance,modelSettings:ModelSettingsStore,codex:Parameters<typeof codexModels>[1]){
+import type {ChatgptAccount} from '../chatgpt-account.js';
+import {StoreError} from '../evidence-store.js';
+export function registerModelSettingsRoutes(app:FastifyInstance,modelSettings:ModelSettingsStore,codex:Parameters<typeof codexModels>[1],chatgpt?:ChatgptAccount){
+  // The host's owner-only model-settings gate and no-store headers cover these routes too.
+  if(chatgpt){
+    app.get('/api/model-settings/chatgpt/account',async()=>chatgpt.status());
+    const command=(path:string,run:()=>Promise<unknown>)=>{
+      app.post('/api/model-settings/chatgpt/'+path,{bodyLimit:256},async req=>{
+        z.object({}).strict().optional().parse(req.body);
+        try{return await run();}
+        catch(error){
+          if(error instanceof StoreError)throw error;
+          throw new StoreError('chatgpt_account_unavailable',502);
+        }
+      });
+    };
+    command('login',()=>chatgpt.start());
+    command('login/cancel',async()=>{await chatgpt.cancel();return chatgpt.status();});
+    command('logout',()=>chatgpt.logout());
+  }
   const CODEX_CATALOG_FRESH_MS=60_000,CODEX_CATALOG_STALE_MS=300_000;
   let codexCatalogPending:ReturnType<typeof codexModels>|undefined;
   let codexCatalogCached:{value:Awaited<ReturnType<typeof codexModels>>;fetchedAt:number}|undefined;

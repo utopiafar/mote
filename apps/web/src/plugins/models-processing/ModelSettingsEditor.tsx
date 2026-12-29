@@ -5,7 +5,8 @@ import { moteText, getLocale } from '@mote/shared/i18n';
 import { pageHash } from '@mote/shared';
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, ExternalLink, KeyRound, LoaderCircle, RotateCcw, Save, SlidersHorizontal, TestTube2 } from 'lucide-react';
-import { DEFAULT_MODEL_MAX_TOKENS, MODEL_CONTEXT_WINDOW_LIMITS, isLocalCliProtocol, MODEL_OUTPUT_BUDGETS, MODEL_PROVIDER_PRESETS, MODEL_REASONING_EFFORTS, normalizeCodexServiceTier, OPENCODE_GO_PROVIDER, type ModelSettingsView, type ModelTestResult } from '@mote/shared/models';
+import { ChatgptLogin } from './ChatgptLogin';
+import { CHATGPT_PROVIDER, DEFAULT_MODEL_MAX_TOKENS, MODEL_CONTEXT_WINDOW_LIMITS, isLocalCliProtocol, MODEL_OUTPUT_BUDGETS, MODEL_PROVIDER_PRESETS, MODEL_REASONING_EFFORTS, normalizeCodexServiceTier, OPENCODE_GO_PROVIDER, type ModelSettingsView, type ModelTestResult } from '@mote/shared/models';
 import { ApiError, errorMessage, type Api } from '../../api';
 import { createModelDraft, modelDraftChanged, modelSettingsRequest, retainedCredentialsNeedConfirmation, type CredentialAction, type ModelSettingsDraft } from './model-settings-form';
 import { codexReasoningChoices, type CatalogModel } from './model-reasoning';
@@ -52,6 +53,9 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
     const [catalog, setCatalog] = useState<CatalogModel[]>([]), [catalogError, setCatalogError] = useState(''), [catalogLoading, setCatalogLoading] = useState(false), [catalogReload, setCatalogReload] = useState(0);
     const requestRef = useRef<AbortController | undefined>(undefined), loadRef = useRef<AbortController | undefined>(undefined), epoch = useRef(0);
     const active = state?.api === api ? state : undefined;
+    const subscription = active?.draft.provider === CHATGPT_PROVIDER.id;
+    const [chatgptConnected, setChatgptConnected] = useState(false);
+    const ready = !subscription || chatgptConnected;
     const busy = loading || !!operation;
     const catalogKey = active ? JSON.stringify([active.snapshot.revision, active.draft.provider, active.draft.protocol, active.draft.pluginInstanceId, active.draft.baseUrl, active.draft.apiKeyAction, active.draft.apiKey, active.draft.headersAction, active.draft.headers, active.draft.extraBodyAction, active.draft.extraBody, active.draft.allowCredentialReuse]) : '';
     useEffect(() => {
@@ -59,7 +63,7 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
         setCatalog([]);
         setCatalogError('');
         setCatalogLoading(false);
-        if (!active || !visible)
+        if (!active || !visible || !ready)
             return;
         const timer = setTimeout(() => {
             let body: unknown;
@@ -83,7 +87,7 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
                 setCatalogLoading(false); });
         }, 500);
         return () => { clearTimeout(timer); controller.abort(); };
-    }, [api, catalogKey, catalogReload, endpoint, visible]);
+    }, [api, catalogKey, catalogReload, endpoint, visible, ready]);
     useEffect(() => {
         setState(undefined);
         setError('');
@@ -148,7 +152,7 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
     }
     function reread() { resources(api).invalidate(key => key === '/api/model-settings'); reset(); setState(undefined); setReload(n => n + 1); }
     async function run(kind: 'save' | 'test' | 'restore') {
-        if (!active || busy)
+        if (!active || busy || (kind !== 'restore' && (!ready || (subscription && !active.draft.model.trim()))))
             return;
         const selectedModel = catalog.find(model => model.id === active.draft.model);
         if (kind !== 'restore' && active.draft.protocol === 'codex-app-server' && active.draft.serviceTier === 'fast' && selectedModel?.serviceTiers && !selectedModel.serviceTiers.some(tier => normalizeCodexServiceTier(tier) === 'fast')) {
@@ -254,7 +258,9 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
                 }
                 const next = MODEL_PROVIDER_PRESETS.find(p => p.id === value);
                 if (next)
-                    change({ provider: next.id, ...(next.id !== 'custom' ? { baseUrl: next.baseUrl, protocol: next.protocol, pluginInstanceId: next.protocol === 'cli-plugin' ? (cliRuntimes[0]?.instanceId ?? '') : '', reasoningEffort: next.reasoningEffort ?? 'auto', allowUnauthenticatedLocal: next.allowUnauthenticatedLocal ?? false, ...(isLocalCliProtocol(next.protocol) ? { apiKeyAction: 'clear' as const, apiKey: '', headersAction: 'clear' as const, headers: '', extraBodyAction: 'clear' as const, extraBody: '' } : {}), ...(next.protocol === 'cli-plugin' && cliRuntimes[0]?.defaultModel ? { model: cliRuntimes[0].defaultModel } : {}) } : {}) });
+                    change({ provider: next.id,
+                      ...(subscription || next.id === CHATGPT_PROVIDER.id ? { model: '', serviceTier: 'default' as const } : {}),
+                      ...(next.id !== 'custom' || subscription ? { baseUrl: next.baseUrl, protocol: next.protocol, pluginInstanceId: next.protocol === 'cli-plugin' ? (cliRuntimes[0]?.instanceId ?? '') : '', reasoningEffort: next.reasoningEffort ?? 'auto', allowUnauthenticatedLocal: next.allowUnauthenticatedLocal ?? false, ...(isLocalCliProtocol(next.protocol) ? { apiKeyAction: 'clear' as const, apiKey: '', headersAction: 'clear' as const, headers: '', extraBodyAction: 'clear' as const, extraBody: '' } : {}), ...(next.protocol === 'cli-plugin' && cliRuntimes[0]?.defaultModel ? { model: cliRuntimes[0].defaultModel } : {}) } : {}) });
             }}>{!preset && <option value={draft.provider}>{moteText("当前自定义服务 ·")}{' '}{draft.provider}</option>}{Object.entries(groupNames).map(([group, name]) => <optgroup key={group} label={moteText(name)}>{MODEL_PROVIDER_PRESETS.filter(p => p.group === group && !(group === 'local' && p.id === 'cli-plugin' && cliRuntimes.length > 0)).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}{group === 'local' && cliRuntimes.map(runtime => <option key={`cli-plugin:${runtime.instanceId}`} value={`cli-plugin:${runtime.instanceId}`}>{runtime.name}</option>)}</optgroup>)}</select><small>{selectedCliRuntime?.description || preset?.description || moteText("选择预设后仍可自定义地址、协议与模型名称。")}</small></label>
             {draft.protocol === 'cli-plugin' && <label className="preference-field">{moteText("CLI 插件实例")}<select aria-label={moteText("CLI 插件实例")} value={draft.pluginInstanceId} onChange={e => {
                 const instanceId = e.target.value;
@@ -267,14 +273,15 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
           </div>
 
           {!localCli&&(localAddress?<details className="model-local-address"><summary>{moteText('高级：本机服务地址')}</summary>{addressField}</details>:addressField)}
-          {draft.protocol === 'codex-app-server' ? <p className="preference-note">{moteText("使用 Central 所在机器已登录的 Codex，推理由 Codex 服务完成。")}</p> : draft.protocol === 'cli-plugin' ? <p className="preference-note">{moteText("使用 Central 所在机器已登录的 CLI 插件执行任务，登录凭据保留在本机 CLI 中不转发。")}</p> : <div className="model-credential-section"><div className="model-subheading"><h3><KeyRound size={16}/>API key</h3><span className={`badge ${active.snapshot.settings.apiKeyConfigured ? 'green' : 'muted'}`}>{active.snapshot.settings.apiKeyConfigured ? moteText("已配置，不回显") : moteText("未配置")}</span></div>
+          {subscription ? (visible && <ChatgptLogin api={api} onConnected={setChatgptConnected}/>) :
+            draft.protocol === 'codex-app-server' ? <p className="preference-note">{moteText("使用 Central 所在机器已登录的 Codex，推理由 Codex 服务完成。")}</p> : draft.protocol === 'cli-plugin' ? <p className="preference-note">{moteText("使用 Central 所在机器已登录的 CLI 插件执行任务，登录凭据保留在本机 CLI 中不转发。")}</p> : <div className="model-credential-section"><div className="model-subheading"><h3><KeyRound size={16}/>API key</h3><span className={`badge ${active.snapshot.settings.apiKeyConfigured ? 'green' : 'muted'}`}>{active.snapshot.settings.apiKeyConfigured ? moteText("已配置，不回显") : moteText("未配置")}</span></div>
             <div className="preference-grid">{credentialChoice('apiKeyAction', moteText("API key 操作"), active.snapshot.settings.apiKeyConfigured)}{draft.apiKeyAction === 'replace' && <label className="preference-field">{moteText("新的 API key")}<input aria-label={moteText("新的 API key")} type="password" autoComplete="new-password" spellCheck={false} value={draft.apiKey} onChange={e => change({ apiKey: e.target.value })} placeholder={moteText("输入此服务的 API key")}/><small>{moteText("只保留在当前页面内存，保存后清空输入。")}</small></label>}</div>
           </div>}
           {localCli && catalog.length > 0 && <label className="preference-field">{moteText('快捷选择模型')}<select aria-label={moteText('快捷选择模型')} value={catalog.some(model => model.id === draft.model) ? draft.model : '__custom__'} onChange={event => { if (event.target.value !== '__custom__') change({ model: event.target.value }); }}>{catalog.map(model => <option key={model.id} value={model.id}>{model.name !== model.id ? `${model.name} (${model.id})` : model.id}</option>)}<option value="__custom__">{moteText('自定义 · 在下方填写模型 ID')}</option></select></label>}
           <label className="preference-field model-default-model">{moteText('默认模型')}<input aria-label={moteText('模型名称')} list={'model-catalog-'+(profileId??'default')} autoComplete="off" spellCheck={false} maxLength={512} value={draft.model} onChange={event=>change({model:event.target.value})} placeholder={moteText('选择或填写模型 ID')}/><datalist id={'model-catalog-'+(profileId??'default')}>{catalog.map(model=><option key={model.id} value={model.id}>{model.name}</option>)}</datalist></label>
-          <div className="model-catalog-line"><button type="button" className="text-button" disabled={catalogLoading} aria-busy={catalogLoading} onClick={()=>setCatalogReload(value=>value+1)}>{catalogLoading&&<LoadingRing label={moteText('正在读取模型列表…')}/>}{moteText('读取模型列表')}</button>{catalogError&&<span role="status">{catalogError}</span>}{!catalogLoading&&!catalogError&&!catalog.length&&<span>{moteText('目录暂无可用模型，可手动填写。')}</span>}</div>
+          <div className="model-catalog-line"><button type="button" className="text-button" disabled={catalogLoading || !ready} aria-busy={catalogLoading} onClick={()=>setCatalogReload(value=>value+1)}>{catalogLoading&&<LoadingRing label={moteText('正在读取模型列表…')}/>}{moteText('读取模型列表')}</button>{catalogError&&<span role="status">{catalogError}</span>}{ready&&!catalogLoading&&!catalogError&&!catalog.length&&<span>{moteText('目录暂无可用模型，可手动填写。')}</span>}</div>
           <details className="model-advanced"><summary>{moteText('高级设置')}</summary>
-            <label className="preference-field">{moteText("接口协议")}<select aria-label={moteText("接口协议")} disabled={openCodeGo} value={draft.protocol} onChange={e => change({ protocol: e.target.value as ModelSettingsDraft['protocol'] })}>{Object.entries(protocolNames).map(([id, name]) => <option key={id} value={id}>{moteText(name)}</option>)}</select>{!openCodeGo && <small>{moteText("选择服务支持的协议。高级参数沿用该协议。")}</small>}</label>
+            <label className="preference-field">{moteText("接口协议")}<select aria-label={moteText("接口协议")} disabled={openCodeGo || subscription} value={draft.protocol} onChange={e => change({ protocol: e.target.value as ModelSettingsDraft['protocol'] })}>{Object.entries(protocolNames).map(([id, name]) => <option key={id} value={id}>{moteText(name)}</option>)}</select>{!openCodeGo && !subscription && <small>{moteText("选择服务支持的协议。高级参数沿用该协议。")}</small>}</label>
           {(selectedCliRuntime?.docsUrl || preset?.docsUrl) && <a className="model-provider-docs" href={selectedCliRuntime?.docsUrl || preset?.docsUrl} target="_blank" rel="noreferrer">{moteText("查看")}{' '}{selectedCliRuntime?.name || preset?.name}{' '}{moteText("接入文档")}<ExternalLink size={13}/></a>}
           <div className="preference-grid">
             {draft.protocol === 'codex-app-server' && <label className="preference-field">{moteText("速度模式")}<select aria-label={moteText("速度模式")} value={draft.serviceTier} onChange={e => change({ serviceTier: e.target.value as ModelSettingsDraft['serviceTier'] })}>
@@ -307,13 +314,13 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
           </details>
           {retainedCredentialsNeedConfirmation(draft, active.snapshot.settings) && <label className="model-credential-reuse"><input type="checkbox" checked={draft.allowCredentialReuse} onChange={e => change({ allowCredentialReuse: e.target.checked })}/><span><strong>{moteText("允许在更改后的服务地址复用已保存的凭据")}</strong><small>{moteText("保留的 API key、请求头或高级参数会发往当前地址。也可填写新值或清除旧值。")}</small></span></label>}
         </fieldset>
-        <p className="fine-print model-test-explanation">{moteText("中央发送少量合成内容，最长等待 30 秒，可能产生费用。测试不读资料库、不保存草稿。")}</p>
+        <p className="fine-print model-test-explanation">{subscription ? moteText("测试连接会向 Codex 发送少量合成内容并使用 ChatGPT 额度。") : moteText("中央发送少量合成内容，最长等待 30 秒，可能产生费用。测试不读资料库、不保存草稿。")}</p>
         {probe && <div className={`notice ${probe.ok ? 'model-success' : 'error'}`} role="status">{probe.ok && <Check size={16}/>}<span>{probe.message}{Number.isFinite(probe.durationMs) ? moteText("（{0} 秒）", (probe.durationMs / 1000).toFixed(1)) : ''}{probe.ok && dirty && moteText("；保存后才会应用草稿。")}</span></div>}
         {notice && <p className="notice model-success" role="status"><Check size={16}/>{notice}</p>}
         <div className="config-draft-footer"><span>{dirty ? moteText("有未保存的修改，仅保留在当前页面") : moteText("当前没有未保存的修改")}</span><div>
           <button className="button subtle" type="button" disabled={!dirty || busy} onClick={reset}><RotateCcw size={15}/>{moteText("还原草稿")}</button>
-          <button className="button subtle" type="button" disabled={busy || !draft.model.trim()} onClick={() => void run('test')}>{operation === 'test' ? <LoaderCircle size={16} className="spin"/> : <TestTube2 size={16}/>}{moteText("测试连接")}</button>
-          <button className="button primary" disabled={!dirty || busy}>{operation === 'save' ? <LoaderCircle size={16} className="spin"/> : <Save size={16}/>}{moteText("保存并应用")}</button>
+          <button className="button subtle" type="button" disabled={busy || !ready || !draft.model.trim()} onClick={() => void run('test')}>{operation === 'test' ? <LoaderCircle size={16} className="spin"/> : <TestTube2 size={16}/>}{moteText("测试连接")}</button>
+          <button className="button primary" disabled={!dirty || busy || !ready || (subscription && !draft.model.trim())}>{operation === 'save' ? <LoaderCircle size={16} className="spin"/> : <Save size={16}/>}{moteText("保存并应用")}</button>
         </div></div>
       </form>}
     </section>

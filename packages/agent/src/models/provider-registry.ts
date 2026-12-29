@@ -1,4 +1,4 @@
-import {DEFAULT_MODEL_MAX_TOKENS,isLocalCliProtocol,MODEL_REASONING_EFFORTS,OPENCODE_GO_PROVIDER,type ModelProtocol} from '@mote/shared/models';
+import {CHATGPT_PROVIDER,DEFAULT_MODEL_MAX_TOKENS,isLocalCliProtocol,MODEL_REASONING_EFFORTS,OPENCODE_GO_PROVIDER,type ModelProtocol} from '@mote/shared/models';
 import {codexContextCapacity} from '../runtime/codex/launch.js';
 import {AgentConfigurationError, type AgentOptions} from '../types.js';
 
@@ -21,7 +21,7 @@ const forbiddenBody = new Set([
   'apikey', 'baseurl', 'url', 'headers', 'httpoptions', 'fetch',
 ]);
 const normalizedKey = (key: string) => key.toLowerCase().replace(/[_-]/g, '');
-type ConnectionOptions = Pick<AgentOptions, 'protocol' | 'provider' | 'model' | 'baseUrl' | 'reasoningEffort' | 'serviceTier' | 'pluginInstanceId' | 'maxTokens' | 'contextWindow' | 'headers' | 'extraBody' | 'requestTimeoutMs'>;
+type ConnectionOptions = Pick<AgentOptions, 'protocol' | 'provider' | 'model' | 'baseUrl' | 'reasoningEffort' | 'serviceTier' | 'pluginInstanceId' | 'maxTokens' | 'contextWindow' | 'headers' | 'extraBody' | 'requestTimeoutMs' | 'allowUnauthenticatedLocal'> & {apiKey?: string | null};
 
 /** Minimum explicit, labeled fallback when no owner/provider context capacity
  * is available. This is not a claim about any model and must not be presented
@@ -127,6 +127,10 @@ export function resolveTaskBudget(options: {
 /** Keep errors value-free: advanced fields can contain credentials. */
 export function validateModelOptions(options: ConnectionOptions): void {
   const localCli = options.protocol !== undefined && isLocalCliProtocol(options.protocol);
+  if (options.provider === CHATGPT_PROVIDER.id &&
+      (options.protocol !== CHATGPT_PROVIDER.protocol || options.apiKey || options.allowUnauthenticatedLocal)) {
+    throw new AgentConfigurationError('ChatGPT subscription requires Codex with managed ChatGPT sign-in.');
+  }
   if(options.serviceTier!==undefined&&(options.protocol!=='codex-app-server'||!['default','fast'].includes(options.serviceTier)))throw new AgentConfigurationError('This service tier requires Codex App Server.');
   if(options.pluginInstanceId!==undefined&&options.protocol!=='cli-plugin')throw new AgentConfigurationError('Plugin instance selection requires the cli-plugin protocol.');
   if(localCli&&(options.baseUrl||Object.keys(options.headers??{}).length||Object.keys(options.extraBody??{}).length))throw new AgentConfigurationError('Local CLI runtimes use local login and do not accept HTTP endpoints or advanced request parameters.');

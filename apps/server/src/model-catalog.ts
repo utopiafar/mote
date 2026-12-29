@@ -1,11 +1,51 @@
 import { moteText } from './i18n.js';
 import {spawn} from 'node:child_process';
 import {tmpdir} from 'node:os';
+import {CodexSession,type AgentOptions} from '@mote/agent';
 import {normalizeCodexServiceTier,OPENCODE_GO_PROVIDER,type ModelSettings} from '@mote/shared/models';
 import {StoreError} from './evidence-store.js';
 export interface CatalogModel {id:string;name:string;reasoningEfforts?:string[];defaultReasoningEffort?:string;serviceTiers?:string[]}
 export class ModelCatalogError extends StoreError {constructor(){super(moteText("模型列表未读到。核对节点服务、凭据和目录接口，或手填 ID。"),502);}}
 const failure=()=>new ModelCatalogError();
+
+function appendCodexPage(items:CatalogModel[],data:unknown){
+  if(!Array.isArray(data))throw Error();
+  for(const model of data){
+    if(typeof model.model!=='string'||!model.model.length||model.model.length>512||items.some(i=>i.id===model.model))continue;
+    const reasoningEfforts:string[]|undefined=Array.isArray(model.supportedReasoningEfforts)
+      ?[...new Set<string>(model.supportedReasoningEfforts.flatMap((entry:unknown)=>{
+        const effort=entry&&typeof entry==='object'?(entry as {reasoningEffort?:unknown}).reasoningEffort:undefined;
+        return typeof effort==='string'&&/^[a-z]{2,32}$/.test(effort)?[effort]:[];
+      }))]:undefined;
+    items.push({id:model.model,name:typeof model.displayName==='string'?model.displayName.slice(0,512):model.model,
+      ...(Array.isArray(model.serviceTiers)?{serviceTiers:[...new Set<string>(model.serviceTiers.flatMap((entry:unknown)=>{
+        const id=entry&&typeof entry==='object'?(entry as {id?:unknown}).id:undefined;
+        return typeof id==='string'&&/^[a-z]{2,32}$/.test(id)?[normalizeCodexServiceTier(id)]:[];
+      }))]}:Array.isArray(model.additionalSpeedTiers)?{serviceTiers:[...new Set<string>(['default',...model.additionalSpeedTiers.flatMap((id:unknown)=>typeof id==='string'&&/^[a-z]{2,32}$/.test(id)?[normalizeCodexServiceTier(id)]:[])])]}:{}),
+      ...(reasoningEfforts?{reasoningEfforts}:{}),
+      ...(typeof model.defaultReasoningEffort==='string'&&/^[a-z]{2,32}$/.test(model.defaultReasoningEffort)?{defaultReasoningEffort:model.defaultReasoningEffort}:{})});
+  }
+}
+
+/** Use the same managed account check as inference, without creating a thread. */
+export async function chatgptModels(codex:AgentOptions['codex']):Promise<{items:CatalogModel[]}>{
+  const items:CatalogModel[]=[];
+  let session:CodexSession|undefined;
+  try {
+    session=await CodexSession.openChatgpt(codex);
+    await session.readChatgptAccount();
+    let cursor:string|undefined;
+    for(let page=0;page<20;page++){
+      const result=await session.listChatgptModels(cursor);
+      appendCodexPage(items,result.data);
+      if(!result.nextCursor)return {items};
+      if(typeof result.nextCursor!=='string')throw failure();
+      cursor=result.nextCursor;
+    }
+    throw failure();
+  } catch {throw failure();}
+  finally {await session?.close();}
+}
 
 /** Read-only JSON-RPC: initializes the local server and calls model/list, never starts a thread. */
 export async function codexModels(launch:typeof spawn=spawn,options:{executable?:string;home?:string}={}):Promise<{items:CatalogModel[]}> {
@@ -35,22 +75,7 @@ export async function codexModels(launch:typeof spawn=spawn,options:{executable?
           const message=JSON.parse(line);if(message.error){finish(failure());return;}
           if(message.id===0){send('initialized',{});send('model/list',{limit:100,includeHidden:false},nextId);}
           else if(message.id===nextId&&message.result){
-            if(!Array.isArray(message.result.data))throw Error();
-            for(const model of message.result.data){
-              if(typeof model.model!=='string'||!model.model.length||model.model.length>512||items.some(i=>i.id===model.model))continue;
-              const reasoningEfforts:string[]|undefined=Array.isArray(model.supportedReasoningEfforts)
-                ?[...new Set<string>(model.supportedReasoningEfforts.flatMap((entry:unknown)=>{
-                  const effort=entry&&typeof entry==='object'?(entry as {reasoningEffort?:unknown}).reasoningEffort:undefined;
-                  return typeof effort==='string'&&/^[a-z]{2,32}$/.test(effort)?[effort]:[];
-                }))]:undefined;
-              items.push({id:model.model,name:typeof model.displayName==='string'?model.displayName.slice(0,512):model.model,
-                ...(Array.isArray(model.serviceTiers)?{serviceTiers:[...new Set<string>(model.serviceTiers.flatMap((entry:unknown)=>{
-                  const id=entry&&typeof entry==='object'?(entry as {id?:unknown}).id:undefined;
-                  return typeof id==='string'&&/^[a-z]{2,32}$/.test(id)?[normalizeCodexServiceTier(id)]:[];
-                }))]}:Array.isArray(model.additionalSpeedTiers)?{serviceTiers:[...new Set<string>(['default',...model.additionalSpeedTiers.flatMap((id:unknown)=>typeof id==='string'&&/^[a-z]{2,32}$/.test(id)?[normalizeCodexServiceTier(id)]:[])])]}:{}),
-                ...(reasoningEfforts?{reasoningEfforts}:{}),
-                ...(typeof model.defaultReasoningEffort==='string'&&/^[a-z]{2,32}$/.test(model.defaultReasoningEffort)?{defaultReasoningEffort:model.defaultReasoningEffort}:{})});
-            }
+            appendCodexPage(items,message.result.data);
             if(message.result.nextCursor&&nextId<20){nextId++;send('model/list',{limit:100,includeHidden:false,cursor:message.result.nextCursor},nextId);}else if(message.result.nextCursor)finish(failure());else finish();
           }
         }catch{finish(failure());}

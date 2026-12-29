@@ -29,7 +29,7 @@ export interface AgentOptions {
   protocol?: ModelProtocol;
   provider?: string;
   /** Server-owned launch configuration, never accepted from profile or query APIs. */
-  codex?: {executable?:string;home?:string};
+  codex?: {executable?:string;home?:string;chatgptHome?:string;readonly chatgptSignal?:AbortSignal};
   /** Enabled CLI runtime plugin instance ID when protocol is cli-plugin. */
   pluginInstanceId?: string;
   /** Host-resolved live CLI runtime plugin binding; never accepted from user query input. */

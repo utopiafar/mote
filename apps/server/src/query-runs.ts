@@ -1,4 +1,4 @@
-import {writeConversation} from './conversations.js';
+import {writeConversation,type TaskSteeringReference} from './conversations.js';
 import {lockEvidence} from './pg-evidence.js';
 import {asyncMap} from './async-collections.js';
 import {createHash,randomUUID} from 'node:crypto';
@@ -15,7 +15,8 @@ import {combineSourceContextDependencies} from './source-context-lineage.js';
 import {publishQueryChange} from './operation-projection.js';
 
 type Receipt={conversationId:string;turnId:string};
-type SavedInput=QueryInput&{hostRequest:unknown;executionTimeoutMs?:number;configurationFingerprint?:string;historyBeforeSeq?:number;steeringPreparedFor?:string[];continuationPrepared?:boolean;prepared?:QueryInput;queryCapabilitySnapshot?:QueryInput['contextCapabilitySnapshot']};
+export type QueryLogin={readonly generation:string;readonly signal:AbortSignal};
+type SavedInput=QueryInput&{hostRequest:unknown;login?:QueryLogin;executionTimeoutMs?:number;configurationFingerprint?:string;historyBeforeSeq?:number;steeringPreparedFor?:string[];continuationPrepared?:boolean;prepared?:QueryInput;queryCapabilitySnapshot?:QueryInput['contextCapabilitySnapshot']};
 
 const capacityWaiting=(error:unknown)=>error instanceof ExecutionFailure&&error.category==='waiting'||error instanceof ProviderFailure&&(error.details.admissionWaiting===true||error.details.category==='transient'&&error.details.code==='rate_limited');
 const waitingCode=(error:unknown)=>error instanceof ProviderFailure?error.details.code:error instanceof ExecutionFailure?error.code:'waiting';
@@ -44,6 +45,7 @@ export type QueryWork={
 
 type MaybePromise<T>=T|Promise<T>;
 export type QueryRunCallbacks={
+  login?:(modelProfileId?:string)=>QueryLogin|undefined;
   contextTime?:()=>string;
   initialReceipt?:(id:string)=>MaybePromise<Receipt|undefined>;
   requestIdentity?:(id:string,input:unknown)=>unknown|undefined;
@@ -386,13 +388,20 @@ export class QueryRuns {
     return asyncMap(rows,row=>this.get(row.id));
   }
 
-  start(id:string,input:unknown,deadline:RunDeadline={}){
+  captureLogin(modelProfileId?:string){return this.callbacks.login?.(modelProfileId);}
+
+  start(id:string,input:unknown,deadline:RunDeadline={},supplementTask?:TaskSteeringReference){
+    // Capture before waiting for either the admission lock or an execution slot.
+    // A task awaiting selection has no login and must not inherit chat's.
+    const login=supplementTask
+      ?supplementTask.model&&this.captureLogin(supplementTask.model.modelProfileId)
+      :this.captureLogin((input as {modelProfileId?:string})?.modelProfileId);
     return this.store.db.transaction(async tx=>{
       await lockEvidence(tx,['query:admission']);
-      return this.admit(id,input,deadline);
+      return this.admit(id,input,deadline,login);
     });
   }
-  private async admit(id:string,input:unknown,deadline:RunDeadline){
+  private async admit(id:string,input:unknown,deadline:RunDeadline,login?:QueryLogin){
     if(this.stopped)throw new StoreError('Feature is closed',503);
     if(typeof (input as {question?:unknown})?.question!=='string')throw new StoreError('Query requires a question',400);
     const identity=await this.callbacks.requestIdentity?.(id,input);
@@ -416,7 +425,7 @@ export class QueryRuns {
     const request=input as {anchorEvidenceIds?:string[]|null;evidenceIds?:string[]|null;question:string;conversationId?:string;after?:string;before?:string;deviceId?:string;timeZone?:string;modelProfileId?:string;modelOverride?:string};
     if(!resuming&&request.conversationId&&!identity&&await this.store.db.get("SELECT 1 FROM query_runs WHERE json->>'conversationId'=$1 AND json->>'status'='running'",[request.conversationId]))throw new StoreError('An answer is already running in this conversation',409);
     const at=resuming&&savedRun?savedRun.createdAt:new Date().toISOString(),contextTime=resuming&&savedRun?((savedRun as QueryRun&{contextTime?:string}).contextTime??savedRun.createdAt):(this.callbacks.contextTime?.()??at);
-    const saved:SavedInput={question:request.question,hostRequest:structuredClone(input),language:requestLocale.getStore()??'zh-CN',...(deadline.timeoutMs!==undefined&&deadline.timeoutMs!==null?{executionTimeoutMs:Math.max(1,deadline.timeoutMs)}:{})};
+    const saved:SavedInput={question:request.question,hostRequest:structuredClone(input),login,language:requestLocale.getStore()??'zh-CN',...(deadline.timeoutMs!==undefined&&deadline.timeoutMs!==null?{executionTimeoutMs:Math.max(1,deadline.timeoutMs)}:{})};
     const work:QueryWork={
       id:'query:'+id,operationId:'query:'+id,goal:request.question,status:'waiting',createdAt:at,updatedAt:at,
       scope:{...(request.anchorEvidenceIds?{anchorEvidenceIds:request.anchorEvidenceIds}:{}),...(request.evidenceIds?{evidenceIds:request.evidenceIds}:{}),...(request.after?{after:request.after}:{}),...(request.before?{before:request.before}:{}),...(request.deviceId?{deviceId:request.deviceId}:{}),...(request.timeZone?{timeZone:request.timeZone}:{}),contextTime},
@@ -451,7 +460,8 @@ export class QueryRuns {
     const onCancel=()=>deadlineController.abort(live.controller.signal.reason);
     if(live.controller.signal.aborted)deadlineController.abort(live.controller.signal.reason);
     else live.controller.signal.addEventListener('abort',onCancel,{once:true});
-    const signal=deadlineController.signal;
+    const login=live.payload.login;
+    const signal=login?AbortSignal.any([deadlineController.signal,login.signal]):deadlineController.signal;
 
     try{
       await this.acquireSlot(signal);

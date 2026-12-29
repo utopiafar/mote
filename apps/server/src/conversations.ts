@@ -21,13 +21,13 @@ export type ConversationScope = Pick<QueryInput,'after'|'before'|'deviceId'|'tim
 export type ConversationStatus = 'accepted'|'queued'|'running'|'completed'|'failed'|'cancelled';
 type Attachment = {id:string;name:string;mimeType:string};
 type Failure = {code:string;message:string};
-export type TaskSteeringReference={targetTaskId:string;targetOperationId:string;targetRevision:number;targetBatchId:string;taskInputHash:string};
+export type TaskSteeringReference={targetTaskId:string;targetOperationId:string;targetRevision:number;targetBatchId:string;taskInputHash:string;model?:{modelProfileId:string;modelOverride:string}};
 export type ConversationDisposition={kind:'independent'}|{kind:'supplement';targetMessageId:string;targetRunId:string;targetVersion:number;acknowledgement:QueryResult}|({kind:'task-supplement';acknowledgement:QueryResult}&TaskSteeringReference);
 export type ConversationSteering={preparation?:{fingerprint:string;historyBeforeSeq:number};targetMessageId:string;targetRunId:string;state:'pending'|'accepted'|'continuation'|'unknown'|'cancelled';registrationId?:string;target?:HostSteeringTarget;receipt?:HostSteeringTarget};
 export type ConversationTaskSteering=Omit<TaskSteeringReference,'taskInputHash'|'targetBatchId'>&{taskInputHash?:string;targetBatchId?:string;scope:QueryScope;origin?:{conversationId:string;turnId:string};state:ConversationSteering['state'];stepId?:string;stepFence?:string;registrationId?:string;target?:HostSteeringTarget;receipt?:HostSteeringTarget;continuationBatchId?:string};
-export type ConversationTurn = {id:string;seq:number;question:string;scope:ConversationScope;result?:QueryResult;status:ConversationStatus;version:number;clientRequestId?:string;runId?:string;error?:Failure;createdAt:string;modelProfileId?:string;modelOverride?:string;evidenceDeleted?:boolean;evidenceStale?:boolean;evidenceUnavailable?:boolean;unavailableEvidenceIds?:string[];historyEvidenceDependencies?:QueryResult['evidenceDependencies'];attachments?:Attachment[];disposition?:ConversationDisposition;supplementTask?:TaskSteeringReference;supplementTaskId?:string;steering?:ConversationSteering;taskSteering?:ConversationTaskSteering;amendedBy?:string[];supersededBy?:string[]};
+export type ConversationTurn = {id:string;seq:number;question:string;scope:ConversationScope;result?:QueryResult;status:ConversationStatus;version:number;clientRequestId?:string;runId?:string;error?:Failure;createdAt:string;modelProfileId?:string;modelOverride?:string;loginGeneration?:string;evidenceDeleted?:boolean;evidenceStale?:boolean;evidenceUnavailable?:boolean;unavailableEvidenceIds?:string[];historyEvidenceDependencies?:QueryResult['evidenceDependencies'];attachments?:Attachment[];disposition?:ConversationDisposition;supplementTask?:TaskSteeringReference;supplementTaskId?:string;steering?:ConversationSteering;taskSteering?:ConversationTaskSteering;amendedBy?:string[];supersededBy?:string[]};
 /** Mutable execution/steering receipts never alter the owner's accepted input. */
-export function conversationInputIdentity(message:ConversationMessage){return {id:message.id,conversationId:message.conversationId,seq:message.seq,clientRequestId:message.clientRequestId,question:message.question,scope:message.scope,attachments:message.attachments,modelProfileId:message.modelProfileId,modelOverride:message.modelOverride,supplementTask:message.supplementTask};}
+export function conversationInputIdentity(message:ConversationMessage){return {id:message.id,conversationId:message.conversationId,seq:message.seq,clientRequestId:message.clientRequestId,question:message.question,scope:message.scope,attachments:message.attachments,modelProfileId:message.modelProfileId,modelOverride:message.modelOverride,loginGeneration:message.loginGeneration,supplementTask:message.supplementTask};}
 export type ConversationMessage = ConversationTurn & {conversationId:string};
 export type ConversationSummary = {id:string;title:string;createdAt:string;updatedAt:string;turnCount:number;scope:ConversationScope;status:ConversationStatus};
 export type Conversation = ConversationSummary & {turns:ConversationTurn[];revision?:number};
@@ -163,7 +163,7 @@ export class Conversations {
     return {...value,firstIndex:oldest??0,nextCursor:hasMore&&oldest!==undefined?String(oldest):null};
   }
   private async visibleTurn(value:ConversationTurn):Promise<ConversationTurn> {
-    const {disposition:_,supplementTask,steering,taskSteering,...publicTurn}=value;
+    const {disposition:_,loginGeneration:_login,supplementTask,steering,taskSteering,...publicTurn}=value;
     // Routing inputs, model receipts and native fences are private execution
     // state. History/catalog consumers receive only the actual relationship.
     let turn:ConversationTurn={...publicTurn,...(steering?{steering:{targetMessageId:steering.targetMessageId,targetRunId:steering.targetRunId,state:steering.state}}:{}),...(taskSteering?{taskSteering:{targetTaskId:taskSteering.targetTaskId,targetOperationId:taskSteering.targetOperationId,targetRevision:taskSteering.targetRevision,scope:taskSteering.scope,...(taskSteering.origin?{origin:taskSteering.origin}:{}),state:taskSteering.state}}:{})};
@@ -222,7 +222,7 @@ export class Conversations {
    * response may retry the same clientRequestId; a different body is a conflict.
    * Sequence numbers are assigned inside the write transaction and are unique
    * per conversation, including accepted messages that are not yet answers. */
-  async receive(input:ConversationScope&{question:string;conversationId?:string;clientRequestId?:string;attachments?:Attachment[];modelProfileId?:string;modelOverride?:string;supplementTask?:TaskSteeringReference}):Promise<ConversationMessage> {
+  async receive(input:ConversationScope&{question:string;conversationId?:string;clientRequestId?:string;attachments?:Attachment[];modelProfileId?:string;modelOverride?:string;loginGeneration?:string;supplementTask?:TaskSteeringReference}):Promise<ConversationMessage> {
     const {question,modelProfileId,modelOverride,supplementTask}=input,scope=scopeOf(input);
     const attachments=input.attachments?.length?input.attachments.map(item=>({...item})):undefined;
     if(typeof question!=='string'||!question.trim())throw new StoreError('Conversation message requires a question',400);
@@ -240,7 +240,7 @@ export class Conversations {
       const conversationId=input.conversationId??randomUUID();
       const conversation=input.conversationId?await this.store.db.get('SELECT json::text FROM conversations WHERE id=$1 FOR UPDATE',[conversationId]) as {json:string}|undefined:undefined;
       if(input.conversationId&&!conversation)throw new StoreError('Conversation not found',404);
-      const message:ConversationTurn={id:randomUUID(),seq:await this.nextSeq(conversationId),question,scope,status:'accepted',version:1,...(input.clientRequestId?{clientRequestId:input.clientRequestId}:{}),...(modelProfileId?{modelProfileId}:{}),...(modelOverride?{modelOverride}:{}),...(attachments?.length?{attachments}:{}),...(supplementTask?{supplementTask}:{}),createdAt:now};
+      const message:ConversationTurn={id:randomUUID(),seq:await this.nextSeq(conversationId),question,scope,status:'accepted',version:1,...(input.clientRequestId?{clientRequestId:input.clientRequestId}:{}),...(modelProfileId?{modelProfileId}:{}),...(modelOverride?{modelOverride}:{}),...(input.loginGeneration?{loginGeneration:input.loginGeneration}:{}),...(attachments?.length?{attachments}:{}),...(supplementTask?{supplementTask}:{}),createdAt:now};
       const json=JSON.stringify(message),size=Buffer.byteLength(json);
       if(conversation)await this.store.db.run(`UPDATE conversations SET title=CASE WHEN title='' THEN $1 ELSE title END,updated_at=$2,
         json=json||jsonb_build_object('bytes',coalesce((json->>'bytes')::bigint,0)+$3::bigint,'status','accepted','nextSeq',$4::integer) WHERE id=$5`,[Array.from(question).slice(0,80).join(''),now,size,message.seq+1,conversationId]);
