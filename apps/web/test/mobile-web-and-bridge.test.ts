@@ -5,11 +5,13 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   getNativeBridge,
+  invokePageNativeBackHandler,
   isEmbeddedShell,
   normalizeBaseUrl,
   readNativeAuth,
   readNativeCaptureStatus,
   registerNativeBackHandler,
+  registerPageNativeBackHandler,
 } from '../src/native-bridge';
 import { createMemorySwrCache, isCacheableApiPath } from '../src/offline-cache';
 import { ResourceCache } from '../src/resource-cache';
@@ -54,6 +56,23 @@ test('native-bridge normalizes baseUrl, validates auth/status payloads, and regi
   assert.equal(handled, 1);
   dispose();
   assert.equal(fakeWin.__moteHandleBack, undefined);
+
+  // Page-level back handlers run innermost-first, fall through on false, isolate per window, and clean up on dispose
+  const calls: string[] = [];
+  const otherWin: Partial<Window> = {};
+  assert.equal(invokePageNativeBackHandler(fakeWin), false);
+  const disposeOuter = registerPageNativeBackHandler(() => { calls.push('outer'); return true; }, fakeWin);
+  const disposePassThrough = registerPageNativeBackHandler(() => { calls.push('inner-pass'); return false; }, fakeWin);
+  const disposeInner = registerPageNativeBackHandler(() => { calls.push('inner-handle'); return true; }, fakeWin);
+  assert.equal(invokePageNativeBackHandler(otherWin), false);
+  assert.equal(invokePageNativeBackHandler(fakeWin), true);
+  assert.deepEqual(calls, ['inner-handle']);
+  disposeInner();
+  assert.equal(invokePageNativeBackHandler(fakeWin), true);
+  assert.deepEqual(calls, ['inner-handle', 'inner-pass', 'outer']);
+  disposePassThrough();
+  disposeOuter();
+  assert.equal(invokePageNativeBackHandler(fakeWin), false);
 });
 
 test('offline SWR cache enforces TTL, capacity bounds, scope isolation, and Resource hydration', async () => {

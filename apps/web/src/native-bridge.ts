@@ -161,6 +161,8 @@ export function triggerNativeHaptic(
   }
 }
 
+const pageBackHandlers = new WeakMap<object, Array<() => boolean>>();
+
 /** Exposes a single deterministic back-navigation callback that Android
  * `OnBackPressedDispatcher` or iOS edge-back can invoke before closing the shell. */
 export function registerNativeBackHandler(
@@ -172,4 +174,39 @@ export function registerNativeBackHandler(
   return () => {
     if (win.__moteHandleBack === handler) delete win.__moteHandleBack;
   };
+}
+
+/** Registers a page-level native-back handler invoked only after top-level shell overlays. */
+export function registerPageNativeBackHandler(
+  handler: () => boolean,
+  win: Partial<Window> | undefined = typeof window !== 'undefined' ? window : undefined,
+): () => void {
+  if (!win) return () => {};
+  let list = pageBackHandlers.get(win);
+  if (!list) {
+    list = [];
+    pageBackHandlers.set(win, list);
+  }
+  list.push(handler);
+  return () => {
+    const current = pageBackHandlers.get(win);
+    if (!current) return;
+    const index = current.lastIndexOf(handler);
+    if (index >= 0) current.splice(index, 1);
+    if (!current.length) pageBackHandlers.delete(win);
+  };
+}
+
+/** Runs registered page-level native-back handlers from innermost to outermost. */
+export function invokePageNativeBackHandler(
+  win: Partial<Window> | undefined = typeof window !== 'undefined' ? window : undefined,
+): boolean {
+  if (!win) return false;
+  const current = pageBackHandlers.get(win);
+  if (!current?.length) return false;
+  const snapshot = current.slice();
+  for (let i = snapshot.length - 1; i >= 0; i--) {
+    if (snapshot[i]?.()) return true;
+  }
+  return false;
 }

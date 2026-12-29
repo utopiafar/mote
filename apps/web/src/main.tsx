@@ -44,7 +44,7 @@ import { webViewPage } from './deep-link';
 import { isSettingsContext,WorkspaceNavigation } from './WorkspaceNavigation';
 import { FEATURE_INVENTORY_POLL_MS,isNavManagedCollectionKey,readResource,resources,invalidateLibraryResources } from './resource-cache';
 import { offlineSwrCache, useOnlineStatus } from './offline-cache';
-import { getNativeBridge, notifyNativeTheme, readNativeAuth, registerNativeBackHandler } from './native-bridge';
+import { getNativeBridge, invokePageNativeBackHandler, notifyNativeTheme, readNativeAuth, registerNativeBackHandler } from './native-bridge';
 import {useResource} from './useResource';
 import { intakePlugin } from './plugins/intake/lifecycle';
 import { clearSession,persistSession,readPeriod,savePeriod,type Period,readSessionLifetime,readStoredSession,saveSessionLifetime,type SessionLifetime } from "./session";
@@ -472,6 +472,7 @@ function App() {
       if(showConnect){setShowConnect(false);return true;}
       if(quickNoteOpen){closeQuickNote();return true;}
       if(readerOpen){setEvidenceId(null);return true;}
+      if(invokePageNativeBackHandler())return true;
       return false;
     });
   },[showConnect,quickNoteOpen,closeQuickNote,readerOpen,setEvidenceId]);
