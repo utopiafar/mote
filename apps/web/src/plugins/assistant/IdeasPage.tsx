@@ -73,11 +73,12 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
       cardId:item.id,expectedRevision:item.revision,requestId:crypto.randomUUID(),goal:item.title,scope:card.taskScope,
     })});
   });
-  const feedback=(item:IdeaItem,action:'later'|'ignore')=>run(item.id,async()=>{
+  const feedback=(item:IdeaItem,action:'later'|'ignore',remind=false)=>run(item.id,async()=>{
     const until=new Date();
-    until.setDate(until.getDate()+1);until.setHours(9,0,0,0);
+    if(remind)until.setTime(until.getTime()+3_600_000);
+    else{until.setDate(until.getDate()+1);until.setHours(9,0,0,0);}
     await api.request('/api/assistant-cards/'+encodeURIComponent(item.id)+'/feedback?'+new URLSearchParams({scope:JSON.stringify(all)}),{
-      method:'POST',body:JSON.stringify({expectedRevision:item.revision,action,...(action==='later'?{until:until.toISOString()}:{})}),
+      method:'POST',body:JSON.stringify({expectedRevision:item.revision,action,...(remind?{remind:true}:{}),...(action==='later'?{until:until.toISOString()}:{})}),
     });
   });
   const ignoreAll=()=>view&&run('all',()=>api.request('/api/assistant/ideas/ignore-all',{
@@ -168,7 +169,7 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
       {shown.map(({group,item})=>group==='started'
         ?<StartedRow key={(item as StartedIdea).taskId} api={api} item={item as StartedIdea} onOpen={onOpen}/>
         :<IdeaRow key={(item as IdeaItem).id} item={item as IdeaItem} busy={busy!==null} pending={busy===(item as IdeaItem).id}
-          onStart={()=>void start(item as IdeaItem)} onLater={()=>void feedback(item as IdeaItem,'later')}
+          onStart={()=>void start(item as IdeaItem)} onLater={()=>void feedback(item as IdeaItem,'later')} onRemind={()=>void feedback(item as IdeaItem,'later',true)}
           onIgnore={()=>void feedback(item as IdeaItem,'ignore')}/>)}
     </ul>}
     {!loading&&autoArchived.length>0&&<details className="ideas-auto-archived">
@@ -188,7 +189,7 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
   </section>;
 }
 
-function IdeaRow({item,busy,pending,onStart,onLater,onIgnore}:{item:IdeaItem;busy:boolean;pending:boolean;onStart:()=>void;onLater:()=>void;onIgnore:()=>void}){
+function IdeaRow({item,busy,pending,onStart,onLater,onRemind,onIgnore}:{item:IdeaItem;busy:boolean;pending:boolean;onStart:()=>void;onLater:()=>void;onRemind:()=>void;onIgnore:()=>void}){
   const [active,setActive]=useState(false);
   const Icon=ideaIcon(item);
   const actions=item.actions;
@@ -207,6 +208,7 @@ function IdeaRow({item,busy,pending,onStart,onLater,onIgnore}:{item:IdeaItem;bus
       <span className="idea-actions">
         {actions.includes('start')&&<button type="button" className="idea-start" disabled={busy} onClick={onStart}>{moteText('开始')}</button>}
         {actions.includes('later')&&<button type="button" className="idea-later" disabled={busy} onClick={onLater}>{moteText('稍后')}</button>}
+        {actions.includes('later')&&<button type="button" className="idea-later" disabled={busy} onClick={onRemind}>{moteText('1 小时后提醒我')}</button>}
         {actions.includes('ignore')&&<button type="button" className="idea-ignore" aria-label={moteText('忽略')} title={moteText('忽略')} disabled={busy} onClick={onIgnore}><X size={15} aria-hidden="true"/></button>}
         {pending&&<LoaderCircle className="spin" size={14} aria-hidden="true"/>}
       </span>

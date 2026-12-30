@@ -1,4 +1,7 @@
 {
+  "你设置的提醒时间到了。": "It’s time for your reminder.",
+  "日历操作已提交，请查看执行回执。": "Calendar request submitted. Check the action receipt for the outcome.",
+  "本次没有提交日历操作。": "No calendar action was submitted in this turn.",
   "存储设备无法继续写入。检查可用空间后重试；已有资料和待传内容不会因此自动删除。": "The storage device cannot accept more writes. Check available space and retry. Existing content and pending uploads are not automatically deleted as a result.",
   "要整理哪些资料？": "Which material should I organize?",
   "参考原件暂不可用，清除参考后继续。": "The referenced original is unavailable. Clear the reference to continue.",

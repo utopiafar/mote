@@ -318,6 +318,36 @@ export function OriginalImage({api,capture}:{api:Api;capture:Capture}) {
   </div>;
 }
 
+function EventReminder({api,capture}:{api:Api;capture:Capture}){
+  const [state,setState]=useState<'ready'|'saving'|'saved'|'failed'>('ready');
+  const pending=useRef(false),requestId=useRef<string|undefined>(undefined);
+  const source=capture.provenance,event=source?.calendar;
+  if(!source||!event||event.status==='cancelled'||event.allDay||Date.parse(event.start)<=Date.now()+15*60_000)return null;
+  const save=async()=>{
+    if(pending.current)return;
+    pending.current=true;
+    setState('saving');
+    try{
+      requestId.current??=crypto.randomUUID();
+      const rule=await api.request<{delivery?:string;enabled:boolean;nextDue:string|null}>('/api/assistant/routines?delivery=reminder',{
+        method:'POST',body:JSON.stringify({requestId:requestId.current,delivery:'reminder',expectedCaptureId:capture.id,
+          goal:moteText('提前 15 分钟提醒我'),scope:{kind:'selection',sourceIds:[source.sourceId]},
+          timeZone:event.timeZone||Intl.DateTimeFormat().resolvedOptions().timeZone,trigger:{kind:'before-event',leadMinutes:15},
+          event:{sourceId:source.sourceId,externalId:source.externalId}}),
+      });
+      resources(api).invalidate(key=>key.startsWith('/api/assistant/routines'));
+      if(rule.delivery!=='reminder'||!rule.enabled||!rule.nextDue)throw Error();
+      setState('saved');
+    }catch{pending.current=false;setState('failed');}
+  };
+  return <>
+    <button type="button" role="menuitem" disabled={state==='saving'||state==='saved'} onClick={()=>void save()}>
+      {state==='saved'?moteText('已设置提醒，可在目标中管理'):moteText('提前 15 分钟提醒我')}
+    </button>
+    {state==='failed'&&<p className="reader-menu-note" role="alert">{moteText('未能确认提醒，请在目标中核对日程。')}</p>}
+  </>;
+}
+
 export function EvidenceDialog({
   id,
   api,
@@ -501,6 +531,7 @@ export function EvidenceDialog({
           }}>
             <button ref={moreButton} type="button" className="icon-button reader-more-button" aria-haspopup="menu" aria-expanded={readerTools} aria-controls={menuId} onClick={()=>setReaderTools(open=>!open)}><Ellipsis size={18} aria-hidden="true"/><span className="visually-hidden">{moteText('更多')}</span></button>
             {readerTools&&<div id={menuId} className="report-more-menu reader-menu" role="menu" aria-label={moteText('资料操作')}>
+              {capture.canSetEventReminder&&capture.revisionState==='current'&&<EventReminder key={capture.id} api={api} capture={capture}/>}
               <div className="evidence-source-actions" role="none">{currentMaterialRef?<button type="button" role="menuitem" onClick={()=>{setReaderTools(false);onOpen(currentMaterialRef);}}>{moteText('查看正式资料并提取记忆')}</button>:
                 capture.requiresMaterialForMemory?<a role="menuitem" href="#/library?view=materials">{moteText('查看正式资料')}<small>{moteText('此来源的原始记录需通过正式资料提取记忆。')}</small></a>:
                 capture.revisionState!=='historical'&&<a role="menuitem" href={memorySourceRoute(formatEvidenceRef('capture',capture.id))}>{moteText("仅从这条资料提取记忆")}</a>}</div>

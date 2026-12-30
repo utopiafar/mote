@@ -26,4 +26,6 @@ Mote opens to Chat on Web, Mac and Android. From Chat, use Feed for updates and 
 
 The personal assistant uses one continuing main conversation for questions, assignments, feedback and corrections. Long tasks run in the background while conversation remains available. New guidance takes priority for the affected work. Plain recording receives a lightweight acknowledgement. Start “Get to know me” from Connections, choose sources and a time range, and follow the result in Chat.
 
+[Proactive follow-up](assistant.md#proactive-follow-up) can compare authorized new material with prior context, suggest work or prepare a private result. An unmet requirement supported by the originals or a reminder set by the owner can prompt an online alert, subject to quiet hours and frequency limits. Follow-up does not autonomously search the public web or grant blanket permission to act on the owner's behalf. External changes still require an authorized Action.
+
 Models follow current instructions, valid memories and existing authorization. Explicit constraints persist. Continue work already authorized; ask when necessary information is missing or a change exceeds that authorization. External agents follow the same principle. Select models by module or request; automatic fallback requires an explicitly permitted scope.

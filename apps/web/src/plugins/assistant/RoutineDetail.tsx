@@ -15,7 +15,7 @@ export function RoutineDetail({api,id,scope=all}:{api:Api;id:string;scope?:Query
  const parentKnown=parent.error===undefined&&parent.data?.matter.id===rule.matterId,parentPaused=Boolean(rule.matterId&&(!parentKnown||parent.data?.matter.state!=='active'));
  const editDisabled=disabled||rule.enabled&&parentPaused;
  const save=()=>{if(!edit)return;void command.run('/api/assistant/routines/'+encodeURIComponent(id),{expectedRevision:edit.revision,goal:edit.goal,timeZone:edit.schedule.timeZone,trigger:edit.schedule.trigger}).then(saved=>{if(saved)setEdit(null);});};
- return <article className="assistant-routine-detail"><h2>{rule.goal}</h2><p role="status">{moteText(rule.enabled?'规则已启用':'规则已暂停')}</p>
+ return <article className="assistant-routine-detail"><h2>{rule.eventTitle??rule.goal}</h2>{rule.delivery&&<p>{rule.eventTitle?rule.goal:moteText('时间提醒')}</p>}<p role="status">{moteText(rule.enabled?'规则已启用':'规则已暂停')}</p>
   <button className="text-button" onClick={read.refresh}>{moteText('重新读取')}</button>
   {parentPaused&&<p role="status">{parentKnown?moteText('事项已暂停或归档，规则不会启动新的自动工作。'):moteText('当前事项状态无法确认。')}</p>}
   {rule.matterId&&<a className="text-button" href={assistantHref('matter',rule.matterId,undefined,scope)}>{moteText('返回事项')}</a>}

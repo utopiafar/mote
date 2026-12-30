@@ -6,7 +6,7 @@ import type { Config } from './contracts';
 import { httpFailureMessage, responseFailureCode } from '@mote/shared';
 
 /** The server's current projection. The card store owns content, eligibility and read state. */
-export type AssistantNotice = { id: string; revision: number; title: string; reason: string; eligibleAt: string; expiresAt: string };
+export type AssistantNotice = { id: string; revision: number; title: string; reason: string; eligibleAt: string; expiresAt: string; minIntervalMinutes?: number };
 export type AssistantNoticeCursor = Pick<AssistantNotice, 'id' | 'eligibleAt'> & { origin: string; shownAt: string };
 export type AssistantCardPreview = { id: string; revision: number; title: string; body: string; readAt: string | null; evidence: { id: string }[] };
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -23,13 +23,17 @@ const date = (value: unknown): value is string => typeof value === 'string' && N
 const revision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0;
 
 export function assistantNoticeSnapshot(value: unknown): AssistantNotice[] {
-  const { items } = object(value);
-  if (!Array.isArray(items) || items.length > 1) throw invalid();
-  return items.map(raw => {
+  const { items, intervalItem } = object(value);
+  if (!Array.isArray(items) || items.length > 1 || (intervalItem !== undefined && items.length)) throw invalid();
+  // A clipped window can require the independent display interval. Older
+  // readers see an empty items array and retire any previous notification.
+  return (intervalItem === undefined ? items : [intervalItem]).map(raw => {
     const v = object(raw);
     if (!uuid.test(v.id) || !revision(v.revision) || !text(v.title, 500) || !text(v.reason, 2000) ||
       !date(v.eligibleAt) || !date(v.expiresAt) || Date.parse(v.expiresAt) <= Date.parse(v.eligibleAt)) throw invalid();
-    return { id: v.id, revision: v.revision, title: v.title, reason: v.reason, eligibleAt: v.eligibleAt, expiresAt: v.expiresAt };
+    if ((intervalItem !== undefined || v.minIntervalMinutes !== undefined) && (!revision(v.minIntervalMinutes) || v.minIntervalMinutes > 10080)) throw invalid();
+    return { id: v.id, revision: v.revision, title: v.title, reason: v.reason, eligibleAt: v.eligibleAt, expiresAt: v.expiresAt,
+      ...(v.minIntervalMinutes ? { minIntervalMinutes: v.minIntervalMinutes } : {}) };
   });
 }
 
@@ -69,9 +73,10 @@ export class AssistantNoticePresenter {
     if (cursor?.origin === origin && Date.parse(cursor.eligibleAt) >= Date.parse(event.eligibleAt)) return;
     // The server only spaces eligible instants; without a delivery ledger a
     // delayed poll could otherwise show this event too soon after the last one.
-    // Its slot length is the server interval capped at 24 hours.
+    // A before-event alert may expire before its frequency reservation ends.
+    const interval = event.minIntervalMinutes ? event.minIntervalMinutes * 60000 : Date.parse(event.expiresAt) - Date.parse(event.eligibleAt);
     const shownAt = cursor?.origin === origin ? Date.parse(cursor.shownAt) : NaN;
-    if (Number.isFinite(shownAt) && now < shownAt + (Date.parse(event.expiresAt) - Date.parse(event.eligibleAt))) return;
+    if (Number.isFinite(shownAt) && now < shownAt + interval) return;
     const active = { origin, event, close: () => {} };
     this.active = active;
     try {

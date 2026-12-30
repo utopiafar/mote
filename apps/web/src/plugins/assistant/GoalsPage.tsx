@@ -33,7 +33,7 @@ export function routineScopeSummary(scope:QueryScope):string{
 
 type Grouping='matter'|'person';
 type KindFilter='all'|'commitment'|'plan'|'topic';
-type Draft={title:string;due:string};
+type Draft={title:string;due:string;repeat?:'daily'|'weekly';time?:string;weekday?:number};
 type Edit={matterId:string;revision:number;goal:string};
 type MatterPage={items:Matter[];nextCursor:string|null};
 type Section='theirs'|'mine'|'unconfirmed';
@@ -66,6 +66,8 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const canCreate=can('http:POST:/api/assistant/goals');
   const canEditMatters=can('http:POST:/api/assistant/matter-commands');
   const canReadRoutines=can('http:GET:/api/assistant/routines');
+  const canRemind=can('http:POST:/api/assistant/routines');
+  const reminderRequest=useRef<{key:string;id:string}|undefined>(undefined);
   const canEditRoutines=can('http:POST:/api/assistant/routines/:id');
   const revision=nav?nav.revisions.matters+':'+nav.revisions.commitments+':'+nav.revisions.cards:undefined;
   const goalsPath=scoped('/api/assistant/goals',all,{group:grouping,tz:Intl.DateTimeFormat().resolvedOptions().timeZone});
@@ -104,7 +106,7 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const total=groups.reduce((count,group)=>count+itemCount(group),0);
   const loading=read.loading&&read.data===undefined;
   const invalid=parsed===null;
-  useUnsavedChanges(Boolean(addOpen&&(draft.title.trim()||draft.due)||edit));
+  useUnsavedChanges(Boolean(addOpen&&(draft.title.trim()||draft.due||draft.time)||edit));
 
   const refresh=()=>resources(api).invalidate(key=>key.startsWith('/api/assistant/goals?')||key.startsWith('/api/assistant/matters?')||key===routinesPath||key.startsWith('/api/assistant/routines?'));
   const run=async(path:string,body:unknown,onSaved?:()=>void)=>{
@@ -127,6 +129,17 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const add=async()=>{
     const title=draft.title.trim(),due=draft.due?new Date(draft.due):undefined;
     if(!title)return;
+    if(draft.repeat){
+      if(!canRemind||!draft.time)return;
+      const command={goal:title,delivery:'reminder',timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,scope:all,
+        trigger:{kind:draft.repeat,localTime:draft.time,...(draft.repeat==='weekly'?{weekday:draft.weekday??1}:{})}};
+      const key=JSON.stringify(command);
+      if(reminderRequest.current?.key!==key)reminderRequest.current={key,id:crypto.randomUUID()};
+      await run('/api/assistant/routines?delivery=reminder',{...command,requestId:reminderRequest.current.id},()=>{
+        reminderRequest.current=undefined;setAddOpen(false);setDraft(emptyDraft());
+      });
+      return;
+    }
     const saved=await run('/api/assistant/goals',{title,...(due&&Number.isFinite(due.getTime())?{due:{text:draft.due.replace('T',' '),at:due.toISOString()}}:{})});
     if(saved){setAddOpen(false);setDraft(emptyDraft());}
   };
@@ -290,10 +303,10 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       <div className="goals-routines-list">{routines.map(rule=><article className="goals-routine-row" key={rule.id} data-routine-id={rule.id} data-next-run={rule.nextDue??''} data-scope-kind={rule.scope.kind} data-routine-state={rule.enabled?'enabled':'disabled'}>
         <span className="goals-routine-icon"><Clock size={18} aria-hidden="true"/></span>
         <div className="goals-routine-main">
-          <strong>{rule.goal}</strong>
-          <small>{rule.nextDue?moteText('下次到期')+' · '+dateTime(rule.nextDue,{timeZone:rule.schedule.timeZone,dateStyle:'medium',timeStyle:'short',hour12:false}):moteText('已暂停')}{' · '}{routineScopeSummary(rule.scope)}</small>
+          <strong>{rule.eventTitle??rule.goal}</strong>
+          <small>{rule.nextDue?moteText('下次到期')+' · '+dateTime(rule.nextDue,{timeZone:rule.schedule.timeZone,dateStyle:'medium',timeStyle:'short',hour12:false}):rule.enabled?moteText('暂无下次安排'):moteText('已暂停')}{' · '}{rule.delivery?(rule.eventTitle?rule.goal:moteText('时间提醒')):routineScopeSummary(rule.scope)}</small>
         </div>
-        {canEditRoutines&&<button type="button" role="switch" className="goals-routine-switch" aria-checked={rule.enabled} aria-label={rule.goal} disabled={busy} onClick={()=>void run('/api/assistant/routines/'+encodeURIComponent(rule.id),{expectedRevision:rule.revision,enabled:!rule.enabled})}/>}
+        {canEditRoutines&&<button type="button" role="switch" className="goals-routine-switch" aria-checked={rule.enabled} aria-label={rule.eventTitle??rule.goal} disabled={busy} onClick={()=>void run('/api/assistant/routines/'+encodeURIComponent(rule.id),{expectedRevision:rule.revision,enabled:!rule.enabled})}/>}
       </article>)}</div>
     </section>}
     {!loading&&!invalid&&autoArchived.length>0&&<details className="goals-auto-archived">
@@ -314,7 +327,14 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     {addOpen&&<ActionDialog title={moteText('添加目标')} busy={busy} onClose={()=>{if(!busy){setAddOpen(false);setCommandError('');}}}>
       <form onSubmit={event=>{event.preventDefault();void add();}}>
         <label>{moteText('要做什么')}<input autoFocus required maxLength={80} value={draft.title} disabled={busy} onChange={event=>setDraft({...draft,title:event.target.value})}/></label>
-        <label>{moteText('截止时间（选填）')}<input type="datetime-local" value={draft.due} disabled={busy} onChange={event=>setDraft({...draft,due:event.target.value})}/></label>
+        {canRemind&&<label>{moteText('类型')}<select value={draft.repeat??''} disabled={busy} onChange={event=>setDraft({...draft,repeat:event.target.value==='daily'?'daily':event.target.value==='weekly'?'weekly':undefined})}>
+          <option value="">{moteText('待办')}</option><option value="daily">{moteText('每天提醒')}</option><option value="weekly">{moteText('每周提醒')}</option>
+        </select></label>}
+        {draft.repeat==='weekly'&&<label>{moteText('星期')}<select disabled={busy} value={draft.weekday??1} onChange={event=>setDraft({...draft,weekday:Number(event.target.value)})}>
+          {Array.from({length:7},(_,i)=><option key={i} value={i+1}>{dateTime(new Date(2024,0,i+1,12).toISOString(),{weekday:'long'})}</option>)}
+        </select></label>}
+        {draft.repeat?<label>{moteText('提醒时间')}<input required type="time" value={draft.time??''} disabled={busy} onChange={event=>setDraft({...draft,time:event.target.value})}/></label>:
+          <label>{moteText('截止时间（选填）')}<input type="datetime-local" value={draft.due} disabled={busy} onChange={event=>setDraft({...draft,due:event.target.value})}/></label>}
         {commandError&&<p className="goals-error" role="alert">{commandError}</p>}
         <footer>
           <button type="button" className="text-button" disabled={busy} onClick={()=>{setAddOpen(false);setCommandError('');}}>{moteText('取消')}</button>

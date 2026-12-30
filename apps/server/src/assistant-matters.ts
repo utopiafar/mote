@@ -4,6 +4,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {matterTemplateSchema,queryScopeSchema,type OperationState,type QueryScope} from '@mote/shared';
 import {z} from 'zod';
 import {lockEvidence} from './pg-evidence.js';
+import {ASSISTANT_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 
 /** Owner-authored assistant matters. A matter stores a goal, the scope the
@@ -249,6 +250,8 @@ export class AssistantMatters {
       const at=this.now(),nextRevision=row.revision+1;
       const changed=await this.store.db.run('UPDATE assistant_matters SET json=$1,revision=$2,updated_at=$3 WHERE id=$4 AND revision=$5',[this.encode(payload),nextRevision,at,command.matterId,row.revision]);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
+      // Linked reminders are visible only while the active matter has the same scope.
+      if(!isDeepStrictEqual(payload.scope,current.scope))await bumpProjectionRevision(this.store.db,ASSISTANT_REVISION);
       return await this.get(command.matterId);
     });
   }
@@ -265,6 +268,7 @@ export class AssistantMatters {
         ...(command.correction!==undefined?{correction:command.correction}:{})});
       const changed=await this.store.db.run('UPDATE assistant_matters SET json=$1,state=$2,revision=$3,updated_at=$4,archived_at=$5 WHERE id=$6 AND revision=$7',[this.encode(payload),state,nextRevision,at,state==='archived'?at:row.archived_at,command.matterId,row.revision]);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
+      await bumpProjectionRevision(this.store.db,ASSISTANT_REVISION);
       return await this.get(command.matterId);
     });
   }

@@ -5,13 +5,16 @@ import java.net.URLEncoder
 import java.time.Instant
 
 /** The server's existing wire projection. No client-side eligibility or semantic rules. */
-internal data class AssistantNotice(val id: String, val revision: Long, val title: String, val reason: String, val eligibleAt: String, val expiresAt: String) {
+internal data class AssistantNotice(val id: String, val revision: Long, val title: String, val reason: String, val eligibleAt: String, val expiresAt: String, val minIntervalMinutes: Int? = null) {
     companion object {
         fun snapshot(value: JSONObject): List<AssistantNotice> {
-            val items = value.getJSONArray("items"); require(items.length() <= 1)
-            return (0 until items.length()).map { index ->
-                val v = items.getJSONObject(index)
-                AssistantNotice(v.getString("id"), v.getLong("revision"), v.getString("title"), v.getString("reason"), v.getString("eligibleAt"), v.getString("expiresAt")).also {
+            val items = value.getJSONArray("items")
+            val requiresInterval = value.has("intervalItem")
+            require(items.length() <= 1 && (!requiresInterval || items.length() == 0))
+            val notices = if (requiresInterval) listOf(value.getJSONObject("intervalItem")) else (0 until items.length()).map(items::getJSONObject)
+            return notices.map { v ->
+                AssistantNotice(v.getString("id"), v.getLong("revision"), v.getString("title"), v.getString("reason"), v.getString("eligibleAt"), v.getString("expiresAt"),
+                    if (requiresInterval || v.has("minIntervalMinutes")) v.getInt("minIntervalMinutes").also { require(it in 1..10080) } else null).also {
                     require(MoteLink.uuidId(it.id) != null && it.revision in 1..9007199254740991L && it.title.length in 1..500 && it.reason.length in 1..2000)
                     require(Instant.parse(it.expiresAt).isAfter(Instant.parse(it.eligibleAt)))
                 }
@@ -49,8 +52,9 @@ internal class AssistantNoticePresenter(
         if (cursor()?.let { it.origin == origin && !Instant.parse(it.eligibleAt).isBefore(Instant.parse(event.eligibleAt)) } == true) return
         // The server only spaces eligible instants; without a delivery ledger a
         // delayed poll could otherwise show this event too soon after the last one.
-        // Its slot length is the server interval capped at 24 hours.
-        val interval = Instant.parse(event.expiresAt).toEpochMilli() - Instant.parse(event.eligibleAt).toEpochMilli()
+        // An alert may expire at event start while its frequency reservation continues.
+        val interval = event.minIntervalMinutes?.let { it * 60_000L }
+            ?: (Instant.parse(event.expiresAt).toEpochMilli() - Instant.parse(event.eligibleAt).toEpochMilli())
         if (cursor()?.let { it.origin == origin && now() < it.shownAt + interval } == true) return
         try { post(event); save(key.copy(shownAt = now())); active = event; activeOrigin = origin }
         catch (error: Exception) { clear(); throw error }

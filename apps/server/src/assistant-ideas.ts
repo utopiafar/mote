@@ -23,7 +23,8 @@ import type {OwnerQuestions} from './owner-questions.js';
 import {IdeasProjectionRevisions,projectionFence} from './projection-revisions.js';
 import type {InvalidationCoordinator} from './invalidation-coordinator.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
-import {taskEvidenceIds} from './task-evidence.js';
+import {taskEvidenceIds,taskSelectionAllows} from './task-evidence.js';
+import {hiddenPreparationOutputs} from './assistant-routine-storage.js';
 import {TaskRecords} from './task-records.js';
 
 type IdeaCard=Awaited<ReturnType<AssistantCards['ideaCandidates']>>[number];
@@ -97,6 +98,7 @@ export async function visibleQuestionIndexes(store:EvidenceStore,reader:Evidence
  const visible:number[]=[];
  const db=store.db;
  const scoped=!unfiltered(scope);
+ const hidden=await hiddenPreparationOutputs(db,scope,'question',active.map(question=>question.id));
  const selected=scope.evidenceIds&&new Set(await taskEvidenceIds(store,{version:1,complete:true,ids:scope.evidenceIds}));
  const depsByQuestion=new Map<string,string[]>();
  for(const row of await db.all<{question_id:string;evidence_id:string}>(`SELECT owner_id AS question_id,target_id AS evidence_id FROM evidence_links
@@ -131,9 +133,14 @@ export async function visibleQuestionIndexes(store:EvidenceStore,reader:Evidence
   ||(Boolean(!await db.get('SELECT 1 FROM memories WHERE id=ANY($1::text[]) LIMIT 1',[allIds]))&&await reader.contextDependenciesAllowed(allIds));
  for(let i=0;i<active.length;i++){
   const question=active[i]!,ids=idsByQuestion[i]!;
+  if(hidden.has(question.id))continue;
   if(!allAllowed&&!await reader.contextDependenciesAllowed(ids))continue;
   if(scoped){
-   if(!ids.length||selected&&ids.some(id=>!selected.has(id)))continue;
+   if(!ids.length)continue;
+   if(selected&&scope.evidenceIds){
+    for(const id of ids)if(!selected.has(id)&&await taskSelectionAllows(store,id,scope.evidenceIds))selected.add(id);
+    if(ids.some(id=>!selected.has(id)))continue;
+   }
    const records=await reader.memories.readEvidenceIfCurrent(ids);
    if(!records||records.length!==ids.length||records.some(record=>record.privacy.excluded||!withinEvidenceScope(record,scope)))continue;
   }

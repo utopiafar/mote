@@ -87,6 +87,42 @@ class NotificationsTest {
     private fun snapshot(value: JSONObject = event()) = JSONObject().put("items", JSONArray().put(value))
     private fun card() = event().put("state", "open").put("body", "Generated current result").put("readAt", JSONObject.NULL).put("evidence", JSONArray())
 
+    @Test fun aClippedNoticeRequiresAnIndependentIntervalAndKeepsItsActualExpiry() {
+        val hour = 3_600_000L
+        val eligible = java.time.Instant.parse(at)
+        var now = eligible.toEpochMilli()
+        var cursor = AssistantNoticeCursor(origin, id, eligible.minusSeconds(48 * 3600L).toString(), now - 25 * hour)
+        var visible: AssistantNotice? = null
+        val presenter = AssistantNoticePresenter({ cursor }, { cursor = it }, { visible = it }, { visible = null }, { now })
+        val next = event(2, at, eligible.plusSeconds(24 * 3600L).toString()).put("minIntervalMinutes", 2880)
+        val response = JSONObject().put("items", JSONArray()).put("intervalItem", next)
+        presenter.update(origin, response, true)
+        assertNull(visible)
+        now += 23 * hour
+        presenter.update(origin, response, true)
+        assertEquals(at, visible?.eligibleAt)
+        now += hour
+        presenter.expire()
+        assertNull(visible)
+        assertThrows(IllegalArgumentException::class.java) { AssistantNotice.snapshot(snapshot().put("intervalItem", next)) }
+    }
+
+    @Test fun clippingAtEventStartPreservesTheIntervalAfterALateDisplay() {
+        var now = java.time.Instant.parse(until).toEpochMilli()
+        var cursor = AssistantNoticeCursor(origin, id, at, now - 50 * 60_000L)
+        var visible: AssistantNotice? = null
+        val presenter = AssistantNoticePresenter({ cursor }, { cursor = it }, { visible = it }, { visible = null }, { now })
+        val next = snapshot(event(2, until, "2026-11-13T11:15:00.000Z").put("minIntervalMinutes", 60))
+        presenter.update(origin, next, true)
+        assertNull(visible)
+        now += 10 * 60_000L
+        presenter.update(origin, next, true)
+        assertEquals(until, visible?.eligibleAt)
+        now += 5 * 60_000L
+        presenter.expire()
+        assertNull(visible)
+    }
+
     @Test fun oneOccurrenceSurvivesDuplicatePollsAndRecreationWithoutRepeatingTheAlert() {
         var cursor: AssistantNoticeCursor? = null
         var now = java.time.Instant.parse(at).toEpochMilli()

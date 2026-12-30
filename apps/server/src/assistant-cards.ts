@@ -7,20 +7,25 @@ import {activityUpdateSchema,codingNextStepSchema,evidenceDependenciesSchema,goa
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {type EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
-import {retireTaskRecords,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
+import {retireTaskRecords,taskEvidenceIds,taskSelectionAllows,validateTaskDependencies} from './task-evidence.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,cardContextRole,cardEvidenceRole,listEvidenceLinkTargets} from './evidence-links.js';
 import {onAssistantCardFeedbackInserted,onAssistantCardHeadUpdated} from './assistant-card-storage.js';
 import {FOLLOWUP_REVISION,projectionFence,ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,IDEAS_STARTED_REVISION,LIBRARY_REVISION,bumpProjectionRevision,readProjectionRevision} from './projection-revisions.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
+import {scopeContainsSaved} from './query-scope.js';
 import {parseStoredJson} from './private-storage.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {assertSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {codingMessageProof} from './coding-session-context.js';
 import {activityUpdate} from './assistant-card-output.js';
 import {mobileFeedDisposition,type FeedDisposition} from './assistant-mobile-feed.js';
+import {admittedSlots,extendWindow,notificationCardIds,notificationWindow,type NotificationWindow} from './assistant-notifications.js';
+import {notificationSettingsSchema,type NotificationSettings} from './notification-configuration.js';
 import {allocateSequence,type PgTransaction} from './pg-database.js';
 import {lockEvidence} from './pg-evidence.js';
 import {moteText} from './i18n.js';
+import {currentObservation,originalMail,reviewCondition} from './assistant-review-facts.js';
+import {DEFAULT_ASSISTANT_SETTINGS} from './assistant-configuration.js';
 
 const utc=(column:string)=>`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 const cardColumns=(a:string)=>`${a}.seq,${a}.id,${a}.cursor_key,${a}.kind,${a}.matter_id,${a}.revision,${a}.current_version,
@@ -91,16 +96,18 @@ export type AssistantCardPublication=z.infer<typeof publishSchema>;
 export const assistantCardFeedbackSchema=z.object({
  expectedRevision:revision,action:z.enum(['read','later','ignore','correct','never_remind']),
  note:z.string().min(1).max(8000).refine(value=>value.trim().length>0).optional(),
- until:z.string().datetime({offset:true}).optional(),
+ until:z.string().datetime({offset:true}).optional(),remind:z.literal(true).optional(),
 }).strict().superRefine((value,ctx)=>{
+ if(value.remind&&!value.until)ctx.addIssue({code:z.ZodIssueCode.custom,message:'Choose a reminder time'});
  if(value.action==='correct'&&!value.note)ctx.addIssue({code:z.ZodIssueCode.custom,message:'A correction needs an explanation'});
  if(value.action==='read'&&(value.note||value.until)||value.until&&value.action!=='later')ctx.addIssue({code:z.ZodIssueCode.custom,message:'Feedback fields do not match the action'});
 });
 export type AssistantCardFeedback=z.infer<typeof assistantCardFeedbackSchema>;
 type CardRow={seq:number;id:string;cursor_key:string;kind:z.infer<typeof cardKind>;matter_id:string|null;revision:number;current_version:string;state:'open'|'resolved'|'stale';accepted_task_id:string|null;read_at:string|null;created_at:string;updated_at:string};
 type VersionRow={seq:number;card_id:string;version:string;request_hash:string;state:'open'|'resolved';stale:boolean;private_json:string|null;created_at:string};
-type Body=Pick<AssistantCardPublication,'title'|'body'|'evidence'|'sourceContextDependencies'|'reminderReason'|'codingNextStep'|'recording'|'activity'|'category'|'subject'|'action'|'gist'>&Pick<FeedItem,'track'|'sourceApp'>&{historicalEvidenceIds?:string[]};
-type VisibleVersion={snapshot:VersionRow;body:Body;ids:string[]};
+type Body=Pick<AssistantCardPublication,'title'|'body'|'evidence'|'sourceContextDependencies'|'reminderReason'|'codingNextStep'|'recording'|'activity'|'category'|'subject'|'action'|'gist'>&Pick<FeedItem,'track'|'sourceApp'>&{historicalEvidenceIds?:string[];preparationScope?:QueryScope};
+type ReminderTiming={scheduledAt:string;expiresAt?:string;captureId?:string;pausedAt?:string};
+type VisibleVersion={snapshot:VersionRow;body:Body;ids:string[];reminder?:ReminderTiming};
 type ReviewEvidence={
  current:Map<string,CaptureRecord[]>;historical:Map<string,CaptureRecord[]>;selection?:Set<string>;
  checks?:{
@@ -109,9 +116,11 @@ type ReviewEvidence={
   allowedDirectCurrent:Map<string,boolean>;allowedDirectHistorical:Map<string,boolean>;
  };
 };
+type FeedbackDetail={note?:string;until?:string;remind?:true;previousReadAt?:string;stoppedReminder?:ReminderTiming};
 type FeedbackRow={seq:number;version:string;action:Exclude<AssistantCardFeedback['action'],'read'>;stale:boolean;private_json:string|null;created_at:string};
 type NotificationCandidate={track:FeedItem['track'];id:string;revision:number;title:string;reason:string;state:CardRow['state'];readAt:string|null;
- feedback:{action:FeedbackRow['action'];until?:string;createdAt:string}[];origin:string;currentVersionAt:string};
+ feedback:{action:FeedbackRow['action'];until?:string;remind?:true;previousReadAt?:string;createdAt:string;replacedAt?:string}[];
+ origin?:string;currentVersionAt:string;expiresAt?:string;pausedAt?:string};
 type IdeaCard={
  id:string;kind:'suggestion'|'question';seq:number;revision:number;title:string;body:string;
  taskId:string|null;startable:boolean;
@@ -125,7 +134,11 @@ export class AssistantCardReadConflict extends StoreError {
 }
 
 export class AssistantCards {
- constructor(private readonly store:Store,private readonly reader:EvidenceReader,private readonly now=()=>new Date().toISOString()){}
+ constructor(private readonly store:Store,private readonly reader:EvidenceReader,private readonly now=()=>new Date().toISOString(),
+  private readonly reminders?:{
+   timing(id:string,scope:QueryScope,notification?:{declinedAt?:string}):Promise<ReminderTiming|undefined>;
+   feedback<T>(id:string,scope:QueryScope,stop:boolean,write:()=>Promise<T>):Promise<T>;
+  }){}
  private async transaction<T>(run:(tx:PgTransaction)=>Promise<T>){
   return await this.store.db.transaction(async tx=>{
    await lockEvidence(tx,['assistant:cards']);
@@ -133,10 +146,11 @@ export class AssistantCards {
   });
  }
  private async readFence(){
-  const [assistant,library,removed]=await Promise.all([
+  const [assistant,library,removed,policy]=await Promise.all([
    readProjectionRevision(this.store.db,ASSISTANT_REVISION),readProjectionRevision(this.store.db,LIBRARY_REVISION),this.store.deletionRevision(),
+   readProjectionRevision(this.store.db,IDEAS_BASE_REVISION),
   ]);
-  return JSON.stringify([assistant,library,removed,this.reader.authorityEpoch(),this.store.invalidation.authorityVersion()]);
+  return JSON.stringify([assistant,library,removed,policy,this.reader.authorityEpoch(),this.store.invalidation.authorityVersion()]);
  }
  private async read<T>(load:()=>Promise<T>){
   // A background publication can move a shared projection during hydration.
@@ -185,18 +199,25 @@ export class AssistantCards {
  private async validateEvidence(ids:readonly string[],scope:QueryScope,historical:boolean,sourceIds:readonly string[],review?:ReviewEvidence):Promise<boolean>{
   // Empty selections remain empty, including cards with no evidence.
   if(scope.kind==='selection'&&((scope.sourceIds&&scope.sourceIds.length===0)||(scope.evidenceIds&&scope.evidenceIds.length===0)))return false;
-  let selected:Set<string>|undefined;
-  if(scope.evidenceIds!==undefined){
-   selected=review?.selection??new Set(await taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}));
+  const explicit=scope.evidenceIds;
+  const selected=explicit&&(review?.selection??new Set(await taskEvidenceIds(this.store,{version:1,complete:true,ids:explicit})));
+  const selectedRecord=async (id:string)=>{
+   if(!explicit||!selected||selected.has(id))return true;
+   if(!await taskSelectionAllows(this.store,id,explicit))return false;
+   selected.add(id);
+   return true;
+  };
+  if(selected){
    if(review)review.selection=selected;
-   const outside=ids.filter(id=>!selected!.has(id));
+   const outside=ids.filter(id=>!selected.has(id));
    // Large historical cards can hold thousands of dependencies. Probe a small
    // out-of-scope slice first so non-matching cards reject without decoding
    // every record or running policy checks across thousands of IDs.
    if(outside.length>32){
     for(let offset=0;offset<outside.length;offset+=32){
      const probe=await this.readEvidence(outside.slice(offset,offset+32),historical,review);
-     if(!probe||probe.length>0)return false;
+     if(!probe)return false;
+     for(const record of probe)if(!await selectedRecord(record.id))return false;
     }
    }
   }
@@ -283,7 +304,7 @@ export class AssistantCards {
     checked?.add(sourceId);
    }
    if(scope.kind==='selection'&&scope.sourceIds!==undefined&&(!record.provenance?.sourceId||!scope.sourceIds.includes(record.provenance.sourceId)))return false;
-   if(selected&&!selected.has(record.id))return false;
+   if(selected&&!await selectedRecord(record.id))return false;
   }
   for(const sourceId of sourceIds){
    try{if(!(await this.reader.sources.getSource(sourceId)).enabled)return false;}catch(error){if(!isAbsentSource(error))throw error;return false;}
@@ -292,17 +313,49 @@ export class AssistantCards {
   }
   return true;
  }
+ /** A live file comparison can include a retained predecessor. Only the
+  * version's declared predecessors may use the historical evidence reader. */
+ private async validLineage(ids:readonly string[],scope:QueryScope,sourceIds:readonly string[],historicalIds:readonly string[]=[],stale=false,review?:ReviewEvidence){
+  if(!historicalIds.length)return this.valid(ids,scope,stale,sourceIds,review);
+  const current=new Set(ids);
+  for(const id of historicalIds)if(!current.delete(id))return false;
+  return await this.valid([...current],scope,stale,sourceIds,review)&&await this.valid(historicalIds,scope,true,sourceIds,review);
+ }
  private async assertValid(ids:readonly string[],scope:QueryScope,sourceIds:readonly string[]=[],historicalIds:readonly string[]=[]){
-  const historical=new Set(historicalIds);
-  if(historicalIds.some(id=>!ids.includes(id))||!await this.valid(ids.filter(id=>!historical.has(id)),scope,false,sourceIds)||
-   historicalIds.length>0&&!await this.valid(historicalIds,scope,true,sourceIds))throw new StoreError('Assistant card evidence or scope changed',409);
+  if(!await this.validLineage(ids,scope,sourceIds,historicalIds))throw new StoreError('Assistant card evidence or scope changed',409);
  }
  private payload(row:VersionRow):Body{
   if(row.private_json===null)throw new StoreError('Assistant card version is unavailable',409);
-  return parseStoredJson<Body>(row.private_json);
+  const body=parseStoredJson<Body>(row.private_json);
+  // Never display or authorize an old model rationale. Preserve a possible
+  // condition only until its original witnesses can be re-read in scope.
+  if(row.version.startsWith('followup:')&&body.reminderReason&&(row.stale||row.state!=='open'||!reviewCondition(body.evidence)))delete body.reminderReason;
+  return body;
+ }
+ private async currentReviewCondition(body:Body,ids:readonly string[],review?:ReviewEvidence){
+  const condition=reviewCondition(body.evidence);
+  if(!condition)return false;
+  const records=await this.readEvidence(body.evidence.map(span=>span.id),false,review);
+  const witness=(proof:{id:string})=>ids.includes(proof.id)&&!body.historicalEvidenceIds?.includes(proof.id)?
+   records?.find(record=>record.id===proof.id):undefined;
+  const current=witness(condition.current);
+  if(!current||!currentObservation(current.ocrText,condition))return false;
+  const file=current.source==='file'||current.appId==='mote.material'&&current.provenance?.uri?.includes('#chunk:');
+  if(!condition.requirement)return Boolean(file);
+  const rule=witness(condition.requirement);
+  const authored=(record:CaptureRecord)=>record.source==='note'&&!record.provenance||
+   record.appId==='mote.material'&&record.provenance?.document?.contentRole==='authored';
+  if(!rule||!authored(rule)||rule.ocrText.trim()!==condition.requirement.quote.trim())return false;
+  if(file)return true;
+  // Older reviews can have two native notes and no change snapshot.
+  // Recheck both witnesses without promoting an ordinary Later to consent.
+  const original=authored(current)&&current.ocrText.trim()===condition.current.quote.trim()?current:
+   originalMail(current,await this.readEvidence(ids.filter(id=>!body.historicalEvidenceIds?.includes(id)),false,review)??[]);
+  return Boolean(original&&!isHistoricalContentBackfill({contentAt:sourceContentTime(original),
+   ingestedAt:original.receivedAt,title:original.windowTitle},DEFAULT_ASSISTANT_SETTINGS.backfillDays*86_400_000));
  }
  private publicBody(body:Body){
-  const {historicalEvidenceIds:_,category:__category,subject:__subject,action:__action,gist:__gist,...visible}=body;
+  const {historicalEvidenceIds:_,preparationScope:__scope,category:__category,subject:__subject,action:__action,gist:__gist,...visible}=body;
   return {...visible,...feedFields(body)};
  }
  private async evidenceOrigins(evidence:Body['evidence'],historical=false):Promise<AssistantEvidenceOrigin[]>{
@@ -323,7 +376,7 @@ export class AssistantCards {
  /** Leave earlier Coding suggestions accessible as history. A previously
   * accepted card remains visible so a running task keeps its home. */
  private async feedEligible(row:CardRow,body:Body,noCodingOriginals=false){
-  if(row.kind==='topic')return false;
+  if(row.kind==='topic'||row.current_version.startsWith('routine-result:')&&!row.accepted_task_id)return false;
   if(row.kind!=='suggestion'||row.accepted_task_id||body.codingNextStep||!body.evidence.length)return true;
   if(noCodingOriginals)return true;
   return !await this.reader.hasCodingOriginals(body.evidence.map(item=>item.id));
@@ -332,15 +385,46 @@ export class AssistantCards {
   if(body.track==='main'||body.track==='browsing')return {track:body.track,sourceApp:feedText(body.sourceApp,80)};
   return await mobileFeedDisposition(this.store.db,body,ids);
  }
- private async visibleVersion(row:VersionRow,scope:QueryScope,requireReminder=false,review?:ReviewEvidence,preloaded?:{body?:Body;ids?:string[]}):Promise<VisibleVersion|undefined>{
-  if(!row.private_json)return;
+ /** A superseded clock can prove continuity only. Never return its content
+  * to a card reader, including the owner's version history. */
+ private async authorizedReminderPredecessor(row:VersionRow|undefined,scope:QueryScope,captureId:string,review?:ReviewEvidence){
+  if(!row?.stale||!row.private_json||row.state!=='open'||!row.version.startsWith('reminder:'))return false;
+  const receipt='reminder:'+row.card_id,ids=await this.ids(row.card_id,row.version);
+  if(!ids.length||ids.includes(captureId)||!await this.valid(ids,scope,true,[],review))return false;
+  const body=this.payload(row),priorId=body.evidence[0]?.id;
+  return Boolean(body.reminderReason&&priorId&&body.evidence.length===1&&ids.includes(priorId)&&
+   !body.sourceContextDependencies?.length&&(row.version===receipt||row.version===receipt+':'+priorId));
+ }
+ private async preparationVisible(row:VersionRow,body:Body,scope:QueryScope){
+  // Older publications predate the private scope. Match the immutable task
+  // and occurrence, never the editable rule or the mutable accepted-task link.
+  const saved=body.preparationScope??(await this.store.db.get(`SELECT t.input_json#>'{request,scope}' AS scope
+   FROM assistant_routine_occurrences o JOIN task_records t ON t.id=o.task_id AND t.request_id=o.request_id
+   WHERE o.request_id=$1 AND 'routine-result:'||t.id=$2 AND t.kind='assistant.task'`,[row.card_id,row.version]))?.scope;
+  const parsed=queryScopeSchema.safeParse(saved);
+  return parsed.success&&scopeContainsSaved(scope,parsed.data);
+ }
+ private async visibleVersion(row:VersionRow,scope:QueryScope,requireReminder=false,review?:ReviewEvidence,preloaded?:{body?:Body;ids?:string[];notification?:{declinedAt?:string}}):Promise<VisibleVersion|undefined>{
+  if(!row.private_json||row.stale&&row.version.startsWith('reminder:'))return;
   const body=preloaded?.body??this.payload(row);
   if(requireReminder&&!body.reminderReason)return;
-  const pins=body.sourceContextDependencies??[],historical=new Set(body.historicalEvidenceIds??[]),ids=preloaded?.ids??await this.ids(row.card_id,row.version);
+  if(row.version.startsWith('routine-result:')&&!await this.preparationVisible(row,body,scope))return;
+  const pins=body.sourceContextDependencies??[],ids=preloaded?.ids??await this.ids(row.card_id,row.version);
   const sources=pins.map(pin=>pin.sourceId);
-  if(!await this.valid(ids.filter(id=>!historical.has(id)),scope,Boolean(row.stale),sources,review)||
-   historical.size&&!await this.valid([...historical],scope,true,sources,review)||
+  if(!await this.validLineage(ids,scope,sources,body.historicalEvidenceIds,row.stale,review)||
    !row.stale&&!await sourceContextDependenciesCurrent(this.reader.sources.contexts,pins))return;
+  if(row.version.startsWith('followup:')&&body.reminderReason){
+   if(await this.currentReviewCondition(body,ids,review))body.reminderReason=moteText('需要你补充');
+   else{
+    if(requireReminder)return;
+    delete body.reminderReason;
+   }
+  }
+  if(row.version.startsWith('reminder:')){
+   const reminder=await this.reminders?.timing(row.card_id,scope,preloaded?.notification);
+   if(!reminder||reminder.captureId&&(body.evidence.length!==1||body.evidence[0]?.id!==reminder.captureId||!ids.includes(reminder.captureId)))return;
+   return {snapshot:row,body,ids,reminder};
+  }
   return {snapshot:row,body,ids};
  }
  private async current(row:CardRow,scope:QueryScope){
@@ -387,9 +471,20 @@ export class AssistantCards {
    const prior=preloaded?.versions?preloaded.versions.get(`${id}\0${entry.version}`):await this.versionRow(id,entry.version);
    const ids=preloaded?.evidence?(preloaded.evidence.get(entry.seq)??[]):(await this.store.db.all('SELECT evidence_id FROM assistant_card_feedback_evidence WHERE feedback_seq=$1 ORDER BY evidence_id',[entry.seq])).map(value=>String(value.evidence_id));
    const sources=preloaded?.context?(preloaded.context.get(entry.seq)??[]):(await this.store.db.all('SELECT source_id FROM assistant_card_feedback_context WHERE feedback_seq=$1 ORDER BY source_id',[entry.seq])).map(value=>String(value.source_id));
-   if(!prior?.private_json||!await this.valid(ids,scope,Boolean(entry.stale),sources,review))return [];
-   const detail=entry.private_json?parseStoredJson<{note?:string;until?:string}>(entry.private_json):{};
-   return [{ids,sources,item:{version:entry.version,action:entry.action,...detail,...(entry.stale?{evidenceStale:true}:{}),createdAt:entry.created_at}}];
+   // Match the version the owner acted on. Feedback can have additional
+   // dependencies from older versions, which must still pass the scope check.
+   if(!prior?.private_json)return [];
+   // A clock has no file predecessors. Carry the owner's decision without
+   // decoding the retired publication or repeating notes about its content.
+   const retiredClock=prior.stale&&prior.version.startsWith('reminder:'),stale=entry.stale||retiredClock;
+   const body=retiredClock?undefined:this.payload(prior);
+   if(body&&prior.version.startsWith('routine-result:')&&!await this.preparationVisible(prior,body,scope))return [];
+   if(!await this.validLineage(ids,scope,sources,body?.historicalEvidenceIds,stale,review))return [];
+   const {remind,previousReadAt,stoppedReminder,...detail}=parseStoredJson<FeedbackDetail>(entry.private_json??'{}');
+   if(retiredClock)delete detail.note;
+   // A revised version suffix identifies the old capture. Only expose the receipt.
+   const version=retiredClock?'reminder:'+id:entry.version;
+   return [{ids,sources,remind,previousReadAt,stoppedReminder,item:{version,action:entry.action,...detail,...(stale?{evidenceStale:true}:{}),createdAt:entry.created_at}}];
   });
  }
  private cardContent(row:CardRow,visible:VisibleVersion,feedback:Awaited<ReturnType<AssistantCards['visibleFeedback']>>){
@@ -461,7 +556,14 @@ export class AssistantCards {
    let current:VisibleVersion|undefined;
    if(existing){
     if(expectedRevision===undefined||existing.kind!==input.kind)throw new StoreError('Assistant card changed; reload before continuing',409);
-    current=await this.current(existing,scope);
+    if(existing.state==='stale'&&existing.current_version.startsWith('reminder:')&&input.kind==='briefing'){
+     const captureId=(await this.reminders?.timing(existing.id,scope))?.captureId;
+     if(!captureId||input.version!=='reminder:'+existing.id+':'+captureId||input.state!=='open'||!input.reminderReason||
+      input.evidence.length!==1||input.evidence[0]?.id!==captureId||existing.matter_id!==input.matterId||
+      dependencies.ids.length!==1||historical.length||pins.length||
+      !await this.authorizedReminderPredecessor(await this.versionRow(existing.id,existing.current_version),scope,captureId))
+      throw new StoreError('Reminder changed',409);
+    }else current=await this.current(existing,scope);
     this.expect(existing,expectedRevision);
    }else if(expectedRevision!==undefined)throw new StoreError('Assistant card not found',404);
    const ids=await taskEvidenceIds(this.store,dependencies),sourceIds=[...new Set(pins.map(pin=>pin.sourceId))];
@@ -485,6 +587,8 @@ export class AssistantCards {
    const advance=input.activity?.kind==='milestone'&&(!current?.body.activity||Date.parse(input.activity.at)>=Date.parse(current.body.activity.at));
    const keepHeadline=Boolean(input.activity&&existing&&!advance);
    const at=this.now(),body=JSON.stringify({title:input.title,body:input.body,evidence:input.evidence,...(input.kind==='topic'?{}:disposition),...(input.reminderReason&&!browsing?{reminderReason:input.reminderReason}:{}),
+     // The goal can reflect originals outside the automatic processing grant.
+     ...(input.version.startsWith('routine-result:')?{preparationScope:scope}:{}),
      ...(input.codingNextStep?{codingNextStep:input.codingNextStep}:{}),...(input.recording?{recording:input.recording}:{}),...(input.activity?{activity:input.activity}:{}),...feedFields(input),...(pins.length?{sourceContextDependencies:pins}:{}),...(historical.length?{historicalEvidenceIds:historical}:{})});
    if(existing){
     await this.writeHead(input.id,input.activity?(existing.matter_id??input.matterId):input.matterId,keepHeadline?existing.current_version:input.version,keepHeadline?existing.state:input.state,at);
@@ -551,43 +655,158 @@ export class AssistantCards {
    return items;
   });
  }
+ private notificationSettings=()=>notificationSettingsSchema.parse({});
+ bindNotificationSettings(settings:()=>NotificationSettings){this.notificationSettings=settings;}
  /** Find when the current run of reminder proposals began. An inaccessible
   * previous version cannot be used to infer a new reminder. */
- private async notificationTiming(id:string,scope:QueryScope,current:VersionRow,review?:ReviewEvidence){
+ private async notificationOrigin(id:string,scope:QueryScope,current:VersionRow,review?:ReviewEvidence,captureId?:string){
   let origin=current.created_at,before=current.seq;
   for(;;){
    const versions=await this.store.db.all(`SELECT ${versionColumns} FROM assistant_card_versions v WHERE card_id=$1 AND seq<$2 ORDER BY seq DESC LIMIT 100`,[id,before]) as VersionRow[];
    if(!versions.length)break;
    for(const previous of versions){
-    const visible=await this.visibleVersion(previous,scope,false,review);if(!visible)return null;
-    if(!visible.body.reminderReason)return {origin,currentVersionAt:current.created_at};
+    if(captureId&&previous.stale){
+     if(!await this.authorizedReminderPredecessor(previous,scope,captureId,review))return null;
+    }else{
+     const visible=await this.visibleVersion(previous,scope,false,review);if(!visible)return null;
+     if(!visible.body.reminderReason)return origin;
+    }
     origin=previous.created_at;before=previous.seq;
    }
   }
-  return {origin,currentVersionAt:current.created_at};
+  return origin;
  }
- /** Freeze reminder eligibility and its feedback on one read snapshot. The
-  * read never needs a suggestion's separate task-input authorization. */
- async notificationCandidates(rawScope:QueryScope):Promise<NotificationCandidate[]>{
+ /** Read only possible proposal times before hydrating evidence. A delayed
+  * clock uses its occurrence, a new reason can start on any version, and a
+  * timed Later can put a very old card back in the current window. */
+ private async notificationTimes(from:number,before:number){
+  // Allow one day either side for ISO offsets before comparing exact instants.
+  const day=new Date(from-86_400_000).toISOString().slice(0,10);
+  const endDay=new Date(before+2*86_400_000).toISOString().slice(0,10);
+  // The old reader applied Later across versions. Look for the first open
+  // reason on the acted-on version or a successor, excluding new clocks.
+  const rows=await this.store.db.all<{id:string;at:Date;until:string|null;legacy_since:Date|null}>(`
+   SELECT v.card_id AS id,coalesce(o.scheduled_at,v.created_at) AS at,NULL::text AS until,
+    CASE WHEN v.version NOT LIKE 'reminder:%' AND v.state='open' THEN v.created_at END AS legacy_since
+   FROM assistant_card_versions v LEFT JOIN assistant_routine_occurrences o
+    ON o.request_id=v.card_id AND o.receipt='reminder:'||v.card_id AND o.task_id IS NULL
+   WHERE v.created_at>=$1 AND coalesce(o.scheduled_at,v.created_at)<$3 AND v.private_json ? 'reminderReason'
+   UNION ALL
+   SELECT f.card_id,f.created_at,f.private_json->>'until',
+    CASE WHEN NOT (f.private_json ? 'remind') THEN (
+     SELECT v.created_at FROM assistant_card_versions v
+     WHERE v.card_id=f.card_id AND v.seq>=acted.seq AND v.created_at<$3 AND v.state='open'
+      AND v.version NOT LIKE 'reminder:%' AND v.private_json ? 'reminderReason'
+     ORDER BY v.seq LIMIT 1) END
+   FROM assistant_card_feedback f
+   JOIN assistant_card_versions acted ON acted.card_id=f.card_id AND acted.version=f.version
+   WHERE f.action='later' AND f.private_json ? 'until' AND f.created_at<$3
+    AND (f.private_json->>'until') COLLATE "C"<$4
+    AND (f.created_at>=$1 OR (f.private_json->>'until') COLLATE "C">=$2)`,
+   [new Date(from).toISOString(),day,new Date(before).toISOString(),endDay]);
+  return rows.map(({id,at,until,legacy_since})=>{
+   const time=until?Math.max(at.getTime(),Date.parse(until)):at.getTime();
+   // A reason added after Later falls due is already covered by its own row.
+   return {id,at:time,legacy:legacy_since!==null&&legacy_since.getTime()<=time};
+  }).filter(proposal=>proposal.at>=from&&proposal.at<before);
+ }
+ /** Keep possible pre-upgrade displays separate from the longest window
+  * actually offered by this server. Both survive withdrawal of the card. */
+ async legacyNotificationWindow(scope:QueryScope,{offer,legacy,interval,now,discardBefore}:{
+  offer?:NotificationWindow;legacy?:NotificationWindow;interval:number;now:number;discardBefore:number;
+ }){
+  if(!offer&&!legacy)return false;
+  const sources=scope.kind==='selection'?scope.sourceIds:undefined;
+  const key='assistant-notification-window:'+sha256(JSON.stringify([scope.deviceId,scope.after&&Date.parse(scope.after),scope.before&&Date.parse(scope.before),
+   sources&&[...new Set(sources)].sort(),scope.evidenceIds&&[...new Set(scope.evidenceIds)].sort()]));
+  return this.store.db.transaction(async tx=>{
+   await lockEvidence(tx,[key]);
+   const row=await tx.get<{value:string}>('SELECT value FROM runtime_state WHERE key=$1',[key]);
+   const prior:{at?:number;expires?:number;history?:NotificationWindow}=row?parseStoredJson(row.value):{};
+   const cutoff=now-interval;
+   const history=legacy?extendWindow(prior.history&&prior.history.expires>cutoff?prior.history:undefined,legacy):prior.history;
+   const safe=!!offer&&(offer.expires-offer.at===interval||(
+    (prior.at===offer.at||prior.expires===undefined||prior.expires<=cutoff)&&
+    (!history||history.at>=offer.at||history.expires<=cutoff)));
+   const next=safe&&offer&&(prior.expires===undefined||prior.expires<offer.expires)?offer:prior;
+   if(next===prior&&history===prior.history)return safe;
+   await tx.run(`INSERT INTO runtime_state(key,value,updated_at) VALUES($1,$2,$3)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`,
+    [key,JSON.stringify({at:next.at,expires:next.expires,history}),new Date(now).toISOString()]);
+   await tx.run("DELETE FROM runtime_state WHERE key LIKE 'assistant-notification-window:%' AND updated_at<$1",
+    [new Date(discardBefore).toISOString()]);
+   return safe;
+  });
+ }
+ /** Use the first successor, even if the card has since changed again. Look
+  * up only versions with an authorized, explicitly timed decision. */
+ private async replacedAlarms(id:string,versions:string[]){
+  const times=new Map<string,string>();
+  if(versions.length)for(const row of await this.store.db.all<{version:string;at:string}>(`
+   SELECT v.version,${utc('successor.created_at')} AS at FROM assistant_card_versions v
+   CROSS JOIN LATERAL (SELECT created_at FROM assistant_card_versions
+    WHERE card_id=v.card_id AND seq>v.seq ORDER BY seq LIMIT 1) successor
+   WHERE v.card_id=$1 AND v.version=ANY($2) AND NOT v.stale AND v.private_json->>'track'='main'`,[id,versions]))
+   times.set(row.version,row.at);
+  return times;
+ }
+ async notificationCandidates(rawScope:QueryScope,now=Date.parse(this.now()),settings=this.notificationSettings()):Promise<NotificationCandidate[]>{
+  return this.withNotificationCandidates(rawScope,now,settings,async candidates=>candidates);
+ }
+ /** Keep the final authority check after the window lookup as well. A
+  * concurrent withdrawal invalidates the entire notification projection. */
+ async withNotificationCandidates<T>(rawScope:QueryScope,now:number,settings:NotificationSettings,
+  project:(cards:NotificationCandidate[],history?:NotificationWindow)=>Promise<T>,historyOnly=false){
   const scope=queryScopeSchema.parse(rawScope);
   return await this.read(async()=>{
    const candidates:NotificationCandidate[]=[];
+   const legacy=new Map<string,NotificationWindow>();
+   let history:NotificationWindow|undefined;
+   const pending=await notificationCardIds((from,before)=>this.notificationTimes(from,before),settings,now,legacy,historyOnly);
+   if(!pending.size)return project(candidates);
    const evidence=await this.reviewEvidence(scope);
-   const decisionCount="SELECT count(*) AS n FROM assistant_card_feedback WHERE card_id=$1 AND action IN ('later','ignore','never_remind')";
-   for await(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100,scope,evidence.selection)){
+   for await(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100,scope,evidence.selection,[...pending])){
     const snapshot=await this.versionRow(row.id,row.current_version);
-    const visible=snapshot&&await this.visibleVersion(snapshot,scope,true,evidence),reason=visible?.body.reminderReason;
-    if(!visible||!reason||!await this.feedEligible(row,visible.body))continue;
+    if(!snapshot?.private_json||snapshot.stale)continue;
+    const rows=await this.feedbackRows(row.id),decisions=await this.visibleFeedback(row.id,scope,evidence,{rows});
+    // A hidden decision cannot authorize another reminder.
+    if(rows.length!==decisions.length)continue;
+    // Feedback inherits all prior evidence, even when written after a clock
+    // revision. Replay its read/reset times only for the same occurrence.
+    const revisionPrefix='reminder:'+row.id+':';
+    const revisedClock=row.kind==='briefing'&&row.current_version.startsWith(revisionPrefix);
+    const replaced=await this.replacedAlarms(row.id,decisions.flatMap(({item,remind})=>
+     !revisedClock&&remind&&!item.evidenceStale&&item.version!==row.current_version?[item.version]:[]));
+    const feedback=decisions.map(({item,remind,previousReadAt})=>({action:item.action,until:item.until,createdAt:item.createdAt,
+     previousReadAt:revisedClock||!item.evidenceStale?previousReadAt:undefined,
+     replacedAt:remind&&!item.evidenceStale?replaced.get(item.version):undefined,
+     remind:revisedClock||item.version===row.current_version&&!item.evidenceStale?remind:undefined}));
+    const base={id:row.id,revision:row.revision,state:row.state,readAt:row.read_at,feedback,
+     currentVersionAt:row.state==='resolved'&&snapshot.state==='open'?row.updated_at:snapshot.created_at};
+    const declinedAt=decisions.find(({item,stoppedReminder})=>stoppedReminder&&item.action==='never_remind'&&
+     item.version===row.current_version&&(revisedClock||!item.evidenceStale))?.item.createdAt;
+    // An old alarm cannot supply the current publication's reminder reason.
+    const timed=!revisedClock&&feedback.some(entry=>entry.remind);
+    const prior=legacy.get(row.id),requireReminder=!timed&&!replaced.size;
+    const visible=await this.visibleVersion(snapshot,scope,requireReminder&&prior===undefined,evidence,{notification:{declinedAt}});
+    if(!visible||!await this.feedEligible(row,visible.body))continue;
+    if(revisedClock&&(!visible.reminder?.captureId||row.current_version!==revisionPrefix+visible.reminder.captureId))continue;
     const {track}=await this.disposition(visible);
     if(track==='noise')continue;
-    const timing=await this.notificationTiming(row.id,scope,visible.snapshot,evidence);
-    if(!timing)continue;
-    const feedback=(await this.visibleFeedback(row.id,scope,evidence)).map(({item})=>item).filter(({action})=>action==='later'||action==='ignore'||action==='never_remind');
-    // A hidden decision cannot authorize another reminder.
-    if((await this.store.db.get(decisionCount,[row.id]))?.n!==feedback.length)continue;
-    candidates.push({track,id:row.id,revision:row.revision,title:visible.body.title,reason,state:row.state,readAt:row.read_at,feedback,...timing});
+    // Servers predating clock reminders could offer a follow-up that is
+    // quiet today. Only its time can constrain the first short window.
+    if(track==='main'&&prior)history=extendWindow(history,prior);
+    if(historyOnly||requireReminder&&!visible.body.reminderReason)continue;
+    const origin=await this.notificationOrigin(row.id,scope,visible.snapshot,evidence,visible.reminder?.captureId);
+    if(!origin)continue;
+    const pausedAt=visible.reminder?.pausedAt;
+    const reason=pausedAt?undefined:visible.body.reminderReason??(timed?moteText('你设置的提醒时间到了。'):undefined);
+    if(!reason&&!pausedAt&&!replaced.size)continue;
+    candidates.push({...base,track,pausedAt,title:reason?visible.body.title:'',reason:reason??'',
+     origin:visible.reminder?.scheduledAt??(visible.body.reminderReason?origin:undefined),
+     expiresAt:visible.reminder?.expiresAt});
    }
-   return candidates;
+   return project(candidates,history);
   });
  }
  /** Use the current publication's sequence so a new version is outside the
@@ -778,8 +997,8 @@ export class AssistantCards {
  }
  async feedback(id:string,raw:AssistantCardFeedback,rawScope:QueryScope){
   const input=assistantCardFeedbackSchema.parse(raw),scope=queryScopeSchema.parse(rawScope);
-  return await this.transaction(async tx=>{
-   const row=await this.row(id);await this.current(row,scope);this.expect(row,input.expectedRevision);
+  const write=()=>this.transaction(async tx=>{
+   const row=await this.row(id),visible=await this.current(row,scope);this.expect(row,input.expectedRevision);
    if(row.state==='stale')throw new StoreError('Assistant card evidence changed',409);
    if(input.action==='read'&&row.read_at!==null)return await this.view(row,scope);
    const at=this.now();
@@ -787,7 +1006,12 @@ export class AssistantCards {
     await this.writeReadAt(id,at,at);
     await bumpProjectionRevision(this.store.db,ASSISTANT_REVISION);
    }else {
-    const value=JSON.stringify({...(input.note?{note:input.note}:{}),...(input.until?{until:input.until}:{})});
+    if(input.remind&&(row.state!=='open'||!(Date.parse(input.until!)>Date.parse(at))))
+     throw new StoreError('Choose a future time for an open card',409);
+    if(input.remind&&row.read_at)await this.writeReadAt(id,null,at);
+    const value=JSON.stringify({...(input.remind?{remind:true,previousReadAt:row.read_at??undefined}:{}),
+     ...(input.action==='never_remind'&&visible.reminder?{stoppedReminder:{scheduledAt:visible.reminder.scheduledAt,expiresAt:visible.reminder.expiresAt}}:{}),
+     ...(input.note?{note:input.note}:{}),...(input.until?{until:input.until}:{})});
     const stale=Boolean(await this.store.db.get('SELECT 1 FROM assistant_card_versions WHERE card_id=$1 AND private_json IS NOT NULL AND stale=true LIMIT 1',[id]));
     const feedbackSeq=await allocateSequence(tx,'assistant_card_feedback');
     await this.store.db.run('INSERT INTO assistant_card_feedback(seq,card_id,version,action,private_json,stale,created_at) VALUES($7,$1,$2,$3,$4,$5,$6)',[id,row.current_version,input.action,value,stale,at,feedbackSeq]);
@@ -801,6 +1025,17 @@ export class AssistantCards {
     await this.store.db.run(`INSERT INTO assistant_card_feedback_context(feedback_seq,source_id)
      SELECT $1,target_id FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=$2 AND target_type='source' AND role IN
      (SELECT 'context:'||version FROM assistant_card_versions WHERE card_id=$3 AND private_json IS NOT NULL) GROUP BY target_id`,[feedbackSeq,id,id]);
+    if(input.remind){
+     // Check the actual scoped projection with this pending write. A conflict
+     // rolls back the feedback and unread reset together, before retiring work.
+     const settings=this.notificationSettings(),until=Date.parse(input.until!);
+     const due=notificationWindow(until,settings).at;
+     const {latest}=admittedSlots(await this.notificationCandidates(scope,due,settings),settings,due);
+     // The projection above rechecks every predecessor of a revised event.
+     const revisedClock=visible.reminder?.captureId&&row.current_version==='reminder:'+id+':'+visible.reminder.captureId;
+     if((stale&&!revisedClock)||!settings.enabled||!latest?.card||latest.card.id!==id||latest.proposedAt!==until)
+      throw new StoreError('Reminder conflicts with card availability or notification settings',409);
+    }
     // Follow-up snapshots include the visible card and its feedback. Retire
     // their private inputs and batch results when an owner changes that context;
     // shared original evidence may conservatively retire an unrelated review.
@@ -814,6 +1049,7 @@ export class AssistantCards {
    }
    return await this.view(await this.row(id),scope);
   });
+  return this.reminders?this.reminders.feedback(id,scope,input.action==='never_remind',write):write();
  }
  /** The accepting service wraps this link and task creation in its transaction. */
  async associateTask(id:string,expectedRevision:number,taskId:string,rawScope:QueryScope){
@@ -862,7 +1098,7 @@ export class AssistantCards {
    for(const row of rows){if(await this.visibleVersion(row,scope))return true;before=row.seq;}
   }
  }
- private async *feedRows(before:number,batch:number,scope?:QueryScope,selection?:ReadonlySet<string>){
+ private async *feedRows(before:number,batch:number,scope?:QueryScope,selection?:ReadonlySet<string>,notificationIds?:string[]){
   const selectedSources=scope?.kind==='selection'?scope.sourceIds:undefined;
   for(;;){
    const rows=await this.store.db.all<CardRow>(`SELECT ${cardColumns('a')} FROM assistant_cards a
@@ -872,7 +1108,8 @@ export class AssistantCards {
      WHERE e.owner_type='assistant_card' AND e.owner_id=a.id AND e.role='evidence:'||a.current_version AND e.target_type IN ('item','capture')
       AND (($2::text[] IS NOT NULL AND coalesce(c.source_id,'')<>ALL($2)) OR ($3::text[] IS NOT NULL AND c.id<>ALL($3))
         OR ($4::text IS NOT NULL AND c.device_id<>$4)))
-    ORDER BY a.seq DESC LIMIT $5`,[before,selectedSources??null,selection?[...selection]:null,scope?.deviceId??null,batch]);
+    ${notificationIds?'AND a.id=ANY($6::text[])':''}
+    ORDER BY a.seq DESC LIMIT $5`,[before,selectedSources??null,selection?[...selection]:null,scope?.deviceId??null,batch,...(notificationIds?[notificationIds]:[])]);
    for(const row of rows)yield row;
    if(rows.length<batch)return;
    before=rows.at(-1)!.seq;
@@ -1056,6 +1293,7 @@ export class AssistantCards {
     if(!rows.length)break;
     for(const row of rows){
      before=row.seq;
+     if(row.current_version.startsWith('reminder:')||row.current_version.startsWith('routine-result:'))continue;
      // Automatic consumers without a historical grant only need suppression
      // constraints from stale cards. Skipping unsuppressed stale rows avoids
      // decoding and validating thousands of retired evidence links.
@@ -1159,6 +1397,15 @@ export class AssistantCards {
    if(!versionRow?.private_json)return false;
    const body=this.payload(versionRow);
    const at=options.nowIso??this.now();
+   // Recheck the latest decision under the same card lock as feedback. A
+   // sweep can have selected this row before the owner armed or withdrew it.
+   if(!row.read_at){
+    const last=await this.store.db.get<FeedbackRow>(`SELECT ${feedbackColumns} FROM assistant_card_feedback WHERE card_id=$1 ORDER BY seq DESC LIMIT 1`,[id]);
+    if(last?.action==='later'&&last.version===row.current_version&&!last.stale&&last.private_json){
+     const {remind,until}=parseStoredJson<FeedbackDetail>(last.private_json);
+     if(remind&&until&&notificationWindow(Date.parse(until),this.notificationSettings()).expires>Date.parse(at))return false;
+    }
+   }
    const nextRevision=row.revision+1;
    await this.store.db.run("UPDATE assistant_cards SET state='resolved',revision=$1,updated_at=$2 WHERE id=$3",[nextRevision,at,row.id]);
    await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);

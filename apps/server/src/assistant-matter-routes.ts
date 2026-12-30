@@ -13,18 +13,9 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {TaskRecords} from './task-records.js';
 import type {AssistantCards} from './assistant-cards.js';
 import {sendConditionalJson} from './http-etag.js';
+import {scopeContainsSaved as contains} from './query-scope.js';
 
 const empty=(scope:QueryScope)=>scope.kind==='selection'&&scope.sourceIds?.length===0||scope.evidenceIds?.length===0;
-/** Saved intent with a wider scope must not leak into a narrowed detail read. */
-function contains(outer:QueryScope,inner:QueryScope){
- if(empty(outer))return false;
- if(outer.deviceId!==undefined&&outer.deviceId!==inner.deviceId)return false;
- if(outer.after!==undefined&&(!inner.after||Date.parse(inner.after)<Date.parse(outer.after)))return false;
- if(outer.before!==undefined&&(!inner.before||Date.parse(inner.before)>Date.parse(outer.before)))return false;
- if(outer.evidenceIds!==undefined&&(!inner.evidenceIds||inner.evidenceIds.some(id=>!outer.evidenceIds!.includes(id))))return false;
- if(outer.kind==='selection'&&outer.sourceIds!==undefined&&(inner.kind!=='selection'||inner.sourceIds===undefined||inner.sourceIds.some(id=>!outer.sourceIds!.includes(id))))return false;
- return true;
-}
 type PageOptions={limit?:number;cursor?:string};
 /** Select visible rows before choosing a public cursor. Domain cursors remain
  * unchanged, but must never identify an object filtered out of this request. */

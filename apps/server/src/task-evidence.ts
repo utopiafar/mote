@@ -4,6 +4,7 @@ import type {EvidenceStore as Store} from './evidence-store.js';
 import {StoreError} from './store-error.js';
 import {ACTIONS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {resolveDependencies} from './conversation-lineage.js';
+import {asyncEvery} from './async-collections.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,deleteEvidenceLinksByOwner,addEvidenceLinks} from './evidence-links.js';
 import {retireOwnerQuestionsForAssistantTaskOperations} from './owner-questions-schema.js';
 
@@ -152,6 +153,18 @@ export function validateTaskDependencies(dependencies:EvidenceDependencies):Evid
 export async function taskEvidenceIds(store:Store,dependencies:EvidenceDependencies){
   const resolved=await resolveDependencies(store,validateTaskDependencies(dependencies));
   return [...new Set(resolved!.ids)].sort();
+}
+
+/** Discovery and disclosure use the same original roots. An intermediate
+ * chunk or Material dependency is not itself a grant for sibling records. */
+export async function taskSelectionAllows(store:Store,id:string,selected:readonly string[],ancestors?:readonly string[],seen=new Set<string>()):Promise<boolean>{
+  if(selected.includes(id))return true;
+  if(seen.has(id))return false;
+  seen.add(id);
+  // A file excerpt can itself be a capture. Follow its original as well.
+  const lineage=ancestors??await taskEvidenceIds(store,{version:1,complete:true,ids:[id]});
+  const roots=await store.existingCaptureIds(lineage.filter(parent=>parent!==id));
+  return roots.length>0&&await asyncEvery(roots,root=>taskSelectionAllows(store,root,selected,undefined,new Set(seen)));
 }
 
 export function addTaskEvidence(store:Store,id:string,ids:readonly string[]){

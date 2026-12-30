@@ -318,7 +318,10 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.defer(()=>usageStatistics.recorder.drain());
   const assistantDrafts=new AssistantDrafts(conversations);
   const assistantMatters=new AssistantMatters(store);
-  const assistantCards=new AssistantCards(store,evidenceReader);
+  const assistantCards=new AssistantCards(store,evidenceReader,undefined,{
+    timing:(id,scope,notification)=>late.assistantRoutines!.reminderTiming(id,scope,notification),
+    feedback:(id,scope,stop,write)=>late.assistantRoutines!.withReminderFeedback(id,scope,stop,write),
+  });
   const assistantCommitments=new AssistantCommitments(store,evidenceReader);
   evidenceReader.memoryCategoryMembers=async()=>{
     const personIds=new Set<string>(),matterEvidenceIds=new Set<string>();
@@ -537,19 +540,29 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     return !excluded.size||!(await modelAuthorizationHost.disclosure(ids)).some(value=>excluded.has(value.sourceId));
   };
   const assistantTasks=new AssistantTasks(store,assistantCards,assistantMatters,evidenceReader,materials,conversations,sourceContexts,()=>batchProcessing,()=>late.availableModelConnections(),ownerQuestions,{
-    input:ref=>late.assistantRoutines!.input(ref),current:ref=>late.assistantRoutines!.current(ref),allows:automaticEvidenceAllowed,control:modelAuthorization,
+    input:ref=>late.assistantRoutines!.input(ref),current:ref=>late.assistantRoutines!.current(ref),
+    commitPreparation:(ref,id,write)=>late.assistantRoutines!.commitPreparation(ref,id,write),allows:automaticEvidenceAllowed,control:modelAuthorization,
   },{workState:id=>modelAuthorization.workState(id),isCurrentGrant:(id,fence)=>executor.isCurrentGrant(id,fence),abortLocal:id=>executor.abortLocal(id)});
   await assistantTasks.initialize();
   late.assistantTasks=assistantTasks;
   resources.defer(()=>assistantTasks.close());
-  const assistantRoutines=new AssistantRoutines(store,modelAuthorization,ref=>assistantTasks.startRoutine(ref),async(ref,scope)=>{
+  const assistantRoutines=new AssistantRoutines(store,modelAuthorization,ref=>assistantTasks.startRoutine(ref),async(ref,scope,lock,delivery)=>{
     if(scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(ref.sourceId))return;
-    const item=await sources.getItem(ref.sourceId,ref.externalId);if(!item||item.deleted||!item.calendar)return;
+    let source;
+    try{source=lock?await sources.sourceForUpdate(ref.sourceId):await sources.findSource(ref.sourceId);}
+    catch(error){if(isAbsentSource(error))return;throw error;}
+    if(!source?.enabled)return;
+    if(delivery==='reminder'&&scope.kind==='selection'&&scope.sourceIds&&
+      !await sources.contentSourcesAvailable(scope.sourceIds.filter(id=>id!==ref.sourceId),lock))return;
+    const item=await sources.getItem(ref.sourceId,ref.externalId);if(!item||item.deleted||item.kind!=='calendar'||!item.calendar)return;
+    if(delivery==='reminder'&&source.retention==='reference'&&item.layer!=='reference')return;
     if(scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(item.captureId))return;
     const record=(await store.evidence([item.captureId]))[0];
-    if(!record||!withinEvidenceScope(record,scope)||!await evidenceReader.contextDependenciesAllowed([record.id],new EvidenceExposurePolicy())||!await automaticEvidenceAllowed([record.id]))return;
-    return {revision:item.revision,calendar:item.calendar};
-  },async(id,scope)=>{try{const matter=await assistantMatters.get(id);return matter.state==='active'&&isDeepStrictEqual(matter.scope,scope);}catch{return false;}});
+    const ids=delivery==='reminder'&&scope.evidenceIds?scope.evidenceIds:[item.captureId];
+    if(!record||!withinEvidenceScope(record,scope)||!await evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))return;
+    if(delivery!=='reminder'&&!await automaticEvidenceAllowed([record.id]))return;
+    return {revision:item.revision,calendar:item.calendar,captureId:item.captureId,title:item.title};
+  },async(id,scope)=>{try{const matter=await assistantMatters.get(id);return matter.state==='active'&&isDeepStrictEqual(matter.scope,scope);}catch{return false;}},undefined,assistantCards);
   late.assistantRoutines=assistantRoutines;
   let goalsAndIdeasRef:ReturnType<typeof prepareAssistantGoalAndIdeaRoutes>|undefined;
   routes.add('mote.ask',(app,scope)=>{

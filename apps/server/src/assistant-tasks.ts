@@ -1,10 +1,12 @@
+import {assistantDecision} from './assistant-decision.js';
 import {LIBRARY_REVISION,readProjectionRevision} from './projection-revisions.js';
-import {asyncEvery,asyncFlatMap,asyncMap} from './async-collections.js';
+import {asyncFlatMap,asyncMap} from './async-collections.js';
 import {lockEvidence} from './pg-evidence.js';
 import {isDeepStrictEqual} from 'node:util';
 import {yieldTurn} from './event-loop-yield.js';
-import type {QueryInput} from '@mote/agent';
-import {assistantTaskRecordSchema,assistantTaskOutputSchema,actionEvidenceText,formatEvidenceRef,type AssistantTaskInput,type CaptureRecord,type ConversationTaskStatus,type QueryResult,type QueryScope,type WorkState} from '@mote/shared';
+import type {AgentAnswer,QueryInput} from '@mote/agent';
+import {isUtf16Boundary,readUtf16Range} from './unicode-slice.js';
+import {assistantTaskRecordSchema,assistantTaskOutputSchema,actionEvidenceText,formatEvidenceRef,parseEvidenceId,type AssistantTaskInput,type CaptureRecord,type ConversationTaskStatus,type QueryResult,type QueryScope,type WorkState} from '@mote/shared';
 import {AssistantTaskAcceptance,type FrozenDraftTask} from './assistant-task-acceptance.js';
 import type {AssistantDraftCommandContext} from './assistant-drafts.js';
 import {AssistantCardReadConflict,type AssistantCards} from './assistant-cards.js';
@@ -22,10 +24,10 @@ import type {SourceContextStore} from './source-context.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {TaskRecords,TaskRevisionConflict,type TaskRecord} from './task-records.js';
 import type {ModelConnection} from './background-model-authorization.js';
-import {addTaskEvidence,retireTaskRecordsByIds,taskEvidenceIds} from './task-evidence.js';
+import {addTaskEvidence,retireTaskRecordsByIds,taskEvidenceIds,taskSelectionAllows} from './task-evidence.js';
 import type {MaterialStore} from './materials.js';
 import {parseStoredJson} from './private-storage.js';
-import type {RoutineInput,RoutineRef} from './assistant-routines.js';
+import type {AssistantRoutines,RoutineRef} from './assistant-routines.js';
 import type {BackgroundModelAuthorization} from './background-model-authorization.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
 import {AssistantTaskQuestions} from './assistant-task-questions.js';
@@ -34,7 +36,19 @@ import {AssistantTaskSteering,type AssistantTaskSteeringAuthority,type Assistant
 import type {ConversationMessage} from './conversations.js';
 import {z} from 'zod';
 import {describeAssistantSchemaIssue} from './assistant-card-output.js';
+import {displayableReviewText,readStatements} from './assistant-review-facts.js';
+import {executeReview} from './assistant-review-repair.js';
 import {memoryEvidenceFingerprint} from './memory.js';
+
+type TaskAnswer=Pick<QueryResult,'answer'|'citations'>&Pick<AgentAnswer,'evidenceReadRanges'>;
+function* taskPassages(record:CaptureRecord,result:TaskAnswer,limit=Infinity){
+ if(record.provenance?.layer==='derived')return;
+ for(const {id,offset,length} of result.evidenceReadRanges??[]){
+  if(id!==record.id||!isUtf16Boundary(record.ocrText,offset+length))continue;
+  const text=readUtf16Range(record.ocrText,offset,Math.min(length,limit))?.text;
+  if(text?.trim())yield {offset,text};
+ }
+}
 
 /** Product projection over existing task records and batch steps. The link
  * contains no private prose; the immutable scope and read set live in the task record. */
@@ -47,7 +61,8 @@ export class AssistantTasks implements BatchProductProjection {
   private readonly reader:EvidenceReader,private readonly materials:MaterialStore,private readonly conversations:ConversationRepository,
   private readonly contexts:SourceContextStore,private readonly batch:()=>BatchProcessing,
   private readonly connections:()=>ModelConnection[],questions:OwnerQuestionsPort,
-  private readonly routines?:{input(ref:RoutineRef):Promise<RoutineInput>;current(ref:RoutineRef):Promise<boolean>;allows(ids:readonly string[]):Promise<boolean>;control:BackgroundModelAuthorization},steeringAuthority?:AssistantTaskSteeringAuthority){
+  private readonly routines?:Pick<AssistantRoutines,'input'|'current'|'commitPreparation'>&{
+   allows(ids:readonly string[]):Promise<boolean>;control:BackgroundModelAuthorization},steeringAuthority?:AssistantTaskSteeringAuthority){
   this.tasks=new TaskRecords(store);
   this.acceptance=new AssistantTaskAcceptance(store,cards,matters,{
    validate:async (request,ids)=>{if(!isDeepStrictEqual((await this.discover(request.scope,false,true)).ids,ids))throw new StoreError('Task execution is outside the owner scope',409);},
@@ -105,6 +120,7 @@ export class AssistantTasks implements BatchProductProjection {
   return await this.questions.withOwnerQuestions(await this.steering?.withAmendments(input,await this.steeringWork(task.id,current))??input,current,async ()=>await this.requireCurrentTask(task.id));
  }
  async execute(input:QueryInput,query:(input:QueryInput)=>Promise<QueryResult>,selection?:AssistantTaskModelSelector){
+  if(input.traceContext?.operationId?.startsWith('assistant-followup:'))return await executeReview(input,query);
   const task=input.traceContext?.operationId&&await this.taskForOperation(input.traceContext.operationId);
   if(!this.steering||!task)return await query(input);
   const fingerprint=(await this.draft(task)).instruction?.configurationFingerprint;
@@ -147,16 +163,6 @@ export class AssistantTasks implements BatchProductProjection {
  private async ancestors(id:string){
   return (await resolveDependencies(this.store,{version:1,complete:true,ids:[id]}))!.ids;
  }
- private async selected(id:string,scope:QueryScope,seen=new Set<string>(),ancestors?:string[]):Promise<boolean>{
-  if(scope.evidenceIds===undefined||scope.evidenceIds.includes(id))return true;
-  if(seen.has(id))return false;seen.add(id);
-  const parents=(ancestors??await this.ancestors(id)).filter(value=>value!==id);
-  for(const row of await this.store.db.all("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=$1 AND target_type='item' AND role='evidence'",[id]))parents.push(String(row.evidence_id));
-  // Only original captures establish whether a derived candidate is inside a
-  // fixed selection. Intermediate artifacts never add permission.
-  const roots=await this.store.existingCaptureIds(parents);
-  return roots.length>0&&await asyncEvery(roots,async root=>await this.selected(root,scope,new Set(seen)));
- }
  /** Enumerate the current authorized read catalog, not a semantic ranking.
   * The model still chooses which of these candidates to read. A bounded request
   * fails explicitly instead of presenting a truncated scope as complete. */
@@ -183,7 +189,8 @@ export class AssistantTasks implements BatchProductProjection {
    const candidates=await asyncFlatMap(records,async record=>{
     if(record.privacy.excluded||!withinEvidenceScope(record,scope))return [];
     const ancestors=await this.ancestors(record.id);
-    return await this.selected(record.id,scope,undefined,ancestors)?[{record,ancestors}]:[];
+    if(scope.evidenceIds&&!await taskSelectionAllows(this.store,record.id,scope.evidenceIds,ancestors))return [];
+    return [{record,ancestors}];
    });
    const current=new Set((await this.reader.memories.readCurrentEvidence(candidates.map(({record})=>record.id))).map(record=>record.id));
    for(const {record,ancestors} of candidates){
@@ -449,7 +456,7 @@ export class AssistantTasks implements BatchProductProjection {
     const issue=await input.validateOutput?.(result);if(issue)return issue;
     try{if(this.questions.isQuestion(await this.questionWork(task.id),result))return undefined;
      if(archive&&!result.citations.length)return {code:'assistant_archive_citations',feedback:'Include an exact original evidence citation for the archive result. If the authorized material is insufficient, ask for the one needed input.'};
-     await this.parseOutput(result,true);return undefined;}
+     await this.validateSubmission(result,true);return undefined;}
     catch(error){
      const detail=error instanceof z.ZodError?' '+error.issues.slice(0,3).map(item=>describeAssistantSchemaIssue(item).feedback).join(' ')
       :error instanceof StoreError?' '+error.message:'';
@@ -457,7 +464,9 @@ export class AssistantTasks implements BatchProductProjection {
     }
    }};
  }
- private async parseOutput(result:Pick<QueryResult,'answer'|'citations'>,detailedSchemaError=false){
+ // Replay checks the stored shape and draft evidence. It must not admit a
+ // completed answer a second time under a newer publication policy.
+ private async parseOutput(result:TaskAnswer,detailedSchemaError=false){
   let decoded:unknown;
   try{decoded=JSON.parse(result.answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,''));}catch{throw new StoreError('Assistant task output is invalid',409);}
   const parsed=assistantTaskOutputSchema.safeParse(decoded);
@@ -467,6 +476,19 @@ export class AssistantTasks implements BatchProductProjection {
    const record=(await this.reader.memories.readCurrentEvidence([proof.id]))[0];
    if(!result.citations.some(citation=>citation.id===proof.id)||!record||!actionEvidenceText(record).includes(proof.quote))
     throw new StoreError('Assistant action evidence is not in the task result',409);
+  }
+  return output;
+ }
+ private async validateSubmission(result:TaskAnswer,detailedSchemaError=false){
+  const output=await this.parseOutput(result,detailedSchemaError);
+  // Both repair and commit see the host read ledger. A citation preview
+  // can join or truncate passages, and a draft never proves execution.
+  if(!displayableReviewText(output.answer)){
+   const ids=[...new Set(result.citations.map(c=>c.id))];
+   const records=await this.reader.memories.readCurrentEvidence(ids);
+   const sources=records.flatMap(record=>readStatements(record.ocrText,Array.from(taskPassages(record,result),span=>span.text)));
+   if(!displayableReviewText(output.answer,sources))
+    throw new StoreError('Return the prepared material and proposed steps. Attribute reports to cited originals. No Action receipt is available.',409);
   }
   return output;
  }
@@ -497,9 +519,45 @@ export class AssistantTasks implements BatchProductProjection {
   const itemId=step.input.itemId;
   const input=typeof itemId==='string'?await this.tasks.input<BatchQuery>(itemId,(await this.tasks.get(itemId)).revision,this.assertCurrent):undefined;
   if(await this.questions.commit(await this.questionWork(task.id),result,input?.taskContext))return;
-  if((await this.draft(task)).instruction?.archive&&!result.citations.length)throw new StoreError('Archive task result has no original citation',409);
-  await this.parseOutput(result);
-  await this.tasks.saveResult(task.id,task.revision,result,result.evidenceDependencies!,this.assertCurrent);
+  const frozen=await this.draft(task) as FrozenDraftTask&{routine?:RoutineRef};
+  if(frozen.instruction?.archive&&!result.citations.length)throw new StoreError('Archive task result has no original citation',409);
+  const output=await this.validateSubmission(result);
+  const save=()=>this.tasks.saveResult(task.id,task.revision,result,result.evidenceDependencies!,this.assertCurrent);
+  if(!frozen.routine){await save();return;}
+  // Publish only a committed preparation, in the same transaction as the
+  // task result. Action drafts remain proposals in the existing task view.
+  if(!this.routines)throw new StoreError('Routine admission is unavailable',409);
+  await this.routines.commitPreparation(frozen.routine,task.id,async({matterId,captureId})=>{
+   await this.requireCurrentTask(task.id);
+   const saved=await save();
+   const dependencies=await this.tasks.evidenceDependencies(saved.id,saved.revision,this.assertCurrent);
+   const records=new Map((await this.reader.memories.readCurrentEvidence(result.citations.map(c=>c.id))).map(record=>[record.id,record]));
+   // Citation previews can shorten or join passages. Apply each host read
+   // receipt only to the exact original frozen for this batch item.
+   const {processingEvidence}:Partial<BatchEvidence>=input??{};
+   const proof=result.citations.flatMap(({id,excerpt})=>{
+    const record=records.get(id);
+    if(!record||!dependencies.ids.includes(id))return [];
+    if(processingEvidence?.[id]!==memoryEvidenceFingerprint(record))return [];
+    for(const {offset,text:span} of taskPassages(record,result,2000)){
+     const preview=excerpt.trim(),quote=preview&&span.includes(preview)?preview:span.trim();
+     return [{id,quote,offset:offset+span.indexOf(quote),ref:formatEvidenceRef('capture',id)}];
+    }
+    return [];
+   }).slice(0,100);
+   if(assistantDecision({kind:'preparation',taskState:saved.state,proof})!=='artifact')return;
+   const scope=frozen.request.scope;
+   const publicIds=new Set(dependencies.ids.filter(id=>Boolean(parseEvidenceId(id))));
+   if(captureId)publicIds.add(captureId);
+   const card=await this.cards.publishProposal({id:frozen.request.requestId,kind:'artifact',version:'routine-result:'+saved.id,
+    state:'open',matterId,title:frozen.request.goal.slice(0,500),body:output.answer.slice(0,32000),evidence:proof,
+    evidenceDependencies:{...dependencies,ids:[...publicIds]},
+    sourceContextDependencies:result.sourceContextDependencies},undefined,scope,async()=>{
+     const current=await this.requireCurrentTask(saved.id);
+     if(current.revision!==saved.revision||current.state!=='succeeded')throw new StoreError('Preparation changed',409);
+    },dependencies.ids.filter(id=>!parseEvidenceId(id)));
+   if(card)await this.cards.associateTask(card.id,card.revision,saved.id,scope);
+  });
  }
  private async view(task:TaskRecord,expectedRevision?:number){
   if(task.state!=='succeeded'&&task.state!=='stale'&&task.state!=='cancelled'&&!await this.current(task)){await this.retire(task);task=await this.tasks.get(task.id);}
@@ -620,8 +678,11 @@ export class AssistantTasks implements BatchProductProjection {
    if(task.state==='stale'||task.state==='cancelled'){
     if(!unrestricted||await this.store.db.get("SELECT 1 FROM assistant_control_state WHERE id=$1 AND kind='assistant_task_turn'",['att:'+id]))throw new StoreError('Assistant task not found',404);
    }else{
-    const frozen=await this.tasks.input<{card?:{cardId:string}}>(id,task.revision,this.assertCurrent);
-    if(!frozen.card||(await this.cards.get(frozen.card.cardId,scope)).acceptedTaskId!==id)throw new StoreError('Assistant task not found',404);
+    const frozen=await this.tasks.input<{card?:{cardId:string};routine?:RoutineRef;request:AssistantTaskInput}>(id,task.revision,this.assertCurrent);
+    // Only the owner Feed may follow the artifact link. Both the result and
+    // its card must be visible. Execution still uses the frozen rule scope.
+    const cardId=frozen.card?.cardId??(unrestricted&&frozen.routine&&task.state==='succeeded'?frozen.request.requestId:undefined);
+    if(!cardId||(await this.cards.get(cardId,scope)).acceptedTaskId!==id)throw new StoreError('Assistant task not found',404);
    }
   }
   const origin=await this.store.db.get("SELECT CAST((metadata_json->>'draft_revision') AS INTEGER) AS draft_revision FROM assistant_control_state WHERE id=$1 AND kind='assistant_task_turn'",['att:'+id]);

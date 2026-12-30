@@ -10,6 +10,7 @@ import {useResource} from '../../useResource';
 import {NavStateContext} from '../../use-nav-state';
 import {useHashChoice} from '../../useHashChoice';
 import {all,assistantHref,ReadState,scoped,useAssistantCapabilities,useAssistantCommand,useAssistantRead} from './common';
+import {MatterTask} from './MatterTask';
 import {evidenceLocation} from '../reader/evidence-route';
 
 const windows:readonly {value:FeedWindow;label:string}[]=[
@@ -132,7 +133,7 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       location.hash='#/library/insights?'+new URLSearchParams({insight:item.id});
       return;
     }
-    if(item.activity){
+    if(item.activity||item.kind==='artifact'&&item.acceptedTaskId||item.kind==='briefing'&&item.reminderReason){
       chooseActivity(item.id);
       requestAnimationFrame(()=>globalThis.window.scrollTo(0,0));
     }else{
@@ -189,7 +190,7 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     <style>{feedStyles}</style>
     <button type="button" className="text-button feed-back" onClick={()=>chooseActivity(null)}><ArrowLeft size={16} aria-hidden="true"/>{moteText('返回动态')}</button>
     <FeedActivity key={activityId} id={activityId} api={api} onOpen={onOpen} revision={revision}
-      canFollow={can('http:POST:/api/assistant/matter-commands')}/>
+      onStop={()=>chooseActivity(null)} canFollow={can('http:POST:/api/assistant/matter-commands')}/>
   </section>;
 
   return <section className="feed-page" aria-busy={loading}>
@@ -328,7 +329,7 @@ function FeedRow({item,pending,onOpen,canMarkRead}:{item:FeedItem;pending:boolea
   const subject=item.subject?.trim();
   const action=item.action?.trim();
   const gist=item.gist?.trim()||item.title;
-  const readable=item.kind==='discovery'||Boolean(item.activity||target)||canMarkRead;
+  const readable=item.kind==='discovery'||Boolean(item.activity||target||item.reminderReason||item.acceptedTaskId)||canMarkRead;
   return <li className="feed-row" data-kind={item.kind} data-unread={unread} data-card-id={item.id}>
     <button type="button" className="feed-row-button" disabled={pending||!readable} aria-busy={pending}
       onClick={()=>void onOpen(item)}>
@@ -348,28 +349,47 @@ function FeedRow({item,pending,onOpen,canMarkRead}:{item:FeedItem;pending:boolea
 }
 
 type ActivityVersion=Pick<FeedItem,'version'|'body'|'activity'|'createdAt'|'evidence'|'evidenceOrigins'|'evidenceStale'>;
-function FeedActivity({id,api,onOpen,revision,canFollow}:{id:string;api:Api;onOpen:(ref:string)=>void;revision?:unknown;canFollow:boolean}){
+function FeedActivity({id,api,onOpen,revision,canFollow,onStop}:{id:string;api:Api;onOpen:(ref:string)=>void;revision?:unknown;canFollow:boolean;onStop:()=>void}){
   const base='/api/assistant-cards/'+encodeURIComponent(id);
   const detail=useAssistantRead<FeedItem>(api,scoped(base,all),revision);
+  const can=useAssistantCapabilities(api);
   const [cursor,setCursor]=useState<string>();
-  const timeline=useAssistantRead<{items:ActivityVersion[];nextCursor:string|null}>(api,scoped(base+'/history',all,cursor?{cursor}:{}),revision);
+  const timeline=useAssistantRead<{items:ActivityVersion[];nextCursor:string|null}>(api,detail.data?.activity?scoped(base+'/history',all,cursor?{cursor}:{}):null,revision);
   const command=useAssistantCommand(api,()=>{
     detail.refresh();
     resources(api).invalidate(path=>path.startsWith('/api/assistant-cards?')||path.startsWith('/api/assistant/goals'));
   });
   const card=detail.data;
   if(!card)return <ReadState read={detail}/>;
+  if(card.kind==='artifact'&&card.acceptedTaskId&&can('http:GET:/api/assistant/tasks/:id'))
+    return <MatterTask api={api} id={card.acceptedTaskId} scope={all} onOpen={onOpen}/>;
+  const declined=card.feedback.some(value=>value.action==='never_remind'||value.action==='ignore');
+  const feedback=async(action:'later'|'never_remind')=>{
+    const saved=await command.run(scoped(base+'/feedback',all),{
+      expectedRevision:card.revision,action,...(action==='later'?{until:new Date(Date.now()+3600000).toISOString(),remind:true}:{}),
+    });
+    if(saved&&action==='never_remind'){
+      resources(api).invalidate(key=>key.startsWith('/api/assistant/routines'));
+      onStop();
+    }
+  };
   const versions=[...timeline.data?.items??[]].sort((a,b)=>Date.parse(itemTime(b))-Date.parse(itemTime(a)));
   return <article className="feed-activity">
     <header className="feed-activity-header">
       <h1>{card.title}</h1>
       {card.matterId?<a className="text-button" href={assistantHref('matter',card.matterId,location.hash)}>{moteText('查看事项')}</a>:
-        canFollow&&card.state==='open'&&<button type="button" className="button" disabled={command.busy||detail.loading} onClick={()=>{
+        canFollow&&card.activity&&card.state==='open'&&<button type="button" className="button" disabled={command.busy||detail.loading} onClick={()=>{
           void command.run('/api/assistant/matter-commands',{type:'follow-activity',cardId:id,expectedRevision:card.revision});
         }}>{moteText('跟进')}</button>}
     </header>
     {command.error&&<p className="feed-error" role="alert">{command.error}</p>}
-    {!timeline.data?<ReadState read={timeline}/>:<ol className="feed-activity-timeline">
+    {card.state==='open'&&card.track!=='browsing'&&!declined&&can('http:POST:/api/assistant-cards/:id/feedback')&&<div className="processing-actions">
+      {card.reminderReason?<button type="button" className="text-button" disabled={detail.loading||command.busy} onClick={()=>void feedback('never_remind')}>{moteText('不再提醒')}</button>:
+        <button type="button" className="text-button" disabled={detail.loading||command.busy} onClick={()=>void feedback('later')}>{moteText('1 小时后提醒我')}</button>}
+    </div>}
+    {!card.activity?<><p>{card.body}</p>{card.evidence.map((proof,index)=><button key={index} className="text-button" type="button"
+      onClick={()=>onOpen(formatEvidenceRef('capture',proof.id))}>{moteText('查看原文')}</button>)}</>:
+      !timeline.data?<ReadState read={timeline}/>:<ol className="feed-activity-timeline">
       {versions.map(entry=><li key={entry.version} data-activity-kind={entry.activity?.kind??'milestone'}>
         <div className="feed-activity-meta">
           <strong>{moteText(entry.activity?.kind==='detail'?'补充材料':'关键进展')}</strong>

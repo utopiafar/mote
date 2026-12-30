@@ -250,6 +250,7 @@ const scoped = `
   CREATE UNIQUE INDEX IF NOT EXISTS assistant_task_turn ON assistant_control_state
     ((metadata_json->>'conversation_id'), (metadata_json->>'turn_id'), ((metadata_json->>'draft_revision')::bigint))
     WHERE kind = 'assistant_task_turn';
+  CREATE INDEX IF NOT EXISTS assistant_action_target ON assistant_control_state (content_text) WHERE kind='assistant_action_link';
   CREATE INDEX IF NOT EXISTS material_search_text ON material_state USING gin(content_text gin_trgm_ops) WHERE kind='material_searchable' AND current;
   -- Text to timestamptz depends on the session DateStyle. Keep the source
   -- offsets in the manifest and index UTC instants on the read projection.
@@ -536,12 +537,18 @@ const assistant = `
     private_json JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (card_id, version)
   );
   CREATE INDEX IF NOT EXISTS assistant_versions_history ON assistant_card_versions (card_id, seq DESC);
+  CREATE INDEX IF NOT EXISTS assistant_notification_proposals ON assistant_card_versions (created_at)
+    WHERE private_json ? 'reminderReason';
   CREATE TABLE IF NOT EXISTS assistant_card_feedback (
     seq BIGINT PRIMARY KEY, card_id TEXT NOT NULL, version TEXT NOT NULL, action TEXT NOT NULL,
     private_json JSONB, stale BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (card_id, version) REFERENCES assistant_card_versions(card_id, version) ON DELETE CASCADE
   );
   CREATE INDEX IF NOT EXISTS assistant_feedback_history ON assistant_card_feedback (card_id, seq);
+  CREATE INDEX IF NOT EXISTS assistant_notification_later_created ON assistant_card_feedback (created_at)
+    WHERE action='later' AND private_json ? 'until';
+  CREATE INDEX IF NOT EXISTS assistant_notification_later_due ON assistant_card_feedback ((private_json->>'until') COLLATE "C")
+    WHERE action='later' AND private_json ? 'until';
   CREATE TABLE IF NOT EXISTS assistant_card_feedback_evidence (
     feedback_seq BIGINT NOT NULL REFERENCES assistant_card_feedback(seq) ON DELETE CASCADE,
     evidence_id TEXT NOT NULL, PRIMARY KEY (feedback_seq, evidence_id)
@@ -577,6 +584,10 @@ const assistant = `
     enabled BOOLEAN NOT NULL, next_due TIMESTAMPTZ, event_revision TEXT, json JSONB NOT NULL, event_rule BOOLEAN NOT NULL
   );
   CREATE INDEX IF NOT EXISTS routines_due ON assistant_routines (next_due) WHERE enabled;
+  CREATE INDEX IF NOT EXISTS reminder_event_source ON assistant_routines ((json#>>'{event,sourceId}'))
+    WHERE event_rule AND json->>'delivery'='reminder';
+  CREATE INDEX IF NOT EXISTS reminder_selected_sources ON assistant_routines USING gin ((json#>'{scope,sourceIds}'))
+    WHERE event_rule AND json->>'delivery'='reminder';
   CREATE TABLE IF NOT EXISTS assistant_routine_occurrences (
     rule_id TEXT NOT NULL REFERENCES assistant_routines(id), revision BIGINT NOT NULL,
     scheduled_at TIMESTAMPTZ NOT NULL, first_due TIMESTAMPTZ NOT NULL, event_revision TEXT,

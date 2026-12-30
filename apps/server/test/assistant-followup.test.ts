@@ -2080,7 +2080,10 @@ test('unrelated concurrent memory publication does not abort an automatic change
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
  await f.node.modelAuthorization.command({action:'on',revision:(await f.node.modelAuthorization.view()).revision,operationId:randomUUID()});
  await f.node.assistantChanges.tick(100);now+=60001;
- f.programs.push(context=>answer([card(evidence(context,note.text),{title:'Published despite concurrent memory'})]));
+ f.programs.push(context=>({
+  ...answer([card(evidence(context,note.text),{title:'Published despite concurrent memory'})]),
+  quietRefs:[other.material.ref],
+ }));
  const paused=t.mock.method(f.service,'tick',async()=>{});
  paused.mock.restore();
  // Run only the initial submission, pause auto-tick before waiting on batch.
@@ -2102,6 +2105,7 @@ test('unrelated concurrent memory publication does not abort an automatic change
  await f.service.tick(f.node.assistantChanges);
  assert.equal((await f.tasks.get(followupTask.id)).state,'succeeded','unrelated concurrent memory writes must not abort an intact change follow-up');
  assert.ok((await f.node.featureServices.assistantCards.page({scope:all})).items.some(c=>c.title==='Published despite concurrent memory'));
+ assert.equal((await linkedChange(f.node.store,other.id))?.state,'succeeded','the concurrent memory source was explicitly reviewed as quiet');
 
  // Now test an actual recoverable 409 conflict (cards_changed) on a single-item
  // automatic follow-up: logs exact rejectReason/rejectPhase without duplicate
