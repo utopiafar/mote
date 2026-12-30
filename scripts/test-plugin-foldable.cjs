@@ -73,6 +73,12 @@ function fixtureServer(requests, errors, fixture) {
           await gate.resume.promise;
         }
         const data = respond(url, req.method, body);
+        if (fixture?.longClimateDay && path.startsWith('/api/climate-map/day/') && path.endsWith('-12')) {
+          // Give the drawer real content below the note so clamping can leave it above the pane.
+          for (let hour = 11; hour <= 18; hour++) {
+            data.activities.push({ time: hour + ':00', category: 'create', title: 'Calendar revision ' + (hour - 10) });
+          }
+        }
         request.status = res.statusCode = data.statusCode ?? 200;
         if (request.status === 401) revoked = true;
         res.setHeader('Content-Type', 'application/json');
@@ -920,6 +926,7 @@ regression(climate, 'phone rotation with the keyboard open keeps both controls i
 
 regression(climate, 'Duo unfold with a negative visual height and stale offset keeps the note and Save reachable', async page => {
   await startEditing(page, duoCover);
+  await page.ready('.cm-drawer .cm-act-item:nth-child(9)');
   const before = await editorState(page);
   checkEditing(page, [before]);
   const detail = page.requests.find(r => r.method === 'GET' && r.path === '/api/climate-map/day/' + before.day);
@@ -927,17 +934,19 @@ regression(climate, 'Duo unfold with a negative visual height and stale offset k
 
   // Chromium would otherwise anchor the focused input as the calendar shrinks.
   // Keep the real reflow and shadow only the two broken WKWebView readings.
-  await page.evaluate(() => {
+  await page.evaluate(coverY => {
     document.scrollingElement.style.overflowAnchor = 'none';
     Object.defineProperties(visualViewport, {
       height: { configurable: true, value: -45 },
       offsetTop: { configurable: true, value: 98.3 },
     });
-    // Measure before the animation frame can reveal the row.
+    // WKWebView retains the cover scroll during reflow. Let Chromium clamp that
+    // measured position to the new document before the app can reveal the row.
     window.addEventListener('resize', () => {
+      window.scrollTo({ top: coverY, behavior: 'instant' });
       window.foldTop = window.noteField.getBoundingClientRect().top;
-    }, { once: true });
-  });
+    }, { capture: true, once: true });
+  }, before.scrollY);
   await page.frames();
   await page.setMetrics(...duoInner);
   await page.until((w, h) => innerWidth === w && innerHeight === h && window.foldTop !== undefined, ...duoInner);
@@ -959,7 +968,7 @@ regression(climate, 'Duo unfold with a negative visual height and stale offset k
   await page.ready('.cm-status-msg');
   assert.deepEqual(writes(page.requests).map(r => [r.method, r.path, r.body.ownerNote]), [['PUT', detail.path, before.text]]);
   assert.equal((await page.readBack(detail)).ownerNote, before.text);
-}, { platform: 'ios' });
+}, { platform: 'ios', fixture: { longClimateDay: true } });
 
 regression(climate, 'a small overlap with the keyboard requires revealing the entire row even if its center fits', async page => {
   await startEditing(page, cover);
