@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, MessageCircle, Settings2, Sparkles } from 'lucide-react';
-import { moteText } from '@mote/shared/i18n';
+import { getLocale, moteText } from '@mote/shared/i18n';
 import { pageHash } from '@mote/shared/web-shell';
 import {
   CLIMATE_WEATHERS,
@@ -129,6 +129,95 @@ function weekdayIndexOf(dateStr: string): number {
   const [y, m, d] = dateStr.split('-').map(Number);
   const jsDay = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
   return jsDay === 0 ? 6 : jsDay - 1;
+}
+
+// The calendar can change height above the same focused field even when the
+// drawer stays stacked. WKWebView doesn't anchor the field through that reflow.
+function watchNoteInput(input: HTMLInputElement | null) {
+  if (!input || typeof window.requestAnimationFrame !== 'function') return;
+  const row = input.parentElement!;
+  const drawer = input.closest<HTMLElement>('.cm-drawer')!;
+  const split = drawer.parentElement!;
+  const viewport = window.visualViewport;
+  let frame: number | undefined;
+
+  const reveal = () => {
+    frame = undefined;
+    const offset = viewport?.offsetTop ?? 0;
+    const height = viewport?.height ?? window.innerHeight;
+    const layoutHeight = document.documentElement.clientHeight || window.innerHeight;
+
+    // Keep any extra scroll range through blur so a tap on Save isn't moved
+    // between pointer down and click. Release it when the keyboard closes.
+    if (height >= layoutHeight - 1 && split.style.marginBottom) split.style.removeProperty('margin-bottom');
+    if (document.activeElement !== input || !input.isConnected || height <= 0) return;
+
+    const margins = window.getComputedStyle(row);
+    const top = Math.max(offset, parseFloat(margins.scrollMarginTop) || 0);
+    const bottom = Math.min(offset + height, layoutHeight - (parseFloat(margins.scrollMarginBottom) || 0));
+    const room = bottom - top;
+    if (room <= 0) return;
+
+    // In phone landscape the safe portion of the visual viewport can be
+    // shorter than the usual touch target, even when 100dvh is unchanged.
+    if (room < parseFloat(margins.getPropertyValue('--mote-control-height-mobile'))) {
+      input.style.setProperty('--cm-note-space', `${Math.max(0, Math.floor(room) - 2)}px`);
+    } else if (input.style.getPropertyValue('--cm-note-space')) {
+      input.style.removeProperty('--cm-note-space');
+    }
+    const rect = row.getBoundingClientRect();
+    if (!rect.height || room < rect.height || (rect.top >= top && rect.bottom <= bottom)) return;
+
+    // Only move a clipped row. Allow for fractional scroll positions and the
+    // focus outline, even when there is very little space above the keyboard.
+    const gap = Math.min(2, (room - rect.height) / 2);
+    let delta = rect.top < top ? rect.top - top - gap : rect.bottom - bottom + gap;
+
+    // In the split layout a sticky drawer can stay pinned while the calendar
+    // scrolls. Include that distance if the row needs to pass the sticky edge.
+    const stickyTop = parseFloat(window.getComputedStyle(drawer).top);
+    if (Number.isFinite(stickyTop)) {
+      const panel = drawer.getBoundingClientRect();
+      const bounds = split.getBoundingClientRect();
+      if (delta > 0 && panel.top - delta < stickyTop) delta += bounds.bottom - panel.bottom;
+      if (delta < 0 && panel.top - delta > stickyTop) delta += bounds.top - panel.top;
+    }
+    // Some keyboards only shrink the visual viewport. A short day may not
+    // have enough content below the note for the document to scroll that far.
+    const covered = layoutHeight - offset - height;
+    if (delta > 0 && covered > 1 && window.scrollY + delta > document.documentElement.scrollHeight - layoutHeight) {
+      split.style.marginBottom = `${Math.ceil(covered)}px`;
+    }
+    window.scrollBy({ top: delta < 0 ? Math.floor(delta) : Math.ceil(delta), behavior: 'instant' });
+  };
+
+  const schedule = () => {
+    if (frame === undefined && (document.activeElement === input || split.style.marginBottom)) {
+      frame = window.requestAnimationFrame(reveal);
+    }
+  };
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : undefined;
+  const content = split.closest('.content');
+  if (content) observer?.observe(content, { box: 'border-box' });
+  observer?.observe(split);
+  observer?.observe(drawer);
+  observer?.observe(row);
+  input.addEventListener('focus', schedule);
+  window.addEventListener('resize', schedule);
+  window.addEventListener('orientationchange', schedule);
+  viewport?.addEventListener('resize', schedule);
+  viewport?.addEventListener('scroll', schedule);
+  return () => {
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    observer?.disconnect();
+    input.style.removeProperty('--cm-note-space');
+    split.style.removeProperty('margin-bottom');
+    input.removeEventListener('focus', schedule);
+    window.removeEventListener('resize', schedule);
+    window.removeEventListener('orientationchange', schedule);
+    viewport?.removeEventListener('resize', schedule);
+    viewport?.removeEventListener('scroll', schedule);
+  };
 }
 
 function MixBar({ mix, tall = false }: { mix: ClimateDayRecord['activityMix']; tall?: boolean }) {
@@ -397,8 +486,7 @@ export function ClimateMapPage({
     : statusNote.date === selectedDate && notes[selectedDate] === undefined && statusNote.ownerNote === selectedDay?.ownerNote
       ? moteText('手记已保存') : '';
 
-  // Only an explicit calendar action should move the viewport. The drawer stays
-  // mounted when a resize changes the split, including while editing a note.
+  // Only an explicit calendar action should jump to the drawer header.
   const revealDrawer = () => {
     const node = drawer.current;
     if (node && node.ownerDocument.defaultView?.getComputedStyle(node).position === 'static') {
@@ -703,6 +791,7 @@ export function ClimateMapPage({
           <span className="cm-field-label">{moteText('个人手记')}</span>
           <div className="cm-field-row">
             <input
+              ref={watchNoteInput}
               type="text"
               className="cm-input"
               value={noteDraft}
@@ -1563,7 +1652,10 @@ export function ClimateMapPage({
             }}>
             <div className="cm-ribbon-head">
               <strong>{moteText('{0} 年度气候明信片', String(yearData.year))}</strong>
-              <button type="button" className="cm-btn" onClick={() => setPostcardOpen(false)}>{moteText('关闭')}</button>
+              <button type="button" className="cm-btn" onClick={() => setPostcardOpen(false)}>
+                {/* The shared English translation of 关闭 is the switch state “Off”. */}
+                {getLocale() === 'zh-CN' ? moteText('关闭') : moteText('收起')}
+              </button>
             </div>
             <div className="cm-postcard-frame">
               <div className="cm-ribbon-head">
@@ -2076,7 +2168,17 @@ const climateMapStyles = `
   font-size: 12px;
   color: var(--mote-muted);
 }
-.cm-field-row { display: flex; gap: 6px; }
+.cm-field-row {
+  display: flex;
+  gap: 6px;
+  scroll-margin-block: var(--plugin-top, env(safe-area-inset-top)) env(safe-area-inset-bottom);
+}
+.cm-field-row > .cm-btn { flex: none; white-space: nowrap; }
+@media (pointer: coarse), (max-width: 760px) {
+  .cm-field-row > .cm-input:focus {
+    min-height: min(var(--mote-control-height-mobile), var(--cm-note-space, 100dvh));
+  }
+}
 .cm-weather-picker {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

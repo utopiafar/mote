@@ -111,9 +111,9 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     await until(s => document.querySelector(s)?.getBoundingClientRect().width > 0, selector);
     await frames();
   };
-  const resize = async (width, height) => {
+  const resize = async (width, height, screenWidth = width, screenHeight = height) => {
     await send('Emulation.setDeviceMetricsOverride', {
-      width, height, deviceScaleFactor: 1, screenWidth: width, screenHeight: height, mobile: Boolean(embed),
+      width, height, deviceScaleFactor: 1, screenWidth, screenHeight, mobile: Boolean(embed),
     });
     // In mobile emulation an overflowing page can expand innerWidth beyond the
     // visible pane. Let the actual bounds/hit tests diagnose that overflow.
@@ -163,11 +163,12 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     }
     await frames();
   };
+  const insertText = text => send('Input.insertText', { text });
   const type = async (selector, text, { replace = false } = {}) => {
     await tap(selector);
     assert.ok(await evaluate(s => document.activeElement === document.querySelector(s), selector), 'Focus ' + selector);
     if (replace) await evaluate(s => document.querySelector(s).select(), selector);
-    await send('Input.insertText', { text });
+    await insertText(text);
     await until((s, value) => document.querySelector(s).value === value, selector, text);
   };
   const enter = async () => {
@@ -214,7 +215,7 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     assert.equal(await evaluate(() => document.documentElement.lang), lang);
     assert.equal(await evaluate(() => Boolean(document.querySelector('.main > .topbar'))), embed !== 'mobile');
     await bounded('interactions on ' + route, run({
-      evaluate, resize, insets, ready, until, frames, target, tap, type, enter, change, back, requests, duringRequest,
+      evaluate, resize, insets, ready, until, frames, target, tap, type, insertText, enter, change, back, requests, duringRequest,
     }), 20000);
     assert.deepEqual(errors, []);
   } catch (error) {
@@ -780,10 +781,187 @@ for (const { route, open, row, title } of [
   }
 }
 
+// --mobile-only replays the WebView bounds measured with the keyboard already
+// open. Each tuple gives WebView width and height, then screen width and height
+// in CSS pixels (390 dpi Android bounds converted to dp, iOS bounds in points).
+// Electron exercises the actual web layout here. Native QA drives the OS IME.
+const mobileStart = cases.length;
+const cover = [443, 539, 443, 994];
+const inner = [852, 450, 852, 883];
+const book = [418, 450, 852, 883];
+const tabletop = [883, 305, 883, 852];
+const rotated = [883, 419, 883, 852];
+const duoCover = [382, 260, 466, 678];
+const duoInner = [562, 292, 951, 669];
+const duoRotated = [404, 405, 669, 951];
+const phone = [402, 370, 402, 874];
+const phoneLandscape = [750, 65, 874, 402];
+const saveNote = '.cm-drawer .cm-field-row button';
+
+async function startEditing(page, pane) {
+  await page.resize(...pane);
+  await page.ready('.cm-drawer .cm-act-item');
+  await selectDay(page, day12);
+  await page.type(draft, 'Morning draft');
+  await page.evaluate(s => {
+    window.noteField = document.querySelector(s);
+    window.noteField.setSelectionRange(8, 13);
+    window.noteField.addEventListener('blur', () => { window.noteBlurred = true; });
+  }, draft);
+  await page.frames();
+}
+
+// Observe both controls without scrolling, tapping, re-focusing or typing.
+// A center hit alone misses the partially clipped row seen on refold.
+async function editorState(page) {
+  return page.evaluate((field, button) => {
+    const input = document.querySelector(field);
+    const { offsetLeft: left, offsetTop: top, width, height } = visualViewport;
+    const measure = el => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      const hit = (cx, cy) => el.contains(document.elementFromPoint(cx, cy));
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+        visible: r.width > 0 && r.height > 0 && r.left >= left - 0.5 && r.top >= top - 0.5 &&
+          r.right <= left + width + 0.5 && r.bottom <= top + height + 0.5 &&
+          !el.matches(':disabled') && hit(x, y) && hit(x, r.top + 2) && hit(x, r.bottom - 2) &&
+          hit(r.left + 2, y) && hit(r.right - 2, y) };
+    };
+    return { width, height, scrollY, note: measure(input), save: measure(document.querySelector(button)),
+      focused: input === document.activeElement, uninterrupted: input === window.noteField && !window.noteBlurred,
+      day: document.querySelector('.cm-drawer-date')?.textContent,
+      text: input?.value, selection: [input?.selectionStart, input?.selectionEnd] };
+  }, draft, saveNote);
+}
+
+function checkEditing(page, states, text = 'Morning draft', selection = [8, 13]) {
+  assert.deepEqual(writes(page.requests), [], 'Editing and resizing must not submit the draft');
+  assert.deepEqual(states.filter(s => !s.focused || !s.uninterrupted || !s.day?.endsWith('-12') || s.text !== text ||
+    s.selection[0] !== selection[0] || s.selection[1] !== selection[1]), [], 'Lost the focused draft or selection');
+  const clipped = states.filter(s => !s.note?.visible || !s.save?.visible);
+  assert.ok(!clipped.length, 'The complete focused note and Save must both remain visible and hittable ' + JSON.stringify(clipped));
+}
+
+control(climate, 'ordinary editing and a small keyboard resize leave an already visible row in place', async page => {
+  await startEditing(page, phone);
+  const before = await editorState(page);
+  checkEditing(page, [before]);
+  await page.insertText('walk');
+  await page.frames();
+  const edited = await editorState(page);
+  await page.resize(402, 324, 402, 874);
+  const resized = await editorState(page);
+  checkEditing(page, [edited, resized], 'Morning walk', [12, 12]);
+  for (const state of [edited, resized]) {
+    assert.ok(Math.abs(state.scrollY - before.scrollY) <= 1 && Math.abs(state.note.top - before.note.top) <= 1,
+      'An already visible editor jumped ' + JSON.stringify({ before, state }));
+  }
+}, { platform: 'ios' });
+
+control(climate, 'folding while reading the calendar does not jump back to an unfocused draft', async page => {
+  await startEditing(page, cover);
+  await page.tap('.cm-topbar [role=tab]:first-child');
+  for (const pane of [[443, 851], [852, 738], [418, 738]]) {
+    await page.resize(...pane);
+    const state = await editorState(page);
+    assert.equal(state.focused, false);
+    assert.equal(state.text, 'Morning draft');
+    assert.ok(state.scrollY <= 1, 'The user returned to the top of the calendar ' + JSON.stringify(state));
+    await page.target('.cm-topbar [role=tab]:first-child', { scroll: false });
+  }
+  assert.deepEqual(writes(page.requests), []);
+}, { lang: 'en' });
+
+async function foldWhileEditing(page, first, ...panes) {
+  await startEditing(page, first);
+  const initial = await editorState(page);
+  checkEditing(page, [initial]);
+  const reads = () => page.requests.filter(r => r.path.endsWith('/day/' + initial.day)).length;
+  const before = reads();
+  assert.ok(before > 0);
+  const states = [];
+  for (const pane of panes) {
+    await page.resize(...pane);
+    await page.frames();
+    states.push(await editorState(page));
+  }
+  assert.equal(reads(), before, 'No repeated day load during the fold');
+  assert.ok(states.every(s => s.day === initial.day), 'Keep the selected date across every resize');
+  checkEditing(page, states);
+}
+
+regression(climate, 'open keyboard keeps the full note and Save through book, tabletop and repeated refolds',
+  page => foldWhileEditing(page, cover, inner, book, tabletop, rotated, cover, inner, book, cover), { lang: 'en' });
+regression(climate, 'Duo calendar reflow keeps the full note and Save through unfold, rotation and refold',
+  page => foldWhileEditing(page, duoCover, duoInner, duoRotated, duoCover, duoInner, duoCover), { platform: 'ios' });
+regression(climate, 'phone rotation with the keyboard open keeps both controls inside the short WebView',
+  page => foldWhileEditing(page, phone, phoneLandscape, phone), { platform: 'ios' });
+
+regression(climate, 'a small overlap with the keyboard requires revealing the entire row even if its center fits', async page => {
+  await startEditing(page, cover);
+  const before = await editorState(page);
+  checkEditing(page, [before]);
+  const height = Math.floor(before.save.bottom - 6);
+  assert.ok(height > (before.save.top + before.save.bottom) / 2 && height > before.note.bottom - before.note.top);
+  await page.resize(443, height, 443, 994);
+  await page.frames();
+  checkEditing(page, [await editorState(page)]);
+}, { lang: 'en' });
+
+async function checkSaveLabel(page, pane, split) {
+  await page.resize(...pane);
+  await page.ready('.cm-drawer .cm-act-item');
+  await page.target(saveNote);
+  const label = await page.evaluate(s => {
+    const button = document.querySelector(s);
+    const box = button.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(button);
+    const lines = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
+    return { text: button.innerText.trim(), split: document.querySelector('.cm-grid').getBoundingClientRect().right <=
+        document.querySelector('.cm-drawer').getBoundingClientRect().left,
+      lines: lines.map(r => [r.left, r.top, r.right, r.bottom]),
+      fits: lines.every(r => r.left >= box.left - 1 && r.right <= box.right + 1 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1) };
+  }, saveNote);
+  assert.equal(label.split, split);
+  assert.equal(label.text, 'Save');
+  assert.ok(label.fits && label.lines.length === 1, 'Save must fit on one line ' + JSON.stringify(label));
+  assert.deepEqual(writes(page.requests), []);
+}
+
+control(climate, 'English Save fits on one line on the cover', page => checkSaveLabel(page, cover, false), { lang: 'en' });
+regression(climate, 'English Save stays on one line in the narrow side-by-side drawer', async page => {
+  await checkSaveLabel(page, inner, true);
+  await checkSaveLabel(page, rotated, true);
+}, { lang: 'en' });
+
+async function closePostcard(page, expected) {
+  await page.resize(443, 851);
+  await openPostcard(page);
+  const close = '.cm-modal .cm-ribbon-head button';
+  const { label, selection } = await page.evaluate(s => ({
+    label: document.querySelector(s).innerText.trim(), selection: document.querySelector('.cm-heatmap-cell.selected').title,
+  }), close);
+  await page.tap(close, { scroll: false });
+  await page.until(() => !document.querySelector('.cm-modal'));
+  await page.ready('.cm-heatmap-cell.selected');
+  assert.equal(await page.evaluate(() => document.querySelector('.cm-heatmap-cell.selected').title), selection);
+  assert.equal(await page.back(), false);
+  assert.deepEqual(writes(page.requests), []);
+  assert.match(label, expected, 'Use the localized dismissal action on the postcard');
+}
+
+control(climate, 'Chinese postcard Close returns to the selected heatmap', page => closePostcard(page, /^关闭/));
+regression(climate, 'English postcard dismissal reads Close and returns to the selected heatmap',
+  page => closePostcard(page, /^Close\b/), { lang: 'en' });
+
 async function main() {
   assert.equal(JSON.parse(readFileSync(join(bundle, 'build-info.json'), 'utf8')).embedded, true);
   let failed = 0;
-  for (const item of process.argv.includes('--review-only') ? cases.slice(reviewStart) : cases) {
+  const selected = process.argv.includes('--mobile-only') ? cases.slice(mobileStart)
+    : process.argv.includes('--review-only') ? cases.slice(reviewStart, mobileStart) : cases;
+  for (const item of selected) {
     if (process.argv.includes('--controls') && !item.control) continue;
     const title = [item.control ? 'control' : 'regression', item.route, item.name].join(' / ');
     try {
