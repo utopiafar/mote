@@ -282,6 +282,25 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       if(memoryPins.size)await assertOwnerChatMemoryBodies([...memoryPins.keys()],input);
       if(observed.conversation?.historyContext)await conversations.assertHistoryContext(observed.conversation.historyContext);
     };
+    // Standalone extraction and consolidation have no batch history. Record
+    // the same allowlisted failure once here unless the product owns it.
+    if(!input.onOutputValidation&&(input.responseMode==='memory-extraction'||input.structuredAnswer?.strictAnchorQuotes)){
+      let issue:import('@mote/agent').HostOutputIssue|undefined;
+      if(input.validateOutput)observed.validateOutput=async result=>{
+        issue=await input.validateOutput!(result);
+        return issue;
+      };
+      observed.onOutputValidation=event=>{
+        if(event.phase==='started'){issue=undefined;return;}
+        const details=issue&&'details' in issue?issue.details as {fieldPath?:string;problem?:string}|undefined:undefined;
+        diagnostics.record('agent.memory_validation_failed',{
+          jobId:traceContext.jobId,batchId:traceContext.batchId,runId:event.runId,attempt:traceContext.attempt,
+          validationPhase:traceContext.phase==='review'?'review':'extract',
+          validationCode:issue?.code??event.reason,origin:event.origin,problem:details?.problem??event.problem,
+          fieldPath:details?.fieldPath,repairAttempt:event.repairAttempt,repairLimit:event.repairLimit,terminal:event.terminal,
+        },'warn');
+      };
+    }
     if(moduleId==='conversations'&&observed.executionLane==='interactive'&&observed.traceContext?.operationId?.startsWith('query:')&&(!observed.responseMode||observed.responseMode==='answer')){
       const operationId=observed.traceContext.operationId,previous=observed.onRuntimeControl;
       observed.validateOutput=async answer=>{

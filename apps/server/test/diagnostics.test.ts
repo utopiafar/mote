@@ -787,3 +787,28 @@ test('query and followup budget diagnostics preserve structured codes and numeri
   const lifecycle=events.find(e=>e.event==='agent.followup_lifecycle')!;
   assert.equal(lifecycle.level,'debug');assert.deepEqual(lifecycle.sizes,{ready:3,selected:1});
 });
+
+test('memory repair preserves typed phase and attempt data across disk reload with tracing disabled',async t=>{
+ const directory=await mkdtemp(join(tmpdir(),'mote-repair-'));
+ t.after(()=>rm(directory,{recursive:true,force:true}));
+ const d=new ServerDiagnostics({directory,traceEnabled:false});await d.init();
+ const scope={jobId:randomUUID(),batchId:randomUUID(),runId:randomUUID(),validationPhase:'extract' as const,attempt:1,repairLimit:2};
+ const rows=[
+  {...scope,origin:'memory',validationCode:'scope',problem:'ambiguous_attribution',candidateIndex:1,repairAttempt:0,terminal:false},
+  {...scope,origin:'attribution',validationCode:'host_validation',problem:'missing_assessment',repairAttempt:1,terminal:false},
+  {...scope,origin:'parser',validationCode:'host_validation',problem:'invalid_anchor',repairAttempt:2,terminal:true},
+ ];
+ for(const row of rows)d.record('agent.memory_validation_failed',{...row,...{feedback:marker,quote:marker,answer:marker}},'warn');
+ // Keep the untrusted fields separate from the typed host scope, including the non-boolean terminal value.
+ const hostile:Record<string,unknown>={origin:marker,problem:marker,validationCode:marker,fieldPath:'coverage[0].'+marker,repairAttempt:-1,repairLimit:1.5,terminal:marker};
+ d.record('agent.memory_validation_failed',{...scope,...hostile},'warn');
+ await d.close();
+ assert.ok(!(await readFile(filePath(directory),'utf8')).includes(marker));
+ const restored=new ServerDiagnostics({directory,traceEnabled:false});await restored.init();t.after(()=>restored.close());
+ const events=restored.events().items;
+ assert.equal(events.length,4);
+ assert.ok(!JSON.stringify(events).includes(marker));
+ rows.forEach((row,i)=>assert.partialDeepStrictEqual(events[i],row));
+ for(const key of ['origin','problem','validationCode','fieldPath','repairAttempt','repairLimit','terminal'])
+  assert.ok(!Object.hasOwn(events[3],key),key);
+});

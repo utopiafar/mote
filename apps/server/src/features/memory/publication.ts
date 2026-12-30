@@ -99,7 +99,7 @@ export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:Memo
               await dependencies.memories.extract(result,profile.settings.model,{validateOnly:true,expectedFingerprints,evidenceRanges});
               validatedAnswers.add(key);
             }
-          }catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}
+          }catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return error;}
         };
         const draft=await dependencies.query(input);
         await pipeline.inputs.assert(draft.citations.map(c=>c.id),profile.id);

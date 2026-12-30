@@ -292,13 +292,13 @@ function anchors(members:MemoryWorkMember[]){
   return new Map(members.map((member,index)=>[member.key,memoryTargetAnchor(index)]));
 }
 
-// A full replacement may discard every other field. Collect recognizable
+// Even an invalid envelope or patch may include a decision. Collect recognizable
 // vetoes for this challenge before validating coverage or any sibling row.
 // This pass can only restrict the result. Acceptance still uses the strict
 // whole-answer checks below, including the complete set of targets.
-export function retainAttributionVetoes(check:AttributionCheck,members:MemoryWorkMember[],answer:string){
+export function retainAttributionVetoes(check:AttributionCheck,members:MemoryWorkMember[],answer:string|readonly unknown[]){
   let candidate:unknown;
-  try{candidate=JSON.parse(answer);}catch{return;}
+  try{candidate=typeof answer==='string'?JSON.parse(answer):{attributionAssessments:answer};}catch{return;}
   const envelope=assessmentEnvelope.safeParse(candidate);
   if(!envelope.success)return;
   const targets=anchors(members),expected=new Set(check.gaps.map(gap=>targets.get(gap.key)));
@@ -351,15 +351,25 @@ export async function attributionIssue(check:AttributionCheck,result:QueryResult
   const expected=new Set(required);
   const unanswered=attributionAssessments===undefined&&repeatedAttribution(check,coverage);
   const parsed=assessments.safeParse(unanswered||!expected.size&&attributionAssessments===undefined?[]:attributionAssessments);
-  const missing={code:'coverage',feedback:'Return exactly one explicit attributionAssessments row for each challenged Txx and, when shown, the separate presented proposal. Use only the listed dispositions and provide full explicit coverage for every challenged target.'};
-  if(!parsed.success||expected.has(undefined)||expected.size!==required.length)return missing;
+  const missing={code:'coverage',rejection:{origin:'attribution',problem:'missing_assessment'} as const,feedback:'Return exactly one explicit attributionAssessments row for each challenged Txx and, when shown, the separate presented proposal. Use only the listed dispositions and provide full explicit coverage for every challenged target. Restore each ownerRequired row unchanged without assessing it.'};
+  // An assessment can omit an owner obligation as well as a challenged
+  // target. Authorize supplying the missing rows, never extra votes. The
+  // original proposals remain in check and must still pass retained().
+  const supplied=new Set(explicit?.map(row=>row.key));
+  const obligations=[...check.gaps,...(check.reserved??[])];
+  const missingCoverageKeys=obligations.filter(gap=>
+    !supplied.has(gap.key)&&!supplied.has(targets.get(gap.key)??'')).map(gap=>gap.key);
+  const supplement=(votes:boolean)=>({...missing,fieldRepair:{section:'fields' as const,feedback:missing.feedback,
+    targets:[...(votes?['attributionAssessments']:[]),...(missingCoverageKeys.length?['coverage']:[])],missingCoverageKeys}});
+  if(expected.has(undefined)||expected.size!==required.length)return missing;
+  if(!parsed.success)return attributionAssessments===undefined?supplement(true):missing;
   const held=check.held??=new Set<string>();
   for(const {target,disposition} of parsed.data){
     if(!expected.delete(target))return missing;
     if(disposition!=='attribution_only')held.add(target);
     else if(held.has(target))return {code:'coverage',feedback:'Preserve the prior owner disposition and its original owner question during repair.'};
   }
-  if(expected.size&&!unanswered)return missing;
+  if(expected.size&&!unanswered)return supplement(true);
   if(check.presented&&held.size){
     // The durable question already exists. Never invite a repair to change a
     // substantive veto into a unanimous decision.
@@ -367,15 +377,17 @@ export async function attributionIssue(check:AttributionCheck,result:QueryResult
   }
   for(const gap of check.reserved??[]){
     if(!retained(gap,coverage))
-      return {code:'coverage',feedback:'Retain every protected owner question with its original target, wording, reasons, choices, evidence and purpose.'};
+      return missingCoverageKeys.includes(gap.key)?supplement(false):
+        {code:'coverage',feedback:'Retain every protected owner question with its original target, wording, reasons, choices, evidence and purpose.'};
   }
   const repeated=repeatedAttribution(check,coverage);
   for(const gap of check.gaps){
     const target=targets.get(gap.key)!;
     if(held.has(target)){
-      if(!retained(gap,coverage))return {code:'coverage',feedback:'A non-attribution disposition must keep the original needs_owner_input question unchanged. Preserve both reasons, the exact evidence and all offered answers.'};
+      if(!retained(gap,coverage))return missingCoverageKeys.includes(gap.key)?supplement(false):
+        {code:'coverage',feedback:'A non-attribution disposition must keep the original needs_owner_input question unchanged. Preserve both reasons, the exact evidence and all offered answers.'};
     }else if(!repeated&&!explicit?.some(row=>(row.key===target||row.key===gap.key)&&(row.state==='checked'||row.state==='no_candidates'))){
-      return missing;
+      return missingCoverageKeys.includes(gap.key)?supplement(false):missing;
     }
   }
   const gapKeys=new Set(check.gaps.map(gap=>gap.key));

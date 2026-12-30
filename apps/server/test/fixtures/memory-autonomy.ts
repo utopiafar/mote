@@ -37,13 +37,13 @@ export type Turn={
   request:string;
   task?:unknown;
   members:{id:string;offset:number;length:number}[];
-  seeds:{id:string}[];
+  seeds:{id:string;anchoredText?:string}[];
   draft?:{memories:unknown[];coverage?:unknown[]};
   toolNames:string[];
   results:string[];
   wire:string;
 };
-type Response={json:unknown}|{tool:string;args:unknown};
+type Response={json:unknown;finishReason?:'length'}|{tool:string;args:unknown};
 type Script=(turn:Turn)=>Response|Promise<Response>;
 type Original={id:string;text:string};
 export const range=({id,text}:Original)=>({id,offset:0,length:text.length});
@@ -86,7 +86,7 @@ export async function autonomyFixture(t:TestContext,options:{memoryConcurrency?:
       res.writeHead(200,{'content-type':'text/event-stream'});
       const send=(value:unknown)=>res.write('data: '+JSON.stringify(value)+'\n\n');
       send({id,choices:[{index:0,delta,finish_reason:null}]});
-      send({id,choices:[{index:0,delta:{},finish_reason:'tool' in reply?'tool_calls':'stop'}],usage:{prompt_tokens:20,completion_tokens:10,total_tokens:30}});
+      send({id,choices:[{index:0,delta:{},finish_reason:'tool' in reply?'tool_calls':reply.finishReason??'stop'}],usage:{prompt_tokens:20,completion_tokens:10,total_tokens:30}});
       res.end('data: [DONE]\n\n');
     }catch(error){
       errors.push(error);

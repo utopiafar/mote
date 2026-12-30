@@ -1275,3 +1275,134 @@ test('E7 explicit disjoint offsets preserve repeated wording while the corrected
   await old.verify(done,kept,repeated);
   assert.equal(f.calls.length,2);
 });
+
+for(const drift of [0,1])test('memory repair rechecks corrected proof and preserves disjoint support after restart / drift '+drift,async t=>{
+  const f=await autonomyFixture(t),quote='The afternoon run used a spare indicator.';
+  const old=await priorObservation(t,f,'🔬 '+quote),{id,text}=old.a,offset=text.indexOf(quote);
+  const expected=passage(id,quote,offset,quote);
+  f.respond(()=>({json:{memories:[old.original,passage(id,quote,offset-drift,quote)],
+    coverage:[{key:'T01',state:'checked',candidateIndexes:[0,1]}]}}));
+  const failed=await failCheckpoint(f,old.selected.id),saved=await extraction(f,failed.batches[0].id);
+  assert.deepEqual(JSON.parse(saved.result.answer).memories[1].evidence,expected.evidence);
+  const kept=await old.correct();
+  await f.restart();
+  const card=await old.verify(await ordinaryRetry(f,failed.id),kept,expected);
+  assert.equal(f.calls.length,2,'the initial extraction and the fresh selection each took one call');
+  assert.equal(card.runId,saved.result.runId);
+  assert.notEqual(card.reviewReceipt?.resultHash,saved.reviewReceipt.resultHash);
+});
+
+for(const variant of ['bound','missing key','wrong offset','contradiction','ambiguous','missing state','missing question'] as const){
+  test('memory repair binds a permission question to exact proof, never to row order / '+variant,async t=>{
+    const f=await autonomyFixture(t),head='First trial. ',tail='🔬 '+quote+(variant==='ambiguous'?' '+quote:'');
+    const a=await f.add('trial',head+tail),offset=a.text.indexOf(quote);
+    const ranges=[{id:a.id,offset:0,length:head.length},{id:a.id,offset:head.length,length:tail.length}];
+    const selected=await withFixtureOwnerModelWork(f.node,()=>f.node.memoryPipeline.create({
+      evidenceIds:[a.id],evidenceRanges:ranges,recipes:[SINGLE_PASS_PERSONAL_RECIPE],contextTime:at,timeZone:'UTC',
+    }));
+    assert.deepEqual(selected.batches.map(b=>b.evidenceRanges),[ranges]);
+    const before=await permissions(f),ask='May I share this passage with the trial team?';
+    const proposal={...question(a.id,quote,ask).question,purpose:'permission',reason:'Sharing requires explicit approval.',
+      evidence:[{id:a.id,quote,offset:variant==='ambiguous'?undefined:variant==='wrong offset'?offset-1:offset}]};
+    const row={key:variant==='missing key'?undefined:variant==='contradiction'?'T01':'T02',
+      state:variant==='missing state'?undefined:'needs_owner_input',question:variant==='missing question'?undefined:proposal};
+    f.respond(()=>({json:{memories:[],coverage:[row]}}));
+    const job=await f.run(selected.id),questions=await f.questions(job.id);
+    await assertNoOwnerEffects(f,before);
+    assert.deepEqual(await published(f),[]);
+    if(['bound','missing key','wrong offset'].includes(variant)){
+      assert.deepEqual([job.status,questions.length,questions[0]?.prompt,f.calls.length],['waiting_for_input',1,ask,1]);
+      const [one,two]=job.batches[0].coverage!;
+      assert.deepEqual([one.state,two.state,two.questionId],['no_candidates','needs_owner_input',questions[0].id]);
+      assert.deepEqual(two.question,{...proposal,evidence:[{id:a.id,quote,offset}]});
+    }else{
+      assert.equal(job.status,'failed');
+      assert.deepEqual(questions,[]);
+      assert.deepEqual(await f.checkpoints(),[]);
+    }
+  });
+}
+
+for(const selected of ['first','second','conflicting'])test('repair review 2 / correction on the first of two near-identical passages / '+selected,async t=>{
+  const f=await autonomyFixture(t),second=first.replace('K7 ','K7  ');
+  const old=await priorObservation(t,f,second),kept=await old.correct();
+  const independent=passage(old.a.id,second,first.length+1,'Two flashes were recorded in the second entry.');
+  const candidate=selected==='first'?old.original:selected==='second'?independent:
+    passage(old.a.id,second,0,'Two flashes were recorded in the first entry.');
+  f.respond(()=>({json:{memories:[candidate]}}));
+  const done=await f.run(old.selected.id);
+  if(selected==='second'){
+    await old.verify(done,kept,independent);
+    return;
+  }
+  assert.deepEqual(await published(f),[kept],'a conflicting offset must never turn corrected evidence into a disjoint claim');
+  assert.deepEqual(done.memoryIds,[]);
+  if(selected==='first')assert.equal(done.status,'completed');
+  else{
+    assert.equal(done.status,'failed');
+    assert.deepEqual(await old.checkpoints(),[old.oldKey]);
+  }
+});
+
+for(const defects of [32,33,97])test('repair review 10 / complete correction of '+defects+' incorrect target links',async t=>{
+  const f=await autonomyFixture(t);
+  const labels=Array.from({length:defects+1},(_,i)=>'Sample '+String(i).padStart(3,'0')+'.');
+  const a=await f.add('samples',labels.join(' '),'authored');
+  const ranges=labels.map(label=>({id:a.id,offset:a.text.indexOf(label),length:label.length}));
+  const selected=await withFixtureOwnerModelWork(f.node,()=>f.node.memoryPipeline.create({
+    evidenceIds:[a.id],evidenceRanges:ranges,recipes:[SINGLE_PASS_PERSONAL_RECIPE],contextTime:at,timeZone:'UTC',
+  }));
+  assert.deepEqual(selected.batches.map(b=>b.evidenceRanges),[ranges]);
+  const candidate=passage(a.id,labels[0],0,labels[0]);
+  f.respond(turn=>{
+    assert.equal(turn.members.length,ranges.length);
+    const coverage=ranges.map((_,i)=>i===0||f.calls.length===1?checked(memoryTargetAnchor(i)):
+      {key:memoryTargetAnchor(i),state:'no_candidates',candidateIndexes:[]});
+    return {json:{memories:[candidate],coverage}};
+  });
+  const done=await f.run(selected.id),batch=done.batches[0],details=batch.validationFailures?.[0].details;
+  assert.equal(details?.coverageLinks?.length,32);
+  assert.equal(details?.omittedCoverageLinks??0,defects-32);
+  assert.deepEqual([done.status,f.calls.length],['completed',2]);
+  assert.deepEqual((await published(f)).map(card=>card.statement),[candidate.statement]);
+  assert.deepEqual(batch.coverage?.map(row=>[row.state,row.memoryIds]),ranges.map((_,i)=>i?['no_candidates',[]]:['checked',done.memoryIds]));
+  assert.equal((await checkpointKeys(f,a.id)).length,ranges.length);
+});
+
+for(const [form,proof,singleRange] of [
+  ['patch','corrected',false],['patch','moved',false],
+  ['full','independent',false],['full','moved',false],
+  ['full','independent',true],['full','moved',true],
+] as const){
+  test('repair boundary 2 / corrected occurrence in a shared anchor / '+form+' / '+proof+(singleRange?' / single-segment range':''),async t=>{
+    const f=await autonomyFixture(t),second=first.replace('K7 ','K7  ');
+    const old=await priorObservation(t,f,second),kept=await old.correct();
+    const statement='The log reports two flashes.',independent=passage(old.a.id,second,first.length+1,statement);
+    // The old proof is uniquely locatable even though its redundant length is wrong.
+    const initial=proof==='independent'?second:first,repaired=proof==='corrected'?first:second;
+    let attempts=0;
+    f.respond(turn=>{
+      const match=turn.seeds.find(s=>s.id===old.a.id)?.anchoredText?.match(/^\[(S\d+)\] (.+)$/u);
+      assert.ok(match);
+      assert.equal(match[2],first+' '+second);
+      const anchor=match[1],value={anchor,quote:repaired};
+      const answer=(span:object)=>({memories:[{...independent,evidence:[span]}]});
+      const initialAnchor=singleRange?anchor+'-'+anchor:anchor;
+      if(++attempts===1)return {json:answer({anchor:initialAnchor,quote:initial,length:initial===first?second.length:first.length})};
+      return {json:form==='patch'?{patches:[{path:'memories[0].evidence[0]',value}]}:answer(value)};
+    });
+    const done=await f.run(old.selected.id);
+    assert.partialDeepStrictEqual(done.batches[0].validationFailures?.[0],{origin:'parser',details:{problem:'invalid_anchor'}});
+    if(proof==='independent'){
+      assert.equal(attempts,2);
+      await old.verify(done,kept,independent);
+      return;
+    }
+    assert.deepEqual(await published(f),[kept]);
+    assert.deepEqual(done.memoryIds,[]);
+    if(proof==='moved'){
+      assert.equal(done.status,'failed');
+      assert.deepEqual(await old.checkpoints(),[old.oldKey]);
+    }else assert.deepEqual([done.status,attempts],['completed',2]);
+  });
+}

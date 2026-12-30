@@ -1,6 +1,6 @@
 import type {ContextRecord} from './types.js';
 import {codingDialogueSegments,codingMessageBodySegments,sourceTextBoundaries} from '@mote/shared';
-export type DeliveredRange={start:number;end:number;text:string};
+export type DeliveredRange={start:number;end:number;text:string;turns?:readonly {start:number;end:number}[]};
 // Display-only coordinates, never model input or citation authority. They hold
 // no decoded original text: excerpts are made from delivered raw spans only.
 type Presentation={segments:number[][];encoding:'json'|'text'};
@@ -35,7 +35,12 @@ export function rememberEvidence(records:Map<string,ContextRecord>,record:Contex
   const same=previous?.evidenceFingerprint===record.evidenceFingerprint&&previous?.contentLayer===record.contentLayer;
   const ranges:DeliveredRange[]=same?[...((previous?.deliveredRanges as DeliveredRange[]|undefined)??[])]:[];
   const range=record.textRange as {start:number;end:number}|undefined;
-  if(range&&!ranges.some(r=>r.start===range.start&&r.end===range.end))ranges.push({...range,text:record.ocrText});
+  if(range&&!ranges.some(r=>r.start===range.start&&r.end===range.end)){
+    // Each projected Coding page carries only the messages it intersects.
+    // A later delivery for the same record must not replace those boundaries.
+    const messages=(record.provenance as {document?:{codingMessages?:DeliveredRange['turns']}}|undefined)?.document?.codingMessages;
+    ranges.push({...range,text:record.ocrText,...(messages?{turns:messages.map(({start,end})=>({start,end}))}:{})});
+  }
   // Keep every delivered span. Never pretend disjoint spans are contiguous text.
   const delivered={...record,deliveredRanges:ranges.sort((a,b)=>a.start-b.start)};ledger.set(key,delivered);
   const presentation=presentations.get(record);

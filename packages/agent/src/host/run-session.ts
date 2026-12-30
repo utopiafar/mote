@@ -15,7 +15,9 @@ import {prepareTaskContext} from '../tasks/context-assembly.js';
 import {contextToolDefinitions} from '../tool-contributions.js';
 import type {ContextRecord} from '../context-contracts.js';
 import {hostOutputPolicy, snapshotHostEvidence} from './output.js';
-import {applyMemoryRepair, applyMemoryReviewEdits, diagnoseMemoryRepairPatch, prepareMemoryRepair, type MemoryRepairScope} from './memory-output-edits.js';
+import {normalizeMemoryAnswer} from './memory-proof.js';
+import {restoreMemoryCoverageKeys} from '../tasks/memory-context.js';
+import {advanceMemoryRepair, compatibleMemoryRepair, applyMemoryRepair, applyMemoryReviewEdits, diagnoseMemoryRepairPatch, prepareAnchorRepair, prepareMemoryRepair, type MemoryRepairScope} from './memory-output-edits.js';
 import {expandEvidenceAnchors, type EvidenceAnchor} from '../evidence-anchors.js';
 import {readAnswerEnvelope} from '../answer-parser.js';
 import {createHostRunLifecycle} from './run-lifecycle.js';
@@ -50,8 +52,17 @@ export function outputRepairPrompt(input: QueryInput, error: AgentResponseError,
   // The live pixel check still applies when an output limit preempts validation.
   const requiresToolUse = error.requiresToolUse || input.repairRequiresToolUse?.() === true;
   if (scope && !requiresToolUse) {
-    const {feedback,...location}=scope;
+    const {feedback,...coordinates}=scope;
+    const location=scope.section==='fields'?{section:scope.section,targets:scope.targets}:coordinates;
     const patchNote = patchError ? {previousPatchError: patchError} : {};
+    if (scope.section === 'fields') {
+      const shape=input.structuredAnswer?.allowBare?'directly':'in answer with the usual outer citationIds';
+      const alternatives=scope.semantic?.length
+        ? ' For rejected semantic inferences only, return a supported neutral observation for the same target or omit the rejected inference in a complete answer. Retain independent results.'
+        : scope.fullTargets?' A complete corrected response may also repair the remaining invalid fields.':'';
+      return JSON.stringify({responseMode,location,validationError:feedback,...patchNote,
+        instruction:'Return {"patches":[{"path":"<listed path>","value":"..."}]} '+shape+'. Use the required JSON type for each value, including complete objects for rows and evidence entries. Correct only listed paths, each at most once. Use exact authorized originals. Preserve all unaffected evidence, target bindings, owner questions, votes and every other field.'+alternatives+' The Host will validate the complete result.'});
+    }
     if (scope.section === 'conversation_claims') {
       const shape = input.structuredAnswer?.allowBare
         ? 'Return ONLY {"patches":[{"path":"<listed path>","value":{...}}]} directly as one JSON object (or {"path":"<listed path>","drop":true} to remove an unsupported optional claim). Every other field and claim stays unchanged.'
@@ -63,12 +74,12 @@ export function outputRepairPrompt(input: QueryInput, error: AgentResponseError,
       if (scope.section === 'evidence') return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
         instruction:'Choose the prior top-level evidence entries that support the summary. Return ONLY {"keepEvidence":[zero-based indices]} directly as one JSON object with one to '+scope.maxItems+' distinct indices from that array. The host preserves the original order, every other field and all nested evidence, then validates the complete result. If the summary or other fields also need changes, return the complete corrected product JSON directly.'});
       return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
-        instruction:'Correct the specified row or evidence entry from the previous response using only the authorized originals. Return ONLY {"replacement": ...} directly as one JSON object containing the complete corrected row or evidence entry at the given zero-based index. Keep the evidence ID for a quote repair and the target key for a coverage repair. Keep every other row in place. If the correction affects multiple rows or changes their order, return the complete corrected product JSON directly.'});
+        instruction:'Correct the specified row or evidence entry from the previous response using only the authorized originals. Return ONLY {"replacement": ...} directly as one JSON object containing the complete corrected row or evidence entry at the given zero-based index. Keep the evidence ID for a quote repair and the target key for a coverage repair. Keep every other field, row, target and assessment in place.'});
     }
     if (scope.section === 'evidence') return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
       instruction:'Choose the prior top-level evidence entries that support the summary. Return the usual outer answer and citationIds object. In answer put only {"keepEvidence":[zero-based indices]} with one to '+scope.maxItems+' distinct indices from that array. Repeat the full citationIds needed by the retained product, including all nested claims. The host preserves the original order, every other field and all nested evidence, then validates the complete result. If the summary or other fields also need changes, return the complete corrected product.'});
     return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
-      instruction:'Correct the specified row or evidence entry from the previous response using only the authorized originals. Return the usual outer answer and citationIds object. In answer put only one JSON object with a replacement property containing the complete corrected row or evidence entry at the given zero-based index. Keep the evidence ID for a quote repair and the target key for a coverage repair. Include any newly used original IDs in citationIds. Keep every other row in place. If the correction affects multiple rows or changes their order, return a complete normal response.'});
+      instruction:'Correct the specified row or evidence entry from the previous response using only the authorized originals. Return the usual outer answer and citationIds object. In answer put only one JSON object with a replacement property containing the complete corrected row or evidence entry at the given zero-based index. Keep the evidence ID for a quote repair and the target key for a coverage repair. Include any newly used original IDs in citationIds. Keep every other field, row, target and assessment in place.'});
   }
   const markdownStream = input.streamMarkdown === true && responseMode === 'answer' && !input.structuredAnswer && !input.externalCalendarCandidate;
   const catalogRequired = error.requiredTool === 'context_evidence_catalog';
@@ -118,6 +129,7 @@ export async function resolveHostOutput(options: {
   toolsReady(): boolean;
   evaluate(text: string): Promise<HostOutputDecision>;
   evidenceAnchors?: () => readonly EvidenceAnchor[] | undefined;
+  evidence?: () => HostEvidenceSnapshot;
 }): Promise<AgentAnswer> {
   let rejected: AgentResponseError|undefined;
   let repairBase: ReturnType<typeof prepareMemoryRepair>;
@@ -152,11 +164,35 @@ export async function resolveHostOutput(options: {
     if (!options.toolsReady()) throw new AgentResponseError('The read-only agent tools were not verified.', 'tools_unverified');
     reportProgress(options.input, {stage: 'validating'});
     reportTrace(options.input, {runId: options.runId, type: 'validation.started', stage: 'validating', phase: 'started', step: repair + 1, ...(repair ? {payload: {repair: true}} : {})});
+    const position = {runId:options.runId, repairAttempt:repair, repairLimit};
+    const assessments:unknown[]=[];
+    if (options.input.onOutputValidation && options.input.taskContext?.memoryWork && outcome.candidate?.text!==undefined &&
+        (outcome.terminal.kind === 'completed'||outcome.terminal.kind === 'output_limit')) {
+      // Preserve a restrictive vote even if expansion, citation checks or
+      // scoped reconstruction reject the response before domain validation.
+      try {
+        const collect=(value:unknown)=>{
+          if (Array.isArray(value)) for (const vote of value) assessments.push(vote);
+        };
+        const inspect=(value:unknown)=>{
+          if (!value||typeof value!=='object') return;
+          const row=value as Record<string,unknown>;
+          collect(row.attributionAssessments);
+          if (Array.isArray(row.patches)) for (const op of row.patches) {
+            if (op?.path==='attributionAssessments') collect(op.value);
+          }
+        };
+        const outer = readAnswerEnvelope(outcome.candidate.text) as Record<string,unknown>;
+        inspect(outer);
+        inspect(typeof outer?.answer === 'string' ? JSON.parse(outer.answer) : outer?.answer);
+      } catch { /* Only a complete, decodable vote can be retained. */ }
+    }
+    await options.input.onOutputValidation?.({...position,phase:'started',...(assessments.length?{assessments}:{})});
+    let rejection: NonNullable<AgentResponseError['rejection']> = {origin:'parser'};
     let error: AgentResponseError;
     if (outcome.terminal.kind === 'output_limit') {
-      repairBase = undefined;
       patchError = undefined;
-      if (outcome.candidate?.text !== undefined) lastFullCandidate = outcome.candidate.text;
+      if (!repairBase && outcome.candidate?.text !== undefined) lastFullCandidate = outcome.candidate.text;
       error = new AgentResponseError('The model reached its output token limit before completing the response.', 'output_limit', false, outcome.diagnostic);
     }
     else {
@@ -164,6 +200,7 @@ export async function resolveHostOutput(options: {
       const scope = options.input.taskContext;
       const allowBare = options.input.structuredAnswer?.allowBare === true;
       const anchors = options.evidenceAnchors?.();
+      const strictQuotes = options.input.responseMode==='memory-extraction'||options.input.structuredAnswer?.strictAnchorQuotes===true;
       // If a scoped patch or compact review edit references host anchors, expand
       // valid anchors before splicing so edit guards inspect real IDs/quotes.
       // Invalid anchors stay untouched so options.evaluate reports them cleanly.
@@ -180,11 +217,11 @@ export async function resolveHostOutput(options: {
                 ? JSON.stringify(record.answer)
                 : undefined;
             if (!inner) return rawCandidate;
-            const expanded = expandEvidenceAnchors(inner, anchors);
+            const expanded = expandEvidenceAnchors(inner, anchors, strictQuotes);
             if (!expanded.ok || !expanded.changed) return rawCandidate;
             return JSON.stringify({...record, answer: expanded.text});
           }
-          const expanded = expandEvidenceAnchors(JSON.stringify(record), anchors);
+          const expanded = expandEvidenceAnchors(JSON.stringify(record), anchors, strictQuotes);
           return expanded.ok && expanded.changed ? expanded.text : rawCandidate;
         } catch {
           return rawCandidate;
@@ -197,26 +234,50 @@ export async function resolveHostOutput(options: {
       if (diagnosedPatch) {
         // Keep repairBase and lastFullCandidate intact so a malformed scoped
         // patch never wipes the first-attempt full extraction draft.
+        rejection = {origin:'repair',problem:'invalid_patch'};
         patchError = diagnosedPatch;
         error = new AgentResponseError(diagnosedPatch, 'host_validation', false);
       } else {
         patchError = undefined;
         if (text !== candidate) reportTrace(options.input,{runId:options.runId,type:'validation.memory_edit',stage:'validating',step:repair + 1,
           payload:{scopedRepair:appliedScopedRepair,returnedCharacters:candidate.length,materializedCharacters:text.length}});
-        lastFullCandidate = text;
         const decision = await options.evaluate(text);
         options.assertCurrent();
-        if (decision.kind === 'accepted') {
+        const ledger=repairBase&&options.evidence?.();
+        const compatible = !repairBase || compatibleMemoryRepair(repairBase,text,answer =>
+          ledger ? normalizeMemoryAnswer(answer,scope,ledger,true) : restoreMemoryCoverageKeys(answer,scope),allowBare,scope,ledger);
+        if (decision.kind === 'accepted' && compatible) {
           reportTrace(options.input, {runId: options.runId, type: 'validation.completed', stage: 'validating', phase: 'completed', step: repair + 1, status: 'accepted', payload: {citations: decision.result.citations.map(citation => citation.id)}});
           return decision.result;
         }
-        error = new AgentResponseError(decision.feedback, decision.reason, decision.requiredTool ?? (decision.requiresToolUse === true));
-        repairBase = decision.memoryRepair && !error.requiresToolUse && options.input.repairRequiresToolUse?.() !== true
-          ? prepareMemoryRepair(text,decision.memoryRepair,allowBare) : undefined;
+        if (decision.kind === 'accepted') {
+          rejection = {origin:'repair',problem:'invalid_patch'};
+          patchError = 'The correction changed a frozen field, vote, target or evidence binding. Edit only the requested locations in the previous draft.';
+          error = new AgentResponseError(patchError,'host_validation');
+        } else {
+          rejection = decision.rejection ?? {origin:'parser'};
+          error = new AgentResponseError(decision.feedback, decision.reason, decision.requiredTool ?? (decision.requiresToolUse === true));
+          const next = error.requiresToolUse || options.input.repairRequiresToolUse?.() === true ? undefined
+            : decision.memoryRepair ? prepareMemoryRepair(text,decision.memoryRepair,allowBare,anchors)
+            : !repairBase&&anchors?.length&&rejection.problem==='invalid_anchor'&&options.input.responseMode==='memory-extraction'
+              ? prepareAnchorRepair(text,anchors,allowBare) : undefined;
+          // A failed parser or an incompatible fallback cannot reset the
+          // scope. Advance only after rechecking the entire reconstructed draft.
+          if (compatible && (next || !repairBase)) {
+            repairBase = advanceMemoryRepair(repairBase,next);
+            lastFullCandidate = text;
+          } else if (!compatible) {
+            patchError = 'Preserve all fields outside the requested locations in the previous draft.';
+          }
+        }
       }
     }
-    reportTrace(options.input, {runId: options.runId, type: 'validation.failed', stage: 'validating', phase: 'completed', step: repair + 1, status: 'rejected', payload: {reason: error.reason}});
-    if (error.reason === 'tools_unverified' || error.reason === 'tool_failure' || repair >= repairLimit) throw error;
+    const terminal = error.reason === 'tools_unverified' || error.reason === 'tool_failure' || repair >= repairLimit;
+    const failure = {reason:error.reason, origin:rejection.origin, problem:rejection.problem ?? error.reason, repairAttempt:repair, repairLimit, terminal};
+    const memoryOutput=options.input.responseMode==='memory-extraction'||options.input.structuredAnswer?.strictAnchorQuotes;
+    reportTrace(options.input, {runId: options.runId, type: 'validation.failed', stage: 'validating', phase: 'completed', step: repair + 1, status: 'rejected', payload: memoryOutput?failure:{reason:error.reason}});
+    await options.input.onOutputValidation?.({runId:options.runId, phase:'failed', ...failure});
+    if (terminal) throw error;
     options.assertCurrent();
     rejected = error;
   }
@@ -577,6 +638,7 @@ class ManagedHostRunSession implements HostRunSession {
         run: () => this.runAttempt(this.assembly.prompt, 0), repair: (prompt, error, index, previousCandidate) => this.runAttempt(prompt, index, error, previousCandidate),
         assertCurrent: () => this.assertCurrent(), toolsReady: () => this.ready,
         evaluate: text => this.dependencies.output.value.evaluate({identity: this.dependencies.identity, candidate: {text}, policy: hostOutputPolicy(this.dependencies.input), evidence: this.evidence, contextUsage: this.assembly.contextUsage}),
+        evidence: () => this.assembly.evidence(),
         evidenceAnchors: () => this.assembly.evidence().evidenceAnchors,
       });
       this.assertCurrent();

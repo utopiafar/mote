@@ -45,7 +45,7 @@ export interface HostOutputInput {
 }
 export type HostOutputDecision =
   | {readonly kind: 'accepted'; readonly result: AgentAnswer}
-  | ({readonly kind: 'rejected'; readonly reason: AgentResponseReason} & Readonly<Pick<HostOutputIssue, 'feedback' | 'requiresToolUse' | 'requiredTool' | 'memoryRepair'>>);
+  | ({readonly kind: 'rejected'; readonly reason: AgentResponseReason} & Readonly<Pick<HostOutputIssue, 'feedback' | 'requiresToolUse' | 'requiredTool' | 'memoryRepair' | 'rejection'>>);
 
 /** Trusted restart-replaceable Host foundation, not a RuntimeProvider capability.
  * Owns parseAnswer -> restoreMemoryCoverageKeys -> domain validation and Host result construction.

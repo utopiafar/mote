@@ -30,14 +30,18 @@ export function resolveMemoryFeedbackPlan(request:MemoryFeedbackRequest):MemoryF
  for(const target of request.targets){
   if(target.length>MAX_FEEDBACK_CHARS)return;
   const refs=request.coverage.find(row=>row.key===target.key)?.contextRefs??[];
-  if(!refs.length)return;
+  if(!refs.length||new Set(refs).size>8)return;
   const matched=request.authorized.filter(context=>
    context.key!==target.key&&
    refs.some(ref=>ref===context.key||ref===context.id||ref===context.materialRef)&&
    hasNewMemoryContext(request,target.key,context.key));
+  // A subset would silently change the requested evaluation. Fall back
+  // to unresolved planning when the entire vector cannot be honored.
+  if(refs.some(ref=>!matched.some(context=>ref===context.key||ref===context.id||ref===context.materialRef)))return;
   const selectedKeys:string[]=[];let selectedChars=0;
   for(const context of matched){
-   if(selectedKeys.includes(context.key)||selectedChars+context.length>MAX_FEEDBACK_CHARS)continue;
+   if(selectedKeys.includes(context.key))continue;
+   if(selectedChars+context.length>MAX_FEEDBACK_CHARS)return;
    selectedKeys.push(context.key);selectedChars+=context.length;
   }
   if(!selectedKeys.length)return;

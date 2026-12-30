@@ -12,10 +12,34 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {materialId} from '../src/materials.js';
 import {sha256} from '../src/evidence-store.js';
 import {resolveMemoryFeedbackPlan,validMemoryFeedbackGroup,validMemoryFeedbackPlan,type MemoryFeedbackRequest} from '../src/memory-feedback.js';
-import type {MemoryWorkMember} from '../src/memory-work-contract.js';
+import {readMemoryWorkCoverage,type MemoryWorkMember} from '../src/memory-work-contract.js';
+import {MemoryOutputValidationError} from '../src/memory.js';
 
 const at='2026-10-13T00:00:00Z';
 const member=(index:number):MemoryWorkMember=>{const key=sha256('generated-range-'+index);return {key,anchorKey:key as ContentHash,id:randomUUID(),offset:0,length:30,fingerprint:sha256('generated-original-'+index),state:'pending',memoryIds:[]};};
+
+for(const variant of ['exact','duplicate','overflow','unresolved','too large'] as const){
+ test('memory repair keeps every distinct requested context reference / '+variant,()=>{
+  const target=member(0),context=Array.from({length:8},(_,i)=>member(i+1)),keys=context.map(m=>m.key);
+  const contextRefs=variant==='duplicate'?[...keys,keys[0]]:variant==='overflow'?[...keys,member(9).key]:
+   variant==='unresolved'?[keys[0],member(9).key]:keys;
+  const row={key:'T01',state:'needs_context',reason:'Compare the requested trials',contextRefs};
+  const read=()=>readMemoryWorkCoverage({answer:JSON.stringify({memories:[],coverage:[row]}),citations:[],trace:[],runId:'fixture'},[target]);
+  if(variant==='overflow'){
+   assert.throws(read,MemoryOutputValidationError);
+   return;
+  }
+  const {coverage}=read();
+  if(variant==='too large')context[1].length=12000;
+  const plan=resolveMemoryFeedbackPlan({jobId:'fixture',batchId:'batch',round:1,contextTime:at,targets:[target],
+   authorized:[target,...context],requireNewContext:true,coverage});
+  if(variant==='unresolved'||variant==='too large')assert.equal(plan,undefined,'a strict subset cannot stand in for the request');
+  else{
+   assert.deepEqual(coverage[0].contextRefs,keys);
+   assert.deepEqual(plan?.groups.map(g=>[g.memberKeys,g.contextKeys]),[[[target.key],keys]]);
+  }
+ });
+}
 test('feedback keeps large exact target/context sets and partitions without a group-count quota',()=>{
  const targets=Array.from({length:80},(_,index)=>member(index)),context=Array.from({length:80},(_,index)=>member(index+80));
  const request:MemoryFeedbackRequest={jobId:'generated-job',batchId:'generated-batch',round:1,contextTime:at,targets,authorized:[...targets,...context],coverage:targets.map(target=>({key:target.key,state:'needs_context',candidateIndexes:[],contextRefs:[context.at(-1)!.key]})),requireNewContext:true};

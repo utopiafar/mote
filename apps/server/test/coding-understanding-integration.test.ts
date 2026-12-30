@@ -1,5 +1,8 @@
 import {authorizeFixtureModels,withFixtureOwnerModelWork,fixtureTopicResult} from './fixtures/model-authorization.js';
 import {fixtureMemoryWorkResult} from './fixtures/memory-planning.js';
+import {autonomyFixture,observation} from './fixtures/memory-autonomy.js';
+import {assertNoOwnerEffects,permissions} from './fixtures/memory-semantic.js';
+import {SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
 import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
@@ -702,3 +705,199 @@ test(`a queued Coding child keeps authority and a retained product resumes its M
  assert.equal(review,scenario==='missing output'?0:1);assert.equal((await node.memories.list()).length,review);
  assert.equal((await usage(node)).filter(row=>row.operation==='coding-conversation-understanding').length,1);
 });
+
+// Observe the Host's decisions separately from the warning projection under
+// test. The spy forwards each call and detailed trace logging stays disabled.
+async function observeHostValidation(t:TestContext,node:Node){
+ await node.diagnostics.configure({enabled:true,level:'warn',debug:false,traceEnabled:false});
+ assert.ok(node.diagnostics.accepts('warn'));
+ const trace=t.mock.method(node.diagnostics,'agentTrace');
+ return (expected:('memory'|'parser'|'accepted')[],runId?:string)=>{
+  const events=trace.mock.calls.map(call=>call.arguments[0]).filter(e=>!runId||e.runId===runId);
+  const decisions=events.filter(e=>e.type==='validation.failed'||e.type==='validation.completed');
+  assert.equal(decisions.length,expected.length);
+  const id=decisions[0].runId;
+  assert.ok(id);
+  assert.equal(events.filter(e=>e.runId===id&&e.type==='validation.host_rejected').length,expected.filter(v=>v==='memory').length);
+  for(const [i,outcome] of expected.entries()){
+   const decision=decisions[i];
+   assert.equal(decision.runId,id);
+   assert.equal(decision.step,i+1);
+   if(outcome==='accepted')assert.partialDeepStrictEqual(decision,{type:'validation.completed',status:'accepted'});
+   else assert.partialDeepStrictEqual(decision,{type:'validation.failed',status:'rejected',payload:{
+    reason:'host_validation',origin:outcome,repairAttempt:i,repairLimit:3,terminal:i===3,...(outcome==='parser'?{problem:'invalid_anchor'}:{}),
+   }});
+  }
+  return id;
+ };
+}
+
+for(const parserLast of [false,true])test('repair review 12 / Coding preparation receipt follows terminal '+(parserLast?'parser':'domain')+' rejection',async t=>{
+ const f=await autonomyFixture(t),{node}=f;
+ await node.sources.register({id:'coding',kind:'coding-agent',name:'Generated coding',deviceId:'fixture',platform:'macos'});
+ await node.sourcePipelines.configure('coding',{settleSeconds:0});
+ const source=await receive(node),id=source.ids[0],value=products(id,true);
+ const checkHost=await observeHostValidation(t,node);
+ f.respond(turn=>{
+  assert.match(turn.request,/FINAL UNIFIED RESPONSE CONTRACT/);
+  const span=parserLast&&f.calls.length>1?{anchor:'PRIVATE_FIXTURE'}:{id,quote:'PRIVATE_FIXTURE absent'};
+  return {json:{...value,memoryCandidates:[{...value.memoryCandidates[0],evidence:[span]}]}};
+ });
+ const job=await withFixtureOwnerModelWork(node,async()=>node.memoryPipeline.run((await manualJob(node,source.ids)).id));
+ f.check();
+ assert.deepEqual([job.status,f.calls.length],['failed',4]);
+ const child=await node.store.db.get<{id:string}>("SELECT id FROM jobs WHERE (payload_json#>>'{parentGrant,stepId}')=$1",[job.batches[0].id]);
+ assert.ok(child);
+ const receipt=await node.executor.failure(child.id);
+ assert.ok(receipt?.runId);
+ checkHost(parserLast?['memory','parser','parser','parser']:['memory','memory','memory','memory'],receipt.runId);
+ assert.deepEqual(await node.memories.list(),[]);
+ assert.deepEqual(await f.checkpoints(),[]);
+ const events=node.diagnostics.events().items.filter(e=>e.event==='agent.output_validation_failed'&&e.runId===receipt.runId);
+ assert.deepEqual(events.map(e=>[e.repairAttempt,e.repairLimit,e.terminal,e.origin,e.validationCode]),
+  [0,1,2,3].map(i=>[i,3,i===3,parserLast&&i?'parser':'memory',parserLast&&i?'host_validation':'quote_not_found']));
+ assert.doesNotMatch(JSON.stringify({events,receipt}),/PRIVATE_FIXTURE|concise written decisions|automatic tests passed/i);
+ assert.equal(events[0].fieldPath,'memoryCandidates[0].evidence[0].quote');
+ if(parserLast){
+  assert.equal(events[3].problem,'invalid_anchor');
+  assert.doesNotMatch(JSON.stringify(receipt),/quote_not_found|memoryCandidates/);
+  assert.ok(receipt.causeCode==='invalid_anchor'||receipt.causeCode==='host_validation'&&receipt.errorDetail?.includes('problem=invalid_anchor'));
+ }else{
+  assert.equal(receipt.causeCode,'quote_not_found');
+  assert.match(receipt.errorDetail??'',/memoryCandidates\[0\]\.evidence\[0\]\.quote/);
+ }
+});
+
+// Exercise the processor installed by the app, including its actual query
+// wrapper. A validator-only call cannot prove that a diagnostic was emitted.
+for(const mode of ['exact','repaired','exhausted'])test('repair review 12 / segment quote diagnostics / '+mode,async t=>{
+ const f=await autonomyFixture(t),{node}=f,quote='PRIVATE_FIXTURE amber lens.',text=quote+' '+quote;
+ const {id}=await node.sources.upsert(f.sourceId,{externalId:'segment',revision:'1',observedAt:recordedAt,kind:'message',layer:'original',text});
+ await node.store.archive.aggregate();
+ const item=(await node.store.archive.page()).items.find(s=>s.kind==='segment'&&s.members.includes(id));
+ assert.ok(item);
+ const segment=await node.store.archive.get(item.id),processor=node.workflows.registry.get('mote.segment-understanding');
+ assert.ok(segment&&processor);
+ assert.equal(segment.kind,'segment');
+ assert.ok(segment.representatives.includes(id));
+ const checkHost=await observeHostValidation(t,node);
+ const selected=node.modelSettings.select('memory');
+ const configuration=modelConfiguration(selected.id,selected.settings,node.modelSettings.view().revision);
+ f.respond(()=>{
+  const exact=mode==='exact'||mode==='repaired'&&f.calls.length>1;
+  const candidate={...observation(id,quote),evidence:[{id,quote,offset:exact?0:undefined}]};
+  return {json:{summary:'Repeated trial report',evidence:[{id,quote:text}],events:[],actionCues:[],memoryCandidates:[candidate]}};
+ });
+ const processing=processor.process({observations:[],materials:[],artifacts:[{id:segment.id,outputs:[segment]}],
+  config:{artifactId:segment.id,modelFingerprint:configuration.fingerprint},signal:new AbortController().signal});
+ let runId:string;
+ if(mode==='exhausted'){
+  await assert.rejects(processing,{reason:'host_validation'});
+  runId=checkHost(['memory','memory','memory','memory']);
+ }else{
+  const [output]=await processing;
+  assert.partialDeepStrictEqual(output.metadata.memoryCandidates,[{evidence:[{id,quote,offset:0}]}]);
+  runId=checkHost(mode==='exact'?['accepted']:['memory','accepted']);
+  assert.equal(output.metadata.runId,runId);
+ }
+ f.check();
+ const count=mode==='exact'?0:mode==='repaired'?1:4;
+ assert.equal(f.calls.length,mode==='exhausted'?4:count+1);
+ if(count)assert.ok(f.calls[1].wire.includes('memoryCandidates[0].evidence[0].quote (offsets: 0, '+(quote.length+1)+')'),
+  'the first correction must address the two authorized occurrences of the candidate quote');
+ assert.deepEqual(await node.memories.list(),[]);
+ const events=node.diagnostics.events().items.filter(e=>e.event==='agent.memory_validation_failed'||e.event==='agent.output_validation_failed');
+ assert.doesNotMatch(JSON.stringify(events),/PRIVATE_FIXTURE|amber lens|Repeated trial|feedback/);
+ assert.equal(events.length,count);
+ for(const [i,event] of events.entries()){
+  assert.ok(event.runId);
+  assert.equal(event.runId,runId);
+  assert.equal(event.runId,events[0].runId);
+  assert.partialDeepStrictEqual(event,{origin:'memory',validationCode:'quote_ambiguous',fieldPath:'memoryCandidates[0].evidence[0].quote',
+   repairAttempt:i,repairLimit:3,terminal:i===3});
+ }
+});
+
+for(const [mode,explicitIds] of [
+ ['clean sparse',false],['restore',false],['drop permission',false],['drop both',false],
+ ['restore',true],['drop permission',true],
+] as const){
+ test('repair boundary 3 / unified Coding anchor retry / '+mode+(explicitIds?' / explicit evidenceIds':''),async t=>{
+  const f=await autonomyFixture(t),{node}=f;
+  await node.sources.register({id:'coding',kind:'coding-agent',name:'Generated coding',deviceId:'fixture',platform:'macos'});
+  await node.sourcePipelines.configure('coding',{settleSeconds:0});
+  const source=await receive(node),[id]=source.ids,checkHost=await observeHostValidation(t,node);
+  const before=await permissions(f),base=products(id,false);
+  assert.deepEqual(source.ids,[id]);
+  const ranges=[owner,report].map(text=>({id,offset:source.page.text.indexOf(text),length:text.length}));
+  const selected=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.create({
+   evidenceIds:[id],evidenceRanges:ranges,recipes:[SINGLE_PASS_PERSONAL_RECIPE],contextTime,timeZone:'UTC',
+  }));
+  assert.deepEqual(selected.batches.map(b=>b.evidenceRanges),[ranges]);
+  const members=selected.batches[0].coverage;
+  assert.ok(members&&members.length===2);
+  const [one,two]=members;
+  const question={purpose:'permission',prompt:'May I share the workspace preference?',choices:[],
+   reason:'Sharing requires your permission.',evidence:[{id,quote:owner}]};
+  const coverage=[{key:'T01',state:'needs_owner_input',question}];
+  const quote='Automatic tests passed',offset=ranges[1].offset+report.indexOf(quote);
+  assert.ok(offset>ranges[1].offset);
+  const candidate={domain:'personal',title:'Test report',statement:'The assistant reports passing automatic tests. ['+id+']',
+   uncertainty:'Device checks remain unknown.',admission:{layer:'observation',attribution:'observed',reason:'Assistant report',scope:'This workspace'},
+   ...(explicitIds?{evidenceIds:[id]}:{}),evidence:[{id,quote,offset}]};
+  let unified=0;
+  f.respond(turn=>{
+   // Incomplete coverage can trigger a separate extraction. It cannot repair
+   // an already accepted, incorrect Coding artifact.
+   if(!turn.request.includes('FINAL UNIFIED RESPONSE CONTRACT')){
+    assert.ok(unified>0);
+    return {json:{memories:mode==='clean sparse'||mode==='drop both'?[]:[candidate],...(mode==='restore'?{coverage}:{})}};
+   }
+   assert.deepEqual(turn.members.map(({id,offset,length})=>({id,offset,length})),ranges);
+   const line=turn.seeds.flatMap(s=>s.anchoredText?.split('\n')??[]).find(line=>line.endsWith(report));
+   const match=line?.match(/^\[(S\d+)\] (.+)$/u);
+   assert.ok(match);
+   assert.equal(match[2],report);
+   const first=++unified===1;
+   if(mode==='clean sparse'||!first&&mode==='drop both')return {json:base};
+   const proof={anchor:match[1],quote,offset:first?ranges[1].offset:offset};
+   return {json:{...base,memoryCandidates:[{...candidate,evidence:[proof]}],...(first||mode==='restore'?{coverage}:{})}};
+  });
+  const job=await f.run(selected.id),artifacts=(await node.store.archive.page()).items.filter(item=>item.kind==='semantic');
+  const failures=node.diagnostics.events().items.filter(e=>e.event==='agent.output_validation_failed'&&e.validationPhase==='conversation');
+  if(mode!=='clean sparse')assert.partialDeepStrictEqual(failures[0],{
+   origin:'parser',problem:'invalid_anchor',repairAttempt:0,repairLimit:3,terminal:false,
+  });
+  await assertNoOwnerEffects(f,before);
+  if(mode.startsWith('drop')){
+   assert.equal(artifacts.length,0,'sparse completion must not erase a protected question during Coding repair');
+   assert.deepEqual([job.status,unified],['failed',4]);
+   assert.deepEqual(await node.memories.list(),[]);
+   assert.deepEqual(await f.checkpoints(),[]);
+   assert.deepEqual(await f.questions(job.id),[]);
+   return;
+  }
+  assert.equal(artifacts.length,1);
+  const artifact=await node.store.archive.get(artifacts[0].id);
+  assert.ok(artifact&&typeof artifact.metadata.runId==='string');
+  const {metadata}=artifact;
+  assert.equal(metadata.productsVersion,3);
+  if(mode==='clean sparse'){
+   checkHost(['accepted'],artifact.metadata.runId);
+   assert.deepEqual([job.status,unified],['completed',1]);
+   assert.deepEqual(metadata.memoryCoverage,[one,two].map(m=>({key:m.anchorKey,state:'no_candidates',candidateIndexes:[]})));
+   assert.deepEqual(await f.questions(job.id),[]);
+  }else{
+   checkHost(['parser','accepted'],artifact.metadata.runId);
+   assert.deepEqual([job.status,unified],['waiting_for_input',2]);
+   assert.deepEqual(metadata.memoryCoverage,[
+    {key:one.anchorKey,state:'needs_owner_input',question,candidateIndexes:[]},
+    {key:two.anchorKey,state:'checked',candidateIndexes:[0]},
+   ]);
+   assert.partialDeepStrictEqual(metadata.memoryCandidates,[{evidence:candidate.evidence}]);
+   if(explicitIds)assert.partialDeepStrictEqual(metadata.memoryCandidates,[{evidenceIds:[id]}]);
+   assert.deepEqual((await f.questions(job.id)).map(q=>[q.state,q.prompt]),[['open',question.prompt]]);
+   assert.deepEqual(job.batches[0].coverage?.map(c=>[c.offset,c.state]),[[ranges[0].offset,'needs_owner_input'],[ranges[1].offset,'checked']]);
+  }
+ });
+}

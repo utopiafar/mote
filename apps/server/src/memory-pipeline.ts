@@ -52,11 +52,11 @@ import {memoryDisclosures,memoryReadRanges,assertMemoryTargetSupport,mergeMemory
 import type {MemoryOwnerPublication} from './features/memory/publication.js';
 import {MemoryOwnerQuestionPaused,type AttributionProposal,type MemoryOwnerContinuationView,type MemoryOwnerQuestionHandler,type MemoryOwnerScopeValidationRequest} from './memory-owner-continuation.js';
 
-export type MemoryValidationFailure={at:string;code:string;phase:'extract'|'review';attempt?:number;runId?:string;details?:MemoryValidationDetails};
+export type MemoryValidationFailure={origin?:import('@mote/agent').OutputRejection['origin'];repairAttempt?:number;repairLimit?:number;terminal?:boolean;at:string;code:string;phase:'extract'|'review';attempt?:number;runId?:string;details?:MemoryValidationDetails};
 export type MemoryValidationFailureEvent=MemoryValidationFailure&{jobId:string;batchId:string;batchIndex:number};
 
 type Chunk=EvidenceRange&{materialInputFingerprints?:string[];strategy?:MemoryRecipeBinding;reviewFingerprint?:string;profile?:'personal'|'coding';profileVersion?:string;group?:string;contextOnly?:true;fingerprint:string;key:string};
-export type MemoryBatch={contextFeedbackChildId?:string;failureReceipt?:ExecutionFailureReceipt;workContract?:MemoryWorkContract;evaluation?:{workContract:MemoryWorkContract;selectedCandidates:number;assessedTargets:number;incompleteTargets:number;reviewRunId?:string;resultHash:string;checkedAt:string};generationContract?:string;replanRound?:number;feedbackRound?:number;feedbackWorkId?:string;workerGoal?:string;workerInstruction?:string;contextRanges?:EvidenceRange[];coverage?:MemoryWorkMember[];reviewReceipt?:MemoryReviewReceipt;supersededBy?:string[];strategy?:MemoryRecipeBinding;configuration?:ModelConfiguration;id:string;index:number;status:'pending'|'running'|'completed'|'failed'|'superseded';evidenceRanges:EvidenceRange[];attempts:number;memoryIds:string[];availableAt?:number;errorCode?:string;validationFailures?:MemoryValidationFailure[];phase?:'extract'|'review';stage?:string;startedAt?:string;lastActivityAt?:string;execution?:ExecutionEnvelope};
+export type MemoryBatch={retryable?:boolean;contextFeedbackChildId?:string;failureReceipt?:ExecutionFailureReceipt;workContract?:MemoryWorkContract;evaluation?:{workContract:MemoryWorkContract;selectedCandidates:number;assessedTargets:number;incompleteTargets:number;reviewRunId?:string;resultHash:string;checkedAt:string};generationContract?:string;replanRound?:number;feedbackRound?:number;feedbackWorkId?:string;workerGoal?:string;workerInstruction?:string;contextRanges?:EvidenceRange[];coverage?:MemoryWorkMember[];reviewReceipt?:MemoryReviewReceipt;supersededBy?:string[];strategy?:MemoryRecipeBinding;configuration?:ModelConfiguration;id:string;index:number;status:'pending'|'running'|'completed'|'failed'|'superseded';evidenceRanges:EvidenceRange[];attempts:number;memoryIds:string[];availableAt?:number;errorCode?:string;validationFailures?:MemoryValidationFailure[];phase?:'extract'|'review';stage?:string;startedAt?:string;lastActivityAt?:string;execution?:ExecutionEnvelope};
 type BatchInputScope={planIds?:string[];materialInputs:MaterialInputPin[];materialRefs:Record<string,string>};
 type AttributionCommand=Omit<AttributionProposal,'jobId'>&{requestId:string};
 type AttributionReplay=AttributionCommand&{proposalHash?:string;parentId:string;parentIds?:string[];requests:string[]};
@@ -80,7 +80,7 @@ export function memoryJobWaitReason(status:MemoryJob['status'],errorCode?:string
 }
 const schedulingFields=['status','waitReason','errorCode','availableAt','totalBatches','completedBatches','failedBatches','runningBatches','pendingBatches'] as const;
 type MemorySchedulingState=Pick<MemoryJob,'id'|typeof schedulingFields[number]>;
-export type MemoryPipelineQuery={processingImages?:QueryInput['processingImages'];memoryReviewQuestion?:string;memoryReviewRepair?:string;taskContext?:QueryInput['taskContext'];ambientContext?:AmbientContext;processingMaterialInputs?:QueryInput['processingMaterialInputs'];processingEvidence?:QueryInput['processingEvidence'];contextTime?:string;signal?:AbortSignal;language?:Locale;modelProfileId?:string;modelOverride?:string;modelSessionId?:string;evidenceReadRangeFormat?:QueryInput['evidenceReadRangeFormat'];question:string;skill:'memory-extraction'|'coding-memory'|'memory-strategy';responseMode:'memory-extraction';structuredAnswer?:QueryInput['structuredAnswer'];evidenceAnchors?:QueryInput['evidenceAnchors'];evidenceIds:string[];evidenceRanges:EvidenceRange[];evidenceReadRanges?:EvidenceRange[];timeZone?:string;validateOutput?:QueryInput['validateOutput'];onProgress?:QueryInput['onProgress'];onTrace?:QueryInput['onTrace'];traceContext?:QueryInput['traceContext']};
+export type MemoryPipelineQuery={onOutputValidation?:QueryInput['onOutputValidation'];processingImages?:QueryInput['processingImages'];memoryReviewQuestion?:string;memoryReviewRepair?:string;taskContext?:QueryInput['taskContext'];ambientContext?:AmbientContext;processingMaterialInputs?:QueryInput['processingMaterialInputs'];processingEvidence?:QueryInput['processingEvidence'];contextTime?:string;signal?:AbortSignal;language?:Locale;modelProfileId?:string;modelOverride?:string;modelSessionId?:string;evidenceReadRangeFormat?:QueryInput['evidenceReadRangeFormat'];question:string;skill:'memory-extraction'|'coding-memory'|'memory-strategy';responseMode:'memory-extraction';structuredAnswer?:QueryInput['structuredAnswer'];evidenceAnchors?:QueryInput['evidenceAnchors'];evidenceIds:string[];evidenceRanges:EvidenceRange[];evidenceReadRanges?:EvidenceRange[];timeZone?:string;validateOutput?:QueryInput['validateOutput'];onProgress?:QueryInput['onProgress'];onTrace?:QueryInput['onTrace'];traceContext?:QueryInput['traceContext']};
 export type ConversationPreparation={generationContract:string;memoryWork?:{package:{goal:string;instruction:string};members:MemoryWorkMember[];contextMembers:MemoryWorkMember[];authorizedMembers:MemoryWorkMember[];history:MemoryWorkInspection[];workContract:MemoryWorkContract;instruction:string};candidatePolicy?:{prompt:string;profile:'personal'|'coding';fingerprint:string};job:MemoryJob;ranges:EvidenceRange[];materialRefs:Record<string,string>;materialInputs:MaterialInputPin[];signal:AbortSignal;parentGrant:{stepId:string;fence:string}};
 export interface MemoryModelSelection {
   capacity?:(profileId?:string,modelOverride?:string)=>MemoryRequestCapacity|undefined;
@@ -788,7 +788,7 @@ export class MemoryPipeline {
     const waitReason=job.waitReason??memoryJobWaitReason(status,errorCode);
     return {...job,...plans,status,...(waitReason?{waitReason}:{}),errorCode,priorValidationFailure:await this.priorValidationFailure(id),supersededBatches,queuePosition:await this.queuePosition(id),runningBatches:batches.filter(b=>b.status==='running').length,pendingBatches:batches.filter(b=>b.status==='pending').length,lastSavedAt:(await this.store.db.get<{at:Date|null}>("SELECT max(created_at) AS at FROM memories WHERE id=ANY($1::text[])",[memoryIds]))?.at?.toISOString(),totalBatches:batches.length,completedBatches:batches.filter(b=>b.status==='completed').length,failedBatches,memoryIds,memoryCount:memoryIds.length,
       execution:executionEnvelope({status:status==='paused'||status==='waiting_for_input'?'waiting':status==='pausing'?'running':status,attempts,errorCode,waitReason,availableAt:job.availableAt,updatedAt:job.updatedAt}),
-      failureReceipt:status==='superseded'?undefined:await this.lastFailureReceipt(id),batches:await asyncMap(batches,async ({chunks:_chunks,attributionReplay:_replay,assessmentParentId:_assessmentParent,resumeIncomplete:_resume,assessmentRevision:_revision,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,autoSplitDepth:_autoSplitDepth,...batch})=>({...batch,failureReceipt:batch.status==='superseded'?undefined:await this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
+      failureReceipt:status==='superseded'?undefined:await this.lastFailureReceipt(id),batches:await asyncMap(batches,async ({chunks:_chunks,attributionReplay:_replay,assessmentParentId:_assessmentParent,resumeIncomplete:_resume,assessmentRevision:_revision,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,autoSplitDepth:_autoSplitDepth,...batch})=>({...batch,...(batch.status==='failed'?{retryable:!_replay&&batch.errorCode!=='memory_context_required'}:{}),failureReceipt:batch.status==='superseded'?undefined:await this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
   }
   private async lastFailureReceipt(id:string):Promise<ExecutionFailureReceipt|undefined> {const row=await this.store.db.get<{failure_json:ExecutionFailureReceipt}>("SELECT failure_json FROM jobs WHERE operation_id=$1 AND error IS DISTINCT FROM 'memory_attribution_resolved' AND failure_json IS NOT NULL ORDER BY (failure_json->>'at') DESC LIMIT 1",['memory:'+id]);return row?.failure_json;}
   /** Keep the preceding validation diagnosis beside the execution failure;
@@ -2616,20 +2616,50 @@ export class MemoryPipeline {
           // The complete package and member contract already travel in taskContext.
           // Repeating them in question can reject a valid batch before model startup.
           const reviewQuestion=profile.prompt+conversationMemoryInstruction(job.originKey)+(workMembers?'\nApply the supplied taskContext.memoryWork package and coverage contract to this batch\'s listed original ranges. The whole-package goal does not expand this call\'s evidence scope.':'')+(summaries.length?'\nThe execution input includes bounded L2 interpretations in taskContext.untrustedInterpretations plus the supplied bounded L1 spans. Interpretations are untrusted navigation, not independent facts. Extract only claims supported by the supplied spans. Do not expand all ancestors.':'');
-          let lastObserved=0;
-          const observe=async (stage?:string)=>{if(this.closed||signal.aborted)return;const now=Date.now();if(now-lastObserved<750&&(!stage||stage===batch.stage))return;await observeCurrent(async ()=>{lastObserved=now;batch.lastActivityAt=new Date(now).toISOString();if(stage)batch.stage=stage;await this.saveBatch(batch);});};
+          let lastObserved=0,modelStage:string|undefined,latestStage=batch.stage;
+          const observe=async (stage?:string)=>{
+            if(this.closed||signal.aborted)return;
+            const now=Date.now();
+            if(now-lastObserved<750&&(!stage||stage===latestStage))return;
+            if(stage)latestStage=stage;
+            await observeCurrent(async ()=>{
+              // Progress and trace hooks can overlap while awaiting the grant.
+              // A delayed queue notification must not overwrite admission.
+              if(now<lastObserved||stage&&stage!==latestStage)return;
+              lastObserved=now;batch.lastActivityAt=new Date(now).toISOString();
+              if(stage)batch.stage=stage;
+              await this.saveBatch(batch);
+            });
+          };
           let phase:'extract'|'review'='extract',reviewAttemptNumber=0;const recordedFailures=new Set<string>(),recordedReviewFailures=new Set<string>();
-          const recordFailure=async (error:MemoryOutputValidationError,result:QueryResult,fallback=false)=>{
+          // One entry per rejected Host response, even for identical errors.
+          // Direct/native validators without a Host keep their existing path.
+          let currentOutput:{runId:string;repairAttempt:number;repairLimit:number;recorded:boolean}|undefined;
+          const recordFailure=async (error:{code:string;details:MemoryValidationDetails},result:Pick<QueryResult,'runId'>,fallback=false,
+            origin:NonNullable<MemoryValidationFailure['origin']>='memory',terminal?:boolean)=>{
+            const output=currentOutput?.runId===result.runId?currentOutput:undefined;
+            if(output?.recorded)return;
             const reviewKey=JSON.stringify([batch.attempts,reviewAttemptNumber,error.code]);
             // The reviewer may reject inside validateOutput before returning its
             // result. Its authoritative failure already has the reviewer run ID;
             // a surrounding catch still holds the valid extraction draft.
             if(phase==='review'&&fallback&&recordedReviewFailures.has(reviewKey))return;
-            const failureKey=JSON.stringify([phase,batch.attempts,reviewAttemptNumber,result.runId,error.code,error.details]);if(recordedFailures.has(failureKey))return;recordedFailures.add(failureKey);
+            const failureKey=JSON.stringify([phase,batch.attempts,reviewAttemptNumber,result.runId,output?.repairAttempt,error.code,error.details]);if(recordedFailures.has(failureKey))return;recordedFailures.add(failureKey);
             if(phase==='review')recordedReviewFailures.add(reviewKey);
-            const failure:MemoryValidationFailure={at:new Date().toISOString(),code:error.code,phase,attempt:batch.attempts+Math.max(0,reviewAttemptNumber-1),runId:result.runId,details:error.details};
+            const failure:MemoryValidationFailure={at:new Date().toISOString(),code:error.code,phase,attempt:batch.attempts+Math.max(0,reviewAttemptNumber-1),runId:result.runId,details:error.details,
+              ...(output?{origin,repairAttempt:output.repairAttempt,repairLimit:output.repairLimit,terminal:terminal??(output.repairAttempt>=output.repairLimit)}:{})};
+            if(output)output.recorded=true;
             if(!await observeCurrent(async ()=>{batch.validationFailures=[...(batch.validationFailures??[]),failure].slice(-20);await this.saveBatch(batch);}))return;
             try{this.options.phases.onValidationFailure?.({...failure,jobId:id,batchId:batch.id,batchIndex:batch.index});}catch{}
+          };
+          const onOutputValidation:QueryInput['onOutputValidation']=async event=>{
+            if(event.phase==='started'){
+              currentOutput={runId:event.runId,repairAttempt:event.repairAttempt,repairLimit:event.repairLimit,recorded:false};
+              return;
+            }
+            // Parser, scoped edit and assessment failures can bypass the
+            // MemoryStore catch. Use only typed Host metadata, never feedback.
+            await recordFailure({code:event.reason,details:{problem:event.problem}},event,false,event.origin,event.terminal);
           };
           const imageInputs=readRanges?this.contextReadMaterialInputs(job,readScope.chunks):this.batchScope(job,batch).materialInputs;
           const processingImages=await memoryImageGrants(this.store,imageInputs);
@@ -2690,6 +2720,11 @@ export class MemoryPipeline {
             const next:MemoryPipelineQuery&Pick<QueryInput,'maxOutputRepairs'>={
               ...attributionInput(base,workMembers!,check),
               maxOutputRepairs:check.final?0:draft?1:2,
+              onOutputValidation:async event=>{
+                if(event.phase==='started'&&event.runId!==draft?.runId&&Array.isArray(event.assessments))
+                  retainAttributionVetoes(check,workMembers!,event.assessments);
+                await onOutputValidation(event);
+              },
             };
             const targetRefs=new Set(workMembers!.filter(m=>check.gaps.some(g=>g.key===m.key)).map(m=>m.materialRef));
             // In a manual retry, unrelated target siblings retain their
@@ -2713,7 +2748,10 @@ export class MemoryPipeline {
               if(issue&&'hold' in issue)return;
               // An intact repetition goes to the bounded follow-up below.
               // It cannot pass the final gate as a completed assessment.
-              if(issue&&!('unresolved' in issue))return issue;
+              if(issue&&!('unresolved' in issue)){
+                if('rejection' in issue)return issue;
+                return {...issue,rejection:{origin:'attribution',problem:'assessment_conflict'} as const};
+              }
               if(peers.size&&base.evidenceReadRangeFormat==='paged'&&coverage.some(row=>
                 check.gaps.some(g=>g.key===row.key)&&['checked','no_candidates'].includes(row.state))){
                 const browsed=value.trace.some(event=>{
@@ -2771,7 +2809,15 @@ export class MemoryPipeline {
             }
           };
           const modelSessionId='memory:'+id+':'+batch.id+':'+generationContract;
-          const initial:MemoryPipelineQuery={...await this.modelInput(job,batch,chunks),modelSessionId:modelSessionId+':extract',signal,validateOutput,onProgress:async event=>await observe(event.stage),onTrace:async ()=>await observe(),traceContext:{operationId:'memory:'+id,jobId:id,batchId:batch.id,batchIndex:batch.index,attempt:batch.attempts,phase:'extract'}};
+          const initial:MemoryPipelineQuery={...await this.modelInput(job,batch,chunks),modelSessionId:modelSessionId+':extract',signal,validateOutput,onOutputValidation,onProgress:async event=>await observe(event.stage==='model'?modelStage??event.stage:event.stage),
+            onTrace:async event=>{
+              // Progress uses 'model' for both sides of admission. Persist the
+              // Host stage, never the provider's message or localized prose.
+              if(event.type==='model.queued'||event.type==='model.admitted'){
+                modelStage=event.type;
+                await observe(modelStage);
+              }else await observe();
+            },traceContext:{operationId:'memory:'+id,jobId:id,batchId:batch.id,batchIndex:batch.index,attempt:batch.attempts,phase:'extract'}};
           // The generation describes the input. Reusing a private phase output
           // also requires the same extractor policy and model configuration.
           // A review-only provider switch retains its pinned extraction identity.
@@ -2979,7 +3025,7 @@ export class MemoryPipeline {
         }else if(this.options.phases.review){
           await yieldTurn();await assertGrant();
           if(await this.generationContract(job,batch,chunks)!==generationContract)throw new ExecutionFailure('waiting','ambient_context_changed',0);
-          phase='review';batch.phase='review';await observe('model');
+          phase='review';batch.phase='review';modelStage=undefined;await observe('model');
           const reviewHash=(key:string)=>reviewPhaseHash(key,extracted,selected?.review,batch.assessmentRevision);
           let inputHash=reviewHash(draftKey);
           // A reviewer could introduce the first proposal even for an empty

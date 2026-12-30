@@ -1086,7 +1086,15 @@ export class JobQueue {
    if(step.state==='superseded')throw new ExecutionFailure('stale','input_changed');
    if(step.state==='cancelled')throw new ExecutionFailure('permanent','cancelled');
    if(step.state==='blocked')throw retainFailureContext(new ExecutionFailure('blocked',step.error??'step_blocked'),{causeStepId:step.id,causeCode:step.error??'step_blocked',causeState:step.state});
-   if(step.state==='failed')throw retainFailureContext(new ExecutionFailure('permanent',step.error??'step_failed',options.missingDurableResultCode?Math.max(0,step.availableAt-this.now()):undefined),{...failureContext(failure),causeStepId:step.id,causeCode:step.error??'step_failed',causeState:step.state});
+   if(step.state==='failed'){
+    // The public step code groups distinct parser and domain rejections.
+    // Reuse the child's typed cause even when replaying a durable failure.
+    const context=failureContext(failure);
+    const prior=step.error==='invalid_model_output'&&!context.causeCode?await this.failure(step.id):undefined;
+    const cause=step.error==='invalid_model_output'?context.causeCode??prior?.causeCode:undefined;
+    throw retainFailureContext(new ExecutionFailure('permanent',step.error??'step_failed',options.missingDurableResultCode?Math.max(0,step.availableAt-this.now()):undefined),
+      {...context,runId:context.runId??prior?.runId,causeStepId:step.id,causeCode:cause??step.error??'step_failed',causeState:step.state});
+   }
    if(failure)throw failure;
    throw new ExecutionFailure('waiting','step_pending',Math.max(1000,step.availableAt-this.now()));
   }finally{options.signal.removeEventListener('abort',abort);await dispose();}

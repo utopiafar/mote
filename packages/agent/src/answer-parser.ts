@@ -181,7 +181,7 @@ function parseStreamedMarkdownEnvelope(raw: string): {answer: string; draft?: un
   return {answer: body, ...(draft !== undefined ? {draft} : {}), ...(rememberCurrentMessage !== undefined ? {rememberCurrentMessage} : {})};
 }
 
-export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean;streamMarkdown?:boolean;evidenceAnchors?:readonly EvidenceAnchor[];extraCitationText?:string} = {}) {
+export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean;strictAnchorQuotes?:boolean;streamMarkdown?:boolean;evidenceAnchors?:readonly EvidenceAnchor[];extraCitationText?:string} = {}) {
   if (options.streamMarkdown) {
     const markdown = parseStreamedMarkdownEnvelope(raw);
     if (markdown) {
@@ -189,8 +189,8 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
       let rawAnswerBytes: number | undefined;
       if (options.evidenceAnchors?.length) {
         rawAnswerBytes = Buffer.byteLength(answerText);
-        const expanded = expandEvidenceAnchors(answerText, options.evidenceAnchors);
-        if (!expanded.ok) throw new AgentResponseError(expanded.feedback, 'host_validation');
+        const expanded = expandEvidenceAnchors(answerText, options.evidenceAnchors, options.strictAnchorQuotes);
+        if (!expanded.ok) throw new AgentResponseError(expanded.feedback, 'host_validation',false,undefined,undefined,{origin:'parser',problem:'invalid_anchor'});
         if (expanded.changed) answerText = expanded.text;
       }
       const citationSource = options.extraCitationText ? `${answerText}\n${options.extraCitationText}` : answerText;
@@ -285,9 +285,9 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
   let rawAnswerBytes: number | undefined;
   if (options.evidenceAnchors?.length) {
     rawAnswerBytes = Buffer.byteLength(answerText);
-    const expanded = expandEvidenceAnchors(answerText, options.evidenceAnchors);
+    const expanded = expandEvidenceAnchors(answerText, options.evidenceAnchors, options.strictAnchorQuotes);
     if (!expanded.ok) {
-      throw new AgentResponseError(expanded.feedback, 'host_validation');
+      throw new AgentResponseError(expanded.feedback, 'host_validation',false,undefined,undefined,{origin:'parser',problem:'invalid_anchor'});
     }
     if (expanded.changed) answerText = expanded.text;
     expandedAnchorIds = expanded.expandedIds;

@@ -114,7 +114,7 @@ export class AgentResponseError extends Error {
   readonly statusCode = 502;
   readonly requiresToolUse: boolean;
   readonly requiredTool?: HostOutputIssue['requiredTool'];
-  constructor(message: string, readonly reason: AgentResponseReason = 'invalid_response', required: boolean | HostOutputIssue['requiredTool'] = false, readonly diagnostic?: FailureDiagnostics, readonly memoryRepair?: import('./host/memory-output-edits.js').MemoryRepairScope) {
+  constructor(message: string, readonly reason: AgentResponseReason = 'invalid_response', required: boolean | HostOutputIssue['requiredTool'] = false, readonly diagnostic?: FailureDiagnostics, readonly memoryRepair?: import('./host/memory-output-edits.js').MemoryRepairScope, readonly rejection?:HostOutputIssue['rejection']) {
     super(message);
     this.name = "AgentResponseError";
     this.requiresToolUse = Boolean(required);
@@ -159,7 +159,7 @@ export async function validateHostOutput(input:Pick<QueryInput, 'validateOutput'
   const issue=await input.validateOutput?.(answer);
   if(issue){
     reportTrace(input,{type:'validation.host_rejected',runId:answer.runId,stage:'validating',status:'rejected',payload:{code:issue.code,feedback:issue.feedback}});
-    throw new AgentResponseError(`${issue.code}: ${issue.feedback}`,'host_validation',issue.requiredTool ?? (issue.requiresToolUse===true),undefined,issue.memoryRepair);
+    throw new AgentResponseError(`${issue.code}: ${issue.feedback}`,'host_validation',issue.requiredTool ?? (issue.requiresToolUse===true),undefined,issue.fieldRepair??issue.memoryRepair,issue.rejection??{origin:'memory'});
   }
 }
 

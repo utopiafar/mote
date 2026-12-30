@@ -85,7 +85,7 @@ export interface QueryExecutionContext {
   taskSelection?:import('./tasks/descriptor.js').TaskSelection;
   /** Trusted product contract. Only products with their own complete evidence
    * validator may accept an object without the ordinary answer envelope. */
-  structuredAnswer?:{instructions:string;allowBare?:true};
+  structuredAnswer?:{instructions:string;allowBare?:true;strictAnchorQuotes?:true};
   /** Opt-in host-owned deterministic segment anchors ([S01], [S02], ...) for
    * compact verbatim evidence grounding without copying long substrings. */
   evidenceAnchors?:boolean;
@@ -162,17 +162,31 @@ export interface QueryGrants {
   historicalSelection?:{evidenceIds?:string[];anchorEvidenceIds?:string[]};
 }
 
+export type OutputRejection = {
+  origin: 'memory' | 'attribution' | 'parser' | 'repair';
+  problem?: import('./types.js').AgentResponseReason | 'invalid_anchor' | 'invalid_patch' | 'missing_assessment' | 'assessment_conflict';
+};
+export type OutputValidation = {runId:string;repairAttempt:number;repairLimit:number} & (
+  | {phase:'started'; assessments?:unknown}
+  | ({phase:'failed'; reason:import('./types.js').AgentResponseReason; terminal:boolean} & OutputRejection)
+);
+
 export interface HostOutputIssue {
+  rejection?:OutputRejection;
   code:string;
   feedback:string;
   requiresToolUse?:boolean;
   /** Host-selected read required before retrying. This grants no tool or evidence access. */
   requiredTool?:'context_evidence_catalog'|'read_image';
+  fieldRepair?:import('./host/memory-output-edits.js').MemoryRepairScope;
   memoryRepair?:import('./host/memory-output-edits.js').MemoryRepairScope;
 }
 
 /** Host callbacks; observation never grants model authority. */
 export interface QueryHooks {
+  /** Local validation lifecycle. Untrusted assessment rows can restrict an
+   * active challenge only. They never enter trace or diagnostic metadata. */
+  onOutputValidation?:(event:OutputValidation)=>void|Promise<void>;
   onContextCapabilities?:(snapshot:readonly {name:string;version:string;fingerprint:string}[])=>void;
   /** Host-local receipts of exactly delivered original ranges; never model output. */
   onEvidence?: (records:readonly ContextRecord[])=>void;
