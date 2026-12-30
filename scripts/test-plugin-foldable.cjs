@@ -28,6 +28,7 @@ function bounded(label, pending, ms = 5000) {
 
 function fixtureServer(requests, errors, fixture) {
   const respond = pluginFixture(fixture);
+  let owner, revoked = false;
   // Pause just the next matching request, before its effects become visible to other reads.
   // All other requests (including a different day's detail) keep flowing.
   let pending;
@@ -60,6 +61,11 @@ function fixtureServer(requests, errors, fixture) {
         const body = raw ? JSON.parse(raw) : undefined;
         const request = { method: req.method, path, query: Object.fromEntries(url.searchParams), body };
         requests.push(request);
+        owner ??= req.headers.authorization;
+        if (fixture?.chat) {
+          assert.ok(owner && req.headers.authorization === owner, 'Navigation must stay on the original connection');
+          assert.ok(!revoked || req.method === 'GET', 'Write after the connection was revoked');
+        }
         if (pending?.method === req.method && pending.path === path) {
           const gate = pending;
           pending = undefined;
@@ -67,6 +73,8 @@ function fixtureServer(requests, errors, fixture) {
           await gate.resume.promise;
         }
         const data = respond(url, req.method, body);
+        request.status = res.statusCode = data.statusCode ?? 200;
+        if (request.status === 401) revoked = true;
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify(data));
         return;
@@ -83,14 +91,22 @@ function fixtureServer(requests, errors, fixture) {
       res.writeHead(500).end();
     }
   });
-  return { server, duringRequest };
+  // Replay only a GET from this journey, bypassing both the page cache and its drafts.
+  async function readBack({ method, path, query }) {
+    assert.ok(method === 'GET' && owner && !revoked);
+    const response = await fetch('http://127.0.0.1:' + server.address().port + path + '?' + new URLSearchParams(query),
+      { headers: { Authorization: owner }, cache: 'no-store', signal: AbortSignal.timeout(2000) });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  return { server, duringRequest, readBack };
 }
 
 // A new partition and API per journey, but the same live document throughout
 // each fold. No replacement DOM, stylesheet, dimensions or ResizeObserver.
 async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'android', fixture, run }) {
   const requests = [], errors = [];
-  const { server, duringRequest } = fixtureServer(requests, errors, fixture);
+  const { server, duringRequest, readBack } = fixtureServer(requests, errors, fixture);
   const win = new BrowserWindow({ width: 1380, height: 960, frame: false,
     webPreferences: { partition: randomUUID(), sandbox: true, contextIsolation: true, nodeIntegration: false } });
   const wc = win.webContents;
@@ -171,12 +187,14 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     await insertText(text);
     await until((s, value) => document.querySelector(s).value === value, selector, text);
   };
-  const enter = async () => {
-    for (const type of ['rawKeyDown', 'keyUp']) {
-      await send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+  const press = async (code, windowsVirtualKeyCode, text) => {
+    for (const type of text ? ['rawKeyDown', 'char', 'keyUp'] : ['rawKeyDown', 'keyUp']) {
+      await send('Input.dispatchKeyEvent', { type, key: text ?? code, code, windowsVirtualKeyCode,
+        ...(type === 'char' && { text }) });
     }
     await frames();
   };
+  const enter = () => press('Enter', 13);
   const change = async (selector, value) => {
     await target(selector);
     await evaluate((s, v) => {
@@ -215,7 +233,7 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     assert.equal(await evaluate(() => document.documentElement.lang), lang);
     assert.equal(await evaluate(() => Boolean(document.querySelector('.main > .topbar'))), embed !== 'mobile');
     await bounded('interactions on ' + route, run({
-      evaluate, resize, insets, ready, until, frames, target, tap, type, insertText, enter, change, back, requests, duringRequest,
+      evaluate, resize, insets, ready, until, frames, target, tap, type, insertText, enter, press, change, back, requests, duringRequest, readBack,
     }), 20000);
     assert.deepEqual(errors, []);
   } catch (error) {
@@ -956,10 +974,154 @@ control(climate, 'Chinese postcard Close returns to the selected heatmap', page 
 regression(climate, 'English postcard dismissal reads Close and returns to the selected heatmap',
   page => closePostcard(page, /^Close\b/), { lang: 'en' });
 
+// --state-only isolates the three save races and their controls.
+const stateStart = cases.length;
+
+async function openNote(page) {
+  await page.resize(1024, 720);
+  await page.ready('.cm-drawer .cm-act-item');
+  await selectDay(page, day12);
+  const date = await page.evaluate(() => document.querySelector('.cm-drawer-date').textContent);
+  return page.requests.find(r => r.method === 'GET' && r.path === '/api/climate-map/day/' + date);
+}
+
+async function navigateAfterSave(page, when) {
+  const detail = await openNote(page);
+  const first = 'Morning walk', final = 'Evening walk';
+  const submissions = () => writes(page.requests).map(r => [r.method, r.path, r.body.ownerNote, r.status]);
+  const expected = [first, final].map(note => ['PUT', detail.path, note, 200]);
+  const openChat = async () => {
+    await page.tap('.cm-drawer > button.cm-btn');
+    await page.ready(when === 'revoked' ? '.content[data-page=ask][data-session=signed-out] .settings-sign-in'
+      : '.content[data-page=ask][data-session=ready] .conversation-layout[aria-busy=false]');
+    assert.equal(await page.evaluate(() => !!document.querySelector('.cm-root')), false);
+  };
+
+  await page.type(draft, first);
+  await page.duringRequest('GET', detail.path, () => page.tap(saveNote), async () => {
+    assert.deepEqual(submissions(), [expected[0]]);
+    await page.type(draft, final, { replace: true });
+    await page.tap(saveNote);
+    if (when !== 'settled') await openChat();
+  });
+  if (when === 'revoked') {
+    await page.frames();
+    const expired = page.requests.findIndex(r => r.status === 401);
+    assert.ok(expired >= 0);
+    assert.deepEqual(writes(page.requests.slice(expired + 1)), [], 'A revoked API cannot drain queued saves');
+    return;
+  }
+  if (when === 'settled') {
+    await page.ready('.cm-status-msg');
+    await openChat();
+  }
+  // Give a queued PUT time to settle while still in Chat. Always read the
+  // persisted revision, even if the write never arrived.
+  const end = Date.now() + 2000;
+  while (!writes(page.requests)[1]?.status && Date.now() < end) await delay(35);
+  const persisted = (await page.readBack(detail)).ownerNote;
+  await page.evaluate(() => history.back());
+  await page.ready('.content[data-page=climate-map][data-session=ready] .cm-drawer .cm-act-item');
+  await selectDay(page, day12);
+  const displayed = await page.evaluate(s => document.querySelector(s).value, draft);
+  assert.deepEqual({ submissions: submissions(), persisted, displayed }, { submissions: expected, persisted: final, displayed: final });
+}
+
+const withChat = { fixture: { chat: true } };
+control(climate, 'two completed saves survive a trip to Chat and back', page => navigateAfterSave(page, 'settled'), withChat);
+control(climate, 'a revoked connection cannot submit a queued note after sign-out',
+  page => navigateAfterSave(page, 'revoked'), { embed: '', fixture: { chat: 'revoked' } });
+regression(climate, 'switching to Chat during the first save refresh preserves the second save for the same owner',
+  page => navigateAfterSave(page, 'pending'), withChat);
+
+async function rejectNote(page, switchDay) {
+  const detail = await openNote(page);
+  const invalid = 'x'.repeat(1001);
+  const feedback = () => page.evaluate(() => {
+    const alert = document.querySelector('.cm-root [role=alert]');
+    return { error: alert?.checkVisibility() ? alert.innerText.trim() : '', saved: !!document.querySelector('.cm-status-msg') };
+  });
+  await page.type(draft, invalid);
+  await page.duringRequest('PUT', detail.path, () => page.tap(saveNote), async ({ body }) => {
+    assert.equal(body.ownerNote, invalid);
+    if (switchDay) await selectDay(page, '[data-climate-day$="-11"]');
+  });
+  // Weather controls remain disabled across days until the pending save settles.
+  await page.ready('.cm-drawer .cm-weather-opt:enabled');
+  assert.equal(writes(page.requests)[0].status, 400);
+  assert.equal((await page.readBack(detail)).ownerNote, '');
+  if (switchDay) {
+    assert.deepEqual(await feedback(), { error: '', saved: false });
+    assert.equal(await page.evaluate(s => document.querySelector(s).value, draft), '');
+    await selectDay(page, day12);
+  }
+  assert.equal(await page.evaluate(s => document.querySelector(s).value, draft), invalid);
+  const { error, saved } = await feedback();
+  assert.equal(saved, false);
+  assert.ok(error, 'The rejected draft must have a visible failure on its own day');
+  await page.type(draft, 'Corrected note', { replace: true });
+  await page.tap(saveNote);
+  await page.ready('.cm-status-msg');
+  assert.deepEqual(await feedback(), { error: '', saved: true });
+  assert.equal((await page.readBack(detail)).ownerNote, 'Corrected note');
+  assert.deepEqual(writes(page.requests).map(r => [r.method, r.path, r.status]),
+    [['PUT', detail.path, 400], ['PUT', detail.path, 200]]);
+}
+
+control(climate, 'a rejected note on the current day shows its error and can be corrected', page => rejectNote(page, false));
+regression(climate, 'a rejection while viewing another day follows the draft back to its own day', page => rejectNote(page, true));
+
+async function editConfirmedEntry(page, switchFilter) {
+  const form = '#sp-ledger .sp-row.confirmed .sp-form';
+  const edit = '#sp-ledger .sp-row.confirmed button[aria-label=Edit]';
+  const amount = form + ' input[name=amount]';
+  const save = form + ' button[type=submit]';
+  await page.resize(1024, 720);
+  await page.type('.sp-search input', 'Stationery');
+  await page.until(() => document.querySelectorAll('#sp-ledger .sp-row').length === 1);
+  const month = await page.evaluate(() => document.querySelector('.sp-month input').value);
+  const summary = page.requests.find(r => r.path === '/api/plugins/spending-ledger/summary' && r.query.from === month + '-01');
+  const id = 'row-' + month + '-12';
+  const path = '/api/plugins/spending-ledger/entries/' + id;
+  await page.tap(edit);
+  // Tab through currency to the native category picker and type H for Health.
+  await page.tap(amount);
+  await page.press('Tab', 9);
+  await page.press('Tab', 9);
+  assert.ok(await page.evaluate(s => document.activeElement === document.querySelector(s).elements.category, form));
+  await page.press('KeyH', 72, 'h');
+  await page.duringRequest('PATCH', path, () => page.tap(save), async ({ body }) => {
+    assert.equal(body.category, 'health');
+    if (switchFilter) {
+      await page.tap('#sp-ledger [data-choice=detected]');
+      await page.ready('#sp-ledger .sp-empty');
+      await page.tap('#sp-ledger [data-choice=all]');
+      await page.ready('#sp-ledger .sp-row.confirmed');
+    }
+  });
+  // The refreshed chart reflects the saved row independently of the editor.
+  await page.ready('.sp-legend [data-category=health]');
+  if (!await page.evaluate(s => !!document.querySelector(s), form)) await page.tap(edit);
+  await page.type(amount, '43', { replace: true });
+  await page.tap(save);
+  await page.until(() => document.querySelector('#sp-ledger .sp-row-total strong')?.textContent === 'CNY 43.00');
+  assert.deepEqual(writes(page.requests).map(r => [r.method, r.path, r.status]), [['PATCH', path, 200], ['PATCH', path, 200]]);
+  const entry = (await page.readBack(summary)).entries.find(row => row.id === id);
+  assert.deepEqual([entry.merchant, entry.amount, entry.category], ['Stationery', 43, 'health'],
+    'Changing only the amount must preserve the category saved by the first PATCH');
+}
+
+const withEntryEdit = { lang: 'en', fixture: { editEntry: true } };
+control(ledger, 'an amount edit preserves the category saved before reopening the row',
+  page => editConfirmedEntry(page, false), withEntryEdit);
+regression(ledger, 'Pending then All during a category save cannot undo it on the next amount edit',
+  page => editConfirmedEntry(page, true), withEntryEdit);
+
 async function main() {
   assert.equal(JSON.parse(readFileSync(join(bundle, 'build-info.json'), 'utf8')).embedded, true);
   let failed = 0;
-  const selected = process.argv.includes('--mobile-only') ? cases.slice(mobileStart)
+  const selected = process.argv.includes('--state-only') ? cases.slice(stateStart)
+    : process.argv.includes('--mobile-only') ? cases.slice(mobileStart, stateStart)
     : process.argv.includes('--review-only') ? cases.slice(reviewStart, mobileStart) : cases;
   for (const item of selected) {
     if (process.argv.includes('--controls') && !item.control) continue;

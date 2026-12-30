@@ -1,6 +1,7 @@
 // Generated Central responses for the embedded bundle. Use the dates the pages
 // actually request, including the previous month fetched by the ledger.
 const captureId = '10000000-0000-4000-8000-000000000012';
+const chatId = '10000000-0000-4000-8000-000000000001';
 const project = 'GeneratedCrossPlatformCalendarSynchronizationPerformanceInvestigation';
 const topic = 'CrossPlatformCalendarSynchronization';
 const endpoints = [
@@ -87,13 +88,17 @@ function pulseMonth(period, timeZone, compareMode, counts) {
   };
 }
 
-function spending(range, saved, evidenceRows) {
+function spending(range, saved, evidenceRows, ledgerRows) {
   const entries = ['Stationery', 'Cafe'].map((merchant, i) => {
     const date = range.from.slice(0, 8) + (12 + i);
+    const id = 'row-' + date;
+    if (ledgerRows.has(id)) return ledgerRows.get(id);
     const at = date + 'T10:00:00Z';
-    return { id: 'row-' + date, merchant, date, occurredAt: at, amount: 28 + i, currency: 'CNY', category: i ? 'dining' : 'shopping',
+    const row = { id, merchant, date, occurredAt: at, amount: 28 + i, currency: 'CNY', category: i ? 'dining' : 'shopping',
       channel: 'Card', status: 'confirmed', evidenceId: captureId, evidenceExcerpt: 'Generated receipt for ' + merchant,
       itemSummary: i ? 'Coffee' : 'Notebook', source: 'inferred', ownerNote: '', createdAt: at, updatedAt: at };
+    ledgerRows.set(id, row);
+    return row;
   });
   for (let i = 1; i < evidenceRows; i++) {
     const merchant = 'Bookstore ' + (i + 1);
@@ -132,8 +137,9 @@ function allocation(range, category) {
       focusInsight: '连续专注 90 分钟', source: 'inferred', analyzedAt: at, updatedAt: at }] };
 }
 
-function pluginFixture({ analysis = false, manualEntry = false, longEvidence = false } = {}) {
+function pluginFixture({ analysis = false, manualEntry = false, longEvidence = false, chat = false, editEntry = false } = {}) {
   const edits = new Map();
+  const ledgerRows = new Map();
   const saved = [];
   const evidenceRows = longEvidence ? 16 : 1;
   const counts = { records: longEvidence ? evidenceRows : 3, memories: 0, milestones: 1, insights: 1 };
@@ -143,6 +149,7 @@ function pluginFixture({ analysis = false, manualEntry = false, longEvidence = f
     const { year, month, tz, period, compare, from, to, date } = Object.fromEntries(url.searchParams);
     const range = { from, to, today: to, timeZone: tz, modelConfigured: false };
     if (method === 'PUT' && path.startsWith('/api/climate-map/day/')) {
+      if (body.ownerNote?.length > 1000) return { statusCode: 400, error: 'validation' };
       const day = path.split('/').at(-1);
       edits.set(day, { ...edits.get(day), ...body });
     } else if (analysis && method === 'POST' && path === '/api/climate-map/analyze') {
@@ -150,6 +157,10 @@ function pluginFixture({ analysis = false, manualEntry = false, longEvidence = f
       const day = body.date ?? body.year + '-' + String(body.month).padStart(2, '0') + '-12';
       edits.set(day, { ...edits.get(day), analyzed: true, weather: 'tense' });
       return { analyzed: [climateDay(day, today, edits)], skipped: [], failed: [] };
+    } else if (editEntry && method === 'PATCH' && path.startsWith('/api/plugins/spending-ledger/entries/')) {
+      const entry = ledgerRows.get(path.split('/').at(-1));
+      if (!entry) throw Error('Unknown ledger entry ' + path);
+      return Object.assign(entry, body);
     } else if (manualEntry && method === 'POST' && path === '/api/plugins/spending-ledger/entries') {
       const at = body.date + 'T12:00:00Z';
       const entry = { ...body, id: 'manual-' + saved.length, channel: body.channel ?? 'Manual', occurredAt: at,
@@ -160,6 +171,12 @@ function pluginFixture({ analysis = false, manualEntry = false, longEvidence = f
       category = body.category;
       return { ok: true };
     } else if (method !== 'GET') throw Error('Unexpected write to ' + path);
+    if (chat) {
+      if (path === '/api/conversations/main') return chat === 'revoked'
+        ? { statusCode: 401, error: 'connection_revoked' } : { id: chatId };
+      if (path === '/api/conversations/' + chatId) return { id: chatId, scope: {}, revision: 1, turns: [], nextCursor: null };
+      if (path === '/api/conversations/' + chatId + '/assistant-tasks') return { items: [] };
+    }
     if (path.startsWith('/api/climate-map/day/')) return climateDay(path.split('/').at(-1), today, edits);
     switch (path) {
       case '/api/nav-state': return { revisions: {}, badges: { ideas: 0, connections: false } };
@@ -189,7 +206,7 @@ function pluginFixture({ analysis = false, manualEntry = false, longEvidence = f
       case '/api/plugins/life-pulse/summary': return pulseMonth(period, tz, compare, counts);
       case '/api/plugins/life-pulse/evidence': return { date, timeZone: tz, counts,
         items: Array.from({ length: evidenceRows }, (_, i) => pulseEvidence(date, i)), brief: null };
-      case '/api/plugins/spending-ledger/summary': return spending(range, saved, evidenceRows);
+      case '/api/plugins/spending-ledger/summary': return spending(range, saved, evidenceRows, ledgerRows);
       case '/api/plugins/browsing-footprint/summary': return browsing(range);
       case '/api/plugins/time-allocation/summary': return allocation(range, category);
       default: throw Error('Unexpected read of ' + path);

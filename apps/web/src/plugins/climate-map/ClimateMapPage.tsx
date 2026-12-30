@@ -22,6 +22,7 @@ import { resources } from '../../resource-cache';
 import { useEventsStream } from '../../lib/events-stream';
 import { useOverlayBack } from '../../useOverlayBack';
 import { useResource } from '../../useResource';
+import { climateNotes, type NoteState } from './note-scope';
 import {
   activityCategoryLabel,
   downloadPostcardPng,
@@ -70,6 +71,26 @@ function dayCacheKey(tz: string, date: string): string {
 // Supplying a lifecycle signal replaces the API client's default deadline.
 function requestSignal(scope: AbortSignal): AbortSignal {
   return AbortSignal.any([scope, AbortSignal.timeout(180_000)]);
+}
+
+function invalidatePeriods(api: Api) {
+  resources(api).invalidate(key => key.startsWith('/api/climate-map/month') || key.startsWith('/api/climate-map/year'));
+}
+
+async function writeDay(api: Api, tz: string, date: string, change: ClimateDayPatch | 'confirm',
+  signal: AbortSignal, current?: () => boolean) {
+  const path = `/api/climate-map/day/${encodeURIComponent(date)}`;
+  const request = requestSignal(signal);
+  const updated = change === 'confirm'
+    ? await api.request<ClimateDayRecord>(`${path}/confirm?tz=${encodeURIComponent(tz)}`, { method: 'POST', body: '{}', signal: request })
+    : await api.request<ClimateDayRecord>(path, { method: 'PUT', body: JSON.stringify({ ...change, timeZone: tz }), signal: request });
+  if (signal.aborted || (current && !current())) return;
+  getDayCache(api).delete(dayCacheKey(tz, date));
+  // A fast return may have already read the old day into a new drawer.
+  const page = climateNotes(api).page;
+  if (page?.timeZone === tz) return page.refresh(updated, signal);
+  invalidatePeriods(api);
+  return updated;
 }
 
 function climateMonthPath(year: number, month: number, tz: string): string {
@@ -277,8 +298,10 @@ export function ClimateMapPage({
 
   const [analyzing, setAnalyzing] = useState(false);
   const [savingOther, setSavingOther] = useState(false);
-  const [submittedNotes, setSubmittedNotes] = useState<ReadonlyMap<string, string>>(() => new Map());
-  const saving = savingOther || submittedNotes.size > 0;
+  const noteScope = climateNotes(api);
+  const [noteSnapshot, setNoteSnapshot] = useState<NoteState & { api: Api }>();
+  const submittedNotes = noteSnapshot?.api === api ? noteSnapshot : noteScope;
+  const saving = savingOther || submittedNotes.pending.size > 0;
   const [error, setError] = useState('');
   const [statusNote, setStatusNote] = useState<string | { date: string; ownerNote: string }>('');
 
@@ -307,21 +330,18 @@ export function ClimateMapPage({
   const revealOnSelection = useRef(false);
   const activeDate = useRef(selectedDate);
   const saveScope = useRef<AbortController | null>(null);
-  const pendingNotes = useRef(new Map<string, string>());
   const analyzeControllerRef = useRef<AbortController | null>(null);
   const ensuredMonthsRef = useRef(new Set<string>());
   useLayoutEffect(() => {
     const scope = new AbortController();
     saveScope.current = scope;
     setSavingOther(false);
-    setSubmittedNotes(new Map());
     setAnalyzing(false);
     setStatusNote('');
     setStampOpen(false);
     setStampNote('');
     return () => {
       scope.abort();
-      pendingNotes.current.clear();
       analyzeControllerRef.current?.abort();
       dayReqRef.current++;
     };
@@ -329,7 +349,6 @@ export function ClimateMapPage({
 
   const loading = monthResource.loading && !monthData;
   const resourceError = monthResource.error ?? yearResource.error ?? settingsResource.error;
-  const displayError = error || (resourceError !== undefined && !isAbortError(resourceError) ? errorMessage(resourceError) : '');
 
   useEffect(() => {
     setError('');
@@ -481,9 +500,15 @@ export function ClimateMapPage({
     : (cachedSelectedDay ?? optimisticSelectedDay);
 
   const notes: Record<string, string> = drafts.api === api ? drafts.notes : {};
-  const noteDraft = notes[selectedDate] ?? selectedDay?.ownerNote ?? '';
+  const noteKey = dayCacheKey(tz, selectedDate);
+  const pendingNote = submittedNotes.pending.get(noteKey);
+  const rejectedNote = submittedNotes.rejected.get(noteKey);
+  const noteDraft = notes[selectedDate] ?? pendingNote?.ownerNote ?? rejectedNote?.ownerNote ?? selectedDay?.ownerNote ?? '';
+  const noteError = rejectedNote && rejectedNote.ownerNote === noteDraft ? rejectedNote.message : '';
+  const displayError = noteError || error || (resourceError !== undefined && !isAbortError(resourceError) ? errorMessage(resourceError) : '');
   const statusMessage = typeof statusNote === 'string' ? statusNote
-    : statusNote.date === selectedDate && notes[selectedDate] === undefined && statusNote.ownerNote === selectedDay?.ownerNote
+    : !pendingNote && !rejectedNote && statusNote.date === selectedDate &&
+      notes[selectedDate] === undefined && statusNote.ownerNote === selectedDay?.ownerNote
       ? moteText('手记已保存') : '';
 
   // Only an explicit calendar action should jump to the drawer header.
@@ -532,27 +557,35 @@ export function ClimateMapPage({
   }, [api, tz, selectedDate, loadDay]);
 
   const refreshViews = useCallback(async (targetDate: string | undefined, signal: AbortSignal) => {
-    resources(api).invalidate(key => key.startsWith('/api/climate-map/month') || key.startsWith('/api/climate-map/year'));
+    invalidatePeriods(api);
     if (targetDate && targetDate === activeDate.current) {
       return loadDay(targetDate, { force: true, signal: requestSignal(signal) }).catch(() => null);
     }
   }, [api, loadDay]);
 
-  const writeDay = useCallback(async (date: string, change: ClimateDayPatch | 'confirm', signal: AbortSignal) => {
-    const path = `/api/climate-map/day/${encodeURIComponent(date)}`;
-    const request = requestSignal(signal);
-    const updated = change === 'confirm'
-      ? await api.request<ClimateDayRecord>(`${path}/confirm?tz=${encodeURIComponent(tz)}`, { method: 'POST', body: '{}', signal: request })
-      : await api.request<ClimateDayRecord>(path, { method: 'PUT', body: JSON.stringify({ ...change, timeZone: tz }), signal: request });
-    if (signal.aborted) return;
-    getDayCache(api).delete(dayCacheKey(tz, date));
-    if (date === activeDate.current) {
-      dayReqRef.current++;
-      setDayDetail({ api, tz, date, record: updated });
-    }
-    const refreshed = await refreshViews(date, signal);
-    return refreshed ?? updated;
-  }, [api, tz, refreshViews]);
+  useLayoutEffect(() => {
+    const page = {
+      timeZone: tz,
+      sync(saved?: ClimateDayRecord) {
+        setNoteSnapshot({ api, pending: new Map(noteScope.pending), rejected: new Map(noteScope.rejected) });
+        if (saved && saved.date === activeDate.current) setStatusNote({ date: saved.date, ownerNote: saved.ownerNote });
+      },
+      async refresh(record: ClimateDayRecord, signal: AbortSignal) {
+        if (record.date === activeDate.current) {
+          dayReqRef.current++;
+          setDayDetail({ api, tz, date: record.date, record });
+        }
+        return (await refreshViews(record.date, signal)) ?? record;
+      },
+    };
+    noteScope.page = page;
+    page.sync();
+    return () => {
+      if (noteScope.page !== page) return;
+      noteScope.page = undefined;
+      if (!noteScope.owner) noteScope.pending.clear();
+    };
+  }, [api, tz, noteScope, refreshViews]);
 
   const patchDay = useCallback(async (date: string, change: ClimateDayPatch | 'confirm', feedback?: string): Promise<boolean> => {
     const { signal } = saveScope.current!;
@@ -561,7 +594,7 @@ export function ClimateMapPage({
     setError('');
     setStatusNote('');
     try {
-      await writeDay(date, change, signal);
+      await writeDay(api, tz, date, change, signal);
       if (signal.aborted) return false;
       if (feedback && selection === activeDate.current) setStatusNote(feedback);
       return true;
@@ -571,42 +604,52 @@ export function ClimateMapPage({
     } finally {
       if (!signal.aborted) setSavingOther(false);
     }
-  }, [writeDay]);
+  }, [api, tz]);
 
   // Keep the latest explicit submission for each day, separate from editable
   // drafts. A submission stays pending through both the PUT and its detail read.
   const submitNote = async (date: string, value: string) => {
-    const pending = pendingNotes.current;
-    if (savingOther || pending.get(date) === value) return;
+    const viewSignal = saveScope.current?.signal;
+    if (!noteScope.page || !viewSignal || viewSignal.aborted) return;
+    const { owner, pending, rejected } = noteScope;
+    const signal = owner?.signal ?? viewSignal;
+    const current = () => !signal.aborted && (!owner || owner.current());
+    const key = dayCacheKey(tz, date);
+    if (!current() || savingOther || pending.get(key)?.ownerNote === value) return;
     const running = pending.size > 0;
-    pending.set(date, value);
-    setSubmittedNotes(new Map(pending));
+    pending.set(key, { date, timeZone: tz, ownerNote: value });
+    rejected.delete(key);
+    noteScope.page.sync();
+    setError('');
     setStatusNote('');
+    // The submission now supplies the field value. Subsequent typing stays
+    // local and always takes precedence over a late acknowledgement.
+    setDrafts(draft => {
+      if (draft.api !== api || draft.notes[date] !== value) return draft;
+      const remaining = { ...draft.notes };
+      delete remaining[date];
+      return { api, notes: remaining };
+    });
     if (running) return;
 
-    const { signal } = saveScope.current!;
-    while (pending.size) {
-      const [day, note] = pending.entries().next().value!;
-      if (day === activeDate.current) setError('');
+    while (pending.size && current()) {
+      const [dayKey, submission] = pending.entries().next().value!;
+      const { date: day, timeZone, ownerNote } = submission;
       let updated: ClimateDayRecord | undefined;
+      let message = '';
       try {
-        updated = await writeDay(day, { ownerNote: note }, signal);
+        updated = await writeDay(api, timeZone, day, { ownerNote }, signal, current);
       } catch (err) {
-        if (!signal.aborted && pending.get(day) === note && day === activeDate.current) setError(errorMessage(err));
+        message = errorMessage(err);
       }
-      if (signal.aborted) return;
-      if (pending.get(day) !== note) continue;
-      pending.delete(day);
-      setSubmittedNotes(new Map(pending));
+      if (!current()) return;
+      if (pending.get(dayKey) !== submission) continue;
+      pending.delete(dayKey);
       // The server trims notes. Keep the draft if a refresh still shows an older revision.
-      if (!updated || updated.ownerNote.trim() !== note.trim()) continue;
-      setDrafts(current => {
-        if (current.api !== api || current.notes[day] !== note) return current;
-        const remaining = { ...current.notes };
-        delete remaining[day];
-        return { api, notes: remaining };
-      });
-      if (day === activeDate.current) setStatusNote({ date: day, ownerNote: updated.ownerNote });
+      const saved = updated && updated.ownerNote.trim() === ownerNote.trim();
+      if (!saved) rejected.set(dayKey, { ownerNote, message });
+      const page = noteScope.page;
+      if (page) page.sync(saved && page.timeZone === timeZone ? updated : undefined);
     }
   };
 
@@ -810,7 +853,7 @@ export function ClimateMapPage({
             <button
               type="button"
               className="cm-btn"
-              disabled={savingOther || submittedNotes.get(selectedDay.date) === noteDraft}
+              disabled={savingOther || pendingNote?.ownerNote === noteDraft}
               onClick={() => void submitNote(selectedDay.date, noteDraft)}
             >
               {moteText('保存')}
