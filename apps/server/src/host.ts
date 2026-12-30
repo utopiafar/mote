@@ -123,7 +123,7 @@ import { modelConfiguration } from './model-configuration.js';
 import { ModelSettingsError } from './model-settings.js';
 import { linkOperationParent } from './operation-projection.js';
 import { MAX_RAW_READ_BYTES } from './raw-reader.js';
-import { semanticProcessor } from './semantic-extraction.js';
+import { semanticProcessor, type SemanticValidationFailureEvent } from './semantic-extraction.js';
 import { conversationUnderstandingProcessor } from './conversation-understanding.js';
 import { EvidenceStore as Store,StoreError } from './evidence-store.js';
 import {connectionsFeature} from './features/connections.js';
@@ -619,7 +619,18 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {perception}=assemblePerception({store,configService,executor,resources,materials,mediaAssets,processing,mediaModelAuthority,resolveFileModel,modelSettings,factory,agent,admittedUsage});
   late.additionalModelConnections=()=>[...processing.modelConnections(),...configService.current(processingConfigDomain).policy.services.filter(service=>service.kind==='model').map(service=>{const resolved=resolveFileModel({...processing.currentSettings(),analysisModel:service});return agentModelConnection(resolved.identity,resolved.settings);})];
   const semanticSelection=()=>{const selected=modelSettings.select('memory');return {...modelConfiguration(selected.id,selected.settings,modelSettings.view().revision),configured:agent.configuredFor(selected.id)};};
-  workflows.registry.register(semanticProcessor({store,memories,query:input=>{
+  const reportValidation=(validationPhase:'conversation'|'extract')=>(event:SemanticValidationFailureEvent)=>diagnostics.record('agent.output_validation_failed',{
+      jobId:event.jobId,runId:event.runId,validationPhase,validationCode:event.code,
+      origin:event.origin,repairAttempt:event.repairAttempt,repairLimit:event.repairLimit,terminal:event.terminal,
+      ...(event.fieldPath?{fieldPath:event.fieldPath}:{}),
+      ...(event.problem?{problem:event.problem}:{}),
+      ...(event.candidateIndex!==undefined?{candidateIndex:event.candidateIndex}:{}),
+      ...(event.spanIndex!==undefined?{spanIndex:event.spanIndex}:{}),
+      ...(event.quoteLength!==undefined?{quoteLength:event.quoteLength}:{}),
+      ...(event.sourceLength!==undefined?{sourceLength:event.sourceLength}:{}),
+      ...(event.authorizedMatches!==undefined?{authorizedMatches:event.authorizedMatches}:{}),
+    },'warn');
+  workflows.registry.register(semanticProcessor({store,memories,onValidationFailure:reportValidation('extract'),query:input=>{
     const selected=modelSettings.select('memory',input.modelProfileId),model=input.modelOverride??selected.settings.model;
     const traceContext={...input.traceContext,traceId:randomUUID(),operation:'query' as const,moduleId:'memories',profileId:selected.id,provider:selected.settings.provider,protocol:selected.settings.protocol,model};
     return query.withQueryModelAuthority(input,'semantic',signal=>agent.query({...input,signal,onTrace:event=>{diagnostics.agentTrace(event,traceContext);input.onTrace?.(event);}}));
@@ -633,16 +644,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     // The processor owns one receipt through model, parsing and publication.
     // Keep queryAgent admission/diagnostics without metering the same run twice.
     query:input=>query.queryAgent(input,'query','memories','caller'),
-    onValidationFailure:event=>diagnostics.record('agent.output_validation_failed',{
-      jobId:event.jobId,runId:event.runId,validationPhase:'conversation',validationCode:event.code,
-      ...(event.fieldPath?{fieldPath:event.fieldPath}:{}),
-      ...(event.problem?{problem:event.problem}:{}),
-      ...(event.candidateIndex!==undefined?{candidateIndex:event.candidateIndex}:{}),
-      ...(event.spanIndex!==undefined?{spanIndex:event.spanIndex}:{}),
-      ...(event.quoteLength!==undefined?{quoteLength:event.quoteLength}:{}),
-      ...(event.sourceLength!==undefined?{sourceLength:event.sourceLength}:{}),
-      ...(event.authorizedMatches!==undefined?{authorizedMatches:event.authorizedMatches}:{}),
-    },'warn'),
+    onValidationFailure:reportValidation('conversation'),
   }));
   const semanticArtifacts=async(ids:string[],operationId?:string,mode?:'lifecycle')=>{
     const ready:string[]=[];

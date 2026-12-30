@@ -171,7 +171,7 @@ test('memory status exposes admission waits, idle review, exact rejection and ba
  const html=renderToStaticMarkup(React.createElement(MemoryProgress,{job:{...job,runningBatches:1,pendingBatches:2,batches:[{id:'batch',index:1,status:'running',attempts:1,memoryIds:[],phase:'review',stage:'等待模型执行名额',startedAt:'2020-01-01T00:00:00Z',lastActivityAt:'2020-01-01T00:00:00Z',validationFailures:[{at:'2020-01-01T00:00:00Z',code:'quote_offset_mismatch',phase:'review',attempt:1,details:{candidateIndex:0,spanIndex:1}}]}]},onAction:()=>{}}));
  for(const text of ['执行中 1 批','等待 2 批','独立审核','等待模型执行名额','最后活动','任务仍在等待','quote_offset_mismatch','当前批次结束后暂停','取消未完成方案'])assert.ok(html.includes(text),text);
  const paused=renderToStaticMarkup(React.createElement(MemoryProgress,{job:{...job,status:'paused'},onAction:()=>{}}));assert.match(paused,/继续整理/);
- const completed=renderToStaticMarkup(React.createElement(MemoryProgress,{job:{...job,status:'completed',memoryIds:[]}}));assert.match(completed,/本次没有发现需要新增的记忆/);
+ const completed=renderToStaticMarkup(React.createElement(MemoryProgress,{job:{...job,status:'completed',memoryIds:[],memoryCount:0}}));assert.match(completed,/本次没有发现需要新增的记忆/);
 });
 
 

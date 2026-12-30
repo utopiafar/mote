@@ -116,7 +116,7 @@ export async function registerMemoryIntegration({lifecycle,memories,pipeline,set
         onMemoryBodies:cards=>{for(const card of cards)if(candidates.some(selected=>selected.id===card.id&&selected.version===card.version&&selected.fingerprint===card.fingerprint)&&!delivery.memoryIds.includes(card.id))delivery.memoryIds.push(card.id);enqueueDelivery();},
         onEvidence:records=>{for(const record of records)if(evidence.includes(record.id)&&record.ocrText.length>0&&!delivery.evidenceIds.includes(record.id))delivery.evidenceIds.push(record.id);enqueueDelivery();},
       };
-      input.validateOutput=async result=>{try{await assertInputs();await pipeline.inputs.assert(result.citations.map(c=>c.id));await memories.extract(result,generationModel,{...validation,validateOnly:true});}catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}};
+      input.validateOutput=async result=>{try{await assertInputs();await pipeline.inputs.assert(result.citations.map(c=>c.id));await memories.extract(result,generationModel,{...validation,validateOnly:true});}catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return error;}};
       await persistDelivery();
       const draft=await runQuery(input);await assertInputs();await pipeline.inputs.assert(draft.citations.map(c=>c.id));await memories.extract(draft,generationModel,{...validation,validateOnly:true});
       assertDelivered(delivery);

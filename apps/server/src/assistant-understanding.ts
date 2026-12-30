@@ -235,7 +235,7 @@ export class AssistantUnderstandingReader {
       }
       const output=parseSemanticProducts(JSON.stringify({summary:metadata.summary??artifact.text,evidence:[],events:metadata.events,
         workRecords:metadata.workRecords,memoryCandidates:metadata.memoryCandidates,actionCues:metadata.actionCues}),[...records.values()],cited,ranges,
-        metadata.productsVersion===3?'range-evaluation@1':undefined,MAX_EXPANDED_SEMANTIC_BYTES);
+        metadata.productsVersion===3?'range-evaluation@1':undefined,MAX_EXPANDED_SEMANTIC_BYTES,{stored:true});
       if(output.evidenceRanges.some(range=>!contains(support,range)))throw invalid();
       if(artifact.processor==='mote.coding-conversation-understanding')validateConversationClaims(output,[...records.values()]);
       for(const candidate of output.memoryCandidates){

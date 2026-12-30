@@ -1,6 +1,6 @@
 import {openTestStore} from './helpers/pg-test-harness.js';
 import {testScope} from './fixtures/plugin-scope.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION} from '@mote/shared';
+import {CODING_DIALOGUE_SCHEMA_VERSION,type CodingMessageSpan,type SourceItem} from '@mote/shared';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import {formatArtifactRef,type QueryResult} from '@mote/shared';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
+import {SourcePipelineRuntime} from '../src/source-pipelines.js';
 import {MaterialStore,materialId,type MaterialDraft,type MaterialReadPage} from '../src/materials.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
 import {EvidenceExposurePolicy} from '../src/evidence-exposure.js';
@@ -16,7 +17,9 @@ import {MemoryStore} from '../src/memory.js';
 import {UsageLedger} from '../src/usage.js';
 import {ProcessingRuntime} from '../src/processing-runtime.js';
 import {conversationUnderstandingProcessor} from '../src/conversation-understanding.js';
-import {MAX_EXPANDED_SEMANTIC_BYTES,MAX_RAW_SEMANTIC_BYTES,semanticProcessor} from '../src/semantic-extraction.js';
+import {buildEvidenceAnchorsFromRanges} from '@mote/agent';
+import {failureContext} from '../src/execution-failures.js';
+import {MAX_EXPANDED_SEMANTIC_BYTES,MAX_RAW_SEMANTIC_BYTES,parseSemanticProducts,semanticProcessor} from '../src/semantic-extraction.js';
 import {AssistantUnderstandingReader} from '../src/assistant-understanding.js';
 
 const model={owner:'models' as const,fingerprint:'a'.repeat(64),revision:1,profileId:'fixture',provider:'openai',model:'generated',configured:true};
@@ -25,37 +28,49 @@ const recordedAt='2001-01-01T10:00:00Z';
 const scope={kind:'all' as const};
 function result(id:string,answer:unknown):QueryResult{return {answer:JSON.stringify(answer),citations:[{id,capturedAt:recordedAt,appName:'Generated',excerpt:''}],trace:[],runId:'generated-understanding'};}
 
-async function fixture(t:TestContext,coverage:MaterialDraft['coverage']={state:'complete'},sourceTime=(time:string)=>time){
+async function fixture(t:TestContext,coverage:MaterialDraft['coverage']={state:'complete'},sourceTime=(time:string)=>time,codingEvents?:SourceItem[]){
   const directory=mkdtempSync(join(tmpdir(),'mote-assistant-understanding-'));
-  const store=await openTestStore(directory),sources=new SourceStore(store),materials=new MaterialStore(store);
-  const runtime=new ProcessingRuntime(store,[],{},Date.now,undefined,materials,testScope(t));
-  const reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);
+  const store=await openTestStore(directory),materials=new MaterialStore(store);
+  const pipelines=codingEvents?new SourcePipelineRuntime(store,materials,[],testScope(t)):undefined;
+  const sources=new SourceStore(store,pipelines);
+  const runtime=new ProcessingRuntime(store,[],{},Date.now,pipelines?.engine,materials,testScope(t));
+  const reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials,pipelines);
   const adapter=new AssistantUnderstandingReader(store,materials,reader);
   const memories=new MemoryStore(store,async ids=>[...await store.evidence(ids),...await materials.evidence(ids)],async id=>await store.isCurrentEvidence(id)||await materials.isCurrentEvidence(id));
-  t.after(async()=>{await runtime.close();await store.close();rmSync(directory,{recursive:true,force:true});});
-  await sources.register({id:'generated-a',kind:'custom',name:'Generated A',deviceId:'device-a',platform:'import'});
+  t.after(async()=>{await runtime.close();await pipelines?.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+  await pipelines?.ready;
+  await sources.register({id:'generated-a',kind:codingEvents?'coding-agent':'custom',name:'Generated A',deviceId:'device-a',platform:'import'});
   await sources.register({id:'generated-b',kind:'custom',name:'Generated B',deviceId:'device-b',platform:'import'});
-  const a=await sources.upsert('generated-a',{externalId:'session',revision:'1',observedAt:recordedAt,kind:'message',layer:'original',text:'Generated source membership'});
+  const a=codingEvents?(await sources.upsertBatch('generated-a',codingEvents)).receipts[0]:
+    await sources.upsert('generated-a',{externalId:'session',revision:'1',observedAt:recordedAt,kind:'message',layer:'original',text:'Generated source membership'});
   const b=await sources.upsert('generated-b',{externalId:'private',revision:'1',observedAt:recordedAt,kind:'message',layer:'original',text:'PRIVATE_GENERATED_OTHER_SOURCE'});
-  const body=pieces.join('');
   const draft:MaterialDraft={id:materialId('generated-a','session'),kind:'mote.coding-session',schemaVersion:CODING_DIALOGUE_SCHEMA_VERSION,title:'Generated session',
     origin:{sourceId:'generated-a',externalId:'session',deviceId:'device-a',provider:'codex',projectKey:'generated-project',projectIdentity:'workspace',sessionId:'generated-session',firstAt:recordedAt,lastAt:recordedAt},
-    blocks:[{id:'section-0',kind:'text',format:'markdown-fragment',text:body,memberIds:['source']}],
+    blocks:[{id:'section-0',kind:'text',format:'markdown-fragment',text:pieces.join(''),memberIds:['source']}],
     members:[{id:'source',kind:'capture',ref:'capture:'+a.id}],coverage,artifacts:[{key:'conversation',state:'ready'}],
     fidelity:{state:'derived',limitations:['metadata_projected','tools_excluded']},retention:{original:'retained',policy:'keep'}};
-  const material=await materials.publish(draft),anchor=(await materials.evidenceIds(material.ref))[0];
+  // The Coding pipeline owns the archive member, transcript and message locators.
+  const material=codingEvents?(await materials.list({kind:'mote.coding-session'})).items[0]:await materials.publish(draft);
+  assert.ok(material);
+  const body=codingEvents?(await materials.read(material.ref,{length:12000})).text:pieces.join('');
+  const anchor=(await materials.evidenceIds(material.ref))[0];
+  const pin=codingEvents?await materials.input(material.ref,['conversation']):undefined;
+  if(codingEvents){
+    assert.ok(pin?.ready);
+    assert.deepEqual(pin.evidenceIds,[anchor]);
+  }
   const resolveEvidence=async (page:MaterialReadPage)=>{
     const ranges=page.spans.map(span=>({id:span.evidenceId!,offset:span.evidenceOffset!,length:span.pageRange.end-span.pageRange.start}));
     return {records:await materials.evidence([...new Set(ranges.map(range=>range.id))]),ranges};
   };
   runtime.registry.register(conversationUnderstandingProcessor({memories,usage:new UsageLedger(store),resolveEvidence,selection:()=>model,query:async input=>{
-    const range=input.evidenceRanges![0],quote=body.slice(range.offset,range.offset+range.length),isAssistant=range.offset>=pieces[0].length+pieces[1].length;
+    const range=input.evidenceRanges![0],quote=body.slice(range.offset,range.offset+range.length),isAssistant=range.offset>=body.indexOf(pieces[2]);
     const evidence=[{id:anchor,quote,offset:range.offset}],claim={statement:isAssistant?'Assistant reports checks passed, with device checks pending':'Owner requests a written plan',actor:isAssistant?'assistant':'user',status:isAssistant?'reported_outcome':'request',basis:isAssistant?'assistant_reported':'direct_expression',sourceTime:range.offset===0?sourceTime(recordedAt):null,uncertainty:isAssistant?'Assistant report only':'Generated request',evidence};
     return result(anchor,{summary:isAssistant?'Generated report':'Generated request',evidence,workRecords:[{title:'Generated work',requirements:isAssistant?[]:[claim],constraints:[],decisions:[],results:isAssistant?[claim]:[],validation:[],openItems:[],artifactRefs:[]}],events:[claim],memoryCandidates:[],actionCues:[]});
   }}));
   async function produce(offset:number,length:number){
     const job=(await runtime.enqueue([{name:'understand',processor:'mote.coding-conversation-understanding',materialInputs:[{ref:material.ref,offset,length}],
-      config:{modelFingerprint:model.fingerprint,processingMaterialInputs:[{materialId:material.id,required:['conversation'],fingerprint:'c'.repeat(64),evidenceIds:[anchor]}]}}])).understand;
+      config:{modelFingerprint:model.fingerprint,processingMaterialInputs:[{materialId:material.id,required:['conversation'],fingerprint:pin?.fingerprint??'c'.repeat(64),evidenceIds:[anchor]}]}}])).understand;
     await runtime.tick();assert.equal((await runtime.engine.get(job))?.state,'succeeded');
     const row=(await store.db.get('SELECT payload_json::text AS json FROM jobs WHERE id=$1', [job]))!;
     const ids=JSON.parse(String(row.json)).outputs as string[];assert.equal(ids.length,1);
@@ -351,4 +366,133 @@ test('persisted anchor-expanded conversation products exceeding 64 KB remain rea
   tampered.metadata.summary='x'.repeat(MAX_EXPANDED_SEMANTIC_BYTES+1024);
   await f.store.db.run("UPDATE item_outputs SET metadata_json=$1 WHERE id=$2 AND kind='ctx_artifact'", [JSON.stringify(tampered),outputId]);
   await assert.rejects(async ()=>await f.adapter.readProduct({ref:longMaterial.ref,scope,artifactRef:formatArtifactRef(savedArtifact.id,savedArtifact.revision)}),{statusCode:409});
+});
+
+async function archivedCodingTurns(t:TestContext){
+  const turns:{eventId:string;speaker:CodingMessageSpan['speaker'];text:string}[]=[
+    {eventId:'user-a',speaker:'user',text:pieces[0]},{eventId:'user-b',speaker:'user',text:pieces[1]},{eventId:'agent-c',speaker:'agent',text:pieces[2]},
+  ];
+  const events=turns.map(({eventId,speaker,text},entry):SourceItem=>({
+    externalId:eventId,revision:'1',observedAt:recordedAt,kind:'message',layer:'original',title:'',deleted:false,text,
+    document:{contentRole:'transcript',recordedAt,timeBasis:'recorded',coding:{
+      version:1,provider:'codex',projectKey:'generated-project',projectIdentity:'workspace',sessionId:'generated-session',
+      eventId,order:{entry,event:0},part:0,parts:1,role:speaker==='agent'?'assistant':'user',attribution:speaker==='agent'?'agent':'human',
+      ...(speaker==='agent'?{channel:'final'}:{}),
+    }},
+  }));
+  const f=await fixture(t,{state:'complete'},undefined,events);
+  const messages=turns.map(({eventId,speaker,text},entry):CodingMessageSpan=>{
+    const start=f.body.indexOf(text);
+    assert.ok(start>=0);
+    return {eventId,entry,recordedAt,speaker,start,end:start+text.length};
+  });
+  assert.equal((await f.materials.members(f.material.ref)).items[0].kind,'archive');
+  assert.deepEqual((await f.materials.evidence([f.anchor]))[0].provenance?.document?.codingMessages,messages);
+  const [record]=await f.reader.evidence(['capture:'+f.anchor],{...scope,after:undefined,before:undefined});
+  assert.equal(record.id,f.anchor);
+  assert.equal(record.ocrText,f.body);
+  assert.deepEqual(record.provenance?.document?.codingMessages,messages);
+  return {f,messages,record};
+}
+
+for(const adjacent of [false,true])test('repair review 11 / persisted neutral quote spans '+(adjacent?'two user messages':'one user message'),async t=>{
+  const {f,messages,record}=await archivedCodingTurns(t);
+  // Keep the transcript and both stored products identical. Only the end of
+  // the historical proof changes, including any intervening transcript header.
+  const [user,next,agent]=messages,offset=user.start;
+  assert.ok(user.end<=next.start&&next.end<=agent.start);
+  const quote=record.ocrText.slice(offset,adjacent?next.end:user.end);
+  const first=await f.produce(offset,next.end-offset),other=await f.produce(agent.start,agent.end-agent.start);
+  assert.equal(first.artifact.metadata.productsVersion,1);
+  const detail=()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:first.ref});
+  const original=await detail();
+  assert.ok(original);
+  assert.deepEqual(original.memoryCandidates,[]);
+  assert.deepEqual(original.sourceEvidence[0].provenance?.document?.codingMessages,messages);
+  // Simulate the earlier producer's accepted product without passing its
+  // candidate through today's stricter generation path.
+  const storeCandidate=async(text:string)=>{
+    const candidate={domain:'personal',title:'Written plan',statement:'The text mentions a written plan. ['+f.anchor+']',
+      uncertainty:'Only the selected entries',admission:{layer:'observation',attribution:'observed',reason:'Recorded request',scope:'This session'},
+      evidenceIds:[f.anchor],evidence:[{id:f.anchor,offset,quote:text}]};
+    await f.store.db.run("UPDATE item_outputs SET metadata_json=jsonb_set(metadata_json,'{metadata,memoryCandidates}',$1::jsonb) WHERE id=$2 AND kind='ctx_artifact'",
+      [JSON.stringify([candidate]),first.artifact.id]);
+  };
+  await storeCandidate(quote);
+  const page=await f.adapter.read({ref:f.material.ref,scope});
+  assert.deepEqual(page.products.map(p=>p.ref).sort(),[first.ref,other.ref].sort());
+  const saved=page.products.find(p=>p.ref===first.ref)!;
+  assert.equal(saved.summary,'Generated request');
+  assert.equal(saved.events[0].statement,'Owner requests a written plan');
+  assert.deepEqual(saved.memoryCandidates.map(c=>c.evidence),[[{id:f.anchor,offset,quote}]]);
+  assert.equal(saved.memoryCandidates[0].admission?.attribution,'observed');
+  const product=await detail();
+  assert.ok(product);
+  assert.deepEqual(product.memoryCandidates,saved.memoryCandidates);
+  assert.deepEqual(await f.memories.list(),[]);
+  await storeCandidate('PRIVATE_FIXTURE forged words');
+  await assert.rejects(detail,{statusCode:409});
+});
+
+for(const [combined,includeHeader,subquote] of [
+  [false,false],[false,true],[true,false],[true,true],
+  [true,true,'Event line'],[true,true,'Event fragment'],
+] as const)
+test('repair boundary 7 / historical Coding message with separate header '+includeHeader+(combined?' / combined header':'')+(subquote?' / '+subquote:''),async t=>{
+  const {f,messages,record}=await archivedCodingTurns(t),[user,,agent]=messages,id=f.anchor;
+  const eventOffset=f.body.indexOf('Event: '+user.eventId+' · Part: ');
+  const offset=combined?f.body.indexOf('## user · Recorded: '+user.recordedAt):eventOffset;
+  assert.ok(offset>=0&&offset<user.start);
+  const range={id,offset,length:user.end-offset};
+  const spans=buildEvidenceAnchorsFromRanges([record],[range]).anchors.map(({id,offset,quote})=>({id,offset,quote}));
+  assert.deepEqual(spans,[
+    {id,offset,quote:f.body.slice(offset,user.start).trimEnd()},
+    {id,offset:user.start,quote:pieces[0].trimEnd()},
+  ]);
+  const [anchor,body]=spans;
+  if(subquote)assert.ok(offset<eventOffset&&eventOffset<user.start);
+  const eventQuote=f.body.slice(eventOffset,user.start).trimEnd();
+  const header=subquote?{id,offset:eventOffset,quote:subquote==='Event line'?eventQuote:eventQuote.slice(0,-1)}:anchor;
+  const evidence=includeHeader?[header,body]:[body];
+  const candidate={domain:'personal',title:'Written plan',statement:'The text mentions a written plan. ['+id+']',
+    uncertainty:'This session only',admission:{layer:'observation',attribution:'observed',reason:'Recorded request',scope:'This session'},
+    evidenceIds:[id],evidence};
+  const fresh=()=>parseSemanticProducts(JSON.stringify({summary:'Generated request',evidence:[body],
+    events:[],memoryCandidates:[candidate],actionCues:[]}),[record],[id],[range]);
+  if(includeHeader)assert.throws(fresh,error=>failureContext(error).causeCode==='quote_range');
+  else assert.deepEqual(fresh().memoryCandidates[0].evidence,evidence);
+
+  const first=await f.produce(offset,range.length),other=await f.produce(agent.start,agent.end-agent.start);
+  assert.equal(first.artifact.metadata.productsVersion,1);
+  assert.deepEqual(first.artifact.metadata.supportRanges,[range]);
+  const detail=()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:first.ref});
+  const original=await detail();
+  assert.ok(original);
+  assert.deepEqual(original.memoryCandidates,[]);
+  // Change only the historical candidate. The archive, authorized window and
+  // complete support for the header and message come from the real producer.
+  const store=async(proofs:typeof spans)=>f.store.db.run(
+    "UPDATE item_outputs SET metadata_json=jsonb_set(metadata_json,'{metadata,memoryCandidates}',$1::jsonb) WHERE id=$2 AND kind='ctx_artifact'",
+    [JSON.stringify([{...candidate,evidence:proofs}]),first.artifact.id]);
+  if(subquote==='Event fragment'){
+    await store(evidence);
+    await assert.rejects(detail,{statusCode:409});
+    await assert.rejects(()=>f.adapter.read({ref:f.material.ref,scope}),{statusCode:409});
+    return;
+  }
+  await store([{...header,offset:header.offset+1},body]);
+  await assert.rejects(detail,{statusCode:409});
+  await store([header]);
+  await assert.rejects(detail,{statusCode:409});
+  await store(evidence);
+  const page=await f.adapter.read({ref:f.material.ref,scope});
+  assert.deepEqual(page.products.map(p=>p.ref).sort(),[first.ref,other.ref].sort());
+  const saved=page.products.find(p=>p.ref===first.ref);
+  assert.ok(saved);
+  assert.equal(saved.summary,original.summary);
+  assert.deepEqual(saved.events,original.events);
+  assert.deepEqual(saved.sourceEvidence,original.sourceEvidence);
+  assert.deepEqual(saved.memoryCandidates.map(c=>[c.admission?.attribution,c.evidence]),[['observed',evidence]]);
+  assert.deepEqual((await detail())?.memoryCandidates,saved.memoryCandidates);
+  assert.deepEqual(await f.memories.list(),[]);
 });

@@ -342,3 +342,31 @@ test('MemoryPage renders server-filtered people/matters items directly even when
  assert.equal(rows[0].dataset.type,'people');
  assert.match(rows[0].textContent!,/跨页承诺人物/);
 });
+
+for(const [status,pattern,created] of [
+ ['running',/正在整理|处理中/,false],['waiting_for_input',/回答|确认/,false],['failed',/失败|未能/,false],
+ ['completed',/没有.*记忆|未.*新增|无新增/,false],['completed',/已记住/,true],
+] as const)test('memory repair quick Remember reports the job outcome / '+status+' / '+created,async t=>{
+ const {root,d}=await fixture(t),writes:string[]=[];
+ let noteId='',reads=0;
+ const owner=api((path,init)=>{
+  if(init?.method==='POST')writes.push(path);
+  if(path==='/api/notes'){noteId=JSON.parse(String(init!.body)).id;return{id:noteId};}
+  if(path==='/api/memory-jobs'&&init?.method==='POST')return{id:'generated-quick'};
+  if(path==='/api/memory-jobs/generated-quick'){
+   reads++;
+   return{id:'generated-quick',status,evidenceIds:[noteId],memoryIds:created?[ids.manual]:[],memoryCount:Number(created),
+    errorCode:status==='failed'?'invalid_model_output':status==='waiting_for_input'?'memory_owner_input_required':undefined,
+    priorValidationFailure:status==='failed'?{code:'host_validation',details:{problem:'PRIVATE_FIXTURE'}}:undefined};
+  }
+ },()=>created&&noteId?[memory(ids.manual,'生成句子',{evidenceIds:[noteId]})]:[]);
+ await render(root,owner);
+ await fill(d,d.querySelector<HTMLInputElement>('#memory-remember-input')!,'生成句子');
+ await click(d,'记住');
+ assert.deepEqual(writes,['/api/notes','/api/memory-jobs']);
+ assert.ok(reads>0);
+ const result=[...d.querySelectorAll('.memory-page-quick,[role="status"]')].map(row=>row.textContent).join(' ');
+ assert.doesNotMatch(result,/PRIVATE_FIXTURE|host_validation|invalid_model_output/);
+ if(!created)assert.doesNotMatch(result,/已记住/);
+ assert.match(result,pattern);
+});

@@ -135,8 +135,6 @@
   "媒体信息暂不可用": "Media information temporarily unavailable",
   "文件归档用 npm run backup 完整备份。JSON 导出不包含文件原件和转写。": "Use npm run backup for complete file archives. JSON exports exclude file originals and transcripts.",
   "原始资料已删除或到期，这条历史回答已清除。你可以继续提问，重新检索现有资料。": "Original material was deleted or expired, so this historical answer was cleared. Ask again to search available material.",
-  "等待模型执行名额": "Waiting for model capacity",
-  "模型处理中": "Model processing",
   "等待 Agent 执行名额": "Waiting for agent capacity",
   "Gmail 已连接。返回 Mote 同步邮件。": "Gmail connected. Return to Mote to sync mail.",
   "处理服务拒绝了凭据，检查服务权限与密钥。": "The processing service rejected the credentials. Check its permissions and API key.",

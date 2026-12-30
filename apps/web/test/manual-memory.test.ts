@@ -7,7 +7,8 @@ import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
 import {Memories} from '../src/plugins/memory/index.js';
 import {MemoryProgress,type MemoryJob} from '../src/plugins/memory/index.js';
-import type {Api} from '../src/api.js';
+import {createApi,type Api} from '../src/api.js';
+import {ManualMemoryWorkspace} from '../src/plugins/memory/ManualMemoryWorkspace.js';
 import {configureLocale,getLocale} from '@mote/shared/i18n';
 import {failureMessage} from '../src/failure-message.js';
 import {captureDateRange,localDateInput} from '../src/capture-presentation';
@@ -265,3 +266,99 @@ test('ten actual correction inputs reuse detail JSON and a changed detail update
  assert.ok(serialized.every(call=>call.replacer===null&&call.space===2),'the original JSON format is retained');
  assert.equal(input.value,'Generated correction 9','refreshing detail does not discard the correction draft');
 });
+
+for(const locale of ['zh-CN','en'] as const)for(const state of ['owner','failed','prior','legacy','unknown','repairing','recovered','summary','saved'] as const){
+ test('memory repair progress / '+locale+' / '+state,async t=>{
+  const {root,d}=await fixture(t),previous=getLocale(),zh=locale==='zh-CN';
+  t.after(()=>configureLocale(()=>previous));configureLocale(()=>locale);
+  const owner=state==='owner',active=state==='repairing',failed=['failed','prior','legacy','unknown'].includes(state),terminal=owner||failed;
+  const failure={at:job.updatedAt,phase:'extract',code:state==='unknown'?'PRIVATE_FIXTURE':'quote_not_found',attempt:1,origin:'memory',
+   repairAttempt:terminal?2:1,repairLimit:2,terminal,details:{candidateIndex:1,spanIndex:0,quote:'PRIVATE_FIXTURE'}};
+  const batch={id:'child',index:owner?1:0,status:terminal?'failed':active?'running':'completed',attempts:1,
+   memoryIds:terminal||active?[]:job.memoryIds,validationFailures:state==='legacy'||state==='saved'?[]:[failure],
+   failureReceipt:terminal?{causeCode:'host_validation',message:'PRIVATE_FIXTURE'}:undefined};
+  const current:MemoryJob={...job,status:owner?'waiting_for_input':failed?'failed':active?'running':'completed',
+   totalBatches:owner?2:1,failedBatches:terminal?1:0,completedBatches:failed||active?0:1,
+   waitReason:owner?'owner_question':undefined,errorCode:owner?'memory_owner_input_required':failed?'invalid_model_output':undefined,
+   inputPlans:{...summary,total:1,waiting:0},recipeProgress:[],memoryCount:failed||active?0:1,
+   memoryIds:failed||active||state==='summary'?[]:job.memoryIds,
+   ...(state==='prior'?{priorValidationFailure:{...failure,batchId:batch.id,batchIndex:0}}:{}),
+   batches:state==='summary'||state==='prior'?undefined:owner?[{id:'parent',index:0,status:'completed',attempts:1,memoryIds:job.memoryIds},batch]:[batch]};
+  let views=0,retries=0;
+  await act(async()=>root.render(React.createElement(MemoryProgress,{job:current,onView:()=>views++,onRetry:()=>retries++})));
+  const section=d.querySelector<HTMLElement>('.memory-progress[aria-live="polite"]')!;
+  const visible=section.cloneNode(true) as HTMLElement;
+  visible.querySelectorAll('details:not([open])').forEach(el=>el.remove());
+  const text=visible.textContent!,buttons=[...section.querySelectorAll('button')];
+  assert.doesNotMatch(section.innerHTML,/PRIVATE_FIXTURE/);
+  assert.doesNotMatch(text,/host_validation|invalid_model_output|quote_not_found|memory_owner_input_required/);
+  if(!zh)assert.doesNotMatch(text,/[\u4e00-\u9fff]/);
+  if(owner){
+   assert.match(text,zh?/回答|确认归属|请.*确认/:/answer|confirm|resolve.*question/i);
+   assert.doesNotMatch(text,/等待资料处理|自动继续|waiting for material|automatically/i);
+  }
+  if(terminal){
+   assert.match(text,zh?/未能|未通过|失败|无法/:/failed|could not|couldn.t|unable/i);
+   if(state==='legacy'||state==='unknown')assert.doesNotMatch(text,/引文|引用|quote|citation|anchor|锚点/i);
+   else assert.match(text,zh?/引用|引文|原文/:/quote|citation|source text/i);
+  }else if(active)assert.match(text,zh?/正在.*修正|正在.*修复/:/repairing|correcting/i);
+  else{
+   assert.match(text,zh?/完成/:/complete|finished/i);
+   assert.doesNotMatch(text,/没有发现|需要重试|失败|no new|failed|retry/i);
+  }
+  if(['owner','failed','repairing','recovered'].includes(state)){
+   const history=section.querySelector('.run-details')!.textContent!;
+   assert.match(history,zh?/修正|修复/:/repair|correction/i);
+   assert.match(history,terminal?/2\s*(?:\/|of|共)\s*2/:/1\s*(?:\/|of|共)\s*2/);
+  }
+  const retry=buttons.find(b=>/重试|重新检查|retry|recheck/i.test(b.textContent!));
+  const view=buttons.find(b=>/查看记忆|view memories/i.test(b.textContent!));
+  assert.equal(!!retry,failed,'a pending owner question cannot be resolved by an ordinary batch retry');
+  if(retry)await act(async()=>retry.click());
+  if(view)await act(async()=>view.click());
+  assert.deepEqual([views,retries],[current.memoryIds.length,Number(failed)]);
+ });
+}
+
+for(const surface of ['progress','workspace'])for(const state of ['owner only','replay only','blocked plan','failed sibling']){
+ test('repair review 13 / owner question and '+state+' / '+surface,async t=>{
+  const {root,d}=await fixture(t),previous=getLocale();
+  t.after(()=>configureLocale(()=>previous));configureLocale(()=>'zh-CN');
+  const failed=state==='replay only'||state==='failed sibling',blocked=state==='blocked plan';
+  const current:MemoryJob={...job,errorCode:'memory_owner_input_required',waitReason:'owner_question',
+   totalBatches:1+Number(failed),failedBatches:Number(failed),recipeProgress:[],
+   inputPlans:{...summary,total:1+Number(blocked),waiting:0,blocked:Number(blocked)},
+   batches:[{id:'parent',index:0,status:'completed',attempts:1,memoryIds:job.memoryIds},
+    ...(failed?[{id:'child',index:1,status:'failed',attempts:1,memoryIds:[],retryable:state==='failed sibling'}]:[])]};
+  const writes:string[]=[],path='/api/memory-jobs/'+job.id;
+  let retries=0;
+  if(surface==='progress'){
+   await act(async()=>root.render(React.createElement(MemoryProgress,{job:current,onRetry:()=>{retries++;}})));
+  }else{
+   const api=createApi({token:'generated'});
+   t.mock.method(globalThis,'fetch',async(url:unknown,init?:RequestInit)=>{
+    if(init?.method==='POST'){writes.push(String(url));return Response.json(current);}
+    if(url===path)return Response.json(current);
+    if(url==='/api/memory-jobs')return Response.json({items:[current]});
+    if(url==='/api/model-settings')return Response.json(modelView());
+    if(String(url).startsWith('/api/operations/changes'))return Response.json({ids:[],cursor:0,hasMore:false,reset:false});
+    assert.fail('Unexpected synthetic API request '+String(url));
+   });
+   await act(async()=>root.render(React.createElement(ManualMemoryWorkspace,{api,launch:{api,kind:'current',token:1,jobId:job.id},
+    range:{},onOpen:()=>{},onClose:()=>{},onViewMemory:()=>{}})));
+  }
+  const ownerLink=d.querySelector('a[href]');
+  assert.equal(ownerLink?.textContent,'查看待回答的问题');
+  const retry=[...d.querySelectorAll('button')].find(b=>b.textContent==='重新检查未完成方案');
+  const allowed=blocked||state==='failed sibling';
+  assert.equal(Boolean(retry),allowed);
+  if(retry){
+   assert.equal(retry.disabled,false);
+   assert.equal(retry.closest('details:not([open])'),null);
+   await act(async()=>retry.click());
+  }
+  assert.equal(retries,Number(allowed&&surface==='progress'));
+  assert.deepEqual(writes,allowed&&surface==='workspace'?[path+'/retry']:[]);
+  assert.equal(d.querySelector('a[href]')?.textContent,'查看待回答的问题');
+ });
+}

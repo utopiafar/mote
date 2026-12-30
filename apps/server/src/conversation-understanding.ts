@@ -16,23 +16,12 @@ import {memoryRangeEvaluationCoverageSchema,readMemoryWorkCoverage,type MemoryWo
 import {claimSchema,MemoryOutputValidationError,type MemoryStore,type EvidenceRange} from './memory.js';
 import {memoryProfile} from './memory-profiles.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
-import {actionCueSchema,conversationClaimContext,MAX_EXPANDED_SEMANTIC_BYTES,MAX_RAW_SEMANTIC_BYTES,parseSemanticProducts,semanticEventObject,semanticProductsObject,semanticQuoteRepairTargets,workClaimFields,workRecordSchema} from './semantic-extraction.js';
+import {type SemanticValidationFailureEvent,semanticValidationFailureEvent,actionCueSchema,conversationClaimContext,MAX_EXPANDED_SEMANTIC_BYTES,MAX_RAW_SEMANTIC_BYTES,parseSemanticProducts,semanticEventObject,semanticProductsObject,semanticQuoteRepairTargets,workClaimFields,workRecordSchema} from './semantic-extraction.js';
 import {failureContext,retainErrorIdentity,retainFailureContext,type FailureContext} from './execution-failures.js';
 import {candidateSchemaRules,validationLocation,validationProblem,withAuthorityKeyGuard} from './memory-validation.js';
 
 export type ConversationEvidenceScope={records:CaptureRecord[];ranges:EvidenceRange[]};
-export type ConversationValidationFailureEvent={
- readonly jobId?:string;
- readonly runId?:string;
- readonly code:string;
- readonly fieldPath?:string;
- readonly problem?:string;
- readonly candidateIndex?:number;
- readonly spanIndex?:number;
- readonly quoteLength?:number;
- readonly sourceLength?:number;
- readonly authorizedMatches?:number;
-};
+export type ConversationValidationFailureEvent=SemanticValidationFailureEvent;
 export type ConversationUnderstandingOptions={
  query:(input:QueryInput)=>Promise<QueryResult>;
  selection:(config?:Record<string,unknown>)=>ModelConfiguration&{configured:boolean};
@@ -68,7 +57,7 @@ function conversationSchemaCorrection(error:z.ZodError):{feedback:string;memoryR
   return {feedback,memoryRepair:{section:'evidence',maxItems:first.maximum,feedback}};
  }
  const details=error.issues.slice(0,3).map(issue=>validationLocation(issue.path)+': '+
-  (issue.code==='unrecognized_keys'?'Unexpected fields in this object':issue.message));
+  (issue.code==='unrecognized_keys'?'Unexpected fields in this object':issue.code==='invalid_enum_value'||issue.code==='invalid_literal'?validationProblem(issue):issue.message));
  const missingRefField=error.issues.find(issue=>validationProblem(issue)==='missing_required_field'&&
   issue.path[0]==='workRecords'&&issue.path[2]==='artifactRefs'&&issue.path.length===5);
  if(missingRefField)details.push(validationLocation(missingRefField.path.slice(0,-1))+
@@ -105,43 +94,6 @@ function conversationValidationContext(error:unknown,result:QueryResult):Failure
  else if(error instanceof StoreError){context.causeCode??='conversation_products';context.errorName='StoreError';}
  context.errorDetail=[detail,'responseBytes='+Buffer.byteLength(result.answer),'responseCharacters='+result.answer.length].filter(Boolean).join('; ');
  return context;
-}
-
-function conversationValidationFailureEvent(error:unknown,result:QueryResult,jobId?:string):ConversationValidationFailureEvent {
- if(error instanceof MemoryOutputValidationError){
-  const d=error.details;
-  const fieldPath=d.fieldPath?conversationMemoryInstruction(d.fieldPath):undefined;
-  return {
-   ...(jobId?{jobId}:{}),runId:result.runId,code:error.code,
-   ...(fieldPath?{fieldPath}:{}),...(d.problem?{problem:d.problem}:{}),
-   ...(d.candidateIndex!==undefined?{candidateIndex:d.candidateIndex}:{}),
-   ...(d.spanIndex!==undefined?{spanIndex:d.spanIndex}:{}),
-   ...(d.quoteLength!==undefined?{quoteLength:d.quoteLength}:{}),
-   ...(d.sourceLength!==undefined?{sourceLength:d.sourceLength}:{}),
-   ...(d.authorizedMatches!==undefined?{authorizedMatches:d.authorizedMatches}:{}),
-  };
- }
- if(error instanceof z.ZodError){
-  const issue=error.issues[0];
-  const fieldPath=issue?validationLocation(issue.path):undefined;
-  return {
-   ...(jobId?{jobId}:{}),runId:result.runId,code:'schema',
-   ...(fieldPath&&fieldPath!=='unrecognized_field'?{fieldPath}:{}),
-   ...(issue?{problem:validationProblem(issue)}:{}),
-  };
- }
- if(error instanceof SyntaxError){
-  return {...(jobId?{jobId}:{}),runId:result.runId,code:'json',problem:'invalid_json'};
- }
- const ctx=failureContext(error);
- const detail=ctx?.errorDetail??'';
- const fieldMatch=/(?:^|;\s*)fieldPath=([^;]+)/.exec(detail);
- const problemMatch=/(?:^|;\s*)problem=([^;]+)/.exec(detail);
- return {
-  ...(jobId?{jobId}:{}),runId:result.runId,code:ctx?.causeCode??'conversation_products',
-  ...(fieldMatch?{fieldPath:fieldMatch[1]}:{}),
-  ...(problemMatch?{problem:problemMatch[1]}:{}),
- };
 }
 
 /** The caller supplies complete bounded pages, never an arbitrary slice of raw tool logs. */
@@ -183,10 +135,10 @@ async function originalScope(pages:MaterialReadPage[],resolve:ConversationUnders
 
 const MAX_CONVERSATION_RENDERED_CHARS=64000;
 
-function parseConversationProducts(answer:string,scope:ConversationEvidenceScope,citationIds:string[],workContract?:MemoryWorkContract,maxBytes=MAX_RAW_SEMANTIC_BYTES){
+function parseConversationProducts(answer:string,scope:ConversationEvidenceScope,citationIds:string[],workContract?:MemoryWorkContract,maxBytes=MAX_RAW_SEMANTIC_BYTES,members?:readonly EvidenceRange[]){
  if(Buffer.byteLength(answer)>maxBytes)throw retainFailureContext(retainErrorIdentity(new StoreError('Semantic output exceeds the response size budget',502)),{causeCode:'size_exceeded',errorName:'StoreError',errorDetail:'problem=size_exceeded'});
  withAuthorityKeyGuard(conversationProductsObject.extend({memoryCandidates:workContract?z.array(claimSchema):conversationProductsObject.shape.memoryCandidates}),['memories']).parse(JSON.parse(answer));
- const output=parseSemanticProducts(answer,scope.records,citationIds,scope.ranges,workContract,maxBytes);
+ const output=parseSemanticProducts(answer,scope.records,citationIds,scope.ranges,workContract,maxBytes,{members});
  validateConversationClaims(output,scope.records);
  if(conversationProductText(output).length>MAX_CONVERSATION_RENDERED_CHARS)throw retainFailureContext(retainErrorIdentity(new StoreError(`Readable conversation products exceed ${MAX_CONVERSATION_RENDERED_CHARS} characters; shorten the summary and claims while preserving their evidence`,502)),{causeCode:'rendered_text_exceeded',errorName:'StoreError',errorDetail:'problem=rendered_text_exceeded'});
  return output;
@@ -386,13 +338,13 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
    let expandedText=result.answer;
    let usedAnchorExpansion=hostExpanded;
    if(!hostExpanded&&anchors.length){
-    const expanded=expandEvidenceAnchors(result.answer,anchors);
+    const expanded=expandEvidenceAnchors(result.answer,anchors,true);
     if(!expanded.ok)throw retainFailureContext(new StoreError(expanded.feedback,502),{causeCode:'invalid_anchor',errorName:'StoreError',errorDetail:'problem=invalid_anchor'});
     expandedText=expanded.text;
     usedAnchorExpansion=expanded.changed;
    }
    const value=JSON.parse(expandedText),{coverage,capacity:_capacity,...products}=value;
-   const output=parseConversationProducts(JSON.stringify(products),scope,result.citations.map(citation=>citation.id),work?.workContract,usedAnchorExpansion?MAX_EXPANDED_SEMANTIC_BYTES:MAX_RAW_SEMANTIC_BYTES);
+   const output=parseConversationProducts(JSON.stringify(products),scope,result.citations.map(citation=>citation.id),work?.workContract,usedAnchorExpansion?MAX_EXPANDED_SEMANTIC_BYTES:MAX_RAW_SEMANTIC_BYTES,work?.members);
    let normalizedCoverage=coverage;
    if(work){const accounting=readMemoryWorkCoverage({...result,answer:JSON.stringify({memories:output.memoryCandidates,...(coverage===undefined?{}:{coverage})})},work.members,id=>scope.records.find(record=>record.id===id)?.ocrText);if(accounting.missing.length||accounting.notAssessed.length)throw new MemoryOutputValidationError('coverage','Every supplied conversation target requires completed evaluation',{workContract:work.workContract});normalizedCoverage=accounting.coverage;}
    else if(coverage!==undefined)throw retainErrorIdentity(new StoreError('Conversation products without a work contract must not invent coverage',502));
@@ -406,6 +358,7 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
   const preferredLanguage=languagePreference(input.config.language);
   const meter=options.usage.start(selected.provider,selected.model,'coding-conversation-understanding',{moduleId:'memories',agentId:'coding-conversation-understanding',skillId:null,...host});
   let sampled=false,started=false,lastValidation:FailureContext|undefined;
+  let rejection:ConversationValidationFailureEvent|undefined,observing=false;
   try{
    const result=await options.query({executionLane:'background',responseMode:'memory-extraction',
     evidenceAnchors:true,
@@ -417,13 +370,26 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
     taskContext:work?{turns:[],memoryWork:{...work,instruction:conversationMemoryInstruction(work.instruction)}}:undefined,
     evidenceIds:scope.records.map(record=>record.id),evidenceRanges:scope.ranges,
     question:'The following guidance applies only to memoryCandidates (do NOT use the standalone envelope key above; put selected items in memoryCandidates inside the unified JSON object below).\n'+(candidatePolicy?.prompt??profile.prompt)+(work?'\nFor memoryCandidates and coverage, follow the range-evaluation@1 rules in taskContext.memoryWork (indexed against memoryCandidates), keeping the unified outer JSON contract below.':'')+'\nFINAL UNIFIED RESPONSE CONTRACT (the ONLY valid output shape):\n'+responsePrompt,
+    onOutputValidation:event=>{
+     if(event.phase==='started'){observing=true;rejection=undefined;lastValidation=undefined;return;}
+     if(!rejection)lastValidation={runId:event.runId,errorName:'AgentResponseError',causeCode:event.reason,
+      ...(event.problem?{errorDetail:'problem='+event.problem}:{})};
+     const {runId,origin,repairAttempt,repairLimit,terminal}=event;
+     options.onValidationFailure?.({
+      ...(rejection??{code:event.reason,problem:event.problem}),jobId:host.jobId,runId,origin,repairAttempt,repairLimit,terminal,
+     });
+     observing=false;
+    },
     validateOutput:async result=>{
      lastValidation=undefined;
      try{await parse(result);}catch(error){
       lastValidation=failureContext(error);
-      options.onValidationFailure?.(conversationValidationFailureEvent(error,result,host.jobId));
+      rejection=semanticValidationFailureEvent(error,result,host.jobId,'conversation_products');
+      if(!observing)options.onValidationFailure?.(rejection);
       const targets=claimRepairTargets.get(error as object)??semanticQuoteRepairTargets(error);
+      const fields=error instanceof MemoryOutputValidationError?error.fieldRepair:undefined;
       const correction=error instanceof z.ZodError?conversationSchemaCorrection(error):{
+       ...(fields?.section==='fields'?{fieldRepair:{...fields,feedback:conversationMemoryInstruction(fields.feedback)}}:{}),
        feedback:error instanceof MemoryOutputValidationError?conversationMemoryInstruction(error.repairInstruction):error instanceof StoreError?error.message:'Invalid JSON object',
        ...(targets?.length?{memoryRepair:{section:'conversation_claims' as const,targets,feedback:error instanceof StoreError?error.message:'Fix the listed conversation claims'}}:{}),
       };

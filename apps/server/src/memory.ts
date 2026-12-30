@@ -31,14 +31,20 @@ const spanSchema=withAuthorityKeyGuard(spanObject).superRefine((value,context)=>
 const nullToEmptyString=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?'':value,schema);
 const claimObject=z.object({domain:optionalNullish(z.enum(['personal','coding'])),relations:optionalNullish(z.array(memoryRelationSchema).max(20)),admission:optionalNullish(withAuthorityKeyGuard(memoryAdmissionSchema)),contextPriority:optionalNullish(z.literal('standing')),relatedMemoryIds:optionalNullish(z.array(z.string().uuid()).max(50)),coding:optionalNullish(withAuthorityKeyGuard(codingMemorySchema)),kind:optionalNullish(z.enum(['episodic','semantic','procedural'])),eventTime:tolerantModelEventTimeSchema(),validFrom:tolerantModelDatetimeSchema(),validUntil:tolerantModelDatetimeSchema(),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:nullToEmptyString(z.string().default('')),evidenceIds:optionalNullish(memoryEvidenceIdsSchema),evidence:optionalNullish(z.array(spanSchema).min(1).max(MAX_MEMORY_EVIDENCE_REFERENCES))});
 export const claimSchema=withAuthorityKeyGuard(claimObject,['applicability']);
+const claimProof=claimObject.pick({evidence:true,evidenceIds:true});
 export {type MemoryOutputValidationCode,type MemoryValidationDetails} from './memory-validation.js';
-import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,normalizeModelDatetime,normalizeModelEventTime,tolerantModelDatetimeSchema,tolerantModelEventTimeSchema,validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemorySchemaIssue,type MemoryValidationDetails} from './memory-validation.js';
+import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryIssueLocations,memoryFieldRepair,memoryRepairScope,normalizeModelDatetime,normalizeModelEventTime,tolerantModelDatetimeSchema,tolerantModelEventTimeSchema,validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemorySchemaIssue,type MemoryValidationDetails} from './memory-validation.js';
 /** Feedback contains only host-owned instructions and numeric locations, never model text. */
 export class MemoryOutputValidationError extends StoreError {
   constructor(public code:MemoryOutputValidationCode,message:string,public details:MemoryValidationDetails={},options?:ErrorOptions){super(message,502,options);this.name='MemoryOutputValidationError';}
   get repairInstruction(){return memoryValidationInstruction(this.code,this.details);}
   get feedback(){return this.repairInstruction;}
   get memoryRepair(){return memoryRepairScope(this.code,this.details);}
+  // Full edit locations stay local to the validator. Neither diagnostics
+  // nor model feedback should grow with the number of rejected siblings.
+  #overflow:{path:string;problem:string}[]=[];
+  withRepairLocations(locations:{path:string;problem:string}[]){this.#overflow=locations;return this;}
+  get fieldRepair(){return memoryFieldRepair(this.code,this.details,this.#overflow);}
 }
 
 /** If the runtime cannot fit its in-session correction, preserve the host
@@ -402,9 +408,11 @@ export class MemoryStore {
     const claims=z.array(claimSchema),maxCandidates=options.workContract?undefined:8;
     const citationIds=z.array(z.string().uuid());
     const parsed=withAuthorityKeyGuard(z.object({memories:maxCandidates===undefined?claims:claims.max(maxCandidates),citationIds:citationIds.optional(),...(options.workContract?{coverage:optionalNullish(memoryRangeEvaluationCoverageSchema)}:{})})).safeParse(input);
+    const overflow:{path:string;problem:string}[]=[];
+    let invalidStructure:MemoryOutputValidationError|undefined;
     if(!parsed.success){
       const codingIssue=parsed.error.issues.find(issue=>issue.path[2]==='coding'||issue.code==='unrecognized_keys'&&issue.keys.includes('applicability'));
-      const issue=codingIssue??parsed.error.issues[0],candidateIndex=issue.path[1];
+      const issue=codingIssue??parsed.error.issues[0],candidateIndex=issue.path[0]==='memories'?issue.path[1]:undefined;
       const maxItems=issue.code==='too_big'&&issue.type==='array'&&issue.inclusive&&typeof issue.maximum==='number'&&Number.isSafeInteger(issue.maximum)&&issue.maximum>=0?issue.maximum:undefined;
       const schemaIssues:MemorySchemaIssue[]=[];
       let omittedSchemaIssues=0;
@@ -416,17 +424,23 @@ export class MemoryStore {
           seen.add(key);
           const idx=item.path[0]==='memories'&&typeof item.path[1]==='number'?item.path[1]:undefined;
           if(schemaIssues.length<32)schemaIssues.push({fieldPath,problem,...(idx===undefined?{}:{candidateIndex:idx})});
-          else omittedSchemaIssues++;
+          else {omittedSchemaIssues++;overflow.push({path:fieldPath,problem});}
         }
       }
-      throw new MemoryOutputValidationError(codingIssue?'coding_contract':'schema','Model returned an invalid memory structure; no memories were saved',{
+      invalidStructure=new MemoryOutputValidationError(codingIssue?'coding_contract':'schema','Model returned an invalid memory structure; no memories were saved',{
         fieldPath:validationLocation(issue.path),problem:validationProblem(issue),workContract:options.workContract,
         ...(typeof candidateIndex==='number'?{candidateIndex}:{}),...(maxItems===undefined?{}:{maxItems}),
         ...(schemaIssues.length>1?{schemaIssues,...(omittedSchemaIssues?{omittedSchemaIssues}:{})}:{}),
       });
     }
     const allowed=new Set(result.citations.map(c=>c.id)),now=options.at??new Date().toISOString(),items:Memory[]=[];
-    if(parsed.data.citationIds){const repeated=new Set(parsed.data.citationIds);if(repeated.size!==allowed.size||[...repeated].some(id=>!allowed.has(id)))throw new MemoryOutputValidationError('citations','Repeated memory citation envelope does not match verified evidence');}
+    // A failed envelope can never be committed. During validation, check
+    // independently parseable siblings against the same originals, retaining
+    // their original indexes for a single bounded correction request.
+    const raw=(input as {memories?:unknown})?.memories;
+    if(invalidStructure&&(!options.validateOnly||!Array.isArray(raw)||maxCandidates!==undefined&&raw.length>maxCandidates))throw invalidStructure;
+    const rows=parsed.success?parsed.data.memories:(raw as unknown[]).map(row=>claimSchema.safeParse(row).data);
+    if(parsed.success&&parsed.data.citationIds){const repeated=new Set(parsed.data.citationIds);if(repeated.size!==allowed.size||[...repeated].some(id=>!allowed.has(id)))throw new MemoryOutputValidationError('citations','Repeated memory citation envelope does not match verified evidence');}
 
     return await this.store.db.transaction(async tx=>{
       const evidenceIds=[...new Set([...Object.keys(options.expectedFingerprints??{}),...result.citations.map(c=>c.id)])];
@@ -445,16 +459,32 @@ export class MemoryStore {
       }
       const quoteIssues:MemoryQuoteIssue[]=[];
       let omittedQuoteIssues=0;
-      let firstQuoteFailure:MemoryOutputValidationError|undefined;
+      const quoteFailures:{first?:MemoryOutputValidationError}={};
+      const checkTextSpan=(record:MemoryRecord|undefined,span:z.infer<typeof spanSchema>,candidateIndex:number,spanIndex:number)=>{
+        const quote=span.quote!,length=span.length??quote.length;
+        const details:MemoryValidationDetails={candidateIndex,spanIndex,evidenceId:span.id,declaredOffset:span.offset,declaredLength:span.length,quoteLength:quote.length,sourceLength:record?.ocrText.length};
+        if(!record)throw new MemoryOutputValidationError('quote_evidence_undeclared','Memory quote references evidence not declared by this candidate',details);
+        const ranges=options.evidenceRanges?.filter(range=>range.id===span.id)??[{offset:0,length:record.ocrText.length}];
+        const match=locateMemoryQuote(record.ocrText,quote,span.offset,length,ranges);
+        if('code' in match){
+          if(match.authorizedMatches!==undefined)details.authorizedMatches=match.authorizedMatches;
+          quoteFailures.first??=new MemoryOutputValidationError(match.code,match.message,details);
+          if(quoteIssues.length<32)quoteIssues.push({candidateIndex,spanIndex,code:match.code});
+          else {omittedQuoteIssues++;overflow.push({path:`memories[${candidateIndex}].evidence[${spanIndex}]`,problem:match.code});}
+          return;
+        }
+        return reference(record,{offset:match.offset,length:match.length,quote:match.quote});
+      };
       const claimSchemaIssues:MemorySchemaIssue[]=[];
       let omittedClaimSchemaIssues=0;
       let firstClaimSchemaProblem:keyof typeof candidateSchemaRules|undefined;
       const recordClaimSchema=(candidateIndex:number,field:string,problem:keyof typeof candidateSchemaRules)=>{
         firstClaimSchemaProblem??=problem;
         if(claimSchemaIssues.length<32)claimSchemaIssues.push({fieldPath:`memories[${candidateIndex}].${field}`,problem,candidateIndex});
-        else omittedClaimSchemaIssues++;
+        else {omittedClaimSchemaIssues++;overflow.push({path:`memories[${candidateIndex}].${field}`,problem});}
       };
-      for(const [candidateIndex,m] of parsed.data.memories.entries()){
+      for(const [candidateIndex,m] of rows.entries()){
+        if(!m)continue;
         if(!m.admission||!m.evidence){recordClaimSchema(candidateIndex,!m.admission?'admission':'evidence','missing_admission_or_evidence');continue;}
         if(m.contextPriority&&m.admission.layer!=='memory')recordClaimSchema(candidateIndex,'contextPriority','standing_observation');
         if(options.tier!=='consolidated'&&m.relatedMemoryIds?.length)recordClaimSchema(candidateIndex,'relatedMemoryIds','episode_lineage');
@@ -464,14 +494,15 @@ export class MemoryStore {
         if(!ids.length)recordClaimSchema(candidateIndex,'evidenceIds','missing_admission_or_evidence');
         if(m.coding?.scope==='shared'&&!['principle','preference'].includes(m.coding.kind))recordClaimSchema(candidateIndex,'coding.scope','invalid_shared_kind');
       }
+      let invalidClaim:MemoryOutputValidationError|undefined;
       if(claimSchemaIssues.length){
         const first=claimSchemaIssues[0];
-        throw new MemoryOutputValidationError('schema',candidateSchemaRules[firstClaimSchemaProblem!],{
+        invalidClaim=new MemoryOutputValidationError('schema',candidateSchemaRules[firstClaimSchemaProblem!],{
           candidateIndex:first.candidateIndex,fieldPath:first.fieldPath,problem:first.problem,workContract:options.workContract,
           ...(claimSchemaIssues.length>1?{schemaIssues:claimSchemaIssues,...(omittedClaimSchemaIssues?{omittedSchemaIssues:omittedClaimSchemaIssues}:{})}:{}),
         });
       }
-      const validateClaims=async ()=>await asyncMap(parsed.data.memories,async (m,candidateIndex)=>{
+      const validateClaim=async (m:z.infer<typeof claimSchema>,candidateIndex:number)=>{
         const schemaError=(field:string,problem:keyof typeof candidateSchemaRules)=>new MemoryOutputValidationError('schema',candidateSchemaRules[problem],{
           candidateIndex,fieldPath:`memories[${candidateIndex}].${field}`,problem,workContract:options.workContract,
         });
@@ -514,24 +545,13 @@ export class MemoryStore {
               evidence.push(reference(record,{image}));continue;
             }
             if(await memoryImageLocator(this.store,span.id)||await memoryImageInterpretation(this.store,span.id))throw new MemoryOutputValidationError('image_evidence','Image locators and model interpretations are navigation, not verbatim original text',{candidateIndex,spanIndex,evidenceId:span.id});
-            const quote=span.quote!,length=span.length??quote.length;
-            const details:MemoryValidationDetails={candidateIndex,spanIndex,evidenceId:span.id,declaredOffset:span.offset,declaredLength:span.length,quoteLength:quote.length,sourceLength:record?.ocrText.length};
-            if(!record)throw new MemoryOutputValidationError('quote_evidence_undeclared','Memory quote references evidence not declared by this candidate',details);
-            const ranges=options.evidenceRanges?.filter(range=>range.id===span.id)??[{offset:0,length:record.ocrText.length}];
-            const match=locateMemoryQuote(record.ocrText,quote,span.offset,length,ranges);
-            if('code' in match){
-              if(match.authorizedMatches!==undefined)details.authorizedMatches=match.authorizedMatches;
-              firstQuoteFailure??=new MemoryOutputValidationError(match.code,match.message,details);
-              if(quoteIssues.length<32)quoteIssues.push({candidateIndex,spanIndex,code:match.code});
-              else omittedQuoteIssues++;
-              continue;
-            }
-            evidence.push(reference(record,{offset:match.offset,length:match.length,quote:match.quote}));
+            const proof=checkTextSpan(record,span,candidateIndex,spanIndex);
+            if(proof)evidence.push(proof);
           }
           const missingId=ids.find(id=>!spans.some(span=>span.id===id));
           if(missingId)throw new MemoryOutputValidationError('missing_quote','Every memory evidence ID needs a matching quote',{candidateIndex,evidenceId:missingId});
         }else for(const id of ids){const ranges=options.evidenceRanges?.filter(range=>range.id===id);if(ranges?.length)for(const range of ranges)evidence.push(reference(records.get(id)!,{offset:range.offset,length:range.length}));else evidence.push(reference(records.get(id)!));}
-        if(domain==='personal'&&!firstQuoteFailure){
+        if(domain==='personal'&&evidence.length===spans.length){
           const issue=await personalProofIssue(this,{...m,admission:m.admission,evidence},records,options.evidenceRanges);
           if(issue)throw new MemoryOutputValidationError('scope',issue,{candidateIndex,problem:'ambiguous_attribution'});
         }
@@ -544,12 +564,48 @@ export class MemoryStore {
           if(domain==='coding'&&((target.coding?.scope==='session'&&m.coding?.scope!=='session')||target.scopeRefs?.some(old=>!scopeRefs.some(next=>next.projectKey===old.projectKey&&next.repositoryKey===old.repositoryKey))||scopeRefs.some(next=>!target.scopeRefs?.some(old=>next.projectKey===old.projectKey&&next.repositoryKey===old.repositoryKey&&(target.coding?.scope!=='session'||next.sessionId===old.sessionId&&next.provider===old.provider)))))throw new MemoryOutputValidationError('scope','Memory relationship cannot broaden project scope');
         }
         return {...m,admission:m.admission!,evidenceIds:ids,evidence,domain,...(scopeRefs.length?{scopeRefs}:{})};
-      });
-      const claims=await validateClaims();
+      };
+      const failures:MemoryOutputValidationError[]=[];
+      let omitted=0;
+      const claims:Awaited<ReturnType<typeof validateClaim>>[]=[];
+      for(const [index,row] of rows.entries()){
+        if(!row){
+          // A bad title need not hide an independent quote failure in that
+          // row. Inspect only well-formed proof with existing read authority.
+          const fragment=claimProof.safeParse((raw as unknown[])[index]);
+          if(fragment.success)for(const [i,span] of (fragment.data.evidence??[]).entries()){
+            if(span.image||!allowed.has(span.id)||!current.get(span.id)||
+              fragment.data.evidenceIds?.length&&!fragment.data.evidenceIds.includes(span.id)||
+              options.evidenceRanges&&!options.evidenceRanges.some(r=>r.id===span.id))continue;
+            if(!await memoryImageLocator(this.store,span.id)&&!await memoryImageInterpretation(this.store,span.id))
+              checkTextSpan(evidenceById.get(span.id),span,index,i);
+          }
+          continue;
+        }
+        try{claims.push(await validateClaim(row,index));}
+        catch(error){
+          if(!(error instanceof MemoryOutputValidationError))throw error;
+          if(error.code==='schema'&&claimSchemaIssues.some(i=>i.fieldPath===error.details.fieldPath))continue;
+          if(failures.length<32)failures.push(error);
+          else {omitted++;overflow.push(...memoryIssueLocations(error.code,error.details));}
+        }
+      }
+      const firstQuoteFailure=quoteFailures.first;
       if(firstQuoteFailure){
         if(quoteIssues.length>1)firstQuoteFailure.details.quoteIssues=quoteIssues;
         if(omittedQuoteIssues)firstQuoteFailure.details.omittedQuoteIssues=omittedQuoteIssues;
-        throw firstQuoteFailure;
+      }
+      const problems=[invalidStructure,invalidClaim,firstQuoteFailure,...failures].filter((v):v is MemoryOutputValidationError=>!!v);
+      if(problems.length){
+        const [primary,...rest]=problems;
+        if(rest.length){
+          const additional=rest.flatMap(e=>memoryIssueLocations(e.code,e.details));
+          primary.details.additionalIssues=additional.slice(0,32);
+          overflow.push(...additional.slice(32));
+          omitted+=Math.max(0,additional.length-32)+rest.reduce((n,e)=>n+(e.details.omittedSchemaIssues??0)+(e.details.omittedQuoteIssues??0),0);
+        }
+        if(omitted)primary.details.omittedAdditionalIssues=omitted;
+        throw primary.withRepairLocations(overflow);
       }
       // Preflight the same card we will write, including host-derived references
       // and scopes. Keep model text and private provenance out of diagnostics.

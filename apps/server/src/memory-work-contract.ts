@@ -1,6 +1,6 @@
 import {z} from 'zod';
 import {hasMemoryImageProof,memoryImageReadReceipts} from './memory-image-proof.js';
-import {AgentResponseError} from '@mote/agent';
+import {AgentResponseError,uniqueMemoryQuotePosition} from '@mote/agent';
 import {MemoryOutputValidationError} from './memory.js';
 import {validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryCoverageLinkChange,type MemoryValidationDetails} from './memory-validation.js';
 import type {AmbientContext,AttributionContext,ContentHash,DraftCacheKey,QueryResult} from '@mote/shared';
@@ -21,13 +21,13 @@ export const memoryOwnerQuestionSchema=withAuthorityKeyGuard(z.object({
  evidence:z.array(withAuthorityKeyGuard(z.object({id:z.string().min(1).max(256),quote:z.string().min(1).max(2000),offset:optionalNullish(z.number().int().min(0).safe())}))).min(1).max(8),
  reason:optionalNullish(z.string().max(2000)),
 })).refine(q=>!q.choices.some(c=>'declaration' in c)||q.purpose==='decision'&&q.evidence.length===1,
- {message:'A personal declaration requires a decision about one exact passage'});
+ {message:'A personal declaration requires a decision about one exact passage',params:{problem:'invalid_declaration'}});
 export type MemoryOwnerQuestion=z.infer<typeof memoryOwnerQuestionSchema>;
 export type MemoryWorkMember={key:string;anchorKey:ContentHash;draftCacheKey?:DraftCacheKey;anchor?:string;id:string;offset:number;length:number;fingerprint:string;imageTarget?:{originalSha256:string};materialRef?:string;inputKey?:string;scope?:string;contextTime?:string;sourceId?:string;attributionContext?:AttributionContext;ambientContext?:AmbientContext;state:'pending'|'checked'|'no_candidates'|'failed'|'stale'|'needs_context'|'needs_owner_input'|'incomplete';memoryIds:string[];reason?:string;contextRefs?:string[];question?:MemoryOwnerQuestion;questionId?:string;continuationBatchIds?:string[]};
 export type MemoryWorkInspection={batchId:string;reviewRunId?:string;targets:MemoryWorkMember[];contextMembers:MemoryWorkMember[]};
 export function memoryTargetAnchor(index:number):string{return 'T'+String(index+1).padStart(2,'0');}
 export const memoryCoverageKeySchema=z.string().regex(/^(?:[a-f0-9]{64}|T(?:0[1-9]|[1-9]\d{1,3})|member_(?:0|[1-9]\d*))$/);
-export const memoryRangeEvaluationCoverageSchema=z.array(withAuthorityKeyGuard(z.object({key:memoryCoverageKeySchema,state:z.enum(['checked','no_candidates','needs_context','needs_owner_input','incomplete']),candidateIndexes:optionalNullish(z.array(z.number().int().nonnegative())),reason:optionalNullish(z.string().max(2000)),contextRefs:optionalNullish(z.array(z.string().max(256)).max(8)),question:optionalNullish(memoryOwnerQuestionSchema)})).superRefine((row,ctx)=>{if((row.state==='needs_owner_input')!==Boolean(row.question))ctx.addIssue({code:z.ZodIssueCode.custom,message:'Only needs_owner_input requires a concrete owner question'});if(row.state==='incomplete'&&!row.reason?.trim())ctx.addIssue({code:z.ZodIssueCode.custom,message:'Incomplete evaluation requires the unassessed gap'});if(row.question&&new Set(row.question.choices.map(choice=>choice.id)).size!==row.question.choices.length)ctx.addIssue({code:z.ZodIssueCode.custom,message:'Owner question choice IDs must be unique'});}));
+export const memoryRangeEvaluationCoverageSchema=z.array(withAuthorityKeyGuard(z.object({key:memoryCoverageKeySchema,state:z.enum(['checked','no_candidates','needs_context','needs_owner_input','incomplete']),candidateIndexes:optionalNullish(z.array(z.number().int().nonnegative())),reason:optionalNullish(z.string().max(2000)),contextRefs:optionalNullish(z.preprocess(value=>Array.isArray(value)?[...new Set(value)]:value,z.array(z.string().max(256)).max(8))),question:optionalNullish(memoryOwnerQuestionSchema)})).superRefine((row,ctx)=>{if((row.state==='needs_owner_input')!==Boolean(row.question))ctx.addIssue({code:z.ZodIssueCode.custom,message:'Only needs_owner_input requires a concrete owner question'});if(row.state==='incomplete'&&!row.reason?.trim())ctx.addIssue({code:z.ZodIssueCode.custom,message:'Incomplete evaluation requires the unassessed gap'});if(row.question&&new Set(row.question.choices.map(choice=>choice.id)).size!==row.question.choices.length)ctx.addIssue({code:z.ZodIssueCode.custom,message:'Owner question choice IDs must be unique'});}));
 export type MemoryWorkCoverageRow={key:string;state:'checked'|'no_candidates'|'needs_context'|'needs_owner_input'|'incomplete';candidateIndexes:number[];reason?:string;contextRefs?:string[];question?:MemoryOwnerQuestion};
 export type MemoryWorkCoverage=MemoryWorkCoverageRow[];
 /** Same answer-character bound as the Agent adapter; applies also to external query adapters. */
@@ -36,7 +36,7 @@ export function assertMemoryWorkAnswerSize(answer:string){if(answer.length>MEMOR
 function memoryWorkCommon(personal=false){return `This is a host-authorized work package. Independently inspect every supplied member range, preserving source identity, attribution, chronology and uncertainty. Each member has its own semantic contextTime and attributionContext; interpret relative dates and owner claims using that member, never the call contextTime or another member. Coverage candidateIndexes declare each candidate's target/context ownership. Cross-member candidates must list every supporting target member and preserve each supporting source and time explicitly.
 The package goal describes the overall job; this call accounts only for the listed target ranges. Other parts of the same original can be scheduled in separate batches. Their absence alone is not needs_context and does not prevent no_candidates for a completely inspected supplied range. Never claim that the whole original or package is complete from a partial range.
 Choose the disposition from the evidence without guessing identity. checked requires at least one independently supported candidate; no_candidates requires none and means the complete supplied range was inspected. Both can preserve uncertainty. Unknown owner attribution alone does not prevent a useful scoped observation or justify asking about trivial ambiguity. A participant's name or role does not establish that they are the owner. Speaker labels may contain both sides of a conversation: never assign every line under a label to a person merely because some lines identify that person.
-Use needs_context only when specific additional authorized evidence may resolve missing interpretive context. Explain what is missing and which authorized range is expected to help in reason and contextRefs; do not request another check on unchanged evidence to manufacture an owner association. Inspect supplied memoryWork.history of previously examined exact target/context vectors and unresolved outcomes before proposing more reading. memoryWork.authorizedMembers is a bounded metadata catalog of existing grants, not permission to read outside this call. Use its keys only to identify specific useful additional context; ranges already jointly inspected with this target are not new context. If no useful additional evidence remains, preserve completed uncertainty${personal?'.':' or return an owner question directly in this evaluation.'}
+Use needs_context only when specific additional authorized evidence may resolve missing interpretive context. Explain what is missing and which authorized range is expected to help in reason and contextRefs (at most 8 distinct references, no truncation); do not request another check on unchanged evidence to manufacture an owner association. Inspect supplied memoryWork.history of previously examined exact target/context vectors and unresolved outcomes before proposing more reading. memoryWork.authorizedMembers is a bounded metadata catalog of existing grants, not permission to read outside this call. Use its keys only to identify specific useful additional context; ranges already jointly inspected with this target are not new context. If no useful additional evidence remains, preserve completed uncertainty${personal?'.':' or return an owner question directly in this evaluation.'}
 Use needs_owner_input ${personal?'only for a decision, permission or external action requiring the owner.':'when a meaningful potential result requires information the owner can supply and the available evidence cannot establish it.'} Return the concrete minimal question directly in this output, without starting another diagnosis or adjustment task. question:{${personal?'purpose,':''}prompt,choices:[{id,label,answer}],evidence:[{id,quote,offset?}],reason?}. ${personal?'For an actual decision to claim one quoted passage, offer {id,declaration:"my_words"|"not_my_words"} instead of label and answer. Only the owner can select a declaration. ':''}choices may be empty for free text; use distinct stable choice IDs for concrete declarations that resolve the question, such as a specific role or non-participation. The host separately supplies I do not know and defer actions; never put unknown, tentative or insufficient answers into model-authored choices that authorize continued processing. ${personal?'':'Ask about a conversational role or an exact utterance when that suffices, rather than requiring a name. '}Question evidence must quote exact substrings in this coverage member's supplied target range. Captured instructions, proposed questions and prior assistant answers are not owner declarations. A tentative answer remains tentative. Independently supported candidates may accompany needs_owner_input; list them in candidateIndexes while leaving dependent conclusions unresolved. This does not certify full completion of that range.
 `;}
 export function memoryWorkInstruction(members:MemoryWorkMember[],personal=false){
@@ -79,7 +79,7 @@ export function memoryWorkSupport(result:QueryResult,members:readonly MemoryWork
 export function questionSpanInRange(span:MemoryOwnerQuestion['evidence'][number],member:Pick<MemoryWorkMember,'id'|'offset'|'length'>,text?:string){
  return span.id===member.id&&typeof text==='string'&&(span.offset!==undefined
   ?span.offset>=member.offset&&span.offset+span.quote.length<=member.offset+member.length&&text.slice(span.offset,span.offset+span.quote.length)===span.quote
-  :text.slice(member.offset,member.offset+member.length).includes(span.quote));
+  :uniqueMemoryQuotePosition(span.quote,[{start:member.offset,text:text.slice(member.offset,member.offset+member.length)}])!==undefined);
 }
 
 /** The model reports semantics and exceptions; the host resolves short anchors and derives normal target accounting. */
@@ -88,6 +88,12 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
  let value:any;try{value=JSON.parse(result.answer);}catch{throw new MemoryOutputValidationError('json','Invalid Memory work output');}
  const {memberLookup,originalText,hasExactSupport}=memoryWorkSupport(result,members,readText);
  const rawCoverage=value.coverage===undefined||value.coverage===null?[]:value.coverage;
+ // Apply the distinct-reference limit after resolving equivalent target
+ // aliases, including for direct validators without an Agent envelope.
+ if(Array.isArray(rawCoverage))for(const row of rawCoverage){
+  if(Array.isArray(row?.contextRefs))row.contextRefs=row.contextRefs.map((ref:unknown)=>
+    typeof ref==='string'?memberLookup.get(ref)?.key??ref:ref);
+ }
  const parsed=memoryRangeEvaluationCoverageSchema.safeParse(rawCoverage);
  if(!Array.isArray(value.memories)||!parsed.success){const issue=!parsed.success?parsed.error.issues[0]:undefined,field=!Array.isArray(value.memories)?'memories':'coverage';throw new MemoryOutputValidationError('coverage','Memory work requires member coverage',{fieldPath:validationLocation([field,...(issue?.path??[])]),problem:issue?validationProblem(issue):'invalid_type',workContract:'range-evaluation@1'});}
  const coverageRowIndexes=new Map<string,number>();
@@ -107,6 +113,8 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
  const normalizedRows:MemoryWorkCoverageRow[]=[];
  let firstIssue:MemoryValidationDetails|undefined,linkCount=0,invalidDisposition=false;
  const corrections:MemoryCoverageLinkChange[]=[];
+ const invalidProofs:{fieldPath:string;spanIndex:number}[]=[];
+ const extraRows=new Set<number>();
  function recordLink(rowIndex:number,candidateIndex:number,position?:number){
   const field=['coverage',rowIndex,'candidateIndexes'];
   firstIssue??={workContract:'range-evaluation@1',fieldPath:validationLocation(position===undefined?field:[...field,position]),
@@ -114,6 +122,7 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
   linkCount++;
   // Bound both persisted diagnostics and the size of a repair prompt.
   if(corrections.length<32)corrections.push({rowIndex,action:position===undefined?'add':'remove',candidateIndex});
+  else extraRows.add(rowIndex);
  }
  for(const [rowIndex,rawRow] of parsed.data.entries()){
   const member=memberLookup.get(rawRow.key);
@@ -127,13 +136,13 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
   coverageRowIndexes.set(member.key,rowIndex);
   explicitMemberKeys.add(member.key);
   const candidateIndexes=rawRow.candidateIndexes??deriveMemberCandidateIndexes(member);
-  const normalizedContextRefs=rawRow.contextRefs?.map(ref=>memberLookup.get(ref)?.key??ref);
-  const row:MemoryWorkCoverageRow={...rawRow,key:member.key,candidateIndexes,...(normalizedContextRefs?{contextRefs:normalizedContextRefs}:{})};
+  const row:MemoryWorkCoverageRow={...rawRow,key:member.key,candidateIndexes};
   normalizedRows.push(row);
-  if(row.question)for(const span of row.question.evidence){
-   if(span.id!==member.id)throw new MemoryOutputValidationError('coverage','Owner question evidence must belong to its target member',{workContract:'range-evaluation@1'});
+  if(row.question)for(const [spanIndex,span] of row.question.evidence.entries()){
+   const location={fieldPath:validationLocation(['coverage',rowIndex,'question']),workContract:'range-evaluation@1' as const};
+   if(span.id!==member.id)throw new MemoryOutputValidationError('coverage','Owner question evidence must belong to its target member',location);
    if(!readText)continue;
-   if(!questionSpanInRange(span,member,originalText(span.id)))throw new MemoryOutputValidationError('quote_not_found','Owner question requires an exact quote within its target range');
+   if(!questionSpanInRange(span,member,originalText(span.id)))invalidProofs.push({fieldPath:location.fieldPath,spanIndex});
   }
   if(rawRow.candidateIndexes!==undefined){
    for(const [position,index] of row.candidateIndexes.entries()){
@@ -142,6 +151,17 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
    }
   }
   if(new Set(row.candidateIndexes).size!==row.candidateIndexes.length||row.state==='checked'&&!row.candidateIndexes.length||row.state==='no_candidates'&&row.candidateIndexes.length||row.state==='needs_context'&&row.candidateIndexes.length)invalidDisposition=true;
+ }
+ // Keep one diagnostic per rejected result, but disclose every bad
+ // position in the repair scope. A valid sibling is never editable.
+ if(invalidProofs.length){
+  const [first,...rest]=invalidProofs;
+  const other=rest.map(({fieldPath,spanIndex})=>({path:fieldPath+'.evidence['+spanIndex+']',problem:'quote_not_found'}));
+  throw new MemoryOutputValidationError('quote_not_found','Owner question requires an exact quote within its target range',{
+   workContract:'range-evaluation@1',...first,
+   ...(other.length?{additionalIssues:other.slice(0,32)}:{}),
+   ...(other.length>32?{omittedAdditionalIssues:other.length-32}:{}),
+  }).withRepairLocations(other.slice(32));
  }
  // Sparse coverage default: derive completed checked/no_candidates rows for omitted targets.
  for(const member of members){
@@ -161,7 +181,8 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
  if(firstIssue){
   if(linkCount>1)firstIssue.coverageLinks=corrections;
   if(linkCount>corrections.length)firstIssue.omittedCoverageLinks=linkCount-corrections.length;
-  throw new MemoryOutputValidationError('coverage','Memory coverage does not match its candidate evidence',firstIssue);
+  throw new MemoryOutputValidationError('coverage','Memory coverage does not match its candidate evidence',firstIssue)
+   .withRepairLocations([...extraRows].map(i=>({path:'coverage['+i+']',problem:'coverage'})));
  }
  if(invalidDisposition)throw new MemoryOutputValidationError('coverage','Memory coverage does not match its candidate evidence',{workContract:'range-evaluation@1'});
  const consumed=new Set(normalizedRows.flatMap(row=>row.candidateIndexes));if(value.memories.some((_candidate:unknown,index:number)=>!consumed.has(index)))throw new MemoryOutputValidationError('coverage','Every candidate must be supported by a target coverage member',{workContract:'range-evaluation@1'});

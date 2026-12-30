@@ -124,7 +124,7 @@ export const followupRejectReasons=['memory_changed','cards_changed','commitment
   'evidence_changed','source_context_changed','task_changed','card_publish_conflict','quotation_mismatch','activity_evidence','recording_item','card_identity','unavailable_reference','product_reference','observation_changed',
   'owner_question_changed','automatic_stopped','batch_context_changed','consumer_closed','not_complete','output_invalid','batch_failed','unclassified'] as const;
 export const followupRejectPhases=['prepare','parse','activity_check','memory_check','snapshot_check','cards','recording_items','activities','commitments','save'] as const;
-export type EventFields = Metrics & ExecutionCorrelation & Partial<OpenCodeRequestUsage> & {sizes?:Record<string,number>;rejectReason?:typeof followupRejectReasons[number];rejectPhase?:typeof followupRejectPhases[number];memoryPhase?:string; researchStage?:'prepare'|'query'|'receipt';lane?:'background'|'interactive';unit?:'agent_fragment'|'harness_session';status?:'completed'|'failed'|'yielded';taskId?:string;attemptId?:string;requestId?:string;jobId?:string;batchId?:string;runId?:string;evidenceId?:string;itemId?:string;validationCode?:string;toolErrorCode?:string;validationPhase?:'extract'|'review'|'followup'|'conversation';fieldPath?:string;problem?:string;method?:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'|'HEAD'|'OPTIONS';operation?:Operation;route?:string;routeTemplate?:string;category?:string;reason?:string;diagnostic?:FailureDiagnostics };
+export type EventFields = Metrics & ExecutionCorrelation & Partial<OpenCodeRequestUsage> & {sizes?:Record<string,number>;rejectReason?:typeof followupRejectReasons[number];rejectPhase?:typeof followupRejectPhases[number];memoryPhase?:string; researchStage?:'prepare'|'query'|'receipt';lane?:'background'|'interactive';unit?:'agent_fragment'|'harness_session';status?:'completed'|'failed'|'yielded';taskId?:string;attemptId?:string;requestId?:string;jobId?:string;batchId?:string;runId?:string;evidenceId?:string;itemId?:string;validationCode?:string;origin?:string;repairAttempt?:number;repairLimit?:number;terminal?:boolean;toolErrorCode?:string;validationPhase?:'extract'|'review'|'followup'|'conversation';fieldPath?:string;problem?:string;method?:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'|'HEAD'|'OPTIONS';operation?:Operation;route?:string;routeTemplate?:string;category?:string;reason?:string;diagnostic?:FailureDiagnostics };
 export interface DiagnosticEvent extends EventFields { seq:number;at:string;instanceId:string;event:string;level:Exclude<LogLevel,'silent'>;stage?:DiagnosticStage;truncated?:boolean;trace?:Record<string,unknown> }
 export interface ServerDiagnosticsOptions { enabled?:boolean;debug?:boolean;level?:LogLevel;directory:string;maxBytes?:number;maxTotalBytes?:number;retention?:LogRetention;maxEntries?:number;traceExpiresAt?:number;now?:()=>Date;traceEnabled?:boolean }
 
@@ -188,7 +188,14 @@ function fields(raw:unknown,event?:string):EventFields {
   if(typeof value.itemId==='string'&&value.itemId.length>0&&value.itemId.length<=1000)out.itemId=value.itemId;
   if(typeof value.jobId==='string'&&uuid.test(value.jobId))out.jobId=value.jobId;
   for(const key of ['batchId','runId','evidenceId'] as const)if(typeof value[key]==='string'&&uuid.test(value[key]))out[key]=value[key];
-  if(typeof value.validationCode==='string'&&(Object.hasOwn(validationFeedback,value.validationCode)||['assistant_output_schema','assistant_card_quote','assistant_card_identity','assistant_activity','assistant_recording_item','assistant_commitment','conversation_products','unsupported_source_time','missing_citation'].includes(value.validationCode)))out.validationCode=value.validationCode;
+  if(event==='agent.memory_validation_failed'||event==='agent.output_validation_failed'){
+    if(typeof value.origin==='string'&&['parser','memory','repair','attribution'].includes(value.origin))out.origin=value.origin;
+    for(const key of ['repairAttempt','repairLimit'] as const){
+      const n=value[key];if(typeof n==='number'&&Number.isSafeInteger(n)&&n>=0&&n<=3)out[key]=n;
+    }
+    if(typeof value.terminal==='boolean')out.terminal=value.terminal;
+  }
+  if(typeof value.validationCode==='string'&&(Object.hasOwn(validationFeedback,value.validationCode)||Object.hasOwn(responseReasons,value.validationCode)||['semantic_products','assistant_output_schema','assistant_card_quote','assistant_card_identity','assistant_activity','assistant_recording_item','assistant_commitment','conversation_products','unsupported_source_time','missing_citation'].includes(value.validationCode)))out.validationCode=value.validationCode;
   if(typeof value.toolErrorCode==='string'&&['evidence_changed','invalid_tool_arguments','evidence_budget_exceeded','tool_budget_exceeded','evidence_scope_denied','invalid_evidence_range','evidence_range_exceeded','invalid_changes_view','context_tool_failed','repeated_tool_failure','image_disclosure_disabled'].includes(value.toolErrorCode))out.toolErrorCode=value.toolErrorCode;
   if(value.validationPhase==='extract'||value.validationPhase==='review'||value.validationPhase==='followup'||value.validationPhase==='conversation')out.validationPhase=value.validationPhase;
   if(typeof value.fieldPath==='string'&&value.fieldPath.length<=200&&/^[a-zA-Z_][a-zA-Z0-9_.\[\]]*$/.test(value.fieldPath)){const path=value.fieldPath.replace(/\[(\d+)\]/g,'.$1').split('.').map(key=>/^\d+$/.test(key)?Number(key):key);if(validationLocation(path)===value.fieldPath)out.fieldPath=value.fieldPath;}
@@ -196,6 +203,10 @@ function fields(raw:unknown,event?:string):EventFields {
     'invalid_uuid','invalid_datetime','invalid_pattern','missing_required_field','invalid_type','invalid_string','invalid_enum_value',
     'unrecognized_keys','too_big','too_small','custom',
     'invalid_union','invalid_union_discriminator','invalid_literal','invalid_date','invalid_json',
+    'invalid_declaration','ambiguous_attribution','missing_assessment','assessment_conflict','invalid_anchor','invalid_patch',
+    'quote_ambiguous','quote_not_found','quote_offset_mismatch','quote_length_mismatch','quote_range','quote_evidence_undeclared',
+    'invalid_response','invalid_shape','unretrieved_citation','undeclared_citation','truncated_citation','response_too_large',
+    'host_validation','output_limit','missing_target_support','missing_admission_or_evidence','standing_observation','episode_lineage','reversed_validity','invalid_shared_kind',
     'unsupported_source_time','unexpected_capacity','missing_citation','quote_mismatch','card_identity','activity_evidence','recording_evidence','commitment_evidence',
     'unsupported_candidate_for_target','missing_candidate_for_supporting_target','unknown_target_key','duplicate_target_key',
   ].includes(value.problem))out.problem=value.problem;

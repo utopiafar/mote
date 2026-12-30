@@ -775,3 +775,151 @@ test('compact memory-review repair remains accepted after a scoped quote rejecti
   assert.equal(validations, 2);
   assert.deepEqual(JSON.parse(result.answer), {memories: [fixedFirst, keep], coverage});
 });
+
+// Drive the actual parser, ledger, output provider and runtime repair loop.
+/** @typedef {import('../dist/runtime/contracts.js').RuntimeRepairRequest} RepairRequest */
+/** @typedef {import('../dist/query-contracts.js').AgentTraceEvent} TraceEvent */
+
+/** @param {unknown} payload
+ * @returns {payload is Record<string, unknown>} */
+function validationFields(payload) {
+  return payload !== null && typeof payload === 'object' && !Array.isArray(payload);
+}
+
+/** @param {unknown} payload */
+function requireValidationFields(payload) {
+  if (!validationFields(payload)) throw new TypeError('Expected a validation event payload object');
+  return payload;
+}
+
+// The validator cannot diagnose an answer which never reached it.
+for (const [label, raw, reason, problem] of [
+  ['syntax', '{"answer":"PRIVATE_FIXTURE', 'invalid_json', 'invalid_json'],
+  ['shape', '{"answer":[],"citationIds":[]}', 'invalid_shape', 'invalid_shape'],
+  ['citation', JSON.stringify({answer: '{}', citationIds: [unread]}), 'unretrieved_citation', 'unretrieved_citation'],
+  ['anchor', JSON.stringify({memories: [{evidence: [{anchor: 'PRIVATE_FIXTURE'}]}]}), 'host_validation', 'invalid_anchor'],
+]) test('memory repair diagnoses every pre-Memory rejection / ' + label, async () => {
+  /** @type {TraceEvent[]} */
+  const failed = [];
+  /** @type {RepairRequest[]} */
+  const attempts = [];
+  const ledger = {...empty(), records: new Map([[id, record]]), deliveredRanges: [{id, offset: 0, length: 9}],
+    evidenceAnchors: [{anchor: 'S01', id, quote: 'READ_ONLY', offset: 0, length: 9}]};
+  let validations = 0;
+  const f = fixture({
+    input: {responseMode: 'memory-extraction', structuredAnswer: {allowBare: true}, maxOutputRepairs: 2,
+      validateOutput() { validations++; },
+      /** @param {TraceEvent} event */
+      onTrace(event) { if (event.type === 'validation.failed') failed.push(event); }},
+    evidence: () => ledger, run: async () => outcome(raw),
+    repair: async (/** @type {RepairRequest} */ request) => { attempts.push(request); return outcome(raw); },
+  });
+  const session = await f.create();
+  await assert.rejects(session.execute(), (/** @type {unknown} */ error) => error instanceof AgentResponseError && error.reason === reason);
+  assert.deepEqual(attempts.map(r => r.validation.reason), [reason, reason]);
+  assert.equal(validations, 0);
+  assert.deepEqual(f.events.filter(e => e.event.type === 'run.terminal').map(e => e.event.terminal), [{kind: 'rejected', reason}]);
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_FIXTURE|UNREAD_SECRET|11111111|22222222/);
+  assert.doesNotMatch(attempts.map(r => r.prompt).join(''), /PRIVATE_FIXTURE|UNREAD_SECRET/);
+  assert.deepEqual(failed.map(({step, payload}) => {
+    const p = requireValidationFields(payload);
+    return [step, p.reason, p.origin, p.problem, p.repairAttempt, p.repairLimit, p.terminal];
+  }),
+    [0, 1, 2].map(i => [i + 1, reason, 'parser', problem, i, 2, i === 2]));
+});
+
+for (const variant of ['replacement', 'compatible full', 'sibling rewrite', 'reorder', 'drop', 'new proof', 'retarget', 'changed state', 'changed assessment', 'bad patch']) {
+  test('memory repair binds the validated sibling, vote and proof through ' + variant, async () => {
+    /** @type {RepairRequest[]} */
+    const requests = [];
+    /** @type {unknown[]} */
+    const seen = [];
+    /** @type {unknown[]} */
+    const failures = [];
+    const ledger = {...empty(), deliveredRanges: [{id, offset: 0, length: 9}, {id: unread, offset: 0, length: 5}]};
+    ledger.records.set(id, record);
+    ledger.records.set(unread, {...record, id: unread, ocrText: 'OTHER'}); // delivered, different target
+    const key = 'a'.repeat(64), other = 'b'.repeat(64);
+    const members = [{key, id}, {key: other, id: unread}];
+    const proof = {id, quote: 'READ_ONLY'}, second = {id: unread, quote: 'OTHER'};
+    const candidate = {title: 'First', evidence: [proof]}, keep = {title: 'Second', evidence: [second]};
+    const good = {memories: [candidate, keep], coverage: [{key: 'T02', state: 'checked'}, {key: 'member_0', state: 'checked'}],
+      attributionAssessments: [{target: 'T01', disposition: 'attribution_only'}]};
+    const initial = {...good, memories: [{...candidate, evidence: [{id, quote: 'missing'}]}, keep]};
+    const patch = {replacement: proof};
+    const first = {
+      replacement: patch, 'compatible full': good,
+      'sibling rewrite': {...good, memories: [candidate, {...keep, title: 'Changed'}]},
+      reorder: {...good, memories: [keep, candidate]},
+      drop: {...good, memories: [candidate]},
+      'new proof': {...good, memories: [{...candidate, evidence: [second]}, keep]},
+      retarget: {...good, coverage: [good.coverage[0], {...good.coverage[1], key: 'T02'}]},
+      'changed state': {...good, coverage: [{key: 'T02', state: 'incomplete', reason: 'Changed'}, good.coverage[1]]},
+      'changed assessment': {...good, attributionAssessments: []},
+      'bad patch': {replacement: second},
+    }[variant];
+    const f = fixture({input: {responseMode: 'memory-extraction', maxOutputRepairs: 2, structuredAnswer: {allowBare: true},
+      taskContext: {turns: [], memoryWork: {members, contextMembers: [], authorizedMembers: members}},
+      /** @param {TraceEvent} event */
+      onTrace(event) { if (event.type === 'validation.failed') failures.push(event.payload); },
+      /** @param {import('../dist/types.js').AgentAnswer} result */
+      validateOutput(result) {
+        const body = JSON.parse(result.answer);
+        seen.push(body);
+        if (body.memories[0].evidence[0].quote === 'missing') return {code: 'quote_not_found', feedback: 'Fix this span.',
+          memoryRepair: {section: 'memories', index: 0, spanIndex: 0, feedback: 'Fix this span.'}};
+      }},
+      evidence: () => ledger, run: async () => outcome(JSON.stringify(initial)),
+      repair: async (/** @type {RepairRequest} */ request) => { requests.push(request); return outcome(JSON.stringify(requests.length === 1 ? first : patch)); },
+    });
+    const result = await (await f.create()).execute();
+    const expected = {...good, coverage: [{key: other, state: 'checked'}, {key, state: 'checked'}]};
+    assert.deepEqual(JSON.parse(result.answer), expected);
+    assert.deepEqual(seen.at(-1), expected, 'the whole merged object must reach domain validation');
+    assert.deepEqual(result.citations.map(c => c.id), [id, unread]);
+    const compatible = first === patch || first === good;
+    assert.equal(requests.length, compatible ? 1 : 2);
+    if (!compatible) {
+      assert.equal(requests[1].previousCandidate, requests[0].previousCandidate);
+      assert.deepEqual(failures.map(payload => {
+        const p = requireValidationFields(payload);
+        return [p.origin, p.repairAttempt, p.terminal];
+      }), [['memory', 0, false], ['repair', 1, false]]);
+    }
+  });
+}
+
+for (const quote of ['READ', 'R', 'READ_MISSING']) test('memory repair never broadens a supplied anchor quote / ' + quote, async () => {
+  const text = 'READ OR RETURN';
+  const ledger = {...empty(), records: new Map([[id, {...record, ocrText: text}]]),
+    deliveredRanges: [{id, offset: 0, length: text.length}],
+    evidenceAnchors: [{anchor: 'S01', id, quote: text, offset: 0, length: text.length}]};
+  let validations = 0;
+  const f = fixture({input: {responseMode: 'memory-extraction', maxOutputRepairs: 0, structuredAnswer: {allowBare: true},
+    validateOutput() { validations++; }}, evidence: () => ledger,
+    run: async () => outcome(JSON.stringify({memories: [{evidence: [{anchor: 'S01', quote}]}]}))});
+  const session = await f.create();
+  if (quote === 'READ') {
+    assert.deepEqual(JSON.parse((await session.execute()).answer).memories[0].evidence, [{id, offset: 0, quote}]);
+    assert.equal(validations, 1);
+  } else {
+    await assert.rejects(session.execute(), {reason: 'host_validation'});
+    assert.equal(validations, 0);
+  }
+  assert.ok(!f.calls.includes('repair'));
+});
+
+for (const crosses of [false, true]) test('repair review 2 / explicit offset inside a multi-speaker anchor / crosses ' + crosses, async () => {
+  const text = 'Speaker A: left\nSpeaker B: right';
+  const ledger = {...empty(), records: new Map([[id, {...record, ocrText: text}]]),
+    deliveredRanges: [{id, offset: 0, length: text.length}],
+    evidenceAnchors: [{anchor: 'S01', id, quote: text, offset: 0, length: text.length}]};
+  const offset = text.indexOf(crosses ? 'left' : 'right');
+  const value = {memories: [{evidence: [{anchor: 'S01', quote: 'right', offset}]}]};
+  const f = fixture({input: {responseMode: 'memory-extraction', maxOutputRepairs: 0, structuredAnswer: {allowBare: true}, validateOutput() {}},
+    evidence: () => ledger, run: async () => outcome(JSON.stringify(value))});
+  const session = await f.create();
+  if (crosses) await assert.rejects(session.execute(), {reason: 'host_validation'});
+  else assert.deepEqual(JSON.parse((await session.execute()).answer).memories[0].evidence, [{id, offset, quote: 'right'}]);
+  assert.ok(!f.calls.includes('repair'));
+});

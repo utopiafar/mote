@@ -1,3 +1,4 @@
+import {memorySpeakerLabel as label} from '@mote/agent';
 import {fileEvidenceSchema,type CaptureRecord} from '@mote/shared';
 import type {MemoryStore} from './memory.js';
 import {hasConfirmedPassage} from './owner-questions.js';
@@ -5,13 +6,12 @@ import {hasConfirmedPassage} from './owner-questions.js';
 type Span={id:string;quote?:string;offset?:number;length?:number;contentRole?:string;fileEvidence?:unknown};
 type Claim={
   admission:{layer:string;attribution:string;scope?:string};statement:string;uncertainty?:string;
-  contextPriority?:string;relations?:unknown[];evidence:Span[];
+  contextPriority?:string;relations?:unknown[];relatedMemoryIds?:readonly unknown[];evidence:Span[];
 };
 const normalized=(value:string)=>value.normalize('NFKC').toLowerCase().replace(/[\p{P}\p{Z}\s]+/gu,' ').trim();
 const primary=(record:CaptureRecord)=>!record.metadata?.memoryCorrection&&record.provenance?.layer!=='reference'&&
   record.provenance?.document?.contentRole!=='summary';
 const origin=(record:CaptureRecord)=>record.provenance?.uri?.split('#')[0]??record.id;
-const label=/(?:^|[\s[(])(?:speaker|participant|voice|说话人|发言人|讲话人)[ _-]*(?:[\dA-Z]+|[一二三四五六七八九十甲乙丙丁])?\s*(?:[\])]|[：:])/iu;
 const quoted=/“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|(?<!\p{L})'[^'\n]*'(?!\p{L})/gu;
 const firstPerson=/^\s*(?:I\b|我)/iu;
 export const outsideQuotations=(text:string,placeholder=' ')=>text.replace(quoted,placeholder);
@@ -38,13 +38,49 @@ function speechChunk(value:unknown){
   return Boolean(file&&(file.speaker||file.startMs!==undefined||file.transcription));
 }
 
-function ambiguous(record:CaptureRecord&{fileEvidence?:unknown},span:Span,narrative=false){
+// Resolve the enclosing assertion before inspecting any proposed operand.
+// A user turn alone does not attribute an embedded quotation to the owner.
+type TurnBounds={start:number;end:number};
+function legacyUserTurn(record:CaptureRecord){
+  const doc=record.provenance?.document,text=record.ocrText;
+  if(doc?.coding?.role!=='transcript'||doc.codingMessages?.length)return;
+  // Older organizer blocks have one recorded header and no span table.
+  const header=/^## user · Recorded: (\d{4}-\d\d-\d\dT[\d:.+-]+Z?)\n\n/.exec(text);
+  if(header&&Number.isFinite(Date.parse(header[1]))&&!/\n## /.test(text))return {start:header[0].length,end:text.length};
+}
+
+function userTurnOperand(text:string,turn:TurnBounds,start:number,end:number,open:number,operand:string,configuration:boolean){
+  const {start:bodyStart,end:bodyEnd}=turn;
+  if(start<bodyStart||end>bodyEnd||text.slice(bodyStart,start).trim()||!/^[\s.!。！]*$/u.test(text.slice(end,bodyEnd)))return false;
+  if(sentences(text.slice(bodyStart,bodyEnd)).filter(part=>part.trim()).length!==1)return false;
+  const term=operand.slice(1,-1);
+  if(!/^[\p{L}\p{N}_-]{1,64}$/u.test(term)||firstPerson.test(term))return false;
+  // Only an unqualified imperative can establish intent on its own.
+  const head=/^(?:(步骤|配置|设置|step|configuration)\s*[:：]\s*)?(?:使用|选择|启用|设为|切换到|use|select|enable|set to)$/iu.exec(text.slice(bodyStart,open).trim());
+  if(!head)return false;
+  const tail=text.slice(open+operand.length,bodyEnd).trim().replace(/[.!。！]$/u,'').trimEnd();
+  if(!tail)return true;
+  if(!configuration||!head[1])return false;
+  const [modifier,...properties]=tail.split(/[,，]/u);
+  // A scoped configuration needs an independent affirmative assignment.
+  // A relative limit must name a dimension of the selected setting.
+  // Free-form prohibitions can negate the entire command.
+  if(!properties.length)return false;
+  if(modifier.trim()){
+    const clause=/^(?:\((.+)\)|（(.+)）)$/u.exec(modifier.trim());
+    const limit=clause&&/^(?:不要|禁止|请勿|不得)[升降](\p{Script=Han}+)$/u.exec(clause[1]??clause[2]);
+    if(!limit||limit[1]===term||!term.includes(limit[1]))return false;
+  }
+  return properties.every(part=>/^[\p{L}\p{N}_-]{1,32}\s+(?:保持|维持|设为|设置为|切换到|set to |keep )[\p{L}\p{N}_-]{1,32}$/iu.test(part.trim()));
+}
+
+function ambiguous(record:CaptureRecord&{fileEvidence?:unknown},span:Span,usage?:'narrative'|'configuration'){
   const doc=record.provenance?.document;
   if(speechChunk(record.fileEvidence))return true;
   if(doc?.contentRole==='transcript'&&!doc.coding){
     // An annotated narrative may support scoped observations about the
     // events it describes. An annotation never verifies a speaker.
-    if(!narrative||!record.attributionContext?.itemAnnotations?.some(item=>item.note)||
+    if(usage!=='narrative'||!record.attributionContext?.itemAnnotations?.some(item=>item.note)||
       record.provenance?.uri?.includes('#chunk:'))return true;
   }
   const {ocrText:text}=record,quote=span.quote;
@@ -52,16 +88,30 @@ function ambiguous(record:CaptureRecord&{fileEvidence?:unknown},span:Span,narrat
   const start=span.offset;
   if(start===undefined||start<0||text.slice(start,start+quote.length)!==quote)return true;
   const end=start+quote.length;
+  const turns=doc?.codingMessages?.filter(t=>t.start<end&&t.end>start);
+  if(doc?.codingMessages?.length&&(turns?.length!==1||turns[0].speaker!=='user'))return true;
+  const turn=doc?.coding?turns?.[0]??legacyUserTurn(record):undefined;
   // Legacy plain text can contain a whole turn across several sentences.
   if(label.test(text.slice(text.lastIndexOf('\n\n',start)+1,end)))return true;
   for(const match of text.matchAll(quoted)){
     const open=match.index,close=open+match[0].length;
-    if(open>=end)break;
-    if(close<=start)continue;
+    if(open>=(turn?.end??end))break;
+    if(close<=(turn?.start??start))continue;
+    // Cropping just before or after a quotation cannot remove it from
+    // the assertion. Leave independent sentences outside the span alone.
+    if(open>=end||close<=start){
+      const between=open>=end?text.slice(end-1,open):text.slice(close,start+1);
+      if(sentences(between).length===1)return true;
+      continue;
+    }
     // A complete embedded title leaves the author's own assertion outside
     // the delimiters. A quote taken from inside it never gains that authority.
-    if(record.attributionContext?.ownerRelation!=='owner'||open<=start||close>end)return true;
-    const prefix=quote.slice(0,open-start).trim();
+    if(open<=start||close>end)return true;
+    if(turn&&userTurnOperand(text,turn,start,end,open,match[0],usage==='configuration'))continue;
+    if(record.attributionContext?.ownerRelation!=='owner')return true;
+    // A selected first-person fragment cannot override the original speaker.
+    const prefix=text.slice(turn?.start??start,open).trim();
+    if(!firstPerson.test(quote.slice(0,open-start)))return true;
     if(!firstPerson.test(prefix)||/[:：]$/u.test(prefix)||firstPerson.test(match[0].slice(1)))return true;
   }
   return false;
@@ -199,7 +249,10 @@ export async function personalProofIssue(store:MemoryStore,claim:Claim,records:M
   // speaker. Explicit turns, questions and owner claims still need proof.
   const narrative=layer==='observation'&&attribution==='inferred'&&Boolean(claim.uncertainty?.trim())&&
     !claim.contextPriority&&!claim.relations?.length;
-  const targets=challengedId?[challengedId]:ids.filter(id=>claim.evidence.some(span=>span.id===id&&ambiguous(records.get(id)!,span,narrative)));
+  const configuration=layer==='memory'&&attribution==='user'&&claim.admission.scope?.trim()&&
+    !claim.contextPriority&&!claim.relations?.length&&!claim.relatedMemoryIds?.length;
+  const usage=narrative?'narrative':configuration?'configuration':undefined;
+  const targets=challengedId?[challengedId]:ids.filter(id=>claim.evidence.some(span=>span.id===id&&ambiguous(records.get(id)!,span,usage)));
   if(!targets.length)return;
   const unsafe='Ambiguous or quoted speech cannot establish an owner claim, instruction or relationship. Preserve the independent facts as neutral observations.';
   if(claim.relations?.length||claim.contextPriority)return unsafe;

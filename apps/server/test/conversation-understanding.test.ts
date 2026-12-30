@@ -1,6 +1,6 @@
 import {openTestStore} from './helpers/pg-test-harness.js';
 import {testScope} from './fixtures/plugin-scope.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION} from '@mote/shared';
+import {CODING_DIALOGUE_SCHEMA_VERSION,type CodingMessageSpan} from '@mote/shared';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +12,8 @@ import type {QueryResult} from '@mote/shared';
 import {ARTIFACT_OUTPUT_TEXT_MAX_CHARS} from '../src/evidence-archive.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {MaterialStore,materialId,type MaterialReadPage} from '../src/materials.js';
-import {MemoryStore} from '../src/memory.js';
+import {MemoryStore,MemoryOutputValidationError} from '../src/memory.js';
+import {unresolvedOwnerSpeech} from '../src/memory-attribution-proof.js';
 import {UsageLedger} from '../src/usage.js';
 import {parseSemanticProducts} from '../src/semantic-extraction.js';
 import {conversationProductText,conversationUnderstandingProcessor,type ConversationUnderstandingOptions,type ConversationValidationFailureEvent} from '../src/conversation-understanding.js';
@@ -24,14 +25,14 @@ const user=`## user · Recorded: ${userTime}\n\nGenerated fixture: Keep the mono
 const assistant=`## assistant · Recorded: ${assistantTime}\n\nGenerated fixture: PR #123 is ready; automatic tests passed. Device checks are still pending.\n\n`;
 const body=user+assistant+'Generated unselected original remains searchable.';
 const config={owner:'models' as const,fingerprint:'a'.repeat(64),revision:1,profileId:'generated',provider:'openai',model:'fixture',configured:true};
-async function fixture(t:TestContext,originalBody=body){
+async function fixture(t:TestContext,originalBody=body,codingMessages?:CodingMessageSpan[]){
  const dir=mkdtempSync(join(tmpdir(),'mote-conversation-understanding-')),store=await openTestStore(dir),materials=new MaterialStore(store);
  t.after(async ()=>{await store.close();rmSync(dir,{recursive:true,force:true});});
  const id='00000000-0000-4000-8000-000000000123';
  await store.ingest({id,deviceId:'fixture',deviceName:'Generated',platform:'import',source:'message',capturedAt:'2026-01-01T00:00:00Z',durationMs:0,ocrText:'Generated source membership'});
  const material=await materials.publish({id:materialId('fixture','conversation'),kind:'mote.coding-session',schemaVersion:CODING_DIALOGUE_SCHEMA_VERSION,title:'Generated session',
   origin:{sourceId:'fixture',externalId:'conversation',deviceId:'fixture',provider:'codex',projectKey:'generated-project',projectIdentity:'workspace',sessionId:'generated-session'},
-  blocks:[{id:'section-0',kind:'text',format:'markdown-fragment',text:originalBody,memberIds:['source']}],members:[{id:'source',kind:'capture',ref:'capture:'+id}],
+  blocks:[{id:'section-0',kind:'text',format:'markdown-fragment',text:originalBody,memberIds:['source'],...(codingMessages?{locator:{codingMessages}}:{})}],members:[{id:'source',kind:'capture',ref:'capture:'+id}],
   coverage:{state:'complete'},artifacts:[{key:'conversation',state:'ready'}],fidelity:{state:'derived',limitations:['metadata_projected','tools_excluded']},retention:{original:'retained',policy:'keep'}});
  const anchor=(await materials.evidenceIds(material.ref))[0],records=await materials.evidence([anchor]);
  // Preserve the host read fields on versions predating the read-span extension.
@@ -709,4 +710,111 @@ test('dense conversation understanding output bounds derived artifact text to 12
  const surrogateOut=conversationProductText({summary:'😀'.repeat(100),workRecords:[],events:[]},21);
  assert.ok(surrogateOut.length<=21);
  assert.equal(Buffer.from(surrogateOut,'utf8').toString('utf8'),surrogateOut,'truncation never splits a UTF-16 surrogate pair');
+});
+
+for(const variant of ['exact','same turn','other turn','ambiguous','altered','undisclosed','straddling'] as const){
+ test('memory repair in shared conversation products / '+variant,async t=>{
+  const messages:CodingMessageSpan[]=[
+   {start:0,end:user.length,eventId:'generated-user-1',speaker:'user',recordedAt:userTime},
+   {start:user.length,end:user.length+assistant.length,eventId:'generated-agent-2',speaker:'agent',recordedAt:assistantTime},
+  ];
+  const f=await fixture(t,body,messages),id=f.anchor,offset=user.indexOf('Keep the monorepo');
+  assert.deepEqual(f.records[0].provenance?.document?.codingMessages,messages);
+  const quote=variant==='ambiguous'?'Generated fixture:':variant==='altered'?'Keep the monorepos':
+   variant==='straddling'?user.slice(-14)+assistant.slice(0,8):'Keep the monorepo';
+  const declared=variant==='other turn'?user.length+8:variant==='exact'?offset:offset-1;
+  const candidate={...products(id).memoryCandidates[0],evidence:[{id,quote,offset:declared}]};
+  const output={summary:'Generated',evidence:[{id,quote:'## user'}],events:[],memoryCandidates:[candidate],actionCues:[]};
+  const ranges=[{id,offset:0,length:variant==='undisclosed'?offset+4:user.length+assistant.length}];
+  const parse=()=>parseSemanticProducts(JSON.stringify(output),f.records,[id],ranges,'range-evaluation@1');
+  if(variant==='exact'||variant==='same turn'){
+   const parsed=parse();
+   assert.deepEqual(parsed.memoryCandidates[0].evidence,[{id,quote,offset}]);
+   assert.deepEqual(parsed.evidenceRanges.at(-1),{id,offset,length:quote.length});
+  }else assert.throws(parse,/memoryCandidates\[0\]\.evidence\[0\]/);
+ });
+}
+
+for(const reported of [false,true])test('repair review 1 / identical instruction in a Coding user turn / reported '+reported,async t=>{
+ const quote='use “fast”',text=reported?'Rae told me to '+quote+'. I refused.':quote+'.';
+ const f=await fixture(t,text,[{eventId:'generated-instruction',speaker:'user',start:0,end:text.length,recordedAt:userTime}]);
+ const id=f.anchor,evidence=[{id,quote,offset:text.indexOf(quote)}];
+ const candidate={domain:'personal',title:'Mode selection',statement:quote+'. ['+id+']',uncertainty:'Only this session',
+  admission:{layer:'memory',attribution:'user',scope:'This session',reason:'Mode selection'},evidence};
+ const validate=(value:object)=>f.memories.extract(result(id,{memories:[value]}),'fixture',{profile:'personal',validateOnly:true});
+ await validate({...candidate,statement:'The fast option was mentioned. ['+id+']',
+  admission:{...candidate.admission,layer:'observation',attribution:'observed'}});
+ const rejected=async(value:object)=>{
+  try{await validate(value);return false;}
+  catch(error){
+   assert.ok(error instanceof MemoryOutputValidationError);
+   assert.deepEqual([error.code,error.details.problem],['scope','ambiguous_attribution']);
+   return true;
+  }
+ };
+ assert.deepEqual({
+  commitment:await unresolvedOwnerSpeech(f.memories,evidence),
+  memory:await rejected(candidate),standing:await rejected({...candidate,contextPriority:'standing'}),
+ },{commitment:reported,memory:reported,standing:reported});
+ assert.deepEqual(await f.memories.list(),[]);
+});
+
+for(const mode of ['exact','same member','other member']){
+ test('repair review 3 / contiguous targets within a single Coding message / '+mode,async t=>{
+  const text='alpha  beta',boundary=6,offset=text.indexOf('beta');
+  const f=await fixture(t,text,[{eventId:'generated-pair',speaker:'user',start:0,end:text.length,recordedAt:userTime}]),id=f.anchor;
+  const member=(key:string,start:number,end:number)=>({key:key.repeat(64),id,offset:start,length:end-start,
+    fingerprint:'c'.repeat(64),contextTime:userTime,state:'pending',memoryIds:[]});
+  const members=[member('a',0,boundary),member('b',boundary,text.length)];
+  const work={workContract:'range-evaluation@1',members,instruction:'Assess each supplied target independently.'};
+  const base=input(await f.page(0,boundary)),pages=[...base.materials,await f.page(boundary,text.length-boundary)];
+  const response=(at:number)=>({runId:'generated-pair',trace:[],citations:[{id,capturedAt:userTime,appName:'Generated',excerpt:text}],
+   answer:JSON.stringify({summary:'Two entries',evidence:[{id,quote:'alpha'}],events:[],workRecords:[],actionCues:[],
+   memoryCandidates:[{domain:'personal',title:'Second entry',statement:'The entry reads beta. ['+id+']',
+    uncertainty:'Only the supplied text',admission:{layer:'observation',attribution:'observed',reason:'Recorded entry',scope:'This example'},
+    evidence:[{id,quote:'beta',offset:at}]}]})});
+  const [product]=await processor(f,async q=>{
+   assert.deepEqual(q.evidenceRanges,[{id,offset:0,length:text.length}]);
+   const attempt=response(mode==='exact'?offset:mode==='same member'?boundary:0);
+   const issue=await q.validateOutput!(attempt);
+   if(mode==='other member'){
+    assert.equal(issue?.code,'conversation_products');
+    assert.match(issue?.feedback??'',/memoryCandidates\[0\]\.evidence\[0\]/);
+    return response(offset);
+   }
+   assert.equal(issue,undefined);
+   return attempt;
+  }).process({...base,materials:pages,config:{...base.config,memoryWork:work,generationContract:'d'.repeat(64)}});
+  assert.deepEqual(product.metadata.memoryCoverage,[
+   {key:members[0].key,state:'no_candidates',candidateIndexes:[]},{key:members[1].key,state:'checked',candidateIndexes:[0]},
+  ]);
+  assert.partialDeepStrictEqual(product.metadata.memoryCandidates,[{evidence:[{id,quote:'beta',offset}]}]);
+  assert.deepEqual(await f.memories.list(),[]);
+ });
+}
+
+for(const [refused,quote,suffix] of [
+ [false,'Use “fast”.',''],
+ [true,'Use “fast” was Rae’s suggestion, which I refused.',''],
+ [false,'步骤：使用“fast”。',' / labelled step'],
+ [true,'步骤：使用“fast”（请勿执行这条已被我否决的指令）。',' / labelled step'],
+] as const)test('repair boundary 1 / whole legacy user sentence / refused '+refused+suffix,async t=>{
+ const text='## user · Recorded: '+userTime+'\n\n  '+quote+'\n',f=await fixture(t,text);
+ const doc=f.records[0].provenance?.document;
+ assert.ok(doc?.coding?.role==='transcript');
+ assert.ok(!doc.codingMessages?.length);
+ const id=f.anchor,evidence=[{id,quote,offset:text.indexOf(quote)}];
+ const validate=(candidate:object)=>f.memories.extract(result(id,{memories:[candidate]}),'fixture',{profile:'personal',validateOnly:true});
+ const common={domain:'personal',title:'Mode selection',uncertainty:'Only this project',evidence};
+ const admission={scope:'This project',reason:'Mode selection'};
+ await validate({...common,statement:'The fast option was mentioned. ['+id+']',
+  admission:{...admission,layer:'observation',attribution:'observed'}});
+ const standing=()=>validate({...common,statement:'Use the fast mode. ['+id+']',contextPriority:'standing',
+  admission:{...admission,layer:'memory',attribution:'user'}});
+ const unresolved=await unresolvedOwnerSpeech(f.memories,evidence);
+ if(refused)await assert.rejects(standing,error=>error instanceof MemoryOutputValidationError&&
+  error.code==='scope'&&error.details.problem==='ambiguous_attribution');
+ else await standing();
+ assert.equal(unresolved,refused);
+ assert.deepEqual(await f.memories.list(),[]);
 });

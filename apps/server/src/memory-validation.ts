@@ -189,6 +189,7 @@ export type MemoryValidationDetails={
   maxItems?:number;fieldPath?:string;problem?:string;
   coverageLinks?:MemoryCoverageLinkChange[];omittedCoverageLinks?:number;quoteIssues?:MemoryQuoteIssue[];omittedQuoteIssues?:number;
   schemaIssues?:MemorySchemaIssue[];omittedSchemaIssues?:number;
+  additionalIssues?:{path:string;problem:string}[];omittedAdditionalIssues?:number;
 };
 
 const CANONICAL_PUNCTUATION:Record<string,string>={
@@ -312,7 +313,7 @@ function candidateEvidenceLimitAffectsCoverage(code:MemoryOutputValidationCode,d
   /^memories\[\d+\]\.(?:evidenceIds|evidence)$/.test(details.fieldPath??'');
 }
 export function memoryValidationInstruction(code:MemoryOutputValidationCode,details:MemoryValidationDetails,complete=true){
- if(code==='scope'&&details.problem==='ambiguous_attribution')return 'Separate independent facts as neutral observations. Ambiguous or quoted speech cannot establish an owner claim, instruction or relationship. A tentative speaker match requires an inferred observation with exact quotes from independent, relevant primary originals, narrow scope and explicit uncertainty both in the statement and uncertainty field. Omit unsupported matches and keep conflicting accounts neutral. Return the complete corrected result.';
+ if(code==='scope'&&details.problem==='ambiguous_attribution')return 'Separate independent facts as neutral observations. Ambiguous or quoted speech cannot establish an owner claim, instruction or relationship. A tentative speaker match requires an inferred observation with exact quotes from independent, relevant primary originals, narrow scope and explicit uncertainty both in the statement and uncertainty field. Omit unsupported matches and keep conflicting accounts neutral.'+(complete?' Return the complete corrected result.':'');
  if(details.quoteIssues?.length){
   const locations=details.quoteIssues.map(issue=>'memories['+issue.candidateIndex+'].evidence['+issue.spanIndex+'] ('+issue.code+')');
   const guidance=[...new Set(details.quoteIssues.map(issue=>issue.code))].map(issue=>validationFeedback[issue]).join(' ');
@@ -390,6 +391,53 @@ export function memoryRepairScope(code:MemoryOutputValidationCode,details:Memory
   }
 }
 
-export function validationProblem(issue:{code:string;validation?:unknown;received?:unknown}){
+export function validationProblem(issue:{code:string;validation?:unknown;received?:unknown;params?:Record<string,unknown>}){
+ if(issue.code==='custom'&&issue.params?.problem==='invalid_declaration')return 'invalid_declaration';
  return issue.code==='invalid_string'&&issue.validation==='uuid'?'invalid_uuid':issue.code==='invalid_string'&&issue.validation==='datetime'?'invalid_datetime':issue.code==='invalid_string'&&issue.validation==='regex'?'invalid_pattern':issue.code==='invalid_type'&&issue.received==='undefined'?'missing_required_field':issue.code;
+}
+
+/** Use schema paths and numeric indexes only. A semantic error belongs to
+ * the whole candidate, since its statement and admission must agree. */
+export function memoryIssueLocations(code:MemoryOutputValidationCode,d:MemoryValidationDetails):{path:string;problem:string}[]{
+ if(d.schemaIssues?.length)return d.schemaIssues.map(i=>({path:i.fieldPath,problem:i.problem}));
+ if(d.quoteIssues?.length)return d.quoteIssues.map(i=>({path:'memories['+i.candidateIndex+'].evidence['+i.spanIndex+']',problem:i.code}));
+ if(d.coverageLinks?.length)return d.coverageLinks.map(i=>({path:'coverage['+i.rowIndex+']',problem:d.problem??code}));
+ if(d.fieldPath)return [{path:d.fieldPath,problem:d.problem??code}];
+ if(d.candidateIndex===undefined)return [];
+ const path='memories['+d.candidateIndex+']'+(d.spanIndex===undefined?'':'.evidence['+d.spanIndex+']');
+ return [{path,problem:d.problem??code}];
+}
+
+/** Additive multi-slot contract. Legacy validators still see the original
+ * single-row scope and complete-answer guidance. */
+export function memoryFieldRepair(code:MemoryOutputValidationCode,d:MemoryValidationDetails,overflow:readonly {path:string;problem:string}[]=[]):MemoryRepairScope|undefined {
+ if(candidateEvidenceLimitAffectsCoverage(code,d))return;
+ const all=[...memoryIssueLocations(code,d),...(d.additionalIssues??[]),...overflow];
+ const paths=new Map<string,string>(),questionSpans:Record<string,number[]>={};
+ if(d.fieldPath?.endsWith('.question')&&d.spanIndex!==undefined)questionSpans[d.fieldPath]=[d.spanIndex];
+ for(const {path,problem} of all){
+   const proof=/^(coverage\[\d+\]\.question)\.evidence\[(\d+)\]$/.exec(path);
+   if(proof)(questionSpans[proof[1]]??=[]).push(Number(proof[2]));
+   const target=proof?.[1]??path.replace(/(\.evidence\[\d+\])\.(?:quote|offset|length)$/,'$1')
+     .replace(/^(coverage\[\d+\])\.candidateIndexes(?:\[\d+\])?$/,'$1');
+   paths.set(target,problem);
+ }
+ const issues=[...paths].slice(0,32).map(([path,problem])=>({path,problem}));
+ const omitted=paths.size-issues.length;
+ const semantic=[...paths].flatMap(([path,problem])=>/^memories\[\d+\]$/.test(path)&&
+   (problem==='ambiguous_attribution'||problem==='missing_target_support')?[{path,problem}]:[]);
+ if(!issues.length)return;
+ if(!d.additionalIssues?.length&&issues.length===1&&memoryRepairScope(code,d)?.spanIndex!==undefined)return;
+ if([...paths.keys()].some(path=>!(/^(?:memories\[\d+\](?:\.(?:title|statement|uncertainty|domain|kind|eventTime|validFrom|validUntil|contextPriority|admission(?:\.(?:layer|attribution|scope|reason))?|evidence(?:\[\d+\])?))?|coverage\[\d+\](?:\.(?:key|state|reason|contextRefs|question|candidateIndexes))?)$/.test(path))))return;
+ const feedback=issues.map(i=>i.path+' ('+i.problem+
+   (questionSpans[i.path]?', evidence indexes '+questionSpans[i.path].join(', '):'')+')').join(', ')+'. '+
+   (omitted?String(omitted)+' further issues. Return a complete correction of all affected locations, preserving all unrelated fields. ':'')+
+   (issues.some(i=>i.path.endsWith('.contextRefs'))?'Use at most eight distinct references. Preserve every necessary dependency. Do not truncate a list to fit. ':'')+
+   memoryValidationInstruction(code,d,false)+
+   (d.additionalIssues?.some(i=>i.problem.startsWith('quote_'))?' '+validationFeedback.quote:'')+
+   (d.additionalIssues?.some(i=>i.problem==='ambiguous_attribution')?' Preserve unsupported speaker associations as neutral observations only.':'');
+ return {section:'fields',targets:issues.map(i=>i.path),feedback,
+  ...(omitted?{fullTargets:[...paths.keys()]}:{}),...(semantic.length?{semantic}:{}),
+  ...(code==='coverage'&&(d.problem==='unsupported_candidate_for_target'||d.problem==='missing_candidate_for_supporting_target')?{coverageLinks:true}:{}),
+  ...(Object.keys(questionSpans).length?{questionSpans}:{})};
 }

@@ -1,4 +1,6 @@
 {
+  "等待模型执行名额": "Waiting for model capacity",
+  "模型处理中": "Model processing",
   "本机采集内容长期保留，上传确认后不自动删除。": "Locally captured content is retained long term and is not automatically deleted after upload acknowledgment.",
   "当前本机来源范围已变更，旧待传版本已隔离，原输入保留。": "The local source scope has changed. Older pending versions are isolated and their original inputs are retained.",
   "保守消重": "Conservative duplicate cleanup",

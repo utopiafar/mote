@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
-import {ProviderFailure,calendarDraftSchema,type CaptureRecord,type QueryResult} from '@mote/shared';
-import {buildEvidenceAnchorsFromRanges,expandEvidenceAnchors,type QueryInput} from '@mote/agent';
+import {ProviderFailure,calendarDraftSchema,type CaptureRecord,type CodingMessageSpan,type QueryResult} from '@mote/shared';
+import {uniqueMemoryQuotePosition,buildEvidenceAnchorsFromRanges,expandEvidenceAnchors,type QueryInput} from '@mote/agent';
 import type {ContextProcessor} from './processing-runtime.js';
 import type {ModelConfiguration} from './model-configuration.js';
 import type {UsageLedger} from './usage.js';
@@ -9,8 +9,8 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {claimSchema,MemoryStore,MemoryOutputValidationError} from './memory.js';
 import {memoryProfile} from './memory-profiles.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
-import {retainErrorIdentity,retainFailureContext} from './execution-failures.js';
-import {locateMemoryQuote,tolerantModelDatetimeSchema,validationFeedback,withAuthorityKeyGuard} from './memory-validation.js';
+import {failureContext,retainErrorIdentity,retainFailureContext} from './execution-failures.js';
+import {locateMemoryQuote,tolerantModelDatetimeSchema,validationFeedback,validationLocation,validationProblem,withAuthorityKeyGuard} from './memory-validation.js';
 
 const optionalNullish=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?undefined:value,schema.optional());
 const nullToEmptyString=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?'':value,schema);
@@ -63,11 +63,71 @@ export function semanticQuoteRepairTargets(error:unknown):readonly string[]|unde
  return error&&typeof error==='object'?quoteRepairTargets.get(error):undefined;
 }
 
-function quoteOffset(span:SemanticQuote,record:CaptureRecord|undefined,authorized:{offset:number;length:number}[]|undefined,cited:Set<string>|undefined):{offset:number;length:number;quote:string}|{problem:QuoteProblem;matchOffsets?:number[]}{
+// Work back from the organizer's body locator. A preamble, a previous
+// message or header-like text in the body cannot extend this interval.
+function organizerHeader(text:string,turn:CodingMessageSpan){
+ const lines=text.slice(0,turn.start).split('\n');
+ const event=lines.at(-3),heading=lines.at(-5);
+ const prefix='Event: '+turn.eventId+' · Part: ';
+ if(!event?.startsWith(prefix)||lines.at(-1)!==''||lines.at(-2)!=='')return;
+ const fields=/^(\d+)\/(\d+) · Attribution: (\w+)(?: · Channel: .+)?$/u.exec(event.slice(prefix.length));
+ if(!fields||Number(fields[1])>=Number(fields[2])||fields[3]!==(turn.speaker==='user'?'human':'agent'))return;
+ const end=turn.start-2,eventStart=end-event.length;
+ // A block can start at the event line. Include the preceding heading
+ // only when its role and time agree with this very message.
+ const role=turn.speaker==='user'?'user':'assistant';
+ const lead='## '+role+' · '+(turn.recordedAt?'Recorded: ':'Observed: ');
+ if(heading&&lines.at(-4)===''&&heading.startsWith(lead)&&
+    (turn.recordedAt?heading===lead+turn.recordedAt:z.string().datetime({offset:true}).safeParse(heading.slice(lead.length)).success))
+   return {start:eventStart-2-heading.length,eventStart,end};
+ return {start:eventStart,eventStart,end};
+}
+
+type ProofScope={members?:readonly {id:string;offset:number;length:number}[];stored?:boolean};
+function quoteOffset(span:SemanticQuote,record:CaptureRecord|undefined,authorized:{offset:number;length:number}[]|undefined,cited:Set<string>|undefined,memory:boolean,proof:ProofScope,neutralSpans?:readonly SemanticQuote[]):{offset:number;length:number;quote:string}|{problem:QuoteProblem;matchOffsets?:number[]}{
  if(!record||authorized?.length===0)return {problem:'quote_evidence_undeclared'};
  const text=record.ocrText??'',scope=authorized??[{offset:0,length:text.length}];
- const matched=locateMemoryQuote(text,span.quote,span.offset,span.quote.length,scope);
+ // Only a verbatim Memory quote can repair an explicit position.
+ // Keep the existing canonical resolver and non-Memory claims strict.
+ const exact=span.offset!==undefined&&text.slice(span.offset,span.offset+span.quote.length)===span.quote;
+ if(proof.stored&&memory&&span.offset!==undefined&&!exact)return {problem:'quote_offset_mismatch'};
+ const offset=memory&&!proof.stored&&span.offset!==undefined&&!exact
+   ?uniqueMemoryQuotePosition(span.quote,scope.map(r=>({start:r.offset,text:text.slice(r.offset,r.offset+r.length)})),
+      span.offset,record.provenance?.document?.codingMessages,proof.members?.filter(m=>m.id===span.id))??span.offset
+   :span.offset;
+ const matched=locateMemoryQuote(text,span.quote,offset,span.quote.length,scope);
  if('code' in matched)return {problem:matched.code==='quote_length_mismatch'?'quote_not_found':matched.code,...(matched.matchOffsets?{matchOffsets:matched.matchOffsets}:{})};
+ if(proof.stored&&memory&&matched.quote!==span.quote)return {problem:'quote_not_found'};
+ const messages=record.provenance?.document?.codingMessages;
+ if(memory&&messages?.length){
+  const end=matched.offset+matched.length;
+  const turns=messages.filter(t=>t.start<end&&t.end>matched.offset);
+  const within=turns.length===1&&turns[0].start<=matched.offset&&end<=turns[0].end;
+  // The organizer's preamble and header are outside the message body.
+  // A verbatim whole block with a single body still identifies one turn.
+  const framed=messages.length===1&&turns.length===1&&record.provenance?.document?.coding?.role==='transcript'&&
+    matched.quote===text.trim()&&span.quote===matched.quote&&(span.offset===undefined||exact)&&
+    matched.offset<=turns[0].start&&end>=turns[0].end&&!text.slice(turns[0].end).trim()&&
+    text.slice(0,turns[0].start).split('\n').at(-3)?.startsWith('Event: '+turns[0].eventId+' · Part: ');
+  const historical=proof.stored&&neutralSpans&&exact;
+  const sameSpeaker=historical&&turns.length>1&&turns[0].start<=matched.offset&&
+    end<=turns[turns.length-1].end&&turns.every(t=>t.speaker===turns[0].speaker);
+  // Earlier producers exposed organizer headers as separate anchors. They
+  // can accompany an exact body citation on read only. Both spans still
+  // undergo the original range, citation and stored support checks.
+  const following=historical&&!turns.length&&record.provenance?.document?.coding?.role==='transcript'
+    ?messages.find(t=>t.start>=end):undefined;
+  const header=following&&organizerHeader(text,following);
+  // A historical citation could select the complete Event line from a combined header.
+  const eventLine=header&&matched.offset===header.eventStart&&end===header.end;
+  const paired=following&&header&&matched.offset>=header.start&&end<=header.end&&
+    buildEvidenceAnchorsFromRanges([record],scope.map(r=>({...r,id:record.id}))).anchors.some(anchor=>
+      (anchor.offset===matched.offset&&anchor.quote===matched.quote)||
+      (eventLine&&anchor.offset===header.start&&anchor.offset+anchor.length===header.end))&&
+    neutralSpans?.some(body=>body.id===span.id&&body.offset!==undefined&&body.offset>=following.start&&
+      body.offset+body.quote.length<=following.end&&text.slice(body.offset,body.offset+body.quote.length)===body.quote);
+  if(!within&&!framed&&!sameSpeaker&&!paired)return {problem:'quote_range'};
+ }
  return cited&&!cited.has(span.id)?{problem:'missing_citation'}:matched;
 }
 
@@ -75,7 +135,7 @@ export const MAX_RAW_SEMANTIC_BYTES=64000;
 export const MAX_EXPANDED_SEMANTIC_BYTES=256000;
 
 /** Every consumer reuses these exact L1 ranges. Products never become original evidence. */
-export function parseSemanticProducts(answer:string,records:CaptureRecord[],citationIds?:string[],authorizedRanges?:{id:string;offset:number;length:number}[],workContract?:MemoryWorkContract,maxBytes=MAX_RAW_SEMANTIC_BYTES){
+export function parseSemanticProducts(answer:string,records:CaptureRecord[],citationIds?:string[],authorizedRanges?:{id:string;offset:number;length:number}[],workContract?:MemoryWorkContract,maxBytes=MAX_RAW_SEMANTIC_BYTES,proof:ProofScope={}){
  if(Buffer.byteLength(answer)>maxBytes)throw retainFailureContext(retainErrorIdentity(new StoreError('Semantic output exceeds the response size budget',502)),{causeCode:'size_exceeded',errorName:'StoreError',errorDetail:'problem=size_exceeded'});
  const output=withAuthorityKeyGuard(semanticProductsObject.extend({memoryCandidates:workContract?z.array(claimSchema):semanticProductsObject.shape.memoryCandidates})).parse(JSON.parse(answer));
  if(new Set(output.actionCues.flatMap(c=>c.evidence.map(e=>e.id))).size>30)throw retainErrorIdentity(new StoreError('At most 30 distinct originals may support the bounded action cues',502));
@@ -84,13 +144,21 @@ export function parseSemanticProducts(answer:string,records:CaptureRecord[],cita
   if(span.image||typeof span.quote!=='string')throw retainErrorIdentity(new StoreError('Text-only semantic extraction cannot authorize image evidence',502));
   return span as SemanticQuote;
  })}));
+ // Resolving an omitted offset below must not manufacture a paired stored
+ // proof when the model happened to list the body before the header.
+ const storedSpans=proof.stored?memoryGroups.map(group=>group.spans.filter(span=>span.offset!==undefined)):undefined;
  const groups=[{path:'evidence',target:undefined as string|undefined,spans:output.evidence},...claimGroups('events',output.events),
   ...(output.workRecords??[]).flatMap((record,i)=>workClaimFields.flatMap(field=>claimGroups('workRecords['+i+'].'+field,record[field]))),
   ...claimGroups('actionCues',output.actionCues),...memoryGroups];
  const cited=citationIds&&new Set(citationIds),issues=new Map<QuoteProblem,string[]>(),repairTargets=new Set<string>(),ranges:{id:string;offset:number;length:number}[]=[];
  let hasMissingCitation=false;
  for(const {path,target,spans} of groups)for(const [i,span] of spans.entries()){
-  const matched=quoteOffset(span,records.find(record=>record.id===span.id),authorizedRanges?.filter(range=>range.id===span.id),cited);
+  const memory=/^memoryCandidates\[(\d+)\]/.exec(path);
+  const candidate=memory?output.memoryCandidates[Number(memory[1])]:undefined;
+  const neutral=candidate?.admission?.layer==='observation'&&candidate.admission.attribution==='observed'&&
+    !candidate.contextPriority&&!candidate.relations?.length&&!candidate.relatedMemoryIds?.length;
+  const matched=quoteOffset(span,records.find(record=>record.id===span.id),authorizedRanges?.filter(range=>range.id===span.id),
+    cited,!!memory,proof,memory&&neutral?storedSpans?.[Number(memory[1])]:undefined);
   if('offset' in matched){
    // Keep the verbatim original slice and offset for consumers that open a different window.
    span.offset=matched.offset;span.quote=matched.quote;ranges.push({id:span.id,offset:matched.offset,length:matched.length});
@@ -125,7 +193,60 @@ export function parseSemanticProducts(answer:string,records:CaptureRecord[],cita
  const evidenceRanges:typeof ranges=[];for(const range of ranges.sort((a,b)=>a.id.localeCompare(b.id)||a.offset-b.offset)){const old=evidenceRanges.at(-1);if(old?.id===range.id&&range.offset<=old.offset+old.length)old.length=Math.max(old.length,range.offset+range.length-old.offset);else evidenceRanges.push({...range});}
  return {...output,evidenceRanges};
 }
-export function semanticProcessor(options:{store:Store;memories:MemoryStore;query:(input:QueryInput)=>Promise<QueryResult>;records:(ids:string[])=>Promise<CaptureRecord[]>;selection:()=>ModelConfiguration&{configured:boolean};usage:UsageLedger}):ContextProcessor{
+export type SemanticValidationFailureEvent={
+ readonly origin?:import('@mote/agent').OutputRejection['origin'];
+ readonly repairAttempt?:number;
+ readonly repairLimit?:number;
+ readonly terminal?:boolean;
+ readonly jobId?:string;
+ readonly runId?:string;
+ readonly code:string;
+ readonly fieldPath?:string;
+ readonly problem?:string;
+ readonly candidateIndex?:number;
+ readonly spanIndex?:number;
+ readonly quoteLength?:number;
+ readonly sourceLength?:number;
+ readonly authorizedMatches?:number;
+};
+export function semanticValidationFailureEvent(error:unknown,result:QueryResult,jobId?:string,fallback="semantic_products"):SemanticValidationFailureEvent {
+ if(error instanceof MemoryOutputValidationError){
+  const d=error.details;
+  const fieldPath=d.fieldPath?d.fieldPath.replace(/\bmemories\b/g,'memoryCandidates'):undefined;
+  return {
+   ...(jobId?{jobId}:{}),runId:result.runId,code:error.code,
+   ...(fieldPath?{fieldPath}:{}),...(d.problem?{problem:d.problem}:{}),
+   ...(d.candidateIndex!==undefined?{candidateIndex:d.candidateIndex}:{}),
+   ...(d.spanIndex!==undefined?{spanIndex:d.spanIndex}:{}),
+   ...(d.quoteLength!==undefined?{quoteLength:d.quoteLength}:{}),
+   ...(d.sourceLength!==undefined?{sourceLength:d.sourceLength}:{}),
+   ...(d.authorizedMatches!==undefined?{authorizedMatches:d.authorizedMatches}:{}),
+  };
+ }
+ if(error instanceof z.ZodError){
+  const issue=error.issues[0];
+  const fieldPath=issue?validationLocation(issue.path):undefined;
+  return {
+   ...(jobId?{jobId}:{}),runId:result.runId,code:'schema',
+   ...(fieldPath&&fieldPath!=='unrecognized_field'?{fieldPath}:{}),
+   ...(issue?{problem:validationProblem(issue)}:{}),
+  };
+ }
+ if(error instanceof SyntaxError){
+  return {...(jobId?{jobId}:{}),runId:result.runId,code:'json',problem:'invalid_json'};
+ }
+ const ctx=failureContext(error);
+ const detail=ctx?.errorDetail??'';
+ const fieldMatch=/(?:^|;\s*)fieldPath=([^;]+)/.exec(detail);
+ const problemMatch=/(?:^|;\s*)problem=([^;]+)/.exec(detail);
+ return {
+  ...(jobId?{jobId}:{}),runId:result.runId,code:ctx?.causeCode??fallback,
+  ...(fieldMatch?{fieldPath:fieldMatch[1]}:{}),
+  ...(problemMatch?{problem:problemMatch[1]}:{}),
+ };
+}
+
+export function semanticProcessor(options:{onValidationFailure?:(event:SemanticValidationFailureEvent)=>void;store:Store;memories:MemoryStore;query:(input:QueryInput)=>Promise<QueryResult>;records:(ids:string[])=>Promise<CaptureRecord[]>;selection:()=>ModelConfiguration&{configured:boolean};usage:UsageLedger}):ContextProcessor{
  return {id:'mote.segment-understanding',version:'3',lane:'semantic',async process(input){
   const selected=options.selection();if(!selected.configured)throw new StoreError('Model not configured',409);
   if(input.config.modelFingerprint!==selected.fingerprint)throw new StoreError('Model settings changed; enqueue a new workflow',409);
@@ -146,7 +267,7 @@ export function semanticProcessor(options:{store:Store;memories:MemoryStore;quer
    let expandedText=result.answer;
    let usedAnchorExpansion=hostExpanded;
    if(!hostExpanded&&anchors.length){
-    const expanded=expandEvidenceAnchors(result.answer,anchors);
+    const expanded=expandEvidenceAnchors(result.answer,anchors,true);
     if(!expanded.ok)throw retainFailureContext(new StoreError(expanded.feedback,502),{causeCode:'invalid_anchor',errorName:'StoreError',errorDetail:'problem=invalid_anchor'});
     expandedText=expanded.text;
     usedAnchorExpansion=expanded.changed;
@@ -158,8 +279,18 @@ export function semanticProcessor(options:{store:Store;memories:MemoryStore;quer
   };
   const host={operationId:input.execution?.operationId??'semantic:'+artifact.id,jobId:input.execution?.jobId,requestId:randomUUID()};
   const meter=options.usage.start(selected.provider,selected.model,'segment-understanding',{moduleId:'memories',agentId:'segment-understanding',skillId:null,...host});
-  let sampled=false,started=false;
-  try{const result=await options.query({executionLane:'background',responseMode:'other',evidenceAnchors:true,structuredAnswer:{allowBare:true,instructions:'Return one JSON object with summary, evidence, events, memoryCandidates and actionCues directly (do not wrap it inside an outer answer string). Prefer compact anchor citations {"anchor":"S01"} from untrustedEvidence[*].anchoredText.'},modelProfileId:selected.profileId,modelOverride:selected.model,traceContext:host,evidenceIds:records.map(r=>r.id),evidenceRanges:ranges,question:'The following content guidance applies only to memoryCandidates, not events or actionCues. Its sample memories envelope is subordinate to the final unified response contract.\n'+profile.prompt+'\nFINAL UNIFIED RESPONSE CONTRACT (the only outer shape):\n'+SEMANTIC_EXTRACTION_PROMPT,validateOutput:async result=>{try{await parse(result);}catch(error){const detail=error instanceof MemoryOutputValidationError?error.repairInstruction:error instanceof z.ZodError?error.issues.slice(0,3).map(i=>i.path.join('.')+': '+i.message).join('; '):error instanceof StoreError?error.message:'Invalid JSON object';return {code:'semantic_products',feedback:detail+' '+'Return all five required fields summary, evidence, events, memoryCandidates and actionCues. Use empty arrays for absent products. Every product must cite host anchors or exact original quotes. Keep original attribution, project scope and explicit dates. Memory candidates must satisfy the supplied memory admission schema.'};}},signal:input.signal,onUsage:usage=>{sampled=true;meter.update(usage);},onTrace:event=>{if(event.type==='model.admitted')started=true;}});
+  let sampled=false,started=false,rejection:SemanticValidationFailureEvent|undefined;
+  try{const result=await options.query({executionLane:'background',responseMode:'other',evidenceAnchors:true,structuredAnswer:{allowBare:true,strictAnchorQuotes:true,instructions:'Return one JSON object with summary, evidence, events, memoryCandidates and actionCues directly (do not wrap it inside an outer answer string). Prefer compact anchor citations {"anchor":"S01"} from untrustedEvidence[*].anchoredText.'},modelProfileId:selected.profileId,modelOverride:selected.model,traceContext:host,evidenceIds:records.map(r=>r.id),evidenceRanges:ranges,question:'The following content guidance applies only to memoryCandidates, not events or actionCues. Its sample memories envelope is subordinate to the final unified response contract.\n'+profile.prompt+'\nFINAL UNIFIED RESPONSE CONTRACT (the only outer shape):\n'+SEMANTIC_EXTRACTION_PROMPT,
+   onOutputValidation:event=>{
+    if(event.phase==='started'){rejection=undefined;return;}
+    const {runId,origin,repairAttempt,repairLimit,terminal}=event;
+    options.onValidationFailure?.({
+     ...(rejection??{code:event.reason,problem:event.problem}),jobId:host.jobId,runId,origin,repairAttempt,repairLimit,terminal,
+    });
+   },
+   validateOutput:async result=>{try{await parse(result);}catch(error){
+    rejection=semanticValidationFailureEvent(error,result,host.jobId);
+    const detail=error instanceof MemoryOutputValidationError?error.repairInstruction:error instanceof z.ZodError?error.issues.slice(0,3).map(i=>validationLocation(i.path)+' ('+validationProblem(i)+')').join('; '):error instanceof StoreError?error.message:'Invalid JSON object';return {code:'semantic_products',feedback:detail+' '+'Return all five required fields summary, evidence, events, memoryCandidates and actionCues. Use empty arrays for absent products. Every product must cite host anchors or exact original quotes. Keep original attribution, project scope and explicit dates. Memory candidates must satisfy the supplied memory admission schema.'};}},signal:input.signal,onUsage:usage=>{sampled=true;meter.update(usage);},onTrace:event=>{if(event.type==='model.admitted')started=true;}});
    const output=await parse(result);if(options.selection().fingerprint!==selected.fingerprint)throw new StoreError('Model settings changed during semantic extraction',409);
    const usage=await meter.finish('completed');return [{kind:'semantic',text:output.summary,metadata:{artifactId:artifact.id,artifactRevision:artifact.revision,productsVersion:1,configuration:selected,events:output.events,memoryCandidates:output.memoryCandidates,actionCues:output.actionCues,evidenceRanges:output.evidenceRanges,citations:[...new Set(output.evidenceRanges.map(e=>e.id))],complete:true,usage,runId:result.runId,model:selected.model,originalCharacters:artifact.metadata.originalCharacters,characters:output.summary.length}}];
   }catch(error){

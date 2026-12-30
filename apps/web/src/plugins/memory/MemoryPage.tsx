@@ -8,7 +8,8 @@ import {useResource} from '../../useResource';
 import {currentMemoryMaterial,currentMemorySource,subscribeMemorySource} from '../../memory-source-route';
 import {ManualMemoryWorkspace,type MemoryWorkLaunch} from './ManualMemoryWorkspace';
 import {MemoryDetailPage,type Memory} from './Memories';
-import {useMemoryJob} from './MemoryProgress';
+import {hasMemories,memoryJobLabel,memoryJobMessage,needsOwnerAnswer,useMemoryJob} from './MemoryProgress';
+import {ownerQuestionRoute} from '../../owner-question-route';
 import {refreshMemoryResources} from './memory-resources';
 
 type Filter='all'|'standing'|'people'|'matters'|'preference'|'proposed';
@@ -94,7 +95,7 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const routeSelectedRef=useRef(routeSelected);
   routeSelectedRef.current=routeSelected;
   const [online,setOnline]=useState(()=>typeof navigator==='undefined'||navigator.onLine!==false);
-  const [quick,setQuick]=useState<{text:string;noteId:string;jobId?:string;state:'saving'|'running'|'saved'|'failed'}>();
+  const [quick,setQuick]=useState<{noteId:string;jobId?:string;state:'saving'|'running'|'saved'|'empty'|'waiting'|'failed'|'cancelled'}>();
   const [manualEvidence,setManualEvidence]=useState<string[]>([]);
   const [manualMemoryIds,setManualMemoryIds]=useState<string[]>([]);
   const [notice,setNotice]=useState('');
@@ -163,7 +164,18 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     if(totalPages!==undefined&&page>totalPages)setPage(totalPages);
     else if(totalPages===undefined&&page>1&&activeLoaded&&!activeLoading&&activeError===undefined&&activeItems.length===0)setPage(current=>Math.max(1,current-1));
   },[activeError,activeItems.length,activeLoaded,activeLoading,page,totalPages]);
-  useEffect(()=>{if(!quick?.noteId||!job)return;if(job.status==='completed'){setManualMemoryIds(ids=>[...new Set([...ids,...job.memoryIds])]);setQuick(value=>value?{...value,state:'saved'}:value);refreshMemoryResources(api);}else if(job.status==='superseded'){setQuick(undefined);refreshMemoryResources(api);}else if(job.status==='failed'||job.status==='cancelled'){setQuick(value=>value?{...value,state:'failed'}:value);}},[api,quick?.noteId,job?.id,job?.status]);
+  useEffect(()=>{
+    if(!job||job.id!==quick?.jobId)return;
+    if(job.status==='superseded'){setQuick(undefined);refreshMemoryResources(api);return;}
+    const state=job.status==='completed'?(hasMemories(job)?'saved':'empty')
+      :job.status==='failed'||job.status==='cancelled'?job.status
+      :job.status==='running'||job.status==='queued'?'running':'waiting';
+    setQuick(value=>value?.jobId===job.id?{...value,state}:value);
+    if(job.status==='completed'){
+      setManualMemoryIds(ids=>[...new Set([...ids,...job.memoryIds])]);
+      refreshMemoryResources(api);
+    }
+  },[api,quick?.jobId,job?.id,job?.status,job?.memoryCount]);
   useEffect(()=>{if(quick?.state!=='saved')return;const timer=setTimeout(()=>setQuick(undefined),1200);return()=>clearTimeout(timer);},[quick?.state]);
   useEffect(()=>{if(selectedId&&!routeSelected&&activeLoaded&&!activeLoading&&!activeItems.some(item=>item.id===selectedId))setSelectedId(null);},[activeItems,activeLoaded,activeLoading,routeSelected,selectedId]);
 
@@ -190,7 +202,7 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     if(!value||request.current)return;
     const controller=new AbortController();request.current=controller;
     const noteId=newIdentifier(),at=new Date().toISOString();
-    setQuick({text:value,noteId,state:'saving'});setError('');setNotice('');
+    setQuick({noteId,state:'saving'});setError('');setNotice('');
     try{
       const saved=await api.request<{id?:string}>(`/api/notes`,{method:'POST',signal:controller.signal,body:JSON.stringify({
         client:'web',id:noteId,deviceId:'mote-web',deviceName:'Mote Web',platform:'import',capturedAt:at,text:value,
@@ -203,8 +215,7 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       if(!alive.current||controller.signal.aborted)return;
       setDraft('');
       setPage(1);
-      setQuick({text:value,noteId,jobId:created.id,state:'running'});
-      setNotice(moteText('已记住'));
+      setQuick({noteId,jobId:created.id,state:'running'});
       refresh();
     }catch(caught){
       if(!controller.signal.aborted&&alive.current){setQuick(value=>value?{...value,state:'failed'}:undefined);setError(errorMessage(caught));}
@@ -256,7 +267,11 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     </div>
   </nav>:null;
   const rowManual=(item:Memory)=>Boolean(item.correction)||manualMemoryIds.includes(item.id)||(item.evidenceIds??[]).some(id=>manualEvidence.includes(id));
-  const quickLabel=quick?.state==='failed'?moteText('整理失败'):quick?.state==='saved'?moteText('已记住'):moteText('正在整理');
+  const current=job&&job.id===quick?.jobId?job:undefined;
+  const quickLabel=quick?.state==='saved'?moteText('已记住')
+    :quick?.state==='empty'?moteText('已完成，本次没有发现需要新增的记忆。')
+    :quick?.state==='failed'?(current?memoryJobMessage(current):moteText('记忆整理失败'))
+    :current&&quick?.state!=='running'?memoryJobLabel(current):moteText('正在整理');
 
   return <section className="memory-page" aria-busy={activeLoading&&!activeLoaded}>
     <style>{styles}</style>
@@ -283,9 +298,9 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       {commitments.error!==undefined&&<p className="notice" role="status">{errorMessage(commitments.error)} <button type="button" className="text-button" onClick={commitments.refresh}>{moteText('重新读取')}</button></p>}
       {error&&<p className="error-banner" role="alert">{error} <button type="button" className="text-button" onClick={refresh}>{moteText('重新读取')}</button></p>}
       {notice&&<p className="notice" role="status">{notice}</p>}
-      {quick&&<article className="memory-page-quick" data-state={quick.state}>
-        {quick.state==='failed'?<CircleAlert size={16}/>:quick.state==='saved'?<Check size={16}/>:<LoaderCircle size={16} className="spin"/>}
-        <span><strong>{quick.text}</strong><small>{moteText('手动')} · {quickLabel}</small></span>
+      {quick&&<article className="memory-page-quick" role="status" data-state={quick.state}>
+        {quick.state==='failed'?<CircleAlert size={16}/>:quick.state==='saved'||quick.state==='empty'?<Check size={16}/>:quick.state==='waiting'||quick.state==='cancelled'?<CircleHelp size={16}/>:<LoaderCircle size={16} className="spin"/>}
+        <span><strong>{quickLabel}</strong><small>{moteText('手动')}</small>{current&&needsOwnerAnswer(current)&&<a href={ownerQuestionRoute()}>{moteText('查看待回答的问题')}</a>}</span>
       </article>}
       {!showSearch&&activeLoading&&!activeLoaded&&<p className="memory-page-empty" role="status">{moteText('正在读取…')}</p>}
       {!showSearch&&activeError!==undefined&&!activeLoaded&&<div className="memory-page-empty" role="alert"><p>{errorMessage(activeError)}</p><button type="button" className="text-button" onClick={refresh}>{moteText('重新读取')}</button></div>}

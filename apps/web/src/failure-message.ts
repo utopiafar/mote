@@ -87,11 +87,12 @@ export function failureMessage(failure?: {
     code?: string;
     message?: string;
     safeMessage?: string;
-} | string | null,status?:number): string {
+} | string | null,status?:number,fallback?:string): string {
     const code = typeof failure === 'string' ? failure : failure?.code;
     const common=code&&commonFailureMessage(code,status);
     if(common)return common;
     if (code && Object.hasOwn(messages, code))
         return moteText(messages[code]);
+    if (fallback) return fallback;
     return code && /^[a-z][a-z0-9_.-]{0,99}$/.test(code) ? moteText('操作未完成。错误码：{0}', code) : moteText('请求未完成，稍后重试。');
 }
