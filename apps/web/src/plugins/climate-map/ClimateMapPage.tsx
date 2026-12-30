@@ -163,6 +163,7 @@ function watchNoteInput(input: HTMLInputElement | null) {
   const lifetime = new window.AbortController();
   const { signal } = lifetime;
   let frame: number | undefined;
+  let resizeRecheck: number | undefined;
   let interrupted = false;
   const canReveal = () => !interrupted && document.activeElement === input;
 
@@ -230,12 +231,19 @@ function watchNoteInput(input: HTMLInputElement | null) {
   };
   const interrupt = () => {
     interrupted = true;
+    window.clearTimeout(resizeRecheck);
     if (frame !== undefined) window.cancelAnimationFrame(frame);
     frame = undefined;
   };
-  const resume = () => {
+  const resume = (event: Event) => {
     interrupted = false;
     schedule();
+    // WKWebView can keep scrolling the document as the split keyboard settles
+    // without another visual viewport event. Recheck once after the last resize.
+    if (event.type === 'resize' && canReveal()) {
+      window.clearTimeout(resizeRecheck);
+      resizeRecheck = window.setTimeout(schedule, 500);
+    }
   };
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : undefined;
   const content = split.closest('.content');

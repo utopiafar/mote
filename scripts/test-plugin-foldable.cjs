@@ -242,6 +242,7 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     assert.equal(await evaluate(() => Boolean(document.querySelector('.main > .topbar'))), embed !== 'mobile');
     await bounded('interactions on ' + route, run({
       evaluate, resize, setMetrics, insets, ready, until, frames, target, tap, type, insertText, enter, press, change, back, requests, duringRequest, readBack,
+      wheel: (x, y, deltaY) => send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY }),
     }), 20000);
     assert.deepEqual(errors, []);
   } catch (error) {
@@ -969,6 +970,55 @@ regression(climate, 'Duo unfold with a negative visual height and stale offset k
   assert.deepEqual(writes(page.requests).map(r => [r.method, r.path, r.body.ownerNote]), [['PUT', detail.path, before.text]]);
   assert.equal((await page.readBack(detail)).ownerNote, before.text);
 }, { platform: 'ios', fixture: { longClimateDay: true } });
+
+async function scrollAfterKeyboardSplit(page, userGesture) {
+  await startEditing(page, duoInner);
+  // The split keyboard briefly expands the WebView, then pans the document
+  // after the last resize and its immediate animation frames have finished.
+  await page.resize(562, 476, 951, 669);
+  await page.resize(...duoInner);
+  await delay(160);
+  const before = await editorState(page);
+  checkEditing(page, [before]);
+  await page.evaluate(() => {
+    window.splitEvents = [];
+    document.addEventListener('scroll', () => window.splitEvents.push('document scroll'), { once: true });
+    window.addEventListener('wheel', () => window.splitEvents.push('wheel'), { once: true, passive: true });
+    window.addEventListener('resize', () => window.splitEvents.push('window resize'));
+    visualViewport.addEventListener('resize', () => window.splitEvents.push('viewport resize'));
+    visualViewport.addEventListener('scroll', () => window.splitEvents.push('viewport scroll'));
+  });
+  const delta = Math.round(before.note.top) + 10;
+  if (userGesture) {
+    await page.wheel(8, 100, delta);
+    await page.until(y => Math.abs(scrollY - y) <= 1, before.scrollY + delta);
+  } else {
+    await page.evaluate(top => window.scrollBy({ top, behavior: 'instant' }), delta);
+  }
+  await page.frames();
+  const clipped = await editorState(page);
+  assert.ok(clipped.focused && clipped.uninterrupted && [clipped.note, clipped.save].every(r => Math.abs(r.top + 10) <= 1 && r.bottom > 0),
+    'The late scroll must clip the top of the focused note and Save by 10px ' + JSON.stringify(clipped));
+
+  await delay(600);
+  await page.frames();
+  const settled = await editorState(page);
+  assert.deepEqual(await page.evaluate(() => window.splitEvents.sort()), userGesture ? ['document scroll', 'wheel'] : ['document scroll'],
+    'No viewport event should rescue the row');
+  assert.equal(settled.day, before.day);
+  if (userGesture) {
+    assert.deepEqual(settled, clipped, 'The user must be able to scroll away without losing focus or being pulled back');
+    assert.deepEqual(writes(page.requests), []);
+  } else {
+    checkEditing(page, [settled]);
+  }
+}
+
+const splitKeyboard = { platform: 'ios', fixture: { longClimateDay: true } };
+control(climate, 'a deliberate wheel scroll after the keyboard splits keeps the user’s position',
+  page => scrollAfterKeyboardSplit(page, true), splitKeyboard);
+regression(climate, 'a late document scroll after the keyboard splits leaves the full note and Save reachable',
+  page => scrollAfterKeyboardSplit(page, false), splitKeyboard);
 
 regression(climate, 'a small overlap with the keyboard requires revealing the entire row even if its center fits', async page => {
   await startEditing(page, cover);
