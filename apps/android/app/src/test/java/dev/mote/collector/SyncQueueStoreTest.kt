@@ -287,4 +287,116 @@ class SyncQueueStoreTest {
         println("SyncQueue 5000 enqueue=${ms(insert)}ms peekTotal=${ms(peek)}ms ack500Ms=${acks.map(::ms)} ackTotal=${ms(acks.sum())}ms")
         assertTrue("Every 500-row ACK must be well below 100ms: ${acks.map(::ms)}", acks.max() < 80_000_000L)
     }
+
+    @Test fun contiguousRowIdRangeCheckProtectsBoundsAndOverflow() {
+        assertFalse(SyncQueueStore.isContiguousRowIdRange(0, 1L, 1L))
+        assertFalse(SyncQueueStore.isContiguousRowIdRange(1, 0L, 0L))
+        assertFalse(SyncQueueStore.isContiguousRowIdRange(1, -5L, -5L))
+        assertFalse(SyncQueueStore.isContiguousRowIdRange(2, 10L, 9L))
+        assertFalse(SyncQueueStore.isContiguousRowIdRange(2, Long.MIN_VALUE, Long.MAX_VALUE))
+        assertTrue(SyncQueueStore.isContiguousRowIdRange(1, 42L, 42L))
+        assertTrue(SyncQueueStore.isContiguousRowIdRange(500, 1L, 500L))
+        assertFalse(SyncQueueStore.isContiguousRowIdRange(500, 1L, 501L))
+        assertFalse(SyncQueueStore.isContiguousRowIdRange(499, 1L, 500L))
+    }
+
+    @Test @Config(sdk = [29, 34, 35]) fun acknowledgeBatchProtectsGapRowsDuplicatesWireBytesOriginsAndRollback() {
+        val blob = BlobMeta("ef".repeat(32), 4096)
+        val items = listOf(
+            item(1).copy(local = SyncLocal(channel = "note", origin = "https://existing.invalid")),
+            item(2), // unselected pending gap inside [minRow, maxRow]
+            item(3), // quarantined gap
+            item(4).copy(local = SyncLocal(hold = "review", channel = "screen")), // held gap
+            item(5), // shelved gap
+            SyncQueueItem("id6", "capture", """{"kind":"capture","id":"id6","imageBase64":"YQ=="}""", 6 * 660_000L, local = SyncLocal(channel = "screen")),
+            item(7, blob).copy(kind = "file", local = SyncLocal(sourceId = "files")),
+            item(8).copy(kind = "source_item", local = SyncLocal(sourceId = "calendar", origin = "https://existing.invalid")),
+        )
+        assertEquals(8, store.enqueueBatch(items))
+        assertEquals(1, store.recordBatchFailures(listOf(failure(3, false)), "v1"))
+        store.edit { db -> db.execSQL("UPDATE sync_items SET shelved=1 WHERE id='id5'") }
+
+        // Non-contiguous mixed slice with duplicates, absent IDs, held/shelved/quarantined IDs, and unselected gap id2.
+        val settled = store.settleBatch(
+            ids = listOf("id1", "id1", "id3", "id4", "id5", "id6", "id7", "id8", "absent"),
+            origin = null,
+            receipts = mapOf("id7" to "remote-file-7", "id8" to "remote-src-8"),
+            failures = emptyList(),
+            serverVersion = null,
+            wireBytes = mapOf("id6" to 777),
+            nowMs = 500L,
+        )
+        assertEquals(4, settled)
+        // Unselected pending gap id2 and held/quarantined/shelved gaps must remain untouched.
+        assertEquals(listOf("id2"), store.peekBatch(true, true).map { it.id })
+        assertEquals("https://existing.invalid", store.metrics.snapshot().lastAckOrigin)
+        assertEquals(1L, store.totals["NOTE_ACK"])
+        assertEquals(1L, store.totals["SCREEN_ACK"])
+        assertEquals(2L, store.totals["SOURCE_ACK"])
+        assertEquals(items[0].payloadBytes.toLong() + 777L, store.totals["confirmedUploadBytes"])
+        assertEquals("remote-file-7", store.db.compileStatement("SELECT ack_id FROM sync_items WHERE id='id7'").use { it.simpleQueryForString() })
+        assertEquals("remote-src-8", store.db.compileStatement("SELECT ack_id FROM sync_items WHERE id='id8'").use { it.simpleQueryForString() })
+
+        // Re-acknowledging the same mixed IDs is idempotent and does not double-count totals.
+        assertEquals(0, store.acknowledgeBatch(listOf("id1", "id6", "id7", "id8"), 600L, origin = "https://ignored.invalid"))
+        assertEquals("https://existing.invalid", store.metrics.snapshot().lastAckOrigin)
+        assertEquals(1L, store.totals["NOTE_ACK"])
+
+        // Out-of-order older nowMs must not replace newer lastAckOrigin; newer empty-string and non-empty origins update accurately.
+        assertEquals(1, store.acknowledgeBatch(listOf("id2"), 400L, origin = "https://older.invalid"))
+        assertEquals("https://existing.invalid", store.metrics.snapshot().lastAckOrigin)
+        store.enqueueBatch(listOf(item(9), item(10), item(11)))
+        assertEquals(1, store.acknowledgeBatch(listOf("id9"), 600L, origin = ""))
+        assertEquals("", store.metrics.snapshot().lastAckOrigin)
+        assertEquals(1, store.acknowledgeBatch(listOf("id10"), 600L, origin = "https://tie-higher-rowid.invalid"))
+        assertEquals("https://tie-higher-rowid.invalid", store.metrics.snapshot().lastAckOrigin)
+        assertEquals(1, store.acknowledgeBatch(listOf("id11"), 700L, origin = null))
+        assertNull(store.metrics.snapshot().lastAckOrigin)
+
+        // Multi-slice (>900) with cross-slice duplicate + rollback on non-contiguous abort.
+        val bulk = (100..1199).map { item(it).copy(local = SyncLocal(channel = "note")) }
+        assertEquals(1100, store.enqueueBatch(bulk))
+        assertEquals(1, store.recordBatchFailures(listOf(failure(550, false)), "v1"))
+        val beforeSnapshot = store.metrics.snapshot()
+        val beforeTotals = store.totals
+        store.db.execSQL("""CREATE TRIGGER abort_noncontig BEFORE UPDATE ON sync_items WHEN OLD.id='id1199'
+            BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+        val idsWithCrossSliceDup = bulk.map { it.id } + "id100"
+        assertThrows(SQLiteException::class.java) { store.acknowledgeBatch(idsWithCrossSliceDup, 900L, origin = "https://aborted.invalid") }
+        assertEquals(beforeSnapshot, store.metrics.snapshot())
+        assertEquals(beforeTotals, store.totals)
+        store.db.execSQL("DROP TRIGGER abort_noncontig")
+        assertEquals(1099, store.acknowledgeBatch(idsWithCrossSliceDup, 901L, origin = "https://committed.invalid"))
+        assertEquals("https://committed.invalid", store.metrics.snapshot().lastAckOrigin)
+        assertEquals((beforeTotals["NOTE_ACK"] ?: 0L) + 1099L, store.totals["NOTE_ACK"])
+    }
+
+    @Test fun concurrentAcknowledgeAndEnqueueRemainIdempotentAndConsistent() {
+        val initial = (1..1000).map { item(it) }
+        assertEquals(1000, store.enqueueBatch(initial))
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val allIds = initial.map { it.id }
+            val ack1 = pool.submit<Int> { store.acknowledgeBatch(allIds.subList(0, 600), 100L) }
+            val ack2 = pool.submit<Int> { store.acknowledgeBatch(allIds.subList(400, 1000), 101L) }
+            val enq = pool.submit<Int> { store.enqueueBatch((1001..1200).map { item(it) }) }
+            val reader = pool.submit<Boolean> {
+                repeat(200) {
+                    val s = store.metrics.snapshot()
+                    if (s.pendingCount < 0 || s.ackedCount < 0) return@submit false
+                }
+                true
+            }
+            assertEquals(1000, ack1.get(10, TimeUnit.SECONDS) + ack2.get(10, TimeUnit.SECONDS))
+            assertEquals(200, enq.get(10, TimeUnit.SECONDS))
+            assertTrue(reader.get(10, TimeUnit.SECONDS))
+            assertEquals(200, store.metrics.snapshot().pendingCount)
+            assertEquals(1000, store.metrics.snapshot().ackedCount)
+            assertMetrics()
+            assertEquals(200, store.acknowledgeBatch((1001..1200).map { "id$it" }, 102L, "https://b.invalid"))
+            assertEquals("https://b.invalid", store.metrics.snapshot().lastAckOrigin)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 }
