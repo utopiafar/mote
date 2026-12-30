@@ -2,6 +2,7 @@ package dev.mote.collector
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteDoneException
 import android.database.sqlite.SQLiteOpenHelper
 import android.os.Build
 import androidx.annotation.VisibleForTesting
@@ -133,6 +134,9 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         private const val ID_SLICE = 900
         @Volatile private var instance: SyncQueueStore? = null
 
+        internal fun isContiguousRowIdRange(count: Int, minRow: Long, maxRow: Long): Boolean =
+            count > 0 && minRow >= 1L && maxRow >= minRow && (maxRow - minRow) == (count - 1).toLong()
+
         fun get(context: Context): SyncQueueStore {
             val app = context.applicationContext
             return instance?.takeIf { it.app === app } ?: synchronized(this) {
@@ -217,13 +221,17 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         }
     }
 
-    private fun SyncQueueSnapshot.withPositions(): SyncQueueSnapshot {
+    private fun SyncQueueSnapshot.withPositions(previous: SyncQueueSnapshot? = null, originChanged: Boolean = true): SyncQueueSnapshot {
         val oldest = if (pendingCount == 0) null else db.compileStatement(
             "SELECT min(created_at_ms) FROM sync_items INDEXED BY sync_ready WHERE status='pending' AND hold IS NULL AND shelved=0"
         ).use { it.simpleQueryForLong() }
-        val origin = if (ackedCount == 0) null else db.rawQuery(
-            "SELECT origin FROM sync_items WHERE status='acked' ORDER BY acked_at_ms DESC,rowid DESC LIMIT 1", null
-        ).use { if (it.moveToFirst()) it.getString(0) else null }
+        val origin = when {
+            ackedCount == 0 -> null
+            !originChanged && previous != null -> previous.lastAckOrigin
+            else -> db.compileStatement(
+                "SELECT origin FROM sync_items INDEXED BY idx_sync_items_retention WHERE status='acked' ORDER BY acked_at_ms DESC,rowid DESC LIMIT 1"
+            ).use { try { it.simpleQueryForString() } catch (_: SQLiteDoneException) { null } }
+        }
         return copy(oldestAt = oldest, lastAckOrigin = origin)
     }
 
@@ -238,6 +246,7 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         val delta = SyncQueueMetrics.Delta()
         db.beginTransactionNonExclusive()
         var next = totals
+        var nextSnapshot: SyncQueueSnapshot? = null
         val result = try {
             block(delta).also {
                 // One cumulative update per channel per transaction. Never journal individual receipts.
@@ -252,13 +261,17 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
                     }
                     next = totals + changed
                 }
+                if (!delta.recount) {
+                    val previous = metrics.snapshot()
+                    nextSnapshot = delta.applyTo(previous).withPositions(previous, delta.acked > 0)
+                }
                 db.setTransactionSuccessful()
             }
         } finally {
             db.endTransaction()
         }
         totals = next
-        metrics.publish(if (delta.recount) initialSnapshot() else delta.applyTo(metrics.snapshot()).withPositions())
+        metrics.publish(nextSnapshot ?: initialSnapshot())
         if (delta.capturesChanged || delta.recount) LocalStateChanges.changed(records = true)
         result
     }
@@ -360,30 +373,47 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         return items
     }
 
+    private fun placeholders(size: Int) = buildString((size * 2 - 1).coerceAtLeast(0)) {
+        repeat(size) { index -> if (index > 0) append(','); append('?') }
+    }
+
     // Constrain by primary key. Unary + prevents choosing the low-selectivity status index
     // and scanning the entire backlog on every ACK.
-    private fun pendingIds(size: Int) = "id IN (${List(size) { "?" }.joinToString()}) AND +status='pending' AND hold IS NULL AND shelved=0"
+    private fun pendingIds(size: Int) = "id IN (${placeholders(size)}) AND +status='pending' AND hold IS NULL AND shelved=0"
+
+    private data class PendingMatch(val count: Int, val minRow: Long = Long.MAX_VALUE, val maxRow: Long = Long.MIN_VALUE) {
+        val contiguous get() = isContiguousRowIdRange(count, minRow, maxRow)
+    }
 
     private fun pendingDelta(where: String, args: Array<String>, delta: SyncQueueMetrics.Delta, sign: Int,
-                             wireBytes: Map<String, Int> = emptyMap()): Int {
+                             wireBytes: Map<String, Int> = emptyMap()): PendingMatch {
         var count = 0
+        var minRow = Long.MAX_VALUE
+        var maxRow = Long.MIN_VALUE
         // Inline captures change the confirmed JSON size, never the stored backlog size.
-        val group = if (wireBytes.isEmpty()) "has_media,kind,channel" else "id"
-        db.rawQuery("""SELECT has_media,count(*),sum(payload_bytes+blob_size),kind,channel,sum(payload_bytes),id
-            FROM sync_items WHERE $where GROUP BY $group""", args)
+        val sql = if (wireBytes.isEmpty()) """SELECT has_media,count(*),sum(payload_bytes+blob_size),kind,channel,sum(payload_bytes),min(rowid),max(rowid)
+            FROM sync_items WHERE $where GROUP BY has_media,kind,channel"""
+        else """SELECT has_media,1,payload_bytes+blob_size,kind,channel,payload_bytes,rowid,id
+            FROM sync_items WHERE $where"""
+        db.rawQuery(sql, args)
             .use { rows ->
                 while (rows.moveToNext()) {
-                    count += rows.getInt(1)
+                    val n = rows.getInt(1)
+                    count += n
+                    val rowMin = rows.getLong(6)
+                    val rowMax = if (wireBytes.isEmpty()) rows.getLong(7) else rowMin
+                    if (rowMin < minRow) minRow = rowMin
+                    if (rowMax > maxRow) maxRow = rowMax
                     val capture = rows.getString(3) == "capture"
-                    if (capture) delta.capturePending += sign * rows.getInt(1)
+                    if (capture) delta.capturePending += sign * n
                     if (sign < 0) {
-                        val size = wireBytes[rows.getString(6)]?.toLong() ?: rows.getLong(5)
-                        delta.account(if (capture) rows.getString(4) else "source", true, rows.getLong(1), size)
+                        val size = if (wireBytes.isEmpty()) rows.getLong(5) else wireBytes[rows.getString(7)]?.toLong() ?: rows.getLong(5)
+                        delta.account(if (capture) rows.getString(4) else "source", true, n.toLong(), size)
                     }
-                    delta.pending(rows.getInt(0) != 0, sign * rows.getInt(1), sign * rows.getLong(2))
+                    delta.pending(rows.getInt(0) != 0, sign * n, sign * rows.getLong(2))
                 }
             }
-        return count
+        return PendingMatch(count, minRow, maxRow)
     }
 
     fun acknowledgeBatch(ids: Collection<String>, nowMs: Long = System.currentTimeMillis(),
@@ -398,14 +428,39 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
     ): Int {
         if (ids.isEmpty() && failures.isEmpty()) return 0
         return write { delta ->
-            val batch = java.util.UUID.randomUUID().toString()
+            val batch = if (ids.isEmpty()) "" else java.util.UUID.randomUUID().toString()
             for (slice in ids.chunked(ID_SLICE)) {
                 val where = pendingIds(slice.size)
-                val count = pendingDelta(where, slice.toTypedArray(), delta, -1, wireBytes)
-                if (count == 0) continue
-                db.execSQL("UPDATE sync_items SET status='acked',acked_at_ms=?,origin=coalesce(?,origin),batch_id=? WHERE $where",
-                    arrayOf<Any?>(nowMs, origin, batch, *slice.toTypedArray()))
-                delta.acked += count
+                val sliceArgs = slice.toTypedArray()
+                val match = pendingDelta(where, sliceArgs, delta, -1, wireBytes)
+                if (match.count == 0) continue
+                if (match.contiguous) {
+                    val sql = if (origin == null)
+                        "UPDATE sync_items SET status='acked',acked_at_ms=?,batch_id=? WHERE rowid BETWEEN ? AND ? AND +status='pending' AND hold IS NULL AND shelved=0"
+                    else
+                        "UPDATE sync_items SET status='acked',acked_at_ms=?,origin=?,batch_id=? WHERE rowid BETWEEN ? AND ? AND +status='pending' AND hold IS NULL AND shelved=0"
+                    db.compileStatement(sql).use { update ->
+                        update.bindLong(1, nowMs)
+                        val base = if (origin == null) 2 else { update.bindString(2, origin); 3 }
+                        update.bindString(base, batch)
+                        update.bindLong(base + 1, match.minRow)
+                        update.bindLong(base + 2, match.maxRow)
+                        update.executeUpdateDelete()
+                    }
+                } else {
+                    val sql = if (origin == null)
+                        "UPDATE sync_items SET status='acked',acked_at_ms=?,batch_id=? WHERE $where"
+                    else
+                        "UPDATE sync_items SET status='acked',acked_at_ms=?,origin=?,batch_id=? WHERE $where"
+                    db.compileStatement(sql).use { update ->
+                        update.bindLong(1, nowMs)
+                        val base = if (origin == null) 2 else { update.bindString(2, origin); 3 }
+                        update.bindString(base, batch)
+                        for (index in sliceArgs.indices) update.bindString(base + 1 + index, sliceArgs[index])
+                        update.executeUpdateDelete()
+                    }
+                }
+                delta.acked += match.count
                 delta.ackedAt = nowMs
             }
             if (receipts.isNotEmpty()) {
@@ -480,7 +535,7 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         return write { delta ->
             val where = "status='quarantined' AND hold IS NULL AND shelved=0 AND quarantined_server_version IS NOT ?"
             val args = arrayOf(serverVersion)
-            val count = pendingDelta(where, args, delta, 1)
+            val count = pendingDelta(where, args, delta, 1).count
             if (count > 0) {
                 db.execSQL("""
                     UPDATE sync_items SET status='pending',fail_count=0,quarantined_server_version=NULL,
