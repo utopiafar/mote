@@ -618,6 +618,113 @@ class FoldableAdaptationTest {
         }
     }
 
+    @Config(qualifiers = "w851dp-h882dp-mdpi", sdk = [35])
+    @Test fun centralPluginViewportUsesFullSafeWidthAcrossNonSeparatingCreaseAndIme() {
+        exercisePluginViewport("mobile", HingeOrientation.VERTICAL, separating = false)
+    }
+
+    @Config(qualifiers = "w851dp-h882dp-mdpi", sdk = [35])
+    @Test fun centralPluginViewportAvoidsBookHingeAndExpandsInPlace() {
+        exercisePluginViewport("mobile", HingeOrientation.VERTICAL, separating = true)
+    }
+
+    @Config(qualifiers = "w851dp-h882dp-mdpi", sdk = [35])
+    @Test fun centralPluginViewportAvoidsTabletopHingeInWorkspaceAndExpandsInPlace() {
+        exercisePluginViewport("shell", HingeOrientation.HORIZONTAL, separating = true)
+    }
+
+    // Web content sees one continuous viewport. Check its allocated window coordinates,
+    // including the native header and system insets, without prescribing which side wins.
+    private fun exercisePluginViewport(mode: String, orientation: HingeOrientation, separating: Boolean) {
+        val origin = "http://127.0.0.1:48080"
+        Settings(app).saveConnection(
+            server = origin, token = "synthetic-fold-token-0123456789abcdef", deviceName = "Fold Test", debugHttp = true,
+        )
+        val route = "#/climate-map"
+        val intent = Intent(app, CentralPluginWebActivity::class.java)
+            .putExtra("route", route)
+            .putExtra("title", "Climate Map")
+            .putExtra("embed_mode", mode)
+            .putExtra("ready_url", "$origin/$route")
+        var features = emptyList<FoldingFeatureInfo>()
+        AdaptiveWindowMetrics.testFoldingFeaturesProvider = { features }
+        val controller = Robolectric.buildActivity(CentralPluginWebActivity::class.java, intent).setup()
+        try {
+            val activity = controller.get()
+            main.idle()
+            val content = requireNotNull(activity.findViewById<ViewGroup>(android.R.id.content))
+            val root = requireNotNull(content.getChildAt(0))
+            fun browser() = allViews(content).filterIsInstance<WebView>().single()
+            val web = browser()
+            val initialUrl = requireNotNull(shadowOf(web).lastLoadedUrl)
+            assertEquals("$origin/$route", initialUrl.substringBefore('?'))
+            assertTrue(initialUrl, initialUrl.contains("embed=$mode"))
+            val state = activity.currentAdaptiveWindowState()
+            val width = state.widthPx
+            val height = state.heightPx
+            val bars = Insets.of(18, 30, 22, 20)
+            val bounds = when (orientation) {
+                HingeOrientation.VERTICAL -> Rect(width / 2 - 12, 0, width / 2 + 12, height)
+                HingeOrientation.HORIZONTAL -> Rect(0, height / 2 - 12, width, height / 2 + 12)
+            }
+            val feature = FoldingFeatureInfo(bounds, orientation, isSeparating = separating, occludes = separating)
+
+            fun layout(fold: FoldingFeatureInfo?, keyboard: Int = 0): Rect {
+                features = listOfNotNull(fold)
+                activity.dispatchAdaptiveWindowState()
+                main.idle()
+                assertEquals(fold?.takeIf { it.isSeparating }, activity.currentAdaptiveWindowState().separatingHinge)
+                root.dispatchApplyWindowInsets(WindowInsets.Builder()
+                    .setInsets(WindowInsets.Type.systemBars(), bars)
+                    .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, keyboard))
+                    .build())
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+                )
+                root.layout(0, 0, width, height)
+                assertSame(web, browser())
+                assertEquals(initialUrl, shadowOf(web).lastLoadedUrl)
+                // Robolectric's WebView provider reports 0 x 0 even with exact specs.
+                // Measure the real host's content box allocated to its fill-parent child.
+                val host = web.parent as ViewGroup
+                val params = web.layoutParams as ViewGroup.MarginLayoutParams
+                assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, params.width)
+                assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, params.height)
+                val originInWindow = IntArray(2).also { root.getLocationInWindow(it) }
+                val position = IntArray(2).also { host.getLocationInWindow(it) }
+                val rect = Rect(
+                    host.paddingLeft + params.leftMargin, host.paddingTop + params.topMargin,
+                    host.width - host.paddingRight - params.rightMargin, host.height - host.paddingBottom - params.bottomMargin,
+                )
+                rect.offset(position[0], position[1])
+                val safe = Rect(bars.left, bars.top, width - bars.right, height - maxOf(bars.bottom, keyboard))
+                safe.offset(originInWindow[0], originInWindow[1])
+                assertTrue("Usable plugin viewport inside bars and IME: $rect vs $safe",
+                    web.isShown && rect.width() >= activity.moteDp(280) && rect.height() >= activity.moteDp(180) && safe.contains(rect))
+                return rect
+            }
+
+            val flat = layout(null)
+            assertEquals(width - bars.left - bars.right, flat.width())
+            assertTrue("Fixture hinge must cross the flat viewport", Rect.intersects(flat, bounds))
+            val folded = layout(feature)
+            val typing = layout(feature, keyboard = 160)
+            assertEquals("Flat posture reclaims the whole viewport", flat, layout(null))
+            if (separating) {
+                for (rect in listOf(folded, typing)) {
+                    assertFalse("$mode WebView allocation $rect straddles the $orientation hinge $bounds", Rect.intersects(rect, bounds))
+                }
+            } else {
+                assertEquals("A crease alone must not reserve a pane", flat, folded)
+                assertEquals(flat.width(), typing.width())
+                assertEquals(flat.bottom - (160 - bars.bottom), typing.bottom)
+            }
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
     @Config(qualifiers = "w443dp-h994dp-390dpi", sdk = [35])
     @Test fun centralPluginWebActivitySurvivesLiveFoldDensityAndRecreation() {
         val pm = app.packageManager

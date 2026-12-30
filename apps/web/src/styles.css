@@ -2186,6 +2186,21 @@ h1[tabindex="-1"]:focus,h2[tabindex="-1"]:focus,h3[tabindex="-1"]:focus { outlin
 }
 .offline-banner { display:flex; align-items:center; gap:8px; margin:0 0 12px; padding:8px 12px; font-size:12px; color:var(--mote-muted); background:var(--mote-tint); border:1px solid var(--mote-hair); border-radius:var(--mote-radius-control); }
 .plugin-page-frame { display:block; width:100%; min-height:60dvh; border:0; background:var(--mote-background); }
+/* Standalone pages share the workspace toolbar. Direct mobile embeds have their own insets below. */
+:root:not([data-embed="mobile"]) .app-shell[data-navigation] .content[data-standalone] {
+  --plugin-gutter:var(--mote-space-page);
+  --plugin-bottom:var(--mote-space-page);
+  --plugin-top:calc(61px + max(0px, env(safe-area-inset-top) - 10px));
+  padding-inline:max(var(--plugin-gutter),env(safe-area-inset-left)) max(var(--plugin-gutter),env(safe-area-inset-right));
+  padding-bottom:max(var(--plugin-bottom),env(safe-area-inset-bottom));
+}
+@media (max-width:760px) {
+  :root:not([data-embed="mobile"]) .app-shell[data-navigation] .content[data-standalone] {
+    --plugin-gutter:16px;
+    --plugin-bottom:22px;
+    --plugin-top:calc(65px + max(0px, env(safe-area-inset-top) - 12px));
+  }
+}
 :root[data-embed="mobile"] .app-shell[data-navigation] > .main { width:100%; margin-left:0; }
 :root[data-embed="mobile"] .app-shell[data-navigation] > .main .content:not(:has(> .chat-page)) { padding:max(14px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(28px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left)) !important; max-width:100% !important; }
 :root[data-embed="mobile"] .evidence-reader-backdrop { top:0; left:0; padding:max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left)); }

@@ -493,7 +493,7 @@ function App() {
         </header>}
       footer={null}
     >
-        <React.Suspense key={page} fallback={<div data-page-loading={page}><Loading/></div>}><div data-page={page} data-session={!connection?'signed-out':verified?'ready':error||verificationError?'verification-failed':'verifying'} aria-busy={Boolean(connection&&loading)} className={`content ${settingsContext?'settings-surface':''}`}>
+        <React.Suspense key={page} fallback={<div data-page-loading={page}><Loading/></div>}><div data-page={page} data-session={!connection?'signed-out':verified?'ready':error||verificationError?'verification-failed':'verifying'} data-standalone={activePageEntry?.standalone || undefined} aria-busy={Boolean(connection&&loading)} className={`content ${settingsContext?'settings-surface':''}`}>
           <React.Suspense fallback={null}>{(page!=='ask'||Boolean(evidenceId)||Boolean(quickNoteApi)||Boolean(clientLogin)||new URLSearchParams(routeHash.split('?')[1]??'').has('question'))&&<WorkspaceStyles/>}</React.Suspense>
           <div className="workspace-tools">
           {connection&&verified&&<WorkspaceNavigation page={page} onPage={onPage}/> }

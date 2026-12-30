@@ -1,6 +1,7 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useId, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { moteText } from '@mote/shared/i18n';
+import { useOverlayBack } from '../../useOverlayBack';
 
 export function Segments<T extends string>({ options, value, onChange }: {
   options: [T, string][]; value: T; onChange: (value: T) => void;
@@ -15,11 +16,30 @@ export function Panel({ title, close, children, footer, drawer = false }: {
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
-  useEffect(() => {
+  useOverlayBack(close);
+  useLayoutEffect(() => {
     const node = ref.current!;
     if (node.showModal) node.showModal();
     else node.open = true;
-    return () => node.close?.();
+    // Some WebViews pan and shrink only the visual viewport for the keyboard.
+    const viewport = window.visualViewport;
+    const fit = () => {
+      if (!viewport || viewport.scale > 1.05 || viewport.height <= 0) {
+        node.style.removeProperty('--sp-view-top');
+        node.style.removeProperty('--sp-view-bottom');
+        return;
+      }
+      node.style.setProperty('--sp-view-top', `${viewport.offsetTop}px`);
+      node.style.setProperty('--sp-view-bottom', `${window.innerHeight - viewport.height - viewport.offsetTop}px`);
+    };
+    fit();
+    viewport?.addEventListener('resize', fit);
+    viewport?.addEventListener('scroll', fit);
+    return () => {
+      viewport?.removeEventListener('resize', fit);
+      viewport?.removeEventListener('scroll', fit);
+      node.close?.();
+    };
   }, []);
   return <dialog ref={ref} aria-labelledby={id} className={'sp-panel' + (drawer ? ' sp-drawer' : '')}
     onCancel={close} onClick={event => {
