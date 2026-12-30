@@ -192,7 +192,7 @@
   animation: lp-slide var(--mote-motion-enter) ease-out;
 }
 .lp-drawer > .lp-between, .lp-drawer > .button, .lp-drawer > .lp-between button { flex: none; }
-.lp-drawer-body { min-height: 84px; flex: 1; overflow: auto; overscroll-behavior: contain; }
+.lp-drawer-body { min-height: 84px; flex: 1; overflow: auto; }
 .lp-drawer-body .lp-between { margin-block: 14px; }
 .lp-counts { margin: 14px 0; display: grid; grid-template-columns: repeat(4, auto); gap: 8px; padding: 13px; background: var(--mote-background); border-radius: var(--mote-radius-container); }
 .lp-counts b { display: block; font: 600 20px/1.6 var(--mote-font-mono); }
@@ -236,7 +236,8 @@
   }
 }
 @media (max-height: 360px) {
-  .lp-drawer-body { flex: none; overflow: visible; }
+  /* Keep the body scrolled to the same evidence. The drawer can still scroll if its controls cannot fit. */
+  .lp-drawer { max-height: 100%; padding-block: 8px; gap: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .lp-drawer { animation: none; }

@@ -1,6 +1,6 @@
+require('./fixture-background.cjs');
 // Run from the repository root after building @mote/web with build:embedded.
 // Use --controls to check the generated server, browser and healthy journeys separately.
-require('./fixture-background.cjs');
 const { app, BrowserWindow } = require('electron');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
@@ -26,10 +26,26 @@ function bounded(label, pending, ms = 5000) {
   return Promise.race([pending, timeout]).finally(() => clearTimeout(timer));
 }
 
-function fixtureServer(requests, errors) {
-  const respond = pluginFixture();
+function fixtureServer(requests, errors, fixture) {
+  const respond = pluginFixture(fixture);
+  // Pause just the next matching request, before its effects become visible to other reads.
+  // All other requests (including a different day's detail) keep flowing.
+  let pending;
+  async function duringRequest(method, path, trigger, interact) {
+    const arrived = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    pending = { method, path, arrived, resume };
+    try {
+      await trigger();
+      const request = await bounded(method + ' ' + path, arrived.promise, 2000);
+      await interact(request);
+    } finally {
+      pending = undefined;
+      resume.resolve();
+    }
+  }
   const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
       const path = url.pathname;
@@ -42,7 +58,14 @@ function fixtureServer(requests, errors) {
         let raw = '';
         for await (const chunk of req) raw += chunk;
         const body = raw ? JSON.parse(raw) : undefined;
-        requests.push({ method: req.method, path, query: Object.fromEntries(url.searchParams), body });
+        const request = { method: req.method, path, query: Object.fromEntries(url.searchParams), body };
+        requests.push(request);
+        if (pending?.method === req.method && pending.path === path) {
+          const gate = pending;
+          pending = undefined;
+          gate.arrived.resolve(request);
+          await gate.resume.promise;
+        }
         const data = respond(url, req.method, body);
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify(data));
@@ -60,13 +83,14 @@ function fixtureServer(requests, errors) {
       res.writeHead(500).end();
     }
   });
+  return { server, duringRequest };
 }
 
 // A new partition and API per journey, but the same live document throughout
 // each fold. No replacement DOM, stylesheet, dimensions or ResizeObserver.
-async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'android', run }) {
+async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'android', fixture, run }) {
   const requests = [], errors = [];
-  const server = fixtureServer(requests, errors);
+  const { server, duringRequest } = fixtureServer(requests, errors, fixture);
   const win = new BrowserWindow({ width: 1380, height: 960, frame: false,
     webPreferences: { partition: randomUUID(), sandbox: true, contextIsolation: true, nodeIntegration: false } });
   const wc = win.webContents;
@@ -139,11 +163,18 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     }
     await frames();
   };
-  const type = async (selector, text) => {
+  const type = async (selector, text, { replace = false } = {}) => {
     await tap(selector);
     assert.ok(await evaluate(s => document.activeElement === document.querySelector(s), selector), 'Focus ' + selector);
+    if (replace) await evaluate(s => document.querySelector(s).select(), selector);
     await send('Input.insertText', { text });
     await until((s, value) => document.querySelector(s).value === value, selector, text);
+  };
+  const enter = async () => {
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    }
+    await frames();
   };
   const change = async (selector, value) => {
     await target(selector);
@@ -182,7 +213,9 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     if (embed) assert.equal(await evaluate(() => document.documentElement.dataset.nativePlatform), platform);
     assert.equal(await evaluate(() => document.documentElement.lang), lang);
     assert.equal(await evaluate(() => Boolean(document.querySelector('.main > .topbar'))), embed !== 'mobile');
-    await bounded('interactions on ' + route, run({ evaluate, resize, insets, ready, until, target, tap, type, change, back, requests }), 20000);
+    await bounded('interactions on ' + route, run({
+      evaluate, resize, insets, ready, until, frames, target, tap, type, enter, change, back, requests, duringRequest,
+    }), 20000);
     assert.deepEqual(errors, []);
   } catch (error) {
     if (errors.length) console.error(errors);
@@ -553,10 +586,204 @@ regression(browsing, 'the populated top topic stays within its own KPI at inner 
   }
 });
 
+// --review-only runs the delayed responses and long drawers without repeating the original journeys.
+const reviewStart = cases.length;
+
+async function submitNotes(page, overlap) {
+  await page.resize(1024, 720);
+  await page.ready('.cm-drawer .cm-act-item');
+  await selectDay(page, day12);
+  const date = await page.evaluate(() => document.querySelector('.cm-drawer-date').textContent);
+  const path = '/api/climate-map/day/' + date;
+  const save = '.cm-drawer .cm-field-row button';
+  const submissions = () => writes(page.requests).map(r => [r.method, r.path, r.body.ownerNote]);
+  const first = 'First draft', final = 'Final draft';
+  const expected = [first, final].map(note => ['PUT', path, note]);
+  const submitFinal = async () => {
+    await page.type(draft, final, { replace: true });
+    await page.enter();
+  };
+
+  await page.type(draft, first);
+  let submitted = false;
+  await page.duringRequest(overlap ?? 'PUT', path, page.enter, async () => {
+    assert.deepEqual(submissions(), [expected[0]]);
+    await page.resize(360, 630);
+    const field = await page.evaluate(s => {
+      const input = document.querySelector(s);
+      return { text: input.value, locked: input.readOnly || input.disabled };
+    }, draft);
+    assert.equal(field.text, first);
+    // An explicitly locked field can defer editing. If editing is accepted, the
+    // second Enter must count without a third press after the response.
+    if (overlap && !field.locked) {
+      await submitFinal();
+      submitted = true;
+    }
+  });
+  if (!submitted) {
+    await page.ready(save + ':enabled');
+    assert.deepEqual(submissions(), [expected[0]]);
+    await submitFinal();
+  }
+  // Synchronize on the form's completion, never on the potentially missing PUT.
+  await page.ready(save + ':enabled');
+  const result = await page.evaluate(async (s, path) => {
+    const response = await fetch(path + '?tz=' + encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone),
+      { cache: 'no-store' });
+    return { displayed: document.querySelector(s).value, persisted: (await response.json()).ownerNote,
+      feedback: document.querySelector('.cm-status-msg')?.textContent };
+  }, draft, path);
+  assert.deepEqual({ ...result, submissions: submissions() },
+    { displayed: final, persisted: final, feedback: '手记已保存', submissions: expected },
+    'A saved confirmation must describe the displayed revision, with one write per submission');
+}
+
+control(climate, 'two successive Enter saves persist exactly once each after folding', page => submitNotes(page));
+regression(climate, 'Enter during a pending note PUT persists the final revision', page => submitNotes(page, 'PUT'));
+regression(climate, 'Enter during the post-save day GET persists the final revision', page => submitNotes(page, 'GET'));
+
+async function finishAnalysis(page, { switchDay = false, singleDay = false } = {}) {
+  const day11 = '[data-climate-day$="-11"]';
+  await page.resize(1024, 720);
+  await page.ready('.cm-drawer .cm-act-item');
+  await selectDay(page, switchDay ? day11 : day12);
+  const date = await page.evaluate(s => document.querySelector(s).dataset.climateDay, day12);
+  const button = singleDay ? '.cm-drawer-prov button:not(.primary)' : '.cm-ribbon .cm-actions > button';
+  const endpoint = '/api/climate-map/analyze';
+  const dayReads = () => page.requests.filter(r => r.path.endsWith('/day/' + date)).length;
+  let reads;
+  await page.duringRequest('POST', endpoint, () => page.tap(button), async ({ body }) => {
+    if (singleDay) assert.equal(body.date, date.slice(0, -2) + '11');
+    else {
+      assert.equal(body.date, undefined);
+      assert.equal(body.year + '-' + String(body.month).padStart(2, '0'), date.slice(0, 7));
+    }
+    if (switchDay) await selectDay(page, day12);
+    await page.resize(360, 630);
+    await page.type(draft, 'Unsubmitted note');
+    reads = dayReads();
+    assert.ok(reads > 0);
+    assert.equal(await page.evaluate(() => document.querySelector('.cm-act-item span:last-child').textContent), '完成初稿');
+  });
+  // The grid and completion notice are independent of whether the drawer refreshed.
+  await page.ready((singleDay ? day11 : day12) + '.w-tense');
+  await page.ready('.cm-status-msg');
+  assert.deepEqual(writes(page.requests).map(r => [r.method, r.path]), [['POST', endpoint]]);
+  const detail = await page.evaluate(s => ({
+    selected: document.querySelector('.cm-tile.selected')?.dataset.climateDay,
+    date: document.querySelector('.cm-drawer-date')?.textContent,
+    revised: document.querySelector('.cm-drawer-weather')?.textContent.includes('复盘'),
+    activity: document.querySelector('.cm-act-item span:last-child')?.textContent,
+    draft: document.querySelector(s)?.value,
+  }), draft);
+  assert.deepEqual(detail, { selected: date, date, revised: !singleDay,
+    activity: singleDay ? '完成初稿' : 'Revised activity for ' + date, draft: 'Unsubmitted note' });
+  if (singleDay) assert.equal(dayReads(), reads, 'A different day was analyzed');
+}
+
+const withAnalysis = { fixture: { analysis: true } };
+control(climate, 'monthly analysis updates the unchanged selection and keeps its draft',
+  page => finishAnalysis(page), withAnalysis);
+control(climate, 'a delayed single-day analysis leaves the new selection alone',
+  page => finishAnalysis(page, { switchDay: true, singleDay: true }), withAnalysis);
+regression(climate, 'monthly analysis updates the day selected while the analysis was pending',
+  page => finishAnalysis(page, { switchDay: true }), withAnalysis);
+
+async function finishEntry(page, reopen) {
+  const endpoint = '/api/plugins/spending-ledger/entries';
+  const form = '.sp-panel[open] .sp-form';
+  const fill = async (merchant, amount) => {
+    await page.tap('.sp-controls button:nth-child(4)');
+    await page.type(form + ' input[name=merchant]', merchant);
+    await page.type(form + ' input[name=amount]', amount);
+  };
+  const fields = () => page.evaluate(s => {
+    const node = document.querySelector(s);
+    return node && [node.elements.merchant.value, node.elements.amount.value];
+  }, form);
+  await page.resize(1000, 680);
+  await page.ready('.sp-row');
+  await fill('Bakery', '42');
+  const date = await page.evaluate(s => document.querySelector(s).elements.date.value, form);
+  await page.duringRequest('POST', endpoint, () => page.tap(form + ' button[type=submit]'), async () => {
+    await page.resize(390, 660);
+    assert.deepEqual(await fields(), ['Bakery', '42']);
+    if (reopen) {
+      assert.equal(await page.back(), true);
+      assert.equal(await fields(), null);
+      await fill('Bookshop', '17');
+      assert.deepEqual(await fields(), ['Bookshop', '17']);
+    }
+  });
+  // The saved row proves the first POST completed even when another modal is on top.
+  await page.until(() => [...document.querySelectorAll('.sp-row .sp-meta strong')].some(el => el.textContent === 'Bakery'));
+  await page.frames();
+  assert.deepEqual(writes(page.requests).map(r => [r.method, r.path, r.body.date, r.body.merchant, r.body.amount]),
+    [['POST', endpoint, date, 'Bakery', 42]]);
+  assert.deepEqual(await fields(), reopen ? ['Bookshop', '17'] : null, 'Only the submitting form should close');
+  if (reopen) assert.equal(await page.back(), true);
+  assert.equal(await page.back(), false);
+}
+
+const withManualEntry = { fixture: { manualEntry: true } };
+control(ledger, 'a delayed entry save posts once and closes its own form', page => finishEntry(page, false), withManualEntry);
+regression(ledger, 'Back then Add preserves a new draft when the old POST completes', page => finishEntry(page, true), withManualEntry);
+
+for (const { route, open, row, title } of [
+  { route: pulse, open: openDayEvidence, row: '.lp-evidence', title: 'button' },
+  { route: ledger, open: openReceipt, row: '.sp-evidence', title: 'strong' },
+]) {
+  const longDrawer = { fixture: { longEvidence: true } };
+  const anchor = row + ':nth-of-type(10)';
+  const marker = anchor + ' ' + title;
+  async function position(page) {
+    // Hit-test the actual record without scrolling it back into view after a fold.
+    const { y } = await page.target(marker, { scroll: false });
+    return page.evaluate((s, y) => {
+      const node = document.querySelector(s);
+      let port = node.parentElement;
+      while (port && !port.scrollTop) port = port.parentElement;
+      return { text: node.textContent.trim(), y, offset: y - (port?.getBoundingClientRect().top ?? 0),
+        line: node.getBoundingClientRect().height };
+    }, marker, y);
+  }
+  async function readAcrossResize(page, from, to) {
+    await page.resize(1024, 720);
+    await open(page);
+    await page.resize(840, from);
+    const labels = await page.evaluate((row, title) =>
+      [...document.querySelectorAll(row)].map(el => el.querySelector(title).textContent.trim()), row, title);
+    assert.equal(new Set(labels).size, 16, 'The drawer contains distinct records for one day');
+    assert.ok(await page.evaluate(s => document.querySelector(s).getBoundingClientRect().top > visualViewport.height, anchor),
+      'The tenth record must start below the visible pane');
+    await page.evaluate(s => document.querySelector(s).scrollIntoView({ block: 'start', behavior: 'instant' }), anchor);
+    const before = await position(page);
+    assert.equal(before.text, labels[9]);
+    await page.resize(840, to);
+    const after = await position(page);
+    assert.equal(after.text, before.text);
+    // A header may join or leave the scrolling region. Accept the same screen
+    // position or the same offset in the visible content, within one text line.
+    assert.ok(Math.min(Math.abs(after.y - before.y), Math.abs(after.offset - before.offset)) <= before.line,
+      'Lost reading position ' + JSON.stringify({ before, after }));
+    assert.deepEqual(writes(page.requests), []);
+    assert.equal(await page.back(), true);
+  }
+  for (const [from, to] of [[630, 500], [310, 340]]) {
+    control(route, 'a long drawer retains the visible record within one layout at ' + from + ' → ' + to + 'px',
+      page => readAcrossResize(page, from, to), longDrawer);
+  }
+  for (const [from, to] of [[630, 310], [310, 630]]) {
+    regression(route, 'a long drawer retains the visible record at ' + from + ' → ' + to + 'px',
+      page => readAcrossResize(page, from, to), longDrawer);
+  }
+}
+
 async function main() {
   assert.equal(JSON.parse(readFileSync(join(bundle, 'build-info.json'), 'utf8')).embedded, true);
   let failed = 0;
-  for (const item of cases) {
+  for (const item of process.argv.includes('--review-only') ? cases.slice(reviewStart) : cases) {
     if (process.argv.includes('--controls') && !item.control) continue;
     const title = [item.control ? 'control' : 'regression', item.route, item.name].join(' / ');
     try {

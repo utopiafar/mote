@@ -212,7 +212,7 @@
 .sp-panel > header button { flex: none; }
 .sp-panel h2 { min-width: 0; font-size: 17px; }
 .sp-panel > footer { border-top: 1px solid var(--mote-hair); }
-.sp-panel-body { min-height: 84px; padding: 18px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.sp-panel-body { min-height: 84px; padding: 18px; overflow-y: auto; scrollbar-width: thin; }
 .sp-panel-body summary { cursor: pointer; color: var(--mote-accent); font-size: 13px; }
 .sp-panel-body pre { background: var(--mote-surface-sunken); white-space: pre-wrap; padding: 12px; font: 11px/1.5 var(--mote-font-mono); }
 .sp-presets { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0 22px; }
@@ -272,7 +272,8 @@
 }
 @media (max-height: 360px) {
   .sp-filters { position: static; }
-  .sp-panel-body { flex: none; overflow: visible; }
+  .sp-panel > :is(header, footer) { padding-block: 8px; }
+  .sp-panel-body { padding-block: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .spending-plugin-page *, .spending-plugin-page *::after { transition: none; animation: none; }

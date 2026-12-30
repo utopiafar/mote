@@ -23,14 +23,15 @@ function climateDay(date, today, edits) {
   const edit = edits.get(date);
   const weather = future ? 'blank' : edit?.weather ?? ['flow', 'bright', 'calm', 'steady', 'tense', 'drained'][Number(date.slice(-2)) % 6];
   const long = date.endsWith('-13');
-  const at = date + 'T10:00:00Z';
+  const at = date + (edit?.analyzed ? 'T14:00:00Z' : 'T10:00:00Z');
   return {
-    date, weather, keyword: future ? '' : '专注', energy: future ? null : 82, pressure: future ? null : 65,
+    date, weather, keyword: future ? '' : edit?.analyzed ? '复盘' : '专注', energy: future ? null : 82, pressure: future ? null : 65,
     summary: future ? '' : '上午完成日历设计，下午复盘。', highlight: future ? null : '完成初稿',
-    source: future ? 'empty' : edit ? 'mixed' : 'inferred', analysisState: future ? 'quiet' : 'analyzed',
+    source: future ? 'empty' : edit && !edit.analyzed ? 'mixed' : 'inferred', analysisState: future ? 'quiet' : 'analyzed',
     analyzedAt: future ? null : at, updatedAt: at, ownerNote: edit?.ownerNote ?? '',
     activityMix: future ? { create: 0, collab: 0, life: 0, chores: 0 } : { create: 60, collab: 20, life: 15, chores: 5 },
-    activities: future ? [] : [{ time: '10:00', category: 'create', title: long ? project : '完成初稿' }],
+    activities: future ? [] : [{ time: '10:00', category: 'create',
+      title: edit?.analyzed ? 'Revised activity for ' + date : long ? project : '完成初稿' }],
     evidenceCount: future ? 0 : 1,
     evidence: future ? [] : [{ ref: 'capture:' + captureId, kind: 'note', label: long ? project.slice(0, 55) : '项目手记',
       time: '10:00', excerpt: 'Generated calendar notes for ' + date }],
@@ -52,13 +53,18 @@ function climate(period, today, timeZone, edits) {
   };
 }
 
-const counts = { records: 3, memories: 0, milestones: 1, insights: 1 };
-function pulseEvidence(date) {
-  return { id: 'capture:' + captureId, kind: 'capture', title: 'Generated project note', excerpt: 'Review the calendar',
-    occurredAt: date + 'T10:00:00Z', sourceLabel: 'Fixture', openTarget: { kind: 'capture', id: captureId } };
+function evidenceId(index) {
+  return index ? '20000000-0000-4000-8000-' + String(index).padStart(12, '0') : captureId;
 }
 
-function pulseMonth(period, timeZone, compareMode) {
+function pulseEvidence(date, index = 0) {
+  const id = evidenceId(index);
+  return { id: 'capture:' + id, kind: 'capture', title: 'Generated project note' + (index ? ' ' + (index + 1) : ''),
+    excerpt: 'Review the calendar', occurredAt: date + 'T10:' + String(index).padStart(2, '0') + ':00Z',
+    sourceLabel: 'Fixture', openTarget: { kind: 'capture', id } };
+}
+
+function pulseMonth(period, timeZone, compareMode, counts) {
   const month = dates(period);
   const date = period + '-12';
   const evidence = pulseEvidence(date);
@@ -70,9 +76,10 @@ function pulseMonth(period, timeZone, compareMode) {
     compareMode, comparePeriodKey: compare ? new Date(Date.parse(month[0]) - 86400000).toISOString().slice(0, 7) : null,
     compareFrom: null, compareTo: null, activeDays: 1, totalDays: month.length, streakDays: 1,
     kpis: Object.fromEntries(Object.entries(counts).map(([key, n]) => [key, metric(n)])),
-    sourceBreakdown: [{ key: 'capture', count: 3, pct: 100 }], monthlySeries: [], hourlyPulse: [], timelineNodes: [],
+    sourceBreakdown: [{ key: 'capture', count: counts.records, pct: 100 }], monthlySeries: [], hourlyPulse: [], timelineNodes: [],
     dailySeries: month.map(d => ({ date: d, compareTotal: compare ? 0 : null, ...(d === date
-      ? { ...counts, total: 5 } : { records: 0, memories: 0, insights: 0, milestones: 0, total: 0 }) })),
+      ? { ...counts, total: counts.records + counts.milestones + counts.insights }
+      : { records: 0, memories: 0, insights: 0, milestones: 0, total: 0 }) })),
     brief: { granularity: 'month', periodKey: period, timeZone, source: 'deterministic', headline: '完成初稿',
       summary: '整理了日历设计资料。', stale: false, inputHash: 'fixture', analyzedAt: null, updatedAt: evidence.occurredAt,
       insights: [], milestones: [{ id: 'first', title: '初稿', category: '项目', date, detail: '完成图表', evidenceIds: [evidence.id] }] },
@@ -80,7 +87,7 @@ function pulseMonth(period, timeZone, compareMode) {
   };
 }
 
-function spending(range) {
+function spending(range, saved, evidenceRows) {
   const entries = ['Stationery', 'Cafe'].map((merchant, i) => {
     const date = range.from.slice(0, 8) + (12 + i);
     const at = date + 'T10:00:00Z';
@@ -88,9 +95,17 @@ function spending(range) {
       channel: 'Card', status: 'confirmed', evidenceId: captureId, evidenceExcerpt: 'Generated receipt for ' + merchant,
       itemSummary: i ? 'Coffee' : 'Notebook', source: 'inferred', ownerNote: '', createdAt: at, updatedAt: at };
   });
-  const totals = key => entries.map(row => ({ [key]: row[key], total: row.amount, currency: 'CNY', count: 1 }));
+  for (let i = 1; i < evidenceRows; i++) {
+    const merchant = 'Bookstore ' + (i + 1);
+    entries.push({ ...entries[0], id: entries[0].id + '-' + i, merchant, evidenceId: evidenceId(i),
+      evidenceExcerpt: 'Generated receipt for ' + merchant });
+  }
+  entries.push(...saved.filter(row => row.date >= range.from && row.date <= range.to));
+  const totals = key => Object.values(Object.groupBy(entries, row => row[key])).map(rows => ({
+    [key]: rows[0][key], total: rows.reduce((sum, row) => sum + row.amount, 0), currency: rows[0].currency, count: rows.length,
+  }));
   return { ...range, entries, defaultCurrency: 'CNY', monthlyBudget: 1000, dailyTotals: totals('date'),
-    totalsByCurrency: [{ currency: 'CNY', total: 57, count: 2 }], byCategory: totals('category'), topMerchants: totals('merchant') };
+    totalsByCurrency: totals('currency'), byCategory: totals('category'), topMerchants: totals('merchant') };
 }
 
 function browsing(range) {
@@ -117,8 +132,11 @@ function allocation(range, category) {
       focusInsight: '连续专注 90 分钟', source: 'inferred', analyzedAt: at, updatedAt: at }] };
 }
 
-function pluginFixture() {
+function pluginFixture({ analysis = false, manualEntry = false, longEvidence = false } = {}) {
   const edits = new Map();
+  const saved = [];
+  const evidenceRows = longEvidence ? 16 : 1;
+  const counts = { records: longEvidence ? evidenceRows : 3, memories: 0, milestones: 1, insights: 1 };
   let today, category = 'work';
   return (url, method, body) => {
     const path = url.pathname;
@@ -127,6 +145,17 @@ function pluginFixture() {
     if (method === 'PUT' && path.startsWith('/api/climate-map/day/')) {
       const day = path.split('/').at(-1);
       edits.set(day, { ...edits.get(day), ...body });
+    } else if (analysis && method === 'POST' && path === '/api/climate-map/analyze') {
+      // A month run revises the 12th. Its new activity is absent from the month summary.
+      const day = body.date ?? body.year + '-' + String(body.month).padStart(2, '0') + '-12';
+      edits.set(day, { ...edits.get(day), analyzed: true, weather: 'tense' });
+      return { analyzed: [climateDay(day, today, edits)], skipped: [], failed: [] };
+    } else if (manualEntry && method === 'POST' && path === '/api/plugins/spending-ledger/entries') {
+      const at = body.date + 'T12:00:00Z';
+      const entry = { ...body, id: 'manual-' + saved.length, channel: body.channel ?? 'Manual', occurredAt: at,
+        status: 'confirmed', source: 'owner', evidenceId: null, evidenceExcerpt: '', ownerNote: '', createdAt: at, updatedAt: at };
+      saved.push(entry);
+      return entry;
     } else if (method === 'PUT' && path === '/api/plugins/time-allocation/overrides') {
       category = body.category;
       return { ok: true };
@@ -152,14 +181,15 @@ function pluginFixture() {
       case '/api/climate-map/month': {
         const key = year + '-' + month.padStart(2, '0');
         today ??= key + '-24';
-        return climate(key, today, tz, edits);
+        return { ...climate(key, today, tz, edits), modelConfigured: analysis };
       }
       case '/api/climate-map/year': return climate(year, today, tz, edits);
       case '/api/climate-map/settings': return { timeZone: 'Asia/Shanghai', honestBlank: true,
         sources: { notes: true, calendar: true, recordings: true, captures: true, chat: true, memories: true } };
-      case '/api/plugins/life-pulse/summary': return pulseMonth(period, tz, compare);
-      case '/api/plugins/life-pulse/evidence': return { date, timeZone: tz, counts, items: [pulseEvidence(date)], brief: null };
-      case '/api/plugins/spending-ledger/summary': return spending(range);
+      case '/api/plugins/life-pulse/summary': return pulseMonth(period, tz, compare, counts);
+      case '/api/plugins/life-pulse/evidence': return { date, timeZone: tz, counts,
+        items: Array.from({ length: evidenceRows }, (_, i) => pulseEvidence(date, i)), brief: null };
+      case '/api/plugins/spending-ledger/summary': return spending(range, saved, evidenceRows);
       case '/api/plugins/browsing-footprint/summary': return browsing(range);
       case '/api/plugins/time-allocation/summary': return allocation(range, category);
       default: throw Error('Unexpected read of ' + path);

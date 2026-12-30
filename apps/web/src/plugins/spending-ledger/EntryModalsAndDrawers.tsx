@@ -10,7 +10,7 @@ export type EntryActions = {
   inspect: (rows: Row[]) => void;
 };
 type Submit = (body: { merchant: string; amount: number; currency: string; category: SpendingCategory;
-  itemSummary: string; date?: string; channel?: string }) => Promise<boolean>;
+  itemSummary: string; date?: string; channel?: string }, isCurrent: () => boolean) => Promise<boolean>;
 
 const statusLabel = (e: SpendingLedgerEntry) => e.status === 'confirmed' ? moteText('已确认')
   : e.status === 'ignored' ? moteText('已忽略') : moteText('待核对');
@@ -34,10 +34,13 @@ export function EntryForm({ entry, date, currency, close, submit }: {
     const merchant = field('merchant'), amount = Number(field('amount'));
     if (!merchant || !Number.isFinite(amount) || amount <= 0) return;
     setSaving(true);
+    // Back can dismiss this form and open another Add before the write finishes.
+    const isCurrent = () => form.isConnected;
     const ok = await submit({
       merchant, amount, currency: field('currency'), itemSummary: field('itemSummary'), category: field('category') as SpendingCategory,
       ...(!entry && { date: field('date'), channel: field('channel') || undefined }),
-    });
+    }, isCurrent);
+    if (!isCurrent()) return;
     if (ok) close();
     else setSaving(false);
   };
