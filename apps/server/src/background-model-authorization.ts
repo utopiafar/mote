@@ -141,7 +141,8 @@ export class BackgroundModelAuthorization {
     if(!this.store.db.inTransaction)throw Error('Routine receipt requires the occurrence transaction');
     const row=await this.store.db.get(`SELECT 1 FROM assistant_routines r JOIN assistant_routine_occurrences o
       ON o.rule_id=r.id AND o.revision=r.revision AND o.scheduled_at=r.next_due
-      WHERE r.id=$1 AND r.revision=$2 AND r.enabled AND r.next_due=$3 AND o.task_id IS NULL`,[ruleId,revision,scheduledAt]);
+      WHERE r.id=$1 AND r.revision=$2 AND r.enabled AND r.next_due=$3 AND o.task_id IS NULL
+       AND (r.json->>'delivery') IS DISTINCT FROM 'reminder'`,[ruleId,revision,scheduledAt]);
     if(!row||!Number.isFinite(Date.parse(scheduledAt))||Date.parse(scheduledAt)>Date.now()||(await this.state()).state!=='on')throw pending();
     const identity=routineModelIdentity(ruleId,revision,scheduledAt);
     await this.receive(identity,{sourceId:'mote.routines'});

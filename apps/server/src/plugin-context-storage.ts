@@ -175,6 +175,10 @@ export class PluginContextStorage implements MoteContextPort {
         v.private_json AS body
       FROM assistant_cards c JOIN assistant_card_versions v ON v.card_id=c.id AND v.version=c.current_version
       WHERE c.state IN ('open','resolved') AND v.private_json IS NOT NULL AND NOT v.stale
+        -- As in AssistantCards.review, automatic context has no grant
+        -- for a saved routine goal, even when all citations are visible.
+        AND NOT starts_with(c.current_version,'reminder:')
+        AND NOT starts_with(c.current_version,'routine-result:')
     ) SELECT * FROM current WHERE (created>=$1 AND created<$2) OR (resolved>=$1 AND resolved<$2)
       ORDER BY created,id`,[after,before]);
     const candidates=rows.flatMap(row=>{

@@ -113,6 +113,8 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
       detailed.attributionContext=context;
     }
     const result={...detailed,deletion:credential(req)?{available:false,kind:null}:await deletion.capability(record.id),libraryVersion:await storedCaptureLibraryVersion(store,record.id)??await materialEvidenceLibraryVersion(store,detailed),fileArchive:file?{captureId:record.id}:undefined,
+      ...(!credential(req)&&record.source==='calendar'&&provenance?.calendar&&requiresMaterialForMemory&&detailed.revisionState==='current'?
+       {canSetEventReminder:true}:{}),
       requiresMaterialForMemory,...(memoryMaterialRef?{memoryMaterialRef}:{})};
     await ownRecord(req);
     return result;

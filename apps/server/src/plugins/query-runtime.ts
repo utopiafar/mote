@@ -1,3 +1,4 @@
+import {chatCalendarAnswer} from '../chat-calendar-answer.js';
 import {withQueryAuthority} from '../query-authority.js';
 import {asyncFlatMap} from '../async-collections.js';
 import {modelPrompt} from '../model-prompt.js';
@@ -128,8 +129,9 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     // current-owner control below only prepares that same proposal.
     let draftScope:ReturnType<typeof assistantDraftScope>;
     let actionHandoff:Awaited<ReturnType<ConversationActionHandoff['offer']>>|undefined;
-    const conversationAction=operation==='query'&&moduleId==='conversations'&&input.executionLane!=='background'?dependencies.conversationAction?.():undefined;
-    if(operation==='query'&&moduleId==='conversations'&&input.executionLane!=='background'&&(assistantDrafts.capabilities().length||conversationAction)){
+    const chat=operation==='query'&&moduleId==='conversations'&&input.executionLane!=='background';
+    const conversationAction=chat?dependencies.conversationAction?.():undefined;
+    if(chat&&(assistantDrafts.capabilities().length||conversationAction)){
       const scope=assistantDraftScope(input);
       // Resolve the original task before opting into answer-draft selection;
       // specialized tasks may share its priority and never offer a draft.
@@ -148,6 +150,10 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
         }
       }
     }
+    const markdownChat=chat&&input.streamMarkdown&&!input.structuredAnswer&&!input.externalCalendarCandidate&&
+      (input.responseMode??(input.skill?'other':'answer'))==='answer';
+    const chatAnswer=actionHandoff||markdownChat?chatCalendarAnswer(input):undefined;
+    if(chatAnswer)input={...input,...chatAnswer.stream};
     const feature=input.responseMode==='memory-extraction'||input.skill==='memory-extraction'||input.skill==='coding-memory'||moduleId==='memories'?'memory':input.skill==='personal-insight'?'insight':'chat';
     if(input.maxToolCalls===undefined&&feature==='chat'&&input.executionLane!=='background')input={...input,maxToolCalls:INTERACTIVE_CHAT_TOOL_CALLS};
     const profile=modelSettings.select(feature,input.modelProfileId);
@@ -223,6 +229,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       onEvidence:(records:readonly import('@mote/agent').ContextRecord[])=>{
         originalReceiptObserved=true;
         for(const record of records){originalIds.add(record.id);if(!processingIds.has(record.id)){processingIds.add(record.id);disclosedProcessingIds.push(record.id);}}
+        chatAnswer?.observe(records);
         input.onEvidence?.(records);
       },
       onSourceContextDependencies:pins=>{
@@ -360,7 +367,6 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       // any success finalize or product commit.
       const accounting=runViolation()??runSuccessGap();
       if(accounting)throw accounting;
-      trace({type:'query.completed',stage:'validating',phase:'completed',status:'succeeded',payload:{answer:result.answer,citations:result.citations,trace:result.trace,contextUsage:(result as QueryResult & {contextUsage?:unknown}).contextUsage}});
       const completedUsage=runState.mode==='host'?await hostReceipt:undefined;
       // A semantic model proposal becomes a host-bound draft only inside this
       // ordinary conversation answer. The proposal itself is never persisted.
@@ -384,6 +390,8 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
           else answerResult.answer=moteText('要整理哪些资料？');
         }else draft=assistantDrafts.issue({goal:proposal.goal,scope:draftScope,...(current&&proposal.input==='current-instruction'?{currentInstruction:{requestId:currentInstructionRequestId(message)}}:{})});
       }catch{/* A malformed proposal cannot fail a valid answer. */}
+      if(chatAnswer)answerResult.answer=chatAnswer.finish(answerResult,currentAction);
+      trace({type:'query.completed',stage:'validating',phase:'completed',status:'succeeded',payload:{answer:answerResult.answer,citations:result.citations,trace:result.trace,contextUsage:(result as QueryResult & {contextUsage?:unknown}).contextUsage}});
       return {...answerResult,...(input.responseMode==='memory-extraction'?{processingDisclosedEvidenceIds:disclosedProcessingIds}:{}),originalEvidenceDependencies,...(draft?{draft}:{}),...(currentAction?{currentAction}:{}),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourcePins.length?{sourceContextDependencies:sourcePins}:{}),configuration,...(completedUsage?{usage:completedUsage}:{}),
         ...(input.selectChatMemory&&rememberCurrentMessage===true?{rememberCurrentMessage}:{}),
       };

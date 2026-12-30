@@ -7,6 +7,7 @@ import {sourceItemToIngestEnvelope} from './ingest-adapters.js';
 import {IngestPipeline,regroupIngestSiblings} from './ingest-pipeline.js';
 import {materialAnchors} from './evidence-dependencies.js';
 import {onSourceConnectionChangedForCards,onSourceConnectionDeletedForCards} from './assistant-card-storage.js';
+import {recordReminderMoves,resetSourceReminders} from './assistant-routine-storage.js';
 import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
 import {PgParams,lockEvidence,removeArtifacts,writeChanges} from './pg-evidence.js';
 import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
@@ -67,6 +68,16 @@ export class SourceStore {
   }
   async findSource(id:string){
     try{return await this.getSource(id);}catch(error){if(!isAbsentSource(error))throw error;}
+  }
+  /** Check only the explicitly selected connections. Callers with a concrete
+   * reference-layer item check that item under its own source grant. */
+  async contentSourcesAvailable(ids:readonly string[],lock=false){
+    const selected=[...new Set(ids)];
+    if(!selected.length)return true;
+    const rows=await this.store.db.all<{config_json:SourceConnection}>(`SELECT config_json FROM sources
+      WHERE id=ANY($1) AND ${SOURCE_REGISTERED_SQL} AND enabled AND NOT excluded
+      ORDER BY id ${lock?'FOR UPDATE':''}`,[selected]);
+    return rows.length===selected.length&&rows.every(({config_json:source})=>this.present(source).enabled&&source.retention!=='reference');
   }
   async versionCapture(sourceId:string,externalId:string,revision:string){
     const row=await this.store.db.get<{content_text:string}>(
@@ -172,6 +183,14 @@ export class SourceStore {
         enabled=excluded.enabled,owner_account_json=excluded.owner_account_json,config_json=excluded.config_json,updated_at=now()`,
       [value.id,value.kind,value.name,value.deviceId,value.platform,value.enabled,value.ownerAccount,persisted]);
     if(previous)await onSourceConnectionChangedForCards(this.store.db,value.id,previous,persisted);
+    const retentionOnly=previous!==undefined&&previous.enabled===value.enabled&&value.enabled&&
+      (previous.retention==='reference')!==(value.retention==='reference');
+    if(!previous||previous.enabled!==value.enabled||retentionOnly){
+      // Resume can still be waiting on authorization or replaying pending inputs.
+      // Stamp the effective interval at the end of the source transaction.
+      const granted=value.enabled&&(!retentionOnly||value.retention!=='reference');
+      this.store.db.beforeCommit(db=>resetSourceReminders(db,value.id,granted?new Date().toISOString():null,retentionOnly));
+    }
     await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,CONNECTIONS_REVISION);
     if(previous&&(previous.enabled!==value.enabled||previous.retention!==value.retention||previous.syncScopeVersion!==value.syncScopeVersion||
       (previous.status?.state==='permission_required')!==(value.status?.state==='permission_required'))){
@@ -297,6 +316,7 @@ export class SourceStore {
           capturedAt:observedAt,durationMs:0,appId:'mote.source.'+source.kind,appName:source.name,windowTitle:item.title,
           ocrText:item.deleted||item.layer==='reference'?'':item.text,source:item.kind,provenance,privacy:{excluded:false,redacted:false,mode:'none'}}});
       }
+      const movedEvents=new Set<string>();
       const receipts=await this.store.ingestBatch(plans.map(p=>p.capture),async(ack,index)=>{
         const {id,item,hash,prior}=plans[index];
         if(!prior){
@@ -310,8 +330,9 @@ export class SourceStore {
             // source item. Keep capture_source for capture filters and use
             // the same semantic key and arbitration as canonical envelopes.
             const calendar=item.kind==='calendar'?sourceItemToIngestEnvelope(source,item,id):undefined;
-            const priorKey=calendar&&head?(await tx.get<{key:string|null}>(
-              'SELECT semantic_fingerprint AS key FROM items WHERE id=$1',[head.id]))?.key:null;
+            const previous=calendar&&head?await tx.get<{key:string|null;calendar:SourceItem['calendar']|null}>(
+              `SELECT semantic_fingerprint AS key,payload_json#>'{provenance,calendar}' AS calendar FROM items WHERE id=$1`,[head.id]):undefined;
+            const priorKey=previous?.key??null;
             const key=!item.deleted&&calendar?.semanticFingerprint||null;
             if(calendar){
               await lockEvidence(tx,[priorKey,key].filter((value):value is string=>!!value));
@@ -330,6 +351,9 @@ export class SourceStore {
               VALUES($1,$2,'source_head',$3,$4,$5,$6,$6) ON CONFLICT(id) DO UPDATE SET
               content_text=excluded.content_text,current=excluded.current,updated_at=excluded.updated_at`,
               [headId,sourceId,item.externalId,id,!item.deleted,item.observedAt]);
+            if(calendar&&head&&!item.deleted&&item.calendar&&item.calendar.status!=='cancelled'&&
+              (!previous?.calendar||previous.calendar.status==='cancelled'||Date.parse(previous.calendar.start)!==Date.parse(item.calendar.start)))
+              movedEvents.add(item.externalId);
             if(key||priorKey){
               const {promotedSiblingIds}=await regroupIngestSiblings(this.store.db,tx,id,new Date().toISOString(),
                 null,key,priorKey?{asset_hash:null,semantic_fingerprint:priorKey}:undefined);
@@ -351,6 +375,7 @@ export class SourceStore {
         await authorize?.(source);
       });
       await authorize?.(source);
+      if(movedEvents.size)this.store.db.beforeCommit(db=>recordReminderMoves(db,sourceId,[...movedEvents]));
       return {receipts:receipts.map((ack,i)=>({id:ack.id,sourceId,externalId:items[i].externalId,revision:items[i].revision,duplicate:ack.duplicate}))};
     });
   }

@@ -12,6 +12,8 @@ import type {AssistantCards} from './assistant-cards.js';
 import type {AssistantCommitments} from './assistant-commitments.js';
 import type {AssistantMatters} from './assistant-matters.js';
 import type {AssistantRoutines} from './assistant-routines.js';
+import {hiddenPreparationOutputs} from './assistant-routine-storage.js';
+import {scopeContainsSaved as contains} from './query-scope.js';
 import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
 import {moteText} from './i18n.js';
@@ -33,19 +35,6 @@ const trimmed=(value:string,max:number)=>value.trim().slice(0,max);
 const empty=(scope:QueryScope)=>scope.kind==='selection'&&scope.sourceIds?.length===0||scope.evidenceIds?.length===0;
 const all=((scope:QueryScope)=>scope.kind==='all'&&scope.deviceId===undefined&&scope.after===undefined&&scope.before===undefined&&scope.evidenceIds===undefined);
 const keyOf=(group:GoalGroup['key'])=>group.kind==='matter'?`matter:${group.id}`:group.kind==='person'?`person:${group.name}`:'none';
-
-/** Deterministic saved-scope containment. A saved matter may narrow a request,
- * never widen it. */
-function contains(outer:QueryScope,inner:QueryScope){
- if(empty(outer))return false;
- if(outer.deviceId!==undefined&&outer.deviceId!==inner.deviceId)return false;
- if(outer.after!==undefined&&(inner.after===undefined||Date.parse(inner.after)<Date.parse(outer.after)))return false;
- if(outer.before!==undefined&&(inner.before===undefined||Date.parse(inner.before)>Date.parse(outer.before)))return false;
- if(outer.evidenceIds!==undefined&&(inner.evidenceIds===undefined||inner.evidenceIds.some(id=>!outer.evidenceIds!.includes(id))))return false;
- if(outer.kind==='selection'&&outer.sourceIds!==undefined&&
-   (inner.kind!=='selection'||inner.sourceIds===undefined||inner.sourceIds.some(id=>!outer.sourceIds!.includes(id))))return false;
- return true;
-}
 
 const day=(at:number,timeZone:string)=>new Intl.DateTimeFormat('en-CA',{timeZone,year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(at));
 const wall=(at:number,timeZone:string)=>{
@@ -120,7 +109,8 @@ export class AssistantGoals {
   const items=[];let cursor:string|undefined;
   do{
    const page=await this.todos.page({status:'open',limit:100,...(cursor?{cursor}:{})});
-   items.push(...await asyncFilter(page.items,async todo=>await this.evidenceVisible(todo.evidenceIds,scope)));
+   const hidden=await hiddenPreparationOutputs(this.store.db,scope,'todo.create',page.items.map(todo=>todo.id));
+   items.push(...await asyncFilter(page.items,async todo=>!hidden.has(todo.id)&&await this.evidenceVisible(todo.evidenceIds,scope)));
    cursor=page.nextCursor??undefined;
   }while(cursor&&items.length<CAP);
   return items.slice(0,CAP);
@@ -131,8 +121,9 @@ export class AssistantGoals {
   const items:ActionProposal[]=[];let cursor=0;
   for(;;){
    const page=await actions.page(cursor);
+   const hidden=await hiddenPreparationOutputs(this.store.db,scope,'calendar.create',page.items.map(value=>value.id));
    for(const value of page.items){
-    if(value.kind!=='calendar.create'||['dismissed','stale'].includes(value.status))continue;
+    if(value.kind!=='calendar.create'||hidden.has(value.id)||['dismissed','stale'].includes(value.status))continue;
     if(!await this.evidenceVisible(value.evidence.map(proof=>proof.id),scope))continue;
     const end=Date.parse(value.event.end??value.event.start??'');
     if(Number.isFinite(end)&&end<=this.now())continue;
@@ -429,6 +420,8 @@ export class AssistantGoals {
  async correct(raw:{id:string;kind:'commitment'|'todo'|'event';action:'complete'|'dismiss'|'reject';expectedRevision:number;scope?:QueryScope}):Promise<GoalActionResult>{
   const input=z.object({id:uuid,kind:z.enum(['commitment','todo','event']),action,expectedRevision:revision.positive(),scope:queryScopeSchema.optional()}).strict().parse(raw);
   if(input.kind==='commitment')return await this.correctCommitment(input);
+  if(input.scope&&(await hiddenPreparationOutputs(this.store.db,input.scope,input.kind==='todo'?'todo.create':'calendar.create',[input.id])).has(input.id))
+   throw new StoreError('Goal not found',404);
   if(input.kind==='todo'){
    if(input.action==='reject')throw new StoreError('Only an inferred goal can be rejected',409);
    const todo=await this.todos.update(input.id,{version:input.expectedRevision,status:input.action==='complete'?'completed':'cancelled'});

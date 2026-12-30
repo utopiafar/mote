@@ -143,6 +143,77 @@ function noticeFixture() {
 }
 
 describe('online assistant notifications', () => {
+  const secondId = '10000000-0000-4000-8000-000000000002';
+  for (const legacy of [false, true]) {
+    it(`CR1.11 | delayed presentation then a short event slot | ${legacy ? 'six fields' : 'current'}`, () => {
+      const f = noticeFixture(), presenter = f.create();
+      const update = (response: { items: AssistantNotice[]; intervalItem?: AssistantNotice }) => {
+        const items = response.items.map(({ id, revision, title, reason, eligibleAt, expiresAt }) =>
+          ({ id, revision, title, reason, eligibleAt, expiresAt }));
+        presenter.update(noticeOrigin, legacy ? { items } : response, true);
+      };
+      f.time('2026-11-13T10:10:00.000Z');
+      update(snapshot());
+      f.displayed[0].shown();
+      const next = { items: [], intervalItem: { ...notice, id: secondId, eligibleAt: notice.expiresAt,
+        expiresAt: '2026-11-13T11:15:00.000Z', minIntervalMinutes: 60 } };
+      f.time(notice.expiresAt);
+      update(next);
+      expect(f.displayed.map(d => d.event.id)).toEqual([notice.id]);
+      expect(f.displayed[0].closed).toBe(true);
+      f.time('2026-11-13T11:10:00.000Z');
+      update(next);
+      expect(f.displayed.map(d => d.event.id)).toEqual(legacy ? [notice.id] : [notice.id, secondId]);
+      if (!legacy) f.displayed[1].shown();
+      f.time(next.intervalItem.expiresAt);
+      presenter.expire();
+      expect(f.displayed.at(-1)?.closed).toBe(true);
+    });
+  }
+
+  for (const [initial, interval] of [[1440, 1440], [2880, 2880], [1440, 2880]]) {
+    it(`CR1.11 | age cap and actual display gap are independent | ${initial} to ${interval} minutes`, () => {
+      const f = noticeFixture(), presenter = f.create();
+      const at = (hours: number) => new Date(Date.parse(notice.eligibleAt) + hours * 3600000).toISOString();
+      const next = interval / 60;
+      f.time(at(23));
+      presenter.update(noticeOrigin, snapshot({ ...notice, expiresAt: at(24), ...(initial > 1440 ? { minIntervalMinutes: initial } : {}) }), true);
+      f.displayed[0].shown();
+      f.time(at(24));
+      presenter.expire();
+      expect(f.displayed[0].closed).toBe(true);
+      const event = { ...notice, id: secondId, eligibleAt: at(next), expiresAt: at(next + 24) };
+      const response = interval > 1440 ? { items: [], intervalItem: { ...event, minIntervalMinutes: interval } } : snapshot(event);
+      f.time(at(next));
+      presenter.update(noticeOrigin, response, true);
+      expect(f.displayed.map(d => d.event.id)).toEqual([notice.id]);
+      f.time(at(next + 23));
+      presenter.update(noticeOrigin, response, true);
+      expect(f.displayed.map(d => d.event.id)).toEqual([notice.id, secondId]);
+      f.displayed[1].shown();
+      f.time(at(next + 24));
+      presenter.expire();
+      expect(f.displayed[1].closed).toBe(true);
+    });
+  }
+
+  it('preserves the display interval when the next notice expires at event start', () => {
+    const f = noticeFixture(), presenter = f.create();
+    f.time('2026-11-13T10:10:00.000Z');
+    presenter.update(noticeOrigin, snapshot(), true);
+    f.displayed[0].shown();
+    const next = snapshot({ ...notice, eligibleAt: notice.expiresAt, expiresAt: '2026-11-13T11:15:00.000Z', minIntervalMinutes: 60 });
+    f.time(notice.expiresAt);
+    presenter.update(noticeOrigin, next, true);
+    expect(f.displayed).toHaveLength(1);
+    f.time('2026-11-13T11:10:00.000Z');
+    presenter.update(noticeOrigin, next, true);
+    expect(f.displayed).toHaveLength(2);
+    f.time(next.items[0].expiresAt);
+    presenter.expire();
+    expect(f.displayed[1].closed).toBe(true);
+  });
+
   it('shows one occurrence once across duplicate polls, a reconnect and process recreation', () => {
     const f = noticeFixture(), first = f.create();
     first.update(noticeOrigin, snapshot(), true); first.update(noticeOrigin, snapshot(), true);

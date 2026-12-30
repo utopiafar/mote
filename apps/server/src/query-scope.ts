@@ -16,6 +16,13 @@ export function scopeContainsHistory(scope:QueryScope,history:QueryScope):boolea
   return true;
 }
 
+/** Owner-authored intent can reflect the entire selection, even when only
+ * one of its originals is cited on the resulting card. */
+export function scopeContainsSaved(scope:QueryScope,saved:QueryScope):boolean {
+  return scope.sourceIds?.length!==0&&scope.evidenceIds?.length!==0&&scopeContainsHistory(scope,saved)&&
+    (scope.evidenceIds===undefined||saved.evidenceIds!==undefined&&saved.evidenceIds.every(id=>scope.evidenceIds!.includes(id)));
+}
+
 export const hasTimeOrDeviceScope=(scope:QueryScope)=>scope.after!==undefined||scope.before!==undefined||scope.deviceId!==undefined;
 
 /** Apply the same conservative historical scope to prompt context and on-demand reads. */

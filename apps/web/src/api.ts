@@ -33,6 +33,7 @@ export interface Capture {
   deletion?: {available:boolean;kind:'capture'|'file'|null};
   evidencePresentation?: import('@mote/shared').SourceTextFormat;
   requiresMaterialForMemory?: boolean;
+  canSetEventReminder?: boolean;
   memoryMaterialRef?: string;
   /** The owner's record context on a detail read; the reader shows its statements as 资料说明. */
   attributionContext?: CaptureRecord['attributionContext'];

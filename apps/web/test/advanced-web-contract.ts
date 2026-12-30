@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import React,{act} from 'react';
 import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
-import {configureLocale} from '@mote/shared/i18n';
+import {configureLocale,registerCatalog} from '@mote/shared/i18n';
+import catalogs from '@mote/shared/i18n/all';
 import {consumeLoginTicket} from '../src/login-handoff';
 import {readStoredSession,connectionStorageKey} from '../src/session';
 import {createApi} from '../src/api';
@@ -18,6 +19,9 @@ export async function advancedBrowser(url:string){
  dom.window.HTMLMediaElement.prototype.pause=()=>{};dom.window.HTMLMediaElement.prototype.load=()=>{};dom.window.HTMLMediaElement.prototype.play=async()=>{};dom.window.HTMLElement.prototype.getClientRects=()=>[{}] as unknown as DOMRectList;
  const create=URL.createObjectURL,revoke=URL.revokeObjectURL;URL.createObjectURL=()=>{const next='blob:generated-'+urls.length;urls.push(next);return next;};URL.revokeObjectURL=()=>{};
  globalThis.fetch=async(input,init)=>{const target=new URL(String(input),dom.window.location.origin);assert.equal(target.origin,dom.window.location.origin,'every management call stays at the selected Central');if(init?.method&&init.method!=='GET')writes.push(target.pathname);return fetch(target,init);};
+ // Direct React mounts skip Web boot. An in-process Central may already
+ // have registered its own English catalog, so loadLocale would skip Web.
+ registerCatalog('en',catalogs.en);
  configureLocale(()=>'zh-CN');const root=createRoot(dom.window.document.getElementById('root')!);
  return {dom,root,d:dom.window.document,writes,urls,async render(child:React.ReactNode){await act(async()=>root.render(child));},async close(){await act(async()=>root.unmount());dom.window.close();globalThis.fetch=fetch;URL.createObjectURL=create;URL.revokeObjectURL=revoke;for(const [key,value]of saved){if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);}}};
 }

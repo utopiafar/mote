@@ -94,7 +94,7 @@ export type MatterTaskView={id:string;state:OperationState;revision:number;updat
 export type MatterDetail={matter:Matter;linkedTasks:MatterTaskView[];linkedEvidence:MatterEvidenceView[];coverage:{tasks:'complete'|'partial';evidence:'complete'|'partial'}};
 export type RoutineTrigger={kind:'daily';localTime:string}|{kind:'weekly';weekday:number;localTime:string}|{kind:'before-event';leadMinutes:number};
 export type RoutineSchedule={revision:number;timeZone:string;trigger:RoutineTrigger};
-export type Routine={id:string;revision:number;enabled:boolean;nextDue:string|null;goal:string;scope:QueryScope;schedule:RoutineSchedule;
+export type Routine={delivery?:'reminder';eventTitle?:string;id:string;revision:number;enabled:boolean;nextDue:string|null;goal:string;scope:QueryScope;schedule:RoutineSchedule;
  matterId:string|null;event:{sourceId:string;externalId:string}|null};
 export type CommitmentStatus='pending_confirmation'|'confirmed'|'completed'|'cancelled';
 export type CommitmentChanges={title?:string;status?:CommitmentStatus;deadline?:{text:string;at:string|null}|null;
