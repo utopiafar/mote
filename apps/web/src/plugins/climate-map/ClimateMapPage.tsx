@@ -160,10 +160,16 @@ function watchNoteInput(input: HTMLInputElement | null) {
   const drawer = input.closest<HTMLElement>('.cm-drawer')!;
   const split = drawer.parentElement!;
   const viewport = window.visualViewport;
+  const lifetime = new window.AbortController();
+  const { signal } = lifetime;
   let frame: number | undefined;
+  let rechecks: number[] = [];
+  let interrupted = false;
+  const canReveal = () => !interrupted && document.activeElement === input;
 
   const reveal = () => {
     frame = undefined;
+    if (signal.aborted || !input.isConnected) return;
     const offset = viewport?.offsetTop ?? 0;
     const height = viewport?.height ?? window.innerHeight;
     const layoutHeight = document.documentElement.clientHeight || window.innerHeight;
@@ -171,7 +177,7 @@ function watchNoteInput(input: HTMLInputElement | null) {
     // Keep any extra scroll range through blur so a tap on Save isn't moved
     // between pointer down and click. Release it when the keyboard closes.
     if (height >= layoutHeight - 1 && split.style.marginBottom) split.style.removeProperty('margin-bottom');
-    if (document.activeElement !== input || !input.isConnected || height <= 0) return;
+    if (!canReveal() || height <= 0) return;
 
     const margins = window.getComputedStyle(row);
     const top = Math.max(offset, parseFloat(margins.scrollMarginTop) || 0);
@@ -213,8 +219,29 @@ function watchNoteInput(input: HTMLInputElement | null) {
   };
 
   const schedule = () => {
-    if (frame === undefined && (document.activeElement === input || split.style.marginBottom)) {
+    if (!signal.aborted && frame === undefined && (canReveal() || split.style.marginBottom)) {
       frame = window.requestAnimationFrame(reveal);
+    }
+  };
+  const clearRechecks = () => {
+    for (const timer of rechecks) window.clearTimeout(timer);
+    rechecks.length = 0;
+  };
+  const interrupt = () => {
+    interrupted = true;
+    clearRechecks();
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    frame = undefined;
+  };
+  const onResize = () => {
+    interrupted = false;
+    schedule();
+    clearRechecks();
+    // WKWebView can restore the document scroll offset after the last resize
+    // without another visual viewport or box change. Only a new resize can
+    // restart these checks, never scrolling or our own ResizeObserver updates.
+    if (canReveal()) {
+      rechecks = [150, 400, 900].map(delay => window.setTimeout(schedule, delay));
     }
   };
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : undefined;
@@ -223,21 +250,28 @@ function watchNoteInput(input: HTMLInputElement | null) {
   observer?.observe(split);
   observer?.observe(drawer);
   observer?.observe(row);
-  input.addEventListener('focus', schedule);
-  window.addEventListener('resize', schedule);
-  window.addEventListener('orientationchange', schedule);
-  viewport?.addEventListener('resize', schedule);
-  viewport?.addEventListener('scroll', schedule);
+  input.addEventListener('focus', () => {
+    interrupted = false;
+    schedule();
+  }, { signal });
+  input.addEventListener('blur', interrupt, { signal });
+  const gesture = { capture: true, passive: true, signal };
+  window.addEventListener('pointerdown', interrupt, gesture);
+  window.addEventListener('touchmove', interrupt, gesture);
+  window.addEventListener('wheel', interrupt, gesture);
+  window.addEventListener('keydown', event => {
+    if (event.key === 'PageUp' || event.key === 'PageDown') interrupt();
+  }, gesture);
+  window.addEventListener('resize', onResize, { signal });
+  window.addEventListener('orientationchange', onResize, { signal });
+  viewport?.addEventListener('resize', onResize, { signal });
+  viewport?.addEventListener('scroll', schedule, { signal });
   return () => {
-    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    lifetime.abort();
+    interrupt();
     observer?.disconnect();
     input.style.removeProperty('--cm-note-space');
     split.style.removeProperty('margin-bottom');
-    input.removeEventListener('focus', schedule);
-    window.removeEventListener('resize', schedule);
-    window.removeEventListener('orientationchange', schedule);
-    viewport?.removeEventListener('resize', schedule);
-    viewport?.removeEventListener('scroll', schedule);
   };
 }
 
