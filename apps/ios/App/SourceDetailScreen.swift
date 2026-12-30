@@ -118,56 +118,60 @@ struct SourceSettingsEditor: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                if setting == .notificationContent {
-                    MoteGroup {
-                        ForEach(Array(NotificationContentMode.allCases.enumerated()), id: \.element) { index, mode in
-                            Button {
-                                settings.notificationContent = mode
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Text(mode.title)
-                                        .font(MoteFont.body)
-                                        .foregroundStyle(MoteDesignTokens.ink.color)
-                                    Spacer(minLength: 0)
-                                    if settings.notificationContent == mode {
-                                        MoteIcon(.check, size: 20)
-                                            .foregroundStyle(MoteDesignTokens.accent.color)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if setting == .notificationContent {
+                        MoteGroup {
+                            ForEach(Array(NotificationContentMode.allCases.enumerated()), id: \.element) { index, mode in
+                                Button {
+                                    settings.notificationContent = mode
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Text(mode.title)
+                                            .font(MoteFont.body)
+                                            .foregroundStyle(MoteDesignTokens.ink.color)
+                                        Spacer(minLength: 0)
+                                        if settings.notificationContent == mode {
+                                            MoteIcon(.check, size: 20)
+                                                .foregroundStyle(MoteDesignTokens.accent.color)
+                                        }
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 48)
+                                    .contentShape(Rectangle())
+                                    .overlay(alignment: .top) {
+                                        if index > 0 {
+                                            Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
+                                        }
                                     }
                                 }
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 48)
-                                .contentShape(Rectangle())
-                                .overlay(alignment: .top) {
-                                    if index > 0 {
-                                        Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
-                                    }
-                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(settings.notificationContent == mode ? .isSelected : [])
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(settings.notificationContent == mode ? .isSelected : [])
                         }
+                    } else {
+                        Text(helpText)
+                            .font(MoteFont.secondary)
+                            .foregroundStyle(MoteDesignTokens.muted.color)
+                        TextEditor(text: $listText)
+                            .font(MoteFont.body)
+                            .foregroundStyle(MoteDesignTokens.ink.color)
+                            .scrollContentBackground(.hidden)
+                            .padding(12)
+                            .frame(minHeight: 160)
+                            .background(MoteDesignTokens.surface.color, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(MoteDesignTokens.hair.color, lineWidth: 1)
+                            }
+                            .accessibilityLabel(Text(title))
                     }
-                } else {
-                    Text(helpText)
-                        .font(MoteFont.secondary)
-                        .foregroundStyle(MoteDesignTokens.muted.color)
-                    TextEditor(text: $listText)
-                        .font(MoteFont.body)
-                        .foregroundStyle(MoteDesignTokens.ink.color)
-                        .scrollContentBackground(.hidden)
-                        .padding(12)
-                        .frame(minHeight: 180)
-                        .background(MoteDesignTokens.surface.color, in: RoundedRectangle(cornerRadius: 12))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12)
-                                .strokeBorder(MoteDesignTokens.hair.color, lineWidth: 1)
-                        }
-                        .accessibilityLabel(Text(title))
                 }
-                Spacer(minLength: 0)
+                .padding(16)
+                .moteReadableColumn(maxWidth: 640)
             }
-            .padding(16)
+            .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(MoteDesignTokens.background.color.ignoresSafeArea())
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)

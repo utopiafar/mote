@@ -22,7 +22,12 @@ internal class MotePullToRefreshLayout(
     context: Context,
     val scrollView: ScrollView,
 ) : FrameLayout(context) {
-    constructor(context: Context) : this(context, ScrollView(context).apply { isFillViewport = true })
+    constructor(context: Context) : this(
+        context,
+        AdaptiveScrollView(context, maxContentWidthDp = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
+            isFillViewport = true
+        },
+    )
 
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private val trigger = context.moteDp(64).toFloat()

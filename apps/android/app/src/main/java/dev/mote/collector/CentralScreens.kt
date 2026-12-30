@@ -1792,7 +1792,8 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     companion object {
         private val calendarKinds = setOf("calendar.create", "calendar.update", "calendar.cancel", "calendar.complete")
         fun showLocalChat(ui: CentralContent, origin: String) {
-            val input = buildChatInput(ui, ui.askComposer(), "", {
+            val restored = ui.consumeLocalChatDraft()
+            val input = buildChatInput(ui, ui.askComposer(), restored?.first.orEmpty(), {
                 val field = ui.root.findViewWithTag<EditText>("ask-input") ?: return@buildChatInput
                 saveLocalChatText(ui, field, origin) {
                     Toast.makeText(ui, MoteI18n.text("已记下"), Toast.LENGTH_SHORT).show()
@@ -1800,6 +1801,10 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             }, {
                 showChatEntries(ui) { ui.openChatEntry(it, attachImage = false) }
             })
+            if (restored != null && restored.second >= 0 && restored.third >= 0) {
+                val len = input.field.length()
+                input.field.setSelection(restored.second.coerceIn(0, len), restored.third.coerceIn(0, len))
+            }
             ui.applyChatSpeech(input.field)
         }
 
@@ -1919,13 +1924,9 @@ private fun showChatEntries(ui: CentralContent, imageEnabled: Boolean = true, se
         }, LinearLayout.LayoutParams(0, -2, 1f))
     }
     dialog.setContentView(MoteComponents.sheet(ui, row).apply { tag = "chat-entries" })
-    dialog.window?.apply {
-        setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
-        addFlags(WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-        setGravity(Gravity.BOTTOM)
-    }
+    AdaptiveSheets.applyWindow(ui.hostActivity(), dialog, secure = true)
     dialog.show()
-    dialog.window?.setLayout(-1, -2)
+    AdaptiveSheets.applyWindow(ui.hostActivity(), dialog, secure = true)
 }
 
 /** Draws the verified citation marker as a compact tint chip while the stored

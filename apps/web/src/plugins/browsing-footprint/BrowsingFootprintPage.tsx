@@ -131,11 +131,12 @@ export function BrowsingFootprintPage({
     <div className="page-shell insight-plugin-page">
       <style>{`
         .insight-plugin-page { max-width: 1080px; margin: 0 auto; padding: 24px 20px 64px; display: flex; flex-direction: column; gap: 18px; }
+        :root[data-embed="mobile"] .insight-plugin-page { padding: 0 0 24px; }
         .ip-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
         .ip-head h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 8px; }
         .ip-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-        .ip-controls input[type="date"] { padding: 6px 10px; border-radius: var(--mote-radius-control, 8px); border: 1px solid var(--mote-control-border, #e2e8f0); background: var(--mote-surface, #fff); color: inherit; }
-        .ip-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+        .ip-controls input[type="date"] { padding: 6px 10px; min-width: 0; max-width: 100%; border-radius: var(--mote-radius-control, 8px); border: 1px solid var(--mote-control-border, #e2e8f0); background: var(--mote-surface, #fff); color: inherit; }
+        .ip-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 12px; }
         .ip-card { padding: 14px 16px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); }
         .ip-card small { color: var(--mote-muted, #64748b); display: block; margin-bottom: 4px; }
         .ip-card strong { font-size: 20px; }
@@ -143,10 +144,10 @@ export function BrowsingFootprintPage({
         .ip-chip { padding: 4px 10px; border-radius: var(--mote-radius-indicator, 999px); border: 1px solid var(--mote-hair, #e2e8f0); background: transparent; cursor: pointer; font-size: 13px; color: inherit; }
         .ip-chip.active { background: var(--mote-accent, #111827); color: var(--mote-primary-ink, #fff); border-color: transparent; }
         .ip-list { display: flex; flex-direction: column; gap: 10px; }
-        .ip-row { padding: 12px 14px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
-        .ip-row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+        .ip-row { padding: 12px 14px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; }
+        .ip-row-main { min-width: 0; flex: 1 1 200px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
         .ip-meta { font-size: 12px; color: var(--mote-muted, #64748b); display: flex; flex-wrap: wrap; gap: 8px; }
-        .ip-actions { display: flex; align-items: center; gap: 6px; }
+        .ip-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
       `}</style>
 
       <header className="ip-head">

@@ -13,6 +13,7 @@ import { RecordingSourcesSheet } from './DeviceSheet';
 import { Empty } from '../../shell-components';
 import { Loading } from '../../Loading';
 import { confirmNavigation } from '../../unsaved';
+import { registerPageNativeBackHandler } from '../../native-bridge';
 import { DiscoveryLink, DiscoveryProvider, useDiscoveryState } from '../../DiscoveryLink';
 import { pageLabels, sections } from '../../navigation';
 export type ArchiveTab = string;
@@ -47,6 +48,7 @@ export function Archive({ api, devices, range, rangeSelectionKey, activity, revi
         view: string;
         reference: string;
     }|undefined>(()=>{const reference=new URLSearchParams(window.location.hash.split('?')[1]??'').get('selected');return reference?{owner:api,view:tab,reference}:undefined;});
+    const archiveRoot = useRef<HTMLDivElement>(null);
     const listHeading = useRef<HTMLDivElement>(null);
     const returnPosition=useRef<{owner:Api;view:string;scroll:number;opener:HTMLElement|null}|undefined>(selection?{owner:api,view:tab,scroll:0,opener:null}:undefined);
     const selected = selection?.owner === api && selection.view === entry?.id ? selection.reference : undefined;
@@ -61,6 +63,21 @@ export function Archive({ api, devices, range, rangeSelectionKey, activity, revi
     }, [api,entry?.id,selected]);
     const rememberSelection = useCallback((reference?:string)=>{const [route,queryText]=window.location.hash.split('?'),query=new URLSearchParams(queryText);if(reference)query.set('selected',reference);else query.delete('selected');window.history.replaceState(window.history.state,'',route+(query.size?'?'+query:''));window.dispatchEvent(new window.Event('mote:workspace-state'));},[]);
     const clearSelection = useCallback(() => { setSelection(undefined); rememberSelection(); }, [rememberSelection]);
+    useEffect(() => {
+        if (!selected || importPanel || recordingPanel !== undefined) return;
+        return registerPageNativeBackHandler(() => {
+            const root = archiveRoot.current;
+            if (!root) return false;
+            const master = root.querySelector<HTMLElement>('.library-browser.has-selection > .library-master');
+            if (!master) return false;
+            const masterObscured = master.hidden || (typeof window !== 'undefined' && window.getComputedStyle(master).display === 'none');
+            if (!masterObscured) return false;
+            const detailBack = root.querySelector('.library-browser.has-selection > .library-detail button.evidence-back, .library-browser.has-selection > .library-detail button.library-back');
+            if (!detailBack) return false;
+            clearSelection();
+            return true;
+        });
+    }, [selected, importPanel, recordingPanel, clearSelection]);
     const select = useCallback((ref: string) => { if(!confirmNavigation())return;returnPosition.current={owner:api,view:entry?.id??tab,scroll:window.scrollY,opener:document.activeElement as HTMLElement|null}; const parsed = parseEvidenceRef(ref),reference=parsed ? formatEvidenceRef(parsed.kind, parsed.id) : ref; setSelection({ owner: api, view: entry?.id ?? tab, reference });rememberSelection(reference);if(window.scrollY)window.scrollTo({top:0}); }, [api, entry?.id, tab,rememberSelection]);
     const visit=(id:string)=>{clearSelection();setTab(id);};
     const collectionLink=(id:string,label:string)=> <DiscoveryLink key={id} className={'library-view-link'+(tab===id?' active':'')} target={{pageId:'archive',href:'#/library?view='+id,collectionId:id}} onNavigate={()=>visit(id)}><span data-collection-id={id} aria-current={tab===id?'page':undefined}>{label}</span></DiscoveryLink>;
@@ -76,7 +93,7 @@ export function Archive({ api, devices, range, rangeSelectionKey, activity, revi
     const props = { api, devices, range, rangeSelectionKey, activity, revision, onOpen: entry?.layout === 'standalone' ? onOpen : select, onChanged, selectedReference: selected, onBrowseChanged: clearSelection,viewNavigation:tab==='materials'?undefined:viewNavigation,browseNavigation,materialPreview:{read:supports('/api/materials/:id/read'),image:supports('/api/materials/:id/members')&&supports('/api/files/:id')&&supports('/api/files/:id/thumbnail')},sourceBar:true,onImport:(opener:HTMLElement)=>setImportPanel({opener}) };
     if(browseOwner!==api)return <Loading/>;
     const content = <LibraryCollectionBoundary key={entry?.id}>{entry ? <CollectionContent entry={entry} props={props}/> : <p role="status">{moteText('此分类不可用。返回资料库选择。')}</p>}</LibraryCollectionBoundary>;
-    return <DiscoveryProvider state={availability}><div className={'archive-page library-archive' + (selected ? ' has-selection' : '')}>
+    return <DiscoveryProvider state={availability}><div ref={archiveRoot} className={'archive-page library-archive' + (selected ? ' has-selection' : '')}>
    <div ref={listHeading} tabIndex={-1} className="page-heading library-heading" hidden={Boolean(selected)}><h1>{moteText('资料库')}</h1><button type="button" className="button" onClick={event=>setImportPanel({opener:event.currentTarget})}>{moteText('导入')}</button></div>
    {tab!=='materials'&&tab!=='records'&&<div hidden={Boolean(selected)} className="library-view-navigation">{viewNavigation}{browseNavigation}</div>}
    <div className="library-workspace central-library-workspace"><div className="library-content">{entry?.layout === 'standalone' ? content : <LibraryBrowseLayout reference={selected} api={api} onClose={clearSelection} onOpen={onOpen} supporting={entry?.layout !== 'browser'}>{content}</LibraryBrowseLayout>}</div></div>

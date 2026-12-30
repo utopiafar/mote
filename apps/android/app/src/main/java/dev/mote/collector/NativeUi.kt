@@ -352,10 +352,30 @@ private fun Activity.detailTab(): MotePrimaryTab? = when (this) {
     else -> MotePrimaryTab.LIBRARY
 }
 
-fun Activity.moteDetailPage(primary: MotePrimaryTab? = detailTab(), title: String? = null, headerAction: View? = null, onBack: () -> Unit = { finish() }): LinearLayout =
-    moteDetailPageContent(primary,title,headerAction,onBack) { body->ScrollView(this).apply { isFillViewport=true;addView(body) } }
+fun Activity.moteDetailPage(
+    primary: MotePrimaryTab? = detailTab(),
+    title: String? = null,
+    headerAction: View? = null,
+    maxWidthDp: Int = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP,
+    avoidVerticalHinge: Boolean = true,
+    onBack: () -> Unit = { finish() },
+): LinearLayout =
+    moteDetailPageContent(primary, title, headerAction, maxWidthDp, avoidVerticalHinge, onBack) { body ->
+        AdaptiveScrollView(this, maxContentWidthDp = maxWidthDp, avoidVerticalHinge = avoidVerticalHinge).apply {
+            isFillViewport = true
+            addView(body)
+        }
+    }
 
-internal fun Activity.moteDetailPageContent(primary: MotePrimaryTab? = detailTab(), title: String? = null, headerAction: View? = null, onBack: () -> Unit = { finish() }, buildContent:(LinearLayout)->View): LinearLayout {
+internal fun Activity.moteDetailPageContent(
+    primary: MotePrimaryTab? = detailTab(),
+    title: String? = null,
+    headerAction: View? = null,
+    maxWidthDp: Int = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP,
+    avoidVerticalHinge: Boolean = true,
+    onBack: () -> Unit = { finish() },
+    buildContent: (LinearLayout) -> View,
+): LinearLayout {
     val body = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(moteDp(MoteTheme.spacePage), moteDp(MoteTheme.spaceItem), moteDp(MoteTheme.spacePage), moteDp(MoteTheme.spaceGroup))
@@ -376,7 +396,10 @@ internal fun Activity.moteDetailPageContent(primary: MotePrimaryTab? = detailTab
         setPadding(0, moteDp(MoteTheme.spaceInline), moteDp(MoteTheme.spaceInline), moteDp(MoteTheme.spaceInline))
     }, LinearLayout.LayoutParams(0, -2, 1f))
     headerAction?.let { header.addView(it, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = moteDp(20) }) }
-    root.header(header)
+    val headerHost = AdaptiveContentFrame(this, maxWidthDp = maxWidthDp, avoidVerticalHinge = avoidVerticalHinge).apply {
+        addView(header, FrameLayout.LayoutParams(-1, -2))
+    }
+    root.header(headerHost)
     root.content(buildContent(body))
     setContentView(root)
     return body

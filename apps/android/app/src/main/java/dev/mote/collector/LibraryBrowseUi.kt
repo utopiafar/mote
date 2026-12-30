@@ -67,6 +67,7 @@ internal object LibraryBrowseUi {
             addView(MoteComponents.iconButton(context, MoteGlyph.CLOSE, "关闭") { dialog.dismiss() }, LinearLayout.LayoutParams(context.moteDp(48), context.moteDp(48)))
         }
         sheet.addView(heading)
+        val scrollBody = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val group = MoteComponents.group(context)
         choices.forEachIndexed { index, (value, label) ->
             if (index > 0) group.addView(MoteComponents.divider(context))
@@ -82,7 +83,7 @@ internal object LibraryBrowseUi {
             }
             group.addView(row)
         }
-        sheet.addView(group, LinearLayout.LayoutParams(-1, -2).apply { setMargins(context.moteDp(16), context.moteDp(6), context.moteDp(16), 0) })
+        scrollBody.addView(group, LinearLayout.LayoutParams(-1, -2).apply { setMargins(context.moteDp(16), context.moteDp(6), context.moteDp(16), 0) })
         if (location != null) {
             val places = MoteComponents.group(context)
             listOf("" to "全部位置", "local" to "本机", "central" to "中央可读").forEachIndexed { index, (value, label) ->
@@ -98,7 +99,7 @@ internal object LibraryBrowseUi {
                     layoutParams = LinearLayout.LayoutParams(-1, context.moteDp(56))
                 })
             }
-            sheet.addView(places, LinearLayout.LayoutParams(-1, -2).apply { setMargins(context.moteDp(16), context.moteDp(12), context.moteDp(16), 0) })
+            scrollBody.addView(places, LinearLayout.LayoutParams(-1, -2).apply { setMargins(context.moteDp(16), context.moteDp(12), context.moteDp(16), 0) })
         }
         if (history != null || date != null) {
             val extra = MoteComponents.group(context)
@@ -114,7 +115,7 @@ internal object LibraryBrowseUi {
                 tag = "library-filter-date"
                 layoutParams = LinearLayout.LayoutParams(-1, context.moteDp(56))
             })
-            sheet.addView(extra, LinearLayout.LayoutParams(-1, -2).apply { setMargins(context.moteDp(16), context.moteDp(12), context.moteDp(16), 0) })
+            scrollBody.addView(extra, LinearLayout.LayoutParams(-1, -2).apply { setMargins(context.moteDp(16), context.moteDp(12), context.moteDp(16), 0) })
         }
         if (refresh != null || manage != null) {
             val actions = MoteComponents.group(context)
@@ -133,16 +134,27 @@ internal object LibraryBrowseUi {
                     layoutParams = LinearLayout.LayoutParams(-1, context.moteDp(56))
                 })
             }
-            sheet.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { setMargins(context.moteDp(16), context.moteDp(12), context.moteDp(16), 0) })
+            scrollBody.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { setMargins(context.moteDp(16), context.moteDp(12), context.moteDp(16), 0) })
         }
-        sheet.addView(View(context), LinearLayout.LayoutParams(1, context.moteDp(24)))
+        scrollBody.addView(View(context), LinearLayout.LayoutParams(1, context.moteDp(24)))
+        sheet.addView(android.widget.ScrollView(context).apply {
+            isFillViewport = false
+            addView(scrollBody, android.widget.FrameLayout.LayoutParams(-1, -2))
+        }, LinearLayout.LayoutParams(-1, -2))
         sheet.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         dialog.setContentView(sheet)
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT)); addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            setDimAmount(0.32f); setGravity(Gravity.BOTTOM); setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+        val owner = AdaptiveWindowMetrics.findActivity(context)
+        if (owner != null) {
+            AdaptiveSheets.applyWindow(owner, dialog)
+            dialog.show()
+            AdaptiveSheets.applyWindow(owner, dialog)
+        } else {
+            dialog.window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT)); addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                setDimAmount(0.32f); setGravity(Gravity.BOTTOM); setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+            }
+            dialog.show()
+            dialog.window?.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
         }
-        dialog.show()
-        dialog.window?.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
     }
 }

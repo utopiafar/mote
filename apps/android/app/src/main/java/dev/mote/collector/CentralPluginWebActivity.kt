@@ -35,6 +35,7 @@ class CentralPluginWebActivity : MoteActivity() {
     private lateinit var errorSlot: LinearLayout
     private lateinit var webSlot: FrameLayout
     private var webView: WebView? = null
+    private var headerView: LinearLayout? = null
     private var titleText: TextView? = null
     private val task by lazy { UiTask(this) }
     private var targetRoute = ""
@@ -42,6 +43,7 @@ class CentralPluginWebActivity : MoteActivity() {
     private var embedMode = "mobile"
     private var boundServer = ""
     private var boundGeneration = -1L
+    private var lastLoadedUrl = ""
 
     private fun hasBundledWebAssets(): Boolean = runCatching {
         assets.open("${CentralNativeBridgeContract.BUNDLED_ASSET_PREFIX}/index.html").close()
@@ -70,6 +72,7 @@ class CentralPluginWebActivity : MoteActivity() {
             setPadding(moteDp(8), moteDp(4), moteDp(8), moteDp(4))
             MoteUi.backgroundColor(this, NativeColorRole.SURFACE)
         }
+        headerView = header
         header.addView(MoteComponents.iconButton(this, MoteGlyph.BACK, MoteI18n.text("返回")) { handleBack() })
         titleText = TextView(this).apply {
             text = targetTitle
@@ -105,7 +108,57 @@ class CentralPluginWebActivity : MoteActivity() {
         setContentView(root)
 
         initWebView()
-        loadTarget()
+        if (!restoreWebSession(savedInstanceState)) {
+            loadTarget()
+        }
+    }
+
+    private fun restoreWebSession(savedInstanceState: Bundle?): Boolean {
+        val webBundle = savedInstanceState?.getBundle(STATE_WEB_VIEW) ?: return false
+        val savedServer = savedInstanceState.getString(STATE_BOUND_SERVER).orEmpty()
+        val savedGen = savedInstanceState.getLong(STATE_BOUND_GENERATION, -1L)
+        if (savedServer.isBlank() || savedGen < 0L) return false
+        val current = CentralAccess.resolve(this)
+        if (current.server != savedServer || current.generation != savedGen) return false
+        boundServer = savedServer
+        boundGeneration = savedGen
+        val restored = webView?.restoreState(webBundle)
+        val savedUrl = savedInstanceState.getString(STATE_CURRENT_URL).orEmpty()
+        if (restored != null) {
+            val restoredUrl = webView?.url.orEmpty()
+            if (restoredUrl.isNotBlank() && !CentralWebOriginGuard.isAllowedSameOrigin(restoredUrl, boundServer)) {
+                webView?.stopLoading()
+                webView?.loadUrl("about:blank")
+                webView?.clearHistory()
+                clearWebSession()
+                return false
+            }
+            if (restoredUrl.isNotBlank()) {
+                lastLoadedUrl = restoredUrl
+            } else if (savedUrl.isNotBlank() && CentralWebOriginGuard.isAllowedSameOrigin(savedUrl, boundServer)) {
+                lastLoadedUrl = savedUrl
+            }
+            return true
+        }
+        if (savedUrl.isNotBlank() && CentralWebOriginGuard.isAllowedSameOrigin(savedUrl, boundServer)) {
+            lastLoadedUrl = savedUrl
+            webView?.loadUrl(savedUrl)
+            return true
+        }
+        return false
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        webView?.let { view ->
+            val webBundle = Bundle()
+            view.saveState(webBundle)
+            outState.putBundle(STATE_WEB_VIEW, webBundle)
+            val currentUrl = view.url?.takeIf { it.isNotBlank() } ?: lastLoadedUrl
+            if (currentUrl.isNotBlank()) outState.putString(STATE_CURRENT_URL, currentUrl)
+        }
+        if (boundServer.isNotBlank()) outState.putString(STATE_BOUND_SERVER, boundServer)
+        if (boundGeneration >= 0L) outState.putLong(STATE_BOUND_GENERATION, boundGeneration)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onResume() {
@@ -253,6 +306,15 @@ class CentralPluginWebActivity : MoteActivity() {
         webView?.let(::syncEmbedTheme)
     }
 
+    internal override fun onAdaptiveWindowChanged(state: AdaptiveWindowState) {
+        super.onAdaptiveWindowChanged(state)
+        headerView?.let {
+            it.minimumHeight = moteDp(56)
+            it.setPadding(moteDp(8), moteDp(4), moteDp(8), moteDp(4))
+        }
+        webView?.requestLayout()
+    }
+
     private fun syncEmbedTheme(view: WebView) {
         val url = view.url ?: return
         if (boundServer.isBlank() || !CentralWebOriginGuard.isAllowedSameOrigin(url, boundServer)) return
@@ -295,6 +357,7 @@ class CentralPluginWebActivity : MoteActivity() {
             val bundledEntry = "${selected.server.trimEnd('/')}/?embed=$embedMode&theme=$theme&lang=$lang$targetRoute"
             if (CentralWebOriginGuard.isAllowedSameOrigin(bundledEntry, boundServer)) {
                 errorSlot.visibility = View.GONE
+                lastLoadedUrl = bundledEntry
                 webView?.loadUrl(bundledEntry)
                 return
             }
@@ -341,6 +404,7 @@ class CentralPluginWebActivity : MoteActivity() {
             showError(MoteI18n.text("中央地址无效"))
             return
         }
+        lastLoadedUrl = finalUrl
         webView?.loadUrl(finalUrl)
     }
 
@@ -358,6 +422,10 @@ class CentralPluginWebActivity : MoteActivity() {
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_READY_URL = "ready_url"
         private const val EXTRA_EMBED_MODE = "embed_mode"
+        private const val STATE_WEB_VIEW = "webViewState"
+        private const val STATE_CURRENT_URL = "webCurrentUrl"
+        private const val STATE_BOUND_SERVER = "webBoundServer"
+        private const val STATE_BOUND_GENERATION = "webBoundGeneration"
 
         fun clearWebSession() {
             runCatching {

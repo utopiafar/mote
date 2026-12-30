@@ -95,67 +95,75 @@ private struct EditorView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBar
-            VStack(alignment: .leading, spacing: 16) {
-                TextField(
-                    "",
-                    text: Binding(get: { model.session.draft.text }, set: model.updateText),
-                    axis: .vertical
-                )
-                .font(MoteFont.reading)
-                .lineSpacing(7)
-                .tint(MoteDesignTokens.accent.color)
-                .foregroundStyle(MoteDesignTokens.ink.color)
-                .frame(maxWidth: recording.isActive ? 334 : .infinity, alignment: .leading)
-                .padding(.horizontal, 20)
-                .padding(.top, 6)
-                .accessibilityLabel("记录")
-                .accessibilityIdentifier("mote-editor-text")
-                .overlay(alignment: .topLeading) {
-                    if model.session.draft.text.isEmpty {
-                        Text("记录")
-                            .font(MoteFont.reading)
-                            .foregroundStyle(MoteDesignTokens.muted.color)
-                            .padding(.horizontal, 20)
-                            .padding(.top, 6)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
+        MoteAdaptiveScreen { layout in
+            VStack(spacing: 0) {
+                topBar(layout)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        TextField(
+                            "",
+                            text: Binding(get: { model.session.draft.text }, set: model.updateText),
+                            axis: .vertical
+                        )
+                        .font(MoteFont.reading)
+                        .lineSpacing(7)
+                        .tint(MoteDesignTokens.accent.color)
+                        .foregroundStyle(MoteDesignTokens.ink.color)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 6)
+                        .accessibilityLabel("记录")
+                        .accessibilityIdentifier("mote-editor-text")
+                        .overlay(alignment: .topLeading) {
+                            if model.session.draft.text.isEmpty {
+                                Text("记录")
+                                    .font(MoteFont.reading)
+                                    .foregroundStyle(MoteDesignTokens.muted.color)
+                                    .padding(.horizontal, 20)
+                                    .padding(.top, 6)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
 
-                if model.hasDraft && !recording.isActive {
-                    attachmentStack
+                        if model.hasDraft && !recording.isActive {
+                            attachmentStack(layout)
+                        }
+                    }
+                    .moteReadableColumn(maxWidth: layout.readingMaxWidth)
+                    .padding(.bottom, 20)
+                }
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+
+                if let errorMessage = recording.errorMessage ?? model.errorMessage {
+                    Text(errorMessage)
+                        .font(MoteFont.secondary)
+                        .foregroundStyle(MoteDesignTokens.danger.color)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 8)
+                        .moteReadableColumn(maxWidth: layout.readingMaxWidth)
+                }
+                if model.session.canUndoClear {
+                    MoteToast(title: "已清空", actionTitle: "撤销") {
+                        audioPlayer.stop()
+                        model.undoClear()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 14)
+                    .moteReadableColumn(maxWidth: layout.sheetMaxWidth)
+                }
+                if recording.isActive {
+                    RecordingPanel(recording: recording) {
+                        model.back()
+                        onClose?()
+                    }
+                } else {
+                    toolbar(layout)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Spacer(minLength: 0)
-            if let errorMessage = recording.errorMessage ?? model.errorMessage {
-                Text(errorMessage)
-                    .font(MoteFont.secondary)
-                    .foregroundStyle(MoteDesignTokens.danger.color)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 8)
-            }
-            if model.session.canUndoClear {
-                MoteToast(title: "已清空", actionTitle: "撤销") {
-                    audioPlayer.stop()
-                    model.undoClear()
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 14)
-            }
-            if recording.isActive {
-                RecordingPanel(recording: recording) {
-                    model.back()
-                    onClose?()
-                }
-            } else {
-                toolbar
-            }
+            .background(MoteDesignTokens.background.color.ignoresSafeArea())
         }
-        .background(MoteDesignTokens.background.color)
-        .statusBarHidden(true)
         .onDisappear {
             audioPlayer.stop()
         }
@@ -188,7 +196,7 @@ private struct EditorView: View {
         }
     }
 
-    private var topBar: some View {
+    private func topBar(_ layout: MoteAdaptiveLayout) -> some View {
         HStack(spacing: 6) {
             MoteIconButton(icon: .back, label: "返回") {
                 model.back()
@@ -226,14 +234,34 @@ private struct EditorView: View {
         .padding(.leading, 6)
         .padding(.trailing, 12)
         .frame(height: 44)
+        .moteReadableColumn(maxWidth: layout.usesWideColumn ? layout.readingMaxWidth + 24 : .infinity)
     }
 
-    private var attachmentStack: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(model.session.draft.attachments) { attachment in
+    private func attachmentStack(_ layout: MoteAdaptiveLayout) -> some View {
+        let photos = model.session.draft.attachments.filter { $0.kind == .photo }
+        let nonPhotos = model.session.draft.attachments.filter { $0.kind != .photo }
+        return VStack(alignment: .leading, spacing: 10) {
+            if !photos.isEmpty {
+                if layout.usesWideColumn && photos.count > 1 {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.fixed(148), spacing: 10, alignment: .leading), count: layout.photoGridColumns),
+                        alignment: .leading,
+                        spacing: 10
+                    ) {
+                        ForEach(photos) { attachment in
+                            photoAttachment(attachment)
+                        }
+                    }
+                } else {
+                    ForEach(photos) { attachment in
+                        photoAttachment(attachment)
+                    }
+                }
+            }
+            ForEach(nonPhotos) { attachment in
                 switch attachment.kind {
                 case .photo:
-                    photoAttachment(attachment)
+                    EmptyView()
                 case .audio:
                     audioAttachment(attachment)
                 case .file:
@@ -418,7 +446,7 @@ private struct EditorView: View {
         }
     }
 
-    private var toolbar: some View {
+    private func toolbar(_ layout: MoteAdaptiveLayout) -> some View {
         HStack(spacing: 2) {
             MoteIconButton(icon: .camera, label: "拍照") {
                 startCamera()
@@ -440,6 +468,8 @@ private struct EditorView: View {
         .padding(.horizontal, 8)
         .padding(.top, 4)
         .frame(height: 48)
+        .moteReadableColumn(maxWidth: layout.usesWideColumn ? layout.readingMaxWidth + 24 : .infinity)
+        .background(MoteDesignTokens.background.color)
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(MoteDesignTokens.hair.color)

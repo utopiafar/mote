@@ -303,7 +303,9 @@ class MainActivity : MoteActivity() {
         header.addView(headerHeading, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(headerActions, LinearLayout.LayoutParams(-2, -2))
         homeHeader = header
-        root.header(header)
+        root.header(AdaptiveContentFrame(this, maxWidthDp = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
+            addView(header, FrameLayout.LayoutParams(-1, -2))
+        })
         headerDivider = View(this).apply { MoteUi.backgroundColor(this, NativeColorRole.DIVIDER); layoutParams = LinearLayout.LayoutParams(-1, dp(1)) }
         root.header(headerDivider)
         pagesHost = FrameLayout(this)
@@ -329,6 +331,9 @@ class MainActivity : MoteActivity() {
         localBadgeObserver = MoteLocalBadges.observe { handler.post { renderBadges() } }
         localLibraryBadge = MoteLocalBadges.register("library") { captureAttention }
         setContentView(root)
+        savedInstanceState?.getBundle("scrollPositions")?.let { savedScrolls ->
+            Page.entries.forEach { p -> if (savedScrolls.containsKey(p.name)) scrollPositions[p] = savedScrolls.getInt(p.name) }
+        }
         // CollectorConfig is the complete draft baseline. Unvisited pages never supply defaults.
         libraryState = savedInstanceState?.getBundle("library"); logExportHours=savedInstanceState?.getInt("logExportHours",24)?.takeIf { it in listOf(1,24,168) } ?: 24
         homeHasRecords = (LocalStatusProducer.get(this).state.value.active?.records ?: 0) > 0 || (LocalStatusProducer.get(this).state.value.sourcePending ?: 0) > 0
@@ -347,6 +352,9 @@ class MainActivity : MoteActivity() {
         }
         initializing = false
         showPage(initialPage, connectionEntryOrigin = connectionOrigin, change = PageChange.REFRESH)
+        scrollPositions[initialPage]?.takeIf { it > 0 }?.let { savedY ->
+            pageScroll(pages[initialPage])?.let { scroll -> scroll.post { if (currentPage == initialPage) scroll.scrollTo(0, savedY) } }
+        }
         pendingCentralResult?.let { (request, result, data) ->
             pendingCentralResult = null
             ensurePage(Page.ASK)
@@ -372,8 +380,10 @@ class MainActivity : MoteActivity() {
     private fun installManageAction(central: CentralContent) {
         val header = central.root.findViewWithTag<View>("central-header") as? LinearLayout ?: return
         if (header.findViewWithTag<View>("manage-m-action") != null) return
-        val target = if (header.orientation == LinearLayout.VERTICAL) header.getChildAt(header.childCount - 1) as? LinearLayout ?: header else header
+        val target = header.findViewWithTag<View>("central-header-actions") as? LinearLayout
+            ?: if (header.orientation == LinearLayout.VERTICAL) header.getChildAt(header.childCount - 1) as? LinearLayout ?: header else header
         target.addView(manageAction("manage-m-action"), LinearLayout.LayoutParams(dp(48), dp(48)))
+        central.updateAdaptiveChrome(currentAdaptiveWindowState())
     }
 
     private fun selectTab(item: MoteNavItem) {
@@ -410,12 +420,78 @@ class MainActivity : MoteActivity() {
             tabBar.setBadges(shown)
             tabBar.select(selectedTabId)
         }
+        syncSidebarManageEntries()
+        syncTabBarSelectionForPage(currentPage)
     }
 
     private fun renderBadges() {
         if (!::tabBar.isInitialized) return
         val shown = navBadges.copy(library = MoteLocalBadges.active("library"))
         tabBar.setBadges(shown)
+        syncSidebarManageEntries()
+    }
+
+    private fun manageDestinationId(page: Page): String? = when (page) {
+        Page.MEMORY -> "memory"
+        Page.SERVICES, Page.CONNECTION -> "connections"
+        Page.SETTINGS, Page.APPEARANCE, Page.NOTIFICATIONS, Page.ABOUT, Page.DEVELOPER, Page.DIAGNOSTICS -> "settings"
+        else -> null
+    }
+
+    private fun syncTabBarSelectionForPage(page: Page) {
+        if (!::tabBar.isInitialized) return
+        val manageId = manageDestinationId(page)
+        if (manageId != null) tabBar.selectManage(manageId) else tabBar.select(selectedTabId)
+    }
+
+    private fun syncSidebarManageEntries() {
+        if (!::tabBar.isInitialized || !::navigationCatalog.isInitialized) return
+        val items = navigationCatalog.manage { it.packageId in navPackages() }
+        val syncLabel = latestPhoneSync?.takeIf { it.stage != PhoneSyncStage.CONFIRMED && it.connected || it.tone == PhoneSyncTone.WARN }?.pillLabel
+        val statusLabels = if (syncLabel != null) mapOf("connections" to syncLabel) else emptyMap()
+        val selection = runCatching { CentralAccess.resolve(this) }.getOrNull()
+        val hasCentral = selection?.client != null
+        val activePluginPages = if (hasCentral && selection != null && selection.server == pluginPagesOrigin && selection.generation == pluginPagesGeneration) {
+            pluginPagesSnapshot?.quickAccessPages().orEmpty()
+        } else emptyList()
+        tabBar.configureManage(
+            items = items,
+            statusLabels = statusLabels,
+            pluginPages = activePluginPages,
+            onSelectManage = { item ->
+                when (ManageDestination.forNavId(item.id)) {
+                    ManageDestination.MEMORY -> showPage(Page.MEMORY)
+                    ManageDestination.CONNECTIONS -> showPage(Page.SERVICES)
+                    ManageDestination.SETTINGS -> showPage(Page.SETTINGS)
+                    null -> Unit
+                }
+            },
+            onOpenPluginPage = { pluginPage -> CentralPluginWebActivity.launch(this, pluginPage.route, pluginPage.label) },
+            onOpenExtensions = if (hasCentral) ({ openCentral("plugins") }) else null,
+            onOpenManageMenu = ::showManageMenu,
+        )
+    }
+
+    internal override fun onAdaptiveWindowChanged(state: AdaptiveWindowState) {
+        super.onAdaptiveWindowChanged(state)
+        if (!::homeHeader.isInitialized) return
+        applyAdaptiveHeader(state)
+        syncSidebarManageEntries()
+        centralContent?.updateAdaptiveChrome(state)
+        activityContent?.updateAdaptiveChrome(state)
+        tabCentrals.values.forEach { it.updateAdaptiveChrome(state) }
+    }
+
+    private fun applyAdaptiveHeader(state: AdaptiveWindowState = currentAdaptiveWindowState()) {
+        if (!::homeHeader.isInitialized) return
+        // Both RAIL and SIDEBAR host the M brand mark action in the leading navigation chrome.
+        val leadingNavActive = state.navigationMode != NavigationChromeMode.BOTTOM_BAR
+        headerMarkAction.visibility = if (homeHeader.visibility == View.VISIBLE && !leadingNavActive) View.VISIBLE else View.GONE
+        val compactHeader = state.widthDp < 360 || resources.configuration.fontScale > 1.2f
+        homeHeader.orientation = if (compactHeader) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        headerHeading.layoutParams = if (compactHeader) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(0, -2, 1f)
+        headerActions.layoutParams = LinearLayout.LayoutParams(if (compactHeader) -1 else -2, -2)
+        headerActions.visibility = View.VISIBLE
     }
 
     private fun showManageMenu() {
@@ -2389,6 +2465,7 @@ class MainActivity : MoteActivity() {
                     if (::statusStrip.isInitialized) statusStrip.setDraft(snapshot.hasDraft)
                     latestPhoneSync = snapshot.phoneSync
                     if (::headerSyncPill.isInitialized) PhoneSyncUi.bindSyncPill(headerSyncPill, snapshot.phoneSync)
+                    syncSidebarManageEntries()
                     renderConnectionsPhoneCard()
                     homeSyncDetailStatus.text = snapshot.syncFacts
                     homeSyncRate.text = MoteI18n.text("上传速率") + " · " + UploadMeter.label()
@@ -2616,7 +2693,7 @@ class MainActivity : MoteActivity() {
     private fun page(page: Page, subtitle: String?) {
         buildingPage = page
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(MoteTheme.spacePage), dp(if (page == Page.OVERVIEW) 4 else MoteTheme.spacePage), dp(MoteTheme.spacePage), dp(28)) }
-        val scroll = ScrollView(this).apply {
+        val scroll = AdaptiveScrollView(this, maxContentWidthDp = AdaptiveWindowState.DEFAULT_READABLE_MAX_WIDTH_DP, avoidVerticalHinge = false).apply {
             isFillViewport = true
             clipToPadding = false
             addView(content)
@@ -2766,7 +2843,7 @@ class MainActivity : MoteActivity() {
         pageNavigation.change(page, change, entry)
         if (change == PageChange.ENTRY) connectionOrigin = if (page == Page.CONNECTION) connectionEntryOrigin else null
         MoteNavigation.tabId(page.name)?.let { selectedTabId = it }
-        if (::tabBar.isInitialized) tabBar.select(selectedTabId)
+        syncTabBarSelectionForPage(page)
         if (::statusStrip.isInitialized) statusStrip.setTab(if (page in dailyTabPages) MoteNavigation.tabId(page.name) else null)
         val designHeader = page in setOf(Page.MANAGE, Page.SETTINGS, Page.CONNECTION, Page.SERVICES, Page.LIBRARY, Page.NOTIFICATIONS)
         val centralOwned = page == Page.ASK || page == Page.ACTIVITY || (page in centralTabPages && page !in placeholderTabs)
@@ -2775,7 +2852,6 @@ class MainActivity : MoteActivity() {
         headerTitle.visibility = if (designHeader) View.GONE else View.VISIBLE
         NativePresentationStyles.bind(headerTitle, "local-heading") { (it as TextView).textSize = MoteTheme.fontAppbar.toFloat() }
         headerTitle.setPadding(0, dp(MoteTheme.spaceInline), dp(MoteTheme.spaceInline), dp(MoteTheme.spaceInline))
-        headerMarkAction.visibility = if (homeHeader.visibility == View.VISIBLE) View.VISIBLE else View.GONE
         homeHeader.setPadding(dp(if (page == Page.LIBRARY) 8 else if (designHeader) 6 else MoteTheme.spacePage), 0, dp(if (page == Page.LIBRARY) 8 else if (designHeader) 6 else MoteTheme.spacePage), 0)
         homeHeader.minimumHeight = dp(48)
         headerBackAction.tag = "local-back:${page.name}"
@@ -2801,11 +2877,7 @@ class MainActivity : MoteActivity() {
             headerSearchAction.contentDescription = MoteI18n.text("搜索资料"); headerSearchAction.tag = "home-search-action"
             headerSearchAction.setOnClickListener { openCentral(MoteNavigation.SEARCH) }
         }
-        val compactHeader = resources.configuration.screenWidthDp < 360 || resources.configuration.fontScale > 1.2f
-        homeHeader.orientation = if (compactHeader) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        headerHeading.layoutParams = if (compactHeader) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(0, -2, 1f)
-        headerActions.layoutParams = LinearLayout.LayoutParams(if (compactHeader) -1 else -2, -2)
-        headerActions.visibility = View.VISIBLE
+        applyAdaptiveHeader()
         pages.forEach { (key, view) ->
             view.visibility = if (key == page) View.VISIBLE else View.GONE
             view.importantForAccessibility = if (key == page) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -2885,6 +2957,10 @@ class MainActivity : MoteActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        pageScroll(pages[currentPage])?.let { scrollPositions[currentPage] = it.scrollY }
+        val savedScrolls = Bundle()
+        scrollPositions.forEach { (p, y) -> savedScrolls.putInt(p.name, y) }
+        outState.putBundle("scrollPositions", savedScrolls)
         outState.putBundle("library", libraryView?.saveState() ?: libraryState);outState.putInt("logExportHours",logExportHours)
         val navigation = pageNavigation.snapshot()
         outState.putString("page", navigation.current)

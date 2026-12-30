@@ -110,94 +110,96 @@ struct OriginalView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBar
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        if let headline {
-                            Text(headline)
-                                .font(MoteFont.title)
-                                .foregroundStyle(MoteDesignTokens.ink.color)
+        MoteAdaptiveScreen { layout in
+            VStack(spacing: 0) {
+                topBar(layout)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            if let headline {
+                                Text(headline)
+                                    .font(MoteFont.title)
+                                    .foregroundStyle(MoteDesignTokens.ink.color)
+                                    .accessibilityAddTraits(.isHeader)
+                            }
+                            Text(metadata)
+                                .font(MoteFont.secondary)
+                                .foregroundStyle(MoteDesignTokens.muted.color)
+                        }
+                        .padding(.horizontal, MoteMetrics.pageMargin)
+                        if let downloadAudio {
+                            OriginalAudioControl(id: presentation.id, download: downloadAudio)
+                                .padding(.horizontal, MoteMetrics.pageMargin)
+                        }
+                        // A screenshot leads and its recognized words follow; a photo follows the words it came with.
+                        if isScreen {
+                            if let hero { heroView(hero, layout: layout) }
+                            Text("识别文字")
+                                .font(MoteFont.secondary)
+                                .foregroundStyle(MoteDesignTokens.muted.color)
+                                .padding(.horizontal, 20)
                                 .accessibilityAddTraits(.isHeader)
                         }
-                        Text(metadata)
-                            .font(MoteFont.secondary)
-                            .foregroundStyle(MoteDesignTokens.muted.color)
+                        if isScreen && presentation.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("暂无识别文字。")
+                                .font(MoteFont.body)
+                                .foregroundStyle(MoteDesignTokens.muted.color)
+                                .padding(.horizontal, 20)
+                        } else if !presentation.text.isEmpty {
+                            Text(bodyText)
+                                .font(MoteFont.reading)
+                                .foregroundStyle(MoteDesignTokens.ink.color)
+                                .lineSpacing(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, MoteMetrics.pageMargin)
+                                .textSelection(.enabled)
+                        }
+                        if !isScreen, let hero { heroView(hero, layout: layout) }
+                        if let fileNotice {
+                            Text(fileNotice).font(MoteFont.body)
+                                .foregroundStyle(MoteDesignTokens.muted.color)
+                                .padding(.horizontal, MoteMetrics.pageMargin)
+                        }
+                        if let loadMore {
+                            MoteCapsuleButton("继续展开", style: .plain) { Task { await loadMore() } }
+                                .padding(.horizontal, MoteMetrics.pageMargin)
+                        }
                     }
-                    .padding(.horizontal, MoteMetrics.pageMargin)
-                    if let downloadAudio {
-                        OriginalAudioControl(id: presentation.id, download: downloadAudio)
-                            .padding(.horizontal, MoteMetrics.pageMargin)
-                    }
-                    // A screenshot leads and its recognized words follow; a photo follows the words it came with.
-                    if isScreen {
-                        if let hero { heroView(hero) }
-                        Text("识别文字")
-                            .font(MoteFont.secondary)
-                            .foregroundStyle(MoteDesignTokens.muted.color)
-                            .padding(.horizontal, 20)
-                            .accessibilityAddTraits(.isHeader)
-                    }
-                    if isScreen && presentation.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("暂无识别文字。")
-                            .font(MoteFont.body)
-                            .foregroundStyle(MoteDesignTokens.muted.color)
-                            .padding(.horizontal, 20)
-                    } else if !presentation.text.isEmpty {
-                        Text(bodyText)
-                            .font(MoteFont.reading)
-                            .foregroundStyle(MoteDesignTokens.ink.color)
-                            .lineSpacing(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, MoteMetrics.pageMargin)
-                            .textSelection(.enabled)
-                    }
-                    if !isScreen, let hero { heroView(hero) }
-                    if let fileNotice {
-                        Text(fileNotice).font(MoteFont.body)
-                            .foregroundStyle(MoteDesignTokens.muted.color)
-                            .padding(.horizontal, MoteMetrics.pageMargin)
-                    }
-                    if let loadMore {
-                        MoteCapsuleButton("继续展开", style: .plain) { Task { await loadMore() } }
-                            .padding(.horizontal, MoteMetrics.pageMargin)
+                    .frame(maxWidth: 664, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 12)
+                    .padding(.bottom, 16)
+                }
+                .scrollIndicators(.hidden)
+                if let deletionError {
+                    Text(deletionError)
+                        .font(MoteFont.secondary)
+                        .foregroundStyle(MoteDesignTokens.danger.color)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 8)
+                }
+            }
+            .background(MoteDesignTokens.background.color.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom, spacing: 0) { askDock }
+            .accessibilityHidden(panel != nil)
+            .overlay {
+                if let panel {
+                    ZStack(alignment: .bottom) {
+                        Color.black.opacity(0.25)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture { self.panel = nil }
+                        sheetContent(panel, layout: layout)
                     }
                 }
-                .frame(maxWidth: 664, alignment: .leading)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 12)
             }
-            .scrollIndicators(.hidden)
-            if let deletionError {
-                Text(deletionError)
-                    .font(MoteFont.secondary)
-                    .foregroundStyle(MoteDesignTokens.danger.color)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 8)
+            .fullScreenCover(item: $imageViewer) { selection in
+                OriginalImageViewer(selection: selection)
             }
-        }
-        .background(MoteDesignTokens.background.color)
-        .safeAreaInset(edge: .bottom, spacing: 0) { askDock }
-        .accessibilityHidden(panel != nil)
-        .overlay {
-            if let panel {
-                ZStack(alignment: .bottom) {
-                    Color.black.opacity(0.25)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture { self.panel = nil }
-                    sheetContent(panel)
-                }
-                .ignoresSafeArea()
-            }
-        }
-        .fullScreenCover(item: $imageViewer) { selection in
-            OriginalImageViewer(selection: selection)
         }
     }
 
-    private var topBar: some View {
+    private func topBar(_ layout: MoteAdaptiveLayout) -> some View {
         HStack(spacing: 0) {
             MoteIconButton(icon: .back, label: "返回", action: onBack)
             Text("资料详情")
@@ -221,6 +223,7 @@ struct OriginalView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: MoteMetrics.touchTarget)
+        .moteReadableColumn(maxWidth: layout.usesWideColumn ? 688 : .infinity)
     }
 
     private var askDock: some View {
@@ -244,8 +247,9 @@ struct OriginalView: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, MoteMetrics.pageMargin)
+        .moteReadableColumn(maxWidth: 664)
         .padding(.top, 12)
-        .padding(.bottom, 2)
+        .padding(.bottom, 6)
         .background(MoteDesignTokens.background.color)
         .overlay(alignment: .top) {
             Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
@@ -253,58 +257,60 @@ struct OriginalView: View {
     }
 
     @ViewBuilder
-    private func sheetContent(_ panel: OriginalPanel) -> some View {
+    private func sheetContent(_ panel: OriginalPanel, layout: MoteAdaptiveLayout) -> some View {
         switch panel {
-        case .more: moreSheet
-        case .detail: detailSheet
-        case .description: descriptionSheet
+        case .more: moreSheet(layout)
+        case .detail: detailSheet(layout)
+        case .description: descriptionSheet(layout)
         }
     }
 
-    private var moreSheet: some View {
+    private func moreSheet(_ layout: MoteAdaptiveLayout) -> some View {
         MoteBottomSheet {
-            VStack(spacing: 12) {
-                MoteGroup {
-                    MoteRow(icon: .clock, title: "详情") {
-                        self.panel = .detail
+            MoteSheetBody(maxHeight: layout.sheetMaxHeight) {
+                VStack(spacing: 12) {
+                    MoteGroup {
+                        MoteRow(icon: .clock, title: "详情") {
+                            self.panel = .detail
+                        }
+                        MoteRow(icon: .compose, title: "资料说明", topDivider: true) {
+                            self.panel = .description
+                        }
+                        if !presentation.text.isEmpty { MoteRow(icon: .copy, title: "复制", topDivider: true, action: {
+                            UIPasteboard.general.string = presentation.text
+                            self.panel = nil
+                        }) {
+                            EmptyView()
+                        }
+                        }
                     }
-                    MoteRow(icon: .compose, title: "资料说明", topDivider: true) {
-                        self.panel = .description
-                    }
-                    if !presentation.text.isEmpty { MoteRow(icon: .copy, title: "复制", topDivider: true, action: {
-                        UIPasteboard.general.string = presentation.text
-                        self.panel = nil
-                    }) {
-                        EmptyView()
-                    }
+                    if presentation.deletionKind != nil {
+                        Button {
+                            confirmingDeletion = true
+                        } label: {
+                            HStack(spacing: 12) {
+                                MoteIcon(.trash, size: 20)
+                                Text("删除")
+                                    .font(MoteFont.body)
+                                Spacer()
+                            }
+                            .foregroundStyle(MoteDesignTokens.danger.color)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: MoteMetrics.touchTarget)
+                            .background(MoteDesignTokens.surface.color, in: RoundedRectangle(cornerRadius: MoteMetrics.groupRadius))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: MoteMetrics.groupRadius)
+                                    .strokeBorder(MoteDesignTokens.hair.color, lineWidth: 1)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                if presentation.deletionKind != nil {
-                    Button {
-                        confirmingDeletion = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            MoteIcon(.trash, size: 20)
-                            Text("删除")
-                                .font(MoteFont.body)
-                            Spacer()
-                        }
-                        .foregroundStyle(MoteDesignTokens.danger.color)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: MoteMetrics.touchTarget)
-                        .background(MoteDesignTokens.surface.color, in: RoundedRectangle(cornerRadius: MoteMetrics.groupRadius))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: MoteMetrics.groupRadius)
-                                .strokeBorder(MoteDesignTokens.hair.color, lineWidth: 1)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                .padding(.horizontal, MoteMetrics.pageMargin)
+                .padding(.top, 8)
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, MoteMetrics.pageMargin)
-            .padding(.top, 8)
-            .padding(.bottom, 40)
         }
         .alert(deletionTitle, isPresented: $confirmingDeletion) {
             Button("取消", role: .cancel) {}
@@ -328,7 +334,7 @@ struct OriginalView: View {
         }
     }
 
-    private var detailSheet: some View {
+    private func detailSheet(_ layout: MoteAdaptiveLayout) -> some View {
         MoteBottomSheet {
             VStack(spacing: 0) {
                 HStack {
@@ -340,46 +346,50 @@ struct OriginalView: View {
                 }
                 .padding(.leading, 20)
                 .padding(.trailing, 6)
-                MoteGroup {
-                    ForEach(Array(presentation.timeline.enumerated()), id: \.offset) { index, step in
-                        HStack(spacing: 12) {
-                            Circle()
-                                .fill(step.completed ? MoteDesignTokens.success.color : MoteDesignTokens.muted.color)
-                                .frame(width: 8, height: 8)
-                            Text(step.title)
-                                .font(MoteFont.body)
-                                .foregroundStyle(MoteDesignTokens.ink.color)
-                            Spacer()
-                            Text(step.date.map(timeString) ?? "—")
-                                .font(MoteFont.secondary)
-                                .foregroundStyle(MoteDesignTokens.muted.color)
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 44)
-                        .overlay(alignment: .top) {
-                            if index > 0 {
-                                Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
+                MoteSheetBody(maxHeight: layout.sheetMaxHeight - 64) {
+                    VStack(spacing: 0) {
+                        MoteGroup {
+                            ForEach(Array(presentation.timeline.enumerated()), id: \.offset) { index, step in
+                                HStack(spacing: 12) {
+                                    Circle()
+                                        .fill(step.completed ? MoteDesignTokens.success.color : MoteDesignTokens.muted.color)
+                                        .frame(width: 8, height: 8)
+                                    Text(step.title)
+                                        .font(MoteFont.body)
+                                        .foregroundStyle(MoteDesignTokens.ink.color)
+                                    Spacer()
+                                    Text(step.date.map(timeString) ?? "—")
+                                        .font(MoteFont.secondary)
+                                        .foregroundStyle(MoteDesignTokens.muted.color)
+                                }
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .overlay(alignment: .top) {
+                                    if index > 0 {
+                                        Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
+                                    }
+                                }
                             }
                         }
+                        .padding(.horizontal, MoteMetrics.pageMargin)
+                        .padding(.top, 6)
+                        MoteGroup {
+                            MoteRow(title: "来源") {
+                                Text(presentation.sourceDescription)
+                                    .font(MoteFont.body)
+                                    .foregroundStyle(MoteDesignTokens.muted.color)
+                            }
+                        }
+                        .padding(.horizontal, MoteMetrics.pageMargin)
+                        .padding(.top, 12)
+                        .padding(.bottom, 20)
                     }
                 }
-                .padding(.horizontal, MoteMetrics.pageMargin)
-                .padding(.top, 6)
-                MoteGroup {
-                    MoteRow(title: "来源") {
-                        Text(presentation.sourceDescription)
-                            .font(MoteFont.body)
-                            .foregroundStyle(MoteDesignTokens.muted.color)
-                    }
-                }
-                .padding(.horizontal, MoteMetrics.pageMargin)
-                .padding(.top, 12)
-                .padding(.bottom, 40)
             }
         }
     }
 
-    private var descriptionSheet: some View {
+    private func descriptionSheet(_ layout: MoteAdaptiveLayout) -> some View {
         MoteBottomSheet {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -389,10 +399,12 @@ struct OriginalView: View {
                     Spacer()
                     MoteIconButton(icon: .close, label: "关闭", style: .muted) { panel = nil }
                 }
-                Text(presentation.summary?.isEmpty == false ? presentation.summary! : "没有资料说明")
-                    .font(MoteFont.body)
-                    .foregroundStyle(MoteDesignTokens.ink.color)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                MoteSheetBody(maxHeight: layout.sheetMaxHeight - 80) {
+                    Text(presentation.summary?.isEmpty == false ? presentation.summary! : "没有资料说明")
+                        .font(MoteFont.body)
+                        .foregroundStyle(MoteDesignTokens.ink.color)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 20)
@@ -402,7 +414,7 @@ struct OriginalView: View {
     private var isScreen: Bool { presentation.source == .screen }
 
     @ViewBuilder
-    private func heroView(_ hero: OriginalHero) -> some View {
+    private func heroView(_ hero: OriginalHero, layout: MoteAdaptiveLayout) -> some View {
         Group {
             switch hero {
             case .loading:
@@ -411,7 +423,7 @@ struct OriginalView: View {
                 Button {
                     imageViewer = OriginalImageSelection(image: image, title: isScreen ? "截图" : "照片")
                 } label: {
-                    HeroFrame(aspectRatio: image.size.width / max(image.size.height, 1), maxHeight: 360) {
+                    HeroFrame(aspectRatio: image.size.width / max(image.size.height, 1), maxHeight: layout.heroMaxHeight) {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFit()

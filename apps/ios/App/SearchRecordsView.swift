@@ -55,6 +55,7 @@ struct SearchRecordsView: View {
             .foregroundStyle(MoteDesignTokens.ink.color)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 20)
+            .moteReadableColumn(maxWidth: 680)
     }
 
     private var searchField: some View {
@@ -76,8 +77,9 @@ struct SearchRecordsView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("search-records-field")
         .padding(.horizontal, MoteMetrics.pageMargin)
-        .padding(.top, 18)
+        .padding(.top, 14)
         .padding(.bottom, 10)
+        .moteReadableColumn(maxWidth: 680)
     }
 
     private var queryBinding: Binding<String> {
@@ -115,10 +117,12 @@ struct SearchRecordsView: View {
                 }
             }
             .padding(.horizontal, MoteMetrics.pageMargin)
+            .moteReadableColumn(maxWidth: 680)
             .padding(.top, 6)
-            .padding(.bottom, 12)
+            .padding(.bottom, 16)
         }
         .scrollIndicators(.hidden)
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func resultRow(_ row: SearchRecordsModel.Row, divided: Bool) -> some View {

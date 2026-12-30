@@ -2217,6 +2217,8 @@ const climateMapStyles = `
 .cm-modal {
   width: 100%;
   max-width: 660px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
   border-radius: 16px;
   border: 1px solid var(--mote-border);
   background: var(--mote-surface);

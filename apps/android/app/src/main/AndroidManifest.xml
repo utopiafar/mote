@@ -24,14 +24,16 @@
         android:theme="@style/AppTheme" android:allowBackup="false" android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules" android:usesCleartextTraffic="${cleartextAllowed}" android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="false">
-        <activity android:configChanges="uiMode" android:name=".StorageStatisticsActivity" android:exported="false">
+        <uses-library android:name="androidx.window.extensions" android:required="false" />
+        <uses-library android:name="androidx.window.sidecar" android:required="false" />
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".StorageStatisticsActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
         </activity>
-        <activity android:configChanges="uiMode" android:name=".StartUsingActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".StartUsingActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".CaptureStatusActivity" android:exported="false" android:theme="@style/AppThemeSheetLight">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".CaptureStatusActivity" android:exported="false" android:theme="@style/AppThemeSheetLight">
         </activity>
         <activity android:configChanges="uiMode" android:name=".ProjectionResumeActivity" android:exported="false"
             android:taskAffinity="" android:excludeFromRecents="true" android:launchMode="singleTop"
@@ -41,66 +43,66 @@
         <activity android:name=".QuickEntryActivity" android:exported="false" android:taskAffinity="" android:excludeFromRecents="true"
             android:noHistory="true" android:theme="@android:style/Theme.NoDisplay">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".RecordEditorActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".RecordEditorActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".ShareRecordActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".ShareRecordActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.SEND" /><category android:name="android.intent.category.DEFAULT" /><data android:mimeType="*/*" /></intent-filter>
             <intent-filter><action android:name="android.intent.action.SEND_MULTIPLE" /><category android:name="android.intent.category.DEFAULT" /><data android:mimeType="*/*" /></intent-filter>
         </activity>
-        <activity android:configChanges="uiMode" android:name=".AnswerRecordActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".AnswerRecordActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".MicrophoneRecordEditorActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".MicrophoneRecordEditorActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".CentralActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".CentralActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode|orientation|screenSize" android:name=".CentralPluginWebActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden" android:name=".CentralPluginWebActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".AssistantInboxActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".AssistantInboxActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".CalendarActionsActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".CalendarActionsActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".LibrarySourceReaderActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".LibrarySourceReaderActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".FileContentActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".FileContentActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".SourcesActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".SourcesActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".meeting.MeetingRecordingActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".meeting.MeetingRecordingActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".FileTaskActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".FileTaskActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".AppUpdatesActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".AppUpdatesActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".ConnectionActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".ConnectionActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /><data android:scheme="mote" android:host="connect" /></intent-filter>
         </activity>
         <activity android:configChanges="uiMode" android:name=".ConnectionScanActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".StorageActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".StorageActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".ActivityStatsActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".ActivityStatsActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".BackupActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".BackupActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".UploadHistorySettingsActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".UploadHistorySettingsActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".UploadOriginalActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".UploadOriginalActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".UploadBatchActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".UploadBatchActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".SyncQueueActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".SyncQueueActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".SyncRecoveryActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".SyncRecoveryActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".CompressionPreviewActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".CompressionPreviewActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".CaptureRecordsActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".CaptureRecordsActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".LogViewerActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".LogViewerActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".BulkDedupeActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".BulkDedupeActivity" android:exported="false">
         </activity>
-        <activity android:configChanges="uiMode" android:name=".ImageDedupeDiagnosticsActivity" android:exported="false">
+        <activity android:configChanges="uiMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:name=".ImageDedupeDiagnosticsActivity" android:exported="false">
         </activity>
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.record-files" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/record_file_paths" />

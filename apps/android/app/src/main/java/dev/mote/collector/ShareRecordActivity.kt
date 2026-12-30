@@ -175,11 +175,14 @@ open class ShareRecordActivity : MoteActivity() {
         container.addView(done, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         NativePresentationStyles.bind(root, "share-window") {
+            val state = currentAdaptiveWindowState()
             window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             window.attributes = window.attributes.apply {
                 dimAmount = if (MoteAppearance.dark()) 0.55f else 0.30f
-                gravity = Gravity.BOTTOM; width = ViewGroup.LayoutParams.MATCH_PARENT; height = ViewGroup.LayoutParams.WRAP_CONTENT
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                width = state.sheetMaxWidthPx()
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
             }
         }
         renderPreview()

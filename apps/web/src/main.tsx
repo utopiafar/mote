@@ -44,7 +44,7 @@ import { webViewPage } from './deep-link';
 import { isSettingsContext,WorkspaceNavigation } from './WorkspaceNavigation';
 import { FEATURE_INVENTORY_POLL_MS,isNavManagedCollectionKey,readResource,resources,invalidateLibraryResources } from './resource-cache';
 import { offlineSwrCache, useOnlineStatus } from './offline-cache';
-import { getNativeBridge, notifyNativeTheme, readNativeAuth, registerNativeBackHandler } from './native-bridge';
+import { getNativeBridge, invokePageNativeBackHandler, notifyNativeTheme, readNativeAuth, registerNativeBackHandler } from './native-bridge';
 import {useResource} from './useResource';
 import { intakePlugin } from './plugins/intake/lifecycle';
 import { clearSession,persistSession,readPeriod,savePeriod,type Period,readSessionLifetime,readStoredSession,saveSessionLifetime,type SessionLifetime } from "./session";
@@ -465,15 +465,17 @@ function App() {
   const workspaceReady=Boolean(connection&&verified);
   useEffect(()=>{if(!notesAvailable)setQuickNoteApi(null);},[notesAvailable]);
   const openQuickNote=useCallback(()=>{if(!webFeatures.page('notes')){setNotice(moteText('当前服务未提供此入口'));return;}if(api&&verified)setQuickNoteApi(api);else setShowConnect(true);},[api,verified]);
+  const quickNoteOpen=Boolean(notesAvailable&&quickNoteApi===api&&api&&verified);
+  const readerOpen=Boolean(page!=='unavailable'&&evidenceId&&api&&verified);
   useEffect(()=>{
     return registerNativeBackHandler(()=>{
       if(showConnect){setShowConnect(false);return true;}
-      if(quickNoteApi){closeQuickNote();return true;}
-      if(evidenceId){setEvidenceId(null);return true;}
-      if(window.history.length>1&&pageRef.current!=='chat'){window.history.back();return true;}
+      if(quickNoteOpen){closeQuickNote();return true;}
+      if(readerOpen){setEvidenceId(null);return true;}
+      if(invokePageNativeBackHandler())return true;
       return false;
     });
-  },[showConnect,quickNoteApi,closeQuickNote,evidenceId,setEvidenceId]);
+  },[showConnect,quickNoteOpen,closeQuickNote,readerOpen,setEvidenceId]);
   return (
     <>
     <NavStateContext.Provider value={navState.value}>

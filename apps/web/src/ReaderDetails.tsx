@@ -1,8 +1,9 @@
 import {moteText} from '@mote/shared/i18n';
 import {X} from 'lucide-react';
-import {useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject} from 'react';
+import {useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject} from 'react';
 import {createPortal} from 'react-dom';
 import {containDialogFocus} from './dialog-focus';
+import {registerPageNativeBackHandler} from './native-bridge';
 
 /** Keep the reader mounted while its secondary information is inspected. */
 export function ReaderDetails({open, opener, onClose, children}: {
@@ -50,6 +51,16 @@ export function ReaderDetails({open, opener, onClose, children}: {
       });
     };
   }, [open, opener]);
+
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    if (!open) return;
+    return registerPageNativeBackHandler(() => {
+      closeRef.current();
+      return true;
+    });
+  }, [open]);
 
   return createPortal(<div ref={backdrop} className="reader-details-backdrop" hidden={!open} inert={!open}
     onMouseDown={event => { if (open && event.target === event.currentTarget) onClose(); }}

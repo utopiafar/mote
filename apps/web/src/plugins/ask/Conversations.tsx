@@ -59,6 +59,7 @@ type Props = {
 };
 const doNothing = () => {};
 const noTasks: ConversationTaskStatus[] = [];
+const COMPACT_EMBED_IME_MAX_HEIGHT = 220;
 const readTurn = (hash: string) => new URLSearchParams(hash.split('?')[1]).get('turn');
 const readConversation = (hash: string) => new URLSearchParams(hash.split('?')[1]).get('conversation');
 
@@ -371,9 +372,52 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
     const observer = new ResizeObserver(() => {
       if (!target && scrollToBottom.current) container.scrollTop = container.scrollHeight;
     });
+    observer.observe(container);
     observer.observe(container.firstElementChild);
     return () => observer.disconnect();
   }, [target]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!root.dataset.embed) return;
+    const syncCompactIme = () => {
+      const vv = window.visualViewport;
+      const scale = vv?.scale ?? 1;
+      const layoutHeight = window.innerHeight;
+      const visualHeight = vv && vv.height > 0 && scale <= 1.05 ? vv.height : layoutHeight;
+      const effectiveHeight = Math.min(layoutHeight, visualHeight);
+      const compact = effectiveHeight > 0 && effectiveHeight <= COMPACT_EMBED_IME_MAX_HEIGHT;
+      if (compact) {
+        root.dataset.chatCompactIme = 'true';
+        if (vv && vv.height > 0 && scale <= 1.05 && vv.height < layoutHeight - 1) {
+          root.style.setProperty('--mote-chat-viewport-height', `${Math.round(vv.height)}px`);
+        } else {
+          root.style.removeProperty('--mote-chat-viewport-height');
+        }
+        const active = document.activeElement;
+        if (scale <= 1.05 && active && typeof (active as Element).closest === 'function' && (active as Element).closest('.chat-composer-area') && (window.scrollY !== 0 || (vv?.offsetTop ?? 0) > 0)) {
+          try { window.scrollTo(0, 0); } catch {}
+        }
+      } else {
+        delete root.dataset.chatCompactIme;
+        root.style.removeProperty('--mote-chat-viewport-height');
+      }
+    };
+    syncCompactIme();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', syncCompactIme);
+    window.addEventListener('orientationchange', syncCompactIme);
+    document.addEventListener('focusin', syncCompactIme);
+    vv?.addEventListener('resize', syncCompactIme);
+    return () => {
+      window.removeEventListener('resize', syncCompactIme);
+      window.removeEventListener('orientationchange', syncCompactIme);
+      document.removeEventListener('focusin', syncCompactIme);
+      vv?.removeEventListener('resize', syncCompactIme);
+      delete root.dataset.chatCompactIme;
+      root.style.removeProperty('--mote-chat-viewport-height');
+    };
+  }, []);
 
   useEffect(() => {
     if (!target) return;
@@ -691,6 +735,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
     </header>
     <div className="chat-viewport" ref={viewport} onScroll={event => {
       const element = event.currentTarget;
+      if (element.clientHeight === 0 && element.scrollHeight > 0) return;
       scrollToBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
       if (!head || restorePosition.current) return;
       const bounds = element.getBoundingClientRect();

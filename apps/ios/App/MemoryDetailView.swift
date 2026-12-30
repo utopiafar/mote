@@ -55,29 +55,29 @@ struct MemoryDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ZStack {
-            MoteDesignTokens.background.color
-                .ignoresSafeArea()
+        MoteAdaptiveScreen { layout in
+            ZStack {
+                MoteDesignTokens.background.color
+                    .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                topBar
-                ScrollView {
-                    detail
+                VStack(spacing: 0) {
+                    topBar(layout)
+                    ScrollView {
+                        detail
+                            .moteReadableColumn(maxWidth: layout.readingMaxWidth)
+                    }
+                    .scrollIndicators(.hidden)
                 }
-                .scrollIndicators(.hidden)
-            }
-            .padding(.top, 54)
-            .padding(.bottom, 34)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-            if let panel = model.panel {
-                panelLayer(panel)
+                if let panel = model.panel {
+                    panelLayer(panel, layout: layout)
+                }
             }
         }
-        .ignoresSafeArea(.container, edges: .vertical)
-        .statusBarHidden()
     }
 
-    private var topBar: some View {
+    private func topBar(_ layout: MoteAdaptiveLayout) -> some View {
         HStack(spacing: 0) {
             MoteIconButton(icon: .back, label: "返回", action: onBack)
                 .accessibilityIdentifier("memory-detail-back")
@@ -97,6 +97,7 @@ struct MemoryDetailView: View {
         }
         .padding(.horizontal, 6)
         .frame(height: 44)
+        .moteReadableColumn(maxWidth: layout.usesWideColumn ? layout.readingMaxWidth + 24 : .infinity)
     }
 
     private var detail: some View {
@@ -174,9 +175,9 @@ struct MemoryDetailView: View {
     }
 
     @ViewBuilder
-    private func panelLayer(_ panel: MemoryDetailModel.Panel) -> some View {
+    private func panelLayer(_ panel: MemoryDetailModel.Panel, layout: MoteAdaptiveLayout) -> some View {
         if panel == .correct {
-            ZStack(alignment: .top) {
+            ZStack(alignment: .bottom) {
                 scrim {
                     guard !model.saving else { return }
                     model.panel = nil
@@ -200,146 +201,133 @@ struct MemoryDetailView: View {
                         Task { await model.save(draft) }
                     }
                 )
-                .padding(.top, 62)
+                .frame(maxWidth: layout.usesWideColumn ? layout.sheetMaxWidth : .infinity)
+                .padding(.top, layout.isCompactHeight ? 8 : 20)
             }
-            .ignoresSafeArea()
         } else {
             ZStack(alignment: .bottom) {
                 scrim {
                     if !model.deleting { model.panel = nil }
                 }
                 switch panel {
-                case .more: moreSheet
-                case .history: historySheet
-                case .info: infoSheet
-                case .delete: deleteSheet
+                case .more: moreSheet(layout)
+                case .history: historySheet(layout)
+                case .info: infoSheet(layout)
+                case .delete: deleteSheet(layout)
                 case .correct: EmptyView()
                 }
             }
-            .ignoresSafeArea()
         }
     }
 
-    private var moreSheet: some View {
+    private func moreSheet(_ layout: MoteAdaptiveLayout) -> some View {
         MoteBottomSheet {
-            VStack(spacing: 12) {
-                MoteGroup {
-                    MoteRow(icon: .compose, title: MemoryDetailCopy.moreItems[0]) {
-                        model.panel = .correct
-                    }
-                    .accessibilityIdentifier("memory-more-correct")
-                    MoteRow(icon: .history, title: MemoryDetailCopy.moreItems[1], topDivider: true) {
-                        model.panel = .history
-                    }
-                    .accessibilityIdentifier("memory-more-history")
-                    MoteRow(icon: .clock, title: MemoryDetailCopy.moreItems[2], topDivider: true) {
-                        model.panel = .info
-                    }
-                    .accessibilityIdentifier("memory-more-info")
-                }
-                MoteGroup {
-                    Button {
-                        model.panel = .delete
-                    } label: {
-                        HStack(spacing: 12) {
-                            MoteIcon(.trash, size: 20)
-                            Text(MemoryDetailCopy.moreItems[3])
-                                .font(MoteFont.body)
-                            Spacer(minLength: 0)
+            MoteSheetBody(maxHeight: layout.sheetMaxHeight) {
+                VStack(spacing: 12) {
+                    MoteGroup {
+                        MoteRow(icon: .compose, title: MemoryDetailCopy.moreItems[0]) {
+                            model.panel = .correct
                         }
-                        .foregroundStyle(MoteDesignTokens.danger.color)
+                        .accessibilityIdentifier("memory-more-correct")
+                        MoteRow(icon: .history, title: MemoryDetailCopy.moreItems[1], topDivider: true) {
+                            model.panel = .history
+                        }
+                        .accessibilityIdentifier("memory-more-history")
+                        MoteRow(icon: .clock, title: MemoryDetailCopy.moreItems[2], topDivider: true) {
+                            model.panel = .info
+                        }
+                        .accessibilityIdentifier("memory-more-info")
+                    }
+                    MoteGroup {
+                        Button {
+                            model.panel = .delete
+                        } label: {
+                            HStack(spacing: 12) {
+                                MoteIcon(.trash, size: 20)
+                                Text(MemoryDetailCopy.moreItems[3])
+                                    .font(MoteFont.body)
+                                Spacer(minLength: 0)
+                            }
+                            .foregroundStyle(MoteDesignTokens.danger.color)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: MoteMetrics.touchTarget)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("memory-more-delete")
+                    }
+                }
+                .padding(.horizontal, MoteMetrics.pageMargin)
+                .padding(.top, 8)
+                .padding(.bottom, 20)
+            }
+        }
+    }
+
+    private func historySheet(_ layout: MoteAdaptiveLayout) -> some View {
+        MoteBottomSheet {
+            sheetHeader(MemoryDetailCopy.moreItems[1])
+            MoteSheetBody(maxHeight: layout.sheetMaxHeight - 64) {
+                MoteGroup {
+                    ForEach(Array(content.versions.enumerated()), id: \.element.id) { index, version in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(version.statement)
+                                .font(.system(size: 16))
+                                .foregroundStyle(version.isCurrent
+                                                 ? MoteDesignTokens.ink.color
+                                                 : MoteDesignTokens.muted.color)
+                                .frame(maxWidth: .infinity, minHeight: 22, alignment: .topLeading)
+                            Text(version.subtitle)
+                                .font(MoteFont.secondary)
+                                .foregroundStyle(MoteDesignTokens.muted.color)
+                                .frame(maxWidth: .infinity, minHeight: 19, alignment: .topLeading)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .frame(minHeight: MoteMetrics.touchTarget)
+                        .overlay(alignment: .top) {
+                            if index > 0 {
+                                Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, MoteMetrics.pageMargin)
+                .padding(.top, 9)
+                .padding(.bottom, 20)
+            }
+        }
+    }
+
+    private func infoSheet(_ layout: MoteAdaptiveLayout) -> some View {
+        MoteBottomSheet {
+            sheetHeader(MemoryDetailCopy.moreItems[2])
+            MoteSheetBody(maxHeight: layout.sheetMaxHeight - 64) {
+                MoteGroup {
+                    ForEach(Array(content.info.enumerated()), id: \.element.id) { index, row in
+                        HStack(spacing: 12) {
+                            Text(row.label)
+                                .font(MoteFont.body)
+                                .foregroundStyle(MoteDesignTokens.ink.color)
+                            Spacer(minLength: 0)
+                            Text(row.value)
+                                .font(MoteFont.body)
+                                .foregroundStyle(MoteDesignTokens.muted.color)
+                        }
                         .padding(.horizontal, 14)
                         .frame(minHeight: MoteMetrics.touchTarget)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("memory-more-delete")
-                }
-            }
-            .padding(.horizontal, MoteMetrics.pageMargin)
-            .padding(.top, 8)
-            .padding(.bottom, 40)
-        }
-    }
-
-    private var historySheet: some View {
-        VStack(spacing: 0) {
-            sheetGrab
-            sheetHeader(MemoryDetailCopy.moreItems[1])
-            MoteGroup {
-                ForEach(Array(content.versions.enumerated()), id: \.element.id) { index, version in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(version.statement)
-                            .font(.system(size: 16))
-                            .foregroundStyle(version.isCurrent
-                                             ? MoteDesignTokens.ink.color
-                                             : MoteDesignTokens.muted.color)
-                            .frame(maxWidth: .infinity, minHeight: 22, alignment: .topLeading)
-                        Text(version.subtitle)
-                            .font(MoteFont.secondary)
-                            .foregroundStyle(MoteDesignTokens.muted.color)
-                            .frame(maxWidth: .infinity, minHeight: 19, alignment: .topLeading)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .frame(minHeight: MoteMetrics.touchTarget)
-                    .overlay(alignment: .top) {
-                        if index > 0 {
-                            Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
+                        .overlay(alignment: .top) {
+                            if index > 0 {
+                                Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
+                            }
                         }
                     }
                 }
+                .padding(.horizontal, MoteMetrics.pageMargin)
+                .padding(.top, 6)
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, MoteMetrics.pageMargin)
-            .padding(.top, 9)
-            .padding(.bottom, 40)
         }
-        .frame(maxWidth: .infinity)
-        .background(MoteDesignTokens.surfaceRaised.color)
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: MoteMetrics.sheetRadius,
-                topTrailingRadius: MoteMetrics.sheetRadius
-            )
-        )
-    }
-
-    private var infoSheet: some View {
-        VStack(spacing: 0) {
-            sheetGrab
-            sheetHeader(MemoryDetailCopy.moreItems[2])
-            MoteGroup {
-                ForEach(Array(content.info.enumerated()), id: \.element.id) { index, row in
-                    HStack(spacing: 12) {
-                        Text(row.label)
-                            .font(MoteFont.body)
-                            .foregroundStyle(MoteDesignTokens.ink.color)
-                        Spacer(minLength: 0)
-                        Text(row.value)
-                            .font(MoteFont.body)
-                            .foregroundStyle(MoteDesignTokens.muted.color)
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: MoteMetrics.touchTarget)
-                    .overlay(alignment: .top) {
-                        if index > 0 {
-                            Rectangle().fill(MoteDesignTokens.hair.color).frame(height: 1)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, MoteMetrics.pageMargin)
-            .padding(.top, 6)
-            .padding(.bottom, 40)
-        }
-        .frame(maxWidth: .infinity)
-        .background(MoteDesignTokens.surfaceRaised.color)
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: MoteMetrics.sheetRadius,
-                topTrailingRadius: MoteMetrics.sheetRadius
-            )
-        )
     }
 
     private var sheetGrab: some View {
@@ -365,71 +353,65 @@ struct MemoryDetailView: View {
         .frame(height: 44)
     }
 
-    private var deleteSheet: some View {
-        VStack(spacing: 13) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(MemoryDetailCopy.deleteTitle)
-                    .font(MoteFont.section)
-                    .foregroundStyle(MoteDesignTokens.ink.color)
-                Text(MemoryDetailCopy.deleteMessage)
-                    .font(.system(size: 14))
-                    .lineSpacing(5)
-                    .foregroundStyle(MoteDesignTokens.muted.color)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
-            .padding(.bottom, 10)
+    private func deleteSheet(_ layout: MoteAdaptiveLayout) -> some View {
+        MoteBottomSheet {
+            VStack(spacing: 13) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(MemoryDetailCopy.deleteTitle)
+                        .font(MoteFont.section)
+                        .foregroundStyle(MoteDesignTokens.ink.color)
+                    Text(MemoryDetailCopy.deleteMessage)
+                        .font(.system(size: 14))
+                        .lineSpacing(5)
+                        .foregroundStyle(MoteDesignTokens.muted.color)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+                .padding(.bottom, 10)
 
-            if let error = model.deletionError {
-                Text(error)
-                    .font(MoteFont.secondary)
-                    .foregroundStyle(MoteDesignTokens.danger.color)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 4)
-            }
+                if let error = model.deletionError {
+                    Text(error)
+                        .font(MoteFont.secondary)
+                        .foregroundStyle(MoteDesignTokens.danger.color)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 4)
+                }
 
-            Button {
-                Task { await model.delete() }
-            } label: {
-                Text(model.deleting ? "正在删除…" : MemoryDetailCopy.deleteConfirm)
-                    .font(MoteFont.action)
-                    .foregroundStyle(MoteDesignTokens.danger.color)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: MoteMetrics.touchTarget)
-                    .background(MoteDesignTokens.fill.color, in: Capsule())
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(model.deleting)
-            .accessibilityIdentifier("memory-delete-confirm")
+                Button {
+                    Task { await model.delete() }
+                } label: {
+                    Text(model.deleting ? "正在删除…" : MemoryDetailCopy.deleteConfirm)
+                        .font(MoteFont.action)
+                        .foregroundStyle(MoteDesignTokens.danger.color)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: MoteMetrics.touchTarget)
+                        .background(MoteDesignTokens.fill.color, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.deleting)
+                .accessibilityIdentifier("memory-delete-confirm")
 
-            Button {
-                guard !model.deleting else { return }
-                model.panel = nil
-            } label: {
-                Text(MemoryDetailCopy.deleteCancel)
-                    .font(MoteFont.action)
-                    .foregroundStyle(MoteDesignTokens.ink.color)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: MoteMetrics.touchTarget)
-                    .background(MoteDesignTokens.fill.color, in: Capsule())
-                    .contentShape(Capsule())
+                Button {
+                    guard !model.deleting else { return }
+                    model.panel = nil
+                } label: {
+                    Text(MemoryDetailCopy.deleteCancel)
+                        .font(MoteFont.action)
+                        .foregroundStyle(MoteDesignTokens.ink.color)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: MoteMetrics.touchTarget)
+                        .background(MoteDesignTokens.fill.color, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.deleting)
+                .accessibilityIdentifier("memory-delete-cancel")
             }
-            .buttonStyle(.plain)
-            .disabled(model.deleting)
-            .accessibilityIdentifier("memory-delete-cancel")
+            .padding(.horizontal, MoteMetrics.pageMargin)
+            .padding(.top, 10)
+            .padding(.bottom, 20)
         }
-        .padding(.horizontal, MoteMetrics.pageMargin)
-        .padding(.top, 22)
-        .padding(.bottom, 42)
-        .frame(maxWidth: .infinity)
-        .background(MoteDesignTokens.surfaceRaised.color)
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: MoteMetrics.sheetRadius,
-                topTrailingRadius: MoteMetrics.sheetRadius
-            )
-        )
     }
 
     private func scrim(action: @escaping () -> Void) -> some View {
@@ -545,12 +527,13 @@ private struct MemoryCorrectionSheet: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(MoteDesignTokens.surfaceRaised.color)
-        .clipShape(
+        .background(
             UnevenRoundedRectangle(
                 topLeadingRadius: MoteMetrics.sheetRadius,
                 topTrailingRadius: MoteMetrics.sheetRadius
             )
+            .fill(MoteDesignTokens.surfaceRaised.color)
+            .ignoresSafeArea(edges: .bottom)
         )
         .sheet(item: $editing) { field in
             validityEditor(field)

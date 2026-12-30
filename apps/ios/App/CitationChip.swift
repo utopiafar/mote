@@ -10,15 +10,16 @@ import UIKit
 enum CitationChip {
     private static var cache: [String: UIImage] = [:]
 
-    static func image(number: Int, colorScheme: ColorScheme) -> UIImage {
-        let key = "\(colorScheme == .dark ? "dark" : "light").\(number)"
+    static func image(number: Int, colorScheme: ColorScheme, displayScale: CGFloat = 3) -> UIImage {
+        let scale = max(1, displayScale)
+        let key = "\(colorScheme == .dark ? "dark" : "light").\(number).\(Int(scale.rounded()))"
         if let cached = cache[key] { return cached }
-        let image = render(number: number, dark: colorScheme == .dark)
+        let image = render(number: number, dark: colorScheme == .dark, scale: scale)
         cache[key] = image
         return image
     }
 
-    private static func render(number: Int, dark: Bool) -> UIImage {
+    private static func render(number: Int, dark: Bool, scale: CGFloat) -> UIImage {
         let height: CGFloat = 18
         let font = UIFont.systemFont(ofSize: 11, weight: .semibold)
         let label = "\(number)" as NSString
@@ -34,7 +35,7 @@ enum CitationChip {
         let size = CGSize(width: chipWidth + margin * 2, height: height)
         let format = UIGraphicsImageRendererFormat.default()
         format.opaque = false
-        format.scale = UIScreen.main.scale
+        format.scale = scale
         return UIGraphicsImageRenderer(size: size, format: format).image { _ in
             color(MoteDesignTokens.tint, dark: dark).setFill()
             UIBezierPath(roundedRect: CGRect(x: margin, y: 0, width: chipWidth, height: height),
@@ -54,21 +55,23 @@ enum CitationChip {
 /// opacity with a 2pt left margin, sitting 2pt below the text baseline.
 @MainActor
 enum AnswerCaret {
-    private static var cache: [Bool: UIImage] = [:]
+    private static var cache: [String: UIImage] = [:]
 
-    static func image(colorScheme: ColorScheme) -> UIImage {
+    static func image(colorScheme: ColorScheme, displayScale: CGFloat = 3) -> UIImage {
         let dark = colorScheme == .dark
-        if let cached = cache[dark] { return cached }
+        let scale = max(1, displayScale)
+        let key = "\(dark).\(Int(scale.rounded()))"
+        if let cached = cache[key] { return cached }
         let format = UIGraphicsImageRendererFormat.default()
         format.opaque = false
-        format.scale = UIScreen.main.scale
+        format.scale = scale
         let image = UIGraphicsImageRenderer(size: CGSize(width: 10, height: 16), format: format).image { _ in
             let color = UIColor(MoteColorToken.color(hex: dark ? MoteDesignTokens.ink.dark : MoteDesignTokens.ink.light))
                 .withAlphaComponent(0.6)
             color.setFill()
             UIRectFill(CGRect(x: 2, y: 0, width: 8, height: 16))
         }
-        cache[dark] = image
+        cache[key] = image
         return image
     }
 }

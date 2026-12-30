@@ -2,8 +2,24 @@ import {webAppearance} from './appearance';
 import { UiPresentationHost, applyAppearanceTheme, desktopUiLayout, linearUiTheme, type UiLayoutProfile } from '@mote/shared/web-shell';
 import React, { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { isEmbeddedShell } from './native-bridge';
 import { revealWorkspaceFocus } from './workspace-focus';
 import { moteText } from '@mote/shared/i18n';
+
+type ColorScheme = 'light' | 'dark';
+
+function parseColorScheme(value: unknown): ColorScheme | null {
+  return value === 'light' || value === 'dark' ? value : null;
+}
+
+function readStoredEmbedTheme(): ColorScheme | null {
+  if (!isEmbeddedShell()) return null;
+  try {
+    return typeof sessionStorage !== 'undefined' ? parseColorScheme(sessionStorage.getItem('mote.embed.theme')) : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Trusted, compiled renderers receive presentation slots, never control session or job lifetimes. */
 export type WebShellProps = {
@@ -59,11 +75,27 @@ export function PresentationSurface({ navigation, toolbar, footer, children, hos
     listener();
   }), host.getSnapshot, host.getSnapshot);
   const [container] = useState(() => document.createElement('div'));
+  const [embedTheme, setEmbedTheme] = useState<{ scheme: ColorScheme | null; revision: number }>(() => ({
+    scheme: readStoredEmbedTheme(),
+    revision: 0,
+  }));
+  useLayoutEffect(() => {
+    if (!isEmbeddedShell() || typeof window === 'undefined') return;
+    const onEmbedTheme = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail;
+      const scheme = detail && typeof detail === 'object' ? parseColorScheme((detail as { scheme?: unknown }).scheme) : null;
+      if (!scheme) return;
+      try {
+        if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('mote.embed.theme', scheme);
+      } catch {}
+      setEmbedTheme(prev => ({ scheme, revision: prev.revision + 1 }));
+    };
+    window.addEventListener('mote:embed-theme', onEmbedTheme);
+    return () => window.removeEventListener('mote:embed-theme', onEmbedTheme);
+  }, []);
   useLayoutEffect(() => {
     const root = document.documentElement;
-    let embedTheme: string | null = null;
-    try { embedTheme = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('mote.embed.theme') : null; } catch {}
-    const activeScheme = embedTheme === 'light' || embedTheme === 'dark' ? embedTheme : appearance.scheme;
+    const activeScheme = (embedTheme.revision > 0 ? embedTheme.scheme : readStoredEmbedTheme()) ?? embedTheme.scheme ?? appearance.scheme;
     const restoreTheme=applyAppearanceTheme(root,snapshot.theme,activeScheme);
     root.dataset.uiTheme = snapshot.theme.id;
     root.dataset.uiLayout = snapshot.layout.id;
@@ -81,7 +113,7 @@ export function PresentationSurface({ navigation, toolbar, footer, children, hos
       if(previousThemeLabel===undefined)delete root.dataset.uiThemeLabel;else root.dataset.uiThemeLabel=previousThemeLabel;
       if(previousLayoutLabel===undefined)delete root.dataset.uiLayoutLabel;else root.dataset.uiLayoutLabel=previousLayoutLabel;
     };
-  }, [snapshot,appearance]);
+  }, [snapshot,appearance,embedTheme]);
   return <>
     <ShellBoundary key={snapshot.layout.id+'@'+snapshot.layout.version} renderer={snapshot.layout.implementation} slots={{layout:snapshot.layout,navigation:navigation(snapshot.layout),toolbar,footer,content:<ContentOutlet container={container}/>}}/>
     {createPortal(children, container)}

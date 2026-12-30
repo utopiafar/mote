@@ -31,36 +31,39 @@ struct CaptureSyncView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            MoteDesignTokens.background.color
-                .ignoresSafeArea()
+        MoteAdaptiveScreen { layout in
+            ZStack(alignment: .bottom) {
+                MoteDesignTokens.background.color
+                    .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                backBar
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(CaptureSyncPresentation.title)
-                            .font(MoteFont.title)
-                            .tracking(-0.55)
-                            .foregroundStyle(MoteDesignTokens.ink.color)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 18)
+                VStack(spacing: 0) {
+                    backBar
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(CaptureSyncPresentation.title)
+                                .font(MoteFont.title)
+                                .tracking(-0.55)
+                                .foregroundStyle(MoteDesignTokens.ink.color)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 20)
+                                .padding(.bottom, 18)
 
-                        sourceGroup
-                        sendGroup.padding(.top, 24)
-                        if presentation.storageText != nil || canPerform(.openStorage) {
-                            storageGroup.padding(.top, 24)
+                            sourceGroup
+                            sendGroup.padding(.top, 24)
+                            if presentation.storageText != nil || canPerform(.openStorage) {
+                                storageGroup.padding(.top, 24)
+                            }
                         }
+                        .moteReadableColumn(maxWidth: layout.readingMaxWidth)
+                        .padding(.bottom, 20)
                     }
-                    .padding(.bottom, 34)
+                    .scrollIndicators(.hidden)
                 }
-                .scrollIndicators(.hidden)
-            }
 
-            if showingAddSource {
-                addSourceLayer
-                    .transition(.opacity)
+                if showingAddSource {
+                    addSourceLayer(layout)
+                        .transition(.opacity)
+                }
             }
         }
         .animation(reduceMotion ? nil : MoteMotion.settle(showingAddSource ? MoteMotion.enter : MoteMotion.exit), value: showingAddSource)
@@ -243,7 +246,7 @@ struct CaptureSyncView: View {
         }
     }
 
-    private var addSourceLayer: some View {
+    private func addSourceLayer(_ layout: MoteAdaptiveLayout) -> some View {
         ZStack(alignment: .bottom) {
             scrimColor
                 .ignoresSafeArea()
@@ -267,32 +270,31 @@ struct CaptureSyncView: View {
                 .padding(.trailing, 4)
                 .frame(height: 44)
 
-                MoteGroup {
-                    ForEach(Array(availableAddKinds.enumerated()), id: \.element) { index, kind in
-                        CaptureSyncRow(
-                            icon: icon(for: kind),
-                            title: kind.title,
-                            subtitle: nil,
-                            subtitleTone: .normal,
-                            topDivider: index > 0,
-                            minHeight: 48,
-                            action: {
-                                showingAddSource = false
-                                onAction(kind.opensExternal ? .openCentralSources : .addSource(kind))
+                MoteSheetBody(maxHeight: layout.sheetMaxHeight - 64) {
+                    MoteGroup {
+                        ForEach(Array(availableAddKinds.enumerated()), id: \.element) { index, kind in
+                            CaptureSyncRow(
+                                icon: icon(for: kind),
+                                title: kind.title,
+                                subtitle: nil,
+                                subtitleTone: .normal,
+                                topDivider: index > 0,
+                                minHeight: 48,
+                                action: {
+                                    showingAddSource = false
+                                    onAction(kind.opensExternal ? .openCentralSources : .addSource(kind))
+                                }
+                            ) {
+                                MoteIcon(kind.opensExternal ? .external : .chev, size: 16)
+                                    .foregroundStyle(MoteDesignTokens.muted.color)
                             }
-                        ) {
-                            MoteIcon(kind.opensExternal ? .external : .chev, size: 16)
-                                .foregroundStyle(MoteDesignTokens.muted.color)
                         }
                     }
+                    .padding(.horizontal, MoteMetrics.pageMargin)
+                    .padding(.top, 8)
+                    .padding(.bottom, 20)
                 }
-                .padding(.horizontal, MoteMetrics.pageMargin)
-                .padding(.top, 8)
-
-                Color.clear
-                    .frame(height: 40)
             }
-            .ignoresSafeArea(edges: .bottom)
             .accessibilityAddTraits(.isModal)
         }
     }

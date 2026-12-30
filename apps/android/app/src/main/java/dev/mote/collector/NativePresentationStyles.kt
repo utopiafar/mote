@@ -8,11 +8,19 @@ import android.graphics.drawable.StateListDrawable
 import android.view.View
 import android.view.ViewGroup
 
-internal enum class NativeColorRole(val key: String?) {
-    BACKGROUND("background"), SURFACE("surface"), SIDEBAR("sidebar"), INK("ink"), MUTED("muted"), ACCENT("accent"), TINT("tint"),
+internal enum class NativeColorRole(val key: String?, val fallbackKey: String? = null) {
+    BACKGROUND("background"), SURFACE("surface"), SIDEBAR("sidebar"),
+    SIDEBAR_INK("sidebar-ink", "ink"), SIDEBAR_MUTED("sidebar-muted", "muted"),
+    SIDEBAR_TINT("sidebar-tint", "tint"), SIDEBAR_BORDER("sidebar-border", "hair"),
+    INK("ink"), MUTED("muted"), ACCENT("accent"), TINT("tint"),
     BORDER("border"), CONTROL_BORDER("control-border"), DIVIDER("divider"), HAIR("hair"), FILL("fill"), SUCCESS("success"), WARNING("warning"), DANGER("danger"),
     SUCCESS_TINT("success-tint"), WARNING_TINT("warning-tint"), DANGER_TINT("danger-tint"), PRIMARY_BACKGROUND("primary-background"), PRIMARY_INK("primary-ink"), SURFACE_RAISED("surface-raised"), SURFACE_HOVER("surface-hover"), SURFACE_SUNKEN("surface-sunken"), ON_ACCENT("on-accent"), TRANSPARENT(null);
-    fun color(): Int = key?.let { Color.parseColor(NativeUiPacks.registry.theme().value(it)) } ?: Color.TRANSPARENT
+    fun color(): Int {
+        val lookup = key ?: return Color.TRANSPARENT
+        val theme = NativeUiPacks.registry.theme()
+        val raw = theme.tokens[lookup] ?: fallbackKey?.let(theme.tokens::get) ?: theme.value(lookup)
+        return Color.parseColor(raw)
+    }
 }
 internal enum class NativeFontRole(val key: String) {
     TITLE("font-title"), TITLE_MOBILE("font-title-mobile"), APPBAR("font-appbar"), SECTION("font-section"), ROW("font-row"), BODY("font-body"), SUPPORT("font-support"), META("font-meta"), ACTION("font-action");
