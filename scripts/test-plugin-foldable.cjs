@@ -127,10 +127,12 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     await until(s => document.querySelector(s)?.getBoundingClientRect().width > 0, selector);
     await frames();
   };
-  const resize = async (width, height, screenWidth = width, screenHeight = height) => {
-    await send('Emulation.setDeviceMetricsOverride', {
+  const setMetrics = (width, height, screenWidth = width, screenHeight = height) =>
+    send('Emulation.setDeviceMetricsOverride', {
       width, height, deviceScaleFactor: 1, screenWidth, screenHeight, mobile: Boolean(embed),
     });
+  const resize = async (width, height, screenWidth, screenHeight) => {
+    await setMetrics(width, height, screenWidth, screenHeight);
     // In mobile emulation an overflowing page can expand innerWidth beyond the
     // visible pane. Let the actual bounds/hit tests diagnose that overflow.
     await until((w, h, mobile) => mobile
@@ -233,7 +235,7 @@ async function journey({ route, embed = 'mobile', lang = 'zh-CN', platform = 'an
     assert.equal(await evaluate(() => document.documentElement.lang), lang);
     assert.equal(await evaluate(() => Boolean(document.querySelector('.main > .topbar'))), embed !== 'mobile');
     await bounded('interactions on ' + route, run({
-      evaluate, resize, insets, ready, until, frames, target, tap, type, insertText, enter, press, change, back, requests, duringRequest, readBack,
+      evaluate, resize, setMetrics, insets, ready, until, frames, target, tap, type, insertText, enter, press, change, back, requests, duringRequest, readBack,
     }), 20000);
     assert.deepEqual(errors, []);
   } catch (error) {
@@ -915,6 +917,49 @@ regression(climate, 'Duo calendar reflow keeps the full note and Save through un
   page => foldWhileEditing(page, duoCover, duoInner, duoRotated, duoCover, duoInner, duoCover), { platform: 'ios' });
 regression(climate, 'phone rotation with the keyboard open keeps both controls inside the short WebView',
   page => foldWhileEditing(page, phone, phoneLandscape, phone), { platform: 'ios' });
+
+regression(climate, 'Duo unfold with a negative visual height and stale offset keeps the note and Save reachable', async page => {
+  await startEditing(page, duoCover);
+  const before = await editorState(page);
+  checkEditing(page, [before]);
+  const detail = page.requests.find(r => r.method === 'GET' && r.path === '/api/climate-map/day/' + before.day);
+  assert.ok(detail);
+
+  // Chromium would otherwise anchor the focused input as the calendar shrinks.
+  // Keep the real reflow and shadow only the two broken WKWebView readings.
+  await page.evaluate(() => {
+    document.scrollingElement.style.overflowAnchor = 'none';
+    Object.defineProperties(visualViewport, {
+      height: { configurable: true, value: -45 },
+      offsetTop: { configurable: true, value: 98.3 },
+    });
+    // Measure before the animation frame can reveal the row.
+    window.addEventListener('resize', () => {
+      window.foldTop = window.noteField.getBoundingClientRect().top;
+    }, { once: true });
+  });
+  await page.frames();
+  await page.setMetrics(...duoInner);
+  await page.until((w, h) => innerWidth === w && innerHeight === h && window.foldTop !== undefined, ...duoInner);
+  await page.frames();
+  const fold = await page.evaluate(() => {
+    const state = { clippedTop: window.foldTop, top: window.noteField.getBoundingClientRect().top,
+      scrollY, height: visualViewport.height, offset: visualViewport.offsetTop };
+    delete visualViewport.height;
+    delete visualViewport.offsetTop;
+    return state;
+  });
+  assert.ok(fold.clippedTop < 0 && fold.height === -45, 'The fold must clip the editor ' + JSON.stringify(fold));
+  assert.ok(fold.top >= 0 && fold.top < fold.offset, 'Reveal without applying the stale pan ' + JSON.stringify(fold));
+  const after = await editorState(page);
+  assert.equal(after.scrollY, fold.scrollY, 'Restoring native measurements must not rescue the row');
+  assert.equal(after.day, before.day);
+  checkEditing(page, [after]);
+  await page.tap(saveNote, { scroll: false });
+  await page.ready('.cm-status-msg');
+  assert.deepEqual(writes(page.requests).map(r => [r.method, r.path, r.body.ownerNote]), [['PUT', detail.path, before.text]]);
+  assert.equal((await page.readBack(detail)).ownerNote, before.text);
+}, { platform: 'ios' });
 
 regression(climate, 'a small overlap with the keyboard requires revealing the entire row even if its center fits', async page => {
   await startEditing(page, cover);

@@ -163,21 +163,26 @@ function watchNoteInput(input: HTMLInputElement | null) {
   const lifetime = new window.AbortController();
   const { signal } = lifetime;
   let frame: number | undefined;
-  let rechecks: number[] = [];
   let interrupted = false;
   const canReveal = () => !interrupted && document.activeElement === input;
 
   const reveal = () => {
     frame = undefined;
     if (signal.aborted || !input.isConnected) return;
-    const offset = viewport?.offsetTop ?? 0;
-    const height = viewport?.height ?? window.innerHeight;
     const layoutHeight = document.documentElement.clientHeight || window.innerHeight;
+    if (layoutHeight <= 0) return;
+    // During a fold WKWebView can report a negative height and a stale pan
+    // offset even after the layout viewport has resized above the keyboard.
+    const visualHeight = viewport?.height ?? 0;
+    const visualTop = viewport?.offsetTop ?? 0;
+    const useVisual = Number.isFinite(visualHeight) && visualHeight > 0 && visualTop >= 0 && visualTop < layoutHeight;
+    const height = useVisual ? visualHeight : layoutHeight;
+    const offset = useVisual ? visualTop : 0;
 
     // Keep any extra scroll range through blur so a tap on Save isn't moved
     // between pointer down and click. Release it when the keyboard closes.
     if (height >= layoutHeight - 1 && split.style.marginBottom) split.style.removeProperty('margin-bottom');
-    if (!canReveal() || height <= 0) return;
+    if (!canReveal()) return;
 
     const margins = window.getComputedStyle(row);
     const top = Math.max(offset, parseFloat(margins.scrollMarginTop) || 0);
@@ -223,26 +228,14 @@ function watchNoteInput(input: HTMLInputElement | null) {
       frame = window.requestAnimationFrame(reveal);
     }
   };
-  const clearRechecks = () => {
-    for (const timer of rechecks) window.clearTimeout(timer);
-    rechecks.length = 0;
-  };
   const interrupt = () => {
     interrupted = true;
-    clearRechecks();
     if (frame !== undefined) window.cancelAnimationFrame(frame);
     frame = undefined;
   };
-  const onResize = () => {
+  const resume = () => {
     interrupted = false;
     schedule();
-    clearRechecks();
-    // WKWebView can restore the document scroll offset after the last resize
-    // without another visual viewport or box change. Only a new resize can
-    // restart these checks, never scrolling or our own ResizeObserver updates.
-    if (canReveal()) {
-      rechecks = [150, 400, 900].map(delay => window.setTimeout(schedule, delay));
-    }
   };
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : undefined;
   const content = split.closest('.content');
@@ -250,10 +243,7 @@ function watchNoteInput(input: HTMLInputElement | null) {
   observer?.observe(split);
   observer?.observe(drawer);
   observer?.observe(row);
-  input.addEventListener('focus', () => {
-    interrupted = false;
-    schedule();
-  }, { signal });
+  input.addEventListener('focus', resume, { signal });
   input.addEventListener('blur', interrupt, { signal });
   const gesture = { capture: true, passive: true, signal };
   window.addEventListener('pointerdown', interrupt, gesture);
@@ -262,9 +252,9 @@ function watchNoteInput(input: HTMLInputElement | null) {
   window.addEventListener('keydown', event => {
     if (event.key === 'PageUp' || event.key === 'PageDown') interrupt();
   }, gesture);
-  window.addEventListener('resize', onResize, { signal });
-  window.addEventListener('orientationchange', onResize, { signal });
-  viewport?.addEventListener('resize', onResize, { signal });
+  window.addEventListener('resize', resume, { signal });
+  window.addEventListener('orientationchange', resume, { signal });
+  viewport?.addEventListener('resize', resume, { signal });
   viewport?.addEventListener('scroll', schedule, { signal });
   return () => {
     lifetime.abort();
