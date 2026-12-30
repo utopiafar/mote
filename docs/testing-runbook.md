@@ -75,9 +75,13 @@ Electron UI and desktop fixture entrypoints must load `scripts/fixture-backgroun
 ```sh
 # Generated-fixture regression for hidden windows, real input, animation frames, screenshots and window rebuilds
 npm run test:background-ui
-# Settings / Activity Electron UI checks and Desktop profile restart flows
+# Settings / Activity Electron UI checks
 npm run test:settings-ui
 npm run test:activity-ui
+# Populated plugin pages in the embedded renderer and the Android WebView host
+npm run test:plugin-foldable
+apps/android/gradlew -p apps/android --no-daemon :app:testDebugUnitTest --tests 'dev.mote.collector.FoldableAdaptationTest.centralPlugin*'
+# Desktop profile restart flows
 npm run test:profiles -w @mote/desktop
 npm run test:central -w @mote/desktop
 ```

@@ -6,6 +6,7 @@ import type { LifePulseCounts, LifePulseDayEvidenceResponse, LifePulseEvidenceIt
 import { type Api, errorMessage } from '../../api';
 import { containDialogFocus } from '../../dialog-focus';
 import { Loading } from '../../Loading';
+import { useOverlayBack } from '../../useOverlayBack';
 import { useResource } from '../../useResource';
 import { clockTime } from './PulseCharts';
 import { metrics } from './PulseKpiStrip';
@@ -66,6 +67,7 @@ export function EvidenceDrawer({ api, data, selection, onOpen, onClose, onDay }:
     if (target.kind === 'card') setCardId(cardId === target.id ? '' : target.id);
     else open(`${target.kind}:${target.id}`);
   }
+  useOverlayBack(onClose);
   useLayoutEffect(() => containDialogFocus(panel.current!, document.activeElement as HTMLElement | null), []);
   return createPortal(<div className="lp-overlay" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
     <div ref={panel} className="lp-drawer" role="dialog" aria-modal="true" aria-label={title}

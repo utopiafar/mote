@@ -172,15 +172,15 @@ export function SpendingLedgerPage({ api, onOpen }: { api: Api; onOpen: (ref: st
     setFilters({});
     setMonth(next);
   };
-  const mutate = async (method: string, date: string, id?: string, body?: object) => {
+  const mutate = async (method: string, date: string, id?: string, body?: object, isCurrent = () => true) => {
     setActionError('');
     try {
       await api.request(base + 'entries' + (id ? '/' + encodeURIComponent(id) : ''), { method, body: JSON.stringify(body) });
       invalidateSummary(date);
-      if (method === 'POST') pickMonth(date.slice(0, 7));
+      if (method === 'POST' && isCurrent()) pickMonth(date.slice(0, 7));
       return true;
     } catch (err) {
-      setActionError(errorMessage(err));
+      if (isCurrent()) setActionError(errorMessage(err));
       return false;
     }
   };
@@ -270,7 +270,7 @@ export function SpendingLedgerPage({ api, onOpen }: { api: Api; onOpen: (ref: st
       {overlay === 'add' && <Panel title={moteText('记一笔')} close={close}>
         {actionError && <p role="alert">{actionError}</p>}
         <EntryForm date={filters.date ?? (month === current ? today : from)} currency={budgetCurrency} close={close}
-          submit={body => mutate('POST', body.date!, undefined, body)} />
+          submit={(body, isCurrent) => mutate('POST', body.date!, undefined, body, isCurrent)} />
       </Panel>}
       {detail && <EvidenceDrawer rows={detail} {...{ close, patch, onOpen }} error={actionError} />}
     </>}

@@ -62,9 +62,9 @@
 .sp-negative, .sp-danger { color: var(--mote-danger); }
 .sp-negative { background: var(--mote-danger-tint); }
 .sp-warm { color: var(--mote-warning); }
-.sp-filters { position: sticky; top: 62px; z-index: 4; background: var(--mote-background); padding: 8px 0; }
+.sp-filters { position: sticky; top: var(--plugin-top, 62px); z-index: 4; background: var(--mote-background); padding: 8px 0; }
 :root[data-embed="mobile"] .spending-plugin-page { padding: 0 0 24px; }
-:root[data-embed="mobile"] .sp-filters { top: 0; }
+:root[data-embed="mobile"] .sp-filters { top: 0; padding-top: max(8px, env(safe-area-inset-top)); }
 .sp-filters .sp-tonal { border-radius: var(--mote-radius-pill); }
 
 .sp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-gap); }
@@ -190,23 +190,29 @@
 
 /* Native modal focus management, with a side drawer on larger displays. */
 .sp-panel {
-  width: min(448px, calc(100vw - 24px)); max-width: 100vw; max-height: calc(100dvh - 32px);
+  --sp-safe-width: calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right));
+  --sp-top: max(env(safe-area-inset-top), var(--sp-view-top, 0px));
+  --sp-bottom: max(env(safe-area-inset-bottom), var(--sp-view-bottom, 0px));
+  --sp-safe-height: calc(100dvh - var(--sp-top) - var(--sp-bottom));
+  inset: var(--sp-top) env(safe-area-inset-right) var(--sp-bottom) env(safe-area-inset-left);
+  width: min(448px, calc(var(--sp-safe-width) - 24px)); max-width: var(--sp-safe-width); max-height: calc(var(--sp-safe-height) - 32px);
   padding: 0; border: 1px solid var(--mote-hair); border-radius: var(--mote-radius-panel);
-  color: var(--mote-ink); background: var(--mote-surface-raised); overflow: hidden;
+  color: var(--mote-ink); background: var(--mote-surface-raised); overflow: auto; overscroll-behavior: contain;
 }
 .sp-panel[open] { display: flex; flex-direction: column; }
 .sp-panel::backdrop { background: color-mix(in srgb, var(--mote-ink) 18%, transparent); }
 .sp-drawer {
-  margin: 0 0 0 auto; width: min(432px, 100vw); border-radius: 0; height: 100dvh; max-height: 100dvh;
+  margin: 0 0 0 auto; width: min(432px, var(--sp-safe-width)); border-radius: 0; height: var(--sp-safe-height); max-height: var(--sp-safe-height);
   animation: sp-slide var(--mote-motion-enter) var(--mote-motion-settle);
 }
 @keyframes sp-slide { from { transform: translateX(100%); } }
 @keyframes sp-lift { from { transform: translateY(100%); } }
 .sp-panel > :is(header,footer) { flex: none; padding: 14px 18px; }
-.sp-panel > header { border-bottom: 1px solid var(--mote-hair); }
-.sp-panel h2 { font-size: 17px; }
-.sp-panel > footer { border-top: 1px solid var(--mote-hair); padding-bottom: max(14px, env(safe-area-inset-bottom)); }
-.sp-panel-body { padding: 18px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.sp-panel > header { flex-wrap: nowrap; border-bottom: 1px solid var(--mote-hair); }
+.sp-panel > header button { flex: none; }
+.sp-panel h2 { min-width: 0; font-size: 17px; }
+.sp-panel > footer { border-top: 1px solid var(--mote-hair); }
+.sp-panel-body { min-height: 84px; padding: 18px; overflow-y: auto; scrollbar-width: thin; }
 .sp-panel-body summary { cursor: pointer; color: var(--mote-accent); font-size: 13px; }
 .sp-panel-body pre { background: var(--mote-surface-sunken); white-space: pre-wrap; padding: 12px; font: 11px/1.5 var(--mote-font-mono); }
 .sp-presets { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0 22px; }
@@ -252,7 +258,7 @@
   .sp-controls button { padding-inline: 8px; font-size: 12px; }
   .sp-actions button, .sp-widget-tools button { min-height: 36px; padding-inline: 8px; }
   .sp-drawer {
-    width: 100vw; height: 89dvh; margin: auto 0 0;
+    width: var(--sp-safe-width); height: 89dvh; margin: auto 0 0;
     border-radius: var(--mote-radius-panel-mobile) var(--mote-radius-panel-mobile) 0 0;
     animation-name: sp-lift;
   }
@@ -263,6 +269,11 @@
   .sp-parts .sp-grow { min-width: 104px; }
   .sp-widget-tools { margin-left: auto; }
   .sp-form input { font-size: 16px; }
+}
+@media (max-height: 360px) {
+  .sp-filters { position: static; }
+  .sp-panel > :is(header, footer) { padding-block: 8px; }
+  .sp-panel-body { padding-block: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .spending-plugin-page *, .spending-plugin-page *::after { transition: none; animation: none; }

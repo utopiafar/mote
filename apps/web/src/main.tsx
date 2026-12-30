@@ -47,6 +47,7 @@ import { offlineSwrCache, useOnlineStatus } from './offline-cache';
 import { getNativeBridge, invokePageNativeBackHandler, notifyNativeTheme, readNativeAuth, registerNativeBackHandler } from './native-bridge';
 import {useResource} from './useResource';
 import { intakePlugin } from './plugins/intake/lifecycle';
+import { bindClimateNoteOwner } from './plugins/climate-map/note-scope';
 import { clearSession,persistSession,readPeriod,savePeriod,type Period,readSessionLifetime,readStoredSession,saveSessionLifetime,type SessionLifetime } from "./session";
 import { ErrorNotice,LoginDialog } from './shell-primitives';
 import { Loading,LoadingLine,LoadingMark } from './Loading';
@@ -253,6 +254,11 @@ function App() {
     [connection, unauthorized],
   );
   apiRef.current=api;
+  React.useLayoutEffect(() => {
+    if (!api) return;
+    const generation = connectionGeneration.current;
+    return bindClimateNoteOwner(api, () => apiRef.current === api && generation === connectionGeneration.current);
+  }, [api]);
   const navState=useNavStateRead(api);
   const activePageEntry=webFeatures.page(page);
   const activeCollectionEntry=page==='archive'?webFeatures.collections().find(entry=>entry.id===archiveTab):undefined;
@@ -493,7 +499,7 @@ function App() {
         </header>}
       footer={null}
     >
-        <React.Suspense key={page} fallback={<div data-page-loading={page}><Loading/></div>}><div data-page={page} data-session={!connection?'signed-out':verified?'ready':error||verificationError?'verification-failed':'verifying'} aria-busy={Boolean(connection&&loading)} className={`content ${settingsContext?'settings-surface':''}`}>
+        <React.Suspense key={page} fallback={<div data-page-loading={page}><Loading/></div>}><div data-page={page} data-session={!connection?'signed-out':verified?'ready':error||verificationError?'verification-failed':'verifying'} data-standalone={activePageEntry?.standalone || undefined} aria-busy={Boolean(connection&&loading)} className={`content ${settingsContext?'settings-surface':''}`}>
           <React.Suspense fallback={null}>{(page!=='ask'||Boolean(evidenceId)||Boolean(quickNoteApi)||Boolean(clientLogin)||new URLSearchParams(routeHash.split('?')[1]??'').has('question'))&&<WorkspaceStyles/>}</React.Suspense>
           <div className="workspace-tools">
           {connection&&verified&&<WorkspaceNavigation page={page} onPage={onPage}/> }

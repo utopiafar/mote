@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, MessageCircle, Settings2, Sparkles } from 'lucide-react';
-import { moteText } from '@mote/shared/i18n';
+import { getLocale, moteText } from '@mote/shared/i18n';
 import { pageHash } from '@mote/shared/web-shell';
 import {
   CLIMATE_WEATHERS,
@@ -15,11 +15,14 @@ import {
   type ClimateYearResponse,
 } from '@mote/shared/climate-map';
 import { errorMessage, isAbortError, type Api } from '../../api';
+import { containDialogFocus } from '../../dialog-focus';
 import type { Page } from '../../navigation';
 import { Loading, LoadingText } from '../../Loading';
 import { resources } from '../../resource-cache';
 import { useEventsStream } from '../../lib/events-stream';
+import { useOverlayBack } from '../../useOverlayBack';
 import { useResource } from '../../useResource';
+import { climateNotes, type NoteState } from './note-scope';
 import {
   activityCategoryLabel,
   downloadPostcardPng,
@@ -63,6 +66,31 @@ function writeDayCache(api: Api, key: string, record: ClimateDayRecord): void {
 
 function dayCacheKey(tz: string, date: string): string {
   return `${tz}\u0000${date}`;
+}
+
+// Supplying a lifecycle signal replaces the API client's default deadline.
+function requestSignal(scope: AbortSignal): AbortSignal {
+  return AbortSignal.any([scope, AbortSignal.timeout(180_000)]);
+}
+
+function invalidatePeriods(api: Api) {
+  resources(api).invalidate(key => key.startsWith('/api/climate-map/month') || key.startsWith('/api/climate-map/year'));
+}
+
+async function writeDay(api: Api, tz: string, date: string, change: ClimateDayPatch | 'confirm',
+  signal: AbortSignal, current?: () => boolean) {
+  const path = `/api/climate-map/day/${encodeURIComponent(date)}`;
+  const request = requestSignal(signal);
+  const updated = change === 'confirm'
+    ? await api.request<ClimateDayRecord>(`${path}/confirm?tz=${encodeURIComponent(tz)}`, { method: 'POST', body: '{}', signal: request })
+    : await api.request<ClimateDayRecord>(path, { method: 'PUT', body: JSON.stringify({ ...change, timeZone: tz }), signal: request });
+  if (signal.aborted || (current && !current())) return;
+  getDayCache(api).delete(dayCacheKey(tz, date));
+  // A fast return may have already read the old day into a new drawer.
+  const page = climateNotes(api).page;
+  if (page?.timeZone === tz) return page.refresh(updated, signal);
+  invalidatePeriods(api);
+  return updated;
 }
 
 function climateMonthPath(year: number, month: number, tz: string): string {
@@ -124,6 +152,127 @@ function weekdayIndexOf(dateStr: string): number {
   return jsDay === 0 ? 6 : jsDay - 1;
 }
 
+// The calendar can change height above the same focused field even when the
+// drawer stays stacked. WKWebView doesn't anchor the field through that reflow.
+function watchNoteInput(input: HTMLInputElement | null) {
+  if (!input || typeof window.requestAnimationFrame !== 'function') return;
+  const row = input.parentElement!;
+  const drawer = input.closest<HTMLElement>('.cm-drawer')!;
+  const split = drawer.parentElement!;
+  const viewport = window.visualViewport;
+  const lifetime = new window.AbortController();
+  const { signal } = lifetime;
+  let frame: number | undefined;
+  let resizeRecheck: number | undefined;
+  let interrupted = false;
+  const canReveal = () => !interrupted && document.activeElement === input;
+
+  const reveal = () => {
+    frame = undefined;
+    if (signal.aborted || !input.isConnected) return;
+    const layoutHeight = document.documentElement.clientHeight || window.innerHeight;
+    if (layoutHeight <= 0) return;
+    // During a fold WKWebView can report a negative height and a stale pan
+    // offset even after the layout viewport has resized above the keyboard.
+    const visualHeight = viewport?.height ?? 0;
+    const visualTop = viewport?.offsetTop ?? 0;
+    const useVisual = Number.isFinite(visualHeight) && visualHeight > 0 && visualTop >= 0 && visualTop < layoutHeight;
+    const height = useVisual ? visualHeight : layoutHeight;
+    const offset = useVisual ? visualTop : 0;
+
+    // Keep any extra scroll range through blur so a tap on Save isn't moved
+    // between pointer down and click. Release it when the keyboard closes.
+    if (height >= layoutHeight - 1 && split.style.marginBottom) split.style.removeProperty('margin-bottom');
+    if (!canReveal()) return;
+
+    const margins = window.getComputedStyle(row);
+    const top = Math.max(offset, parseFloat(margins.scrollMarginTop) || 0);
+    const bottom = Math.min(offset + height, layoutHeight - (parseFloat(margins.scrollMarginBottom) || 0));
+    const room = bottom - top;
+    if (room <= 0) return;
+
+    // In phone landscape the safe portion of the visual viewport can be
+    // shorter than the usual touch target, even when 100dvh is unchanged.
+    if (room < parseFloat(margins.getPropertyValue('--mote-control-height-mobile'))) {
+      input.style.setProperty('--cm-note-space', `${Math.max(0, Math.floor(room) - 2)}px`);
+    } else if (input.style.getPropertyValue('--cm-note-space')) {
+      input.style.removeProperty('--cm-note-space');
+    }
+    const rect = row.getBoundingClientRect();
+    if (!rect.height || room < rect.height || (rect.top >= top && rect.bottom <= bottom)) return;
+
+    // Only move a clipped row. Allow for fractional scroll positions and the
+    // focus outline, even when there is very little space above the keyboard.
+    const gap = Math.min(2, (room - rect.height) / 2);
+    let delta = rect.top < top ? rect.top - top - gap : rect.bottom - bottom + gap;
+
+    // In the split layout a sticky drawer can stay pinned while the calendar
+    // scrolls. Include that distance if the row needs to pass the sticky edge.
+    const stickyTop = parseFloat(window.getComputedStyle(drawer).top);
+    if (Number.isFinite(stickyTop)) {
+      const panel = drawer.getBoundingClientRect();
+      const bounds = split.getBoundingClientRect();
+      if (delta > 0 && panel.top - delta < stickyTop) delta += bounds.bottom - panel.bottom;
+      if (delta < 0 && panel.top - delta > stickyTop) delta += bounds.top - panel.top;
+    }
+    // Some keyboards only shrink the visual viewport. A short day may not
+    // have enough content below the note for the document to scroll that far.
+    const covered = layoutHeight - offset - height;
+    if (delta > 0 && covered > 1 && window.scrollY + delta > document.documentElement.scrollHeight - layoutHeight) {
+      split.style.marginBottom = `${Math.ceil(covered)}px`;
+    }
+    window.scrollBy({ top: delta < 0 ? Math.floor(delta) : Math.ceil(delta), behavior: 'instant' });
+  };
+
+  const schedule = () => {
+    if (!signal.aborted && frame === undefined && (canReveal() || split.style.marginBottom)) {
+      frame = window.requestAnimationFrame(reveal);
+    }
+  };
+  const interrupt = () => {
+    interrupted = true;
+    window.clearTimeout(resizeRecheck);
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    frame = undefined;
+  };
+  const resume = (event: Event) => {
+    interrupted = false;
+    schedule();
+    // WKWebView can keep scrolling the document as the split keyboard settles
+    // without another visual viewport event. Recheck once after the last resize.
+    if (event.type === 'resize' && canReveal()) {
+      window.clearTimeout(resizeRecheck);
+      resizeRecheck = window.setTimeout(schedule, 500);
+    }
+  };
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : undefined;
+  const content = split.closest('.content');
+  if (content) observer?.observe(content, { box: 'border-box' });
+  observer?.observe(split);
+  observer?.observe(drawer);
+  observer?.observe(row);
+  input.addEventListener('focus', resume, { signal });
+  input.addEventListener('blur', interrupt, { signal });
+  const gesture = { capture: true, passive: true, signal };
+  window.addEventListener('pointerdown', interrupt, gesture);
+  window.addEventListener('touchmove', interrupt, gesture);
+  window.addEventListener('wheel', interrupt, gesture);
+  window.addEventListener('keydown', event => {
+    if (event.key === 'PageUp' || event.key === 'PageDown') interrupt();
+  }, gesture);
+  window.addEventListener('resize', resume, { signal });
+  window.addEventListener('orientationchange', resume, { signal });
+  viewport?.addEventListener('resize', resume, { signal });
+  viewport?.addEventListener('scroll', schedule, { signal });
+  return () => {
+    lifetime.abort();
+    interrupt();
+    observer?.disconnect();
+    input.style.removeProperty('--cm-note-space');
+    split.style.removeProperty('margin-bottom');
+  };
+}
+
 function MixBar({ mix, tall = false }: { mix: ClimateDayRecord['activityMix']; tall?: boolean }) {
   const total = mix.create + mix.collab + mix.life + mix.chores;
   if (total <= 0) return <div className="cm-mix-empty" />;
@@ -180,16 +329,28 @@ export function ClimateMapPage({
   const [dayLoadState, setDayLoadState] = useState<{ api: Api; tz: string; date: string; status: 'loading' | 'loaded' | 'error' } | null>(null);
 
   const [analyzing, setAnalyzing] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [savingOther, setSavingOther] = useState(false);
+  const noteScope = climateNotes(api);
+  const [noteSnapshot, setNoteSnapshot] = useState<NoteState & { api: Api }>();
+  const submittedNotes = noteSnapshot?.api === api ? noteSnapshot : noteScope;
+  const saving = savingOther || submittedNotes.pending.size > 0;
   const [error, setError] = useState('');
-  const [statusNote, setStatusNote] = useState('');
+  const [statusNote, setStatusNote] = useState<string | { date: string; ownerNote: string }>('');
 
   const [stampOpen, setStampOpen] = useState(false);
   const [stampWeather, setStampWeather] = useState<ClimateWeather>('flow');
   const [stampNote, setStampNote] = useState('');
-  const [noteDraft, setNoteDraft] = useState('');
+  const [drafts, setDrafts] = useState<{ api: Api; notes: Record<string, string> }>({ api, notes: {} });
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [postcardOpen, setPostcardOpen] = useState(false);
+  const postcard = useRef<HTMLDivElement>(null);
+  const showingPostcard = postcardOpen && !!yearData;
+  useOverlayBack(() => setPostcardOpen(false), showingPostcard);
+  useLayoutEffect(() => {
+    if (showingPostcard && postcard.current) {
+      return containDialogFocus(postcard.current, document.activeElement as HTMLElement | null);
+    }
+  }, [showingPostcard]);
 
   const weekdays = useMemo(
     () => [moteText('周一'), moteText('周二'), moteText('周三'), moteText('周四'), moteText('周五'), moteText('周六'), moteText('周日')],
@@ -197,14 +358,29 @@ export function ClimateMapPage({
   );
 
   const dayReqRef = useRef(0);
-  const noteDirtyDateRef = useRef<string | null>(null);
+  const drawer = useRef<HTMLElement>(null);
+  const revealOnSelection = useRef(false);
+  const activeDate = useRef(selectedDate);
+  const saveScope = useRef<AbortController | null>(null);
   const analyzeControllerRef = useRef<AbortController | null>(null);
   const ensuredMonthsRef = useRef(new Set<string>());
-  useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
+  useLayoutEffect(() => {
+    const scope = new AbortController();
+    saveScope.current = scope;
+    setSavingOther(false);
+    setAnalyzing(false);
+    setStatusNote('');
+    setStampOpen(false);
+    setStampNote('');
+    return () => {
+      scope.abort();
+      analyzeControllerRef.current?.abort();
+      dayReqRef.current++;
+    };
+  }, [api]);
 
   const loading = monthResource.loading && !monthData;
   const resourceError = monthResource.error ?? yearResource.error ?? settingsResource.error;
-  const displayError = error || (resourceError !== undefined && !isAbortError(resourceError) ? errorMessage(resourceError) : '');
 
   useEffect(() => {
     setError('');
@@ -220,7 +396,6 @@ export function ClimateMapPage({
         dayReqRef.current++;
         setDayDetail({ api, tz, date, record: cached });
         setDayLoadState({ api, tz, date, status: 'loaded' });
-        if (noteDirtyDateRef.current !== date) setNoteDraft(cached.ownerNote);
         return cached;
       }
     }
@@ -231,7 +406,6 @@ export function ClimateMapPage({
     writeDayCache(api, key, res);
     setDayDetail({ api, tz, date, record: res });
     setDayLoadState({ api, tz, date, status: 'loaded' });
-    if (noteDirtyDateRef.current !== date) setNoteDraft(res.ownerNote);
     return res;
   }, [api, tz]);
 
@@ -357,15 +531,43 @@ export function ClimateMapPage({
     ? dayDetail.record
     : (cachedSelectedDay ?? optimisticSelectedDay);
 
-  const selectDate = useCallback((date: string) => {
-    noteDirtyDateRef.current = null;
+  const notes: Record<string, string> = drafts.api === api ? drafts.notes : {};
+  const noteKey = dayCacheKey(tz, selectedDate);
+  const pendingNote = submittedNotes.pending.get(noteKey);
+  const rejectedNote = submittedNotes.rejected.get(noteKey);
+  const noteDraft = notes[selectedDate] ?? pendingNote?.ownerNote ?? rejectedNote?.ownerNote ?? selectedDay?.ownerNote ?? '';
+  const noteError = rejectedNote && rejectedNote.ownerNote === noteDraft ? rejectedNote.message : '';
+  const displayError = noteError || error || (resourceError !== undefined && !isAbortError(resourceError) ? errorMessage(resourceError) : '');
+  const statusMessage = typeof statusNote === 'string' ? statusNote
+    : !pendingNote && !rejectedNote && statusNote.date === selectedDate &&
+      notes[selectedDate] === undefined && statusNote.ownerNote === selectedDay?.ownerNote
+      ? moteText('手记已保存') : '';
+
+  // Only an explicit calendar action should jump to the drawer header.
+  const revealDrawer = () => {
+    const node = drawer.current;
+    if (node && node.ownerDocument.defaultView?.getComputedStyle(node).position === 'static') {
+      node.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+    }
+  };
+  useLayoutEffect(() => {
+    activeDate.current = selectedDate;
+    setStatusNote(current => typeof current === 'string' ? current : '');
+    if (revealOnSelection.current) {
+      revealOnSelection.current = false;
+      revealDrawer();
+    }
+  }, [selectedDate]);
+
+  const selectDate = (date: string, reveal = true) => {
+    if (date === selectedDate) {
+      if (reveal) revealDrawer();
+      return;
+    }
+    revealOnSelection.current = reveal;
     setEvidenceOpen(false);
     setSelectedDate(date);
-    const cached = getDayCache(api).get(dayCacheKey(tz, date));
-    const immediate = cached ?? optimisticDayFromSummary(date, monthData ?? undefined, yearData ?? undefined);
-    if (immediate) setNoteDraft(immediate.ownerNote);
-    else setNoteDraft('');
-  }, [api, tz, monthData, yearData]);
+  };
 
   useEffect(() => {
     if (!selectedDate) return;
@@ -374,12 +576,7 @@ export function ClimateMapPage({
       dayReqRef.current++;
       setDayDetail({ api, tz, date: selectedDate, record: cached });
       setDayLoadState({ api, tz, date: selectedDate, status: 'loaded' });
-      if (noteDirtyDateRef.current !== selectedDate) setNoteDraft(cached.ownerNote);
       return;
-    }
-    const immediate = optimisticDayFromSummary(selectedDate, monthData ?? undefined, yearData ?? undefined);
-    if (immediate && noteDirtyDateRef.current !== selectedDate) {
-      setNoteDraft(immediate.ownerNote);
     }
     const controller = new AbortController();
     setEvidenceOpen(false);
@@ -389,64 +586,104 @@ export function ClimateMapPage({
       }
     });
     return () => { controller.abort(); };
-    // Only fetch when selectedDate, owner api, or tz changes; monthData updates handle invalidation explicitly.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, tz, selectedDate, loadDay]);
 
-  const refreshViews = useCallback(async (targetDate?: string) => {
-    resources(api).invalidate(key => key.startsWith('/api/climate-map/month') || key.startsWith('/api/climate-map/year'));
-    if (targetDate) {
-      await loadDay(targetDate, { force: true }).catch(() => {});
+  const refreshViews = useCallback(async (targetDate: string | undefined, signal: AbortSignal) => {
+    invalidatePeriods(api);
+    if (targetDate && targetDate === activeDate.current) {
+      return loadDay(targetDate, { force: true, signal: requestSignal(signal) }).catch(() => null);
     }
   }, [api, loadDay]);
 
-  const patchDay = useCallback(async (date: string, patch: ClimateDayPatch, feedback?: string): Promise<boolean> => {
-    setSaving(true);
+  useLayoutEffect(() => {
+    const page = {
+      timeZone: tz,
+      sync(saved?: ClimateDayRecord) {
+        setNoteSnapshot({ api, pending: new Map(noteScope.pending), rejected: new Map(noteScope.rejected) });
+        if (saved && saved.date === activeDate.current) setStatusNote({ date: saved.date, ownerNote: saved.ownerNote });
+      },
+      async refresh(record: ClimateDayRecord, signal: AbortSignal) {
+        if (record.date === activeDate.current) {
+          dayReqRef.current++;
+          setDayDetail({ api, tz, date: record.date, record });
+        }
+        return (await refreshViews(record.date, signal)) ?? record;
+      },
+    };
+    noteScope.page = page;
+    page.sync();
+    return () => {
+      if (noteScope.page !== page) return;
+      noteScope.page = undefined;
+      if (!noteScope.owner) noteScope.pending.clear();
+    };
+  }, [api, tz, noteScope, refreshViews]);
+
+  const patchDay = useCallback(async (date: string, change: ClimateDayPatch | 'confirm', feedback?: string): Promise<boolean> => {
+    const { signal } = saveScope.current!;
+    const selection = activeDate.current;
+    setSavingOther(true);
     setError('');
+    setStatusNote('');
     try {
-      const updated = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(date)}`, {
-        method: 'PUT',
-        body: JSON.stringify({ ...patch, timeZone: tz }),
-      });
-      getDayCache(api).delete(dayCacheKey(tz, date));
-      if (noteDirtyDateRef.current === date) noteDirtyDateRef.current = null;
-      if (date === selectedDate) {
-        dayReqRef.current++;
-        setDayDetail({ api, tz, date, record: updated });
-        setNoteDraft(updated.ownerNote);
-      }
-      await refreshViews(date);
-      if (feedback) setStatusNote(feedback);
+      await writeDay(api, tz, date, change, signal);
+      if (signal.aborted) return false;
+      if (feedback && selection === activeDate.current) setStatusNote(feedback);
       return true;
     } catch (err) {
-      setError(errorMessage(err));
+      if (!signal.aborted) setError(errorMessage(err));
       return false;
     } finally {
-      setSaving(false);
+      if (!signal.aborted) setSavingOther(false);
     }
-  }, [api, tz, selectedDate, refreshViews]);
+  }, [api, tz]);
 
-  const confirmSelectedDay = useCallback(async () => {
-    if (!selectedDay) return;
-    const date = selectedDay.date;
-    setSaving(true);
+  // Keep the latest explicit submission for each day, separate from editable
+  // drafts. A submission stays pending through both the PUT and its detail read.
+  const submitNote = async (date: string, value: string) => {
+    const viewSignal = saveScope.current?.signal;
+    if (!noteScope.page || !viewSignal || viewSignal.aborted) return;
+    const { owner, pending, rejected } = noteScope;
+    const signal = owner?.signal ?? viewSignal;
+    const current = () => !signal.aborted && (!owner || owner.current());
+    const key = dayCacheKey(tz, date);
+    if (!current() || savingOther || pending.get(key)?.ownerNote === value) return;
+    const running = pending.size > 0;
+    pending.set(key, { date, timeZone: tz, ownerNote: value });
+    rejected.delete(key);
+    noteScope.page.sync();
     setError('');
-    try {
-      const updated = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(date)}/confirm?tz=${encodeURIComponent(tz)}`, {
-        method: 'POST',
-        body: '{}',
-      });
-      getDayCache(api).delete(dayCacheKey(tz, date));
-      dayReqRef.current++;
-      setDayDetail({ api, tz, date, record: updated });
-      await refreshViews(date);
-      setStatusNote(moteText('已确认当日状态'));
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setSaving(false);
+    setStatusNote('');
+    // The submission now supplies the field value. Subsequent typing stays
+    // local and always takes precedence over a late acknowledgement.
+    setDrafts(draft => {
+      if (draft.api !== api || draft.notes[date] !== value) return draft;
+      const remaining = { ...draft.notes };
+      delete remaining[date];
+      return { api, notes: remaining };
+    });
+    if (running) return;
+
+    while (pending.size && current()) {
+      const [dayKey, submission] = pending.entries().next().value!;
+      const { date: day, timeZone, ownerNote } = submission;
+      let updated: ClimateDayRecord | undefined;
+      let message = '';
+      try {
+        updated = await writeDay(api, timeZone, day, { ownerNote }, signal, current);
+      } catch (err) {
+        message = errorMessage(err);
+      }
+      if (!current()) return;
+      if (pending.get(dayKey) !== submission) continue;
+      pending.delete(dayKey);
+      // The server trims notes. Keep the draft if a refresh still shows an older revision.
+      const saved = updated && updated.ownerNote.trim() === ownerNote.trim();
+      if (!saved) rejected.set(dayKey, { ownerNote, message });
+      const page = noteScope.page;
+      if (page) page.sync(saved && page.timeZone === timeZone ? updated : undefined);
     }
-  }, [api, tz, selectedDay, refreshViews]);
+  };
 
   const runAnalyze = useCallback(async (body: { date?: string; year?: number; month?: number; force?: boolean }) => {
     analyzeControllerRef.current?.abort();
@@ -463,15 +700,18 @@ export function ClimateMapPage({
       });
       if (controller.signal.aborted) return;
       const cache = getDayCache(api);
+      let targetDate = body.date;
       if (body.date) {
         cache.delete(dayCacheKey(tz, body.date));
       } else if (body.year && body.month) {
-        const prefix = `${tz}\u0000${body.year}-${String(body.month).padStart(2, '0')}-`;
+        const monthPrefix = `${body.year}-${String(body.month).padStart(2, '0')}-`;
+        const prefix = dayCacheKey(tz, monthPrefix);
         for (const key of cache.keys()) {
           if (key.startsWith(prefix)) cache.delete(key);
         }
+        if (activeDate.current.startsWith(monthPrefix)) targetDate = activeDate.current;
       }
-      await refreshViews(body.date ?? selectedDate);
+      await refreshViews(targetDate, controller.signal);
       if (controller.signal.aborted) return;
       if (res.analyzed.length > 0) {
         setStatusNote(moteText('已更新 {0} 天气候切片', String(res.analyzed.length)));
@@ -488,23 +728,26 @@ export function ClimateMapPage({
         if (!controller.signal.aborted) setAnalyzing(false);
       }
     }
-  }, [api, tz, refreshViews, selectedDate]);
+  }, [api, tz, refreshViews]);
 
   const saveSettings = useCallback(async (patch: Partial<ClimateMapSettings>) => {
-    setSaving(true);
+    const { signal } = saveScope.current!;
+    setSavingOther(true);
     setError('');
     try {
       await api.request<ClimateMapSettings>('/api/climate-map/settings', {
         method: 'PUT',
         body: JSON.stringify(patch),
+        signal: requestSignal(signal),
       });
+      if (signal.aborted) return;
       getDayCache(api).clear();
       resources(api).invalidate(key => key === '/api/climate-map/settings');
-      await refreshViews(selectedDate);
+      await refreshViews(selectedDate, signal);
     } catch (err) {
-      setError(errorMessage(err));
+      if (!signal.aborted) setError(errorMessage(err));
     } finally {
-      setSaving(false);
+      if (!signal.aborted) setSavingOther(false);
     }
   }, [api, refreshViews, selectedDate]);
 
@@ -526,7 +769,7 @@ export function ClimateMapPage({
 
   const renderDrawer = () => {
     if (!selectedDay) {
-      return <aside className="cm-drawer"><div className="cm-tile-muted">{moteText('选择一天查看详情')}</div></aside>;
+      return <aside ref={drawer} className="cm-drawer"><div className="cm-tile-muted">{moteText('选择一天查看详情')}</div></aside>;
     }
     const isFuture = selectedDay.date > todayKey;
     const wd = weekdays[weekdayIndexOf(selectedDay.date)] ?? '';
@@ -558,7 +801,7 @@ export function ClimateMapPage({
 
     if (isFuture) {
       return (
-        <aside className="cm-drawer">
+        <aside ref={drawer} className="cm-drawer">
           <div className="cm-drawer-hero">
             <div>
               <div className="cm-drawer-date">{selectedDay.date}</div>
@@ -573,7 +816,7 @@ export function ClimateMapPage({
     }
 
     return (
-      <aside className="cm-drawer" aria-label={moteText('当日观测单')}>
+      <aside ref={drawer} className="cm-drawer" aria-label={moteText('当日观测单')}>
         <div
           className="cm-drawer-hero"
           style={{
@@ -597,7 +840,8 @@ export function ClimateMapPage({
           <span>{sourceText}</span>
           <div className="cm-actions">
             {selectedDay.source === 'inferred' && (
-              <button type="button" className="cm-btn primary" disabled={saving} onClick={() => void confirmSelectedDay()}>
+              <button type="button" className="cm-btn primary" disabled={saving}
+                onClick={() => void patchDay(selectedDay.date, 'confirm', moteText('已确认当日状态'))}>
                 {moteText('确认')}
               </button>
             )}
@@ -622,29 +866,27 @@ export function ClimateMapPage({
           <span className="cm-field-label">{moteText('个人手记')}</span>
           <div className="cm-field-row">
             <input
+              ref={watchNoteInput}
               type="text"
               className="cm-input"
               value={noteDraft}
+              readOnly={savingOther}
               placeholder={moteText('记一句这天的感受')}
               onChange={event => {
-                noteDirtyDateRef.current = selectedDay.date;
-                setNoteDraft(event.target.value);
+                const value = event.target.value;
+                setDrafts(current => ({ api, notes: { ...(current.api === api ? current.notes : {}), [selectedDay.date]: value } }));
               }}
               onKeyDown={event => {
-                if (event.key === 'Enter') {
-                  void patchDay(selectedDay.date, {
-                    ownerNote: noteDraft,
-                  }, moteText('手记已保存'));
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing && !event.repeat) {
+                  void submitNote(selectedDay.date, noteDraft);
                 }
               }}
             />
             <button
               type="button"
               className="cm-btn"
-              disabled={saving}
-              onClick={() => void patchDay(selectedDay.date, {
-                ownerNote: noteDraft,
-              }, moteText('手记已保存'))}
+              disabled={savingOther || pendingNote?.ownerNote === noteDraft}
+              onClick={() => void submitNote(selectedDay.date, noteDraft)}
             >
               {moteText('保存')}
             </button>
@@ -660,6 +902,7 @@ export function ClimateMapPage({
             <input
               type="range"
               className="cm-range"
+              disabled={saving}
               min={10}
               max={100}
               value={selectedDay.energy ?? 60}
@@ -667,8 +910,7 @@ export function ClimateMapPage({
                 const value = Number(event.target.value);
                 setDayDetail({ api, tz, date: selectedDay.date, record: { ...selectedDay, energy: value } });
               }}
-              onMouseUp={event => void patchDay(selectedDay.date, { energy: Number(event.currentTarget.value) })}
-              onTouchEnd={event => void patchDay(selectedDay.date, { energy: Number(event.currentTarget.value) })}
+              onPointerUp={event => void patchDay(selectedDay.date, { energy: Number(event.currentTarget.value) })}
             />
             <div className="cm-field-label">
               <span>{moteText('日程气压')}</span>
@@ -1455,7 +1697,7 @@ export function ClimateMapPage({
               if (ok) {
                 setStampNote('');
                 setStampOpen(false);
-                selectDate(todayKey);
+                if (activeDate.current === selectedDate) selectDate(todayKey, false);
               }
             }}
           >
@@ -1465,19 +1707,30 @@ export function ClimateMapPage({
       )}
 
       {displayError && <p className="notice error" role="alert">{displayError}</p>}
-      {statusNote && !displayError && <div className="cm-status-msg" role="status">{statusNote}</div>}
+      {statusMessage && !displayError && <div className="cm-status-msg" role="status">{statusMessage}</div>}
 
-      {tab === 'month' && renderMonthTab()}
-      {tab === 'year' && renderYearTab()}
-      {tab === 'widgets' && renderWidgetsTab()}
-      {tab === 'settings' && renderSettingsTab()}
+      <div className="cm-view">
+        {tab === 'month' && renderMonthTab()}
+        {tab === 'year' && renderYearTab()}
+        {tab === 'widgets' && renderWidgetsTab()}
+        {tab === 'settings' && renderSettingsTab()}
+      </div>
 
       {postcardOpen && yearData && (
         <div className="cm-modal-backdrop" role="dialog" aria-modal="true" aria-label={moteText('年度明信片')} onClick={() => setPostcardOpen(false)}>
-          <div className="cm-modal" onClick={event => event.stopPropagation()}>
+          <div ref={postcard} className="cm-modal" onClick={event => event.stopPropagation()}
+            onKeyDown={event => {
+              if (event.key === 'Escape') {
+                event.stopPropagation();
+                setPostcardOpen(false);
+              }
+            }}>
             <div className="cm-ribbon-head">
               <strong>{moteText('{0} 年度气候明信片', String(yearData.year))}</strong>
-              <button type="button" className="cm-btn" onClick={() => setPostcardOpen(false)}>{moteText('关闭')}</button>
+              <button type="button" className="cm-btn" onClick={() => setPostcardOpen(false)}>
+                {/* The shared English translation of 关闭 is the switch state “Off”. */}
+                {getLocale() === 'zh-CN' ? moteText('关闭') : moteText('收起')}
+              </button>
             </div>
             <div className="cm-postcard-frame">
               <div className="cm-ribbon-head">
@@ -1557,6 +1810,7 @@ const climateMapStyles = `
   gap: 16px;
   max-width: var(--mote-page-width, 1060px);
   width: 100%;
+  overflow-wrap: anywhere;
   margin: 0 auto;
   color: var(--mote-ink);
 }
@@ -1609,6 +1863,8 @@ const climateMapStyles = `
 
 .cm-segmented {
   display: inline-flex;
+  max-width: 100%;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
   padding: 3px;
@@ -1640,6 +1896,7 @@ const climateMapStyles = `
 
 .cm-actions {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
@@ -1650,7 +1907,8 @@ const climateMapStyles = `
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: var(--mote-control-height, 32px);
+  min-height: var(--mote-control-height, 32px);
+  max-width: 100%;
   padding: 0 12px;
   border-radius: var(--mote-radius-control, 8px);
   border: 1px solid var(--mote-border);
@@ -1668,7 +1926,7 @@ const climateMapStyles = `
   border-color: transparent;
 }
 .cm-btn.primary:hover:not(:disabled) { background: var(--mote-primary-hover); }
-.cm-btn.icon { width: 30px; height: 30px; padding: 0; }
+.cm-btn.icon { width: 30px; min-height: 30px; padding: 0; }
 
 .cm-stamp-bar {
   display: flex;
@@ -1730,15 +1988,21 @@ const climateMapStyles = `
   font: 400 13px/1.3 var(--mote-font);
 }
 .cm-input:focus { outline: 1px solid var(--mote-focus-ring); border-color: var(--mote-focus-ring); }
+@media (pointer: coarse) {
+  .cm-input { font-size: 16px; }
+}
 
+/* Measure the space left by the workspace and cutouts, keeping the fixed modal outside containment. */
+.cm-view { container: climate / inline-size; }
 .cm-split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
 
 .cm-main {
+  container: calendar / inline-size;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1768,6 +2032,7 @@ const climateMapStyles = `
 
 .cm-month-nav {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -1789,7 +2054,7 @@ const climateMapStyles = `
 }
 
 .cm-weekdays {
-  display: grid;
+  display: none;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 8px;
   font-size: 12px;
@@ -1799,12 +2064,13 @@ const climateMapStyles = `
 
 .cm-grid {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 
 .cm-tile {
   position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -1836,6 +2102,7 @@ const climateMapStyles = `
 
 .cm-tile-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
@@ -1879,9 +2146,7 @@ const climateMapStyles = `
 .cm-tile-kw {
   font-size: 12px;
   font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .cm-tile-muted { font-size: 12px; color: var(--mote-muted); }
 .cm-tile-metric { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -1921,8 +2186,9 @@ const climateMapStyles = `
 
 /* Drawer */
 .cm-drawer {
-  position: sticky;
-  top: 16px;
+  --drawer-top: calc(var(--plugin-top, env(safe-area-inset-top)) + 16px);
+  scroll-margin-top: var(--drawer-top);
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1945,6 +2211,7 @@ const climateMapStyles = `
 .cm-drawer-weather { font-size: 13px; font-weight: 600; margin-top: 6px; }
 .cm-drawer-prov {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1970,12 +2237,23 @@ const climateMapStyles = `
 .cm-field { display: flex; flex-direction: column; gap: 6px; }
 .cm-field-label {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   font-size: 12px;
   color: var(--mote-muted);
 }
-.cm-field-row { display: flex; gap: 6px; }
+.cm-field-row {
+  display: flex;
+  gap: 6px;
+  scroll-margin-block: var(--plugin-top, env(safe-area-inset-top)) env(safe-area-inset-bottom);
+}
+.cm-field-row > .cm-btn { flex: none; white-space: nowrap; }
+@media (pointer: coarse), (max-width: 760px) {
+  .cm-field-row > .cm-input:focus {
+    min-height: min(var(--mote-control-height-mobile), var(--cm-note-space, 100dvh));
+  }
+}
 .cm-weather-picker {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1999,6 +2277,7 @@ const climateMapStyles = `
 .cm-range { width: 100%; accent-color: var(--mote-accent); }
 .cm-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .cm-act-item { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; }
+.cm-act-item span:last-child, .cm-ev-head span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .cm-act-time { color: var(--mote-muted); font-variant-numeric: tabular-nums; width: 38px; flex: none; }
 .cm-act-dot { width: 7px; height: 7px; border-radius: 999px; margin-top: 5px; flex: none; }
 .cm-ev-btn {
@@ -2016,6 +2295,7 @@ const climateMapStyles = `
 .cm-ev-btn:hover { color: var(--mote-ink); }
 .cm-ev-card {
   width: 100%;
+  white-space: normal;
   text-align: left;
   padding: 8px 10px;
   border-radius: 8px;
@@ -2027,7 +2307,8 @@ const climateMapStyles = `
 }
 .cm-ev-card:hover { border-color: var(--mote-accent); }
 .cm-ev-head { display: flex; justify-content: space-between; gap: 8px; font-weight: 500; }
-.cm-ev-excerpt { color: var(--mote-muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cm-ev-head > .cm-tile-muted { flex: none; }
+.cm-ev-excerpt { color: var(--mote-muted); margin-top: 2px; overflow-wrap: anywhere; }
 
 /* Year 365 Views */
 .cm-barcode-wrap { overflow-x: auto; }
@@ -2091,11 +2372,11 @@ const climateMapStyles = `
 .cm-heatmap-cell.dimmed { opacity: 0.14; }
 .cm-heatmap-cell.selected { outline: 2px solid var(--mote-ink); outline-offset: 1px; }
 
-.cm-seasons-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.cm-seasons-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .cm-season-bar { display: flex; gap: 1px; height: 14px; border-radius: 8px; overflow: hidden; background: var(--mote-surface-sunken); margin: 8px 0; }
 
 /* Devices & Widgets (K) */
-.cm-widgets-layout { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 20px; align-items: start; }
+.cm-widgets-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-items: start; }
 .cm-phone {
   border: 2px solid var(--mote-border);
   border-radius: 26px;
@@ -2125,8 +2406,8 @@ const climateMapStyles = `
   font-size: 12px;
 }
 .cm-phone-dot {
-  width: 28px;
-  height: 28px;
+  width: min(28px, 100%);
+  aspect-ratio: 1;
   margin: 0 auto;
   border-radius: 999px;
   display: inline-flex;
@@ -2151,7 +2432,7 @@ const climateMapStyles = `
 }
 .cm-phone-stamp-btn.active { border-color: var(--mote-accent); background: var(--mote-tint); }
 
-.cm-widget-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.cm-widget-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .cm-widget-card {
   padding: 16px;
   border-radius: 16px;
@@ -2163,10 +2444,10 @@ const climateMapStyles = `
   gap: 10px;
   min-height: 158px;
 }
-.cm-widget-wide { grid-column: span 2; min-height: auto; }
+.cm-widget-wide { grid-column: 1 / -1; min-height: auto; container: widget / inline-size; }
 .cm-mosaic { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 5px; }
 .cm-mosaic-cell { aspect-ratio: 1; border-radius: 5px; }
-.cm-week-strip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+.cm-week-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .cm-week-pill {
   padding: 8px 4px;
   border-radius: 12px;
@@ -2207,18 +2488,23 @@ const climateMapStyles = `
 .cm-modal-backdrop {
   position: fixed;
   inset: 0;
+  height: 100dvh;
   z-index: 60;
   background: rgba(0, 0, 0, 0.56);
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 16px;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
 .cm-modal {
   width: 100%;
   max-width: 660px;
+  min-height: 0;
   max-height: calc(100dvh - 32px);
   overflow-y: auto;
+  overscroll-behavior: contain;
   border-radius: 16px;
   border: 1px solid var(--mote-border);
   background: var(--mote-surface);
@@ -2227,7 +2513,11 @@ const climateMapStyles = `
   flex-direction: column;
   gap: 14px;
 }
+.cm-modal > * { flex: none; }
+.cm-modal > .cm-ribbon-head { flex-wrap: nowrap; }
+.cm-modal > .cm-ribbon-head button { flex: none; }
 .cm-postcard-frame {
+  container: postcard / inline-size;
   padding: 20px;
   border-radius: 14px;
   border: 1px solid var(--mote-border);
@@ -2237,7 +2527,10 @@ const climateMapStyles = `
   gap: 14px;
 }
 .cm-postcard-strip {
-  display: flex;
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(7, minmax(0, 1fr));
+  grid-auto-columns: minmax(0, 1fr);
   gap: 1px;
   height: 92px;
   padding: 4px;
@@ -2255,17 +2548,36 @@ const climateMapStyles = `
   color: var(--mote-muted);
 }
 
-@media (max-width: 960px) {
-  .cm-split { grid-template-columns: 1fr; }
-  .cm-drawer { position: static; }
-  .cm-widgets-layout { grid-template-columns: 1fr; }
-  .cm-widget-grid { grid-template-columns: 1fr; }
-  .cm-widget-wide { grid-column: auto; }
+@container climate (min-width: 800px) {
+  .cm-split { grid-template-columns: minmax(0, 1fr) clamp(280px, 32%, 320px); }
+  .cm-drawer { position: sticky; top: var(--drawer-top); }
+  .cm-widgets-layout { grid-template-columns: clamp(280px, 34%, 340px) minmax(0, 1fr); }
 }
-@media (max-width: 640px) {
-  .cm-weekdays { display: none; }
-  .cm-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .cm-seasons-grid { grid-template-columns: 1fr; }
+@container climate (min-width: 540px) {
+  .cm-widget-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container calendar (min-width: 490px) {
+  .cm-weekdays { display: grid; }
+  .cm-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+  .cm-seasons-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container calendar (max-width: 600px) {
+  .cm-grid, .cm-weekdays { gap: 5px; }
+  .cm-tile { padding-inline: 5px; }
+  .cm-tile .cm-tile-mid { flex-wrap: wrap; }
+}
+@container widget (min-width: 420px) {
+  .cm-week-strip { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+}
+@container widget (min-width: 300px) {
+  .cm-week-strip:lang(zh) { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+}
+@container widget (max-width: 252px) {
+  .cm-year-bar { gap: 0; }
+}
+/* Leave a full pixel per day. Smaller cards flow in chronological weeks. */
+@container postcard (min-width: 376px) {
+  .cm-postcard-strip { display: flex; gap: 0; }
 }
 
 `;

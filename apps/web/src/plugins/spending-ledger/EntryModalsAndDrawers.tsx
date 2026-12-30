@@ -10,7 +10,7 @@ export type EntryActions = {
   inspect: (rows: Row[]) => void;
 };
 type Submit = (body: { merchant: string; amount: number; currency: string; category: SpendingCategory;
-  itemSummary: string; date?: string; channel?: string }) => Promise<boolean>;
+  itemSummary: string; date?: string; channel?: string }, isCurrent: () => boolean) => Promise<boolean>;
 
 const statusLabel = (e: SpendingLedgerEntry) => e.status === 'confirmed' ? moteText('已确认')
   : e.status === 'ignored' ? moteText('已忽略') : moteText('待核对');
@@ -34,10 +34,13 @@ export function EntryForm({ entry, date, currency, close, submit }: {
     const merchant = field('merchant'), amount = Number(field('amount'));
     if (!merchant || !Number.isFinite(amount) || amount <= 0) return;
     setSaving(true);
+    // Back can dismiss this form and open another Add before the write finishes.
+    const isCurrent = () => form.isConnected;
     const ok = await submit({
       merchant, amount, currency: field('currency'), itemSummary: field('itemSummary'), category: field('category') as SpendingCategory,
       ...(!entry && { date: field('date'), channel: field('channel') || undefined }),
-    });
+    }, isCurrent);
+    if (!isCurrent()) return;
     if (ok) close();
     else setSaving(false);
   };
@@ -109,6 +112,11 @@ export function Ledger({ model, patch, inspect, remove }: EntryActions & { model
     if (a.rated !== b.rated) return a.rated ? -1 : 1;
     return (sort === 'high' ? -1 : 1) * (a.value - b.value);
   });
+  // Keep the keyed editor and its pending submit together while a filter hides
+  // the row. Cancel or editing another row still disconnects the original form.
+  const visible = rows.slice(0, limit);
+  const hiddenEdit = editing && !visible.some(e => e.id === editing)
+    ? model.focused.find(e => e.id === editing) : undefined;
   return <section id="sp-ledger" className="sp-card sp-list">
     <div className="sp-between"><h2>{moteText('消费流水')} <small>{countLabel(rows.length)}</small></h2>
       <Segments value={status} options={[[ 'all', moteText('全部') ], ['detected', moteText('待核对')], ['confirmed', moteText('已确认')]]}
@@ -122,7 +130,7 @@ export function Ledger({ model, patch, inspect, remove }: EntryActions & { model
         <option value="high">{moteText('金额从高到低')}</option><option value="low">{moteText('金额从低到高')}</option>
       </select>
     </div>
-    {rows.slice(0, limit).map(e => <article key={e.id} className={'sp-row ' + e.status}>
+    {(hiddenEdit ? [...visible, hiddenEdit] : visible).map(e => <article key={e.id} hidden={e === hiddenEdit} className={'sp-row ' + e.status}>
       {editing === e.id ? <EntryForm entry={e} currency={e.currency} close={() => setEditing('')} submit={body => patch(e, body)} /> : <>
         <div className="sp-meta">
           <span className="sp-dot" style={{ background: categoryColor(e.category) }} />

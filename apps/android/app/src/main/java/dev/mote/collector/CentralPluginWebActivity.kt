@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
@@ -104,8 +105,7 @@ class CentralPluginWebActivity : MoteActivity() {
 
         webSlot = FrameLayout(this)
         root.addView(webSlot, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.moteInsets()
-        setContentView(root)
+        setContentView(PluginViewport(this, root))
 
         initWebView()
         if (!restoreWebSession(savedInstanceState)) {
@@ -193,7 +193,7 @@ class CentralPluginWebActivity : MoteActivity() {
             return
         }
         view.evaluateJavascript("window.__moteHandleBack ? !!window.__moteHandleBack() : false") { result ->
-            if (result?.trim() == "true") return@evaluateJavascript
+            if (view !== webView || isFinishing || isDestroyed || result?.trim() == "true") return@evaluateJavascript
             if (view.canGoBack()) {
                 view.goBack()
             } else {
@@ -312,7 +312,7 @@ class CentralPluginWebActivity : MoteActivity() {
             it.minimumHeight = moteDp(56)
             it.setPadding(moteDp(8), moteDp(4), moteDp(8), moteDp(4))
         }
-        webView?.requestLayout()
+        if (::root.isInitialized) root.requestLayout()
     }
 
     private fun syncEmbedTheme(view: WebView) {
@@ -453,5 +453,62 @@ class CentralPluginWebActivity : MoteActivity() {
                 .putExtra(EXTRA_EMBED_MODE, "shell")
             context.startActivity(intent)
         }
+    }
+}
+
+/** Keep the header and the live browser together in one unobstructed window pane. */
+private class PluginViewport(private val owner: MoteActivity, private val content: View) : FrameLayout(owner) {
+    private val pane = Rect()
+    private val location = IntArray(2)
+
+    init {
+        addView(content)
+        moteInsets()
+    }
+
+    private fun resolvePane(width: Int, height: Int) {
+        // moteInsets already accounts for system bars, cutouts and the visible IME.
+        pane.set(paddingLeft, paddingTop, width - paddingRight, height - paddingBottom)
+        val state = owner.currentAdaptiveWindowState()
+        val hinge = state.separatingHinge ?: return
+        getLocationInWindow(location)
+        val gap = state.dpToPx(AdaptiveWindowState.HINGE_BREATHING_DP)
+        if (hinge.orientation == HingeOrientation.VERTICAL) {
+            val left = hinge.bounds.left - location[0]
+            val right = hinge.bounds.right - location[0]
+            if (right <= pane.left || left >= pane.right) return
+            if (left - pane.left >= pane.right - right) pane.right = left - gap
+            else pane.left = right + gap
+        } else {
+            val top = hinge.bounds.top - location[1]
+            val bottom = hinge.bounds.bottom - location[1]
+            if (bottom <= pane.top || top >= pane.bottom) return
+            // Prefer a usable upper screen so raising the keyboard doesn't move the page.
+            val above = top - gap - pane.top
+            if (above >= state.dpToPx(240) || above >= pane.bottom - bottom - gap) pane.bottom = top - gap
+            else pane.top = bottom + gap
+        }
+    }
+
+    private fun measurePane() {
+        content.measure(
+            MeasureSpec.makeMeasureSpec(pane.width().coerceAtLeast(0), MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(pane.height().coerceAtLeast(0), MeasureSpec.EXACTLY),
+        )
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = getDefaultSize(suggestedMinimumWidth, widthMeasureSpec)
+        val height = getDefaultSize(suggestedMinimumHeight, heightMeasureSpec)
+        resolvePane(width, height)
+        measurePane()
+        setMeasuredDimension(width, height)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        // The origin in window coordinates can change between measure and layout.
+        resolvePane(right - left, bottom - top)
+        if (content.measuredWidth != pane.width() || content.measuredHeight != pane.height()) measurePane()
+        content.layout(pane.left, pane.top, pane.left + content.measuredWidth, pane.top + content.measuredHeight)
     }
 }
