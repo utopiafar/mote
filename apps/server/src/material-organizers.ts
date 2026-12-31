@@ -44,6 +44,7 @@ export interface MaterialOrganizerFile {
 export interface MaterialOrganizerReader {
   capture():Promise<CaptureRecord|undefined>;
   sourceHead():Promise<CaptureRecord|undefined>;
+  browserConversation():Promise<{records:CaptureRecord[]}>;
   codingSession():Promise<{records:CaptureRecord[]}>;
   screenGroup():Promise<{records:CaptureRecord[]}>;
   uiPageGroup():Promise<{records:CaptureRecord[]}>;
@@ -164,6 +165,22 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
     const row=await store.db.get("SELECT content_text AS capture_id,CASE WHEN current=false THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2",[group.sourceId,group.externalId]) as {capture_id:string;deleted:number}|undefined;
     return row&&!row.deleted&&(pinnedSourceHead===undefined||row.capture_id===pinnedSourceHead.id)?await permit(pinnedSourceHead??await capture(store,row.capture_id)):undefined;
   };
+  const browserConversation=async ()=>{
+    if(!group.sourceId||!group.sessionId||!group.deviceId||!group.route||!group.part)return {records:[]};
+    const first=Number(group.part)*BROWSER_PAGE;
+    const rows=await store.db.all<{id:string;uri:string}>(`SELECT i.id,i.uri FROM items i
+      JOIN connector_sync_state h ON h.kind='source_head' AND h.current AND h.content_text=i.id AND h.item_id=i.source_id
+      WHERE i.source_id=$1 AND i.device_id=$2 AND i.deleted_at IS NULL
+        AND i.fingerprint IS NOT NULL AND NOT i.privacy_excluded AND i.canonical_item_id IS NULL
+        AND i.provider_meta_json#>>'{browser,kind}'='message'
+        AND i.provider_meta_json#>>'{browser,sessionId}'=$3
+        AND (i.provider_meta_json#>>'{browser,order}')::bigint BETWEEN $4 AND $5
+      ORDER BY (i.provider_meta_json#>>'{browser,order}')::bigint,i.context_at,i.id LIMIT $6`,
+    [group.sourceId,group.deviceId,group.sessionId,first,first+BROWSER_PAGE-1,BROWSER_PAGE+1]);
+    // Conflicting order ranges must never turn a partial read into a complete transcript.
+    if(rows.length>BROWSER_PAGE)return {records:[]};
+    return permittedGroup(rows.filter(row=>digest(row.uri)===group.route));
+  };
   const codingSession=async ()=>{
     if(!group.sourceId||!group.provider||!group.projectKey||!group.sessionId)return {records:[]};
     const rows=await store.db.all(`SELECT c.id FROM items c JOIN connector_sync_state h ON h.kind='source_head' AND h.content_text=c.id
@@ -275,10 +292,10 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
       ORDER BY occurred_at ASC,id ASC LIMIT 256`,[group.deviceId,group.windowStart,group.windowEnd]) as {id:string}[];
     return permittedGroup(rows);
   };
-  return Object.freeze({capture:async ()=>group.captureId?await permit(await capture(store,group.captureId)):undefined,sourceHead,codingSession,screenGroup,uiPageGroup,mediaIntervals,activityWindow,file});
+  return Object.freeze({capture:async ()=>group.captureId?await permit(await capture(store,group.captureId)):undefined,sourceHead,browserConversation,codingSession,screenGroup,uiPageGroup,mediaIntervals,activityWindow,file});
 }
 
-type ReaderCall={method:'capture'|'sourceHead'|'codingSession'|'screenGroup'|'uiPageGroup'|'mediaIntervals'|'activityWindow'|'file';captureId?:string;fingerprint:string};
+type ReaderCall={method:'capture'|'sourceHead'|'browserConversation'|'codingSession'|'screenGroup'|'uiPageGroup'|'mediaIntervals'|'activityWindow'|'file';captureId?:string;fingerprint:string};
 function recordingReader(store:Store,group:Record<string,string>,pinnedSourceHead?:CaptureRecord){
   const base=organizerReader(store,group,pinnedSourceHead),calls:ReaderCall[]=[];
   const record=<T>(method:ReaderCall['method'],value:T,captureId?:string)=>{
@@ -286,6 +303,7 @@ function recordingReader(store:Store,group:Record<string,string>,pinnedSourceHea
   };
   const reader:MaterialOrganizerReader=Object.freeze({
     capture:async ()=>record('capture',await base.capture()),sourceHead:async ()=>record('sourceHead',await base.sourceHead()),
+    browserConversation:async ()=>record('browserConversation',await base.browserConversation()),
     codingSession:async ()=>record('codingSession',await base.codingSession()),screenGroup:async ()=>record('screenGroup',await base.screenGroup()),
     uiPageGroup:async ()=>record('uiPageGroup',await base.uiPageGroup()),
     mediaIntervals:async ()=>record('mediaIntervals',await base.mediaIntervals()),
@@ -387,7 +405,11 @@ const sourceItem:MaterialOrganizer={
     const {attachments,chunks,job}=file;
     const body=new MaterialBody();body.addMember(r);
     const {text:_body,...metadata}=JSON.parse(captureText(r));
-    body.text('source-record',r.ocrText,r.id,'plain',undefined,undefined,evidenceContext(r));
+    // Expose only the observed speaker label alongside the literal body.
+    // Session identifiers and arbitrary provider metadata stay on the original.
+    const browser=r.provenance?.providerMeta?.browser;
+    const locator=browser?.kind==='message'?{observedRole:browser.role,roleBasis:'unverified_page_label'}:undefined;
+    body.text('source-record',r.ocrText,r.id,'plain',locator,undefined,evidenceContext(r));
     const sourceBodyBlocks=body.blocks.map(block=>block.id);
     const metadataStart=body.blocks.length;
     body.text('source-metadata',JSON.stringify(metadata),r.ocrText&&!r.provenance?.document?.activity?[]:r.id,'json',undefined,undefined,evidenceContext(r));
@@ -474,6 +496,38 @@ const sourceItem:MaterialOrganizer={
       title:r.windowTitle||r.appName||r.source,origin:origin(g.sourceId,g.externalId,[r],{firstAt:iso(start),lastAt:iso(end)}),
       blocks:body.blocks,members:body.members,coverage:body.coverage(state,reason),artifacts,fidelity:body.fidelity('derived',limitations),
       retention:{original:!!file.objectHash||attachments.length>0||!file.processingRequired&&!reference?'retained':'unavailable',policy:'keep'}};
+  },
+};
+
+// A Library view over current turns. Original source-item artifacts remain
+// the sole automatic Memory inputs, each with its own receipt and grant.
+const BROWSER_PAGE=128;
+const conversationExternalId=(g:Record<string,string>)=>'browser-conversation:'+digest([g.deviceId,g.sessionId,g.route,g.part]);
+const browserConversation:MaterialOrganizer={
+  id:'mote.browser-conversation',version:'1',
+  select(record){
+    const p=record.provenance,browser=p?.providerMeta?.browser;
+    if(!p?.uri||browser?.kind!=='message')return;
+    return {sourceId:p.sourceId,deviceId:record.deviceId,sessionId:browser.sessionId,route:digest(p.uri),
+      part:String(Math.floor(browser.order/BROWSER_PAGE))};
+  },
+  identity:g=>materialId(g.sourceId,conversationExternalId(g)),
+  async build(reader,g){
+    const {records}=await reader.browserConversation();
+    if(records.length<2)return;
+    const externalId=conversationExternalId(g),body=new MaterialBody();
+    for(const record of records){
+      const message=record.provenance?.providerMeta?.browser;
+      if(message?.kind!=='message'||message.sessionId!==g.sessionId||digest(record.provenance?.uri)!==g.route)return;
+      body.addMember(record);
+      body.text('message:'+record.id,record.ocrText,record.id,'transcript',
+        {observedRole:message.role,roleBasis:'unverified_page_label',turnId:message.turnId,order:message.order},
+        undefined,evidenceContext(record,'transcript'));
+    }
+    return {id:materialId(g.sourceId,externalId),kind:'mote.browser-conversation',schemaVersion:1,
+      title:records[0].windowTitle||records[0].appName||'Browser',origin:origin(g.sourceId,externalId,records,{sessionId:g.sessionId}),
+      blocks:body.blocks,members:body.members,coverage:body.coverage(),fidelity:body.fidelity('derived',['observed_turns_only']),
+      retention:{original:'retained',policy:'keep'}};
   },
 };
 
@@ -897,7 +951,7 @@ export class MaterialOrganizerRuntime {
     });
     try{
       this.registry=new MaterialOrganizerRegistry(organizer=>this.registrations.add(organizer));
-      for(const organizer of [sourceItem,codingSession,uiPageObject,screenGroup,captureEvent,activityWindow,mediaIntervals,stateSeries,authored])this.registry.register(organizer);
+      for(const organizer of [sourceItem,browserConversation,codingSession,uiPageObject,screenGroup,captureEvent,activityWindow,mediaIntervals,stateSeries,authored])this.registry.register(organizer);
       for(const organizer of additionalOrganizers)this.registry.register(organizer);
 
     }catch(error){

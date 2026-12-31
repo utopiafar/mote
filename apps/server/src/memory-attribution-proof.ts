@@ -75,6 +75,8 @@ function userTurnOperand(text:string,turn:TurnBounds,start:number,end:number,ope
 }
 
 function ambiguous(record:CaptureRecord&{fileEvidence?:unknown},span:Span,usage?:'narrative'|'configuration'){
+  // An observed page label cannot verify the owner of a first-person claim.
+  if(record.browserOrigin||record.provenance?.providerMeta?.browser)return true;
   const doc=record.provenance?.document;
   if(speechChunk(record.fileEvidence))return true;
   if(doc?.contentRole==='transcript'&&!doc.coding){

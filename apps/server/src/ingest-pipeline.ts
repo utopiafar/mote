@@ -234,6 +234,8 @@ function bindParticipantsAndOwnerRole(
   sourceOwnerAccount: Record<string, unknown> | undefined,
   ownerSpeakerLabel: string | undefined,
 ): { participants: IngestParticipant[]; ownerRole: IngestOwnerRole } {
+  // A page title can look like a recording filename. It is not identity proof.
+  if (envelope.providerMeta?.browser) return { participants: [], ownerRole: 'unknown' };
   const ownerNames = new Set<string>();
   const ownerPhones = new Set<string>();
   const ownerHandles = new Set<string>();

@@ -1,6 +1,6 @@
 import {uiPageText} from './ui-page.js';
 import { z } from 'zod';
-import {platformSchema,provenanceSchema} from './sources.js';
+import {platformSchema,provenanceSchema,sourceItemSchema,type SourceItem} from './sources.js';
 import {stateOnly,stateSeriesSchema} from './state-series.js';
 import {recordMetadataSchema,ocrSchema} from './metadata.js';
 
@@ -28,6 +28,18 @@ export const captureFields = {
   privacy: privacySchema.default({excluded:false,redacted:false,mode:'local'}),
 };
 export type CaptureInput = z.infer<z.ZodObject<typeof captureFields>>;
+
+/** Inverse of source intake. Owner readback, raw revision verification and
+ * portable restore must reconstruct the same immutable SourceItem fields. */
+export function sourceRevisionFields(capture:Pick<CaptureInput,'capturedAt'|'windowTitle'|'ocrText'|'source'>,
+  p:NonNullable<CaptureInput['provenance']>):SourceItem {
+  return {
+    externalId:p.externalId,revision:p.revision,observedAt:capture.capturedAt,modifiedAt:p.modifiedAt,
+    title:capture.windowTitle,text:p.deleted||p.layer==='reference'?'':capture.ocrText,
+    uri:p.uri,kind:capture.source as SourceItem['kind'],layer:p.layer,mimeType:p.mimeType,calendar:p.calendar,
+    deleted:p.deleted,metadata:p.metadata,document:p.document,...(p.providerMeta?{providerMeta:p.providerMeta}:{}),
+  };
+}
 /** Shared capture admission policy. Sync batch reuse evaluates it on a view where
  * a referenced blob stands in for the inline image bytes, so every image
  * presence/absence rule applies identically to blob-backed captures. */
@@ -91,6 +103,8 @@ export function capturePolicy(v:CaptureInput,ctx:z.RefinementCtx){
   }
   if(v.provenance&&(v.provenance.layer==='reference'||v.provenance.deleted)&&v.ocrText)ctx.addIssue({code:'custom',message:'Reference and deletion records must not contain original text'});
   if(v.provenance&&(v.durationMs!==0||v.imageBase64||['screen','activity','note'].includes(v.source)))ctx.addIssue({code:'custom',message:'Versioned source records require zero duration and no screen/activity/note payload'});
+  if(v.provenance?.providerMeta?.browser&&(v.platform!=='import'||v.metadata||v.ocr||!sourceItemSchema.safeParse(sourceRevisionFields(v,v.provenance)).success))
+    ctx.addIssue({code:'custom',message:'Invalid browser source snapshot'});
   if (v.provenance?.metadata?.file && v.source !== 'file') ctx.addIssue({code:'custom',message:'File metadata belongs to file sources'});
   if (v.provenance?.metadata?.file?.deletionObservedAt && !v.provenance.deleted) ctx.addIssue({code:'custom',message:'Deletion observation requires a deletion revision'});
   if (v.mood !== undefined && v.source !== 'note') ctx.addIssue({code:'custom',path:['mood'],message:'Mood must be explicitly supplied for a user note'});
@@ -118,6 +132,12 @@ export function noteCapture(note: NoteInput): CaptureInput {
 export type CaptureRecord = Omit<CaptureInput,'imageBase64'|'imageMime'> & {
   /** Host-resolved view metadata; not accepted by capture ingestion. */
   attributionContext?:import('./material-context.js').AttributionContext;
+  browserOrigin?:{
+    originalId:string;
+    uri:string;
+    evidence:import('./browser-evidence.js').BrowserEvidence;
+    roleBasis?:'unverified_page_label';
+  };
   receivedAt: string; blobHash: string | null; imageMime: string | null;
   indexingStatus: 'text_ready'|'pending'|'indexed'|'failed'; summary?: string;
 };

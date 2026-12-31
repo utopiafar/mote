@@ -1,4 +1,5 @@
 import {recordingSpeaker} from './recording-presentation';
+import {isBrowserEvidenceUrl} from '@mote/shared';
 import {useMediaEvidenceText} from './media-evidence-presentation';
 import {originalReferenceRoute,rememberOriginalReturn} from './ask-original-reference';
 import {confirmNavigation} from './unsaved';
@@ -496,6 +497,8 @@ export function EvidenceDialog({
   const currentMaterialRef=materialRef&&/^material:mat_[a-f0-9]{64}@[a-f0-9]{64}$/.test(materialRef)?materialRef:undefined;
   const sourceFact=capture?[capture.appName||sourceLabel,capture.deviceName].filter(Boolean).join(' · '):'';
   const descriptions=recordDescriptions(capture?.attributionContext);
+  const browser=capture?.provenance?.providerMeta?.browser??capture?.browserOrigin?.evidence;
+  const pageUrl=capture?.browserOrigin?.uri??capture?.provenance?.uri;
   return (
     <div
       className={embedded?"embedded-evidence":"modal-backdrop evidence-reader-backdrop"}
@@ -544,6 +547,14 @@ export function EvidenceDialog({
         </header>
 
         {capture?.revisionState==='historical'&&<p role="status">{moteText('历史证据，仅用于核对当时的内容。')}</p>}
+        {browser&&<p className="reader-status">
+          Mote Browser · {browser.kind==='message'
+            ? (browser.role==='user'?moteText('页面标注为用户，身份未经核实'):moteText('页面标注为助手，身份未经核实'))
+            : moteText('前台阅读 {0} 秒',String(Math.round(browser.foregroundMs/1000)))}
+          {pageUrl&&isBrowserEvidenceUrl(pageUrl)&&<> · <a href={pageUrl} target="_blank" rel="noopener noreferrer">{moteText('打开来源页面')}</a></>}
+          {capture?.browserOrigin&&<> · <button type="button" className="text-button"
+            onClick={()=>onOpen(formatEvidenceRef('capture',capture.browserOrigin!.originalId))}>{moteText('查看采集原件')}</button></>}
+        </p>}
         {capture?.source==='screen'&&ocr?.tone==='amber'&&<p className="reader-status" role="status">{ocr.label}</p>}
         {capture?.indexingStatus==='failed'&&<p className="reader-status" role="status">{moteText('索引失败')}</p>}
         {error && <ErrorNotice text={error} />}

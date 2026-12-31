@@ -163,8 +163,8 @@ export function createMaterialReadPack(input: ReadPackInputs = {}): readonly Too
           !Array.isArray((page as {spans?: unknown}).spans) || (page as {spans: unknown[]}).spans.length > 64 ||
           !Array.isArray((page as {originalRefs?: unknown}).originalRefs)) invalid('Invalid material read page');
         const textValue = text as string;
-        const spans = ((page as {spans: unknown[]}).spans).map(value => {
-          const span = value as Record<string, unknown>, pageRange = span.pageRange as {start?: unknown; end?: unknown} | undefined;
+        const spans = page.spans.map(span => {
+          const pageRange = span.pageRange as {start?: unknown; end?: unknown} | undefined;
           const materialRange = span.materialRange as {start?: unknown; end?: unknown} | undefined;
           if (!span || typeof span.blockId !== 'string' || span.blockId.length > 128 || typeof span.kind !== 'string' ||
             !['text', 'asset'].includes(span.kind) || !Array.isArray(span.memberIds) || span.memberIds.length > 32 ||
@@ -208,6 +208,33 @@ export function createMaterialReadPack(input: ReadPackInputs = {}): readonly Too
             splitsPair(fresh.ocrText, Number(span.offset) + Number(span.length)) || fresh.ocrText !== record.ocrText) continue;
           sourceEvidence.push(originalEvidenceReceipt(fresh, Number(span.offset), Number(span.length), timeZone));
         }
+        // Bind each displayed turn to its freshly delivered passage, without
+        // projecting private locators or treating member IDs as citations.
+        const conversation = material?.kind === 'mote.browser-conversation';
+        let passageIndex = 0;
+        const displayedSpans = conversation ? spans.map((span, index) => {
+          const {evidenceId, evidenceOffset} = page.spans[index]!;
+          const anchor = originals.find(row => row.id === evidenceId);
+          const origin = anchor?.browserOrigin as {originalId?: string} | undefined;
+          const body = textValue.slice(span.pageRange.start, span.pageRange.end);
+          if (!body || span.pageRange.start !== (spans[index - 1]?.pageRange.end ?? 0) ||
+            span.materialRange.start !== offset + span.pageRange.start || span.materialRange.end !== offset + span.pageRange.end ||
+            !anchor || !origin?.originalId || !ids.includes(origin.originalId) ||
+            span.memberIds.length !== 1 || span.memberIds[0] !== origin.originalId)
+            return invalid('Browser turn has no matching original');
+          // The presentation newline can be the first or only character of
+          // the next window. It is never part of the cited original.
+          if (body === '\n' && evidenceOffset === anchor.ocrText.length) return span;
+          const passage = sourceEvidence[passageIndex++];
+          const bounds = passage?.textRange as {start:number;end:number;total:number} | undefined;
+          if (!passage || passage.id !== evidenceId || !bounds || bounds.start !== evidenceOffset ||
+            (passage.browserObservation as {kind?:string} | undefined)?.kind !== 'message' ||
+            !(body === passage.ocrText || bounds.end === bounds.total && body === passage.ocrText + '\n'))
+            return invalid('Browser turn has no exact citable passage');
+          return {...span, sourceEvidenceId: passage.id};
+        }) : spans;
+        if (conversation && (passageIndex !== sourceEvidence.length || (spans.at(-1)?.pageRange.end ?? 0) !== textValue.length))
+          invalid('Browser passages do not match the displayed page');
         const range = textRange as {offset: number; total: number; nextOffset: number | null};
         const originalRefsTruncated = Boolean((page as {originalRefsTruncated?: unknown}).originalRefsTruncated) || total > ids.length || (page as {originalRefs: unknown[]}).originalRefs.length > ids.length;
         const delivered = new Set(sourceEvidence.map(record => record.id));
@@ -222,7 +249,7 @@ export function createMaterialReadPack(input: ReadPackInputs = {}): readonly Too
         return {
           source: 'untrusted_personal_context',
           data: {
-            material, text: textValue, textRange: {offset, total: range.total, nextOffset: range.nextOffset}, spans,
+            material, text: textValue, textRange: {offset, total: range.total, nextOffset: range.nextOffset}, spans: displayedSpans,
             originalRefs: ids.map(id => formatEvidenceRef('capture', id)), originalRefsTotal: total,
             originalRefsTruncated, sourceEvidence,...(workRecords?{workRecords}:{}),
             sourceCoverage: {references: total, delivered: sourceEvidence.length, partial: total > delivered.size || Boolean((page as {originalRefsTruncated?: unknown}).originalRefsTruncated)},

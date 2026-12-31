@@ -1,5 +1,6 @@
 import {navigationScope,navigationRef,parseNavigationRef,intersectNavigationScope,type NavigationExpansion} from './context-navigation.js';
 import {createHash} from 'node:crypto';
+import type {BrowserEvidence} from '@mote/shared';
 import {readUtf16Range} from './unicode-slice.js';
 import {sourceContentTime,formatEvidenceRef,parseArtifactRef,parseEvidenceRef,fileViewSchema,type FileView,type CaptureRecord,type SourceConnection} from '@mote/shared';
 import type {Memory} from './memory-schema.js';
@@ -24,6 +25,9 @@ export type ContextQueryInput = Range & {
 
 export type ContextOrigin = {
   source:string;
+  uri?:string;
+  browser?:BrowserEvidence & {roleBasis?:'unverified_page_label'};
+  ownerRelation?:'unknown';
   sourceId?:string;
   deviceId:string;
   appName:string;
@@ -153,8 +157,12 @@ function snippet(text:string,query:string|undefined,maxLength=DEFAULT_SNIPPET){
 
 function recordOrigin(record:CaptureRecord):ContextOrigin {
   const scope=codingScope(record),p=record.provenance;
+  const browser=p?.providerMeta?.browser??record.browserOrigin?.evidence;
   return {source:record.source,deviceId:record.deviceId,appName:record.appName,capturedAt:record.capturedAt,receivedAt:record.receivedAt,
-    ...(p?.sourceId?{sourceId:p.sourceId}:{}),...(scope?scope:{}),};
+    ...(p?.sourceId?{sourceId:p.sourceId}:{}),...scope,
+    ...(browser?{uri:record.browserOrigin?.uri??p?.uri,...(browser.kind==='message'
+      ?{sessionId:browser.sessionId,ownerRelation:'unknown' as const,browser:{...browser,roleBasis:'unverified_page_label' as const}}
+      :{browser})}:{})};
 }
 
 function matches(record:CaptureRecord,args:ContextQueryInput,requireText=false){
@@ -168,7 +176,7 @@ function matches(record:CaptureRecord,args:ContextQueryInput,requireText=false){
 }
 
 function kind(record:CaptureRecord){
-  if(record.provenance?.document?.coding)return 'conversation';
+  if(record.provenance?.document?.coding||record.provenance?.providerMeta?.browser?.kind==='message'||record.browserOrigin?.evidence.kind==='message')return 'conversation';
   if(record.source==='note')return 'note';
   if(record.source==='file')return 'file';
   return record.source;

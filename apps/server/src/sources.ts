@@ -1,4 +1,5 @@
 import {deleteEvidenceLinksByOwner} from './evidence-links.js';
+import {browserTopics,type FootprintRange} from './browser-evidence-storage.js';
 import {forgetRetiredConversationRoots} from './conversation-retention.js';
 import {codingGroupCheckpoint,forgetCodingSource,hasCodingConversationData,ingestCodingBatch,type CodingIngestOptions} from './coding-conversation.js';
 import type {MaterialMemoryWork} from './material-memory-work.js';
@@ -11,12 +12,13 @@ import {recordReminderMoves,resetSourceReminders} from './assistant-routine-stor
 import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
 import {PgParams,lockEvidence,removeArtifacts,writeChanges} from './pg-evidence.js';
 import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
-import {visibleCaptureSql} from './file-access.js';
+import {captureRangeSql,visibleCaptureSql} from './file-access.js';
 import type {SourcePipelineRuntime} from './source-pipelines.js';
 import {createHash} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
 import {CONNECTIONS_REVISION,IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
-import {provenanceSchema,sourceOwnerAccountSchema,type OwnerRelation,type SourceOwnerAccount,sourceCapabilities,sourceConnectionSchema,sourceStatusSchema,sourceItemSchema,type SourceConnection,type SourceItem,type SourceItemRecord,type CaptureRecord} from '@mote/shared';
+import {provenanceSchema,sourceRevisionFields,sourceOwnerAccountSchema,type OwnerRelation,type SourceOwnerAccount,sourceCapabilities,sourceConnectionSchema,sourceStatusSchema,sourceItemSchema,type SourceConnection,type SourceItem,type SourceItemRecord,type CaptureRecord} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import type {MemoryInputAuthorization} from './memory-input-authorization.js';
 import {SourceContextStore} from './source-context.js';
@@ -125,15 +127,14 @@ export class SourceStore {
     if((existing.initialSync??'all')!==(input.initialSync??'all')){value.syncScopeVersion=(existing.syncScopeVersion??0)+1;value.syncPolicyVersion=(existing.syncPolicyVersion??0)+1;if(value.status){const {coverage,...status}=value.status;value.status=status;}}
     await authorize?.(existing);await this.save(value,existing);
     if(!existing.enabled&&value.enabled){
-      // Discovery may have passed these receipts while the source was
-      // inaccessible. Revisit only still-current, unclaimed originals. The
-      // organizer rechecks policy and uses the original grant on publication.
+      // Discovery can consume a change while its source is paused. Replay
+      // visible heads missing an organizer mapping, independently of Memory.
+      // This creates no admission grant and never resets a claimed input.
       const pending=await tx.all<{id:string}>(`SELECT DISTINCT h.content_text AS id
-        FROM connector_sync_state h JOIN memory_input_authorizations a
-          ON a.source_id=h.item_id AND a.capture_id=h.content_text
-        JOIN items i ON i.id=h.content_text AND i.deleted_at IS NULL
+        FROM connector_sync_state h
+        JOIN items i ON i.id=h.content_text AND i.source_id=h.item_id
         WHERE h.kind='source_head' AND h.item_id=$1 AND h.current
-          AND a.authorized AND a.revoked_at IS NULL AND a.job_id IS NULL
+          AND ${captureRangeSql(this.store.db,{},new PgParams(),true).where}
           AND NOT EXISTS(SELECT FROM pipeline_work_queue w WHERE w.kind='mo_input' AND w.item_id=i.id)
         ORDER BY id`,[id]);
       await writeChanges(tx,pending.map(row=>row.id),'upsert');
@@ -247,9 +248,49 @@ export class SourceStore {
       await authorize?.(value);
     });
   }
+  // Owner inventory includes old revisions and paused sources. Never infer
+  // ownership from the human-readable source name, device or URL alone.
+  private async browserGroups(sourceId?:string){
+    const rows=await this.store.db.all<{source_id:string;id:string;uri:string;created_at:Date}>(`
+      SELECT i.source_id,i.id,i.uri,i.created_at FROM items i
+      JOIN sources s ON s.id=i.source_id AND s.kind='custom' AND s.platform='import' AND s.config_json->>'id'=s.id
+      JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=s.id AND v.content_text=i.id
+      WHERE i.fingerprint IS NOT NULL AND i.platform='import' AND i.provider_meta_json ? 'browser'
+        AND i.payload_json#>'{provenance,providerMeta,browser}'=i.provider_meta_json->'browser'
+        AND ($1::text IS NULL OR s.id=$1) ORDER BY i.created_at,i.id`,[sourceId??null]);
+    const groups=new Map<string,{sourceId:string;origin:string|null;ids:string[];lastReceivedAt:string}>();
+    for(const row of rows){
+      for(const origin of [null,new URL(row.uri).origin]){
+        const key=JSON.stringify([row.source_id,origin]);
+        const group=groups.get(key)??{sourceId:row.source_id,origin,ids:[] as string[],lastReceivedAt:''};
+        group.ids.push(row.id);group.lastReceivedAt=row.created_at.toISOString();groups.set(key,group);
+      }
+    }
+    return [...groups.values()].map(group=>({...group,count:group.ids.length,version:sha256(JSON.stringify(group))}));
+  }
+  async browserFootprint(range:FootprintRange){
+    return browserTopics(this.store.db,range);
+  }
+  async browserHistory(){
+    return (await this.browserGroups()).map(({ids,...view})=>view);
+  }
+  async forgetBrowserHistory(sourceId:string,origin:string|null,version:string,authorize:()=>void){
+    return this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['source-intake:'+sourceId]);
+      await this.sourceForUpdate(sourceId);
+      authorize();
+      const selected=(await this.browserGroups(sourceId)).find(row=>row.origin===origin);
+      if(!selected||selected.version!==version)throw new StoreError('Browser history changed. Refresh before confirming.',409);
+      const result=await this.store.deletion.privacyForget({captureIds:selected.ids},{gcAssets:false});
+      if(result.forgottenCaptureIds.length!==selected.count)throw new StoreError('Browser history changed',409);
+      authorize();
+      return {removed:selected.count};
+    });
+  }
   private item(c:CaptureRecord,current:boolean):SourceItemRecord {
     // Use the source schema order for replay comparisons after a JSONB round trip.
-    const p=provenanceSchema.parse(c.provenance);return {sourceId:p.sourceId,externalId:p.externalId,revision:p.revision,observedAt:c.capturedAt,modifiedAt:p.modifiedAt,title:c.windowTitle,text:p.layer==='reference'||p.deleted?'':c.ocrText,uri:p.uri,kind:c.source as SourceItem['kind'],layer:p.layer,calendar:p.calendar,mimeType:p.mimeType,deleted:p.deleted,metadata:p.metadata,document:p.document,captureId:c.id,receivedAt:c.receivedAt,current};
+    const p=provenanceSchema.parse(c.provenance);
+    return {...sourceRevisionFields(c,p),sourceId:p.sourceId,captureId:c.id,receivedAt:c.receivedAt,current};
   }
   async getItem(sourceId:string,externalId:string){
     const row=await this.store.db.get<{id:string;current:boolean}>("SELECT content_text id,current FROM connector_sync_state WHERE id=$1",[sourceHeadId(sourceId,externalId)]);
@@ -295,6 +336,8 @@ export class SourceStore {
       if(!source.enabled)throw new StoreError('Source is paused',409);
       for(const item of items){
         if(Date.parse(item.observedAt)>Date.now()+86400000)throw new StoreError('Observation cannot be in the future');
+        if(item.providerMeta?.browser&&(source.kind!=='custom'||source.platform!=='import'))
+          throw new StoreError('Browser observations require a standalone import source',409);
         if(source.retention==='reference'&&item.layer!=='reference')throw new StoreError('This source accepts references only',409);
       }
       if(this.pipelines&&(await this.pipelines.select(source))?.storage==='conversation'){
@@ -308,10 +351,15 @@ export class SourceStore {
           [sourceVersionId(sourceId,item.externalId,item.revision)]);
         if(prior&&prior.hash!==hash)throw new StoreError('Revision already has different content',409);
         const id=prior?.capture_id??uuid(JSON.stringify([sourceId,item.externalId,item.revision]));
-        const existing=prior?await tx.get('SELECT payload_json FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL FOR UPDATE',[id]):undefined;
+        const existing=prior?await tx.get<{payload_json:CaptureRecord}>('SELECT payload_json FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL FOR UPDATE',[id]):undefined;
         if(prior&&!existing)throw new StoreError('This revision was removed from the archive',410);
+        // Older receipts could hash metadata that never reached the original.
+        // Never acknowledge that loss as a successful replay or rewrite history.
+        if(existing&&!isDeepStrictEqual(existing.payload_json.provenance?.providerMeta,item.providerMeta))
+          throw new StoreError('Stored source metadata does not match this revision',409);
         const provenance={sourceId,externalId:item.externalId,revision:item.revision,layer:item.layer,mimeType:item.mimeType,uri:item.uri,
-          modifiedAt:item.modifiedAt,calendar:item.calendar,deleted:item.deleted,metadata:item.metadata,document:item.document};
+          modifiedAt:item.modifiedAt,calendar:item.calendar,deleted:item.deleted,metadata:item.metadata,document:item.document,
+          ...(item.providerMeta?{providerMeta:item.providerMeta}:{})};
         plans.push({item,hash,id,prior,capture:existing?.payload_json??{id,deviceId:source.deviceId,deviceName:source.name,platform:source.platform,
           capturedAt:observedAt,durationMs:0,appId:'mote.source.'+source.kind,appName:source.name,windowTitle:item.title,
           ocrText:item.deleted||item.layer==='reference'?'':item.text,source:item.kind,provenance,privacy:{excluded:false,redacted:false,mode:'none'}}});

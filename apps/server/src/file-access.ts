@@ -41,10 +41,14 @@ function authorizedSourceSql(alias:string){
       OR EXISTS(SELECT FROM sources live WHERE live.id=${alias}.source_id AND ${sourceRegisteredSql('live')})))`;
 }
 
-/** A folder pause preserves the archive but withdraws its reader grant,
+/** A folder or Browser pause preserves the archive but withdraws its reader grant,
  * including projections that no longer need to open the file itself. */
 export const archiveSourceVisibleSql=(sourceId:string)=>`NOT EXISTS(SELECT FROM sources grant_source
-  WHERE grant_source.id=${sourceId} AND (grant_source.excluded OR (grant_source.kind='local-files' AND NOT grant_source.enabled)))`;
+  WHERE grant_source.id=${sourceId} AND (grant_source.excluded OR (grant_source.kind='local-files' AND NOT grant_source.enabled)
+    OR (grant_source.kind='custom' AND grant_source.platform='import'
+      AND (NOT grant_source.enabled OR grant_source.config_json->>'retention'='reference')
+      AND EXISTS(SELECT FROM items observation WHERE observation.source_id=grant_source.id
+        AND observation.fingerprint IS NOT NULL AND observation.provider_meta_json ? 'browser'))))`;
 
 /** Source history may use older versions, but never an old authorization. */
 export function historicalCaptureSql(db:PgDatabase,ownerArchive=false){
@@ -93,7 +97,12 @@ export function captureFilters(range:Range,p:PgParams){
       if(value!==undefined)clauses.push(field+'='+p.bind(value));
     if(range.sourceIds)clauses.push('i.provenance_source_id=ANY('+p.bind(range.sourceIds)+')');
     if(range.sources)clauses.push('i.capture_source=ANY('+p.bind(range.sources)+')');
-    for(const key of ['projectKey','repositoryKey','provider','sessionId'] as const)
+    if(range.sessionId){
+      const session=p.bind(range.sessionId);
+      clauses.push(`(i.payload_json#>>'{provenance,document,coding,sessionId}'=${session}
+        OR (i.provider_meta_json#>>'{browser,kind}'='message' AND i.provider_meta_json#>>'{browser,sessionId}'=${session}))`);
+    }
+    for(const key of ['projectKey','repositoryKey','provider'] as const)
       if(range[key])clauses.push(`i.payload_json#>>'{provenance,document,coding,${key}}'=${p.bind(range[key])}`);
     if(range.collection==='activity')clauses.push("i.privacy_collection='activity'");
     if(range.collection==='content')clauses.push("i.privacy_collection IS DISTINCT FROM 'activity' AND i.capture_source<>'activity'");

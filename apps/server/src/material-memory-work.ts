@@ -10,7 +10,8 @@ import type {MemoryRecipeSettings} from './memory-recipe-settings.js';
 import {memoryRecipeBindingSchema,type MemoryStrategyRef} from './memory-strategy-contract.js';
 import type {MemoryInputSelection} from './evidence-read-ports.js';
 import {findShadowedMaterialDuplicate} from './cross-source-dedup.js';
-import {lockEvidence} from './pg-evidence.js';
+import {browserMemoryEligible} from './browser-evidence-storage.js';
+import {lockEvidence,PgParams} from './pg-evidence.js';
 import {materialMemoryRequestId} from './unified-storage.js';
 
 const requiredSchema=materialRequirementsSchema;
@@ -242,11 +243,12 @@ export class MaterialMemoryWork {
     if(!Number.isSafeInteger(limit)||limit<1||limit>64)throw Error('Invalid Memory planning catalog limit');
     return await this.materials.withReadMetadata(async()=>{
       const catalog:MemoryWorkCandidate[]=[];
+      const p=new PgParams(),now=p.bind(this.now()),count=p.bind(limit),eligible=await browserMemoryEligible(this.store.db,p);
       // Interleave source queues before applying the metadata bound. This is
       // admission fairness, not a decision about which inputs belong together.
       for(const rawRow of await this.store.db.all(`SELECT r.metadata_json FROM pipeline_work_queue r JOIN material_state m ON m.id='mh:'||r.item_id AND m.kind='material_head'
-        WHERE r.kind='material_memory_request' AND r.current AND (r.metadata_json->>'job_id') IS NULL AND (r.metadata_json->>'ready_at')::bigint<=$1
-        ORDER BY row_number() OVER (PARTITION BY m.content_text ORDER BY (r.metadata_json->>'ready_at')::bigint,r.item_id,r.revision),(r.metadata_json->>'ready_at')::bigint,r.item_id,r.revision LIMIT $2`,[this.now(),limit])){
+        WHERE r.kind='material_memory_request' AND r.current AND (r.metadata_json->>'job_id') IS NULL AND (r.metadata_json->>'ready_at')::bigint<=${now} AND ${eligible}
+        ORDER BY row_number() OVER (PARTITION BY m.content_text ORDER BY (r.metadata_json->>'ready_at')::bigint,r.item_id,r.revision),(r.metadata_json->>'ready_at')::bigint,r.item_id,r.revision LIMIT ${count}`,p.values)){
         const row=parseMmr(rawRow.metadata_json);
         const material=await this.materials.get(row.material_id),selection=await this.selection(row);
         if(!material||material.revision!==row.revision||!selection?.ready||selection.fingerprint!==row.input_fingerprint||!await allowed(material.id)||!await this.available(row,material.origin.sourceId)){await this.patch(row,{ready_at:this.now()+RETRY_DELAY_MS});continue;}
@@ -354,7 +356,15 @@ export class MaterialMemoryWork {
     if(!await this.cancelRevocations(runner,limit)||!enabled)return 0;
     await this.rejoinResumed(runner,limit);
     let started=0;
-    for(const existing of [true,false])for(const rawRow of await this.store.db.all(`SELECT metadata_json FROM pipeline_work_queue WHERE kind='material_memory_request' AND current AND (metadata_json->>'job_id') IS ${existing?'NOT ':''}NULL AND (metadata_json->>'ready_at')::bigint<=$1 ORDER BY (metadata_json->>'ready_at')::bigint,item_id,revision LIMIT $2`,[this.now(),limit])){
+    const due=async(existing:boolean)=>{
+      const p=new PgParams(),now=p.bind(this.now()),count=p.bind(limit);
+      const eligible=existing?'TRUE':await browserMemoryEligible(this.store.db,p);
+      return this.store.db.all(`SELECT r.metadata_json FROM pipeline_work_queue r WHERE r.kind='material_memory_request'
+        AND r.current AND (r.metadata_json->>'job_id') IS ${existing?'NOT ':''}NULL
+        AND (r.metadata_json->>'ready_at')::bigint<=${now} AND ${eligible}
+        ORDER BY (r.metadata_json->>'ready_at')::bigint,r.item_id,r.revision LIMIT ${count}`,p.values);
+    };
+    for(const existing of [true,false])for(const rawRow of await due(existing)){
       const row=parseMmr(rawRow.metadata_json);
       if(!await allowed(row.material_id)){await this.patch(row,{ready_at:this.now()+RETRY_DELAY_MS});continue;}
       const material=await this.materials.get(row.material_id);if(!material){await this.withdraw(row.material_id);continue;}

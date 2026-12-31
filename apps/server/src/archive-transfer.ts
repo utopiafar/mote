@@ -1,7 +1,7 @@
 import {sourceRevisionHash} from './sources.js';
 import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
-import {sourceConnectionSchema,sourceItemSchema,type ArchivedFile,type CaptureInput,type CaptureRecord} from '@mote/shared';
+import {sourceConnectionSchema,sourceItemSchema,sourceRevisionFields,type ArchivedFile,type CaptureInput,type CaptureRecord} from '@mote/shared';
 import {type EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {hydrateRawUiTree} from './cold-payloads.js';
 import {ArchivedFileStore} from './archived-files.js';
@@ -119,9 +119,7 @@ async function restoreSources(store:Store,tx:PgTransaction,archive:Archive,input
     const e=inputs.get(v.capture_id)??(await store.evidence([v.capture_id]))[0],p=e?.provenance;
     if(!p||p.sourceId!==v.source_id||p.externalId!==v.external_id||p.revision!==v.revision||
       !await tx.get(`SELECT FROM sources WHERE id=$1 AND ${SOURCE_REGISTERED_SQL}`,[v.source_id]))throw new StoreError('Source revision evidence mismatch');
-    const sourceItem=sourceItemSchema.parse({externalId:p.externalId,revision:p.revision,observedAt:e.capturedAt,
-      modifiedAt:p.modifiedAt,title:e.windowTitle,text:p.deleted||p.layer==='reference'?'':e.ocrText,uri:p.uri,kind:e.source,layer:p.layer,
-      mimeType:p.mimeType,calendar:p.calendar,deleted:p.deleted,metadata:p.metadata,document:p.document});
+    const sourceItem=sourceItemSchema.parse(sourceRevisionFields(e,p));
     // Earlier V2 exports used the schema's insertion order. Verify that wire
     // checksum on import only. All new receipts use the same canonical digest.
     const {observedAt,...semantic}=sourceItem,revisionHash=sourceRevisionHash(sourceItem);

@@ -14,6 +14,18 @@ export const BROWSING_ITEM_KINDS = [
 ] as const;
 export type BrowsingItemKind = (typeof BROWSING_ITEM_KINDS)[number];
 
+export interface BrowserFootprintTopic {
+  sourceId:string;
+  deviceId:string;
+  title:string;
+  uri:string;
+  capturedAt:string;
+  visits:number;
+  foregroundMs:number;
+  evidenceRefs:string[];
+  evidenceRefsTruncated:boolean;
+}
+
 export interface BrowsingFootprintItem {
   id: string;
   date: string;
@@ -28,7 +40,8 @@ export interface BrowsingFootprintItem {
   url: string | null;
   topic: string;
   evidenceId: string | null;
-  source: 'inferred' | 'heuristic';
+  source: 'inferred' | 'heuristic' | 'browser';
+  browser?: BrowserFootprintTopic;
   createdAt: string;
   updatedAt: string;
 }

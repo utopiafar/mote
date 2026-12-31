@@ -145,6 +145,36 @@ test('one material page cites only exact delivered original spans with independe
  const answer=parseAnswer(JSON.stringify({answer:`Verified ranges [${source.id}]`,citationIds:[source.id]}),bridge.records);assert.equal(answer.citations.length,1);assert.match(answer.citations[0].excerpt,/exact FIRST.*exact LAST/);assert.throws(()=>parseAnswer(JSON.stringify({answer:'Unread',citationIds:[other.id]}),bridge.records));
 });
 
+test('a Browser material cannot grant an identically worded turn to a different speaker or omit its source',async t=>{
+ const evidence={version:1,kind:'message',role:'assistant',final:true,order:2,turnId:'pair',sessionId:'thread'};
+ const receipt={...original,ocrText:text,provenance:{providerMeta:{browser:evidence}}};
+ const other={...receipt,id:fixtureCaptureId('other-turn'),provenance:{providerMeta:{browser:{...evidence,order:1,role:'user'}}}};
+ const anchor={...original,ocrText:text,id:fixtureCaptureId('turn-body'),browserOrigin:{originalId:receipt.id,evidence,roleBasis:'unverified_page_label'}};
+ const rows=[anchor,receipt,other],span={...page.spans[0],memberIds:[receipt.id],evidenceId:anchor.id,evidenceOffset:0};
+ const conversation={...page,material:{...material,kind:'mote.browser-conversation'},spans:[span],
+   originalRefs:rows.map(row=>formatEvidenceRef('capture',row.id)),originalRefsTotal:rows.length,
+   sourceSpans:[{record:anchor,offset:0,length:text.length}]};
+ const read=async overrides=>{
+   const {call,bridge}=await fixture(t,{...baseReader,evidence:async({ids})=>rows.filter(row=>ids.includes(row.id)),
+     materialRead:async()=>({...conversation,...overrides})},{question:'Quote the reply',anchorMaterialRef:ref});
+   return {...await call('material_read',{ref}),bridge};
+ };
+ const ok=await read({});
+ assert.equal(ok.status,200);
+ const [passage]=ok.body.data.sourceEvidence;
+ assert.equal(ok.body.data.spans[0].sourceEvidenceId,passage.id);
+ assert.equal(passage.browserObservation.observedRole,'assistant');
+ assert.equal(parseAnswer('Reply ['+passage.id+']',ok.bridge.records,{streamMarkdown:true}).citations[0].excerpt,text);
+ for(const bad of [{spans:[{...span,memberIds:[other.id]}]},{spans:[]},{sourceSpans:[]},
+     {sourceSpans:[...conversation.sourceSpans,{record:other,offset:0,length:text.length}]},
+     {sourceSpans:[{record:anchor,offset:1,length:text.length-1}]}]){
+   const denied=await read(bad);
+   assert.equal(denied.status,400);
+   assert.ok(!JSON.stringify(denied.body).includes(text));
+   assert.throws(()=>parseAnswer('Reply ['+passage.id+']',denied.bridge.records,{streamMarkdown:true}),/not retrieved/);
+ }
+});
+
 test('material sourceEvidence cannot turn semantic layers, stale text or split UTF-16 spans into original grants',async t=>{
  const source={...original,ocrText:'a🙂z'};
  for(const span of [{record:{...source,contentLayer:'L2_model_interpretation'},offset:0,length:1},{record:{...source,ocrText:'old'},offset:0,length:1},{record:source,offset:2,length:1}]){

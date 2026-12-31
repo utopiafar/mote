@@ -36,6 +36,7 @@ export interface HistoricalMemorySummary {
 }
 
 export interface MoteContextPort {
+  queryBrowserTopics?(args:{after:string;before:string;limit:number;excludedApps?:readonly string[]}):Promise<import('@mote/shared/browsing-footprint').BrowserFootprintTopic[]>;
   defaultTimeZone(explicit?: string): Promise<string>;
   excludedSourceIds(): Promise<readonly string[]>;
   readRevision?(): Promise<string>;
@@ -48,6 +49,10 @@ export interface MoteContextPort {
   queryAssistantCards(args: { after: string; before: string }): Promise<AssistantCardSummary[]>;
   queryDailyEvidence(args: { startDate: string; endDate: string; timeZone: string; includeUnmirroredTurns?: boolean }): Promise<DailyEvidenceCountRow[]>;
   queryVisibleCaptures(args: {
+    readonly footprint?: {
+      readonly excludedApps?: readonly string[];
+      readonly preferBrowser?: {after:string;before:string};
+    };
     readonly after: string;
     readonly before: string;
     readonly excludeActivityAndDeviceEvents?: boolean;
@@ -85,6 +90,7 @@ export class MoteContextService extends Service implements MoteContextPort {
   readonly queryAssistantCards:MoteContextPort['queryAssistantCards'];
   readonly queryDailyEvidence:MoteContextPort['queryDailyEvidence'];
   readonly queryVisibleCaptures:MoteContextPort['queryVisibleCaptures'];
+  readonly queryBrowserTopics:MoteContextPort['queryBrowserTopics'];
   readonly queryConversationTurns:MoteContextPort['queryConversationTurns'];
   readonly queryHistoricalMemories:MoteContextPort['queryHistoricalMemories'];
 
@@ -102,6 +108,7 @@ export class MoteContextService extends Service implements MoteContextPort {
     this.queryAssistantCards=reader.queryAssistantCards.bind(reader);
     this.queryDailyEvidence=reader.queryDailyEvidence.bind(reader);
     this.queryVisibleCaptures=reader.queryVisibleCaptures.bind(reader);
+    this.queryBrowserTopics=reader.queryBrowserTopics?.bind(reader);
     this.queryConversationTurns=reader.queryConversationTurns.bind(reader);
     this.queryHistoricalMemories=reader.queryHistoricalMemories.bind(reader);
   }

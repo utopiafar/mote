@@ -1,0 +1,19 @@
+.browser-guide{display:grid;gap:16px;max-width:780px;margin:0 auto;padding:8px 0 48px;overflow-wrap:anywhere}
+.browser-guide>.text-button{justify-self:start;display:flex;align-items:center;gap:6px}
+.browser-guide header,.browser-guide .browser-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.browser-guide>header>div{flex:1;min-width:200px}
+.browser-guide .panel{padding:clamp(16px,3vw,28px);display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+.browser-guide .panel>header{justify-content:space-between}
+.browser-guide h1,.browser-guide h2,.browser-guide p,.browser-guide ol{margin:0}
+.browser-guide h2{font-size:18px}
+.browser-guide p,.browser-guide ol{line-height:1.65;font-size:14px}
+.browser-guide ol{padding-inline-start:22px}
+.browser-guide li+li{margin-top:9px}
+.browser-guide label{display:grid;gap:6px;font-weight:550;margin-block:6px;font-size:14px}
+.browser-guide :is(input,textarea,select){width:100%;font:inherit;font-weight:400;min-width:0;border:1px solid var(--mote-hair);color:inherit;background:var(--mote-background);border-radius:9px;padding:10px}
+.browser-guide :is(textarea,code){font:13px/1.6 ui-monospace,monospace}
+.browser-guide .panel>.button{justify-self:start}
+.browser-guide article{padding-top:16px;border-top:1px solid var(--mote-hair)}
+.browser-guide .browser-actions{margin-top:12px}
+.browser-guide [role=status]:empty{display:none}
+.browser-guide :focus-visible{outline:2px solid currentColor;outline-offset:3px}

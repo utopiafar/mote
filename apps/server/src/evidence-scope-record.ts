@@ -11,6 +11,7 @@ const projection=`jsonb_strip_nulls(jsonb_build_object(
  'stateSeries',jsonb_build_object('samples',jsonb_build_array(jsonb_build_object('at',payload_json#>'{stateSeries,samples,-1,at}'))),
  'provenance',jsonb_build_object('sourceId',payload_json#>'{provenance,sourceId}','externalId',payload_json#>'{provenance,externalId}',
   'revision',payload_json#>'{provenance,revision}','calendar',payload_json#>'{provenance,calendar}',
+  'providerMeta',CASE WHEN i.provider_meta_json ? 'browser' THEN jsonb_build_object('browser',i.provider_meta_json->'browser') END,
   'document',jsonb_build_object('timeBasis',payload_json#>'{provenance,document,timeBasis}',
    'occurredAt',payload_json#>'{provenance,document,occurredAt}','recordedAt',payload_json#>'{provenance,document,recordedAt}',
    'inferredAt',payload_json#>'{provenance,document,inferredAt}','coding',payload_json#>'{provenance,document,coding}')),
@@ -44,7 +45,12 @@ export function withinEvidenceScope(record:CaptureRecord|ReleasedMemoryOriginal[
   if(scope.deviceId&&record.deviceId!==scope.deviceId||scope.source&&record.source!==scope.source||scope.sourceId&&p?.sourceId!==scope.sourceId)return false;
   if(scope.sourceIds!==undefined&&!scope.sourceIds.includes(p?.sourceId??''))return false;
   const correction=record.source==='note'?record.metadata?.memoryCorrection:undefined;
-  for(const key of ['projectKey','repositoryKey','provider','sessionId'] as const)if(scope[key]&&(correction?.scopeRefs.length?correction.scopeRefs.some(ref=>ref[key]!==scope[key]):coding?.[key]!==scope[key]))return false;
+  const browser='ocrText' in record?record.provenance?.providerMeta?.browser??record.browserOrigin?.evidence:
+    (p as CaptureRecord['provenance'])?.providerMeta?.browser;
+  for(const key of ['projectKey','repositoryKey','provider','sessionId'] as const){
+    const actual=key==='sessionId'&&browser?.kind==='message'?browser.sessionId:coding?.[key];
+    if(scope[key]&&(correction?.scopeRefs.length?correction.scopeRefs.some(ref=>ref[key]!==scope[key]):actual!==scope[key]))return false;
+  }
   if(scope.after&&Date.parse(eventTime.effectiveEnd)<Date.parse(scope.after)||scope.before&&Date.parse(eventTime.effectiveAt)>=Date.parse(scope.before))return false;
   if(scope.appId!==undefined&&(record.source==='media'?!record.metadata?.media?.sessions.some(s=>s.appId===scope.appId):record.appId!==scope.appId))return false;
   if(scope.collection==='activity'&&record.privacy.collection!=='activity'||scope.collection==='content'&&(record.source==='activity'||record.privacy.collection==='activity'))return false;

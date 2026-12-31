@@ -41,6 +41,7 @@ import {memoryImageOriginal,type MemoryImageGrant} from './memory-image-grants.j
 import {queryActivitySummaryReadModel,queryCommitmentReadModel,querySpendingAndComparisonReadModel,type FactReadOptions,type FactReadRange,type FactReadStore} from './fact-read-models.js';
 
 const FACTS_DOMAINS=['spending','commitments','activity'] as const;
+const MATERIAL_ORIGINAL_LIMIT=30;
 export type FactsDomain=(typeof FACTS_DOMAINS)[number];
 export interface FactsReadArgs extends FactReadRange{
   readonly domain:FactsDomain;
@@ -230,7 +231,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const sources=new Set(records.flatMap(record=>record.provenance?.sourceId?[record.provenance.sourceId]:[]));
     if(!sources.size)return records;
     // Retained proofs may still verify a Memory internally. Delivering the
-    // original, a chunk or a material excerpt requires a live folder grant.
+    // original, a chunk or a material excerpt requires a live reader grant.
     const denied=await this.store.db.all<{id:string}>(`SELECT id FROM unnest($1::text[]) s(id)
       WHERE NOT ${archiveSourceVisibleSql('s.id')}`,[[...sources]]);
     const hidden=new Set(denied.map(row=>row.id));
@@ -273,22 +274,32 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       return [head?await this.materialCard(material,head,undefined,selected)??selected:selected];
     });
     const captureRecords=fastOwnerMembership
-      ?(ids.length?(await this.store.db.all('SELECT id FROM items WHERE id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb)) AND fingerprint IS NOT NULL AND deleted_at IS NULL',[JSON.stringify(ids)]) as {id:string}[]).map(row=>({id:row.id} as CaptureRecord)):[])
+      ?(ids.length?(await this.store.db.all<{id:string}>(`SELECT i.id FROM items i
+        WHERE i.id=ANY($1) AND i.fingerprint IS NOT NULL AND i.deleted_at IS NULL
+          AND (NOT (i.provider_meta_json ? 'browser') OR ${archiveSourceVisibleSql('i.source_id')})`,
+        [ids])).map(row=>({id:row.id} as CaptureRecord)):[])
       :includeHistorical&&mode==='metadata'?await this.store.ownerArchiveEvidence(ids,true)
       :metadataOnly?await scopeRecords(this.store,ids):includeHistorical?await this.store.ownerArchiveEvidence(ids):await this.store.evidence(ids);
     const chunks=parts?parts.files.filter(record=>selectedIds!.has(record.id)):await this.files?.evidence(ids,metadataOnly,includeHistorical)??[];
     const records=[...captureRecords,...materialRecords,...chunks];
     if(fastOwnerMembership)return records;
+    const browserIds=includeHistorical&&mode==='membership'?captureRecords.filter(row=>row.provenance?.providerMeta?.browser).map(row=>row.id):[];
+    const liveBrowser=browserIds.length?await this.store.currentEvidenceIds(browserIds):undefined;
     const contexts=metadataOnly?undefined:await this.materials?.contextsForEvidence(records);
     const visible=await asyncFilter(records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})})),async record=>{
-      if(!withinEvidenceScope(record,scope))return false;if(includeHistorical)return true;
+      if(!withinEvidenceScope(record,scope))return false;
+      if(includeHistorical)return !liveBrowser||!record.provenance?.providerMeta?.browser||liveBrowser.has(record.id);
       const file=!batchViews?.nonFiles?.has(record.id)&&await this.files?.fileForRead(record.id);if(file)return Boolean(await this.files!.readableFile(record.id));
       const p=record.provenance;return !await this.isSourceTombstoned(p?.sourceId,p?.externalId);
     });
     if(includeHistorical||!visible.length)return visible;
     const captures=new Set(captureRecords.map(record=>record.id));
-    const current=await this.store.currentEvidenceIds([...captures]);
-    return visible.filter(record=>!captures.has(record.id)||current.has(record.id));
+    // A still-published block may outlive its source head while the organizer
+    // catches up. Check its exact Browser receipt in the same live batch.
+    const originals=visible.flatMap(record=>record.browserOrigin?[record.browserOrigin.originalId]:[]);
+    const current=await this.store.currentEvidenceIds([...new Set([...captures,...originals])]);
+    return visible.filter(record=>(!captures.has(record.id)||current.has(record.id))&&
+      (!record.browserOrigin||current.has(record.browserOrigin.originalId)));
   }
   /** An unchanged block can reuse an anchor created by an earlier revision. Bind
    * it to the active block in the current head before exposing it to a model. */
@@ -1041,7 +1052,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return asyncFilter(records,async record=>nonFiles.has(record.id)||!await this.files!.fileForRead(record.id)||await this.files!.readableFile(record.id));
   }
   async records(args:Range&{query?:string},search=false){
-    const base=search&&args.query?await this.store.searchPage({...args,includeTotal:false}):await this.store.list({...args,includeTotal:false});
+    const base=search&&args.query?await this.store.searchPage({...args,includeTotal:false}):
+      await this.store.list({...args,preferBrowser:!args.query,includeTotal:false});
     const chunks=search&&args.query?await this.files?.searchPage(args):undefined;
     const metadata=search&&args.query?await this.files?.searchMetadataPage(args):undefined;
     const visible=await this.visibleRecords([...base.items,...(chunks?.items??[]),...(metadata?.items??[])]);
@@ -1197,9 +1209,16 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   /** A selected locator is metadata only; actual pages retain normal read gates. */
   async queryMaterialReference(ref:string,scope:Range={},policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):Promise<boolean> {
-    const scoped=await this.scopedMaterial(ref,scope);
-    return Boolean(scoped&&(await this.materials?.get(scoped.material.id))?.ref===ref&&
-      await this.materialExposure(scoped.material,'discover',policy)&&await this.materialExposure(scoped.material,'expand',policy));
+    try{
+      const scoped=await this.scopedMaterial(ref,scope);
+      return Boolean(scoped&&(await this.materials?.get(scoped.material.id))?.ref===ref&&
+        await this.materialExposure(scoped.material,'discover',policy)&&await this.materialExposure(scoped.material,'expand',policy));
+    }catch(error){
+      // Member delivery rechecks live grants. A withdrawn pin must reach
+      // the same pre-model admission failure as a missing revision.
+      if(error instanceof StoreError&&error.statusCode===404)return false;
+      throw error;
+    }
   }
   async materialCatalog(args:Range&{sourceId?:string;kind?:string;query?:string}={}){
     if(!this.materials)return {items:[],nextCursor:null};
@@ -1226,9 +1245,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return {version:1 as const,complete,ids:[...ids]};
   }
-  async materialRead(args:Range&{ref:string;offset?:number;length?:number}){
+  async materialRead(args:Range&{ref:string;offset?:number;length?:number},blockLimit?:number){
     const scoped=await this.scopedMaterial(args.ref,args);if(!scoped||!this.materials)throw new StoreError('Material not found in selected scope',404);
-    const page=await this.materials.read(scoped.material.ref,{offset:args.offset,length:args.length});
+    const page=await this.materials.read(scoped.material.ref,{offset:args.offset,length:args.length},blockLimit);
     const relevant=new Set(page.spans.flatMap(span=>span.memberIds));
     if(scoped.members[0]?.kind==='archive'){
       const blocks=[...new Set(page.spans.map(span=>span.blockId))];
@@ -1236,10 +1255,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         AND CAST((metadata_json#>>'{from_sequence}') AS INTEGER)<=$2 AND ((metadata_json#>>'{until_sequence}') IS NULL OR CAST((metadata_json#>>'{until_sequence}') AS INTEGER)>$2)
         AND (metadata_json#>>'{block_id}')=ANY($3) AND (metadata_json#>>'{anchor_id}') IS NOT NULL ORDER BY CAST((metadata_json#>>'{idx}') AS INTEGER)`
         ,[page.material.id,page.material.sequence,blocks])).map(row=>String(row.anchor_id)):[];
-      return {...page,originalRefs:ids.slice(0,30).map(id=>formatEvidenceRef('capture',id)),originalRefsTotal:ids.length,originalRefsTruncated:ids.length>30};
+      return {...page,originalRefs:ids.slice(0,MATERIAL_ORIGINAL_LIMIT).map(id=>formatEvidenceRef('capture',id)),originalRefsTotal:ids.length,originalRefsTruncated:ids.length>MATERIAL_ORIGINAL_LIMIT};
     }
     const originals=scoped.members.filter(member=>relevant.has(member.id)).map(member=>evidenceRefId(member.ref,'capture')).filter((id):id is string=>Boolean(id));
-    return {...page,originalRefs:originals.slice(0,30).map(id=>formatEvidenceRef('capture',id)),originalRefsTotal:originals.length,originalRefsTruncated:originals.length>30};
+    return {...page,originalRefs:originals.slice(0,MATERIAL_ORIGINAL_LIMIT).map(id=>formatEvidenceRef('capture',id)),originalRefsTotal:originals.length,originalRefsTruncated:originals.length>MATERIAL_ORIGINAL_LIMIT};
   }
   private async sourceKind(sourceId:string|undefined,fallback:string,kinds?:Map<string,string>){
     if(!sourceId)return fallback;
@@ -1819,13 +1838,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     // Overfetch a bounded candidate set so suppressed samples do not consume the
     // entire result page. The original search remains available to owner APIs.
     const results=await this.search({...args,limit:200});
-    const materialViews:CaptureRecord[]=[],fallback:CaptureRecord[]=[],seen=new Set<string>();
+    const cards=new Map<string,{material:MaterialRecord;card:CaptureRecord}>(),fallback:CaptureRecord[]=[];
     let excluded=0,suppressed=0;
     const addMaterial=async (material:MaterialRecord)=>{
-      if(seen.has(material.ref)||!await this.materialExposure(material,operation,policy))return;
+      if(cards.has(material.ref)||!await this.materialExposure(material,operation,policy))return;
       const card=await this.materialView(material,args,args.query);
       if(!card||!await this.captureExposure(card,operation,policy))return;
-      seen.add(material.ref);materialViews.push(card);
+      cards.set(material.ref,{material,card});
     };
     for(const record of results){
       const material=await this.queryItemMaterial(record,args);
@@ -1843,6 +1862,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         await addMaterial(material);
       }
     }
+    // Only an actual, authorized hit can replace a desktop result. Resolve
+    // immutable membership before ranking, including for the catalog hints.
+    const entries=[...cards.values()];
+    const pages=[...entries.map(entry=>entry.card),...fallback].flatMap(record=>{
+      const browser=record.browserOrigin?.evidence??record.provenance?.providerMeta?.browser;
+      return browser&&browser.kind!=='message'?[record.browserOrigin?.originalId??record.id]:[];
+    });
+    const mirrored=pages.length?await this.materials?.mirroredDesktopRefs(entries.map(entry=>entry.material),pages,args):undefined;
+    const materialViews=entries.filter(({material})=>!mirrored?.has(material.ref)).map(({card})=>card);
     const visible=[...materialViews,...fallback].slice(0,limit);
     return Object.assign(visible,{retrieval:{...results.retrieval,
       exposure:{policy:'declared',candidateLimit:200,excludedCandidates:excluded,suppressedByMaterial:suppressed},
@@ -2021,6 +2049,17 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!await processingPinAllowed(record.id,batch?.canonical.get(record.id))||!await originalAllowed(record,batch?.canonical.get(record.id)))return false;
       return await this.captureExposure(record,operation('expand'),policy,'capture',false,batch?.materialAccess);
     };
+    // Share a scope and exposure check across the anchors on one page. A
+    // subsequent tool read gets a fresh batch, including its current heads.
+    const readAllowedEvidence=async(ids:string[],scope:Range)=>{
+      const read=async ()=>{
+        const inputs=options.currentMaterialInputs?.(),canonical=new Map<string,CaptureRecord>();
+        if(inputs?.length)for(const record of await this.memories.readEvidence(ids.map(ref=>evidenceRefId(ref,'capture')??ref)))if(!canonical.has(record.id))canonical.set(record.id,record);
+        const batch={inputs,canonical,selections:new Map<MaterialInputPin,boolean>(),materialAccess:new Map<string,boolean>()};
+        return await this.context(await asyncFilter((await this.evidenceById(ids,scope,{scoped:new Map(),heads:new Map()})),async record=>await boundedEvidenceAllowed(record,batch)));
+      };
+      return this.materials?await this.materials.withReadMetadata(read):await read();
+    };
     const view:ContextReader={
       catalog:async args=>{
         const exposure:MemoryExposure={policy,operation:operation('discover')};
@@ -2064,13 +2103,32 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       materialCatalog:async args=>{const page=await this.materialCatalog(args),items=await asyncFilter(page.items,async material=>await this.materialExposure(material,operation('discover'),policy));return {...page,items,disclosureDependencies:await this.materialDisclosureDependencies(items.map(item=>item.ref))};},
       materialRead:async args=>{
         const material=await this.materials?.get(args.ref);if(!material||(await this.materials?.get(material.id))?.ref!==material.ref||!await this.materialExposure(material,operation('expand'),policy))throw new StoreError('Material not found in selected scope',404);
-        const page=await this.materialRead(args);
+        // Each Browser message needs two addresses on the same tool page,
+        // its exact block anchor and its received original. Have the normal
+        // UTF-16 pager stop before either would fall outside the grant.
+        const conversation=material.kind==='mote.browser-conversation';
+        const page=await this.materialRead(args,conversation?MATERIAL_ORIGINAL_LIMIT/2:undefined);
         // Compressed screen blocks do not declare a capture OCR offset map.
         const mappedRefs=material.kind==='mote.screen-segment'?[]:page.spans.flatMap(span=>span.evidenceId?[formatEvidenceRef('capture',span.evidenceId)]:[]);
-        const originalRefs=[...new Set([...mappedRefs,...page.originalRefs])].slice(0,30);
-        const originals=await this.context(await asyncFilter((await this.evidence(originalRefs,args)),async record=>await boundedEvidenceAllowed(record)));
+        const originalRefs=[...new Set([...mappedRefs,...page.originalRefs])].slice(0,MATERIAL_ORIGINAL_LIMIT);
+        const originals=conversation
+          ?await readAllowedEvidence(originalRefs.map(ref=>evidenceRefId(ref,'capture')!),args)
+          :await this.context(await asyncFilter((await this.evidence(originalRefs,args)),async record=>await boundedEvidenceAllowed(record)));
         const sourceSpans=page.spans.flatMap(span=>{
           const record=originals.find(record=>record.id===span.evidenceId),offset=span.evidenceOffset;
+          if(conversation){
+            const origin=record?.browserOrigin;
+            const receipt=originals.find(row=>row.id===origin?.originalId);
+            const start=span.locator?.textStart??0;
+            // Long messages can occupy multiple immutable blocks. Match the
+            // declared interval on this receipt, never a search for equal text.
+            const observed=receipt?.provenance?.providerMeta?.browser;
+            if(!record||origin?.evidence.kind!=='message'||!receipt||observed?.kind!=='message'||
+              observed.role!==origin.evidence.role||span.memberIds.length!==1||
+              span.memberIds[0]!==receipt.id||typeof start!=='number'||!Number.isSafeInteger(start)||start<0||
+              receipt.ocrText.slice(start,start+record.ocrText.length)!==record.ocrText)
+              throw new StoreError('Browser message evidence changed during read',409);
+          }
           // The organizer's immutable block mapping identifies source offsets.
           // Derived summaries/interpretations and mapping-less capture members
           // remain navigation only and require a separate original read.
@@ -2178,15 +2236,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         }
         return {...page,references,sourceSpans,sourceCoverage:{references:refs.length,delivered:sourceSpans.length,partial}};
       },
-      search:async args=>await diagnostics.measure('source','search',async()=>{const results=await this.agentSearch(args,policy,operation('discover'));return Object.assign(await this.context(results),{retrieval:results.retrieval});},rows=>({count:rows.length})),timeline:async args=>await diagnostics.measure('source','timeline',async ()=>{const page=await this.agentTimeline(args,policy,operation('discover'));return {...page,items:await this.context(page.items)};},page=>({count:page.items.length})),evidence:async args=>await diagnostics.measure('source','evidence',async ()=>{
-        const read=async ()=>{
-          const inputs=options.currentMaterialInputs?.(),canonical=new Map<string,CaptureRecord>();
-          if(inputs?.length)for(const record of await this.memories.readEvidence(args.ids.map(ref=>evidenceRefId(ref,'capture')??ref)))if(!canonical.has(record.id))canonical.set(record.id,record);
-          const batch={inputs,canonical,selections:new Map<MaterialInputPin,boolean>(),materialAccess:new Map<string,boolean>()};
-          return await this.context(await asyncFilter((await this.evidenceById(args.ids,args,{scoped:new Map(),heads:new Map()})),async record=>await boundedEvidenceAllowed(record,batch)));
-        };
-        return this.materials?await this.materials.withReadMetadata(read):await read();
-      },rows=>({count:rows.length})),
+      search:async args=>await diagnostics.measure('source','search',async()=>{const results=await this.agentSearch(args,policy,operation('discover'));return Object.assign(await this.context(results),{retrieval:results.retrieval});},rows=>({count:rows.length})),timeline:async args=>await diagnostics.measure('source','timeline',async ()=>{const page=await this.agentTimeline(args,policy,operation('discover'));return {...page,items:await this.context(page.items)};},page=>({count:page.items.length})),
+      evidence:async args=>await diagnostics.measure('source','evidence',()=>readAllowedEvidence(args.ids,args),rows=>({count:rows.length})),
       activity:async args=>await diagnostics.measure('source','activity',async ()=>{const ids=new Set<string>(),result=await store.activity(args,id=>ids.add(id));await options.assertEvidence?.([...ids]);return {...result,disclosureDependencies:{version:1 as const,complete:true,ids:[...ids]}};},result=>({count:result.captures})),
       facts:async args=>await diagnostics.measure('source','facts',async ()=>{
         const result=await readFactsModel(store,args as FactsReadArgs),ids=[...new Set(result.evidenceIds)];

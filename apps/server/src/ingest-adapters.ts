@@ -46,7 +46,7 @@ export function captureToIngestEnvelope(
 ): CanonicalIngestEnvelopeInput {
   const prov = input.provenance;
   const sourceId = safeSourceId(prov?.sourceId ?? `device:${input.deviceId}`, 'device-capture');
-  const sourceKind = safeSlug(input.source, 'capture');
+  const sourceKind = prov?.providerMeta?.browser ? 'custom' : safeSlug(input.source, 'capture');
   const isNote = input.source === 'note';
   const isFile = input.source === 'file' || Boolean(blobHash);
   const modality: CanonicalIngestEnvelopeInput['modality'] = isNote
@@ -55,7 +55,7 @@ export function captureToIngestEnvelope(
       ? 'blob'
       : 'event';
   const mime = prov?.mimeType ?? input.imageMime;
-  const text = (input.ocrText ?? '').trim();
+  const text = prov?.providerMeta?.browser ? input.ocrText : (input.ocrText ?? '').trim();
   const title = input.windowTitle ?? input.appName ?? '';
   const deviceTz = (prov?.metadata as { file?: { deviceTimeZone?: string } } | undefined)?.file?.deviceTimeZone;
   const cal = prov?.calendar as { start?: string; end?: string; allDay?: boolean; timeZone?: string; uid?: string } | undefined;
@@ -80,6 +80,7 @@ export function captureToIngestEnvelope(
     text,
     ...(mime ? { mimeType: mime } : {}),
     ...(prov?.uri ? { uri: prov.uri } : {}),
+    ...(prov?.providerMeta ? { providerMeta: prov.providerMeta } : {}),
     ...(semanticFp ? { semanticFingerprint: semanticFp } : {}),
     privacyExcluded: Boolean(input.privacy?.excluded),
     deleted: Boolean(prov?.deleted),
@@ -129,6 +130,17 @@ export function sourceItemToIngestEnvelope(
   const deviceId = safeSourceId(source.deviceId ?? source.id, 'source-device');
   const platform = safePlatform(source.platform);
   const coding = item.document?.coding;
+
+  // Browser records are observations, even when the page labels a message
+  // "user". They never take the authored-document or Coding dialogue path.
+  if (item.providerMeta?.browser) {
+    return {
+      id, modality: 'event', sourceId: source.id, sourceKind, deviceId, platform,
+      externalId: item.externalId, revision: item.revision, observedAt: item.observedAt,
+      title: item.title, text: item.text, uri: item.uri, deleted: item.deleted,
+      event: { kind: item.kind }, providerMeta: item.providerMeta,
+    };
+  }
 
   // Coding sessions fold incrementally into `conversation` modality (1 item per session).
   if (coding) {
@@ -198,6 +210,7 @@ export function sourceItemToIngestEnvelope(
       title: item.title,
       text: item.text,
       ...(item.uri ? { uri: item.uri } : {}),
+      ...(item.providerMeta ? { providerMeta: item.providerMeta } : {}),
       ...(calUid ? { semanticFingerprint: `ical:${calUid}` } : {}),
       deleted: Boolean(item.deleted),
       event: {
@@ -230,6 +243,7 @@ export function sourceItemToIngestEnvelope(
       title: item.title,
       text: isRecordingTranscript ? '' : item.text,
       ...(item.uri ? { uri: item.uri } : {}),
+      ...(item.providerMeta ? { providerMeta: item.providerMeta } : {}),
       ...(item.mimeType ? { mimeType: item.mimeType } : {}),
       deleted: Boolean(item.deleted),
       blob: {
@@ -258,6 +272,7 @@ export function sourceItemToIngestEnvelope(
     title: item.title,
     text: item.text,
     ...(item.uri ? { uri: item.uri } : {}),
+    ...(item.providerMeta ? { providerMeta: item.providerMeta } : {}),
     ...(item.mimeType ? { mimeType: item.mimeType } : {}),
     deleted: Boolean(item.deleted),
     document: {

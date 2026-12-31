@@ -26,6 +26,7 @@ import {EvidenceArchive,observationKey} from './evidence-archive.js';
 import {retireAnchors} from './evidence-dependencies.js';
 import {invalidateEvidenceHistory,insightRecord,readInsights} from './evidence-history.js';
 import {captureRangeSql,historicalCaptureSql,visibleCaptureSql} from './file-access.js';
+import {preferBrowserReading} from './browser-evidence-storage.js';
 import {moteText} from './i18n.js';
 import {InvalidationCoordinator} from './invalidation-coordinator.js';
 import {LEXICAL_SCORE_TEXT_LIMIT,rankDocuments} from './lexical-bm25.js';
@@ -395,12 +396,12 @@ export class EvidenceStore {
     }catch{/* Opaque identifiers have no catalog parent. */}
     const fields={
       id,kind:'capture',modality:source==='note'?'document':source==='file'||hash?'blob':'event',
-      source_id:prov?.sourceId,source_kind:source,device_id:deviceId,device_name:input.deviceName,platform,app_id:appId,
+      source_id:prov?.sourceId,source_kind:prov?.providerMeta?.browser?'custom':source,device_id:deviceId,device_name:input.deviceName,platform,app_id:appId,
       external_id:prov?.externalId,revision:prov?.revision??'1',fingerprint,title:input.windowTitle??'',body_text:input.ocrText,
       content_text:text,search_text:text,uri:prov?.uri,asset_hash:hash,mime:input.imageMime,observed_at:input.capturedAt,
       modified_at:prov?.modifiedAt,occurred_at:input.capturedAt,occurred_end:time.effectiveEnd,context_at:time.effectiveAt,
       context_end:time.effectiveEnd,time_basis:time.basis,time_precision:time.precision,time_source:time.source,
-      event_time_basis:time.basis,observation_key:key,payload_json:p.payload.json,capture_source:source,
+      event_time_basis:time.basis,observation_key:key,payload_json:p.payload.json,provider_meta_json:prov?.providerMeta??{},capture_source:source,
       provenance_source_id:prov?.sourceId,content_role:prov?.document?.contentRole,privacy_collection:input.privacy.collection,
       privacy_excluded:input.privacy.excluded,index_status:status,created_at:at,updated_at:at,indexable_capture_text:indexable,
       ocr_status:captureOcrState(input).status,central_ocr_status:central,image_device_hash:deviceHash,
@@ -614,8 +615,9 @@ export class EvidenceStore {
     return new Set((await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE i.id=ANY($1) AND ${captureRangeSql(this.db,{},new PgParams(),true).where}`,[ids],'current_evidence_ids')).map(r=>r.id));
   }
   async isCurrentEvidence(id:string){return (await this.currentEvidenceIds([id])).has(id);}
-  async list(range:Range={}){
-    const p=new PgParams(),{where,order}=this.captureScope(range,p),limit=Math.max(1,Math.min(200,range.limit??50));
+  async list(range:Range&{preferBrowser?:boolean}={}){
+    const p=new PgParams(),scope=this.captureScope(range,p),limit=Math.max(1,Math.min(200,range.limit??50));
+    const order=scope.order,where=range.preferBrowser?scope.where+' AND '+preferBrowserReading(range,p):scope.where;
     const cursor=this.cursor(range.cursor);
     const seek=cursor?`<(${p.bind(cursor.t)},${p.bind(cursor.id)})`:'';
     const bound=p.bind(limit+1);
@@ -645,12 +647,17 @@ export class EvidenceStore {
       return search(query,{text:'i.search_text'},params);
     };
     const recall=async({terms,sql:predicate,values}:ReturnType<typeof textSearch>)=>{
+      const params=new PgParams();
+      params.values.push(...scope.values,...values);
+      // Apply the identical lexical predicate to the preferred copy. A
+      // Mac-only title or application hit must not disappear from search.
+      const preferred=preferBrowserReading(range,params,{match:predicate.replaceAll('i.search_text','b.search_text')});
       const rows=await this.db.all<{id:string;at:Date;body:string;appId:string;appName:string;total:number;corpus:number}>(`
         WITH eligible AS MATERIALIZED (SELECT i.id FROM items i WHERE ${where})
         SELECT i.id,i.context_at at,left(i.search_text,${LEXICAL_SCORE_TEXT_LIMIT}) body,i.app_id AS "appId",
           i.payload_json->>'appName' AS "appName",(SELECT count(*) FROM eligible) corpus${range.includeTotal===false?'':',count(*) OVER() total'}
-        FROM items i JOIN eligible e ON e.id=i.id WHERE (${predicate})
-        ORDER BY i.context_at DESC,i.id DESC LIMIT 4096`,[...scope.values,...values]);
+        FROM items i JOIN eligible e ON e.id=i.id WHERE (${predicate}) AND ${preferred}
+        ORDER BY i.context_at DESC,i.id DESC LIMIT 4096`,params.values);
       if(!rows.length)return {ranked:[],total:0};
       const corpus=rows[0].corpus;
       const documents=rows.map(r=>{
@@ -673,8 +680,9 @@ export class EvidenceStore {
   }
   async search(range:Range&{query?:string}){return (await this.searchPage({...range,includeTotal:false})).items;}
   vectorQuery(model:string,range:Range={}){
-    const p=new PgParams(),{where}=this.captureScope(range,p);
-    return {sql:`SELECT i.id,i.embedding FROM items i WHERE ${where} AND i.embedding_model=${p.bind(model)} AND i.embedding IS NOT NULL`,values:p.values};
+    const p=new PgParams(),{where}=this.captureScope(range,p),binding=p.bind(model);
+    const preferred=preferBrowserReading(range,p,{match:`b.embedding_model=${binding} AND b.embedding IS NOT NULL`});
+    return {sql:`SELECT i.id,i.embedding FROM items i WHERE ${where} AND i.embedding_model=${binding} AND i.embedding IS NOT NULL AND ${preferred}`,values:p.values};
   }
   async pending(limit=10){
     const ids=await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE ${this.captureScope({},new PgParams()).where}

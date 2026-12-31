@@ -4,6 +4,7 @@
 export const sourceItemKinds = ['calendar', 'file', 'event', 'message', 'metric', 'memory'] as const;
 
 export const collectedMaterialVersions: Readonly<Record<string, number>> = {
+  'mote.browser-conversation': 1,
   'mote.capture-event': 1,
   'mote.screen-segment': 1,
   'mote.ui-page-object': 1,

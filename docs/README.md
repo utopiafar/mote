@@ -25,7 +25,7 @@ Each contract has one authoritative home explaining **why** the boundary exists 
 ## Use, sources & operations
 
 - **Install & host operations**: [Agent install](agent-install.md) · [Deployment, backup & restore](deployment.md) · [Updates & rollback](updating.md) · [Server configuration](server-configuration.md) · [Local media setup](media-setup.md) · [Troubleshooting & logs](troubleshooting.md)
-- **Clients**: [Mac](desktop.md) · [Android](android.md) · [Experimental iOS](ios.md) · [Connections & pairing](connections.md)
+- **Clients**: [Mote Browser](browser.md) · [Mac](desktop.md) · [Android](android.md) · [Experimental iOS](ios.md) · [Connections & pairing](connections.md)
 - **Sources, connectors & processing**: [Connectors & MCP](connectors.md) · [Gmail](gmail.md) · [Lark / Feishu](lark-integration.md) · [Coding conversations](coding-agent-memory.md) · [Recording services](recording-connectors.md) · [File, image & audio processing](processing.md) · [Model providers & authorization](model-providers.md) · [Webhooks & Developer API](developer-webhooks.md)
 
 ## Development, testing & release
